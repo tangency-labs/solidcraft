@@ -13,7 +13,7 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, RunArc, affine, edge_circle, 
 
 use super::{
     EDGE_MELT, Edge, EdgeAsked, EdgeEnd, EdgeFace, EdgeNotice, EdgePlate, EdgeRefusal, EdgeRun, EndSite, MEET, Part, Result, Section, Shape, apart,
-    bad, cap_shape, fills, foot, outline, proposed_height, stack_at, stands, way_out,
+    bad, cap_shape, depth_in_plates, fills, foot, outline, proposed_height, stack_at, stands, way_out,
 };
 use crate::weld::WeldSettings;
 use crate::weld_joints::{FoundJoint, JointKind, PartFace};
@@ -371,10 +371,7 @@ fn laid(
         }
     }
     // the depth `s` lying in the plates, as [`super::edge_weld_laid`] lays it
-    if let Some(&depth) = settings.size.get("s") {
-        if !(depth.is_finite() && depth > 0.0) {
-            return bad("an edge weld depth `s` that is not a size");
-        }
+    if let Some(depth) = depth_in_plates(settings, (height, shape), &mut notices)? {
         if !round.hole && depth >= radius + base - tol {
             return bad("an edge weld depth `s` that reaches past the middle of the round end");
         }

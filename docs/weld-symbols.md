@@ -19,6 +19,15 @@ The straight-face contour is `Contour::Flush`: ISO calls it flush, while AWS dis
 flat fillet faces from flush groove faces. Convex and concave faces are separate choices.
 No finishing operation, grinding allowance or surface-roughness requirement is inferred.
 
+`draw_tail_lines` draws the tail's items (`WeldSettings::tail_items`) below one another, centred on
+the reference line: with a `/` after each but the last in ISO (ISO 2553:2019 4.8, Figure 6 a), with
+none in AWS (A2.4:2012 Figures 28 and 30). A weld or design asks for it by `tail_lines` in its look.
+On the model one symbol has arrows to several welds, or to each spot of one, by `weld.symbol.place {id, with}`: only
+where their symbols are the same (ISO 2553:2019 4.6.2, A2.4:2012 6.6). One that is changed later has its own again.
+On the model the arrow line is straight, or has one bend by `jogged` in the look. A bend on a groove points at the
+plate cut alone (ISO 2553:2019 4.6.3, A2.4:2012 6.4.1), so any other groove keeps a straight line. The arrowhead is
+closed and filled (ISO 2553:2019 4.6.1) and no choice: A2.4 shows the same one in its figures.
+
 The tail is author-supplied text, including any WPS/process/quality references; it is not a
 validated ISO 4063 or ISO 5817 catalogue. A tail-only note supports details elsewhere without
 inventing an elementary weld requirement. Missing dimensions are not autofilled. Callers

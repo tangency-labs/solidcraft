@@ -700,7 +700,16 @@ fn hole_size(part: &Body, hole: &Hole) -> Option<(f64, f64, Option<f64>)> {
 /// hole, in a curved plate, and for a hole that cannot be read.
 pub fn faying_width(top: &Body, below: &Body, wall: usize) -> Option<(f64, bool)> {
     let hole = find_hole(top, below, wall, profiles::zone_tolerance().ok()?).ok().filter(|hole| hole.room.is_none())?;
-    hole_size(top, &hole).map(|(_, width, length)| (width, length.is_some()))
+    hole_size(top, &hole).map(|(_, width, length)| (width, length.is_some(), length))
+}
+
+/// Where the round hole of `top` with face `wall` meets `below`: the middle of its rim there, the way up out of it, and its
+/// diameter. None where [`faying_width`] has none, and for a slot.
+pub(crate) fn round_mouth(top: &Body, below: &Body, wall: usize) -> Option<([f64; 3], [f64; 3], f64)> {
+    let hole = find_hole(top, below, wall, profiles::zone_tolerance().ok()?).ok().filter(|hole| hole.room.is_none())?;
+    let rim = round_loop(top, &hole.bottom_loop).ok()??;
+    let first = rim.first()?;
+    Some((first.center.into(), hole.up, 2.0 * first.radius))
 }
 
 /// How the hole of `part` with face `wall` is past what the standard allows a plug or slot weld, in words

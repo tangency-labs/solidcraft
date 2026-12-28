@@ -61,6 +61,35 @@ fn release(h: &mut Harness, b: egui::Pos2) {
     play(h);
 }
 
+/// W661: a free part is dragged 30 mm in Y past a plug weld it has nothing to do with: the weld's hole is not read again
+/// for a frame of that, but once when the part is let go, as every part counts (W628).
+#[test]
+fn a_drag_reads_no_plug_s_hole_per_frame_w661() {
+    let (mut h, _, _) = two_parts();
+    let plate = |name: &str, z: f64| {
+        json!({"length": 40, "width": 40, "height": 8, "corner": [200, 200, z], "operation": "new", "body_name": name})
+    };
+    run(&mut h, "solid.box", plate("Plate", 0.0));
+    run(&mut h, "solid.hole", json!({"position": [220, 220, 8], "direction": [0, 0, -1], "diameter": 12, "targets": ["Plate"]}));
+    run(&mut h, "solid.box", plate("Under", -8.0));
+    let state = h.app.session.world_state().unwrap();
+    let top = state.body("Plate").unwrap().body.face_hits_by_ray([234.0, 220.0, 50.0], [0.0, 0.0, -1.0]).unwrap();
+    let top = top.into_iter().find(|hit| (hit.point[2] - 8.0).abs() < 1e-6).unwrap();
+    let picks = json!({"hole": [{"face": top.point, "body": "Plate", "index": top.face}]});
+    run(&mut h, "weld.create", json!({"weld_type": "plug", "picks": picks}));
+    let reads = |h: &Harness| {
+        assert_eq!(crate::model_weld_symbols::worked(&h.app).len(), 1);
+        crate::model_weld_symbols::hole_reads()
+    };
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    let before = reads(&h);
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(super::active(&h.app));
+    assert_eq!(reads(&h), before, "while it is dragged");
+    release(&mut h, b);
+    assert_eq!(reads(&h), before + 1, "let go");
+}
+
 /// Right after a drag, one click on the ribbon's Finish leaves Assemble mode, with the part where
 /// it was dragged.
 #[test]

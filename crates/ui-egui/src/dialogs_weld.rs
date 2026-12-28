@@ -1078,6 +1078,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                             stake: solidcraft_engine::weld_beads::weld_is_stake(&settings, &world),
                             stake_size: solidcraft_engine::weld_beads::weld_stake_size(&settings, &world),
                             hole_shut: solidcraft_engine::weld_beads::weld_hole_shut(&settings, &world),
+                            plug_hole: solidcraft_engine::weld_beads::weld_plug_hole(&settings, &world),
                             no_other: solidcraft_engine::weld_beads::weld_no_other_side(&settings, &world),
                             no_around: solidcraft_engine::weld_beads::weld_no_way_around(&settings, &world),
                             t_one_face: solidcraft_engine::weld_beads::weld_t_cut_one_face(&settings, &world),
@@ -1112,6 +1113,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                 state.panel.takes_fillet = None;
                 state.panel.level_only = false;
                 state.panel.hole_shut = false;
+                state.panel.plug_hole = None;
             }
             Err(why) => show_preview(state, Err(why)),
         }
@@ -1208,6 +1210,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             }
             state.panel.stake_size = built.stake_size;
             state.panel.hole_shut = built.hole_shut;
+            state.panel.plug_hole = built.plug_hole;
             // no other side on these parts: the arrow side, the choice greyed with why (pg2 W2)
             state.panel.no_other_side = built.no_other.or(state.panel.fill_is_flush());
             state.panel.no_way_around = built.no_around;
@@ -1343,6 +1346,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::Se
         state.panel.number = next_number(app);
         // an inch design's panel shows inches, its starting sizes round numbers of them (item 18)
         let doc = &app.session.doc;
+        state.panel.design_tail_lines = design_tail_lines(doc);
         let unit = crate::length_input::unit(doc).to_owned();
         state.panel.in_unit(unit_of(doc), |mm| crate::length_input::default(doc, mm).trim_end_matches(unit.as_str()).trim().to_owned());
         state.panel.symbol_standard = if solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&app.preferences.weld_symbol_standard.as_str()) {
@@ -1379,6 +1383,11 @@ fn sections_sent(p: &WeldPanelState) -> Value {
         }
     }
     sent
+}
+
+/// Whether the design's own look puts the items of a weld symbol's tail below one another (W550).
+fn design_tail_lines(doc: &solidcraft_engine::doc::Document) -> bool {
+    doc.weld_symbol_look.as_ref().is_some_and(|look| look.tail_lines == Some(true))
 }
 
 /// The design's length unit: its name and its length in mm.
@@ -1779,7 +1788,9 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "passes_shown":p.passes_shown,
         "passes":passes(p)?,
         // how the passes are laid: fillet and butt welds only (the section shows for those)
-        "pass_height":(p.passes_shown_for() && !p.pass_height.trim().is_empty()).then_some(&p.pass_height),
+        // (beside passes set by their number its box is not shown: a text that is no height is left out, not refused)
+        "pass_height":(p.passes_shown_for() && !p.pass_height.trim().is_empty() && (!p.passes_shown || p.mm(&p.pass_height).is_some_and(|h| h > 0.0)))
+            .then_some(&p.pass_height),
         "passes_vertical":(p.passes_shown_for() && p.passes_vertical == 1).then_some(true),
         "penetration_shown":p.penetration_shown,
         "side":if p.side == 1 && !both_sides {"other"} else {"arrow"},
@@ -1787,7 +1798,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "last_end":last_end,
         "process":p.process,
         "spot_look":spot_look,
-        "spots_grouped":p.spots_grouped && p.weld_type == WeldType::Spot,
+        "spots_grouped":p.spots_grouped && matches!(p.weld_type, WeldType::Spot | WeldType::Stud | WeldType::Plug),
     });
     // past serde_json's macro recursion limit for one json!: the rest is added key by key
     if let Some(object) = result.as_object_mut() {
@@ -1807,6 +1818,9 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
             let depth = p.fusion_fraction().ok_or_else(|| tr!("ui.weld.fusion_depth.bad").to_string())?;
             object.insert("fusion_depth".into(), json!(depth));
         }
+        // (how high the root bead is, asked beside a melt-through alone)
+        let root_height = (root == "melt_through" && !p.root_height.trim().is_empty()).then_some(&p.root_height);
+        object.insert("root_height".into(), json!(root_height));
         let edges = p.smooth_edges.filter(|_| p.weld_type == WeldType::Surfacing && !p.surfacing_rows);
         object.insert("smooth_edges".into(), json!(edges.and_then(|i| solidcraft_engine::doc::weld::LAYER_EDGES.get(i))));
         if p.depths_shown() && !p.depths.is_empty() {
@@ -2109,17 +2123,15 @@ fn chips(d: &mut Dialog, removed: bool) {
         input.items.retain(|sel| chip(sel).is_some_and(|c| kept.contains(&c)));
     }
     let groups = groups(state, &input.items);
-    // where the spots are, for the panel's symbol of a row of them (d ○ n (e))
-    let spot_points: Vec<[f64; 3]> = input
-        .items
-        .iter()
-        .zip(&groups)
-        .filter(|(_, group)| **group == Some("point"))
-        .filter_map(|(sel, _)| match sel {
-            Sel::Edge { point, .. } | Sel::Face { point, .. } | Sel::Vertex { point, .. } => Some([point.x, point.y, point.z]),
-            _ => None,
-        })
-        .collect();
+    // where the spots are, for the panel's symbol of a row of them (d ○ n (e)): read from the picks as the
+    // weld saves them, so that the panel and the weld saved say the same
+    let spot_points = if state.panel.weld_type == WeldType::Spot {
+        let picks = serde_json::from_value(Value::Object(grouped(state, &input.items))).unwrap_or_default();
+        let weld = solidcraft_engine::doc::weld::WeldSettings { weld_type: "spot".into(), picks, ..Default::default() };
+        solidcraft_engine::doc::weld_symbol_place::spot_points(&weld)
+    } else {
+        Vec::new()
+    };
     let (shown, roles): (Vec<String>, Vec<usize>) =
         input.items.iter().zip(groups).filter_map(|(sel, group)| Some((chip(sel)?, role_of(state, group)))).unzip();
     state.panel.picks = Picks::default();
@@ -2173,6 +2185,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     p.number = w.name();
     // saved lengths are mm; the panel shows them in the design's unit (item 18)
     p.unit = unit_of(&app.session.doc);
+    p.design_tail_lines = design_tail_lines(&app.session.doc);
     shape_from(p, s);
     if let Some(overlap) = s.overlap {
         p.overlap = p.shown(overlap);

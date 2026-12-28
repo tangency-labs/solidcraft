@@ -54,7 +54,7 @@ The stable type ids, in order, are `fillet`, `butt`, `edge`, `plug`, `spot`,
 | --- | --- |
 | fillet | a or z; Advanced: z1, z2, s (deep throat) |
 | butt | h, s (omit s for full penetration) |
-| edge | w |
+| edge | w; s (its weld metal thickness, from the face to the bottom of the penetration: the number its symbol gives) |
 | seam | w; Advanced: l |
 | plug | h (a curved face's crown or dip), s (depth of filling; omit s for a full plug); Advanced: e |
 | spot | d |
@@ -111,13 +111,18 @@ symbol and show a hint. `penetration` is `full` (default, omit `s`) or `partial`
 `backing_permanent` (a backing strip left in place, ISO 2553 `M`) or
 `backing_removable` (taken off after welding, `MR`).
 Root treatment and cap height are shown in the sketch; the geometry symbol
-record cannot express them. `root_gap` is optional, non-negative millimetres;
+record cannot express them. `root_height`, with a `melt_through` root, is how high its
+root reinforcement is asked: the symbol gives it (ISO 2553:2019 4.5.5).
+`root_insert` is `spacer` (between the edges of a weld on both sides) or `consumable` (an insert that melts into
+the root bead of a weld on one side), with its material and dimensions in `root_insert_note`: both stand in the
+symbol's tail, and neither is drawn in 3D. The symbol has their signs too: an empty box on the
+reference line for a spacer, an empty square on the side away from the groove for an insert. In the Weld panel the
+tick is under **Finish**, where the weld can have one; the weld list has both in `root_insert`. `root_gap` is optional, non-negative millimetres;
 `add_fillet` defaults to false. Those settings have no bead-solid effect yet.
 
 Fillet equal-leg hints follow the plain numeric value: z = a × √2 or a = z / √2.
 Unequal legs use their own `z1` and `z2` fields. Deep throat `s` maps to the
-supported ISO deep-penetration callout. Unequal legs save a null symbol, with a
-panel hint; added fillets remain sketch/settings data because the symbol record
+supported ISO deep-penetration callout. Unequal legs are both on the symbol; added fillets remain sketch/settings data because the symbol record
 cannot express them. AWS can
 draw leg sizes; throat conversion and counted intermittent AWS symbols are not
 supported by the geometry record. No automatic conversion is made.
@@ -182,6 +187,11 @@ most 100, plus a `note`), `tail_text`, `filler` (designation) and `treatment`
 `low_hydrogen: true`; at least one of them). Texts are one plain line (WPS and
 pre-heat 64, filler and post-weld heat treatment 128, tail text and NDT note 256
 bytes).
+
+`tolerances` holds a weld's own values in place of its standard's, up to which
+nothing is told: `gap`, `overlap`, `drift`, `toe`, `misalignment`, `convexity`
+and `concavity` (lengths) and `tilt` (degrees). An edit (`replace`) that leaves
+them out keeps the saved ones, `null` takes them off.
 
 A design can carry an execution class to EN 1090-2 for its welds as one
 weldment: `weld.execution_class` with `class` (`EXC1` to `EXC4`) sets it,

@@ -19,12 +19,13 @@
 //!   frame that faces the screen most, so the place saved stays in the joint's frame and the symbol
 //!   moves and turns with the parts; one undo step for the whole drag (#28067).
 //! - Dragging the leader's arrowhead slides it along the joint (`weld.symbol.place {along}`), its
-//!   ends the run's ends (#28080).
+//!   ends the run's ends (#28080); where the joint turns, along all of it (W625).
 //! - The Annotations folder's Weld Symbols kind (its menu, and the group's eye) shows or hides
 //!   them all, and each weld's row has its own eye (W18, the design's
 //!   `visibility.hidden_weld_symbols`); they stay out of the way while a sketch is edited.
 
 use cad_geom::det::DetMath;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
@@ -32,9 +33,10 @@ use std::sync::{Arc, Weak};
 use cad_values::Vec3;
 use egui::{Color32, FontFamily, FontId, Pos2, Shape, Stroke, vec2};
 use solidcraft_engine::doc::weld::{WeldRecord, WeldSettings};
+use solidcraft_engine::doc::weld_build::{SymbolCourse, WeldNotice};
 use solidcraft_engine::doc::weld_path::float_tie;
-use solidcraft_engine::doc::weld_symbol_place::{Font, Look, Resolved, Tie, spot_ties, weld_tie};
-use solidcraft_engine::doc::{Document, ModelState};
+use solidcraft_engine::doc::weld_symbol_place::{Font, Look, Resolved, Tie, spot_ties, weld_course, weld_tie};
+use solidcraft_engine::doc::{Document, ModelBody, ModelState};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::Body;
 use solidcraft_feature_weld::symbol_drawing as weld;
@@ -82,6 +84,10 @@ pub(crate) struct Shown {
     pub(crate) name: String,
     /// As it is built and as its convention and the design's unit write it ([`weld::Weld::shown`]).
     symbol: weld::Weld,
+    /// The sign of what lies in its root (W878).
+    root: Option<weld::RootSign>,
+    /// Its tail's items, for a look that puts them below one another (W550).
+    tail: Vec<String>,
     convention: weld::Convention,
     /// Where it stands now; None: its joint is no longer found between its parts.
     place: Option<Stand>,
@@ -91,10 +97,31 @@ pub(crate) struct Shown {
     pub(crate) suppressed: bool,
     /// A spot weld's spots, each where its own symbol stands (empty for another type).
     spots: Vec<Stand>,
+    /// The runs of a weld of several sizes, each with its own symbol and that one's tail (empty for a weld of one).
+    runs: Vec<(Stand, weld::Weld, Vec<String>)>,
     /// The offset saved on the weld, in its joint's frame; None: the default place.
     offset: Option<[f64; 3]>,
     /// Its own look (W79); what it leaves unset comes from the design's.
     look: Look,
+    /// The weld whose symbol its arrow starts from (`Placement::with`).
+    with: Option<u64>,
+}
+
+impl Shown {
+    /// Whether its arrow starts from `host`'s symbol (W51): asked for, and still the same symbol as both are built now
+    /// (ISO 2553:2019 4.6.2: identical welds only).
+    fn joins(&self, host: &Self) -> bool {
+        self.with == Some(host.id)
+            && self.id != host.id
+            && host.with.is_none_or(|with| with == host.id)
+            && self.runs.is_empty()
+            && host.runs.is_empty()
+            && self.symbol == host.symbol
+            && self.root == host.root
+            && self.tail == host.tail
+            && self.convention == host.convention
+            && self.look == host.look
+    }
 }
 
 /// One place a symbol stands: its arrow and elbow, and the joint they are tied to.
@@ -106,8 +133,9 @@ struct Stand {
 
 thread_local! {
     /// The welds as last worked out, keyed by the design and the model they were worked out on
-    /// (held weakly so that no other takes their place in memory).
-    static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
+    /// (held weakly so that no other takes their place in memory), and by the beads told of then and whether parts were
+    /// being dragged.
+    static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, (u64, bool), Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
     /// What the plug welds' holes make of their symbols, as last read.
     static HOLES: RefCell<Holes> = const { RefCell::new((Vec::new(), BTreeMap::new())) };
     /// How many times a plug weld's hole was read from the parts, for tests.
@@ -115,8 +143,12 @@ thread_local! {
     static HOLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The corners of each weld whose sign needs them as last read, by weld id.
     static CORNERS: RefCell<BTreeMap<u64, Corners>> = const { RefCell::new(BTreeMap::new()) };
+    /// Each weld's picks where its parts have them, as last read, by weld id.
+    static FOLLOWED: RefCell<BTreeMap<u64, Followed>> = const { RefCell::new(BTreeMap::new()) };
     /// Each weld's tie as last found, by weld id, with what it was found from.
     static TIES: RefCell<BTreeMap<u64, Tied>> = const { RefCell::new(BTreeMap::new()) };
+    /// The course of each weld whose arrow was slid or pressed as last read, by weld id.
+    static COURSES: RefCell<BTreeMap<u64, Coursed>> = const { RefCell::new(BTreeMap::new()) };
     /// How many times the kernel was asked for a tie, for tests.
     #[cfg(test)]
     static TIE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -128,16 +160,93 @@ thread_local! {
 #[derive(Clone, Copy)]
 struct Drawn {
     id: u64,
-    /// The symbol's own ink, what a press picks.
+    /// The symbol's own ink, what a press picks (nothing for a further arrow of one symbol).
     ink: egui::Rect,
     elbow: Pos2,
     /// Where the leader's arrowhead touches the joint.
     arrow: Pos2,
+    /// Where the leader bends, if it does (read only by the tests, through `drawn_bend`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    bend: Option<Pos2>,
     stand: Stand,
     offset: Option<[f64; 3]>,
     /// Whether it was drawn with its glow (read only by the tests, through `drawn_glow`).
     #[cfg_attr(not(test), allow(dead_code))]
     glow: bool,
+}
+
+/// A weld's settings with its picks where its parts have them, after the settings as saved and the parts both name
+/// (held as [`Tied`]'s are).
+type Followed = (WeldSettings, Vec<(String, Body)>, WeldSettings);
+
+/// Whether parts are moved frame by frame now, by a drag or a study played.
+fn dragged(app: &SolveApp) -> bool {
+    crate::occurrence_drag::active(app)
+        || crate::occurrence_rotate::active(app)
+        || crate::joint_drag::active(app)
+        || crate::joint_handles::active(app)
+        || crate::viewport::joint_motions::playing_preview(app)
+}
+
+/// The model the welds lie on, as their beads are built: its parts where their components have them, or where a drag
+/// whose frames are only shown began. (An exploded view shows no weld: its parts are read as the design has them.)
+fn model_now(app: &SolveApp) -> Arc<ModelState> {
+    let s = &app.session;
+    if s.doc.welds.is_empty() || s.shown_apart() {
+        return s.model.state();
+    }
+    let world = crate::viewport::joint_motions::began_world(app).or_else(|| s.world_state().ok());
+    world.unwrap_or_else(|| s.model.state())
+}
+
+/// The design's welds with a symbol, each with its picks where its parts have them on `state`, found by their names as
+/// its beads are (W661). A pick is saved with the place clicked, where the part stood then: read there, the symbol of a
+/// weld tied to that place stayed behind when the part moved. Read again only when the weld or a part of it changed.
+fn welds_now(app: &SolveApp, state: &ModelState) -> Vec<WeldRecord> {
+    use solidcraft_engine::doc::weld_follow::{on_sketches, picks_to_edit, weld_workers};
+    // (its points at a sketch's points first, where the sketch has them: W89)
+    fn on_sketch<'a>(record: &'a WeldRecord, state: &ModelState) -> Cow<'a, WeldRecord> {
+        match on_sketches(&record.settings, state) {
+            Cow::Borrowed(_) => Cow::Borrowed(record),
+            Cow::Owned(settings) => Cow::Owned(WeldRecord { settings, ..record.clone() }),
+        }
+    }
+    let welds: Vec<Cow<'_, WeldRecord>> = app.session.doc.welds.iter().filter(|r| !r.symbol_deleted).map(|r| on_sketch(r, state)).collect();
+    let by_name = state.bodies_by_name();
+    let on = |saved: &WeldSettings, now: &WeldSettings| -> Vec<&ModelBody> {
+        // (cut in two since, a part's picks lie on the piece named anew as well)
+        let picks = || [saved, now].into_iter().flat_map(|s| s.picks.values().flatten());
+        // (and the parts a fixed point or a corner goes with, and the one an edge or face is welded to: W728)
+        let with = picks().filter_map(|p| p.from_edges.as_ref()).chain([saved, now].into_iter().flat_map(|s| &s.corners_from));
+        let with = with.flat_map(|from| [from.part.as_deref(), from.beside.as_deref()]).flatten();
+        let named: BTreeSet<&str> = picks().filter_map(|p| p.body.as_deref()).chain(with).collect();
+        named.into_iter().filter_map(|name| by_name.get(name).copied()).collect()
+    };
+    let mut kept = FOLLOWED.take();
+    kept.retain(|id, (saved, held, now)| {
+        let parts = on(saved, now);
+        welds.iter().any(|r| r.id == *id && r.settings == *saved)
+            && held.len() == parts.len()
+            && held.iter().zip(&parts).all(|((name, body), b)| *name == b.name && body.solid_id() == b.body.solid_id())
+    });
+    let missing: Vec<&WeldRecord> = welds.iter().map(|r| &**r).filter(|r| !kept.contains_key(&r.id)).collect();
+    let bodies: Vec<&ModelBody> = state.bodies.iter().collect();
+    let found = solidcraft_engine::kernel::map_on_threads(&missing, weld_workers(), |r| picks_to_edit(&r.settings, &bodies).0);
+    for (record, now) in missing.iter().zip(found) {
+        let now = now.unwrap_or_else(|| record.settings.clone());
+        let held = on(&record.settings, &now).into_iter().map(|b| (b.name.clone(), b.body.clone())).collect();
+        kept.insert(record.id, (record.settings.clone(), held, now));
+    }
+    let placed = |record: &Cow<'_, WeldRecord>| {
+        let mut record = WeldRecord::clone(record);
+        if let Some((_, _, now)) = kept.get(&record.id) {
+            record.settings = now.clone();
+        }
+        record
+    };
+    let placed = welds.iter().map(placed).collect();
+    FOLLOWED.set(kept);
+    placed
 }
 
 /// A weld's tie and what it was found from: its settings and its parts by name. The parts are held
@@ -166,12 +275,12 @@ fn tie_parts<'a>(record: &WeldRecord, all: &[(&'a str, &'a Body)]) -> Vec<(&'a s
     all.iter().filter(|(n, _)| named.len() < 2 || named.contains(n)).copied().collect()
 }
 
-/// Find the ties of `doc`'s welds that are not kept, several at a time: a design just opened has all
+/// Find the ties of `welds` that are not kept, several at a time: a design just opened has all
 /// of them to find, on the window thread. (One alone, and one the kernel fails on, is [`tie_of`]'s.)
-fn find_ties(doc: &Document, all: &[(&str, &Body)]) {
+fn find_ties(welds: &[WeldRecord], all: &[(&str, &Body)]) {
     let drawn = |r: &&WeldRecord| !r.symbol_deleted && (r.symbol.is_some() || r.settings.symbol().is_ok());
     let missing: Vec<_> =
-        doc.welds.iter().filter(drawn).map(|r| (r, tie_parts(r, all))).filter(|(r, parts)| kept_tie(r, parts).is_none()).collect();
+        welds.iter().filter(drawn).map(|r| (r, tie_parts(r, all))).filter(|(r, parts)| kept_tie(r, parts).is_none()).collect();
     if missing.len() < 2 {
         return;
     }
@@ -206,8 +315,58 @@ fn tie_of(record: &WeldRecord, parts: &[(&str, &Body)]) -> Option<Tie> {
     tie
 }
 
-/// Whether a plug weld only fills its hole shut: then its symbol has no plug's sign ([`weld::Weld::as_hole_shut`]).
-type HoleSign = bool;
+/// The course a weld's arrow slides along where its joint turns, after the settings and the parts it was read from
+/// (held as [`Tied`]'s are).
+type Coursed = (WeldSettings, Vec<(String, Body)>, Option<Arc<SymbolCourse>>);
+
+/// The course kept for `record`, where its settings and the parts it reads are as it was read from.
+fn kept_course(record: &WeldRecord, parts: &[(&str, &Body)]) -> Option<Option<Arc<SymbolCourse>>> {
+    let same = |(settings, held, _): &Coursed| {
+        *settings == record.settings
+            && held.len() == parts.len()
+            && held.iter().zip(parts).all(|((name, body), (n, b))| name == n && body.solid_id() == b.solid_id())
+    };
+    COURSES.with(|c| c.borrow().get(&record.id).filter(|c| same(c)).map(|c| c.2.clone()))
+}
+
+/// Keep `course`, read for `record` between `parts`.
+fn keep_course(record: &WeldRecord, parts: &[(&str, &Body)], course: Option<Arc<SymbolCourse>>) {
+    let held = parts.iter().map(|(n, b)| ((*n).to_owned(), (*b).clone())).collect();
+    COURSES.with(|c| c.borrow_mut().insert(record.id, (record.settings.clone(), held, course)));
+}
+
+/// Read the courses of the welds whose arrow the user slid that are not kept, several at a time, as [`find_ties`] does.
+fn find_courses(welds: &[WeldRecord], all: &[(&str, &Body)]) {
+    let slid = |r: &&WeldRecord| r.symbol_place.is_some_and(|place| place.along.is_some());
+    let missing: Vec<_> =
+        welds.iter().filter(slid).map(|r| (r, tie_parts(r, all))).filter(|(r, parts)| kept_course(r, parts).is_none()).collect();
+    if missing.len() < 2 {
+        return;
+    }
+    let workers = solidcraft_engine::doc::weld_follow::weld_workers();
+    let found = solidcraft_engine::kernel::map_on_threads(&missing, workers, |(r, parts)| weld_course(&r.settings, parts));
+    for ((record, parts), course) in missing.iter().zip(found) {
+        if let Some(course) = course {
+            keep_course(record, parts, course.map(Arc::new));
+        }
+    }
+}
+
+/// The course the arrow of `record`'s symbol slides along where its joint turns (W625). Asked for only when the user
+/// has slid that arrow or presses it, and read again only when the settings or the parts it reads changed.
+fn course_of(record: &WeldRecord, all: &[(&str, &Body)]) -> Option<Arc<SymbolCourse>> {
+    let parts = tie_parts(record, all);
+    if let Some(course) = kept_course(record, &parts) {
+        return course;
+    }
+    let course = weld_course(&record.settings, &parts).map(Arc::new);
+    keep_course(record, &parts, course.clone());
+    course
+}
+
+/// What a plug weld's hole makes of its symbol, in a design whose length unit is so many mm: the hole's size
+/// ([`weld::Weld::with_hole`]), or no plug's sign where the weld only fills it shut ([`weld::Weld::as_hole_shut`]).
+type HoleSign = std::rc::Rc<dyn Fn(weld::Weld, f64) -> weld::Weld>;
 
 /// The parts every plug weld's hole was read from (held as [`Tied`]'s are), and by weld id the settings it was
 /// read for and what was read.
@@ -217,21 +376,40 @@ type Holes = (Vec<(String, Body)>, BTreeMap<u64, (WeldSettings, HoleSign)>);
 /// the parts it was read from (held as [`Tied`]'s are).
 type Corners = (WeldSettings, Vec<(String, Body)>, [Option<f64>; 2]);
 
-/// What the hole of each plug weld with a symbol makes of that, by weld id. Every part of the model `all` counts,
+/// The corners `record`'s fillets lie in, for a sign that gives a throat as a leg (W479). Read again only
+/// when the settings or the parts it reads changed, as its tie is.
+fn corners_of(record: &WeldRecord, all: &[(&str, &Body)]) -> [Option<f64>; 2] {
+    let parts = tie_parts(record, all);
+    let same = |(settings, held, _): &Corners| {
+        *settings == record.settings
+            && held.len() == parts.len()
+            && held.iter().zip(&parts).all(|((name, body), (n, b))| name == n && body.solid_id() == b.solid_id())
+    };
+    if let Some(read) = CORNERS.with(|c| c.borrow().get(&record.id).filter(|c| same(c)).map(|c| c.2)) {
+        return read;
+    }
+    let read = solidcraft_engine::doc::weld_build::fillet_legs_per_throat(&record.settings, &parts);
+    let held = parts.iter().map(|(n, b)| ((*n).to_owned(), (*b).clone())).collect();
+    CORNERS.with(|c| c.borrow_mut().insert(record.id, (record.settings.clone(), held, read)));
+    read
+}
+
+/// What the hole of each plug weld of `welds` makes of its symbol, by weld id. Every part of the model `all` counts,
 /// as one moved in under the hole makes it a plug again (W135), but not beads made bodies, which fill the hole.
 /// Read again only when a part or the weld's settings changed (W628): the kernel is asked for every hole of the
 /// plate, which all its plugs share.
-fn read_holes(app: &SolveApp, all: &[(&str, &Body)]) -> BTreeMap<u64, HoleSign> {
+fn read_holes(app: &SolveApp, welds: &[WeldRecord], all: &[(&str, &Body)]) -> BTreeMap<u64, HoleSign> {
     use solidcraft_engine::doc::weld_build::{asked_once, plug_parts};
     let (mut held, mut kept) = HOLES.take();
-    let plugs: Vec<&WeldRecord> = app.session.doc.welds.iter().filter(|r| r.settings.weld_type == "plug" && !r.symbol_deleted).collect();
+    let plugs: Vec<&WeldRecord> = welds.iter().filter(|r| r.settings.weld_type == "plug").collect();
     if plugs.is_empty() {
         return BTreeMap::new();
     }
     let beads: BTreeSet<&str> = all.iter().map(|(n, _)| *n).filter(|n| app.session.weld_copied_in(n).is_some()).collect();
     let parts: Vec<(&str, &Body)> = all.iter().copied().filter(|(n, _)| !beads.contains(n)).collect();
     let same = held.len() == parts.len() && held.iter().zip(&parts).all(|((name, body), (n, b))| name == n && body.solid_id() == b.solid_id());
-    if !same {
+    // (while parts are dragged what was read stays, a frame of it changes them: read again once they are let go)
+    if !same && (kept.is_empty() || !dragged(app)) {
         held = parts.iter().map(|(n, b)| ((*n).to_owned(), (*b).clone())).collect();
         kept.clear();
     }
@@ -242,14 +420,14 @@ fn read_holes(app: &SolveApp, all: &[(&str, &Body)]) -> BTreeMap<u64, HoleSign> 
             let own = plug_parts(s, all, |n| beads.contains(n));
             // (one picked on a bead made a body reads a part that is not among those held: never kept)
             let keeps = own.len() == parts.len();
-            let shut = match kept.remove(&record.id) {
-                Some((settings, shut)) if keeps && settings == *s => shut,
-                _ => asked_once(&own, || solidcraft_engine::doc::weld_build::hole_shut(s, &own)),
+            let sign = match kept.remove(&record.id) {
+                Some((settings, sign)) if keeps && settings == *s => sign,
+                _ => asked_once(&own, || hole_sign(s, &own)),
             };
             if keeps {
-                live.insert(record.id, (s.clone(), shut));
+                live.insert(record.id, (s.clone(), sign.clone()));
             }
-            signs.insert(record.id, shut);
+            signs.insert(record.id, sign);
         }
     });
     HOLES.set((held, live));
@@ -270,20 +448,24 @@ pub(crate) fn convention(record: &WeldRecord) -> weld::Convention {
 /// The welds with a symbol, each where it stands with the model now.
 pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let doc = &app.session.doc;
-    let state = app.session.model.state();
-    let key = (Arc::downgrade(doc), Arc::downgrade(&state));
-    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
+    let state = model_now(app);
+    let key = (Arc::downgrade(doc), Arc::downgrade(&state), (app.session.weld_beads_told(), dragged(app)));
+    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, told, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1) && *told == key.2).map(|(.., w)| w.clone())) {
         return hit;
     }
     // The parts as they are placed now, every one as the bead build takes them.
     let parts: Vec<(&str, &Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    find_ties(doc, &parts);
-    let holes = read_holes(app, &parts);
-    let shown: Vec<Shown> = doc
-        .welds
+    // (without the welds whose symbol is deleted from the model, which have no row and are not drawn: W87)
+    let welds = welds_now(app, &state);
+    find_ties(&welds, &parts);
+    let holes = read_holes(app, &welds, &parts);
+    find_courses(&welds, &parts);
+    let unit = {
+        use solidcraft_engine::doc::expr::{length_unit_or_mm, unit_info};
+        unit_info(length_unit_or_mm(&doc.units)).map_or(1.0, |(_, mm)| mm)
+    };
+    let shown: Vec<Shown> = welds
         .iter()
-        // a symbol deleted from the model has no row and is not drawn (W87)
-        .filter(|record| !record.symbol_deleted)
         .filter_map(|record| {
             let convention = record.settings.convention().ok()?;
             // what is built, not what was asked (B29-4 to 7): its beads not built yet tell nothing
@@ -293,7 +475,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             // a seam on a skin over a web is a stake weld: its own symbol, sized at the faying
             // surface as the parts stand now
             let symbol = if solidcraft_engine::doc::weld_build::seam_is_stake(&record.settings, &parts) {
-                symbol.as_stake(solidcraft_engine::doc::weld_build::stake_size(&record.settings, &parts))
+                symbol.as_stake(solidcraft_engine::doc::weld_build::stake_size(&record.settings, &parts), unit)
             } else {
                 symbol
             };
@@ -302,10 +484,30 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             let placement = record.symbol_place.unwrap_or_default();
             let stand = |tie: Tie| Stand { at: tie.resolve(&placement), tie };
             // a floating weld (T79) is drawn on its sketch path
-            let place = tie_of(record, &tie_parts(record, &parts)).or_else(|| float_tie(&record.settings, &state)).map(stand);
-            let spots: Vec<Stand> = spot_ties(&record.settings).into_iter().map(stand).collect();
+            let tie = tie_of(record, &tie_parts(record, &parts)).or_else(|| float_tie(&record.settings, &state));
+            let course = placement.along.and_then(|_| course_of(record, &parts));
+            let on_bead = tie.map(|tie| tie.on_beads(&record.settings, told));
+            let place = on_bead.map(|tie| Stand { at: tie.resolve_on(&placement, course.as_deref()), tie });
+            // (a spot left out has no symbol, and the weld's one symbol does not stand on it)
+            let spots: Vec<Stand> = spot_ties(&record.settings.as_built(told, unit)).into_iter().map(stand).collect();
+            let place = if spots.len() < spot_ties(&record.settings).len() { spots.first().copied() } else { place };
             let name = record.label.clone().unwrap_or_else(|| format!("W{}", record.number));
             let look = record.settings.symbol_look.clone().unwrap_or_default();
+            let tail = symbol.tail.as_deref().map(|tail| record.settings.tail_items(tail)).unwrap_or_default();
+            // (each its own arrow, at its run's middle)
+            // shortcut: its joint found again whenever the welds are worked out; upgrade to kept ties when such welds are many
+            let mut on_run = placement;
+            on_run.along = None;
+            let run_sign = |(run, told): &(WeldSettings, Vec<WeldNotice>)| {
+                let tie = weld_tie(run, &parts).ok().flatten()?;
+                let symbol = run.symbol_in_view(None, told, || corners_of(record, &parts), unit)?;
+                let symbol = run.symbol_set_by_hand(symbol).shown(convention, unit);
+                let symbol = run.written(symbol, told, unit).ok()?;
+                let tail = symbol.tail.as_deref().map(|tail| run.tail_items(tail)).unwrap_or_default();
+                Some((Stand { at: tie.resolve(&on_run), tie }, symbol, tail))
+            };
+            let runs = record.settings.runs_of_sizes(record.symbol.as_ref(), told);
+            let runs = runs.iter().map(run_sign).collect::<Option<Vec<_>>>().unwrap_or_default();
             Some(Shown {
                 id: record.id,
                 name,
@@ -315,8 +517,10 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
                 weld_type: record.settings.weld_type.clone(),
                 suppressed: record.suppressed,
                 spots,
+                runs,
                 offset: placement.offset,
                 look,
+                with: placement.with,
             })
         })
         .collect();
@@ -324,6 +528,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let live: BTreeSet<u64> = shown.iter().map(|w| w.id).collect();
     TIES.with(|c| c.borrow_mut().retain(|id, _| live.contains(id)));
     CORNERS.with(|c| c.borrow_mut().retain(|id, _| live.contains(id)));
+    COURSES.with(|c| c.borrow_mut().retain(|id, _| live.contains(id)));
     let shown = Arc::new(shown);
     WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, key.2, shown.clone())));
     shown
@@ -358,6 +563,8 @@ pub(crate) fn kept_ties() -> Vec<u64> {
 /// Forgets every tie and lets go of the parts it was found from: the next pass finds them all again.
 pub(crate) fn forget_ties() {
     TIES.with(|c| c.borrow_mut().clear());
+    COURSES.with(|c| c.borrow_mut().clear());
+    FOLLOWED.with(|c| c.borrow_mut().clear());
     HOLES.set(Holes::default());
 }
 
@@ -390,7 +597,7 @@ fn sign(kind: weld::Kind) -> Option<&'static str> {
         K::Seam | K::ResistanceSeam => "⊖",
         K::Stake => "▽",
         K::Stud => "⊗",
-        K::Edge | K::Surfacing | K::BackingRun | K::BackingStrip | K::FlareVButt | K::FlareBevelButt => return None,
+        K::Edge | K::Surfacing | K::BackingRun | K::BackingStrip | K::MeltThrough | K::FlareVButt | K::FlareBevelButt => return None,
     })
 }
 
@@ -454,6 +661,24 @@ pub(crate) fn drawn_arrow(id: u64) -> Option<Pos2> {
     DRAWN.with(|d| d.borrow().iter().find(|drawn| drawn.id == id).map(|drawn| drawn.arrow))
 }
 
+/// Where weld `id`'s leader bent as it was drawn last (screen).
+#[cfg(test)]
+pub(crate) fn drawn_bend(id: u64) -> Option<Pos2> {
+    DRAWN.with(|d| d.borrow().iter().find(|drawn| drawn.id == id).and_then(|drawn| drawn.bend))
+}
+
+/// How many symbols were drawn last, however many arrows each has.
+#[cfg(test)]
+pub(crate) fn drawn_signs() -> usize {
+    DRAWN.with(|d| d.borrow().iter().filter(|drawn| drawn.ink.is_positive()).count())
+}
+
+/// Where weld `id`'s symbol's elbow was drawn last (screen).
+#[cfg(test)]
+pub(crate) fn drawn_elbow(id: u64) -> Option<Pos2> {
+    DRAWN.with(|d| d.borrow().iter().find(|drawn| drawn.id == id).map(|drawn| drawn.elbow))
+}
+
 /// Whether weld `id`'s symbol was drawn last with its glow.
 #[cfg(test)]
 pub(crate) fn drawn_glow(id: u64) -> bool {
@@ -468,6 +693,14 @@ fn symbol_at(at: Pos2) -> Option<Drawn> {
 /// The symbol whose leader's arrowhead was drawn last under `at` (screen), within a few points.
 fn arrow_at(at: Pos2) -> Option<Drawn> {
     DRAWN.with(|d| d.borrow().iter().rev().find(|drawn| egui::Rect::from_center_size(drawn.arrow, vec2(12.0, 12.0)).contains(at)).copied())
+}
+
+/// The symbol that `drawn`, a further arrow of it, starts from; `drawn` itself where it has its own.
+fn symbol_of(drawn: Drawn) -> Drawn {
+    if drawn.ink.is_positive() {
+        return drawn;
+    }
+    DRAWN.with(|d| d.borrow().iter().find(|sign| sign.ink.is_positive() && sign.elbow == drawn.elbow).copied()).unwrap_or(drawn)
 }
 
 /// The weld whose symbol or arrowhead was drawn last under `at` (screen).
@@ -495,6 +728,59 @@ fn facing(proj: &Proj, axis: [f64; 3]) -> f64 {
     solidcraft_kernel::direction_cosine(proj.cam.back().into(), axis).map_or(0.0, f64::abs)
 }
 
+/// Places along a course the pointer is followed by, a segment between each two.
+const COURSE_STEPS: u32 = 200;
+
+/// The axes of the joint's `frame` that face the screen most, as a plane's x and y, then the one across it.
+fn facing_axes(proj: &Proj, frame: [[f64; 3]; 3]) -> Option<[usize; 3]> {
+    let across = (0..3).max_by(|&a, &b| facing(proj, frame[a]).total_cmp(&facing(proj, frame[b])))?;
+    Some(match across {
+        0 => [1, 2, 0],
+        1 => [0, 2, 1],
+        _ => [0, 1, 2],
+    })
+}
+
+/// What a press on a weld symbol's arrowhead at `at` slides along a joint that turns (W625), and where the arrow is
+/// now on the drag's plane, which goes through it. None off an arrowhead, and on a straight joint ([`arrow_drag`]).
+pub(crate) fn course_drag(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(crate::dim_view::Dragged, cad_values::Vec2)> {
+    let drawn = arrow_at(at)?;
+    let state = model_now(app);
+    let welds = welds_now(app, &state);
+    let record = welds.iter().find(|w| w.id == drawn.id)?;
+    let parts: Vec<(&str, &Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let course = course_of(record, &parts)?;
+    let frame = drawn.stand.tie.frame();
+    let [x, y, _] = facing_axes(proj, frame)?;
+    let arrow = Vec3::from(drawn.stand.at.arrow);
+    let plane = cad_values::Plane { origin: arrow, x: Vec3::from(frame[x]), y: Vec3::from(frame[y]) };
+    let shown = |p: [f64; 3]| {
+        let on = crate::dim_view::on_plane(proj, &plane, proj.to_screen(Vec3::from(p))?)?;
+        Some(Pos2::new(on.x as f32, on.y as f32))
+    };
+    let rounds = if course.closes() { -1..=1 } else { 0..=0 };
+    let mut places = Vec::new();
+    for round in rounds {
+        // (a round starts where the one before it ends)
+        for step in u32::from(!places.is_empty())..=COURSE_STEPS {
+            let t = f64::from(step) / f64::from(COURSE_STEPS);
+            places.push((f64::from(round) + t, shown(course.at(t))));
+        }
+    }
+    let pressed = course.nearest(drawn.stand.at.arrow);
+    let (id, offset) = (drawn.id, drawn.offset_from_arrow());
+    let slid = crate::dim_view::Dragged::WeldArrow { id, plane, length: 1.0, offset, course: Some((pressed, places.into())) };
+    Some((slid, plane.to_local(arrow)))
+}
+
+impl Drawn {
+    /// The symbol's saved offset counted from the arrow, where it is counted from the run's middle.
+    fn offset_from_arrow(&self) -> Option<[f64; 3]> {
+        let ahead = self.stand.at.ahead;
+        self.offset.filter(|_| ahead != 0.0).map(|[along, side, across]| [along - ahead, side, across])
+    }
+}
+
 /// What a press on a weld symbol's arrowhead at `at` slides: the weld, the plane through the run's
 /// start spanned by the run (its x) and whichever of the joint's other two axes faces the screen
 /// more, where the arrow is now in it, and the run's length; and the symbol's offset from the arrow where
@@ -510,7 +796,7 @@ pub(crate) fn arrow_drag(proj: &Proj, at: Pos2) -> Option<(u64, cad_values::Plan
     let frame = drawn.stand.tie.frame();
     let y = if facing(proj, frame[2]) >= facing(proj, frame[1]) { 1 } else { 2 };
     let plane = cad_values::Plane { origin: Vec3::from(run[0]), x: Vec3::from(frame[0]), y: Vec3::from(frame[y]) };
-    Some((drawn.id, plane, plane.to_local(Vec3::from(drawn.stand.at.arrow)), length))
+    Some((drawn.id, plane, plane.to_local(Vec3::from(drawn.stand.at.arrow)), length, drawn.offset_from_arrow()))
 }
 
 /// What a press on a weld symbol at `at` (or on the arrowhead of one that cannot slide) moves: the
@@ -521,7 +807,7 @@ pub(crate) fn arrow_drag(proj: &Proj, at: Pos2) -> Option<(u64, cad_values::Plan
 pub(crate) fn symbol_drag(proj: &Proj, at: Pos2) -> Option<(u64, cad_values::Plane, [usize; 3], cad_values::Vec2, f64)> {
     // an arrowhead with nowhere to slide (a weld at a point) moves its symbol: the press must
     // never fall through to the part under it, which would move the plate (14 Dec)
-    let drawn = symbol_at(at).or_else(|| arrow_at(at))?;
+    let drawn = symbol_at(at).or_else(|| arrow_at(at).map(symbol_of))?;
     let frame = drawn.stand.tie.frame();
     let axis = |i: usize| Vec3::from(frame[i]);
     let axes = facing_axes(proj, frame)?;
@@ -590,21 +876,45 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     };
     // hidden from its row's eye (W18): the ids into a set once per frame, so the check stays flat
     let hidden: std::collections::HashSet<u64> = app.session.visibility.hidden_weld_symbols.iter().copied().collect();
-    for w in worked(app).iter() {
-        // a suppressed weld's symbol, and one hidden from its row (W18) or the tree (W87), is not drawn
-        if w.suppressed || hidden.contains(&w.id) || app.session.folder_hidden(&hide_key(w.id)) {
+    let aside = app.session.welds_put_aside();
+    // while the view moves, each symbol keeps its place by its arrow
+    let mut kept = app.viewport.weld_symbols.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ctx = painter.ctx();
+    let wait = kept.rest.wait(crate::sketch_display::projection_key(proj, ctx.pixels_per_point()), ctx.input(|i| i.time) * 1000.0);
+    let moving = wait > 0.0 && kept.moved.is_some();
+    if moving {
+        ctx.request_repaint_after(std::time::Duration::from_millis(wait as u64 + 5));
+    }
+    let mut moved = BTreeMap::new();
+    let cuts = crate::viewport::section_planes(app);
+    // the ink of the symbols drawn so far this frame
+    let mut taken: Vec<egui::Rect> = Vec::new();
+    let welds = worked(app);
+    // a suppressed weld's symbol, one hidden on its own (W18), and one put aside with its part, is not drawn
+    let away = |w: &Shown| w.suppressed || hidden.contains(&w.id) || aside.contains(&w.id);
+    // the welds whose arrows start from another's symbol (W51), after that one's id; while the panel edits one of the
+    // two, each has its own
+    let edits = live.as_ref().map(|(id, ..)| *id);
+    let mut joined: Vec<(u64, &Shown)> = Vec::new();
+    for w in welds.iter().filter(|w| w.with.is_some() && !away(w) && edits != Some(w.id)) {
+        if let Some(host) = welds.iter().find(|host| w.joins(host) && !away(host) && edits != Some(host.id)) {
+            joined.push((host.id, w));
+        }
+    }
+    for w in welds.iter() {
+        if away(w) || joined.iter().any(|(_, other)| other.id == w.id) {
             continue;
         }
         let (symbol, convention, look) = match &live {
             Some((id, symbol, convention, look)) if *id == w.id => (symbol, *convention, look.clone().or(design.clone())),
             _ => (&w.symbol, w.convention, w.look.clone().or(design.clone())),
         };
+        let tail: &[String] = if look.tail_lines == Some(true) { tail } else { &[] };
         // W79: the font size scales the whole symbol; one line width for the arrow line, the
         // reference line and the symbol (ISO 2553:2019 4.1), else a tenth of the lettering height
         // (ISO 3098-2 lettering B), within what the drawing takes (a quarter of it)
         let scale = look.font_size.map_or(1.0, |h| h / base);
         let width = look.line_width.map_or(base / 10.0, |d| d / scale).clamp(0.01, base / 4.0);
-        let style = weld::Style { height_mm: base, width_mm: width };
         let pixels_per_mm = PIXELS_PER_UNIT * scale as f32;
         let ink = look.colour.map_or(t.text, |[r, g, b]| Color32::from_rgb(r, g, b));
         let family = match &look.font {
@@ -615,13 +925,32 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         };
         // each spot its own symbol, unless the weld labels its row once (its spot sides counted)
         let grouped = [&symbol.arrow_side, &symbol.other_side].into_iter().flatten().any(|s| s.kind.is_spot() && s.intermittent.is_some());
-        let places: Vec<Stand> = if w.spots.len() > 1 && !grouped { w.spots.clone() } else { w.place.into_iter().collect() };
+        let places_of = |w: &Shown| -> Vec<Stand> {
+            if w.spots.len() > 1 && !grouped { w.spots.clone() } else { w.place.into_iter().collect() }
+        };
+        let mut places = places_of(w);
+        // one symbol with an arrow to each (W51): to its own spots, and to the welds joined to it
+        let others: Vec<&Shown> = joined.iter().filter(|(id, _)| *id == w.id).map(|(_, other)| *other).collect();
+        let mut arrows: Vec<(u64, Stand, Option<[f64; 3]>)> = Vec::new();
+        if !others.is_empty() || w.with == Some(w.id) {
+            let own = places.split_off(places.len().min(1));
+            arrows.extend(own.into_iter().map(|stand| (w.id, stand, w.offset)));
+            arrows.extend(others.iter().flat_map(|other| places_of(other).into_iter().map(|stand| (other.id, stand, other.offset))));
+        }
         let measure =
             |text: &str, height: f64| f64::from(painter.layout_no_wrap(text.into(), FontId::new(height as f32, family.clone()), ink).size().x);
         let Ok(drawing) = symbol.draw(convention, style, format_number, measure) else { continue };
         let glow = lit(app, w.id);
         let mut all = egui::Rect::NOTHING;
-        for stand in places {
+        // (a spot weld's own symbols keep the pattern of its spots)
+        let others = taken.len();
+        for (nth, (stand, (lines, tail, drawing))) in signs.into_iter().enumerate() {
+            // what an arrow points at is cut away; on the cut itself it is still there. The symbol stands by the first
+            // of its arrows that is left
+            let mut arrows = std::iter::once((w.id, stand, w.offset))
+                .chain(arrows.iter().copied())
+                .filter(|(_, stand, _)| crate::view_pick::section_keeps(&cuts, Vec3::from(stand.at.arrow)));
+            let Some((id, stand, offset)) = arrows.next() else { continue };
             let place = stand.at;
             let Some(arrow) = proj.to_screen(Vec3::from(place.arrow)) else { continue };
             // The elbow where its saved place puts it, else up and to the right of the arrow.
@@ -668,10 +997,23 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                 crate::weld_symbol_paint::paint_glow(&drawing, to_screen, pixels_per_mm, blue, wider, &family, painter);
             }
             // ISO 2553:2019 4.6.3: the arrow line need not be broken where the prepared member is
-            // obvious, as the bevel is on the model; a straight one reads better there (14 Dec)
-            leader(painter, elbow, arrow, head, Stroke::new(width as f32 * pixels_per_mm, ink));
-            let ink_box = crate::weld_symbol_paint::paint_in(&drawing, to_screen, pixels_per_mm, ink, 1.0, &family, painter);
-            DRAWN.with(|d| d.borrow_mut().push(Drawn { id: w.id, ink: ink_box, elbow, arrow, stand, offset: w.offset, glow }));
+            // obvious, as the bevel is on the model; a straight one reads better there (14 Dec), so
+            // it bends only where the look asks for it
+            leader(painter, elbow, bend, arrow, head, half, Stroke::new(width as f32 * pixels_per_mm, ink));
+            painter.extend(shapes);
+            taken.push(ink_box);
+            DRAWN.with(|d| d.borrow_mut().push(Drawn { id, ink: ink_box, elbow, arrow, bend, stand, offset, glow }));
+            // (its further arrows, all from the one reference line: AWS A2.4:2012 6.9.2)
+            for (id, stand, offset) in arrows {
+                let Some(arrow) = proj.to_screen(Vec3::from(stand.at.arrow)) else { continue };
+                let bend = if look.jogged == Some(true) { bend_of(proj, symbol, &stand.at, elbow, arrow) } else { None };
+                if glow {
+                    let line = (width * GLOW_WIDTH) as f32 * pixels_per_mm;
+                    leader(painter, elbow, bend, arrow, head + line, half, Stroke::new(line, t.sel_edge.gamma_multiply(GLOW_OPACITY)));
+                }
+                leader(painter, elbow, bend, arrow, head, half, Stroke::new(width as f32 * pixels_per_mm, ink));
+                DRAWN.with(|d| d.borrow_mut().push(Drawn { id, ink: egui::Rect::NOTHING, elbow, arrow, bend, stand, offset, glow }));
+            }
             all = all.union(ink_box);
         }
         // its handle is the symbol itself, what a press picks
@@ -695,10 +1037,43 @@ fn lit(app: &SolveApp, id: u64) -> bool {
     dragged || editing || crate::browser::selected_weld(app) == Some(id)
 }
 
-/// The arrow line from the elbow to the joint, completed with a closed filled arrowhead
+/// Where the arrow line of `symbol` from `elbow` to `arrow` bends (screen), its look asking for a bend. On a groove the
+/// bend has a meaning: its last piece points at the member prepared alone (ISO 2553:2019 4.6.3; AWS A2.4:2012 6.4.1,
+/// which forbids it where either may be prepared), so None on any other groove, and in a view along that direction.
+fn bend_of(proj: &Proj, symbol: &weld::Weld, place: &Resolved, elbow: Pos2, arrow: Pos2) -> Option<Pos2> {
+    let groove = [&symbol.arrow_side, &symbol.other_side].into_iter().flatten().any(|side| side.kind.is_butt());
+    let toward = match place.prepared {
+        Some(prepared) => {
+            let tip = proj.to_screen(Vec3::from(place.arrow) + Vec3::from(prepared) * PREPARED_LOOK_MM)?;
+            let way = tip - arrow;
+            if way.length() < 0.5 {
+                return None;
+            }
+            Some([f64::from(way.x), f64::from(way.y)])
+        }
+        None if groove => return None,
+        None => None,
+    };
+    let at = |p: Pos2| [f64::from(p.x), f64::from(p.y)];
+    let [x, y] = cad_geom::leader_bend::leader_bend(at(elbow), at(arrow), toward)?;
+    Some(Pos2::new(x as f32, y as f32))
+}
+
+/// How far (mm) toward the prepared member its direction on the screen is read.
+const PREPARED_LOOK_MM: f64 = 10.0;
+
+/// The arrow line from the elbow to the joint, by its bend where it has one, completed with a closed filled arrowhead
 /// (ISO 2553:2019 4.6.1): 30° included angle, as long as the lettering is high (ISO 129-1:2018
-/// Annex A, Figure A.1 a). A line shorter than its head is drawn as the line alone.
-fn leader(painter: &egui::Painter, elbow: Pos2, arrow: Pos2, head: f32, stroke: Stroke) {
+/// Annex A, Figure A.1 a). A line shorter than its head is drawn as the line alone. `half`: the head on one
+/// side of the line only, for a standard that draws it so.
+fn leader(painter: &egui::Painter, elbow: Pos2, bend: Option<Pos2>, arrow: Pos2, head: f32, half: bool, stroke: Stroke) {
+    let elbow = match bend {
+        Some(bend) => {
+            painter.line_segment([elbow, bend], stroke);
+            bend
+        }
+        None => elbow,
+    };
     let along = arrow - elbow;
     let length = along.length();
     if !length.is_finite() || length <= head || head <= 0.0 {
@@ -725,4 +1100,3 @@ fn format_number(value: f64) -> weld::Result<(String, f64)> {
         format_number(value, 6, &NumberFormat { trailing_zeros: false, ..Default::default() }).map_err(|_| weld::Invalid("invalid dimension"))?;
     Ok((shown.text, shown.value))
 }
-

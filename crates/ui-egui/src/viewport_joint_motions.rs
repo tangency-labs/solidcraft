@@ -96,6 +96,13 @@ pub(crate) fn world(app: &SolveApp) -> Option<Arc<ModelState>> {
     drawn(app).map(|l| l.world.clone())
 }
 
+/// The world the frames of the drag under way began on, whether they are drawn by moving its bodies or, without a GPU
+/// for it (Wireframe, a section view), placed one by one.
+pub(crate) fn began_world(app: &SolveApp) -> Option<Arc<ModelState>> {
+    let (doc, world, pending) = began_on(app)?;
+    (Arc::ptr_eq(doc, &app.session.doc) && *pending == app.session.pending_moves).then(|| world.clone())
+}
+
 /// The move this frame draws body `i` of [`world`] by (world coordinates, after its placement):
 /// `None` for a body that stays, or when the frame is not drawn by moving the bodies.
 pub(crate) fn moved_by(app: &SolveApp, i: usize) -> Option<Mat> {

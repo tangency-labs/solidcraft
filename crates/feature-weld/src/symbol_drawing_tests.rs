@@ -394,6 +394,51 @@ fn tail_only_notes_work_without_any_bead_or_dashed_line() {
     assert!(n.validate().is_err());
 }
 
+/// W550: the tail's items below one another, as ISO 2553:2019 Figure 6 a) draws them: a `/` after each
+/// but the last, centred on the reference line; AWS A2.4:2012 writes none (Figure 28). The lettering is
+/// 3.5 high, so the lines are 1.25 x 3.5 = 4.375 apart and the middle one's baseline is where the one
+/// line's is, 1.75 under the reference line. The lines and the fork stay as they are.
+#[test]
+fn the_tail_s_items_stand_below_one_another_w550() {
+    let n = Weld { tail: Some("135/PA/WPS 12/3".into()), ..note() };
+    let items = ["135", "PA", "WPS 12/3"].map(str::to_owned);
+    let tail = |d: &Drawing| d.text.iter().filter(|t| t.role == TextRole::Tail).cloned().collect::<Vec<_>>();
+    for (c, between) in [(a(IdentificationLine::Below), "/"), (Convention::Iso2553_2019B, "/"), (Convention::AwsA2_4_2020, "")] {
+        let plain = draw(&n, c);
+        let one = tail(&plain);
+        assert_eq!(one.iter().map(|t| (t.text.as_str(), t.baseline.y)).collect::<Vec<_>>(), [("135/PA/WPS 12/3", -1.75)], "by default");
+        let d = n.draw_tail_lines(c, Style::default(), &items, number, metric).unwrap();
+        let below = tail(&d);
+        let texts: Vec<&str> = below.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, [format!("135{between}"), format!("PA{between}"), "WPS 12/3".to_owned()]);
+        assert_eq!(below.iter().map(|t| t.baseline.y).collect::<Vec<_>>(), [2.625, -1.75, -6.125]);
+        assert!(below.iter().all(|t| t.baseline.x == one[0].baseline.x), "each as clear of the fork as the one line");
+        assert_eq!(d.items, plain.items);
+    }
+    // 482 letters are 482 x 0.6 x 3.5 = 1012 mm on one line, too wide to draw; 161 are 338
+    let long = "x".repeat(160);
+    let n = Weld { tail: Some([long.as_str(); 3].join("/")), ..note() };
+    assert!(n.draw(Convention::Iso2553_2019B, Style::default(), number, metric).is_err());
+    let items = [long.clone(), long.clone(), long];
+    assert_eq!(tail(&n.draw_tail_lines(Convention::Iso2553_2019B, Style::default(), &items, number, metric).unwrap()).len(), 3);
+}
+
+/// W550: the tail is taken apart at its `/`, but not inside a filler, a procedure or a note that has one of
+/// its own; what the weld as built adds (its lengths) is an item, and a tail set by hand goes by its `/`.
+#[test]
+fn a_tail_item_with_a_slash_of_its_own_stays_whole_w550() {
+    let s = crate::weld::WeldSettings {
+        process: Some("135".into()),
+        filler: Some("AWS A5.18/A5.18M ER70S-6".into()),
+        wps: Some("12/3".into()),
+        tail_text: Some("grind 1/4 flush".into()),
+        ..Default::default()
+    };
+    let items = ["135", "AWS A5.18/A5.18M ER70S-6", "WPS 12/3", "grind 1/4 flush", "in 3 lengths"];
+    assert_eq!(s.tail_items(&items.join("/")), items);
+    assert_eq!(s.tail_items("1350 / see note//WPS 12/3 /PA/"), ["1350", "see note", "WPS 12/3", "PA"]);
+}
+
 #[test]
 fn tail_limits_use_bytes_and_reject_visual_control_injection() {
     let mut n = note();
@@ -808,6 +853,95 @@ fn a_plug_s_depth_of_filling_stands_inside_its_sign() {
     }
 }
 
+/// W583: a plug's hole before its sign and its depth of filling in it (ISO 2553:2019 Table 6 No. 3 and 4; AWS
+/// A2.4:2012 9.2, 10.2), rows of plugs, slots, seams and studs (Table 6 No. 3.3, 4.3, 6.1, 8.1; AWS 9.5, 9.6, 12.5,
+/// 14.3, 14.4): in AWS their number is in brackets outside the sign. The clear space of 40 every 100 is 60.
+#[test]
+fn plugs_and_studs_say_their_hole_and_their_row_w583() {
+    let round = |depth_mm| Some(Size::Hole { wide_mm: 20.0, slot: false, depth_mm });
+    let slot = Some(Size::Hole { wide_mm: 12.0, slot: true, depth_mm: None });
+    for (kind, size, length_mm, row, iso, aws) in [
+        (Kind::Plug, round(None), None, None, "d20", "Ø 20"),
+        (Kind::Plug, round(Some(5.0)), None, None, "d20|5", "Ø 20|5"),
+        (Kind::Plug, slot, None, None, "c12", "12"),
+        (Kind::Plug, round(None), None, Some((3, 50.0)), "d20|3 (50)", "Ø 20|50|(3)"),
+        (Kind::Plug, slot, Some(40.0), Some((3, 100.0)), "c12|3×40 (60)", "12|40-100|(3)"),
+        (Kind::Seam, Some(Size::Nominal(4.0)), Some(40.0), Some((3, 100.0)), "4|3×40 (60)", "4|40-100|(3)"),
+        (Kind::Stud, Some(Size::Nominal(8.0)), None, Some((4, 30.0)), "8|4 (30)", "8|30|(4)"),
+    ] {
+        let intermittent = row.map(|(count, pitch_mm)| Intermittent { count: Some(count), pitch_mm, staggered: false });
+        let n = Weld { arrow_side: Some(WeldSide { kind, size, length_mm, intermittent, ..fillet(5.0) }), ..note() };
+        for (c, want) in [(a(IdentificationLine::Below), iso), (Convention::Iso2553_2019B, iso), (Convention::AwsA2_4_2020, aws)] {
+            let d = draw(&n.shown(c, 1.0), c);
+            assert_eq!(d.text.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join("|"), want, "{kind:?} in {c:?}");
+            // the number hangs below the sign, 5 high (0.6 of it a plug's), on the arrow side below the line
+            if let Some(number) = d.text.iter().find(|t| t.text.starts_with('(')) {
+                let foot = if kind == Kind::Plug { -3.0 } else { -5.0 };
+                assert!(number.baseline.y + 0.7 * number.height_mm < foot, "{kind:?}: {:?}", number.baseline);
+            }
+        }
+    }
+    let row = Some(Intermittent { count: Some(4), pitch_mm: 80.0, staggered: false });
+    let stud = WeldSide { kind: Kind::Stud, size: None, intermittent: row, ..fillet(5.0) };
+    assert!(stud.validate().is_err(), "studs have no length");
+    assert!(WeldSide { size: round(None), ..fillet(5.0) }.validate().is_err(), "a fillet has no hole");
+    assert!(WeldSide { kind: Kind::Plug, size: round(Some(0.0)), ..fillet(5.0) }.validate().is_err());
+}
+
+/// W583: a plug's sign takes the hole read from the parts beside its depth of filling, to a hundredth of a mm; no
+/// other sign does. An edge weld's sign is closed on top (ISO 2553:2019 Table 1 No. 19): three lines round, one up its middle.
+#[test]
+fn a_plug_s_sign_takes_its_hole_and_an_edge_s_is_closed_w583() {
+    let of = |kind, size| Weld { arrow_side: Some(WeldSide { kind, size, length_mm: None, ..fillet(5.0) }), ..note() };
+    let read = of(Kind::Plug, Some(Size::Nominal(4.0))).with_hole(Some((20.004, false, None)), 1.0).arrow_side.unwrap().size;
+    assert_eq!(read, Some(Size::Hole { wide_mm: 20.0, slot: false, depth_mm: Some(4.0) }));
+    assert_eq!(of(Kind::Plug, None).with_hole(None, 1.0), of(Kind::Plug, None));
+    assert_eq!(note().with_hole(Some((20.0, false, None)), 1.0), note());
+    // a slot's length goes to the right of the sign (ISO 2553:2019 5.3.1; AWS A2.4:2012 10.3), to a hundredth too
+    let slot = of(Kind::Plug, None).with_hole(Some((22.0, true, Some(50.004))), 1.0);
+    let read = slot.arrow_side.as_ref().unwrap();
+    assert_eq!((read.size, read.length_mm), (Some(Size::Hole { wide_mm: 22.0, slot: true, depth_mm: None }), Some(50.0)));
+    for (c, want) in [(Convention::Iso2553_2019B, "c22|50"), (Convention::AwsA2_4_2020, "22|50")] {
+        let d = draw(&slot.shown(c, 1.0), c);
+        assert_eq!(d.text.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join("|"), want, "{c:?}");
+    }
+    for (c, high) in [(Convention::Iso2553_2019B, 3.5), (Convention::AwsA2_4_2020, 5.0)] {
+        let d = draw(&of(Kind::Edge, None), c);
+        let bars = lines(&d).into_iter().filter(|(a, b)| (a.y - b.y).abs() < 1e-9 && a.y.abs() > 1e-9);
+        let level: Vec<f64> = bars.map(|(a, b)| (a.x - b.x).abs() + a.y).collect();
+        // (0.6 of the sign's height wide, that far below the line)
+        assert!(matches!(level[..], [bar] if (bar - (0.6 - 1.0) * high).abs() < 1e-9), "{c:?}: {level:?}");
+        assert_eq!(d.items.len(), 3, "the reference line, the outline and the middle");
+    }
+}
+
+/// W639: the sign of a root reinforcement 3 high, opposite the V (ISO 2553:2019 4.5.5, Figure 3; AWS A2.4:2012 6.13): a
+/// filled half round as wide as the lettering is high (3.5, AWS 5) with its flat on the line, on the dashed one below in
+/// system A, 0.6 x 3.5 = 2.1 down; the 3 left of it. With no height it stands without a number.
+#[test]
+fn a_root_reinforcement_is_a_filled_half_round_with_its_height_left_of_it_w639() {
+    let side = |kind, size| WeldSide { kind, size, length_mm: None, ..fillet(5.0) };
+    for (convention, wide, line, way) in
+        [(a(IdentificationLine::Below), 3.5, -2.1, -1.0), (Convention::Iso2553_2019B, 3.5, 0.0, 1.0), (Convention::AwsA2_4_2020, 5.0, 0.0, 1.0)]
+    {
+        for height in [Some(3.0), None] {
+            let other = side(Kind::MeltThrough, height.map(Size::Nominal));
+            let d = draw(&Weld { arrow_side: Some(side(Kind::SingleVButt, None)), other_side: Some(other), ..note() }, convention);
+            let filled = d.items.iter().find_map(|item| if let Item::Fill { region } = item { Some(&region.outer.segs) } else { None }).unwrap();
+            let [Seg2::Arc { center, radius, start, sweep }, Seg2::Line { a: from, b: to }] = filled[..] else { panic!("{filled:?}") };
+            assert!((radius - wide / 2.0).abs() < 1e-9 && (center.y - line).abs() < 1e-9 && (sweep - std::f64::consts::PI).abs() < 1e-9);
+            // (counter-clockwise from its right end up, from its left end down, and the flat closes it)
+            let first = if way > 0.0 { 0.0 } else { std::f64::consts::PI };
+            assert!((start - first).abs() < 1e-9 && ((to.x - from.x) * way - wide).abs() < 1e-9 && (from.y - to.y).abs() < 1e-9, "{convention:?}");
+            let text = d.text.iter().find(|t| t.role == TextRole::Size(Side::Other));
+            assert_eq!(text.map(|t| t.text.as_str()), height.map(|_| "3"), "{convention:?}");
+            assert!(text.is_none_or(|t| t.baseline.x + t.width_mm < center.x - radius), "{convention:?}: left of the sign");
+        }
+    }
+    let row = Some(Intermittent { count: Some(3), pitch_mm: 50.0, staggered: false });
+    assert!(WeldSide { intermittent: row, length_mm: Some(10.0), ..side(Kind::MeltThrough, None) }.validate().is_err());
+}
+
 /// W135: a hole welded shut takes the basic symbol in every standard: one plain reference line, no
 /// sign on it, and the words in the tail after what it said; a fillet is kept.
 #[test]
@@ -885,6 +1019,52 @@ fn every_kind_draws_on_either_side_in_every_convention() {
             }
         }
     }
+}
+
+/// W575: every sign stands wholly on its own side. ISO 2553:2019 Table 5 and 4.7.2.1A: system A has the arrow side's
+/// on the continuous line and the other side's on the dashed one, each away from the other line; 4.7.2.1B and AWS
+/// A2.4:2012 6.2: the arrow side's below the line, the other's above. A resistance spot or seam stands across it.
+#[test]
+fn each_sign_stands_on_its_own_side_of_the_line_w575() {
+    use IdentificationLine::{Above, Below};
+    let gap = IDENTIFICATION_GAP * Style::default().height_mm;
+    // which way the arrow side's sign points, and the line the other side's stands on
+    let systems = [(a(Below), 1.0, -gap), (a(Above), -1.0, gap), (Convention::Iso2553_2019B, -1.0, 0.0), (Convention::AwsA2_4_2020, -1.0, 0.0)];
+    let mut wrong = Vec::new();
+    for kind in EVERY_KIND {
+        for (convention, up, dashed) in systems {
+            // (at a weld between the sheets there is no dashed line)
+            let dashed = if kind.is_centred() { 0.0 } else { dashed };
+            for (side, up, foot) in [(Side::Arrow, up, 0.0), (Side::Other, -up, dashed)] {
+                let sign = WeldSide { kind, size: None, length_mm: None, ..fillet(5.0) };
+                let on = |of: Side| (of == side).then(|| sign.clone());
+                let d = draw(&Weld { arrow_side: on(Side::Arrow), other_side: on(Side::Other), ..note() }, convention);
+                // (the first item is the reference line, the dashed one has its pattern)
+                let mut heights: Vec<f64> = Vec::new();
+                for item in d.items.iter().skip(1) {
+                    let Item::Stroke { path, pattern: None, .. } = item else { continue };
+                    for seg in path {
+                        heights.extend([seg.start().y, seg.end().y]);
+                        // (a whole circle's top and foot, a half round's far point)
+                        if let Seg2::Arc { center, radius, sweep, .. } = seg {
+                            if sweep.abs() > 6.0 {
+                                heights.extend([center.y - radius, center.y + radius]);
+                            } else if sweep.abs() > 3.0 {
+                                heights.push(center.y + radius * sweep.signum());
+                            }
+                        }
+                    }
+                }
+                let out: Vec<f64> = heights.iter().map(|y| up * (y - foot)).collect();
+                let (least, most) = (out.iter().copied().fold(f64::INFINITY, f64::min), out.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+                let right = if kind.is_centred() { (least + most).abs() < 1e-9 && most > 0.5 } else { least > -1e-9 && most > 0.5 };
+                if !right {
+                    wrong.push(format!("{kind:?} on the {side:?} side in {convention:?}: {least} to {most} off its line"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), EVERY_KIND.len() * 8, wrong.join("\n"));
 }
 
 /// #24180 W11: a flare-V is two quarter rounds, a flare bevel an upright and one quarter round,
@@ -991,9 +1171,13 @@ fn spots_in_series_are_written_n_e() {
 fn unequal_legs_and_plain_sizes_are_written_per_convention() {
     let mut n = note();
     n.arrow_side.as_mut().unwrap().size = Some(Size::UnequalLegs { first_mm: 6.0, second_mm: 8.0 });
-    assert_eq!(label(&draw(&n, Convention::Iso2553_2019B), TextRole::Size(Side::Arrow)).text, "z6\u{d7}8");
-    assert_eq!(label(&draw(&n, Convention::AwsA2_4_2020), TextRole::Size(Side::Arrow)).text, "(6\u{d7}8)");
+    // ISO 2553:2019 5.5.1, Table 6 No. 2.3; AWS A2.4:2012 Figure 32 (D)
+    assert_eq!(label(&draw(&n, Convention::Iso2553_2019B), TextRole::Size(Side::Arrow)).text, "z₁6 z₂8");
+    assert_eq!(label(&draw(&n, Convention::AwsA2_4_2020), TextRole::Size(Side::Arrow)).text, "6 × 8");
     assert!(n.text().unwrap().contains("second leg=8 mm"));
+    n.arrow_side.as_mut().unwrap().size = Some(Size::UnequalLegs { first_mm: 6.0, second_mm: 6.0 });
+    assert_eq!(label(&draw(&n, Convention::Iso2553_2019B), TextRole::Size(Side::Arrow)).text, "z6", "two alike are one leg");
+    assert_eq!(label(&draw(&n, Convention::AwsA2_4_2020), TextRole::Size(Side::Arrow)).text, "6");
     // a size's meaning stays with its kind
     for kind in EVERY_KIND {
         let nominal = WeldSide { kind, size: Some(Size::Nominal(5.0)), length_mm: None, ..fillet(5.0) };

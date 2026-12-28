@@ -54,6 +54,7 @@ pub mod frame;
 pub mod hash;
 pub mod helix;
 pub mod interval;
+pub mod leader_bend;
 pub mod lean_geom;
 pub mod lean_seam;
 pub mod leg_angle;

@@ -1322,13 +1322,14 @@ fn weld_panel_saves_the_symbol_look() {
     d.inputs[0].items = tee(&mut app, 0);
     let Kind::Weld(state) = &mut d.kind else { panic!() };
     state.panel.symbol_colour = "#12ab".into();
-    state.panel.symbol_look = Look { font: Some(Font::Monospace), font_size: Some(20.0), ..Default::default() };
+    state.panel.symbol_look = Look { font: Some(Font::Monospace), font_size: Some(20.0), tail_lines: Some(true), ..Default::default() };
     assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
     assert!(app.session.doc.welds.is_empty() && d.error.is_some(), "a bad colour is refused, nothing saved");
     let Kind::Weld(state) = &mut d.kind else { panic!() };
     state.panel.symbol_colour = "#12ab34".into();
     assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
-    let saved = Look { colour: Some([0x12, 0xab, 0x34]), font: Some(Font::Monospace), font_size: Some(20.0), line_width: None };
+    let colour = Some([0x12, 0xab, 0x34]);
+    let saved = Look { colour, font: Some(Font::Monospace), font_size: Some(20.0), tail_lines: Some(true), ..Default::default() };
     assert_eq!(app.session.doc.welds[0].settings.symbol_look, Some(saved.clone()));
     let id = app.session.doc.welds[0].id;
     assert!(event(&mut app, &mut d, WeldPanelEvent::EditMade(id)));
@@ -1971,6 +1972,27 @@ fn weld_section_edits_stop_at_their_neighbours_and_are_saved_with_the_row() {
     edit(&mut app, id);
     let Kind::Weld(state) = &app.dialog.as_ref().expect("Edit Weld opens the Weld panel").kind else { panic!() };
     assert_eq!(state.panel.sections, dialog.panel.sections);
+}
+
+/// W582: Layers stays offered while the preview is refused, and goes when a weld is built that it does nothing on.
+/// A pass height nobody can read is not sent while its box is hidden (the passes set by their number); one that can is.
+#[test]
+fn layers_stay_offered_while_the_preview_is_refused_w582() {
+    use solidcraft_engine::doc::weld_build::WeldNotice as Told;
+    let preview = |told: Vec<Told>| solidcraft_engine::weld_beads::WeldPreview { notices: told.into(), ..Default::default() };
+    let mut dialog = WeldDialog::default();
+    dialog.panel.pick_type(crate::weld_panel::WeldType::Butt);
+    show_preview(&mut dialog, Ok(preview(vec![Told::MoreSideBySide])));
+    show_preview(&mut dialog, Err("refused".into()));
+    assert!(dialog.panel.layers_matter && dialog.panel.built.is_empty());
+    show_preview(&mut dialog, Ok(preview(Vec::new())));
+    assert!(!dialog.panel.layers_matter);
+
+    (dialog.panel.passes_shown, dialog.panel.passes_layout) = (true, "3".into());
+    for (typed, sent) in [("abc", Value::Null), ("2.5", json!("2.5"))] {
+        dialog.panel.pass_height = typed.into();
+        assert_eq!(params(&dialog).unwrap()["pass_height"], sent, "{typed}");
+    }
 }
 
 /// pg2 W2: the corners the preview tells reach the panel; a click turns a corner the other way,

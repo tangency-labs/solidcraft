@@ -1694,8 +1694,17 @@ pub(crate) enum Dragged {
     /// along the last, which the drag keeps.
     Weld { id: u64, plane: solidcraft_kernel::api::record::Plane, axes: [usize; 3], across: f64 },
     /// A weld symbol's arrowhead, slid along its joint on a plane holding the run (the plane's x):
-    /// `weld.symbol.place` with `along`, the arrow's place over the run's `length`.
-    WeldArrow { id: u64, plane: solidcraft_kernel::api::record::Plane, length: f64 },
+    /// `weld.symbol.place` with `along`, the arrow's place over the run's `length`, and with the symbol's
+    /// `offset` from the arrow where the one saved is not from it. On a joint that turns, `course`: where along it
+    /// (0 to 1) the arrow was pressed, and places along it as the view shows them on the plane, several times
+    /// round where it closes.
+    WeldArrow {
+        id: u64,
+        plane: solidcraft_kernel::api::record::Plane,
+        length: f64,
+        offset: Option<[f64; 3]>,
+        course: Option<(f64, Arc<[(f64, Option<Pos2>)]>)>,
+    },
 }
 
 /// A drag in progress: everything it moves, each from where it was (a sketch dimension's text; a
@@ -1840,9 +1849,24 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
                 offset[axes[2]] = *across;
                 let _ = app.session.execute("weld.symbol.place", &json!({"id": id, "offset": offset}));
             }
-            Dragged::WeldArrow { id, length, .. } => {
-                let along = ((*from + by).x / length).clamp(0.0, 1.0);
-                let _ = app.session.execute("weld.symbol.place", &json!({"id": id, "along": along}));
+            Dragged::WeldArrow { id, length, offset, course, .. } => {
+                let at = *from + by;
+                let along = match course {
+                    None => (at.x / length).clamp(0.0, 1.0),
+                    // to the place nearest the pointer, of those near where the arrow is by now
+                    Some((pressed, places)) => {
+                        let now = app.session.doc.welds.iter().find(|w| w.id == *id).and_then(|w| w.symbol_place?.along);
+                        let pointer = Pos2::new(at.x as f32, at.y as f32);
+                        let Some(to) = crate::canvas::path_drag_to(places, now.unwrap_or(*pressed), 0.25, pointer) else { continue };
+                        // (on over the start of a closed one)
+                        if (0.0..=1.0).contains(&to) { to } else { to.rem_euclid(1.0) }
+                    }
+                };
+                let mut place = json!({"id": id, "along": along});
+                if let Some(offset) = offset {
+                    place["offset"] = json!(offset);
+                }
+                let _ = app.session.execute("weld.symbol.place", &place);
             }
             Dragged::Drawing(id) => objects.push(encode(*id)),
             Dragged::Label(view) => labels.push(encode(*view)),
@@ -1880,11 +1904,19 @@ pub(crate) fn plane_drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool
         begin_drag(app, Dragged::Plane { sketch: d.sketch, id: d.id, plane }, text, at);
         return true;
     }
+    // (on a joint that turns, along all of it: its straight run is but a piece of it, or a point)
+    if let Some((arrow, from)) = crate::model_weld_symbols::course_drag(app, proj, press)
+        && let Dragged::WeldArrow { plane, .. } = &arrow
+        && let Some(at) = on_plane(proj, plane, press)
+    {
+        begin_drag(app, arrow, from, at);
+        return true;
+    }
     // A weld symbol's arrowhead before the symbol: it sits under the leader's end, off the ink.
     if let Some((id, plane, from, length, offset)) = crate::model_weld_symbols::arrow_drag(proj, press)
         && let Some(at) = on_plane(proj, &plane, press)
     {
-        begin_drag(app, Dragged::WeldArrow { id, plane, length }, from, at);
+        begin_drag(app, Dragged::WeldArrow { id, plane, length, offset, course: None }, from, at);
         return true;
     }
     if let Some((id, plane, axes, from, across)) = crate::model_weld_symbols::symbol_drag(proj, press)

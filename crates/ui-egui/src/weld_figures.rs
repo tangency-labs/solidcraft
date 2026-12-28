@@ -619,6 +619,15 @@ impl Drawing<'_> {
             self.dimension("o", pos2(toe.x, above), pos2(far.x, above), false);
             self.label("o", pos2(far.x + 4.0, above), 0.0);
         }
+        if self.shows("s") {
+            // from the crest down the mitre, its letter out to the right, past the plate's end
+            let root = CORNER.y + CREST;
+            for y in [crest.y, root] {
+                self.leader(pos2(CORNER.x, y), pos2(147.0, y));
+            }
+            self.dimension("s", pos2(144.0, crest.y), pos2(144.0, root), false);
+            self.label("s", pos2(150.0, CORNER.y), 0.0);
+        }
     }
 
     /// A dimension's letter with no box of its own in the list under the sketch, so no click of it
@@ -912,6 +921,15 @@ impl Drawing<'_> {
             self.dimension("h", pos2(86.0, ENDS), crown, true);
             self.leader(crown, pos2(126.0, crown.y));
             self.label("h", pos2(128.0, crown.y), 0.0);
+        }
+        if self.shows("s") {
+            // from the face to the bottom of the melt (ISO 2553:2019 Table 6 No. 7), its letter out to the left
+            let (top, root) = (ENDS - rise, ENDS + 9.0);
+            for y in [top, root] {
+                self.leader(pos2(86.0, y), pos2(43.0, y));
+            }
+            self.dimension("s", pos2(46.0, top), pos2(46.0, root), false);
+            self.label("s", pos2(40.0, (top + root) / 2.0), 1.0);
         }
     }
 

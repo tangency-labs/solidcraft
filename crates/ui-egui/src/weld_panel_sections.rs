@@ -442,7 +442,9 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             render(sink, [Field::choice("corners", "Corners", &mut state.corners, &["Mitred", "Rounded", "Wrapped"])]);
         }
         // the corners clicked in the view one by one (pg2 W2) undone at once, all wrapped
-        if matches!(state.weld_type, WeldType::Fillet | WeldType::Edge) && !(state.preview_corners.is_empty() && state.corners_at.is_empty()) {
+        // (offered while a corner may be turned another way: one clicked, or all by the Corners choice)
+        let turned = !state.corners_at.is_empty() || (!state.preview_corners.is_empty() && state.corner_default() != "wrapped");
+        if matches!(state.weld_type, WeldType::Fillet | WeldType::Edge) && turned {
             let mut clicked = false;
             render(sink, [Field::action("wrap_all_corners", tr!("ui.weld.wrap_all_corners"), true, &mut clicked)]);
             if clicked {
@@ -677,6 +679,17 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                     ),
                 ],
             );
+            // how high a melt-through is asked, which its sign on the symbol gives
+            if state.root == 1 {
+                let basic = state.shown(solidcraft_engine::doc::weld_build::ROOT_BEAD);
+                let label = tr!("ui.weld.root_height", unit = &state.unit.0);
+                let hint = if symbol::convention(state) == Ok(solidcraft_feature_weld::symbol_drawing::Convention::AwsA2_4_2020) {
+                    tr!("ui.weld.root_height.aws", height = &basic, unit = &state.unit.0)
+                } else {
+                    tr!("ui.weld.root_height.iso", height = &basic, unit = &state.unit.0)
+                };
+                render(sink, [Field::text("root_height", &label, &mut state.root_height, &basic), Field::hint("root_height_hint", &hint)]);
+            }
         }
         // what lies in the root before welding: on the symbol and in the weld list, never drawn in the model (W878)
         if let Some(offered) = state.root_insert_offered() {
@@ -728,7 +741,9 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
 fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     // tacks and spots: only which ones to leave out (pg2-4)
     if state.instances_built() {
-        group_titled(host, "instances", "Instances", |sink| skip_row(sink, state));
+        if !one_alone(state) {
+            group_titled(host, "instances", "Instances", |sink| skip_row(sink, state));
+        }
         return;
     }
     if state.edits_other() {
@@ -966,7 +981,16 @@ fn section_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
             state.sections.clear();
         }
     }
-    skip_row(sink, state);
+    if !one_alone(state) {
+        skip_row(sink, state);
+    }
+}
+
+/// Whether the weld is one spot, tack or length, which cannot be left out: a weld of none is refused. Not while
+/// it is left out already or is being ticked, so that it can be taken back.
+fn one_alone(state: &WeldPanelState) -> bool {
+    let laid: usize = state.section_runs.iter().map(|(_, row)| row.len()).sum();
+    laid == 1 && !state.skipping && !state.sections.iter().any(|e| e.skip)
 }
 
 /// The Instances to skip field: while active, each length (tack, spot) has a checkbox in the view.

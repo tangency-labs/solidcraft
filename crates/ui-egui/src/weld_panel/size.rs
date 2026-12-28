@@ -117,6 +117,7 @@ fn words(weld_type: WeldType, face: Face, letter: &str) -> &'static str {
         (_, "h") => "Face height",
         (WeldType::Fillet, "s") => "Throat with penetration",
         (WeldType::Seam, "s") => "Depth into the web",
+        (WeldType::Edge, "s") => "Weld metal thickness",
         (_, "s") => "Depth",
         (_, "d") => "Diameter",
         // a surfacing job's own words: each bead's width, how far it laps the one before, and
@@ -150,6 +151,7 @@ fn placeholder<'a>(weld_type: WeldType, letter: &str, leg: &'a str) -> &'a str {
         (WeldType::Surfacing, "w") => "10",
         (WeldType::Surfacing, "n") => "1",
         (WeldType::Edge, "w") => "both edges",
+        (WeldType::Edge, "s") => "not on the symbol",
         (WeldType::Surfacing, "o") => "half a row",
         _ => "",
     }

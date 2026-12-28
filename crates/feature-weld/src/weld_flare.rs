@@ -116,6 +116,9 @@ pub struct FlareBead {
     /// How far apart the two parts are where they come nearest (mm, 0 touching), closed flat
     /// across by the bead; 0 where the reader does not measure it.
     pub gap: f64,
+    /// How deep it is filled (mm), in from the line between its toes: its size `s` (ISO 2553:2019 Table 6 No. 1.6
+    /// and 1.7).
+    pub depth: f64,
     /// The plane its passes are laid out in: from the channel's root, the joint along its normal, `y` out of the channel.
     pub laid: Plane,
     /// Which of the two parts its round is on, 0 or 1 in the order picked, where it lies on a flat ([`round_and_flat`]).
@@ -223,6 +226,7 @@ fn filled(
         Ok(f) => f,
         Err(refusal) => return Err(FlareRefusal::Fill { why: refusal.why, fit: refusal.fit }),
     };
+    let depth = fill.filled_depth;
     let mut regions = vec![fill.region];
     // a blended toe runs out along its wall's own round; where the part runs on flat instead, what the
     // toe would sink into it is taken off
@@ -241,7 +245,7 @@ fn filled(
     let root = chains[0].last().map_or(Vec2::new(0.0, 0.0), |wall| affine::segment_point(wall, 1.0));
     let origin = Vec3::from(affine::parallelogram_point(xyz(frame.origin), xyz(frame.x), xyz(frame.y), root.x, root.y));
     let laid = Plane { origin, x: across(up.y, -up.x), y: across(up.x, up.y) };
-    Ok(FlareBead { body, toes, gap: 0.0, laid, round: 0, more: Vec::new(), open_end: None })
+    Ok(FlareBead { body, toes, gap: 0.0, depth, laid, round: 0, more: Vec::new(), open_end: None })
 }
 
 /// The flare-bevel beside a round bar lying on a plate: `rod_at` a point on the rod's side,

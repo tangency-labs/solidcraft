@@ -201,6 +201,7 @@ mod tests {
                 "root",
                 "root_face",
                 "root_gap",
+                "root_height",
                 "root_insert",
                 "root_insert_note",
                 "root_radius",
@@ -223,6 +224,7 @@ mod tests {
                 "tail_text",
                 "tangent_chain",
                 "three_sides",
+                "tolerances",
                 "treatment",
                 "weld_type",
                 "wps",
@@ -740,6 +742,34 @@ mod tests {
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc.welds.len(), 2, "both come back in one undo step");
     }
+    /// W640: a weld's own tolerance values are given and changed by command, in the design's unit (1/16 in is 1.5875 mm; a
+    /// tilt in degrees): an edit that says nothing of them keeps them, null takes them off. They could not be changed.
+    #[test]
+    fn a_saved_weld_s_own_tolerance_values_are_changed_w640() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        let mut p = crate::tests::tee_weld(&mut s, 0, json!({"tolerances":{"gap":"2.5 mm","tilt":5}}));
+        let id = s.execute("weld.create", &p).unwrap()["id"].as_u64().unwrap();
+        let own = |s: &Session| s.doc.welds[0].settings.tolerances.clone().into_iter().collect::<Vec<(String, f64)>>();
+        let both = vec![("gap".to_owned(), 2.5), ("tilt".to_owned(), 5.0)];
+        assert_eq!(own(&s), both);
+        p["replace"] = json!(id);
+        p.as_object_mut().unwrap().remove("tolerances");
+        s.execute("weld.create", &p).unwrap();
+        assert_eq!(own(&s), both, "nothing said of them");
+        p["tolerances"] = json!({"convexity": 1});
+        s.execute("weld.create", &p).unwrap();
+        assert_eq!(own(&s), vec![("convexity".to_owned(), 1.0)]);
+        for wrong in [json!({"width": 1}), json!({"gap": -1}), json!([1])] {
+            p["tolerances"] = wrong;
+            assert!(s.execute("weld.create", &p).is_err(), "{p}");
+        }
+        p["tolerances"] = json!(null);
+        s.execute("weld.create", &p).unwrap();
+        assert!(own(&s).is_empty(), "{:?}", own(&s));
+        s.doc_mut().units = "in".into();
+        let inch = crate::cmd::weld::settings_of(&s, &json!({"weld_type":"fillet","tolerances":{"gap":"1/16","tilt":2}})).unwrap().tolerances;
+        assert!((inch["gap"] - 1.5875).abs() < 1e-9 && (inch["tilt"] - 2.0).abs() < 1e-9, "{inch:?}");
+    }
     /// W41: the browser's group commands group, move and order welds in the Welds folder and the
     /// weld symbols; a key that is no weld is refused, and a deleted weld leaves its groups.
     #[test]
@@ -789,6 +819,38 @@ mod tests {
             assert!(s.execute("weld.symbol.place", &bad).is_err(), "{bad}");
         }
     }
+    /// W51: welds with the same symbol take their arrows from one symbol, as one undo step; a weld of another size is
+    /// refused, and none is changed then; taken apart, each has its own again.
+    #[test]
+    fn one_weld_symbol_takes_an_arrow_to_each_of_several_same_welds() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        let made = |s: &mut Session, n: u32, a: f64| {
+            let p = crate::tests::tee_weld(s, n, json!({"size":{"a":a}}));
+            s.execute("weld.create", &p).unwrap()["id"].as_u64().unwrap()
+        };
+        let (a, b, c, other) = (made(&mut s, 0, 3.0), made(&mut s, 1, 3.0), made(&mut s, 2, 3.0), made(&mut s, 3, 4.0));
+        let with = |s: &Session| s.doc.welds.iter().map(|w| w.symbol_place.and_then(|p| p.with)).collect::<Vec<_>>();
+        for bad in [json!({"id":a,"with":[b, other]}), json!({"id":a,"with":[other + 1000]})] {
+            assert!(s.execute("weld.symbol.place", &bad).is_err(), "{bad}");
+            assert_eq!(with(&s), [None; 4], "{bad}: nothing changed");
+        }
+        let schema = serde_json::to_value(output_schema_for::<WeldSymbolPlaced>()).unwrap();
+        let reply = s.execute("weld.symbol.place", &json!({"id":b,"with":[c]})).unwrap();
+        assert!(conforms(&schema, &schema, &reply), "{reply}");
+        assert_eq!(reply["with"], json!([c]));
+        // the symbol joined brings its arrows along
+        s.execute("weld.symbol.place", &json!({"id":a,"with":[b]})).unwrap();
+        assert_eq!(with(&s), [None, Some(a), Some(a), None]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(with(&s), [None, None, Some(b), None], "one undo step");
+        s.execute("edit.redo", &json!({})).unwrap();
+        // a place of its own is kept
+        s.execute("weld.symbol.place", &json!({"id":c,"along":0.25})).unwrap();
+        assert_eq!(with(&s)[2], Some(a));
+        s.execute("weld.symbol.place", &json!({"id":a,"with":[]})).unwrap();
+        assert_eq!(with(&s), [None; 4]);
+        assert_eq!(s.doc.welds[2].symbol_place.unwrap().along, Some(0.25));
+    }
     /// W79: a weld's own symbol look comes with weld.create and is set by weld.symbol.look, as is
     /// the design's default (no id), each one undo step; hostile looks are refused.
     #[test]
@@ -799,9 +861,10 @@ mod tests {
         let id = s.execute("weld.create", &create).unwrap()["id"].as_u64().unwrap();
         assert_eq!(s.doc.welds[0].settings.symbol_look, Some(Look { colour: Some([200, 30, 30]), font_size: Some(20.0), ..Default::default() }));
         let schema = serde_json::to_value(output_schema_for::<WeldSymbolLooked>()).unwrap();
-        let reply = s.execute("weld.symbol.look", &json!({"look":{"font":"monospace","line_width":2}})).unwrap();
+        let reply = s.execute("weld.symbol.look", &json!({"look":{"font":"monospace","line_width":2,"tail_lines":true,"jogged":true}})).unwrap();
         assert!(conforms(&schema, &schema, &reply), "{reply}\n{schema}");
-        assert_eq!(s.doc.weld_symbol_look, Some(Look { font: Some(Font::Monospace), line_width: Some(2.0), ..Default::default() }));
+        let look = Look { font: Some(Font::Monospace), line_width: Some(2.0), tail_lines: Some(true), jogged: Some(true), ..Default::default() };
+        assert_eq!(s.doc.weld_symbol_look, Some(look));
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc.weld_symbol_look, None, "one undo step");
         s.execute("weld.symbol.look", &json!({"id":id,"look":{}})).unwrap();
@@ -849,10 +912,9 @@ mod tests {
             (json!({"weld_type":"butt","groove":"v","size":{"t":6},"path":path}), v_groove),
         ] {
             let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
-            let number = s.doc.welds.iter().find(|w| w.id == id).unwrap().number;
-            let shown = s.with_weld_beads(s.world_state().unwrap());
-            let bead = shown.bodies.iter().find(|b| b.name.starts_with(&format!("W{number} "))).unwrap_or_else(|| panic!("{weld}"));
-            let volume = bead.body.volume_at(1e-9).unwrap();
+            // (as laid alone: drawn, the metal it shares with a weld on the same line is the first one's, W591)
+            let laid = s.weld_laid_on(id, &s.world_state().unwrap()).unwrap_or_else(|| panic!("{weld}"));
+            let volume = laid.bodies[0].volume_at(1e-9).unwrap();
             assert!((volume - area * 40.0).abs() <= 1e-6 * area * 40.0, "{weld}: volume {volume}");
         }
         // tacks with the basic sizes (5 long, 40 apart): domes on the line, none below the sketch
@@ -879,6 +941,40 @@ mod tests {
         }
     }
 
+    /// A floating fillet's angle read from a plane or a direction, at a line along x drawn on XY (its
+    /// first leg along y): a plane tilted 60 degrees from the sketch, saved as 60 (legs 6: 18 sin 60 x 40
+    /// mm³); XZ stands square to it, 90; (0, 1, 1) leans 45. XY (the sketch's own plane), YZ (square to
+    /// the line), a direction along the line, an angle given too, both picks, neither, no path: refused.
+    #[test]
+    fn a_floating_weld_reads_its_angle_from_a_plane_or_direction_w890() {
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let line = s.execute("sketch.line", &json!({"points":[[0, 0], [40, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let path = json!({"sketch":sketch,"curves":line["curves"]});
+        let sin: f64 = 60f64.to_radians().det_sin();
+        let tilted = json!({"plane":{"origin":[0, 0, 0],"normal":[0, -sin, 0.5]}});
+        for (from, angle) in [(tilted.clone(), 60.0), (json!({"plane":"XZ"}), 90.0), (json!({"direction":{"vector":[0, 1, 1]}}), 45.0)] {
+            let weld = json!({"weld_type":"fillet","size":{"z":6},"face":"flat","angle_from":from,"path":path});
+            let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+            assert_eq!(s.doc.welds.iter().find(|w| w.id == id).unwrap().settings.angle, Some(angle), "{weld}");
+            let laid = s.weld_laid_on(id, &s.world_state().unwrap()).unwrap_or_else(|| panic!("{weld}"));
+            let (volume, area) = (laid.bodies[0].volume_at(1e-9).unwrap(), 18.0 * angle.to_radians().det_sin());
+            assert!((volume - area * 40.0).abs() <= 1e-6 * area * 40.0, "{weld}: volume {volume}");
+        }
+        for bad in [
+            json!({"weld_type":"fillet","size":{"z":6},"path":path,"angle_from":{"plane":"XY"}}),
+            json!({"weld_type":"fillet","size":{"z":6},"path":path,"angle_from":{"plane":"YZ"}}),
+            json!({"weld_type":"fillet","size":{"z":6},"path":path,"angle_from":{"direction":"X"}}),
+            json!({"weld_type":"fillet","size":{"z":6},"path":path,"angle_from":{"direction":"Z"},"angle":60}),
+            json!({"weld_type":"fillet","size":{"z":6},"path":path,"angle_from":{"direction":"Z","plane":"XZ"}}),
+            json!({"weld_type":"fillet","size":{"z":6},"path":path,"angle_from":{}}),
+            json!({"weld_type":"fillet","size":{"z":6},"angle_from":tilted}),
+        ] {
+            assert!(s.execute("weld.create", &bad).is_err(), "{bad}");
+        }
+    }
+
     /// An edge weld on two sketch lines that meet shows the other shape of its corner, as one on parts does.
     #[test]
     fn a_weld_on_a_sketch_has_its_ghost_corner_w493() {
@@ -891,6 +987,25 @@ mod tests {
         let world = s.world_state().unwrap();
         let ghosts = crate::weld_beads::weld_corner_ghosts(&s.doc.welds[0].settings, &world, &[([40.0, 0.0, 0.0], "wrapped")]);
         assert_eq!(ghosts.len(), 1);
+    }
+
+
+    /// W639: a weld replaced without its root reinforcement named keeps it while its root stays melt-through.
+    #[test]
+    fn a_replaced_weld_keeps_its_root_reinforcement_w639() {
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let line = s.execute("sketch.line", &json!({"points":[[0, 0], [40, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let mut weld = json!({"weld_type":"butt","groove":"v","size":{"t":6},"root":"melt_through","root_height":1.5,
+            "path":{"sketch":sketch,"curves":line["curves"]}});
+        weld["replace"] = s.execute("weld.create", &weld).unwrap()["id"].clone();
+        weld.as_object_mut().unwrap().remove("root_height");
+        for (root, height) in [("melt_through", Some(1.5)), ("as_welded", None)] {
+            weld["root"] = json!(root);
+            s.execute("weld.create", &weld).unwrap();
+            assert_eq!(s.doc.welds[0].settings.root_height, height, "{root}");
+        }
     }
 
     /// W878: a weld replaced without its root insert named, as the Weld panel does, keeps it with its note; `null` takes
@@ -986,10 +1101,9 @@ mod tests {
         let contour = json!({"sketch":sketch,"profiles":[0]});
         let mut volumes = |weld: serde_json::Value| -> Vec<f64> {
             let id = s.execute("weld.create", &weld).unwrap_or_else(|e| panic!("{weld}: {e}"))["id"].as_u64().unwrap();
-            let number = s.doc.welds.iter().find(|w| w.id == id).unwrap().number;
-            let shown = s.with_weld_beads(s.world_state().unwrap());
-            let beads = shown.bodies.iter().filter(|b| b.name.starts_with(&format!("W{number} ")));
-            beads.map(|b| b.body.volume_at(1e-9).unwrap()).collect()
+            // (each as laid alone: they lie on one line, and drawn share their metal, W591)
+            let laid = s.weld_laid_on(id, &s.world_state().unwrap()).unwrap();
+            laid.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).collect()
         };
         let near = |got: &[f64], want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1e-6 * b);
         let fillet = |more: serde_json::Value| {
@@ -1279,8 +1393,8 @@ pub struct WeldCreateParams {
     /// Type id: fillet, butt, edge, plug, spot, seam, stud, surfacing, tack or interface.
     pub weld_type: String,
     /// The weld this one replaces (Edit Weld), keeping its identity and number, and as saved what
-    /// is left out here of treatment, nugget_depth, merge_crossing, penetration_shown, add_fillet
-    /// and root_gap (null resets one).
+    /// is left out here of treatment, tolerances, nugget_depth, fusion_depth, fusion_shape, seam_pitch, merge_crossing, penetration_shown,
+    /// add_fillet and root_gap (null resets one).
     pub replace: Option<u64>,
     /// Symbol convention: iso2553_2019_a (default), iso2553_2019_b or aws_a2_4_2020.
     pub symbol_standard: Option<String>,
@@ -1296,6 +1410,10 @@ pub struct WeldCreateParams {
     pub tack_mode: Option<String>,
     /// Optional root gap in mm (zero is allowed).
     pub root_gap: Option<LengthExpr>,
+    /// With root melt_through: how high its root reinforcement is asked (length expression), which the symbol
+    /// then gives (ISO 2553:2019 4.5.5). Omitted: a bead 1 mm high, and no number on the symbol.
+    #[serde(default)]
+    pub root_height: Option<LengthExpr>,
     /// What lies in a butt weld's root before welding: spacer (a weld on both sides) or consumable (an insert that
     /// melts into the root bead of a weld on one side). On the symbol only, never drawn in 3D. Default: none.
     #[serde(default)]
@@ -1312,7 +1430,8 @@ pub struct WeldCreateParams {
     pub picks: Option<BTreeMap<String, Vec<WeldPickParams>>>,
     /// Type-specific positive sizes: a,z,z1,z2,h,h2,s,d,w,t,l,e (length expressions), n (unitless positive integer).
     /// h2: a fillet's second half's face height, with different_halves. A butt weld's t only with
-    /// path (a floating groove's plate thickness).
+    /// path (a floating groove's plate thickness). An edge weld's s is the thickness of its weld metal, the number
+    /// on its symbol; its width w is not on it.
     #[serde(default)]
     pub size: Option<BTreeMap<String, LengthExpr>>,
     /// Face: standard (no surface finish given), flat, convex or concave. Default: flat for
@@ -1470,11 +1589,16 @@ pub struct WeldCreateParams {
     /// Pre-heat, post-weld heat treatment and low hydrogen, as the WPS or drawing gives them.
     #[serde(default)]
     pub treatment: Option<WeldTreatmentParams>,
+    /// The weld's own tolerance values in place of its standard's, up to which nothing is told: gap,
+    /// overlap, drift, toe, misalignment, convexity and concavity (length expressions), tilt (degrees).
+    /// Given with replace they are all of them.
+    #[serde(default)]
+    pub tolerances: Option<BTreeMap<String, LengthExpr>>,
     /// Spot appearance: marks, ball, marks_ball, marks_pin, pin or dent.
     #[serde(default)]
     pub spot_look: Option<String>,
     /// Spots evenly spaced in a row drawn as one symbol, d ○ n (e) (ISO 2553:2019 5.8). Default:
-    /// false, one symbol per spot.
+    /// false, one symbol per spot. A stud's or plug weld's: their number and spacing on its symbol (5.6, 5.11).
     #[serde(default)]
     pub spots_grouped: Option<bool>,
     /// The projections of a projection weld (a spot weld with process 23). Omitted: round ones of diameter d; with
@@ -1545,6 +1669,13 @@ pub struct SymbolLookSchema {
     /// The lettering's height, screen points, 4 to 72; the whole symbol scales with it.
     #[schemars(skip_serializing_if = "Option::is_none")]
     pub font_size: Option<f64>,
+    /// The tail's items below one another, a line each. Default: on one line.
+    #[schemars(skip_serializing_if = "Option::is_none")]
+    pub tail_lines: Option<bool>,
+    /// The arrow line with one bend. A groove cut on one plate of a butt joint is pointed at by it (ISO 2553:2019
+    /// 4.6.3); on any other groove the line stays straight. Default: straight.
+    #[schemars(skip_serializing_if = "Option::is_none")]
+    pub jogged: Option<bool>,
 }
 #[derive(JsonSchema)]
 #[schemars(rename_all = "snake_case")]
@@ -1791,6 +1922,16 @@ pub enum SymbolSize {
     Throat(f64),
     DeepPenetrationThroat { total_mm: f64, nominal_mm: f64 },
     ButtPenetration(f64),
+    UnequalLegs { first_mm: f64, second_mm: f64 },
+    /// The one size of an edge (its thickness), spot, seam, stud or surfacing weld; a plug's depth of filling.
+    Nominal(f64),
+    /// A plug's hole where the parts meet: its diameter, or a slot's width; depth_mm where it is not filled full.
+    Hole {
+        wide_mm: f64,
+        #[schemars(default)]
+        slot: bool,
+        depth_mm: Option<f64>,
+    },
 }
 #[derive(JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1954,6 +2095,9 @@ pub struct WeldSymbolPlaceParams {
     /// True: back to the default place (the arrow mid-run, the symbol beside it) before applying
     /// `offset` and `along`.
     pub reset: Option<bool>,
+    /// Welds with the same symbol whose arrows start from this one's symbol instead of having their own; this weld's own
+    /// identity among them: one symbol with an arrow to each of its spots. Empty: each its own symbol again.
+    pub with: Option<Vec<u64>>,
 }
 /// Suppress welds or bring them back (W87): a suppressed weld keeps its settings, but no bead is
 /// built or drawn and its symbol is not shown.
@@ -2034,6 +2178,9 @@ pub struct WeldSymbolPlaced {
     pub offset: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub along: Option<f64>,
+    /// The welds whose arrows start from this symbol, beside its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

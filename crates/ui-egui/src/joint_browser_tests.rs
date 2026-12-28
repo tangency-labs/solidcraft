@@ -1794,6 +1794,24 @@ fn front_spot_weld() -> (Harness, u64) {
     (h, id)
 }
 
+/// T135: a section across the box in front of the spot (y 20) and one behind it: the one that cuts the
+/// spot away takes its symbol too, the other leaves it, and a section taken off brings it back.
+#[test]
+fn a_section_that_cuts_a_weld_away_hides_its_symbol() {
+    let drawn = |at: i32| {
+        let (mut h, id) = front_spot_weld();
+        h.app.run("inspect.section", json!({"plane": "XZ", "offset": at})).unwrap();
+        h.frames(3);
+        let shown = crate::model_weld_symbols::drawn_rect(id).is_some();
+        h.app.session.section.clear();
+        h.frames(3);
+        assert!(crate::model_weld_symbols::drawn_rect(id).is_some(), "back without the section");
+        shown
+    };
+    // (the plane looks to -y: these lie at y 10 and 30. Whichever side of it is hidden, one of the two hides y 20)
+    assert_ne!(drawn(-10), drawn(-30));
+}
+
 /// W17 (#28067): dragging a weld's symbol moves its elbow with the shared drag, on the plane of
 /// the joint's frame that faces the screen, and saves the place in that frame
 /// (`weld.symbol.place {offset}`): one undo step for the whole drag, and the symbol is drawn where
@@ -1888,6 +1906,73 @@ fn dragging_a_weld_symbols_arrow_slides_it_along_the_joint_in_one_step() {
     assert!(crate::dim_view::dragged().is_none(), "the drag ended");
 }
 
+/// W555: From/To 0 to 10 of a 40 mm joint: the arrow stands 15 off the joint's middle, on the bead. The symbol
+/// dragged is where it was dropped; the arrow slid then takes the symbol along from there, the offset saved
+/// from the arrow and no more from the joint's middle: 15 less or more along the joint.
+#[test]
+fn a_weld_symbol_with_its_arrow_off_the_middle_is_dragged_from_where_it_stands_w555() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 60, "height": 8, "body_name": "Base"})).unwrap();
+    h.app.run("solid.box", json!({"length": 8, "width": 40, "height": 50, "corner": [36, 10, 8], "operation": "new", "body_name": "Plate"})).unwrap();
+    let face = |body: &str, at: [f64; 3]| {
+        let index = h.app.session.model.state().body(body).unwrap().body.nearest_face(at.into()).unwrap().1;
+        json!({"face": at, "body": body, "index": index})
+    };
+    let picks = json!({"line": [face("Base", [60.0, 30.0, 8.0]), face("Plate", [44.0, 30.0, 30.0])]});
+    let weld = json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": picks, "extent": ["0 mm", "10 mm"]});
+    let id = h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap();
+    h.step(&json!({"camera": {"yaw": -0.785, "pitch": 0.615}})).unwrap();
+    h.frames(3);
+    let from = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn").center();
+    let to = from + egui::vec2(60.0, -40.0);
+    h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.frames(2);
+    let after = crate::model_weld_symbols::drawn_rect(id).expect("still drawn").center();
+    assert!((after - to).length() < 4.0, "drawn where it was dropped: {after:?}, not {to:?}");
+    let offset = |h: &Harness| h.app.session.doc.welds[0].symbol_place.and_then(|p| p.offset).expect("a place is saved");
+    let before = offset(&h);
+    let arrow = crate::model_weld_symbols::drawn_arrow(id).expect("the arrow is drawn");
+    h.step(&json!({"drag": [[arrow.x, arrow.y], [arrow.x + 40.0, arrow.y - 25.0]], "steps": 6})).unwrap();
+    h.frames(2);
+    let slid = offset(&h);
+    assert!(h.app.session.doc.welds[0].symbol_place.is_some_and(|p| p.along.is_some()));
+    let by: [f64; 3] = std::array::from_fn(|k| (slid[k] - before[k]).abs());
+    assert!((by[0] - 15.0).abs() < 1e-3 && by[1] < 1e-9 && by[2] < 1e-9, "{before:?}, {slid:?}");
+}
+
+/// W625: a bar r 20 standing on a plate, clicked in front, at (40, 10): the arrow dragged to the right slides round
+/// its foot, 20 from the bar's middle (40, 30) on the plate's top at z 8, one undo step. It stood still, the symbol
+/// moving in its place.
+#[test]
+fn dragging_a_weld_symbols_arrow_slides_it_round_a_bar_w625() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 60, "height": 8, "body_name": "Base"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [40, 30, 8], "radius": 20, "height": 40, "operation": "new", "body_name": "Bar"})).unwrap();
+    let face = |body: &str, at: [f64; 3]| {
+        let index = h.app.session.model.state().body(body).unwrap().body.nearest_face(at.into()).unwrap().1;
+        json!({"face": at, "body": body, "index": index})
+    };
+    let picks = json!({"line": [face("Bar", [40.0, 10.0, 30.0]), face("Base", [40.0, 4.0, 8.0])]});
+    let id = h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": picks})).unwrap()["id"].as_u64().unwrap();
+    h.step(&json!({"camera": {"yaw": 0.0, "pitch": 0.8}})).unwrap();
+    h.frames(3);
+    let at = |h: &Harness| crate::model_weld_symbols::worked(&h.app)[0].place().expect("a place").arrow;
+    let before = at(&h);
+    assert!((before[0] - 40.0).abs() < 0.1 && (before[1] - 10.0).abs() < 0.1 && (before[2] - 8.0).abs() < 0.1, "{before:?}");
+    let arrow = crate::model_weld_symbols::drawn_arrow(id).expect("the symbol is drawn at its joint");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"drag": [[arrow.x, arrow.y], [arrow.x + 60.0, arrow.y]], "steps": 6})).unwrap();
+    h.frames(2);
+    let place = h.app.session.doc.welds[0].symbol_place.expect("the drag saved a place");
+    assert!(place.along.is_some() && place.offset.is_none(), "{place:?}");
+    let [x, y, z] = at(&h);
+    let off = ((x - 40.0) * (x - 40.0) + (y - 30.0) * (y - 30.0)).sqrt();
+    assert!(x > 42.0 && y < 30.0 && (off - 20.0).abs() < 0.05 && (z - 8.0).abs() < 0.05, "{x} {y} {z}");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step for the whole drag");
+}
+
 /// pg2 group 6: the symbols on the model are drawn as the weld panel draws them, ISO 2553 A's
 /// dashed line below on either side (pg2-2); the weld open in its panel draws the panel's symbol
 /// as it stands, before Done (W3); three spots in one weld draw a symbol each, and grouped, the
@@ -1925,6 +2010,229 @@ fn weld_symbols_on_the_model_follow_the_panel_and_draw_each_spot() {
     let live = crate::model_weld_symbols::drawn_rect(once).expect("drawn while it is edited");
     assert!(live.width() > saved.width() + 20.0, "the tail typed in the panel is drawn: {saved:?} -> {live:?}");
     assert_eq!(crate::model_weld_symbols::drawn_count(once), 1, "the panel keeps the row grouped");
+}
+
+/// Two welds' spots, 60 mm one behind the other seen from the front, so that their symbols fall on one
+/// place of the screen; and the view left alone until it counts as still.
+fn spot_welds_in_line() -> (Harness, [u64; 2]) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 100, "height": 30, "body_name": "Box"})).unwrap();
+    let ids = [20, 80].map(|y| {
+        let spot = json!({"weld_type": "spot", "size": {"d": "6"}, "picks": {"point": [{"point": [40, y, 30]}]}});
+        h.app.run("weld.create", spot).unwrap()["id"].as_u64().unwrap()
+    });
+    h.step(&json!({"camera": {"yaw": 0.0, "pitch": 0.0}})).unwrap();
+    h.frames_at_rest(0.5, 0.016);
+    (h, ids)
+}
+
+/// W532: symbols of two welds that fall on one place are drawn clear of each other; at places the user
+/// chose they stay.
+#[test]
+fn two_welds_symbols_do_not_lie_over_each_other() {
+    let (mut h, ids) = spot_welds_in_line();
+    let rects = || ids.map(|id| crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn"));
+    let [a, b] = rects();
+    assert!(!a.intersects(b), "{a:?} {b:?}");
+    assert!(a.left() < b.right() && b.left() < a.right(), "one over the other, not beside it: {a:?} {b:?}");
+    for id in ids {
+        h.app.run("weld.symbol.place", json!({"id": id, "offset": [0, 0, 0]})).unwrap();
+    }
+    h.frames_at_rest(0.5, 0.016);
+    let [a, b] = rects();
+    assert!(a.intersects(b), "a place the user chose is kept: {a:?} {b:?}");
+}
+
+/// W532: symbols move clear of each other only once the view stands still. Turned to look from above,
+/// where the spots lie 60 mm apart, the one moved aside keeps its place by its arrow, then goes back
+/// once; turned to the front again it lies over the other until the view stands, then moves once.
+#[test]
+fn weld_symbols_move_clear_only_once_the_view_stands_still() {
+    let (mut h, [first, second]) = spot_welds_in_line();
+    let rect = |id: u64| crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn");
+    let by_arrow = |id: u64| rect(id).center() - crate::model_weld_symbols::drawn_arrow(id).expect("the symbol is drawn");
+    let aside = by_arrow(second);
+    assert!((aside - by_arrow(first)).length() > 10.0, "moved aside: {aside:?}");
+    for pitch in [0.4, 0.8, 1.2] {
+        h.step(&json!({"camera": {"yaw": 0.0, "pitch": pitch}})).unwrap();
+        assert!((by_arrow(second) - aside).length() < 1.0, "kept at {pitch}: {:?}", by_arrow(second));
+    }
+    h.frames_at_rest(0.5, 0.016);
+    assert!((by_arrow(second) - by_arrow(first)).length() < 1.0, "nothing to be clear of: its default place");
+    h.step(&json!({"camera": {"yaw": 0.0, "pitch": 0.0}})).unwrap();
+    assert!(rect(first).intersects(rect(second)), "not moved while the view moves");
+    h.frames_at_rest(0.5, 0.016);
+    let stands = rect(second);
+    assert!(!rect(first).intersects(stands) && (by_arrow(second) - aside).length() < 1.0, "moved once it stands: {stands:?}");
+    h.frames_at_rest(0.5, 0.016);
+    assert_eq!(rect(second), stands, "and stays");
+}
+
+/// W550: with its tail's items below each other a symbol on the model is narrower and higher, and still
+/// drawn clear of another at the same place; its row keeps the tail on one line. Four items are three
+/// steps of 1.25 lettering heights and a line, 4.7 or more; on one line the symbol is some 2.5 high.
+#[test]
+fn a_weld_symbol_with_its_tail_below_itself_stays_clear_of_the_next_w550() {
+    let (mut h, first) = front_spot_weld();
+    let spot = json!({"weld_type": "spot", "size": {"d": "6"}, "position": "PA", "filler": "ISO 14341-A G 3Si1", "wps": "WPS-0147 rev 3",
+        "tail_text": "grind flush on site", "picks": {"point": [{"point": [40, 30, 30]}]}});
+    let second = h.app.run("weld.create", spot).unwrap()["id"].as_u64().unwrap();
+    // (symbols move clear of each other once the view stands still: W532)
+    h.frames_at_rest(0.5, 0.016);
+    let rect = |id: u64| crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn");
+    let row = |h: &Harness| {
+        let welds = crate::model_weld_symbols::worked(&h.app);
+        crate::model_weld_symbols::caption(welds.iter().find(|w| w.id == second).unwrap(), |_| true)
+    };
+    let (one_line, named) = (rect(second), row(&h));
+    h.app.run("weld.symbol.look", json!({"id": second, "look": {"tail_lines": true}})).unwrap();
+    h.frames(2);
+    let below = rect(second);
+    assert!(below.height() > 1.5 * one_line.height() && below.width() < one_line.width() - 100.0, "{one_line:?} -> {below:?}");
+    assert!(!below.intersects(rect(first)), "{below:?} over {:?}", rect(first));
+    assert_eq!(row(&h), named);
+    h.app.run("weld.symbol.look", json!({"id": second, "look": {}})).unwrap();
+    h.frames(2);
+    assert_eq!(rect(second), one_line, "off: as before");
+}
+
+/// W79, H42: on a bevel cut in the model the arrow line's last piece points at the cut plate (ISO 2553:2019 4.6.3). Two
+/// plates of 10, 2 apart, the right one chamfered 8 at the top. The arrow line comes (-36, 28) / 45.607 = (-0.7894, 0.6139)
+/// and its last 0.4, 18.243, leans halfway to the cut plate. From the front that is (1, 0): along (0.2106, 0.6139) /
+/// 0.6491 = (0.3245, 0.9459), starting (-5.92, -17.26) from the arrow. From behind it is (-1, 0): along (-1.7894, 0.6139) /
+/// 1.8918 = (-0.9459, 0.3245), starting (17.26, -5.92). As a V, both plates cut, the line stays straight.
+#[test]
+fn a_bent_arrow_line_points_at_the_plate_bevelled_in_the_model_w881b() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("Left", -41), ("Right", 1)] {
+        let plate = json!({"length": 40, "width": 60, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name});
+        h.app.run("solid.box", plate).unwrap();
+    }
+    h.app.run("solid.chamfer", json!({"body": "Right", "edges": [[1, 30, 10]], "distance": 8})).unwrap();
+    let (near, state) = ([-5.0, 30.0, 10.0], h.app.session.model.state());
+    let left = &state.body("Left").expect("the square plate").body;
+    let top = left.face_within(near.into(), 1e-3).unwrap().expect("its top");
+    let weld = json!({"weld_type": "butt", "groove": "bevel", "face": "flat", "size": {"h": 1},
+        "picks": {"groove": [{"face": near, "body": "Left", "index": top}]}});
+    let id = h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap();
+    h.app.run("weld.symbol.look", json!({"look": {"jogged": true}})).unwrap();
+    for (yaw, [x, y]) in [(0.0, [-5.92, -17.26]), (std::f64::consts::PI, [17.26, -5.92])] {
+        h.step(&json!({"camera": {"yaw": yaw, "pitch": 0.0}})).unwrap();
+        h.frames_at_rest(0.5, 0.016);
+        let arrow = crate::model_weld_symbols::drawn_arrow(id).expect("the symbol is drawn");
+        let off = crate::model_weld_symbols::drawn_bend(id).expect("a bevel bends the line") - arrow;
+        assert!((off.x - x).abs() < 0.05 && (off.y - y).abs() < 0.05, "yaw {yaw}: {off:?}, not {x} {y}");
+    }
+    // the same joint with the left plate cut too, a V: either may be cut, no bend
+    h.app.run("weld.delete", json!({"id": id})).unwrap();
+    h.app.run("solid.chamfer", json!({"body": "Left", "edges": [[-1, 30, 10]], "distance": 8})).unwrap();
+    let state = h.app.session.model.state();
+    let near = [-15.0, 30.0, 10.0];
+    let top = state.body("Left").unwrap().body.face_within(near.into(), 1e-3).unwrap().expect("its top");
+    let weld = json!({"weld_type": "butt", "groove": "v", "face": "flat", "size": {"h": 1},
+        "picks": {"groove": [{"face": near, "body": "Left", "index": top}]}});
+    let id = h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap();
+    h.frames_at_rest(0.5, 0.016);
+    assert!(crate::model_weld_symbols::drawn_arrow(id).is_some(), "the symbol is drawn");
+    assert_eq!(crate::model_weld_symbols::drawn_bend(id), None, "a V's line stays straight");
+}
+
+/// W79: the arrow line bends where the look asks for it. The elbow stands (36, -28) from the arrow, 45.607 long, so the
+/// line leans less to the vertical: its last 0.4, 18.243, runs along (-36, 28) / 45.607 + (0, 1) made unit,
+/// (-0.4393, 0.8983), and starts (8.01, -16.39) from the arrow. A square groove's line stays straight.
+#[test]
+fn a_weld_symbol_s_arrow_line_bends_where_its_look_asks_w79() {
+    let (mut h, id) = front_spot_weld();
+    let bend = || crate::model_weld_symbols::drawn_bend(id);
+    assert_eq!(bend(), None, "straight unless asked");
+    h.app.run("weld.symbol.look", json!({"look": {"jogged": true}})).unwrap();
+    h.frames(3);
+    let arrow = crate::model_weld_symbols::drawn_arrow(id).expect("the symbol is drawn");
+    let off = bend().expect("the design asks for it") - arrow;
+    assert!((off.x - 8.01).abs() < 0.05 && (off.y + 16.39).abs() < 0.05, "{off:?}");
+    h.app.run("weld.symbol.look", json!({"id": id, "look": {"jogged": false}})).unwrap();
+    h.frames(3);
+    assert_eq!(bend(), None, "the weld's own look wins");
+}
+
+/// W51: two spot welds of one size have one symbol with an arrow to each from its menu, and a symbol each again; one
+/// whose symbol looks otherwise has its own meanwhile. A weld of three spots has one symbol with three arrows.
+#[test]
+fn one_weld_symbol_has_an_arrow_to_each_of_several_same_welds_w51() {
+    use crate::model_weld_symbols::{drawn_arrow, drawn_count, drawn_rect, drawn_signs};
+    let (mut h, first) = front_spot_weld();
+    let spot = |points: serde_json::Value| json!({"weld_type": "spot", "size": {"d": "6"}, "picks": {"point": points}});
+    let second = h.app.run("weld.create", spot(json!([{"point": [70, 20, 30]}]))).unwrap()["id"].as_u64().unwrap();
+    h.frames(3);
+    assert_eq!(drawn_signs(), 2);
+    let own = drawn_arrow(second).unwrap();
+    h.app.run("weld.symbol.place", json!({"id": first, "with": [second]})).unwrap();
+    h.frames(3);
+    assert_eq!((drawn_signs(), drawn_count(first), drawn_count(second)), (1, 1, 1));
+    assert_eq!(drawn_arrow(second), Some(own), "its arrow lands where it did");
+    assert!(!drawn_rect(second).unwrap().is_positive());
+    let menu = |h: &Harness| crate::browser::weld_symbol_items(&h.app, second).into_iter().find(|item| item.id == "weld.symbol.place");
+    assert_eq!(menu(&h).and_then(|item| item.params), Some(json!({"id": first, "with": []})));
+    h.app.run("weld.symbol.look", json!({"id": second, "look": {"font_size": 20}})).unwrap();
+    h.frames(3);
+    assert_eq!(drawn_signs(), 2, "no longer the same");
+    h.app.run("weld.symbol.look", json!({"id": second})).unwrap();
+    h.app.run("weld.symbol.place", json!({"id": first, "with": []})).unwrap();
+    h.frames(3);
+    assert_eq!(drawn_signs(), 2);
+    assert!(menu(&h).is_none(), "one weld of one spot");
+    let row = json!([{"point": [10, 35, 30]}, {"point": [30, 35, 30]}, {"point": [60, 35, 30]}]);
+    let three = h.app.run("weld.create", spot(row)).unwrap()["id"].as_u64().unwrap();
+    h.frames(3);
+    assert_eq!((drawn_signs(), drawn_count(three)), (5, 3));
+    h.app.run("weld.symbol.place", json!({"id": three, "with": [three]})).unwrap();
+    h.frames(3);
+    assert_eq!((drawn_signs(), drawn_count(three)), (3, 3));
+}
+
+/// W51: a symbol of two lines moved down clear of others is laid out anew: with its elbow under the arrow its lines
+/// go on downwards, so that the first operation's still stands nearest the arrowhead. Three spot welds on one place of
+/// the screen show a V and the run on its back in AWS: the second moves up, the third down, for both places above are
+/// taken. Down is by the symbol's height, over 3 times its lettering of 10 or more, and 4: past the 28 points its
+/// elbow stood over the arrow.
+#[test]
+fn a_symbol_of_two_lines_moved_under_its_arrow_is_laid_out_downwards_w51() {
+    let (mut h, [first, second]) = spot_welds_in_line();
+    let spot = json!({"weld_type": "spot", "size": {"d": "6"}, "picks": {"point": [{"point": [40, 50, 30]}]}});
+    let third = h.app.run("weld.create", spot).unwrap()["id"].as_u64().unwrap();
+    for weld in &mut h.app.session.doc_mut().welds {
+        let set = json!({"arrow_side": {"sign": "single_v_butt"}, "other_side": {"sign": "backing_run"}});
+        weld.settings.symbol_by_hand = Some(serde_json::from_value(set).unwrap());
+        weld.settings.symbol_standard = "aws_a2_4_2020".into();
+        weld.symbol = None;
+    }
+    h.frames_at_rest(0.5, 0.016);
+    let rect = |id: u64| crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn");
+    for (id, under) in [(first, false), (second, false), (third, true)] {
+        let elbow = crate::model_weld_symbols::drawn_elbow(id).expect("the symbol is drawn");
+        let arrow = crate::model_weld_symbols::drawn_arrow(id).expect("the symbol is drawn");
+        assert_eq!(elbow.y > arrow.y, under, "{id}: elbow {elbow:?}, arrow {arrow:?}");
+        // (from the first line's elbow the greater part lies away from the arrow)
+        assert_eq!(rect(id).center().y > elbow.y, under, "{id}: elbow {elbow:?}, ink {:?}", rect(id));
+    }
+    assert!(!rect(third).intersects(rect(first)) && !rect(third).intersects(rect(second)), "still clear of both");
+}
+
+/// W532: the way a symbol 100 x 30 moves clear of others as large, 4 points between them.
+#[test]
+fn a_weld_symbol_moves_the_shorter_way_clear_of_the_others() {
+    let at = |y: f32| egui::Rect::from_min_size(egui::pos2(0.0, y), egui::vec2(100.0, 30.0));
+    let by = |taken: &[f32]| crate::model_weld_symbols::clear_of(at(0.0), &taken.iter().map(|y| at(*y)).collect::<Vec<_>>());
+    assert_eq!(by(&[]), 0.0);
+    assert_eq!(by(&[40.0]), 0.0, "10 clear");
+    assert_eq!(by(&[0.0]), -34.0, "the same place: up by 30 + 4");
+    assert_eq!(by(&[20.0]), -14.0, "up: its bottom, 30, to 20 - 4");
+    assert_eq!(by(&[-20.0]), 14.0, "down: its top, 0, to 10 + 4");
+    assert_eq!(by(&[0.0, -34.0]), 34.0, "the place above is taken: below");
+    assert_eq!(by(&[0.0, -34.0, 34.0]), -68.0, "both are: two up");
+    assert_eq!(by(&[0.0, -34.0, 34.0, -68.0, 68.0]), 0.0, "five there already: it stays");
 }
 
 /// W79: the design's default font size scales every weld symbol on the model, a weld's own size wins
@@ -2071,6 +2379,98 @@ fn weld_symbols_find_again_only_the_joints_a_change_touches() {
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(places(&h), first, "back where it was");
     assert!(crate::model_weld_symbols::tie_calls() <= calls + 2, "the undone weld alone is found again");
+}
+
+/// W661: five welds whose symbol stands at the place clicked or is found from it: a fillet by its foot edge, a spot, a
+/// stud, a butt weld by one wall of its 2 mm gap (6 thick: ISO 9692-1:2004 Table 1 has no such gap over 8), a surfacing weld. All parts moved 500 along x, farther than any is wide,
+/// then turned a quarter about z through the origin, (x, y, z) to (-y, x, z): the arrows go along, and the symbols put 30
+/// off their joints by hand. The surfacing weld covers its face, so its arrow stands anywhere on it.
+#[test]
+fn symbols_at_the_place_clicked_go_with_moved_and_turned_parts_w661() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let boxes = [
+        ("Base", [80.0, 60.0, 8.0], [0.0, 0.0, 0.0]),
+        ("Plate", [8.0, 40.0, 50.0], [36.0, 10.0, 8.0]),
+        ("Lo", [60.0, 40.0, 1.5], [0.0, 100.0, 0.0]),
+        ("Up", [60.0, 40.0, 1.5], [0.0, 100.0, 1.5]),
+        ("Deck", [60.0, 40.0, 10.0], [0.0, 200.0, 0.0]),
+        ("Left", [40.0, 60.0, 6.0], [0.0, 300.0, 4.0]),
+        ("Right", [40.0, 60.0, 6.0], [42.0, 300.0, 4.0]),
+        ("Pad", [40.0, 40.0, 8.0], [0.0, 400.0, 0.0]),
+    ];
+    for (name, [length, width, height], corner) in boxes {
+        let block = json!({"length": length, "width": width, "height": height, "corner": corner, "operation": "new", "body_name": name});
+        h.app.run("solid.box", block).unwrap();
+    }
+    let state = h.app.session.model.state();
+    let on = |body: &str, at: [f64; 3]| json!({"body": body, "face": at, "index": state.body(body).unwrap().body.nearest_face(at.into()).unwrap().1});
+    let edge = state.body("Plate").unwrap().body.nearest_edge([44.0, 30.0, 8.0].into(), 1e-6).unwrap().unwrap().0;
+    let welds = [
+        json!({"weld_type": "fillet", "size": {"a": 4}, "picks": {"line": [{"body": "Plate", "edge": [44, 30, 8], "index": edge}]}}),
+        json!({"weld_type": "spot", "size": {"d": 5}, "picks": {"point": [on("Up", [20.0, 110.0, 3.0])]}}),
+        json!({"weld_type": "stud", "size": {"d": 12}, "process": "783", "picks": {"point": [on("Deck", [20.0, 215.0, 10.0])]}}),
+        json!({"weld_type": "butt", "groove": "square", "face": "flat", "size": {"h": 1}, "picks": {"groove": [on("Left", [40.0, 330.0, 7.0])]}}),
+        json!({"weld_type": "surfacing", "size": {"t": 2}, "picks": {"area": [on("Pad", [20.0, 420.0, 8.0])]}}),
+    ];
+    let ids = welds.map(|weld| h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap());
+    for id in &ids[..2] {
+        h.app.run("weld.symbol.place", json!({"id": id, "offset": [0, 30, 0]})).unwrap();
+    }
+    // 30 off the foot, halfway between the plate's side and the base's top
+    let leg = 30.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let stand = |h: &Harness| ids.map(|id| places(h).into_iter().find(|p| p.0 == id).and_then(|p| p.1).expect("it has a place"));
+    let near = |p: [f64; 3], q: [f64; 3]| p.iter().zip(q).all(|(a, b)| (a - b).abs() < 1e-6);
+    let check = |h: &Harness, when: &str, to: &dyn Fn([f64; 3]) -> [f64; 3]| {
+        let at = stand(h);
+        for (k, was) in [[44.0, 30.0, 8.0], [20.0, 110.0, 3.0], [20.0, 215.0, 10.0], [41.0, 330.0, 10.0]].into_iter().enumerate() {
+            assert!(near(at[k].arrow, to(was)), "weld {k} {when}: {:?}, not {:?}", at[k].arrow, to(was));
+        }
+        for (k, was) in [[44.0 + leg, 30.0, 8.0 + leg], [20.0, 110.0, 33.0]].into_iter().enumerate() {
+            assert!(near(at[k].elbow.unwrap(), to(was)), "symbol {k} {when}: {:?}, not {:?}", at[k].elbow, to(was));
+        }
+        let (a, b, p) = (to([0.0, 400.0, 8.0]), to([40.0, 440.0, 8.0]), at[4].arrow);
+        let over = |k: usize| (a[k].min(b[k])..=a[k].max(b[k])).contains(&p[k]);
+        assert!(over(0) && over(1) && (p[2] - 8.0).abs() < 1e-6, "surfacing {when}: {p:?}");
+    };
+    check(&h, "as placed", &|p| p);
+    let bodies = boxes.map(|(name, ..)| name);
+    h.app.run("solid.move", json!({"bodies": bodies, "translate": [500, 0, 0]})).unwrap();
+    check(&h, "moved", &|[x, y, z]| [x + 500.0, y, z]);
+    h.app.run("solid.move", json!({"bodies": bodies, "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0]})).unwrap();
+    check(&h, "turned", &|[x, y, z]| [-y, x + 500.0, z]);
+    h.app.run("edit.undo", json!({})).unwrap();
+    check(&h, "the turn undone", &|[x, y, z]| [x + 500.0, y, z]);
+    h.app.run("edit.undo", json!({})).unwrap();
+    check(&h, "the move undone", &|p| p);
+}
+
+/// W661: in an assembly the parts stand where their components have them, and so does the symbol: the stem's component
+/// moved 500 along x, the arrow is still at the middle of its foot edge, 50 from its end.
+#[test]
+fn a_symbol_goes_with_a_moved_component_w661() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut stem = 0;
+    for (name, size, corner) in [("Plate", [200, 60, 8], [-100, -30, -8]), ("Stem", [100, 8, 40], [-50, -4, 0])] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        stem = h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+        let block = json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "body_name": name});
+        h.app.run("solid.box", block).unwrap();
+    }
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let edge = h.app.session.world_state().unwrap().body("Stem").unwrap().body.nearest_edge([0.0, -4.0, 0.0].into(), 1e-6).unwrap().unwrap().0;
+    let weld = json!({"weld_type": "fillet", "size": {"a": 4}, "picks": {"line": [{"body": "Stem", "index": edge, "edge": [0, -4, 0]}]}});
+    h.app.run("weld.create", weld).unwrap();
+    let check = |h: &Harness, end: f64| {
+        let left = h.app.session.world_state().unwrap().body("Stem").unwrap().body.exact_bounds().unwrap().min.x;
+        assert!((left - end).abs() < 1e-6, "the stem's end is at {left}, not {end}");
+        let arrow = places(h)[0].1.expect("it has a place").arrow;
+        assert!((arrow[0] - left - 50.0).abs() < 1e-6 && (arrow[1] + 4.0).abs() < 1e-6 && arrow[2].abs() < 1e-6, "{arrow:?}");
+    };
+    check(&h, -50.0);
+    h.app.run("occurrence.move", json!({"occurrence": stem, "translate": [500, 0, 0]})).unwrap();
+    check(&h, 450.0);
 }
 
 /// Moving a symbol by `weld.symbol.place` asks the kernel for nothing: the joint is where it was.

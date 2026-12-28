@@ -358,11 +358,24 @@ fn tail(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     one_line(&mut state.filler, 128);
     one_line(&mut state.wps, 64);
     one_line(&mut state.tail_text, 256);
+    if symbol::layout(state).writes_text() {
+        render(sink, [Field::hint("symbol_tail_hint", tr!("ui.weld.tail_in_lists"))]);
+        return;
+    }
+    // (one item or none has nothing to stand below)
+    if symbol::tail_has_items(state) {
+        let before = symbol::tail_lines(state);
+        let mut lines = before;
+        render(sink, [Field::toggle("symbol_tail_lines", tr!("ui.weld.tail_lines"), &mut lines)]);
+        if lines != before {
+            symbol::set_tail_lines(state, lines);
+        }
+    }
     render(sink, [Field::hint("symbol_tail_hint", "The tail shows process, quality, position, filler, WPS and note, in that order.")]);
 }
 
 /// The tail: its own block, on the right of the reference line.
-pub(super) fn tail_block(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+pub(in crate::weld_panel) fn tail_block(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     group_titled(host, "symbol_tail", "Tail", |sink| tail(sink, state));
 }
 

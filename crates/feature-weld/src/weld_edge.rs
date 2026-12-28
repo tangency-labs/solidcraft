@@ -335,6 +335,8 @@ pub enum EdgeNotice {
     Drift { by: f64 },
     /// The cap was asked `asked` wide, wider than the plates' stack: it spans the stack, `spans` wide.
     Wider { asked: f64, spans: f64 },
+    /// The weld metal thickness `s` asked, `asked`, leaves no depth to draw in the plates under a face `height` high.
+    Shallow { asked: f64, height: f64 },
     /// The cap turns a corner of the path at `at`, built as `corner`: the Weld panel
     /// draws it to be clicked (pg2 W2). `rounds`: [`EdgeCorner::Round`] turns it otherwise than
     /// [`EdgeCorner::Wrap`] (not over a fold of the parts, W128).
@@ -1375,14 +1377,12 @@ fn edge_weld_laid(
             edge.body = solidcraft_kernel::boolean(&edge.body, p.body, BoolOp::Cut)?.ok_or(EdgeRefusal::Invalid("an edge weld cut away whole"))?;
         }
     }
-    // the depth `s` (ISO 2553:2019 5.10, Table 6 No. 7): a flat slab `s` deep under the plane the
-    // cap stands on, the cap's width, lying in the plates (penetration is part of the bead, 18 Dec).
+    // the weld metal thickness `s` (ISO 2553:2019 5.10, Table 6 No. 7), from the cap's face down to the bottom of the
+    // penetration: a flat slab under the plane the cap stands on, as deep as `s` leaves under the cap's middle and as
+    // wide as the cap, lying in the plates (penetration is part of the bead, 18 Dec).
     // shortcut: the slab is not turned round the path's corners (hidden in the plates); upgrade if
     // a cut section shows the notch
-    if let Some(&depth) = settings.size.get("s") {
-        if !(depth.is_finite() && depth > 0.0) {
-            return bad("an edge weld depth `s` that is not a size");
-        }
+    if let Some(depth) = depth_in_plates(settings, cap_shape(face)?, &mut notices)? {
         let sunk = scale(n, base - depth);
         let slab = EdgeWeld {
             start: add(start, sunk),
@@ -1397,6 +1397,22 @@ fn edge_weld_laid(
     }
     edge.notices.extend(notices);
     Ok(edge)
+}
+
+/// How deep under the plane its cap stands on an edge weld lies in the plates: its weld metal thickness `s` less what the
+/// cap's middle, `height` high with `shape`, has of it. None without `s`, and, told, where the cap has all of it or nearly so.
+fn depth_in_plates(settings: &WeldSettings, (height, shape): (f64, Shape), notices: &mut Vec<EdgeNotice>) -> Result<Option<f64>> {
+    let Some(&asked) = settings.size.get("s") else { return Ok(None) };
+    if !positive(asked) {
+        return bad("an edge weld depth `s` that is not a size");
+    }
+    let height = if let Shape::Concave { dip } = shape { height - dip } else { height };
+    // (a slab takes no less than a flush mark, but for the rounding: 1.2 less 1)
+    if asked - height < FLUSH_MARK - 1e-9 {
+        notices.push(EdgeNotice::Shallow { asked, height });
+        return Ok(None);
+    }
+    Ok(Some(asked - height))
 }
 
 /// How wide a gap and how high a step between the plates' ends a cap `width` wide with `face`

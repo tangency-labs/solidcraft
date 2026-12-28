@@ -430,12 +430,15 @@ pub struct WeldPanelState {
     pub spot_proposed: Option<String>,
     /// The spot near an edge that holds [`Self::spot_proposed`] under the size its sheets take.
     pub spot_held: Option<solidcraft_engine::doc::weld_build::Held>,
-    /// The spots labelled once, d ○ n (e), where they lie evenly in a row; else one symbol each.
+    /// The spots labelled once, d ○ n (e), where they lie evenly in a row; else one symbol each. Studs and round plugs the
+    /// same, on the weld's one symbol.
     pub spots_grouped: bool,
     /// Where the picked spots are, in pick order (set with the picks), for the symbol of a row.
     pub spot_points: Vec<[f64; 3]>,
     /// The 3D symbol's own font, size and line width (W79); unset parts take the design's.
     pub symbol_look: solidcraft_engine::doc::weld_symbol_place::Look,
+    /// Whether the design's own look puts a tail's items below one another (W550), for a weld that says nothing.
+    pub design_tail_lines: bool,
     /// The 3D symbol's own colour as typed, #RRGGBB; empty: the design's.
     pub symbol_colour: String,
     /// What is typed to find a font for the 3D symbol.
@@ -450,6 +453,8 @@ pub struct WeldPanelState {
     pub passes_shown: bool,
     /// Passes per layer, root first, as typed ("1, 2, 3"); empty: one pass.
     pub passes_layout: String,
+    /// How high a melt-through root's bead is asked, as typed (mm); empty: as high as it is built with none asked.
+    pub root_height: String,
     /// What is asked in a groove's root, one of `ROOT_INSERTS`; empty: nothing. It counts where the weld can have it
     /// ([`Self::root_insert`]).
     pub root_insert: String,
@@ -467,6 +472,11 @@ pub struct WeldPanelState {
     pub overlap: String,
     pub reference_plane: usize,
     pub notices: Vec<WeldNotice>,
+    /// What the builder told of the bead previewed: the symbol shows what is built. The dialog fills it.
+    pub built: std::sync::Arc<[solidcraft_engine::doc::weld_build::WeldNotice]>,
+    /// How the layers lie changes the weld as last built (more than one pass, stacked or side by side): Layers is
+    /// offered. Kept while the preview is refused ([`Self::layers_told`]).
+    pub layers_matter: bool,
     pub type_picker_open: bool,
     pub tack_mode: usize,
     /// A projection weld's projections: their shape, and the sizes beside `d` as typed (W15).
@@ -620,6 +630,7 @@ impl Default for WeldPanelState {
             stake: false,
             stake_size: None,
             hole_shut: false,
+            plug_hole: None,
             no_other_side: None,
             no_way_around: false,
             t_one_face: false,
@@ -643,6 +654,7 @@ impl Default for WeldPanelState {
             spots_grouped: false,
             spot_points: Vec::new(),
             symbol_look: Default::default(),
+            design_tail_lines: false,
             symbol_colour: String::new(),
             symbol_font_search: String::new(),
             standard_bead: None,
@@ -650,6 +662,7 @@ impl Default for WeldPanelState {
             plain_texture: false,
             passes_shown: false,
             passes_layout: String::new(),
+            root_height: String::new(),
             root_insert: String::new(),
             root_insert_note: String::new(),
             pass_height: String::new(),
@@ -1424,6 +1437,8 @@ impl WeldPanelState {
                 if curved {
                     letters.push("h");
                 }
+                // the thickness of its weld metal: the number on its symbol (ISO 2553:2019 5.10)
+                letters.push("s");
             }
             WeldType::Seam => {
                 letters.push("w");

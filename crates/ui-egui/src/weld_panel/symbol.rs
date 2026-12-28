@@ -50,6 +50,7 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
                 let (key, value) = match state.weld_type {
                     WeldType::Spot | WeldType::Stud => ("d", &state.size.d),
                     WeldType::Surfacing => ("t", &state.size.t),
+                    WeldType::Edge => ("s", &state.size.s),
                     _ => ("w", &state.size.w),
                 };
                 if let Some(value) = state.mm(value) {
@@ -94,7 +95,7 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         None => None,
     };
     // the spots where they are, for a row labelled once (`WeldSettings::spot_row`)
-    let spot_picks: Vec<solidcraft_engine::doc::weld::WeldPick> = if state.weld_type == WeldType::Spot && state.spots_grouped {
+    let spot_picks: Vec<solidcraft_engine::doc::weld::WeldPick> = if state.weld_type == WeldType::Spot {
         state.spot_points.iter().filter_map(|p| serde_json::from_value(serde_json::json!({ "point": p })).ok()).collect()
     } else {
         Vec::new()
@@ -303,7 +304,8 @@ pub(super) fn paint(ui: &Ui, rect: Rect, state: &WeldPanelState, t: &Tokens) -> 
     };
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let ink = if defined { t.form_ink } else { t.form_dim };
-    // at its own scale where it fits; a symbol wider than the box (a long tail) is made to fit
+    // at its own scale where it fits; a symbol wider than the box (a long tail), or higher with the
+    // tail's items below one another or with two lines (W51), is made to fit
     let fit = crate::weld_symbol_paint::centre_in_rect(&drawing, inner, scale(inner.height(), t), &painter)
         .filter(|fit| fit.size.x <= inner.width())
         .or_else(|| crate::weld_symbol_paint::fit_into_rect(&drawing, inner, &painter));

@@ -215,15 +215,20 @@ pub(super) fn passes(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             ),
             None => "The standard gives no single-pass limit for this process: the weld is one pass unless set here.".to_owned(),
         };
-        render(
-            sink,
-            [
-                Field::hint("passes_standard", &standard),
-                Field::text("pass_height", "Pass height", &mut state.pass_height, &placeholder),
-                Field::choice("passes_vertical", "Layers", &mut state.passes_vertical, &["Stacked (horizontal)", "Side by side (vertical)"]),
-                Field::toggle("passes", "Set the passes", &mut state.passes_shown),
-            ],
-        );
+        // how the layers lie is asked of a weld that is more than one pass, stacked or side by side; set side
+        // by side, which may leave one pass, it can be set back
+        let layered = state.passes_vertical == 1 || state.layers_matter;
+        let mut rows = vec![Field::hint("passes_standard", &standard)];
+        // (passes set by their number are as high as that makes them)
+        if !state.passes_shown {
+            rows.push(Field::text("pass_height", "Pass height", &mut state.pass_height, &placeholder));
+        }
+        if layered {
+            let ways = &["Stacked (horizontal)", "Side by side (vertical)"];
+            rows.push(Field::choice("passes_vertical", "Layers", &mut state.passes_vertical, ways));
+        }
+        rows.push(Field::toggle("passes", "Set the passes", &mut state.passes_shown));
+        render(sink, rows);
         if state.passes_shown {
             // a first layout to see passes at once: three layers stacked up through the weld
             if state.passes_layout.trim().is_empty() {
@@ -292,12 +297,20 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     if state.melts_sheets() {
         group(host, "look", |sink| fusion_zone(sink, state));
     }
+    // n (e) on the symbol of studs and round plugs, as of spots below (ISO 2553:2019 5.6, 5.11)
+    if symbol::laid_in_a_row(state) {
+        group(host, "look", |sink| {
+            render(sink, [Field::toggle("spots_grouped", tr!("ui.weld.one_symbol_row"), &mut state.spots_grouped)]);
+        });
+    }
     if state.weld_type != WeldType::Spot {
         return;
     }
     // the six looks are a resistance spot's; a projection or a fusion spot has its own shape
     let resistance = state.presses_sheets();
-    if !resistance && state.spot_points.len() < 2 {
+    // (spots that lie unevenly have a symbol each: there is nothing to choose)
+    let in_a_row = symbol::spots_in_a_row(state);
+    if !resistance && !in_a_row {
         return;
     }
     group(host, "look", |sink| {
@@ -322,7 +335,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         }
         // one symbol per spot, or one for an even row of them, d ○ n (e) (ISO 2553:2019 5.8;
         // English for now, as the rest of the panel's new rows)
-        if state.weld_type == WeldType::Spot && state.spot_points.len() > 1 {
+        if in_a_row {
             render(sink, [Field::toggle("spots_grouped", "One symbol for the row of spots", &mut state.spots_grouped)]);
         }
     });
@@ -340,10 +353,15 @@ pub(super) fn bead(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     let items = swatches(ID, current, (name, usual));
     let own_selected = !items.iter().any(|swatch| swatch.selected);
     let (mut texture, mut chosen) = (!state.plain_texture, None);
-    let rows = vec![
-        Field::accessory("bead_swatches", Accessory::ColourGrid { items, chosen: &mut chosen, own: &mut rgb, own_selected, own_tip: "Other colour" }),
-        Field::toggle("bead_texture", "Process texture", &mut texture),
-    ];
+    let mut rows = vec![Field::accessory(
+        "bead_swatches",
+        Accessory::ColourGrid { items, chosen: &mut chosen, own: &mut rgb, own_selected, own_tip: "Other colour" },
+    )];
+    // (a process with no look of its own, a resistance spot's, has no texture to take off)
+    let kind = state.weld_type.info().label.strip_prefix("ui.weld.type.").unwrap_or_default();
+    if solidcraft_engine::doc::weld_process::look_for(kind, &state.process).is_some() {
+        rows.push(Field::toggle("bead_texture", "Process texture", &mut texture));
+    }
     host.show([Field::section("bead_look", "Bead look", true, rows)]);
     state.plain_texture = !texture;
     take_colour(&mut state.bead_colour, ID, chosen.as_deref(), before, rgb);

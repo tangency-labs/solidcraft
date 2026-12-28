@@ -149,6 +149,18 @@ fn a_hole_past_the_standard_s_plug_is_told_w510() {
     assert!(small.contains("15.80 mm wide") && small.contains("16.00 mm") && small.contains("4.5.5.1"), "{small}");
 }
 
+/// W583: a plug's symbol gives its hole where the parts meet (ISO 2553:2019 5.6, 5.7): r 6 is 12 round, a stadium
+/// 40 x 12 is a slot 12 wide and 40 long from end to end, and a hole sunk from r 9.5 to r 5.5 at the part below is 11.
+#[test]
+fn the_width_of_a_hole_is_read_where_the_parts_meet_w583() {
+    for (tool, wide, slot) in [(round_hole(), 12.0, false), (stadium(40.0, 12.0), 12.0, true), (turned(5.0, -1.0, 10.0, T + 1.0), 11.0, false)] {
+        let top = upper(0.0, vec![tool]);
+        let read = faying_width(&top, &lower(60.0), wall(&top, IN, X)).unwrap();
+        assert!((read.0 - wide).abs() < 1e-6 && read.1 == slot, "{read:?}, not {wide}");
+        assert!(if slot { read.2.is_some_and(|long| (long - 40.0).abs() < 1e-6) } else { read.2.is_none() }, "{read:?}");
+    }
+}
+
 #[test]
 fn a_slot_fills_flush_and_partly() {
     let area = 28.0 * 12.0 + ROUND;

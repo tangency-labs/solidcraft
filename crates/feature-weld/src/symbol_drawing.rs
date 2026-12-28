@@ -80,6 +80,9 @@ pub enum Kind {
     BackingRun,
     /// A backing strip on the side away from a groove weld.
     BackingStrip,
+    /// The root reinforcement on the side away from a groove weld made from one side, melted through: a filled
+    /// half round, with its height where one is asked (ISO 2553:2019 4.5.5; AWS A2.4:2012 6.13).
+    MeltThrough,
 }
 
 impl Kind {
@@ -106,6 +109,7 @@ impl Kind {
             Self::Surfacing => "surfacing",
             Self::BackingRun => "backing run",
             Self::BackingStrip => "backing strip",
+            Self::MeltThrough => "melt-through",
         }
     }
 
@@ -138,7 +142,19 @@ impl Kind {
                 | Self::Stake
                 | Self::Stud
                 | Self::Surfacing
+                | Self::MeltThrough
         )
+    }
+
+    /// Laid one by one in a row, not in lengths: n (e), e centre to centre (ISO 2553:2019 5.6, 5.8, 5.11).
+    fn in_rows(self) -> bool {
+        self.is_spot() || matches!(self, Self::Stud | Self::Plug)
+    }
+
+    /// Whether `convention` puts how many there are in brackets outside the sign, not beside it
+    /// ([`crate::symbol_standard::Lengths::counted_outside`]).
+    fn counted_outside(self, convention: Convention) -> bool {
+        convention.standard().lengths.counted_outside.contains(&self)
     }
 
     /// A spot weld, made by resistance or by fusion.
@@ -175,8 +191,18 @@ pub enum Size {
         first_mm: f64,
         second_mm: f64,
     },
-    /// The one plain size of an edge, plug, spot, seam, stud or surfacing weld.
+    /// The one plain size of an edge, spot, seam, stud or surfacing weld; a plug's depth of filling; the height of a
+    /// root reinforcement.
     Nominal(f64),
+    /// A plug's hole where the parts meet: its diameter, or a `slot`'s width, and the depth of filling
+    /// where it is not filled full.
+    Hole {
+        wide_mm: f64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        slot: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth_mm: Option<f64>,
+    },
 }
 
 impl Size {
@@ -220,6 +246,8 @@ impl Size {
             Self::ButtPenetration(_) => "butt penetration",
             Self::UnequalLegs { .. } => "first leg",
             Self::Nominal(_) => "size",
+            Self::Hole { slot: false, .. } => "hole diameter",
+            Self::Hole { slot: true, .. } => "slot width",
         }
     }
 }
@@ -246,6 +274,10 @@ pub struct Intermittent {
     /// AWS counted fillet callouts are unsupported. This count never repeats geometry here.
     pub count: Option<u16>,
     pub pitch_mm: f64,
+    /// Its elements lie opposite the spaces on the other side (ISO 2553:2019 3.11.2); read where both
+    /// sides say so. Left out of the file when not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub staggered: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -287,11 +319,15 @@ impl WeldSide {
             if let Size::UnequalLegs { second_mm, .. } = size {
                 dimension(second_mm)?;
             }
+            if let Size::Hole { depth_mm: Some(depth), .. } = size {
+                dimension(depth)?;
+            }
             require(
                 match size {
                     Size::Leg(_) | Size::Throat(_) | Size::DeepPenetrationThroat { .. } | Size::UnequalLegs { .. } => self.kind == Kind::Fillet,
                     Size::ButtPenetration(_) => self.kind.is_butt(),
                     Size::Nominal(_) => self.kind.takes_nominal(),
+                    Size::Hole { .. } => self.kind == Kind::Plug,
                 },
                 "size meaning does not match weld kind",
             )?;
@@ -302,16 +338,17 @@ impl WeldSide {
         if let Some(i) = self.intermittent {
             // n × l (e) for a weld laid in lengths: fillets and butt welds (ISO 2553:2019 5.3.2,
             // Table 6 No. 1.3), plug welds in elongated holes (5.7), seams (5.9) and edge welds.
-            // Spots in series are n (e), counted, with no length and e centre to centre (5.8,
-            // Table 6 No. 5.1).
+            // Spots, studs and plugs in round holes in series are n (e), counted, with no length and
+            // e centre to centre (5.8, 5.11, 5.6, Table 6 No. 5.1, 8.1, 3.3).
             require(
-                !matches!(self.kind, Kind::Stud | Kind::Surfacing | Kind::BackingRun | Kind::BackingStrip),
+                !matches!(self.kind, Kind::Surfacing | Kind::BackingRun | Kind::BackingStrip | Kind::MeltThrough),
                 "intermittent lengths are for welds laid along a joint",
             )?;
             require(i.count.is_none_or(|n| n >= 2), "intermittent count must be at least two")?;
             dimension(i.pitch_mm)?;
-            if self.kind.is_spot() {
-                require(i.count.is_some() && self.length_mm.is_none(), "spots in series are a count and a spacing, with no length")?;
+            // (a plug with a length is a slot: n × l (e))
+            if self.kind.in_rows() && !(self.kind == Kind::Plug && self.length_mm.is_some()) {
+                require(i.count.is_some() && self.length_mm.is_none(), "spots, studs and plugs in series are a count and a spacing, with no length")?;
             } else {
                 let length = self.length_mm.ok_or(Invalid("pitch needs an element length"))?;
                 require(i.pitch_mm >= length + MIN_DIMENSION_MM, "pitch must exceed element length by at least 1e-6 mm")?;
@@ -500,6 +537,9 @@ impl Weld {
                     if let Size::UnequalLegs { second_mm, .. } = size {
                         text.push_str(&format!(", second leg={second_mm} mm"));
                     }
+                    if let Size::Hole { depth_mm: Some(depth), .. } = size {
+                        text.push_str(&format!(", depth of filling={depth} mm"));
+                    }
                 }
                 if let Some(gap) = s.gap_mm {
                     text.push_str(&format!(", root gap={gap} mm"));
@@ -619,6 +659,36 @@ impl Weld {
         &self,
         convention: Convention,
         style: Style,
+        format_number: impl Fn(f64) -> Result<(String, f64)>,
+        measure: impl FnMut(&str, f64) -> f64,
+    ) -> Result<Drawing> {
+        self.draw_tail_lines(convention, style, &[], format_number, measure)
+    }
+
+    /// [`Self::draw`] with the tail's `items` ([`crate::weld::WeldSettings::tail_items`]) below one
+    /// another, a line each, their middle on the reference line; with none, the tail on its one line.
+    /// ISO 2553:2019 Figure 6 a) draws it so, the `/` between two items (4.8) at the end of the upper
+    /// one's line; AWS A2.4:2012 (Figures 28 and 30) writes no `/` there.
+    pub fn draw_tail_lines(
+        &self,
+        convention: Convention,
+        style: Style,
+        items: &[String],
+        format_number: impl Fn(f64) -> Result<(String, f64)>,
+        measure: impl FnMut(&str, f64) -> f64,
+    ) -> Result<Drawing> {
+        self.draw_with_root(None, convention, style, items, format_number, measure)
+    }
+
+    /// [`Self::draw_tail_lines`] with the sign of what lies in the groove's root
+    /// ([`crate::weld::WeldSettings::root_sign`]). A symbol with no groove's sign has none, nor has an insert where a sign
+    /// stands on the side it goes on.
+    pub fn draw_with_root(
+        &self,
+        root: Option<RootSign>,
+        convention: Convention,
+        style: Style,
+        items: &[String],
         format_number: impl Fn(f64) -> Result<(String, f64)>,
         mut measure: impl FnMut(&str, f64) -> f64,
     ) -> Result<Drawing> {
@@ -755,6 +825,14 @@ impl Weld {
                     // centred at `x_at`, `y_at` out from the line; capitals are some 0.7 of the height
                     let baseline = Vec2::new(x_at - width / 2.0, y + sign * y_at - 0.35 * high);
                     drawing.text.push(Text { role, text, baseline, height_mm: high, width_mm: width });
+                }
+                // (none of these signs has an angle: the number stands where it would)
+                if let Some(n) = s.intermittent.and_then(|row| row.count).filter(|_| s.kind.counted_outside(convention)) {
+                    let text = format!("({n})");
+                    let width = measure(&text, h);
+                    require(width.is_finite() && width > 0.0 && width <= 1000.0, "text metric must be finite, positive and at most 1000 mm")?;
+                    let baseline = Vec2::new(x + (w - width) / 2.0, y + sign * (beyond + 0.7 * h) - 0.35 * h);
+                    drawing.text.push(Text { role: TextRole::Length(side), text, baseline, height_mm: h, width_mm: width });
                 }
             }
         }
@@ -1003,10 +1081,12 @@ fn elementary(items: &mut Vec<Item>, kind: Kind, x: f64, y: f64, w: f64, h: f64,
             }
             stroke(items, vec![Seg2::Arc { center: Vec2::new(x + w, y), radius, start: std::f64::consts::PI, sweep: quarter }], false, d);
         }
+        // the two parts' edges side by side, closed on top (ISO 2553:2019 Table 1 No. 19; AWS A2.4:2012
+        // Figure 46)
         Kind::Edge => {
-            for at in [x, x + w / 2.0, x + w] {
-                stroke(items, vec![line(at, y, at, y + h)], false, d);
-            }
+            let middle = x + w / 2.0;
+            stroke(items, vec![line(x, y, x, y + h), line(x, y + h, x + w, y + h), line(x + w, y + h, x + w, y)], false, d);
+            stroke(items, vec![line(middle, y, middle, y + h)], false, d);
         }
         // the hole's outline standing on the line
         Kind::Plug => stroke(items, vec![line(x, y, x, y + h), line(x, y + h, x + w, y + h), line(x + w, y + h, x + w, y)], false, d),
@@ -1040,6 +1120,14 @@ fn elementary(items: &mut Vec<Item>, kind: Kind, x: f64, y: f64, w: f64, h: f64,
         Kind::BackingRun => {
             let (sign, radius) = (h.signum(), w / 2.0);
             stroke(items, vec![Seg2::Arc { center: Vec2::new(x + radius, y), radius, start: 0.0, sweep: sign * std::f64::consts::PI }], false, d);
+        }
+        // a half round filled, its flat on the line, drawn counter-clockwise (ISO 2553:2019 Figure 3; AWS A2.4:2012 Figure 11)
+        Kind::MeltThrough => {
+            let (radius, up) = (w / 2.0, h > 0.0);
+            let start = if up { 0.0 } else { std::f64::consts::PI };
+            let round = Seg2::Arc { center: Vec2::new(x + radius, y), radius, start, sweep: std::f64::consts::PI };
+            let flat = if up { line(x, y, x + w, y) } else { line(x + w, y, x, y) };
+            items.push(Item::Fill { region: Region2 { outer: Loop2 { segs: vec![round, flat] }, holes: Vec::new() } });
         }
     }
 }

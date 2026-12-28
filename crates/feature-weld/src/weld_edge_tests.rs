@@ -301,6 +301,31 @@ fn the_weld_on_two_plates_spans_the_stack_at_a_quarter_of_its_width() {
     assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 6.0).abs() < 1e-6, "toes at x 0 and 6: {bb:?}");
 }
 
+/// W639: `s` is the weld metal thickness in all, from the face to the bottom of the penetration (ISO 2553:2019 Table 6
+/// No. 7). Two 3 mm plates, 6 wide in all and 30 long, `s` 3: under a convex cap 1.5 high lie 1.5 more, 6 x 1.5 x 30 =
+/// 270 mm3; under the flush mark of 0.2, 2.8; under a face dipping 1, 0.2 thick in its middle, 2.8 too. `s` 1 under the
+/// cap 1.5 high leaves nothing in the plates, and is told.
+#[test]
+fn an_edge_weld_s_thickness_is_its_face_and_its_depth_together_w639() {
+    let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
+    let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 4.5, 15.0) }];
+    let laid = |face: EdgeFace, s: Option<f64>| {
+        let settings = WeldSettings { size: s.map(|s| ("s".to_owned(), s)).into_iter().collect(), ..WeldSettings::default() };
+        edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], Some(face), &settings, Level::C).unwrap()
+    };
+    let convex = EdgeFace::Convex { height: 1.5 };
+    for (what, face, depth) in [("convex", convex, 1.5), ("flush", EdgeFace::Flush, 2.8), ("concave", EdgeFace::Concave { depth: 1.0 }, 2.8)] {
+        let deep = laid(face, Some(3.0));
+        check(&deep.body, what);
+        close(volume(&deep.body) - volume(&laid(face, None).body), 6.0 * depth * 30.0, 1e-6, what);
+        assert!((deep.body.exact_bounds().unwrap().min.z + depth).abs() < 1e-6 && deep.notices.is_empty(), "{what}: {:?}", deep.notices);
+    }
+    assert!(laid(EdgeFace::Convex { height: 1.0 }, Some(1.2)).notices.is_empty(), "0.2 left is drawn");
+    let shallow = laid(convex, Some(1.0));
+    close(volume(&shallow.body), volume(&laid(convex, None).body), 1e-9, "nothing in the plates");
+    assert!(matches!(shallow.notices[..], [EdgeNotice::Shallow { asked, height }] if asked == 1.0 && height == 1.5), "{:?}", shallow.notices);
+}
+
 #[test]
 fn three_plates_take_one_cap() {
     let (a, b, c) = (plate(0.0, 1.0, 0.0), plate(1.0, 2.0, 0.0), plate(2.0, 3.0, 0.0));

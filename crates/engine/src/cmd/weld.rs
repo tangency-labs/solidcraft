@@ -58,10 +58,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("id?: one weld's identity (else every weld) → welds: [{id, number, status: built|no_longer_fits|lost|ambiguous|failed|suppressed, why?, notices?, size?, fits_mm?, part?, faces?, last_good_shape?: true when its bead on show is its last good shape, drawn in the error colour}], each weld found again by its picks' names on the parts as they are now; notices: a built weld's builder's words about it (a gap bridged, a leg cut short); nothing saved"),
     CommandSpec::new("weld.symbol.place", "Move Weld Symbol", crate::checked!("weld.symbol.place", symbol_place))
         .icon("move").contract(&SYMBOL_PLACE).output(output_schema_for::<WeldSymbolPlaced>)
-        .params("id: weld graphic identity; offset?: [x,y,z] mm, the symbol's elbow from its arrow in the weld's frame (along the run, toward the leader's side, across both), moving with the parts; along?: 0..1, where the arrow lands along the run; reset?: bool, back to the default place first → id, offset?, along?"),
+        .params("id: weld graphic identity; offset?: [x,y,z] mm, the symbol's elbow from its arrow in the weld's frame (along the run, toward the leader's side, across both), moving with the parts; along?: 0..1, where the arrow lands along the run; reset?: bool, back to the default place first; with?: [weld graphic identities] of welds with the same symbol, whose arrows then start from this weld's symbol (its own identity among them: one symbol with an arrow to each of its spots), []: each its own symbol again → id, offset?, along?, with?"),
     CommandSpec::new("weld.symbol.look", "Weld Symbol Look", crate::checked!("weld.symbol.look", symbol_look))
         .icon("weld").contract(&SYMBOL_LOOK).output(output_schema_for::<WeldSymbolLooked>)
-        .params("id?: weld graphic identity (left out: the design's default look, which every symbol takes where its own leaves a part unset); look?: {colour?: [r,g,b] 0..255, line_width?: screen points 0.1..10, font?: proportional|monospace|{named: an installed font's family name}, font_size?: screen points 4..72, scales the whole symbol}, replacing the look there; left out or {}: back to the default → id?, look?"),
+        .params("id?: weld graphic identity (left out: the design's default look, which every symbol takes where its own leaves a part unset); look?: {colour?: [r,g,b] 0..255, line_width?: screen points 0.1..10, font?: proportional|monospace|{named: an installed font's family name}, font_size?: screen points 4..72, scales the whole symbol, tail_lines?: true: the tail's items below one another, jogged?: true: a bend in the arrow line, on a groove only where one plate of a butt joint is cut, which it then points at}, replacing the look there; left out or {}: back to the default → id?, look?"),
     CommandSpec::new("weld.symbol.visibility", "Show or Hide Weld Symbols", crate::checked!("weld.symbol.visibility", symbol_visibility))
         .icon("eye").contract(&SYMBOL_VISIBILITY).output(output_schema_for::<WeldSymbolVisibility>)
         .params("ids: [weld graphic identity], 1..10000, each once; visible: bool → changed: [ids whose symbol changed], visible; each weld's symbol in the 3D view on its own, beside the Weld Symbols kind's eye that shows or hides them all; one undo step, none when nothing changes"),
@@ -81,7 +81,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     {
         settings.groove = groove.into();
     }
-    create_parsed(s, settings, symbol, replace)
+    create_at_steps(s, settings, symbol, replace)
 }
 
 /// The weld settings `weld.create` with `p` saves (sizes evaluated, checked), without building
@@ -128,7 +128,6 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
 /// for. A setting of one weld type stays only with that type, and the stretch and the run of its
 /// joint only with the picks they were read from.
 fn keep_unsaid(new: &mut WeldSettings, saved: &WeldSettings, unsaid: impl Fn(&str) -> bool) {
-    new.tolerances = saved.tolerances.clone();
     new.all_around_kept_off = saved.all_around_kept_off;
     let picked = |s: &WeldSettings| -> Vec<(String, Option<String>, Option<usize>)> {
         let groups = s.picks.iter().filter(|(group, _)| group.as_str() != "start");
@@ -136,6 +135,9 @@ fn keep_unsaid(new: &mut WeldSettings, saved: &WeldSettings, unsaid: impl Fn(&st
     };
     if picked(new) == picked(saved) {
         (new.stretch, new.contact) = (saved.stretch, saved.contact);
+    }
+    if unsaid("tolerances") {
+        new.tolerances = saved.tolerances.clone();
     }
     if unsaid("treatment") {
         new.treatment = saved.treatment.clone();
@@ -172,6 +174,9 @@ fn keep_unsaid(new: &mut WeldSettings, saved: &WeldSettings, unsaid: impl Fn(&st
     // (a smooth layer's: refused beside a row width, [`not_built`])
     if unsaid("smooth_edges") && !new.size.contains_key("w") {
         new.smooth_edges = saved.smooth_edges.clone();
+    }
+    if unsaid("root_height") && new.root == "melt_through" {
+        new.root_height = saved.root_height;
     }
     // (where its joint can still have it: refused on another, [`not_built`])
     if unsaid("root_insert") && saved.root_insert.is_some() {
@@ -225,8 +230,8 @@ fn insert_misplaced(settings: &WeldSettings) -> Option<String> {
         "consumable" if both || settings.penetration == "partial" => {
             Some("`root_insert` consumable: it melts into the root bead of a full penetration butt weld on one side (ISO 2553:2019 Table 3 No. 9)".into())
         }
-        "consumable" if !matches!(settings.root.as_str(), "as_welded" | "melt_through") => {
-            Some("`root_insert` consumable: it makes the root bead itself; leave out the backing".into())
+        "consumable" if settings.root_height.is_some() || !matches!(settings.root.as_str(), "as_welded" | "melt_through") => {
+            Some("`root_insert` consumable: it makes the root bead itself; leave out the backing and `root_height`".into())
         }
         _ => None,
     }
@@ -269,6 +274,9 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
     }
     if settings.projection.is_some() && !settings.process.as_deref().is_some_and(|p| p.starts_with("23")) {
         return Some("`projection`: long and ring projections belong to a projection weld, process 23".into());
+    }
+    if settings.root_height.is_some() && settings.root != "melt_through" {
+        return Some("`root_height`: how high a root bead is asked goes with `root` melt_through (ISO 2553:2019 4.5.5)".into());
     }
     if settings.seam_pitch.is_some() && !solidcraft_doc::weld_build::presses_seam(settings) {
         return Some(
@@ -368,42 +376,6 @@ pub(crate) const NO_PLACE: &str = "pick the joint first: a weld needs the faces 
 /// Whether `settings` places the weld anywhere: picks or a sketch path.
 pub(crate) fn has_place(settings: &WeldSettings) -> bool {
     settings.picks.values().any(|group| !group.is_empty()) || settings.path.is_some()
-}
-
-/// The weld that already lies where `settings` would on `state` ([`solidcraft_doc::weld::place_taken`]). In a corner between
-/// bends that is told by the skin of the sheet each lies level with, not by the faces picked, and how they lie there.
-fn place_taken<'a>(s: &'a Session, settings: &WeldSettings, state: &solidcraft_doc::ModelState) -> Option<(&'a WeldRecord, Option<CornerMeet>)> {
-    let picked = solidcraft_doc::weld::places_taken(&s.doc.welds, settings);
-    let bodies: Vec<&solidcraft_doc::ModelBody> = state.bodies.iter().collect();
-    let parts: Vec<(&str, _)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    let meet = |weld: &WeldRecord| {
-        // (only a weld in such a corner has a side saved)
-        if settings.corner_sides.is_empty() || weld.settings.corner_sides.is_empty() {
-            return None;
-        }
-        let there = solidcraft_doc::weld_follow::follow_picks(&weld.settings, &bodies).ok()?;
-        solidcraft_doc::weld_build::corners_meet(settings, &there, &parts)
-    };
-    // (one face clicked at two feet of a fillet's joint: a weld each, W512)
-    let other_foot = |weld: &WeldRecord| {
-        let whole = |s: &WeldSettings| s.all_around || s.extent.is_some() || s.spans.is_some();
-        if settings.weld_type != "fillet" || whole(settings) || whole(&weld.settings) {
-            return false;
-        }
-        let Ok(there) = solidcraft_doc::weld_follow::follow_picks(&weld.settings, &bodies) else { return false };
-        settings.picks.get("line").into_iter().flatten().any(|p| {
-            let (Some(body), Some(index), Some(at)) = (&p.body, p.index, p.face) else { return false };
-            let on = |q: &&WeldPick| q.face.is_some() && (&q.body, q.index) == (&p.body, p.index);
-            let alone = [settings, &there].iter().all(|s| s.picks.values().flatten().all(|q| on(&q)));
-            let theirs: Vec<[f64; 3]> = there.picks.get("line").into_iter().flatten().filter(on).filter_map(|q| q.face).collect();
-            !theirs.is_empty() && theirs.iter().all(|&q| !solidcraft_doc::weld_build::one_foot_clicked(&parts, body, index, [q, at], alone))
-        })
-    };
-    s.doc.welds.iter().find_map(|weld| match meet(weld) {
-        Some(CornerMeet::Apart) => None,
-        None => (picked.iter().any(|w| w.id == weld.id) && !other_foot(weld)).then_some((weld, None)),
-        how => Some((weld, how)),
-    })
 }
 
 fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Symbol>, replace: Option<u64>) -> Result<Value> {
@@ -808,10 +780,19 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
         let value = length(s, cmd, &req_expr(cmd, p, "overlap")?)?;
         raw.insert("overlap".into(), serde_json::json!(value));
     }
-    for key in ["root_gap", "root_face", "root_radius", "pass_height"] {
+    for key in ["root_gap", "root_height", "root_face", "root_radius", "pass_height", "seam_pitch"] {
         if raw.contains_key(key) {
             let value = length(s, cmd, &req_expr(cmd, p, key)?)?;
             raw.insert(key.into(), serde_json::json!(value));
+        }
+    }
+    if let Some(own) = raw.get_mut("tolerances") {
+        let given = own.clone();
+        for (key, value) in own.as_object_mut().ok_or_else(|| bad(cmd, "tolerances must be an object"))? {
+            let expr = req_expr(cmd, &given, key)?;
+            // (a tilt is an angle, in degrees)
+            let read = if key == "tilt" { s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))? } else { length(s, cmd, &expr)? };
+            *value = serde_json::json!(read);
         }
     }
     if let Some(path) = raw.get_mut("path").and_then(Value::as_object_mut) {
@@ -1141,13 +1122,51 @@ fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
         place.along = params.along;
     }
     place.validate().map_err(|e| bad(CMD, e))?;
-    // Asking for the place it already has changes nothing (no undo step).
-    let saved = (!place.is_default()).then_some(place);
-    if s.doc.welds[index].symbol_place != saved {
-        s.doc_mut().welds[index].symbol_place = saved;
+    let mut places: Vec<Option<Placement>> = s.doc.welds.iter().map(|w| w.symbol_place).collect();
+    places[index] = Some(place);
+    if let Some(with) = &params.with {
+        one_symbol(&s.doc.welds, &mut places, index, with).map_err(|e| bad(CMD, e))?;
     }
-    serde_json::to_value(WeldSymbolPlaced { id: params.id, offset: place.offset, along: place.along, param_warnings: Vec::new() })
+    for place in &mut places {
+        *place = place.filter(|p| !p.is_default());
+    }
+    let with = s.doc.welds.iter().zip(&places).filter(|(_, p)| p.is_some_and(|p| p.with == Some(params.id))).map(|(w, _)| w.id).collect();
+    // Asking for the places they already have changes nothing (no undo step).
+    if s.doc.welds.iter().zip(&places).any(|(w, place)| w.symbol_place != *place) {
+        for (w, place) in s.doc_mut().welds.iter_mut().zip(places) {
+            w.symbol_place = place;
+        }
+    }
+    serde_json::to_value(WeldSymbolPlaced { id: params.id, offset: place.offset, along: place.along, with, param_warnings: Vec::new() })
         .map_err(|e| bad(CMD, e.to_string()))
+}
+/// Has the arrows of the welds `with` start from the symbol of the weld at `index` (W51), in the welds' `places`: the
+/// ones that start from theirs come along. None named: that weld's symbol keeps no arrow but its own weld's.
+fn one_symbol(welds: &[WeldRecord], places: &mut [Option<Placement>], index: usize, with: &[u64]) -> std::result::Result<(), String> {
+    let host = &welds[index];
+    let mut set = |at: usize, with: Option<u64>| places[at] = Some(Placement { with, ..places[at].unwrap_or_default() });
+    // (one that was itself an arrow of another's symbol has its own from now on)
+    set(index, None);
+    if with.is_empty() {
+        for (at, w) in welds.iter().enumerate() {
+            if w.symbol_place.is_some_and(|p| p.with == Some(host.id)) {
+                set(at, None);
+            }
+        }
+    }
+    for id in with {
+        let at = welds.iter().position(|w| w.id == *id).ok_or_else(|| format!("weld {id} does not exist"))?;
+        if !welds[at].same_symbol(host) {
+            return Err(format!("the symbols of {} and {} are not the same: one symbol is for identical welds", host.name(), welds[at].name()));
+        }
+        set(at, Some(host.id));
+        for (its, w) in welds.iter().enumerate() {
+            if its != index && w.symbol_place.is_some_and(|p| p.with == Some(*id)) {
+                set(its, Some(host.id));
+            }
+        }
+    }
+    Ok(())
 }
 /// W79: one weld's symbol look, or with no id the design's default.
 // shortcut: a weld's own look changes its settings, so its bead is built again off the window

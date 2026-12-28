@@ -252,7 +252,8 @@ fn shapes(painter: &Painter, drawing: &weld::Drawing, color: Color32, family: &F
                     shapes.push(Shape::line(points, stroke));
                 }
             }
-            // Weld::draw currently emits only a convex triangular field flag, without holes.
+            // Weld::draw currently emits only the triangular field flag and the half round of a melt-through, both convex,
+            // without holes.
             Item::Fill { region } => shapes.push(Shape::convex_polygon(points(&region.outer.segs), color, Stroke::NONE)),
             Item::Text(_) | Item::Picture(_) => {}
         }

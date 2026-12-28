@@ -40,7 +40,7 @@ fn raised(s: &WeldSettings) -> Result<bool> {
 pub(super) fn root_height(s: &WeldSettings) -> Option<f64> {
     match s.root.as_str() {
         _ if s.both_sides => None,
-        "melt_through" => Some(ROOT_BEAD),
+        "melt_through" => Some(s.root_height.unwrap_or(ROOT_BEAD)),
         "backing_run" => Some(2.0 * ROOT_BEAD),
         _ => None,
     }

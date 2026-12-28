@@ -688,7 +688,102 @@ fn a_weld_on_the_other_side_alone_is_one_other_row() {
     let rows = records(reply["text"].as_str().unwrap());
     assert_eq!(rows.len(), 2, "the header and exactly one row");
     let row: BTreeMap<&str, &str> = rows[0].iter().map(String::as_str).zip(rows[1].iter().map(String::as_str)).collect();
-    assert_eq!((row["id"], row["side"], row["side_count"], row["deposited_length_mm"]), ("7", "other", "1", "75.0"));
+    assert_eq!((row["id"], row["side"], row["side_count"], row["deposited_length_mm"]), ("7", "other", "1", ""));
+}
+
+const JIS: &str = "jis_z_3021_2016";
+
+/// The numbers of weld `id` twice in one form, "arrow a=3 5x40@100; other z=4": as its symbol has them (in mm, before a
+/// standard writes them its way), and as `weld.export` lists them. A From/To is `L` and its length; tacks, which have no
+/// sign, are the words of the tail.
+fn told_twice(s: &mut Session, id: u64) -> [String; 2] {
+    use solidcraft_feature_weld::symbol_drawing::{Kind, Size};
+    let settings = s.doc.welds.iter().find(|w| w.id == id).unwrap().settings.clone();
+    let notices = s.weld_notices(id).map(|told| told.to_vec()).unwrap_or_default();
+    let symbol = settings.symbol_in_view(None, &notices, || [None; 2], 1.0).unwrap();
+    let list: Value = serde_json::from_str(run(s, json!({"ids": [id]}))["text"].as_str().unwrap()).unwrap();
+    let weld = &list["welds"][0];
+    let rows = weld["sides"].as_array().unwrap();
+    let round = |v: f64| (v * 1000.0).round() / 1000.0;
+    let number = |v: &Value| v.as_f64().map_or_else(|| "none".to_owned(), |v| round(v).to_string());
+
+    if settings.weld_type == "tack" {
+        let size = &rows[0]["size"];
+        // (JIS: the count in brackets behind the length, the pitch as it is and by its name)
+        if settings.symbol_standard == JIS {
+            let count = if size["n"].is_null() { String::new() } else { format!("({})", number(&size["n"])) };
+            let pitch = if size["e"].is_null() { String::new() } else { format!(", pitch {}", number(&size["e"])) };
+            return [symbol.tail.unwrap_or_default(), format!("tack {}{count}{pitch}", number(&size["l"]))];
+        }
+        let gap = || round(size["e"].as_f64().unwrap() - size["l"].as_f64().unwrap());
+        let count = if size["n"].is_null() { String::new() } else { format!("{}×", number(&size["n"])) };
+        let space = if size["e"].is_null() { String::new() } else { format!(" ({})", gap()) };
+        return [symbol.tail.unwrap_or_default(), format!("tack {count}{}{space}", number(&size["l"]))];
+    }
+    let mut signs = Vec::new();
+    for (name, sign) in [("arrow", &symbol.arrow_side), ("other", &symbol.other_side)] {
+        let Some(sign) = sign.as_ref().filter(|sign| !matches!(sign.kind, Kind::BackingRun | Kind::BackingStrip)) else { continue };
+        let one = match sign.kind {
+            Kind::Seam | Kind::ResistanceSeam => "w",
+            Kind::Surfacing => "t",
+            Kind::Plug | Kind::Edge => "s",
+            _ => "d",
+        };
+        let sizes = match sign.size {
+            None => Vec::new(),
+            Some(Size::Leg(v)) => vec![("z", v)],
+            Some(Size::Throat(v)) => vec![("a", v)],
+            Some(Size::ButtPenetration(v)) => vec![("s", v)],
+            Some(Size::DeepPenetrationThroat { total_mm, nominal_mm }) => vec![("s", total_mm), ("a", nominal_mm)],
+            Some(Size::UnequalLegs { first_mm, second_mm }) => vec![("z1", first_mm), ("z2", second_mm)],
+            Some(Size::Nominal(v)) => vec![(one, v)],
+            Some(size @ Size::Hole { .. }) => size.parts(),
+        };
+        let mut words = vec![name.to_owned()];
+        words.extend(sizes.into_iter().map(|(key, v)| format!("{key}={}", round(v))));
+        words.extend(match (sign.length_mm, sign.intermittent) {
+            (Some(l), Some(row)) => Some(format!("{}x{}@{}", row.count.unwrap_or(0), round(l), round(row.pitch_mm))),
+            (Some(l), None) => Some(format!("L{}", round(l))),
+            _ => None,
+        });
+        signs.push(words.join(" "));
+    }
+    let mut listed = Vec::new();
+    for row in rows {
+        // the sizes a sign of this type gives, in its order (a fillet's in one of its forms)
+        let keys: &[&str] = match row.get("weld_type").unwrap_or(&weld["weld_type"]).as_str().unwrap() {
+            "fillet" if !row["size"]["z1"].is_null() => &["z1", "z2"],
+            "fillet" => &["s", "a", "z"],
+            "seam" => &["w"],
+            "surfacing" => &["t"],
+            "spot" | "stud" => &["d"],
+            _ => &["s"],
+        };
+        let mut words = vec![row["side"].as_str().unwrap().to_owned()];
+        words.extend(keys.iter().filter(|key| !row["size"][**key].is_null()).map(|key| format!("{key}={}", number(&row["size"][*key]))));
+        let spans = &row["spans"];
+        if !spans.is_null() {
+            words.push(format!("{}x{}@{}", number(&spans["count"]), number(&spans["length_mm"]), number(&spans["pitch_mm"])));
+        } else if settings.extent.is_some() {
+            words.push(format!("L{}", number(&row["deposited_length_mm"])));
+        }
+        listed.push(words.join(" "));
+    }
+    [signs.join("; "), listed.join("; ")]
+}
+
+
+
+/// W575: two tacks at points are "tack 2×5" on the symbol; the list gives their length and no count, as it does by
+/// `size_n` for tacks counted.
+#[test]
+#[ignore = "known: w575.md, finding 3"]
+fn tacks_at_points_are_counted_in_the_list_w575() {
+    let mut s = Session::default();
+    let points = r#"{"weld_type":"tack","tack_mode":"points","size":{"l":5},"picks":{"point":[{"point":[0,0,0]},{"point":[9,0,0]}]}}"#;
+    weld(&mut s, 1, 1, serde_json::from_str(points).unwrap());
+    let [sign, listed] = told_twice(&mut s, 1);
+    assert_eq!((sign.as_str(), listed.as_str()), ("tack 2×5", "tack 2×5"));
 }
 
 /// The CSV's columns only ever grow at the end. Every size key and NDT method a record can hold

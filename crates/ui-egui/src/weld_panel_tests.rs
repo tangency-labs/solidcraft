@@ -582,6 +582,68 @@ fn weld_symbol_tail_follows_every_tail_field_and_aws_shows_a_throat_as_its_leg()
     assert!(labels.iter().any(|label| label == "4.2"), "{labels:?}");
 }
 
+/// W550: the tail on one line by default; with its items below each other, one a line, ISO with a `/` after
+/// each but the last (ISO 2553:2019 Figure 6 a), AWS without, all inside the panel's box. The tail saved
+/// stays one line, and a weld that is as its design has it saves no choice of its own.
+#[test]
+fn weld_symbol_tail_items_stand_below_each_other_inside_the_box_w550() {
+    let mut state = WeldPanelState {
+        process: "135".into(),
+        quality: "ISO 5817-C".into(),
+        position: "PA".into(),
+        filler: "G 3Si1".into(),
+        wps: "12/3".into(),
+        tail_text: "site".into(),
+        ..WeldPanelState::default()
+    };
+    let one_line = "135/ISO 5817-C/PA/G 3Si1/WPS 12/3/site";
+    assert_eq!(symbol_frame(&state, false).3, ["a3", one_line]);
+    symbol::set_tail_lines(&mut state, true);
+    // (a throat of 3 is a leg of 3 x 1.414 = 4.2 under AWS)
+    for (standard, size, between) in [("iso2553_2019_a", "a3", "/"), ("iso2553_2019_b", "a3", "/"), ("aws_a2_4_2020", "4.2", "")] {
+        state.symbol_standard = standard.into();
+        let (defined, rect, shapes, labels) = symbol_frame(&state, false);
+        assert!(defined, "{standard}");
+        let mut want = vec![size.to_owned()];
+        want.extend(["135", "ISO 5817-C", "PA", "G 3Si1", "WPS 12/3"].map(|item| format!("{item}{between}")));
+        want.push("site".to_owned());
+        assert_eq!(labels, want, "{standard}");
+        assert!(shapes.iter().all(|shape| rect.contains_rect(shape.visual_bounding_rect())), "{standard}: inside the box");
+    }
+    assert_eq!(symbol::record(&state).expect("record").tail.as_deref(), Some(one_line));
+    symbol::set_tail_lines(&mut state, false);
+    assert_eq!(state.symbol_look.tail_lines, None, "off saves nothing");
+    state.design_tail_lines = true;
+    assert!(symbol::tail_lines(&state), "as the design has it");
+    symbol::set_tail_lines(&mut state, false);
+    assert_eq!((symbol::tail_lines(&state), state.symbol_look.tail_lines), (false, Some(false)));
+}
+
+/// W550: "Items below each other" is offered for a tail of two items or more alone, a size typed or not.
+#[test]
+fn tail_items_below_each_other_is_offered_for_two_or_more_w550() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::Field;
+    /// Whether the switch was there.
+    struct Host(bool);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            self.0 |= fields.iter().any(|field| field.id == "symbol_tail_lines");
+        }
+    }
+    crate::i18n::install();
+    for (process, note, size, offered) in
+        [("135", "", "3", false), ("", "", "3", false), ("135", "site", "3", true), ("135", "site", "", true), ("135", "", "", false)]
+    {
+        let mut state = WeldPanelState { process: process.into(), tail_text: note.into(), ..WeldPanelState::default() };
+        state.size.a = size.into();
+        let mut host = Host(false);
+        super::sections::symbol_form::tail_block(&mut host, &mut state);
+        assert_eq!(host.0, offered, "`{process}`, `{note}`, size `{size}`");
+    }
+}
+
 #[test]
 fn weld_symbol_invalid_sizes_paint_basic_geometry_without_panicking() {
     for typ in [WeldType::Fillet, WeldType::Butt] {
@@ -793,6 +855,11 @@ fn a_plug_filled_partly_has_its_depth_in_the_panel_and_on_its_symbol() {
     state.size.s = "4".into();
     assert!(state.size_letters().contains(&"s"));
     assert_eq!(size(&state), Some(Size::Nominal(4.0)));
+    // W583: drawn with the hole read from the parts; the symbol saved has the weld's own numbers alone
+    state.plug_hole = Some((12.0, false, None));
+    assert_eq!(size(&state), Some(Size::Nominal(4.0)));
+    let drawn = symbol::drawn(&state).unwrap().arrow_side.unwrap().size;
+    assert_eq!(drawn, Some(Size::Hole { wide_mm: 12.0, slot: false, depth_mm: Some(4.0) }));
 }
 
 /// W135: a hole filled shut is drawn with the basic symbol and words in the tail; the symbol saved
@@ -1938,6 +2005,140 @@ fn the_penetration_typed_for_the_other_side_is_its_own_w920() {
     assert!(has(&ids, "advanced_values") && has(&ids, "different_halves") && !has(&ids, "face2_profile"), "{ids:?}");
     assert!(state.other.as_ref().unwrap().different_halves);
     assert_eq!(own(&state), ("8".into(), Some("4".into())));
+}
+
+/// W582: a row shows only where it does something. Layers: a weld built in more than one pass on a side, or set
+/// side by side before, or more than one if it were; Pass height: not beside passes set by their number; one symbol for the spots: an even row
+/// of the ones there; Process texture: a process that has one; Skipped: more than one spot; Wrap all corners: a
+/// corner that is not wrapped.
+#[test]
+fn a_row_that_does_nothing_is_not_shown_w582() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use solidcraft_engine::doc::weld_build::WeldNotice as Told;
+    use solidcraft_engine::doc::weld_fillet::PlacedSection;
+    #[derive(Default)]
+    struct Host(Vec<String>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<crate::tool_form::Field<'_>>) {
+            for field in fields {
+                self.0.push(field.id.to_string());
+                if let crate::tool_form::Element::Section { children, .. } = field.element {
+                    self.fields(children);
+                }
+            }
+        }
+    }
+    let has = |state: &mut WeldPanelState, id: &str| {
+        let mut host = Host::default();
+        show_body(&mut host, state);
+        host.0.iter().any(|field| field == id)
+    };
+    crate::i18n::install();
+    let mut state = WeldPanelState { passes_open: true, ..Default::default() };
+    assert!(!has(&mut state, "passes_vertical") && has(&mut state, "pass_height"), "one pass");
+    for told in [Told::PassLayout { layout: vec![1, 2] }, Told::OtherSidePasses { layout: vec![1, 2], limit: None }, Told::MoreSideBySide] {
+        state.built = std::sync::Arc::from([told]);
+        state.layers_told();
+        assert!(has(&mut state, "passes_vertical"), "{:?}", state.built);
+    }
+    state.built = std::sync::Arc::from([]);
+    state.layers_told();
+    assert!(!has(&mut state, "passes_vertical"), "one pass either way");
+    state.passes_vertical = 1;
+    assert!(has(&mut state, "passes_vertical"), "to be set back");
+    state.passes_shown = true;
+    assert!(!has(&mut state, "pass_height") && has(&mut state, "passes_layout"));
+
+    assert!(has(&mut state, "bead_texture"), "MAG");
+    state.preview_corners = vec![([0.0; 3], "wrapped", true, false)];
+    assert!(!has(&mut state, "wrap_all_corners"), "all are");
+    state.turn_corner([0.0; 3], "wrapped", false);
+    assert!(has(&mut state, "wrap_all_corners"), "one clicked to a mitre");
+    state.corners_at.clear();
+    state.fillet_corners = 1;
+    assert!(has(&mut state, "wrap_all_corners"), "all mitred");
+
+    state.pick_type(WeldType::Spot);
+    assert!(!has(&mut state, "bead_texture"), "a resistance spot has none");
+    let spots = |xs: &[f64]| xs.iter().map(|&x| [x, 0.0, 0.0]).collect::<Vec<_>>();
+    state.spot_points = spots(&[0.0, 30.0, 60.0]);
+    assert!(has(&mut state, "spots_grouped"));
+    state.spot_points = spots(&[0.0, 60.0, 30.0]);
+    assert!(has(&mut state, "spots_grouped"), "clicked out of order");
+    state.spot_points = spots(&[0.0, 30.0, 70.0]);
+    assert!(!has(&mut state, "spots_grouped"), "30 and 40 apart");
+    // the one at 45 left out, the rest are 30 apart
+    let placed = |number: u32, x: f64, skip: bool| PlacedSection { number, ends: [[x, 0.0, 0.0]; 2], skip, other_side: false, along: [0.0; 2] };
+    let row = vec![placed(1, 0.0, false), placed(2, 30.0, false), placed(3, 45.0, true), placed(4, 60.0, false)];
+    state.spot_points = spots(&[0.0, 30.0, 45.0, 60.0]);
+    state.built = std::sync::Arc::from([Told::Sections { run: [[0.0; 3], [60.0, 0.0, 0.0]], sections: row.clone() }]);
+    assert!(has(&mut state, "spots_grouped"));
+
+    state.section_runs = vec![([[0.0; 3]; 2], row[..2].to_vec())];
+    assert!(has(&mut state, "section_skip"));
+    state.section_runs = vec![([[0.0; 3]; 2], row[..1].to_vec())];
+    assert!(!has(&mut state, "section_skip"), "one spot");
+    state.skipping = true;
+    assert!(has(&mut state, "section_skip"));
+}
+
+/// W639: All around in the Edge section stands where the edges picked run on in a loop, on or off, and where it is on
+/// and lays none; not with nothing picked, on edges that close their loop themselves, or on a sketch. A row of studs or
+/// plugs built evenly has its one symbol to tick. The height of a melt-through has its box beside that root alone.
+#[test]
+fn an_edge_s_loop_a_row_of_studs_and_a_root_s_height_have_their_rows_w639() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use solidcraft_engine::doc::weld_build::WeldNotice as Told;
+    #[derive(Default)]
+    struct Host(Vec<String>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<crate::tool_form::Field<'_>>) {
+            for field in fields {
+                self.0.push(field.id.to_string());
+                if let crate::tool_form::Element::Section { children, .. } = field.element {
+                    self.fields(children);
+                }
+            }
+        }
+    }
+    crate::i18n::install();
+    let has = |state: &mut WeldPanelState, id: &str| {
+        let mut host = Host::default();
+        let _event = show_body(&mut host, state);
+        host.0.iter().any(|field| field == id)
+    };
+    let mut edge = WeldPanelState::default();
+    edge.pick_type(WeldType::Edge);
+    assert!(!has(&mut edge, "all_around"), "nothing picked");
+    edge.pick_list().push("one edge".into());
+    for (on, closed, no_way, floating, shown) in [
+        (false, false, false, false, true),
+        (true, true, false, false, true),
+        (false, false, true, false, false),
+        (true, true, true, false, false),
+        (true, false, true, false, true),
+        (true, true, false, true, false),
+    ] {
+        (edge.all_around, edge.closed_run, edge.no_way_around, edge.floating) = (on, closed, no_way, floating);
+        assert_eq!(has(&mut edge, "all_around"), shown, "on {on}, closed {closed}, no way {no_way}, floating {floating}");
+    }
+
+    for kind in [WeldType::Stud, WeldType::Plug, WeldType::Spot] {
+        let mut state = WeldPanelState::default();
+        state.pick_type(kind);
+        assert!(!has(&mut state, "spots_grouped"), "{kind:?}: none built");
+        state.built = std::sync::Arc::from([Told::EvenRow { count: 3, pitch: 35.0 }]);
+        assert_eq!(has(&mut state, "spots_grouped"), kind != WeldType::Spot, "{kind:?}");
+    }
+
+    let mut butt = WeldPanelState::default();
+    butt.pick_type(WeldType::Butt);
+    for root in 0..3 {
+        butt.root = root;
+        assert_eq!(has(&mut butt, "root_height"), root == 1, "root {root}");
+    }
 }
 
 /// A flare groove on a sketch offers blended toes, as one on parts does.

@@ -4166,19 +4166,46 @@ fn weld_folder_items(app: &SolveApp, folder: &str) -> Vec<Item> {
 
 /// A weld symbol's menu in the Annotations folder (W87): Suppress its weld, Show/Hide the symbol,
 /// Delete the symbol (the bead stays), for every picked weld when its weld is one of them.
+/// One Symbol with Several Arrows for welds `ids` (W51), at the symbol of `id`, or Separate Symbols where they have one
+/// already. None where their symbols are not the same (one symbol is for identical welds: ISO 2553:2019 4.6.2), or for
+/// one weld without several spots.
+fn one_symbol_item(app: &SolveApp, id: u64, ids: &[u64]) -> Option<Item> {
+    let welds = &app.session.doc.welds;
+    let with = |w: &solidcraft_engine::doc::weld::WeldRecord| w.symbol_place.and_then(|place| place.with);
+    let own = welds.iter().find(|w| w.id == id)?;
+    let host = with(own).filter(|host| welds.iter().any(|w| w.id == *host)).unwrap_or(id);
+    let picked = || welds.iter().filter(|w| ids.contains(&w.id));
+    let (label, joined) = if welds.iter().any(|w| with(w) == Some(host)) && picked().all(|w| w.id == host || with(w) == Some(host)) {
+        (tr!("ui.weld.symbols_apart"), Vec::new())
+    } else {
+        let s = &own.settings;
+        let spots = s.weld_type == "spot" && !s.spots_grouped && solidcraft_engine::doc::weld_symbol_place::spot_points(s).len() > 1;
+        let others: Vec<u64> = picked().map(|w| w.id).filter(|other| *other != host).collect();
+        if (others.is_empty() && !spots) || !picked().all(|w| w.same_symbol(own)) {
+            return None;
+        }
+        (tr!("ui.weld.symbols_as_one"), if others.is_empty() { vec![id] } else { others })
+    };
+    Some(Item::action("weld.symbol.place", label, "weld").with(json!({ "id": host, "with": joined })))
+}
 pub fn weld_symbol_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let ids = welds_acted_on(app, id);
     let suppressed = ids.iter().all(|i| app.session.doc.welds.iter().any(|w| w.id == *i && w.suppressed));
     let keys: Vec<String> = ids.iter().map(|i| crate::model_weld_symbols::hide_key(*i)).collect();
     let hidden = keys.iter().all(|k| app.session.folder_hidden(k));
-    vec![
+    let mut items = vec![
         Item::action("weld.suppress", if suppressed { "Unsuppress" } else { "Suppress" }, "suppress")
             .with(json!({ "ids": ids, "suppressed": !suppressed })),
         Item::action("browser.visibility", "Show/Hide", "eye").with(json!({ "tree_folders": keys, "visible": hidden })),
         new_weld_group_item("weld_symbols", &ids),
         Item::sep(),
         Item::action("weld.symbol.delete", "Delete", "delete").with(json!({ "ids": ids })),
-    ]
+    ];
+    // (after New Group)
+    if let Some(item) = one_symbol_item(app, id, &ids) {
+        items.insert(4, item);
+    }
+    items
 }
 
 fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {

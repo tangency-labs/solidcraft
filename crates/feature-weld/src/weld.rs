@@ -497,6 +497,11 @@ pub struct WeldSettings {
     pub groove: String,
     pub penetration: String,
     pub root: String,
+    /// How high the bead of a `melt_through` root stands under the plates, mm: the least root reinforcement asked,
+    /// which the symbol then gives (ISO 2553:2019 4.5.5). None: [`crate::weld_build::ROOT_BEAD`], and no number on the
+    /// symbol. Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_height: Option<f64>,
     /// What is put in a butt weld's root before welding, one of [`ROOT_INSERTS`]: a spacer between the edges, or an
     /// insert that melts into the root bead (ISO 2553:2019 Table 3 No. 8 and 9). On the weld and its symbol only,
     /// never a body. Left out of the file when none.
@@ -655,7 +660,8 @@ pub struct WeldSettings {
     pub bead_colour: Option<[u8; 3]>,
     /// A spot weld's spots labelled once, d ○ n (e) (ISO 2553:2019 5.8), where they lie evenly
     /// spaced in a row ([`WeldSettings::spot_row`]); otherwise, and by default, one symbol per
-    /// spot. Left out of the file when off.
+    /// spot. A stud or plug weld's too, whose symbol then has their number and spacing (5.6, 5.11). Left out of the
+    /// file when off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub spots_grouped: bool,
     /// How its symbol looks in the 3D view (W79): a part left unset takes the design's default
@@ -740,6 +746,7 @@ impl Default for WeldSettings {
             groove: "v".into(),
             penetration: "full".into(),
             root: "as_welded".into(),
+            root_height: None,
             root_insert: None,
             root_insert_note: None,
             tack_mode: "pitch".into(),
@@ -948,24 +955,34 @@ impl WeldSettings {
         Some(tail)
     }
 
+    /// `tail`, this weld's symbol's, in its items, to draw them below one another
+    /// ([`Weld::draw_tail_lines`]): what its `/` separate (ISO 2553:2019 4.8). What was typed in one
+    /// box stays whole where it has a `/` of its own.
+    pub fn tail_items(&self, tail: &str) -> Vec<String> {
+        let wps = self.wps.as_deref().map(|t| format!("WPS {}", t.trim()));
+        let insert = self.root_insert_words();
+        let typed = [&self.process, &self.quality, &self.position, &self.filler, &insert, &wps, &self.tail_text];
+        let typed: Vec<&str> = typed.into_iter().flatten().map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
+        let (mut items, mut rest) = (Vec::new(), tail.trim_start());
+        while !rest.is_empty() {
+            let ends = |t: &&&str| rest.strip_prefix(**t).map(str::trim_start).is_some_and(|after| after.is_empty() || after.starts_with('/'));
+            let whole = typed.iter().filter(ends).map(|t| t.len()).max();
+            let (item, after) = rest.split_at(whole.or_else(|| rest.find('/')).unwrap_or(rest.len()));
+            if !item.trim().is_empty() {
+                items.push(item.trim().to_owned());
+            }
+            let after = after.trim_start();
+            rest = after.strip_prefix('/').unwrap_or(after).trim_start();
+        }
+        items
+    }
+
     /// A spot weld's spots as a row: their count and their spacing centre to centre, where there
     /// are two or more, one after another the same distance apart, all on one straight line (the
     /// first to the last is the spacings added up). None otherwise: they cannot be labelled once.
     pub fn spot_row(&self) -> Option<(u16, f64)> {
-        // shortcut: equal within 0.01 mm, the smallest step the panel's sizes are typed in; a row
-        // placed by clicks is seldom that even, by a pattern or a sketch it is exact
-        const EVEN_MM: f64 = 0.01;
-        let points: Vec<[f64; 3]> = self.picks.get("point")?.iter().filter_map(|p| p.point).collect();
-        let apart = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).det_powi(2) + (a[1] - b[1]).det_powi(2) + (a[2] - b[2]).det_powi(2)).sqrt();
-        let (first, last) = (*points.first()?, *points.last()?);
-        let pitch = apart(first, *points.get(1)?);
-        let n = points.len();
-        let even = points.windows(2).all(|w| matches!(w, [a, b] if (apart(*a, *b) - pitch).abs() <= EVEN_MM));
-        let straight = (apart(first, last) - pitch * (n - 1) as f64).abs() <= EVEN_MM;
-        if !(even && straight && pitch > EVEN_MM) {
-            return None;
-        }
-        Some((u16::try_from(n).ok()?, pitch))
+        // (the spots built, clicked on a sheet or at fixed points)
+        even_row(crate::weld_symbol_place::spot_points(self))
     }
 
     /// A tack weld's tail entry: `tack` and its lengths as an intermittent weld writes them, n × l
@@ -1099,12 +1116,15 @@ impl WeldSettings {
                 None
             }
         } else {
-            // the one size the symbol carries: a spot's or a stud's diameter, a seam's or an edge
-            // weld's width, a surfacing layer's thickness (a plug's hole is the model's)
+            // the one size the symbol carries: a spot's or a stud's diameter, a seam's width, an edge
+            // weld's thickness of weld metal (ISO 2553:2019 5.10; AWS A2.4:2012 13.2, Figure 46), never its
+            // width, a surfacing layer's thickness, a plug's depth of filling where it is not full
+            // (its hole is read from the parts, `Weld::with_hole`)
             let key = match self.weld_type.as_str() {
                 "spot" | "stud" => "d",
-                "seam" | "edge" => "w",
+                "seam" => "w",
                 "surfacing" => "t",
+                "plug" | "edge" => "s",
                 _ => "",
             };
             self.size.get(key).map(|value| Size::Nominal(*value))
@@ -1381,6 +1401,9 @@ impl WeldSettings {
         if self.pass_height.is_some_and(|h| !h.is_finite() || h <= 0.0 || h > MAX_DIMENSION_MM) {
             return Err("pass height must be finite, over 0 and at most 100000 mm".into());
         }
+        if self.root_height.is_some_and(|v| !dimension(v)) {
+            return Err("root height must be finite, over 0 and at most 100000 mm".into());
+        }
         if self.root_insert.as_deref().is_some_and(|insert| self.weld_type != "butt" || !ROOT_INSERTS.contains(&insert)) {
             return Err(format!("a root insert belongs to a butt weld: give {}", ROOT_INSERTS.join(" or ")));
         }
@@ -1485,6 +1508,27 @@ impl WeldSettings {
         tolerance(Family::of_weld(&self.symbol_standard, self.quality.as_deref()), joint, deviation, sizes, level)
             .map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
     }
+}
+/// `points` as a row, in any order: how many and how far apart, where there are two or more the same distance apart on
+/// one straight line.
+pub(crate) fn even_row(mut points: Vec<[f64; 3]>) -> Option<(u16, f64)> {
+    // shortcut: equal within 0.01 mm, the smallest step the panel's sizes are typed in; a row
+    // placed by clicks is seldom that even, by a pattern or a sketch it is exact
+    const EVEN_MM: f64 = 0.01;
+    let apart = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).det_powi(2) + (a[1] - b[1]).det_powi(2) + (a[2] - b[2]).det_powi(2)).sqrt();
+    // clicked in any order: read from one end of the row to the other, the first one clicked first where it is an end
+    let clicked = *points.first()?;
+    let end = points.iter().copied().max_by(|a, b| apart(*a, clicked).total_cmp(&apart(*b, clicked)))?;
+    points.sort_by(|a, b| apart(*b, end).total_cmp(&apart(*a, end)));
+    let (first, last) = (*points.first()?, *points.last()?);
+    let pitch = apart(first, *points.get(1)?);
+    let n = points.len();
+    let even = points.windows(2).all(|w| matches!(w, [a, b] if (apart(*a, *b) - pitch).abs() <= EVEN_MM));
+    let straight = (apart(first, last) - pitch * (n - 1) as f64).abs() <= EVEN_MM;
+    if !(even && straight && pitch > EVEN_MM) {
+        return None;
+    }
+    Some((u16::try_from(n).ok()?, pitch))
 }
 /// ISO 4063:2023 forms: `135`, a group `13`, a variant `131-D`, a hybrid `522+15`.
 // shortcut: a variant is 1-3 capital letters, not checked against ISO 4063:2023's own list (paywalled); narrow once it is read.
@@ -1601,6 +1645,18 @@ impl TryFrom<WrittenRecord> for WeldRecord {
     }
 }
 impl WeldRecord {
+    /// Whether `other`'s symbol says and looks the same, so that one symbol may have an arrow to each (ISO 2553:2019
+    /// 4.6.2). Read from the records alone: what the beads built make of a symbol is not known here.
+    pub fn same_symbol(&self, other: &Self) -> bool {
+        let symbol = |r: &Self| r.symbol.clone().or_else(|| r.settings.symbol().ok());
+        let (own, others) = (symbol(self), symbol(other));
+        own.is_some()
+            && own == others
+            && self.settings.symbol_standard == other.settings.symbol_standard
+            && self.settings.symbol_look == other.settings.symbol_look
+            && self.settings.root_sign() == other.settings.root_sign()
+    }
+
     /// What the table, the map and drawings show: the label, else W<number>.
     pub fn name(&self) -> String {
         self.label.clone().unwrap_or_else(|| format!("W{}", self.number))

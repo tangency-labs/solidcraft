@@ -213,6 +213,8 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) ->
     let leg = fillet_leg(s)?;
     // (the share of the size asked that each row and each side alone is laid at)
     let mut shares: Vec<f64> = Vec::new();
+    // (the picks of a joint of each run, with its own share)
+    let mut runs: Vec<(Vec<WeldPick>, f64)> = Vec::new();
     for foot in &feet {
         let mut bodies = Vec::new();
         // the corners between upright sides are the kernel's; a side alone, and the heels, are prisms
@@ -226,6 +228,7 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) ->
             // (the kernel refuses such a row on some sheets, an angle's three sides: the foot's own bead then)
             let got = wrapped(&arrow, parts, level, &row).or_else(|| super::foot::upright(&arrow, parts, &row, level))?;
             shares.push(sized::share_told(&got.notices));
+            runs.extend(row.first().and_then(|joint| run_of(joint, sized::share_told(&got.notices), parts)));
             bodies.extend(got.bodies);
             built.notices.extend(got.notices);
         }
@@ -241,6 +244,11 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) ->
             return None;
         }
         shares.push(sized::share_told(&got.notices));
+        // (the joints laid alone, where they are of several sizes; else all at the one)
+        match got.notices.iter().find_map(|n| if let WeldNotice::RunSizes { runs } = n { Some(runs) } else { None }) {
+            Some(own) => runs.extend(own.iter().cloned()),
+            None => runs.extend(apart.iter().filter_map(|joint| run_of(joint, sized::share_told(&got.notices), parts))),
+        }
         bodies.extend(got.bodies);
         built.notices.extend(got.notices);
         // (a side's end is looked for inside the smallest bead: at the leg asked, that place may lie past a sheet's edge)
@@ -253,6 +261,10 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) ->
         && !built.notices.contains(&told)
     {
         built.notices.push(told);
+    }
+    built.notices.retain(|n| !matches!(n, WeldNotice::RunSizes { .. }));
+    if sized::on_some(runs.iter().map(|(_, share)| *share), leg).is_some() {
+        built.notices.push(WeldNotice::RunSizes { runs });
     }
     // (one length for the whole weld; a course is one bead's, and they are joined)
     let length: f64 = built.notices.iter().filter_map(|n| if let WeldNotice::PathLength { length } = n { Some(*length) } else { None }).sum();

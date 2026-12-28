@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 pub use cad_geom::strip::{Strips, dome, strips};
 
+mod places_told;
 mod shared;
 pub use shared::{CornerNeighbour, preview_corners};
 
@@ -72,6 +73,23 @@ fn shape_of(settings: &WeldSettings) -> WeldSettings {
         density: None,
         ..settings.clone()
     }
+}
+
+/// `settings` as the metal they deposit: a fillet or an edge weld without its penetration (`s`), on either side.
+/// What is fused past the corner, or under the plates' ends, is the parts' own metal, not the weld's, and drawn as
+/// one with the bead it leaves the bead no edge at the corner to read its length by.
+pub(crate) fn deposited_only(settings: &WeldSettings) -> Cow<'_, WeldSettings> {
+    let mut bare = Cow::Borrowed(settings);
+    let melts = |kind: &str| matches!(kind, "fillet" | "edge");
+    if melts(&settings.weld_type) && settings.size.contains_key("s") {
+        bare.to_mut().size.remove("s");
+    }
+    if settings.other_side.as_ref().is_some_and(|o| melts(&o.weld_type) && o.size.contains_key("s"))
+        && let Some(other) = &mut bare.to_mut().other_side
+    {
+        other.size.remove("s");
+    }
+    bare
 }
 
 /// Whether `asked`, an edited weld's settings as the Weld panel sends them, are those of `saved` but
@@ -427,7 +445,7 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
         });
         Arc::new(Course { run, parts: fused_into(&built.settings, now) })
     });
-    Some(Built {
+    let mut carried = Built {
         model: now.clone(),
         settings: built.settings.clone(),
         over: built.over.clone(),
@@ -439,7 +457,10 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
         region: Some(region),
         seen: Vec::new(),
         touches: built.touches.clone(),
-    })
+        elsewhere: built.elsewhere.clone(),
+    };
+    carried.notices = carried.notices.iter().map(|told| places_told::moved(told, &m)).collect();
+    Some(carried)
 }
 
 /// The path a weld's texture runs along, for a weld whose bead is several bodies and lengths of one
@@ -1031,6 +1052,13 @@ pub fn weld_stake_size(settings: &WeldSettings, world: &ModelState) -> Option<f6
 pub fn weld_hole_shut(settings: &WeldSettings, world: &ModelState) -> bool {
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     solidcraft_doc::weld_build::hole_shut(settings, &parts)
+}
+
+/// The hole a plug weld's symbol gives on the model `world`, how wide, whether a slot and how long one is
+/// ([`solidcraft_doc::weld_build::plug_hole`]). For a thread of its own, like the preview.
+pub fn weld_plug_hole(settings: &WeldSettings, world: &ModelState) -> Option<(f64, bool, Option<f64>)> {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::plug_hole(settings, &parts)
 }
 
 /// `beads` as the view's bodies of the weld named `name`, in its colour: "W1 fillet 1".

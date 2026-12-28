@@ -1,6 +1,6 @@
 //! A weld symbol's place: the arrow along the joint and the elbow in the joint's frame, hostile
 //! placements refused and nothing saved by default; the tie on a fillet's joint, leaning into the
-//! weld's corner or across the joint for the other side, moving and turning with the parts and its
+//! corner picked whichever side is welded, moving and turning with the parts and its
 //! placement with it (T216); none for a joint no longer found; a spot at its saved point, not at
 //! the sheet its area pick names.
 
@@ -55,14 +55,14 @@ fn the_arrow_lands_along_the_joint_and_the_elbow_sits_in_the_joint_s_frame() {
     assert!(near(u, [1.0, 0.0, 0.0]) && near(s, [0.0, 0.6, 0.8]) && near(w, [0.0, -0.8, 0.6]), "{u:?} {s:?} {w:?}");
     let middle = tie.resolve(&Placement::default());
     assert_eq!((middle.arrow, middle.elbow), ([20.0, 0.0, 0.0], None));
-    let placed = tie.resolve(&Placement { offset: Some([1.0, 10.0, 0.0]), along: Some(0.25) });
+    let placed = tie.resolve(&Placement { offset: Some([1.0, 10.0, 0.0]), along: Some(0.25), with: None });
     assert!(near(placed.arrow, [10.0, 0.0, 0.0]));
     assert!(near(placed.elbow.unwrap(), [11.0, 6.0, 8.0]), "{:?}", placed.elbow);
     // A point has a frame too, and its arrow stays on it.
     let point = Tie::new([[1.0, 2.0, 3.0]; 2], [0.0, 0.0, 1.0]).unwrap();
     let [u, s, _] = point.frame();
     assert!(near(s, [0.0, 0.0, 1.0]) && u.iter().zip(s).map(|(a, b)| a * b).sum::<f64>().abs() < 1e-12);
-    assert_eq!(point.resolve(&Placement { along: Some(0.9), offset: None }).arrow, [1.0, 2.0, 3.0]);
+    assert_eq!(point.resolve(&Placement { along: Some(0.9), offset: None, with: None }).arrow, [1.0, 2.0, 3.0]);
 }
 
 /// W34: the arrow of a weld over a contact area lands on its rim, never on the hidden face: under the tee's plate
@@ -96,27 +96,28 @@ fn hostile_ties_and_placements_are_refused_and_a_default_saves_nothing() {
     let wide = Tie::new([[-1e307, 0.0, 0.0], [1e307, 0.0, 0.0]], [0.0, 1.0, 0.0]).unwrap();
     assert_eq!((wide.at(0.0), wide.at(1.0)), ([-1e307, 0.0, 0.0], [1e307, 0.0, 0.0]));
     for bad in [
-        Placement { offset: Some([f64::INFINITY, 0.0, 0.0]), along: None },
-        Placement { offset: Some([MAX_OFFSET_MM, 1.0, 0.0]), along: None },
-        Placement { offset: None, along: Some(1.5) },
-        Placement { offset: None, along: Some(f64::NAN) },
+        Placement { offset: Some([f64::INFINITY, 0.0, 0.0]), along: None, with: None },
+        Placement { offset: Some([MAX_OFFSET_MM, 1.0, 0.0]), along: None, with: None },
+        Placement { offset: None, along: Some(1.5), with: None },
+        Placement { offset: None, along: Some(f64::NAN), with: None },
     ] {
         assert!(bad.validate().is_err(), "{bad:?}");
     }
-    assert!(Placement { offset: Some([1.0, 2.0, 3.0]), along: Some(1.0) }.validate().is_ok());
+    assert!(Placement { offset: Some([1.0, 2.0, 3.0]), along: Some(1.0), with: None }.validate().is_ok());
     assert_eq!(serde_json::to_string(&Placement::default()).unwrap(), "{}");
     let back: Placement = serde_json::from_str(r#"{"along":0.5}"#).unwrap();
-    assert_eq!(back, Placement { offset: None, along: Some(0.5) });
+    assert_eq!(back, Placement { offset: None, along: Some(0.5), with: None });
     assert!(serde_json::from_str::<Placement>(r#"{"along":0.5,"spin":1}"#).is_err());
 }
 
 #[test]
 fn a_symbol_s_look_takes_the_design_s_default_where_it_sets_nothing_and_hostile_looks_are_refused() {
-    let own = Look { colour: Some([200, 30, 30]), font_size: Some(20.0), ..Default::default() };
-    let design = Look { colour: Some([0, 0, 0]), line_width: Some(2.0), font: Some(Font::Monospace), font_size: None };
+    let own = Look { colour: Some([200, 30, 30]), font_size: Some(20.0), jogged: Some(false), ..Default::default() };
+    let (font, tail_lines) = (Some(Font::Monospace), Some(true));
+    let design = Look { colour: Some([0, 0, 0]), line_width: Some(2.0), font: font.clone(), font_size: None, tail_lines, jogged: Some(true) };
     assert_eq!(
         own.clone().or(design),
-        Look { colour: Some([200, 30, 30]), line_width: Some(2.0), font: Some(Font::Monospace), font_size: Some(20.0) }
+        Look { colour: Some([200, 30, 30]), line_width: Some(2.0), font, font_size: Some(20.0), tail_lines, jogged: Some(false) }
     );
     for bad in [
         Look { font_size: Some(f64::NAN), ..Default::default() },
@@ -158,19 +159,24 @@ fn a_fillet_s_symbol_is_tied_to_its_joint_leaning_into_the_weld_s_corner() {
 }
 
 #[test]
-fn a_weld_on_the_other_side_has_its_leader_come_from_across_the_joint() {
+fn a_weld_on_the_other_side_keeps_its_leader_on_the_arrow_side_w625() {
     let (base, plate) = tee();
     let arrow = tie_of(&fillet(&base, &plate, "arrow"), &base, &plate).unwrap();
     let other = tie_of(&fillet(&base, &plate, "other"), &base, &plate).unwrap();
-    assert_eq!(other.run, arrow.run);
-    assert!(near(other.side, arrow.side.map(|v| -v)), "{:?} against {:?}", other.side, arrow.side);
+    // its bead is at x -4; the arrow points to the corner at x 4 from its own side, so that "other side" is x -4
+    assert_eq!(other, arrow);
+    // a symbol dragged 30 out of the corner, 21.213 along x and up, stays there: it went to x -17.2, 21.2 under the
+    // base's top, its leader through both parts
+    let elbow = other.resolve(&Placement { offset: Some([0.0, 30.0, 0.0]), along: None, with: None }).elbow.unwrap();
+    let out = 30.0 * std::f64::consts::FRAC_1_SQRT_2;
+    assert!(near(elbow, [4.0 + out, 0.0, out]), "{elbow:?}");
 }
 
 #[test]
 fn the_symbol_and_its_placement_move_and_turn_with_the_parts() {
     let (base, plate) = tee();
     let settings = fillet(&base, &plate, "arrow");
-    let placement = Placement { offset: Some([5.0, 30.0, -8.0]), along: Some(0.25) };
+    let placement = Placement { offset: Some([5.0, 30.0, -8.0]), along: Some(0.25), with: None };
     let before = tie_of(&settings, &base, &plate).unwrap().resolve(&placement);
     let m = affine::rotation([7.0, -3.0, 11.0], [1.0, 2.0, 3.0], 37f64.to_radians()).unwrap();
     let (base_m, plate_m) = (transform_matrix(&base, m).unwrap(), transform_matrix(&plate, m).unwrap());
@@ -214,11 +220,11 @@ fn a_groove_picked_on_its_walls_has_a_tie() {
     }
     assert!((a[2] - b[2]).abs() > 119.0, "along the plates, not a point: {a:?} {b:?}");
     assert!(near(tie.side, [0.0, 1.0, 0.0]), "out of the groove's open side: {:?}", tie.side);
-    // The other side: the same seam, the leader from across it.
+    // The other side: the same seam, and the leader still from the arrow side (W625).
     let other = WeldSettings { side: "other".into(), ..butt };
     let across = weld_tie(&other, &[("left", &left), ("right", &right)]).unwrap().unwrap();
     assert_eq!(across.run, tie.run);
-    assert!(near(across.side, [0.0, -1.0, 0.0]), "{:?}", across.side);
+    assert!(near(across.side, [0.0, 1.0, 0.0]), "{:?}", across.side);
 }
 
 /// The same groove picked with one click on the left plate's wall: the other plate is the one
@@ -525,6 +531,1180 @@ fn a_spot_s_symbol_sits_at_its_saved_point_not_at_its_sheet_pick() {
     // With no point pick, the other picks' saved place is used (a surfacing weld's area).
     assert_eq!(weld_tie(&spot(vec![("area", sheet)]), &[]).unwrap().unwrap().run, [[0.0; 3]; 2]);
     assert_eq!(weld_tie(&WeldSettings::default(), &[]).unwrap(), None);
+}
+
+/// W127: a weld all around laid in lengths writes them, n × l (e), and one with a From/To has no
+/// lengths; neither is continuous, so neither has the all-around circle (ISO 2553:2019 4.5.2 a).
+#[test]
+fn a_weld_all_around_that_is_not_continuous_has_no_circle() {
+    let told = |spans: Option<crate::weld::WeldSpans>, extent: Option<[f64; 2]>| {
+        let s = WeldSettings {
+            weld_type: "fillet".into(),
+            size: [("a".to_owned(), 3.0)].into(),
+            size_by_leg: false,
+            all_around: true,
+            spans,
+            extent,
+            ..Default::default()
+        };
+        let symbol = s.symbol().unwrap();
+        (symbol.all_round, symbol.arrow_side.and_then(|side| side.intermittent).and_then(|i| i.count))
+    };
+    assert_eq!(told(None, None), (true, None));
+    assert_eq!(told(Some(crate::weld::WeldSpans { count: 3, length_mm: 10.0, pitch_mm: 40.0 }), None), (false, Some(3)));
+    assert_eq!(told(None, Some([0.0, 20.0])), (false, None));
+}
+
+/// B29-3 to B29-7: the symbol gives what the builder told it built, not what was asked: a3 drawn at
+/// 47 % is 1.41, a1.4; a foot not welded all round has no circle; From/To 100 from 150 on a path of
+/// 200 leaves 50; five of six lengths fit; 30 + 30 + 10 is no n x l (e), but 70 in 3 lengths. A
+/// symbol set by hand stays.
+#[test]
+fn a_symbol_gives_the_size_and_the_lengths_built() {
+    use crate::symbol_drawing::Size;
+    use crate::weld::WeldSpans;
+    use crate::weld_build::WeldNotice;
+    use crate::weld_fillet::PlacedSection;
+    let fillet = |edit: &dyn Fn(&mut WeldSettings)| {
+        let mut s = WeldSettings { weld_type: "fillet".into(), size: [("a".to_owned(), 3.0)].into(), size_by_leg: false, ..Default::default() };
+        edit(&mut s);
+        s
+    };
+    let shown = |s: &WeldSettings, notices: &[WeldNotice]| s.symbol_as_built(s.symbol().ok().as_ref(), notices, 1.0).unwrap();
+    let plain = fillet(&|_| {});
+    let reduced = [WeldNotice::SizeReduced { share: 0.47 }];
+    assert_eq!(shown(&plain, &reduced).arrow_side.unwrap().size, Some(Size::Throat(1.4)));
+    assert_eq!(shown(&plain, &[]).arrow_side.unwrap().size, Some(Size::Throat(3.0)));
+    let words = plain.notices_in_words(&reduced);
+    assert!(matches!(&words[..], [w] if w.contains("a 3.00 mm") && w.contains("a 1.41 mm") && w.contains("symbol editor")), "{words:?}");
+    let mut by_hand = plain.symbol().unwrap();
+    by_hand.arrow_side.as_mut().unwrap().size = Some(Size::Throat(2.0));
+    assert_eq!(plain.symbol_as_built(Some(&by_hand), &reduced, 1.0), Some(by_hand.clone()));
+
+    let around = fillet(&|s| s.all_around = true);
+    assert!(shown(&around, &[]).all_round);
+    assert!(!shown(&around, &[WeldNotice::AroundNotBuilt { why: String::new() }]).all_round);
+
+    let part = fillet(&|s| s.extent = Some([150.0, 100.0]));
+    assert_eq!(shown(&part, &[]).arrow_side.unwrap().length_mm, Some(100.0));
+    assert_eq!(shown(&part, &[WeldNotice::ExtentPastEnd { length: 200.0 }]).arrow_side.unwrap().length_mm, Some(50.0));
+    let whole = fillet(&|s| s.extent = Some([0.0, 200.0]));
+    assert_eq!(shown(&whole, &[WeldNotice::PathLength { length: 200.0 }]).arrow_side.unwrap().length_mm, None, "all of the joint");
+
+    let row = |along: &[[f64; 2]]| WeldNotice::Sections {
+        run: [[0.0; 3], [200.0, 0.0, 0.0]],
+        sections: (1..)
+            .zip(along)
+            .map(|(number, &along)| PlacedSection { number, ends: along.map(|x| [x, 0.0, 0.0]), skip: false, other_side: false, along })
+            .collect(),
+    };
+    let six = fillet(&|s| s.spans = Some(WeldSpans { count: 6, length_mm: 30.0, pitch_mm: 40.0 }));
+    let side = shown(&six, &[row(&[[0.0, 30.0], [40.0, 70.0], [80.0, 110.0], [120.0, 150.0], [160.0, 190.0]])]).arrow_side.unwrap();
+    assert_eq!((side.length_mm, side.intermittent.unwrap().count, side.intermittent.unwrap().pitch_mm), (Some(30.0), Some(5), 40.0));
+    let uneven = shown(&six, &[row(&[[0.0, 30.0], [80.0, 110.0], [120.0, 130.0]])]);
+    let side = uneven.arrow_side.unwrap();
+    assert_eq!((side.length_mm, side.intermittent), (Some(70.0), None));
+    assert_eq!(uneven.tail.as_deref(), Some("in 3 lengths"));
+    // W478: continuous in front, 3 of 30 at 40 behind. Laid so, then 30 + 10 of them, then one of them.
+    let behind = |along: &[[f64; 2]]| match row(along) {
+        WeldNotice::Sections { run, sections } => {
+            WeldNotice::Sections { run, sections: sections.into_iter().map(|l| PlacedSection { other_side: true, ..l }).collect() }
+        }
+        notice => notice,
+    };
+    let own = fillet(&|s| {
+        s.both_sides = true;
+        let spans = Some(Some(WeldSpans { count: 3, length_mm: 30.0, pitch_mm: 40.0 }));
+        s.other_side = Some(crate::weld::WeldOtherSide { spans, ..crate::weld::WeldOtherSide::of(s) });
+    });
+    for (along, length, count, tail) in [
+        (&[[0.0, 30.0], [40.0, 70.0], [80.0, 110.0]][..], 30.0, Some(3), None),
+        (&[[0.0, 30.0], [40.0, 50.0]][..], 40.0, None, Some("other side in 2 lengths")),
+        (&[[0.0, 30.0]][..], 30.0, None, None),
+    ] {
+        let symbol = shown(&own, &[behind(along)]);
+        let (front, back) = (symbol.arrow_side.unwrap(), symbol.other_side.unwrap());
+        assert_eq!((front.length_mm, front.intermittent), (None, None), "{along:?}");
+        assert_eq!((back.length_mm, back.intermittent.and_then(|row| row.count)), (Some(length), count), "{along:?}");
+        assert_eq!(symbol.tail.as_deref(), tail, "{along:?}");
+    }
+    assert_eq!(shown(&own, &[WeldNotice::SpansNotShown]).other_side.unwrap().length_mm, None, "built whole");
+    let one = fillet(&|s| s.spans = Some(WeldSpans { count: 1, length_mm: 50.0, pitch_mm: 60.0 }));
+    assert_eq!(shown(&one, &[]).arrow_side.unwrap().length_mm, Some(50.0));
+}
+
+/// W533: each sign gives its own side's built size, and so do the settings the weld list reads. a5 at half of it is
+/// 2.5, at four fifths 4; a weld of its own behind, z6 with its legs held to 3, is z3. A staggered weld's
+/// signs give its lengths too (w530).
+#[test]
+fn each_sign_gives_its_own_side_s_built_size_w533() {
+    use crate::symbol_drawing::Size;
+    use crate::weld::{WeldOtherSide, WeldSpans};
+    use crate::weld_build::WeldNotice;
+    let both = WeldSettings {
+        weld_type: "fillet".into(),
+        size: [("a".to_owned(), 5.0)].into(),
+        size_by_leg: false,
+        both_sides: true,
+        ..Default::default()
+    };
+    let smaller = |share: f64| vec![WeldNotice::SizeReduced { share }];
+    let told = |arrow: Vec<WeldNotice>, other: Vec<WeldNotice>| {
+        let mut all: Vec<WeldNotice> = arrow.iter().chain(&other).cloned().collect();
+        all.push(WeldNotice::SideSizes { arrow, other });
+        all
+    };
+    let signs = |s: &WeldSettings, notices: &[WeldNotice]| {
+        let symbol = s.symbol_as_built(s.symbol().ok().as_ref(), notices, 1.0).unwrap();
+        [symbol.arrow_side, symbol.other_side].map(|side| side.unwrap().size.unwrap())
+    };
+    let throats = |a: f64, b: f64| [Size::Throat(a), Size::Throat(b)];
+    assert_eq!(signs(&both, &told(Vec::new(), smaller(0.5))), throats(5.0, 2.5));
+    assert_eq!(signs(&both, &told(smaller(0.5), Vec::new())), throats(2.5, 5.0));
+    assert_eq!(signs(&both, &told(smaller(0.8), smaller(0.5))), throats(4.0, 2.5));
+    assert_eq!(signs(&both, &told(smaller(0.5), smaller(0.5))), throats(2.5, 2.5));
+    // one joint smaller behind, another on both sides: the smallest of each side
+    let two = [told(Vec::new(), smaller(0.5)), told(smaller(0.8), smaller(0.8))].concat();
+    assert_eq!(signs(&both, &two), throats(4.0, 2.5));
+    let listed = both.as_built(&told(Vec::new(), smaller(0.5)), 1.0);
+    assert_eq!((listed.size["a"], listed.other_side.unwrap().size["a"], both.size["a"]), (5.0, 2.5, 5.0));
+
+    let row = WeldSettings { staggered: true, spans: Some(WeldSpans { count: 3, length_mm: 30.0, pitch_mm: 80.0 }), ..both.clone() };
+    let symbol = row.symbol_as_built(None, &told(Vec::new(), smaller(0.5)), 1.0).unwrap();
+    let back = symbol.other_side.unwrap();
+    assert_eq!((back.size, back.length_mm, symbol.arrow_side.unwrap().length_mm), (Some(Size::Throat(2.5)), Some(30.0), Some(30.0)));
+
+    let behind = WeldOtherSide { size_by_leg: true, size: [("z".to_owned(), 6.0)].into(), ..WeldOtherSide::of(&both) };
+    let own = WeldSettings { other_side: Some(behind), ..both };
+    let held = || vec![WeldNotice::LegCapped { part: "web".into(), rising: false, asked: 6.0, legs: 3.0 }];
+    assert_eq!(signs(&own, &told(Vec::new(), held())), [Size::Throat(5.0), Size::Leg(3.0)]);
+    assert_eq!(signs(&own, &told(smaller(0.5), held())), [Size::Throat(2.5), Size::Leg(3.0)]);
+    let words = own.notices_in_words(&told(Vec::new(), held()));
+    let [one] = &words[..] else { panic!("told once: {words:?}") };
+    assert!(one.starts_with("On the other side: ") && one.contains("Size asked: z 6.00 mm; drawn: z 3.00 mm."), "{one}");
+}
+
+/// A penetration cut to fit is in the symbol as built (AlexanderMech, 22 Dec): a5 s25 between plates of 12 is
+/// built 17.9 deep, s17.9 a5; where none fits, a5 alone; on the other side's own weld its sign alone. The
+/// notice names both, once for two sides, and where the symbol is changed; the settings keep the 25.
+#[test]
+fn a_symbol_gives_the_penetration_built_w490() {
+    use crate::symbol_drawing::Size;
+    use crate::weld::WeldOtherSide;
+    use crate::weld_build::WeldNotice;
+    let size = |s: f64| -> std::collections::BTreeMap<String, f64> { [("a".to_owned(), 5.0), ("s".to_owned(), s)].into() };
+    let deep = WeldSettings { weld_type: "fillet".into(), size: size(25.0), size_by_leg: false, ..Default::default() };
+    let held = |built| vec![WeldNotice::PenetrationHeld { asked: 25.0, built, part: "web".into() }; 2];
+    let signs = |s: &WeldSettings, notices: &[WeldNotice]| {
+        let symbol = s.symbol_as_built(s.symbol().ok().as_ref(), notices, 1.0).unwrap();
+        [symbol.arrow_side, symbol.other_side].map(|side| side.and_then(|side| side.size))
+    };
+    let total = |total_mm: f64| Some(Size::DeepPenetrationThroat { total_mm, nominal_mm: 5.0 });
+    assert_eq!(signs(&deep, &[]), [total(25.0), None]);
+    assert_eq!(signs(&deep, &held(Some(17.9))), [total(17.9), None]);
+    assert_eq!(signs(&deep, &held(None)), [Some(Size::Throat(5.0)), None]);
+    let other = WeldOtherSide::of(&deep);
+    let own = WeldSettings { size: size(8.0), both_sides: true, other_side: Some(other), ..deep.clone() };
+    assert_eq!(signs(&own, &held(Some(17.9))), [total(8.0), total(17.9)]);
+    let told = deep.notices_in_words(&held(Some(17.9)));
+    assert!(matches!(&told[..], [one] if ["25.00 mm", "17.90 mm", "symbol editor"].iter().all(|word| one.contains(word))), "{told:?}");
+    assert_eq!(deep.size["s"], 25.0);
+}
+
+/// W51: a backing run is welded before the groove unless the weld says after; ISO's sign is the same
+/// (ISO 2553:2019 Table 3 No. 5 a and b), so its tail names a back run; AWS's lines tell the order.
+#[test]
+fn a_back_run_after_the_groove_is_named_in_iso_s_tail_w51() {
+    let tail = |after: bool, root: &str, standard: &str| {
+        let s = WeldSettings {
+            weld_type: "butt".into(),
+            size: [("h".to_owned(), 1.0)].into(),
+            root: root.into(),
+            symbol_standard: standard.into(),
+            process: Some("135".into()),
+            back_run_after: after,
+            ..Default::default()
+        };
+        s.symbol().unwrap().tail.unwrap()
+    };
+    // (JIS Z 3021:2016 Table A.3A names either)
+    assert_eq!(tail(false, "backing_run", "jis_z_3021_2016"), "135/backing run");
+    assert_eq!(tail(true, "backing_run", "jis_z_3021_2016"), "135/back run");
+    assert_eq!(tail(false, "backing_run", "iso2553_2019_a"), "135");
+    assert_eq!(tail(true, "backing_run", "iso2553_2019_a"), "135/back run");
+    assert_eq!(tail(true, "backing_run", "aws_a2_4_2020"), "135");
+    assert_eq!(tail(true, "as_welded", "iso2553_2019_a"), "135", "no run to name");
+    // saved only when it is after
+    assert!(serde_json::to_value(WeldSettings::default()).unwrap().get("back_run_after").is_none());
+}
+
+/// W51: what the view and the panel draw of a V with its back run, in every standard: the convention is the weld's
+/// own ([`WeldSettings::convention`]), and what a standard writes itself comes between `shown` and the drawing (GOST's
+/// text, which leaves the run to the weld's code). AWS alone takes two lines. By its name alone GB/T has no
+/// letter for a strip and so no sign, and an unknown standard has no symbol.
+#[test]
+fn every_standard_draws_a_groove_and_its_back_run_from_the_weld_w51() {
+    use crate::symbol_drawing::{Convention, Result, Style, draw_operations};
+    let drawn = |standard: &str, root: &str, by_name: bool| {
+        let s = WeldSettings {
+            weld_type: "butt".into(),
+            groove: "v".into(),
+            size: [("h".to_owned(), 1.0)].into(),
+            root: root.into(),
+            symbol_standard: standard.into(),
+            process: Some("135".into()),
+            joint_standard: Some("5264-80".into()),
+            weld_code: Some("С17".into()),
+            back_run_after: true,
+            ..Default::default()
+        };
+        let convention = if by_name { Convention::named(standard)? } else { s.convention()? };
+        let note = s.written(s.symbol()?.shown(convention, 1.0), &[], 1.0)?;
+        let lines = note.operations(convention, s.back_run_after);
+        let measure = |text: &str, height: f64| text.chars().count() as f64 * height * 0.6;
+        let away = cad_values::Vec2::new(1.0, 1.0);
+        let d = draw_operations(&lines, convention, Style::default(), &[], away, |v| Ok((v.to_string(), v)), measure)?;
+        // (the place kept for a finishing letter is empty)
+        let said: Vec<String> = d.text.into_iter().map(|t| t.text).filter(|text| !text.is_empty()).collect();
+        Result::Ok((lines.len(), said.join(" | ")))
+    };
+    let all = [
+        ("iso2553_2019_a", 1, "135/back run"),
+        ("iso2553_2019_b", 1, "135/back run"),
+        ("aws_a2_4_2020", 2, "135"),
+        ("jis_z_3021_2016", 1, "135/back run"),
+        ("gb_t_324_2008", 1, "135/back run"),
+        ("gost_2_312_72", 1, "ГОСТ 5264-80-С17"),
+    ];
+    assert_eq!(all.map(|(name, ..)| name), crate::symbol_standard::NAMES, "one for each standard");
+    for (name, lines, said) in all {
+        assert_eq!(drawn(name, "backing_run", false), Ok((lines, said.to_owned())), "{name}");
+    }
+    assert_eq!(drawn("gb_t_324_2008", "backing_permanent", false), Ok((1, "M | 135".to_owned())));
+    assert!(drawn("gb_t_324_2008", "backing_permanent", true).is_err());
+    assert!(drawn("gb_t_324_2030", "backing_run", false).is_err());
+}
+
+/// W51: a T's bevel with a fillet a 5 over it says both on its one side; AWS writes the fillet's leg,
+/// 5√2 = 7.07, 7.1 to a tenth (A2.4:2012 Annex F5). A symbol saved without the fillet is no other
+/// symbol set by hand, so the weld's own shows.
+#[test]
+fn a_groove_with_an_added_fillet_says_both_w51() {
+    use crate::symbol_drawing::{Convention, Kind, Size};
+    let mut s = WeldSettings {
+        weld_type: "butt".into(),
+        groove: "bevel".into(),
+        size: [("a".to_owned(), 5.0)].into(),
+        add_fillet: true,
+        ..Default::default()
+    };
+    let side = s.symbol().unwrap().arrow_side.unwrap();
+    assert_eq!((side.kind, side.size, side.fillet), (Kind::SingleBevelButt, None, Some(Size::Throat(5.0))));
+    assert_eq!(s.symbol().unwrap().shown(Convention::AwsA2_4_2020, 1.0).arrow_side.unwrap().fillet, Some(Size::Leg(7.1)));
+    // welded on both sides, each has its fillet (w876b); its sign says it, not the tail too (w876e)
+    let both = WeldSettings { both_sides: true, ..s.clone() }.symbol().unwrap();
+    for one in [&both.arrow_side, &both.other_side] {
+        assert_eq!(one.as_ref().unwrap().fillet, Some(Size::Throat(5.0)));
+    }
+    assert!([&both.tail, &s.symbol().unwrap().tail].into_iter().flatten().all(|tail| !tail.contains("fillet")));
+    let mut before = s.symbol().unwrap();
+    before.arrow_side.as_mut().unwrap().fillet = None;
+    assert_eq!(s.symbol_as_built(Some(&before), &[], 1.0), s.symbol().ok());
+    s.add_fillet = false;
+    assert_eq!(s.symbol().unwrap(), before);
+}
+
+/// B29-9, B29-10: AWS A2.4:2012 writes a fillet's leg, the throat times √2 (Annex F5: a5 is 7.07, 7.1
+/// to a tenth), and its lengths as length-pitch with no count (8.4.2). In an inch design the
+/// numbers are inches: 5.08 mm is 0.2; an angle stays degrees; a tack's lengths are its tail's words.
+#[test]
+fn a_symbol_is_written_as_its_standard_and_in_the_design_s_unit() {
+    use crate::symbol_drawing::{Convention, Size};
+    let s = WeldSettings {
+        weld_type: "fillet".into(),
+        size: [("a".to_owned(), 5.0)].into(),
+        size_by_leg: false,
+        spans: Some(crate::weld::WeldSpans { count: 5, length_mm: 30.0, pitch_mm: 40.0 }),
+        ..Default::default()
+    };
+    let side = s.symbol().unwrap().shown(Convention::AwsA2_4_2020, 1.0).arrow_side.unwrap();
+    let row = side.intermittent.unwrap();
+    assert_eq!((side.size, side.length_mm, row.count, row.pitch_mm), (Some(Size::Leg(7.1)), Some(30.0), None, 40.0));
+    let iso = s.symbol().unwrap();
+    assert_eq!(iso.shown(Convention::Iso2553_2019B, 1.0), iso, "ISO writes the throat and the count");
+
+    let leg = WeldSettings { size: [("z".to_owned(), 5.08)].into(), size_by_leg: true, spans: None, ..s };
+    let inch = leg.symbol().unwrap().shown(Convention::Iso2553_2019B, 25.4).arrow_side.unwrap();
+    assert!(matches!(inch.size, Some(Size::Leg(z)) if (z - 0.2).abs() < 1e-12), "{:?}", inch.size);
+    let mut groove = WeldSettings { weld_type: "butt".into(), groove: "v".into(), size: Default::default(), ..Default::default() }.symbol().unwrap();
+    groove.mark_groove(Some(2.54), [Some(60.0), None]);
+    let side = groove.shown(Convention::Iso2553_2019B, 25.4).arrow_side.unwrap();
+    assert!((side.gap_mm.unwrap() - 0.1).abs() < 1e-12 && side.angle_deg == Some(60.0), "{side:?}");
+
+    let tack = WeldSettings {
+        weld_type: "tack".into(),
+        tack_mode: "pitch".into(),
+        size: [("l".to_owned(), 12.7), ("e".to_owned(), 38.1)].into(),
+        ..Default::default()
+    };
+    let saved = tack.symbol().unwrap();
+    assert!(saved.tail.as_deref().is_some_and(|t| t.ends_with("tack 12.7 (25.4)")), "saved in mm: {:?}", saved.tail);
+    let drawn = tack.symbol_as_built(Some(&saved), &[], 25.4).unwrap();
+    assert!(drawn.tail.as_deref().is_some_and(|t| t.ends_with("tack 0.5 (1)")), "{:?}", drawn.tail);
+}
+
+/// What the symbol of a weld of `settings` (as a design file has them) says as it is drawn in `standard` in a design whose
+/// length unit is `unit` mm: each side's sign with its lettering left, right, inside and outside of it, then ISO
+/// system A's dashed line, the circle, the flag and the tail.
+fn said(settings: &str, standard: &str, unit: f64) -> std::result::Result<String, String> {
+    use crate::symbol_drawing::{Invalid, Side, Style, TextRole};
+    use solidcraft_geom::paper::Item;
+    let mut s: WeldSettings = serde_json::from_str(settings).map_err(|e| e.to_string())?;
+    s.symbol_standard = standard.into();
+    s.validate()?;
+    let own = s.symbol_in_view(None, &[], || [None; 2], unit).ok_or("no symbol")?;
+    let symbol = s.symbol_set_by_hand(own);
+    let number = |v: f64| {
+        let v = (v * 1000.0).round() / 1000.0;
+        Ok::<_, Invalid>((v.to_string(), v))
+    };
+    let wide = |text: &str, high: f64| text.chars().count() as f64 * high * 0.6;
+    let c = s.convention().map_err(|e| e.to_string())?;
+    let drawn = symbol.shown(c, unit).draw(c, Style::default(), number, wide).map_err(|e| e.to_string())?;
+    let mut out: Vec<String> = Vec::new();
+    for (name, side, sign) in [("arrow", Side::Arrow, &symbol.arrow_side), ("other", Side::Other, &symbol.other_side)] {
+        let Some(sign) = sign else { continue };
+        let mut words = vec![name.to_owned(), sign.kind.name().to_owned()];
+        for role in [TextRole::Size(side), TextRole::Length(side), TextRole::Gap(side), TextRole::Angle(side)] {
+            words.extend(drawn.text.iter().filter(|t| t.role == role).map(|t| t.text.clone()));
+        }
+        out.push(words.join(" "));
+    }
+    if drawn.items.iter().any(|item| matches!(item, Item::Stroke { pattern: Some(_), .. })) {
+        out.push("dashed".into());
+    }
+    if symbol.all_round {
+        out.push("all around".into());
+    }
+    if symbol.field {
+        out.push("field".into());
+    }
+    out.extend(drawn.text.iter().filter(|t| t.role == TextRole::Tail).map(|t| format!("tail {}", t.text)));
+    Ok(out.join("; "))
+}
+
+/// Where [`said`] says something else than wanted: `iso` and `aws` are the signs in the two, `dashed` whether ISO system A
+/// has its dashed line, `rest` what follows in all three (circle, flag, tail).
+fn wrongly_said(settings: &str, iso: &str, aws: &str, dashed: bool, rest: &str, unit: f64) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (standard, signs, dashed) in [("iso2553_2019_a", iso, dashed), ("iso2553_2019_b", iso, false), ("aws_a2_4_2020", aws, false)] {
+        let parts = [signs, if dashed { "dashed" } else { "" }, rest];
+        let want = parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("; ");
+        let got = said(settings, standard, unit).unwrap_or_else(|why| format!("refused: {why}"));
+        if got != want {
+            wrong.push(format!("{standard} {settings}\n    says  {got}\n    wants {want}"));
+        }
+    }
+    wrong
+}
+
+/// W575: every weld type with its options, one row each in ISO 2553:2019 system A, system B and AWS A2.4:2012.
+/// Left of the sign: a fillet's a or z with its letter, s before a (5.5), AWS the bare leg (8.2.1; a throat times √2,
+/// Annex F5, to a tenth); every other size with no letter (5.2, 5.8 to 5.12). Right of it: a length, or n × l (e) with
+/// e the clear space (5.3.2), AWS l-p with p centre to centre (8.4.2, 12.4.2, 13.7.2). Spots and overlay have no lengths
+/// (5.8, f089). The dashed line is left out where both sides are alike and at spots and seams between the
+/// sheets (4.7.1A); a tail alone has none.
+#[test]
+fn every_weld_type_says_its_numbers_in_iso_a_b_and_aws_w575() {
+    let rows: &[(&str, &str, &str, bool, &str)] = &[
+        // fillets: 5 √2 = 7.07, 3 √2 = 4.24, 4 √2 = 5.66; z6 with penetration has the throat 6 / √2 = 4.243, written
+        // to a tenth as every size worked out (W554)
+        (r#"{"size":{"a":5}}"#, "arrow fillet a5", "arrow fillet 7.1", true, ""),
+        (r#"{"size":{"z":6},"size_by_leg":true}"#, "arrow fillet z6", "arrow fillet 6", true, ""),
+        (r#"{"size":{"a":5,"s":8}}"#, "arrow fillet s8 a5", "arrow fillet 7.1", true, ""),
+        (r#"{"size":{"z":6,"s":8},"size_by_leg":true}"#, "arrow fillet s8 a4.2", "arrow fillet 6", true, ""),
+        (r#"{"side":"other"}"#, "other fillet a3", "other fillet 4.2", true, ""),
+        (r#"{"spans":{"count":5,"length_mm":30,"pitch_mm":40}}"#, "arrow fillet a3 5×30 (10)", "arrow fillet 4.2 30-40", true, ""),
+        (r#"{"spans":{"count":1,"length_mm":25,"pitch_mm":50}}"#, "arrow fillet a3 25", "arrow fillet 4.2 25", true, ""),
+        (r#"{"extent":[10,60]}"#, "arrow fillet a3 60", "arrow fillet 4.2 60", true, ""),
+        (r#"{"size":{"a":4},"both_sides":true}"#, "arrow fillet a4; other fillet a4", "arrow fillet 5.7; other fillet 5.7", false, ""),
+        (
+            r#"{"both_sides":true,"spans":{"count":3,"length_mm":20,"pitch_mm":50}}"#,
+            "arrow fillet a3 3×20 (30); other fillet a3 3×20 (30)",
+            "arrow fillet 4.2 20-50; other fillet 4.2 20-50",
+            false,
+            "",
+        ),
+        (
+            r#"{"size":{"a":4},"both_sides":true,"other_side":{"weld_type":"fillet","size":{"z":7},"size_by_leg":true}}"#,
+            "arrow fillet a4; other fillet z7",
+            "arrow fillet 5.7; other fillet 7",
+            true,
+            "",
+        ),
+        (r#"{"all_around":true,"field_weld":true}"#, "arrow fillet a3", "arrow fillet 4.2", true, "all around; field"),
+        (
+            r#"{"process":"135","quality":"ISO 5817-C","position":"PB","filler":"G 3Si1","wps":"12","tail_text":"grind"}"#,
+            "arrow fillet a3",
+            "arrow fillet 4.2",
+            true,
+            "tail 135/ISO 5817-C/PB/G 3Si1/WPS 12/grind",
+        ),
+        // grooves: the penetration bare in ISO (5.4.1), in brackets in AWS (7.2); each side its own (5.4.2)
+        (
+            r#"{"weld_type":"butt","size":{"h":1},"spans":{"count":3,"length_mm":50,"pitch_mm":80}}"#,
+            "arrow single-V butt 3×50 (30)",
+            "arrow single-V butt 50-80",
+            true,
+            "",
+        ),
+        (
+            r#"{"weld_type":"butt","size":{"h":1},"root":"backing_run"}"#,
+            "arrow single-V butt; other backing run",
+            "arrow single-V butt; other backing run",
+            true,
+            "",
+        ),
+        (
+            r#"{"weld_type":"butt","size":{"h":1},"root":"backing_run","side":"other"}"#,
+            "arrow backing run; other single-V butt",
+            "arrow backing run; other single-V butt",
+            true,
+            "",
+        ),
+        (
+            r#"{"weld_type":"butt","size":{"h":1},"root":"backing_permanent"}"#,
+            "arrow single-V butt; other backing strip",
+            "arrow single-V butt; other backing strip",
+            true,
+            "",
+        ),
+        (
+            r#"{"weld_type":"butt","penetration":"partial","size":{"h":1,"s":6},"both_sides":true,
+                "other_side":{"weld_type":"butt","penetration":"partial","size":{"h":1,"s":3}}}"#,
+            "arrow single-V butt 6; other single-V butt 3",
+            "arrow single-V butt (6); other single-V butt (3)",
+            true,
+            "",
+        ),
+        (
+            r#"{"weld_type":"butt","groove":"bevel","size":{"h":1},"both_sides":true,"other_side":{"weld_type":"fillet","size":{"a":4}}}"#,
+            "arrow single-bevel butt; other fillet a4",
+            "arrow single-bevel butt; other fillet 5.7",
+            true,
+            "",
+        ),
+        // on a sketch: the root gap inside the sign, on one side alone (6.2), the included angle outside it on
+        // both (6.3); a U's flanks of 10 degrees open 20 (ISO 9692-1:2004)
+        (
+            r#"{"weld_type":"butt","size":{"t":10},"root_gap":2.5,"angle":60,"path":{"sketch":1,"curves":["c1"]}}"#,
+            "arrow single-V butt 2.5 60°",
+            "arrow single-V butt 2.5 60°",
+            true,
+            "",
+        ),
+        (
+            r#"{"weld_type":"butt","groove":"x","size":{"t":20},"root_gap":2.5,"angle":60,"path":{"sketch":1,"curves":["c1"]}}"#,
+            "arrow single-V butt 2.5 60°; other single-V butt 60°",
+            "arrow single-V butt 2.5 60°; other single-V butt 60°",
+            false,
+            "",
+        ),
+        (
+            r#"{"weld_type":"butt","groove":"u","size":{"t":20},"root_gap":2,"angle":10,"path":{"sketch":1,"curves":["c1"]}}"#,
+            "arrow single-U butt 2 20°",
+            "arrow single-U butt 2 20°",
+            true,
+            "",
+        ),
+        // an edge weld's thickness of weld metal, never its width (5.10; AWS 13.2)
+        (r#"{"weld_type":"edge","size":{"w":4}}"#, "arrow edge", "arrow edge", true, ""),
+        (r#"{"weld_type":"edge","size":{"w":4,"s":2}}"#, "arrow edge 2", "arrow edge 2", true, ""),
+        (r#"{"weld_type":"edge","size":{}}"#, "arrow edge", "arrow edge", true, ""),
+        (
+            r#"{"weld_type":"edge","size":{"w":4,"s":2},"spans":{"count":4,"length_mm":20,"pitch_mm":40}}"#,
+            "arrow edge 2 4×20 (20)",
+            "arrow edge 2 20-40",
+            true,
+            "",
+        ),
+        // a plug's depth of filling (5.6, 5.7; none: filled), slots in a row n × l (e) (Table 6 No. 4.3)
+        (r#"{"weld_type":"plug","size":{}}"#, "arrow plug", "arrow plug", true, ""),
+        (r#"{"weld_type":"plug","penetration":"partial","size":{"s":5}}"#, "arrow plug 5", "arrow plug 5", true, ""),
+        (r#"{"weld_type":"plug","size":{},"spans":{"count":3,"length_mm":20,"pitch_mm":50}}"#, "arrow plug 3×20 (30)", "arrow plug 20-50 (3)", true, ""),
+        (r#"{"weld_type":"spot","size":{"d":5}}"#, "arrow resistance spot 5", "arrow resistance spot 5", false, ""),
+        (r#"{"weld_type":"spot","size":{"d":5},"process":"21"}"#, "arrow resistance spot 5", "arrow resistance spot 5", false, "tail 21"),
+        (r#"{"weld_type":"spot","size":{"d":5},"process":"52"}"#, "arrow spot 5", "arrow spot 5", true, "tail 52"),
+        (r#"{"weld_type":"spot","size":{"d":5},"side":"other","process":"52"}"#, "other spot 5", "other spot 5", true, "tail 52"),
+        // a row labelled once is n (e), e centre to centre (5.8); in AWS the pitch, and the number in brackets (11.3, 11.4.1)
+        (
+            r#"{"weld_type":"spot","size":{"d":5},"spots_grouped":true,"picks":{"point":[{"point":[0,0,0]},{"point":[25,0,0]},
+                {"point":[50,0,0]},{"point":[75,0,0]},{"point":[100,0,0]}]}}"#,
+            "arrow resistance spot 5 5 (25)",
+            "arrow resistance spot 5 25 (5)",
+            false,
+            "",
+        ),
+        (r#"{"weld_type":"seam","size":{"w":4}}"#, "arrow resistance seam 4", "arrow resistance seam 4", false, ""),
+        (r#"{"weld_type":"seam","size":{"w":4},"process":"15"}"#, "arrow seam 4", "arrow seam 4", true, "tail 15"),
+        (
+            r#"{"weld_type":"seam","size":{"w":4},"spans":{"count":3,"length_mm":40,"pitch_mm":100}}"#,
+            "arrow resistance seam 4 3×40 (60)",
+            "arrow resistance seam 4 40-100 (3)",
+            false,
+            "",
+        ),
+        (r#"{"weld_type":"seam","size":{"w":4},"extent":[0,30]}"#, "arrow resistance seam 4 30", "arrow resistance seam 4 30", false, ""),
+        (r#"{"weld_type":"stud","size":{"d":8}}"#, "arrow stud 8", "arrow stud 8", true, ""),
+        (r#"{"weld_type":"surfacing","size":{"t":3}}"#, "arrow surfacing 3", "arrow surfacing 3", true, ""),
+        (
+            r#"{"weld_type":"surfacing","size":{"t":3},"spans":{"count":3,"length_mm":40,"pitch_mm":100}}"#,
+            "arrow surfacing 3",
+            "arrow surfacing 3",
+            true,
+            "",
+        ),
+        // tacks: no sign (4.2), their lengths in the tail
+        (r#"{"weld_type":"tack","size":{"l":5,"e":40}}"#, "", "", false, "tail tack 5 (35)"),
+        (r#"{"weld_type":"tack","tack_mode":"count","size":{"l":5,"n":4},"process":"141"}"#, "", "", false, "tail 141/tack 4×5"),
+        (
+            r#"{"weld_type":"tack","tack_mode":"points","size":{"l":5},"picks":{"point":[{"point":[0,0,0]},{"point":[9,0,0]}]}}"#,
+            "",
+            "",
+            false,
+            "tail tack 2×5",
+        ),
+    ];
+    let wrong: Vec<String> =
+        rows.iter().flat_map(|(settings, iso, aws, dashed, rest)| wrongly_said(settings, iso, aws, *dashed, rest, 1.0)).collect();
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), rows.len() * 3, wrong.join("\n"));
+}
+
+/// W575: every groove from one side, from both (its sign on each, ISO 2553:2019 Table 2, and no dashed line) and 4 deep.
+#[test]
+fn every_groove_has_its_sign_on_the_sides_welded_w575() {
+    let signs = [
+        ("square", "square butt"),
+        ("v", "single-V butt"),
+        ("bevel", "single-bevel butt"),
+        ("u", "single-U butt"),
+        ("j", "single-J butt"),
+        ("y", "single-V butt with broad root face"),
+        ("hy", "single-bevel butt with broad root face"),
+        ("x", "single-V butt"),
+        ("k", "single-bevel butt"),
+        ("uu", "single-U butt"),
+        ("jj", "single-J butt"),
+        ("flare_bevel", "flare-bevel butt"),
+        ("flare_v", "flare-V butt"),
+    ];
+    assert_eq!(signs.map(|(groove, _)| groove), *crate::weld::ALL_GROOVES, "every groove there is");
+    let mut wrong = Vec::new();
+    for (groove, sign) in signs {
+        let of = |more: &str| format!(r#"{{"weld_type":"butt","groove":"{groove}",{more}}}"#);
+        let (one, both) = (format!("arrow {sign}"), format!("arrow {sign}; other {sign}"));
+        wrong.extend(wrongly_said(&of(r#""size":{"h":1}"#), &one, &one, true, "", 1.0));
+        wrong.extend(wrongly_said(&of(r#""size":{"h":1},"both_sides":true"#), &both, &both, false, "", 1.0));
+        let deep = of(r#""size":{"h":1,"s":4},"penetration":"partial""#);
+        wrong.extend(wrongly_said(&deep, &format!("arrow {sign} 4"), &format!("arrow {sign} (4)"), true, "", 1.0));
+    }
+    assert!(wrong.is_empty(), "{} of 117:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// W575: the same in an inch design, each number the millimetres over 25.4: a 5.08 is 0.2, its AWS leg 0.2828, 0.283 to a
+/// thousandth; an angle stays degrees.
+#[test]
+fn every_weld_type_says_its_numbers_in_inches_w575() {
+    let rows: &[(&str, &str, &str, bool, &str)] = &[
+        (r#"{"size":{"a":5.08}}"#, "arrow fillet a0.2", "arrow fillet 0.283", true, ""),
+        (
+            r#"{"size":{"z":6.35},"size_by_leg":true,"spans":{"count":2,"length_mm":25.4,"pitch_mm":76.2}}"#,
+            "arrow fillet z0.25 2×1 (2)",
+            "arrow fillet 0.25 1-3",
+            true,
+            "",
+        ),
+        (r#"{"size":{"z":6.35},"size_by_leg":true,"extent":[0,50.8]}"#, "arrow fillet z0.25 2", "arrow fillet 0.25 2", true, ""),
+        (r#"{"weld_type":"butt","penetration":"partial","size":{"s":6.35}}"#, "arrow single-V butt 0.25", "arrow single-V butt (0.25)", true, ""),
+        (
+            r#"{"weld_type":"butt","size":{"t":25.4},"root_gap":2.54,"angle":60,"path":{"sketch":1,"curves":["c1"]}}"#,
+            "arrow single-V butt 0.1 60°",
+            "arrow single-V butt 0.1 60°",
+            true,
+            "",
+        ),
+        (r#"{"weld_type":"edge","size":{"s":3.175}}"#, "arrow edge 0.125", "arrow edge 0.125", true, ""),
+        (r#"{"weld_type":"plug","penetration":"partial","size":{"s":5.08}}"#, "arrow plug 0.2", "arrow plug 0.2", true, ""),
+        (
+            r#"{"weld_type":"spot","size":{"d":5.08},"spots_grouped":true,"picks":{"point":[{"point":[0,0,0]},{"point":[25.4,0,0]},{"point":[50.8,0,0]}]}}"#,
+            "arrow resistance spot 0.2 3 (1)",
+            "arrow resistance spot 0.2 1 (3)",
+            false,
+            "",
+        ),
+        (r#"{"weld_type":"seam","size":{"w":6.35}}"#, "arrow resistance seam 0.25", "arrow resistance seam 0.25", false, ""),
+        (r#"{"weld_type":"stud","size":{"d":9.525}}"#, "arrow stud 0.375", "arrow stud 0.375", true, ""),
+        (r#"{"weld_type":"surfacing","size":{"t":3.175}}"#, "arrow surfacing 0.125", "arrow surfacing 0.125", true, ""),
+        (r#"{"weld_type":"tack","tack_mode":"count","size":{"l":12.7,"n":4}}"#, "", "", false, "tail tack 4×0.5"),
+    ];
+    let wrong: Vec<String> =
+        rows.iter().flat_map(|(settings, iso, aws, dashed, rest)| wrongly_said(settings, iso, aws, *dashed, rest, 25.4)).collect();
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), rows.len() * 3, wrong.join("\n"));
+}
+
+/// W575: a face has its contour on a fillet, a groove, an edge weld and a plug, and on no other type; "standard" says none;
+/// blended toes have ISO 2553:2019 Table 3 No. 4's on the first three; each side its own.
+#[test]
+fn every_face_has_its_contour_where_the_type_has_one_w575() {
+    use crate::symbol_drawing::Contour;
+    let types = [
+        ("fillet", r#"{"a":3}"#, true, true),
+        ("butt", r#"{"h":1}"#, true, true),
+        ("edge", r#"{"w":4}"#, true, true),
+        ("plug", r#"{"h":1}"#, true, false),
+        ("spot", r#"{"d":5}"#, false, false),
+        ("seam", r#"{"w":4}"#, false, false),
+        ("stud", r#"{"d":8}"#, false, false),
+        ("surfacing", r#"{"t":3}"#, false, false),
+    ];
+    let faces = [("standard", None), ("flat", Some(Contour::Flush)), ("convex", Some(Contour::Convex)), ("concave", Some(Contour::Concave))];
+    let mut wrong = Vec::new();
+    for (weld_type, size, has, blends) in types {
+        for (face, contour) in faces {
+            for blended in [false, true] {
+                let settings = format!(r#"{{"weld_type":"{weld_type}","size":{size},"face":"{face}","blend_toes":{blended}}}"#);
+                let s: WeldSettings = serde_json::from_str(&settings).unwrap();
+                let got = s.symbol().unwrap().arrow_side.unwrap().contour;
+                let want = if blended && blends { Some(Contour::ToesBlended) } else { contour.filter(|_| has) };
+                if got != want {
+                    wrong.push(format!("{settings}: {got:?}, not {want:?}"));
+                }
+            }
+        }
+    }
+    let own = r#"{"face":"concave","both_sides":true,"other_side":{"weld_type":"fillet","size":{"a":3},"face":"flat"}}"#;
+    let symbol = serde_json::from_str::<WeldSettings>(own).unwrap().symbol().unwrap();
+    let got = [symbol.arrow_side, symbol.other_side].map(|side| side.unwrap().contour);
+    if got != [Some(Contour::Concave), Some(Contour::Flush)] {
+        wrong.push(format!("{own}: {got:?}"));
+    }
+    assert!(wrong.is_empty(), "{} of 65:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// W575: each value set on the symbol alone (AlexanderMech, 22 Dec: the editor "allows it all, but notifies the user"), on every
+/// type: the symbol says it, the user is told, and the weld stays as it was.
+#[test]
+fn every_value_set_by_hand_is_said_told_and_leaves_the_weld_w575() {
+    let rows: &[(&str, &str, &str, bool, &str)] = &[
+        // 7 √2 = 9.9
+        (r#"{"symbol_by_hand":{"arrow_side":{"size":{"kind":"throat","mm":7}}}}"#, "arrow fillet a7", "arrow fillet 9.9", true, ""),
+        (r#"{"symbol_by_hand":{"arrow_side":{"size":null}}}"#, "arrow fillet", "arrow fillet", true, ""),
+        (r#"{"symbol_by_hand":{"arrow_side":{"length_mm":55}}}"#, "arrow fillet a3 55", "arrow fillet 4.2 55", true, ""),
+        (
+            r#"{"symbol_by_hand":{"arrow_side":{"length_mm":20,"count":4,"pitch_mm":50}}}"#,
+            "arrow fillet a3 4×20 (30)",
+            "arrow fillet 4.2 20-50",
+            true,
+            "",
+        ),
+        (
+            r#"{"spans":{"count":5,"length_mm":30,"pitch_mm":40},"symbol_by_hand":{"arrow_side":{"pitch_mm":null}}}"#,
+            "arrow fillet a3 30",
+            "arrow fillet 4.2 30",
+            true,
+            "",
+        ),
+        (
+            r#"{"spans":{"count":5,"length_mm":30,"pitch_mm":40},"symbol_by_hand":{"arrow_side":{"count":null}}}"#,
+            "arrow fillet a3 30 (10)",
+            "arrow fillet 4.2 30-40",
+            true,
+            "",
+        ),
+        (
+            r#"{"symbol_by_hand":{"other_side":{"sign":"fillet","size":{"kind":"leg","mm":6}}}}"#,
+            "arrow fillet a3; other fillet z6",
+            "arrow fillet 4.2; other fillet 6",
+            true,
+            "",
+        ),
+        (r#"{"symbol_by_hand":{"arrow_side":{"sign":null},"tail":"see note"}}"#, "", "", false, "tail see note"),
+        (r#"{"symbol_by_hand":{"all_round":true,"field":true}}"#, "arrow fillet a3", "arrow fillet 4.2", true, "all around; field"),
+        (
+            r#"{"all_around":true,"field_weld":true,"symbol_by_hand":{"all_round":false,"field":false}}"#,
+            "arrow fillet a3",
+            "arrow fillet 4.2",
+            true,
+            "",
+        ),
+        (r#"{"process":"135","symbol_by_hand":{"tail":null}}"#, "arrow fillet a3", "arrow fillet 4.2", true, ""),
+        (
+            r#"{"weld_type":"butt","size":{"h":1},"symbol_by_hand":{"arrow_side":{"gap_mm":3,"angle_deg":50}}}"#,
+            "arrow single-V butt 3 50°",
+            "arrow single-V butt 3 50°",
+            true,
+            "",
+        ),
+        (
+            r#"{"weld_type":"butt","size":{"h":1},"symbol_by_hand":{"arrow_side":{"size":{"kind":"butt_penetration","mm":5}}}}"#,
+            "arrow single-V butt 5",
+            "arrow single-V butt (5)",
+            true,
+            "",
+        ),
+        (
+            r#"{"weld_type":"butt","size":{"h":1},"symbol_by_hand":{"arrow_side":{"sign":"seam","size":{"kind":"nominal","mm":4}}}}"#,
+            "arrow seam 4",
+            "arrow seam 4",
+            true,
+            "",
+        ),
+        (
+            r#"{"weld_type":"edge","size":{"w":4},"symbol_by_hand":{"arrow_side":{"size":{"kind":"nominal","mm":6}}}}"#,
+            "arrow edge 6",
+            "arrow edge 6",
+            true,
+            "",
+        ),
+        (
+            r#"{"weld_type":"plug","size":{"h":1},"symbol_by_hand":{"arrow_side":{"size":{"kind":"nominal","mm":7}}}}"#,
+            "arrow plug 7",
+            "arrow plug 7",
+            true,
+            "",
+        ),
+        (
+            r#"{"weld_type":"spot","size":{"d":5},"symbol_by_hand":{"arrow_side":{"size":{"kind":"nominal","mm":9},"count":6,"pitch_mm":30}}}"#,
+            "arrow resistance spot 9 6 (30)",
+            "arrow resistance spot 9 30 (6)",
+            false,
+            "",
+        ),
+        (
+            r#"{"weld_type":"seam","size":{"w":4},"symbol_by_hand":{"arrow_side":{"size":{"kind":"nominal","mm":7}}}}"#,
+            "arrow resistance seam 7",
+            "arrow resistance seam 7",
+            false,
+            "",
+        ),
+        (
+            r#"{"weld_type":"stud","size":{"d":8},"symbol_by_hand":{"arrow_side":{"size":{"kind":"nominal","mm":12}}}}"#,
+            "arrow stud 12",
+            "arrow stud 12",
+            true,
+            "",
+        ),
+        (
+            r#"{"weld_type":"surfacing","size":{"t":3},"symbol_by_hand":{"arrow_side":{"size":{"kind":"nominal","mm":4}}}}"#,
+            "arrow surfacing 4",
+            "arrow surfacing 4",
+            true,
+            "",
+        ),
+        (
+            r#"{"weld_type":"tack","size":{"l":5,"e":40},"symbol_by_hand":{"arrow_side":{"sign":"fillet","size":{"kind":"leg","mm":4}}}}"#,
+            "arrow fillet z4",
+            "arrow fillet 4",
+            true,
+            "tail tack 5 (35)",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (settings, iso, aws, dashed, rest) in rows {
+        wrong.extend(wrongly_said(settings, iso, aws, *dashed, rest, 1.0));
+        let s: WeldSettings = serde_json::from_str(settings).unwrap();
+        let built = s.symbol_in_view(None, &[], || [None; 2], 1.0).unwrap();
+        if s.symbol_told(&built, 1.0).is_none() || s.by_hand_refused().is_some() {
+            wrong.push(format!("{settings}: told {:?}, refused {:?}", s.symbol_told(&built, 1.0), s.by_hand_refused()));
+        }
+        let plain = WeldSettings { symbol_by_hand: None, ..s.clone() };
+        let bare = plain.symbol_in_view(None, &[], || [None; 2], 1.0);
+        if (s.as_built(&[], 1.0).size, Some(built)) != (plain.as_built(&[], 1.0).size, bare) {
+            wrong.push(format!("{settings}: the weld itself changed"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// W583: on a plug whose hole is read from the parts, d20 filled 5 deep, a plain number by hand is its depth of filling,
+/// as it was before the symbol gave the hole; the hole's own number changes the hole.
+#[test]
+fn a_plug_s_hole_and_its_depth_are_set_by_hand_apart_w583() {
+    use crate::symbol_drawing::Size;
+    let hole = |wide_mm, depth| Some(Size::Hole { wide_mm, slot: false, depth_mm: Some(depth) });
+    for (set, want, told) in [
+        (r#"{"kind":"nominal","mm":7}"#, hole(20.0, 7.0), "arrow side size d20 s7 (the weld: d20 s5)"),
+        (r#"{"kind":"hole","mm":{"wide_mm":22,"depth_mm":5}}"#, hole(22.0, 5.0), "arrow side size d22 s5 (the weld: d20 s5)"),
+    ] {
+        let s = format!(r#"{{"weld_type":"plug","penetration":"partial","size":{{"s":5}},"symbol_by_hand":{{"arrow_side":{{"size":{set}}}}}}}"#);
+        let s: WeldSettings = serde_json::from_str(&s).unwrap();
+        let built = s.own_symbol(1.0).unwrap().with_hole(Some((20.0, false, None)), 1.0);
+        assert_eq!(s.symbol_told(&built, 1.0).as_deref(), Some(told));
+        assert_eq!(s.symbol_set_by_hand(built).arrow_side.unwrap().size, want);
+        assert_eq!(serde_json::from_str::<WeldSettings>(&serde_json::to_string(&s).unwrap()).unwrap(), s, "saved and read back");
+    }
+}
+
+/// W639: a melt-through root's sign stands opposite the groove's, in ISO with the height asked and only with it (2553:2019
+/// 4.5.5), in AWS with or without one (A2.4:2012 6.13); a partial weld has none in either. Saved and read back.
+#[test]
+fn a_melt_through_root_has_its_sign_where_its_height_is_asked_w639() {
+    use crate::symbol_drawing::{Kind, Size};
+    let (none, bare, two) = (None, Some((Kind::MeltThrough, None)), Some((Kind::MeltThrough, Some(Size::Nominal(2.0)))));
+    for (standard, height, more, want) in [
+        ("iso2553_2019_a", "null", "", none),
+        ("iso2553_2019_b", "2", "", two),
+        ("iso2553_2019_a", "2", r#","penetration":"partial","size":{"h":1,"s":4}"#, none),
+        ("aws_a2_4_2020", "null", "", bare),
+        ("aws_a2_4_2020", "2", "", two),
+        ("aws_a2_4_2020", "null", r#","penetration":"partial","size":{"h":1,"s":4}"#, none),
+        ("iso2553_2019_a", "2", r#","both_sides":true"#, none),
+    ] {
+        for other in [false, true] {
+            let side = if other { r#","side":"other""# } else { "" };
+            let size = if more.contains("size") { "" } else { r#","size":{"h":1}"# };
+            let s = format!(
+                r#"{{"weld_type":"butt","groove":"v","root":"melt_through","root_height":{height},"symbol_standard":"{standard}"{size}{more}{side}}}"#
+            );
+            let s: WeldSettings = serde_json::from_str(&s).unwrap();
+            s.validate().unwrap();
+            let symbol = s.symbol().unwrap();
+            let behind = if other { symbol.arrow_side } else { symbol.other_side };
+            let got = behind.filter(|side| side.kind != Kind::SingleVButt).map(|side| (side.kind, side.size));
+            assert_eq!(got, want, "{standard}, height {height}{more}{side}");
+            assert_eq!(serde_json::from_str::<WeldSettings>(&serde_json::to_string(&s).unwrap()).unwrap(), s);
+        }
+    }
+    let s = WeldSettings { root_height: Some(0.0), ..WeldSettings::default() };
+    assert!(s.validate().is_err() && !serde_json::to_string(&WeldSettings::default()).unwrap().contains("root_height"));
+}
+
+/// W878: what lies in a butt weld's root stands in the tail with its material and dimensions, between the filler and the
+/// procedure (ISO 2553:2019 Table 3, footnote g), whole where its text has a `/`. Saved and read back; not on another
+/// weld, not under another name, and no note without it.
+#[test]
+fn a_root_insert_is_named_in_the_tail_w878() {
+    let butt = |more: &str| -> WeldSettings {
+        serde_json::from_str(&format!(r#"{{"weld_type":"butt","size":{{"h":1}},"process":"141","filler":"W 19 9 L","wps":"7"{more}}}"#)).unwrap()
+    };
+    for (more, words) in [
+        (r#","root_insert":"consumable","root_insert_note":"1/8 308L""#, "consumable insert 1/8 308L"),
+        (r#","root_insert":"spacer","both_sides":true"#, "spacer"),
+        (r#","root_insert":"spacer","both_sides":true,"other_side":{"weld_type":"fillet","size":{"a":3}}"#, "spacer"),
+    ] {
+        let s = butt(more);
+        s.validate().unwrap();
+        let tail = s.symbol().unwrap().tail.unwrap();
+        assert_eq!(tail, format!("141/W 19 9 L/{words}/WPS 7"));
+        assert_eq!(s.tail_items(&tail), ["141", "W 19 9 L", words, "WPS 7"]);
+        assert_eq!(serde_json::from_str::<WeldSettings>(&serde_json::to_string(&s).unwrap()).unwrap(), s);
+    }
+    for more in [r#","root_insert":"ring""#, r#","root_insert_note":"3x10""#, r#","root_insert":"spacer","root_insert_note":" ""#] {
+        assert!(butt(more).validate().is_err(), "{more}");
+    }
+    let fillet = WeldSettings { root_insert: Some("spacer".into()), ..WeldSettings::default() };
+    assert!(fillet.validate().is_err() && !serde_json::to_string(&WeldSettings::default()).unwrap().contains("root_insert"));
+}
+
+/// W575: a value by hand that the sign cannot carry is refused with why, and the symbol stays the weld's own.
+#[test]
+fn a_value_by_hand_no_symbol_can_carry_is_refused_w575() {
+    let long = format!(r#"{{"symbol_by_hand":{{"tail":"{}"}}}}"#, "x".repeat(513));
+    let rows = [
+        r#"{"symbol_by_hand":{"arrow_side":{"size":{"kind":"throat","mm":0}}}}"#,
+        r#"{"symbol_by_hand":{"arrow_side":{"size":{"kind":"throat","mm":-5}}}}"#,
+        r#"{"symbol_by_hand":{"arrow_side":{"size":{"kind":"throat","mm":1e300}}}}"#,
+        r#"{"symbol_by_hand":{"arrow_side":{"size":{"kind":"butt_penetration","mm":5}}}}"#,
+        r#"{"symbol_by_hand":{"arrow_side":{"size":{"kind":"deep_penetration_throat","mm":{"total_mm":4,"nominal_mm":5}}}}}"#,
+        r#"{"symbol_by_hand":{"arrow_side":{"length_mm":0}}}"#,
+        r#"{"symbol_by_hand":{"arrow_side":{"count":3}}}"#,
+        r#"{"symbol_by_hand":{"arrow_side":{"length_mm":30,"pitch_mm":20}}}"#,
+        r#"{"symbol_by_hand":{"arrow_side":{"length_mm":30,"pitch_mm":50,"count":1}}}"#,
+        r#"{"symbol_by_hand":{"arrow_side":{"gap_mm":2}}}"#,
+        r#"{"symbol_by_hand":{"other_side":{"length_mm":5}}}"#,
+        r#"{"symbol_by_hand":{"arrow_side":{"sign":null}}}"#,
+        r#"{"symbol_by_hand":{"tail":""}}"#,
+        r#"{"symbol_by_hand":{"tail":"a\nb"}}"#,
+        r#"{"spans":{"count":5,"length_mm":30,"pitch_mm":40},"symbol_by_hand":{"all_round":true}}"#,
+        r#"{"weld_type":"butt","size":{"h":1},"symbol_by_hand":{"arrow_side":{"angle_deg":400}}}"#,
+        r#"{"weld_type":"butt","size":{"h":1},"symbol_by_hand":{"arrow_side":{"size":{"kind":"leg","mm":4}}}}"#,
+        r#"{"weld_type":"spot","size":{"d":5},"symbol_by_hand":{"arrow_side":{"length_mm":5,"count":3,"pitch_mm":30}}}"#,
+        long.as_str(),
+    ];
+    let mut wrong = Vec::new();
+    for settings in rows {
+        let s: WeldSettings = serde_json::from_str(settings).unwrap();
+        let own = s.own_symbol(1.0).unwrap();
+        let shown = settings.get(..100).unwrap_or(settings);
+        if s.by_hand_refused().is_none() || s.symbol().ok().as_ref() != Some(&own) {
+            wrong.push(format!("{shown}: refused {:?}, {:?}", s.by_hand_refused(), s.symbol()));
+        }
+        if !s.symbol_told(&own, 1.0).is_some_and(|told| told.contains("is not shown")) {
+            wrong.push(format!("{shown}: told {:?}", s.symbol_told(&own, 1.0)));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), rows.len(), wrong.join("\n"));
+}
+
+/// W575, W583: unequal legs are "z₁6 z₂8" (ISO 2553:2019 5.5.1, Table 6 No. 2.3) and "6 × 8" with no brackets (AWS
+/// A2.4:2012 8.2.2, Figure 32 (D)); studs in a row are n (e) (5.11, Table 6 No. 8.1), in AWS the pitch, and their number
+/// in brackets (14.3, 14.4).
+#[test]
+fn signs_the_standards_write_otherwise_w575() {
+    let studs = r#"{"weld_type":"stud","size":{"d":8},"symbol_by_hand":{"arrow_side":{"count":4,"pitch_mm":30}}}"#;
+    let rows = [
+        (r#"{"size":{"z1":6,"z2":8}}"#, "iso2553_2019_b", "arrow fillet z₁6 z₂8"),
+        (r#"{"size":{"z1":6,"z2":8}}"#, "aws_a2_4_2020", "arrow fillet 6 × 8"),
+        (studs, "iso2553_2019_b", "arrow stud 8 4 (30)"),
+        (studs, "aws_a2_4_2020", "arrow stud 8 30 (4)"),
+    ];
+    let mut wrong = Vec::new();
+    for (settings, standard, want) in rows {
+        let got = said(settings, standard, 1.0).unwrap_or_else(|why| format!("refused: {why}"));
+        if got != want {
+            wrong.push(format!("{standard} {settings}: {got}, not {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), rows.len(), wrong.join("\n"));
+}
+
+/// W575: a design file keeps what the builder told (W206), so its numbers may be anything: on every type, on both sides and
+/// with a weld of its own behind, the symbol, the list and the words are made of them without a panic.
+#[test]
+fn hostile_notices_make_no_symbol_panic_w575() {
+    use crate::weld::{WeldOtherSide, WeldSpans};
+    use crate::weld_build::WeldNotice;
+    use crate::weld_fillet::PlacedSection;
+    let odd = [0.0, -1.0, 1e-300, 1e300, f64::MAX, f64::NAN, f64::INFINITY];
+    let mut notices: Vec<WeldNotice> = Vec::new();
+    for v in odd {
+        for w in odd {
+            notices.push(WeldNotice::LegCapped { part: String::new(), rising: false, asked: v, legs: w });
+            notices.push(WeldNotice::PenetrationHeld { asked: v, built: Some(w), part: String::new() });
+            let row = |number, other_side| PlacedSection { number, ends: [[v; 3], [w; 3]], skip: false, other_side, along: [v, w] };
+            notices.push(WeldNotice::Sections { run: [[v; 3], [w; 3]], sections: vec![row(1, false), row(0, false)] });
+            notices.push(WeldNotice::Sections { run: [[v; 3], [w; 3]], sections: vec![row(u32::MAX, true)] });
+        }
+        notices.push(WeldNotice::SizeReduced { share: v });
+        notices.push(WeldNotice::PathLength { length: v });
+        notices.push(WeldNotice::JointPaths { lengths: vec![v, 1.0], closed: v > 0.0 });
+        notices.push(WeldNotice::ExtentPastEnd { length: v });
+        notices.push(WeldNotice::FaceDepthReduced { asked: v, depth: v });
+        notices.push(WeldNotice::FaceHeightReduced { asked: v, height: v });
+    }
+    notices.push(WeldNotice::Sections { run: [[0.0; 3]; 2], sections: Vec::new() });
+    notices.push(WeldNotice::JointPaths { lengths: Vec::new(), closed: true });
+    notices.push(WeldNotice::TacksLaid { asked: [0, 5], there: [7, 9] });
+    notices.push(WeldNotice::SpotLeftOut { spot: 0, why: String::new() });
+    notices.push(WeldNotice::SpotLeftOut { spot: u32::MAX, why: String::new() });
+    notices.push(WeldNotice::OtherSideNotBuilt { why: String::new() });
+    notices.push(WeldNotice::PlugDrawn { full: true, flat: true });
+    notices.push(WeldNotice::SpansNotShown);
+    notices.push(WeldNotice::Curved(String::new()));
+    let sizes: [(&str, &[(&str, f64)]); 9] = [
+        ("fillet", &[("a", 5.0), ("s", 8.0)]),
+        ("butt", &[("h", 1.0)]),
+        ("edge", &[("w", 4.0)]),
+        ("plug", &[("h", 1.0), ("s", 5.0)]),
+        ("spot", &[("d", 5.0)]),
+        ("seam", &[("w", 4.0)]),
+        ("stud", &[("d", 8.0)]),
+        ("surfacing", &[("t", 3.0)]),
+        ("tack", &[("l", 5.0), ("n", 4.0)]),
+    ];
+    let mut wrong = Vec::new();
+    for (weld_type, size) in sizes {
+        let one = WeldSettings {
+            weld_type: weld_type.into(),
+            size: size.iter().map(|(key, v)| ((*key).to_owned(), *v)).collect(),
+            tack_mode: "count".into(),
+            spans: Some(WeldSpans { count: 3, length_mm: 10.0, pitch_mm: 40.0 }),
+            ..Default::default()
+        };
+        let part = WeldSettings { spans: None, extent: Some([5.0, 20.0]), ..one.clone() };
+        let both = WeldSettings { both_sides: true, ..one.clone() };
+        let own = WeldSettings { other_side: Some(WeldOtherSide { spans: Some(one.spans.clone()), ..WeldOtherSide::of(&one) }), ..both.clone() };
+        for s in [one, part, both, own] {
+            for told in notices.iter().map(std::slice::from_ref).chain([&notices[..]]) {
+                let all = std::panic::AssertUnwindSafe(|| {
+                    let side = WeldNotice::SideSizes { arrow: told.to_vec(), other: told.to_vec() };
+                    let told = [told, &[side][..]].concat();
+                    let _ = (s.as_built(&told, 25.4), s.symbol_as_built(None, &told, 1.0), s.notices_in_words(&told));
+                });
+                if std::panic::catch_unwind(all).is_err() {
+                    wrong.push(format!("{weld_type}, both sides {}, own {}: {:?}", s.both_sides, s.other_side.is_some(), told.first()));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} panicked:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// W479: on both sides of a web leaning at 60 degrees, legs 1 / cos 30 of the throat in front and twice it
+/// behind: an AWS sign for a5 gives 5.8 and 10, not 7.1 twice, and a leg typed stays as typed. An ISO sign
+/// for z6 with penetration to 8 has the nominal throats 6 cos 30 = 5.196 and 3; one for a5 needs no corner.
+#[test]
+fn a_symbol_gives_each_side_s_leg_and_throat_at_its_own_corner_w479() {
+    use crate::symbol_drawing::{Convention, Size};
+    let of = |standard: &str, by_leg: bool, size: &[(&str, f64)]| WeldSettings {
+        weld_type: "fillet".into(),
+        symbol_standard: standard.into(),
+        size: size.iter().map(|(key, v)| ((*key).to_owned(), *v)).collect(),
+        size_by_leg: by_leg,
+        both_sides: true,
+        ..Default::default()
+    };
+    let corners = || [Some(1.0 / 0.75_f64.sqrt()), Some(2.0)];
+    let sizes = |s: &WeldSettings, convention: Convention| {
+        let symbol = s.symbol_in_corners(s.symbol().unwrap(), corners, 1.0).shown(convention, 1.0);
+        [symbol.arrow_side, symbol.other_side].map(|side| side.unwrap().size.unwrap())
+    };
+    let aws = "aws_a2_4_2020";
+    assert_eq!(sizes(&of(aws, false, &[("a", 5.0)]), Convention::AwsA2_4_2020), [Size::Leg(5.8), Size::Leg(10.0)]);
+    assert_eq!(sizes(&of(aws, true, &[("z", 6.0)]), Convention::AwsA2_4_2020), [Size::Leg(6.0); 2]);
+    assert_eq!(sizes(&of(aws, true, &[("z", 6.0), ("s", 8.0)]), Convention::AwsA2_4_2020), [Size::Leg(6.0); 2]);
+    let deep = sizes(&of("iso2553_2019_b", true, &[("z", 6.0), ("s", 8.0)]), Convention::Iso2553_2019B);
+    for (size, want) in deep.into_iter().zip([6.0 * 0.75_f64.sqrt(), 3.0]) {
+        assert!(matches!(size, Size::DeepPenetrationThroat { total_mm: 8.0, nominal_mm } if (nominal_mm - want).abs() < 1e-9), "{size:?}");
+    }
+    let iso = of("iso2553_2019_b", false, &[("a", 5.0)]);
+    assert_eq!(iso.symbol_in_corners(iso.symbol().unwrap(), || panic!("no corner needed"), 1.0), iso.symbol().unwrap());
+}
+
+/// W494: z6 with penetration to 8 on a web leaning at 60 degrees. The symbol its settings give has the nominal
+/// throat 6 cos 30 = 5.196 there; one saved with a nominal throat of 5, set by hand, keeps its 5.
+#[test]
+fn a_symbol_set_by_hand_is_not_converted_to_its_corner_w494() {
+    use crate::symbol_drawing::Size;
+    let s = WeldSettings {
+        weld_type: "fillet".into(),
+        symbol_standard: "iso2553_2019_b".into(),
+        size: [("z".to_owned(), 6.0), ("s".to_owned(), 8.0)].into(),
+        size_by_leg: true,
+        ..Default::default()
+    };
+    let corners = || [Some(1.0 / 0.75_f64.sqrt()), None];
+    let own = s.symbol().unwrap();
+    let shown = s.symbol_in_view(Some(&own), &[], corners, 1.0).unwrap().arrow_side.unwrap().size;
+    assert!(
+        matches!(shown, Some(Size::DeepPenetrationThroat { total_mm: 8.0, nominal_mm }) if (nominal_mm - 6.0 * 0.75_f64.sqrt()).abs() < 1e-9),
+        "{shown:?}"
+    );
+    let mut by_hand = own;
+    by_hand.arrow_side.as_mut().unwrap().size = Some(Size::DeepPenetrationThroat { total_mm: 8.0, nominal_mm: 5.0 });
+    assert_eq!(s.symbol_in_view(Some(&by_hand), &[], corners, 1.0), Some(by_hand));
+}
+
+/// W503 (w394): a3 drawn at 47 % is 1.41, a1.4. With a size of 5 set on the symbol alone it says a5 and
+/// the user is told; its length goes on following the weld (From/To 100 from 150 on a path of 200 leaves
+/// 50); cleared, it says a1.4 again. In AWS, sized by its leg, a leg of 7 set by hand is written as 7,
+/// beside the 1.4 x 1.414 = 2.0 of the bead.
+#[test]
+fn a_value_set_on_the_symbol_alone_stays_and_the_rest_follows_the_weld_w503() {
+    use crate::symbol_drawing::Size;
+    use crate::weld_build::WeldNotice;
+    use crate::weld_symbol_by_hand::{SideByHand, SymbolByHand};
+    let set = |size: Size| Some(SymbolByHand { arrow_side: SideByHand { size: Some(Some(size)), ..Default::default() }, ..Default::default() });
+    let mut s = WeldSettings {
+        weld_type: "fillet".into(),
+        size: [("a".to_owned(), 3.0)].into(),
+        size_by_leg: false,
+        extent: Some([150.0, 100.0]),
+        symbol_by_hand: set(Size::Throat(5.0)),
+        ..Default::default()
+    };
+    let notices = [WeldNotice::SizeReduced { share: 0.47 }, WeldNotice::ExtentPastEnd { length: 200.0 }];
+    let built = |s: &WeldSettings| s.symbol_in_view(s.symbol().ok().as_ref(), &notices, || [None; 2], 1.0).unwrap();
+    let side = s.symbol_set_by_hand(built(&s)).arrow_side.unwrap();
+    assert_eq!((side.size, side.length_mm), (Some(Size::Throat(5.0)), Some(50.0)));
+    assert_eq!(s.symbol_told(&built(&s), 1.0).as_deref(), Some("arrow side size a5 (the weld: a1.4)"));
+    assert_eq!((s.size["a"], s.as_built(&notices, 1.0).size["a"]), (3.0, 1.4), "the weld and its row in the list");
+    assert!(s.notices_in_words(&notices).join(" ").contains("keeps the size set on it by hand"));
+
+    s.symbol_standard = "aws_a2_4_2020".into();
+    s.symbol_by_hand = set(Size::Leg(7.0));
+    assert_eq!(s.symbol_told(&built(&s), 1.0).as_deref(), Some("arrow side size z7 (the weld: z2)"));
+    s.symbol_by_hand = None;
+    assert_eq!((s.symbol_set_by_hand(built(&s)), s.symbol_told(&built(&s), 1.0)), (built(&s), None));
+}
+
+/// W513: on a web leaning at 60 degrees a throat of 5 set on the symbol alone is a leg of 5 / cos 30 = 5.77 in
+/// AWS, 5.8 to a tenth, not 5 x 1.414 = 7.1, and is told so beside the bead's 3 / cos 30 = 3.46. A leg set
+/// there, and a throat in ISO, are written as typed.
+#[test]
+fn a_throat_set_on_an_aws_symbol_is_the_leg_of_its_own_corner_w513() {
+    use crate::symbol_drawing::Size;
+    use crate::weld_symbol_by_hand::{SideByHand, SymbolByHand};
+    let shown = |standard: &str, size: Size| {
+        let s = WeldSettings {
+            weld_type: "fillet".into(),
+            symbol_standard: standard.into(),
+            size: [("a".to_owned(), 3.0)].into(),
+            size_by_leg: false,
+            symbol_by_hand: Some(SymbolByHand { arrow_side: SideByHand { size: Some(Some(size)), ..Default::default() }, ..Default::default() }),
+            ..Default::default()
+        };
+        let corners = || [Some(1.0 / 0.75_f64.sqrt()), None];
+        let built = s.symbol_in_view(s.symbol().ok().as_ref(), &[], corners, 1.0).unwrap();
+        let s = s.by_hand_in_corners(corners, 1.0);
+        (s.symbol_told(&built, 1.0).unwrap(), s.symbol_set_by_hand(built).shown(s.convention().unwrap(), 1.0).arrow_side.unwrap().size)
+    };
+    let (told, size) = shown("aws_a2_4_2020", Size::Throat(5.0));
+    assert_eq!((told.as_str(), size), ("arrow side size z5.8 (the weld: z3.5)", Some(Size::Leg(5.8))));
+    assert_eq!(shown("aws_a2_4_2020", Size::Leg(5.0)).1, Some(Size::Leg(5.0)));
+    assert_eq!(shown("iso2553_2019_b", Size::Throat(5.0)).1, Some(Size::Throat(5.0)));
+}
+
+/// W503: a whole symbol keeps as set by hand only what it says other than the weld's own; `null` leaves a
+/// value off; a value the symbol cannot carry is told, and the side stays the weld's.
+#[test]
+fn a_symbol_by_hand_holds_only_what_differs_w503() {
+    use crate::symbol_drawing::{Contour, Kind, Size};
+    use crate::weld_symbol_by_hand::SymbolByHand;
+    let own = WeldSettings { weld_type: "fillet".into(), size: [("a".to_owned(), 3.0)].into(), size_by_leg: false, ..Default::default() }.symbol().unwrap();
+    assert!(SymbolByHand::between(&own, &own).is_empty());
+    let mut given = own.clone();
+    given.tail = Some("by hand".into());
+    let side = given.arrow_side.as_mut().unwrap();
+    (side.kind, side.size, side.contour) = (Kind::Edge, Some(Size::Nominal(4.0)), None);
+    let by_hand = SymbolByHand::between(&own, &given);
+    assert_eq!(by_hand.on(&own), (given, Vec::new()));
+    assert_eq!((by_hand.field, by_hand.all_round, by_hand.other_side.is_empty()), (None, None, true));
+    let text = serde_json::to_string(&by_hand).unwrap();
+    assert!(text.contains(r#""contour":null"#) && !text.contains("length_mm"), "{text}");
+    assert_eq!(serde_json::from_str::<SymbolByHand>(&text).unwrap(), by_hand);
+
+    // a pitch with no length to repeat
+    let row: SymbolByHand = serde_json::from_str(r#"{"arrow_side":{"pitch_mm":40,"contour":"concave"},"field":true}"#).unwrap();
+    let (kept, refused) = row.on(&own);
+    assert_eq!((kept.arrow_side.clone(), kept.field, refused.len()), (own.arrow_side.clone(), true, 1));
+    assert_ne!(kept.arrow_side.unwrap().contour, Some(Contour::Concave));
+}
+
+/// W582: spots clicked on a sheet are saved with the face clicked, not as fixed points, and an even row of them
+/// is labelled once all the same: 3 (30), its 29.999993 between two clicks written 30 (W554). The click on the
+/// lower sheet names that sheet and is no spot. With the last one 10 off the line each keeps its own symbol. Clicked
+/// out of order, the last between the others (0, 60, 30) or the middle one first, it is the same row.
+#[test]
+fn an_even_row_of_clicks_on_a_sheet_is_labelled_once_w582() {
+    let clicked = |[first, second, last]: [[f64; 3]; 3]| {
+        let on = |sheet: &str, at: [f64; 3]| pick(None, Some(at), Some(sheet), Some(0));
+        let points = vec![on("top", first), on("low", [10.0, 0.0, 0.0]), on("top", second), on("top", last)];
+        let s = WeldSettings {
+            weld_type: "spot".into(),
+            size: [("d".to_owned(), 5.0)].into(),
+            spots_grouped: true,
+            picks: [("point".to_owned(), points)].into(),
+            ..Default::default()
+        };
+        s.symbol().unwrap().arrow_side.and_then(|side| side.intermittent)
+    };
+    let (a, b, c) = ([0.0, 0.0, 4.0], [29.999993, 0.0, 4.0], [60.0, 0.0, 4.0]);
+    for order in [[a, b, c], [a, c, b], [b, a, c]] {
+        let row = clicked(order).expect("an even row is labelled once");
+        assert!(row.count == Some(3) && (row.pitch_mm - 30.0).abs() < 1e-9, "{order:?}: {row:?}");
+    }
+    assert_eq!(clicked([a, b, [60.0, 10.0, 4.0]]), None);
 }
 
 /// pg2 6.3: many spots in one weld each get a symbol of their own by default; grouped, an even row

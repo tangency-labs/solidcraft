@@ -3278,7 +3278,7 @@ fn weld_extent_on_path(
 /// How far along the screen path `screen` the pointer drags an arrow now `at`: the path's nearest
 /// point, of the part within `reach` of it. Where a closed path's ends meet, or a path passes
 /// itself, the arrow then goes on along its own stretch and does not jump to the other.
-fn path_drag_to(screen: &[(f64, Option<Pos2>)], at: f64, reach: f64, pointer: Pos2) -> Option<f64> {
+pub(crate) fn path_drag_to(screen: &[(f64, Option<Pos2>)], at: f64, reach: f64, pointer: Pos2) -> Option<f64> {
     let near: Vec<(f64, Option<Pos2>)> = screen.iter().copied().filter(|(s, _)| (s - at).abs() <= reach).collect();
     path_position_near(&near, pointer)
 }

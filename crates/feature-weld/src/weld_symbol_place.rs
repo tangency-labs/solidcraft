@@ -8,9 +8,9 @@
 //!   toward the leader's side, across both), so the symbol turns and moves with the parts.
 //! - [`Tie`] is where the joint is now, worked out from the weld's saved settings and the parts as
 //!   they are placed, never saved. The symbol follows the record, never the view: the leader comes
-//!   from the weld's own side (the open corner or the face the groove opens to) when the weld is on
-//!   the arrow side or both sides, and from across the joint when the record puts it on the other
-//!   side.
+//!   from the arrow side (the open corner picked, or the face the groove opens to), whichever side the
+//!   weld is on: the arrow side is the one the arrow points to (ISO 2553:2019 4.7.2.1), so a leader from
+//!   across the joint made a weld on the other side one on the side picked (W625).
 //!
 //! Where the tie comes from:
 //! - Fillet, butt, edge and tack welds on a joint picked as two faces: the joint found again
@@ -71,12 +71,17 @@ pub struct Placement {
     /// middle, or the bead nearest it ([`Tie::rest`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub along: Option<f64>,
+    /// The weld whose symbol its arrow starts from, for one symbol with several arrows (identical welds only: ISO
+    /// 2553:2019 4.6.2; AWS A2.4:2012 6.6); its own id: one symbol with an arrow to each of its spots. None, or that
+    /// weld gone or no longer the same: its own symbol.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub with: Option<u64>,
 }
 
 impl Placement {
     /// Nothing chosen: the default place.
     pub fn is_default(&self) -> bool {
-        self.offset.is_none() && self.along.is_none()
+        self.offset.is_none() && self.along.is_none() && self.with.is_none()
     }
 
     /// Refuses an offset that is not finite or farther than [`MAX_OFFSET_MM`], and an `along`
@@ -128,6 +133,13 @@ pub struct Look {
     /// The lettering's height, screen points; the whole symbol scales with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_size: Option<f64>,
+    /// The tail's items below one another, a line each (W550); unset or false: on one line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tail_lines: Option<bool>,
+    /// The arrow line drawn with a bend, where its weld lets it ([`Look`]'s reader decides: a groove's bend points at
+    /// the member prepared alone, ISO 2553:2019 4.6.3 and AWS A2.4:2012 6.4.1); unset or false: straight.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jogged: Option<bool>,
 }
 
 impl Look {
@@ -160,6 +172,8 @@ impl Look {
             line_width: self.line_width.or(under.line_width),
             font: self.font.or(under.font),
             font_size: self.font_size.or(under.font_size),
+            tail_lines: self.tail_lines.or(under.tail_lines),
+            jogged: self.jogged.or(under.jogged),
         }
     }
 }
@@ -622,6 +636,19 @@ pub fn weld_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Opti
     Ok(Some(tie))
 }
 
+/// What the arrow of the weld's symbol slides along where its joint turns or goes on over several picks (W625):
+/// `Placement::along` is then a part of this course's length. None: along the tie's own run.
+pub fn weld_course(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Option<crate::weld_build::SymbolCourse> {
+    if let Some(course) = crate::weld_build::asked_whole(settings, parts, weld_course) {
+        return course;
+    }
+    // (in a corner's cutout the arrow stays on the side clicked, w611)
+    if crate::weld_build::clicked_from(settings, parts).is_some() {
+        return None;
+    }
+    crate::weld_build::symbol_course(settings, parts)
+}
+
 /// The unit direction across the joint toward a member prepared alone, which the arrow line breaks
 /// to point at (ISO 2553:2019 4.6.3); None for any other weld, or no side to tell.
 fn prepared_toward(settings: &WeldSettings, parts: &[(&str, &Body)], tie: &Tie) -> Option<[f64; 3]> {
@@ -673,7 +700,12 @@ pub fn float_tie(settings: &WeldSettings, path: &crate::weld_float::FloatPath) -
 /// fixed points picked, else the clicks on the first part clicked; a click on another sheet names
 /// that sheet and is no spot.
 pub fn spot_ties(settings: &WeldSettings) -> Vec<Tie> {
-    spot_picks(settings).into_iter().filter_map(saved_point).filter_map(|p| Tie::new([p, p], UP)).collect()
+    spot_points(settings).into_iter().filter_map(|p| Tie::new([p, p], UP)).collect()
+}
+
+/// Where the spots of a spot weld are ([`spot_ties`]), in the order they are laid.
+pub fn spot_points(settings: &WeldSettings) -> Vec<[f64; 3]> {
+    spot_picks(settings).into_iter().filter_map(saved_point).collect()
 }
 
 /// The picks of a spot weld that are its spots ([`spot_ties`]), in the order they are laid.
