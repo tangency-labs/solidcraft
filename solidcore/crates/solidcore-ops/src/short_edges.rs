@@ -154,16 +154,21 @@ mod tests {
         let Curve::Line { start, end } = &mut record.edges[front].curve else {
             panic!("a straight edge")
         };
-        // slid along its own line, away from the short edge
+        // slid along its own line, away from the short edge: its other end is as far past its faces
         start[0] -= short_by;
         end[0] -= short_by;
         let (_, edges) = asked(&record, top, 0.05).expect("the short edge");
-        let (x, y) = (short_by + LEG / 2.0, LEG / 2.0);
-        let needed = 2.0 * (x * x + y * y);
-        let holds = edges[0].tolerance * edges[0].tolerance / 2.0;
         assert!(
-            (needed..1.1 * needed).contains(&holds),
-            "{holds}, not {needed}"
+            (short_by..1.02 * short_by).contains(&edges[0].gap),
+            "{edges:?}"
+        );
+        let moves = edges[0].tolerance / 2.0 - edges[0].gap;
+        let (x, y) = (short_by + LEG / 2.0, LEG / 2.0);
+        let needed = x * x + y * y;
+        let given = moves * moves;
+        assert!(
+            (needed..1.1 * needed).contains(&given),
+            "{given}, not {needed}"
         );
     }
 

@@ -150,13 +150,14 @@ pub(crate) mod tests {
                 v_axis,
             } = &mut f.surface
             {
-                if u_axis[2] == 0.0 && v_axis[2] == 0.0 && origin[2] > 4.0 {
+                let level = |a: &[f64; 3]| a[2].abs() < 1e-9;
+                if level(u_axis) && level(v_axis) && origin[2] > 4.0 {
                     origin[2] -= off;
                     top = Some(i);
                 }
             }
         }
-        let top = top.expect("a top plane");
+        let top = top.unwrap_or_else(|| panic!("no top plane: {:?}", record.faces));
         // as a file that states 0.001 mm: an edge may hold 990 times what its body does
         record.tolerance = 1e-3;
         for t in (record.edges.iter_mut().map(|e| &mut e.tolerance))
