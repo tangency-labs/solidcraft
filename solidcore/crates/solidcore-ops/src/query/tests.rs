@@ -76,7 +76,10 @@ fn on_forms(b: &mut Brep) {
             continue;
         }
         if let Some((n, d)) = form::surface(&surface(&f.surface), f.domain) {
-            (f.nurbs, f.domain) = (Some(solidcore_convert::record_surface(n).unwrap()), d);
+            (f.nurbs, f.domain) = (
+                Some(solidcore_convert::record_surface(n).unwrap().into()),
+                d,
+            );
         }
     }
     for e in &mut b.edges {
@@ -91,7 +94,7 @@ fn on_forms(b: &mut Brep) {
         ) {
             (e.curve, e.nurbs, e.interval) = (
                 solidcore_convert::record_curve(label).unwrap(),
-                Some(solidcore_convert::record_curve(n).unwrap()),
+                Some(solidcore_convert::record_curve(n).unwrap().into()),
                 iv,
             );
         }
@@ -126,7 +129,7 @@ fn fit_pcurves(b: &mut Brep) {
         for (l, pcs) in f.loops.iter_mut().zip(fitted) {
             if let Loop::Edges { edges } = l {
                 for (u, pc) in edges.iter_mut().zip(pcs) {
-                    u.pcurve = pc;
+                    u.pcurve = pc.into();
                 }
             }
         }
@@ -185,7 +188,7 @@ fn faceted(points: &[[f64; 3]], shells: &[&[&[usize]]], regions: Vec<Region>) ->
                 loop_.push(OrientedEdge {
                     edge,
                     forward,
-                    pcurve: segment(0., 1.),
+                    pcurve: segment(0., 1.).into(),
                 });
             }
             uses.push(OrientedFace {
@@ -279,22 +282,22 @@ fn tube() -> Brep {
                     OrientedEdge {
                         edge: 0,
                         forward: true,
-                        pcurve: segment(0., TAU),
+                        pcurve: segment(0., TAU).into(),
                     },
                     OrientedEdge {
                         edge: 1,
                         forward: true,
-                        pcurve: segment(0., 1.),
+                        pcurve: segment(0., 1.).into(),
                     },
                     OrientedEdge {
                         edge: 2,
                         forward: false,
-                        pcurve: segment(0., TAU),
+                        pcurve: segment(0., TAU).into(),
                     },
                     OrientedEdge {
                         edge: 1,
                         forward: false,
-                        pcurve: segment(0., 1.),
+                        pcurve: segment(0., 1.).into(),
                     },
                 ],
             }],
@@ -357,7 +360,7 @@ fn one_face(
                     .map(|&(edge, forward)| OrientedEdge {
                         edge,
                         forward,
-                        pcurve: segment(0., 1.),
+                        pcurve: segment(0., 1.).into(),
                     })
                     .collect(),
             }],

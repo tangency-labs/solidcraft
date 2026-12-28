@@ -627,10 +627,10 @@ mod tests {
         ];
         let line = |t: [f64; 2], from: [f64; 2], to: [f64; 2]| b::Curve2::Spline { knots: vec![t[0], t[0], t[1], t[1]], points: vec![from, to] };
         let uses = vec![
-            b::OrientedEdge { edge: 0, forward: true, pcurve: line([x0, x1], [x0, 0.0], [x1, 0.0]) },
-            b::OrientedEdge { edge: 1, forward: true, pcurve: line([0.0, y1], [x1, 0.0], [x1, y1]) },
-            b::OrientedEdge { edge: 2, forward: false, pcurve: line([x0, x1], [x0, y1], [x1, y1]) },
-            b::OrientedEdge { edge: 3, forward: false, pcurve: line([0.0, y1], [x0, 0.0], [x0, y1]) },
+            b::OrientedEdge { edge: 0, forward: true, pcurve: line([x0, x1], [x0, 0.0], [x1, 0.0]).into() },
+            b::OrientedEdge { edge: 1, forward: true, pcurve: line([0.0, y1], [x1, 0.0], [x1, y1]).into() },
+            b::OrientedEdge { edge: 2, forward: false, pcurve: line([x0, x1], [x0, y1], [x1, y1]).into() },
+            b::OrientedEdge { edge: 3, forward: false, pcurve: line([0.0, y1], [x0, 0.0], [x0, y1]).into() },
         ];
         let points = xs.iter().map(|x| ys.iter().map(|y| [x[0], y[0], x[1] + y[1]]).collect()).collect();
         let surface = b::Surface::Spline { u_knots: ku.clone(), v_knots: kv.clone(), points };

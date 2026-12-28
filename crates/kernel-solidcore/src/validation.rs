@@ -104,6 +104,15 @@ pub(crate) fn within<R>(scope: Option<Arc<Scope>>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Run `f`, the read of a file, leaving no check of its bodies to the end of the feature that reads
+/// it. A read is kept by its text alone (`crate::step_in`) and says itself what is wrong with a
+/// part, so it has to come out the same for whoever reads the file first: the command that inserts
+/// it, outside any feature, or the timeline in a later rebuild (#41932).
+pub(crate) fn reading<R>(f: impl FnOnce() -> R) -> R {
+    let leaves_checks = CURRENT.with(|c| c.borrow().as_deref().is_some_and(|s| s.record || s.mode == Validation::EachFeature));
+    if leaves_checks { within(None, f) } else { f() }
+}
+
 /// What a step does with SMLib's check of its result ([`step`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -2531,7 +2540,8 @@ mod tests {
                     oe.pcurve = Curve2::Spline {
                         knots: vec![t0, t0, t0, tm, tm, t1, t1, t1],
                         points: vec![uv(at(0.0)), uv(at(0.5)), uv(at(0.5)), uv(at(0.5)), uv(at(1.0))],
-                    };
+                    }
+                    .into();
                 }
             }
         }
@@ -2619,7 +2629,7 @@ mod tests {
             let Loop::Edges { edges } = l else { continue };
             for oe in edges {
                 let ([t0, t1], points) = trims[&oe.edge].clone();
-                oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points };
+                oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points }.into();
             }
         }
         Body::from_record(rec).unwrap()
