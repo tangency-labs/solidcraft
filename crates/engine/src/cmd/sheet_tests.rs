@@ -18649,9 +18649,9 @@ fn scaling_a_perforated_sheet_scales_its_holes() {
     run(&mut s, "solid.scale", json!({"bodies": ["Panel"], "factors": [2, 1, 1]}));
     let got = volume(&mut s);
     assert!(rel(got, plain * 2.0) < 1e-6, "cut into the solid: {got}, not {}", plain * 2.0);
-    // A body named twice is scaled twice, and its holes with it.
+    // A body a saved Scale names twice is scaled twice, and its holes with it.
     let mut s = panel();
-    run(&mut s, "solid.scale", json!({"bodies": ["Panel", "Panel"], "factor": 2}));
+    crate::tests::run_as_saved(&mut s, "solid.scale", json!({"bodies": ["Panel"], "factor": 2}), &["Panel", "Panel"]);
     check(&mut s, 4.0, 1.0, "named twice");
     // A sheet feature that builds the body from the sheet again drops the scale, and the holes
     // with it.

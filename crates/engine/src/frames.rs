@@ -1351,9 +1351,10 @@ impl Mapper<'_> {
     }
 
     /// Scale's `bodies`: a part placed more than once is one body, so its other placements stand
-    /// for the body listed already. A name given again stays, for the command to refuse.
+    /// for the body listed already. A name given again stays, for the command to refuse. One name
+    /// can be given without a list.
     fn scaled_bodies(&mut self, v: &Value) -> Option<Value> {
-        let names = v.as_array()?;
+        let Some(names) = v.as_array() else { return self.body(v) };
         let mut out: Vec<Value> = Vec::with_capacity(names.len());
         let mut given: Vec<&Value> = Vec::with_capacity(names.len());
         for name in names {
