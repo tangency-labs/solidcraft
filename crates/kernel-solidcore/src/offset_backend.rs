@@ -575,33 +575,17 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             answer => answer,
         }
     };
-    let attempt = |t: f64, further: bool| {
+    // Whether a fast run was refused and left the tries that may cure it to the certified run.
+    let left_to_certified = std::sync::atomic::AtomicBool::new(false);
+    let tried = |t: f64, further: bool| {
         let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
-        // The wall asked for, refused with an edge or a corner made by the rules of #34749 for them,
-        // is made once more without those rules, as [`either_offset_edges`] does for the other offsets:
-        // where the wall of a hole at the rim meets the wall of the side, the curve nearer to the edge's
-        // copies can part two faces at their corner. The thinner walls a refusal tries are left out, or
-        // the tries would multiply. Pinned by
-        // `shell_keeps_the_wall_of_a_hole_at_the_rim_beside_a_second_hole` (engine).
-        let usually = || settled(t, ShellRules::Usual);
-        let mut usual = if further {
-            let codes = RefCell::new(FirstCode::default());
-            let noted = || codes.borrow_mut().noting(usually(), |refusal| &refusal.0);
-            let made = solidcore_ops::session::settling_offset_edges(noted, |done| {
-                done.as_ref().err().is_none_or(|refusal| ends_the_search(&refusal.0) || crate::smlib_boolean::stopped(&refusal.0))
-            });
-            made.map_err(|refusal| {
-                let (error, failure) = *refusal;
-                Box::new((codes.into_inner().given_back(error), failure))
-            })
-        } else {
-            usually()
-        };
+        let mut usual = settled(t, ShellRules::Usual);
         if let Err(first) = usual {
             let pole = further && crate::validation::left_a_pole(&first.0);
             usual = if pole && solidcore_ops::offset::shells_leaving_a_closing_hair() != left {
                 if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                     crate::rigor::worded_by_rigor();
+                    left_to_certified.store(true, std::sync::atomic::Ordering::Relaxed);
                     return Err(first);
                 }
                 match retried(first, &|| once(t, ShellRules::ClosingHairs)) {
@@ -627,9 +611,36 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         };
         if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
             crate::rigor::worded_by_rigor();
+            left_to_certified.store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(first);
         }
         retried(first, &|| settled(t, ShellRules::TouchingWalls))
+    };
+    // The wall asked for, refused with an edge or a corner made by the rules of #34749 for them, is
+    // made once more without those rules, as [`either_offset_edges`] does for the other offsets:
+    // where the wall of a hole at the rim meets the wall of the side, the curve nearer to the edge's
+    // copies can part two faces at their corner. It comes after every other way, so that what one of
+    // them builds keeps its body: before them it gave a wall of a circle-to-slot loft whose equal
+    // quarters differed. The thinner walls a refusal tries are left out, or the tries would multiply,
+    // and so is a fast run that left a way to the certified run. Pinned by
+    // `shell_keeps_the_wall_of_a_hole_at_the_rim_beside_a_second_hole` and
+    // `a_later_way_that_builds_a_lofted_shell_keeps_its_corners_alike` (engine).
+    let attempt = |t: f64, further: bool| {
+        if !further {
+            return tried(t, false);
+        }
+        let again = std::cell::Cell::new(false);
+        let each = || if again.replace(true) { settled(t, ShellRules::Usual) } else { tried(t, true) };
+        let codes = RefCell::new(FirstCode::default());
+        let noted = || codes.borrow_mut().noting(each(), |refusal| &refusal.0);
+        let made = solidcore_ops::session::settling_offset_edges(noted, |done| {
+            left_to_certified.load(std::sync::atomic::Ordering::Relaxed)
+                || done.as_ref().err().is_none_or(|refusal| ends_the_search(&refusal.0) || crate::smlib_boolean::stopped(&refusal.0))
+        });
+        made.map_err(|refusal| {
+            let (error, failure) = *refusal;
+            Box::new((codes.into_inner().given_back(error), failure))
+        })
     };
     // The first of `walls` that builds. A stop or an internal failure of a thinner wall's try ends
     // the search as a wall that builds does, and is the answer (#34749 review).
