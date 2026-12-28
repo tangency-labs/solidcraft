@@ -4108,21 +4108,22 @@ impl Instances {
         Some((mesh, m))
     }
 
-    /// Draw `b`, faded in one colour, from the parts its faces' own looks were drawn from
+    /// Draw `b` see-through in one colour (`look`), from the parts its faces' own looks were drawn from
     /// ([`Instances::place_looks`]) when those are at hand and its whole mesh's triangles are not:
     /// a part picked up for a drag is drawn see-through, and packing its whole mesh for that held
     /// the window for most of a second in a large assembly (#35177). `None` otherwise.
-    fn place_faded_parts(
+    fn place_see_through_parts(
         &mut self,
         b: &solidcraft_engine::doc::ModelBody,
         col: crate::gpu::PaletteIndex,
         edge: (crate::gpu::PaletteIndex, crate::gpu::PaletteIndex),
+        look: crate::gpu::InstanceLook,
         oit: bool,
         motion: u32,
     ) -> Option<(std::sync::Arc<solidcraft_engine::geom::Mesh>, solidcraft_engine::doc::Mat)> {
         let (mesh, m, _) = self.candidates.get(&b.name)?.clone();
         let address = std::sync::Arc::as_ptr(&mesh) as usize;
-        if !oit || self.kept.contains_key(&address) || self.by_mesh.contains_key(&(address, crate::gpu::InstanceLook::Faded)) {
+        if !oit || self.kept.contains_key(&address) || self.by_mesh.contains_key(&(address, look)) {
             return None;
         }
         // A look none of the mesh's faces has left a part with no faces, which was never packed.
@@ -4140,7 +4141,7 @@ impl Instances {
             // The whole mesh's edges go with the first part, from the edges it shares: built here
             // for each body, they held the window at each pick-up as the triangles did.
             let edges_of = (n == 0).then_some(&mesh);
-            self.add_placement(part, &m, false, closed, col, edge, crate::gpu::InstanceLook::Faded, edges_of, None, motion)?;
+            self.add_placement(part, &m, false, closed, col, edge, look, edges_of, None, motion)?;
         }
         Some((mesh, m))
     }
@@ -5455,13 +5456,15 @@ fn body_scene(
         let shaded_bead = shaded && (crate::dialogs_weld::is_preview(app, &b.name) || app.session.weld_of_body(&b.name).is_some());
         let no_edges = !wire && s.doc.edgeless_bodies.contains(b.definition_name());
         let drawn_alone = on_gpu || wire || no_edges || shaded_bead || thickness.is_some() || bead.is_some();
-        let faded_parts = if faded && !drawn_alone && face_looks.is_empty() {
-            instances.place_faded_parts(b, slots.instance, edge_colours, oit, slots.motion)
+        // A part held in Assemble mode is one of these: it is drawn as glass, not faded.
+        let see_through = matches!(look, crate::gpu::InstanceLook::Faded | crate::gpu::InstanceLook::Glass);
+        let in_parts = if see_through && !drawn_alone && face_looks.is_empty() {
+            instances.place_see_through_parts(b, slots.instance, edge_colours, look, oit, slots.motion)
         } else {
             None
         };
-        let instanced = if drawn_alone || faded_parts.is_some() {
-            faded_parts
+        let instanced = if drawn_alone || in_parts.is_some() {
+            in_parts
         } else if face_looks.is_empty() {
             instances.place(b, slots.instance, edge_colours, look, oit, slots.motion)
         } else if own_slots {
