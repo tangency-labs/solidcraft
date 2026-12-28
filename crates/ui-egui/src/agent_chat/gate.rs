@@ -1969,6 +1969,7 @@ mod tests {
     /// the preset's name looks like.
     #[test]
     fn always_allow_for_an_export_does_not_cover_one_that_reads_a_preset() {
+        crate::i18n::install();
         solidcraft_engine_app::install();
         for id in ["file.export_3mf", "file.save_mesh"] {
             let step = |params: Value| json!({"command": id, "params": params});
