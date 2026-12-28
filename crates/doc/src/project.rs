@@ -4585,6 +4585,9 @@ pub(crate) fn refresh_sketch_links_with(
                                 }
                             }
                         }
+                        if reading == solidcraft_sketch::SectionReading::Sampled {
+                            sampled::join_ends(sk, &l.id);
+                        }
                         if let (Some(now), Some(link)) = (relative, sk.links.iter_mut().find(|link| link.id == l.id))
                             && let Some(placement) = link.placement.as_mut()
                         {

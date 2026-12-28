@@ -91,8 +91,8 @@ fn an_offset_of_a_loft_section_saved_by_0_68_0_builds() {
 /// A rod with 12 sides and round corners, swept round a bend by 0.52.0, and a disc of radius 30 and
 /// thickness 2 round its section, which is the disc's hole. The corner arcs as 0.68.0 fitted them end
 /// up to 0.0014 mm beside the sides, so 0.68.0 and 0.75.0 lost the hole and gave 1800π = 5654.867
-/// (#42694). The section is the rod's outline, of area 1081.819234, on the curves it was saved with.
-/// 0.52.0 had one side in two lines, 13 for 12 sides: it is one now, and one arc is new, as in 0.73.0.
+/// (#42694). The section is the rod's outline, of area 1081.819234, which the fitted arcs meet within
+/// 0.002. Its curves have the ids 0.75.0 gives them, as steps made there name them.
 #[test]
 fn a_hole_of_a_section_saved_by_0_52_0_stays() {
     const FIXTURE: &str = "section-rounded-sweep-0.52.0.sc";
@@ -102,18 +102,19 @@ fn a_hole_of_a_section_saved_by_0_52_0_stays() {
         let bodies = run(s, "inspect.measure", json!({}));
         let disc = bodies["bodies"].as_array().into_iter().flatten().find(|b| b["name"] == "Disc").expect("the disc");
         let got = disc["volume_mm3"].as_f64().expect("a volume");
-        assert!((got - volume).abs() < 1e-3, "{when}: {got}, not {volume}");
+        assert!((got - volume).abs() < 6e-3, "{when}: {got}, not {volume}");
     };
     let mut s = opened(FIXTURE);
-    let sketch = s.doc.features.iter().filter_map(feature_sketch).find(|sketch| !sketch.links.is_empty()).expect("the section's sketch");
-    let saved: Vec<String> = sketch.curves.iter().map(|c| c.id.clone()).collect();
     run(&mut s, "timeline.compute_all", json!({}));
     is(&mut s, disc(2.0), "computed again");
-    let now = curve_ids(&s);
-    let lost: Vec<&String> = saved.iter().filter(|id| !now.contains(id)).collect();
-    assert_eq!((now.len(), lost), (25, vec!["l1", "a12"]), "{saved:?} became {now:?}");
+    let mut now = curve_ids(&s);
+    now.sort();
+    let mut ids: Vec<String> = (2..=13).map(|i| format!("l{i}")).chain((13..=24).map(|i| format!("a{i}"))).chain(["c1".into()]).collect();
+    ids.sort();
+    assert_eq!(now, ids);
 
-    let plate = s.doc.features.last().expect("the disc").id;
+    let feature = |s: &Session, name: &str| s.doc.find_feature(name).expect(name).id;
+    let (plane, plate) = (feature(&s, "P"), feature(&s, "Extrude1"));
     let mut s = opened(FIXTURE);
     run(&mut s, "timeline.edit", json!({"feature": plate, "set": {"extent": {"distance": "3"}}}));
     run(&mut s, "timeline.compute_all", json!({}));
@@ -125,6 +126,11 @@ fn a_hole_of_a_section_saved_by_0_52_0_stays() {
     run(&mut s, "doc.open", json!({"path": path}));
     run(&mut s, "timeline.compute_all", json!({}));
     is(&mut s, disc(3.0), "saved again");
+    // The same straight end of the rod, cut in its middle: closed already in 0.75.0.
+    run(&mut s, "timeline.edit", json!({"feature": plane, "set": {"plane.t": "0.5"}}));
+    is(&mut s, disc(3.0), "plane moved");
+    run(&mut s, "timeline.edit", json!({"feature": plane, "set": {"plane.t": "0.3"}}));
+    is(&mut s, disc(3.0), "plane moved back");
 }
 
 /// A rod cut along its axis was four exact lines in 0.68.0 already, and stays those: the plate is

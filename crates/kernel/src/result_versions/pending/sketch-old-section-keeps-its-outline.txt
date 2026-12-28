@@ -1,1 +1,1 @@
-sketch: a section of a design from 0.68.0 or older is read exactly where that keeps more of its curves, so its outline stays closed and a hole with it stays (#42694)
+sketch: a section read as 0.68.0 read it has its outline closed where a fitted arc ends a hair beside a line, so a hole with it stays (#42694)
