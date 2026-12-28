@@ -1900,6 +1900,7 @@ fn a_rolling_balls_corner_extends_past_both_seams_on_its_own_net() {
                 spec.sharp_corner().unwrap(),
                 spec.base_apex().unwrap(),
             )
+            .unwrap()
             .unwrap(),
         );
         let e = s
@@ -2999,6 +3000,52 @@ fn ruled_bounds_the_rounding_of_its_weight_ratio() {
         let off = (at - Vec3::new(1e8 / 0.14, 0.0, z)).length();
         assert!(off > 1.0 && off <= bound, "{off} {bound}");
     }
+}
+
+/// (#42251) The direction a side is continued in on its own net is worked out from the derivative
+/// along the rows, a difference of terms as large as the net is far from the origin. Every number
+/// of this net, a million away, is exact, so its true continuation is the one at the origin moved
+/// by a million. Taken from the origin, the subtraction put the end 6.2e-6 off, with a bound of
+/// 2.1e-6; about a point of the side it loses next to nothing, and the bound covers it.
+#[test]
+fn ruled_on_its_own_net_bounds_the_rounding_of_the_derivative_far_from_the_origin() {
+    let weights = [1.0, 2.0, 4.0];
+    let grown = |away: f64| {
+        let row = |x: f64, drop: f64| -> Vec<[f64; 4]> {
+            [1.0, 1.5, 2.0]
+                .iter()
+                .zip(weights)
+                .zip([0.0, 0.5, 2.0])
+                .map(|((step, w), y)| {
+                    let w = w - drop * step;
+                    [x * w, y, 0.0, w]
+                })
+                .collect()
+        };
+        let s = spline(
+            &[row(away - 1.0, 1.0 / 2048.0), row(away, 0.0)],
+            1,
+            2,
+            &[0.0, 0.0, 0.3, 0.3],
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            true,
+        );
+        let SurfaceKind::BSpline(b) = s.kind() else {
+            panic!()
+        };
+        let source = Local::of(b.gw_nurb().unwrap(), BoxSide::UMax).unwrap();
+        let leg = source.ruled_leg().unwrap().unwrap();
+        source.ruled_divided(&leg, 20480.0).unwrap()
+    };
+    let (home, far) = (grown(0.0), grown(1e6));
+    let bound = home.bound() + far.bound();
+    let mut worst = 0.0_f64;
+    for (a, b) in home.rows.iter().zip(&far.rows) {
+        let (a, b) = (a.last().unwrap(), b.last().unwrap());
+        let at = |h: &H| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+        worst = worst.max((at(b) - Vec3::new(1e6, 0.0, 0.0) - at(a)).length());
+    }
+    assert!(worst <= bound && bound < 1e-2, "{worst} {bound}");
 }
 
 /// No knot of `s` repeated past its degree plus one, in either direction (the knot fixup

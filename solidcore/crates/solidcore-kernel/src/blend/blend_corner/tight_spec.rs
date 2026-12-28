@@ -15,7 +15,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::math::NOW;
-use crate::nurbs::srf_basic::WEIGHT_MAX;
+use crate::nurbs::srf_basic::{WEIGHT_MAX, WEIGHT_MIN};
 use crate::query::curve_folds::bernstein_product;
 use crate::surface::implicit::{lies_on, AnalyticSupport, Implicit};
 use crate::surface::surface::p4::NoObject;
@@ -37,10 +37,16 @@ const MIN_TURN_DROP: f64 = 1.0e-10;
 /// Relative tolerance for certifying the lifted rational cubic UV curve on a flanking cylinder.
 const UV_LIFT_REL_TOL: f64 = 1.0e-12;
 
-/// How far, relative to its size and distance from the origin, a net may lie from the one
+/// How far, relative to the corner's own size, a net may lie from the one
 /// [`TightCornerSpec::ball_patch_from_points`] makes and still be that surface: the rounding of
-/// moving, turning and scaling a body, storing it and reading it back.
+/// scaling a body, storing it and reading it back.
 const SAME_NET_REL_TOL: f64 = 1.0e-10;
+
+/// The rounding of a net's coordinates, relative to their distance from the origin, that
+/// [`corner_of_ball_patch`] allows on top of [`SAME_NET_REL_TOL`]: some roundings of moving and
+/// turning the body and of reading the corner off its points. It is no allowance for another
+/// surface: 6e-8 a million away.
+const SAME_NET_ROUNDOFF: f64 = 256.0 * f64::EPSILON;
 
 /// Rounding allowance for recognizing the exact parallel-axis class of the curved
 /// construction. A geometric tilt within `ORTHO_TOL` is not this class: projecting
@@ -970,7 +976,7 @@ impl TightCornerSpec {
     ///
     /// The apex weighs `1 / (1 - s_h)`, which grows as the walls close in on each other. Past
     /// about 163 degrees of turn all weights are halved until they are within what a net holds;
-    /// past about 176 degrees none of that is enough.
+    /// past about 176 degrees none of that is enough, and there is no such patch: `None`.
     ///
     /// # Errors
     ///
@@ -981,7 +987,7 @@ impl TightCornerSpec {
         base_is_rail0: bool,
         v_sharp: Point3,
         p_apex: Point3,
-    ) -> Result<BSplineSurface> {
+    ) -> Result<Option<BSplineSurface>> {
         let ch = self.half_turn_cos();
         if ch <= MIN_HALF_TURN_COS {
             return Err(SolidError::invalid_input(
@@ -1062,13 +1068,18 @@ impl TightCornerSpec {
         for (row, factor) in [(row0, &side0), (row1, &fgt), (row2, &side1)] {
             row[3] = bernstein_product(factor, &w);
         }
-        let heaviest = rows
+        let (lightest, heaviest) = rows
             .iter()
             .flat_map(|[_, _, _, wts]| wts)
-            .fold(1.0_f64, |m, &wt| m.max(wt));
+            .fold((ch, 1.0_f64), |(least, most), &wt| {
+                (least.min(wt), most.max(wt))
+            });
         let mut fit = 1.0;
         while heaviest * fit > WEIGHT_MAX {
             fit *= 0.5;
+        }
+        if lightest * fit < WEIGHT_MIN {
+            return Ok(None);
         }
 
         // Control points in u-major order: index = i * 9 + j. The ends of the rows, the arc on
@@ -1112,6 +1123,7 @@ impl TightCornerSpec {
             weights: Some(&weights),
             uv_domain: None,
         })
+        .map(Some)
     }
 
     /// Exact 3D rational quadratic elliptical seam curve along `side` (`0` = `V_1`, `1` = `V_2`)
@@ -1336,9 +1348,10 @@ impl TightCornerSpec {
         )?;
         // walls so close to parallel that the ball's surface needs weights no net holds keep the
         // patch with the same sides
-        let net = derived
-            .ball_patch_from_points(base_is_rail0, v_sharp, p_apex)
-            .or_else(|_| derived.patch_from_points(base_is_rail0, v_sharp, p_apex))?;
+        let net = match derived.ball_patch_from_points(base_is_rail0, v_sharp, p_apex)? {
+            Some(ball) => ball,
+            None => derived.patch_from_points(base_is_rail0, v_sharp, p_apex)?,
+        };
         let mut surface = Surface::from(net);
         let definition = CornerDefinition::tight_corner(k, base, cylinder, walls, derived, tol)?;
         surface.set_corner_definition(definition);
@@ -1668,7 +1681,8 @@ fn turned(net: &Net, [swap, reverse_u, reverse_v]: [bool; 3]) -> Net {
 
 /// The corner whose ball's surface ([`TightCornerSpec::ball_patch_from_points`], `v = 0` on the
 /// arc) has the net `net`, read off the arc's three points and the apex and then proved: the net
-/// made again from it agrees in every point and weight. `None` for any other net.
+/// made again from it agrees in every point and weight, to the rounding of its coordinates where
+/// it lies and [`SAME_NET_REL_TOL`] of the corner's size. `None` for any other net.
 fn corner_of_ball_patch(net: &Net) -> Option<TightCornerSpec> {
     let [first, middle, last] = net.as_slice() else {
         return None;
@@ -1710,11 +1724,14 @@ fn corner_of_ball_patch(net: &Net) -> Option<TightCornerSpec> {
     .ok()?;
     let made = spec
         .ball_patch_from_points(false, spec.sharp_corner().ok()?, spec.base_apex().ok()?)
-        .ok()?;
-    let size = net
+        .ok()??;
+    // a rounding of the points it is read from grows by up to `1 / (s_h c_h)` in the corner's
+    // centre and radii
+    let away = net
         .iter()
         .flatten()
-        .fold(round_radius, |m, (p, _)| m.max(p.max_dimension()));
+        .fold(0.0_f64, |m, (p, _)| m.max(p.max_dimension()));
+    let allowed = SAME_NET_REL_TOL * (round_radius / ch) + SAME_NET_ROUNDOFF * away / (sh * ch);
     let made = unit_net(&made)?;
     let &(_, made_scale) = made.first()?.first()?;
     let same = made
@@ -1723,7 +1740,7 @@ fn corner_of_ball_patch(net: &Net) -> Option<TightCornerSpec> {
         .zip(net.iter().flatten())
         .all(|((p, w), (q, v))| {
             (v / scale - w / made_scale).abs() <= SAME_NET_REL_TOL * (w / made_scale)
-                && p.distance(*q) <= SAME_NET_REL_TOL * size
+                && p.distance(*q) <= allowed
         });
     same.then_some(spec)
 }
@@ -1780,7 +1797,7 @@ pub fn offset_ball_patch(
         spec.round_radius - towards,
     )?;
     let made = moved.ball_patch_from_points(false, moved.sharp_corner()?, moved.base_apex()?)?;
-    let Some(net) = unit_net(&made) else {
+    let Some(net) = made.as_ref().and_then(unit_net) else {
         return Ok(None);
     };
     // the turn back: the reversals first, then the swap, which hands each to the other parameter

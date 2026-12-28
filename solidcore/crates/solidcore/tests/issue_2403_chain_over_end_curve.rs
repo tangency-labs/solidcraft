@@ -42,7 +42,7 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::global_solver::SolverOperation;
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
-use solidcore::math::{Point2, Point3, BIG_DOUBLE};
+use solidcore::math::{det, Point2, Point3, BIG_DOUBLE};
 use solidcore::nurbs::knots::Side;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::{get_edges, get_faces};
@@ -494,19 +494,19 @@ fn convex_edges_on_z_plane(k: &Kernel, b: &mut Brep, z_plane: f64) -> Vec<EdgeId
 /// over `x` is in closed form and the one over `p` is Simpson's rule (4000 panels and 8000 agree to
 /// 1e-13 of it). At `r = big_r` it is the ball's own corner.
 fn ball_corner(theta: f64, r: f64, big_r: f64) -> f64 {
-    let (sh, ch) = (0.5 * theta).sin_cos();
+    let (sh, ch) = det::sin_cos(0.5 * theta);
     let q = big_r - r;
     let at = |p: f64| {
-        let (s, c) = p.sin_cos();
+        let (s, c) = det::sin_cos(p);
         let sin_a = c * sh;
-        let (a, cos_a) = (sin_a.asin(), (1.0 - sin_a * sin_a).sqrt());
+        let (a, cos_a) = (det::asin(sin_a), (1.0 - sin_a * sin_a).sqrt());
         let slope = s / cos_a;
         let height = big_r - q * s;
         let (along, turned) = (q * cos_a / ch, r * ch / (cos_a * cos_a));
         // the integrals of cos x, cos^2 x and cos^3 x over the arc
         let cos1 = 2.0 * sin_a;
         let cos2 = a + sin_a * cos_a;
-        let cos3 = 2.0 * sin_a - 2.0 / 3.0 * sin_a.powi(3);
+        let cos3 = 2.0 * sin_a - 2.0 / 3.0 * sin_a * sin_a * sin_a;
         r * slope
             * (height * along * cos1 + (height * turned - r * slope * along) * cos2
                 - r * slope * turned * cos3)

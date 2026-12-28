@@ -324,7 +324,7 @@ impl TightCornerDefinition {
             } => {
                 // the ball's own surface; a body saved before it (#42251), or a corner between
                 // walls too close to parallel for it, holds the biquadratic patch
-                let ball = spec.ball_patch_from_points(false, sharp_corner, apex).ok();
+                let ball = spec.ball_patch_from_points(false, sharp_corner, apex)?;
                 if ball.as_ref().is_some_and(is_net)
                     || is_net(&spec.patch_from_points(false, sharp_corner, apex)?)
                 {

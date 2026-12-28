@@ -1989,7 +1989,9 @@ mod tests {
     /// The ball's surface in a corner, `u` along the arc and `v` from the arc to the apex.
     fn ball_patch(spec: &TightCornerSpec) -> BSplineSurface {
         let (sharp, apex) = (spec.sharp_corner().unwrap(), spec.base_apex().unwrap());
-        spec.ball_patch_from_points(false, sharp, apex).unwrap()
+        spec.ball_patch_from_points(false, sharp, apex)
+            .unwrap()
+            .unwrap()
     }
 
     /// The ball's surface and the patch bodies saved before #42251 hold: what is said of both. The
@@ -2091,6 +2093,8 @@ mod tests {
     #[test]
     fn the_corner_offsets_to_a_smaller_or_larger_balls_surface() {
         use crate::blend::blend_corner::tight_spec::offset_ball_patch;
+        use crate::nurbs::b_spline_curve::p1::KnotType;
+        use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
         let k = Kernel::default();
         let mut specs = vec![
             make_spec_angle(0.5 * PI, 2.5, 6.0),
@@ -2169,12 +2173,45 @@ mod tests {
         let (sharp, apex) = (spec.sharp_corner().unwrap(), spec.base_apex().unwrap());
         let near = spec
             .ball_patch_from_points(false, sharp, apex + spec.base_normal * 1e-3)
+            .unwrap()
             .unwrap();
         assert!(offset_ball_patch(&near, 0.5, 1e-6).unwrap().is_none());
+        // far away too, where only the rounding of the coordinates is allowed for: the corner a
+        // million away still is the ball's, and is not with one inner point 5e-5 off
+        let mut far = spec;
+        far.axis_origin = Point3::new(1e6, 0.0, 0.0);
+        let net = ball_patch(&far);
+        assert!(offset_ball_patch(&net, 0.5, 1e-6).unwrap().is_some());
+        let form = net.gw_nurb().unwrap();
+        let (mut points, mut weights) = (Vec::new(), Vec::new());
+        for (i, c) in form.rows().flatten().enumerate() {
+            let nudge = if i == 13 { 5e-5 } else { 0.0 };
+            points.push(Point3::new(c.x / c.w, c.y / c.w, c.z / c.w + nudge));
+            weights.push(c.w);
+        }
+        let knots = [0.0, 1.0];
+        let nudged = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 2,
+            v_degree: 8,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[3, 3],
+            v_multiplicities: &[9, 9],
+            u_knots: &knots,
+            v_knots: &knots,
+            knot_type: KnotType::PiecewiseBezierKnots,
+            weights: Some(&weights),
+            uv_domain: None,
+        })
+        .unwrap();
+        assert!(offset_ball_patch(&nudged, 0.5, 1e-6).unwrap().is_none());
         // walls two degrees from parallel: no net holds the ball's weights, the old patch's it does
         let narrow = make_spec_angle(178.0 * PI / 180.0, 1.0, 4.0);
         let (sharp, apex) = (narrow.sharp_corner().unwrap(), narrow.base_apex().unwrap());
-        assert!(narrow.ball_patch_from_points(false, sharp, apex).is_err());
+        assert!(narrow
+            .ball_patch_from_points(false, sharp, apex)
+            .unwrap()
+            .is_none());
         assert!(narrow.patch_from_points(false, sharp, apex).is_ok());
     }
 

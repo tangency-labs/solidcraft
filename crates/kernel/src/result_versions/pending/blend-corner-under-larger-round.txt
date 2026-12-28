@@ -1,1 +1,1 @@
-blend: the corner where a round rolls over a smaller upright round is the ball's own surface (0.02 mm off at 2.5 mm under 6 mm before) (#42251)
+blend: the corner where a round rolls over a smaller upright round is the ball's own surface (0.02 mm off at 2.5 mm under 6 mm before), except where the walls stand within about 4 degrees of parallel (#42251)

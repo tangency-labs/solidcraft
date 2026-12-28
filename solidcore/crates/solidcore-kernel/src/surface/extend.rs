@@ -490,39 +490,26 @@ impl Surface {
                 // on the source's own net where its weights divide out (#42251), else in the
                 // product form
                 let leg = source.ruled_leg()?;
-                let mut made_ruled: Vec<&dyn Fn(f64) -> Result<Option<Made>>> = Vec::new();
-                let divided = |e: f64| match &leg {
-                    Some(leg) => measured(Some(source.ruled_divided(leg, e)?)),
-                    None => Ok(None),
+                if leg.is_none() && !source.has_product_form() {
+                    return Err(not_exact(named));
+                }
+                let ruled = |e: f64| {
+                    measured(Some(match &leg {
+                        Some(leg) => source.ruled_divided(leg, e)?,
+                        None => source.ruled_product(e)?,
+                    }))
                 };
-                let product = |e: f64| measured(Some(source.ruled_product(e)?));
-                if leg.is_some() {
-                    made_ruled.push(&divided);
+                match solve(&ruled, &across, &source, distance, None) {
+                    Err(SolidError::ExtendRefused {
+                        refusal: ExtendRefusal::NotExact,
+                        distance: reached,
+                        ..
+                    }) => Err(not_exact(match (named, reached) {
+                        (Some(x), Some(y)) => Some(x.max(y)),
+                        (x, y) => x.or(y),
+                    })),
+                    other => other,
                 }
-                if source.has_product_form() {
-                    made_ruled.push(&product);
-                }
-                let mut named = named;
-                let mut result = None;
-                for form in made_ruled {
-                    match solve(form, &across, &source, distance, None) {
-                        Err(SolidError::ExtendRefused {
-                            refusal: ExtendRefusal::NotExact,
-                            distance: reached,
-                            ..
-                        }) => {
-                            named = match (named, reached) {
-                                (Some(x), Some(y)) => Some(x.max(y)),
-                                (x, y) => x.or(y),
-                            }
-                        }
-                        other => {
-                            result = Some(other);
-                            break;
-                        }
-                    }
-                }
-                result.unwrap_or_else(|| Err(not_exact(named)))
             }
             other => other,
         };
@@ -1326,6 +1313,29 @@ struct RuledLeg {
     /// A bound on how far each coordinate of the direction is from the exact one's, anywhere
     /// along the side.
     off: f64,
+}
+
+/// One row's end for [`Local::ruled_leg`], about a point of the side.
+struct End {
+    /// The row's last point.
+    at: H,
+    /// The derivative along the row there, and the size of the terms it is the difference of.
+    along: H,
+    along_size: H,
+    /// Bounds on how far the coordinates of `at` and `along` are from the exact ones for having
+    /// been moved to that point.
+    lost: H,
+    along_lost: H,
+}
+
+/// `h` about the point `centre` (whose weight is 0, so that `h` keeps its own): `H - c W`, and a
+/// bound on the rounding of each coordinate, half an ulp of the product and of the difference.
+fn about(h: &H, centre: &H) -> (H, H) {
+    let from = centre.map(|c| c * h[3]);
+    let moved = lin(1.0, *h, -1.0, from);
+    let lost = lin(1.0, moved.map(f64::abs), 1.0, from.map(f64::abs))
+        .map(|size| gamma(1) * size * (1.0 + gamma(4)));
+    (moved, [lost[0], lost[1], lost[2], 0.0])
 }
 
 fn op_err() -> SolidError {
@@ -2203,6 +2213,11 @@ impl Local {
     /// so its end coefficients divide) and once more on what is left. What is left then, with
     /// the rounding of finding it, bounds how far `W D` is from the product, so `D` from the
     /// quotient by that over `W`'s least coefficient ([`RuledLeg::off`]).
+    ///
+    /// The product is the same about any point `c`, its points `H - c W`, so it is worked out
+    /// about a point of the side: far from the origin the terms of the derivative would cancel
+    /// and lose of the distance's size at each step. The one rounding of moving the points there
+    /// is carried through apart.
     fn ruled_leg(&self) -> Result<Option<RuledLeg>> {
         let q = self.q;
         if !self.rational || q == 0 || 2 * q > MAX_DEGREE || !self.is_positive() {
@@ -2217,18 +2232,34 @@ impl Local {
         let h = self.end()? - self.before_end(0)?;
         #[allow(clippy::cast_precision_loss)]
         let speed = self.p as f64 / h;
+        let &[x, y, z, w] = self
+            .rows
+            .get(self.rows.len() / 2)
+            .and_then(|row| row.last())
+            .ok_or_else(op_err)?;
+        let centre = [x / w, y / w, z / w, 0.0];
         let mut ends = Vec::new();
         for row in &self.rows {
             let mut back = row.iter().rev();
-            let (Some(&pn), Some(&pn1)) = (back.next(), back.next()) else {
+            let (Some(pn), Some(pn1)) = (back.next(), back.next()) else {
                 return Err(op_err());
             };
-            ends.push((pn, lin(speed, pn, -speed, pn1)));
+            let (pn, lost) = about(pn, &centre);
+            let (pn1, lost1) = about(pn1, &centre);
+            // the derivative, with the size of the terms it is the difference of
+            ends.push(End {
+                at: pn,
+                along: lin(speed, pn, -speed, pn1),
+                along_size: lin(speed, pn.map(f64::abs), speed, pn1.map(f64::abs)),
+                lost,
+                along_lost: lin(speed, lost, speed, lost1),
+            });
         }
         let pm = product_matrix(q, q)?;
         // what is left of a coefficient: at most `q + 1` pairs of terms and two steps' `q + 1`
-        // more, each term of three roundings, and the derivative's two
-        let unit = gamma(4 * q + 10);
+        // more, each term of three roundings, and the derivative's four (its speed's two, a
+        // product and a difference)
+        let unit = gamma(4 * q + 12);
         let mut leg = RuledLeg {
             rows: vec![[0.0; 3]; ends.len()],
             off: 0.0,
@@ -2238,28 +2269,26 @@ impl Local {
             .step_by(q)
             .zip((0..ends.len()).step_by(q))
         {
-            let least = piece.iter().fold(f64::INFINITY, |m, (x, _)| m.min(x[3]));
+            let least = piece.iter().fold(f64::INFINITY, |m, end| m.min(end.at[3]));
             for axis in 0..3 {
                 // the product's coefficients, each with the size of its terms
                 let mut rest = Vec::new();
+                let mut moved = 0.0_f64;
                 for k in 0..=2 * q {
-                    let (mut sum, mut size) = (0.0_f64, 0.0_f64);
+                    let (mut sum, mut size, mut lost) = (0.0_f64, 0.0_f64, 0.0_f64);
                     for i in k.saturating_sub(q)..=k.min(q) {
                         let c = pm.get(k, i)?;
-                        let (Some((_, du)), Some((x, dx))) = (piece.get(i), piece.get(k - i))
-                        else {
+                        let (Some(a), Some(b)) = (piece.get(i), piece.get(k - i)) else {
                             return Err(op_err());
                         };
-                        let Some((x_i, _)) = piece.get(i) else {
-                            return Err(op_err());
-                        };
-                        let (Some(du), Some(x_i)) = (du.get(axis), x_i.get(axis)) else {
-                            return Err(op_err());
-                        };
-                        let (along, turn) = (c * du * x[3], c * x_i * dx[3]);
-                        sum += along - turn;
-                        size += along.abs() + turn.abs();
+                        let of = |h: &H| h.get(axis).copied().ok_or_else(op_err);
+                        sum += c * of(&a.along)? * b.at[3] - c * of(&a.at)? * b.along[3];
+                        size += c.abs()
+                            * (of(&a.along_size)? * b.at[3] + of(&a.at)?.abs() * b.along_size[3]);
+                        lost += c.abs()
+                            * (of(&a.along_lost)? * b.at[3] + of(&a.lost)? * b.along_size[3]);
                     }
+                    moved = moved.max(lost * (1.0 + unit));
                     rest.push((sum, size));
                 }
                 let largest = rest.iter().fold(0.0_f64, |m, (_, size)| m.max(*size));
@@ -2268,10 +2297,10 @@ impl Local {
                     let step = divided(&rest, piece, &pm, q)?;
                     for (k, (left, size)) in rest.iter_mut().enumerate() {
                         for i in k.saturating_sub(q)..=k.min(q) {
-                            let (Some(d), Some((x, _))) = (step.get(i), piece.get(k - i)) else {
+                            let (Some(d), Some(end)) = (step.get(i), piece.get(k - i)) else {
                                 return Err(op_err());
                             };
-                            let term = pm.get(k, i)? * d * x[3];
+                            let term = pm.get(k, i)? * d * end.at[3];
                             *left -= term;
                             *size += term.abs();
                         }
@@ -2284,10 +2313,10 @@ impl Local {
                 let off = rest
                     .iter()
                     .fold(0.0_f64, |m, (left, size)| m.max(left.abs() + unit * size));
-                if off.is_nan() || off > DIVIDES * largest {
+                if !(off + moved).is_finite() || off > DIVIDES * largest + moved {
                     return Ok(None);
                 }
-                leg.off = leg.off.max(off / least * (1.0 + gamma(4)));
+                leg.off = leg.off.max((off + moved) / least * (1.0 + gamma(4)));
                 for (row, d) in leg.rows.iter_mut().skip(first).zip(quotient) {
                     *row.get_mut(axis).ok_or_else(op_err)? = d;
                 }
@@ -2872,7 +2901,7 @@ fn times(a: &[H], w: &[f64], pm: &RealMatrix, q: usize) -> Result<Vec<H>> {
 /// first and the last coefficients of `rest` (of degree `2 q`, the sums; their sizes are not
 /// read): long division from each end to the middle; `pm` is the Bernstein [`product_matrix`] of
 /// `q` and `q`.
-fn divided(rest: &[(f64, f64)], piece: &[(H, H)], pm: &RealMatrix, q: usize) -> Result<Vec<f64>> {
+fn divided(rest: &[(f64, f64)], piece: &[End], pm: &RealMatrix, q: usize) -> Result<Vec<f64>> {
     let mut out = vec![0.0_f64; q + 1];
     let low = q / 2;
     // each coefficient with the one of `rest` it leads: `k` from the low end, `q + k` from the
@@ -2881,18 +2910,18 @@ fn divided(rest: &[(f64, f64)], piece: &[(H, H)], pm: &RealMatrix, q: usize) -> 
         .map(|k| (k, k, 0))
         .chain((low + 1..=q).rev().map(|k| (k, q + k, q)));
     for (k, at, end) in order {
-        let (Some(&(mut left, _)), Some((lead, _))) = (rest.get(at), piece.get(end)) else {
+        let (Some(&(mut left, _)), Some(lead)) = (rest.get(at), piece.get(end)) else {
             return Err(op_err());
         };
         let known = if end == 0 { 0..k } else { k + 1..q + 1 };
         for i in known {
-            let (Some(d), Some((x, _))) = (out.get(i), piece.get(at - i)) else {
+            let (Some(d), Some(end)) = (out.get(i), piece.get(at - i)) else {
                 return Err(op_err());
             };
-            left -= pm.get(at, i)? * d * x[3];
+            left -= pm.get(at, i)? * d * end.at[3];
         }
         let slot = out.get_mut(k).ok_or_else(op_err)?;
-        *slot = left / (pm.get(at, k)? * lead[3]);
+        *slot = left / (pm.get(at, k)? * lead.at[3]);
     }
     Ok(out)
 }
