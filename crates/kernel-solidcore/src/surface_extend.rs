@@ -5747,6 +5747,7 @@ mod tests {
         let at = [Vec3::new(100.0, 0.0, 20.0)];
         let block = crate::box_solid(Vec3::new(50.0, 15.0, -8.0), Vec3::new(300.0, 25.0, 20.0)).unwrap();
         let out = extend_surface(&arc_wall(), &at, &with(ExtendMode::Natural, ExtendLimit::UpToBody(&block), true)).unwrap();
+        #[allow(clippy::disallowed_methods)] // the test's closed form
         let want = 40.0 * 100.0 * (1.0 + 0.15f64.asin());
         assert!(rel(area(&out), want) < 1e-3, "{} vs {want}", area(&out)); // (measured on meshes)
         let bb = measure(&out).unwrap().bbox;
