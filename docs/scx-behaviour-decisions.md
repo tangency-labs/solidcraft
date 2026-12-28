@@ -1803,3 +1803,9 @@ Each entry says:
 - **Differs:** where another pick takes the same rim, the rim is kept. By main's code the upright and the rim would be refused as branching.
 - **Why:** scx numbers the edges of curved extrusions its own way (PF4873).
 - **Tests:** engine `a_drops_sharp_edge_picked_at_its_end_is_that_edge`.
+
+### 213. A pick where a loft's edges meet follows scx's own edge order
+- **SolidCraft on solidcore:** a pick at a corner takes the first of the edges that end there, in solidcore's order. For a loft of two sections that order changes with small changes of size: a foot 20.2 wide for 20 starts at another side, and picks at some corners take another edge (0.75.0).
+- **Now:** the first in scx's order for lofts, which is fixed. It can be another of the edges that end at the corner than 0.75.0 takes. A pick anywhere else on an edge takes that edge, as before.
+- **Why:** there is no steady order to match. scx keeps its own where solidcore's follows rounding (scx's D28, PF11367, closed on that finding).
+- **Tests:** engine `a_path_picked_where_edges_meet_is_the_edge_0_73_0_takes`.

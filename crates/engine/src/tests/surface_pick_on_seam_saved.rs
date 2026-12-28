@@ -113,7 +113,13 @@ fn a_drops_sharp_edge_picked_at_its_end_is_that_edge() {
 /// Where several edges of a body meet, a path picked for a pipe is the edge 0.73.0 takes, not one the
 /// rims' rule above prefers. A pipe of 0.4 across holds `pi 0.2^2` times its path's length. The coil's long
 /// edge, a seam that goes round 3 times at radius 22 and rises 8 a turn, is taken at both ends; at
-/// (18, 0, 0) the end circle of radius 2 is. A box's corners and a loft's have edges of these lengths.
+/// (18, 0, 0) the end circle of radius 2 is. A box's corners have edges of these lengths.
+///
+/// Test change: main wants one certain edge at three corners of the loft (20, 30 and 12 long), the first in
+/// solidcore's order. That order hangs on rounding: with the foot 20.2 wide for 20, 0.75.0 starts at another side.
+/// scx keeps an order of its own (decision 213). So the loft's edges are picked at their middles, where only one
+/// is: `2 * 10`, `2 * 15`, `2 * 6` and the upright's `sqrt(4^2 + 7^2 + 25^2)`. A pick at a corner takes one of the
+/// three edges that end there.
 #[test]
 fn a_path_picked_where_edges_meet_is_the_edge_0_73_0_takes() {
     let of = |length: f64| PI * 0.04 * length;
@@ -124,6 +130,7 @@ fn a_path_picked_where_edges_meet_is_the_edge_0_73_0_takes() {
     run(&mut spring, "solid.coil", coil);
     let mut block = Session::default();
     run(&mut block, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 30, "height": 40, "operation": "new", "body_name": "Body"}));
+    let upright = (16.0_f64 + 49.0 + 625.0).sqrt();
     let mut loft = Session::default();
     for (name, z, x, y) in [("S1", 0, 10, 15), ("S2", 25, 6, 8)] {
         run(&mut loft, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
@@ -138,15 +145,25 @@ fn a_path_picked_where_edges_meet_is_the_edge_0_73_0_takes() {
         (&block, json!([0, 0, 0]), 30.0),
         (&block, json!([20, 30, 0]), 40.0),
         (&block, json!([20, 0, 40]), 20.0),
-        (&loft, json!([10, 15, 0]), 20.0),
-        (&loft, json!([10, -15, 0]), 30.0),
-        (&loft, json!([6, 8, 25]), 12.0),
+        (&loft, json!([0, 15, 0]), 20.0),
+        (&loft, json!([10, 0, 0]), 30.0),
+        (&loft, json!([0, 8, 25]), 12.0),
+        (&loft, json!([8, 11.5, 12.5]), upright),
     ];
-    for (on, pick, length) in cases {
+    let piped = |on: &Session, pick: &serde_json::Value| {
         let mut s = Session::opened((*on.doc).clone(), None);
         let pipe = json!({"path_body": "Body", "path_edges": [pick], "diameter": 0.4, "operation": "new_body", "body_name": "Pipe"});
         run(&mut s, "solid.pipe", pipe);
-        let got = solidcraft_kernel::measure(&s.model.state().body("Pipe").unwrap().body).unwrap().volume;
+        solidcraft_kernel::measure(&s.model.state().body("Pipe").unwrap().body).unwrap().volume
+    };
+    for (on, pick, length) in cases {
+        let got = piped(on, &pick);
         assert!(rel(got, of(length)) < 1e-4, "{pick}: {got}, not {}", of(length));
+    }
+    for (pick, meet) in
+        [(json!([10, 15, 0]), [20.0, 30.0, upright]), (json!([10, -15, 0]), [20.0, 30.0, upright]), (json!([6, 8, 25]), [12.0, 16.0, upright])]
+    {
+        let got = piped(&loft, &pick);
+        assert!(meet.iter().any(|l| rel(got, of(*l)) < 1e-4), "{pick}: {got} is none of the edges that meet there");
     }
 }
