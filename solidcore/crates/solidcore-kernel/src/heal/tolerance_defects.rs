@@ -258,6 +258,29 @@ impl Healed {
     }
 }
 
+/// The most a caller takes of [`heal_short_edges_and_slivers_within`]: so many edges squeezed and
+/// so many two-edge faces collapsed, no hairpin folded and no piece cut out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Most {
+    /// Edges squeezed.
+    pub squeezed: usize,
+    /// Two-edge faces collapsed.
+    pub collapsed: usize,
+}
+
+impl Most {
+    /// Whether `healed` holds more than that. A heal takes nothing back, so once it does, it stays
+    /// so whatever the heal does next.
+    #[must_use]
+    pub fn passed_by(self, healed: &Healed) -> bool {
+        healed.squeezed.len() > self.squeezed
+            || healed.collapsed.len() > self.collapsed
+            || !healed.folded_hairpins.is_empty()
+            || healed.partial_folded_hairpins > 0
+            || !healed.cut_pieces.is_empty()
+    }
+}
+
 impl Refusal {
     /// Whether this is a refusal of [`cut_degenerate_pieces`] (which runs once, before the
     /// squeezes) rather than of a squeeze or collapse.
@@ -4364,18 +4387,49 @@ pub fn heal_short_edges_and_slivers(
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
 ) -> Result<Healed> {
+    heal_short_edges_and_slivers_within(k, b, env, None)
+}
+
+/// [`heal_short_edges_and_slivers`], stopped after the step that passes `most`
+/// ([`Most::passed_by`]): `b` is then healed part way, for a caller that drops it.
+///
+/// # Errors
+///
+/// As [`heal_short_edges_and_slivers`].
+pub fn heal_short_edges_and_slivers_within(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    most: Option<Most>,
+) -> Result<Healed> {
+    let passed = |healed: &Healed| most.is_some_and(|most| most.passed_by(healed));
     let mut healed = Healed::default();
     cut_degenerate_pieces(k, b, env, &mut healed)?;
+    if passed(&healed) {
+        return Ok(healed);
+    }
     let targets = squeeze_targets(k, b)?;
     let rounds = p1::faces(b, None)?.len().saturating_add(1);
     for _ in 0..rounds {
         let squeezed = collapse_short_edges(k, b, env, &targets, &mut healed)?;
+        if passed(&healed) {
+            return Ok(healed);
+        }
         healed.refused_faces.clear();
         let collapsed = collapse_coincident_two_edge_faces(k, b, env, &mut healed)?;
+        if passed(&healed) {
+            return Ok(healed);
+        }
         let folded_coincident =
             super::coincident_edges::heal_coincident_hairpins(k, b, env, &mut healed)?;
+        if passed(&healed) {
+            return Ok(healed);
+        }
         let folded_partial =
             super::partial_coincidence::heal_partial_coincidence_and_loops(k, b, env, &mut healed)?;
+        if passed(&healed) {
+            return Ok(healed);
+        }
         let folded = folded_coincident || folded_partial;
         if folded {
             healed.refused_faces.retain(|(f, _)| b.face(*f).is_ok());
