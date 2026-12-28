@@ -1598,15 +1598,9 @@ impl SurfaceSheet {
             .filter_map(|j| match &j.kind {
                 JointKind::Bend(bend) => [&j.a, &j.b]
                     .into_iter()
-                    .find(|an| {
-                        let along = (p - an.origin).dot(an.dir);
-                        an.panel == panel
-                            && an.dir.cross(d).abs() > 1e-6
-                            && an.dir.cross(p - an.origin).abs() <= 1e-6
-                            && along >= -1e-6
-                            && along <= bend.length + 1e-6
-                    })
-                    .map(|an| bend.setback(t) / an.dir.cross(d).abs()),
+                    .filter(|an| an.panel == panel)
+                    .find_map(|an| cad_geom::sketch::sine_onto_segment(p, d, an.origin, an.dir, bend.length, 1e-6))
+                    .map(|sine| bend.setback(t) / sine),
                 _ => None,
             })
             .fold(0.0, f64::max)
