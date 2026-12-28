@@ -3130,7 +3130,12 @@ const ALONG: f64 = 0.984_807_753_012_208;
 /// no such edge, where two are equally near (unless one runs on smoothly into the other), and where
 /// the nearest one is what a chamfer left of the edge sought ([`left_by_a_chamfer`]). Picks near no
 /// edge at all are refused, as [`blend_edges`] refuses them.
-pub fn blend_edges_along(body: &Body, sought: &[EdgeSought]) -> Result<Vec<Option<(usize, Vec3)>>> {
+///
+/// `blends` gives the faces of `body` that blends made, asked only where a point runs through no edge.
+/// The edge such a face replaced is measured where it was, on the line its two faces met in, and not
+/// by the sides the blend has left, which lie nearer or farther ([`replaced_by_blends`], #41125).
+/// Where that one is the nearest, the edge sought is blended already: `None`.
+pub fn blend_edges_along(body: &Body, sought: &[EdgeSought], blends: &dyn Fn() -> Vec<usize>) -> Result<Vec<Option<(usize, Vec3)>>> {
     let at: Vec<Vec3> = sought.iter().map(|s| s.at).collect();
     let mut found = Vec::with_capacity(sought.len());
     for (s, e) in sought.iter().zip(blend_edges(body, &at)?) {
@@ -3141,12 +3146,113 @@ pub fn blend_edges_along(body: &Body, sought: &[EdgeSought]) -> Result<Vec<Optio
         return Ok(found);
     }
     let mut near = crate::blend_smlib::edges_near(body, &missing)?.into_iter();
+    let blends = blends();
     for (s, slot) in sought.iter().zip(&mut found) {
         if slot.is_none() {
-            *slot = nearest_across(body, &near.next().unwrap_or_default(), s)?;
+            let replaced = replaced_by_blends(body, &blends, s)?;
+            *slot = nearest_across(body, &near.next().unwrap_or_default(), &replaced, s)?;
         }
     }
     Ok(found)
+}
+
+/// What the blends beside a point sought replaced there ([`replaced_by_blends`]).
+struct Replaced {
+    /// The sides the blends left: the edges their faces share with the two faces they joined.
+    sides: BTreeSet<usize>,
+    /// How far across the point the nearest replaced edge ran that a copy could take there.
+    nearest: Option<f64>,
+}
+
+/// An edge between a blend's face and another one.
+struct BlendSide {
+    edge: usize,
+    beside: EdgeBeside,
+    /// The edge's point nearest the one sought.
+    foot: Vec3,
+    /// The face beyond it, and its normal there.
+    beyond: usize,
+    normal: Vec3,
+    /// How far the angle at the edge is from the copied edge's own, in cosines.
+    off: f64,
+}
+
+/// What was measured of an edge, or nothing where it could not be: a blend far from the point must not
+/// refuse a copy.
+///
+/// # Errors
+/// Stopped work.
+fn measured<T>(found: Result<Option<T>>) -> Result<Option<T>> {
+    match found {
+        Err(e) if crate::smlib_boolean::stopped(&e) => Err(e),
+        found => Ok(found.ok().flatten()),
+    }
+}
+
+/// How near the copied edge's own angle, in cosines, a side of a blend has its faces for the copy to
+/// look for such a side ([`replaced_by_blends`]).
+const SUCH_A_SIDE: f64 = 0.1;
+
+/// The edges the blend faces `blends` replaced, for the edge sought. Two edges of such a face that run
+/// alike are its sides. They are edges like any other only where the faces at one of them meet at the
+/// copied edge's own angle ([`SUCH_A_SIDE`]) and those beyond the two do not: a copy of a blend on a
+/// chamfer's side looks for just such a side. The replaced edge ran where the two faces beyond met,
+/// there taken as their tangent planes at the points nearest the one sought: exact for flat faces
+/// and for a round rim, but where the point lies on its axis; near enough for other curves.
+fn replaced_by_blends(body: &Body, blends: &[usize], s: &EdgeSought) -> Result<Replaced> {
+    let mut replaced = Replaced { sides: BTreeSet::new(), nearest: None };
+    let turn = |[a, b]: [Vec3; 2]| solidcore_ops::measure::cosine_between(a.into(), b.into());
+    let Some(want) = s.along.and_then(|a| a.normals).map(turn) else { return Ok(replaced) };
+    let off = |normals: [Vec3; 2]| (turn(normals) - want).abs();
+    let tie = (body.size() * 1e-6).max(1e-6);
+    for &face in blends {
+        let mut runs: Vec<(usize, EdgeBeside)> = Vec::new();
+        for e in edges_of_face(body, face) {
+            if let Some(beside) = measured(crate::curvature_comb::edge_beside(body, e, s.at))? {
+                runs.push((e, beside));
+            }
+        }
+        let alike = |a: &EdgeBeside, b: &EdgeBeside| solidcore_ops::measure::directions_aligned(a.direction.into(), b.direction.into(), ALONG, true);
+        let mut sides: Vec<BlendSide> = Vec::new();
+        for &(e, beside) in &runs {
+            if !runs.iter().any(|(other, b)| *other != e && alike(&beside, b)) {
+                continue;
+            }
+            let Some([a, b]) = measured(crate::curvature_comb::edge_normals(body, e, s.at))? else { continue };
+            let Some(foot) = measured(crate::curvature_comb::edge_closest_point(body, e, s.at))? else { continue };
+            let (beyond, normal) = if a.0 == face { b } else { a };
+            sides.push(BlendSide { edge: e, beside, foot, beyond, normal, off: off([a.1, b.1]) });
+        }
+        for (i, one) in sides.iter().enumerate() {
+            for two in sides.iter().skip(i + 1) {
+                let normals = [one.normal, two.normal];
+                let nearer = one.off.min(two.off);
+                let sought_itself = nearer < SUCH_A_SIDE && nearer < off(normals);
+                if one.beyond == two.beyond || !alike(&one.beside, &two.beside) || sought_itself {
+                    continue;
+                }
+                let plane = |side: &BlendSide| -> ([f64; 3], [f64; 3]) { (side.foot.into(), side.normal.into()) };
+                let Some(across) = solidcore_ops::measure::distance_to_meeting_line(s.at.into(), plane(one), plane(two)) else { continue };
+                replaced.sides.extend([one.edge, two.edge]);
+                let edge = EdgeBeside { across, past: one.beside.past.min(two.beside.past), normals: Some(normals), ..one.beside };
+                if (runs_beside(&edge, s, tie) || turned_beside(&edge, s, tie)) && replaced.nearest.is_none_or(|n| across < n) {
+                    replaced.nearest = Some(across);
+                }
+            }
+        }
+    }
+    Ok(replaced)
+}
+
+/// Whether a copy can take an edge for running its way: beside the point sought and turned by no more
+/// than [`TURNED`], or the same way and beside some of the copied edge.
+fn runs_beside(b: &EdgeBeside, s: &EdgeSought, tie: f64) -> bool {
+    if b.past <= tie { within(b, s, TURNED) } else { same_way(b, s) && s.along.and_then(|a| a.to_end).is_none_or(|end| b.past + tie < end) }
+}
+
+/// Whether a copy can take an edge turned further: one beside the point, turned about a face.
+fn turned_beside(b: &EdgeBeside, s: &EdgeSought, tie: f64) -> bool {
+    b.past <= tie && turned_about_a_face(b, s)
 }
 
 /// Whether edge `e` runs through the point sought, within the body's and that edge's tolerance and
@@ -3289,21 +3395,20 @@ fn on_the_curve_of(body: &Body, of: usize, e: usize, tie: f64) -> Result<bool> {
     Ok(true)
 }
 
-/// Of the edges `near`, the one [`blend_edges_along`] takes for `s`, with its middle.
-fn nearest_across(body: &Body, near: &crate::blend_smlib::EdgesNear, s: &EdgeSought) -> Result<Option<(usize, Vec3)>> {
+/// Of the edges `near`, the one [`blend_edges_along`] takes for `s`, with its middle: none of the
+/// sides blends left, and none where the edge a blend `replaced` ran as near.
+fn nearest_across(body: &Body, near: &crate::blend_smlib::EdgesNear, replaced: &Replaced, s: &EdgeSought) -> Result<Option<(usize, Vec3)>> {
     let tie = (body.size() * 1e-6).max(1e-6);
+    let blended = |across: f64| replaced.nearest.is_some_and(|n| n <= across + tie);
+    let left = |edges: &[usize]| -> Vec<usize> { edges.iter().copied().filter(|e| !replaced.sides.contains(e)).collect() };
+    let hidden = left(&near.hidden);
     let mut fit: Vec<(usize, EdgeBeside)> = Vec::new();
     let mut turned: Option<(usize, EdgeBeside)> = None;
-    for &e in &near.sharp {
+    for e in left(&near.sharp) {
         let Some(b) = crate::curvature_comb::edge_beside(body, e, s.at)? else { continue };
-        let takes = if b.past <= tie {
-            within(&b, s, TURNED)
-        } else {
-            same_way(&b, s) && s.along.and_then(|a| a.to_end).is_none_or(|end| b.past + tie < end)
-        };
-        if takes {
+        if runs_beside(&b, s, tie) {
             fit.push((e, b));
-        } else if b.past <= tie && turned_about_a_face(&b, s) && turned.is_none_or(|(_, t)| b.across < t.across) {
+        } else if turned_beside(&b, s, tie) && turned.is_none_or(|(_, t)| b.across < t.across) {
             turned = Some((e, b));
         }
     }
@@ -3317,12 +3422,12 @@ fn nearest_across(body: &Body, near: &crate::blend_smlib::EdgesNear, s: &EdgeSou
     }
     let nearest = fit.iter().min_by(|a, b| a.1.across.total_cmp(&b.1.across)).copied();
     if let Some((e, b)) = turned.filter(|(_, t)| nearest.is_none_or(|(_, n)| t.across + tie < n.across)) {
-        if at_the_end(body, e, &b, s)? || left_by_a_chamfer(body, e, s)? || blended_beside(body, &near.hidden, &fit, b.across, s)? {
+        if blended(b.across) || at_the_end(body, e, &b, s)? || left_by_a_chamfer(body, e, s)? || blended_beside(body, &hidden, &fit, b.across, s)? {
             return Ok(None);
         }
         return Ok(crate::curvature_comb::edge_middle(body, e)?.map(|middle| (e, middle)));
     }
-    let Some((nearest, near)) = nearest else { return Ok(None) };
+    let Some((nearest, near)) = nearest.filter(|(_, b)| !blended(b.across)) else { return Ok(None) };
     // the pieces of the nearest edge's own line or circle, and how far past each the point lies
     let mut pieces = vec![(nearest, near.past)];
     for &(e, b) in fit.iter().filter(|(e, _)| *e != nearest) {

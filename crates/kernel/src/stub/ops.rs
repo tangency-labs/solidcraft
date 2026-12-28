@@ -781,11 +781,11 @@ pub fn blend_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
 
 /// The edge a copied blend takes for each edge of `sought`, and the point to blend it at: the edge
 /// through the point sought, or the one nearest across it that runs the same way. `None` where
-/// there is no such edge.
+/// there is no such edge, or where one of the faces `blends` gives, those blends made, replaced it.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn blend_edges_along(_body: &Body, _sought: &[EdgeSought]) -> Result<Vec<Option<(usize, Vec3)>>> {
+pub fn blend_edges_along(_body: &Body, _sought: &[EdgeSought], _blends: &dyn Fn() -> Vec<usize>) -> Result<Vec<Option<(usize, Vec3)>>> {
     refused("blend edges")
 }
 

@@ -29492,9 +29492,10 @@ impl CopiedEdges {
         CopiedEdges { along: found.iter().map(along).collect() }
     }
 
-    /// The edges of `body` that are the copies of these ones, each given by its number, the
-    /// placement that carries it there and its middle's image; and the point to blend each at.
-    fn on(&self, body: &Body, images: &[(usize, Mat, Vec3)]) -> kernel::Result<Vec<Option<(usize, Vec3)>>> {
+    /// The edges of `mb` that are the copies of these ones, each given by its number, the
+    /// placement that carries it there and its middle's image; and the point to blend each at. An
+    /// edge a fillet or chamfer took away, told by its face's name, is none of them (#41125).
+    fn on(&self, mb: &ModelBody, images: &[(usize, Mat, Vec3)]) -> kernel::Result<Vec<Option<(usize, Vec3)>>> {
         let sought = |&(i, m, at): &(usize, Mat, Vec3)| kernel::EdgeSought {
             at,
             along: self.along.get(i).copied().flatten().map(|a| kernel::EdgeBeside {
@@ -29503,7 +29504,7 @@ impl CopiedEdges {
                 ..a
             }),
         };
-        kernel::blend_edges_along(body, &images.iter().map(sought).collect::<Vec<_>>())
+        kernel::blend_edges_along(&mb.body, &images.iter().map(sought).collect::<Vec<_>>(), &|| crate::naming::blend_faces(mb))
     }
 
     /// [`CopiedEdges::on`] for one copy on `mb`: the points to blend it at. A copy with no edge at
@@ -29513,7 +29514,7 @@ impl CopiedEdges {
         if mb.body.is_mesh() {
             return Ok(images.iter().map(|(_, _, p)| *p).collect());
         }
-        let edges = self.on(&mb.body, images).map_err(|e| copied_edge_missing(e.into(), src, f))?;
+        let edges = self.on(mb, images).map_err(|e| copied_edge_missing(e.into(), src, f))?;
         let at = |((_, _, p), edge): (&(usize, Mat, Vec3), Option<(usize, Vec3)>)| {
             edge.map(|(_, at)| at).ok_or_else(|| {
                 let none = format!("no edge near the pick at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z);
@@ -35018,7 +35019,7 @@ fn fillet_copies_together(
     if let Some(copied) = copied {
         // A copy with no edge at its image is refused one by one ([`CopiedEdges::require`]), and
         // one whose edge another copy takes too finds it gone.
-        let edges = copied.on(&before.body, &images).ok().and_then(|edges| edges.into_iter().collect::<Option<Vec<_>>>());
+        let edges = copied.on(&before, &images).ok().and_then(|edges| edges.into_iter().collect::<Option<Vec<_>>>());
         let Some(edges) = edges else { return Ok(false) };
         if edges.iter().map(|(e, _)| *e).collect::<std::collections::BTreeSet<_>>().len() != edges.len() {
             return Ok(false);

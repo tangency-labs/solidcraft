@@ -5016,6 +5016,246 @@ fn a_chamfer_patterned_to_a_low_turned_boss_takes_its_top_edge() {
     assert!((v - (12060.0 - 0.4)).abs() < 1e-3, "{v}");
 }
 
+/// #41125: the issue's five parts, a chamfer copied to a boss that stands turned and has a blend
+/// already. The copy takes the edge nearest to where it lands, an edge that a blend replaced measured
+/// where it ran, not by the sides the blend has left: those lie nearer, and took the copy. Where the
+/// nearest is the replaced one, the copy is refused and the part keeps its volume. The other two
+/// volumes are those of the same chamfer made on the right edge by hand, on that edge alone.
+#[test]
+fn a_chamfer_copied_to_a_blended_turned_boss_takes_its_own_edge_or_is_refused() {
+    let parts = [
+        // its own edge is chamfered
+        (
+            60.0,
+            10.0,
+            [[12.659658, -2.570667], [17.340342, -2.570667], [17.340342, 2.570667], [12.659658, 2.570667]],
+            [[-18.108639, -1.827538], [-13.491, -2.593178], [-12.650009, 2.478908], [-17.267648, 3.244548]],
+            3.847878,
+            ("solid.chamfer", json!({"edges": [[-17.688143, 0.708505, 13.847878]], "distance": 0.726238})),
+            json!({"edges": [[17.340342, 0, 13.847878]], "distance": 0.63666}),
+            ("solid.mirror", json!({"plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}})),
+            None,
+        ),
+        // its own edge is chamfered
+        (
+            60.0,
+            10.0,
+            [[11.862247, -2.808671], [18.137753, -2.808671], [18.137753, 2.808671], [11.862247, 2.808671]],
+            [[-18.633128, -2.709024], [-12.568226, -3.258741], [-12.076162, 2.170084], [-18.141064, 2.719801]],
+            5.561596,
+            ("solid.chamfer", json!({"edges": [[-18.387096, 0.005389, 15.561596]], "distance": 0.300193})),
+            json!({"edges": [[18.137753, 0, 15.561596]], "distance": 0.660823}),
+            ("solid.pattern.circular", json!({"axis": "Z", "count": 2})),
+            None,
+        ),
+        // the edge beside it is chamfered
+        (
+            60.0,
+            10.0,
+            [[12.925655, -3.36451], [17.074344, -3.36451], [17.074344, 3.36451], [12.925655, 3.36451]],
+            [[-12.308873, -2.297622], [-11.790664, 1.819955], [-18.469221, 2.66047], [-18.98743, -1.457107]],
+            5.618042,
+            ("solid.chamfer", json!({"edges": [[-18.728325, 0.601682, 15.618042]], "distance": 0.709836})),
+            json!({"edges": [[17.074344, 0, 15.618042]], "distance": 0.578433}),
+            ("solid.pattern.circular", json!({"axis": "Z", "count": 2})),
+            Some(36310.566052),
+        ),
+        // the edge beside it is rounded
+        (
+            6.0,
+            1.0,
+            [[1.298751, -0.513561], [1.701249, -0.513561], [1.701249, 0.513561], [1.298751, 0.513561]],
+            [[-2.028868, 0.147104], [-1.963809, -0.250102], [-0.950193, -0.084082], [-1.015251, 0.313124]],
+            0.4397327,
+            ("solid.fillet", json!({"edges": [[-1.996338, -0.051499, 1.439733]], "radius": 0.08049976})),
+            json!({"edges": [[1.701249, 0, 1.439733]], "distance": 0.056117}),
+            ("solid.pattern.rectangular", json!({"dir1": [1, 0, 0], "count1": 2, "spacing1": -3.0})),
+            Some(36.359843),
+        ),
+        // the upright corner is chamfered
+        (
+            60.0,
+            10.0,
+            [[11.637167, -3.98443], [18.362833, -3.98443], [18.362833, 3.98443], [11.637167, 3.98443]],
+            [[-14.75815, -4.908478], [-10.002386, -0.152714], [-15.63722, 5.48212], [-20.392984, 0.726356]],
+            3.345539,
+            ("solid.chamfer", json!({"edges": [[-15.63722, 5.48212, 11.6727695]], "distance": 1.050714})),
+            json!({"edges": [[18.362833, 3.98443, 11.672769]], "distance": 0.679164}),
+            ("solid.pattern.rectangular", json!({"dir1": [1, 0, 0], "count1": 2, "spacing1": -30})),
+            None,
+        ),
+    ];
+    for (i, (side, thick, straight, turned, tall, (there, blend), chamfer, (copy, placed), want)) in parts.into_iter().enumerate() {
+        let part = i + 1;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-0.5 * side, -0.5 * side, 0], "length": side, "width": side, "height": thick, "body_name": "P"}));
+        for corners in [straight, turned] {
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, thick], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": tall, "operation": "join", "targets": ["P"]}));
+        }
+        run(&mut s, there, blend);
+        let mut chamfer = chamfer;
+        chamfer["name"] = json!("Blend");
+        run(&mut s, "solid.chamfer", chamfer);
+        let before = volume(&mut s);
+        let mut placed = placed;
+        placed["features"] = json!(["Blend"]);
+        let made = s.execute(copy, &placed);
+        let after = volume(&mut s);
+        match want {
+            None => {
+                let why = made.unwrap_err().to_string();
+                assert!(why.contains("Blend has no edge at"), "part {part}: {why}");
+                assert!((after - before).abs() < 1e-9, "part {part}: {after} after {before}");
+            }
+            Some(want) => {
+                made.unwrap_or_else(|e| panic!("part {part}: {e}"));
+                assert!((after - want).abs() < 1e-5, "part {part}: {after} for {want}");
+            }
+        }
+    }
+}
+
+/// The two ways a blend of the boss about x = 12 lands 24 farther along -x: a pattern, and a mirror in
+/// the plane between, x = 3 for its side at x = 15.
+fn copies_24_along() -> [(&'static str, Value); 2] {
+    [
+        ("solid.pattern.rectangular", json!({"features": ["Blend"], "dir1": [1, 0, 0], "count1": 2, "spacing1": -24})),
+        ("solid.mirror", json!({"features": ["Blend"], "plane": {"origin": [3, 0, 0], "normal": [1, 0, 0]}})),
+    ]
+}
+
+/// #41125: a chamfer of 0.4 on a boss's top edge, copied to a boss turned by 5 to 36 degrees whose own
+/// top edge there has a chamfer or round of 1 already, is refused; with nothing there it takes that
+/// edge, and each chamfer takes 0.4 × 0.4 / 2 × 10 = 0.8 off 12600.
+#[test]
+fn a_chamfer_copied_to_a_turned_boss_is_refused_where_its_edge_is_blended() {
+    for degrees in [5.0, 9.0, -20.0, 36.0] {
+        let (sin, cos) = f64::to_radians(degrees).det_sin_cos();
+        for there in ["", "solid.chamfer", "solid.fillet"] {
+            for (copy, placed) in copies_24_along() {
+                let what = format!("{copy}, {degrees} degrees, {there}");
+                let mut s = plate_with_a_turned_boss(degrees);
+                if !there.is_empty() {
+                    let mut blend = json!({"edges": [[-12.0 + 3.0 * cos, 3.0 * sin, 15]]});
+                    blend[if there == "solid.fillet" { "radius" } else { "distance" }] = json!(1);
+                    run(&mut s, there, blend);
+                }
+                run(&mut s, "solid.chamfer", json!({"edges": [[15, 0, 15]], "distance": 0.4, "name": "Blend"}));
+                let before = volume(&mut s);
+                let made = s.execute(copy, &placed);
+                let after = volume(&mut s);
+                if there.is_empty() {
+                    assert!(made.is_ok(), "{what}: {made:?}");
+                    assert!((after - (12600.0 - 1.6)).abs() < 1e-3, "{what}: {after}");
+                } else {
+                    let why = made.unwrap_err().to_string();
+                    assert!(why.contains("Blend has no edge at (-9.000, 0.000, 15.000)"), "{what}: {why}");
+                    assert!((after - before).abs() < 1e-9, "{what}: {after} after {before}");
+                }
+            }
+        }
+    }
+}
+
+/// #41125: the same on upright corners. A chamfer of 0.5 on the corner (15, 5) lands at (-9, 5), and
+/// takes the turned boss's corner nearest to it: 5 high, each such chamfer takes 0.5 × 0.5 / 2 × 5 =
+/// 0.625. Where that corner has a chamfer of 1, which takes 2.5, the copy is refused, and where the
+/// corner across from it has one, that changes nothing.
+#[test]
+fn a_chamfer_copied_to_an_upright_corner_of_a_turned_boss_is_refused_where_it_is_blended() {
+    for degrees in [8.0, 20.0, -28.0, 90.0, 100.0] {
+        let (sin, cos) = f64::to_radians(degrees).det_sin_cos();
+        let corners = [(-3.0, -5.0), (3.0, -5.0), (3.0, 5.0), (-3.0, 5.0)].map(|(x, y)| [-12.0 + x * cos - y * sin, x * sin + y * cos]);
+        let off = |c: &[f64; 2]| (c[0] + 9.0) * (c[0] + 9.0) + (c[1] - 5.0) * (c[1] - 5.0);
+        let nearest = (0..4).min_by(|a, b| off(&corners[*a]).total_cmp(&off(&corners[*b]))).unwrap();
+        for (there, taken) in [(None, 0.0), (Some(nearest), 2.5), (Some((nearest + 2) % 4), 2.5)] {
+            for (copy, placed) in copies_24_along() {
+                let what = format!("{copy}, {degrees} degrees, a chamfer at {there:?}, the nearest is {nearest}");
+                let mut s = plate_with_a_turned_boss(degrees);
+                if let Some(i) = there {
+                    run(&mut s, "solid.chamfer", json!({"edges": [[corners[i][0], corners[i][1], 12.5]], "distance": 1}));
+                }
+                run(&mut s, "solid.chamfer", json!({"edges": [[15, 5, 12.5]], "distance": 0.5, "name": "Blend"}));
+                let made = s.execute(copy, &placed);
+                let after = volume(&mut s);
+                let copies = if there == Some(nearest) {
+                    let why = made.unwrap_err().to_string();
+                    assert!(why.contains("Blend has no edge at (-9.000, 5.000, 12.500)"), "{what}: {why}");
+                    1.0
+                } else {
+                    assert!(made.is_ok(), "{what}: {made:?}");
+                    2.0
+                };
+                assert!((after - (12600.0 - taken - 0.625 * copies)).abs() < 1e-3, "{what}: {after}");
+            }
+        }
+    }
+}
+
+/// #41125: a chamfered corner need not have been square. A chamfer of 0.5 on a square corner's upright
+/// edge, (15, 5), lands at (-9, 5), 0.5 from the corner (-9.5, 5) of a boss whose outline is an equal-sided
+/// triangle. With nothing there the copy takes that corner of 60 degrees; with a chamfer of 1 on it,
+/// the copy is refused, though the chamfer's sides are as far from a square corner as the old one was.
+#[test]
+fn a_chamfer_copied_to_a_chamfered_sharp_corner_is_refused() {
+    let tip = [-9.5, 5.0];
+    let half = 5.0;
+    let deep = half * 3.0_f64.sqrt();
+    for there in [false, true] {
+        for (copy, placed) in copies_24_along() {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [-30, -10, 0], "length": 60, "width": 20, "height": 10}));
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.line", json!({"points": [tip, [tip[0] - half, tip[1] - deep], [tip[0] - 2.0 * half, tip[1]]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": "5", "operation": "join"}));
+            run(&mut s, "solid.box", json!({"corner": [9, -5, 10], "length": 6, "width": 10, "height": 5, "operation": "join"}));
+            if there {
+                run(&mut s, "solid.chamfer", json!({"edges": [[tip[0], tip[1], 12.5]], "distance": 1}));
+            }
+            run(&mut s, "solid.chamfer", json!({"edges": [[15, 5, 12.5]], "distance": 0.5, "name": "Blend"}));
+            let before = volume(&mut s);
+            let made = s.execute(copy, &placed);
+            let off = before - volume(&mut s);
+            if there {
+                let why = made.unwrap_err().to_string();
+                assert!(why.contains("Blend has no edge at (-9.000, 5.000, 12.500)"), "{copy}: {why}");
+                assert!(off.abs() < 1e-9, "{copy}: {off}");
+            } else {
+                assert!(made.is_ok(), "{copy}: {made:?}");
+                // 0.5 along both sides of a corner of 60 degrees, 5 high
+                let want = 0.5 * 0.5 * 3.0_f64.sqrt() / 4.0 * 5.0;
+                assert!((off - want).abs() < 1e-6, "{copy}: {off} for {want}");
+            }
+        }
+    }
+}
+
+/// #41125: `chamfer-copied-onto-a-chamfered-turned-boss-0.73.0.sc`, saved by the 0.73.0 release, is
+/// the issue's first part, its chamfer mirrored to a side of the one that was there: 36182.0635 mm³. It
+/// opens as saved, and is kept so. Undo shows it built again: the mirror fails and names the chamfer,
+/// and the part is without it.
+#[test]
+fn a_chamfer_copied_onto_a_chamfered_turned_boss_saved_by_0_73_0_says_so_when_built_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-copied-onto-a-chamfered-turned-boss-0.73.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let saved = volume(&mut s);
+    assert!((saved - 36182.063450).abs() < 1e-5, "{saved}");
+    s.settle_recheck(true);
+    run(&mut s, "edit.undo", json!({}));
+    let built = run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(built["errors"], 1, "{built}");
+    let mirror = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. })).unwrap().id;
+    let why = run(&mut s, "timeline.inspect", json!({"feature": mirror}))["error"].as_str().unwrap_or_default().to_string();
+    assert!(why.contains("R has no edge at (-17.340, 0.000, 13.848) to chamfer"), "{why}");
+    let v = volume(&mut s);
+    assert!((v - 36182.800244).abs() < 1e-5, "{v}");
+}
+
 /// #37045: a corner with an unequal chamfer, 0.2 along one face and 0.5 along the other, has its two
 /// edges 0.2 and 0.5 from where the corner was, so one is clearly the nearest. It is still what the
 /// chamfer left: the faces beyond its two edges are square to each other, as the copied edge's are.

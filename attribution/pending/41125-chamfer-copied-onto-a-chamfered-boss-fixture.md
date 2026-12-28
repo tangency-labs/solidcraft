@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/chamfer-copied-onto-a-chamfered-turned-boss-0.73.0.sc | SolidCraft contributors | Synthetic plate with two bosses and a mirrored chamfer, the first part of issue #41125, saved by the SolidCraft 0.73.0 release CLI; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

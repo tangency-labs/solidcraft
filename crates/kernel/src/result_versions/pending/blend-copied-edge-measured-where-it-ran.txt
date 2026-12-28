@@ -1,0 +1,1 @@
+blend: a mirrored or patterned round or chamfer measures an edge that a blend replaced where it ran, so on a turned boss it takes its own edge or is refused where that one is blended, instead of taking a side of the blend (#41125)

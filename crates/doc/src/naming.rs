@@ -651,6 +651,13 @@ pub struct BlendSeam {
     pub corner: bool,
 }
 
+/// The faces of a body that a fillet or chamfer made, or a copy of one, by their names
+/// ([`blend_sides`]).
+pub(crate) fn blend_faces(b: &ModelBody) -> Vec<usize> {
+    let names = names(b);
+    names.faces.iter().enumerate().filter(|(_, name)| blend_sides(name).is_some()).map(|(face, _)| face).collect()
+}
+
 /// The seams of a body's blend faces with what they were made to meet: the faces either side of
 /// each edge a blend replaced, and other blend faces. A blend's seam with any other face (an end
 /// face its round runs into) is not one. Read from the faces' names, so a body named from
