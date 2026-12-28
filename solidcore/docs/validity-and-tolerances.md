@@ -452,6 +452,16 @@ given a bound of its gap proved over the whole edge as its tolerance, with the e
 raised to it, or is left as it was where a bound is not proved or a vertex would reach its limit
 (`state_pcurve_gaps`, `solidcore-ops/src/curve_gap.rs`). An edge the check does not find off keeps
 its tolerance, even where its gap between those places is larger.
+An imported side whose edge the check refuses as shorter than its tolerance, because it lies off a face
+by more than half its length, is made one edge. Each edge at its four corners first needs twice the
+sum of its own proved gap and how far a corner moves (in the kernel's tolerance, half the record's);
+the side's two long edges both need the larger of their two. An edge that holds more already keeps it.
+A side is left as it was, whatever becomes of the body's others, where a gap is not proved, where an
+edge would need more than 0.05 mm or 990 times the body's tolerance, or where such a tolerance reaches
+another vertex or the whole of another edge. All of a body's sides are left, where the healed body's
+tubes and balls there are not proved clear of what they do not bound. As in its other uses,
+the proof for a tube passes over the faces and edges that meet the tube's edge at one of its ends
+(`solidcore-kernel/src/heal/narrow_sides.rs`).
 In a construction the topology intersector bounds each tolerance update by the entity's current
 (or inherited) tolerance plus the other entity's, `max(current, this_tol) + neighbour_tol` (a current
 tolerance of 1 and a neighbour of 2 give a bound of 3), and refuses a measured gap past it

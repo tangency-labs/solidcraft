@@ -89,7 +89,9 @@ use solidcore_ops::blend::{
 use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
 use solidcore_ops::extend::{extend_sheet_measured, Continuation, Measure};
 use solidcore_ops::split::{split_faces, Tool};
-use solidcore_ops::stitch::{gather, merge_faces, stitch, stitch_imported, stitch_sharing_ends};
+use solidcore_ops::stitch::{
+    gather, merge_faces, stitch, stitch_imported, stitch_sharing_ends, stitch_sheets_sharing_ends,
+};
 use solidcore_ops::sweep::{
     extrude, loft_with, planar_faces, revolve, screw_sweep, sweep_placed, sweep_stations, Affine,
     Curve, DraftCorner, Ends, LoftOptions, SweepFrame,
@@ -135,6 +137,7 @@ const PORTED: &[&str] = &[
     "chamfer_sides",
     "stitch",
     "stitch_sharing_ends",
+    "stitch_sheets_sharing_ends",
     "split_body_by_sheet",
     "split_body",
     "merge_faces",
@@ -1011,9 +1014,11 @@ fn call_with_copy(
                 .and_then(|d| u32::try_from(d).ok())
                 .ok_or_else(|| bad("degree"))?;
             let cap = p["cap"].as_bool().ok_or_else(|| bad("cap"))?;
-            // As recorded: a loft of an older design is spaced as it was then.
+            // As recorded: a loft of an older design is spaced as it was then, and a call names
+            // the seams only where the circles keep their starts.
             let options = LoftOptions {
                 homogeneous_spacing: p["homogeneous_spacing"].as_bool().unwrap_or(false),
+                align_circle_seams: p["align_circle_seams"].as_bool().unwrap_or(true),
                 ..LoftOptions::default()
             };
             made(loft_with(&sections, degree, cap, options))
@@ -1223,7 +1228,7 @@ fn call_with_copy(
             })?;
             made(merge_faces(body, &order, &keep))
         }
-        "stitch" | "stitch_sharing_ends" => {
+        "stitch" | "stitch_sharing_ends" | "stitch_sheets_sharing_ends" => {
             let s = copy_for_edit(&first()?)?;
             let t = p["tolerance"].as_f64().ok_or_else(|| bad("tolerance"))?;
             let body = Arc::try_unwrap(s.body)
@@ -1235,6 +1240,8 @@ fn call_with_copy(
             };
             let sewn = if op == "stitch_sharing_ends" {
                 stitch_sharing_ends(body, t)
+            } else if op == "stitch_sheets_sharing_ends" {
+                stitch_sheets_sharing_ends(body, t)
             } else if imported {
                 stitch_imported(body, t)
             } else {
@@ -3777,6 +3784,24 @@ fn loft_step(name: &str) -> (PathBuf, Value, Value) {
     (entry, e, step)
 }
 
+/// The frustum's circles of radius 20 and 10, 30 apart, the upper drawn a quarter turn round. A call
+/// that keeps the circles' starts rules the point at angle θ to the one at θ + 90°, √((1-t)² 20² +
+/// t² 10²) from the axis at height fraction t: 30π (400 + 100) / 3 = 5000π. One that does not name
+/// the starts lines them up, the frustum's 7000π.
+#[test]
+#[allow(clippy::disallowed_methods)] // Independent closed-form test oracle, not ops geometry.
+fn a_loft_replays_circles_that_keep_their_starts() {
+    let (_, _, mut step) = loft_step("006-loft-circle-frustum");
+    step["params"]["sections"][1][0]["arc"]["reference"] = serde_json::json!([0.0, 1.0, 0.0]);
+    let volume = |step: &Value| {
+        let output = call(step, &mut []).unwrap().unwrap();
+        output.body.volume(1e-9).unwrap() / std::f64::consts::PI
+    };
+    assert!((volume(&step) - 7000.0).abs() < 1e-3);
+    step["params"]["align_circle_seams"] = serde_json::json!(false);
+    assert!((volume(&step) - 5000.0).abs() < 1e-3);
+}
+
 #[test]
 #[allow(clippy::disallowed_methods)] // Independent closed-form test oracle, not ops geometry.
 fn a_loft_replays_the_frustum_and_forwards_its_cap() {
@@ -3959,6 +3984,7 @@ fn a_pre_edit_copy_failure_cannot_count_as_the_edits_refusal() {
         "chamfer_sides",
         "stitch",
         "stitch_sharing_ends",
+        "stitch_sheets_sharing_ends",
         "merge_faces",
         "extend_sheet",
         "fillet_variable",
@@ -4210,7 +4236,7 @@ fn a_stitch_sews_a_copy_at_the_traced_tolerance() {
     run_case(&entry, &e).unwrap();
 }
 
-/// The stitch that shares ends replays as itself, not as the plain one. A floor's halves are sewn
+/// The stitches that share ends replay as themselves, not as the plain one. A floor's halves are sewn
 /// along y 30, with vertices at x 20 and 80 there: 2 faces, 9 edges, 8 vertices. A wall on that part
 /// of the line adds a face and 4 edges, and 4 vertices with the plain stitch; sharing ends, 2 of the
 /// 4 are the floor's.
@@ -4246,7 +4272,11 @@ fn a_stitch_that_shares_ends_is_replayed_as_one() {
     };
     let floor = sewn("stitch", &[&half(0.0), &half(60.0)]);
     assert_eq!(floor.counts().unwrap(), [2, 9, 8]);
-    for (op, vertices) in [("stitch", 12), ("stitch_sharing_ends", 10)] {
+    for (op, vertices) in [
+        ("stitch", 12),
+        ("stitch_sharing_ends", 10),
+        ("stitch_sheets_sharing_ends", 10),
+    ] {
         assert!(PORTED.contains(&op));
         let all = sewn(op, &[&floor, &wall]);
         assert_eq!(all.counts().unwrap(), [3, 13, vertices], "{op}");
