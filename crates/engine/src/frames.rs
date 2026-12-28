@@ -1345,7 +1345,10 @@ impl Mapper<'_> {
 
     fn body(&mut self, v: &Value) -> Option<Value> {
         match v {
-            Value::String(n) => self.own_name(n).map(Value::String),
+            Value::String(n) => self.own_name(n).map(|own| {
+                NAMED.with(|named| named.replace(Some((own.clone(), n.clone()))));
+                Value::String(own)
+            }),
             Value::Array(a) => {
                 let out: Vec<Value> = a.iter().map(|x| self.body(x).unwrap_or_else(|| x.clone())).collect();
                 Some(Value::Array(out))
@@ -1381,6 +1384,9 @@ thread_local! {
     static OUTER_MOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The picks of the running command.
     static PICKS: std::cell::RefCell<Vec<Pick>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The placement the running command's `body` named, where that isn't the part's own name:
+    /// (the part's own name, which the command is given, the placement's), for [`named_placement`].
+    static NAMED: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
     /// A new box's corner coordinates shifted by a size that defines a parameter: (axis, the text
     /// given, the text naming the parameter), for [`name_box_corner`].
     static BOX_NAMES: std::cell::RefCell<Vec<(usize, String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1444,10 +1450,22 @@ pub(crate) fn picked_frame(point: Vec3) -> Option<Mat> {
     PICKS.with(|picks| picks.borrow().iter().find(|p| p.local == point && !p.bodies.is_empty()).map(|p| p.frame))
 }
 
+/// The frame the running command's `nth` pick seen at `point` was taken into (counting from 0, as
+/// [`picked_world`] does), when it was picked on a face.
+pub(crate) fn picked_frame_nth(point: Vec3, nth: usize) -> Option<Mat> {
+    PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).filter(|p| !p.bodies.is_empty()).map(|p| p.frame))
+}
+
 /// Where the running command's `nth` pick seen at `point` was picked (counting from 0: two picks
 /// on parts placed apart can be the same point in their own frames).
 pub(crate) fn picked_world(point: Vec3, nth: usize) -> Option<Vec3> {
     PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).map(|p| p.world))
+}
+
+/// The placement (`Panel (Part:2)`) the running command named where it is given the part's own name
+/// `own` (`Panel`). `None` where it was called by that name, which is also every placement's.
+pub(crate) fn named_placement(own: &str) -> Option<String> {
+    NAMED.with(|named| named.borrow().as_ref().filter(|(o, _)| o == own).map(|(_, placement)| placement.clone()))
 }
 
 /// `world`, a point where the model shows it, in the frame of the placed body `body` (its world
@@ -1467,6 +1485,7 @@ pub(crate) fn in_body_frame(s: &Session, body: &str, world: Vec3) -> Option<Vec3
 /// Start a command with picks from the viewport and map them into their components' frames.
 pub(crate) fn prepare_world_picks(s: &Session, id: &str, params: &Value) -> crate::Result<Option<Value>> {
     PICKS.with(|picks| picks.borrow_mut().clear());
+    NAMED.with(|named| named.take());
     BOX_NAMES.with(|names| names.borrow_mut().clear());
     refuse_posed_picks(s, id, params)?;
     to_local(s, id, params)
@@ -1565,6 +1584,7 @@ pub(crate) fn host_call() -> HostCall {
         outer_move: OUTER_MOVE.with(|v| v.replace(false)),
         refusal: REFUSAL.with(|v| v.take()),
         picks: PICKS.with(|v| v.take()),
+        named: NAMED.with(|v| v.take()),
         box_names: BOX_NAMES.with(|v| v.take()),
         copy_frames: COPY_FRAMES.with(|v| v.take()),
     }
@@ -1576,6 +1596,7 @@ pub(crate) struct HostCall {
     outer_move: bool,
     refusal: Option<String>,
     picks: Vec<Pick>,
+    named: Option<(String, String)>,
     box_names: Vec<(usize, String, String)>,
     copy_frames: Option<Value>,
 }
@@ -1587,6 +1608,7 @@ impl Drop for HostCall {
         OUTER_MOVE.with(|v| v.set(self.outer_move));
         REFUSAL.with(|v| v.replace(self.refusal.take()));
         PICKS.with(|v| v.replace(std::mem::take(&mut self.picks)));
+        NAMED.with(|v| v.replace(self.named.take()));
         BOX_NAMES.with(|v| v.replace(std::mem::take(&mut self.box_names)));
         COPY_FRAMES.with(|v| v.replace(self.copy_frames.take()));
     }
