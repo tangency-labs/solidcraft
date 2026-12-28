@@ -24,6 +24,8 @@ pub(crate) struct Steps {
     pub(crate) body: String,
     /// Each one's tool, and its feature.
     pub(crate) tools: Vec<(Traced, u64)>,
+    /// They are what a saved model left out of a run: the last of these was not the run's last.
+    pub(crate) reopened: bool,
 }
 
 /// What feature `at` of `steps` left the body as.
@@ -79,9 +81,9 @@ impl Step {
         self.steps.tools.get(self.at).map(|(_, id)| *id)
     }
 
-    /// Whether it is the last of the features made together.
+    /// Whether it is the last of the features made together, whose body was made with them.
     pub(crate) fn is_last(&self) -> bool {
-        self.at + 1 >= self.steps.tools.len()
+        !self.steps.reopened && self.at + 1 >= self.steps.tools.len()
     }
 
     /// The body as it was before the first of the features.

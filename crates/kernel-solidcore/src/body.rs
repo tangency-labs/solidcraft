@@ -4184,9 +4184,8 @@ impl Body {
                 .saturating_add(m.triangles.len().saturating_mul(12))
                 .saturating_add(m.corner_normals.len().saturating_mul(72));
         }
-        if let RecordCell::Step(step) = &self.record
-            && step.made().is_none()
-        {
+        // (what a body not made yet costs once something reads it is counted then: `is_made`)
+        if !self.is_made() {
             return std::mem::size_of::<Body>();
         }
         let topology = self.topology();
@@ -6786,8 +6785,7 @@ impl Body {
                     .collect::<Result<Vec<_>>>()?;
                 let part = record.part(&picked).map_err(|e| KernelError::Failed(format!("lump: {e}")))?;
                 let sources = self
-                    .face_sources
-                    .as_ref()
+                    .shared_face_sources()
                     .map(|all| std::sync::Arc::new(part.faces.iter().map(|&f| all.get(f as usize).cloned().flatten()).collect::<Vec<_>>()));
                 let history = crate::history::of_part(&part, &counts);
                 // A cut copies each face with the bound it states and proves none: a face built fast

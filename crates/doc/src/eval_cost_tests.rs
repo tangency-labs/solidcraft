@@ -23354,6 +23354,110 @@ fn features_made_together_are_saved_unmade() {
     let mut reopened = Model::adopt(&doc, &saved).unwrap();
     reopened.evaluate(&more);
     assert_same_results(&reopened, &evaluated_in_turn(&more), "one added");
+    // saved again as it was opened, it holds what it held, and still makes none
+    let mut opened = Model::adopt(&doc, &saved).unwrap();
+    for _ in 0..3 {
+        let again = opened.saved(&doc).unwrap();
+        assert_eq!(again.records["states"].as_array().unwrap().len(), saved.records["states"].as_array().unwrap().len());
+        assert_eq!(again.bodies.len(), saved.bodies.len());
+        opened = Model::adopt(&doc, &again).unwrap();
+        assert_eq!(unmade(&opened), 29);
+    }
+    // the web app's page takes them from its worker the same way
+    let sent = Model::adopt_whole(&doc, &saved).unwrap();
+    assert_eq!(unmade(&sent), 29, "taking them made them");
+    assert_same_results(&sent, &turn, "sent");
+}
+
+/// A cut that names a body joined to another since says so, also with others beside it.
+#[test]
+fn a_cut_of_a_body_joined_since_keeps_its_note_among_others() {
+    let mut doc = drilled_plate(12, |_, kind| kind);
+    let boss = FeatureKind::Box {
+        corner: point_expr(Vec3::new(60.0, 40.0, 10.0)),
+        length: "20".into(),
+        width: "10".into(),
+        height: "5".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let holes = doc.features.split_off(1);
+    doc.add_feature(boss, None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let [plate, boss] = &model.state().bodies[..] else { panic!("two bodies") };
+    let (plate, boss) = (plate.name.clone(), boss.name.clone());
+    let join = FeatureKind::Combine {
+        target: plate.into(),
+        tools: vec![boss.clone().into()],
+        tool_features: Vec::new(),
+        operation: Operation::Join,
+        keep_tools: false,
+        offset: None,
+        offset_edges: OffsetEdges::Sharp,
+        offset_faces: Vec::new(),
+        offset_radius: None,
+        placement: Vec::new(),
+    };
+    doc.add_feature(join, None).unwrap();
+    for f in holes {
+        let id = doc.add_feature(f.kind, None).unwrap();
+        doc.feature_mut(id).unwrap().participants = vec![boss.clone()];
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    let noted = model.results.iter().filter(|r| r.warning.as_ref().is_some_and(|w| w.contains("is part of"))).count();
+    assert!(noted >= 6, "each cut: {noted}");
+    assert_same_results(&model, &evaluated_in_turn(&doc), "with notes");
+}
+
+/// A feature made together with others that can't be made once its body is read is evaluated on its
+/// own at the next evaluation, and the bodies that lacked it are let go.
+#[test]
+fn a_feature_lost_among_those_made_together_is_evaluated_on_its_own() {
+    let doc = drilled_plate(30, |_, kind| kind);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    // The run as it is, but for one step the kernel can't make, as if it had failed there.
+    let made = model.results[5].state.bodies[0].step_made().unwrap().steps.clone();
+    let away = kernel::box_solid(Vec3::new(500.0, 0.0, 0.0), Vec3::new(501.0, 1.0, 1.0)).unwrap();
+    let step = |(i, tool): (usize, &crate::lineage::Traced)| match i {
+        2 => (away.clone(), kernel::BoolOp::Intersect),
+        _ => (tool.body.clone(), kernel::BoolOp::Cut),
+    };
+    let steps = made.tools.iter().map(|(tool, _)| tool).enumerate().map(step);
+    let ahead = kernel::steps_left(&made.before.bodies[0].body, steps.collect(), &vec![1.0; made.tools.len()]).unwrap();
+    let body = ahead.bodies()[4].clone();
+    let broken =
+        crate::lineage_steps::Steps { ahead, before: made.before.clone(), body: made.body.clone(), tools: made.tools.clone(), reopened: false };
+    let state = Arc::make_mut(&mut model.results[5].state);
+    state.bodies[0].body = body;
+    state.bodies[0].made = crate::lineage::Made::Step(Arc::new(crate::lineage_steps::Step::new(Arc::new(broken), 4)));
+    model.evaluate(&doc);
+    assert!(unmade(&model) > 20, "nothing read it, so nothing is known to be wrong");
+    let _ = model.results[5].state.bodies[0].body.record();
+    model.evaluate(&doc);
+    assert_eq!(unmade(&model), 0, "each on its own");
+    assert_same_results(&model, &evaluated_in_turn(&doc), "after a lost step");
+}
+
+/// The cache counts a body made together with others once something has read it.
+#[test]
+fn a_body_made_when_read_is_counted_from_then_on() {
+    let doc = drilled_plate(30, |_, kind| kind);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let kept = |m: &Model| m.cache.lock().unwrap().states.bytes + m.cache.lock().unwrap().changes.bytes;
+    let before = kept(&model);
+    let body = model.results[10].state.bodies[0].body.clone();
+    let record = body.record().heap_bytes();
+    model.evaluate(&doc);
+    assert!(kept(&model) >= before + record, "{} {before} {record}", kept(&model));
+    let counted = kept(&model);
+    model.evaluate(&doc);
+    assert_eq!(kept(&model), counted, "once");
 }
 
 /// A body made late in a long timeline is named through its own features

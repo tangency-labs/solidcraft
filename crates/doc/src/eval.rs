@@ -2912,7 +2912,7 @@ impl ModelState {
                 Some(x) => {
                     b.key = x.key;
                     b.names = x.names.clone();
-                    b.bytes = if x.bytes > 0 { x.bytes } else { b.body.retained_bytes() };
+                    b.bytes = if x.bytes > 0 || !b.body.is_made() { x.bytes } else { b.body.retained_bytes() };
                     if b.feature == feature && !b.envelope && !touched.contains(&b.name) {
                         touched.push(b.name.clone());
                     }
@@ -2957,7 +2957,8 @@ impl ModelState {
                     {
                         b.imported = crate::appearance::ImportedLook::of(old);
                     }
-                    b.bytes = b.body.retained_bytes();
+                    // (0, counted each time it is asked, for one that grows once something reads it)
+                    b.bytes = if b.body.is_made() { b.body.retained_bytes() } else { 0 };
                 }
             }
         }
@@ -3497,6 +3498,8 @@ impl EvalCache {
     /// drops what no longer fits. `held` counts the units the design's states hold now, and
     /// `moved` are those that left it or joined it since the last call: the ones to charge again.
     fn charge_display(&mut self, held: release::HeldDisplay, moved: Vec<usize>) {
+        self.states.charge_made();
+        self.changes.charge_made();
         let live = |id| held.holds(id);
         self.states.charge_display(live, moved.iter().copied());
         self.changes.charge_display(live, moved);
@@ -4077,6 +4080,8 @@ struct Store<V> {
     /// The units of opposite hands by the cell they are made in ([`HeldUnit::cells`]): charged
     /// again when the cell joins or leaves the design.
     in_cell: ByAddress<Vec<usize>>,
+    /// The values that hold bodies not made yet ([`Store::charge_made`]).
+    waiting: std::collections::BTreeSet<u64>,
 }
 
 /// The hash of an address: one multiplication. Results are put and let go of with every body of
@@ -4121,6 +4126,8 @@ struct Stored<V> {
     /// bytes of them it is charged, counted in `bytes` ([`Store::charge_display`]).
     units: Vec<usize>,
     display_bytes: usize,
+    /// The bodies it holds that were not made yet when it was charged ([`Store::charge_made`]).
+    unmade: Vec<Body>,
 }
 
 /// A display unit values in a [`Store`] hold, the values holding it, and the one charged for it
@@ -4166,6 +4173,7 @@ impl<V: Clone> Store<V> {
             units: Default::default(),
             dirty: Default::default(),
             in_cell: Default::default(),
+            waiting: Default::default(),
         }
     }
 
@@ -4186,6 +4194,7 @@ impl<V: Clone> Store<V> {
         let old = self.map.remove(&key)?;
         self.by_worth.remove(&(old.worth.to_bits(), key));
         self.bytes = self.bytes.saturating_sub(old.bytes);
+        self.waiting.remove(&key);
         self.unhold(key, &old.units);
         Some(old)
     }
@@ -4228,10 +4237,48 @@ impl<V: Clone> Store<V> {
                 id
             })
             .collect();
-        self.map.insert(key, Stored { value, bytes, ms, worth, units, display_bytes: 0 });
+        self.map.insert(key, Stored { value, bytes, ms, worth, units, display_bytes: 0, unmade: Vec::new() });
         self.bytes = self.bytes.saturating_add(bytes);
         self.by_worth.insert((worth.to_bits(), key));
         self.trim();
+    }
+
+    /// The value at `key` holds the bodies of `unmade` that are not made yet: it is charged for
+    /// each once something has read it ([`Store::charge_made`]).
+    fn hold_unmade(&mut self, key: u64, unmade: impl Iterator<Item = Body>) {
+        let Some(e) = self.map.get_mut(&key) else { return };
+        e.unmade = unmade.filter(|b| !b.is_made()).collect();
+        if !e.unmade.is_empty() {
+            self.waiting.insert(key);
+        }
+    }
+
+    /// Charges the values for the bodies made since they were put: one made together with other
+    /// features' costs nothing until something reads it, and all of its record from then on.
+    fn charge_made(&mut self) {
+        for key in std::mem::take(&mut self.waiting) {
+            let Some(e) = self.map.get_mut(&key) else { continue };
+            let before = std::mem::size_of::<Body>();
+            let made: usize = e.unmade.extract_if(.., |b| b.is_made()).map(|b| b.retained_bytes().saturating_sub(before)).sum();
+            if !e.unmade.is_empty() {
+                self.waiting.insert(key);
+            }
+            if made > 0 {
+                let bytes = e.bytes.saturating_add(made);
+                self.recharge(key, bytes);
+            }
+        }
+        self.trim();
+    }
+
+    /// The value at `key` holds `bytes` now: its worth follows its new size from the same floor.
+    fn recharge(&mut self, key: u64, bytes: usize) {
+        let Some(e) = self.map.get_mut(&key) else { return };
+        let worth = (e.worth - worth_per_byte(e.ms, e.bytes) + worth_per_byte(e.ms, bytes)).max(0.0);
+        self.by_worth.remove(&(e.worth.to_bits(), key));
+        self.bytes = self.bytes.saturating_sub(e.bytes).saturating_add(bytes);
+        (e.bytes, e.worth) = (bytes, worth);
+        self.by_worth.insert((worth.to_bits(), key));
     }
 
     /// Lets go of the hold the value at `key` had on display units `units`: a unit it paid for
@@ -4347,11 +4394,8 @@ impl<V: Clone> Store<V> {
                 let Some(e) = self.map.get_mut(&key) else { continue };
                 let display_bytes = e.display_bytes.saturating_add(on).saturating_sub(off);
                 let bytes = e.bytes.saturating_sub(e.display_bytes).saturating_add(display_bytes);
-                let worth = (e.worth - worth_per_byte(e.ms, e.bytes) + worth_per_byte(e.ms, bytes)).max(0.0);
-                self.by_worth.remove(&(e.worth.to_bits(), key));
-                self.bytes = self.bytes.saturating_sub(e.bytes).saturating_add(bytes);
-                (e.bytes, e.display_bytes, e.worth) = (bytes, display_bytes, worth);
-                self.by_worth.insert((worth.to_bits(), key));
+                e.display_bytes = display_bytes;
+                self.recharge(key, bytes);
             }
             self.trim();
         }
@@ -4554,7 +4598,10 @@ impl CacheEntry {
                     m.pin_import(self.feature, k, change, bytes);
                 } else {
                     let display = change.state.display_units();
+                    let mut unmade = Vec::new();
+                    change.state.each_body(|b| unmade.extend((!b.body.is_made()).then(|| b.body.clone())));
                     m.changes.put_with_display(k, change, bytes, ms, &display);
+                    m.changes.hold_unmade(k, unmade.into_iter());
                 }
             }
             let total_bytes = self.bytes.saturating_add(pinned_bytes);
@@ -4562,7 +4609,9 @@ impl CacheEntry {
             // `Store::put` keeps at least one entry, which would otherwise retain an entire
             // superseded timeline through `NamingOrigin::before`.
             if pinned_bytes == 0 || total_bytes <= m.states.budget {
+                let state = whole.state.clone();
                 m.states.put_with_display(self.key, whole, total_bytes, ms, &display);
+                m.states.hold_unmade(self.key, state.bodies.iter().map(|b| b.body.clone()));
             }
         }
     }
@@ -4763,6 +4812,11 @@ impl ChainGrid2 {
 }
 
 impl ModelState {
+    /// Whether a body of it is known to lack a step ([`Model::drops_lost_steps`]).
+    fn lost_a_step(&self) -> bool {
+        self.bodies.iter().any(ModelBody::lost_a_step)
+    }
+
     /// Rough heap footprint of this state's own containers (`ModelBody` slots and metadata
     /// collections, the Rebuild Surface and Surface from Net reports among them: each state holds
     /// its own copy of those maps), excluding shared `Body` geometry and `SolvedSketch` payloads.
@@ -5280,6 +5334,9 @@ pub struct Model {
     /// The features of a saved model whose bodies were never made on their own (#17793), and how
     /// far each body reaches: they are taken as the run they were made in, not evaluated again.
     pub(crate) saved_steps: std::collections::HashMap<u64, f64>,
+    /// No features are made together any more: some could not be made on their own after all
+    /// ([`Model::drops_lost_steps`]).
+    in_turn: bool,
     /// `evaluate` returns without waiting for the SMLib checks of its last features still running
     /// ([`Model::set_background_checks`]).
     background_checks: bool,
@@ -13296,11 +13353,38 @@ impl Model {
     /// as the application's policy reads it: [`kernel::rigor::for_design`]).
     pub fn evaluate(&mut self, doc: &Document) {
         let rigor = kernel::rigor::for_design(doc.certify_geometry);
+        let _ = self.drops_lost_steps();
         kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor));
+        // A feature that read such a body was evaluated on one that lacks a step.
+        if self.drops_lost_steps() {
+            kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor));
+        }
         // An import with no result now (its evaluation was stopped or failed, or it is suppressed)
         // keeps what it had for the next one.
         let results = &self.results;
         self.import_digests.last.retain(|id, _| results.iter().find(|r| r.id == *id).is_none_or(|r| !r.stands()));
+    }
+
+    /// Whether a feature made together with others could not be made when its body was read
+    /// ([`kernel::StepsAhead::lost_a_step`]). The results are then let go of, and every feature is
+    /// evaluated on its own from now on, which gives the one that fails its error.
+    fn drops_lost_steps(&mut self) -> bool {
+        if self.in_turn || !self.results.iter().any(|r| r.state.lost_a_step()) {
+            return false;
+        }
+        self.in_turn = true;
+        self.results.clear();
+        self.rolled_results.retain(|_, (_, _, r)| !r.state.lost_a_step());
+        self.primed.retain(|p| !p.results.values().any(|r| r.state.lost_a_step()));
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.states.retain(|e| !e.state.lost_a_step());
+            cache.changes.retain(|c| {
+                let mut lost = false;
+                c.state.each_body(|b| lost |= b.lost_a_step());
+                !lost
+            });
+        }
+        true
     }
 
     /// Each import of this model as it was evaluated ([`LastImport`]), where its result stands.
@@ -14085,6 +14169,7 @@ impl Model {
                     || prefetched_use.is_some()
                     || validation != kernel::Validation::EachFeature
                     || self.preview != PreviewRigor::Off
+                    || self.in_turn
                     || stepper.is_some()
                     || has_driven
                     || !moved.is_empty()

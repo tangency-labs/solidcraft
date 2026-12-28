@@ -20415,6 +20415,17 @@ fn a_script_of_solids_clear_of_each_other_is_evaluated_ahead() {
     assert_eq!(ahead.doc.features.len(), alone.doc.features.len());
     assert!(ahead.model.results.last().unwrap().state.bodies[0].body.record() == alone.model.results.last().unwrap().state.bodies[0].body.record());
 
+    // A host that checks commands is asked about each of them once.
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut hosted = Session::default();
+    let count = asked.clone();
+    hosted.set_command_check(Some(std::sync::Arc::new(move |_, _, _| {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    })));
+    hosted.run_script(&json!(steps)).unwrap();
+    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), steps.len());
+
     // One that misses fails where it did, with the holes before it kept.
     let mut steps = steps;
     steps[15] = json!({"command": "solid.cylinder", "params": {"base": [500, 0, 0], "radius": 2.5, "height": 12, "operation": "cut"}});

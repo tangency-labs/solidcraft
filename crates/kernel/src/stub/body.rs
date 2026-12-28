@@ -2301,6 +2301,12 @@ impl StepsAhead {
         match *self {}
     }
 
+    /// Whether a step could not be made when its body was read.
+    #[must_use]
+    pub fn lost_a_step(&self) -> bool {
+        match *self {}
+    }
+
     /// The history of what the first `count` steps left.
     #[must_use]
     pub fn history(&self, _count: usize) -> Option<std::sync::Arc<crate::history::History>> {
@@ -2312,6 +2318,14 @@ impl StepsAhead {
     pub fn step_history(&self, _k: usize) -> Option<std::sync::Arc<crate::history::History>> {
         match *self {}
     }
+}
+
+/// The box a tool needs for itself to be made together with others.
+///
+/// # Errors
+/// As [`Body::exact_bounds`].
+pub fn room_of(tool: &Body) -> Result<cad_geom::Aabb3> {
+    tool.exact_bounds()
 }
 
 /// The body each of `steps` leaves of `base`, made in one operation.

@@ -2644,7 +2644,9 @@ impl Model {
             saved_steps,
             ..Model::default()
         };
-        if !evaluate_missing && !skip_unkept_eval && (unkept > 0 || posed) {
+        // (a body made together with others' is left to be made when read, not evaluated)
+        let evaluates = posed || model.results.iter().any(|r| r.unkept && !model.saved_steps.contains_key(&r.id));
+        if !evaluate_missing && !skip_unkept_eval && evaluates {
             return Err(bad("saved model: features need evaluating again"));
         }
         // A file may hold results from before the design recorded a body in another component

@@ -6,6 +6,7 @@
 
 use solidcore_record::brep::{Brep, Loop, Region, Shell};
 use solidcraft_geom::Aabb3;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::body::{FaceSources, RecordCell};
@@ -64,6 +65,8 @@ struct Run {
     base: Body,
     steps: Vec<(Body, BoolOp)>,
     rigor: crate::rigor::Rigor,
+    /// A step could not be made when its body was read ([`StepsAhead::lost_a_step`]).
+    lost: AtomicBool,
 }
 
 /// The record some of a run's steps leave, made when first read.
@@ -109,16 +112,19 @@ impl LazyStep {
 
 /// Runs `f` where nothing the caller's work is under reaches it: what it makes is kept, so a
 /// cancellation of the work that happened to ask first may not stop it.
-#[cfg(not(target_arch = "wasm32"))]
 fn apart_from_the_caller<R: Send>(f: impl Fn() -> R + Sync) -> R {
-    let made =
-        std::thread::scope(|scope| crate::par::kernel_thread("solidcraft-step").spawn_scoped(scope, &f).ok().and_then(|thread| thread.join().ok()));
-    made.unwrap_or_else(f)
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(made) =
+        std::thread::scope(|scope| crate::par::kernel_thread("solidcraft-step").spawn_scoped(scope, &f).ok().and_then(|thread| thread.join().ok()))
+    {
+        return made;
+    }
+    here_apart(f)
 }
 
-#[cfg(target_arch = "wasm32")]
-fn apart_from_the_caller<R: Send>(f: impl Fn() -> R + Sync) -> R {
-    crate::watch::scoped(None, f)
+/// [`apart_from_the_caller`] on the caller's own thread: under neither its watch nor its stop.
+fn here_apart<R>(f: impl FnOnce() -> R) -> R {
+    crate::watch::scoped(None, || solidcraft_smlib::stop::scoped(None, f))
 }
 
 impl Run {
@@ -130,7 +136,7 @@ impl Run {
 
     /// The body after the first `count` steps. They were all made together, and any of them are
     /// too; should that fail after all, they are made in turn, and one that fails there leaves the
-    /// body as it was (logged).
+    /// body as it was, which the run then says ([`StepsAhead::lost_a_step`]).
     fn after(&self, count: usize) -> Body {
         let steps: Vec<(&Body, BoolOp)> = self.steps.iter().take(count).map(|(tool, op)| (tool, *op)).collect();
         if let Ok(Some(body)) = steps_together(&self.base, &steps) {
@@ -144,7 +150,10 @@ impl Run {
                     history = composed(history, &next, k);
                     body = next;
                 }
-                _ => log::error!("a step made together with others could not be made on its own"),
+                _ => {
+                    log::error!("a step made together with others could not be made on its own");
+                    self.lost.store(true, Ordering::Release);
+                }
             }
         }
         body.history = history.filter(|h: &History| h.operands == count + 1).map(Arc::new);
@@ -165,6 +174,13 @@ impl StepsAhead {
     /// What each step left, in order.
     pub fn bodies(&self) -> &[Body] {
         &self.bodies
+    }
+
+    /// Whether a step made together with the others could not be made when its body was read, so
+    /// that a body here lacks it. The steps are then to be made in turn, which says which of them
+    /// fails and why.
+    pub fn lost_a_step(&self) -> bool {
+        self.run.lost.load(Ordering::Acquire)
     }
 
     /// The exact history of what the first `count` steps left over `[base, tools…]`, those steps'
@@ -215,7 +231,7 @@ pub fn steps_ahead(base: &Body, steps: Vec<(Body, BoolOp)>) -> Result<Option<Ste
             }
         }
     }
-    let run = Arc::new(Run { base: base.clone(), steps, rigor: crate::rigor::rigor() });
+    let run = Arc::new(Run { base: base.clone(), steps, rigor: crate::rigor::rigor(), lost: AtomicBool::new(false) });
     let mut bodies = Vec::new();
     let mut bounds = Aabb3::EMPTY;
     for (count, of_step) in reach.iter().enumerate().take(run.steps.len()) {
@@ -235,9 +251,18 @@ pub fn steps_ahead(base: &Body, steps: Vec<(Body, BoolOp)>) -> Result<Option<Ste
 /// [`steps_ahead`] of steps that it made before, each body `sizes` across ([`Body::size`]), as a
 /// saved model has them. None is made or checked now; each is when something first reads it.
 pub fn steps_left(base: &Body, steps: Vec<(Body, BoolOp)>, sizes: &[f64]) -> StepsAhead {
-    let run = Arc::new(Run { base: base.clone(), steps, rigor: crate::rigor::rigor() });
+    let run = Arc::new(Run { base: base.clone(), steps, rigor: crate::rigor::rigor(), lost: AtomicBool::new(false) });
     let bodies = (1..=run.steps.len()).zip(sizes).map(|(count, size)| unmade(&run, count, *size)).collect();
     StepsAhead { run, bodies }
+}
+
+/// The box a step's tool needs for itself to be made together with others: none of theirs may
+/// meet it.
+///
+/// # Errors
+/// As [`Body::exact_bounds`].
+pub fn room_of(tool: &Body) -> Result<Aabb3> {
+    Ok(tool.exact_bounds()?.inflated(2.0 * tool.tolerance()))
 }
 
 /// The body after the first `count` steps of `run`, not made yet.
@@ -265,7 +290,7 @@ fn groups_apart(steps: &[(&Body, BoolOp)]) -> Result<Option<Vec<Vec<usize>>>> {
     for (step, (tool, _)) in steps.iter().enumerate() {
         let b = tool.exact_bounds()?;
         let size = b.size();
-        let exact = b.inflated(2.0 * tool.tolerance());
+        let exact = room_of(tool)?;
         let round = (0..tool.face_count()).any(|f| tool.planar_face(f).is_none());
         let loose = if round { b.inflated(0.25 * size.x.max(size.y).max(size.z)) } else { exact };
         boxes.push(Placed { step, exact, loose, group: 0 });
@@ -644,6 +669,12 @@ mod tests {
             fn progress(&self, _: &'static str, _: usize, _: usize) {}
         }
         crate::watch::watching(Arc::new(Stopped), || assert!(again.bodies()[1].record() == left[1].record()));
+        // also where there is no thread for it, under a stopped job's watch and stop
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let on_this_thread = || here_apart(|| (crate::watch::stopped(), again.run.after(1)));
+        let (stopped, body) = crate::watch::watching(Arc::new(Stopped), || stop.within(on_this_thread));
+        assert!(!stopped && body.record() == left[0].record());
         // as a saved model has them: nothing is made until it is read
         let sizes: Vec<f64> = left.iter().map(Body::size).collect();
         let saved = steps_left(&plate, tools.to_vec(), &sizes);
@@ -651,6 +682,13 @@ mod tests {
         for (a, b) in saved.bodies().iter().zip(left) {
             assert!(a.record() == b.record() && a.size() == b.size() && a.face_sources() == b.face_sources());
         }
+        assert!(!saved.lost_a_step() && !ahead.lost_a_step());
+        // one that can't be made after all is said to be missing, by the run
+        let mut broken = tools.to_vec();
+        broken[1].1 = BoolOp::Intersect;
+        let broken = steps_left(&plate, broken, &sizes);
+        assert!(broken.bodies()[0].record() == left[0].record() && !broken.lost_a_step());
+        assert!(broken.bodies()[2].face_count() > 0 && broken.lost_a_step());
         // the same step read twice is one body; another step is another
         assert!(left[0].same_shape(&left[0].clone()) && !left[0].same_shape(&left[1]) && !left[0].same_shape(&again.bodies()[0]));
     }

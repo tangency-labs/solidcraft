@@ -302,6 +302,14 @@ pub fn cut_in_turn(body: &Body, tools: &[&Body]) -> Result<Vec<Option<Body>>> {
     solidcraft_kernel_solidcore::cut_in_turn(body, tools, &|a, b| boolean(a, b, BoolOp::Cut))
 }
 
+/// The box a tool needs for itself to be made together with others ([`steps_ahead`]).
+///
+/// # Errors
+/// As [`Body::exact_bounds`].
+pub fn room_of(tool: &Body) -> Result<cad_geom::Aabb3> {
+    solidcraft_kernel_solidcore::room_of(tool)
+}
+
 /// The body each of `steps`, a cut or a join of a tool, leaves of `base`, all of them made in one
 /// operation and only the last at once ([`solidcraft_kernel_solidcore::steps_ahead`]). `None`
 /// where they are to be made in turn: also where another kernel is asked for booleans.

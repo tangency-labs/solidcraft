@@ -71,7 +71,7 @@ pub use splitface::{
     split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_body_not_continued, split_faces, split_faces_where_crossed,
     split_faces_with_map, touch_on_plane,
 };
-pub use steps::{StepsAhead, steps_ahead, steps_left, steps_together};
+pub use steps::{StepsAhead, room_of, steps_ahead, steps_left, steps_together};
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
 pub use surfaces::{loft_sheet_end_frames, loft_shown};

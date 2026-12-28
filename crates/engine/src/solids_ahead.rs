@@ -33,6 +33,10 @@ impl SolidsAhead {
             return;
         }
         self.end(session);
+        // A host's check may count the commands it is asked about: it is asked once for each.
+        if session.command_check.is_some() {
+            return;
+        }
         let steps: Vec<(String, Value)> =
             (i..i.saturating_add(MOST)).map_while(&step).take_while(|(id, params)| is_plain_solid(id, params)).collect();
         if steps.len() < LEAST {

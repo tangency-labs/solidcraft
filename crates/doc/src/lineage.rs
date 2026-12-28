@@ -1585,6 +1585,11 @@ impl crate::ModelBody {
         }
     }
 
+    /// Whether it was made together with others' and one of them could not be made since.
+    pub(crate) fn lost_a_step(&self) -> bool {
+        self.step_made().is_some_and(|step| step.steps.ahead.lost_a_step())
+    }
+
     /// The lineage a feature left this body with, when it made or changed it with one.
     pub(crate) fn lineage(&self) -> Option<Arc<Lineage>> {
         match &self.made {

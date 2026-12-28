@@ -169,12 +169,15 @@ impl Plan {
             if param_names(f).iter().any(|n| perr.contains_key(n)) || target_of(doc, state, f).is_none_or(|t| *target.get_or_insert(t) != t) {
                 break;
             }
+            // One that names a body joined to another since says so: it is evaluated on its own.
+            if !JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())).is_empty() {
+                break;
+            }
             let Ok(Ok(tool)) = kernel::guard(&f.name, || Ok(block_or_rod(doc, vals, f, state))) else { break };
             let named = |l: &crate::lineage::Lineage| {
                 l.operands.iter().all(|o| matches!(o.as_ref(), Operand::Made(roles) if roles.iter().all(|r| !r.is_empty())))
             };
-            let Ok(around) = tool.body.exact_bounds() else { break };
-            let around = around.inflated(2.0 * tool.body.tolerance());
+            let Ok(around) = kernel::room_of(&tool.body) else { break };
             if !tool.lineage.as_ref().is_some_and(named) || boxes.iter().any(|b| b.meets(&around)) {
                 break;
             }
@@ -201,7 +204,7 @@ impl Plan {
 
     fn together(&self, ahead: kernel::StepsAhead, first: usize, state: &Arc<ModelState>, used: kernel::result_versions::Used, ms: f64) -> Together {
         let tools = self.tools.iter().map(|(tool, id, _)| (tool.clone(), *id)).collect();
-        let steps = Arc::new(Steps { ahead, before: state.clone(), body: self.body.clone(), tools });
+        let steps = Arc::new(Steps { ahead, before: state.clone(), body: self.body.clone(), tools, reopened: !self.saved.is_empty() });
         Together { steps, first, used, ms, saved: self.saved.clone() }
     }
 
