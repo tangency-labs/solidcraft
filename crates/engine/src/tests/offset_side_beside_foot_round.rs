@@ -793,13 +793,36 @@ fn a_round_resting_on_a_disc_s_edge_stays_refused() {
     }
 }
 
-/// Saving and reopening retain the names that identify the original ledge for the next move.
+/// In a copy of a copy the slot's side still takes the round on its edge along: the round's name
+/// and its ledge's carry both copies, one after the other.
+#[test]
+fn a_slot_s_side_in_a_copy_of_a_copy_takes_the_round_on_its_edge_along() {
+    let part = RibBySlot { side: 1.0 };
+    let mut s = part.drawn(0.0, 0.0);
+    part.round(&mut s, 0.0);
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["P"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 100}));
+    let copy = s.model.bodies.last().unwrap().name.clone();
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": [copy], "dir1": [1, 0, 0], "count1": 2, "spacing1": 100}));
+    let twice = s.model.bodies.last().unwrap().name.clone();
+    for by in [0.5, -0.5] {
+        run(&mut s, "solid.offset_face", json!({"body": twice, "faces": [[205, -4, 5]], "distance": by}));
+        let got = run(&mut s, "inspect.measure", json!({"bodies": [twice]}))["total"]["volume_mm3"].as_f64().unwrap();
+        let want = RibBySlot::volume(0.0, by);
+        assert!(rel(got, want) < 1e-9, "by {by}: {got}, want {want}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+/// Saving and reopening retain the names that identify the original ledge for the next move, and
+/// each move names the offset family in its saved tag.
 #[test]
 fn a_round_following_its_wall_can_follow_again_after_opening() {
     let part = RibBySlot { side: 1.0 };
     let mut s = part.drawn(0.0, 0.0);
     part.round(&mut s, 0.0);
     run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [[3, 7, 5]], "distance": 0.5}));
+    let tag = s.model.results.last().and_then(|r| r.result_tag()).unwrap_or_default();
+    assert!(tag.iter().any(|(family, _)| *family == "offset"), "{tag:?}");
     let before = names(&mut s);
     let dir = std::env::temp_dir().join(format!("solidcraft-edge-rest-follow-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

@@ -695,7 +695,8 @@ pub fn rounds_left_on_edges(b: &Body, at: &[Vec3], motion: Option<(Vec3, Vec3, V
 
 /// Move the faces at `at` together with the fillet faces in `rounds`. Each fillet carries the
 /// surviving faces named as its original supports; solidcore selects the ledge among them by
-/// geometry. `motion` takes precedence over `distance`.
+/// geometry. `motion` takes precedence over `distance`. A result of the offset family, marked so
+/// here as [`delete_faces`]'s is: no routed operation runs that would mark it.
 ///
 /// # Errors
 /// The kernel's refusal, including an unsupported round or a cancelled move.
@@ -706,6 +707,7 @@ pub fn move_faces_with_edge_rounds(
     motion: Option<(Vec3, Vec3, Vec3, f64)>,
     rounds: &[(usize, Vec<usize>)],
 ) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     solidcraft_kernel_solidcore::move_faces_with_edge_rounds(b, at, distance, motion, rounds)
 }
 

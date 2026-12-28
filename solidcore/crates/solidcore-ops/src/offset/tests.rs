@@ -28837,6 +28837,8 @@ fn a_round_on_a_sharp_edge_follows_its_wall_and_its_known_ledge() {
         (3.0 - q / 2.0) * h - 4.5 * det::acos(q / 3.0)
     };
     assert!(rel(volume(&body), 38_400.0 + 10.0 * area(2.0)) < 1e-9);
+    // A move that keeps the round on its edge splits and merges nothing.
+    let counts = body.counts().unwrap();
     for transformed in [false, true] {
         for (point, distance, sharp, width) in [
             ([3.0, 7.0, 5.0], 0.5, 38_440.0, 1.5),
@@ -28875,11 +28877,45 @@ fn a_round_on_a_sharp_edge_follows_its_wall_and_its_known_ledge() {
             });
             b.check_solid().unwrap();
             assert!(b.is_manifold_solid().unwrap());
+            assert_eq!(
+                b.counts().unwrap(),
+                counts,
+                "transformed {transformed}, {point:?}, by {distance}"
+            );
             let (got, want) = (volume(&b), sharp + 10.0 * area(width));
             assert!(
                 rel(got, want) < 1e-9,
                 "transformed {transformed}, {point:?}, by {distance}: {got}, want {want}"
             );
+            // The round is the r = 3 cylinder tangent to the wall whose circle runs through the
+            // ledge's edge: its axis is 3 past the wall and h past the ledge's plane.
+            let (wall, edge) = if point[0] == 5.0 {
+                (3.0, 5.0 + distance)
+            } else {
+                (3.0 + distance, 5.0)
+            };
+            let across = wall + 3.0 - edge;
+            let up = (9.0 - across * across).sqrt();
+            let on_round: Vec<[f64; 3]> = [0.1, 0.5, 0.9]
+                .iter()
+                .flat_map(|part| {
+                    let x = wall + part * (edge - wall);
+                    let from = wall + 3.0 - x;
+                    let y = up - (9.0 - from * from).sqrt();
+                    [[x, y, 1.0], [x, y, 5.0], [x, y, 9.0]]
+                })
+                .collect();
+            let o = order(&b);
+            let round = through(&b, &o, on_round[4]);
+            for (at, off) in on_round
+                .iter()
+                .zip(b.face_distances(&o, round, &on_round).unwrap())
+            {
+                assert!(
+                    off.is_some_and(|off| off < 1e-9),
+                    "transformed {transformed}, {point:?}, by {distance}: {at:?} is {off:?} off the round"
+                );
+            }
         }
     }
     // At s <= 0 there is no ledge; at s >= r the ball sits on the ledge instead of its edge.

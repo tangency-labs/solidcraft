@@ -2103,12 +2103,13 @@ fn move_rounds_on_edges(
         let mut ledges = Vec::new();
         let mut follows = false;
         for name in named(round) {
-            let Some((one, two)) = crate::naming::blend_sides(name) else { continue };
+            // A copy of a copy carries one instance after another, and its supports carry them all.
+            let (core, copy) = crate::history_names::instance_suffix(name);
+            let Some((one, two)) = crate::naming::blend_sides(core) else { continue };
             if holds.is_some_and(|face| !named(face).into_iter().any(|face| crate::cut_later::was_there_first(doc, f, face, name))) {
                 continue;
             }
             follows = true;
-            let copy = crate::naming::split_instance(name).1;
             let supports = [plain(&format!("{one}{copy}")), plain(&format!("{two}{copy}"))];
             for face in 0..body.face_count() {
                 if named(face).into_iter().any(|face| supports.contains(&plain(face)) && crate::cut_later::was_there_first(doc, f, face, name)) {
