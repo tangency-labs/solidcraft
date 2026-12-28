@@ -2441,6 +2441,10 @@ fn never_meets(e: &KernelError) -> bool {
     matches!(e, KernelError::Invalid(m) if m.contains("never meets the body"))
 }
 
+/// How much of the longest extension's length one that has not come round to the surface must have for
+/// [`up_to_body`] to stop it instead: enough that it reaches what the longest reaches.
+const NEARLY: f64 = 0.99;
+
 /// The faces extended past the target body and cut where they first run into it, keeping the
 /// pieces the surface's own faces lie in, and the faces of the target whose surfaces, extended,
 /// cut them. Where the target's faces as they are stop all of the extension, they cut it and no
@@ -2453,7 +2457,10 @@ fn never_meets(e: &KernelError) -> bool {
 /// is too long is accepted (the stop says where part of it never meets the body). Where no
 /// shorter length is stopped whole by the body as it is, the longest one is stopped by the faces
 /// it meets first, as the whole extension is: a body smaller than the extension (a lid narrower
-/// than the edge) is still reached.
+/// than the edge) is still reached. Just short of a full turn the far edge has come round to the
+/// surface, and the cut of the longest one can fail for that: then the longest that has not come
+/// round is stopped so, where it is nearly as long ([`NEARLY`]). A refusal that is an answer (a face
+/// set back behind another's surface) stands.
 fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body, mode: ExtendMode) -> Result<(Body, Vec<usize>)> {
     let inside = inside_points(body)?;
     let reach = reach_of(body, at, target)?;
@@ -2462,18 +2469,21 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
     let mut shortened = false;
     // the longest shortened extension that missed part of the body, with its sides run on free
     // and the stop's refusal: where no length is cut whole, the faces it meets first may still
-    // stop it
+    // stop it. One with a moved side that ends on the surface (`longest_on`) is kept apart
     let mut longest: Option<(f64, Body, GrownPast, BTreeSet<usize>, KernelError)> = None;
+    let mut longest_on: Option<(f64, Body, GrownPast, BTreeSet<usize>, KernelError)> = None;
     let attempt = |length: f64| -> Attempted<Option<((Body, Vec<usize>), BTreeSet<usize>)>> {
         let (long, grown, free, _, _) = continued(body, at, picked, length, mode, false).inspect_err(|r| shortened |= too_long(r))?;
-        match crate::surface_trim::stop_extension(&long, &sides_ending_on(body, &long, &grown)?, body, &inside, target) {
+        let sides = sides_ending_on(body, &long, &grown)?;
+        match crate::surface_trim::stop_extension(&long, &sides, body, &inside, target) {
             Ok(cut) => Ok(Some(((crate::record::after(cut, &long, &crate::record::counts(&[body])), Vec::new()), free))),
             // a shortened extension, or one short of the longest, that misses part of the body
             // may be too short: the search goes on, the longest such kept
             Err(e) if (shortened || length < reach) && never_meets(&e) => {
                 missed.get_or_insert(e.clone());
-                if longest.as_ref().is_none_or(|(l, ..)| length > *l) {
-                    longest = Some((length, long, grown, free, e));
+                let kept = if sides.is_empty() { &mut longest } else { &mut longest_on };
+                if kept.as_ref().is_none_or(|(l, ..)| length > *l) {
+                    *kept = Some((length, long, grown, free, e));
                 }
                 Ok(None)
             }
@@ -2492,7 +2502,10 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
         // whole extension builds ([`past_the_body`]'s checks guard it). Where that refuses too,
         // the search's own answer is said.
         _ => {
-            if let Some((_, long, grown, free, e)) = longest {
+            longest_on = longest_on.filter(|(on, ..)| longest.as_ref().is_none_or(|(l, ..)| on > l));
+            let least = longest_on.as_ref().map_or(0.0, |(on, ..)| on * NEARLY);
+            let longest = longest.filter(|(l, ..)| *l >= least);
+            for (_, long, grown, free, e) in longest_on.into_iter().chain(longest) {
                 match met_first(body, &long, &grown, &inside, target, e) {
                     Ok(cut) => {
                         // A side run on free is checked as it is kept, after the cut.
@@ -2500,6 +2513,7 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
                         return Ok(cut);
                     }
                     Err(e) if halts(&e) => return Err(e),
+                    Err(KernelError::Invalid(_)) => break,
                     Err(_) => {}
                 }
             }
