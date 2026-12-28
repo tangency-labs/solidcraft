@@ -30064,9 +30064,17 @@ fn a_shell_leaves_no_straight_side_solid_under_an_opening_near_by() {
     assert!(rel(volume(&b), whole) < 1e-9, "{} {whole}", volume(&b));
     let o = order(&b);
     let open = through(&b, &o, [3.0, 4.0, 15.0]);
-    if shell(&b, &o, &[open], -8.0).is_ok() {
-        let want = whole - 324.0 * 7.0 * PI;
-        assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    match shell(&b, &o, &[open], -8.0) {
+        Ok(()) => {
+            let want = whole - 324.0 * 7.0 * PI;
+            assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+        }
+        // the shell's own refusal, the side and the floor not taken off
+        Err(Error::OffsetRefused {
+            why: crate::OffsetRefusal::EdgeVanishes { .. },
+            ..
+        }) => assert!(rel(volume(&b), whole) < 1e-9, "{} {whole}", volume(&b)),
+        Err(other) => panic!("{other:?}"),
     }
 
     for (height, wall) in [(6.0, 3.5), (20.0, 3.5)] {
