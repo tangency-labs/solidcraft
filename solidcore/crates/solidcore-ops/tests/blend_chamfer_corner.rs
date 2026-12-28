@@ -4310,11 +4310,17 @@ fn block_with_tabs_chamfered(tabs: &[([f64; 3], [f64; 3])], distance: f64) -> Re
         .unwrap()
         .unwrap();
     }
+    inside_edge_chamfered(&block, distance)
+}
+
+/// The volume a chamfer by `distance` of `block`'s edge through (0, 0, 10.5) adds, the body valid;
+/// or its refusal, the body as it was.
+fn inside_edge_chamfered(block: &Body, distance: f64) -> Result<f64, Error> {
     let before = block.volume(1e-10).unwrap();
     let (record, _) = block.to_record().unwrap();
-    let edge = edge_at(&block, [0.0, 0.0, 10.5]);
+    let edge = edge_at(block, [0.0, 0.0, 10.5]);
     let made = blend(
-        &block,
+        block,
         Blend::Chamfer,
         &[edge],
         &[distance],
@@ -4357,6 +4363,30 @@ fn a_chamfer_as_wide_as_its_wall_ends_beside_a_tab_that_carries_the_wall_on() {
         );
     }
     assert!(block_with_tabs_chamfered(&[below(3.0, 11.0)], 11.5).is_err());
+}
+
+/// The same chamfer where a cut left the ends it stops on: a cut's faces lie on the tool's planes,
+/// which face the other way, and are open ends all the same, no walls across the edge.
+#[test]
+fn a_chamfer_as_wide_as_its_wall_ends_on_faces_a_cut_left() {
+    all_fixes();
+    let boolean = |block, low: [f64; 3], high: [f64; 3], op| {
+        let part = make_box(low, [0, 1, 2].map(|i: usize| high[i] - low[i])).unwrap();
+        solidcore_ops::boolean::boolean(block, part, op)
+            .unwrap()
+            .unwrap()
+    };
+    let (join, cut) = (
+        solidcore_ops::BooleanOp::Union,
+        solidcore_ops::BooleanOp::Subtract,
+    );
+    let floor = make_box([-27.0, -6.0, -2.0], [32.0, 6.0, 26.0]).unwrap();
+    let block = boolean(floor, [0.0, -6.0, -2.0], [5.0, 11.0, 24.0], join);
+    // back to 21 long, but for a tab on the wall at either end
+    let block = boolean(block, [-30.0, -9.0, -5.0], [9.0, 3.0, 0.0], cut);
+    let block = boolean(block, [-30.0, -9.0, 21.0], [9.0, 3.0, 30.0], cut);
+    let added = inside_edge_chamfered(&block, 11.0).unwrap();
+    assert!((added - 11.0 * 11.0 / 2.0 * 21.0).abs() < 1e-7, "{added}");
 }
 
 /// A chamfer that fills past a wall's rim is built on the body with its walls carried on in a box,

@@ -3955,7 +3955,13 @@ fn ends_square(
         for &f in &ends {
             match plane_normal(k, b, f, tolerance)? {
                 Some(n) if n.cross(w.along).length() * reach <= tolerance => {
-                    walled |= w.concave && n.dot(way_out) < 0.0;
+                    if w.concave {
+                        // the plane's normal points either way, the face's out of the material
+                        let Some(out) = face_normal_at(k, b, f, at, zone)? else {
+                            return Ok(None);
+                        };
+                        walled |= out.dot(way_out) < 0.0;
+                    }
                 }
                 _ => return Ok(None),
             }

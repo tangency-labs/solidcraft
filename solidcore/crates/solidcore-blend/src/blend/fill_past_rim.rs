@@ -160,6 +160,31 @@ impl Piece {
         }
     }
 
+    /// The most any of its points reaches along the unit `n`: an arc's outermost point where it
+    /// passes it, else its further end.
+    fn furthest(&self, n: [f64; 2]) -> f64 {
+        let level = |p: [f64; 2]| p[0] * n[0] + p[1] * n[1];
+        let (a, b) = self.ends();
+        let ends = level(a).max(level(b));
+        match *self {
+            Self::Line { .. } => ends,
+            Self::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => {
+                let first = start + sweep.min(0.0);
+                let past = (det::atan2(n[1], n[0]) - first).rem_euclid(2.0 * crate::math::PI);
+                if past <= sweep.abs() {
+                    level(center) + radius
+                } else {
+                    ends
+                }
+            }
+        }
+    }
+
     /// Twice its share of the loop's signed area (Green's theorem: the integral of
     /// `x dy - y dx` along it).
     fn twice_area(&self) -> f64 {
@@ -884,19 +909,16 @@ fn plan_with_floor(
     // ends on, and those the whole floor lies behind. The floor runs on past any other, the side of
     // a tab or a notch beside the edge, and so may the chamfer.
     let mut ends: Vec<Outside> = Vec::new();
-    let around = crate::topology::face::p4::edges(b, floor, None, false, None)?;
-    let mut outline = Vec::new();
-    for &e in &around {
-        let Some(on_floor) = edge::edgeuse_of_face(b, e, Some(floor))? else {
-            continue;
-        };
-        let interval = b.edge(e)?.interval;
-        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            let at = evaluate_binormal(k, b, on_floor, interval.evaluate(t), false, &opts)?;
-            outline.push(at.point);
-        }
-    }
-    for e in around {
+    // Every wall of the profile is ruled along the direction, so the floor lies behind one of
+    // them where the profile does, by its lines and arcs themselves.
+    let Some(&origin) = points.first() else {
+        return Ok(None);
+    };
+    let frame = frame_square_to(origin, direction)?;
+    let Some(profile) = floor_profile(k, b, floor, &frame, tol)? else {
+        return Ok(None);
+    };
+    for e in crate::topology::face::p4::edges(b, floor, None, false, None)? {
         if edges.contains(&e) {
             continue;
         }
@@ -913,10 +935,15 @@ fn plan_with_floor(
         let (_, n) = outward(k, b, uo, t)?;
         let p = evaluate_binormal(k, b, uo, t, false, &opts)?.point;
         let plane = implicit_of(k, b, o)?.and_then(|a| Outside::of(a, p, n));
-        if let Some(end @ Outside::Plane { .. }) = plane {
-            let behind = |q: &Point3| end.depth(*q) >= -1e3 * tol;
-            if points.iter().all(behind)
-                && (points.iter().any(|q| end.depth(*q) <= 1e3 * tol) || outline.iter().all(behind))
+        if let Some(end @ Outside::Plane { normal, .. }) = plane {
+            let behind = |depth: f64| depth >= -1e3 * tol;
+            let across = [normal.dot(frame[1]), normal.dot(frame[2])];
+            let whole_floor = || {
+                let mut pieces = profile.iter().flatten();
+                pieces.all(|p| behind(end.depth(origin) - p.furthest(across)))
+            };
+            if points.iter().all(|q| behind(end.depth(*q)))
+                && (points.iter().any(|q| end.depth(*q) <= 1e3 * tol) || whole_floor())
                 && !ends.iter().any(|x| x.same(&end, tol))
             {
                 ends.push(end);
@@ -950,13 +977,6 @@ fn plan_with_floor(
     let pad = Vec3::new(grow, grow, grow);
     let (lo, hi) = (lo - pad, hi + pad);
     let diag = (hi - lo).length();
-    let Some(&origin) = points.first() else {
-        return Ok(None);
-    };
-    let frame = frame_square_to(origin, direction)?;
-    let Some(profile) = floor_profile(k, b, floor, &frame, tol)? else {
-        return Ok(None);
-    };
     // the column across the box: the box's corners' levels along the direction
     let mut levels = [f64::INFINITY, f64::NEG_INFINITY];
     for i in 0..8 {
@@ -1049,6 +1069,32 @@ pub fn plan(k: &Kernel, b: &mut Brep, edges: &[EdgeId], reach: f64) -> Result<Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_arc_reaches_past_its_sample_points() {
+        // from -10 to 50 degrees: five points evenly along it miss the outermost, at 0
+        let (deg, radius) = (crate::math::PI / 180.0, 5.0);
+        let arc = Piece::Arc {
+            center: [1.0, 2.0],
+            radius,
+            start: -10.0 * deg,
+            sweep: 60.0 * deg,
+        };
+        for piece in [arc, arc.reversed()] {
+            assert!((piece.furthest([1.0, 0.0]) - 6.0).abs() < 1e-12);
+            // up, it ends before its top; left, it starts and ends short of its far side
+            assert!(
+                (piece.furthest([0.0, 1.0]) - (2.0 + 5.0 * det::sin(50.0 * deg))).abs() < 1e-12
+            );
+            assert!((piece.furthest([-1.0, 0.0]) + 1.0 + 5.0 * det::cos(50.0 * deg)).abs() < 1e-12);
+        }
+        let line = Piece::Line {
+            a: [1.0, 2.0],
+            b: [3.0, -4.0],
+        };
+        assert_eq!(line.furthest([0.0, 1.0]), 2.0);
+        assert_eq!(line.furthest([0.0, -1.0]), 4.0);
+    }
 
     #[test]
     fn the_walls_direction_is_their_common_line() {
