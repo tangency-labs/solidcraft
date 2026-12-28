@@ -8,7 +8,8 @@ use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use crate::body::Body;
-use crate::{ExtendLimit, ExtendMode, ExtendOptions, SplitTool, extend_surface, measure, patch_region};
+use crate::surface_extend::EdgeReach;
+use crate::{ExtendLimit, ExtendMode, ExtendOptions, SplitTool, extend_surface, extend_surface_each, measure, patch_region};
 
 fn extended(sheet: &Body, picks: &[Vec3], limit: ExtendLimit) -> crate::Result<Body> {
     extend_surface(sheet, picks, &ExtendOptions { mode: ExtendMode::Natural, limit, neighbours: true, angle: 0.0 })
@@ -510,5 +511,46 @@ fn up_to_a_target_the_side_the_extension_moved_is_followed_from_a_pick_at_a_corn
         }
         assert_flat_area(&extended(&s, &corner, ExtendLimit::UpTo(&reached)).unwrap(), 831.0);
         at.rotate_left(1);
+    }
+}
+
+/// A distance for each of two edges that meet at an inside corner: the L of [`straight_ell`], its foot's
+/// upper side moved up and its wall's side (20, 10)-(20, 25) moved right, each cut back where the other
+/// ends on it. Its lower side straight, or an arc 5 below it in the middle, of radius 42.5, which adds
+/// 42.5² asin(20 / 42.5) − 20 · 37.5. By 5 each it is what one distance of 5 gives, the wall 25 wide:
+/// 25 · 25 + 15 · 15 = 850. By 12 and 3, whichever comes first, 23 · 25 + 17 · 22 = 949; the foot's side
+/// is then past the middle of the wall's. By 16 and 3 the foot's side would pass the wall's top: refused,
+/// naming one of the two.
+#[test]
+fn each_of_two_edges_at_an_inside_corner_by_its_own_distance() {
+    let bent = sheet(vec![
+        arc_through([0.0, 0.0], [20.0, -5.0], [40.0, 0.0]),
+        line([40.0, 0.0], [40.0, 10.0]),
+        line([40.0, 10.0], [20.0, 10.0]),
+        line([20.0, 10.0], [20.0, 25.0]),
+        line([20.0, 25.0], [0.0, 25.0]),
+        line([0.0, 25.0], [0.0, 0.0]),
+    ]);
+    let under = 42.5 * 42.5 * (20.0_f64 / 42.5).det_asin() - 750.0;
+    let wall = Vec3::new(20.0, 17.5, 0.0);
+    for (s, more) in [(straight_ell(0.0, 25.0), 0.0), (bent, under)] {
+        for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+            let opts = |d: f64| ExtendOptions { mode, limit: ExtendLimit::Distance(d), neighbours: true, angle: 0.0 };
+            let each = |picks: [(Vec3, f64); 2]| {
+                extend_surface_each(&s, &picks.map(|(p, _)| p), &picks.map(|(_, d)| EdgeReach::constant(d)), &opts(1.0)).map(|(out, _)| out)
+            };
+            let one = extend_surface(&s, &[STEP, wall], &opts(5.0)).unwrap();
+            assert_area(&one, 850.0 + more);
+            let same = each([(STEP, 5.0), (wall, 5.0)]).unwrap();
+            assert_eq!(format!("{:?}", same.record()), format!("{:?}", one.record()), "{mode:?}");
+            for picks in [[(STEP, 12.0), (wall, 3.0)], [(wall, 3.0), (STEP, 12.0)]] {
+                let out = each(picks).unwrap_or_else(|e| panic!("{mode:?} {picks:?}: {e}"));
+                assert_area(&out, 949.0 + more);
+            }
+            for picks in [[(STEP, 16.0), (wall, 3.0)], [(wall, 3.0), (STEP, 16.0)]] {
+                let e = each(picks).unwrap_err().to_string();
+                assert!(e.contains("[30, 10, 0]") || e.contains("[20, 17.5, 0]"), "{mode:?} {picks:?}: {e}");
+            }
+        }
     }
 }

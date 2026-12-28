@@ -284,18 +284,24 @@ pub fn extend_surface_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach], opts
         one_distance_together(body, &groups)?;
     }
     // Group after group, each the extension by its distance of the body the one before made, its
-    // history carried back onto `body`. An edge is found there by its middle in `body` and picked at
-    // the middle it has there: the point given may lie off it, nearer an edge that a step before
-    // made.
+    // history carried back onto `body`. An edge is found there by that history, or by its middle in
+    // `body`, and picked at the middle it has there: the point given may lie off it, nearer an edge
+    // that a step before made.
     let counts = record::counts(&[body]);
     let mut out = crate::boolean_record::operand(body, 0, &counts);
     let mut notes = Vec::new();
     for (d, given, edges) in &groups {
-        let was = edges.iter().map(|(e, _)| edge_middle(&record, *e)).collect::<Result<Vec<_>>>()?;
-        let now = edges_through(&out, &was)?;
+        let was = edges.iter().zip(given).map(|((e, _), p)| Ok((*e, edge_middle(&record, *e)?, *p))).collect::<Result<Vec<_>>>()?;
+        let now = edges_now(&out, &was)?;
         let step = crate::native::brep_record(&out)?;
         let points = now.iter().map(|e| edge_middle(&step, *e)).collect::<Result<Vec<_>>>()?;
-        let (next, said) = extend_surface_noted(&out, &points, &ExtendOptions { limit: ExtendLimit::Distance(*d), ..*opts })?;
+        let (next, said) = extend_surface_noted(&out, &points, &ExtendOptions { limit: ExtendLimit::Distance(*d), ..*opts }).map_err(|e| {
+            match (e, given.as_slice()) {
+                (KernelError::Invalid(m), [p]) => KernelError::Invalid(format!("{m} (the edge picked at {p}, by {d} mm)")),
+                (KernelError::Invalid(m), [p, ..]) => KernelError::Invalid(format!("{m} (the edges by {d} mm, the first picked at {p})")),
+                (e, _) => e,
+            }
+        })?;
         notes.extend(said.into_iter().map(|mut n| {
             // an edge named by the point it was picked at here is named by the one given
             if let ExtendNote::MiddleOnly { at, .. } = &mut n
@@ -310,22 +316,32 @@ pub fn extend_surface_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach], opts
     Ok((out, notes))
 }
 
-/// The edge of `out`, a step of [`extend_surface_each`], through each of `points`, the middles its
-/// edges had in the body extended. Measured to the whole of each edge, not to samples along it: a
-/// step before may have lengthened the edge many times over, and its old middle then lies nearest
-/// the sample at a corner, which is on the next edge too.
-fn edges_through(out: &Body, points: &[Vec3]) -> Result<Vec<usize>> {
+/// The edge of `out`, a step of [`extend_surface_each`], that each of `was` is: an edge of the body
+/// extended, with its middle there and the point that picked it. The one edge the history of `out`
+/// says comes from it, as a step before may have cut it back past its old middle (at an inside
+/// corner the moved edge ends on the edge beside it). Where the history names none or several, the
+/// edge through that middle, measured to the whole of each edge, not to samples along it: a step
+/// before may have lengthened the edge many times over, and its old middle then lies nearest the
+/// sample at a corner, which is on the next edge too. Refused where there is none.
+fn edges_now(out: &Body, was: &[(usize, Vec3, Vec3)]) -> Result<Vec<usize>> {
     let edges = out.edge_polylines(out.size() * 1e-6 + 1e-9)?;
     let reach = out.size() * 1e-3 + 1e-6;
     let away =
         |p: Vec3, line: &[Vec3]| line.windows(2).filter_map(|w| Some(p.dist_to_segment(*w.first()?, *w.get(1)?))).fold(f64::INFINITY, f64::min);
-    points
-        .iter()
-        .map(|p| {
-            let nearest = edges.iter().map(|line| away(*p, line)).enumerate().min_by(|(_, a), (_, b)| a.total_cmp(b));
-            nearest
-                .and_then(|(e, d)| (d <= reach).then_some(e))
-                .ok_or_else(|| KernelError::Failed(format!("extend: the edge at {p} is gone after the distance before it")))
+    was.iter()
+        .map(|(edge, middle, picked)| {
+            if out.history().is_some() {
+                let mut named = edges_from(out, &BTreeSet::from([*edge]))?.into_iter();
+                if let (Some(now), None) = (named.next(), named.next()) {
+                    return Ok(now);
+                }
+            }
+            let nearest = edges.iter().map(|line| away(*middle, line)).enumerate().min_by(|(_, a), (_, b)| a.total_cmp(b));
+            nearest.and_then(|(e, d)| (d <= reach).then_some(e)).ok_or_else(|| {
+                KernelError::Invalid(format!(
+                    "the edge at {picked} is gone once the edges with the distances before it are extended: they run along it to its other end (leave it out, or pick it first)"
+                ))
+            })
         })
         .collect()
 }

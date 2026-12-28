@@ -3322,16 +3322,27 @@ pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Bo
         MoveRefused::Cancelled => crate::watch::cancelled_error("extend"),
         e => invalid(format!("extend: {e}")),
     })?;
+    // a side as it was, by its middle
+    let named = |i: usize| match (corners.get(i), corners.get(i + 1).or(corners.first())) {
+        (Some(a), Some(z)) => format!("the edge at {}", (*a + *z) * 0.5),
+        _ => "an edge".into(),
+    };
     let refused = match moved {
         OutlineMove::Moved(corners) => return with_outline(body, plane, rim, corners.into_iter().map(a3).collect()),
-        OutlineMove::Parallel { .. } => {
-            "those distances leave an extended edge parallel to the edge beside it, so the two never meet: give other distances"
-        }
-        OutlineMove::Folds { .. } => {
-            "those distances turn the sheet's outline over itself (an edge would run backwards or shrink to nothing): give shorter or closer distances"
-        }
-        OutlineMove::Meets { .. } => "those distances take an extended edge onto or across another edge of the sheet: give shorter distances",
-        OutlineMove::Collapsed { .. } => "a zero-length edge",
+        OutlineMove::Parallel { side } => format!(
+            "those distances leave an extended edge parallel to the edge beside it, so the two never meet: give other distances ({} and the one before it)",
+            named(side)
+        ),
+        OutlineMove::Folds { side } => format!(
+            "those distances turn the sheet's outline over itself (an edge would run backwards or shrink to nothing): give shorter or closer distances ({})",
+            named(side)
+        ),
+        OutlineMove::Meets { sides: [a, b] } => format!(
+            "those distances take an extended edge onto or across another edge of the sheet: give shorter distances ({} and {})",
+            named(a),
+            named(b)
+        ),
+        OutlineMove::Collapsed { side } => format!("a zero-length edge ({})", named(side)),
     };
     Err(invalid(refused))
 }
