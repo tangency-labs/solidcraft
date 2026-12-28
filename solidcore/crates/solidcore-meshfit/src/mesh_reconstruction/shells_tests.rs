@@ -673,7 +673,7 @@ fn a_hollow_in_no_part_or_across_its_wall_is_refused() {
 /// A small facet on its own between two parts far apart, which joining folds away, is no part's: the
 /// mesh is not all closed and stays whole, as with a larger one (#38132 review). So it is beside a
 /// part, near enough to be taken for a facet of it, and on one of its corners. A flat piece with both
-/// its sides written bounds nothing and changes nothing.
+/// its sides written bounds no part either, and is left to the fitter with the whole mesh.
 #[test]
 fn a_loose_facet_that_joining_folds_away_leaves_the_mesh_whole() {
     let far = [1_000_000., 0., 0.];
@@ -701,7 +701,7 @@ fn a_loose_facet_that_joining_folds_away_leaves_the_mesh_whole() {
     assert_eq!(with_at(on_a_corner, 0.1, false), Some(0), "on its corner");
     assert_eq!(with(0.1, false), Some(0), "a small one");
     assert_eq!(with(2., false), Some(0), "a larger one");
-    assert_eq!(with(0.1, true), Some(2), "both sides of it");
+    assert_eq!(with(0.1, true), Some(0), "both sides of it");
 }
 
 /// A hollow that runs through its part's wall along the wall's own edges is refused also where the
