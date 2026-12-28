@@ -44,7 +44,9 @@
 //!   and a failing `Relate` of two edges into its repair attempt; a failing
 //!   `CheckForSqueezeVertices` skips the vertex `Relate`; a failing `FindRadialSector`
 //!   or `DropAndTrimCurve` skips the edge. In each case [`SolidError::Unported`] and
-//!   [`SolidError::InvalidInput`] propagate instead. Statuses upstream ignores
+//!   [`SolidError::InvalidInput`] propagate instead. Not upstream (#35013): a
+//!   refused projection proof also propagates unless the edge is proved too far
+//!   from the target. Statuses upstream ignores
 //!   (`RemoveRelationship` in the stale-mate and edge-repair steps) are ignored through
 //!   `ignore_soft`.
 //! - **Face queries** (`SmFace::Point3DClassify`, `SmFace::CalculateBoundingBox`, unit
@@ -76,7 +78,7 @@
 //! - **Recursion.** None: `MergeCoincidentSurfaces` calls `MergeCurveOnSurfaces`,
 //!   which calls `MergeCurveClasses`; none calls back.
 
-use crate::curve::curve::p2::{Curve, CurveKind};
+use crate::curve::curve::p2::Curve;
 use crate::error::boolean::{BooleanFailure, BooleanStage, ClassificationStep};
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -90,6 +92,7 @@ use crate::intersect::curve_class::p6::{merge_into_object_mut, MergeIntervalBrep
 use crate::intersect::point_class::{
     ClassObject, ClassObjectKind, PointClassType, PointClassification,
 };
+use crate::intersect::surface_drop_lib::boundary_moves::refused_projection;
 use crate::kernel::Kernel;
 use crate::math::{max2, BIG_DOUBLE};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
@@ -335,6 +338,48 @@ fn new_classification<O: ClassObject>(
             ti: None,
         },
     )
+}
+
+/// A failed projection gives no drop distance. Only discard its edge
+/// when the entire curve is provably beyond the usual distance limit.
+/// A single far point could hide a part of the edge on the face.
+fn beyond_drop_limit(
+    k: &Kernel,
+    curve: &Curve,
+    surface: &crate::surface::surface::Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+    limit: f64,
+) -> Result<bool> {
+    use crate::geom::certified::next_up;
+    use crate::surface::distance_bound::surface_solve_distance_lower_bound;
+    let range = curve.natural_interval();
+    let mut todo = vec![(range.min(), range.max())];
+    for _ in 0..crate::curve::proximity::MAX_PIECES {
+        let Some((a, b)) = todo.pop() else {
+            return Ok(true);
+        };
+        k.check_cancelled(OP_COINCIDENT)?;
+        let Some((centre, radius)) = curve.piece_ball(a, b)? else {
+            return Ok(false);
+        };
+        let reach = next_up(limit + radius);
+        if !reach.is_finite() {
+            return Ok(false);
+        }
+        let Some(distance) = surface_solve_distance_lower_bound(k, surface, domain, centre, reach)?
+        else {
+            return Ok(false);
+        };
+        if distance >= reach {
+            continue;
+        }
+        let mid = Extent1d::from_min_max(a, b).mid();
+        if radius <= limit || !(a < mid && mid < b) {
+            return Ok(false);
+        }
+        todo.extend([(mid, b), (a, mid)]);
+    }
+    Ok(todo.is_empty())
 }
 
 /// `IsKindOf(SmPlane_TYPE)` of a surface handle.
@@ -684,12 +729,13 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         }
 
         // Not upstream (#28719): when merging multiple intervals will split the edge that
-        // owns this live B-spline classification curve, snapshot the curve right before
+        // owns this live classification curve, snapshot the curve right before
         // `MergeClassifications` (after fixup, homogenisation, cleanup and mate checks have
         // all finished with the live edge-curve handle). Splitting `owner_edge` inside
         // `MergeClassifications` calls `MakeVertexSplitEdge`, which trims `owner_edge`'s
-        // live B-spline curve in place to one half and drops the other half's knots, so
-        // subsequent evaluations on the other half would clamp to the split vertex.
+        // live curve in place to one half and drops the other half's knots, so subsequent
+        // evaluations on the other half would clamp to the split vertex. An arc or a line is
+        // trimmed the same way as a B-spline: each is evaluated on its NURBS.
         if crv_class1.size() > 1 {
             if let Some(curve_h) = crv_class1.curve() {
                 if crv_class2.curve() == Some(curve_h) {
@@ -712,18 +758,12 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         },
                     )?;
                     if splits_owner {
-                        let curve_ref_live = curve_of(&*brep, Some(curve_h))?;
-                        if matches!(curve_ref_live.kind(), CurveKind::BSpline(_)) {
-                            let curve_copy = curve_ref_live.clone();
-                            let snapshot =
-                                brep.insert_curve(curve_copy)
-                                    .ok_or(SolidError::invalid_input(
-                                        OP_CLASSES,
-                                        "curve store is full",
-                                    ))?;
-                            crv_class1.replace_curve_snapshot(snapshot);
-                            crv_class2.replace_curve_snapshot(snapshot);
-                        }
+                        let curve_copy = curve_of(&*brep, Some(curve_h))?.clone();
+                        let snapshot = brep
+                            .insert_curve(curve_copy)
+                            .ok_or(SolidError::invalid_input(OP_CLASSES, "curve store is full"))?;
+                        crv_class1.replace_curve_snapshot(snapshot);
+                        crv_class2.replace_curve_snapshot(snapshot);
                     }
                 }
             }
@@ -2121,7 +2161,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => continue,
                 };
-                let dropped = ignore_soft(target.drop_and_trim_curve_in::<O, O>(
+                let limit = tol * 10.;
+                let dropped = match split_soft(target.drop_and_trim_curve_in::<O, O>(
                     k,
                     cache.as_mut(),
                     &target_uv_domain,
@@ -2131,16 +2172,24 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                     true,
                     true,
                     None,
-                ))?;
-                let Some(dropped) = dropped else {
-                    continue;
+                ))? {
+                    Ok(dropped) => dropped,
+                    // No curve is a soft miss. A failed proof must not leave
+                    // two faces certified coincident with an edge missing.
+                    Err(e) if refused_projection(&e) => {
+                        if beyond_drop_limit(k, &copy, &target, &target_uv_domain, limit)? {
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    Err(_) => continue,
                 };
 
                 // skip curves that did not project or that were too far from the surface
                 if dropped.uv_curves.is_empty() {
                     continue;
                 }
-                if dropped.max_drop_to_surf > tol * 10.0 {
+                if dropped.max_drop_to_surf > limit {
                     continue;
                 }
 

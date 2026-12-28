@@ -1188,8 +1188,8 @@ fn local_drive_path(p: &std::path::Path) -> bool {
 /// Why Windows would not treat `path` as a plain file on a local drive, judged by Windows rules
 /// from the text alone (so it is tested on every platform): UNC, device (`\\.\`), NT (`\??\`) and
 /// verbatim paths other than a verbatim drive (`\\?\C:\`), drive-relative paths (`C:file`), a `:`
-/// inside a name (alternate data streams), reserved device names (`NUL`, `COM1.txt`, …) and
-/// short (8.3) names.
+/// inside a name (alternate data streams), reserved device names (`NUL`, `COM1.txt`, …),
+/// short (8.3) names, and `.` or `..` in a verbatim path ([`dots_in_verbatim`]).
 pub fn windows_refusal(path: &str) -> Option<&'static str> {
     let norm = path.replace('/', "\\");
     let drive = |s: &str| matches!(s.as_bytes(), [d, b':', ..] if d.is_ascii_alphabetic());
@@ -1197,6 +1197,9 @@ pub fn windows_refusal(path: &str) -> Option<&'static str> {
     let body = if let Some(v) = norm.strip_prefix("\\\\?\\") {
         if !drive_abs(v) {
             return Some("only paths on a local drive (no UNC, device or volume paths)");
+        }
+        if dots_in_verbatim(v) {
+            return Some("`.` or `..` in a path that starts with `\\\\?\\`");
         }
         v.get(2..).unwrap_or("")
     } else if norm.starts_with("\\\\") || norm.starts_with("\\??\\") {
@@ -1232,6 +1235,12 @@ fn names_refusal(body: &str) -> Option<&'static str> {
     None
 }
 
+/// Whether `rest`, a path after its `\\?\` with every slash a `\`, has a part of only dots and
+/// spaces, such as `.` or `..`: the text does not say which file is meant.
+fn dots_in_verbatim(rest: &str) -> bool {
+    rest.split('\\').any(|name| !name.is_empty() && name.trim_end_matches(['.', ' ']).is_empty())
+}
+
 /// Whether a file or folder name is one Windows keeps for a device (`NUL`, `com1.txt`, `Con .x`).
 pub(crate) fn device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_uppercase();
@@ -1261,8 +1270,8 @@ pub fn name_key(name: &str) -> String {
 pub enum Remote {
     /// A file on another computer (`\\host\share\…`, `\\?\UNC\host\…`): the host as written.
     Network(String),
-    /// A device or NT namespace path (`\\.\pipe\x`, `\\?\Volume{…}`, `\??\…`) or a reserved
-    /// device name (`NUL`, `COM1.txt`).
+    /// A device or NT namespace path (`\\.\pipe\x`, `\\?\Volume{…}`, `\??\…`), a reserved
+    /// device name (`NUL`, `COM1.txt`), or a path after `\\?\` with `.` or `..` in it.
     Device,
 }
 
@@ -1278,7 +1287,7 @@ pub fn remote(path: &str) -> Option<Remote> {
     let body = if starts("\\\\?\\UNC\\") || starts("\\??\\UNC\\") {
         return Some(host(norm.get(8..).unwrap_or("")));
     } else if let Some(v) = norm.strip_prefix("\\\\?\\") {
-        if !matches!(v.as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic()) {
+        if !matches!(v.as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic()) || dots_in_verbatim(v) {
             return Some(Remote::Device);
         }
         v
@@ -1425,7 +1434,7 @@ fn design_path_error(path: &str, why: &Remote) -> Error {
             "{path}: on the network location \\\\{host}, which designs may not reach until you allow that server \
              (Update Links, Open Linked Design or Reload from file asks; or Preferences › Design › Network locations)"
         ),
-        Remote::Device => format!("{path}: names a device, not a file"),
+        Remote::Device => format!("{path}: names a device, or has `.` or `..` after `\\\\?\\`; give the plain path of a file"),
     };
     Error::new(ErrorKind::PermissionDenied, text)
 }
@@ -2328,6 +2337,12 @@ mod tests {
             r"C:\console.txt",
             r"\\?\c:\work\part.step",
             r"C:\work\draft~v2.step",
+            // `.` and `..` in an ordinary path, and names that only start or end with dots.
+            r"C:\work\..\part.step",
+            "C:/work/./sub/../part.step",
+            r"..\work\part.step",
+            r"\\?\C:\work\..part\.a\b..step",
+            "//?/C:/work/part.step",
         ] {
             assert_eq!(w(ok), None, "{ok}");
         }
@@ -2369,6 +2384,18 @@ mod tests {
             r"C:\work\a.step::$DATA",
             r"C:\Users\me\SSH~1\id_ed25519",
             r"C:\PROGRA~1\x.step",
+            // `.` and `..` after `\\?\`, in every mix of slashes.
+            r"\\?\C:\work\..\x.step",
+            r"\\?\C:\work\.\x.step",
+            r"\\?\C:\..",
+            r"\\?\C:/work/../x.step",
+            "//?/C:/work/../x.step",
+            "//?/C:/work/./x.step",
+            "//?/C:/../x.step",
+            r"\\?/C:\work/..\x.step",
+            r"/\?/C:/work\../x.step",
+            "//?/C:/work/.. /x.step",
+            "//?/C:/work/.../x.step",
         ] {
             assert!(w(bad).is_some(), "{bad}");
         }
@@ -2383,6 +2410,13 @@ mod tests {
         let scope = super::PathScope::new([root.clone()]);
         let inside = |f: &str| root.join(f).to_string_lossy().to_string();
         assert!(scope.check(&inside("ok.step")).is_ok());
+        // `..` is allowed in an ordinary path and refused in a verbatim one.
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("ok.step"), "x").unwrap();
+        assert!(scope.check(&inside(r"sub\..\ok.step")).is_ok());
+        let verbatim = |f: &str| format!("//?/{}", inside(f).replace('\\', "/"));
+        assert!(scope.check(&verbatim("ok.step")).is_ok());
+        assert!(scope.check(&verbatim("sub/../ok.step")).is_err());
         for bad in [
             r"\\server\share\x.step".to_string(),
             r"\\?\UNC\server\share\x.step".to_string(),
@@ -3043,6 +3077,9 @@ mod tests {
             (r"C:\work\aux.step", Some(Remote::Device)),
             ("parts/Con .solidcraft", Some(Remote::Device)),
             (r"\\?\C:\work\prn", Some(Remote::Device)),
+            (r"\\?\C:\work\..\part.solidcraft", Some(Remote::Device)),
+            ("//?/C:/work/../part.solidcraft", Some(Remote::Device)),
+            (r"\\?/C:/work\.\part.solidcraft", Some(Remote::Device)),
             // Local: unchanged.
             (r"C:\work\part.solidcraft", None),
             ("C:/work/part.solidcraft", None),
@@ -3052,6 +3089,9 @@ mod tests {
             ("../parts/plate.solidcraft", None),
             ("console.solidcraft", None),
             (r"C:\com10\x.solidcraft", None),
+            (r"C:\work\..\part.solidcraft", None),
+            ("C:/work/./part.solidcraft", None),
+            ("//?/C:/work/part.solidcraft", None),
         ] {
             assert_eq!(remote(path), want, "{path}");
             assert_eq!(design_path_refusal(path, None), want, "{path}");

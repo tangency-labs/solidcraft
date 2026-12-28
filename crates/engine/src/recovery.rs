@@ -1585,7 +1585,7 @@ mod tests {
         drop(a);
         let mut t = Session::default();
         let r = t.execute("doc.recover", &json!({"dir": d.to_string_lossy(), "id": id, "discard": true})).unwrap();
-        assert_eq!(r["features"], 1, "{r}");
+        assert_eq!((&r["features"], &r["document_id"]), (&json!(1), &json!(t.document_id)), "{r}");
         assert!(orphans(&d).is_empty() && !file(&d, &id, "json").exists() && !file(&d, &id, solidcraft_io::DESIGN_EXT).exists());
         let part = d.join("part.solidcraft");
         fs::write(&part, solidcraft_io::write_design(&Document::default()).unwrap()).unwrap();
