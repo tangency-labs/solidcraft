@@ -1845,6 +1845,10 @@ impl crate::backend::Backend for Answers {
         self.calls.push((method.to_string(), params.clone()));
         (self.answer)(method, &params)
     }
+    /// It answers every call, without saying the revisions, as an app before them does.
+    fn last_revisions(&self) -> crate::backend::Revisions {
+        crate::backend::Revisions::Unsaid
+    }
     fn has_ui(&self) -> bool {
         true
     }
@@ -12926,15 +12930,15 @@ fn docs_mcp_md_names_the_core_tools_and_gives_each_tool_one_row_with_every_param
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Edits {
     Never,
-    /// While the app computes the cylinder: their box goes first, as in the app.
+    /// While the app computes the cylinder or the parameters: their box goes first, as in the app.
     During,
-    /// Right after the cylinder.
+    /// Right after them.
     After,
 }
 
 /// A server bridged to an app that runs the engine and wants a batch's steps one by one, as it
-/// does for some of them. A person at its window makes a box around the first cylinder. An `old`
-/// app does not say the revisions around a command.
+/// does for some of them. A person at its window makes a box around the first cylinder or the
+/// first change of parameters. An `old` app does not say the revisions around a command.
 fn app_with_a_person(edits: Edits, old: bool) -> (Server, std::sync::Arc<std::sync::Mutex<(usize, Vec<String>)>>) {
     use crate::Backend;
     use std::sync::Mutex;
@@ -12945,8 +12949,8 @@ fn app_with_a_person(edits: Edits, old: bool) -> (Server, std::sync::Arc<std::sy
         let params = request["params"].clone();
         let mut guard = app.lock().unwrap();
         let (h, edits) = &mut *guard;
-        let now =
-            if method == "engine.execute" && params["command"] == "solid.cylinder" { std::mem::replace(edits, Edits::Never) } else { Edits::Never };
+        let watched = method == "engine.execute" && matches!(params["command"].as_str(), Some("solid.cylinder" | "parameters.change"));
+        let now = if watched { std::mem::replace(edits, Edits::Never) } else { Edits::Never };
         let their_box = json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "operation": "new", "body_name": "Theirs"});
         if now == Edits::During {
             h.session.execute("solid.box", &their_box).unwrap();
@@ -13022,6 +13026,56 @@ fn a_rollback_keeps_what_someone_else_made_meanwhile() {
             assert!(why.as_str().is_some_and(|w| w.contains("someone else")), "{edits:?} {name} {args}: {body}");
             let names = body_names(&mut s);
             assert!(names.contains(&"Theirs".to_string()) && names.contains(&"Ours".to_string()), "{edits:?} {name} {args}: {names:?}");
+        }
+    }
+}
+
+/// #42153: so did `check_parameters`, which said `restored: true`. The tried values then stay, and
+/// the reply says so and gives the expressions to set back.
+#[test]
+fn check_parameters_keeps_what_someone_else_made_meanwhile() {
+    let start = |edits: Edits, old: bool| {
+        let (mut s, seen) = app_with_a_person(edits, old);
+        let add = json!({"id": "parameters.add", "params": {"name": "len", "expression": "20 mm + 10 mm"}});
+        tool(&mut s, "call_command", add);
+        let ours = json!({"length": "len", "width": 10, "height": 10, "operation": "new", "body_name": "Ours"});
+        tool(&mut s, "call_command", json!({"id": "solid.box", "params": ours}));
+        (s, seen)
+    };
+    let volume = |s: &mut Server| tool(s, "measure", json!({"body": "Ours"}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let good = json!({"set": {"len": 60}, "report": ["measure", "errors"]});
+    // The values go in, and the report then fails.
+    let bad = json!({"set": {"len": 60}, "report": ["measure"], "bodies": ["Nope"]});
+    // The change itself is refused: no value goes in.
+    let refused = json!({"set": {"len": "20 mm +"}, "report": ["measure"]});
+
+    // Nobody else at the design, and an app that does not say its revisions: it goes back, as before.
+    for old in [false, true] {
+        let (mut s, seen) = start(Edits::Never, old);
+        let body = tool_body(&raw_tool(&mut s, "check_parameters", good.clone()));
+        assert_eq!((&body["restored"], &body["previous"]), (&json!(true), &Value::Null), "{body}");
+        assert!(!seen.lock().unwrap().1.iter().any(|m| m.contains("document.revision")), "{:?}", seen.lock().unwrap().1);
+        assert!((volume(&mut s) - 3000.0).abs() < 1e-6);
+    }
+
+    for edits in [Edits::During, Edits::After] {
+        for (args, tried) in [(&good, 6000.0), (&bad, 6000.0), (&refused, 3000.0)] {
+            let (mut s, _) = start(edits, false);
+            let reply = raw_tool(&mut s, "check_parameters", args.clone());
+            assert_eq!(reply["result"]["isError"], true, "{edits:?} {args}: {reply}");
+            let body = tool_body(&reply);
+            assert_eq!(body["restored"], false, "{edits:?} {args}: {body}");
+            assert!(body["restore_error"].as_str().is_some_and(|w| w.contains("someone else")), "{edits:?} {args}: {body}");
+            // Undo would take their box back first.
+            assert!(!body["restore_error"].as_str().unwrap().contains("undo"), "{edits:?} {args}: {body}");
+            assert!(body["note"].as_str().is_some_and(|n| n.contains("not undo")), "{edits:?} {args}: {body}");
+            assert_eq!(body["previous"], json!({"len": "20 mm + 10 mm"}), "{edits:?} {args}: {body}");
+            assert_eq!(body_names(&mut s), ["Ours", "Theirs"], "{edits:?} {args}");
+            assert!((volume(&mut s) - tried).abs() < 1e-6, "what went in stays: {edits:?} {args}");
+            // As the note says: the value goes back, and their box stays.
+            tool(&mut s, "set_parameter", json!({"name": "len", "value": body["previous"]["len"]}));
+            assert!((volume(&mut s) - 3000.0).abs() < 1e-6, "{edits:?} {args}");
+            assert_eq!(body_names(&mut s), ["Ours", "Theirs"], "{edits:?} {args}");
         }
     }
 }
