@@ -2345,7 +2345,9 @@ mod tests {
         use crate::nurbs::math::CPoint;
         use crate::surface::implicit::AnalyticSupport;
 
-        let k = Kernel::default();
+        let mut k = Kernel::default();
+        let readings = k.contact_readings().clearing_cylinder_boundaries();
+        k.set_contact_readings(readings);
         let lifted = |r: f64| {
             let w = std::f64::consts::FRAC_1_SQRT_2;
             Curve::from(BSplineCurve::from_nurb(

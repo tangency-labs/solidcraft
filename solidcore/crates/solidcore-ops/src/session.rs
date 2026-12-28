@@ -357,7 +357,8 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     let own = CONTACTS.with(|c| c.borrow().clone());
     let readings = readings
         .with_poles(own.poles().clone())
-        .with_kept_short(own.kept_short().clone());
+        .with_kept_short(own.kept_short().clone())
+        .with_cylinder_boundaries_of(&own);
     with_readings(readings, f)
 }
 
@@ -797,6 +798,35 @@ pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) 
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
+}
+
+/// Runs the enclosing cut with every usual contact construction first. Only when that
+/// whole operation is refused does it run again with spline boundaries proved clear of
+/// cylinders excluded. Booleans inside either construction do not start their own second try.
+/// If neither builds, the first refusal and its failure detail are kept by [`settling_by`].
+/// `stands` must accept a successful answer and stopped work, as for [`settling_by`].
+///
+/// # Errors
+/// Those of `attempt`, with the first refusal retained if the second construction fails.
+pub fn settling_cylinder_boundaries<T, E: core::fmt::Debug>(
+    mut attempt: impl FnMut() -> std::result::Result<Option<T>, E>,
+    stands: impl Fn(&std::result::Result<Option<T>, E>) -> bool,
+) -> std::result::Result<Option<T>, E> {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    if own.cylinder_boundaries_are_held() {
+        return attempt();
+    }
+    let first = with_readings(own.holding_cylinder_boundaries(), &mut attempt);
+    settling_by(
+        first,
+        || {
+            let entry = solidcore::attempts::begin("ops.boolean.clear_cylinder_boundaries");
+            let second = with_readings(own.clearing_cylinder_boundaries(), attempt);
+            entry.end_opt(&second);
+            second
+        },
+        stands,
+    )
 }
 
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).

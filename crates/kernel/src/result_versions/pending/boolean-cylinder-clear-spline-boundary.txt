@@ -1,1 +1,1 @@
-boolean: a spline boundary proved clear of an intersection's cylinder keeps the strip between them (#39486)
+boolean: keep successful cylinder cuts unchanged; retry refused cuts with native spline separation, including cylinders read from their exact forms (#39486)

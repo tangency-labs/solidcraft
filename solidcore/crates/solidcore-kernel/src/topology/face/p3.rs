@@ -3705,8 +3705,14 @@ pub fn face_intersect_breps_cached(
         [None, None]
     } else {
         [
-            crate::surface::implicit::AnalyticSupport::of(surface_of(b, f)?),
-            crate::surface::implicit::AnalyticSupport::of(surface_of(ob, other)?),
+            crate::surface::implicit::AnalyticSupport::for_boundary_classification(
+                k,
+                surface_of(b, f)?,
+            )?,
+            crate::surface::implicit::AnalyticSupport::for_boundary_classification(
+                k,
+                surface_of(ob, other)?,
+            )?,
         ]
     };
     // (not upstream, #18705) whether each face has a seam edge, read once from the kept

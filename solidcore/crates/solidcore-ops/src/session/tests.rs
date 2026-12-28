@@ -1378,6 +1378,34 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
     set_thread_second_try(own);
 }
 
+/// A whole cut owns the cylinder-boundary ordering across every contact alternative. A
+/// successful usual construction is returned without starting the second one; otherwise a
+/// second construction may build, and two refusals retain the first. The held reading must
+/// survive `reading_contacts`, which creates fresh contact readings for each alternative.
+#[test]
+fn cylinder_boundary_constructions_keep_the_first_success_or_the_first_refusal() {
+    for success_at in [Some(1_u8), Some(2), None] {
+        let mut calls = 0_u8;
+        let answer = settling_cylinder_boundaries(
+            || {
+                calls += 1;
+                reading_contacts(ContactReadings::by(ContactReading::Measured), || {
+                    assert!(CONTACTS.with(|c| c.borrow().cylinder_boundaries_are_held()));
+                    if success_at == Some(calls) {
+                        Ok(Some(calls))
+                    } else {
+                        Err(calls)
+                    }
+                })
+            },
+            std::result::Result::is_ok,
+        );
+        assert_eq!(calls, if success_at == Some(1) { 1 } else { 2 });
+        assert_eq!(answer, success_at.map_or(Err(1), |n| Ok(Some(n))));
+        assert!(!CONTACTS.with(|c| c.borrow().cylinder_boundaries_are_held()));
+    }
+}
+
 /// #35484: work tried again because the body check refused it does not settle for the answer
 /// without the added crossings, which nothing holds against the dips here: its refusal stands.
 #[test]

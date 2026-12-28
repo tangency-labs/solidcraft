@@ -7762,6 +7762,98 @@ fn a_coil_joined_on_a_flat_face_stands_on_its_centre() {
     assert!(in_body(&s, "Block", [20.0 + 8.0, 15.3, 10.5]), "the spring starts on the face's centre line");
 }
 
+/// Build a normal-plane groove through `solid.coil`, including the sketch and the record
+/// boundary between the sweep and boolean. `shape` is (bore, outside, height, pitch, depth,
+/// half width, inward extension), and `frame` is (cosine, sine, handedness).
+///
+/// By hand, put h = pitch/(2π), P(u,v) = (r+u, -s v, -pitch/2+c v). The screw
+/// Jacobian per radian is c(r+u)+s h. Every section point runs through the ring for H/h
+/// radians because both tool caps are beyond it. The bore clips the section at
+/// u₀(v)=sqrt(r²-s²v²)-r and its outer bound is a(1-|v|/b), for -b<=v<=b.
+/// Integrating gives removed = H/h [c(rab+a²b/3+s²b³/3)
+/// + sh(ab+2rb-bD-r² asin(sb/r)/s)], D=sqrt(r²-s²b²).
+/// Subtract that from π(outside²-r²)H. The tolerance bound is wall tolerance times an
+/// upper bound on the tool's area: perimeter times the longest corner helix, plus two caps.
+fn normal_plane_groove_in_app(shape: [f64; 7], frame: [f64; 3]) -> (Session, f64) {
+    let [radius, outside, height, pitch, a, b, inset] = shape;
+    let [c, s, hand] = frame;
+    let mut session = Session::default();
+    run(&mut session, "solid.cylinder", json!({"radius": outside, "height": height, "operation": "new", "body_name": "Cap"}));
+    run(&mut session, "solid.cylinder", json!({"base": [0, 0, -1], "radius": radius, "height": height + 2.0, "operation": "cut", "targets": ["Cap"]}));
+    run(&mut session, "sketch.create", json!({"name": "profile", "plane": {
+        "origin": [radius, 0, -pitch / 2.0], "normal": [0, -c, -hand * s],
+        "x_dir": [1, 0, 0], "y_dir": [0, -hand * s, c]
+    }}));
+    run(&mut session, "sketch.line", json!({"points": [[0, -b], [a, 0], [0, b], [-inset, b], [-inset, -b]], "closed": true}));
+    run(&mut session, "sketch.finish", json!({}));
+    // Negating both axis and pitch reflects y, without changing propagation along z.
+    run(&mut session, "solid.coil", json!({"sketch": "profile", "axis": [0, 0, hand], "pitch": hand * pitch, "revolutions": 3, "operation": "cut", "targets": ["Cap"]}));
+    let h = pitch / std::f64::consts::TAU;
+    let d = (radius * radius - s * s * b * b).sqrt();
+    let removed = height / h * (c * (radius * a * b + a * a * b / 3.0 + s * s * b * b * b / 3.0)
+        + s * h * (a * b + 2.0 * radius * b - b * d - radius * radius / s * (s * b / radius).det_asin()));
+    let want = std::f64::consts::PI * (outside * outside - radius * radius) * height - removed;
+    let perimeter = 2.0 * a.det_hypot(b) + 2.0 * inset + 2.0 * b;
+    let corner = (radius + a).det_hypot(s * b);
+    let area_bound = perimeter * (std::f64::consts::TAU * corner).det_hypot(pitch) * 3.0 + 2.0 * (a * b + 2.0 * inset * b);
+    let bound = pitch * 1e-4 * area_bound;
+    let got = volume(&mut session);
+    assert!((got - want).abs() <= bound, "r={radius}, hand={hand}: {got} vs {want}, bound {bound}");
+    (session, got)
+}
+
+/// The reported refused radii, both written frames at 35 mm, and the reflected 32 mm part
+/// must build through the command, not only a direct call of `screw_sweep`. The volume
+/// derivation is in `normal_plane_groove_in_app`. Without the shared second reading the
+/// original boolean leaves its intersection loop open; the review reproduced that refusal.
+#[test]
+fn normal_plane_coil_grooves_build_through_the_command() {
+    let h = 4.0 / std::f64::consts::TAU;
+    for radius in [32.0_f64, 32.5, 34.0, 35.0] {
+        let hypotenuse = radius.det_hypot(h);
+        let (c, s) = match radius {
+            32.0 => (0.9998021657862524, 0.01989043209985809),
+            35.0 => (0.9998346186948722, 0.018186128210250202),
+            _ => (radius / hypotenuse, h / hypotenuse),
+        };
+        normal_plane_groove_in_app([radius, radius + 5.0, 8.0, 4.0, 1.3, 1.5, 0.5], [c, s, 1.0]);
+    }
+    normal_plane_groove_in_app([32.0, 37.0, 8.0, 4.0, 1.3, 1.5, 0.5], [0.9998021657862524, 0.01989043209985809, -1.0]);
+    normal_plane_groove_in_app([35.0, 40.0, 8.0, 4.0, 1.3, 1.5, 0.5], [0.9998346186948721, 0.018186128210250202, 1.0]);
+}
+
+/// A first construction that already builds keeps its six faces, so its outer wall can
+/// still move. Replay the reviewed part and an independently sized neighbour. Their groove
+/// volumes follow `normal_plane_groove_in_app`; moving only the outer wall by d adds exactly
+/// π((R+d)²-R²)H, since the groove lies entirely inside the old outer wall. The previous
+/// unconditional separation proof retained two extra mouth strips and refused the offset.
+#[test]
+fn normal_plane_coil_keeps_the_six_faces_and_the_outer_wall_can_be_offset() {
+    let h = 3.6 / std::f64::consts::TAU;
+    let hypotenuse = 28.0_f64.det_hypot(h);
+    for (shape, frame) in [
+        ([28.289, 31.238, 7.216, 3.608, 0.983, 1.229, 0.369], [0.9997940442365486, 0.020294558608802513, 1.0]),
+        ([28.0, 31.0, 7.2, 3.6, 1.0, 1.2, 0.37], [28.0 / hypotenuse, h / hypotenuse, 1.0]),
+    ] {
+        let (mut session, before) = normal_plane_groove_in_app(shape, frame);
+        assert_eq!(session.model.state().body("Cap").unwrap().body.face_count(), 6);
+        let [_, outside, height, ..] = shape;
+        run(&mut session, "solid.offset_face", json!({"body": "Cap", "faces": [[0, -outside, 0.45 * height]], "distance": 0.5}));
+        assert_eq!(session.model.state().body("Cap").unwrap().body.face_count(), 6);
+        let gain = std::f64::consts::PI * ((outside + 0.5) * (outside + 0.5) - outside * outside) * height;
+        let after = volume(&mut session);
+        assert!((after - before - gain).abs() < 1e-6 * gain, "{after} - {before} vs {gain}");
+    }
+    // These two issue neighbours already built on main. Keep its six faces, as well as its
+    // hand-derived volume; they are controls alongside the failing offset cases above.
+    let h = 4.0 / std::f64::consts::TAU;
+    for radius in [31.0_f64, 33.0] {
+        let hypotenuse = radius.det_hypot(h);
+        let (session, _) = normal_plane_groove_in_app([radius, radius + 5.0, 8.0, 4.0, 1.3, 1.5, 0.5], [radius / hypotenuse, h / hypotenuse, 1.0]);
+        assert_eq!(session.model.state().body("Cap").unwrap().body.face_count(), 6);
+    }
+}
+
 #[test]
 fn a_loaded_coil_cannot_be_both_primitive_and_from_a_sketch() {
     let mut s = Session::default();

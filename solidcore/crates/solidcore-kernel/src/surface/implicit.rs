@@ -3646,6 +3646,43 @@ impl AnalyticSupport {
         })
     }
 
+    /// Native support evidence for SSI boundary classification. In a refused cut's second
+    /// construction, a cylinder stored as a spline (or recognised as a cone) may supply the
+    /// same evidence, but only where its native form proves the cylinder's implicit equation.
+    /// This does not replace the surface or change its parameters or tolerances.
+    ///
+    /// # Errors
+    /// Cancellation or an unported construction; other failed proofs supply no new evidence.
+    pub(crate) fn for_boundary_classification(k: &Kernel, s: &Surface) -> Result<Option<Self>> {
+        let usual = Self::of(s);
+        if !k.clears_cylinder_boundaries()
+            || matches!(
+                usual,
+                Some(
+                    Self::Cylinder { .. }
+                        | Self::Plane { .. }
+                        | Self::Sphere { .. }
+                        | Self::Torus { .. }
+                )
+            )
+            || s.procedural_definition().is_some()
+        {
+            return Ok(usual);
+        }
+        let proved = || -> Result<Option<Self>> {
+            let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, s)? else {
+                return Ok(None);
+            };
+            let cylinder = Self::derive(k, SupportKind::Cylinder, &form)?;
+            Ok(lies_on(&form, &cylinder.implicit())?.then_some(cylinder))
+        };
+        match proved() {
+            Ok(cylinder) => Ok(cylinder.or(usual)),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(usual),
+        }
+    }
+
     /// Its implicit equation's data.
     #[must_use]
     pub fn implicit(&self) -> Implicit {
@@ -8483,6 +8520,37 @@ mod tests {
             curve_distance_bound(&far, &cylinder, [0.0, 0.0]).unwrap(),
             None
         );
+    }
+
+    /// A cylinder's exact rational form supplies the same SSI support after a record reader
+    /// has left it as a spline, but only during the second construction of a refused cut.
+    /// The implicit polynomial is identically zero in either frame; no sampled fit decides it.
+    #[test]
+    fn a_cylinders_native_form_supplies_boundary_evidence_only_on_the_second_try() {
+        let mut k = Kernel::default();
+        for placement in [
+            Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+            Axis2Placement::new(Vec3::new(7.0, -3.0, 5.0), Vec3::Y, Vec3::Z),
+        ] {
+            let cylinder = Surface::from(
+                Cone::create_canonical_cylinder_from_written_frame(&k, &placement, 32.0).unwrap(),
+            );
+            let form = crate::blend::fillet_section::station::as_b_spline(&k, &cylinder)
+                .unwrap()
+                .unwrap();
+            let spline = Surface::from(form.into_owned());
+            assert!(AnalyticSupport::for_boundary_classification(&k, &spline)
+                .unwrap()
+                .is_none());
+            let support = k.with_clear_cylinder_boundaries(|k| {
+                AnalyticSupport::for_boundary_classification(k, &spline)
+            });
+            assert!(matches!(
+                support.unwrap(),
+                Some(AnalyticSupport::Cylinder { .. })
+            ));
+            assert!(!k.clears_cylinder_boundaries());
+        }
     }
 
     /// The radial polynomial, not its controls or endpoints, decides separation. A lifted

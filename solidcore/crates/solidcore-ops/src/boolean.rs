@@ -381,18 +381,40 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
             read_balls(&mut ca, balls)?;
             read_balls(&mut cb, balls)?;
         }
-        sized_tolerances(k, &mut ca, &mut cb)?;
-        let without_planes = matched_tolerances_or_without_planes(k, &mut ca, &mut cb)?;
-        let mut done = matched_pair(k, ca, cb, op, expect, contract);
-        // (#37439) The planes' gap tightened both bodies and that boolean is refused, or its body
-        // is not sound: once more without it. Only a sound body with every piece is taken. Not
-        // inside a later try of another kind, or the tries would multiply.
-        if let Some(without) = without_planes {
-            if expect.solid() && !later_try() && refused_or_unsound(k, &mut done)? {
-                match without_the_gap(k, without, op, expect) {
-                    Ok(Some(body)) => done = Ok(body),
-                    Err(stop) if stop.is_cancelled() => return Err(stop),
-                    Ok(None) | Err(_) => {}
+        let own_boundary_construction =
+            op == BooleanOp::Subtract && !k.contact_readings().cylinder_boundaries_are_held();
+        let untouched = own_boundary_construction.then(|| {
+            Ok::<_, SolidError>((
+                ca.clone_for_trial_keeping_definitions()?,
+                cb.clone_for_trial_keeping_definitions()?,
+            ))
+        });
+        let mut done = prepared_pair(k, ca, cb, op, expect, contract);
+        // A successful first answer is returned verbatim, including its face and edge lists.
+        // Both failure sites in curve classification use the same second reading.
+        let refused = match &done {
+            Ok(Done::Refused(_)) => true,
+            Err(e) => crate::error::is_no_answer(e),
+            Ok(Done::Body(..) | Done::Empty) => false,
+        };
+        if refused {
+            if let Some(Ok((ca, cb))) = untouched {
+                let attempt = solidcore::attempts::begin("ops.boolean.clear_cylinder_boundaries");
+                let again = k.with_clear_cylinder_boundaries(|k| {
+                    prepared_pair(k, ca, cb, op, expect, contract)
+                });
+                match again {
+                    Ok(body @ Done::Body(..)) => {
+                        attempt.built();
+                        done = Ok(body);
+                    }
+                    Err(stop) if stop.is_cancelled() => {
+                        attempt.failed(&stop);
+                        return Err(stop);
+                    }
+                    Err(e) => attempt.failed(&e),
+                    Ok(Done::Refused(e)) => attempt.failed(&e),
+                    Ok(Done::Empty) => attempt.none("the refused cut must leave material"),
                 }
             }
         }
@@ -419,6 +441,34 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
         (d, _) => d?,
     };
     result(d, Ok(None))
+}
+
+/// One whole cut, with the original tolerance preparation and result checks. Each attempt
+/// starts from its own operands; none sees edits made by the other construction.
+fn prepared_pair(
+    k: &mut Kernel,
+    mut ca: Brep,
+    mut cb: Brep,
+    op: BooleanOp,
+    expect: Expect,
+    contract: Contract,
+) -> KernelResult<Done> {
+    sized_tolerances(k, &mut ca, &mut cb)?;
+    let without_planes = matched_tolerances_or_without_planes(k, &mut ca, &mut cb)?;
+    let mut done = matched_pair(k, ca, cb, op, expect, contract);
+    // (#37439) The planes' gap tightened both bodies and that boolean is refused, or its body
+    // is not sound: once more without it. Only a sound body with every piece is taken. Not
+    // inside a later try of another kind, or the tries would multiply.
+    if let Some(without) = without_planes {
+        if expect.solid() && !later_try() && refused_or_unsound(k, &mut done)? {
+            match without_the_gap(k, without, op, expect) {
+                Ok(Some(body)) => done = Ok(body),
+                Err(stop) if stop.is_cancelled() => return Err(stop),
+                Ok(None) | Err(_) => {}
+            }
+        }
+    }
+    done
 }
 
 /// Whether the kernel ran `done` to its end and refused the shape, or gave a body its own check

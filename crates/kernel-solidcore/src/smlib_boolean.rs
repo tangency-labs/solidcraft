@@ -168,6 +168,20 @@ mod smlib {
     /// ([`solidcore_ops::session::settling_grazes`], #37299), and that answer is to pass the same
     /// ([`agrees`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+        if op != BoolOp::Cut {
+            return boolean_with_readings(a, b, op);
+        }
+        solidcore_ops::session::settling_cylinder_boundaries(
+            || boolean_with_readings(a, b, op),
+            |r| match r {
+                Ok(_) => true,
+                Err(e) => stopped(e),
+            },
+        )
+    }
+
+    /// The complete existing contact ladder, before any alternate cylinder boundary reading.
+    fn boolean_with_readings(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
         let contacts = || {

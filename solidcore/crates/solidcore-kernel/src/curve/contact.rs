@@ -35,6 +35,9 @@ pub(crate) fn spline_outside_surface(
     support: &AnalyticSupport,
     surface_zone: f64,
 ) -> Result<bool> {
+    if !k.clears_cylinder_boundaries() {
+        return Ok(false);
+    }
     let (CurveKind::BSpline(spline), AnalyticSupport::Cylinder { placement, radius }) =
         (curve.kind(), support)
     else {
