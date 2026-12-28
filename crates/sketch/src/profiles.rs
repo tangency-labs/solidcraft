@@ -219,7 +219,11 @@ fn without_overlaps(
         _ if !(a.analytic && b.analytic) => false,
         (Seg2::Line { .. }, Seg2::Line { .. }) => true,
         (Seg2::Arc { center, radius, .. }, Seg2::Arc { center: c2, radius: r2, .. }) => {
-            same_circle(center, radius, c2, r2, tol) && a.seg.mid().dist(b.seg.mid()) <= 2.0 * tol
+            // One of two arcs between the same nodes may start a hair past the corner they were
+            // joined into, which moves its middle by half of that. The other way round the circle
+            // has its middle a whole diameter away.
+            let apart = (2.0 * tol).max(ENDPOINT_JOIN_TOL.min(radius));
+            same_circle(center, radius, c2, r2, tol) && a.seg.mid().dist(b.seg.mid()) <= apart
         }
         (Seg2::Line { .. }, Seg2::Arc { .. }) => joins(a.u, a.v) && touches_along(a, b, tol),
         (Seg2::Arc { .. }, Seg2::Line { .. }) => joins(a.u, a.v) && touches_along(b, a, tol),
