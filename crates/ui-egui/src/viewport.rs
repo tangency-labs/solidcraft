@@ -1076,16 +1076,18 @@ pub(crate) fn body_box_walks() -> usize {
     BODY_BOX_WALKS.with(std::cell::Cell::get)
 }
 
-/// The middle of each body's box as [`thin_edges`] holds it for the world shown now; `fresh`
-/// forgets what it held first (tests).
+/// Three corners of each body's box as [`thin_edges`] holds it for the world shown now, where the
+/// box is placed: they tell its size and how it is turned too. `fresh` forgets what it held first
+/// (tests).
 #[cfg(test)]
-pub(crate) fn thin_box_middles(app: &SolveApp, fresh: bool) -> Vec<(String, cad_values::Vec3)> {
+pub(crate) fn thin_box_corners(app: &SolveApp, fresh: bool) -> Vec<(String, [cad_values::Vec3; 3])> {
     if fresh {
         *app.viewport.thin_edges.lock().unwrap() = ThinEdges::default();
     }
     thin_edges(app, &crate::open_meshing::shown_world(app));
     let cache = app.viewport.thin_edges.lock().unwrap();
-    cache.bounds.iter().map(|(name, b, frame)| (name.clone(), solidcraft_engine::doc::apply_point(&frame.0, (b.min + b.max) / 2.0))).collect()
+    let corners = |b: &solidcraft_viewport::vec::Bounds| [b.min, b.max, cad_values::Vec3::new(b.max.x, b.min.y, b.min.z)];
+    cache.bounds.iter().map(|(name, b, frame)| (name.clone(), corners(b).map(|p| solidcraft_engine::doc::apply_point(&frame.0, p)))).collect()
 }
 
 pub(crate) fn scene_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
@@ -4018,8 +4020,10 @@ struct Instances {
     candidates: std::collections::HashMap<String, (std::sync::Arc<solidcraft_engine::geom::Mesh>, solidcraft_engine::doc::Mat, bool)>,
     /// The meshes drawn as instances, in the order their first placement came, by address.
     meshes: Vec<(std::sync::Arc<solidcraft_engine::geom::Mesh>, crate::gpu::InstancedMesh)>,
-    /// Where a mesh's look already is in `meshes`, so placing a body is a lookup, not a scan.
-    by_mesh: std::collections::HashMap<(usize, crate::gpu::InstanceLook), usize>,
+    /// Where a mesh's look already is in `meshes`, so placing a body is a lookup, not a scan. The
+    /// last part is the address of the mesh whose shared edges are drawn with it, 0 for none: all
+    /// placements of one entry draw the same edges.
+    by_mesh: std::collections::HashMap<(usize, crate::gpu::InstanceLook, usize), usize>,
     /// Where each mesh stands first in `meshes`, by address: its other looks take its triangles.
     /// A lookup too: every part placed once is a mesh of its own here, thousands in an assembly.
     first_of: std::collections::HashMap<usize, usize>,
@@ -4123,7 +4127,7 @@ impl Instances {
     ) -> Option<(std::sync::Arc<solidcraft_engine::geom::Mesh>, solidcraft_engine::doc::Mat)> {
         let (mesh, m, _) = self.candidates.get(&b.name)?.clone();
         let address = std::sync::Arc::as_ptr(&mesh) as usize;
-        if !oit || self.kept.contains_key(&address) || self.by_mesh.contains_key(&(address, look)) {
+        if !oit || self.kept.contains_key(&address) || self.by_mesh.contains_key(&(address, look, address)) {
             return None;
         }
         // A look none of the mesh's faces has left a part with no faces, which was never packed.
@@ -4217,7 +4221,8 @@ impl Instances {
         let wants_levels = levels;
         let rows = [0, 1, 2].map(|r| [m[0][r] as f32, m[1][r] as f32, m[2][r] as f32, m[3][r] as f32]);
         let key = std::sync::Arc::as_ptr(&mesh) as usize;
-        let at = match self.by_mesh.get(&(key, look)).copied() {
+        let edge_source = edges_of.map_or(0, |of| std::sync::Arc::as_ptr(of) as usize);
+        let at = match self.by_mesh.get(&(key, look, edge_source)).copied() {
             Some(at) => at,
             None => {
                 // The same triangles (and levels) for each look of a mesh.
@@ -4246,7 +4251,7 @@ impl Instances {
                 let edges = self.edges.as_ref().zip(edges_of).map(|(cache, mesh)| shared_edges(cache, mesh));
                 self.meshes
                     .push((mesh.clone(), crate::gpu::InstancedMesh { key: key as u64, tris, instances: Vec::new(), look, levels, closed, edges }));
-                self.by_mesh.insert((key, look), self.meshes.len() - 1);
+                self.by_mesh.insert((key, look, edge_source), self.meshes.len() - 1);
                 self.first_of.entry(key).or_insert(self.meshes.len() - 1);
                 self.meshes.len() - 1
             }
@@ -23666,6 +23671,26 @@ mod tests {
     /// look's colour. Before, each placement's moved triangles were built where it stood (a large
     /// assembly placed a hundred times kept gigabytes of them for its few faces in their own
     /// colours).
+    #[test]
+    fn placements_that_bring_shared_edges_are_drawn_apart_from_those_that_do_not() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        h.app.viewport.gpu =
+            Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: true, edges: true });
+        let mesh = h.app.session.world_state().unwrap().bodies[0].mesh();
+        let (col, look) = (crate::gpu::PaletteIndex(0), crate::gpu::InstanceLook::Faded);
+        for held_first in [true, false] {
+            let mut instances = Instances::new(&h.app, &[], true, true, true);
+            for held in [held_first, !held_first, held_first] {
+                let edges_of = held.then_some(&mesh);
+                instances.add_placement(&mesh, &solidcraft_engine::doc::IDENTITY, false, true, col, (col, col), look, edges_of, None, 0).unwrap();
+            }
+            let drawn: Vec<_> = instances.meshes.iter().map(|(_, m)| (m.edges.is_some(), m.count())).collect();
+            assert_eq!(drawn, [(held_first, 2), (!held_first, 1)], "edges and placements of each group");
+            assert!(std::sync::Arc::ptr_eq(&instances.meshes[0].1.tris, &instances.meshes[1].1.tris), "one set of triangles for both");
+        }
+    }
+
     #[test]
     fn placements_of_a_part_with_a_face_in_its_own_colour_are_instances_of_each_look() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());

@@ -941,10 +941,10 @@ fn a_step_of_a_drag_in_assemble_mode_works_out_no_body_box() {
     }
     assert!(origin(&h, &[free]).dist(moved) > 5.0, "the part kept moving");
     assert_eq!(crate::viewport::body_box_walks() - walks, 0, "bodies' boxes worked out from meshes in 6 steps");
-    let (kept, anew) = (crate::viewport::thin_box_middles(&h.app, false), crate::viewport::thin_box_middles(&h.app, true));
+    let (kept, anew) = (crate::viewport::thin_box_corners(&h.app, false), crate::viewport::thin_box_corners(&h.app, true));
     assert_eq!(kept.len(), 2);
     for ((name, kept), (again, anew)) in kept.iter().zip(&anew) {
-        assert!(name == again && kept.dist(*anew) < 1e-9, "{name}: {kept:?} against {anew:?}");
+        assert!(name == again && kept.iter().zip(anew).all(|(p, q)| p.dist(*q) < 1e-9), "{name}: {kept:?} against {anew:?}");
     }
     release(&mut h, c);
 }
@@ -983,7 +983,9 @@ fn a_part_with_a_painted_face_packs_no_triangles_when_it_is_picked_up_and_let_go
     on_a_gpu(&mut h);
     h.app.viewport.gpu = h.app.viewport.gpu.map(|gpu| crate::gpu::GpuTarget { oit: true, edges: true, ..gpu });
     run(&mut h, "occurrence.move", json!({"occurrence": free, "translate": [2, 0, 0]}));
-    let name = h.app.session.world_state().expect("world").bodies.get(1).expect("the free part's body").name.clone();
+    let world = h.app.session.world_state().expect("world");
+    let body = world.bodies.get(1).expect("the free part's body");
+    let (name, corners) = (body.name.clone(), body.mesh().triangles.len() * 3);
     run(&mut h, "appearance.assign", json!({"body": name, "faces": [[27, 5, 10]], "appearance": "ABS - Red"}));
     h.frames(3);
     let drawn = |h: &Harness| crate::viewport::drawn_from(&h.app).1;
@@ -997,6 +999,8 @@ fn a_part_with_a_painted_face_packs_no_triangles_when_it_is_picked_up_and_let_go
     press_and_move(&mut h, a, b, Default::default());
     let (held, with_edges) = crate::viewport::dragged_from(&h.app).expect("the dragged part has a layer of its own");
     assert!(!held.is_empty() && made_before(&held, &before), "triangles packed when the part was picked up");
+    assert_eq!(held.iter().map(|t| t.indices.len()).sum::<usize>(), corners, "every piece of it is held, each once");
+    assert!(held.iter().enumerate().all(|(i, t)| held.iter().skip(i + 1).all(|u| !std::sync::Arc::ptr_eq(t, u))), "a piece is held twice");
     assert_eq!(with_edges, 1, "its edges are the mesh's shared ones, once");
     release(&mut h, b);
     h.frames(3);
