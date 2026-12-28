@@ -158,6 +158,7 @@ fn refused_size(id: EdgeId, size: ChamferSize, wedge: f64) -> SolidError {
 struct Prepared {
     straight: ChamferDefinition,
     curved: Option<(ChamferDefinition, [f64; 2])>,
+    section_feet: Option<[[f64; 2]; 2]>,
     held: Option<ChamferDefinition>,
 }
 
@@ -1435,6 +1436,16 @@ pub(super) fn wedge_at(
     Ok(det::acos(b0.dot(b1).clamp(-1.0, 1.0)))
 }
 
+/// Whether the wedge `w` ([`wedge_at`]) is that of two faces tangent to each other, as far as an
+/// angle measured from two unit vectors can tell: the cosine of the angle is within its rounding
+/// of -1 (the bound [`chain_wedge`] compares wedges by). At a tangent end the dot of the
+/// binormals comes out as -1 or a rounding above it, whichever the last digits of the faces
+/// give, and the wedge as pi or up to a few 1e-8 less. Read exactly, the one has no offsets and
+/// the other has offsets of 1e7 times the setback.
+fn faces_tangent(w: f64) -> bool {
+    1.0 + det::cos(w) <= 64.0 * f64::EPSILON
+}
+
 impl FilletSession<'_> {
     /// Prepare constant-radius solvers with independent offsets for their first
     /// and second support surfaces. Use [`FilletSurfaceGenerator::Linear`] for
@@ -1466,7 +1477,7 @@ impl FilletSession<'_> {
         second: &[f64],
         generators: &[FilletSurfaceGenerator],
     ) -> Result<()> {
-        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[], &[])
+        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[], &[], &[])
     }
 
     fn prepare_two_offsets(
@@ -1479,6 +1490,7 @@ impl FilletSession<'_> {
         chamfers: &[Option<ChamferDefinition>],
         on_curves: &[bool],
         laws: &[Option<OffsetLaws>],
+        section_feet: &[Option<[[f64; 2]; 2]>],
     ) -> Result<()> {
         check_lists(
             OP,
@@ -1591,6 +1603,8 @@ impl FilletSession<'_> {
                 retained.base_mut().chamfer_keeps_own_offset = keeps_own_offset;
                 retained.base_mut().chamfer_on_curves =
                     on_curves.get(index).copied().unwrap_or(false);
+                retained.base_mut().chamfer_section_feet =
+                    section_feet.get(index).copied().flatten();
                 self.prepare_closed_chamfer_supports(k, id, solver)?;
             }
             self.load_solver(k, solver)?;
@@ -2527,6 +2541,8 @@ impl FilletSession<'_> {
                     }
                     for w in samples {
                         match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
+                            // a tangent end is one however its angle rounds (#39425)
+                            Ok(_) if faces_tangent(w) => runs_out = true,
                             Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
                                 low[0] = low[0].min(r);
                                 high[0] = high[0].max(r);
@@ -2712,6 +2728,7 @@ impl FilletSession<'_> {
             } else {
                 asked
             };
+            let mut section_feet = None;
             let curved = {
                 let own = wedges.get(index).copied().unwrap_or(f64::NAN);
                 let target: &mut crate::Brep = &mut *self.objects.target;
@@ -2765,6 +2782,11 @@ impl FilletSession<'_> {
                         // face all the same, at another size than the one asked.
                         match chamfer_section::offsets(wedge, bends, size)? {
                             chamfer_section::Section::Fits(along_first) => {
+                                section_feet =
+                                    chamfer_section::contact_coordinates(wedge, bends, size);
+                                if on_second {
+                                    section_feet = section_feet.map(|[a, b]| [b, a]);
+                                }
                                 let r = if on_second {
                                     [along_first[1], along_first[0]]
                                 } else {
@@ -2818,6 +2840,7 @@ impl FilletSession<'_> {
             built.push(Some(Prepared {
                 straight: chamfer,
                 curved,
+                section_feet,
                 held: match size {
                     _ if !stationwise => None,
                     // measured from the support the distance is along, 1 or 2
@@ -2850,6 +2873,7 @@ impl FilletSession<'_> {
         };
         let mut chamfers = Vec::new();
         let mut on_curves = Vec::new();
+        let mut section_contacts = Vec::new();
         let mut first = Vec::new();
         let mut second = Vec::new();
         let mut laws: Vec<Option<OffsetLaws>> = Vec::new();
@@ -2862,6 +2886,7 @@ impl FilletSession<'_> {
             let Some(Prepared {
                 straight,
                 curved,
+                section_feet,
                 held,
             }) = entry
             else {
@@ -2874,6 +2899,7 @@ impl FilletSession<'_> {
                 second.push(r2);
                 chamfers.push(None);
                 on_curves.push(false);
+                section_contacts.push(None);
                 continue;
             };
             match own.get(index).and_then(Option::as_ref) {
@@ -2890,6 +2916,8 @@ impl FilletSession<'_> {
                     };
                     chamfers.push(Some(chamfer));
                     on_curves.push(*on_curve);
+                    // the same section as `curved`'s, so its feet name the same crossing
+                    section_contacts.push(if *on_curve { section_feet } else { None });
                     continue;
                 }
                 Some(OwnOffsets::Between(between)) => {
@@ -2900,6 +2928,7 @@ impl FilletSession<'_> {
                     second.push(r2);
                     chamfers.push(None);
                     on_curves.push(false);
+                    section_contacts.push(None);
                     if let Some(slot) = laws.last_mut() {
                         *slot = Some((**between).clone());
                     }
@@ -2918,6 +2947,7 @@ impl FilletSession<'_> {
                 _ => (straight, false),
             };
             on_curves.push(on_curve);
+            section_contacts.push(if on_curve { section_feet } else { None });
             let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
             // A negative offset (an acute wedge with unequal setbacks, #31223) puts the
             // offsets' meeting point past one face; the conic takes it (`tangent_conic`
@@ -2943,6 +2973,7 @@ impl FilletSession<'_> {
             &chamfers,
             &on_curves,
             &laws,
+            &section_contacts,
         )?;
         self.objects.knife_chamfers.extend(knives);
         Ok(offsets)
@@ -3292,6 +3323,24 @@ mod tests {
         // far past tolerance and triggers station-wise equal-setback solving (#30528).
         let rim = [right, right, 31.79_f64.to_radians()];
         assert!(unanchored_chain_offsets_vary(&rim, &[0, 1, 2], size, tol).unwrap());
+    }
+
+    /// #39425: a tangent end is one whether its angle rounds to pi or to the angles below it that
+    /// the dot of two opposite unit vectors gives, `acos(-1 + n 2^-53)`; a wedge a thousandth of
+    /// a degree open is not one.
+    #[test]
+    fn a_tangent_end_is_one_however_its_angle_rounds() {
+        assert!(faces_tangent(crate::math::PI));
+        for n in 1..=8_u32 {
+            let w = det::acos(-1.0 + f64::from(n) * 0.5 * f64::EPSILON);
+            // such an angle has offsets, 1e7 times the setback
+            let size = ChamferSize::Distances([0.346, 0.346]);
+            let [r, _] = ChamferDefinition::new(size, w).unwrap().offsets().unwrap();
+            assert!(r > 1e6, "{n}: {r}");
+            assert!(faces_tangent(w), "{n}: {w}");
+        }
+        assert!(!faces_tangent(179.999_f64.to_radians()));
+        assert!(!faces_tangent(0.5 * crate::math::PI));
     }
 
     /// A chain's offsets on curves are one decision for all its edges: offsets of 1, 1 + 2^-16
