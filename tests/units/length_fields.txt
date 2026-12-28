@@ -3,6 +3,7 @@
 # `every_length_and_point_field_is_listed` (crates/engine/src/schema/tests.rs);
 # `LENGTH_FIELDS_BLESS=1 cargo test -p solidcraft-engine every_length_and_point_field_is_listed` rewrites it.
 # How each family reads a bare number today: `bare_numbers_are_read_as_recorded` in the same file (#23215).
+annotation.zone.check .points[] Point3
 appearance.assign .faces<FaceSpots>[] Point3
 appearance.assign .faces<FaceSpots>[].point Point3
 appearance.paste .faces<FaceSpots>[] Point3
