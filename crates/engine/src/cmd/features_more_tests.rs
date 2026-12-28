@@ -14306,11 +14306,15 @@ fn a_closed_loft_through_four_circles_is_a_ring() {
     let want = 7625.0 * std::f64::consts::PI;
     let v = body_volume(&s, "Ring");
     assert!((v - want).abs() < 1e-6 * want, "{v} (want {want})");
-    // Keep circle start points goes by a connector, which a closed loft doesn't take: it is built as without
+    // Keep circle start points goes by a connector, which a closed loft doesn't take: it is built as
+    // without, and its warning says so
+    let warned = |s: &Session| s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert_eq!(warned(&s), "", "without the choice");
     let kept = json!({"sections": sections, "closed": true, "keep_circle_starts": true, "operation": "new", "body_name": "Kept"});
     run(&mut s, "solid.loft", kept);
     let k = body_volume(&s, "Kept");
     assert!((k - v).abs() < 1e-9 * v, "{k} with the circles' starts kept, {v} without");
+    assert!(warned(&s).contains("Keep circle start points does nothing on a closed loft"), "{}", warned(&s));
     run(&mut s, "edit.undo", json!({}));
     let st = s.model.state();
     let (ring, sheet) = (st.body("Ring").unwrap(), st.body("Sheet").unwrap());

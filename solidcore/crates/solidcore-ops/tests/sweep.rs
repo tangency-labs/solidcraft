@@ -10286,8 +10286,13 @@ fn a_closed_loft_whose_walls_cross_is_made_again_where_the_open_one_is_refused()
             .collect::<Vec<_>>()
     };
     for out in [true, false] {
-        for (scale, leant) in [(1.0, false), (1.0, true), (0.05, false), (30.0, false)] {
-            for first in 0..4 {
+        for (scale, leant, starts) in [
+            (1.0, false, 4),
+            (1.0, true, 1),
+            (0.05, false, 1),
+            (30.0, false, 1),
+        ] {
+            for first in 0..starts {
                 let what = format!("outward {out}, x{scale}, leant {leant}, from {first}");
                 let crossing = sections([10.0, 0.5, 0.5, 0.5], first, scale, out, leant);
                 ring_that_does_not_cross_itself(&crossing, &what);
@@ -10413,9 +10418,14 @@ fn a_closed_loft_between_squares_of_very_different_size_does_not_fold() {
         [20.0, 1.0, 1.0, 20.0],
         [40.0, 1.0, 1.0, 1.0],
     ] {
-        for (scale, leant) in [(1.0, false), (1.0, true), (0.05, false), (30.0, false)] {
+        for (scale, leant, starts) in [
+            (1.0, false, 4),
+            (1.0, true, 1),
+            (0.05, false, 1),
+            (30.0, false, 1),
+        ] {
             let volume = remade_squares_volume(50.0 * scale, sizes.map(|s| s * scale));
-            for first in 0..4 {
+            for first in 0..starts {
                 let sections: Vec<Vec<Curve>> = (0..4)
                     .map(|i| (first + i) % 4)
                     .map(|k| {
@@ -10586,6 +10596,38 @@ fn a_closed_loft_through_a_groove_that_narrows_and_widens_builds() {
     }
 }
 
+/// The section at `degrees` round the axis of a ring, 50 from it to where they join: a half disc of
+/// radius 5, away from the axis, on a block 5 by 10. Drawn from its curve `first` on, one after the
+/// other: under the block, round, over it, down its back. Placed by [`ring_place`].
+fn half_round(leant: bool, degrees: f64, first: usize) -> Vec<Curve> {
+    let (c, s) = (
+        det::cos(degrees.to_radians()),
+        det::sin(degrees.to_radians()),
+    );
+    let at = |x: f64, up: f64| ring_place(leant, true, [(50.0 + x) * c, (50.0 + x) * s, up]);
+    let mut curves = vec![
+        line(at(-5.0, -5.0), at(0.0, -5.0)),
+        Curve::Arc {
+            center: at(0.0, 0.0),
+            axis: ring_place(leant, false, [s, -c, 0.0]),
+            reference: ring_place(leant, false, [c, s, 0.0]),
+            radius: 5.0,
+            start: -FRAC_PI_2,
+            end: FRAC_PI_2,
+        },
+        line(at(0.0, 5.0), at(-5.0, 5.0)),
+        line(at(-5.0, 5.0), at(-5.0, -5.0)),
+    ];
+    curves.rotate_left(first);
+    curves
+}
+
+/// `R S + M` of [`half_round`]: its area 50 + 12.5 π, and its moment about its own middle line,
+/// 2/3 · 5³ − 5² / 2 · 10.
+fn half_round_moment() -> f64 {
+    50.0 * (50.0 + 12.5 * PI) + 250.0 / 3.0 - 125.0
+}
+
 /// #34056: ordinary rings close, few sections or many: level squares and strips, whose tops and
 /// bottoms are flat rings, sharp corners, corners that point in, a line beside an arc. Each section
 /// is the first turned about the axis, so the volume is `2 A ∫∫ ρ dρ dz` over it, `A` the area of
@@ -10668,34 +10710,42 @@ fn ordinary_rings_close_with_their_volume() {
                 assert!(rel(v, volume) < 1e-6, "{what}: volume {v} ({volume})");
                 assert_eq!(faces(&ring), outline.len(), "{what}: a face a side");
             }
-            // A half disc of radius 5 on a block 5 by 10, the block towards the axis: the area
-            // 50 + 12.5 π, the moment 2/3 · 5³ − 5² / 2 · 10.
             let what = format!("half round, {n} sections, leant {leant}");
-            let sections: Vec<Vec<Curve>> = unit
-                .iter()
-                .map(|[c, s]| {
-                    let at = |x: f64, up: f64| {
-                        ring_place(leant, true, [(big_r + x) * c, (big_r + x) * s, up])
-                    };
-                    vec![
-                        line(at(-5.0, -5.0), at(0.0, -5.0)),
-                        Curve::Arc {
-                            center: at(0.0, 0.0),
-                            axis: ring_place(leant, false, [*s, -c, 0.0]),
-                            reference: ring_place(leant, false, [*c, *s, 0.0]),
-                            radius: 5.0,
-                            start: -FRAC_PI_2,
-                            end: FRAC_PI_2,
-                        },
-                        line(at(0.0, 5.0), at(-5.0, 5.0)),
-                        line(at(-5.0, 5.0), at(-5.0, -5.0)),
-                    ]
-                })
-                .collect();
+            let sections: Vec<Vec<Curve>> =
+                degrees.iter().map(|a| half_round(leant, *a, 0)).collect();
             let v = ring_with_its_sheets_walls(&sections, &what)
                 .volume(1e-10)
                 .unwrap();
-            let volume = around * (big_r * (50.0 + 12.5 * PI) + 250.0 / 3.0 - 125.0);
+            let volume = around * half_round_moment();
+            assert!(rel(v, volume) < 1e-6, "{what}: volume {v} ({volume})");
+        }
+    }
+}
+
+/// #34056: which curve a section is drawn from does not change a closed solid loft: each is started
+/// where it lies nearest the one before with the two laid over each other, not where they lie nearest
+/// in space. There a point's counterpart a third of a turn on is √3 times its distance from the
+/// axis away, and the back of the block is nearer to it than that. The half disc has as much of the
+/// curve's range as the back, so the second of three sections was started half a loop on: a
+/// valid solid of area 9602.1 with the round side running into the back, where the ring's is
+/// 10002.5 (integrated on the skin of the volume below).
+#[test]
+fn a_closed_loft_starts_its_sections_alike_whichever_curve_is_drawn_first() {
+    for n in [3_usize, 4, 5, 8] {
+        let degrees: Vec<f64> = (0..n).map(|k| 360.0 * k as f64 / n as f64).collect();
+        let unit: Vec<[f64; 2]> = degrees
+            .iter()
+            .map(|a| [det::cos(a.to_radians()), det::sin(a.to_radians())])
+            .collect();
+        let volume = 2.0 * closed_spline_area(&unit) * half_round_moment();
+        for (leant, by) in [(false, 0), (false, 1), (true, 2), (true, 3)] {
+            let sections: Vec<Vec<Curve>> = degrees
+                .iter()
+                .enumerate()
+                .map(|(k, a)| half_round(leant, *a, k * by % 4))
+                .collect();
+            let what = format!("{n} sections, leant {leant}, each {by} curves on");
+            let v = checked_ring(&sections, &what).volume(1e-10).unwrap();
             assert!(rel(v, volume) < 1e-6, "{what}: volume {v} ({volume})");
         }
     }

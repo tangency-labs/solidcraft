@@ -1430,8 +1430,9 @@ pub struct SolidLoftParams {
     /// True closes the loft back onto its first section, smooth through every section and the
     /// first again, with no ends: a solid loft through closed sections is a ring. Where the walls
     /// would run through each other between very different sections they are smooth to the tangent
-    /// only, and the feature's warning says so. Needs three sections or more. Use it without rails, a centerline, an apex, connectors, an end angle or
-    /// strength, or ends above g0. Default: false.
+    /// only, and the feature's warning says so. Needs three sections or more. Use it without rails,
+    /// a centerline, an apex, connectors, an end angle or strength, or ends above g0. On it
+    /// `keep_circle_starts` does nothing, and the feature's warning says so. Default: false.
     #[serde(default)]
     pub closed: Option<bool>,
     /// How the loft combines with bodies. Defaults to a new body.

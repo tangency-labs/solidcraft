@@ -2024,6 +2024,10 @@ pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
     });
 }
 
+/// What a closed loft says where Keep circle start points is on (#34056): it has no such choice.
+const CLOSED_LOFT_KEEPS_NO_STARTS: &str =
+    "Keep circle start points does nothing on a closed loft: each circle starts in line with the one before. Switch it off, or open the loft";
+
 /// Offset Face's move of the faces at `faces` by `d` ([`kernel::offset_faces`]), done by the
 /// feature itself and by a pattern or mirror that repeats it. A thread's flank is moved exactly,
 /// as a sweep, only when its thread runs along a world axis and its groove starts in a world plane
@@ -27456,7 +27460,8 @@ fn feature_tools_with_constructor(
                 // between whole circles with no connector given, a connector through each circle's
                 // start pairs them start to start, so circles drawn from other angles twist the walls.
                 // Guide rails, an end above g0 and holes pair the sections their own way, and a closed
-                // loft takes no connector: such a loft is built as without the choice.
+                // loft takes no connector: such a loft is built as without the choice. A closed one
+                // says so in its warning.
                 let keep_starts = *keep_circle_starts
                     && !*closed
                     && rails.is_empty()
@@ -27479,6 +27484,9 @@ fn feature_tools_with_constructor(
                     let (body, note) = kernel::loft_regions_shaped(&secs, &joins, &shape).map_err(|e| kernel::failure::and_said(e, said))?;
                     if let Some(note) = note {
                         append_warning(warning, note.words().into());
+                    }
+                    if *closed && *keep_circle_starts {
+                        append_warning(warning, CLOSED_LOFT_KEEPS_NO_STARTS.into());
                     }
                     body
                 } else {

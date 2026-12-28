@@ -443,13 +443,12 @@ fn is_wrong(k: &Kernel, ring: &Ring, tolerance: f64, slack: f64) -> Result<bool>
                 let hits = hits_along(&pieces, at);
                 found.add(&hits, MARGIN * size + 2.0 * slack);
                 if found.differ() > 1 {
-                    let allowed = match own_windings {
-                        Some(allowed) => allowed,
-                        None => {
-                            let own = ring.own_windings(k)?;
-                            own_windings = Some(own);
-                            own
-                        }
+                    let allowed = if let Some(allowed) = own_windings {
+                        allowed
+                    } else {
+                        let own = ring.own_windings(k)?;
+                        own_windings = Some(own);
+                        own
                     };
                     if found.differ() > allowed {
                         return Ok(true);
