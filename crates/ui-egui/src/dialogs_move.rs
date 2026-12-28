@@ -176,6 +176,10 @@ pub(crate) fn direction_row(app: &SolveApp, d: &mut Dialog, host: &mut impl Tool
 /// Translate along a picked direction, or along the world's axes again. As with a change of Move
 /// Type, the move made so far is kept and the distances start over.
 fn switch_direction(app: &SolveApp, d: &mut Dialog, picked: bool) {
+    // Refused as in `switch_type`: a direction input would make X the distance along it.
+    if parameter_after_zero(app, d) {
+        return;
+    }
     switch_type(app, d, TRANSLATE);
     if picked {
         d.inputs.push(SelInput::direction("move.translate_along").tip("move.translate_direction_needed"));
@@ -225,6 +229,10 @@ fn along(app: &SolveApp, direction: Vec3, distance: &str) -> Result<Value, Strin
 
 /// Change the Move Type to `m`, keeping the move made so far.
 fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
+    // A type switch would discard a refused increment along with its expression.
+    if parameter_after_zero(app, d) && matches!(constraint(app, d), MoveConstraint::Free) {
+        return;
+    }
     // Free Move without a turn is a translation, as Translate is: its X, Y and Z go on as typed,
     // so a parameter they name still drives the move. Folded into `chain` they would be numbers.
     // Translate to Free Move the same: Free Move's X, Y and Z Distance are the same offset, so
@@ -2006,6 +2014,9 @@ fn with_transform(mut p: Value, m: &Mat) -> Value {
 
 /// The current type's own move, from where the earlier types leave the bodies.
 fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
+    if parameter_after_zero(app, d) && chain(d).is_some() {
+        return Err(solidcraft_ui_text::tr_by_id("move.zero_fields_parameter").to_string());
+    }
     let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = &d.kind else { return Err("not a move".into()) };
     let (bodies, components) = targets(app, d);
     if bodies.is_empty() && components.is_empty() && placements(d).is_empty() && crate::dialogs::sel_feature_ids(items(d, 0)).is_empty() {
@@ -2948,6 +2959,81 @@ pub fn for_feature(
             "leave": leave,
         }),
     );
+}
+
+/// A type switch folds the current step into a matrix even if earlier increments cancel.
+/// Check the expressions before that loses their links, including zero-valued parameters.
+fn parameter_after_zero(app: &SolveApp, d: &Dialog) -> bool {
+    use solidcraft_engine::doc::expr;
+    if !d.extra.contains_key("zeroed") {
+        return false;
+    }
+    let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = &d.kind else { return false };
+    let linked = |s: &str| expr::definition(s).is_some() || !expr::references(s).is_empty();
+    match *mode {
+        FREE => [x, y, z, rx, ry, rz].into_iter().any(|s| linked(s)),
+        TRANSLATE | POINT_TO_POSITION => [x, y, z].into_iter().any(|s| linked(s)),
+        ROTATE => {
+            // Only Rotate has pivot fields on a new move. A resolved pick wins as in rotate_pivot.
+            let picked = sel_point(app, d, items(d, 2).first()).is_some();
+            linked(angle) || (!picked && typed_pivot(&d.extra).iter().any(|s| linked(s)))
+        }
+        _ => false,
+    }
+}
+
+/// Only a new Free Move has six relative offsets. Use the same step and transform as the
+/// preview, without committing a command or rebuilding the selection (#41464).
+fn numeric_increment(app: &SolveApp, d: &Dialog) -> Option<Mat> {
+    let Kind::Move { mode: FREE, x, y, z, rx, ry, rz, .. } = &d.kind else { return None };
+    if bodies_empty(d) || ![x, y, z, rx, ry, rz].iter().all(|v| v.trim().is_empty() || solidcraft_engine::doc::expr::is_literal(v)) {
+        return None;
+    }
+    let m = made(app, d)?;
+    if is_identity(&m) {
+        return None;
+    }
+    let total = chain(d).map_or(m, |c| mat_mul(&m, &c));
+    total.iter().flatten().all(|v| v.is_finite()).then_some(total)
+}
+
+pub(crate) fn zero_fields_row(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog, constraint: &MoveConstraint) {
+    if d.editing.is_some()
+        || d.align_matches.is_some()
+        || !matches!(d.kind, Kind::Move { mode: FREE, .. })
+        || !matches!(constraint, MoveConstraint::Free)
+    {
+        return;
+    }
+    let total = numeric_increment(app, d);
+    let mut clicked = false;
+    host.show([Field::action("zero_fields", solidcraft_ui_text::tr_by_id("move.zero_fields"), total.is_some(), &mut clicked)
+        .with_help(solidcraft_ui_text::tr_by_id("move.zero_fields_hint"))]);
+    if clicked && let Some(total) = total {
+        keep_increment(app, d, total);
+        host.request_repaint();
+    }
+}
+
+fn keep_increment(app: &SolveApp, d: &mut Dialog, total: Mat) {
+    // The automatic centre follows the chain. A picked point can be in world coordinates
+    // or already follow its body. Keep the displayed point exactly once in either case.
+    let center = if items(d, 1).is_empty() {
+        None
+    } else {
+        let Some(t) = triad(app, d) else { return };
+        Some(t.center)
+    };
+    d.extra.insert("chain".into(), json!(total));
+    d.extra.insert("zeroed".into(), json!(true));
+    d.extra.remove("order");
+    d.kind = kind(FREE, &app.session.doc);
+    if let Some(point) = center
+        && pivot(app, d) != Some(point)
+        && let Some(input) = d.inputs.get_mut(1)
+    {
+        input.items = vec![Sel::Vertex { body: String::new(), point }];
+    }
 }
 
 #[cfg(test)]
