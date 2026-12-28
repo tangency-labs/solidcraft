@@ -390,8 +390,6 @@ mod tests {
         points.min_by(|a, b| away(a.1).total_cmp(&away(b.1))).expect("a net").0
     }
 
-    /// The message's way on for a sheet of one trimmed face.
-    #[cfg(feature = "solidcore")]
     /// #42459: a match saved before `turned_side` keeps its side when it is edited.
     #[cfg(feature = "solidcore")]
     #[test]
@@ -424,6 +422,8 @@ mod tests {
         assert!(!side(&s));
     }
 
+    /// The message's way on for a sheet of one trimmed face.
+    #[cfg(feature = "solidcore")]
     const WAY_ON: &str = "use Untrim on it with Restore outer boundary, edit the new body that makes, then cut that body again (trimmed)";
 
     /// `match-kept-corner-bite-edited-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI:
