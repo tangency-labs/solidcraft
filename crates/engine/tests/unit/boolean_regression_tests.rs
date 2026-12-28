@@ -9939,15 +9939,25 @@ fn creased_lens_weighing(weight: Option<f64>) -> Session {
     s
 }
 
-/// The lens's volume under its top from x = `x0` to `x1` and from `y` in tenths of a mm `y0` to `y1`:
-/// the integral of `2 u (1 - u)` over u is `u² - 2 u³ / 3`, that of `h` its trapezoids.
-fn under_the_arch(x0: f64, x1: f64, y0: usize, y1: usize) -> f64 {
+/// The lens's volume under its top from x = `x0` to `x1` and from y = `y0` to `y1`: the integral of
+/// `2 u (1 - u)` over u is `u² - 2 u³ / 3`; `h` is straight between its creases, so over each part between two
+/// of them it is its height in the middle times the width.
+fn under_the_arch(x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
     let across = |x: f64| {
         let u = x / 10.0;
         u * u * (1.0 - 2.0 / 3.0 * u)
     };
     let heights = arch_heights();
-    let along: f64 = heights[y0..=y1].windows(2).map(|h| (h[0] + h[1]) / 2.0 / 10.0).sum();
+    let along: f64 = heights
+        .windows(2)
+        .zip(0u32..)
+        .map(|(h, j)| {
+            let at = f64::from(j) / 10.0;
+            let (from, to) = (y0.max(at), y1.min(at + 0.1));
+            let middle = ((from + to) / 2.0 - at) / 0.1;
+            (to - from).max(0.0) * (h[0] + (h[1] - h[0]) * middle)
+        })
+        .sum();
     10.0 * (across(x1) - across(x0)) * along
 }
 
@@ -9962,8 +9972,8 @@ fn under_the_arch(x0: f64, x1: f64, y0: usize, y1: usize) -> f64 {
 /// apart, 1 mm from the middle between them: 2e-4 mm³ in all, of the 0.68 that were missed.
 #[test]
 fn a_tool_that_meets_only_a_faces_bulge_is_not_passed_over() {
-    let whole = under_the_arch(0.0, 10.0, 0, 100);
-    let common = under_the_arch(4.0, 6.0, 40, 60) - 0.8 * 4.0;
+    let whole = under_the_arch(0.0, 10.0, 0.0, 10.0);
+    let common = under_the_arch(4.0, 6.0, 4.0, 6.0) - 0.8 * 4.0;
     let tool = json!({"corner": [4, 4, 0.8], "length": 2, "width": 2, "height": 2.2, "operation": "new", "body_name": "Tool"});
     let volumes = |s: &Session| {
         let mut v: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
@@ -9972,14 +9982,29 @@ fn a_tool_that_meets_only_a_faces_bulge_is_not_passed_over() {
     };
     let near = |got: &[f64], want: f64| got.len() == 1 && (got[0] - want).abs() < 2e-4;
     assert!(near(&volumes(&creased_lens()), whole), "the lens, {whole}: {:?}", volumes(&creased_lens()));
-    for (operation, want) in [("cut", whole - common), ("join", whole + 8.8 - common), ("intersect", common)] {
-        let mut s = creased_lens();
-        s.execute("solid.box", &tool).unwrap();
-        s.execute("solid.combine", &json!({"target": "Lens", "tools": ["Tool"], "operation": operation}))
-            .unwrap_or_else(|e| panic!("{operation}: {e}"));
-        assert!(near(&volumes(&s), want), "{operation}, {want}: {:?}", volumes(&s));
-        assert_eq!(s.model.state().bodies[0].body.shell_count(), 1, "{operation}");
-    }
+    // With Certify geometry on and off, as the application runs it; the tool's walls along y on a crease,
+    // half way between two, and one of each.
+    solidcraft_kernel::rigor::following_designs(|| {
+        for certify in [true, false] {
+            for (y0, y1) in [(4.0, 6.0), (4.05, 5.95), (4.05, 6.0)] {
+                let common = under_the_arch(4.0, 6.0, y0, y1) - 0.8 * 2.0 * (y1 - y0);
+                let block = 2.0 * (y1 - y0) * 2.2;
+                for (operation, want) in [("cut", whole - common), ("join", whole + block - common), ("intersect", common)] {
+                    let what = format!("{operation}, y {y0} to {y1}, certify {certify}");
+                    let mut s = creased_lens();
+                    s.execute("document.certify_geometry", &json!({"on": certify})).unwrap();
+                    let mut tool = tool.clone();
+                    tool["corner"] = json!([4, y0, 0.8]);
+                    tool["width"] = json!(y1 - y0);
+                    s.execute("solid.box", &tool).unwrap();
+                    s.execute("solid.combine", &json!({"target": "Lens", "tools": ["Tool"], "operation": operation}))
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert!(near(&volumes(&s), want), "{what}, {want}: {:?}", volumes(&s));
+                    assert_eq!(s.model.state().bodies[0].body.shell_count(), 1, "{what}");
+                }
+            }
+        }
+    });
 
     // The common scale of a net's weights does not move it: 1e-10 throughout, as a STEP file may
     // give them, cuts the same.
@@ -10000,7 +10025,7 @@ fn a_tool_that_meets_only_a_faces_bulge_is_not_passed_over() {
     s.execute("solid.box", &tool).unwrap();
     s.execute("solid.box", &json!({"corner": [4, 1, -1], "length": 2, "width": 1, "height": 4, "operation": "new", "body_name": "Through"})).unwrap();
     s.execute("solid.combine", &json!({"target": "Lens", "tools": ["Through", "Tool"], "operation": "cut"})).unwrap();
-    let want = whole - common - under_the_arch(4.0, 6.0, 10, 20);
+    let want = whole - common - under_the_arch(4.0, 6.0, 1.0, 2.0);
     assert!(near(&volumes(&s), want), "two tools, {want}: {:?}", volumes(&s));
 
     // By a plane at half its height: two pieces. Over each y the top is above the plane between

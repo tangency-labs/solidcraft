@@ -72,14 +72,21 @@ impl CornerStyles {
     }
 }
 
-/// What a lone constant-radius round bigger than a face beside its edge does at that face's far
-/// edge (#30466).
+/// What a constant-radius round bigger than a face beside its edge does at that face's far edge
+/// (#30466).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FilletOverflow {
     /// The round keeps the far edge: the ball stays tangent to the other face and passes
     /// through the edge, so the edge and the face beyond it stay where they are.
     #[default]
     KeepEdges,
+    /// As [`FilletOverflow::KeepEdges`] read before behaviour decision 214, for a fillet saved then: a
+    /// blend of one edge keeps an outside far edge, and one of several edges rolls past it.
+    KeepAlone,
+    /// As [`FilletOverflow::RollPast`], for a pattern's or mirror's copy of a fillet saved before
+    /// behaviour decision 214: its copies rolled past whatever the fillet kept, and still do, saying so where
+    /// keeping an edge would have changed them.
+    CopyRollsPast,
     /// The round rolls past the far edge on the face continued and is trimmed where it meets
     /// the face beyond, swallowing the edge (how fillets were built before #30466).
     RollPast,

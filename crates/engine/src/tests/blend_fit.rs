@@ -3366,6 +3366,187 @@ fn a_wide_round_or_chamfer_on_a_low_step_does_as_its_overflow_says() {
     }
 }
 
+/// Behaviour decision 214 (scx PF7336): a bar 3 wide, 20 long and 40 deep, two edges in one fillet of 5:
+/// the top's, 3 wide, and the opposite bottom one, 3 wide too, so each round is wider than its face. A
+/// new fillet keeps both far edges. One of a file saved before that rolls past them and says so, and its
+/// shape stays through a new radius, a redefine that says nothing of the edge, a script of its steps and
+/// being saved again. Choosing Keep Edges afresh, either way, gives today's shape.
+///
+/// By the ball's section, `x` across the 3 mm face: `r - sqrt(r^2 - (r - x)^2)` deep where it is tangent to
+/// the face's plane, `sqrt(r^2 - (r - 3)^2) - sqrt(r^2 - (r - x)^2)` where it passes through the far edge.
+#[test]
+fn a_fillet_of_several_edges_keeps_far_edges_and_an_older_one_keeps_its_shape() {
+    let section = |r: f64, keep: bool| wide_round_section(r, 3.0, keep);
+    assert!((section(5.0, true) - 3.8393).abs() < 5e-5 && (section(5.0, false) - 5.0916).abs() < 5e-5);
+    let edges = json!([[0, 10, 40], [3, 10, 0]]);
+    let bar = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 3, "width": 20, "height": 40}));
+        s
+    };
+    let is = |s: &mut Session, r: f64, keep: bool, what: &str| {
+        let (got, want) = (2400.0 - volume(s), 40.0 * section(r, keep));
+        assert!((got - want).abs() < 1e-6, "{what}: {got}, not {want}");
+        let result = s.model.results.iter().find(|x| x.name == "Fillet1").unwrap();
+        let said = format!("{:?}", result.warning);
+        assert_eq!(said.contains("still rolls past that edge"), !keep, "{what}: {said}");
+    };
+    let mut s = bar();
+    run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 5}));
+    is(&mut s, 5.0, true, "new");
+    let saved = s.doc.to_json();
+    assert!(!saved.contains("keeps_alone"), "{saved}");
+    is(&mut reopened(&s), 5.0, true, "new, reopened");
+
+    let mut file: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    // as a build without this one change saved it
+    file["format_pending"].as_array_mut().unwrap().retain(|step| step != "fillet-keeps-alone");
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+    is(&mut old, 5.0, false, "older");
+    is(&mut reopened(&old), 5.0, false, "older, saved again");
+    run(&mut old, "timeline.edit", json!({"feature": "Fillet1", "set": {"radius": "4 mm"}}));
+    is(&mut old, 4.0, false, "older, edited");
+    run(&mut old, "timeline.redefine", json!({"feature": "Fillet1", "command": "solid.fillet", "params": {"edges": edges, "radius": 5}}));
+    is(&mut old, 5.0, false, "older, redefined");
+    let script = run(&mut old, "timeline.export_script", json!({}));
+    let mut again = Session::default();
+    for step in script["script"]["commands"].as_array().unwrap() {
+        run(&mut again, step["command"].as_str().unwrap(), step["params"].clone());
+    }
+    is(&mut again, 5.0, false, "older, from its script");
+    for (command, params) in [
+        ("timeline.edit", json!({"feature": "Fillet1", "set": {"overflow": "keep_edges"}})),
+        (
+            "timeline.redefine",
+            json!({"feature": "Fillet1", "command": "solid.fillet", "params": {"edges": edges, "radius": 5, "overflow": "keep_edges"}}),
+        ),
+    ] {
+        let mut chosen = reopened(&old);
+        run(&mut chosen, command, params);
+        is(&mut chosen, 5.0, true, command);
+        assert!(!chosen.doc.to_json().contains("keeps_alone"), "{command}");
+    }
+}
+
+/// The section a round of `r` takes beside a face `wide` across, as
+/// `a_fillet_of_several_edges_keeps_far_edges_and_an_older_one_keeps_its_shape` says, keeping the face's
+/// far edge or rolling past it.
+fn wide_round_section(r: f64, wide: f64, keep: bool) -> f64 {
+    let under = |u: f64| 0.5 * (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin());
+    let deep = if keep { (r * r - (r - wide) * (r - wide)).sqrt() } else { r };
+    wide * deep - (under(r) - under(r - wide))
+}
+
+/// A comb: a plate with `n` bars 3 wide, 20 long and 40 high on it, 20 apart, one body.
+fn comb(n: u32) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, -10], "length": 20 * n, "width": 20, "height": 10}));
+    for i in 0..n {
+        run(&mut s, "solid.box", json!({"corner": [20 * i, 0, 0], "length": 3, "width": 20, "height": 40, "operation": "join"}));
+    }
+    assert_eq!(solid_pieces(&s), 1);
+    s
+}
+
+/// Behaviour decision 214: a pattern's and a mirror's copies of a fillet do at a far edge what the fillet
+/// does. Bars 3 wide on a plate, the top edge of one or two of them rounded 5: every bar loses
+/// 3.8393 mm2 x 20, or 5.0916 mm2 x 20 rolling past, original and copy alike, with nothing to say.
+/// The copies are blended one by one (2 of them), together (5 of them), or at each edge's own radius.
+///
+/// Before, every copy rolled past, whatever its fillet kept, and said nothing: 101.832 mm3 a copy beside
+/// 76.786 of its original. A fillet saved then keeps its copies so, naming their edges, until Keep Edges is
+/// chosen again.
+#[test]
+fn copies_of_a_fillet_keep_far_edges_as_it_does_and_an_older_ones_roll_past() {
+    let (kept, rolled) = (20.0 * wide_round_section(5.0, 3.0, true), 20.0 * wide_round_section(5.0, 3.0, false));
+    assert!((kept - 76.786).abs() < 5e-4 && (rolled - 101.832).abs() < 5e-4, "{kept} {rolled}");
+    for (how, count, own_radii) in
+        [("pattern", 2_u32, false), ("pattern", 5, false), ("pattern", 2, true), ("pattern", 5, true), ("mirror", 2, false)]
+    {
+        for picks in [1_u32, 2] {
+            for (overflow, older) in [("keep_edges", false), ("roll_past", false), ("keep_edges", true)] {
+                let what = format!("{how} {count}, {picks} edge(s), own radii {own_radii}, {overflow}, older {older}");
+                let mut s = comb(count * picks);
+                let before = volume(&mut s);
+                let edges: Vec<_> = (0..picks).map(|i| json!([20 * i, 10, 40])).collect();
+                let mut p = json!({"edges": edges, "radius": 5, "tangent_chain": false, "name": "Round", "overflow": overflow});
+                if own_radii {
+                    p["edge_radii"] = json!(vec![5; picks as usize]);
+                }
+                run(&mut s, "solid.fillet", p);
+                let copies = if how == "pattern" {
+                    (
+                        "solid.pattern.rectangular",
+                        json!({"features": ["Round"], "dir1": [1, 0, 0], "count1": count, "spacing1": 20 * picks, "name": "Copies"}),
+                    )
+                } else {
+                    // the mirror puts each bar's 3 mm on another bar's
+                    let plane = 10.0 * f64::from(2 * picks - 1) + 1.5;
+                    ("solid.mirror", json!({"features": ["Round"], "plane": {"origin": [plane, 0, 0], "normal": [1, 0, 0]}, "name": "Copies"}))
+                };
+                let made = run(&mut s, copies.0, copies.1);
+                assert!(made["warning"].is_null(), "{what}: {made}");
+                let is = |s: &mut Session, original: f64, copy: f64, what: &str| {
+                    let (got, want) = (before - volume(s), f64::from(picks) * (original + f64::from(count - 1) * copy));
+                    assert!((got - want).abs() < 1e-6 * want, "{what}: {got}, not {want}");
+                    let said = s.model.results.iter().find(|r| r.name == "Copies").and_then(|r| r.warning.clone()).unwrap_or_default();
+                    assert_eq!(said.contains("its copy still rolls past that edge beside the edge"), older && copy == rolled, "{what}: {said}");
+                    assert_eq!(said.is_empty(), !(older && copy == rolled), "{what}: {said}");
+                };
+                let one = if overflow == "keep_edges" { kept } else { rolled };
+                is(&mut s, one, one, &what);
+                if !older {
+                    is(&mut reopened(&s), one, one, &format!("{what}, reopened"));
+                    continue;
+                }
+                let mut file: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+                file["format_pending"].as_array_mut().unwrap().retain(|step| step != "fillet-keeps-alone");
+                let mut old = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+                is(&mut old, if picks == 1 { kept } else { rolled }, rolled, &what);
+                run(&mut old, "timeline.edit", json!({"feature": "Round", "set": {"overflow": "keep_edges"}}));
+                is(&mut old, kept, kept, &format!("{what}, Keep Edges chosen again"));
+            }
+        }
+    }
+}
+
+/// The block with a floor that falls beside the step (`a_foot_that_cannot_be_kept...`), whole across its
+/// middle: a round of 1 on the step's one side cannot keep the slanted foot and rolls past it, and says so.
+/// Its mirrored copy on the other side does the same and says it too, so both sides lose the same.
+#[test]
+fn a_copy_that_cannot_keep_an_edge_rolls_past_it_and_says_so() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 10, "height": 20}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [10, 19.8], [10, 21], [0, 21], [0, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 40, "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [10, 0, 19], "length": 20, "width": 10, "height": 1.2, "operation": "join"}));
+    let whole = volume(&mut s);
+    let words = "Couldn't keep the edge here, so the round rolls past it.";
+    let round = run(&mut s, "solid.fillet", json!({"edges": [[30, 2, 20.2]], "radius": 1, "name": "Round", "overflow": "keep_edges"}));
+    let one = whole - volume(&mut s);
+    let copy = run(&mut s, "solid.mirror", json!({"features": ["Round"], "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}}));
+    for made in [&round, &copy] {
+        assert!(made["warning"].as_str().is_some_and(|w| w.contains(words)), "{made}");
+    }
+    let both = whole - volume(&mut s);
+    assert!((both - 2.0 * one).abs() < 1e-6, "{both}, not twice {one}");
+}
+
+/// A chamfer keeps no far edge of the face beside it (decision 214 is about rounds): the bar's two edges
+/// chamfered 5 run past their 3 mm faces, keep edges or not, saved before that decision or not. Each takes
+/// the triangle's part on the face, `int_0^3 (5 - x)`.
+#[test]
+fn a_chamfer_wider_than_its_face_is_the_same_as_before() {
+    for overflow in ["keep_edges", "roll_past"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 3, "width": 20, "height": 40}));
+        let made = run(&mut s, "solid.chamfer", json!({"edges": [[0, 10, 40], [3, 10, 0]], "distance": 5, "overflow": overflow}));
+        assert!((2400.0 - volume(&mut s) - 40.0 * 10.5).abs() < 1e-6, "{overflow}: {} {made}", volume(&mut s));
+    }
+}
+
 /// The step's foot runs at a slant: the floor beside it falls 0.2 over the 10 mm of the edge. No one
 /// section ends on it, so a round or chamfer of 1 asked to keep it goes past it, and the feature
 /// says so in its own words; asked to go past, it builds the same and says nothing.
@@ -5486,4 +5667,60 @@ fn a_sheet_chamfer_past_its_open_end_saved_by_0_73_0_is_said_and_refused_when_re
     want.sort_by(f64::total_cmp);
     assert_eq!(rebuilt.len(), 4, "{rebuilt:?}");
     assert!(rebuilt.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-6), "{rebuilt:?}, want {want:?}");
+}
+
+/// Behaviour decision 214 at a corner: a wedge 60 x 60 whose side is (0,0), (60,12), (60,12+E), (0,E), one
+/// fillet with 10 on the two bottom edges at its corner and 3 on the upright edge between them. Up to
+/// E = 12.198 a round of 10 is wider than the wall at x = 0, up to 10.198 than the one at y = 0 too.
+///
+/// The volumes are integrals over the input, no kernel in them: the wedge less what lies outside a
+/// cylinder of 10 along each bottom edge that touches the bottom and the wall, or that touches the bottom
+/// and passes through the wall's far edge where it keeps that one. The round of 3 is an upright cylinder
+/// beside a kept wall. Where the rounds roll past, or both fit (E = 13), it is a ball of 3 rolled along the
+/// line the two cylinders meet in. Points for the ball's part give that to 0.05 mm3; the two rules are 11.8 to
+/// 299 mm3 apart.
+///
+/// A fillet saved before several edges could keep a far edge keeps its shape, and names the edges it
+/// rolls past; with room for every round it has nothing to say.
+#[test]
+fn rounds_wider_than_a_wedges_walls_keep_their_far_edges_and_an_older_fillet_rolls_past() {
+    for (high, kept, rolled) in [
+        (9.0, 29528.120, 29229.337),
+        (10.0, 32950.250, 32804.494),
+        (10.5, 34693.112, 34597.978),
+        (11.2, 37154.860, 37112.835),
+        (12.0, 40002.190, 39990.330),
+        (13.0, 43588.395, 43588.395),
+    ] {
+        let mut s = Session::default();
+        // its normal is -y
+        run(&mut s, "sketch.create", json!({"name": "Side", "plane": {"origin": [0, 60, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 12], [60, 12.0 + high], [0, high], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Side", "distance": 60, "operation": "new", "body_name": "Wedge"}));
+        let whole = volume(&mut s);
+        assert!((whole - 3600.0 * high).abs() < 1e-6, "{high}: {whole}");
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[30, 0, 6], [0, 30, 0], [0, 0, high / 2.0]], "radius": 10, "edge_radii": [10, 10, 3], "tangent_chain": false, "name": "Round"}),
+        );
+        let is = |s: &mut Session, want: f64, what: &str| {
+            let got = volume(s);
+            let round = s.model.results.iter().find(|r| r.name == "Round").unwrap();
+            assert!(round.error.is_none(), "{high}, {what}: {:?}", round.error);
+            assert!((got - want).abs() < 0.1, "{high}, {what}: {got}, not {want}");
+            let said = round.warning.clone().unwrap_or_default();
+            let says = want == rolled && kept != rolled;
+            assert_eq!(said.contains("still rolls past that edge beside the edge"), says, "{high}, {what}: {said}");
+            assert_eq!(said.is_empty(), !says, "{high}, {what}: {said}");
+        };
+        is(&mut s, kept, "new");
+        let mut file: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        file["format_pending"].as_array_mut().unwrap().retain(|step| step != "fillet-keeps-alone");
+        let mut old = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+        is(&mut old, rolled, "older");
+        run(&mut old, "timeline.edit", json!({"feature": "Round", "set": {"overflow": "keep_edges"}}));
+        is(&mut old, kept, "older, Keep Edges chosen again");
+    }
 }

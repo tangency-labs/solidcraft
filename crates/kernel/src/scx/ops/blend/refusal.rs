@@ -204,6 +204,32 @@ fn sorted(what: &str, scale: bool, e: &InsertError) -> Refusal {
             ErrorKind::Exhausted => Refusal::Exhausted(failed_words(what, e, e.name())),
             ErrorKind::Refused | ErrorKind::Unsupported | ErrorKind::Defect => Refusal::Refused(refused_words(what, e, e.name())),
         },
+        // A smaller round whose edge the larger rounds beside it take whole runs on along their
+        // mitre (scx PF10876): where that does not finish, the part's shape there refuses it.
+        InsertError::EdgeUsedUp { .. } => match e.kind() {
+            ErrorKind::Cancelled => Refusal::Cancelled,
+            ErrorKind::Exhausted => Refusal::Exhausted(failed_words(what, e, e.name())),
+            ErrorKind::Refused | ErrorKind::Unsupported | ErrorKind::Defect => Refusal::Refused(format!(
+                "the larger blends beside one of the {what}'s edges take that edge whole, and the {what} could not be carried on past it: leave that edge out, or use a smaller {word} on the edges beside it ({shown}, {})",
+                e.name()
+            )),
+        },
+        // Two rounds made before touch along a line that ends on this edge (scx PF10807).
+        InsertError::TouchLine { at, .. } => Refusal::Refused(format!(
+            "the {what} can't end at ({:.3}, {:.3}, {:.3}): two rounds touch along a line there and leave no wall between them to end on; make those rounds a little smaller ({})",
+            at.x,
+            at.y,
+            at.z,
+            e.name()
+        )),
+        // What a chamfer leaves of the part would hold together at points alone.
+        InsertError::RimPinch { at, .. } => Refusal::Refused(format!(
+            "the {what} is too large here: what it leaves of the part would hold together only at points, as at ({:.3}, {:.3}, {:.3}); use a smaller {word} ({})",
+            at.x,
+            at.y,
+            at.z,
+            e.name()
+        )),
         // A corner style the user chose that scx does not build there, or a corner picked for a
         // style that is no corner of the blend: the choice's own refusal, its reason named.
         InsertError::Fill { cause: scx_blend::FillError::RollingBall { why, .. }, .. } => {
@@ -484,6 +510,28 @@ mod tests {
         assert!(words.contains("blend_kept_edge") && !words.contains("PF3892") && !words.contains("(row"), "{words}");
         assert!(!words.contains("unported") && !words.contains("scx refuses"), "{words}");
         let stopped = InsertError::KeptEdge { chain: 0, cause: scx_blend::CreaseError::Stopped };
+        assert_eq!(sort("fillet", false, &stopped), Refusal::Cancelled);
+    }
+
+    /// The refusals scx names beside rounds that take an edge whole (PF10876), that touch along a line
+    /// (PF10807), and of a chamfer that leaves the part joined at points: the part's shape, in the
+    /// user's words, with the place where scx gives one and never a row; a stop stays a stop.
+    #[test]
+    fn rounds_that_use_up_an_edge_or_touch_are_refused_in_plain_words() {
+        let cube = crate::box_solid(solidcraft_values::Vec3::new(0.0, 0.0, 0.0), solidcraft_values::Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let vertex = cube.scx().unwrap().vertices().next().unwrap().id();
+        let edge = an_edge();
+        let at = scx_num::vector3d::Point3::new(1.0, 2.0, 3.5);
+        for (what, e, says) in [
+            ("fillet", InsertError::EdgeUsedUp { edge, cause: scx_blend::CreaseError::NoRound }, "leave that edge out"),
+            ("fillet", InsertError::TouchLine { vertex, at }, "(1.000, 2.000, 3.500)"),
+            ("chamfer", InsertError::RimPinch { edge, at }, "(1.000, 2.000, 3.500)"),
+        ] {
+            let Refusal::Refused(words) = sort(what, false, &e) else { panic!("{:?}", sort(what, false, &e)) };
+            assert!(words.contains(says) && words.contains(e.name()), "{words}");
+            assert!(!words.contains("(row") && !words.contains("unported"), "{words}");
+        }
+        let stopped = InsertError::EdgeUsedUp { edge, cause: scx_blend::CreaseError::Stopped };
         assert_eq!(sort("fillet", false, &stopped), Refusal::Cancelled);
     }
 
