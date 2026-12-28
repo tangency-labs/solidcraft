@@ -46440,6 +46440,42 @@ fn an_equal_chamfer_round_a_slope_end_just_below_the_fold_limit_builds_or_refuse
     }
 }
 
+/// #40839: [`slope_end_part`]'s slope meets a round at the ball's widest wedge, 135 degrees, on the
+/// ruling x = 20, so an equal chamfer has room up to `round tan 22.5 degrees`. The kernel gives
+/// that size, and refuses one next past it for want of room, as it does one far past it, with the
+/// part as it was: the scan found no section beside that ruling, the certificate halved there for a
+/// minute, and the refusal was a failed step or a surface not certified. A chamfer of the slope's
+/// long edges alone, and one of a box, are not bounded so.
+#[test]
+fn an_equal_chamfer_past_the_room_of_a_slope_end_is_refused_for_room_at_once() {
+    all_fixes();
+    let (body, edges) = slope_end_part(3.0);
+    let part = volume(&body);
+    let limit = 3.0 * (std::f64::consts::SQRT_2 - 1.0);
+    let room = |body: &Body, edges: &[usize]| {
+        solidcore_ops::chamfer_room(body, &body.own_order(), edges).unwrap()
+    };
+    assert!((room(&body, &edges).unwrap() - limit).abs() < 1e-9);
+    assert_eq!(room(&body, &[edges[0], edges[2], edges[4]]), None);
+    for past in [1.0001, 1.0004, 1.004, 1.1] {
+        let refused = blend(
+            &body,
+            Blend::Chamfer,
+            &edges,
+            &[limit * past],
+            &[],
+            Corners::Filled,
+        );
+        assert!(
+            matches!(refused, Err(Error::NoRoom)),
+            "{past} times the room: {refused:?}"
+        );
+        assert_eq!(volume(&body).to_bits(), part.to_bits(), "{past}");
+    }
+    let block = make_box([0.0; 3], [1.0; 3]).unwrap();
+    assert_eq!(room(&block, &[0]), None);
+}
+
 /// tangency-labs/solidcore#3794: a rail 60 x 10 x 20 (x from -30, y from 0) with a post 12 wide
 /// and 40 high joined to it, the post standing 25 in front of the rail and reaching
 /// `length - round + 4` into it. The upright inside corner between the post's side x = 6 and

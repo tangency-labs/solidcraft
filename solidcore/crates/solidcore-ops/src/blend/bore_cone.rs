@@ -9,6 +9,7 @@
 use solidcore::blend::bore_cone::{
     between_a_bore_and_a_ball, plan, rim_chamfer_estimate_of, BoreCone, BoreSizes,
 };
+use solidcore::blend::rim_round::equal_chamfer_room;
 use solidcore::topology::{Brep, EdgeId};
 
 use super::{blend_expect, done, first_faces, Along};
@@ -112,6 +113,29 @@ pub fn chamfer_size_estimate(
             return Ok(Ok(None));
         };
         Ok(Ok::<_, Error>(rim_chamfer_estimate_of(b, &picked)?))
+    })?
+}
+
+/// The largest equal chamfer the faces of `body`'s edges `edges` (through `order`) have room for,
+/// where one of them is the rim a slanted flat face cuts of a round or a boss
+/// ([`equal_chamfer_room`]), the least of theirs: a larger one is refused, and the largest that
+/// builds lies next under it. `None` where no edge is such a rim.
+///
+/// # Errors
+/// The kernel's errors from the copy and the topology walk.
+pub fn chamfer_room(body: &Body, order: &crate::Order, edges: &[usize]) -> Result<Option<f64>> {
+    let (copy, order) = body.copy_with_order(order)?;
+    with_body("chamfer_room", &copy, |k, b| {
+        let Some(picked) = picked(b, &order.edges, edges) else {
+            return Ok(Ok(None));
+        };
+        let mut least: Option<f64> = None;
+        for e in picked {
+            if let Some(room) = equal_chamfer_room(k, b, e)? {
+                least = Some(least.map_or(room.distance, |l| l.min(room.distance)));
+            }
+        }
+        Ok(Ok::<_, Error>(least))
     })?
 }
 
