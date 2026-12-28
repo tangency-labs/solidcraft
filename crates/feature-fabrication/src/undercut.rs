@@ -40,6 +40,8 @@ const COARSE_STEPS: usize = 4;
 const COARSER: f64 = 4.0;
 /// The part of a face's area that is taken for rounding.
 const ROUNDING: f64 = 1e-9;
+/// The steps that opening the whole body for [`inner_normal`] counts as, for each of its faces.
+const OPEN_STEPS: u32 = 150;
 /// The lines across a round face that are tried for a point inside it.
 const LINES: usize = 16;
 
@@ -108,8 +110,9 @@ pub struct Undercuts {
 }
 
 /// Which areas of `body` can't come free along `direction` or against it. `limit` is the most
-/// steps the work may take; the faces it doesn't reach are unchecked, and those it finished
-/// keep their result.
+/// steps the work may take. The kernel's area of each face is read before and isn't counted: it
+/// takes about half a millisecond a face, once for each body. The faces the work doesn't reach
+/// are unchecked, and those it finished keep their result.
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for a direction without a length or not finite, a mesh, a surface
@@ -362,11 +365,24 @@ fn read_face(
         Some(s @ (FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. })) => s,
         _ => return Ok(Err(Reason::CurvedFace)),
     };
-    let Some(outline) = edges.outline(f, poll)? else { return Ok(Err(Reason::Unreadable)) };
+    let Some(mut outline) = edges.outline(f, poll)? else { return Ok(Err(Reason::Unreadable)) };
     let shape = match surface {
         FaceSurface::Plane { normal, point } => Shape::Plane { normal: normal.vec(), on: point },
         FaceSurface::Cylinder { origin, axis, radius } => {
-            let place = edges.corner_normal(f, &outline).or_else(|| inner_normal(body, f));
+            // Told first, whichever way it faces: finding that out can take long.
+            let shape = Shape::Cylinder { origin, axis: axis.vec(), radius, outward: 1.0 };
+            let either = Patch { face: f, solid, shape, rings: outline.rings, error: SAG };
+            if outline_offset(&either).is_some_and(|ends| ends.iter().all(|off| off.abs() > BESIDE)) {
+                return Ok(Err(Reason::NotCovered));
+            }
+            outline.rings = either.rings;
+            let place = match edges.corner_normal(f, &outline) {
+                None => {
+                    poll.tick(OPEN_STEPS.saturating_mul(u32::try_from(body.face_count()).unwrap_or(u32::MAX)))?;
+                    inner_normal(body, f)
+                }
+                place => place,
+            };
             let Some(away) = place.and_then(|[point, normal]| faces_away(origin, axis.vec(), point, normal)) else {
                 return Ok(Err(Reason::Unreadable));
             };
@@ -464,9 +480,10 @@ impl<'a> Edges<'a> {
     /// The points of edge `e` from its start to its end.
     fn points(&mut self, e: u32, poll: &mut Poll<'_>) -> std::result::Result<Option<&[Vec3]>, Halt> {
         if !self.read.contains_key(&e) {
+            poll.tick(1)?;
             let points = self.query.edge_points(e as usize, self.sag).filter(|p| p.len() > 1);
             let points: Option<Vec<Vec3>> = points.map(|points| points.into_iter().map(|(_, p)| p).collect());
-            poll.tick(points.as_ref().map_or(1, |p| u32::try_from(p.len()).unwrap_or(u32::MAX)))?;
+            poll.tick(points.as_ref().map_or(0, |p| u32::try_from(p.len()).unwrap_or(u32::MAX)))?;
             self.read.insert(e, points);
         }
         Ok(self.read.get(&e).and_then(Option::as_deref))
@@ -570,15 +587,18 @@ fn estimate(body: &Body, parts: &[Part], faces: &[Face], boxes: &[Aabb3], up: Ve
 }
 
 /// Gives an approximate face its error, from what the coarser pass found of it. A face with no
-/// undercut is only free when both passes say so.
+/// undercut is only free when the coarser pass could measure it, and wholly free only when both
+/// passes say so. What only the coarser one finds stuck is a possible undercut.
 fn settle(entry: &mut FaceUndercut, shade: &Shade) {
     let coarse = match (shade, entry.area) {
         (Shade::Measured(s), Some(area)) if total(s) > 0.0 => Some((s, scaled(s, area))),
         _ => None,
     };
-    // With another part of the face unknown, the undercut areas can't be compared.
-    match coarse.filter(|(_, [_, unchecked, ..])| (unchecked - entry.unchecked).abs() <= AREA_FLOOR) {
-        Some((s, [undercut, ..])) if undercut > 0.0 && !(entry.undercut > 0.0) => {
+    // With another part of the face unknown, the undercut areas can't be compared, and no error
+    // is known.
+    let same = |unchecked: f64| (unchecked - entry.unchecked).abs() <= AREA_FLOOR;
+    match coarse.map(|(s, [undercut, unchecked, ..])| (s, undercut, same(unchecked))) {
+        Some((s, undercut, same)) if undercut > 0.0 && !(entry.undercut > 0.0) && (same || entry.unchecked > 0.0) => {
             let free = entry.side_a + entry.side_b + entry.straight;
             let possible = undercut.min(free);
             if possible > 0.0 {
@@ -590,11 +610,13 @@ fn settle(entry: &mut FaceUndercut, shade: &Shade) {
                 entry.at = s.at.map(Into::into);
                 entry.blocked_by.clone_from(&s.blocked_by);
             }
-            entry.error = Some(possible);
+            entry.error = same.then_some(possible);
         }
-        Some((_, [undercut, ..])) => weigh(entry, (undercut - entry.undercut).abs()),
+        Some((_, undercut, true)) => weigh(entry, (undercut - entry.undercut).abs()),
+        // Told as partly unchecked or undercut already: only its error stays unknown.
+        Some(_) if entry.undercut > 0.0 || entry.unchecked > 0.0 => {}
         // Nothing says how far off "free" is here.
-        None if !(entry.undercut > 0.0) && !(entry.unchecked > 0.0) => {
+        _ if !(entry.undercut > 0.0) => {
             *entry = FaceUndercut {
                 unchecked: entry.area.unwrap_or(0.0),
                 area: entry.area,
@@ -603,7 +625,7 @@ fn settle(entry: &mut FaceUndercut, shade: &Shade) {
                 ..FaceUndercut::default()
             };
         }
-        None => {}
+        _ => {}
     }
 }
 
@@ -647,6 +669,35 @@ mod tests {
     fn told(patch: &Patch, area: f64, gap: bool) -> Option<Reason> {
         let stopped = || false;
         mismatch(patch, area, gap, &mut Poll::new(&stopped, None)).ok().flatten()
+    }
+
+    /// Side A 9 and 1 unchecked, against what the coarser pass finds.
+    #[test]
+    fn a_partly_unchecked_face_is_settled_too() {
+        let shaded = |up: f64, blocked: f64, unsure: f64| {
+            let blocked_by = if blocked > 0.0 { vec![3] } else { Vec::new() };
+            let at = (blocked > 0.0).then(|| v(1.0, 2.0, 3.0));
+            Shade::Measured(Shaded { up, down: 0.0, edge_on: 0.0, blocked, unsure, whole: false, level: false, lean: 0.0, at, blocked_by })
+        };
+        let settled = |shade: &Shade| {
+            let mut entry = FaceUndercut {
+                side_a: 9.0,
+                unchecked: 1.0,
+                area: Some(10.0),
+                reason: Some(Reason::BehindUnchecked),
+                approximate: true,
+                ..FaceUndercut::default()
+            };
+            settle(&mut entry, shade);
+            (entry.side_a, entry.possible, entry.unchecked, entry.error, entry.reason)
+        };
+        let behind = Some(Reason::BehindUnchecked);
+        assert_eq!(settled(&shaded(9.0, 0.0, 1.0)), (9.0, 0.0, 1.0, Some(0.0), behind));
+        // The unchecked part differs: no error is known, and what is stuck is still told.
+        assert_eq!(settled(&shaded(8.0, 0.0, 2.0)), (9.0, 0.0, 1.0, None, behind));
+        assert_eq!(settled(&shaded(6.0, 2.0, 2.0)), (7.0, 2.0, 1.0, None, behind));
+        // It can't be measured at all.
+        assert_eq!(settled(&Shade::Unread), (0.0, 0.0, 10.0, None, Some(Reason::NotCovered)));
     }
 
     /// A wall is looked up from its outermost corner. With one corner at x = 11 a roof that ends

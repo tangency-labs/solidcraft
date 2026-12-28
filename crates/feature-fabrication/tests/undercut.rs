@@ -373,6 +373,62 @@ fn a_face_a_hair_off_the_pull_is_never_free() {
     near(down.side_b + down.unchecked, 10_000.0, 1e-3);
 }
 
+/// A channel 18 wide with a rod of radius 10 in it, which touches the floor along a line and
+/// is joined to both walls. Along Y, or along X when `turned`.
+fn rod_in_a_channel(turned: bool) -> Body {
+    let along = |a: f64, b: f64, c: f64| if turned { [b, a, c] } else { [a, b, c] };
+    let slot = cut(&block(along(-20.0, 0.0, -10.0), along(40.0, 50.0, 30.0)), &block(along(-9.0, -1.0, 0.0), along(18.0, 52.0, 30.0)));
+    let [x, y, z] = along(0.0, 0.0, 10.0);
+    join(&slot, &cylinder(v(x, y, z), if turned { Vec3::X } else { Vec3::Y }, 10.0, 50.0).unwrap())
+}
+
+/// Halfway across the floor the rod touches it, and beside that line all of the floor is stuck.
+#[test]
+fn a_floor_under_a_rod_that_touches_it_is_stuck() {
+    for turned in [false, true] {
+        let body = rod_in_a_channel(turned);
+        let report = check(&body, Z);
+        // The floor, 18 × 50, the rod's underside between the walls, 2 × asin(0.9) × 10 × 50, and
+        // both walls up to where the rod meets them, 10 − √(10² − 9²).
+        near(totals(&report)[3], 900.0 + 1119.77 + 564.11, 1.0);
+    }
+}
+
+/// The halves of a lying rod come free one each way: π × 10 × 30.
+#[test]
+fn a_lying_rod_comes_free_both_ways() {
+    let body = cylinder(v(0.0, 0.0, 0.0), Vec3::Y, 10.0, 30.0).unwrap();
+    let report = check(&body, Z);
+    areas(&report, [942.478, 942.478, 200.0 * PI, 0.0, 0.0, 0.0, 0.0]);
+    // With one flat side the two differ.
+    let flat = cut(&body, &block([-20.0, -5.0, -20.0], [40.0, 40.0, 15.0]));
+    let round = check(&flat, Z);
+    let ([up, down, ..], width) = (totals(&round), 2.0 * 75f64.sqrt());
+    near(up, 942.478, 0.5);
+    // The flat, and the two strips of the rod under its middle: 2 × asin(0.5) × 10 × 30.
+    near(down, width * 30.0 + PI * 100.0, 0.5);
+}
+
+/// Pulled along its length the arm has nothing in the way.
+#[test]
+fn an_arm_is_free_along_its_side() {
+    let report = check(&arm(), [0.0, 1.0, 0.0]);
+    assert_eq!(totals(&report)[3..], [0.0; 4]);
+}
+
+/// A ball over a plate leaves only what its box covers unchecked, however small that is.
+#[test]
+fn a_small_curved_face_leaves_its_shadow_unchecked() {
+    let body = join_apart(&[block([0.0; 3], [100.0, 100.0, 5.0]), sphere(v(50.0, 50.0, 10.0), 1.0).unwrap()]).unwrap().unwrap();
+    let report = check(&body, Z);
+    let behind = faces(&report, |f| f.reason == Some(Reason::BehindUnchecked));
+    // The other solid blocks both ways, so the top and the underside.
+    assert!(!behind.is_empty(), "{report:#?}");
+    for f in behind {
+        near(report.faces[f].unchecked, 4.0, 0.05);
+    }
+}
+
 #[test]
 fn one_solid_shades_another() {
     let body = join(&block([0.0; 3], [20.0, 20.0, 5.0]), &block([5.0, 5.0, 10.0], [10.0, 10.0, 5.0]));

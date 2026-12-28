@@ -111,7 +111,8 @@ pub struct Undercuts {
     /// The faces, or parts of faces, that could not be judged.
     pub unchecked: Vec<UncheckedFace>,
     /// "Free" means free down to this size, in mm. It is 0.004, and more where a tall wall
-    /// leans a little off the pull.
+    /// leans a little off the pull. Beside a sharp inner corner or a round face a wider strip
+    /// of a wall can be missed.
     pub free_tolerance_mm: f64,
     /// The steps the check took.
     pub steps: u64,

@@ -37,13 +37,13 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Find Undercuts", 
          possible_undercuts: [the same], sealed: [faces], unchecked: [{face, area_mm2 (null: not known), reason: curved_face | unreadable | not_covered | \
          behind_unchecked | work_limit}], free_tolerance_mm, steps, limit_reached, complete, clear. \
          Reports what no parting surface can release. A part can be free here and still lock in a mold split at a flat plane. \
-         Free means free down to `free_tolerance_mm`; it is not a proof. \
+         Free means free down to `free_tolerance_mm`; it is not a proof. Beside a sharp inner corner or a round face a wider strip of a wall can be missed. \
          A face counts as running along the pull only within 0.000001 radians, so with a pull slightly off, one side of an upright wall can be an undercut: \
          give `pull` with all its digits. \
          The part is free of undercuts only when `clear` is true. Look at every place in `possible_undercuts`: it may be a real undercut or the method's own error. \
          `approximate` areas come with `error_estimate_mm2`, an estimate and not a bound. \
          It is null when it could not be worked out. \
-         `max_steps` ends a long check early and lists the rest under `unchecked`. Use it from a script, where nobody can press Stop. \
+         `max_steps` ends a long check early and lists the rest under `unchecked`. Use it from a script, where nobody can press Stop. The faces' own areas are read first and are not counted. \
          A cone, ball, ring or free-form face is listed under `unchecked`, and so is what it may block. In the browser, and when the check runs on the window's own \
          thread, a long check ends early and lists the rest there too. \
          When `limit_reached` is true `unchecked` may still be empty, because the limit can also end the work on the errors: read `complete`. \
