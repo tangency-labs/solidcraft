@@ -25188,6 +25188,148 @@ fn a_groove_that_ends_a_hair_past_a_revolved_rods_seam_gives_valid_booleans() {
     }
 }
 
+/// Pressing the sliver of a face between a round wall and a box's side that stands a few
+/// nanometres inside it (tangency-labs/solidcraft#41702). The box's side meets the round wall at the
+/// corner where the wall is steepest, so the corner stands `gap` off the side's own line, and the
+/// tool pressed from the face has a flat wall that leaves the round one there at the angle
+/// `gap / width`, 3e-6 to 5e-5. It touches the round wall again within a hair's breadth of the
+/// corner (never deeper in it than 2e-8 mm), and that second contact was kept as a crossing: no
+/// face could be built of it above the part's rim at 27.5, nor anywhere for the narrower faces.
+/// The tool only touches the part, so the volumes add up, below, at and above the rim. The last
+/// part ends at the corner, so its rim starts there.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own profile, not ops computing geometry
+fn a_sliver_of_a_face_beside_a_round_wall_is_pressed_past_its_rim() {
+    all_fixes();
+    let (r, middle, y0) = (12.8125_f64, 2.8125, 12.5);
+    let x_at = |y: f64| middle - det::sqrt(r * r - (y - y0) * (y - y0));
+    let arc = |from: f64, to: f64| {
+        let turn = |y: f64| PI - det::asin((y - y0) / r);
+        Seg2::Arc {
+            center: Vec2::new(middle, y0),
+            radius: r,
+            start: turn(from),
+            sweep: turn(to) - turn(from),
+        }
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line {
+        a: Vec2::new(a[0], a[1]),
+        b: Vec2::new(b[0], b[1]),
+    };
+    let prism = |segs: Vec<Seg2>, from: f64, to: f64| {
+        let outer = Loop2 { segs };
+        let region = Region2 {
+            outer,
+            holes: vec![],
+        };
+        extrude_planar_regions(&Plane::XY, &[region], from, to).unwrap()
+    };
+    let joined = |part: Body, tool: Body, case: &str| {
+        // (the smallest tool is 1e-4 mm³ on a part of 3e4)
+        let fine = |b: &Body| b.volume(1e-12).unwrap();
+        let want = fine(&part) + fine(&tool);
+        let pressed = boolean(part, tool, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"))
+            .unwrap();
+        let off = fine(&pressed) - want;
+        assert!(off.abs() < 1e-8, "{case}: {off:e}");
+        assert!(pressed.is_manifold_solid().unwrap(), "{case}");
+        let report = pressed.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {}", report.text);
+    };
+    let pressing = |gap: f64, width: f64, from: f64, to: f64| {
+        let (side, end) = (-10.0 + gap, y0 + width);
+        prism(
+            vec![
+                line([side, end], [-10.0, y0]),
+                arc(y0, end),
+                line([x_at(end), end], [side, end]),
+            ],
+            from,
+            to,
+        )
+    };
+    for (gap, width, pulls) in [
+        (7.787838186e-6, 2.5, [1.0, 2.5, 4.0]),
+        (7.787838186e-6, 0.2, [1.0, 2.5, 4.0]),
+        (9e-6, 1.0, [1.0, 2.5, 4.0]),
+    ] {
+        for pull in pulls {
+            let case = format!("gap {gap:e}, {width} wide, pulled {pull}");
+            let round = prism(
+                vec![
+                    line([0.0, 0.0], [45.0, 0.0]),
+                    line([45.0, 0.0], [45.0, 25.0]),
+                    line([45.0, 25.0], [0.0, 25.0]),
+                    arc(25.0, 0.0),
+                ],
+                0.0,
+                27.5,
+            );
+            let step = make_box([-10.0 + gap, -1.0, 12.5], [10.0, y0 + width + 1.0, 12.5]).unwrap();
+            let part = boolean(round, step, BooleanOp::Union).unwrap().unwrap();
+            joined(part, pressing(gap, width, 25.0, 25.0 + pull), &case);
+        }
+    }
+    let half = prism(
+        vec![
+            arc(y0, 25.0),
+            line([0.0, 25.0], [45.0, 25.0]),
+            line([45.0, 25.0], [45.0, y0]),
+            line([45.0, y0], [-10.0, y0]),
+        ],
+        0.0,
+        27.5,
+    );
+    joined(half, pressing(5e-5, 1.0, 20.0, 30.0), "from the rim's end");
+
+    // Pulled to 1 below the rim at 20, exactly to it, and 1 past it. At the rim the second
+    // contact ends on the tool's top edge and on the part's rim at once, and the faces beside
+    // the two read that point a hair apart (tangency-labs/solidcraft#41702).
+    for (r, gap, width) in [(10.0_f64, 7e-6, 2.0), (10.0, 9e-6, 1.0), (15.0, 5e-6, 1.0)] {
+        let (side, base) = (-r + gap, 15.0);
+        let (corner, turn) = (-det::sqrt(r * r - width * width), det::asin(width / r));
+        let bow = |start: f64, sweep: f64| Seg2::Arc {
+            center: Vec2::new(0.0, 0.0),
+            radius: r,
+            start,
+            sweep,
+        };
+        // (which edge comes first, and which way round, moves the last digits)
+        let outlines = [
+            vec![
+                bow(PI, -turn),
+                line([corner, width], [side, width]),
+                line([side, width], [-r, 0.0]),
+            ],
+            vec![
+                line([side, width], [corner, width]),
+                bow(PI - turn, turn),
+                line([-r, 0.0], [side, width]),
+            ],
+        ];
+        for (outline, pull) in outlines
+            .iter()
+            .flat_map(|o| [4.0, 5.0, 6.0].map(|pull| (o, pull)))
+        {
+            let round = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], r, 20.0).unwrap();
+            let step = make_box([side, -3.0, 0.0], [-side, 3.0 + width, base]).unwrap();
+            let part = boolean(round, step, BooleanOp::Union).unwrap().unwrap();
+            let level = Plane {
+                origin: solidcore_record::Vec3::new(0.0, 0.0, base),
+                ..Plane::XY
+            };
+            let profile: Vec<Curve> = outline
+                .iter()
+                .map(|s| Curve::from_seg2(s, &level).unwrap())
+                .collect();
+            let up = [0.0, 0.0, 1.0];
+            let tool = extrude(&profile, up, pull, 0.0, DraftCorner::default(), true).unwrap();
+            joined(part, tool, &format!("r {r}, gap {gap:e}, pulled {pull}"));
+        }
+    }
+}
+
 /// A plate with a pocket whose one wall is curved along `rim` (two cubic pieces, the second ending
 /// at the parameter `end`), and the ramp swept along that rim at the pocket's ceiling. `size` is
 /// the size of the rest of the two bodies: 1.0 makes the plate 9 wide.
