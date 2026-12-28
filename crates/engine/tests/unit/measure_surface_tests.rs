@@ -202,6 +202,51 @@ fn a_flat_face_with_an_elliptic_hole_is_the_plate_less_the_exact_ellipse() {
     assert!((areas[0] - areas[1]).abs() < 1e-9, "both faces read the same: {areas:?}");
 }
 
+/// A flat face bounded by a conic and its chord is its exact area, whatever the conic's weight
+/// (#42687). The conic from (0, 0) to (40, 0) with control (20, 18) and weight w is an affine image
+/// of a circle's arc of half-angle φ, w = cos φ, or of the hyperbola u² − v² = 1 from (w, −s) to
+/// (w, s), w = cosh ψ. Its segment over its control triangle is w (φ − ws) / s³ with s = sin φ, or
+/// w (ws − ψ) / s³ with s = sinh ψ (the segment φ − ws or ws − ψ, the triangle s³/w), and an affine
+/// map keeps that ratio: the face is 360 times it. Even steps of the conic's parameter read 359.287
+/// for 359.845 at w = 100. At w = 0.001 the extrusion cuts the conic into three edges, and a nearly
+/// straight piece of a conic can pass for a circle: the face read 1e-7 off. Cut in half at x = 20,
+/// the conic's middle (it is symmetric), each face is half as big. Only rounding is left: 1e-11 of
+/// the area.
+#[test]
+fn a_flat_face_bounded_by_a_conic_is_its_exact_area_at_any_weight() {
+    for weight in [0.001_f64, 2.0, 30.0, 100.0] {
+        let rho = weight / (1.0 + weight);
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.conic", json!({"start": [0, 0], "end": [40, 0], "apex": [20, 18], "rho": rho}));
+        run(&mut s, "sketch.line", json!({"points": [[40, 0], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Plate"}));
+        // The weight the sketch holds.
+        let w = rho / (1.0 - rho);
+        let share = if w < 1.0 {
+            let sn = (1.0 - w * w).sqrt();
+            w * (w.det_acos() - w * sn) / (sn * sn * sn)
+        } else {
+            let sh = (w * w - 1.0).sqrt();
+            w * (w * sh - w.det_acosh()) / (sh * sh * sh)
+        };
+        let whole = 360.0 * share;
+        for z in [0.0, 10.0] {
+            let face = flat_face_at(&s, z);
+            let r = measure(&mut s, vec![face]);
+            assert!(close(&r["items"][0]["area_mm2"], whole, 1e-11 * whole), "the face at z = {z}, w = {w} is {whole}: {r}");
+        }
+        run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 20, "corner": [20, -5, -5], "operation": "cut"}));
+        for z in [0.0, 10.0] {
+            let face = flat_face_at(&s, z);
+            let r = measure(&mut s, vec![face]);
+            let half = whole / 2.0;
+            assert!(close(&r["items"][0]["area_mm2"], half, 1e-11 * half), "the half face at z = {z}, w = {w} is {half}: {r}");
+        }
+    }
+}
+
 /// The body's own volume is its exact πr²h, not the display mesh's (#9086).
 #[test]
 fn a_cylinders_volume_is_its_exact_value() {
