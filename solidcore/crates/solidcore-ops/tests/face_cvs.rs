@@ -3149,7 +3149,7 @@ fn both_pieces_of_a_panel_cubic_both_ways_end_on_the_line() {
             };
             // the use whose pcurve holds 0.37 one way or the other
             let held = edges.iter().filter(|used| {
-                let Curve2::Spline { points, .. } = &used.pcurve else {
+                let Curve2::Spline { points, .. } = &*used.pcurve else {
                     return false;
                 };
                 (0..2).any(|k| points.iter().all(|p| (p[k] - 0.37).abs() < 1e-15))
