@@ -674,6 +674,64 @@ fn origin_resolver_matches_resolve_origin_without_searching_the_timeline_per_ori
     assert_eq!(after.feature_searches, 0, "{after:?}");
 }
 
+/// #41805: joints to faces whose bodies were given to another component after them. Each face is
+/// found once, however often the joints are solved (a drag, a drive), and found again when a body
+/// changes: it was kept by the bodies of the joint side's own component alone, which these faces
+/// are not on, and stayed where it was.
+#[test]
+fn joints_to_bodies_given_away_find_their_faces_once_and_again_when_a_body_changes() {
+    use crate::joints::{JointOrigin, Snap};
+    const JOINTS: usize = 12;
+    let mut doc = Document::new("joints to bodies given away");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    let names: Vec<String> = (0..JOINTS).map(|k| format!("Post {k}")).collect();
+    for (k, name) in names.iter().enumerate() {
+        block(&mut doc, name, Vec3::new(20.0 * k as f64, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    }
+    block(&mut doc, "Stays", Vec3::new(0.0, 50.0, 0.0), [10.0, 10.0, 10.0]);
+    let posts: Vec<u64> = doc.features.iter().map(|f| f.id).take(JOINTS).collect();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let on_top = |model: &Model, pick: Vec3| {
+        let face = joints::face_name_at(&doc, &model.state(), 0, pick, false).unwrap();
+        JointOrigin::new(0, Snap::FaceCenter { pick, face: Some(face), x: None })
+    };
+    let origins: Vec<_> = (0..JOINTS).map(|k| on_top(&model, Vec3::new(20.0 * k as f64 + 5.0, 5.0, 10.0))).collect();
+    let stays = on_top(&model, Vec3::new(5.0, 55.0, 10.0));
+    let bodies = names.iter().map(|n| crate::BodyName(n.as_str().into())).collect();
+    let transfer = doc.add_feature(FeatureKind::BodyTransfer { bodies, from: 0, to: part, transform: crate::IDENTITY }, None).unwrap();
+    doc.feature_mut(transfer).unwrap().component = part;
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    // The heights of the faces, and how many were looked for on the bodies.
+    let solve = |doc: &Document, model: &Model| {
+        let state = model.state();
+        let before = state.origin_resolutions();
+        let resolver = joints::OriginResolver::new(doc, &state);
+        let tops: Vec<f64> = origins.iter().chain([&stays]).map(|o| resolver.resolve(o).unwrap()[3][2]).collect();
+        (tops, state.origin_resolutions() - before)
+    };
+    let mut tops = vec![10.0; JOINTS + 1];
+    let close = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+    let (found, looked) = solve(&doc, &model);
+    assert!(close(&found, &tops), "{found:?}");
+    assert_eq!(looked, JOINTS + 1);
+    for _ in 0..5 {
+        assert_eq!(solve(&doc, &model), (found.clone(), 0), "the same bodies: nothing is looked for again");
+    }
+    // One post higher: the faces on bodies given away are looked for once more, the one on the
+    // side's own body is not.
+    let FeatureKind::Box { height, .. } = &mut doc.feature_mut(posts[3]).unwrap().kind else { panic!("box") };
+    *height = "14".into();
+    model.evaluate(&doc);
+    tops[3] = 14.0;
+    let (found, looked) = solve(&doc, &model);
+    assert!(close(&found, &tops), "{found:?}");
+    assert_eq!(looked, JOINTS);
+    assert_eq!(solve(&doc, &model), (found, 0));
+}
+
 /// Every solve of a drag resolves its edge origins again: they share the joint faces' one
 /// measurement, as a face origin does, instead of tessellating the whole body each time.
 #[test]
@@ -4105,6 +4163,47 @@ fn slots_on_shared_planes_warn_only_when_they_take_nothing() {
     assert!((volume(&model, "A") - (8000.0 - 4.0 * 150.0)).abs() < 1e-6, "{}", volume(&model, "A"));
 }
 
+/// A slot whose walls lie in the planes of earlier slots, and a stud whose faces lie in the planes
+/// of earlier studs, are known to change the plate without measuring its volume before and after
+/// (#35894): one of the new walls lies where the plate had none.
+#[test]
+fn slots_and_studs_in_line_with_others_are_told_without_measuring() {
+    let brick = |doc: &mut Document, corner: Vec3, height: &str, operation: Operation| {
+        let kind = FeatureKind::Box {
+            corner: point_expr(corner),
+            length: "3".into(),
+            width: "5".into(),
+            height: height.into(),
+            operation,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(kind, Some("Brick")).unwrap()
+    };
+    // The tool from its lower corner, what one takes or adds, and the words of a tool that does
+    // neither: through slots, blind pockets on one floor, and studs of one height.
+    let rows = [(-1.0, "12", Operation::Cut, -150.0), (6.0, "4", Operation::Cut, -60.0), (10.0, "4", Operation::Join, 60.0)];
+    for (z, height, operation, change) in rows {
+        let mut doc = Document::new("in line");
+        block(&mut doc, "A", Vec3::ZERO, [40.0, 20.0, 10.0]);
+        let mut last = 0;
+        for (x, y) in [(5.0, 3.0), (20.0, 3.0), (5.0, 12.0)] {
+            last = brick(&mut doc, Vec3::new(x, y, z), height, operation);
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.result(last).unwrap().error.is_none());
+        // Its walls lie on the x planes of the second and the y planes of the third.
+        let fourth = brick(&mut doc, Vec3::new(20.0, 12.0, z), height, operation);
+        let work = counted(|| model.evaluate(&doc));
+        let result = model.result(fourth).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{operation:?} at {z}: {:?} {:?}", result.error, result.warning);
+        assert_eq!(work.measures, 0, "{operation:?} at {z}: {work:?}");
+        let expected = 8000.0 + 4.0 * change;
+        assert!((volume(&model, "A") - expected).abs() < 1e-6, "{operation:?} at {z}: {}", volume(&model, "A"));
+    }
+}
+
 /// `comps` parts, each with `bodies` boxes, `sketches` sketches and `taps` taps, placed `copies`
 /// times: a design and its state, made without evaluating it.
 fn placed_parts(comps: usize, bodies: usize, sketches: usize, taps: usize, copies: usize) -> (Document, ModelState) {
@@ -5023,6 +5122,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         auto_thread_diameter: false,
         saved_drill_for: None,
         clearance: None,
+        allowance: None,
         thread: modelled.then(|| "M8".into()),
         thread_depth: modelled.then(|| "6".into()),
         hand: crate::thread_forms::ThreadHand::Right,
@@ -5664,6 +5764,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         clearance: None,
+        allowance: None,
         hardware: None,
         from_position: false,
         position_in_component: false,
@@ -5821,6 +5922,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         clearance: None,
+        allowance: None,
         hardware: None,
         from_position: false,
         position_in_component: false,
@@ -12906,6 +13008,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 auto_thread_diameter: false,
                 saved_drill_for: None,
                 clearance: None,
+                allowance: None,
                 thread_depth: None,
                 hand: Default::default(),
                 thread_class: None,
@@ -13863,6 +13966,7 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 leave: [None, None],
                 continuity: [kernel::Continuity::G0; 2],
                 closed: false,
+                keep_circle_starts: false,
                 rails_leaning: false,
                 measured_spacing: true,
                 measured_ends: true,
@@ -15393,6 +15497,7 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
                 leave,
                 continuity: [kernel::Continuity::G0; 2],
                 closed: false,
+                keep_circle_starts: false,
                 rails_leaning: false,
                 measured_spacing: true,
                 measured_ends: true,
@@ -15826,6 +15931,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     auto_thread_diameter: false,
                     saved_drill_for: None,
                     clearance: None,
+                    allowance: None,
                     thread_depth: None,
                     hand: Default::default(),
                     thread_class: None,
@@ -17286,6 +17392,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         living_hinge: None,
         mating: None,
         plane_trim_pieces: None,
+        name_kept_by: None,
         pattern_left_out: None,
         moved: None,
         pattern_body_layout: None,

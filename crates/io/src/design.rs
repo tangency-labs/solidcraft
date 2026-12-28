@@ -391,7 +391,7 @@ pub fn write_design_container_with_thumbnail(
 /// The design as it is, for a report (a crash, a bug report): written even when this build would
 /// not open it again, since that may be the fault being reported. Saving uses the writers above.
 pub fn write_design_container_as_is(doc: &Document) -> Result<Vec<u8>> {
-    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::Design, None)
+    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::AsIs, None)
 }
 
 /// Design file bytes, refused when this build would not open them again (a value a command let
@@ -465,6 +465,7 @@ pub fn write_design_container_with_provenance(
 
 enum ContainerContents<'a> {
     Design,
+    AsIs,
     Recovery(Option<&'a [u8]>),
     Signed(&'a ProvenanceSave<'a>),
 }
@@ -481,6 +482,13 @@ fn write_container(
     contents: ContainerContents<'_>,
     reuse: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    let saved = if matches!(contents, ContainerContents::AsIs) { std::borrow::Cow::Borrowed(doc) } else { doc.with_closed_pattern_seeds()? };
+    // Caches built for the open edit may still show the old copies.
+    let (preview, geometry, thumbnail) = match &saved {
+        std::borrow::Cow::Borrowed(_) => (preview, geometry, thumbnail),
+        std::borrow::Cow::Owned(_) => (None, None, None),
+    };
+    let doc = saved.as_ref();
     doc.render.validate().map_err(invalid)?;
     if doc.plugin_data.keys().filter(|key| solidcraft_doc::plugin_data::valid_key(key)).take(solidcraft_doc::plugin_data::MAX_FILES + 1).count()
         > solidcraft_doc::plugin_data::MAX_FILES
@@ -498,7 +506,7 @@ fn write_container(
     let whole = doc.newer_file.is_some();
     let mut features = Vec::new();
     let mut features_text = Vec::new();
-    for feature in &doc.features {
+    for feature in &solidcraft_doc::in_file(doc).features {
         let replacements = match &feature.kind {
             FeatureKind::Import { step, records, .. } => {
                 // STEP is text and shrinks several times: always compressed, so an import as large
@@ -534,7 +542,7 @@ fn write_container(
         // Extra reference fields are added after serializing existing fields.
         let step_blob = replacements.get("step_blob").cloned();
         let records_blob = replacements.get("records_blob").cloned();
-        let mut value = replace(feature, replacements).map_err(invalid)?;
+        let mut value = replace(feature.as_saved().as_ref(), replacements).map_err(invalid)?;
         for (key, blob) in [("step_blob", step_blob), ("records_blob", records_blob)] {
             if let Some(blob) = blob {
                 value.as_object_mut().ok_or_else(|| invalid("feature metadata"))?.insert(key.into(), blob);
@@ -670,7 +678,7 @@ fn write_container(
     match contents {
         ContainerContents::Recovery(Some(draft)) => writer.part(FORM_DRAFT_ENTRY, draft, true)?,
         ContainerContents::Signed(save) => provenance::write(save, &mut writer, &metadata, &container_bytes, &doc.format, &doc.format_pending)?,
-        ContainerContents::Design | ContainerContents::Recovery(None) => {}
+        ContainerContents::Design | ContainerContents::AsIs | ContainerContents::Recovery(None) => {}
     }
     // The model cache is optional: one that does not fit the container keeps fewer states, or is
     // left out, never a failed save. Encoding it is a save's longest step: not begun once cancelled.
@@ -4697,6 +4705,41 @@ mod tests {
         assert_eq!(states(one.0 + one.1 - 1), None);
     }
 
+    /// A model whose bodies alone are over the design file limit keeps as many states as fit it, found at
+    /// the first try and with nothing packed only to learn its size (#41291). It counted the room for
+    /// the records too, was refused, and went on with half: 144 MB of the 256 allowed.
+    #[test]
+    fn a_model_whose_bodies_pass_the_design_limit_fills_it() {
+        let model = timeline_model();
+        let document = b"{}";
+        let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
+        // What the bodies take of the states room for so many picks.
+        let bodies = |count: usize| {
+            let (thin, _, _) = model.thinned(&pieces, count * BODY + BODY / 2).unwrap();
+            native_cache::encode_model(&thin, document, usize::MAX).unwrap().1.len()
+        };
+        let (all, three, two) = (bodies(40), bodies(32), bodies(24));
+        // The last: a file with about as much room as the limit, as one without other large parts has.
+        for (limit, file_space, states) in [
+            (all, usize::MAX, [true; 4]),
+            (all - 1, usize::MAX, [false, true, true, true]),
+            (three, usize::MAX, [false, true, true, true]),
+            (three - 1, usize::MAX, [false, true, false, true]),
+            (two - 1, usize::MAX, [false, false, false, true]),
+            (all - 1, all, [false, true, true, true]),
+        ] {
+            crate::limits::test_cap::set(Some(limit));
+            native_cache::tries::take();
+            let cache = native_cache::encode_model_with_budget(&model, document, file_space, usize::MAX);
+            let tries = native_cache::tries::take();
+            crate::limits::test_cap::set(None);
+            let (manifest, payload) = cache.unwrap();
+            assert!(payload.len() <= limit && manifest.len() + payload.len() <= file_space, "{} bytes, limit {limit}", payload.len());
+            assert_eq!(kept_states(&serde_json::from_slice::<Value>(&manifest).unwrap()["model"]), states, "limit {limit} of {all}");
+            assert_eq!(tries, (1, 0), "made once, nothing packed to measure it: limit {limit} of {all}");
+        }
+    }
+
     /// A cache that leaves states out keeps its features' times, so a design opened from it and
     /// saved again keeps the same states: the slowest features', which opening would take longest
     /// to evaluate again. With zeros there too, the features taken from the file had no time, the
@@ -5718,6 +5761,52 @@ mod tests {
         let mut plain = doc.clone();
         plain.canvases.clear();
         plain
+    }
+
+    /// A Thicken whose thickness varies (#34045), 1 at x = 0 and 3 at x = 20, in a container: its
+    /// file says what the varying thickness goes with, so one an older build then made 2 thick
+    /// opens 2 everywhere with a warning, and one nothing changed opens as it was with nothing
+    /// said. Compact or fast, and in a newer build's file, whose features are put together otherwise.
+    #[test]
+    fn a_containers_varying_thickness_is_dropped_once_an_older_build_changed_the_one() {
+        use solidcraft_doc::FeatureKind;
+        let mut doc = Document::new("Sheet");
+        let sheet = doc.add_feature(serde_json::from_value(json!({"type": "patch"})).unwrap(), Some("Sheet")).unwrap();
+        doc.feature_mut(sheet).unwrap().body_names = vec!["Sheet".into()];
+        let slab = json!({
+            "type": "thicken", "bodies": ["Sheet"], "thickness": "1", "operation": "new_body",
+            "varying": {"at": [0, 0, 0], "then": [{"at": [20, 0, 0], "size": "3"}]}
+        });
+        doc.add_feature(serde_json::from_value(slab).unwrap(), Some("Slab")).unwrap();
+        for (compression, newer) in [(DesignCompression::Compact, false), (DesignCompression::Fast, false), (DesignCompression::Fast, true)] {
+            let changed = |bytes: &[u8], change: &dyn Fn(&mut Value)| {
+                let mut entries = parts(bytes);
+                let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+                change(&mut metadata);
+                entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+                package(&entries)
+            };
+            let mut saved = write_design_container_with_compression(&doc, compression).unwrap();
+            if newer {
+                let format = solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1);
+                let opened = crate::read_design(&changed(&saved, &|file| file["format"] = json!(format))).unwrap();
+                assert!(opened.newer_file.is_some());
+                saved = write_design_container_with_compression(&opened, compression).unwrap();
+            }
+            let what = format!("{compression:?}, newer: {newer}");
+            let file: Value = serde_json::from_slice(&parts(&saved)["document.json"]).unwrap();
+            let inputs = json!({"units": "mm", "names": [doc.features[1].param_names[1]]});
+            let note = json!({"distance": "1", "settings": {"bodies": [[sheet, 0]]}, "inputs": inputs});
+            assert_eq!(file["features"][1]["distances_saved_with"], note, "{what}");
+            for thickness in ["1", "2"] {
+                let opened = crate::read_design(&changed(&saved, &|file| file["features"][1]["thickness"] = json!(thickness))).unwrap();
+                let FeatureKind::Thicken { thickness: one, varying, .. } = &opened.features[1].kind else { panic!("{what}") };
+                let said = opened.load_warnings.join(" ");
+                let kept = thickness == "1";
+                assert_eq!((one.to_string().as_str(), varying.is_some()), (thickness, kept), "{what}");
+                assert_eq!(said.contains("Slab: changed in an older SolidCraft") && said.contains("(1 mm, 3 mm)"), !kept, "{what}: {said}");
+            }
+        }
     }
 
     /// A newer build's container: its feature this build can't read, that feature's blob, a part
@@ -7759,6 +7848,25 @@ mod tests {
         // A design written before sections could be saved opens with none.
         let old = Document::new("Old");
         assert!(crate::read_design(&crate::write_design(&old).unwrap()).unwrap().saved_sections.is_empty());
+    }
+
+    /// A Remove that opening a design added stays marked through a save, also once the bodies it
+    /// takes away changed after the open: its mark is saved with the bodies it has then (#38071).
+    #[test]
+    fn a_remove_the_open_added_stays_marked_through_saves_with_the_bodies_it_has_then() {
+        let mut doc = Document::new("Kept");
+        let id = doc.add_remove_for_open(vec!["Block".into()], "Remove Block").unwrap();
+        for more in [None, Some("Block (2)")] {
+            if let (Some(name), Some(FeatureKind::Remove { bodies, .. })) = (more, doc.feature_mut(id).map(|f| &mut f.kind)) {
+                bodies.push(name.into());
+            }
+            for bytes in [write_design_container(&doc).unwrap(), crate::write_design(&doc).unwrap()] {
+                let opened = crate::read_design(&bytes).unwrap();
+                assert!(opened.features[0].added_by_open.is_some(), "{more:?}: {:?}", opened.features[0]);
+                assert_eq!(opened, doc);
+            }
+            doc = crate::read_design(&write_design_container(&doc).unwrap()).unwrap();
+        }
     }
 
     #[test]

@@ -69,6 +69,7 @@ use solidcore::sweep::segments::{
     sweep_round_closed_segments, turn_placements,
 };
 use solidcore::sweep::skin_ends::{SkinEnd, SkinStarts};
+use solidcore::sweep::skin_flat_walls::refuse_crossed_sections;
 use solidcore::sweep::skin_round_walls::{arc_round_wall, walls_as_cylinders, RoundWall};
 /// What becomes of a loft whose wall runs through itself, and the words such a loft is refused
 /// with.
@@ -2926,7 +2927,8 @@ fn checked_remade(k: &mut Kernel, made: Out<Brep>) -> solidcore::Result<Out<Brep
 /// common line, loft to a wedge). `None` for any other loft, or where the kernel does not prove
 /// a section closed, a quadrilateral side's fourth corner on the plane of the other three (the
 /// kernel's [`path::point_off_plane_of`] at 1e-9 of its size), every side collapsed, or where
-/// the planar faces do not build or stitch: the skin takes it.
+/// the planar faces do not build or stitch: the skin takes it. A side whose two lines cross
+/// each other is refused as the skin refuses it (solidcraft#41818).
 fn planar_sides(
     k: &mut Kernel,
     counts: &[usize],
@@ -3026,8 +3028,12 @@ fn planar_sides(
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     let region = b.infinite_region();
     let tol = 1e-6;
+    let mut walls: Vec<FaceId> = Vec::new();
     let built = build_faces(&mut b, |b, fenv| -> Out<()> {
-        let mut face = |b: &mut Brep, fenv: &mut FaceBuildEnv<'_, '_>, pts: &[Point3]| -> Out<()> {
+        let mut face = |b: &mut Brep,
+                        fenv: &mut FaceBuildEnv<'_, '_>,
+                        pts: &[Point3]|
+         -> Out<Option<FaceId>> {
             let mut edges = Vec::new();
             for (i, &p) in pts.iter().enumerate() {
                 let q = pts.get(i + 1).or_else(|| pts.first()).copied().unwrap_or(p);
@@ -3038,14 +3044,13 @@ fn planar_sides(
             called(create_planar_face_with_3d_curves(
                 k, b, region, &edges, tol, fenv,
             ))
-            .map(|_| ())
         };
         if cap {
             face(b, fenv, &bottom)?;
             face(b, fenv, &top)?;
         }
         for pts in &sides {
-            face(b, fenv, pts)?;
+            walls.extend(face(b, fenv, pts)?);
         }
         Ok(())
     });
@@ -3056,6 +3061,13 @@ fn planar_sides(
         return Ok(None);
     }
     b.refresh_cached_topology();
+    // a flat side whose two lines cross is two triangles that touch there, one of them inside out
+    let lines: Vec<Option<&KCurve>> = curves.iter().map(Some).collect();
+    for face in walls {
+        if let Err(e) = refuse_crossed_sections(k, &b, face, &lines) {
+            return Ok(Some(Err(leave_refused(&e).unwrap_or_else(|| status(e)))));
+        }
+    }
     finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES }).map(Some)
 }
 

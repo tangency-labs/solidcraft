@@ -173,6 +173,36 @@ pub(crate) fn kernel_shape(connectors: &[LoftConnector], leave: &[Option<LoftEnd
     Ok(kernel::LoftShape { connectors, leave: kernel_leave(leave), ..Default::default() })
 }
 
+/// Keep circle start points on a loft with no connector given: where every section is one whole
+/// sketch circle, a connector through each circle's start (the fraction 0 of its parameter), so
+/// the walls pair the circles start to start and a circle drawn from another angle twists them.
+/// `None` where any section is not one whole circle: its starts are paired as without the choice.
+pub(crate) fn circle_start_connector(sections: &[ShapeSection]) -> Option<LoftConnector> {
+    let points = sections
+        .iter()
+        .map(|sec| {
+            let length: f64 = sec.segs.iter().map(|s| s.length()).sum();
+            let tol = on_section_tolerance(sec.segs);
+            sec.ss.sketch.curves.iter().enumerate().find_map(|(ci, c)| {
+                let solidcraft_sketch::CurveKind::Circle { r, .. } = c.kind else { return None };
+                if c.construction || !((std::f64::consts::TAU * r - length).abs() <= tol) {
+                    return None;
+                }
+                // Three points of it on the section: another circle of its size only crosses it, in
+                // no more than two.
+                let pieces = curve_pieces(sec.ss, ci);
+                let on_section = |at: f64| {
+                    let point = sec.ss.plane.to_world(on_curve(&pieces, at)?);
+                    let (_, distance) = kernel::loft_section_point(&sec.ss.plane, sec.segs, point).ok()??;
+                    Some(distance <= tol)
+                };
+                [0.0, 0.25, 0.5].into_iter().all(|at| on_section(at) == Some(true)).then(|| LoftConnectorPoint { curve: c.id.clone(), at: 0.0 })
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(LoftConnector { points, nearest: false })
+}
+
 /// [`kernel_shape`] for the handles, which show what they can: the connectors that resolve, the
 /// place of each in `connectors`, and why each other one is left out.
 fn kernel_shape_kept(
