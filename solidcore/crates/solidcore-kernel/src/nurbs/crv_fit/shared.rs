@@ -483,7 +483,7 @@ fn kind(c: &Curve) -> Result<Kind> {
 
 /// Adds the source knot nearest the middle of `(a, b)` not yet in the fit (`mult` 0), once;
 /// whether one was. A knot closer than `min_span` to a knot of the fit (or to an end of the
-/// domain `(lo, hi)`) is not a candidate.
+/// domain `(lo, hi)`) is not a candidate. `inner` is in order, each knot once.
 fn add_middle(
     inner: &[(f64, usize)],
     mult: &mut [usize],
@@ -492,22 +492,31 @@ fn add_middle(
     min_span: f64,
 ) -> bool {
     let mid = 0.5 * a + 0.5 * b;
-    // whether `u` keeps `min_span` from the fit's knots and the domain's ends
-    let spaced = |u: f64| {
+    let near = |u: f64, i: usize| inner.get(i).is_some_and(|(v, _)| (u - *v).abs() < min_span);
+    // whether `u`, the knot `i`, keeps `min_span` from the fit's knots and the domain's ends:
+    // the knots are in order, so only those either side that are nearer than that are read
+    let spaced = |i: usize, u: f64| {
         u - lo >= min_span
             && hi - u >= min_span
-            && inner
-                .iter()
-                .zip(mult.iter())
-                .all(|((v, _), m)| *m == 0 || (u - *v).abs() >= min_span)
+            && (0..i)
+                .rev()
+                .take_while(|j| near(u, *j))
+                .all(|j| mult.get(j) == Some(&0))
+            && (i + 1..inner.len())
+                .take_while(|j| near(u, *j))
+                .all(|j| mult.get(j) == Some(&0))
     };
+    // the knots inside `(a, b)` alone: a fit asks this of every span it has
+    let from = inner.partition_point(|(u, _)| *u <= a);
+    let to = inner.partition_point(|(u, _)| *u < b);
     let mut best: Option<(usize, f64)> = None;
-    for (i, ((u, _), m)) in inner.iter().zip(mult.iter()).enumerate() {
-        if *u > a && *u < b && *m == 0 {
-            let d = (*u - mid).abs();
-            if best.is_none_or(|(_, e)| d < e) && (min_span == 0.0 || spaced(*u)) {
-                best = Some((i, d));
-            }
+    for i in from..to {
+        let (Some((u, _)), Some(0)) = (inner.get(i), mult.get(i)) else {
+            continue;
+        };
+        let d = (*u - mid).abs();
+        if best.is_none_or(|(_, e)| d < e) && (min_span == 0.0 || spaced(i, *u)) {
+            best = Some((i, d));
         }
     }
     match best.and_then(|(i, _)| mult.get_mut(i)) {
