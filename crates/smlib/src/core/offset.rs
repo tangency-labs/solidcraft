@@ -209,6 +209,18 @@ pub(crate) fn transform_face(body: &Body, face: usize, translate: [f64; 3], orig
     })
 }
 
+/// The faces that look like a round resting on a sharp edge which a move of `faces` leaves behind
+/// ([`solidcore_ops::offset::rounds_left_on_edges`]), in the body's own order; `motion` is a
+/// transform's translation, origin, axis and angle, none for a move along the normals.
+pub(crate) fn rounds_left_on_edges(body: &Body, faces: &[usize], motion: Option<([f64; 3], [f64; 3], [f64; 3], f64)>) -> Result<Vec<usize>> {
+    const CALL: &str = "smlib_rounds_left_on_edges";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || {
+        let motion = motion.map(|(translate, origin, axis, angle)| solidcore_ops::offset::Motion { translate, origin, axis, angle });
+        solidcore_ops::offset::rounds_left_on_edges(body, &body.own_order(), faces, motion)
+    })
+}
+
 /// `smlib_thicken`: a sheet thickened by `thickness` along its normals, or (symmetric) moved back
 /// by half first; a closed solid is [`Error::Argument`].
 pub(crate) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {

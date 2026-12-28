@@ -2029,7 +2029,9 @@ pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
 /// as a sweep, only when its thread runs along a world axis and its groove starts in a world plane
 /// (#14683). Any other swept face is moved as a spline fitted to its offset, and so fewer faces are
 /// sweeps: `warning` then says so, once.
-fn offset_faces_noting(body: &Body, faces: &[Vec3], d: f64, warning: &mut Option<String>) -> Result<Body> {
+fn offset_faces_noting(mb: &ModelBody, faces: &[Vec3], d: f64, warning: &mut Option<String>) -> Result<Body> {
+    let body = &mb.body;
+    refuse_round_left_on_edge(mb, faces, None)?;
     let moved = kernel::offset_faces(body, faces, d)?;
     if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(body) && !warning.as_deref().is_some_and(|w| w.contains(APPROXIMATE_FLANK)) {
         append_warning(
@@ -2041,6 +2043,28 @@ fn offset_faces_noting(body: &Body, faces: &[Vec3], d: f64, warning: &mut Option
     }
     Ok(moved)
 }
+
+/// Refuses a move of the faces at `faces` that a fillet's round, resting on a sharp edge, would not
+/// follow (#42589): it was left as it was, cut or carried, with nothing said. The kernel finds the
+/// faces that lie so by their shape, and a face's name says that a fillet made it: an arc that was
+/// drawn stays where it was drawn, and a face with no such name (in an imported file) is let be.
+/// `motion` is Transform Face's translation, origin, axis and angle.
+fn refuse_round_left_on_edge(mb: &ModelBody, faces: &[Vec3], motion: Option<(Vec3, Vec3, Vec3, f64)>) -> Result<()> {
+    // (a question that fails refuses nothing: the move itself says what is wrong)
+    let left = kernel::rounds_left_on_edges(&mb.body, faces, motion).unwrap_or_default();
+    if left.is_empty() {
+        return Ok(());
+    }
+    let names = crate::naming::face_names(mb);
+    if left.iter().any(|f| names.get(*f).is_some_and(|name| crate::naming::blend_sides(name).is_some())) {
+        return Err(DocError::Invalid(ROUND_LEFT_ON_EDGE.into()));
+    }
+    Ok(())
+}
+
+/// Why such a move is refused, and what to do instead.
+const ROUND_LEFT_ON_EDGE: &str =
+    "the fillet beside this face rests on an edge, so it cannot follow the face: move the face first, then make the fillet";
 
 /// The start of [`offset_faces_noting`]'s warning.
 const APPROXIMATE_FLANK: &str = "a swept face, such as a thread's flank, was moved approximately, as a spline fitted to its offset";
@@ -33391,6 +33415,7 @@ impl FaceMotion {
     }
 
     fn apply(self, owner: &mut ModelBody) -> Result<()> {
+        refuse_round_left_on_edge(owner, &[self.at], Some((self.translate, self.origin, self.axis, self.angle)))?;
         let result = kernel::transform_face(&owner.body, self.at, self.translate, self.origin, self.axis, self.angle)?;
         if !result.same_shape(&owner.body) {
             *owner = owner.remade(Traced::step(result, &[&owner.traced()]));
@@ -36206,7 +36231,7 @@ fn replay_planned(
                     continue;
                 }
                 let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-                let nb = mb.traced().then(offset_faces_noting(&mb.body, &moved, d, warning)?);
+                let nb = mb.traced().then(offset_faces_noting(&mb, &moved, d, warning)?);
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(nb);
                 }
@@ -42723,7 +42748,7 @@ fn eval_feature_kind(
                 return Ok(());
             }
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let moved = offset_faces_noting(&mb.body, &crate::plain(faces), d, warning)?;
+            let moved = offset_faces_noting(&mb, &crate::plain(faces), d, warning)?;
             let nb = Traced::step(moved, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(nb);
