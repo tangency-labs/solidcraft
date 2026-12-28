@@ -608,6 +608,16 @@ case `booleans/3665-join-extrude-column-on-floor-and-curved-walls`: the seam of 
 wall lies on the line where a column standing in the channel is tangent to the wall, and the
 column's top circle touches the seam in one point, where the piece ends).
 
+Two edges that coincide, one of each body, are one proto edge. The crossing of the one's face with
+the face beside the other runs there too, off the one by up to its tolerance. Where the gaps come
+near the tolerance (a tool swept along a pocket's curved rim) a stretch of that crossing leaves the
+tolerance of one edge, or of both, and becomes a proto edge in a face, with an end on the edges at
+each side. Most booleans build with it. One that fails is done again without it
+(`ContactReadings::without_lines_beside`, `session::settling_splits`): it is taken out before the
+imprint (`drop_curves_beside_coincident_edges`, `proto_topology/p3.rs`) where no other curve
+reaches it and its whole length is proved within the two edges' tolerances, taken twice, of the
+edge they share (`curve_runs_along_strictly`, no samples).
+
 **A curve end on the face's boundary.** An interval of a curve inside a face used to take an end
 the boundary intersections left unclassified for a point inside the face
 (`ClassifyFaceInterval`). Such an end is now classified by the face's trims first
@@ -1557,6 +1567,21 @@ What the port does today:
   range is dropped before point contacts move to the curve ends (`move_contacts_to_curve_ends`),
   which leaves a point whose stretch to the end crosses a range where it is: the flank's points
   on the far side of the range then move to the touch.
+- **A patch tangent at its corner.** Where a round over a slab's end runs over a
+  curvature-continuous round of its side, the patch where they meet touches the plane of the
+  slab's top at one vertex X and leaves it slowly: the side's round as the cube of the distance.
+  The patch is a fit, and one that rises 3e-10 over the plane beside X makes the surface
+  intersection trace a curve from X to a point 0.011 along the patch's edge, which cuts off a
+  sliver 7.5e-5 wide. A block standing on the slab past both rounds was refused in the union, and
+  a cut kept the sliver as a face. `drop_strip_crossings`
+  (`topology_intersector/curved_strip.rs`) drops such a curve where the region it cuts off at X
+  is proved within the tolerance of the other face on enclosures of the patch, a face at X is
+  coincident with that face (so X stays imprinted), that face passes through X within
+  rounding, and nothing else ends on the edge's piece between. A face δ below X, δ within
+  the tolerance, is not such a case: the curve on the patch is then part of the crossing,
+  the curves on the faces beside the patch end on it about √(2rδ) from X, and dropping it
+  got the union refused. Open: where the curve lies within the tolerance of the edge itself it
+  is classified on the edge, not inside the patch, and the edge is still split at its end.
 - **A line a hair inside a circle.** A line in a circle's plane, δ inside the circle, crosses
   it at two points `2√(2rδ)` apart and stays within δ of it between them, as two circles do.
   `line_coplanar_circle_intersect_distinct` (`geom/geom_utility/p1.rs`) takes an overlap below
