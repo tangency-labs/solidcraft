@@ -961,6 +961,51 @@ pub fn mutual_trim_noted(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep,
     }
 }
 
+/// `part`, what an earlier cut left of the surface `sheet` (or `sheet` itself), cut by `tool` as
+/// [`mutual_trim_noted`] cuts it: one step of a trim of several surfaces
+/// (`solidcraft_kernel_solidcore::mutual_trim_part`). A part the tool passes by stays as it is where
+/// `sheet` reaches the tool; where it does not, the two are trimmed as two surfaces, and the first
+/// `bool` says so. The others say of `part` and of `tool` whether a side was left as it was. The
+/// result's history is over `[part]`. A held kernel trims `part` and `tool` as two surfaces.
+///
+/// # Errors
+/// As [`mutual_trim`].
+pub fn mutual_trim_part(
+    part: &Body,
+    sheet: &Body,
+    tool: &Body,
+    keep: TrimKeep,
+    keep_tool: TrimKeep,
+    extend: bool,
+) -> Result<(Body, bool, [bool; 2])> {
+    if let Some(made) = held_mutual_trim(part, tool, keep, keep_tool, extend) {
+        return made.map(|(cut, _)| (cut, true, [false; 2]));
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || {
+            solidcraft_kernel_solidcore::mutual_trim_part(part, sheet, tool, keep, keep_tool, extend)
+        }),
+    }
+}
+
+/// The surfaces `a` and `b`, the one that stops short of the other extended to meet it and neither
+/// cut (`solidcraft_kernel_solidcore::extended_to_meet`): `None` for one that needs no extending, or
+/// can't be extended. Also says of each whether a side was left as it was. The histories are over
+/// `[a]` and `[b]`.
+///
+/// # Errors
+/// The kernel's, where it can't tell how the surfaces meet.
+pub fn extended_to_meet(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep) -> Result<([Option<Body>; 2], [bool; 2])> {
+    crate::result_versions::mark(OpKind::Split);
+    // Another kernel asked for splits extends and cuts in one step ([`held_mutual_trim`]).
+    if solidcraft_kernel_api::asked::active_for(OpKind::Split.name()).is_some() {
+        return Ok(([None, None], [false; 2]));
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::extended_to_meet(a, b, keep_a, keep_b)),
+    }
+}
+
 /// [`mutual_trim`] made by the kernel the route asks for splits, when it holds both surfaces or
 /// imports the other, each result adopted over its own surface; `None` when no kernel is asked,
 /// or it does not take it (solidcore trims them then).

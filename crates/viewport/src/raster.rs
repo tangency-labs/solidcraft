@@ -190,11 +190,11 @@ fn render_over<const DRAW: bool>(
     let mut cap_depth = if scene.clip.is_empty() { Vec::new() } else { vec![f32::INFINITY; samples] };
     // As the viewport's stencil does: per pixel, how many bodies the point where its view ray
     // comes into what the section keeps is inside (back faces past it count up, front faces
-    // down), and the nearest hidden back face past it, which shows the cap where no kept one
-    // does (its body reaches past another plane first): its depth, colour, plane and the cap's
-    // depth. A see-through body's kept back faces are kept there too: its cap shows only where
-    // the count says the cut lies inside a body, as the viewport's `Cut::fill` reads its
-    // stencil, since no front face of its own is drawn over a back face it sees through.
+    // down), and the nearest back face past it, kept or not: its depth, colour, plane and the
+    // cap's depth. Where the count says the cut lies inside a body, that face's cap covers all
+    // that was drawn there, as the viewport's `Cut::fill` reads its stencil: another body's face
+    // may lie nearer than that back face (a body inside or overlapping the cut one), and a
+    // see-through body has no front face drawn over it at all.
     let mut count = if scene.clip.is_empty() { Vec::new() } else { vec![0i32; samples] };
     let mut hole: Vec<Option<(f32, [f64; 3], usize, f32, ([f64; 3], bool))>> = if scene.clip.is_empty() { Vec::new() } else { vec![None; samples] };
     // The screen depth slope (per canvas pixel) of the surface each pixel shows, for the lines'
@@ -316,7 +316,7 @@ fn render_over<const DRAW: bool>(
                             if let Some(n) = count.get_mut(i) {
                                 *n += if inside { 1 } else { -1 };
                             }
-                            if let Some(h) = hole.get_mut(i).filter(|h| (hid || sm.glass()) && inside && h.is_none_or(|(d, ..)| z < d)) {
+                            if let Some(h) = hole.get_mut(i).filter(|h| inside && h.is_none_or(|(d, ..)| z < d)) {
                                 let cz = cut_at(at).and_then(|(cz, _)| cz).map_or(z, |cz| cz.min(z));
                                 *h = Some((z, base, span.by.unwrap_or(0), cz, (tint, turned)));
                                 if !DRAW && let Some(tile) = coverage.as_deref_mut() {
@@ -391,11 +391,10 @@ fn render_over<const DRAW: bool>(
             }
         }
         if pass == Pass::Solid {
-            // The caps no kept back face shows, and see-through bodies' caps, where the cut lies
-            // inside a body and nothing kept is nearer.
+            // The cap wherever the cut lies inside a body: it hides all the section keeps there.
             for (i, h) in hole.iter().enumerate() {
                 let (Some((z, base, k, cz, part)), Some(n)) = (h, count.get(i)) else { continue };
-                if *n == 0 || c.depth.get(i).is_none_or(|d| *d <= *z) {
+                if *n <= 0 {
                     continue;
                 }
                 if DRAW {
@@ -1133,6 +1132,23 @@ mod tests {
         let visibility = mesh_visibility(&scene, &cam, 96, 96).unwrap();
         assert!(visibility[0].pixels > 0);
         assert_eq!(visibility[1], MeshVisibility::default());
+    }
+
+    /// A body inside the cut one, or overlapping it, lies behind the cut face: its faces showed
+    /// through, being nearer than the cut body's far wall.
+    #[test]
+    fn a_section_cap_hides_a_body_inside_the_cut_one() {
+        let mut cam = Camera { distance: 100.0, ..Default::default() };
+        cam.set_view(StandardView::Top);
+        let mut scene = cut_block(vec![(Vec3::Z, 10.0)]);
+        // Plain caps are the body's own colour exactly; a lit face is not.
+        scene.plain_cap = true;
+        let inner = block(Vec3::new(-5.0, -5.0, 4.0), Vec3::new(5.0, 5.0, 8.0));
+        scene.meshes.push(SceneMesh::solid(Arc::new(inner), Rgb(220, 40, 40)));
+        let c = render(&scene, &cam, 96, 96);
+        // The nearest far wall seen through the cut colours it, as in the viewport.
+        assert_eq!(pixel_at(&c, &cam, Vec3::new(0.0, 0.0, 10.0)), [220, 40, 40], "over the inner body");
+        assert_eq!(pixel_at(&c, &cam, Vec3::new(12.0, 12.0, 10.0)), [150, 160, 175], "beside it");
     }
 
     /// The pixel of `c` (`w` wide, rendered by `cam` for a scene of radius 40) showing `p`.
