@@ -285,6 +285,9 @@ pub struct OffsetExecutive {
     /// edge on the kept edge of two faces that meet nearly tangentially
     /// ([`Self::set_exact_blunt_ends`]).
     exact_blunt_ends: bool,
+    /// Not upstream (solidcraft#38616): whether a local operation's body has a free edge
+    /// ([`Self::set_moves_open_sheet`]).
+    moves_open_sheet: bool,
     /// Whether an edge was ended so.
     blunt_end_made: bool,
     /// (not upstream, solidcraft#23150) Whether a local operation joins the faces parted at a
@@ -624,6 +627,7 @@ impl OffsetExecutive {
             thread_reach: None,
             rounded_thread_seam_joined: false,
             exact_blunt_ends: false,
+            moves_open_sheet: false,
             blunt_end_made: false,
             join_parted_corners: false,
             parted_corner_found: false,
@@ -1392,6 +1396,17 @@ impl OffsetExecutive {
     ) {
         self.thread_reach = Some(reach);
         self.rounded_thread_seam_joined = rounded_seam_joined;
+    }
+
+    /// Not upstream (solidcraft#38616): the body of this local operation has a free edge, so the open
+    /// edges it continues end on their own turn. A closed body's end as they always did.
+    pub(crate) fn set_moves_open_sheet(&mut self) {
+        self.moves_open_sheet = true;
+    }
+
+    /// Whether [`Self::set_moves_open_sheet`] was called.
+    pub(super) fn moves_open_sheet(&self) -> bool {
+        self.moves_open_sheet
     }
 
     /// Not upstream (tangency-labs/solidcraft#36673): a local operation's moved edges end on the

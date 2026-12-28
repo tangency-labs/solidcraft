@@ -79,11 +79,12 @@
 //!   Solidcore-native, no fork commit.
 //! - **An open edge's cuts, on its own turn.** Where a neighbour's surface cuts a continued circle,
 //!   it does so on every turn, at one point but for rounding. `extend_trim_edges` knows where the edge
-//!   itself runs, and each end takes the passage nearest its own end along the curve
-//!   (`on_own_turn`); the free edge of a local operation takes the nearest of all its cuts so.
+//!   itself runs, and in a local operation on an open sheet each end takes the passage nearest its own
+//!   end along the curve (`on_own_turn`), a free edge the nearest of all its cuts so.
 //!   Upstream takes whichever is a rounding nearer the base vertex, and the two ends could be on
 //!   different turns: the free arc of a flat face beside a deleted round came back as the rest of its
-//!   circle (solidcraft#38616). Solidcore-native, no fork commit.
+//!   circle (solidcraft#38616). A closed body, a shell and a thickening end their edges as before.
+//!   Solidcore-native, no fork commit.
 //! - **An edge between coplanar planes, at its vertex's image.** `trim_extended_edge` takes
 //!   the vertex's image as an end candidate, as for a lamina edge, for an edge between two
 //!   planar faces on one plane whose tangent neighbours at the vertex run between the same
@@ -969,6 +970,11 @@ pub trait OffsetExecutive<O> {
     /// Whether a local operation replaces this original face's support.
     fn moves_face_surface(&self, face: O) -> bool {
         let _ = face;
+        false
+    }
+    /// Not upstream (solidcraft#38616): whether a local operation runs on a body with a free edge, whose
+    /// open edges end on their own turn; `false` unless the adapter says so.
+    fn moves_open_sheet(&self) -> bool {
         false
     }
     /// Whether the executive has certified an exact thread move.
@@ -2220,7 +2226,8 @@ fn way_along(k: &Kernel, curve: &Curve, from: f64, to: f64) -> Result<f64> {
 /// Not upstream (solidcraft#38616): where `curve` passes its point at `t`, a candidate for the end of
 /// an open edge that it continues, on the edge's own turn: of every parameter where it passes the point,
 /// within `same_tol`, the one nearest `own_end` along the curve. The edge itself runs over `own` and ends
-/// at `own_end`. The point stays as it is; only the turn changes.
+/// at `own_end`. The point stays as it is; only the turn changes, and a `t` already on the edge's own
+/// turn comes back as given, to the last digit: the solve's own rounding is no other turn.
 ///
 /// A neighbour's surface cuts a continued circle once on every turn ([`passages_on_one_turn`] says why
 /// it has several), at one point but for rounding. The solver gives all of those cuts, some or one of
@@ -2292,9 +2299,6 @@ fn on_own_turn(
                 }
             }
         }
-        if let &[only] = found.as_slice() {
-            return Ok(only);
-        }
         let mut nearest: Option<(f64, f64)> = None;
         for at in found {
             let way = way_along(k, curve, own_end, at)?;
@@ -2303,7 +2307,9 @@ fn on_own_turn(
             }
         }
         if let Some((_, at)) = nearest {
-            return Ok(at);
+            // (the candidate itself, found again: no turn lies between the two)
+            let itself = way_along(k, curve, at, t)? <= 2.0 * same_tol;
+            return Ok(if itself { t } else { at });
         }
         from = to;
     }
@@ -8006,12 +8012,14 @@ impl OffsetGeometryCreation {
                 }
             }
 
-            // Not upstream (solidcraft#38616): an open edge's end stays on the edge's own turn of
-            // a curve that comes round ([`on_own_turn`]). The curve runs the way the edge does, so
-            // the edge use starts at the span's upper end where it runs against its edge. (A range
-            // of values is a piece of curve, not a point.)
+            // Not upstream (solidcraft#38616): in a local operation on an open sheet an open edge's end
+            // stays on the edge's own turn of a curve that comes round ([`on_own_turn`]). The curve
+            // runs the way the edge does, so the edge use starts at the span's upper end where it runs
+            // against its edge. (A range of values is a piece of curve, not a point.) Only there:
+            // applied to every offset, it refused the shell of a block whose variable round narrows to
+            // near the wall's thickness.
             let own_end = match own_span {
-                Some(own) if !brep.edge_is_closed(base_edge)? => {
+                Some(own) if executive.moves_open_sheet() && !brep.edge_is_closed(base_edge)? => {
                     let along = brep.edgeuse_orientation(base_edgeuse)? != OrientType::Opposite;
                     Some(if (i == 0) == along {
                         own.min()
@@ -8042,7 +8050,7 @@ impl OffsetGeometryCreation {
             // turn away. Of the two cuts a plane makes on one turn the own one is nearest too: as
             // the plane moves they part, or run towards each other, by the same angle each. (Any
             // other edge keeps the distance: two faces say where it ends, or its vertex moves too.)
-            let from_own_end = own_end.filter(|_| lamina && executive.is_local_operation());
+            let from_own_end = own_end.filter(|_| lamina);
             let moved = |t: f64, point: Point3| -> Result<f64> {
                 match from_own_end {
                     Some(own_end) => way_along(k, curve_of(brep, curve_3d)?, own_end, t),
@@ -14221,6 +14229,13 @@ mod tests {
                 }
                 passages
             };
+            // an end far inside the edge, on its own turn already, comes back to the last digit (a
+            // turn on, the point of a longer arc would be nearer)
+            if turn < 180.0 {
+                let inside = own.max() - 0.9 * own.length();
+                let same = on_own_turn(&k, &curve, inside, &own, own.max(), 1e-5).unwrap();
+                assert!(same == inside, "{turn}: {same}, not {inside}");
+            }
             for (first, last) in [(-20.0, 20.0), (-20.0, -20.0), (20.0, 20.0), (20.0, -20.0)] {
                 let left = turn + last - first;
                 if left >= 360.0 {

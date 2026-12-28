@@ -1,1 +1,0 @@
-blend: an open edge that a neighbouring face cuts keeps its own arc of the circle it runs on, where a rounding could give it the rest of it (#38616)

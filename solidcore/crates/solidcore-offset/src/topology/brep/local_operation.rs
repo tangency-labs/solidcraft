@@ -2491,6 +2491,9 @@ fn local_operation_on(
         meets = points;
     }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
+    if has_a_free_edge(b)? {
+        executive.set_moves_open_sheet();
+    }
     executive.find_carries_round(k, b)?;
     if read_tori {
         executive.read_tori();
@@ -5362,6 +5365,20 @@ fn same_axis(p: &Axis2Placement, q: &Axis2Placement) -> bool {
         )
     };
     same().unwrap_or(false)
+}
+
+/// Whether an edge of `b` bounds one face alone: `b` is an open sheet, no solid (solidcraft#38616).
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn has_a_free_edge(b: &Brep) -> Result<bool> {
+    for e in bp1::edges(b, None)? {
+        if crate::topology::edgeuse::p1::edge_is_lamina(b, e)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether every edge of `face` is lamina (`SmEdge::IsLamina`): the face is a lone
