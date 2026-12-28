@@ -1099,7 +1099,8 @@ fn c1_collect_points(
                 };
                 *count += 1;
                 let uv = st.store.get(cx.fillets, r)?.uv_pos(srf);
-                let named = rail_end_named_by_trim_end(cx.k, base, uv, near)?;
+                let rolled = side_rolled_off(ops, usize::from(srf == SrfIndex::Second));
+                let named = rail_end_named_by_trim_end(cx.k, base, uv, near, rolled)?;
                 if named != uv {
                     renamed.push((r, srf, named));
                 }
@@ -1155,16 +1156,25 @@ fn c1_collect_points(
 /// cylinder's rim: the feet at 0 and 2 pi r named 2 pi r and 0); both are then across, and
 /// [`c1_collect_points`] keeps both names. On a surface that does not close, `uv` itself.
 ///
+/// Where the side `rolled` onto another face ([`side_rolled_off`]), `base` is that face's surface
+/// and `near` is in the parameters of the edge use's own: a whole turn of `base` nearer to it says
+/// nothing, so only `base`'s own period counts there ([`super::p1::period_name_nearest`]).
+///
 /// # Errors
 ///
-/// Those of [`super::p1::turn_name_nearest`].
+/// Those of [`super::p1::turn_name_nearest`] and [`super::p1::period_name_nearest`].
 fn rail_end_named_by_trim_end(
     k: &Kernel,
     base: &Surface,
     uv: Point2,
     near: Point2,
+    rolled: bool,
 ) -> Result<Point2> {
-    let named = super::p1::turn_name_nearest(k, base, uv, near)?;
+    let named = if rolled {
+        super::p1::period_name_nearest(k, base, uv, near)?
+    } else {
+        super::p1::turn_name_nearest(k, base, uv, near)?
+    };
     Ok(if named.distance(near) < uv.distance(near) {
         named
     } else {
