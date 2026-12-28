@@ -739,8 +739,9 @@ pub(crate) const MAX_VERTEX_EDGES: usize = 16;
 
 /// Where the edges named `names` meet: the end every one of them has, nearest `at` (two edges
 /// between the same two vertices share both). An edge that is in pieces now, as when a face beside
-/// it was split, counts with the ends of every piece. `None` when an edge is gone or they share no
-/// end.
+/// it was split, counts with the ends of every piece; a face told apart only by its number, as an
+/// extrude's two caps can be (`F3:top#1`), doesn't count as the other one (#42922). `None` when an
+/// edge is gone or they share no end.
 fn named_vertex(st: &ModelState, at: Vec3, names: &[String]) -> Option<Vec3> {
     if names.len() < 2 || names.len() > MAX_VERTEX_EDGES {
         return None;
@@ -763,7 +764,7 @@ fn named_vertex(st: &ModelState, at: Vec3, names: &[String]) -> Option<Vec3> {
             })
             .collect()
     };
-    if let Some(v) = ends_between(crate::name_lookup::edges_between).and_then(nearest) {
+    if let Some(v) = ends_between(|b, name| crate::name_lookup::edges_between(b, name, true)).and_then(nearest) {
         return Some(v);
     }
     // A face of the reference merged into another body's face, as when a join makes one face of
@@ -788,7 +789,7 @@ fn named_vertex_of<'a>(bodies: impl Iterator<Item = &'a ModelBody> + Clone, at: 
             // edge of any body through that corner, such as another body's edge running past
             // it, so a vertex took that edge's end (#8650).
             bodies.clone().find_map(|b| {
-                let hit = crate::name_lookup::locate_edge(b, n, at).ok()?;
+                let hit = corner_edge(b, n, at)?;
                 let [v0, v1] = b.body.topology().edge_vertices(hit.edge)?;
                 let p0 = b.body.vertex_point(v0 as usize)?;
                 let p1 = b.body.vertex_point(v1 as usize)?;
@@ -862,7 +863,13 @@ fn redrawn_corner(ctx: &Ctx, names: &[String], at: Vec3) -> Option<(Vec3, bool)>
 
 /// The edge of a vertex reference that no body has any more.
 fn lost_edge<'a>(st: &ModelState, at: Vec3, names: &'a [String]) -> Option<&'a String> {
-    names.iter().find(|n| bodies(st).all(|b| crate::name_lookup::locate_edge(b, n, at).is_err()))
+    names.iter().find(|n| bodies(st).all(|b| corner_edge(b, n, at).is_none()))
+}
+
+/// The edge named `name` of a vertex reference, never the same edge of a face with another number,
+/// such as an extrude's other cap (#42922): its ends are other corners.
+fn corner_edge(b: &ModelBody, name: &str, at: Vec3) -> Option<crate::name_lookup::EdgeHit> {
+    crate::name_lookup::locate_edge(b, name, at).ok().filter(|hit| !crate::name_lookup::beside_another_number(b, hit.edge, name))
 }
 
 /// What a step says when a corner it picked was taken for one whose sketch sides were drawn

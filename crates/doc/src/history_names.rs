@@ -1633,9 +1633,10 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     matches_as(names, index, name, wanted, false)
 }
 
-/// [`matches_read`] for a colour: a numbered piece (`#2`) is that piece alone, and never one of its
-/// siblings (#34786). A feature's pick has its saved point to choose among the pieces its name can
-/// mean; a colour is drawn on every one of them.
+/// [`matches_read`] for a colour or a corner: a numbered piece (`#2`) is that piece alone, and never
+/// one of its siblings (#34786, #42922). A feature's pick has its saved point to choose among the
+/// pieces its name can mean; a colour is drawn on every one of them, and a corner found on a sibling
+/// is another corner.
 pub(crate) fn matches_look(names: &Names, index: usize, name: &str, wanted: Option<&crate::persistent_name::FaceName>) -> Option<Match> {
     matches_as(names, index, name, wanted, true)
 }
@@ -1648,6 +1649,20 @@ fn another_number(name: &str, stem: &str, around: &[&str], current: &str, stands
     around.is_empty()
         || tie_number_str(name).zip(tie_number_str(current)).is_some_and(|(want, has)| want != has)
             && piece_parts(current).is_some_and(|(s, a)| stands_for(s, stem) && a == around)
+}
+
+/// Whether face `index` is told apart from the face `name` by its number alone (`F3:top#2` for
+/// `F3:top#1`), and isn't that face under another name or merged with it.
+pub(crate) fn is_another_number(names: &Names, index: usize, name: &str) -> bool {
+    use crate::piece_names::{piece_parts, tie_number_str};
+    let Some(face) = names.faces.get(index) else { return false };
+    let (face, name_now) = (crate::persistent_name::written_now(face), crate::persistent_name::written_now(name));
+    let ((face, here), (wanted, at)) = (instance_suffix(&face), instance_suffix(&name_now));
+    here == at
+        && tie_number_str(face).zip(tie_number_str(wanted)).is_some_and(|(has, want)| has != want)
+        && piece_parts(face) == piece_parts(wanted)
+        && !matches_look(names, index, name, None).is_some_and(|m| matches!(m, Match::Exact | Match::Piece))
+        && !merged_from(names, index, name)
 }
 
 fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::persistent_name::FaceName>, own_number: bool) -> Option<Match> {
