@@ -420,6 +420,9 @@ pub struct PathScope {
     /// a folder on that share in both ([`PathScope::intersect`]). They open the share (#28204), which
     /// a folder that joined with a design never does.
     share_roots: Vec<std::path::PathBuf>,
+    /// Folders of `roots` that the program itself chose (its recovery and scratch folders,
+    /// [`PathScope::of_agent`]). Nobody was asked about them, so they open no network share.
+    own_roots: Vec<std::path::PathBuf>,
     /// Folders named on purpose that could not be resolved (#16662), kept to explain a refusal.
     rejected: Vec<RejectedRoot>,
     /// Whether hidden files and folders inside `roots` are out of reach too, as they always are
@@ -467,7 +470,21 @@ fn canonical(dir: &std::path::Path) -> Option<std::path::PathBuf> {
 /// `std::fs::canonicalize`, with one spelling for a network share: Windows keeps the server and
 /// the share as they were typed, whatever their case, and compares them exactly.
 fn one_spelling(path: &std::path::Path) -> Result<std::path::PathBuf> {
-    std::fs::canonicalize(path).map(one_share_spelling)
+    std::fs::canonicalize(path).map(system_spelling)
+}
+
+/// [`one_share_spelling`] on Windows. Elsewhere `/\nas/cad` is a folder like any other, and its
+/// name is left alone.
+fn system_spelling(p: std::path::PathBuf) -> std::path::PathBuf {
+    if cfg!(windows) { one_share_spelling(p) } else { p }
+}
+
+/// Whether the folder `given`, resolved before (Windows then writes it with `\\?\`), has become
+/// another one, `now`, with a network share on either side. On local drives a folder that was moved
+/// is followed, as ever, and so is a mapped drive given by its letter.
+fn leads_elsewhere(given: &std::path::Path, now: &std::path::Path) -> bool {
+    let on_share = |p: &std::path::Path| p.to_str().and_then(share_of).is_some();
+    given.to_str().is_some_and(|g| g.starts_with(r"\\?\")) && (on_share(given) || on_share(now)) && one_share_spelling(given.to_path_buf()) != now
 }
 
 /// The name of a server or a share with its letters' case taken off, as Windows compares such names:
@@ -688,10 +705,11 @@ impl PathScope {
             .capacity()
             .checked_add(self.design_roots.capacity())
             .and_then(|n| n.checked_add(self.share_roots.capacity()))
+            .and_then(|n| n.checked_add(self.own_roots.capacity()))
             .and_then(|n| n.checked_add(self.read_only.capacity()))
             .ok_or_else(fail)?;
         let mut bytes = slots.checked_mul(std::mem::size_of::<std::path::PathBuf>()).ok_or_else(fail)?;
-        for path in self.roots.iter().chain(&self.design_roots).chain(&self.share_roots).chain(&self.read_only) {
+        for path in self.roots.iter().chain(&self.design_roots).chain(&self.share_roots).chain(&self.own_roots).chain(&self.read_only) {
             bytes = bytes.checked_add(path.capacity()).ok_or_else(fail)?;
         }
         let rejected = self.rejected.capacity().checked_mul(std::mem::size_of::<RejectedRoot>()).ok_or_else(fail)?;
@@ -716,9 +734,49 @@ impl PathScope {
     /// resolved once, and trusting the name of a folder that isn't there would let whatever later
     /// appears under it (a link included) be reached. Create the folder, then name it.
     pub fn new_reporting(roots: impl IntoIterator<Item = std::path::PathBuf>) -> (PathScope, Vec<RejectedRoot>) {
+        PathScope::resolving(roots, |_, _| false)
+    }
+
+    /// The scope of an agent: the folders `own`, which the program chose itself, and those a person
+    /// `named`. Only a named one opens the network share it is on: a recovery folder on a share is no
+    /// word of the user's about that share, and stays out of reach there.
+    pub fn of_agent(own: impl IntoIterator<Item = std::path::PathBuf>, named: impl IntoIterator<Item = std::path::PathBuf>) -> PathScope {
+        PathScope::new(own).and_named(PathScope::new(named))
+    }
+
+    /// [`PathScope::of_agent`] for a request of another program, which resolved the folders in
+    /// `named` when the person named them. One that leads to another network folder by now is left
+    /// out: that is not the folder the person meant.
+    pub fn of_request(own: impl IntoIterator<Item = std::path::PathBuf>, named: impl IntoIterator<Item = std::path::PathBuf>) -> PathScope {
+        PathScope::new(own).and_named(PathScope::resolving(named, |given, now| cfg!(windows) && leads_elsewhere(given, now)).0)
+    }
+
+    /// This scope's folders as the program's own, and those of `named` as they are.
+    fn and_named(mut self, named: PathScope) -> PathScope {
+        self.own_roots = self.roots.iter().filter(|r| !named.roots.contains(r)).cloned().collect();
+        for root in named.roots {
+            if !self.roots.contains(&root) {
+                self.roots.push(root);
+            }
+        }
+        for rejected in named.rejected {
+            if !self.rejected.contains(&rejected) {
+                self.rejected.push(rejected);
+            }
+        }
+        self
+    }
+
+    fn resolving(
+        roots: impl IntoIterator<Item = std::path::PathBuf>,
+        elsewhere: impl Fn(&std::path::Path, &std::path::Path) -> bool,
+    ) -> (PathScope, Vec<RejectedRoot>) {
         let mut out = PathScope::default();
         for r in roots {
             match one_spelling(&r) {
+                Ok(now) if elsewhere(&r, &now) => {
+                    out.rejected.push(RejectedRoot { path: r, reason: "it leads to another network folder than when it was named".into() });
+                }
                 Ok(c) => {
                     if !out.roots.contains(&c) {
                         out.roots.push(c);
@@ -815,9 +873,16 @@ impl PathScope {
             if !roots.contains(root) {
                 roots.push(root.clone());
             }
-            let on_share = || root.to_str().and_then(share_of).is_some_and(|(s, h, _)| self.opens_share(&s, &h) && other.opens_share(&s, &h));
-            if !explicit && !out.share_roots.contains(root) && on_share() {
-                out.share_roots.push(root.clone());
+            // Its share stays open only where both open it: a named folder that is the program's own in
+            // one of them opens it no more.
+            if let Some((s, h, _)) = root.to_str().and_then(share_of) {
+                let both = self.opens_share(&s, &h) && other.opens_share(&s, &h);
+                if !explicit && both && !out.share_roots.contains(root) {
+                    out.share_roots.push(root.clone());
+                }
+                if explicit && !both && !out.own_roots.contains(root) {
+                    out.own_roots.push(root.clone());
+                }
             }
             // Writable only where both scopes may write.
             if !(self.writes_reach(root) && other.writes_reach(root)) && !out.read_only.contains(root) {
@@ -886,6 +951,13 @@ impl PathScope {
     /// The folders named on purpose.
     pub fn roots(&self) -> &[std::path::PathBuf] {
         &self.roots
+    }
+
+    /// The folders to send another program as named ones: all but the program's own on a share
+    /// nobody named a folder on, which would open it there.
+    pub fn roots_to_send(&self) -> impl Iterator<Item = &std::path::PathBuf> {
+        let closed = |r: &std::path::PathBuf| r.to_str().and_then(share_of).is_some_and(|(s, h, _)| !self.opens_share(&s, &h));
+        self.roots.iter().filter(move |r| !(self.own_roots.contains(r) && closed(r)))
     }
 
     /// The folders whose descendants must have visible names.
@@ -1028,7 +1100,8 @@ impl PathScope {
     fn opens_share(&self, server: &str, share: &str) -> bool {
         let key = |server: &str, share: &str| (folded(server), folded(share));
         let asked = key(server, share);
-        self.roots.iter().chain(&self.share_roots).filter_map(|r| share_of(r.to_str()?)).any(|(s, h, _)| key(&s, &h) == asked)
+        let named = self.roots.iter().filter(|r| !self.own_roots.contains(r));
+        named.chain(&self.share_roots).filter_map(|r| share_of(r.to_str()?)).any(|(s, h, _)| key(&s, &h) == asked)
     }
 
     /// Whether the resolved path `p` lies inside a folder of the scope that may be written: one
@@ -1546,7 +1619,7 @@ pub fn same_file(a: &str, b: &str) -> bool {
         let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none();
         if reachable(a, b)
             && reachable(b, a)
-            && let (Ok(a), Ok(b)) = (canonicalize(a).map(one_share_spelling), canonicalize(b).map(one_share_spelling))
+            && let (Ok(a), Ok(b)) = (canonicalize(a).map(system_spelling), canonicalize(b).map(system_spelling))
         {
             return a == b;
         }
@@ -2360,6 +2433,50 @@ mod tests {
             assert_eq!(scope.text_refusal(&format!(r"\\nas\{named}\jobs\x.sc")), None, "{named:?}");
             assert!(scope.text_refusal(&format!(r"\\nas\{other}\jobs\x.sc")).is_some(), "{named:?} opened {other:?}");
         }
+    }
+
+    /// The program's own folders (recovery, scratch) open no share they happen to lie on: nobody
+    /// named one there. They aren't sent to another program as named ones either. A
+    /// folder the user names on that share opens it.
+    #[test]
+    fn the_programs_own_folder_opens_no_share() {
+        let on = |root: &str| super::PathScope { roots: vec![root.into()], ..Default::default() };
+        let (own, file) = (r"\\?\UNC\nas\home\recovery", r"\\nas\home\recovery\a.sc");
+        let agent = on(own).and_named(on(r"\\?\C:\work"));
+        assert!(agent.text_refusal(file).is_some() && agent.text_refusal(r"C:\work\a.sc").is_none());
+        assert_eq!(agent.roots_to_send().collect::<Vec<_>>(), [&std::path::PathBuf::from(r"\\?\C:\work")]);
+        let named = on(own).and_named(on(r"\\?\UNC\nas\home\jobs"));
+        assert!(named.text_refusal(file).is_none() && named.roots_to_send().count() == 2);
+        // Named and the program's own at once: named.
+        assert!(on(own).and_named(on(own)).text_refusal(file).is_none());
+        // It stays closed where it meets a scope that opens the share. (Windows tells a path's
+        // folders apart there.)
+        #[cfg(windows)]
+        assert!(agent.intersect(&on(own)).text_refusal(file).is_some() && on(own).intersect(&on(own)).text_refusal(file).is_none());
+    }
+
+    /// A folder that was resolved when it was named, and leads to another network folder now, is not
+    /// taken for the one that was named. One on a local drive is followed as before.
+    #[test]
+    fn a_folder_that_moved_to_another_share_is_not_the_one_named() {
+        let moved = |given: &str, now: &str| super::leads_elsewhere(given.as_ref(), now.as_ref());
+        assert!(!moved(r"\\?\UNC\nas\cad\jobs", r"\\?\UNC\nas\cad\jobs"));
+        assert!(!moved(r"\\NAS\CAD\jobs", r"\\?\UNC\nas\cad\jobs"), "another spelling of it");
+        assert!(moved(r"\\?\UNC\nas\cad\jobs", r"\\?\UNC\nas\cad\private"));
+        assert!(moved(r"\\?\UNC\nas\cad\jobs", r"\\?\UNC\other\cad\jobs"));
+        assert!(moved(r"\\?\C:\work", r"\\?\UNC\nas\cad\jobs"));
+        assert!(!moved(r"\\?\C:\work", r"\\?\C:\moved"));
+        // Given as typed, not resolved: a mapped drive leads to its share, as it should.
+        assert!(!moved(r"Z:\jobs", r"\\?\UNC\nas\cad\jobs"));
+    }
+
+    /// Only Windows has shares in its paths: elsewhere a folder whose name starts with a backslash
+    /// keeps it, and what lies in it is reached.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_folder_named_with_a_backslash_is_left_alone() {
+        let folder: std::path::PathBuf = "/\\nas/cad/jobs".into();
+        assert_eq!(super::system_spelling(folder.clone()), folder);
     }
 
     /// A plugin's granted folder keeps hidden names out, so where it meets the caller's scope it is

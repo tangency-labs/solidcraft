@@ -99,17 +99,8 @@ pub fn agent_scope_with(recovery: Option<PathBuf>, allowed: impl IntoIterator<It
     // Only a server started without any explicit `--allow-path` follows whichever design is open
     // in a bridged desktop app; naming `--allow-path` confines the session to those folders (#26031).
     let follow_open_design = allowed.is_empty();
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Some(d) = recovery
-        && std::fs::create_dir_all(&d).is_ok()
-    {
-        roots.push(d);
-    }
-    if let Some(d) = scratch_dir() {
-        roots.push(d);
-    }
-    roots.extend(allowed);
-    PathScope::new(roots).with_follow_open_design(follow_open_design)
+    let own = recovery.filter(|d| std::fs::create_dir_all(d).is_ok()).into_iter().chain(scratch_dir());
+    PathScope::of_agent(own, allowed).with_follow_open_design(follow_open_design)
 }
 
 static SCRATCH_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
