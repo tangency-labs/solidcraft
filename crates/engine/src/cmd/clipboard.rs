@@ -285,8 +285,8 @@ pub(crate) fn number_past_taken_names(s: &mut Session) {
     }
     let mut renamed: Vec<(u64, Vec<String>)> = Vec::new();
     for (i, f) in s.doc.features.iter().enumerate() {
-        // Only these number their bodies after their first name: a copy or a piece of a body is
-        // named after that body.
+        // Not a copy or a piece of a body, which is named after that body. Patch and other surface
+        // features number their bodies the same way and are not covered.
         let counted = matches!(
             f.kind,
             FeatureKind::Extrude { operation: Operation::NewBody | Operation::Join, .. }

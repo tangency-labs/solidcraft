@@ -4630,6 +4630,7 @@ impl Session {
     pub(crate) fn flush_deferred_edits(&mut self) {
         if self.deferred_dirty {
             self.refresh();
+            cmd::number_past_taken_names(self);
         }
     }
 
@@ -6589,7 +6590,6 @@ impl Session {
         if spec.id != "timeline.edit" {
             if self.deferred_dirty {
                 self.flush_deferred_edits();
-                cmd::number_past_taken_names(self);
                 self.settle_pattern_names();
             }
             self.deferred_edits.clear();

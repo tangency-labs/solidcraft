@@ -7803,7 +7803,30 @@ fn the_body_of_a_profile_drawn_before_another_tool_has_its_own_name_at_once() {
     }
 }
 
+/// A run of edits evaluated once: the last one edits a feature on the later body, which is still
+/// there under its name.
+#[test]
+fn a_run_of_edits_leaves_a_later_feature_its_body() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    for y in [0, 20] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, y], "p1": [8, y + 4]}));
+    }
+    run(&mut s, "solid.revolve", json!({"sketch": sketch, "profiles": [0], "axis": "Y", "operation": "new", "body_name": "Ring", "name": "Rings"}));
+    small_box(&mut s, "Ring (2)", 120.0);
+    run(&mut s, "solid.fillet", json!({"edges": [[120, 0, 2]], "radius": 1, "body": "Ring (2)", "name": "Round"}));
+    s.set_defer_edit_refreshes(true);
+    run(&mut s, "timeline.edit", json!({"feature": "Rings", "set": {"profiles": [0, 1]}}));
+    s.set_defer_edit_refreshes(false);
+    run(&mut s, "timeline.edit", json!({"feature": "Round", "set": {"radius": 2}}));
+    let state = s.model.state();
+    let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Ring", "Ring (3)", "Ring (2)"]);
+    assert_no_errors(&s);
+}
+
 /// A piece a cut leaves is named after the body it was cut from, not numbered after the first piece.
+/// It still takes the name of a later body, which is not covered here.
 #[test]
 fn a_further_piece_of_a_cut_is_not_named_after_another_body() {
     let mut s = Session::default();
