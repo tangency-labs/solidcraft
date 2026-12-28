@@ -41,6 +41,7 @@
 //! themselves, each having the others on its left ([`Assembly::complete_sphere_outside`]).
 
 use crate::vec::Vec3Geom as _;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -53,7 +54,7 @@ use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Curve as BCurve, Curve2, Frame, Surface as BSurface, Vertex};
 
-use super::{Assembly, Bound, EdgeB, MAX_NAMED_FAILURES, R, extend, index, unsupported, v3};
+use super::{Assembly, Bound, EdgeB, MAX_NAMED_FAILURES, R, extend, index, natural_box, unsupported, v3};
 use solidcore::math::det;
 
 /// Samples per edge when following a loop around the axis.
@@ -584,8 +585,34 @@ fn restarted(surface: &BSurface, s: f64, period: f64, require_exact: bool) -> Op
 struct Beside {
     /// [`Assembly::edge_users`].
     users: HashMap<u32, Vec<(usize, bool)>>,
+    /// The plane of each face asked so far that is flat ([`flat`]).
+    flats: HashMap<usize, Option<BSurface>>,
     /// [`Assembly::plane_settled`] of each flat asked so far: one flat can lie beside many lunes.
     settled: HashMap<usize, bool>,
+}
+
+/// The plane `surface` lies in, its natural normal the surface's own: a plane itself, or a spline
+/// whose control points all lie within `tol` of one, as a writer of splines alone, or a scale with
+/// a factor for each axis, makes of a flat side. `None` for any other surface, and for a flat
+/// spline whose normal is not one way at its corners and its middle.
+fn flat(surface: &BSurface, tol: f64) -> R<Option<BSurface>> {
+    let points: Vec<Vec3> = match surface {
+        BSurface::Plane { .. } | BSurface::PlaneThrough { .. } => return Ok(Some(surface.clone())),
+        BSurface::Spline { points, .. } => points.iter().flatten().map(|p| Vec3::from(*p)).collect(),
+        BSurface::RationalSpline { homogeneous, .. } => {
+            homogeneous.iter().flatten().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect()
+        }
+        _ => return Ok(None),
+    };
+    let Some([[u0, u1], [v0, v1]]) = natural_box(surface) else { return Ok(None) };
+    let eval = SurfaceEval::new(surface)?;
+    let normal = |u: f64, v: f64| eval.derivs(u, v).and_then(|(p, du, dv)| Some((p, du.normalized()?, du.cross(dv).normalized()?)));
+    let Some((origin, x, z)) = normal(0.5 * (u0 + u1), 0.5 * (v0 + v1)) else { return Ok(None) };
+    if points.iter().any(|p| !((*p - origin).dot(z).abs() <= tol)) {
+        return Ok(None);
+    }
+    let one_way = [(u0, v0), (u1, v0), (u0, v1), (u1, v1)].into_iter().all(|(u, v)| normal(u, v).is_none_or(|(_, _, n)| n.dot(z) > 0.0));
+    Ok(one_way.then(|| BSurface::Plane { origin: arr(origin), u_axis: arr(x), v_axis: arr(z.cross(x)) }))
 }
 
 impl Assembly<'_> {
@@ -900,6 +927,7 @@ impl Assembly<'_> {
         let mut splits = 0;
         let mut fi = 0;
         while fi < self.faces.len() {
+            super::go_on()?;
             let Some(face) = self.faces.get(fi) else {
                 fi += 1;
                 continue;
@@ -2269,7 +2297,7 @@ impl Assembly<'_> {
                     }
                 }
                 let Some(lune) = lune else { continue };
-                let beside = beside.get_or_insert_with(|| Beside { users: self.edge_users(), settled: HashMap::new() });
+                let beside = beside.get_or_insert_with(|| Beside { users: self.edge_users(), flats: HashMap::new(), settled: HashMap::new() });
                 let sides = sides.get_or_insert_with(|| shell.iter().map(|&(g, s)| (g as usize, s)).collect());
                 // The answer only decides how the face is read: where it can't be had (a curve
                 // that can't be evaluated) nothing is settled, and the import goes on.
@@ -2288,7 +2316,7 @@ impl Assembly<'_> {
     /// The faces beside `lune`, the loop of face `fi` past both poles of its surface about `ax`,
     /// agree that it runs the right way round; `sides` is each face's side in their shell. Two
     /// faces of a closed shell run an edge they share against each other. So each flat face
-    /// beside it must run every shared edge against it, its own loops being right
+    /// beside it ([`flat`], a flat spline too) must run every shared edge against it, its own loops being right
     /// ([`Self::plane_settled`]), and so must each other part of the same surface, facing the
     /// same way. One that does not disagrees, and nothing is confirmed. A neighbour on any
     /// other surface has no way round that is certain, and says nothing.
@@ -2309,7 +2337,10 @@ impl Assembly<'_> {
         for &(e, way) in lune {
             for &(gi, theirs_way) in beside.users.get(&e).into_iter().flatten().filter(|u| u.0 != fi) {
                 let (Some(g), Some(&theirs)) = (self.faces.get(gi), sides.get(&gi)) else { continue };
-                let flat = matches!(g.surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. });
+                let flat = match beside.flats.entry(gi) {
+                    Entry::Occupied(known) => known.get().is_some(),
+                    Entry::Vacant(new) => new.insert(flat(&g.surface, self.tol)?).is_some(),
+                };
                 if !flat && !*parts.entry(gi).or_insert_with(|| g.surface == face.surface) {
                     continue;
                 }
@@ -2324,12 +2355,13 @@ impl Assembly<'_> {
             }
         }
         for (gi, shared) in flats {
-            let normal = match self.faces.get(gi).map(|g| &g.surface) {
+            let plane = beside.flats.get(&gi).and_then(Option::as_ref);
+            let normal = match plane {
                 Some(BSurface::Plane { u_axis, v_axis, .. }) => Some(Vec3::from(*u_axis).cross(Vec3::from(*v_axis))),
                 Some(s) => SurfaceEval::new(s)?.derivs(0.0, 0.0).map(|(_, u, v)| u.cross(v)),
                 None => None,
             };
-            if !*beside.settled.entry(gi).or_insert_with(|| self.plane_settled(gi)) {
+            if !*beside.settled.entry(gi).or_insert_with(|| plane.is_some_and(|p| self.plane_settled(gi, p))) {
                 return Ok(false);
             }
             // The flat's inside is `normal` × the way its loop runs. Summed along the shared
@@ -2593,14 +2625,14 @@ impl Assembly<'_> {
         true
     }
 
-    /// Face `gi`, on a plane, has its loops the right way round: the loop that certainly encloses
+    /// Face `gi`, on `plane` ([`flat`]), has its loops the right way round: the loop that certainly encloses
     /// the most, by the areas integrated along the pcurves ([`Self::plane_areas`], the measure and
     /// the choice the reader makes of every face's outer loop, [`super::largest_loop`]), runs
     /// counter-clockwise about the plane's natural normal. The answer only decides whether a face
     /// is completed, so where the loops can't be measured (an error of the pcurve maker, such as a
     /// face past its limit on edge uses) it settles nothing, and the import goes on with the face
     /// as read.
-    fn plane_settled(&self, gi: usize) -> bool {
+    fn plane_settled(&self, gi: usize, plane: &BSurface) -> bool {
         let Some(g) = self.faces.get(gi) else { return false };
         let edge_loops: Vec<Vec<(u32, bool)>> = g
             .loops
@@ -2610,7 +2642,7 @@ impl Assembly<'_> {
                 Bound::Vertex(_) => None,
             })
             .collect();
-        let Some(sizes) = self.plane_areas(&g.surface, &edge_loops) else { return false };
+        let Some(sizes) = self.plane_areas(plane, &edge_loops) else { return false };
         super::largest_loop(&sizes).and_then(|o| sizes.get(o).copied().flatten()).is_some_and(|(area, _)| area > 0.0)
     }
 
