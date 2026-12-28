@@ -795,14 +795,44 @@ impl Near {
     }
 }
 
-/// The slot at a waiting edge: its widest place that is free on both sides.
+/// The least difference in width that tells two places of a slot apart, as a part of the width: a
+/// gap as wide all along measures the same at each to rounding only.
+const AS_WIDE: f64 = 1e-6;
+
+/// The widest of `places`, which follow one another along an edge; of several as wide
+/// ([`AS_WIDE`]) the middle one, and of an even number's two middle ones the one with the lesser x,
+/// or y, or z where those are one. So it is the same whichever way the edge runs and however the
+/// widths round.
+fn widest_place(places: &[&Place]) -> Option<Place> {
+    let widest = places.iter().fold(0.0, |w: f64, p| w.max(p.gap));
+    let as_wide: Vec<&Place> = places
+        .iter()
+        .filter(|p| p.gap >= widest * (1.0 - AS_WIDE))
+        .copied()
+        .collect();
+    let a = as_wide.get(as_wide.len().checked_sub(1)? / 2)?;
+    let b = as_wide.get(as_wide.len() / 2)?;
+    let apart = b.at - a.at;
+    let least = apart.length() * AS_WIDE;
+    let first = [apart.x, apart.y, apart.z]
+        .into_iter()
+        .find(|d| d.abs() > least);
+    Some(if first.is_some_and(|d| d < 0.0) {
+        **b
+    } else {
+        **a
+    })
+}
+
+/// The slot at a waiting edge: its widest place that is free on both sides ([`widest_place`]).
 fn edge_slot(rims: &[Rim], w: &Waiting, near: &Near) -> Option<OpenSlot> {
     let (e, g) = (rims.get(w.short)?, rims.get(w.waits)?);
-    let widest = w
+    let free: Vec<&Place> = w
         .places
         .iter()
         .filter(|p| near.free(p.to, g.face, w.tolerance) && near.free(p.at, e.face, w.tolerance))
-        .max_by(|a, b| a.gap.total_cmp(&b.gap))?;
+        .collect();
+    let widest = widest_place(&free)?;
     Some(OpenSlot {
         short: ShortSide {
             edge: e.edge,
@@ -952,13 +982,25 @@ fn one_per_gap(
     Ok(widest_of_each(all))
 }
 
-/// The widest slot of each group of `found` that meet, directly or through others.
+/// The widest slot of each group of `found` that meet, directly or through others; of several as
+/// wide ([`AS_WIDE`]) the one of the first edge.
 fn widest_of_each(mut found: Vec<Found>) -> Vec<OpenSlot> {
+    found.sort_by(|a, b| b.slot.gap.total_cmp(&a.slot.gap));
+    // The first of those as wide (`AS_WIDE`) stands for them, so that rounding does not order them.
+    let mut first = f64::INFINITY;
+    let mut found: Vec<(f64, Found)> = found
+        .into_iter()
+        .map(|f| {
+            if f.slot.gap < first * (1.0 - AS_WIDE) {
+                first = f.slot.gap;
+            }
+            (first, f)
+        })
+        .collect();
     // A gap both sides are short at is told with both, so it goes before one as wide with one.
-    found.sort_by(|a, b| {
+    found.sort_by(|(wa, a), (wb, b)| {
         let (a, b) = (&a.slot, &b.slot);
-        b.gap
-            .total_cmp(&a.gap)
+        wb.total_cmp(wa)
             .then(b.other_short.is_some().cmp(&a.other_short.is_some()))
             .then(a.short.edge.cmp(&b.short.edge))
             .then(a.other.cmp(&b.other))
@@ -966,7 +1008,7 @@ fn widest_of_each(mut found: Vec<Found>) -> Vec<OpenSlot> {
     // Each group begins with its widest, as the slots come widest first. A slot that meets several
     // makes them one, whose widest is that of the first of them: they stay in that order.
     let mut gaps: Vec<Vec<Found>> = Vec::new();
-    for s in found {
+    for (_, s) in found {
         let mut one = Vec::new();
         let mut place = None;
         let mut apart = Vec::new();
@@ -996,6 +1038,36 @@ mod tests {
     use crate::primitive::api_primitives::{create_box, create_plane};
     use crate::query::api_queries::{face_bounding_box, forced};
     use crate::topology::brep::p7::copy_faces_carrying;
+
+    /// Nine places 2 apart up an edge, z 1 to 17. As wide all along but for rounding, the middle
+    /// one, z 9, is named whichever of them rounds widest and whichever way they are listed. Wider
+    /// towards the top it is the top one; of the lower four as wide, and the others less, the lower of
+    /// the two in the middle, z 3; and where x differs by rounding only, z still decides.
+    #[test]
+    fn a_gap_as_wide_all_along_is_named_at_its_middle() {
+        let named = |gap: &dyn Fn(usize) -> f64| {
+            let mut places: Vec<Place> = (0..9)
+                .map(|i| {
+                    let at =
+                        Point3::new(-50.0 + 1e-14 * (i % 3) as f64, -3.0, 1.0 + 2.0 * i as f64);
+                    let (to, gap) = (at + Vec3::new(0.0, 3.0, 0.0), gap(i));
+                    Place { at, to, gap }
+                })
+                .collect();
+            let up = widest_place(&places.iter().collect::<Vec<_>>()).unwrap();
+            places.reverse();
+            let down = widest_place(&places.iter().collect::<Vec<_>>()).unwrap();
+            assert_eq!(up.at, down.at);
+            up.at.z
+        };
+        for widest in 0..9 {
+            let gap = |i: usize| if i == widest { 3.0 + 1e-15 } else { 3.0 };
+            assert_eq!(named(&gap), 9.0, "{widest}");
+        }
+        assert_eq!(named(&|i| 3.0 + 0.01 * i as f64), 17.0);
+        assert_eq!(named(&|i| if i < 4 { 3.0 } else { 2.0 }), 3.0);
+        assert!(widest_place(&[]).is_none());
+    }
 
     /// A floor 10 x 10 in the plane z = 0 from x = 3, and a wall 10 x 10 in the plane x = 0 on
     /// z = 0: the floor stops 3 short of the wall. A strip `lift` over the floor runs over the
@@ -1073,5 +1145,16 @@ mod tests {
         let mut edge = ends();
         edge.push(slot(1, b, [1, 2], 1.0));
         assert_eq!(widths(edge), [2.0, 3.0]);
+        // Of two at one gap as wide but for rounding, the first edge's, whichever rounds wider.
+        for (first, second) in [(3.0, 3.0 + 1e-15), (3.0 + 1e-15, 3.0)] {
+            let even = vec![slot(2, a, [2, 3], second), slot(1, a, [1, 2], first)];
+            let told = widest_of_each(even);
+            assert_eq!(told.len(), 1);
+            assert_eq!(
+                told[0].short.edge,
+                EdgeId::from_index(1),
+                "{first:e}, {second:e}"
+            );
+        }
     }
 }
