@@ -862,6 +862,33 @@ fn a_spline_carries_the_foot_fillet_when_the_shaft_is_turned_down_or_built_up() 
     }
 }
 
+/// A spline rebuilt from its kept cuts ran no kernel operation, so its result could be saved with
+/// a tag that names no family, and none of their numbers made it again: a step beside a foot
+/// fillet would have stayed in the design. Every spline names the boolean family now, and one saved
+/// without it is made again on open, the features before it kept.
+#[test]
+fn a_saved_spline_without_the_boolean_family_is_made_again() {
+    use solidcraft_doc::{Model, SavedModel};
+    use solidcraft_kernel::result_versions::{Family, version};
+    let mut s = shaft_on_collar(10.15, Some(("solid.fillet", 1.0)));
+    run(&mut s, CMD, foot_spline(10.15));
+    let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let at = doc.features.len() - 1;
+    // Twice: the second evaluation may find the cuts of the first kept.
+    for _ in 0..2 {
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).unwrap();
+        assert_eq!(saved.records["features"][at]["results"]["boolean"], json!(version(Family::Boolean)));
+        let mut older = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        older.records["features"][at]["results"] = json!({});
+        assert!(Model::adopt(&doc, &older).is_err(), "not this build's own result");
+        let kept = older.up_to_first_changed(&doc).unwrap();
+        assert!(kept.records["features"][at - 1].get("state").is_some() && kept.records["features"][at].get("state").is_none());
+        assert_eq!(Model::adopt(&doc, &kept).unwrap().last_recomputed, 1, "only the spline is made again");
+    }
+}
+
 #[test]
 fn a_spline_carries_a_chamfer_at_the_foot_of_the_shaft() {
     // As with a Thread, the face move carries a sharp neighbour on its own surface.
