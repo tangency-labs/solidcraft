@@ -3590,6 +3590,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_all_components_button_reads_in_the_users_language() {
+        let mut h = Harness::new();
+        h.app.preferences.language = "de".into();
+        h.app.run("component.create", json!({"name": "Left"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "LeftBox"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.frames(4);
+        let drawn: Vec<&str> = h
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(drawn.contains(&"Alle Komponenten") && !drawn.contains(&"All components"), "{drawn:?}");
+    }
+
     /// A design opened or made afresh in the tab shows the edited or picked component's
     /// features again, not the whole design chosen for the one before.
     #[test]
