@@ -1440,7 +1440,7 @@ fn a_dip_between_the_points_read_is_told() {
         ([at(0.3), at(0.7)], 0.0, false, false),
         ([at(0.3), at(0.7)], 0.0, true, true),
     ] {
-        let got = heights::comes_back(&k, &c, over, down(from), later, 1e-5).unwrap();
+        let got = comes_back(&k, &c, over, down(from), later, 1e-5).unwrap();
         assert_eq!(got, back, "{over:?} {later}");
     }
 }
