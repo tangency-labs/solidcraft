@@ -1618,6 +1618,10 @@ mod tests {
             gl_surface_host: None,
             #[cfg(target_os = "windows")]
             gl_backend_active: false,
+            #[cfg(target_os = "windows")]
+            taskbar_avatar: crate::taskbar_avatar::TaskbarAvatar::default(),
+            #[cfg(target_os = "windows")]
+            agent_last_active: None,
         };
         let mut frame = eframe::Frame::_new_kittest();
         let input = egui::RawInput::default();

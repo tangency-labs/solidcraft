@@ -242,6 +242,11 @@ impl Hub {
     /// connections at once. `patient`: every request may wait as long as a batch (a person decides
     /// on it). A listener that is not on a loopback address is refused: the channel never goes on
     /// the network.
+    /// Whether any connection on this hub currently has a request running in the app.
+    pub fn has_running(&self) -> bool {
+        !self.running.lock().is_empty()
+    }
+
     pub fn listen(self: &Arc<Self>, listener: TcpListener, token: String, requests: Sender<ControlRequest>, patient: bool) -> std::io::Result<()> {
         self.listen_stoppable(listener, token, requests, patient).map(drop)
     }

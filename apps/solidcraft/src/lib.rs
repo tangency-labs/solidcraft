@@ -61,6 +61,8 @@ mod space_mouse;
 mod startup;
 #[cfg(unix)]
 mod system_quit;
+#[cfg(target_os = "windows")]
+mod taskbar_avatar;
 mod watchdog;
 #[cfg(any(target_os = "windows", test))]
 mod window_fit;
@@ -94,6 +96,187 @@ fn fit_window_to_work_area(ctx: &egui::Context, window: &dyn raw_window_handle::
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(inner_size));
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(fitted.x, fitted.y)));
     }
+}
+
+/// How long a control-channel planning/building request holds the taskbar avatar in that state so
+/// fast sequential commands animate smoothly instead of flickering.
+#[cfg(target_os = "windows")]
+const CONTROL_WORK_HOLD: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Quiet period after which a connected, ready agent relaxes from `Listening` to `Idle`.
+#[cfg(target_os = "windows")]
+const AGENT_IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Inputs distilled from `SolveApp` and `control_server` for choosing the taskbar avatar state.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug)]
+struct AgentAvatarInputs {
+    control_listening: bool,
+    control_error: bool,
+    cursor_busy: bool,
+    control_activity: control_server::ControlActivitySnapshot,
+    chat_state: solidcraft_ui_egui::agent_chat::State,
+    chat_waiting: bool,
+    turn_has_active_build_tool: bool,
+    turn_ended_with_error: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn is_user_interaction_event(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::WindowFocused(true)
+            | egui::Event::PointerButton { pressed: true, .. }
+            | egui::Event::Key { pressed: true, .. }
+            | egui::Event::Text(_)
+            | egui::Event::Paste(_)
+            | egui::Event::Cut
+            | egui::Event::MouseWheel { .. }
+            | egui::Event::Zoom(_)
+            | egui::Event::Rotate(_)
+            | egui::Event::Touch { .. }
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn is_build_tool_kind(kind: &str) -> bool {
+    kind.eq_ignore_ascii_case("execute")
+        || kind.eq_ignore_ascii_case("edit")
+        || kind.eq_ignore_ascii_case("delete")
+        || kind.eq_ignore_ascii_case("move")
+}
+
+#[cfg(target_os = "windows")]
+fn desired_agent_avatar_state(
+    solve: &SolveApp,
+    agent_last_active: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> (taskbar_avatar::AgentAvatarState, Option<std::time::Duration>) {
+    use solidcraft_ui_egui::agent_chat::{Item, State as ChatState, backend::ToolStatus};
+    use solidcraft_ui_egui::control_switch::Status as ControlStatus;
+
+    let control_status = solve.control_switch.status();
+    let control_listening = matches!(control_status, ControlStatus::Listening(_) | ControlStatus::FromLaunch(_));
+    let control_error = matches!(control_status, ControlStatus::Error(_));
+    let chat = &solve.agent_chat;
+    let chat_state = chat.state();
+
+    let (turn_has_active_build_tool, turn_ended_with_error) = if matches!(chat_state, ChatState::Busy | ChatState::Ready) {
+        let turn_start = chat
+            .items
+            .iter()
+            .rposition(|item| matches!(item, Item::User { .. }))
+            .map_or(0, |idx| idx + 1);
+        let turn_items = chat.items.get(turn_start..).unwrap_or_default();
+
+        let active_build = chat_state == ChatState::Busy
+            && turn_items.iter().any(|item| {
+                matches!(
+                    item,
+                    Item::Tool { status: Some(ToolStatus::Pending | ToolStatus::InProgress), kind, .. }
+                        if is_build_tool_kind(kind)
+                )
+            });
+        let ended_err = chat_state == ChatState::Ready
+            && turn_items.iter().rev().find(|item| !matches!(item, Item::Plan(_))).is_some_and(|item| {
+                matches!(
+                    item,
+                    Item::Notice { error: true, .. } | Item::Tool { status: Some(ToolStatus::Failed), .. }
+                )
+            });
+        (active_build, ended_err)
+    } else {
+        (false, false)
+    };
+
+    let inputs = AgentAvatarInputs {
+        control_listening,
+        control_error,
+        cursor_busy: solve.agent.busy(),
+        control_activity: control_server::activity_snapshot(),
+        chat_state,
+        chat_waiting: chat.waiting() > 0,
+        turn_has_active_build_tool,
+        turn_ended_with_error,
+    };
+    agent_avatar_state_for(inputs, agent_last_active, now)
+}
+
+#[cfg(target_os = "windows")]
+fn agent_avatar_state_for(
+    inputs: AgentAvatarInputs,
+    agent_last_active: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> (taskbar_avatar::AgentAvatarState, Option<std::time::Duration>) {
+    use control_server::ControlActivityKind;
+    use solidcraft_ui_egui::agent_chat::State as ChatState;
+    use taskbar_avatar::AgentAvatarState;
+
+    let recent_work = inputs.control_activity.last_work.and_then(|(kind, at)| {
+        if inputs.control_activity.in_flight {
+            return Some((kind, None));
+        }
+        let elapsed = now.saturating_duration_since(at);
+        (elapsed < CONTROL_WORK_HOLD).then_some((kind, Some(CONTROL_WORK_HOLD.saturating_sub(elapsed))))
+    });
+
+    if inputs.chat_waiting {
+        *agent_last_active = Some(now);
+        return (AgentAvatarState::Waiting, None);
+    }
+
+    if inputs.chat_state == ChatState::Busy {
+        *agent_last_active = Some(now);
+        let building = inputs.cursor_busy
+            || inputs.turn_has_active_build_tool
+            || recent_work.is_some_and(|(kind, _)| kind == ControlActivityKind::Building);
+        let state = if building { AgentAvatarState::Building } else { AgentAvatarState::Planning };
+        let repaint = recent_work.and_then(|(_, left)| left);
+        return (state, repaint);
+    }
+
+    if matches!(inputs.chat_state, ChatState::Failed | ChatState::Exited) || inputs.control_error {
+        return (AgentAvatarState::Error, None);
+    }
+
+    if inputs.chat_state == ChatState::Ready && inputs.turn_ended_with_error {
+        return (AgentAvatarState::Error, None);
+    }
+
+    if inputs.control_listening && (inputs.cursor_busy || recent_work.is_some()) {
+        *agent_last_active = Some(now);
+        let (state, repaint) = match (inputs.cursor_busy, recent_work) {
+            (true, _) => (AgentAvatarState::Building, None),
+            (false, Some((ControlActivityKind::Building, left))) => (AgentAvatarState::Building, left),
+            (false, Some((ControlActivityKind::Planning, left))) => (AgentAvatarState::Planning, left),
+            (false, None) => (AgentAvatarState::Listening, None),
+        };
+        return (state, repaint);
+    }
+
+    if matches!(inputs.chat_state, ChatState::Starting | ChatState::NeedsAuth) {
+        *agent_last_active = Some(now);
+        return (AgentAvatarState::Listening, None);
+    }
+
+    if inputs.chat_state == ChatState::Ready || inputs.control_listening {
+        let last = *agent_last_active.get_or_insert(now);
+        let last = match inputs.control_activity.last_seen {
+            Some(seen) if seen > last => {
+                *agent_last_active = Some(seen);
+                seen
+            }
+            _ => last,
+        };
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed < AGENT_IDLE_AFTER {
+            return (AgentAvatarState::Listening, Some(AGENT_IDLE_AFTER.saturating_sub(elapsed)));
+        }
+        return (AgentAvatarState::Idle, None);
+    }
+
+    *agent_last_active = None;
+    (AgentAvatarState::Disconnected, None)
 }
 
 /// `SOLIDCRAFT_PROFILE_STARTUP=1` prints the time since launch at each startup step.
@@ -179,6 +362,12 @@ struct App {
     /// Whether the active window adapter is OpenGL (updated at startup and in `device_recreated`).
     #[cfg(target_os = "windows")]
     gl_backend_active: bool,
+    /// Animated Windows taskbar icon reflecting live control-server / agent-chat activity.
+    #[cfg(target_os = "windows")]
+    taskbar_avatar: taskbar_avatar::TaskbarAvatar,
+    /// When an agent last showed activity; used to transition from `Listening` to `Idle`.
+    #[cfg(target_os = "windows")]
+    agent_last_active: Option<std::time::Instant>,
 }
 
 /// Flushes the stored settings with the background effect off; false when none was stored.
@@ -398,6 +587,33 @@ impl eframe::App for App {
             menu.tick(&mut self.solve, ctx);
         }
         self.solve.logic(ctx);
+        // Update the Windows taskbar avatar from agent-chat and control-server state.
+        #[cfg(target_os = "windows")]
+        {
+            let window: &dyn raw_window_handle::HasWindowHandle = match &self.native_window {
+                Some(window) => window.as_ref(),
+                None => &*frame,
+            };
+            let interacted = ctx.input(|i| i.events.iter().any(is_user_interaction_event));
+            let now = std::time::Instant::now();
+            let (desired, state_repaint) = desired_agent_avatar_state(&self.solve, &mut self.agent_last_active, now);
+            let was_finished = self.taskbar_avatar.is_finished();
+            let was_error = self.taskbar_avatar.is_error();
+            self.taskbar_avatar.set_state(window, desired);
+            let unchanged_dismissible = (was_finished && self.taskbar_avatar.is_finished())
+                || (was_error && self.taskbar_avatar.is_error());
+            if interacted && unchanged_dismissible {
+                self.taskbar_avatar.acknowledge_interaction(window);
+            }
+            let avatar_repaint = self.taskbar_avatar.tick(window);
+            let next_repaint = match (avatar_repaint, state_repaint) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(wait) = next_repaint {
+                ctx.request_repaint_after(wait);
+            }
+        }
         // Whether the window draws while it is dragged by its title bar: winit has it at once.
         #[cfg(target_os = "windows")]
         self.window_move.follow(self.solve.preferences.windows_smooth_window_drag);
@@ -2860,6 +3076,10 @@ pub fn run() -> eframe::Result {
             gl_surface_host: gl_surface_host_in_app,
             #[cfg(target_os = "windows")]
             gl_backend_active: picked == Some(eframe::wgpu::Backend::Gl),
+            #[cfg(target_os = "windows")]
+            taskbar_avatar: taskbar_avatar::TaskbarAvatar::new(),
+            #[cfg(target_os = "windows")]
+            agent_last_active: None,
         })
     };
     #[cfg(target_os = "windows")]
@@ -4237,5 +4457,104 @@ mod msaa_tests {
         for backend in [Backend::Dx12, Backend::Vulkan, Backend::Metal] {
             assert!(super::compile_pipelines_off_thread(backend), "{backend:?}");
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn agent_avatar_tracks_control_and_chat_state_transitions() {
+        use std::time::{Duration, Instant};
+
+        use solidcraft_ui_egui::agent_chat::State as ChatState;
+
+        use super::control_server::{ControlActivityKind, ControlActivitySnapshot};
+        use super::taskbar_avatar::AgentAvatarState;
+        use super::{AGENT_IDLE_AFTER, AgentAvatarInputs, CONTROL_WORK_HOLD, agent_avatar_state_for};
+
+        let base = Instant::now();
+        let mut last_active = None;
+        let off = AgentAvatarInputs {
+            control_listening: false,
+            control_error: false,
+            cursor_busy: false,
+            control_activity: ControlActivitySnapshot::default(),
+            chat_state: ChatState::Off,
+            chat_waiting: false,
+            turn_has_active_build_tool: false,
+            turn_ended_with_error: false,
+        };
+
+        // Everything off -> Disconnected.
+        assert_eq!(agent_avatar_state_for(off, &mut last_active, base).0, AgentAvatarState::Disconnected);
+        assert!(last_active.is_none());
+
+        // Control server listening -> Listening, then Idle after AGENT_IDLE_AFTER.
+        let listening = AgentAvatarInputs { control_listening: true, ..off };
+        assert_eq!(agent_avatar_state_for(listening, &mut last_active, base).0, AgentAvatarState::Listening);
+        assert_eq!(
+            agent_avatar_state_for(listening, &mut last_active, base + AGENT_IDLE_AFTER).0,
+            AgentAvatarState::Idle
+        );
+
+        // Read-only control request -> Planning, mutating request -> Building.
+        let planning_at = base + AGENT_IDLE_AFTER + Duration::from_secs(1);
+        let planning = AgentAvatarInputs {
+            control_activity: ControlActivitySnapshot {
+                last_work: Some((ControlActivityKind::Planning, planning_at)),
+                last_seen: Some(planning_at),
+                in_flight: false,
+            },
+            ..listening
+        };
+        assert_eq!(agent_avatar_state_for(planning, &mut last_active, planning_at).0, AgentAvatarState::Planning);
+
+        let building_at = planning_at + Duration::from_secs(1);
+        let building = AgentAvatarInputs {
+            control_activity: ControlActivitySnapshot {
+                last_work: Some((ControlActivityKind::Building, building_at)),
+                last_seen: Some(building_at),
+                in_flight: false,
+            },
+            ..listening
+        };
+        assert_eq!(agent_avatar_state_for(building, &mut last_active, building_at).0, AgentAvatarState::Building);
+
+        // Long-running in-flight request stays Building even after CONTROL_WORK_HOLD expires.
+        let building_in_flight = AgentAvatarInputs {
+            control_activity: ControlActivitySnapshot {
+                in_flight: true,
+                ..building.control_activity
+            },
+            ..building
+        };
+        assert_eq!(
+            agent_avatar_state_for(building_in_flight, &mut last_active, building_at + CONTROL_WORK_HOLD * 5).0,
+            AgentAvatarState::Building
+        );
+
+        // After the work hold expires (and nothing is in flight) -> returns to Listening.
+        assert_eq!(
+            agent_avatar_state_for(building, &mut last_active, building_at + CONTROL_WORK_HOLD).0,
+            AgentAvatarState::Listening
+        );
+
+        // Agent chat Busy -> Planning by default, Building with an edit/execute tool, Listening while awaiting approval.
+        let chat_busy = AgentAvatarInputs { chat_state: ChatState::Busy, ..off };
+        assert_eq!(agent_avatar_state_for(chat_busy, &mut last_active, building_at).0, AgentAvatarState::Planning);
+        let chat_building = AgentAvatarInputs { turn_has_active_build_tool: true, ..chat_busy };
+        assert_eq!(agent_avatar_state_for(chat_building, &mut last_active, building_at).0, AgentAvatarState::Building);
+        let chat_waiting = AgentAvatarInputs { chat_waiting: true, ..chat_building };
+        assert_eq!(agent_avatar_state_for(chat_waiting, &mut last_active, building_at).0, AgentAvatarState::Waiting);
+
+        // Errors from either control server or agent chat -> Error.
+        let chat_failed = AgentAvatarInputs { chat_state: ChatState::Failed, ..off };
+        assert_eq!(agent_avatar_state_for(chat_failed, &mut last_active, building_at).0, AgentAvatarState::Error);
+        let turn_error = AgentAvatarInputs { chat_state: ChatState::Ready, turn_ended_with_error: true, ..off };
+        assert_eq!(agent_avatar_state_for(turn_error, &mut last_active, building_at).0, AgentAvatarState::Error);
+        let control_err = AgentAvatarInputs { control_error: true, ..off };
+        assert_eq!(agent_avatar_state_for(control_err, &mut last_active, building_at).0, AgentAvatarState::Error);
+
+        // Returning to Off -> Disconnected and resets idle timer.
+        assert_eq!(agent_avatar_state_for(off, &mut last_active, building_at).0, AgentAvatarState::Disconnected);
+        assert!(last_active.is_none());
     }
 }

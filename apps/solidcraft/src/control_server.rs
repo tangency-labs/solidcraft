@@ -40,6 +40,64 @@ impl Wake {
     }
 }
 
+/// Kind of agent work recently received by the control server.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlActivityKind {
+    /// Read-only / inspection request (reading the design, screenshot, listing commands).
+    Planning,
+    /// Design-mutating or file-writing request (modeling, batch, script, export, save).
+    Building,
+}
+
+/// Snapshot of recent activity observed across the app's control channel listeners.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ControlActivitySnapshot {
+    /// Most recent dispatched request kind and when it arrived.
+    pub last_work: Option<(ControlActivityKind, std::time::Instant)>,
+    /// When any authenticated request last arrived (including lightweight polls).
+    pub last_seen: Option<std::time::Instant>,
+    /// Whether any control request is currently running on the hub.
+    pub in_flight: bool,
+}
+
+#[cfg(target_os = "windows")]
+static CONTROL_ACTIVITY: std::sync::Mutex<ControlActivitySnapshot> = std::sync::Mutex::new(ControlActivitySnapshot {
+    last_work: None,
+    last_seen: None,
+    in_flight: false,
+});
+
+/// Shared control hub, accessible from `activity_snapshot` to query real in-flight state.
+static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn note_control_seen() {
+    let mut state = CONTROL_ACTIVITY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.last_seen = Some(std::time::Instant::now());
+}
+
+#[cfg(target_os = "windows")]
+fn note_control_work(effect: solidcraft_control::Effect) {
+    let now = std::time::Instant::now();
+    let kind = match effect {
+        solidcraft_control::Effect::ReadsOnly => ControlActivityKind::Planning,
+        solidcraft_control::Effect::Changes | solidcraft_control::Effect::WritesFile => ControlActivityKind::Building,
+    };
+    let mut state = CONTROL_ACTIVITY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.last_work = Some((kind, now));
+    state.last_seen = Some(now);
+}
+
+/// Snapshot of recent activity observed across the app's control channel listeners.
+#[cfg(target_os = "windows")]
+pub fn activity_snapshot() -> ControlActivitySnapshot {
+    let mut snap = *CONTROL_ACTIVITY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    snap.in_flight = HUB.get().is_some_and(|h| h.has_running());
+    snap
+}
+
 /// The token files this launch wrote (its control port, the agent chat's endpoint) and the
 /// token in each, removed when the app ends unless another launch has written the file since.
 static TOKEN_FILES: std::sync::Mutex<Vec<(std::path::PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
@@ -58,9 +116,12 @@ impl Protocol for SolidCraft {
             "engine.batch" | "engine.script" => p.get("commands").and_then(Value::as_array).map(Vec::len),
             _ => None,
         };
+        let effect = control_pending::effect(method, p);
+        #[cfg(target_os = "windows")]
+        note_control_work(effect);
         Summary {
             what: control_pending::describe(method, p),
-            effect: control_pending::effect(method, p),
+            effect,
             command,
             steps,
             long: method == "engine.batch" || method == "assistant.wait",
@@ -88,6 +149,8 @@ impl Protocol for SolidCraft {
     }
 
     fn is_read_only(&self, method: &str, params: &Value) -> bool {
+        #[cfg(target_os = "windows")]
+        note_control_seen();
         match method {
             "document.revision" | "document.selection" | "mcp.options" => true,
             "engine.execute" | "command" => {
@@ -125,7 +188,6 @@ impl Protocol for SolidCraft {
 
 /// The app's control server, for both of its listeners, so `control.running` sees every request.
 fn hub(ctx: egui::Context, wake: Wake) -> Arc<Hub> {
-    static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
     Arc::clone(HUB.get_or_init(|| {
         Arc::new(Hub::new(
             SolidCraft,
