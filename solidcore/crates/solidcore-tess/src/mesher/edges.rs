@@ -853,7 +853,7 @@ mod tests {
                 near + arc(1.0, 0.009, s - 2.0)
             } else {
                 let s = s - 3.0;
-                let out = if s < 1.0 / 3.0 { 3.0 * s } else { 1.0 - 0.75 * (s - 1.0 / 3.0) };
+                let out = if s < 1.0 / 3.0 { 3.0 * s } else { 1.0 - 3.0 * (s - 1.0 / 3.0) };
                 bend + Vec3::new(0.0, 0.1 * out, 0.0)
             }
         };

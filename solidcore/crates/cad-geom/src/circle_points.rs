@@ -410,7 +410,9 @@ impl SpaceCircle {
     pub fn through(a: Vec3, b: Vec3, c: Vec3) -> Option<SpaceCircle> {
         let (u, v) = (b - a, c - a);
         let n = u.cross(v);
-        if !(n.len2() > u.len2() * v.len2() * 1e-12) {
+        let square = n.len2();
+        // (written so that a NaN is no circle either)
+        if square.is_nan() || square <= u.len2() * v.len2() * 1e-12 {
             return None;
         }
         let centre = a + (v.cross(n) * u.len2() + n.cross(u) * v.len2()) / (2.0 * n.len2());

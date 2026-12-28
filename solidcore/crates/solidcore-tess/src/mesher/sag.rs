@@ -666,14 +666,17 @@ fn flip_with_pos(s: &super::poles::Face, chord: impl ChordAt, poles: &Poles, pos
         else {
             continue;
         };
-        let tol = chord.over([pa, pb, pc]).min(chord.over([pb, pa, pd]));
+        // Held to what holds for any of the four: a new triangle may reach into the box of a finer
+        // plan where neither old one does. Pinned by `an_inflection_that_turns_too_much_is_divided`.
+        let four = [[pa, pb, pc], [pb, pa, pd], [pa, pd, pc], [pd, pb, pc]];
+        let tol = four.iter().fold(f64::INFINITY, |least, &t| least.min(chord.over(t)));
         let allowed = tol.max(off(mean(&[qa, qb]), (pa + pb) * 0.5)).max(ma.off).max(mb.off);
         let across = off(mean(&[qc, qd]), (pc + pd) * 0.5);
         if across > allowed || m1.off > allowed || m2.off > allowed {
             continue;
         }
         // Nor a side that turns more than the facet angle that was held ([`refine`]).
-        let turn = chord.turn_over([pa, pb, pc]).or_else(|| chord.turn_over([pb, pa, pd]));
+        let turn = four.iter().find_map(|&t| chord.turn_over(t));
         if turn.is_some_and(|t| {
             side_turn(s, qc, qd).is_some_and(|angle| {
                 t.exceeds(angle, f64::INFINITY) && (t.exceeds(angle, across) || t.exceeds(angle, quarter_sag(&off, &mean, [qc, qd], [pc, pd])))
@@ -736,9 +739,11 @@ mod tests {
     #[test]
     fn an_inflection_in_the_box_is_divided() {
         let y = [0.0, 0.05, -0.05, 0.0];
-        let ctrl = (0..4).flat_map(|i| [0.0, 100.0].map(|v| [i as f64 / 3.0, y[i], v, 1.0])).collect();
+        let ctrl = [0.0, 100.0].into_iter().flat_map(|v| (0..4).map(move |i| [i as f64 / 3.0, y[i], v, 1.0])).collect();
         let knots = [vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 100.0, 100.0]];
         let face = super::super::poles::Face::new(EvalSurface::nurbs([3, 1], knots, [4, 2], ctrl), 0.0);
+        let at = face.derivs(0.25, 30.0).unwrap().0;
+        assert!((at.x - 0.25).abs() < 1e-12 && (at.z - 30.0).abs() < 1e-12, "the wall is laid out as meant: {at:?}");
         let poles = Poles::new(&face, 1e-9);
         let mut uv: Vec<[f64; 2]> = (0..=10).flat_map(|j| [[0.0, 10.0 * f64::from(j)], [1.0, 10.0 * f64::from(j)]]).collect();
         let mut tris: Vec<[u32; 3]> = (0..10u32).flat_map(|j| [[2 * j, 2 * j + 1, 2 * j + 3], [2 * j, 2 * j + 3, 2 * j + 2]]).collect();
@@ -779,9 +784,11 @@ mod tests {
     #[test]
     fn an_inflection_that_turns_too_much_is_divided() {
         let y = [0.0, 0.3, -0.2, 0.0, 0.0];
-        let ctrl = (0..5).flat_map(|i| [0.0, 100.0].map(|v| [i as f64 / 4.0, y[i], v, 1.0])).collect();
+        let ctrl = [0.0, 100.0].into_iter().flat_map(|v| (0..5).map(move |i| [i as f64 / 4.0, y[i], v, 1.0])).collect();
         let knots = [[[0.0; 5], [1.0; 5]].concat(), vec![0.0, 0.0, 100.0, 100.0]];
         let face = super::super::poles::Face::new(EvalSurface::nurbs([4, 1], knots, [5, 2], ctrl), 0.0);
+        let at = face.derivs(0.25, 30.0).unwrap().0;
+        assert!((at.x - 0.25).abs() < 1e-12 && (at.z - 30.0).abs() < 1e-12, "the wall is laid out as meant: {at:?}");
         let poles = Poles::new(&face, 1e-9);
         let mut uv: Vec<[f64; 2]> = (0..=10).flat_map(|j| [[0.0, 10.0 * f64::from(j)], [1.0, 10.0 * f64::from(j)]]).collect();
         let mut tris: Vec<[u32; 3]> = (0..10u32).flat_map(|j| [[2 * j, 2 * j + 1, 2 * j + 3], [2 * j, 2 * j + 3, 2 * j + 2]]).collect();
