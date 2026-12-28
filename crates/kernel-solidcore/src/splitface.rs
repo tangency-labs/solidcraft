@@ -1000,7 +1000,7 @@ impl ToolSide {
     }
 
     /// Whether `p` lies on one of the tool's patches, within `tol` (not where it can't be told).
-    fn holds(&self, p: Vec3, tol: f64) -> bool {
+    pub(crate) fn holds(&self, p: Vec3, tol: f64) -> bool {
         self.0.iter().filter_map(|m| m.near(p)).any(|(d, _)| d <= tol)
     }
 }

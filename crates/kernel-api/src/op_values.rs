@@ -285,6 +285,23 @@ pub enum ExtendNote {
     /// (flat strips off the picked edges would not meet), so the trim grew along the surface
     /// instead and the extension bends with it.
     TangentFollowsSurface,
+    /// An extension up to a whole body ends past that body, wholly or in part: there it stops on
+    /// the surfaces of the body's faces, extended, and its end stays free.
+    EndsPastBody {
+        /// A point of the free end, off the body.
+        at: Vec3,
+        /// The farthest such a point lies from the body.
+        farthest: f64,
+        /// How many edges of the extension end off the body.
+        edges: usize,
+    },
+    /// The end of an extension up to a whole body, which stops on the surfaces of the body's faces,
+    /// extended, could not be measured against the body everywhere, and nowhere it could be was it
+    /// off it: it may end past the body ([`ExtendNote::EndsPastBody`]) unseen.
+    EndUnchecked {
+        /// Why the end could not be measured, in the kernel's words.
+        why: String,
+    },
 }
 
 /// Where an extended surface has come away from a sheet a side of it lay on (`side_parted`).

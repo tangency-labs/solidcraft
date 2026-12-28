@@ -1146,7 +1146,9 @@ fn face_meet(x: &Body, tool: &SplitTool, probe: bool) -> Result<FaceMeet> {
 /// an end left short makes no cut: every other side that shares no corner with a side already
 /// extended, heads toward the other ([`heads_toward`]) and meets `sheet` itself, not only its
 /// surface past its ends ([`lands_on`]), is extended too, and `further` says so, and where one of
-/// those can't be. A refused extension (no side reaches) says which surface it was.
+/// those can't be. A side that would only pass beside `sheet`, meeting none of its faces, does not
+/// reach it, and nothing is worked out for it there, though Surface Extend takes it there
+/// ([`crate::surface_extend::extend_onto_body`]). A refused extension (no side reaches) says which surface it was.
 fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, mut further: Option<&mut Further>, name: &str) -> Result<Option<Body>> {
     if !matches!(m, Meet::Short) {
         return Ok(None);
@@ -1187,7 +1189,8 @@ fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, mut further:
         }
         let mut with = picked.clone();
         with.extend_from_slice(&s.mids);
-        match crate::extend_surface(x, &with, &options) {
+        // A side that only passes beside the sheet has nothing there to be trimmed by.
+        match crate::surface_extend::extend_onto_body(x, &with, &options) {
             Ok(extended) => {
                 if k > 0
                     && let Some(side) = &side
@@ -2564,6 +2567,42 @@ mod tests {
             assert!(rel(area(&ts), want[0]) < 1e-6 && rel(area(&tf), want[1]) < 1e-6, "{} {} vs {want:?}", area(&ts), area(&tf));
             assert_eq!(missed, [false, true]);
         }
+    }
+
+    /// A folded sheet, (x, z) = (−6, 2) (0, 8) (8, 4), y = 2…8, over a sheet of three faces, a floor
+    /// z = 0 from x = −4 to 20, a wall up to z = 9.5 there and a ceiling back to x = 2. The left end is
+    /// the nearest side: √8 from the floor's end, against 4 from the right end down to the floor and
+    /// 3.5 from the middle of the right leg's sides up to the ceiling. It runs on to z = 0 at x = −8,
+    /// 4 past the floor's end. Surface Extend takes it there, 6 · (8√2 + √(8² + 4²)), but beside the
+    /// floor it has nothing to trim by: it is left as it was, which is said, and the right end alone
+    /// goes down to (16, 0). The folded sheet is then 6 · (6√2 + √(16² + 8²)), and the floor keeps
+    /// x = −4…16, 120. With the nearest side only, the trim is refused.
+    #[test]
+    fn a_nearest_side_that_only_passes_beside_a_sheet_is_left_and_the_other_end_extended() {
+        let xz = Plane::new(Vec3::new(0.0, 8.0, 0.0), Vec3::X, Vec3::Z).unwrap();
+        let over = |chain: &[(f64, f64)]| {
+            let lines = chain.windows(2).map(|p| Seg2::Line { a: Vec2::new(p[0].0, p[0].1), b: Vec2::new(p[1].0, p[1].1) }).collect();
+            extrude_sheet(&xz, &[lines], 0.0, 6.0).unwrap()
+        };
+        let folded = over(&[(-6.0, 2.0), (0.0, 8.0), (8.0, 4.0)]);
+        let room = over(&[(-4.0, 0.0), (20.0, 0.0), (20.0, 9.5), (2.0, 9.5)]);
+        assert_eq!((folded.face_count(), room.face_count()), (2, 3));
+        let (diagonal, leg) = (2.0_f64.sqrt(), 5.0_f64.sqrt());
+
+        let past = crate::extend_surface(&folded, &[Vec3::new(-6.0, 5.0, 2.0)], &natural(ExtendLimit::UpToBody(&room))).unwrap();
+        assert!(rel(area(&past), 6.0 * (8.0 * diagonal + 4.0 * leg)) < 1e-6, "{}", area(&past));
+
+        let (kf, kr) = (TrimKeep::Side(Vec3::new(0.0, 5.0, 8.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)));
+        let want = 6.0 * (6.0 * diagonal + 8.0 * leg);
+        let (tf, tr, missed) = mutual_trim_noted(&folded, &room, kf, kr, true).unwrap();
+        assert!(rel(area(&tf), want) < 1e-6 && rel(area(&tr), 120.0) < 1e-6, "{} {} vs {want} 120", area(&tf), area(&tr));
+        assert_eq!(missed, [true, false]);
+        let (tr, tf, missed) = mutual_trim_noted(&room, &folded, kr, kf, true).unwrap();
+        assert!(rel(area(&tf), want) < 1e-6 && rel(area(&tr), 120.0) < 1e-6, "{} {} vs {want} 120", area(&tf), area(&tr));
+        assert_eq!(missed, [false, true]);
+
+        let e = mutual_trim(&folded, &room, kf, kr, true).unwrap_err();
+        assert!(e.to_string().contains("never meets the body"), "{e}");
     }
 
     /// Surfaces that end on a wall of several faces, whose faces' planes, extended, cross them:
