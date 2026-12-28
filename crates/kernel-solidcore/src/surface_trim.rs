@@ -212,7 +212,80 @@ fn side_kept(body: &Body, split: &Body, tool: &SplitTool, p: Vec3) -> Result<Vec
     if !want.is_finite() {
         return Err(KernelError::Invalid("the side of the tool the point is on can't be told".into()));
     }
+    // A bounded tool can cut one part of a sheet and end there: the rest then lies on both sides
+    // of its surface, and a point on a piece means that piece (#42620).
+    if matches!(tool, SplitTool::Face { .. })
+        && let Some(kept) = piece_kept(split, tool, &side, p)?
+    {
+        return Ok(kept);
+    }
     Ok(face_sides(split, &side)?.into_iter().map(|x| (x >= 0.0) == (want >= 0.0)).collect())
+}
+
+/// For `p` on a piece of `split`, whether each face lies in a region on the same side of the cut
+/// as that piece's, each region's side taken from its triangles along the cut. `None` for a point
+/// off the sheet, or where a region's side can't be told: the side of the point says then.
+fn piece_kept(split: &Body, tool: &SplitTool, side: &ToolSide, p: Vec3) -> Result<Option<Vec<bool>>> {
+    let (region, count) = crate::splitface::regions(split, tool)?;
+    if count < 2 {
+        return Ok(None);
+    }
+    let mesh = split.mesh(&crate::MeshTolerance::chord(split.size() * 2e-3))?;
+    let on = split.size() * 4e-3;
+    let triangles = || mesh.triangles.iter().zip(&mesh.tri_face).filter_map(|(t, f)| Some((mesh.tri(t)?, *f as usize)));
+    let nearest = triangles().map(|([a, b, c], f)| (triangle_distance(p, a, b, c), f)).min_by(|x, y| x.0.total_cmp(&y.0));
+    let Some((_, at)) = nearest.filter(|(d, _)| *d <= on) else { return Ok(None) };
+    // The cut: the edges between faces of different regions, as polylines.
+    let mut cut: Vec<[Vec3; 2]> = Vec::new();
+    for e in &split.record().edges {
+        let mut near = e.uses.iter().filter_map(|u| region.get(u.face as usize));
+        let Some(first) = near.next() else { continue };
+        if near.all(|r| r == first) {
+            continue;
+        }
+        let curve = ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("trim: an edge's curve: {err}")))?;
+        let [t0, t1] = e.interval;
+        let points: Vec<Vec3> = (0..=64).filter_map(|i| curve.point(t0 + (t1 - t0) * f64::from(i) / 64.0)).collect();
+        cut.extend(points.windows(2).map(|w| [w[0], w[1]]));
+    }
+    let on_cut = |v: Vec3| cut.iter().any(|[a, b]| triangle_distance(v, *a, *b, *b) <= on);
+    let mut vote = vec![0.0_f64; count];
+    for ([a, b, c], f) in triangles() {
+        if [a, b, c].into_iter().filter(|v| on_cut(*v)).count() != 2 {
+            continue;
+        }
+        let x = side.at((a + b + c) / 3.0);
+        if let Some(v) = region.get(f).and_then(|r| vote.get_mut(*r))
+            && x.is_finite()
+        {
+            *v += x.signum() * (b - a).cross(c - a).len();
+        }
+    }
+    let Some(want) = region.get(at).and_then(|r| vote.get(*r)).copied().filter(|v| *v != 0.0) else { return Ok(None) };
+    if vote.contains(&0.0) {
+        return Ok(None);
+    }
+    Ok(Some(region.iter().map(|r| vote.get(*r).is_some_and(|v| (*v > 0.0) == (want > 0.0))).collect()))
+}
+
+/// The distance from `p` to the triangle `a`, `b`, `c` (a segment where two are the same).
+fn triangle_distance(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
+    let segment = |u: Vec3, v: Vec3| {
+        let d = v - u;
+        let l = d.dot(d);
+        let t = if l > 0.0 { ((p - u).dot(d) / l).clamp(0.0, 1.0) } else { 0.0 };
+        p.dist(u + d * t)
+    };
+    let n = (b - a).cross(c - a);
+    let area = n.dot(n);
+    if area > 0.0 {
+        let q = p - n * ((p - a).dot(n) / area);
+        let inside = [(a, b), (b, c), (c, a)].iter().all(|(u, v)| (*v - *u).cross(q - *u).dot(n) >= 0.0);
+        if inside {
+            return p.dist(q);
+        }
+    }
+    segment(a, b).min(segment(b, c)).min(segment(c, a))
 }
 
 /// For each face, whether its region (`region`, each face's, of `count`) holds a face of
