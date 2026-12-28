@@ -134,7 +134,7 @@ fn clear_of_each_other(
     radius: f64,
 ) -> Option<bool> {
     let rec = input.rec;
-    let go_on = || watch.go_on().is_some();
+    let go_on = |work| watch.spend(work).is_some();
     for (i, a) in rims.iter().enumerate() {
         for b in rims.iter().skip(i + 1) {
             watch.go_on()?;
@@ -217,7 +217,7 @@ fn clear(watch: &Watch<'_>, input: &Input<'_>, rims: &[Rim], radius: f64) -> Opt
         &faces,
         &reach,
         rec.tolerance,
-        &|| watch.go_on().is_some(),
+        &|work| watch.spend(work).is_some(),
     ))
 }
 
@@ -556,6 +556,10 @@ pub(crate) struct TipRoom {
     largest: Option<f64>,
 }
 
+/// The most work [`largest`] does for one refusal, in distances between two points taken: about
+/// two seconds of it. A search that needs more finds nothing, and the refusal is left as it was.
+const SEARCH_WORK: usize = 1 << 29;
+
 /// The largest radius under `asked`, and over `fits`, whose round of `edges` has room here, by
 /// the geometry alone: the sizes a search for the largest that fits takes
 /// ([`crate::fit_step`]), halved between one with room and one without. `None` where none is
@@ -607,15 +611,25 @@ pub(crate) fn largest(
         {
             return Ok(known.largest);
         }
-        let watch = Watch::new(k);
+        // the record is made once, for the size found: how the body's other parts leave room for
+        // the rounds is told without it
+        let watch = Watch::limited(k, SEARCH_WORK);
         let largest = largest_with_room(
             asked,
             fits,
             |r| rims_with_room(&watch, &input, &at, r).is_some(),
-            |r| round_rims(&watch, &input, &at, r).is_some(),
+            |r| {
+                rims_with_room(&watch, &input, &at, r)
+                    .and_then(|rims| clear(&watch, &input, &rims, r))
+                    == Some(true)
+            },
         );
-        // (a stop's answer is none)
+        // (a stop's answer is none, and so is that of a search that ran out of work: the size it
+        // was at is not known to be the largest)
         let largest = watch.finish(largest)?;
+        let watch = Watch::new(k);
+        let made = largest.filter(|&r| round_rims(&watch, &input, &at, r).is_some());
+        let largest = watch.finish(made)?;
         body.keep_tip_room(
             seen,
             TipRoom {

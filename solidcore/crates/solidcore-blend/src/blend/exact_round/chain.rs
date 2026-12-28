@@ -729,21 +729,22 @@ pub fn clear_of_the_rest(
     reach: &[(usize, f64)],
     tol: f64,
 ) -> bool {
-    clear_within(edges, faces, reach, tol, 0.25, false, &|| true)
+    clear_within(edges, faces, reach, tol, 0.25, false, &|_| true)
 }
 
 /// [`clear_of_the_rest`] with less slack: curves followed at a sixty-fourth of the least reach
 /// instead of a quarter, a face on a plane held by its plane where that is clear, and another
 /// rounded edge kept from each by that one's reach alone: whether two rounds meet is asked of
 /// what they cut to ([`contacts_apart`]), not of the edges, one of which may run on out of the body.
-/// False once `go_on` is: a stop the caller tells from an answer.
+/// False once `go_on` is, asked with the work done since it was last (in distances taken): a stop
+/// the caller tells from an answer.
 #[must_use]
 pub fn clear_of_the_rest_closely(
     edges: &[EdgeShape<'_>],
     faces: &[FaceShape<'_>],
     reach: &[(usize, f64)],
     tol: f64,
-    go_on: &dyn Fn() -> bool,
+    go_on: &dyn Fn(usize) -> bool,
 ) -> bool {
     clear_within(edges, faces, reach, tol, 1.0 / 64.0, true, go_on)
 }
@@ -793,7 +794,7 @@ pub fn contacts_apart(
     b: &[EdgeShape<'_>],
     radius: f64,
     tol: f64,
-    go_on: &dyn Fn() -> bool,
+    go_on: &dyn Fn(usize) -> bool,
 ) -> bool {
     apart(a, b, 0.0, radius / FOLLOW_SHARE, tol, go_on)
 }
@@ -806,7 +807,7 @@ pub fn rims_apart(
     b: &[EdgeShape<'_>],
     radius: f64,
     tol: f64,
-    go_on: &dyn Fn() -> bool,
+    go_on: &dyn Fn(usize) -> bool,
 ) -> bool {
     apart(a, b, 2.0 * radius, radius / FOLLOW_SHARE, tol, go_on)
 }
@@ -822,7 +823,7 @@ fn apart(
     need: f64,
     step: f64,
     tol: f64,
-    go_on: &dyn Fn() -> bool,
+    go_on: &dyn Fn(usize) -> bool,
 ) -> bool {
     let paths = |list: &[EdgeShape<'_>]| -> Option<Vec<Path>> {
         list.iter().map(|e| edge_path(e, step)).collect()
@@ -831,8 +832,12 @@ fn apart(
         return false;
     };
     a.iter().all(|p| {
-        b.iter()
-            .all(|q| exceeds(path_gap(p, q, go_on), need + 10.0 * tol))
+        b.iter().all(|q| {
+            exceeds(
+                path_gap(p, q, need + 10.0 * tol, go_on).under,
+                need + 10.0 * tol,
+            )
+        })
     })
 }
 
@@ -843,7 +848,7 @@ fn clear_within(
     tol: f64,
     share: f64,
     closely: bool,
-    go_on: &dyn Fn() -> bool,
+    go_on: &dyn Fn(usize) -> bool,
 ) -> bool {
     let tol = tol.max(1e-7);
     let Some(least) = reach.iter().map(|&(_, w)| w).reduce(f64::min) else {
@@ -897,7 +902,7 @@ fn clear_within(
             let Some(other) = &path else {
                 return false;
             };
-            if !exceeds(path_gap(link, other, go_on), need) {
+            if !exceeds(path_gap(link, other, need, go_on).under, need) {
                 return false;
             }
         }
@@ -932,7 +937,7 @@ fn face_clear(
     need: f64,
     step: f64,
     most: u32,
-    go_on: &dyn Fn() -> bool,
+    go_on: &dyn Fn(usize) -> bool,
 ) -> bool {
     let Ok(eval) = SurfaceEval::new(face.net.unwrap_or(face.surface)) else {
         return false;
@@ -940,7 +945,8 @@ fn face_clear(
     let [[u0, u1], [v0, v1]] = face.domain;
     let mut n = 8u32;
     loop {
-        if !go_on() {
+        let row = n as usize + 1;
+        if !go_on(row.saturating_mul(row).saturating_mul(POINT_WORK)) {
             return false;
         }
         let at = |i: u32, j: u32| {
@@ -960,7 +966,6 @@ fn face_clear(
             }
         }
         // the widest step between neighbours along u and along v
-        let row = n as usize + 1;
         let mut widest: f64 = 0.0;
         for i in 0..row {
             for j in 0..row {
@@ -982,11 +987,12 @@ fn face_clear(
                 }
             }
         }
-        let gap = path_gap(link, &Path::Points(grid, widest), go_on);
-        if exceeds(gap, need) {
+        let gap = path_gap(link, &Path::Points(grid, widest), need, go_on);
+        if exceeds(gap.under, need) {
             return true;
         }
-        if at_most(widest, step) || n >= most {
+        // a point of the face within `need` is there on every finer grid's surface too
+        if at_most(gap.seen, need) || at_most(widest, step) || n >= most {
             return false;
         }
         n *= 2;
@@ -1140,31 +1146,109 @@ fn box_gap(a: &[V3; 2], b: &[V3; 2]) -> f64 {
 /// How many distances between two paths are taken from one look for a stop to the next.
 const GAPS_A_LOOK: usize = 1 << 20;
 
-/// A distance no greater than the least between the two curves; none is known (`-inf`) once
-/// `go_on` is false.
-fn path_gap(a: &Path, b: &Path, go_on: &dyn Fn() -> bool) -> f64 {
+/// What a point of a grid costs beside a distance, for the count of the work done.
+const POINT_WORK: usize = 16;
+
+/// How far apart two paths are.
+#[derive(Clone, Copy)]
+struct Gap {
+    /// No two of their points are nearer than this.
+    under: f64,
+    /// Two of their points are this near.
+    seen: f64,
+}
+
+/// How many points of a path share a box, so that a point far from it is measured to none of them.
+const BLOCK: usize = 32;
+
+/// A path's points, [`BLOCK`] at a time.
+struct Blocks<'a>(&'a [V3]);
+
+impl<'a> Iterator for Blocks<'a> {
+    type Item = &'a [V3];
+
+    fn next(&mut self) -> Option<&'a [V3]> {
+        let (some, rest) = self
+            .0
+            .split_at_checked(BLOCK)
+            .unwrap_or_else(|| (self.0, <&[V3]>::default()));
+        self.0 = rest;
+        (!some.is_empty()).then_some(some)
+    }
+}
+
+/// The box round `points`.
+fn box_of(points: &[V3]) -> [V3; 2] {
+    points.iter().fold(
+        [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]],
+        |[lo, hi], &[x, y, z]| {
+            [
+                [lo[0].min(x), lo[1].min(y), lo[2].min(z)],
+                [hi[0].max(x), hi[1].max(y), hi[2].max(z)],
+            ]
+        },
+    )
+}
+
+/// How far apart the paths `a` and `b` are. Points of both within `need` of each other end the
+/// search: more of them bring the paths no farther apart. No distance at all once `go_on`, asked
+/// with how many distances were taken since it was last, is false.
+fn path_gap(a: &Path, b: &Path, need: f64, go_on: &dyn Fn(usize) -> bool) -> Gap {
+    let exact = |gap: f64| Gap {
+        under: gap,
+        seen: gap,
+    };
     match (a, b) {
-        (Path::Segment(p, q), Path::Segment(r, s)) => segment_gap(*p, *q, *r, *s),
+        (Path::Segment(p, q), Path::Segment(r, s)) => exact(segment_gap(*p, *q, *r, *s)),
         (Path::Segment(p, q), Path::Points(pts, slack))
         | (Path::Points(pts, slack), Path::Segment(p, q)) => {
-            pts.iter()
+            let seen = pts
+                .iter()
                 .map(|&x| point_segment(x, *p, *q))
-                .fold(f64::INFINITY, f64::min)
-                - slack
+                .fold(f64::INFINITY, f64::min);
+            Gap {
+                under: seen - slack,
+                seen,
+            }
         }
         (Path::Points(a, sa), Path::Points(b, sb)) => {
-            let mut least = f64::INFINITY;
-            for some in a.chunks((GAPS_A_LOOK / b.len().max(1)).max(1)) {
-                if !go_on() {
-                    return f64::NEG_INFINITY;
-                }
-                for &x in some {
-                    for &y in b {
-                        least = least.min(norm(sub(x, y)));
+            let stopped = exact(f64::NEG_INFINITY);
+            let mut seen = f64::INFINITY;
+            if !go_on(0) {
+                return stopped;
+            }
+            let blocks: Vec<(&[V3], [V3; 2])> =
+                Blocks(b).map(|some| (some, box_of(some))).collect();
+            let mut taken = 0usize;
+            for &x in a {
+                taken = taken.saturating_add(blocks.len());
+                for (some, bounds) in &blocks {
+                    // (each step of a point's distance rounds no lower than its box's)
+                    if box_gap(&[x, x], bounds) >= seen {
+                        continue;
                     }
+                    seen = some
+                        .iter()
+                        .fold(seen, |least, &y| least.min(norm(sub(x, y))));
+                    taken = taken.saturating_add(some.len());
+                }
+                if at_most(seen, need) {
+                    break;
+                }
+                if taken >= GAPS_A_LOOK {
+                    if !go_on(taken) {
+                        return stopped;
+                    }
+                    taken = 0;
                 }
             }
-            least - sa - sb
+            if !go_on(taken) {
+                return stopped;
+            }
+            Gap {
+                under: seen - sa - sb,
+                seen,
+            }
         }
     }
 }
@@ -1263,6 +1347,93 @@ mod tests {
         let mut own = face(&shallow);
         own.vertices.push(1);
         assert!(clear_of_the_rest(&edges, &[own], &reach, 1e-7));
+    }
+
+    /// The work of asking a round along an arc of radius 10 for room beside a face `depth` under it.
+    fn work_beside(depth: f64) -> (bool, usize) {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let arc = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [10.0, 0.0, 0.0, 1.0],
+                [10.0 * w, 10.0 * w, 0.0, w],
+                [0.0, 10.0, 0.0, 1.0],
+            ],
+        };
+        let edges = [EdgeShape {
+            curve: &arc,
+            form: None,
+            interval: [0.0, 1.0],
+            vertices: [0, 1],
+        }];
+        // (a spline, so it is not told by its plane)
+        let (lo, hi) = (-5.0, 15.0);
+        let surface = Surface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![
+                vec![[lo, lo, -depth], [lo, hi, -depth]],
+                vec![[hi, lo, -depth], [hi, hi, -depth]],
+            ],
+        };
+        let faces = [FaceShape {
+            surface: &surface,
+            net: Some(&surface),
+            domain: [[0.0, 1.0], [0.0, 1.0]],
+            vertices: vec![2, 3, 4, 5],
+        }];
+        let done = std::cell::Cell::new(0usize);
+        let clear = clear_of_the_rest_closely(&edges, &faces, &[(0, 1.0)], 1e-7, &|work| {
+            done.set(done.get() + work);
+            true
+        });
+        (clear, done.get())
+    }
+
+    /// solidcraft#37583: a face the round runs through is told by the first grid with a point too
+    /// near, not after the finest one of 512 by 512 (4 million units of work for its points
+    /// alone): it took two seconds a size, and a search tries dozens. A face with room is clear
+    /// whatever that costs.
+    #[test]
+    fn a_face_too_near_is_told_without_the_finest_grid() {
+        for depth in [0.0, 0.5, 0.9] {
+            let (clear, work) = work_beside(depth);
+            assert!(!clear, "{depth} under it");
+            assert!(work < 200_000, "{depth} under it: {work}");
+        }
+        assert!(work_beside(1.5).0);
+        assert!(!work_beside(1.0 + 1e-6).0, "too near to tell");
+    }
+
+    /// The gap between two paths of points is the least of all their distances, however the
+    /// points lie in their blocks, and a pair within what is needed ends the search.
+    #[test]
+    fn a_gap_is_the_least_of_all_the_distances() {
+        let path = |n: i32, z: f64| -> Vec<V3> {
+            (0..n)
+                .map(|i| {
+                    let t = f64::from(i) * 0.7;
+                    [
+                        det::sin(t) * 5.0,
+                        det::cos(t * 1.3) * 5.0,
+                        z + det::sin(t * 0.31),
+                    ]
+                })
+                .collect()
+        };
+        for (n, m, z) in [(1, 1, 3.0), (100, 70, 4.0), (65, 200, 2.5), (33, 31, 9.0)] {
+            let (a, b) = (path(n, 0.0), path(m, z));
+            let least = a
+                .iter()
+                .flat_map(|&x| b.iter().map(move |&y| norm(sub(x, y))))
+                .fold(f64::INFINITY, f64::min);
+            let (a, b) = (Path::Points(a, 0.125), Path::Points(b, 0.25));
+            let gap = path_gap(&a, &b, 0.0, &|_| true);
+            assert_eq!(gap.seen.to_bits(), least.to_bits(), "{n} and {m}");
+            assert_eq!(gap.under.to_bits(), (least - 0.125 - 0.25).to_bits());
+            assert!(path_gap(&a, &b, least + 1.0, &|_| true).seen <= least + 1.0);
+            assert!(path_gap(&a, &b, 0.0, &|_| false).under < 0.0, "stopped");
+        }
     }
 
     /// Knots out of order are no spline: no point, not a panic.

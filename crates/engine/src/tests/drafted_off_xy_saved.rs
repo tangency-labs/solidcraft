@@ -100,13 +100,31 @@ fn an_extrusion_saved_flat_over_a_narrow_bump_by_0_69_0_is_said_and_rebuilds_wit
     assert_eq!(faces_of(&mut opened, "Body1", "spline"), 1, "the wall follows the bump");
 }
 
+/// The volume (mm3) of the block with its spline side's point raised `height`, that side's top edge
+/// rounded 0.5 over the bump (#37583).
+///
+/// Worked out from the side's curve alone, not by the kernel. A section of the round is a quarter
+/// ellipse from `P` on the side to `Q` on the top: `Q` is `P` moved 0.5 square to the curve, or,
+/// where those points fold back over the bump, the one point 0.5 from both its flanks. With
+/// `N = Q - P`, the area `A(f)` under the curve `P + f N` is `A(0) + b f + c f²`, and the round
+/// takes `-0.5 ((1 - π/4) b + (5/3 - π/2) c)` off `320 + 0.4 height`. The integrals converge to
+/// 1e-9 with the curve cut 400, 1600 and 6400 times to a knot span.
+fn rounded_over_a_bump(height: f64) -> f64 {
+    match height {
+        0.3 => 319.688_860_78,
+        0.03 => 319.582_640_39,
+        0.003 => 319.571_992_12,
+        _ => panic!("no volume worked out for a point raised {height}"),
+    }
+}
+
 /// `extrude-spline-side-narrow-bump-filleted-0.69.0.sc`: the design above with the lost bump's
 /// top edge rounded 0.5, which 0.69.0 built because the wall was flat: 320 less the round's
-/// (1 - pi/4) 0.5^2 along 8. On the bump the round does not fit (0.69.0 refuses it too where it
-/// kept a bump). Opened now, the saved body is kept, round and all; the open says that the side
-/// follows its curve now and that the fillet can't be rebuilt, and why. The fillet stays in the
-/// timeline, suppressed, so no step of the design fails. The body kept takes more features: a
-/// 1 x 1 x 1 corner cut from it. Undone, the design as rebuilt has the fillet back with its error.
+/// (1 - pi/4) 0.5^2 along 8. Opened now, the saved body is kept, round and all, and the open says
+/// that the side follows its curve now. The round goes over the bump (#37583), so the fillet is
+/// not lost: it stays as it was, and no step of the design fails. The body kept takes more
+/// features: a 1 x 1 x 1 corner cut from it. Undone, the design as rebuilt has the round over the
+/// bump ([`rounded_over_a_bump`]).
 #[test]
 fn a_fillet_on_a_bump_lost_by_0_69_0_is_kept_as_saved_and_said() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-spline-side-narrow-bump-filleted-0.69.0.sc");
@@ -119,12 +137,11 @@ fn a_fillet_on_a_bump_lost_by_0_69_0_is_kept_as_saved_and_said() {
     let said = opened.settle_recheck(true).join(" ");
     assert!(!said.contains("built when this design was saved"), "told twice: {said}");
     assert!(said.contains("Body1 came out differently") && said.contains("The body as it was saved is kept"), "{said}");
-    assert!(said.contains("a flat side now follows the curve it was drawn with"), "{said}");
-    assert!(said.contains("Fillet1 can't be rebuilt in this version (") && said.contains("does not fit"), "{said}");
+    assert!(said.contains("a flat side now follows the curve it was drawn with; volume 319.571 mm³ saved, 319.689 mm³ rebuilt"), "{said}");
+    assert!(!said.contains("can't be rebuilt") && !said.contains("suppressed"), "the fillet builds: {said}");
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as 0.69.0 saved it");
     assert_eq!(faces_of(&mut opened, "Body1", "cylinder"), 1, "with its round");
-    assert!(said.contains("so it is suppressed in the timeline"), "{said}");
-    assert!(opened.doc.features.iter().any(|f| f.name == "Fillet1" && f.suppressed), "the fillet's step is kept");
+    assert!(opened.doc.features.iter().any(|f| f.name == "Fillet1" && !f.suppressed), "the fillet's step is kept");
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "no step fails: {:?}", opened.model.results);
     run(&mut opened, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [0, -4, 0]}));
     let tool = opened.model.state().bodies.iter().find(|b| b.name != "Body1").unwrap().name.clone();
@@ -135,16 +152,18 @@ fn a_fillet_on_a_bump_lost_by_0_69_0_is_kept_as_saved_and_said() {
         run(&mut opened, "edit.undo", json!({}));
     }
     let fillet = opened.doc.features.iter().find(|f| f.name == "Fillet1").unwrap();
-    assert!(!fillet.suppressed && opened.model.result(fillet.id).unwrap().error.is_some(), "the design as rebuilt");
-    assert!((volume(&mut opened) - 320.12).abs() < 1e-6, "with the bump");
+    assert!(!fillet.suppressed && opened.model.result(fillet.id).unwrap().error.is_none(), "the design as rebuilt");
+    let (got, bumped) = (volume(&mut opened), rounded_over_a_bump(0.3));
+    assert!((got - bumped).abs() < 1e-6, "with the bump: {got} against {bumped}");
 }
 
 /// `extrude-spline-side-narrow-bump-filleted-joined-0.69.0.sc`: the filleted design above, the end
 /// of its round chamfered 0.1 at x = 8, then joined to a 2 x 4 x 5 block, so the bumped body is not
-/// in the finished design by its name and the chamfer fails because the fillet does. Opened now,
-/// the joined body is kept as 0.69.0 saved it and both steps stay, suppressed: none fails.
+/// in the finished design by its name. Opened now, the joined body is kept as 0.69.0 saved it, and
+/// both steps still build, the round over the bump (#37583): none fails and none is suppressed.
+/// Undone, the design as rebuilt has the bump and its round, and the same chamfer.
 #[test]
-fn features_lost_with_a_bump_on_a_body_joined_later_are_suppressed_too() {
+fn features_on_a_bump_of_a_body_joined_later_still_build() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-spline-side-narrow-bump-filleted-joined-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
@@ -156,12 +175,19 @@ fn features_lost_with_a_bump_on_a_body_joined_later_are_suppressed_too() {
     let said = opened.settle_recheck(true).join(" ");
     assert!(!said.contains("built when this design was saved"), "told twice: {said}");
     assert!(said.contains("The body as it was saved is kept"), "{said}");
+    assert!(said.contains("a flat side now follows the curve it was drawn with"), "{said}");
+    assert!(!said.contains("can't be rebuilt") && !said.contains("suppressed"), "both steps build: {said}");
     for step in ["Fillet1", "Chamfer1"] {
-        assert!(said.contains(&format!("{step} can't be rebuilt in this version (")), "{said}");
-        assert!(opened.doc.features.iter().any(|f| f.name == step && f.suppressed), "{step} is kept, suppressed: {said}");
+        assert!(opened.doc.features.iter().any(|f| f.name == step && !f.suppressed), "{step} is kept: {said}");
     }
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "no step fails: {:?}", opened.model.results);
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as 0.69.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "rebuilt: {:?}", opened.model.results);
+    // (the chamfer, at the far end from the bump, takes off what it did, within what its cut of a
+    // side that is a spline now, not a plane, is held to)
+    let (got, bumped) = (volume(&mut opened), rounded_over_a_bump(0.3) + 40.0 - (unchamfered - saved));
+    assert!((got - bumped).abs() < 1e-5, "with the bump: {got} against {bumped}");
 }
 
 /// `extrude-spline-side-bump-{003,0003}[-filleted]-0.69.0.sc`: the two designs above with the point
@@ -169,8 +195,8 @@ fn features_lost_with_a_bump_on_a_body_joined_later_are_suppressed_too() {
 /// to 320: less than a body's tolerance times its area can hide, but the wall was flat and is a
 /// spline now, up to 2/3 of the raise off its plane (a cubic's middle basis value). Opened now,
 /// the body is kept as saved and said to have come out differently, for the same reason at any
-/// height; the fillet, which the wall no longer takes, stays suppressed, so no step fails; and
-/// Undo shows the rebuilt body, with its bump.
+/// height; the fillet still builds, so no step fails; and Undo shows the rebuilt body, with its
+/// bump, and the round over it ([`rounded_over_a_bump`]).
 #[test]
 fn a_low_bump_lost_by_0_69_0_is_kept_as_saved_and_said() {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
@@ -189,10 +215,10 @@ fn a_low_bump_lost_by_0_69_0_is_kept_as_saved_and_said() {
             assert!(said.contains("a flat side now follows the curve it was drawn with"), "{case}: {said}");
             assert!((volume(&mut opened) - saved).abs() < 1e-6, "{case}: kept as saved");
             assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{case}: no step fails: {:?}", opened.model.results);
-            assert_eq!(said.contains("so it is suppressed in the timeline"), filleted, "{case}: {said}");
-            assert_eq!(opened.doc.features.iter().any(|f| f.name == "Fillet1" && f.suppressed), filleted, "{case}");
+            assert!(!said.contains("suppressed in the timeline"), "{case}: {said}");
+            assert_eq!(opened.doc.features.iter().any(|f| f.name == "Fillet1" && !f.suppressed), filleted, "{case}");
             run(&mut opened, "edit.undo", json!({}));
-            let bumped = 320.0 + height * 0.04 * 10.0;
+            let bumped = if filleted { rounded_over_a_bump(height) } else { 320.0 + height * 0.04 * 10.0 };
             let got = volume(&mut opened);
             assert!((got - bumped).abs() < 1e-6, "{case}: {got} against {bumped} rebuilt");
         }
@@ -200,10 +226,10 @@ fn a_low_bump_lost_by_0_69_0_is_kept_as_saved_and_said() {
 }
 
 /// The filleted design again, edited before its rebuild has ended: a box is added to it. The body
-/// is kept as saved then too, the fillet the wall no longer takes is suppressed, and the box stays,
-/// so no step of the design fails.
+/// is kept as saved then too, the fillet, which goes over the bump (#37583), still builds, and the
+/// box stays, so no step of the design fails.
 #[test]
-fn a_fillet_lost_with_a_bump_is_suppressed_in_a_design_edited_meanwhile() {
+fn a_fillet_on_a_bump_still_builds_in_a_design_edited_meanwhile() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-spline-side-narrow-bump-filleted-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
@@ -211,7 +237,8 @@ fn a_fillet_lost_with_a_bump_is_suppressed_in_a_design_edited_meanwhile() {
     let said = opened.settle_recheck(true).join(" ");
     assert!(!said.contains("built when this design was saved"), "told twice: {said}");
     assert!(said.contains("Body1 came out differently") && said.contains("The body as it was saved is kept"), "{said}");
-    assert!(said.contains("Fillet1 can't be rebuilt in this version (") && said.contains("so it is suppressed in the timeline"), "{said}");
+    assert!(!said.contains("can't be rebuilt") && !said.contains("suppressed"), "the fillet builds: {said}");
+    assert!(opened.doc.features.iter().any(|f| f.name == "Fillet1" && !f.suppressed), "the fillet's step is kept");
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "no step fails: {:?}", opened.model.results);
     let volume = body_volumes(&mut opened).into_iter().map(|(_, v)| v).sum::<f64>();
     let saved = 320.0 - (1.0 - PI / 4.0) * 0.25 * 8.0;
@@ -269,10 +296,11 @@ fn a_straight_spline_side_far_from_the_origin_is_a_flat_face() {
     assert!((moved - 4_059_000.0).abs() < 1e-3, "{moved}");
 }
 
-/// A Fillet, Chamfer, Shell or Offset Face on a side with a narrow bump (#36318: the wall above,
-/// the point at x = 2.84 raised 0.3, 0.03 or 0.003) that is refused says where the bump is, half
-/// way up the wall at that point, and what helps. One on another side is made, and one refused
-/// there for its own size doesn't blame the bump.
+/// A Chamfer, Shell or Offset Face on a side with a narrow bump (#36318: the wall above, the point
+/// at x = 2.84 raised 0.3, 0.03 or 0.003) that is refused says where the bump is, half way up the
+/// wall at that point, and what helps. A Fillet goes over it (#37583), with the volume of
+/// [`rounded_over_a_bump`]. One on another side is made, and one refused there for its own size
+/// doesn't blame the bump.
 #[test]
 fn a_feature_refused_at_a_narrow_bump_names_it() {
     let wall = |height: f64| {
@@ -290,7 +318,6 @@ fn a_feature_refused_at_a_narrow_bump_names_it() {
         // (a refused command leaves the design as it was)
         let mut s = wall(height);
         for (id, params) in [
-            ("solid.fillet", json!({"edges": [[5, 0, 10]], "radius": 0.5})),
             ("solid.chamfer", json!({"edges": [[5, 0, 10]], "distance": 0.3})),
             ("solid.shell", json!({"faces": [[4, -2, 10]], "thickness": 0.5})),
             ("solid.offset_face", json!({"faces": [[5, 0, 5]], "distance": 1})),
@@ -302,6 +329,11 @@ fn a_feature_refused_at_a_narrow_bump_names_it() {
         let refused = s.execute("solid.fillet", &json!({"edges": [[4, -4, 10]], "radius": 50})).map(|_| ()).unwrap_err().to_string();
         assert!(!refused.contains("narrow bump"), "{refused}");
         run(&mut s, "solid.fillet", json!({"edges": [[4, -4, 10]], "radius": 0.4}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "solid.fillet", json!({"edges": [[5, 0, 10]], "radius": 0.5}));
+        let volume = body_volumes(&mut s).into_iter().map(|(_, v)| v).sum::<f64>();
+        let want = rounded_over_a_bump(height);
+        assert!((volume - want).abs() < 1e-6, "raised {height}: {volume} against {want}");
     }
     // A size too large for the body, beside the bump or not, is refused for its size alone.
     let mut s = wall(0.3);

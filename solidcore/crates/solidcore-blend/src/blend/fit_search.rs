@@ -116,7 +116,9 @@ fn search_room(size: f64, past: f64, mut room: impl FnMut(f64) -> bool) -> Optio
     let mut over = std::collections::VecDeque::new();
     let mut found = None;
     while without > least {
-        let n = (without - without.div_ceil(5)).max(least);
+        // a fifth less, rounded down
+        let fifth = without.saturating_add(4).checked_div(5).unwrap_or(1);
+        let n = without.saturating_sub(fifth).max(least);
         if room(at(n)) {
             found = Some(n);
             break;

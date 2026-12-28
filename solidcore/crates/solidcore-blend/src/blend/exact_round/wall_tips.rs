@@ -78,6 +78,9 @@ const LEAST_SPEED: f64 = LEAST_PROVED_SPEED;
 /// The samples per polynomial piece the folds and their crossings are looked for at.
 const SAMPLES: usize = 24;
 
+/// What proving one cubic of an end's section costs, in distances ([`Watch::spend`]).
+const CUBIC_WORK: usize = 1 << 14;
+
 /// The most samples a rim may take (a rim of more pieces is not built here).
 const MAX_SAMPLES: usize = 8192;
 
@@ -466,7 +469,7 @@ struct Span {
 }
 
 /// The spans of `prof` for a ball of `r`: flanks, and a tip where the contact on the cap folds.
-fn spans(prof: &Profile, r: f64, tol: f64) -> Option<Vec<Span>> {
+fn spans(watch: &Watch<'_>, prof: &Profile, r: f64, tol: f64) -> Option<Vec<Span>> {
     let (first, last) = (prof.pieces.first()?.a, prof.pieces.last()?.b);
     if prof.pieces.len() * SAMPLES > MAX_SAMPLES {
         return None;
@@ -512,7 +515,7 @@ fn spans(prof: &Profile, r: f64, tol: f64) -> Option<Vec<Span>> {
         let right = at.get(f[1] + 1..highest)?;
         let cusps = [at.get(f[0])?.0, at.get(f[1])?.0];
         if let Some((t, apex)) =
-            crossing(prof, r, tol, left, right, cusps).filter(|(t, _)| t[0] > from)
+            crossing(watch, prof, r, tol, [left, right], cusps).filter(|(t, _)| t[0] > from)
         {
             out.push(Span {
                 a: from,
@@ -546,17 +549,17 @@ fn spans(prof: &Profile, r: f64, tol: f64) -> Option<Vec<Span>> {
 /// Where the ball touches both sides of a fold between `cusps`, the samples either side given:
 /// the t's and the contact on the cap.
 fn crossing(
+    watch: &Watch<'_>,
     prof: &Profile,
     r: f64,
     tol: f64,
-    left: &[(f64, Point2, f64)],
-    right: &[(f64, Point2, f64)],
+    [left, right]: [&[(f64, Point2, f64)]; 2],
     cusps: [f64; 2],
 ) -> Option<([f64; 2], Point2)> {
-    let (mut t1, mut t2) = match first_crossing(left, right) {
+    let (mut t1, mut t2) = match first_crossing(watch, left, right) {
         Some(found) => found,
-        // a fold smaller than the samples' step
-        None => small_crossing(prof, r, left, right, cusps)?,
+        // a fold smaller than the samples' step (or a stop, which ends this too)
+        None => small_crossing(watch, prof, r, [left, right], cusps)?,
     };
     let contact = |s: &Station| along2(s.p, s.m, r);
     // Newton on O(t1) = O(t2), O' = (1 - r k) P'
@@ -598,13 +601,14 @@ fn crossing(
 /// down to between them, and each side sampled afresh out to a few times its width (the sides
 /// of a small fold cross at about 1.7 times it).
 fn small_crossing(
+    watch: &Watch<'_>,
     prof: &Profile,
     r: f64,
-    left: &[(f64, Point2, f64)],
-    right: &[(f64, Point2, f64)],
+    [left, right]: [&[(f64, Point2, f64)]; 2],
     cusps: [f64; 2],
 ) -> Option<(f64, f64)> {
     const STEPS: u32 = 128;
+    watch.go_on()?;
     let sample = |t: f64| {
         let s = prof.station(t)?;
         Some((t, along2(s.p, s.m, r), 1.0 - r * s.k))
@@ -630,13 +634,19 @@ fn small_crossing(
     };
     let lowest = left.first()?.0.max(c1 - reach);
     let highest = right.last()?.0.min(c2 + reach);
-    first_crossing(&side(lowest, c1)?, &side(c2, highest)?)
+    first_crossing(watch, &side(lowest, c1)?, &side(c2, highest)?)
 }
 
 /// Where the samples of a fold's left side (walked back from the fold) first meet those of its
-/// right side (walked on from it): the t's at the crossing of their chords.
-fn first_crossing(left: &[(f64, Point2, f64)], right: &[(f64, Point2, f64)]) -> Option<(f64, f64)> {
+/// right side (walked on from it): the t's at the crossing of their chords. `None` too once
+/// `watch` stops.
+fn first_crossing(
+    watch: &Watch<'_>,
+    left: &[(f64, Point2, f64)],
+    right: &[(f64, Point2, f64)],
+) -> Option<(f64, f64)> {
     for (c, d) in right.iter().zip(right.iter().skip(1)) {
+        watch.spend(left.len())?;
         for (b, a) in left.iter().rev().zip(left.iter().rev().skip(1)) {
             let (ab, cd) = (along2(b.1, a.1, -1.0), along2(d.1, c.1, -1.0));
             let ac = along2(c.1, a.1, -1.0);
@@ -780,7 +790,7 @@ impl EndCut<'_> {
         let c = inward(phi);
         let (sin, cos) = det::sin_cos(phi);
         let (mut lo, mut hi) = (span.a, span.b);
-        let mut t = from.clamp(lo, hi);
+        let mut t = from.max(lo).min(hi);
         // which way the plane's side runs along t here
         let up = dot2(self.normal, self.prof.station(t)?.d) > 0.0;
         let speed = |s: &Station| match span.kind {
@@ -957,7 +967,7 @@ impl EndCut<'_> {
             let mut out = Vec::new();
             let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
             for w in points.windows(2) {
-                self.watch.go_on()?;
+                self.watch.spend(CUBIC_WORK)?;
                 let [(pa, a), (pb, b)] = *w else { return None };
                 // where a break a sliver from the run's end makes no span of its own: each
                 // other polynomial from the one it starts on to the one it ends on
@@ -1196,7 +1206,7 @@ pub fn wall_round(watch: &Watch<'_>, rim: &WallRim<'_>) -> Option<WallRound> {
         lean,
     } = read_rim(rim, r, tol)?;
     let (side, run) = (prof.side, prof.run);
-    let spans = spans(&prof, r, tol)?;
+    let spans = spans(watch, &prof, r, tol)?;
     // the ends' sections
     let planes = if reversed {
         [rim.end_planes[1], rim.end_planes[0]]

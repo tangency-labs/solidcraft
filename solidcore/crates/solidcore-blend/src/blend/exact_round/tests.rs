@@ -462,7 +462,7 @@ fn a_leaning_wall_far_from_the_origin_has_no_wall_tip_round() {
     }
 }
 
-/// A stop ends a long comparison of two curves part way.
+/// A stop ends a long comparison of curves part way.
 #[test]
 fn a_comparison_of_two_curves_stops_when_asked() {
     use super::chain::{contacts_apart, EdgeShape};
@@ -472,29 +472,29 @@ fn a_comparison_of_two_curves_stops_when_asked() {
     };
     let (a, b) = (line(0.0), line(50.0));
     let shape = |curve| {
-        [EdgeShape {
+        [(); 3].map(|()| EdgeShape {
             curve,
             form: None,
             interval: [0.0, 1.0],
             vertices: [0, 0],
-        }]
+        })
     };
     let looks = std::cell::Cell::new(0);
     let look = |most: u32| {
         looks.set(looks.get() + 1);
         looks.get() <= most
     };
-    assert!(contacts_apart(&shape(&a), &shape(&b), 5.0, 1e-7, &|| look(
-        u32::MAX
-    )));
-    assert!(looks.get() > 4);
-    looks.set(0);
-    assert!(!contacts_apart(
+    assert!(contacts_apart(
         &shape(&a),
         &shape(&b),
         5.0,
         1e-7,
-        &|| look(2)
+        &|_| look(u32::MAX)
     ));
+    assert!(looks.get() > 4);
+    looks.set(0);
+    assert!(!contacts_apart(&shape(&a), &shape(&b), 5.0, 1e-7, &|_| {
+        look(2)
+    }));
     assert_eq!(looks.get(), 3);
 }

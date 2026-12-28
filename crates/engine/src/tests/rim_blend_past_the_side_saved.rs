@@ -136,3 +136,52 @@ fn a_round_past_a_wave_s_crests_refused_by_0_71_0_builds_when_opened() {
     let got = saved - volume(&mut s);
     assert!((got - taken).abs() < 0.01, "the round takes {got}, not {taken}");
 }
+
+/// #37583: a plate 40 long whose front side is a wave, a slot cut across it. A round of 1.188 along
+/// the rim left of the slot is past the wave's tightest bend there, a radius of 0.989, and no size
+/// over that has room past the crests beside the wall's other piece. It is refused with that limit,
+/// as it was before rounds went past crests, and the plate is left as it was. The search for a size
+/// with room took over a minute here; what it may do is limited now (`Watch::limited` in solidcore,
+/// whose tests count the work).
+#[test]
+fn a_round_beside_a_slot_across_a_wave_is_refused_with_the_wave_s_limit() {
+    let front = [
+        [0.0, -15.489794712956074],
+        [1.6666666666666667, -15.489794712956074],
+        [3.3333333333333335, -15.489794712956074],
+        [5.0, -16.9353150129604],
+        [6.666666666666667, -18.04450175082517],
+        [8.333333333333334, -16.09967696333689],
+        [10.0, -18.97958942591215],
+        [11.666666666666666, -19.5283588941799],
+        [13.333333333333334, -18.04450175082517],
+        [15.0, -16.9353150129604],
+        [16.666666666666668, -14.804846270522937],
+        [18.333333333333332, -13.806450670422235],
+        [20.0, -12.0],
+        [21.666666666666668, -10.193549329577767],
+        [23.333333333333332, -8.510205287043927],
+        [25.0, -7.064684987039599],
+        [26.666666666666668, -5.955498249174834],
+        [28.333333333333332, -5.258234316617362],
+        [30.0, -4.495855827690299],
+        [31.666666666666668, -5.258234316617362],
+        [33.333333333333336, -5.955498249174832],
+        [35.0, -6.55076865855139],
+        [36.666666666666664, -8.510205287043922],
+        [38.333333333333336, -8.510205287043922],
+        [40.0, -8.510205287043922],
+    ];
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": front}));
+    run(&mut s, "sketch.line", json!({"points": [front[24], [40.0, 25.0], [0.0, 25.0], front[0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [16, -40, 8.5], "length": 4, "width": 100, "height": 5, "operation": "cut", "targets": ["P"]}));
+    let before = volume(&mut s);
+    let rim = json!({"edges": [[16.0 / 3.0, -17.124379881196973, 10]], "radius": 1.188});
+    let refused = s.execute("solid.fillet", &rim).map(|_| ()).unwrap_err().to_string();
+    assert!(refused.contains("the geometry limits the radius to 0.98865"), "{refused}");
+    assert!((volume(&mut s) - before).abs() < 1e-9, "the plate is as it was");
+}

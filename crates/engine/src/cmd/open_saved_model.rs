@@ -123,7 +123,8 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
         if saved.is_closed() && rebuilt.is_closed() && ca.3 == cb.3 && divided_otherwise(a, b).is_ok() {
             return None;
         }
-        return Some(with_volume(parts.join(", "), saved, rebuilt));
+        let what = if bent_side(a, b) { FOLLOWS_ITS_CURVE.to_string() } else { parts.join(", ") };
+        return Some(with_volume(what, saved, rebuilt));
     }
     let mut slides = false;
     if let Some(moved) = moved_vertex(a, b, [&split.0, &split.1], &mut slides) {
@@ -1048,10 +1049,46 @@ fn bulged(a: &Target, (b, edges_b): (&Target, &[Vec<usize>]), tol: f64) -> bool 
         let inside = inside_points(b.body, &b.query, f, edges_b, close);
         let covers = |m: usize| !inside.is_empty() && inside.iter().all(|p| a.query.face_contains(m, (*p).into(), close + BASE_TOL));
         let Some((_, was)) = flat.into_iter().find(|(m, _)| covers(*m)) else { return false };
-        let Ok(net) = solidcraft_kernel::nets::face_net(b.body, f, solidcraft_kernel::nets::MAX_NET_POINTS) else { return false };
-        let along = [0, 1].map(|k| Along { knots: &net.knots[k], domain: net.domain[k], degree: net.degree[k] });
-        // (only what lies inside the face's loops is the face)
-        was.left_by(along, near, |uv| b.query.face_point(f, uv).map(Into::into), |p| b.query.face_contains(f, p.into(), near))
+        leaves(b.body, &b.query, f, was, near)
+    })
+}
+
+/// Whether spline face `f` of `body` leaves the plane `was` by more than `near` between its knots.
+/// One whose net is not read cannot tell.
+fn leaves(body: &solidcraft_kernel::Body, query: &solidcraft_kernel::query::Query, f: usize, was: FlatSide, near: f64) -> bool {
+    let Ok(net) = solidcraft_kernel::nets::face_net(body, f, solidcraft_kernel::nets::MAX_NET_POINTS) else { return false };
+    let along = [0, 1].map(|k| Along { knots: &net.knots[k], domain: net.domain[k], degree: net.degree[k] });
+    // (only what lies inside the face's loops is the face)
+    was.left_by(along, near, |uv| query.face_point(f, uv).map(Into::into), |p| query.face_contains(f, p.into(), near))
+}
+
+/// [`bulged`] for bodies of other faces and edges: whether a spline face of `b` stands where `a` had
+/// a flat one that `b` has not, and leaves its plane. A round of the side's edge goes over a narrow
+/// bump in faces of its own (#37583), so some of the side's edge points are on the bump: it is told
+/// by most of them, and by most of the points spread over it.
+fn bent_side(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
+    let flat = |body: &solidcraft_kernel::Body| -> Vec<(usize, FlatSide)> {
+        (0..body.face_count()).filter_map(|m| Some((m, flat_side(body, m)?))).collect()
+    };
+    let splines: Vec<usize> = (0..b.face_count()).filter(|f| !analytic(b, *f)).collect();
+    if splines.is_empty() {
+        return false;
+    }
+    let (were, are) = (flat(a), flat(b));
+    let near = body_tolerance(a).max(body_tolerance(b)).min(SNUG) + BASE_TOL;
+    let edges = face_edges(b);
+    let (query_a, query_b) = (solidcraft_kernel::query::Query::of(a), solidcraft_kernel::query::Query::of(b));
+    splines.into_iter().any(|f| {
+        let rim: Vec<[f64; 3]> = edges.get(f).into_iter().flatten().flat_map(|e| edge_points(b, *e)).collect();
+        if !were.iter().any(|(_, side)| side.holds_most(&rim, near)) {
+            return false;
+        }
+        let inside = inside_points(b, &query_b, f, &edges, near);
+        let on = |query: &solidcraft_kernel::query::Query, faces: &[(usize, FlatSide)]| {
+            let most = |m: usize| 2 * inside.iter().filter(|p| query.face_contains(m, (**p).into(), near)).count() > inside.len();
+            faces.iter().find(|(m, side)| side.holds_most(&rim, near) && most(*m)).map(|(_, side)| *side)
+        };
+        on(&query_a, &were).is_some_and(|was| on(&query_b, &are).is_none() && leaves(b, &query_b, f, was, near))
     })
 }
 
@@ -4442,6 +4479,35 @@ mod tests {
         let (flat, bumped) = (block("sketch.line", json!([[0, 0], [8, 0]])), block("sketch.spline.control_point", json!(points)));
         let why = difference(flat.body("Block").unwrap(), bumped.body("Block")).expect("a bump");
         assert!(why.starts_with(super::FOLLOWS_ITS_CURVE), "{why}");
+    }
+
+    /// The same block, its top side's edge rounded 0.5: over a bump the round has faces of its own,
+    /// so the bodies differ in how many they have. That the side follows its curve is still what is
+    /// said, with point 71 raised 0.3 or 0.003; a chamfer more on a side that stayed flat is no bend.
+    #[test]
+    fn a_rounded_side_with_a_bump_is_said_to_follow_its_curve() {
+        let block = |raised: f64, chamfered: bool| {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+            s.execute("sketch.line", &json!({"points": [[8, 0], [8, -4], [0, -4], [0, 0]]})).unwrap();
+            let points: Vec<[f64; 2]> = (0..=200).map(|i| [0.04 * f64::from(i), if i == 71 { raised } else { 0.0 }]).collect();
+            s.execute("sketch.spline.control_point", &json!({"points": points})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"sketch": "S", "distance": 10, "body_name": "Block"})).unwrap();
+            s.execute("solid.fillet", &json!({"edges": [[5, 0, 10]], "radius": 0.5})).unwrap();
+            if chamfered {
+                s.execute("solid.chamfer", &json!({"edges": [[4, -4, 10]], "distance": 0.3})).unwrap();
+            }
+            s.model.state()
+        };
+        let flat = block(0.0, false);
+        let said = |other: &solidcraft_doc::ModelState| difference(flat.body("Block").unwrap(), other.body("Block")).expect("another shape");
+        for raised in [0.3, 0.003] {
+            let why = said(&block(raised, false));
+            assert!(why.starts_with(super::FOLLOWS_ITS_CURVE), "raised {raised}: {why}");
+        }
+        let why = said(&block(0.0, true));
+        assert!(why.contains("faces saved") && !why.contains(super::FOLLOWS_ITS_CURVE), "{why}");
     }
 
     /// Manual timing up to about 2000 reordered faces (44 x 44 holes): `cargo test --profile ci -p solidcraft-engine

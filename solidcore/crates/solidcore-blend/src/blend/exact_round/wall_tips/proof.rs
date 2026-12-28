@@ -21,13 +21,15 @@ use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
 use crate::math::{det, Point2};
 use crate::nurbs::planar_offset::ProfilePiece;
 use crate::{Kernel, SolidError};
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 /// The kernel's cancel token as the construction polls it: a stop ends it with `None`, and
-/// [`Watch::finish`] tells that stop from a round that is not built.
+/// [`Watch::finish`] tells that stop from a round that is not built. One that is limited
+/// ([`Watch::limited`]) ends it with `None` too once so much work is done, which is no stop.
 pub struct Watch<'k> {
     kernel: &'k Kernel,
     stop: RefCell<Option<SolidError>>,
+    left: Cell<usize>,
 }
 
 impl<'k> Watch<'k> {
@@ -37,13 +39,36 @@ impl<'k> Watch<'k> {
         Self {
             kernel,
             stop: RefCell::new(None),
+            left: Cell::new(usize::MAX),
         }
     }
 
-    /// `None` once the kernel is to stop.
+    /// A watch on `kernel`'s token that gives up after `work` ([`Watch::spend`]): counted, not
+    /// timed, so the same body gets the same answer everywhere.
+    #[must_use]
+    pub const fn limited(kernel: &'k Kernel, work: usize) -> Self {
+        Self {
+            kernel,
+            stop: RefCell::new(None),
+            left: Cell::new(work),
+        }
+    }
+
+    /// [`Watch::go_on`] after `work` more, in distances between two points taken: `None` too
+    /// once more is done than the watch allows, then and from there on.
+    #[must_use]
+    pub fn spend(&self, work: usize) -> Option<()> {
+        // (a watch with no limit never runs out)
+        if self.left.get() != usize::MAX {
+            self.left.set(self.left.get().saturating_sub(work));
+        }
+        self.go_on()
+    }
+
+    /// `None` once the kernel is to stop, or a limited watch has no work left.
     #[must_use]
     pub fn go_on(&self) -> Option<()> {
-        if self.stop.borrow().is_some() {
+        if self.left.get() == 0 || self.stop.borrow().is_some() {
             return None;
         }
         match self.kernel.check_cancelled("blend::exact_round::wall_tips") {
@@ -383,6 +408,9 @@ impl Cut<'_> {
     }
 }
 
+/// What 256 pairs of stretches cost, in distances ([`Watch::spend`]).
+const PAIRS_WORK: usize = 1 << 16;
+
 /// The most pairs of stretches the clearance is proved on.
 const MAX_PAIRS: usize = 200_000;
 
@@ -520,7 +548,7 @@ pub(super) fn clear_of_the_wall(
         .or_else(|| pairs.next().map(|(c, w)| (c.clone(), w.clone())))
     {
         if looked.trailing_zeros() >= 8 {
-            watch.go_on()?;
+            watch.spend(PAIRS_WORK)?;
         }
         looked += 1;
         if looked > MAX_PAIRS {
@@ -664,6 +692,38 @@ mod tests {
             moved.p[1] += 1e-3;
             assert!(cut.cubic_error(&a, &moved, &[], 0.0).unwrap().0 >= 1e-3);
         }
+    }
+
+    /// The search for where a fold's two sides cross is stopped while it runs, and ends within a
+    /// limited watch's work: two sides of 4000 samples that never meet are 16 million pairs.
+    #[test]
+    fn the_crossing_search_stops_when_its_watch_does() {
+        use super::super::first_crossing;
+        use crate::kernel::CancelToken;
+        let side = |y: f64| -> Vec<(f64, Point2, f64)> {
+            (0..4000)
+                .map(|i| (f64::from(i), Point2::new(f64::from(i), y), 1.0))
+                .collect()
+        };
+        let (left, right) = (side(0.0), side(1.0));
+        let token = CancelToken::after_polls(10);
+        let mut kernel = Kernel::new(&KernelOptions::default());
+        kernel.set_cancel_token(token.clone());
+        let watch = Watch::new(&kernel);
+        assert!(first_crossing(&watch, &left, &right).is_none());
+        assert_eq!(token.polls(), Some(10), "no poll after the stop");
+        assert!(
+            watch.finish(()).is_err(),
+            "a stop, not a fold without a crossing"
+        );
+        // out of work after 3 of the 3999 rows, which is no stop
+        let token = CancelToken::after_polls(u64::MAX);
+        kernel.set_cancel_token(token.clone());
+        let watch = Watch::limited(&kernel, 10_000);
+        assert!(first_crossing(&watch, &left, &right).is_none());
+        assert_eq!(token.polls(), Some(2));
+        assert!(watch.go_on().is_none(), "and nothing is done after it");
+        assert!(watch.finish(()).is_ok());
     }
 
     /// A needle of the wall that reaches the ball only between two of its evenly spaced centres
