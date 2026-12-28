@@ -31,6 +31,7 @@ impl ParsedDxf {
         if text.len() > MAX_DRAWING_BYTES {
             return Err(IoError::Invalid("the DXF file is too large".into()));
         }
+        let text = without_byte_order_mark(text);
         // A binary DXF is read from its bytes (`dxf_text_from_bytes`); its text alone has lost them.
         if text.starts_with("AutoCAD Binary DXF") {
             return Err(IoError::Invalid("a binary DXF is read from its file, not as text: give its path".into()));
@@ -41,6 +42,12 @@ impl ParsedDxf {
         }
         Ok(parse_pairs(text))
     }
+}
+
+/// A DXF's text without the byte order mark an editor may have put in front. Left on, the first
+/// group code is no number, and the section it opens is lost.
+pub(crate) fn without_byte_order_mark(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
 /// One group-code parser: text values1/3 stay raw; other values normalize.
@@ -2022,6 +2029,24 @@ mod tests {
         assert!(read_dxf("AutoCAD Binary DXF\r\n").is_err());
     }
 
+    /// A byte order mark in front of the first group code is no part of it: the drawing reads as it
+    /// does without one, its first section and its units included, from a file and as text.
+    #[test]
+    fn a_dxf_with_a_byte_order_mark_keeps_its_first_section() {
+        let entities = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n2\n21\n0\n0\nENDSEC\n0\nEOF\n";
+        let inches = format!("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n{entities}");
+        for (plain, length) in [(entities, 2.0), (inches.as_str(), 50.8)] {
+            let marked = format!("\u{feff}{plain}");
+            for text in [marked.clone(), dxf_text_from_bytes(marked.as_bytes()).unwrap()] {
+                let lines = read_dxf(&text).unwrap();
+                assert!(matches!(lines[..], [Geom2::Line(a, b)] if a == Vec2::ZERO && b.dist(Vec2::new(length, 0.0)) < 1e-12), "{lines:?}");
+                assert_eq!(read_dxf_file(&text).unwrap().entities().len(), 1);
+                assert_eq!(crate::read_dxf_3d(&text).unwrap(), crate::read_dxf_3d(plain).unwrap());
+                assert_eq!(crate::read_dxf_3d(&text).unwrap().len(), 1);
+            }
+        }
+    }
+
     /// The attributes of an inserted block (a title block's values) are named as left out. The
     /// SEQEND record that closes them is not an entity, and is not.
     #[test]
@@ -2438,7 +2463,8 @@ mod tests {
         for field in ["6\nByLayer\n", "6\nByBlock\n", "6\nContinuous\n", "6\nCUSTOM\n", "62\n7\n", "48\n1\n", "60\n1\n", "420\n123\n"] {
             let text = format!("0\nSECTION\n2\nENTITIES\n0\nLINE\n{field}10\n0\n20\n0\n11\n1\n21\n0\n0\nENDSEC\n0\nEOF\n");
             assert!(read_dxf_file(&text).unwrap_err().to_string().contains("not supported yet"), "{field}");
-            assert_eq!(read_dxf(&text).unwrap().len(), 1, "legacy importer unchanged");
+            // Insert DXF draws the line whatever its style is, except where group 60 hides it.
+            assert_eq!(read_dxf(&text).unwrap().len(), usize::from(field != "60\n1\n"), "{field}");
         }
     }
 
@@ -2852,6 +2878,23 @@ mod tests {
                 if near(*c, 2.0, 0.0) && near(*a, 3.0, 0.0) && near(*b, 1.0, 0.0) && near(*p, 3.0, 0.0) && near(*q, 3.0, 5.0)),
             "{polyline:?}"
         );
+    }
+
+    /// An entity whose group 60 is 1 is hidden: it is not drawn, in the drawing or in a block, and
+    /// not counted as left out. A hidden polyline takes its vertices with it.
+    #[test]
+    fn hidden_entities_are_not_drawn() {
+        let read = |blocks: &str, entities: &str| {
+            read_dxf_counting(&format!("{blocks}0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap()
+        };
+        let line = |hidden: u8, y: u8| format!("0~LINE~8~0~60~{hidden}~10~0~20~{y}~11~10~21~{y}~");
+        let polyline = |hidden: u8| format!("0~POLYLINE~60~{hidden}~66~1~70~0~0~VERTEX~10~5~20~5~0~VERTEX~10~6~20~5~0~SEQEND~");
+        let shown = (vec![Geom2::Line(Vec2::ZERO, Vec2::new(10.0, 0.0))], Vec::new());
+        assert_eq!(read("", &format!("{}{}{}", line(1, 3), polyline(1), line(0, 0))), shown);
+        assert_eq!(read("", &format!("{}{}", polyline(0), line(0, 0))).0.len(), 2, "group 60 of 0 is shown");
+        let block = format!("0~SECTION~2~BLOCKS~0~BLOCK~2~B~10~0~20~0~{}{}0~ENDBLK~0~ENDSEC~", line(0, 0), line(1, 3));
+        assert_eq!(read(&block, "0~INSERT~2~B~10~0~20~0~"), shown);
+        assert_eq!(read(&block, "0~INSERT~2~B~60~1~10~0~20~0~").0, []);
     }
 
     /// The same reversed Z axis on the other entities that have one. An old-style polyline's

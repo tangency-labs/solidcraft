@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckRun, ImportCheckWait, ImportIssue, IssueKind};
+use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckRun, ImportCheckWait, ImportIssue, IssueKind, StepNode};
 use solidcraft_kernel_api::import_records::{ImportRecords, RecordsDigest, SharedRecords};
 
 use crate::{Body, KernelError, Result, StepImport};
@@ -183,6 +183,21 @@ impl ImportChecks {
         ImportCheckWait::Finished(self.wait().unwrap_or_default())
     }
 
+    /// Make this thread's import checks wait to be run: the stub starts none, so nothing waits.
+    pub fn defer_on_this_thread(_defer: bool) -> bool {
+        false
+    }
+
+    /// Run the checks that wait on this thread: the stub has none, so none are left.
+    pub fn run_deferred(_more: impl FnMut() -> bool) -> bool {
+        false
+    }
+
+    /// Keep the checks that wait on this thread waiting: the stub has none, so none are left.
+    pub fn hold_deferred() -> bool {
+        false
+    }
+
     fn wait_on(run: &Run) -> Ended {
         let mut g = run.ended.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
@@ -238,6 +253,21 @@ pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Re
 /// Always: no kernel.
 pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, closed_surface_models: bool) -> Result<Arc<StepImport>> {
     let _ = (text, body_index, closed_surface_models);
+    unread("STEP import")
+}
+
+/// The STEP text a design keeps, read as the design (`saved`: its product tree) was made from it:
+/// refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import_of_design(
+    text: &str,
+    workers: Option<usize>,
+    body_index: Option<usize>,
+    closed_surface_models: bool,
+    saved: &[StepNode],
+) -> Result<Arc<StepImport>> {
     unread("STEP import")
 }
 
