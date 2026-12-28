@@ -846,7 +846,9 @@ mod weld_tests {
         s.doc_mut().reserved_body_names.insert(format!("{name} (4)"));
         let look = serde_json::from_value(json!({"name":"Custom","color":[255,0,0]})).unwrap();
         s.doc_mut().appearances.bodies.insert(format!("{name} (5)"), look);
-        assert_eq!(first(&mut s), format!("{name} (6)"));
+        let face = serde_json::from_value(json!({"body":format!("{name} (6)"),"point":[0,0,0],"look":{"name":"Custom","color":[255,0,0]}})).unwrap();
+        s.doc_mut().appearances.faces.push(face);
+        assert_eq!(first(&mut s), format!("{name} (7)"));
         let mut s = welded();
         let every = std::iter::once(name.clone()).chain((2..100_002).map(|k| format!("{name} ({k})")));
         s.doc_mut().materials.extend(every.map(|n| (n, "Steel".to_string())));

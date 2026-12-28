@@ -829,6 +829,8 @@ struct WeldMetals {
     /// goes by without a definition (a body's or a configuration's material that is gone, or its
     /// contact properties). A definition under one of these would change what that means.
     held: std::collections::HashSet<String>,
+    /// The next number worth trying for a name: smaller ones are all held.
+    next: usize,
 }
 impl WeldMetals {
     fn new(doc: &solidcraft_doc::Document) -> Self {
@@ -848,7 +850,7 @@ impl WeldMetals {
         }
         held.extend(contacts);
         held.extend(doc.materials.values().chain(cells).map(key));
-        Self { bare, held }
+        Self { bare, held, next: 1 }
     }
     /// The material of a weld's own `density` (kg/m³), defined in `doc` when there is none yet.
     fn of(&mut self, doc: &mut solidcraft_doc::Document, density: f64) -> std::result::Result<String, String> {
@@ -863,28 +865,25 @@ impl WeldMetals {
         if doc.user_materials.len() >= MAX_USER_MATERIALS {
             return Err(format!("its density needs a material of its own, and a design defines at most {MAX_USER_MATERIALS}"));
         }
-        // one name more than those held: one of them is free
-        let free = (1..=self.held.len() + 1).map(weld_metal_name).find(|n| !self.held.contains(&n.to_ascii_lowercase()));
-        let name = free.ok_or("no name is free for a material of its density")?;
-        self.held.insert(name.to_ascii_lowercase());
+        let name = loop {
+            let name = weld_metal_name(self.next);
+            self.next += 1;
+            if self.held.insert(name.to_ascii_lowercase()) {
+                break name;
+            }
+        };
         self.bare.insert(density.to_bits(), name.clone());
         doc.user_materials.push(UserMaterial { name: name.clone(), density, appearance: None, physical_card: None, origin: None });
         Ok(name)
     }
 }
 /// The body names of a design that are not a new body's to take: those its features keep, of bodies
-/// shown or not, those it reserves, and those it notes a material, a look, a mass or a place under,
-/// now or in a configuration.
+/// shown or not, those it reserves, and those it notes a material, a look (its own or a face's), a
+/// mass or a place under, now or in a configuration.
 fn body_names_held(doc: &solidcraft_doc::Document) -> std::collections::HashSet<String> {
     use solidcraft_doc::config::Column;
     let mut held = super::component_link::stored_body_names(doc);
-    // (a mesh import that keeps no names takes its meshes' own)
-    for f in &doc.features {
-        if let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &f.kind {
-            held.extend(meshes.iter().map(|m| m.name.trim().to_string()));
-        }
-    }
-    held.extend(doc.appearances.bodies.keys().cloned());
+    held.extend(doc.appearances.bodies.keys().chain(doc.appearances.faces.iter().map(|f| &f.body)).cloned());
     held.extend(doc.materials.keys().chain(doc.body_masses.keys()).chain(&doc.massless_bodies).cloned());
     held.extend(doc.body_components.keys().chain(doc.body_offsets.keys()).chain(&doc.reserved_body_names).cloned());
     held.extend(doc.configs.columns.iter().filter_map(|column| match column {
