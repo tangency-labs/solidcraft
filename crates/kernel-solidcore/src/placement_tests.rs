@@ -878,6 +878,42 @@ fn a_tiny_turn_of_a_far_part_is_measured_where_it_moves_it() {
     assert!((got.centroid.y - 10.00009).abs() < 1e-9 && (got.volume - 6000.0).abs() < 1e-9 * 6000.0, "{got:?}");
 }
 
+/// #42759: a scale with uneven factors makes a ball's face a spline whose parameter box is the
+/// whole turn, not the face's own. A face of less than half a turn between the ball's two poles
+/// was then read back one whole turn too wide: half a ball joined to the +X face of a box, whose
+/// round is two faces of a quarter turn there, came out 10 % too large, and so did a slice cut
+/// from a ball. By hand: the box and half a ball, or a quarter and three quarters of a ball,
+/// times the three factors.
+#[test]
+fn an_uneven_scale_keeps_the_volume_of_part_of_a_ball() {
+    let ball = 4.0 / 3.0 * std::f64::consts::PI * 15.0_f64.det_powi(3);
+    let slab = crate::box_solid(Vec3::ZERO, Vec3::new(100.0, 70.0, 40.0)).unwrap();
+    let mut parts = Vec::new();
+    for at in [[100.0, 35.0, 20.0], [0.0, 35.0, 20.0], [50.0, 70.0, 20.0], [50.0, 0.0, 20.0], [50.0, 35.0, 40.0], [50.0, 35.0, 0.0]] {
+        let round = crate::sphere(Vec3::from(at), 15.0).unwrap();
+        let part = crate::boolean(&slab, &round, crate::BoolOp::Union).unwrap().unwrap();
+        parts.push((format!("half a ball at {at:?}"), part, 280_000.0 + 0.5 * ball));
+    }
+    let round = crate::sphere(Vec3::ZERO, 15.0).unwrap();
+    for (x, y) in [(0.0, 0.0), (-20.0, 0.0), (0.0, -20.0), (-20.0, -20.0)] {
+        let quarter = crate::box_solid(Vec3::new(x, y, -20.0), Vec3::new(x + 20.0, y + 20.0, 20.0)).unwrap();
+        for (op, share) in [(crate::BoolOp::Intersect, 0.25), (crate::BoolOp::Cut, 0.75)] {
+            let part = crate::boolean(&round, &quarter, op).unwrap().unwrap();
+            parts.push((format!("{share} of a ball, corner {x} {y}"), part, share * ball));
+        }
+    }
+    for [x, y, z] in [[1.0, 1.0, 3.0], [1.0, 1.05, 1.0], [2.0, 0.5, 1.3]] {
+        let matrix = [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, z, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        for (what, part, volume) in &parts {
+            let scaled = transform_matrix(part, matrix).unwrap();
+            let want = volume * x * y * z;
+            let got = crate::measure(&scaled).unwrap().volume;
+            assert!((got - want).abs() < 1e-7 * want, "{what}, scaled {x} {y} {z}: {got}, not {want}");
+            assert!(scaled.validity().is_empty(), "{what}, scaled {x} {y} {z}: {:?}", scaled.validity());
+        }
+    }
+}
+
 /// The cone of radius `5 s` and height `12 s` as Solid > Cone makes it: its half section turned about
 /// z, then placed with its axis along (0, -0.6, 0.8) and its apex at the origin.
 fn cone_with_its_apex_at_the_origin(s: f64) -> Body {
