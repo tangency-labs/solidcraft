@@ -3099,9 +3099,9 @@ fn a_hem_beside_a_notch_asks_when_its_name_and_its_point_are_on_different_pieces
         design["features"][0]["corner"][0] = json!(tray);
         design["features"][0]["length"] = json!(length);
         design["features"][3]["corner"][0] = json!(notch);
-        for face in design["features"][1]["faces"].as_array_mut().unwrap().iter_mut().chain([&mut design["features"][2]["face"]]) {
-            face[0] = json!(face[0].as_f64().unwrap() + tray);
-        }
+        let moved = |face: &mut Value| face[0] = json!(face[0].as_f64().unwrap() + tray);
+        design["features"][1]["faces"].as_array_mut().unwrap().iter_mut().for_each(moved);
+        moved(&mut design["features"][2]["face"]);
         let open = |design: &Value| Session::new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap());
         let mut s = open(&design);
         let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
