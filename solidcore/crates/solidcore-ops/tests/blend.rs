@@ -9761,7 +9761,7 @@ fn bar_with_round_end() -> Body {
 }
 
 /// A slot one high opening through the end wall, x 3 outwards, takes
-/// S = integral_0^depth (sqrt(100 - (y + 1)^2) - 3) dy from the upright.
+/// `S = integral_0^depth (sqrt(100 - (y + 1)^2) - 3) dy` from the upright.
 /// At the other end, which is flat, x -16..-6 and S = 10 depth.
 /// The round adds material only in y < 0, z < 0, so its added volume is the same
 /// with or without the slot. Thus V(rounded slotted bar) = V(rounded bar) - S;
