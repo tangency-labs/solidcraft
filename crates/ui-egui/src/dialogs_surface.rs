@@ -1637,6 +1637,22 @@ pub(crate) const SPLIT_MISSING_TARGET: &str = "_split_missing_target";
 /// window: the command gets `tool` or `plane`.
 const KEPT_TOOL: &str = "_kept_tool";
 
+/// The edges round the reference face Edit Feature kept for an Angle extension, `{body, edges}`.
+/// They stay in the window ([`keeps_reference_face`]).
+const KEPT_FACE_EDGES: &str = "_kept_face_edges";
+
+/// Whether an Angle extension's kept reference face goes with the edges picked now: while one of
+/// them is round it. The window has no row for the face, so with other edges, which it can't lie
+/// beside, it is dropped and the command takes the face beside them.
+fn keeps_reference_face(extra: &Map<String, Value>, picks: &[Sel]) -> bool {
+    let Some(round) = extra.get(KEPT_FACE_EDGES) else { return true };
+    let edges = round.get("edges").and_then(Value::as_array);
+    picks.iter().any(|pick| match pick {
+        Sel::Edge { body, index, .. } => round.get("body") == Some(&json!(body)) && edges.is_some_and(|e| e.contains(&json!(index))),
+        _ => false,
+    })
+}
+
 /// The command a surface dialog makes.
 pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     let need = |i: usize, what: &str| if items(inputs, i).is_empty() { Err(format!("select {what} first")) } else { Ok(()) };
@@ -2263,6 +2279,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             !(cmd == "surface.ruled" && k.as_str() == "direction")
                 && k.as_str() != crate::dialogs_new_component::NAME
                 && k.as_str() != KEPT_TOOL
+                && k.as_str() != KEPT_FACE_EDGES
                 && !TRIM_SAVED_KEEPS.contains(&k.as_str())
                 && !replaced(k)
         }) {
@@ -2273,6 +2290,9 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             m.remove("face");
             m.remove("corners");
             m.remove("direction");
+        }
+        if cmd == "surface.extend" && !keeps_reference_face(extra, items(inputs, 0)) {
+            m.remove("face");
         }
         // Its kept direction (#34043) stands instead of the angle, whose row is left empty then:
         // an angle put in, 0° too, drops it.
@@ -2813,13 +2833,17 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 extra.insert("neighbours".into(), json!(false));
             }
             // A law strip's reference face (#35407) has no pick in the window: kept, by a point on
-            // the face where it is now, shown where its edges are; dropped with the law mode
-            // (`commands`).
+            // the face where it is now, shown where its edges are; dropped with the Angle mode, or
+            // when none of the edges picked is round it (`commands`).
+            let mut round = Vec::new();
             if let Some(p) = face {
                 let now = face_names
                     .first()
                     .filter(|n| !n.is_empty())
                     .and_then(|n| solidcraft_engine::doc::naming::face_pick_on_body(&s.model.state(), body.as_ref(), n, p.0));
+                if let (Some((f, _)), Some(b)) = (now, s.model.state().body(body.as_ref())) {
+                    round = solidcraft_engine::kernel::face_edge_indices(&b.body, f);
+                }
                 let p = now.map_or(p.0, |(_, on)| on);
                 extra.insert("face".into(), pt(solidcraft_engine::doc::apply_point(&saved(body.as_ref()), p)));
             }
@@ -2891,6 +2915,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 } else {
                     edges.iter().filter_map(edge).collect()
                 };
+                if let (false, Some(Sel::Edge { body: shown, .. })) = (round.is_empty(), inp.items.first()) {
+                    extra.insert(KEPT_FACE_EDGES.into(), json!({"body": shown, "edges": round}));
+                }
             }
             if matches!(k, Surf::Extend { to_object: true, .. }) {
                 let mut active = 0;

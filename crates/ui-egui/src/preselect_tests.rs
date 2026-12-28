@@ -4980,6 +4980,43 @@ fn the_extend_window_keeps_a_law_extensions_corners_and_direction() {
     assert!(saved.get("corners").is_none(), "{saved}");
 }
 
+/// An Angle strip's reference face (#35407) has no row in the Extend window. OK keeps it while an
+/// edge round it is picked: off a 20 mm box's top back edge from the top, unchanged, and moved to
+/// the top front edge. With the bottom front edge, which it isn't beside, the face is dropped and
+/// the strip built, 20 × 10 = 200 mm², where it would be refused.
+#[test]
+fn the_extend_window_drops_a_reference_face_its_edges_left() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Box"})).unwrap();
+    h.app
+        .run(
+            "surface.extend",
+            json!({"body":"Box","edges":[[10,20,20]],"distance":"10 mm","mode":"law","angle":"0 deg","face":[10,10,20],"body_name":"Flange"}),
+        )
+        .unwrap();
+    h.frames(4);
+    let made = last_extend(&h);
+    assert!(made.get("face").is_some(), "{made}");
+    for (edge, kept) in [(None, true), (Some([10.0, 0.0, 20.0]), true), (Some([10.0, 0.0, 0.0]), false)] {
+        let name = h.app.session.doc.features.last().unwrap().name.clone();
+        h.step(&json!({"call":"ui.editFeature","params":{"feature": name}})).unwrap();
+        h.frames(4);
+        if let Some([x, y, z]) = edge {
+            let pick = crate::dialogs::edge_sel_on(&h.app.session, Some("Box"), Vec3::new(x, y, z)).expect("the box's edge");
+            h.app.dialog.as_mut().unwrap().inputs[0].items = vec![pick];
+            h.frames(2);
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{edge:?}: {:?}", h.app.session.log);
+        let saved = last_extend(&h);
+        assert_eq!(saved.get("face"), kept.then_some(&made["face"]), "{edge:?}: {saved}");
+        let world = h.app.session.world_state().unwrap();
+        let strip = solidcraft_engine::kernel::measure(&world.body("Flange").unwrap().body).unwrap();
+        assert!((strip.area - 200.0).abs() < 1e-9, "{edge:?}: {}", strip.area);
+    }
+}
+
 /// Two faces extended at each other (#31078) show that limit in their Extend window: Extent
 /// Type Each Other, no Distance field, `up_to: "each_other"` sent with no distance, and OK on the
 /// unchanged window rebuilds the same feature. Choosing Distance shows its field and clears the
