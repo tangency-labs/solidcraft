@@ -18816,6 +18816,153 @@ fn edge_flange_feature_copies_keep_each_segment_at_its_own_end() {
     assert!((m2 - (2.0 * m1 - m0)).abs() < 1e-6 * v2, "{m2}, not {}", 2.0 * m1 - m0);
 }
 
+/// A sheet 1 thick with the outline `outline`, an edge flange `flange` (20 high where it gives no height,
+/// bent at R 1 inside) and then the `steps`, before the flange is copied.
+fn plate_to_copy_a_flange_on(outline: &[[f64; 2]], flange: Value, steps: &[(&str, Value)]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1 mm", "bend_radius": "1 mm", "k_factor": 0.4, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    let mut params = json!({"height": 20, "position": "inside", "name": "F"});
+    params.as_object_mut().unwrap().extend(flange.as_object().unwrap().clone());
+    run(&mut s, "sheet.flange", params);
+    for (command, params) in steps {
+        run(&mut s, command, params.clone());
+    }
+    s
+}
+
+/// The upright flange over the edge y = -40, 10 above the sheet, is there from `from` to `to` and no
+/// further, to 0.01.
+fn stands_from_to(s: &mut Session, from: f64, to: f64, what: &str) {
+    let points = json!([[from - 0.01, -39.5, 10], [from + 0.01, -39.5, 10], [to - 0.01, -39.5, 10], [to + 0.01, -39.5, 10]]);
+    let got = run(s, "inspect.classify_points", json!({"body": "Body1", "points": points}));
+    let classes: Vec<&str> = got["results"].as_array().into_iter().flatten().filter_map(|r| r["class"].as_str()).collect();
+    assert_eq!(classes, ["outside", "inside", "inside", "outside"], "{what}, {from} to {to}: {got}");
+}
+
+const PLATE_100_BY_80: [[f64; 2]; 4] = [[0.0, -40.0], [100.0, -40.0], [100.0, 40.0], [0.0, 40.0]];
+
+/// #43327: a set-back flange 30 to 75 along the edge y = 40 stands on the edge y = -40 where the copy
+/// puts it, however that edge ends: with a corner rounded, cut off or notched before, or longer than
+/// the first edge. Its set-backs counted from the ends of the other edge, so it came out shorter by
+/// each corner's size, or longer, and nothing said so. The copy adds what the first flange did: 45 of
+/// bend, 0.75 pi in the section, and wall, 18, in place of 2 of the plate, less two reliefs of 2.5.
+#[test]
+fn edge_flange_feature_copies_stand_where_the_copy_puts_them_on_a_shorter_or_longer_edge() {
+    let mirror = ("solid.mirror", json!({"features": ["F"], "plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}), [30.0, 75.0]);
+    let turn = ("solid.pattern.circular", json!({"features": ["F"], "axis": {"origin": [50, 0, 0], "dir": [0, 0, 1]}, "count": 2}), [25.0, 70.0]);
+    let flange = json!({"edges": [[52, 40, 1]], "start_setback": "25 mm", "end_setback": "30 mm"});
+    let adds = 45.0 * (18.0 + 0.75 * PI - 2.0) - 5.0;
+    let round = |x: f64, r: f64| ("solid.fillet", json!({"edges": [[x, -40, 0.5]], "radius": r}));
+    let notch = [
+        ("sketch.create", json!({"plane": "XY", "name": "Notch"})),
+        ("sketch.rectangle.two_point", json!({"p0": [-1, -41], "p1": [8, -30]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "Notch", "distance": 5, "symmetric": true, "operation": "cut"})),
+    ];
+    let longer = [[-20.0, -40.0], [130.0, -40.0], [100.0, 40.0], [0.0, 40.0]];
+    for (command, params, [from, to]) in [mirror, turn] {
+        for (what, outline, steps) in [
+            ("as it was", &PLATE_100_BY_80, Vec::new()),
+            ("rounded at x = 0", &PLATE_100_BY_80, vec![round(0.0, 10.0)]),
+            ("rounded at both ends", &PLATE_100_BY_80, vec![round(0.0, 12.0), round(100.0, 8.0)]),
+            ("cut off at x = 100", &PLATE_100_BY_80, vec![("solid.chamfer", json!({"edges": [[100, -40, 0.5]], "distance": 10}))]),
+            ("notched at x = 0", &PLATE_100_BY_80, notch.to_vec()),
+            ("longer", &longer, Vec::new()),
+        ] {
+            let what = format!("{command}, {what}");
+            let mut s = plate_to_copy_a_flange_on(outline, flange.clone(), &steps);
+            let before = volume(&mut s);
+            run(&mut s, command, params.clone());
+            assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+            let added = volume(&mut s) - before;
+            assert!((added - adds).abs() < 1e-3, "{what}: adds {added}, not {adds}");
+            let bends = bend_lengths(&mut s);
+            assert!(bends.len() == 2 && bends.iter().all(|b| (b - 45.0).abs() < 1e-6), "{what}: {bends:?}");
+            stands_from_to(&mut s, from, to, &what);
+        }
+    }
+}
+
+/// #43327: where the other edge ends before the copied flange does, the copy stops there, and the
+/// feature says where and by how much: a corner rounded by 35 leaves the edge from x = 35, 5 short of
+/// the flange's 30. A flange without a set-back runs to the end of whatever edge it is on, as one
+/// made there does, and says that its edge ends elsewhere.
+#[test]
+fn edge_flange_feature_copies_past_their_edge_stop_there_and_say_so() {
+    let mirror = json!({"features": ["F"], "plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}, "name": "M"});
+    let round = [("solid.fillet", json!({"edges": [[0, -40, 0.5]], "radius": 35}))];
+    let set_back = json!({"edges": [[50, 40, 1]], "start_setback": "30 mm", "end_setback": "30 mm"});
+    let mut s = plate_to_copy_a_flange_on(&PLATE_100_BY_80, set_back, &round);
+    let said = run(&mut s, "solid.mirror", mirror.clone())["warning"].as_str().unwrap_or_default().to_string();
+    assert!(said.contains("a copy of F ends with its edge at (35.000, -40.000") && said.contains("5.000 mm short of where the flange"), "{said:?}");
+    stands_from_to(&mut s, 35.0, 70.0, "rounded past the set-back");
+
+    let whole = json!({"edges": [[50, 40, 1]]});
+    let mut s = plate_to_copy_a_flange_on(&PLATE_100_BY_80, whole.clone(), &round);
+    let said = run(&mut s, "solid.mirror", mirror)["warning"].as_str().unwrap_or_default().to_string();
+    assert!(said.contains("35.000 mm short of the end of the copied edge"), "{said:?}");
+    let mut made_there = plate_to_copy_a_flange_on(&PLATE_100_BY_80, whole, &round);
+    run(&mut made_there, "sheet.flange", json!({"edges": [[60, -40, 1]], "height": 20, "position": "inside"}));
+    let (got, want) = (volume(&mut s), volume(&mut made_there));
+    assert!((got - want).abs() < 1e-6, "{got}, not {want}");
+}
+
+/// #43327: the segments of a copied flange keep their places too. The first edge, 100 long, is bent 15
+/// high up to its middle, x = 50, and 30 high past it, its end 20 set back at either side; on the edge
+/// y = -40, 150 long from x = -20, the two still meet at x = 50. Rounded by 60, that edge starts past
+/// the junction, and the copy is refused.
+#[test]
+fn edge_flange_feature_copies_keep_their_segments_on_a_longer_edge() {
+    let flange = |high: [f64; 2]| {
+        let segments = json!([{"from": 0, "to": 0.5, "height": high[0]}, {"from": 0.5, "to": 1, "height": high[1]}]);
+        json!({"edges": [{"point": [50, 40, 1], "segments": segments}], "start_setback": "20 mm", "end_setback": "20 mm"})
+    };
+    let mirror = json!({"features": ["F"], "plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}});
+    let longer = [[-20.0, -40.0], [130.0, -40.0], [100.0, 40.0], [0.0, 40.0]];
+    for high in [[15.0, 30.0], [30.0, 15.0]] {
+        let mut s = plate_to_copy_a_flange_on(&longer, flange(high), &[]);
+        run(&mut s, "solid.mirror", mirror.clone());
+        let bends = bend_lengths(&mut s);
+        assert!(bends.len() == 4 && bends.iter().all(|b| (b - 30.0).abs() < 1e-6), "{high:?}: {bends:?}");
+        let at = |x: f64, y: f64| [x, y, 25.0];
+        let points = [at(49.9, 39.5), at(50.1, 39.5), at(49.9, -39.5), at(50.1, -39.5)];
+        let got = run(&mut s, "inspect.classify_points", json!({"body": "Body1", "points": points}));
+        let class = |i: usize| got["results"][i]["class"].as_str().unwrap_or_default().to_string();
+        assert_eq!((class(0), class(1)), (class(2), class(3)), "{high:?}: {got}");
+        assert_ne!(class(0), class(1), "{high:?}: {got}");
+    }
+    let round = [("solid.fillet", json!({"edges": [[0, -40, 0.5]], "radius": 60}))];
+    let mut flange = flange([15.0, 30.0]);
+    flange["edges"][0]["point"] = json!([80, 40, 1]);
+    let mut s = plate_to_copy_a_flange_on(&PLATE_100_BY_80, flange, &round);
+    let why = s.execute("solid.mirror", &json!({"features": ["F"], "plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}})).unwrap_err().to_string();
+    assert!(why.contains("too short for the segments"), "{why}");
+}
+
+/// `flange-copied-to-a-rounded-edge-0.76.0.sc`, saved by the released SolidCraft 0.76.0, is the part of
+/// #43327: a flange 40 long, mirrored onto an edge whose corner was rounded by 10 before, where it came
+/// out 30 long. It opens as saved, says that it came out differently, and Undo shows both 40 long. The
+/// ten more add 18 + 0.75 pi - 2 each.
+#[test]
+fn a_mirrored_flange_0_76_0_made_too_short_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/flange-copied-to-a-rounded-edge-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let one = 40.0 * (16.0 + 0.75 * PI) - 5.0;
+    let ten = 10.0 * (16.0 + 0.75 * PI);
+    let right = 8000.0 - 100.0 * (1.0 - PI / 4.0) + 2.0 * one;
+    assert!((exact_volume(&s) - (right - ten)).abs() < 1e-3, "opened as saved: {}", exact_volume(&s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&s) - (right - ten)).abs() < 1e-3, "kept as saved: {}", exact_volume(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((exact_volume(&s) - right).abs() < 1e-3, "rebuilt: {} against {right}", exact_volume(&s));
+}
+
 /// A flange's corner choice is copied to the corner the copy makes. A 100 x 60 panel flanged up its
 /// front and its left edge in two features, the left one covering the front at the corner they
 /// close: copied onto the right edge, it covers the front there too. The two corners lie apart and
