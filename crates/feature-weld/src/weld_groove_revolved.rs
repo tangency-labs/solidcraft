@@ -405,7 +405,14 @@ fn fill_round(
                     }
                     cut.edges.push(e);
                     let closed = topology.edge_vertices(e).is_some_and(|[start, end]| start == end);
-                    return Err(if closed {
+                    if let [solidcraft_kernel::PathSeg::Line { a, b }] = solidcraft_kernel::edge_path(pick.part, e)?.as_slice() {
+                        slit.extend([a, b].map(|p| {
+                            let [along, up, side] = [axis, radial, normal].map(|d| affine::distance_along(origin, d, [p.x, p.y, p.z]));
+                            Vec2::new(along, (up * up + side * side).sqrt())
+                        }));
+                        continue;
+                    }
+                    refused.get_or_insert(if closed {
                         GrooveRefusal::GrooveFaceInterrupted { part, face }.into()
                     } else {
                         RevolvedRefusal::NotAllRound { part, face }
@@ -417,8 +424,14 @@ fn fill_round(
                     None => turns.push((at, angle)),
                 }
             }
-            if turns.iter().any(|(c, sum)| *sum < TAU - tol / c.y.max(tol)) {
-                return Err(RevolvedRefusal::NotAllRound { part, face });
+            // (a slit from circle to circle, no wider than a weld bridges: the bead runs on over it, as over
+            // the long seam welded shut. shortcut: measured against the thickness of this face, not of the whole
+            // wall; upgrade when a bevelled end with a wide slit is refused)
+            let (least, most) = turns.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), (c, _)| (lo.min(c.y), hi.max(c.y)));
+            let bridged = if slit.is_empty() { 0.0 } else { butt_gap_past(most - least) };
+            let across = slit.iter().all(|p| turns.iter().any(|(c, _)| near(*c, *p, tol)));
+            if !across || turns.iter().any(|(c, sum)| *sum < TAU - bridged.max(tol) / c.y.max(tol)) {
+                refused.get_or_insert(RevolvedRefusal::NotAllRound { part, face });
             }
         }
         let Some(toe) = round.or(strayed) else {

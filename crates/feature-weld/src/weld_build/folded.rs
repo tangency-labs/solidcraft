@@ -244,6 +244,10 @@ pub(super) fn on_mitre(picks: &[Picked], parts: &[(&str, &Body)]) -> bool {
 }
 /// A wall at an open corner: its part, its face and a point of its plane.
 type Wall = (usize, usize, [f64; 3]);
+/// Whether the picks `line` name open corners of one folded part.
+pub(super) fn names_corners(line: &[Picked], parts: &[(&str, &Body)]) -> bool {
+    named_corners(line, parts, DEFAULT_REACH_MM).is_some_and(|(_, corners)| !corners.is_empty())
+}
 /// The fillet `s` in a folded part's corner, `built` on the side clicked, with the other side `far` gives
 /// where that, or both, is asked for; and what a corner cannot have told.
 pub(super) fn sided(s: &WeldSettings, mut built: BuiltWeld, far: impl FnOnce() -> Option<BuiltWeld>) -> BuiltWeld {

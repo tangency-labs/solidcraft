@@ -454,7 +454,9 @@ fn path_sided(state: &WeldPanelState) -> bool {
 
 /// Whether the bead can be built on the arrow side, the other side or both: a fillet (all around
 /// its joint too, 12 Dec: the other side is the inside of a tube or a box section), and a groove
-/// weld whose plates are cut from both faces (an X or a K groove, as read from the parts).
+/// weld: a gap or a double groove from either face, a single one from both (B20-U3, W97), a mitre on
+/// either seam, a flare in either channel beside its round (B21-U3); not a relief filled, whose fill goes
+/// through the sheet.
 pub(super) fn sided(state: &WeldPanelState) -> bool {
     match state.weld_type {
         WeldType::Fillet => true,
@@ -629,8 +631,12 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             render(sink, [Field::hint("blend_hint", hint)]);
         }
         // the root's shape under a full-penetration weld (a backing strip is not offered: 8a). A
-        // groove welded from both sides has its root inside the weld: no root to choose
-        if state.weld_type == WeldType::Butt && state.both_sides {
+        // groove welded from both sides has its root inside the weld: no root to choose; nor on a flare,
+        // whose root side is the far channel (B21-U2)
+        if state.weld_type == WeldType::Butt && (state.both_sides || flares(state)) {
+            state.root = 0;
+        } else if state.weld_type == WeldType::Butt && state.floating && matches!(state.groove_name(), "x" | "k" | "uu" | "jj") {
+            // (a sketched groove open on both faces is always welded from both)
             state.root = 0;
         } else if state.weld_type == WeldType::Butt {
             render(

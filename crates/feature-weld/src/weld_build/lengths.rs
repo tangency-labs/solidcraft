@@ -1063,6 +1063,11 @@ fn seam_pieces(body: &Body, face: usize, bodies: &[Body]) -> Vec<Piece> {
 /// The edges a butt weld's groove runs along: the rim of a tab's slot, else a plate's toe on its
 /// arrow side ([`toe_pieces`]), read as the groove was. `None` for picks that name no two plates.
 fn groove_pieces(s: &WeldSettings, parts: &[(&str, &Body)], bodies: &[Body]) -> Option<Vec<Piece>> {
+    // both seams of two half shells: an edge of each
+    if let Some(seams) = super::shell::each_seam(s, parts) {
+        let along = |one: &WeldSettings| super::shell::toe(one, parts).and_then(|(part, toe)| Piece::edge(parts[part].1, toe));
+        return seams.iter().map(along).collect();
+    }
     let mut groove = picked(s, "groove", parts).ok()?;
     if let Some((slot, _)) = slot_of(parts, &groove) {
         return Some(rim_pieces(&slot));
@@ -1102,6 +1107,15 @@ fn groove_pieces(s: &WeldSettings, parts: &[(&str, &Body)], bodies: &[Body]) -> 
             })
             .collect(),
     };
+    // (the side the bead was laid from, settled as [`super::butt_read`] does)
+    if apart
+        && area.is_empty()
+        && let [(_, oa, ga), (_, ob, gb)] = &mut sides[..]
+    {
+        let read = [(std::mem::take(oa), std::mem::take(ga)), (std::mem::take(ob), std::mem::take(gb))];
+        let ([left, right], _) = super::arrow_side::settled(parts, &groove, [a, b], read, other_side, s.penetration == "partial");
+        ((*oa, *ga), (*ob, *gb)) = (left, right);
+    }
     sides.into_iter().find_map(|(i, outer, faces)| {
         let body = parts[i].1;
         // the edges between the groove and the arrow side; none on the plate another stands on
@@ -1139,7 +1153,11 @@ fn seam_stretch(s: &WeldSettings, parts: &[(&str, &Body)], (body, face): (&Body,
 fn cap_pieces(s: &WeldSettings, parts: &[(&str, &Body)], bodies: &[Body]) -> Vec<Piece> {
     let (Ok(line), Ok(area)) = (picked(s, "line", parts), picked(s, "area", parts)) else { return Vec::new() };
     let tops: Vec<Picked> = line.iter().chain(&area).copied().collect();
-    if let Some((slot, _)) = slot_of(parts, &tops) {
+    let (tabs, _) = super::slots::slots_of(parts, &tops, slot_of);
+    if !tabs.is_empty() {
+        return super::slots::once(&tabs).flat_map(|(slot, _)| rim_pieces(slot)).collect();
+    }
+    if let Some((slot, _)) = super::let_in::capped(s, parts, &tops) {
         return rim_pieces(&slot);
     }
     if let Some(([(part, face), _], _)) = mitre_picked(s, parts) {

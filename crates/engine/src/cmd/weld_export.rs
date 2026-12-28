@@ -118,6 +118,9 @@ struct Side {
     /// An intermittent weld's elements together, their count times their length; none for a
     /// continuous weld, which deposits its joint's length.
     deposited_length_mm: Option<f64>,
+    /// The other side's own passes, where they are not the weld's (the arrow side's).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    passes: Option<Vec<u32>>,
 }
 
 /// Weld `record`'s entry; `laid`: what its builder said when its beads were last laid
@@ -127,7 +130,7 @@ struct Side {
 fn entry(record: &WeldRecord, laid: Option<&[WeldNotice]>, status: Option<&WeldStatusEntry>, class: Option<String>) -> Entry {
     let s = &record.settings;
     let deposited = s.spans.as_ref().map(|spans| f64::from(spans.count) * spans.length_mm);
-    let side = |side| Side { side, size: s.size.clone(), spans: s.spans.clone(), deposited_length_mm: deposited };
+    let side = |side| Side { side, size: s.size.clone(), spans: s.spans.clone(), deposited_length_mm: deposited, passes: None };
     let sides = match (s.both_sides, s.side.as_str()) {
         (true, _) => vec![side("arrow"), side("other")],
         (false, "other") => vec![side("other")],
@@ -182,6 +185,11 @@ fn number<T: Serialize>(value: Option<T>) -> String {
     }
 }
 
+/// A length of a weld in a CSV table, to 0.01 mm, as the parts report shows it: the kernel ends a joint a hair inside its face.
+fn written_length(mm: Option<f64>) -> String {
+    number(mm.map(|mm| (mm * 100.0).round() / 100.0))
+}
+
 fn text(value: &Option<String>) -> String {
     value.clone().unwrap_or_default()
 }
@@ -214,11 +222,12 @@ fn csv(entries: &[Entry]) -> (String, usize) {
             row.push(number(side.spans.as_ref().map(|spans| spans.count)));
             row.push(number(side.spans.as_ref().map(|spans| spans.length_mm)));
             row.push(number(side.spans.as_ref().map(|spans| spans.pitch_mm)));
-            row.push(number(weld.joint_length_mm));
-            row.push(number(side.deposited_length_mm));
-            row.push(weld.passes.iter().flatten().map(u32::to_string).collect::<Vec<_>>().join(";"));
-            row.push(number(weld.layer_count));
-            row.push(number(weld.pass_total));
+            row.push(written_length(weld.joint_length_mm));
+            row.push(written_length(side.deposited_length_mm));
+            let passes = side.passes.as_ref().or(weld.passes.as_ref());
+            row.push(passes.into_iter().flatten().map(u32::to_string).collect::<Vec<_>>().join(";"));
+            row.push(number(passes.map(Vec::len)));
+            row.push(number(passes.map(|layers| layers.iter().map(|&n| u64::from(n)).sum::<u64>())));
             row.extend([&weld.process, &weld.position, &weld.wps, &weld.execution_class, &weld.quality].map(text));
             row.extend(NDT_COLUMNS.iter().map(|method| number(weld.ndt.as_ref().and_then(|ndt| ndt.methods.get(*method)))));
             row.push(text(&weld.ndt.as_ref().and_then(|ndt| ndt.note.clone())));

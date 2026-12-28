@@ -88,6 +88,11 @@ impl TabInSlot {
         self.normal
     }
 
+    /// How thick the plate is beside the tab.
+    pub(crate) fn thickness(&self) -> f64 {
+        self.depth
+    }
+
     /// The slot's rim on the plate's top face, in that face's plane: what the weld runs round.
     pub(crate) fn rim(&self) -> (&Plane, &Loop2) {
         (&self.plane, &self.hole.outer)
@@ -199,7 +204,8 @@ const OFF_EDGE: f64 = 0.05;
 /// the part across the gap. Each flat face of the edge is tried as a top with each face of `other`
 /// in its plane, the edge's part as the plate, then as the tab ([`tab_in_slot`]); the plate's
 /// thickness is read [`OFF_EDGE`] off the slot beside the click. `Some((slot, true))` where the
-/// edge's part is the plate.
+/// edge's part is the plate: the slot whose rim the edge, through `points`, lies on, of a plate with
+/// several (B7-4).
 ///
 /// # Errors
 /// The kernel's failure reading the faces.
@@ -230,23 +236,27 @@ pub fn tab_in_slot_by_edge(edge_part: &Body, edge_faces: &[usize], points: &[Vec
 
 /// A point of `plate`'s face `top` [`OFF_EDGE`] off its point nearest `q`, away from `tab`'s face
 /// `tab_top` across the gap; with no gap (a tab filling its slot, TS04: the slot's edge is the
-/// tab's), away from the tab's middle, in the face's plane. None where neither gives a way.
+/// tab's), away from the middle of the tab's top (a sheet with several tabs has its own middle
+/// elsewhere), in the face's plane. None where neither gives a way.
 fn beside_slot(plate: &Body, top: usize, tab: &Body, tab_top: usize, q: [f64; 3]) -> Result<Option<[f64; 3]>> {
-    let o = [0.0; 3];
+    let (o, zone) = ([0.0; 3], zone()?);
     let Some(foot) = plate.closest_to_point(&[top], &[], q)? else {
         return Ok(None);
     };
     let Some(near) = tab.closest_to_point(&[tab_top], &[], foot.to)? else {
         return Ok(None);
     };
-    let away = match affine::directed_unit(affine::parallelogram_point(foot.to, near.to, o, -1.0, 0.0)) {
+    // (where the two touch, a click on the rim is a rounding off one of them, in no direction: the slot was
+    // read or not by where the rim was clicked, B40-U5. Each of the two points is only as near its place as the
+    // kernel's zone tolerance, so the two may lie twice that apart)
+    let apart = affine::parallelogram_point(foot.to, near.to, o, -1.0, 0.0);
+    let away = match affine::directed_unit(apart).filter(|_| len(apart) > 10.0 * zone) {
         Some(away) => away,
         None => {
-            let (Ok(b), Some(n)) = (tab.exact_bounds(), plate.face_normal_at(top, foot.to.into())?) else {
+            let (Some((_, middle)), Some(n)) = (tab.face_centroid(tab_top)?, plate.face_normal_at(top, foot.to.into())?) else {
                 return Ok(None);
             };
-            let middle = [(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, (b.min.z + b.max.z) / 2.0];
-            let out = affine::parallelogram_point(foot.to, middle, o, -1.0, 0.0);
+            let out = affine::parallelogram_point(foot.to, middle.into(), o, -1.0, 0.0);
             let n = [n.x, n.y, n.z];
             let Some(away) = affine::directed_unit(affine::parallelogram_point(out, n, o, -affine::distance_along(o, n, out), 0.0)) else {
                 return Ok(None);
@@ -304,7 +314,8 @@ pub fn slot_groove(slot: &TabInSlot, depth: Option<f64>) -> Result<Option<Body>>
 /// open below, laid along the tab's top edges and round its corners (`corner`). Each side's cap
 /// reaches as far onto the tab as onto the plate past the gap on that side (the widest gap to
 /// `plate` along the side, read at its ends and middle). With no `width`, the clearance and the plate's thickness (the cap spans what an
-/// edge weld's stack would). `face`: the cap's face, `None` a convex cap at
+/// edge weld's stack would; round a box section at most twice its wall and the clearance, wider asked is
+/// cut to that and told; round a tab that is a whole circle, [`ring_cap`]'s). `face`: the cap's face, `None` a convex cap at
 /// [`proposed_height`] of the width (the edge weld's). `corner`:
 /// the cap run on to a mitre at each of the tab's corners (following the material) or wrapped round them.
 ///
@@ -611,8 +622,8 @@ fn sides_of(slot: &TabInSlot) -> Result<(Vec<Side>, bool)> {
     }
     // toes to the path's left: the plate's side is the right one when the tab is on the left
     let across_of = |gap: f64| {
-        let toe = 0.5 * (width - gap);
-        if tab_left { [-(gap + toe), toe] } else { [-toe, gap + toe] }
+        let on_tab = (0.5 * (width - gap)).min(own);
+        if tab_left { [on_tab - width, on_tab] } else { [-on_tab, width - on_tab] }
     };
     let (start, path, across) = if let Some(stretch) = stretch {
         let runs = beside_stretch(&sides, stretch)?;

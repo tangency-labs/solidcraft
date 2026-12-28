@@ -2,14 +2,13 @@
 //! ([`super::notch_pair`]), laid on its flush fill (#24180 W112 step 4): the skin over each wall's
 //! end rises (Convex, Blended) or dips (Concave) from the wall's end to the crease between them.
 
-use super::{contour, lowered_face};
 use cad_geom::det::DetMath;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{Body, BoolOp, Contour, FillNote, FillOptions, extrude_planar_regions};
 
 use super::{
-    BLEND_OVERLAP, BuiltWeld, FACE_HEIGHT, Result, WeldNotice, cross, dot, edge_end_of, end_shapes, lengths, size, vadd, vscale, vsub, vunit,
-    wants_passes,
+    BLEND_OVERLAP, BuiltWeld, FACE_HEIGHT, Result, WeldNotice, contour, cross, dot, edge_end_of, end_shapes, lengths, lowered_face, passes_of, size,
+    vadd, vscale, vsub, vunit, wants_passes,
 };
 use crate::weld::WeldSettings;
 use crate::weld_edge::{EdgeEnd, EdgeNotice, EdgeRefusal, FLUSH_MARK, end_tool, proposed_height};
@@ -382,6 +381,49 @@ impl Corner {
         }
         Some(out)
     }
+}
+
+/// `s` as it is laid across a cutout too wide for a weld to bridge, where the walls of `sheet` themselves are carried on:
+/// all through them, in no passes, its face as high as over one sheet where no height is asked.
+pub(super) fn across_wide(s: &WeldSettings, sheet: f64, told: &mut Vec<WeldNotice>) -> WeldSettings {
+    let mut own = s.clone();
+    if s.weld_type == "butt" && s.penetration == "partial" {
+        own.penetration = WeldSettings::default().penetration;
+        let text = "Partial penetration is not laid across so wide a cutout: the walls are carried on as thick as they are.";
+        told.push(WeldNotice::Curved(text.to_owned()));
+    }
+    if s.weld_type == "edge" && !s.size.contains_key("h") && !s.size.contains_key("c") {
+        own.size.insert("h".to_owned(), proposed_height(sheet));
+    }
+    if wants_passes(s) && s.weld_type == "butt" {
+        told.push(WeldNotice::PassesNotShown);
+    }
+    own
+}
+
+/// The butt weld `built` in the corner, whose seam runs along the unit `d` and whose walls' ends face
+/// `normals`, in its passes, as any groove: the two ends are the groove's sides, its root is where they come
+/// nearest, inside, and it is built up out of the corner. Each run of a seam that a cutout parts by itself.
+pub(super) fn in_passes(s: &WeldSettings, mut built: BuiltWeld, d: P3, normals: [P3; 2]) -> Result<BuiltWeld> {
+    if s.weld_type != "butt" {
+        return Ok(built);
+    }
+    let (Some(fill), Some(y)) = (built.bodies.first().cloned(), vunit(vadd(normals[0], normals[1]))) else { return Ok(built) };
+    // (x × y = d, the way the weld runs)
+    let x = cross(y, d);
+    let (mut bodies, mut any) = (Vec::new(), false);
+    for run in fill.lumps().ok().filter(|l| !l.is_empty()).unwrap_or_else(|| vec![fill.clone()]) {
+        let origin = run.edge_faces_and_points().iter().find_map(|(_, ps)| ps.first().copied()).unwrap_or_else(|| Vec3::from([0.0; 3]));
+        let frame = Plane { origin, x: Vec3::from(x), y: Vec3::from(y) };
+        let section = |frame: &Plane| crate::weld_passes::Section::straight(&run, frame);
+        let laid = passes_of(s, &frame, &section, None, &mut built.notices)?.filter(|passes| !passes.is_empty());
+        any |= laid.is_some();
+        bodies.extend(laid.unwrap_or_else(|| vec![run.clone()]));
+    }
+    if any {
+        built.bodies = bodies;
+    }
+    Ok(built)
 }
 
 /// The corner weld `built`, whose seam runs along the unit `d` and whose walls' ends face `normals`,

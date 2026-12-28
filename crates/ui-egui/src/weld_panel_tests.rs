@@ -1217,6 +1217,49 @@ fn weld_side_is_three_icons_with_the_side_names_as_hover_text() {
     assert_eq!((state.side, state.both_sides), (1, false));
 }
 
+/// B21-U1: Side was offered on an X and a K, not on a double U or J, which are cut from both faces too.
+#[test]
+fn every_groove_cut_from_both_faces_offers_its_side() {
+    for (groove, name) in solidcraft_engine::doc::weld::GROOVES.iter().enumerate() {
+        let mut state = WeldPanelState::default();
+        state.pick_type(WeldType::Butt);
+        state.groove = groove;
+        // (Test change: a square gap and a single groove had none, B20-U3)
+        assert!(super::sections::sided(&state), "{name}");
+    }
+}
+
+/// B21-U2, B21-U3: a flare weld on parts offers its side (the far channel, or both) and no root bead, whose
+/// place is that far channel; a V keeps its root.
+#[test]
+fn a_flare_weld_offers_its_side_and_no_root_w422() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::Field;
+
+    #[derive(Default)]
+    struct Host(Vec<String>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            self.0.extend(fields.iter().map(|field| field.id.to_string()));
+        }
+    }
+
+    crate::i18n::install();
+    for name in ["v", "flare_bevel", "flare_v"] {
+        let mut state = WeldPanelState::default();
+        state.pick_type(WeldType::Butt);
+        state.groove = solidcraft_engine::doc::weld::ALL_GROOVES.iter().position(|g| *g == name).unwrap();
+        state.root = 2;
+        let mut host = Host::default();
+        let _event = show_body(&mut host, &mut state);
+        let has = |id: &str| host.0.iter().any(|field| field == id);
+        let flare = name != "v";
+        assert_eq!((has("root"), state.root), (!flare, if flare { 0 } else { 2 }), "{name}");
+        assert!(!flare || has("side"), "{name}: {:?}", host.0);
+    }
+}
+
 #[test]
 fn weld_fillet_all_around_is_offered_and_keeps_its_side_with_no_ends() {
     use crate::dialogs::tool_body::{Picks, ToolBody};

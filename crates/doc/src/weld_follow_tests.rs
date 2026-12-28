@@ -235,6 +235,112 @@ fn a_fillet_whose_web_is_moved_off_its_plate_is_not_built() {
 }
 
 #[test]
+fn a_fillet_goes_on_beside_a_slot_that_splits_its_face() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let (named, _) = built(&fillet(&before, -4.0), &before);
+    let named = saved(named);
+
+    // a slot cut right across the plate's top, beside the web: the top is two pieces now
+    let mut features = tee(-4.0, 60.0);
+    let mut slot = boxed(3, [15.0, -21.0, 4.0], [4.0, 42.0, 6.0]);
+    slot["operation"] = json!("cut");
+    slot["participants"] = json!([part(&before, 1).name]);
+    features.push(slot);
+    let after = evaluated(features).state();
+    // the piece past the slot is in no corner with the web's left face: one bead, 40 x 5 x 5 / 2
+    let (kept, bead) = built(&named, &after);
+    assert!((total(&bead) - 500.0).abs() < 1e-3, "{}", total(&bead));
+    assert_eq!(kept.picks["line"].len(), 2);
+}
+
+/// The volume of `bodies` together.
+fn total(bodies: &[solidcraft_kernel::Body]) -> f64 {
+    bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum()
+}
+
+/// The tee of [`tee`] with feature 3, a box from `corner`, `size` long, cut out of its part of feature `of`.
+fn tee_cut(of: u64, corner: [f64; 3], size: [f64; 3]) -> std::sync::Arc<ModelState> {
+    let mut features = tee(-4.0, 60.0);
+    let mut cut = boxed(3, corner, size);
+    cut["operation"] = json!("cut");
+    cut["participants"] = json!([part(&evaluated(features.clone()).state(), of).name]);
+    features.push(cut);
+    evaluated(features).state()
+}
+
+/// [`fillet`] picked by the web's foot edge, at its middle.
+fn foot_fillet(st: &ModelState) -> WeldSettings {
+    let web = part(st, 2);
+    let foot = |p: &cad_values::Vec3| (p.x + 4.0).abs() < 1e-9 && (p.z - 8.0).abs() < 1e-9;
+    let index = web.body.edge_faces_and_points().iter().position(|(_, pts)| !pts.is_empty() && pts.iter().all(foot)).unwrap();
+    let mut s = fillet(st, -4.0);
+    s.picks.insert("line".to_owned(), vec![WeldPick { edge: Some([-4.0, 0.0, 8.0]), face: None, ..face(web, index, [0.0; 3]) }]);
+    saved(s)
+}
+
+/// B28-1, B28-5, B28-6: the 40 mm fillet of the tee (500 mm3) after a cut 10 wide in the middle of its joint
+/// is two lengths of 15 (2 x 15 x 12.5 = 375), whichever part is cut and however it was picked, and the
+/// one length again when the cut is gone.
+#[test]
+fn a_fillet_goes_on_past_a_cut_through_its_joint() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let rathole = tee_cut(2, [-5.0, -5.0, 7.0], [10.0, 10.0, 9.0]);
+    let web_in_two = tee_cut(2, [-5.0, -5.0, 7.0], [10.0, 10.0, 40.0]);
+    let groove = tee_cut(1, [-31.0, -5.0, 4.0], [62.0, 10.0, 6.0]);
+    assert_eq!((rathole.bodies.len(), web_in_two.bodies.len(), groove.bodies.len()), (2, 3, 2));
+    let (edge, faces) = (built(&foot_fillet(&before), &before).0, built(&fillet(&before, -4.0), &before).0);
+    for (what, picked, cut) in [
+        ("rathole, edge", &edge, &rathole),
+        ("rathole, faces", &faces, &rathole),
+        ("web in two, edge", &edge, &web_in_two),
+        ("web in two, faces", &faces, &web_in_two),
+        ("groove, faces", &faces, &groove),
+    ] {
+        let picked = saved(picked.clone());
+        let (cut_up, beads) = built(&picked, cut);
+        assert!((total(&beads) - 375.0).abs() < 1e-3, "{what}: {}", total(&beads));
+        // saved and followed again: the same picks, no more of them each time
+        assert_eq!(built(&saved(cut_up.clone()), cut).0, cut_up, "{what}");
+        // the cut taken out of the design again
+        let (_, whole) = built(&saved(cut_up), &before);
+        assert!((total(&whole) - 500.0).abs() < 1e-3, "{what}: {} once whole", total(&whole));
+    }
+}
+
+/// `features` with feature 3, a Split Face of the face of part `of` at `at` by the origin plane `plane`.
+fn with_split(mut features: Vec<Value>, of: u64, at: [f64; 3], plane: &str) -> std::sync::Arc<ModelState> {
+    let body = part(&evaluated(features.clone()).state(), of).name.clone();
+    features.push(json!({"id": 3, "name": "Split", "type": "split_face", "faces": [at], "body": body, "plane": {"type": "origin", "name": plane}}));
+    evaluated(features).state()
+}
+
+/// An edge cut in two with the face beside it is picked on both halves; a spot keeps its place on a sheet that
+/// slides 10 mm with its top split under it, by its own edges (one of them in two pieces), not by the split line.
+#[test]
+fn an_edge_and_a_spot_follow_a_split_face_w535() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let plate = part(&before, 1);
+    let at = [30.0, 5.0, 8.0];
+    let mut pick = face(plate, plate.body.nearest_edge(at.into(), 1e-6).unwrap().unwrap().0, at);
+    (pick.edge, pick.face) = (Some(at), None);
+    let s = WeldSettings { weld_type: "butt".into(), picks: [("groove".to_owned(), vec![pick])].into_iter().collect(), ..WeldSettings::default() };
+    let named = follow_picks(&s, &parts(&before)).unwrap();
+    let split = with_split(tee(-4.0, 60.0), 1, [-15.0, 5.0, 8.0], "XZ");
+    let halves = follow_picks(&named, &parts(&split)).unwrap();
+    let ends: Vec<[f64; 3]> = halves.picks["groove"].iter().map(|p| p.edge.unwrap()).collect();
+    assert!(ends.len() == 2 && ends[0] == at && ends[1][1] < 0.0 && (ends[1][0] - 30.0).abs() < 1e-9, "{ends:?}");
+
+    let before = evaluated(slid(0.0)).state();
+    let (named, spot) = built(&on_top(&before, "spot", &[("d", 5.0)], "point", &[[15.0, -1.0, 2.5]]), &before);
+    let split = with_split(slid(10.0), 2, [25.0, -5.0, 2.5], "XZ");
+    let (moved, there) = built(&saved(named.clone()), &split);
+    let place = &moved.picks["point"][0];
+    assert!(moved.picks["point"].len() == 1 && near(place.face.unwrap(), [25.0, -1.0, 2.5]), "{place:?}");
+    assert_eq!(place.from_edges, named.picks["point"][0].from_edges);
+    assert!((total(&there) - total(&spot)).abs() < 1e-6 * total(&spot), "{} {}", total(&there), total(&spot));
+}
+
+#[test]
 fn a_spot_that_no_longer_fits_names_the_size_that_fits() {
     // two 40 mm sheets, the upper one `wide` wide from y = -20; a 5 mm spot 5 mm in from its right
     // edge and 19 mm in from its front edge, the two edges it is kept by
@@ -689,7 +795,7 @@ fn a_spot_whose_edge_is_cut_away_stays_on_its_face_and_takes_the_next_edge() {
 }
 
 #[test]
-fn a_butt_weld_round_two_tubes_whose_face_is_too_high_names_the_height_that_fits() {
+fn a_butt_weld_round_two_tubes_whose_face_is_too_high_is_drawn_as_high_as_fits() {
     // two tubes (40 to 48 round the x axis) end to end, 2 mm apart: the groove is turned about
     // their axis (CodeRabbit on #27394: its fill's refusal reached follow_weld)
     let tube = |id: u64, from: f64| {
@@ -721,13 +827,14 @@ fn a_butt_weld_round_two_tubes_whose_face_is_too_high_names_the_height_that_fits
             ..WeldSettings::default()
         })
     };
-    // a convex face 5 high over a 2 mm groove rises past half a circle: the height that fits
+    // a convex face 5 high over a 2 mm groove rises past half a circle: drawn 1 high and told
+    // (AlexanderMech, 21 Dec). By hand: the ring 2 pi (48^2 - 40^2) = 4423.36 and the half circle of
+    // radius 1 turned at 48 + 4 / (3 pi), 477.93
     let f = follow_weld(&butt(5.0), &parts(&st));
-    let WeldStatus::NoLongerFits { size: "h", fits, .. } = f.status else {
-        panic!("{:?}", f.status);
-    };
-    assert!(fits > 0.0 && fits < 5.0, "{fits}");
-    // and that height builds
-    let (_, bodies) = built(&butt(fits), &st);
-    assert!(!bodies.is_empty());
+    assert_eq!(f.status, WeldStatus::Built);
+    let weld = f.built.unwrap();
+    let volume: f64 = weld.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+    assert!((volume - 4901.29).abs() < 0.5, "{volume}");
+    let told: Vec<String> = weld.notices.iter().filter_map(crate::weld_build::WeldNotice::text).collect();
+    assert!(told.iter().any(|t| t.contains("5.00 mm high does not fit") && t.contains("1.00 mm high")), "{told:?}");
 }

@@ -112,6 +112,8 @@ pub struct Picks {
 /// A half's face height when none is typed, with "Different shape per half" on (design owner,
 /// #29353).
 pub const HALF_HEIGHT: &str = "0.5";
+/// How deep (mm) a partial butt weld opens, but in thinner sheet.
+pub const PARTIAL_DEPTH: f64 = 3.0;
 
 #[derive(Clone, Debug)]
 pub struct SizeValues {
@@ -536,6 +538,8 @@ impl Default for WeldPanelState {
             fillet_corners: 0,
             corners_at: Vec::new(),
             preview_corners: Vec::new(),
+            depth_opens: PARTIAL_DEPTH,
+            no_hollow: None,
             no_corners: false,
             merge_crossing: true,
             different_halves: false,
@@ -686,7 +690,7 @@ impl WeldPanelState {
     /// none is typed), or how deep a partial one goes. None while its box holds no number.
     pub fn float_depth(&self) -> Option<f64> {
         let (text, basic) = if self.partial_penetration {
-            (&self.size.s, 3.0)
+            (&self.size.s, self.depth_opens)
         } else {
             (&self.size.t, solidcraft_engine::doc::weld_float::basic_depth(self.groove_name()))
         };

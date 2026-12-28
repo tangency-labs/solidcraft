@@ -203,7 +203,9 @@ carry the same `id`, and `side_count` says how many rows the weld has.
   sides when every side's length is known. It is `null` / empty where the saved settings do
   not give the length, and for a continuous weld, which may cover only part of its joint.
 - `passes` is the saved passes per layer (JSON list, CSV `1;2;3`), with `layer_count` and
-  `pass_total`; all three are `null` / empty for a weld with no pass layout.
+  `pass_total`; all three are `null` / empty for a weld with no pass layout. They are one side's: a
+  weld on both sides has them on each. Where the other side is laid in others (an uneven X), its side
+  in the JSON has its own `passes`, and its CSV row gives all three as they are there.
 - `status` and `status_reason` are `null` / empty unless `"with_status": true` or `statuses` is
   given. Then each listed weld is found again on its parts and built on a copy of the design, as
   `weld.status` does, which takes longer: `status` is weld.status's `status` (`built`,

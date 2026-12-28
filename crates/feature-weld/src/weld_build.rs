@@ -34,6 +34,8 @@
 //! (T264), runs all round the slot ([`crate::weld_tab_slot`]): the butt weld fills the clearance
 //! through the plate (with none, a flat mark round the tab), the edge weld caps it on top.
 
+use crate::weld_plug::{is_bore, is_bore_round, walled_by};
+use crate::weld_tab_slot::slot_crowned;
 use cad_geom::bend_end::{EndSection, ReliefCorner};
 use cad_geom::circle_points;
 use cad_geom::det::DetMath;
@@ -48,10 +50,12 @@ use solidcraft_kernel::{
 };
 
 mod arc;
+mod arrow_side;
 mod behind;
 mod bends;
 mod beside;
 mod blended_run;
+mod box_corner;
 mod broken_ring;
 mod carried;
 mod clear;
@@ -104,10 +108,16 @@ mod run_into;
 mod sawn;
 mod seam;
 mod seam_face;
+mod seam_openings;
+mod shell;
+mod side_by_side;
 mod side_foot;
 mod size_side;
 mod sized;
 mod slits;
+mod slots;
+mod square_seam;
+mod stack;
 mod steps;
 mod sunk;
 mod surfaces;
@@ -149,8 +159,7 @@ use crate::weld_edge::{
     EDGE_MELT, EdgeAsked, EdgeCorner, EdgeCorners, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as, proposed_height,
 };
 use crate::weld_fillet::{
-    FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, OutsideCorner, OutsideCorners, Row as LengthRow, RowSection, TubeZone, fillet_weld,
-    openings,
+    FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, OutsideCorner, OutsideCorners, Row as LengthRow, RowSection, fillet_weld, openings,
 };
 
 /// A fillet's corner as saved (`corners`): mitred, else wrapped (rounded is wrapped on a fillet,
@@ -159,7 +168,7 @@ fn fillet_corner(saved: &str) -> OutsideCorner {
     if saved == "mitred" { OutsideCorner::Mitre } else { OutsideCorner::Wrap }
 }
 use crate::weld_fillet_apart::{fillet_weld_between_joints_shaped, fillet_weld_between_shaped};
-use crate::weld_flare::{FlareRefusal, rod_on_plate, rounds_side_by_side};
+use crate::weld_flare::{FlareRefusal, round_and_flat, rounds_side_by_side};
 use crate::weld_float::{
     FloatPath, FloatSection, edge_section, exact_path, float_layer, float_region, float_tacks, float_weld_ended, groove_sections, path_course,
     path_length, station, sub_path, up_at,
@@ -286,13 +295,6 @@ pub enum WeldNotice {
     Stud(StudNotice),
     Surfacing(SurfacingNotice),
     Tack(TackNotice),
-    /// Some of a tack weld's tacks are not there (they do not fit, or are ticked off in Instances to skip): how
-    /// many were `asked` over all its joints, on the arrow side and on the other, and how many are `there`. The
-    /// symbol and the weld list count by it; the reasons have notices of their own, so it has no text.
-    TacksLaid {
-        asked: [usize; 2],
-        there: [usize; 2],
-    },
     /// No part lies under a plug weld's hole within reach: it is filled shut from end to end (W135),
     /// told as the part below may be missing or moved by mistake.
     PlugShut,
@@ -308,27 +310,9 @@ pub enum WeldNotice {
     },
     /// `count` of a spot weld's spots find no sheet under them (none picked below, none within
     /// [`STACK_REACH`]): each is drawn as its mark on the picked sheet and joins nothing, so the
-    /// weld does not count as built where no other spot of it joins (`weld.status` says failed, with these
-    /// words; WW3, 18 Dec). The marks are the last `count` of its bodies.
+    /// weld does not count as built (`weld.status` says failed, with these words; WW3, 18 Dec).
     SpotJoinsNothing {
         count: usize,
-    },
-    /// Spot `spot` (counted from 1 in the order laid) does not build where it lies, for `why`: it is left out
-    /// and the others are laid.
-    SpotLeftOut {
-        spot: u32,
-        why: String,
-    },
-    /// Stud `stud` (counted from 1 in the order picked) does not fit where it stands, for `why`: it is left out
-    /// and the others are laid.
-    StudLeftOut {
-        stud: u32,
-        why: String,
-    },
-    /// A fusion weld clicked on the top sheet alone joins it to the next one; `part` lies against that
-    /// one's far side and is not welded.
-    SheetNotWelded {
-        part: String,
     },
     /// An edge weld's runs close a loop round the plates: it runs all around and has no ends.
     AllAround,
@@ -354,9 +338,6 @@ pub enum WeldNotice {
     PassLayout {
         layout: Vec<u32>,
     },
-    /// The weld is one pass, and more than one with its layers side by side (a wide, low bead): the Weld
-    /// panel offers Layers by it. It has no text of its own.
-    MoreSideBySide,
     /// The same of the other side of a weld laid in passes on both sides: its layout, and, where it is
     /// laid so by itself, the limit and the table [`WeldNotice::PassesByThemselves`] gives.
     OtherSidePasses {
@@ -424,8 +405,14 @@ pub enum WeldNotice {
         lengths: Vec<f64>,
         closed: bool,
     },
+    /// The runs of a weld that are not all of one size: the picks of a joint of each, and the share of the size
+    /// asked it is laid at. Each has a symbol of its own in the view ([`WeldSettings::runs_of_sizes`]), so it has no
+    /// text of its own.
+    RunSizes {
+        runs: Vec<(Vec<WeldPick>, f64)>,
+    },
     /// The path of a weld built whole runs closed (a ring): the Weld panel counts intermittent
-    /// lengths round it, so it has no text of its own ([`path_closes`]).
+    /// lengths round it, so it has no text of its own.
     PathCloses,
     /// The straight run a From/To is laid along, from the end its start is measured from: the
     /// Weld panel's drag arrows stand on it (6a), so it has no text of its own.
@@ -459,12 +446,11 @@ pub enum WeldNotice {
     SizeReduced {
         share: f64,
     },
-    /// Of a weld on both sides, what the builder told of each side's size, where either was made smaller:
-    /// those notices stand beside this one too and do not say whose they are. No text of its own:
-    /// [`WeldSettings::notices_in_words`] names the side with each of them.
-    SideSizes {
-        arrow: Vec<WeldNotice>,
-        other: Vec<WeldNotice>,
+    /// Of a weld on both sides, one side's size was made smaller and the other's was not, or not as
+    /// much: the share of the size asked that each is built at (told beside [`WeldNotice::SizeReduced`]).
+    SidesDiffer {
+        arrow: f64,
+        other: f64,
     },
     /// The root bead asked for is too high for the root opening: it is drawn `height` high, or
     /// not at all (the joint is closed at the root).
@@ -487,7 +473,8 @@ pub enum WeldNotice {
     },
     /// `count` of a fillet's joints take no leg of the size asked (a sliver of face where three
     /// parts meet): left out, the rest built at the size asked; `fits`, the largest leg the first
-    /// of them takes, where the kernel names it (item 26).
+    /// of them takes, where the kernel names it (item 26); 0 where a face ends right beside the joint,
+    /// with room for none (W893).
     JointsTooNarrow {
         count: usize,
         fits: Option<f64>,
@@ -499,9 +486,13 @@ pub enum WeldNotice {
         count: usize,
         why: String,
     },
+    /// `count` of the places the weld was clicked at have been cut off their face, edge or part: each is at the
+    /// nearest place left of it (W660).
+    ClickCutOff {
+        count: usize,
+    },
     /// The weld asked for on the other side cannot be built on these parts (`why`, its builder's
-    /// words): the arrow side is built, and the symbol shows that side only
-    /// ([`crate::weld::WeldSettings::as_built`]).
+    /// words): the arrow side is built, and the symbol keeps both sides.
     OtherSideNotBuilt {
         why: String,
     },
@@ -597,16 +588,6 @@ pub enum WeldNotice {
 }
 
 impl WeldNotice {
-    /// Whether it tells that a size asked was made smaller.
-    pub(crate) fn of_size(&self) -> bool {
-        matches!(self, Self::SizeReduced { .. } | Self::LegCapped { .. } | Self::PenetrationHeld { .. })
-    }
-
-    /// Whether it tells that a face is laid lower, or less deep, than asked.
-    pub(crate) fn of_face(&self) -> bool {
-        matches!(self, Self::FaceHeightReduced { .. } | Self::FaceDepthReduced { .. })
-    }
-
     /// The notice in words, for the ones the weld tool shows next to its preview; `None` for the
     /// rest (they have no text yet).
     pub fn text(&self) -> Option<String> {
@@ -614,6 +595,19 @@ impl WeldNotice {
             Self::SizeReduced { share } => {
                 Some(format!("The size is too large for this joint: the weld is drawn at {:.0} % of it, the largest that fits.", share * 100.0))
             }
+            Self::SidesDiffer { arrow, other } if *arrow >= 1.0 => Some(format!(
+                "Only the other side's bead is made smaller ({:.0} % of the size asked): the arrow side's has the size asked.",
+                other * 100.0
+            )),
+            Self::SidesDiffer { arrow, other } if *other >= 1.0 => Some(format!(
+                "Only the arrow side's bead is made smaller ({:.0} % of the size asked): the other side's has the size asked.",
+                arrow * 100.0
+            )),
+            Self::SidesDiffer { arrow, other } => Some(format!(
+                "The arrow side's bead is drawn at {:.0} % of the size asked, the other side's at {:.0} %.",
+                arrow * 100.0,
+                other * 100.0
+            )),
             Self::RootBead { height: Some(height) } => {
                 Some(format!("The root opening is too narrow for the root bead asked for: it is drawn {height:.1} mm high."))
             }
@@ -628,16 +622,26 @@ impl WeldNotice {
                 "All around: the foot's ends are flush with the part it stands on, so nothing is welded round them; a bead lies along each side.".to_owned(),
             ),
             Self::PenetrationNotDrawn => {
-                Some("The penetration is kept with the weld, but drawn only along a straight corner of two flat faces, and round a bar or a tube standing square on a flat face.".to_owned())
+                Some("The penetration is kept with the weld, but it is not drawn on this joint, or not on all of it.".to_owned())
+            }
+            Self::PenetrationNotAtCorners => {
+                Some("The penetration is drawn under the sides of this weld, but not round its sharp corners.".to_owned())
             }
             Self::PenetrationTooSmall { throat } => Some(format!(
                 "No penetration is drawn: the throat with penetration (s) has to be larger than the weld's throat ({throat:.1} mm). It is the throat plus the depth fused past the corner."
             )),
             Self::PicksSkipped { count } => Some(format!("{count} of the picks name no joint for this weld and were left out.")),
+            Self::JointsTooNarrow { count, fits: Some(fits) } if *fits <= 0.0 => {
+                let (joints, was) = if *count == 1 { ("joint", "was") } else { ("joints", "were") };
+                Some(format!("{count} {joints} {was} left out: a face ends right beside the joint, with no room for a fillet's leg of any size."))
+            }
             Self::JointsTooNarrow { count, fits } => Some(match fits {
                 Some(fits) => format!("{count} of the joints are too narrow for this size and were left out: the largest leg that fits there is {fits:.2} mm."),
                 None => format!("{count} of the joints are too narrow for this size and were left out."),
             }),
+            Self::ClickCutOff { count } => Some(format!(
+                "{count} of the places clicked for this weld are no longer on their part, which was cut or has another shape now: the weld uses the nearest place on it. Check it."
+            )),
             Self::JointsLost { count, why } => {
                 Some(format!("{count} of the weld's joints are gone and were left out ({why}): the rest is built. They come back with their part."))
             }
@@ -662,20 +666,19 @@ impl WeldNotice {
                 Some(format!("Blended toes: round a corner of the foot {size}, the most that fits there. No other corner differs more."))
             }
             Self::CornerFaceFlush => Some(
-                "The weld fills this corner flush with the sheets: a convex, concave or blended face is laid only between two bends alike that end square."
+                "The weld fills this corner flush with the sheets: a convex, concave or blended face could not be laid on it."
                     .to_owned(),
             ),
             Self::WideCornerCut { past, sheet } => Some(format!(
                 "The cutout in this corner goes {past:.2} mm past the bends, more than the sheet is thick ({sheet:.2} mm): it is filled with weld all the way."
             )),
             Self::FaceBelowSheets { depth, level, limit, source } => {
-                let short = match limit {
-                    Some(limit) => format!("up to {limit:.2} mm and over short lengths only"),
-                    None => "not at all on a sheet this thin".to_owned(),
+                let allowed = match limit {
+                    Some(limit) => format!("deeper than the {limit:.2} mm that level {level:?} allows, and that over short lengths only"),
+                    None => format!("which level {level:?} does not allow on a sheet this thin, and other levels over short lengths only"),
                 };
                 Some(format!(
-                    "The concave face lies up to {depth:.2} mm below the sheets' outside, all along the weld: an incompletely filled groove \
-                     (ISO 6520-1 no. 511), which no quality level permits. Level {level:?} allows it {short} ({source})."
+                    "The concave face lies up to {depth:.2} mm below the sheets' outside, {allowed} ({source}): a notice only, the weld is not changed for it."
                 ))
             }
             Self::LegCapped { part, rising, asked, legs } => {
@@ -694,8 +697,9 @@ impl WeldNotice {
             Self::PassesByThemselves { passes, limit, table } => Some(format!(
                 "One pass lays at most {limit:.0} mm here ({table}): the weld is laid in {passes} passes. Set the passes under Multiple passes."
             )),
-            Self::SheetNotWelded { part } => Some(format!(
-                "The weld joins the sheet clicked to the next one only: \"{part}\" under them is not welded. Pick a face of it too to weld through to it."
+            Self::OtherSidePasses { layout, limit: Some((limit, table)) } => Some(format!(
+                "The other side is laid in {} passes: one pass lays at most {limit:.0} mm there ({table}).",
+                layout.iter().sum::<u32>()
             )),
             Self::PlugShut => Some(format!("No part lies under the hole within {NEIGHBOUR_REACH:.0} mm: the hole is filled from end to end.")),
             Self::PlugGap { gap } => Some(format!("The part below lies {gap:.2} mm under the hole: the gap is not filled.")),
@@ -706,6 +710,7 @@ impl WeldNotice {
             Self::OtherSideNotBuilt { why } => Some(format!(
                 "The other side's weld cannot be built on these parts ({why}): only the arrow side is drawn. The symbol keeps both sides."
             )),
+            Self::ArrowSideNotBuilt { why } => Some(format!("The arrow side's weld is not built ({why}): only the other side is drawn.")),
             Self::AroundNotBuilt { why } => {
                 Some(format!("The weld cannot be built all around this part's foot ({why}): the bead is drawn only on the sides where it builds."))
             }
@@ -722,12 +727,32 @@ impl WeldNotice {
             Self::ExtentPastEnd { length } => {
                 Some(format!("From/To runs past the end of the weld's path ({length:.1} mm long): the weld ends there."))
             }
+            Self::Fillet(crate::weld_fillet::FilletNotice::ToeAngleUnderStandard { degrees, least, source, .. }) => Some(format!(
+                "The convex face meets the part at {degrees:.1}° at its toe, under the {least:.0}° {source} asks of a fillet weld: \
+                 a notice only, the weld is not changed for it. A lower face or a larger weld opens that angle."
+            )),
+            Self::Fillet(FilletNotice::ThroatThinner { throat, asked, at: [x, y, z], .. }) => Some(format!(
+                "The throat is {throat:.2} mm where it is least, near [{x:.1}, {y:.1}, {z:.1}], not the {asked:.2} mm asked: the parts open \
+                 wider there and the legs stay the same all along."
+            )),
+            Self::Fillet(FilletNotice::ThroatAcrossGap { throat, asked, gap, at: [x, y, z], .. }) => Some(format!(
+                "The throat is {throat:.2} mm where it is least, near [{x:.1}, {y:.1}, {z:.1}], not the {asked:.2} mm asked: the parts stand \
+                 {gap:.2} mm apart there and the legs do not make up for it."
+            )),
             Self::Fillet(crate::weld_fillet::FilletNotice::SectionsJoined { numbers: [a, b] }) => {
                 Some(format!("Sections {a} and {b} overlap: they are welded as one."))
             }
             Self::Fillet(crate::weld_fillet::FilletNotice::SectionNotInRow { number }) => {
                 Some(format!("Section {number} is set on its own, but the row has fewer lengths now: it is kept, not welded."))
             }
+            Self::Fillet(crate::weld_fillet::FilletNotice::ToeNotProved { joint, at: Some([x, y, z]) }) => Some(format!(
+                "Near x {x:.1} mm, y {y:.1} mm, z {z:.1} mm the weld on joint {joint} runs, or may run, over an edge of its face: a notch \
+                 or a cut. The weld is not made smaller for it; look at that place."
+            )),
+            Self::Fillet(crate::weld_fillet::FilletNotice::ToeNotProved { joint, at: None }) => Some(format!(
+                "It could not be checked all along joint {joint} that the weld lies on its faces, and the place is not known. It is \
+                 built all the same; look for a notch or a cut under its edge."
+            )),
             Self::Float(crate::weld_float::FloatNote::UTurn { .. }) => {
                 Some("The path doubles back on itself: the weld is split there into two.".to_owned())
             }
@@ -753,6 +778,16 @@ impl WeldNotice {
             }
             Self::FilletApart(crate::weld_fillet_apart::FilletNotice::CutAway { cut, kept }) => Some(format!(
                 "A part is cut away under the bead (a notch or a cut-out) over {cut:.1} mm of the joint: the fillet is built on the rest, {kept:.1} mm."
+            )),
+            Self::FilletApart(crate::weld_fillet_apart::FilletNotice::HalfLowered(text)) => Some(text.clone()),
+            Self::FilletApart(crate::weld_fillet_apart::FilletNotice::StopsAtLimit { bare, length, gap, limit, standard, kept }) => {
+                let size = if *kept { " and keeps the size asked" } else { "" };
+                Some(format!(
+                    "{bare:.0} mm of the joint's {length:.0} mm carries no bead: the parts stand up to {gap:.2} mm apart there, past the {limit:.2} mm {standard} allows. The bead stops there{size}. Close the gap to weld the rest."
+                ))
+            }
+            Self::FilletApart(crate::weld_fillet_apart::FilletNotice::SizeHeld { gap, band, standard, asked, legs }) => Some(format!(
+                "The parts stand up to {gap:.2} mm apart along one joint, past {band:.2} mm ({standard}): its legs would grow to {asked:.2} mm, but are {legs:.2} mm, as its bead runs round a corner into the one that stops. Weld that joint by itself to get {asked:.2} mm."
             )),
             Self::Stud(StudNotice::Tilted { degrees }) => {
                 Some(format!("The stud leans {degrees:.1}° off square to the face: the collar is built round its axis."))
@@ -827,38 +862,31 @@ impl std::fmt::Display for WeldNotice {
                     };
                     write!(f, "joint {joint}: {whose} meets the part at {degrees:.1}° at its toe, under the {least:.0}° {source} asks for")
                 }
-                FilletNotice::AngleOutsideStandard { joint, degrees, band, source, zone } => write!(
+                FilletNotice::AngleOutsideStandard { joint, degrees, band, source, .. } => write!(
                     f,
-                    "the faces of joint {joint} meet at {degrees:.1}°{}, outside the {:.0} to {:.0}° {source} gives for a fillet weld: \
+                    "the faces of joint {joint} meet at {degrees:.1}°, outside the {:.0} to {:.0}° {source} gives for a fillet weld: \
                      the bead builds on the real faces all the same",
-                    zone_words(*zone),
-                    band[0],
-                    band[1]
+                    band[0], band[1]
                 ),
-                FilletNotice::AngleOutsidePreparation { joint, degrees, band, source, zone } => write!(
+                FilletNotice::AngleOutsidePreparation { joint, degrees, band, source, .. } => write!(
                     f,
-                    "the faces of joint {joint} meet at {degrees:.1}°{}, outside the {:.0} to {:.0}° {source} recommends for a T welded \
+                    "the faces of joint {joint} meet at {degrees:.1}°, outside the {:.0} to {:.0}° {source} recommends for a T welded \
                      from one side: advice on the preparation, not a strength problem",
-                    zone_words(*zone),
-                    band[0],
-                    band[1]
+                    band[0], band[1]
                 ),
                 FilletNotice::BranchPastPrequalified { joint, beta, limit, source } => write!(
                     f,
                     "joint {joint} is a branch tube on a main tube with a diameter ratio of {beta:.2}, past the {limit:.2} {source} \
                      prequalifies a fillet weld for: the weld builds all the same"
                 ),
-                FilletNotice::StopsPastFilletAngle { joint, degrees, zone, source } => write!(
+                FilletNotice::StopsPastFilletAngle { joint, degrees, source, .. } => write!(
                     f,
-                    "the bead on joint {joint} stops where the tubes' faces open past {degrees:.1}°{}: beyond it a groove weld is \
-                     needed ({source})",
-                    zone_words(Some(*zone))
+                    "the bead on joint {joint} stops where the tubes' faces open past {degrees:.1}°: beyond it a groove weld is \
+                     needed ({source})"
                 ),
-                FilletNotice::StopsWhereLegLeavesFace { joint, degrees, zone } => write!(
-                    f,
-                    "the bead on joint {joint} stops where a leg runs off its face, the faces meeting at {degrees:.1}°{}",
-                    zone_words(Some(*zone))
-                ),
+                FilletNotice::StopsWhereLegLeavesFace { joint, degrees, .. } => {
+                    write!(f, "the bead on joint {joint} stops where a leg runs off its face, the faces meeting at {degrees:.1}°")
+                }
                 FilletNotice::StopsAtPartEnd { joint, length, edge_length } => write!(
                     f,
                     "on joint {joint} an edge runs past the end of the part it lies on: the bead stops where that part ends, \
@@ -887,16 +915,6 @@ impl std::fmt::Display for WeldNotice {
                     "the throat is {throat:.2} mm where it is least, near [{x:.1}, {y:.1}, {z:.1}], not the {asked:.2} mm asked: the parts \
                      open wider there and the legs stay the same all along"
                 ),
-                FilletNotice::ToeNotProved { joint, at: Some([x, y, z]) } => write!(
-                    f,
-                    "a toe of joint {joint}'s bead is not proved to lie on its face near x {x:.1} mm, y {y:.1} mm, z {z:.1} mm: \
-                     the bead is built all the same"
-                ),
-                FilletNotice::ToeNotProved { joint, at: None } => write!(
-                    f,
-                    "a toe of joint {joint}'s bead is not proved to lie on its face all along, the place is not known: the bead is built \
-                     all the same"
-                ),
                 FilletNotice::LegUnderMinimum { joint, leg, minimum, thickness, source } => write!(
                     f,
                     "joint {joint}'s smaller leg {leg:.2} mm is under the {minimum:.2} mm {source} gives for its thicker part \
@@ -910,6 +928,16 @@ impl std::fmt::Display for WeldNotice {
                 FilletNotice::HoleUnderToe { joint, part } => {
                     write!(f, "a hole lies under a toe of joint {joint}'s bead in part {part}, without crossing the joint: the bead is built over it")
                 }
+                FilletNotice::ToeNotProved { joint, at: Some([x, y, z]) } => write!(
+                    f,
+                    "a toe of joint {joint}'s bead is not proved to lie on its face near x {x:.1} mm, y {y:.1} mm, z {z:.1} mm: \
+                     the bead is built all the same"
+                ),
+                FilletNotice::ToeNotProved { joint, at: None } => write!(
+                    f,
+                    "a toe of joint {joint}'s bead is not proved to lie on its face all along, the place is not known: the bead is built \
+                     all the same"
+                ),
                 FilletNotice::ConcavityPastStandard { joint, throat, size, source } => write!(
                     f,
                     "joint {joint}: the concave face takes the throat to {throat:.2} mm, under the {size:.2} mm throat its legs give: \
@@ -1219,6 +1247,11 @@ fn in_plain_words(why: &WeldBuildRefusal) -> String {
     }
 }
 
+/// Told where a tack weld asked for all around finds no second side to go round to.
+fn tacks_not_around() -> WeldNotice {
+    WeldNotice::AroundNotBuilt { why: "the picks name no foot or splice with another side for tacks".to_owned() }
+}
+
 /// Builds the weld `settings` describe (a [`crate::weld::WeldRecord`]'s settings) among `parts`,
 /// each with the name its picks give it. The parts are only read.
 ///
@@ -1312,6 +1345,20 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
     if let Some(by_edges) = as_edges(settings, parts) {
         return build_with(&by_edges, parts, task, curved);
     }
+    // lengths on one round foot run on past the notch to the next (W677)
+    if let Some(run) = meant::past_round_notch(settings, parts) {
+        return build_with(&run, parts, task, curved);
+    }
+    // the bend between two walls picked is on their run (B11-9)
+    if let Some(run) = meant::with_bends(settings, parts) {
+        return build_with(&run, parts, task, curved);
+    }
+    // a wall and one piece of the face under it clicked mean every piece
+    if crate::weld_joints::EVERY_PIECE
+        && let Some(run) = meant::every_piece(settings, parts)
+    {
+        return build_with(&run, parts, task, curved);
+    }
     // plates flush side by side under a fillet's edge are one plate to it (B14-5)
     if let Some((asked, [a, b], one)) = beside::as_one(settings, parts) {
         let joined: Vec<(&str, &Body)> =
@@ -1322,8 +1369,14 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
     if other_side_closed(settings, parts) {
         return Err(NO_OTHER_GROOVE);
     }
+    // (what the build read of the picks is asked again below)
+    let _asking = Asking::start(parts);
     let one_side = arrow_side_only(settings, parts);
-    let (built, start) = lengths::build(one_side.as_ref().unwrap_or(settings), parts, task, curved)?;
+    let asked = one_side.as_ref().unwrap_or(settings);
+    let (mut built, start) = folded::built_in_full(asked, parts, |s| lengths::build(s, parts, task, curved))?;
+    toe_openings::told(asked, parts, &mut built);
+    plate_edge::told(asked, parts, &mut built);
+    least_throat_told(asked, &mut built.notices);
     if built.bodies.is_empty() { Err(NO_METAL) } else { Ok((built, start)) }
 }
 
@@ -1482,43 +1535,58 @@ fn across_a_butt<'a>(s: &WeldSettings, parts: &[(&'a str, &'a Body)]) -> Vec<(&'
 }
 
 /// `beads` with those that cross (share some volume: beads of one weld meeting in a corner or
-/// across each other, FO42, FO43) joined into one body each; beads that only touch, such as the
-/// passes of one bead, stay apart. A union the kernel refuses leaves the two apart.
+/// across each other, FO42, FO43) joined into one body each; beads that only touch stay apart, and
+/// so do the passes of one bead ([`bead_of`]), which are not compared: they are cells of one section,
+/// each less the ones laid after it. A pass that crosses another bead is one with it, and that body
+/// with every pass the other bead runs through. A union the kernel refuses leaves the two apart.
 fn crossings_joined(beads: Vec<Body>) -> Vec<Body> {
-    let mut joined: Vec<Body> = Vec::with_capacity(beads.len());
+    // (each with the bead it is a pass of: none once it is one with another bead)
+    let mut joined: Vec<(Body, Option<usize>)> = Vec::with_capacity(beads.len());
     for mut bead in beads {
+        let mut own = bead_of(&bead);
         let mut k = 0;
         while k < joined.len() {
+            let (other, its) = &joined[k];
             // (beads whose boxes do not cross share nothing: no volume measured)
-            if !boxes_cross(&bead, &joined[k]) {
+            if (own.is_some() && own == *its) || !boxes_cross(&bead, other) {
                 k += 1;
                 continue;
             }
-            let (smaller, larger) = match (bead.volume_at(1e-9), joined[k].volume_at(1e-9)) {
+            let (smaller, larger) = match (bead.volume_at(1e-9), other.volume_at(1e-9)) {
                 (Some(u), Some(v)) => (u.min(v), u.max(v)),
                 _ => (0.0, 0.0),
             };
-            let shared = if smaller > 0.0 { shared_volume(&bead, &joined[k]) } else { 0.0 };
+            let shared = if smaller > 0.0 { shared_volume(&bead, other) } else { 0.0 };
             if shared > 1e-3 * smaller
-                && let Ok(Some(one)) = solidcraft_kernel::boolean(&joined[k], &bead, BoolOp::Union)
+                && let Ok(Some(one)) = solidcraft_kernel::boolean(other, &bead, BoolOp::Union)
             {
                 // (a union may come back without one of the two, K360: a corner of three plates lost its upright
                 // run. What it adds to the larger one tells; then what the other has past it stays a body)
                 if one.volume_at(1e-9).is_none_or(|all| all > larger + 0.5 * (smaller - shared) - 1e-3 * smaller) {
                     joined.swap_remove(k);
-                    bead = one;
+                    (bead, own) = (one, None);
                     k = 0;
                     continue;
                 }
-                if let Ok(Some(rest)) = solidcraft_kernel::boolean(&bead, &joined[k], BoolOp::Cut) {
+                if let Ok(Some(rest)) = solidcraft_kernel::boolean(&bead, other, BoolOp::Cut) {
                     bead = rest;
                 }
             }
             k += 1;
         }
-        joined.push(bead);
+        joined.push((bead, own));
     }
-    joined
+    joined.into_iter().map(|(bead, _)| bead).collect()
+}
+
+/// Whether `why` may be a refusal of a face of its own on each half alone: not built with one yet, refused by the
+/// kernel, which alone lays such faces on parts that touch, or, across a
+/// gap, beads with such a face that the kernel does not make or join, or a half that runs past its toe.
+fn halves_refused(why: &WeldBuildRefusal) -> bool {
+    use crate::weld_fillet_apart::FilletRefusal as Apart;
+    // (nor round a ring that an opening cuts: the direct ring stops there, with one face; a cancelled build is no refusal)
+    let kernel = matches!(why, WeldBuildRefusal::Fillet(crate::weld_fillet::FilletRefusal::Kernel(e)) if !matches!(e, KernelError::Stopped(_)));
+    kernel || matches!(why, WeldBuildRefusal::NotBuiltYet(_) | WeldBuildRefusal::FilletApart(Apart::Invalid(_) | Apart::Kernel(_)))
 }
 
 /// [`build_with`] before a fillet's beads are kept out of the parts and joined.
@@ -1542,16 +1610,26 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
         // (the root of a single V is this weld's backing run: not refused as a weld on the other
         // side alone is, [`other_side_closed`])
         let far = lengths::build(&other, parts, None, false).map(|(far, _)| far);
-        other_side_added(&mut built, far, true);
-        // (its lengths told as the other side's, so the Weld panel edits them there)
-        for notice in built.notices.iter_mut().skip(near) {
-            if let WeldNotice::Sections { sections, .. } = notice {
-                sections.iter_mut().for_each(|p| p.other_side = true);
+        let far = one_foot::freed(&other, parts, far.map(|far| (far, None))).and_then(|(mut far, _)| {
+            // (whole beside lengths on the arrow side: those run on past a notch, this one stays on the foot clicked;
+            // elsewhere both sides are cut to it together, [`build_with`])
+            if one_foot::on_whole_joint(s) {
+                one_foot::only_clicked(&other, parts, &mut far)?;
             }
-        }
+            Ok(far)
+        });
+        other_side_added(&mut built, far, true);
         // shortcut: no start saved for a weld on both sides apart, until its sides save their own
         return Ok((built, None));
     }
+    // two half shells clicked at both their seams: each is welded, not the one nearest all the clicks
+    if let Some(seams) = shell::each_seam(s, parts) {
+        return Ok((shell::laid(&seams, parts, task, curved)?, None));
+    }
+    // a fillet on two plates' outer edges or faces at an open corner lies in the corner of their ends: by
+    // the edges it was drawn at 75 % of its size, by the faces refused
+    let ends = open_corner::by_outer_picks(s, parts);
+    let s = ends.as_ref().unwrap_or(s);
     // a fillet over a groove (guide BT08, BT09): picked on the bevelled part's face above the
     // groove and the other part, which touch at the groove's root: on the groove weld's flush
     // face, in the corner of the faces' planes, not down in the groove; on both sides (guide
@@ -1579,16 +1657,29 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
         }
         return Ok((built, None));
     }
+    // the two walls' ends at the open seam over a folded corner: that corner's face, without it (W848)
+    if matches!(s.weld_type.as_str(), "fillet" | "edge" | "butt")
+        && let Some(built) = corner_fill::rip_alone(s, parts)
+    {
+        return Ok((built?, None));
+    }
     // the two ends of bends stopping at a box corner's relief picked (F2, F3, AlexanderMech 19 Dec):
     // the relief filled as if it were not cut, one body, read first: otherwise the fillet in the
     // corner of the ends' planes lays a triangular block in the relief ([`planes_fillet`])
     if matches!(s.weld_type.as_str(), "fillet" | "edge" | "butt")
-        && let Some(built) = relief_fill(s, parts).map(Ok).or_else(|| corner_fill::picked_corners(s, parts, task, curved))
+        && !corner_fill::walls_clicked(s, parts)
+        && let Some(built) = corner_fill::by_itself(s, parts)
+            .map(Ok)
+            .or_else(|| corner_fill::picked_corners(s, parts, task, curved))
+            .or_else(|| corner_fill::sharp(s, parts).map(Ok))
+            .or_else(|| corner_fill::unlike_sheets(s, parts).then_some(Err(WeldBuildRefusal::WrongJoint(corner_fill::UNLIKE_SHEETS))))
     {
         // (or by any of its edges, by one pick, several corners at once, or with the walls' ends, W112)
         let mut built = built?;
-        // (it runs along no path a length could be laid on)
-        built.notices.push(WeldNotice::NoPath);
+        // (it runs along no path a length could be laid on, but for one with the seam over it, which tells its own)
+        if !built.notices.iter().any(|n| matches!(n, WeldNotice::PathCourse { .. })) {
+            built.notices.push(WeldNotice::NoPath);
+        }
         // (a flush fill is one from either side; a face or a root bead asked inside the corner is not
         // laid yet: said, not dropped)
         let faced_inside = relief_face(s).is_some() && (s.both_sides || s.side == "other");
@@ -1613,11 +1704,12 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
     }
     // a butt weld there fills the whole square, as in one folded part (AlexanderMech, 22 Dec): the groove
     // builder drew the triangle between the outer edges, which is a fillet's
-    // shortcut: partial penetration and the other side stay the groove builder's, upgrade with W112's
+    // (from the other side and from both it is the same square, right through the corner)
+    // (partial penetration the lowest part of the same corner, w566; with a root bead, a root gap, an added fillet or
+    // the other side it stays the groove builder's, which lays those or says why not)
+    let plain = !s.both_sides && s.side != "other" && !s.add_fillet && s.root == "as_welded" && s.root_gap.is_none();
     if s.weld_type == "butt"
-        && s.penetration != "partial"
-        && !s.both_sides
-        && s.side != "other"
+        && (s.penetration != "partial" || plain)
         && let Some((name, asked, one)) = seam::as_one_part(s, parts)
         && seam::open_corner(&asked, &one)
         && let Some(Ok(built)) = notch_fill(&asked, &[(name, &one)], task, curved)
@@ -1768,6 +1860,79 @@ fn lowered_face(face: Contour, why: &solidcraft_kernel::FillFailure, fit: Option
     (used < asked).then_some((low, told))
 }
 
+/// Why the fill of a straight, bent or turned groove, or of a flare groove, was refused, and the
+/// size that builds; `None` for any other refusal.
+fn fill_refusal(refused: &WeldBuildRefusal) -> Option<(&solidcraft_kernel::FillFailure, Option<f64>)> {
+    match refused {
+        WeldBuildRefusal::Groove(GrooveRefusal::Fill { why, fit })
+        | WeldBuildRefusal::Bent(BentRefusal::Groove(GrooveRefusal::Fill { why, fit }))
+        | WeldBuildRefusal::Revolved(RevolvedRefusal::Groove(GrooveRefusal::Fill { why, fit }))
+        | WeldBuildRefusal::Flare(FlareRefusal::Fill { why, fit }) => Some((why, *fit)),
+        _ => None,
+    }
+}
+
+/// [`flare`], with a face too high (or deep) for the rounds built as high as fits, the user told.
+fn flare_to_fit(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    let refused = match flare(s, parts) {
+        Err(refused) => refused,
+        done => return done,
+    };
+    let low = fill_refusal(&refused).and_then(|(why, fit)| lowered_face(contour(s), why, fit));
+    // (a dip that reads as none is a flat face)
+    let low = low.filter(|(face, _)| !matches!(face, Contour::Concave { depth } if *depth < 0.005));
+    if let Some((Contour::Convex { height: h } | Contour::Concave { depth: h }, told)) = low {
+        let mut lower = s.clone();
+        lower.size.insert("h".to_owned(), h);
+        if let Ok(mut built) = flare(&lower, parts) {
+            built.notices.extend(told);
+            return Ok(built);
+        }
+    }
+    flare_less_blended(s, parts).or_else(|| flare_flat(s, parts)).ok_or(refused)
+}
+
+/// What the user is told of blended toes that do not fit beside a flare groove at all (the notice adds the stop).
+pub(crate) const TOES_PLAIN: &str = "Blended toes do not fit here: a part ends at the weld's edge, or falls away from it. The toes are drawn plain";
+/// A flare weld whose blended toes do not fit as asked, the user told: run out half or a quarter as far (a
+/// thin round falls away from the face too soon for more), else with plain toes. `None` where that is not why.
+fn flare_less_blended(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<BuiltWeld> {
+    if !s.blend_toes {
+        return None;
+    }
+    let asked = s.overlap.unwrap_or(BLEND_OVERLAP);
+    let told = |mut built: BuiltWeld, text: String| {
+        built.notices.push(WeldNotice::Groove(WeldNote { text, warning: false }));
+        built
+    };
+    for o in [asked / 2.0, asked / 4.0] {
+        if let Ok(built) = flare(&WeldSettings { overlap: Some(o), ..s.clone() }, parts) {
+            return Some(told(built, format!("The blended toes run out {o:.2} mm here, not {asked:.2} mm: more does not fit beside the round.")));
+        }
+    }
+    let plain = flare_to_fit(&WeldSettings { blend_toes: false, ..s.clone() }, parts).ok()?;
+    Some(told(plain, "Blended toes do not fit here: a part ends at the weld's edge, or falls away from it. The toes are drawn plain.".to_owned()))
+}
+
+/// A flare weld asked with a concave face laid flat, the user told: its toes lie where the rounds run
+/// level with the face, so any dip cuts into them (B19-14). `None` for another face, or where it does not
+/// build flat either.
+fn flare_flat(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<BuiltWeld> {
+    if s.face != "concave" {
+        return None;
+    }
+    let mut built = flare(&WeldSettings { face: "flat".to_owned(), ..s.clone() }, parts).ok()?;
+    let text = "A concave face does not fit here: the rounds run level with the weld's face at its edges, so a dip would cut into them. The weld is drawn flat.";
+    built.notices.push(WeldNotice::Curved(text.to_owned()));
+    Some(built)
+}
+
+/// [`slit_fill`] in the lengths asked, with the start chosen afresh ([`butt_extent`]).
+fn slit_weld(s: &WeldSettings, parts: &[(&str, &Body)], closed: bool) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
+    let built = slit_fill(s, parts, closed)?;
+    Some(built.and_then(|mut built| butt_extent(s, parts, &mut built).map(|start| (built, start))))
+}
+
 /// A butt weld on a straight seam of one part, its two ends' flat faces facing each other across
 /// a slit (a round rolled tube's seam, SM40), whose outer faces are curved, so the groove reader
 /// (plane outer faces only) refuses it, or whose halves the groove reader refuses (a folded box's
@@ -1850,7 +2015,7 @@ fn slit_fill(s: &WeldSettings, parts: &[(&str, &Body)], closed: bool) -> Option<
     };
     let d = la.iter().max_by(|x, y| both(x).total_cmp(&both(y))).and_then(way)?;
     let flat = |p: [f64; 3]| vsub(p, vscale(d, dot(p, d)));
-    let middle = body.exact_bounds().ok().map(|r| flat([(r.min.x + r.max.x) / 2.0, (r.min.y + r.max.y) / 2.0, (r.min.z + r.max.z) / 2.0]))?;
+    let middle = body.exact_bounds().ok().map(|r| flat(arr((r.min + r.max) / 2.0)))?;
     // each end's toe and root: its two lines along the seam, the toe the picked edge, else the
     // line farther from the part's middle; and the stretch along the seam both lines span, and the
     // toe alone
@@ -1912,9 +2077,22 @@ fn slit_fill(s: &WeldSettings, parts: &[(&str, &Body)], closed: bool) -> Option<
     } else {
         None
     };
-    let filled = |face: Contour| {
-        let options = FillOptions { run_out: None, face, second_face: None, depth };
-        fill_channel(&[Seg2::Line { a: v(ta), b: v(ra) }], &[Seg2::Line { a: v(tb), b: v(rb) }], Some(Vec2::new(0.0, 1.0)), &options)
+    let (left, right, up) = ([Seg2::Line { a: v(ta), b: v(ra) }], [Seg2::Line { a: v(tb), b: v(rb) }], Some(Vec2::new(0.0, 1.0)));
+    // (a depth from the bottom up, as in every gap open right through)
+    // (but one of a weld on both sides from its own face, flat across the slit at its depth, as between plates: W620)
+    let hung = depth.is_some() && s.far_welded;
+    let under = hung.then_some(Contour::Flat);
+    let low = |options: &FillOptions| lowest([&left, &right], up, options, 1e-6);
+    let sharp = low(&FillOptions { run_out: None, face, second_face: under, depth }).and_then(|low| low.told);
+    let filled_with = |face: Contour, second_face: Option<Contour>| {
+        let options = FillOptions { run_out: None, face, second_face, depth };
+        match low(&options) {
+            Some(low) => {
+                let [left, right] = low.walls();
+                fill_channel(left, right, up, &low.options)
+            }
+            None => fill_channel(&left, &right, up, &options),
+        }
     };
     let mut told = None;
     let mut laid_face = face;
@@ -1955,17 +2133,26 @@ fn whole_depth(depth: Option<f64>, thickness: f64) -> Option<WeldNotice> {
         .filter(|d| *d >= thickness - 1e-6)
         .map(|d| WeldNotice::Curved(format!("The depth asked, {d:.2} mm, is all of the {thickness:.2} mm thickness: the weld goes right through.")))
 }
+
 /// A fillet in the inside corner of the planes of the two flat faces picked in `line`, where
 /// neither face reaches the other (no joint is found between them), or over a groove between two
-/// parts ([`corner_fillet`]). `None` where the picks are not two flat faces making such a corner.
+/// parts ([`corner_fillet`]). `None` where the picks name no two flat faces making such a corner.
 fn planes_fillet(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<BuiltWeld> {
     let line = picked(s, "line", parts).ok()?;
-    let [a, b] = line[..] else { return None };
-    if a.edge || b.edge {
+    let (size, look) = (|k: &str| s.size.get(k).copied(), corner_look::Look { s, parts });
+    let faces = match line[..] {
+        [a, b] if !a.edge && !b.edge => [(a.part, a.index, a.at?), (b.part, b.index, b.at?)],
+        // an open corner of one folded part, by its inside edges or one wall (B31-6), or several of them
+        _ => return folded_fillet(s, parts, &line, false),
+    };
+    // a tab through its slot whose shoulders touch the plate: the gap builder's, with its ends, lengths
+    // and the leg that fits (B7-1). shortcut: both sides and all around stay here, as the gap builder
+    // takes the shoulders' side for the other one; upgrade when it reads the tab's
+    if faces[0].0 != faces[1].0 && !s.both_sides && !s.all_around && covered::across_a_slit(parts, faces) {
         return None;
     }
-    let size = |k: &str| s.size.get(k).copied();
-    corner_fillet(parts, [(a.part, a.index, a.at?), (b.part, b.index, b.at?)], &size, &corner_look::Look { s, parts }, true)
+    // (a folded part's two outside faces: the corner of the ends between them)
+    corner_fillet(parts, faces, &size, &look, true).or_else(|| folded_fillet(s, parts, &line, false))
 }
 
 /// The fillet `s` in the open corners of one folded part that the picks `line` name, on the side clicked;
@@ -2359,23 +2546,7 @@ fn relief_fill(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<BuiltWeld> {
     if side(&p).abs() <= TOUCH || p.edges.iter().chain(&q.edges).any(|&x| up * dot(vsub(x, c), m) < -TOUCH) {
         return None;
     }
-    // the corner: in front of both ends, on the bends' side of the axes' plane
-    let far = 2.0 * reach + 1.0;
-    let corner = vadd(vadd(c, vscale(p.normal, dot(vsub(p.point, c), p.normal))), vscale(q.normal, dot(vsub(q.point, c), q.normal)));
-    let frame = Plane { origin: Vec3::from(corner), x: Vec3::from(p.normal), y: Vec3::from(q.normal) };
-    let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(far, 0.0), Vec2::new(far, far), Vec2::new(0.0, far)]);
-    let (start, end) = if dot(cross(p.normal, q.normal), vscale(m, up)) > 0.0 { (0.0, far) } else { (-far, 0.0) };
-    let clip = extrude_planar_regions(&frame, &[Region2 { outer: square, holes: Vec::new() }], start, end).ok()?;
-    let cylinder =
-        |e: &BendEnd, r: f64| solidcraft_kernel::cylinder(Vec3::from(vsub(c, vscale(e.axis, 2.0 * far))), Vec3::from(e.axis), r, 4.0 * far).ok();
-    let meet = |x: &Body, y: &Body| solidcraft_kernel::boolean(x, y, BoolOp::Intersect).ok().flatten();
-    let outside = meet(&meet(&clip, &cylinder(&p, p.radii[1])?)?, &cylinder(&q, q.radii[1])?)?;
-    let fill = match meet(&cylinder(&p, p.radii[0])?, &cylinder(&q, q.radii[0])?) {
-        Some(inside) => solidcraft_kernel::boolean(&outside, &inside, BoolOp::Cut).ok().flatten()?,
-        None => outside,
-    };
-    let notices = if wants_passes(s) { vec![WeldNotice::PassesNotShown] } else { Vec::new() };
-    Some(BuiltWeld { bodies: vec![fill], notices })
+    Some(([p, q], c, vscale(m, up)))
 }
 
 /// An outside corner weld on a notched corner of one part (a folded box whose two walls stop
@@ -2527,12 +2698,27 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
             }
         }
     }
+    let no_seam = || {
+        Some(Err(WeldBuildRefusal::Picks(
+            "the picks lie in an inside corner of one part, not at a seam between two of its walls: pick the edges or faces where the walls end, or weld the corner with a fillet",
+        )))
+    };
+    // two flat faces that meet in an inside corner of one metal (a tray's floor and a wall standing on it):
+    // no seam, and nothing to weld between the part's halves either side of the clicks
+    let solid_corner = || {
+        let (n, m) = (normal(a.index)?, normal(b.index)?);
+        let d = vunit(cross(n, m))?;
+        let (pa, pb) = (points(a.index), points(b.index));
+        let rises = |ps: &[[f64; 3]], over: &[[f64; 3]], n: [f64; 3]| range(ps, n).1 > range(over, n).1 + TOUCH;
+        (rises(&pb, &pa, n) && rises(&pa, &pb, m) && seam::one_metal(&edges, [a.index, b.index], d, TOUCH)).then_some(())
+    };
+    if best.is_none() && !a.edge && !b.edge && solid_corner().is_some() {
+        return no_seam();
+    }
     let (_, [ha, ma, hb, mb], [t0, t1], [na, nb, d], [fa, fb]) = best?;
     let cutout = (ma - ha).max(mb - hb) > t1 - t0 && seam::one_metal(&edges, [fa, fb], d, t1 - t0);
     if cutout || !end(fa, na, nb, a.at) || !end(fb, nb, na, b.at) {
-        return Some(Err(WeldBuildRefusal::Picks(
-            "the picks lie in an inside corner of one part, not at a seam between two of its walls: pick the edges or faces where the walls end, or weld the corner with a fillet",
-        )));
+        return no_seam();
     }
     // every flat piece of each wall's end in its end plane, beside this notch: a relief of any
     // shape (round, square, slanted, torn, drawn in pieces) leaves the wall's end whatever
@@ -2587,6 +2773,8 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
     let joint = if edge { Joint::Edge } else { Joint::Butt };
     let band = s.tolerance(joint, Deviation::Gap, Sizes { t: sheet, reach: Some(sheet), ..Sizes::default() }, level(s));
     let mut notices = Vec::new();
+    // a cutout in the corner wider than a weld bridges is filled all the same, never refused (W112 Q4, AlexanderMech, 21 Dec)
+    let mut wide = false;
     if let Some(band) = band {
         if let Some(past) = band.refused_past
             && gap > past + GAP_SLACK
@@ -2606,7 +2794,7 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
                  carried on to the corner in weld, as thick as they are."
             )));
         }
-        if edge && gap > band.silent.max(crate::weld_tolerance::ACCURACY) {
+        if edge && !wide && gap > band.silent.max(crate::weld_tolerance::ACCURACY) {
             notices.push(WeldNotice::Edge(EdgeNotice::Gap { by: gap }));
         }
     }
@@ -2644,10 +2832,10 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
             .filter(|(fs, ps)| ps.len() > 1 && fs.iter().any(|f| sheet.contains(f)))
             .filter_map(|(_, ps)| {
                 let (a, b) = (ps.first()?, ps.last()?);
-                let chord = [b.x - a.x, b.y - a.y, b.z - a.z];
+                let chord = arr(*b - *a);
                 let u = vunit(chord)?;
                 let straight = ps.iter().all(|p| {
-                    let q = [p.x - a.x, p.y - a.y, p.z - a.z];
+                    let q = arr(*p - *a);
                     let off = vsub(q, vscale(u, dot(q, u)));
                     dot(off, off) < 1e-10
                 });
@@ -2659,7 +2847,8 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
     };
     // past the notch's far side, so a wall carried at a slant or a strip still reaches the other
     // wall's outer face; the fill is clipped to the walls themselves
-    let past = (ma - ha) + (mb - hb) + 1.0;
+    // (the outer faces of walls under 90 degrees to each other cross as much farther out)
+    let past = ((ma - ha) + (mb - hb) + 1.0) / (1.0 - dot(na, nb).max(0.0));
     // each piece of a wall's end carried across the notch, past the other wall's outer face
     let carried = |outline: &[[f64; 3]], w: [f64; 3], n: [f64; 3]| -> Option<Body> {
         let origin = *outline.first()?;
@@ -2681,8 +2870,11 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
     // where a wall's end stands, carried across the notch: each piece of it, and over the gap
     // between its inner edge and the other wall's end (`to` along `across`), that edge swept
     // across the gap in the end plane and carried the same way, so the gap's fill keeps the
-    // wall's rim and foot (a strip cut square to a slanted seam stood proud of a leaning rim: SM11)
-    let standing = |ends: &[(usize, Vec<[f64; 3]>)], n: [f64; 3], across: [f64; 3], inner: f64, to: f64| -> Option<Body> {
+    // wall's rim and foot (a strip cut square to a slanted seam stood proud of a leaning rim: SM11).
+    // Between walls under 90 degrees to each other the edge is swept on inwards as far as the end of the
+    // `other` wall leans there: a wedge stayed open beside that end (w566)
+    type Ends = [(usize, Vec<[f64; 3]>)];
+    let standing = |ends: &Ends, n: [f64; 3], across: [f64; 3], inner: f64, to: f64, other: &Ends| -> Option<Body> {
         let w = way(ends, n);
         // in the end plane, square to the seam, toward the other wall's end
         let v = vunit(vsub(vsub(across, vscale(n, dot(across, n))), vscale(d, dot(across, d)))).map(|v| vscale(v, -1.0));
@@ -2695,7 +2887,7 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
             let low = edge.iter().copied().min_by(|p, q| dot(*p, d).total_cmp(&dot(*q, d)));
             let high = edge.iter().copied().max_by(|p, q| dot(*p, d).total_cmp(&dot(*q, d)));
             let (Some(v), Some(p0), Some(p1)) = (v, low, high) else { continue };
-            if inner - to < 1e-6 || dot(v, across) > -1e-9 || dot(vsub(p1, p0), d) < 1e-6 {
+            if dot(v, across) > -1e-9 || dot(vsub(p1, p0), d) < 1e-6 {
                 continue;
             }
             let shift = vscale(v, (inner - to) / -dot(v, across));
@@ -2705,8 +2897,8 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
         }
         all
     };
-    let side_a = standing(&ends_a, na, nb, gap_b, hb)?;
-    let side_b = standing(&ends_b, nb, na, gap_a, ha)?;
+    let side_a = standing(&ends_a, na, nb, gap_b, hb, &ends_b)?;
+    let side_b = standing(&ends_b, nb, na, gap_a, ha, &ends_a)?;
     // the fill: where both walls' ends stand, in front of both walls' ends
     let both = solidcraft_kernel::boolean(&side_a, &side_b, BoolOp::Intersect).ok().flatten()?;
     let all_t: Vec<[f64; 3]> = ends_a.iter().chain(&ends_b).flat_map(|(_, ps)| ps.iter().copied()).collect();
@@ -2768,6 +2960,29 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
         let Ok(beyond) = extrude_planar_regions(&plane, &[Region2 { outer: square, holes: Vec::new() }], 0.0, out) else { return Some(fill) };
         solidcraft_kernel::boolean(&fill, &beyond, BoolOp::Cut).ok().flatten()
     };
+    // across a wide cutout the two walls alone, each as thick as it is, up to the other's outside: what lies between
+    // them inside the corner is open
+    let mut hollow = None;
+    if wide {
+        let op = |a: &Body, b: &Body, op: BoolOp| solidcraft_kernel::boolean(a, b, op).ok().flatten();
+        // the outside of a wall, the face beside its end that looks as the other wall's end does
+        let outside = |ends: &Ends, other: [f64; 3]| -> Option<([f64; 3], [f64; 3])> {
+            let at_end = |fs: &[u32]| ends.iter().any(|(f, _)| fs.contains(&(*f as u32)));
+            // (both ends may share the base's own edge at the cutout's corner: the other end is no outside)
+            let faces = edges.iter().filter(|(fs, _)| at_end(fs)).flat_map(|(fs, _)| fs.iter().copied());
+            let beside = faces.filter(|f| !end_faces.contains(f)).map(|f| f as usize);
+            let looks = beside.filter_map(|f| normal(f).map(|m| (f, m))).filter(|(_, m)| dot(*m, other) > 0.5);
+            let (f, m) = looks.max_by(|x, y| dot(x.1, other).total_cmp(&dot(y.1, other)))?;
+            Some((*points(f).first()?, m))
+        };
+        let mut room = prism([ha, ma, hb, mb], tlo, thi)?;
+        for (at, out) in [outside(&ends_a, nb)?, outside(&ends_b, na)?] {
+            room = cut_beyond(room, at, out)?;
+        }
+        let walls = op(&standing(&ends_a, na, nb, gap_b, gap_b, &[])?, &standing(&ends_b, nb, na, gap_a, gap_a, &[])?, BoolOp::Union)?;
+        fill = op(&room, &walls, BoolOp::Intersect)?;
+        hollow = Some(op(&room, &walls, BoolOp::Cut)?);
+    }
     for rim in rims {
         let (Some(m), Some(&origin)) = (normal(rim as usize), points(rim as usize).first()) else { continue };
         if far_rim(rim) {
@@ -2800,7 +3015,7 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
             .0;
         let (_, ps) = edges.iter().find(|(fs, ps)| fs.contains(&rim) && fs.contains(&inner) && ps.len() > 1)?;
         let (a, b) = (ps.first()?, ps.last()?);
-        Some(([a.x, a.y, a.z], vunit([b.x - a.x, b.y - a.y, b.z - a.z])?, rim))
+        Some((arr(*a), vunit(arr(*b - *a))?, rim))
     };
     for upper in [true, false] {
         if let (Some((pa, ea, rim_a)), Some((pb, eb, rim_b))) = (inner_edge(&ends_a, nb, upper), inner_edge(&ends_b, na, upper))
@@ -2827,12 +3042,28 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
         sheet,
         past,
     };
-    let fill = match corner.faced(s, fill, &cut_beyond, &mut notices) {
+    let across = wide.then(|| seam_face::across_wide(s, sheet, &mut notices));
+    let s = across.as_ref().unwrap_or(s);
+    let mut fill = match corner.faced(s, fill, &cut_beyond, &mut notices) {
         Ok(fill) => fill,
         Err(e) => return Some(Err(e)),
     };
+    if let Some(hollow) = hollow {
+        // (a raised face is drawn down to the line between both ends)
+        if s.blend_toes || s.face == "convex" {
+            fill = solidcraft_kernel::boolean(&fill, &hollow, BoolOp::Cut).ok().flatten()?;
+        }
+        // (the bends they stand on are the cutout's own fill)
+        for (foot, down) in corner_fill::wall_feet(body, [fa, fb]).into_iter().flatten() {
+            fill = cut_beyond(fill, foot, down)?;
+        }
+    }
     notices.push(WeldNotice::PathLength { length });
-    Some(seam_face::ended(s, parts, BuiltWeld { bodies: vec![fill], notices }, d, [na, nb]))
+    let built = seam_face::ended(s, parts, BuiltWeld { bodies: vec![fill], notices }, d, [na, nb]);
+    if wide {
+        return Some(built);
+    }
+    Some(built.and_then(|built| seam_face::in_passes(s, built, d, [na, nb])))
 }
 
 /// `spans` merged where they touch or overlap, in order.
@@ -3244,7 +3475,8 @@ pub fn build_record(record: &mut WeldRecord, parts: &[(&str, &Body)]) -> Result<
 ///   on the sketch and running up off it, hanging below it with `flip_up`, with its root bead
 ///   ([`float_fill`]);
 /// - an edge weld ([`edge_section`]): a cap `w` wide over plate edges whose tops are the sketch,
-///   melted [`EDGE_MELT`] into them, its convex face [`proposed_height`] high unless `h` is given;
+///   melted [`EDGE_MELT`] into them, its convex face [`proposed_height`] high unless `h` is given,
+///   its concave one as deep, but no deeper than [`FACE_HEIGHT`];
 /// - a tack weld ([`float_tacks`]): domes laid out as on parts (its length `l`, pitch `e` or
 ///   count `n`), standing on the sketch;
 /// - a surfacing weld ([`float_layer`], [`float_region`]): a layer `t` thick for each of its `n`
@@ -3561,6 +3793,7 @@ fn other_side_added(built: &mut BuiltWeld, far: Result<BuiltWeld>, cut: bool) {
         }
     };
     let Some(far) = not_twice(built, far) else { return };
+    let differ = smaller_side(&built.notices, &far.notices);
     let mut kept = Vec::new();
     for body in far.bodies {
         let mut left = Some(body);
@@ -3579,7 +3812,13 @@ fn other_side_added(built: &mut BuiltWeld, far: Result<BuiltWeld>, cut: bool) {
         kept.extend(left);
     }
     built.bodies.extend(kept);
-    built.notices.extend(far.notices);
+    // (the same face lowered on both sides is told once)
+    let told: Vec<String> = built.notices.iter().filter_map(WeldNotice::text).collect();
+    built.notices.extend(far.notices.into_iter().filter(|n| {
+        !matches!(n, WeldNotice::FaceHeightReduced { .. } | WeldNotice::FaceDepthReduced { .. } | WeldNotice::Curved(_))
+            || n.text().is_none_or(|text| !told.contains(&text))
+    }));
+    built.notices.extend(differ);
 }
 
 /// Why a far side found nothing of its own ([`not_twice`]).
@@ -3625,6 +3864,8 @@ struct Asked {
     standing: std::collections::HashMap<[(usize, usize); 2], [usize; 2]>,
     /// Beads built, each with a part nothing of it lies in ([`keep_clear`]).
     clear: Vec<(Body, Body)>,
+    /// The passes laid, each with the number of the bead it is of ([`bead_of`]).
+    passes: Vec<(usize, Body)>,
 }
 
 thread_local! {
@@ -3690,6 +3931,29 @@ fn known_clear(bead: &Body, part: &Body) -> bool {
     ASKED.with(|asked| asked.borrow().last().is_some_and(|a| a.clear.iter().any(|(b, p)| b.same_shape(bead) && p.same_shape(part))))
 }
 
+/// Keeps that `passes` are the passes of one bead, while the outermost [`Asked`] is open, whatever parts that
+/// is for ([`crossings_joined`]).
+fn keep_passes(passes: &[Body]) {
+    ASKED.with(|open| {
+        if let Some(a) = open.borrow_mut().first_mut() {
+            let bead = a.passes.len();
+            a.passes.extend(passes.iter().map(|pass| (bead, pass.clone())));
+        }
+    });
+}
+/// Keeps that `left`, what a cut left of `pass`, is of the bead `pass` is of ([`keep_passes`]).
+fn keep_of_bead(pass: &Body, left: &[Body]) {
+    let Some(bead) = bead_of(pass) else { return };
+    ASKED.with(|open| {
+        if let Some(a) = open.borrow_mut().first_mut() {
+            a.passes.extend(left.iter().filter(|one| !one.same_shape(pass)).map(|one| (bead, one.clone())));
+        }
+    });
+}
+/// The bead `pass` is a pass of, as it was laid ([`keep_passes`]); `None` for any other body.
+fn bead_of(pass: &Body) -> Option<usize> {
+    ASKED.with(|open| open.borrow().first()?.passes.iter().find(|(_, one)| one.same_shape(pass)).map(|(bead, _)| *bead))
+}
 /// The answer `make` works out, kept in the open [`Asked`] for `parts` (`get` reads it, `put`
 /// keeps it); worked out each time where none is open for them.
 fn kept<R: Clone>(parts: &[(&str, &Body)], get: impl FnOnce(&Asked) -> Option<R>, put: impl FnOnce(&mut Asked, R), make: impl FnOnce() -> R) -> R {
@@ -4047,6 +4311,7 @@ pub fn fillet_throat(s: &WeldSettings) -> Option<f64> {
         FilletSize::Legs(legs) => crate::weld_tolerance::throat_of_legs(legs),
     })
 }
+
 /// [`fillet_leg`] at the angle the joint's faces make: a throat's legs are longer in a wide corner and
 /// shorter in a narrow one (B41-8), the longest where the weld is on both sides of a leaning part (W479).
 fn fillet_leg_at(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<f64> {
@@ -4393,18 +4658,43 @@ fn contour(s: &WeldSettings) -> Contour {
 }
 
 /// A flare groove (T350, Q277): `flare_bevel` a round bar lying on a plate, `flare_v` two round
-/// bars side by side, one face pick on each in `groove`, on the side welded (Q275). Bars apart are
+/// bars side by side, one face pick on each in `groove`, on the side welded (Q275); a box section's
+/// rounded corner or a sheet's bend is such a bar, and a flat picked beside it stands for it (W420). Bars apart are
 /// filled to where they come nearest and closed flat across the gap, with a notice past the butt
 /// weld's gap band (Q276). An added fillet and a backing strip are refused: not built for flare
-/// grooves yet.
+/// grooves yet. One pick names the other part too: the nearest one a flare lies against (B21-8).
 fn flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let groove = picked(s, "groove", parts)?;
-    let [p, q] = groove[..] else {
-        return Err(WeldBuildRefusal::Picks("a flare groove needs one face pick on each part in `groove`"));
+    let p = match groove[..] {
+        [p, q] if p.part != q.part => return flare_between(s, parts, [p, q]),
+        [p] => p,
+        _ => return Err(WeldBuildRefusal::Picks("a flare groove needs one pick on each part in `groove`")),
     };
-    if p.edge || q.edge || p.part == q.part {
-        return Err(WeldBuildRefusal::Picks("a flare groove needs one face pick on each part in `groove`"));
+    let mut refused = None;
+    for q in parts_beside(&p, at(&p)?, parts) {
+        match flare_between(s, parts, [p, q]) {
+            // (a face that does not fit tells the joint is this one: [`flare_to_fit`] lowers it)
+            Err(why) if refused.is_none() || fill_refusal(&why).is_some() => refused = Some(why),
+            Err(_) => {}
+            built => return built,
+        }
     }
+    Err(refused.unwrap_or(WeldBuildRefusal::Picks("no part lies beside the one picked: click a face of the other part too")))
+}
+
+/// The parts beside the one picked at `p`, nearest the point `from` first, each as a pick at its point
+/// nearest `from`.
+fn parts_beside(p: &Picked, from: [f64; 3], parts: &[(&str, &Body)]) -> Vec<Picked> {
+    let beside = (0..parts.len()).filter(|&o| o != p.part && !boxes_beyond(parts[p.part].1, parts[o].1, NEIGHBOUR_REACH));
+    let mut near: Vec<(f64, Picked)> = beside
+        .filter_map(|part| nearest_point(parts[part].1, from).map(|(d, on)| (d, Picked { part, index: 0, at: Some(on), edge: false })))
+        .collect();
+    near.sort_by(|x, y| x.0.total_cmp(&y.0));
+    near.into_iter().map(|(_, q)| q).collect()
+}
+
+/// [`flare`] between the two parts picked at `p` and `q`.
+fn flare_between(s: &WeldSettings, parts: &[(&str, &Body)], [p, q]: [Picked; 2]) -> Result<BuiltWeld> {
     if s.add_fillet {
         return Err(WeldBuildRefusal::NotBuiltYet("a flare groove's added fillet"));
     }
@@ -4412,17 +4702,21 @@ fn flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         return Err(WeldBuildRefusal::NotBuiltYet("a flare groove on a backing strip"));
     }
     let depth = if s.penetration == "partial" { Some(size(s, "s")?) } else { None };
-    let options = FillOptions { run_out: None, face: contour(s), second_face: None, depth };
+    // (blended toes run out along the round and the plate, at any angle to the face, as a fillet's do)
+    let face = if s.blend_toes { Contour::Convex { height: s.size.get("h").copied().unwrap_or(FACE_HEIGHT) } } else { contour(s) };
+    let run_out = s.blend_toes.then(|| s.overlap.unwrap_or(BLEND_OVERLAP));
+    let options = FillOptions { run_out, face, second_face: None, depth };
     let (bp, bq) = (parts[p.part].1, parts[q.part].1);
     // the builders' own gap, not one measured at edge points (a rod lying past its plate's end)
     let too_far = |gap: f64, what: &'static str| match crate::weld_joints::max_gap(s, None) {
         Some(limit) if gap > limit.mm + GAP_SLACK => Some(WeldBuildRefusal::TooFarApart { gap, max: limit.mm, what, standard: limit.source }),
         _ => None,
     };
-    // one channel's bead and its gap notice; `other`: the channel away from the picks
-    let side = |other: bool| -> Result<(Body, Vec<WeldNotice>)> {
+    // one channel's bead, in its passes where they are shown (B21-10), and its gap notice; `other`: the
+    // channel away from the picks
+    let side = |other: bool| -> Result<(Vec<Body>, Vec<WeldNotice>)> {
         let mut notices = Vec::new();
-        let body = if s.groove == "flare_v" {
+        let bead = if s.groove == "flare_v" {
             let v = rounds_side_by_side([bp, bq], [at(&p)?, at(&q)?], &options, other)?;
             if let Some(refused) = too_far(v.gap, "a flare-V groove weld") {
                 return Err(refused);
@@ -4439,29 +4733,49 @@ fn flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                 );
                 notices.push(WeldNotice::Groove(WeldNote { text, warning: false }));
             }
-            v.bead.body
+            v.bead
         } else {
-            // the round is either pick: the plate's face is not a bar's side
-            let bead = match rod_on_plate(bp, at(&p)?, bq, at(&q)?, &options, other) {
-                Err(FlareRefusal::NotRound) => rod_on_plate(bq, at(&q)?, bp, at(&p)?, &options, other)?,
-                got => got?,
-            };
+            // the round is either pick: the plate's face is not a bar's side, though the plate may be
+            // a box section with rounds of its own
+            let bead = round_and_flat([bp, bq], [at(&p)?, at(&q)?], &options, other)?;
             if let Some(refused) = too_far(bead.gap, "a flare-bevel groove weld") {
                 return Err(refused);
             }
-            bead.body
+            bead
         };
-        Ok((body, notices))
+        if let Some(end) = bead.open_end.filter(|end| end.bare > TOUCH) {
+            let text = format!(
+                "the bead lies under the straight part of the wall; {:.1} mm of its end, at its rounded corners, is not welded: it turns away from the round there",
+                end.bare
+            );
+            notices.push(WeldNotice::Groove(WeldNote { text, warning: false }));
+        }
+        let mut bead = bead;
+        let more = std::mem::take(&mut bead.more);
+        let mut bodies = Vec::new();
+        for bead in std::iter::once(bead).chain(more) {
+            let read = |frame: &Plane| Section::straight(&bead.body, frame);
+            let passes = if wants_passes(s) { passes_of(s, &bead.laid, &read, None, &mut notices)? } else { None };
+            bodies.extend(passes.unwrap_or_else(|| vec![bead.body]));
+        }
+        Ok((bodies, notices))
     };
-    let (body, notices) = side(false)?;
-    let mut built = BuiltWeld { bodies: vec![body], notices };
+    // all around a round: both its channels, which is all of it that has a groove
+    let both = s.both_sides || s.all_around;
+    let (bodies, notices) = side(s.side == "other" && !both)?;
+    let mut built = BuiltWeld { bodies, notices };
+    if s.all_around {
+        let text = "All around: a flare weld fills the channel on each side of the round. The ends have no channel and stay open: weld them with a fillet if they need one.";
+        built.notices.push(WeldNotice::Groove(WeldNote { text: text.to_owned(), warning: false }));
+    }
+    if matches!(s.root.as_str(), "melt_through" | "backing_run") {
+        let text = "A flare weld has no root side to melt through or to back: past its root lies the channel on the far side of the round. Choose Both to weld that one too.";
+        built.notices.push(WeldNotice::Groove(WeldNote { text: text.to_owned(), warning: false }));
+    }
     // both sides (a double flare-V or flare-bevel): the channel across too, cut back where the
     // two meet under a gap; its gap notice is this side's again
-    if s.both_sides {
-        other_side_added(&mut built, side(true).map(|(body, _)| BuiltWeld { bodies: vec![body], notices: Vec::new() }), true);
-    }
-    if wants_passes(s) {
-        built.notices.push(WeldNotice::PassesNotShown);
+    if both {
+        other_side_added(&mut built, side(true).map(|(bodies, _)| BuiltWeld { bodies, notices: Vec::new() }), true);
     }
     Ok(built)
 }
@@ -4602,10 +4916,10 @@ fn fillet_of_sides(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, clos
                     match far {
                         Ok((far, _)) => {
                             if let Some(far) = not_twice(&mut built, far) {
-                                let sizes = side_sizes(&built.notices, &far.notices);
+                                let differ = smaller_side(&built.notices, &far.notices);
                                 built.bodies.extend(far.bodies);
                                 built.notices.extend(far.notices);
-                                built.notices.extend(sizes);
+                                built.notices.extend(differ);
                             }
                         }
                         Err(why) => built.notices.push(WeldNotice::OtherSideNotBuilt { why: in_plain_words(&why) }),
@@ -4819,6 +5133,11 @@ fn fillet_of_sides(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, clos
         });
     }
     Ok((built, start))
+}
+
+fn far_fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, shift: f64, second: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    meant::behind_notch(s, parts, |run| fillet_side(run, parts, level, false, None, shift, second))
+        .unwrap_or_else(|| fillet_side(s, parts, level, true, None, shift, second))
 }
 
 /// The settings of a fillet picked beside a bend that lies along another part (on the wall above it: a
@@ -5302,15 +5621,26 @@ pub fn fillet_picks_closed(settings: &WeldSettings, parts: &[(&str, &Body)]) -> 
 /// Whether `edges` of `body`, each once, close a loop by themselves: every end of each meets an end
 /// of another, or its own other end.
 fn edges_close(body: &Body, edges: impl IntoIterator<Item = usize>) -> bool {
+    edges_close_over(body, edges, TOUCH)
+}
+
+/// [`edges_close`] over openings up to `over` wide between ends on one circle: not from a tube's outer rim to its inner one.
+fn edges_close_over(body: &Body, edges: impl IntoIterator<Item = usize>, over: f64) -> bool {
     let mut ends = Vec::new();
     for edge in edges {
         let Some(curve) = body.edge_curve(edge) else { return false };
+        let circle = (over > TOUCH).then(|| solidcraft_kernel::edge_circle(body, edge)).flatten().map(|c| (arr(c.center), c.radius));
         for t in curve.interval() {
             let Some(p) = curve.point(t) else { return false };
-            ends.push([p.x, p.y, p.z]);
+            ends.push(([p.x, p.y, p.z], circle));
         }
     }
-    ends.iter().all(|&p| ends.iter().filter(|&&q| run_length([p, q]) <= TOUCH).count() > 1)
+    let on_one = |(a, r): ([f64; 3], f64), (b, s): ([f64; 3], f64)| run_length([a, b]) <= TOUCH && (r - s).abs() <= TOUCH;
+    let joins = |(p, c): ([f64; 3], Option<([f64; 3], f64)>), (q, d): ([f64; 3], Option<([f64; 3], f64)>)| {
+        let off = run_length([p, q]);
+        off <= TOUCH || (off <= over && c.zip(d).is_some_and(|(c, d)| on_one(c, d)))
+    };
+    ends.iter().all(|&p| ends.iter().filter(|&&q| joins(p, q)).count() > 1)
 }
 
 /// Whether All around gives a fillet of `s` nothing past the joint picked (W116), so the Weld panel
@@ -5321,14 +5651,23 @@ pub fn no_way_around(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     if s.weld_type != "fillet" || s.path.is_some() || curved::by_picks(s, parts) {
         return false;
     }
+    let s = &WeldSettings { all_around: false, ..s.clone() };
+    if let Some(sharp) = edge_break::sharp(s, parts, true) {
+        return no_way_around(&sharp.asked, &sharp.parts(parts));
+    }
+    if surfaces::no_ends(s, parts) {
+        return true;
+    }
     // (a folded part's open corner is one straight seam, though it has an inside and an outside)
     if picked(s, "line", parts).is_ok_and(|line| folded::names_corners(&line, parts)) {
         return true;
     }
-    let s = &WeldSettings { all_around: false, ..s.clone() };
     // (most joints have an other side: the foot is not walked for them)
     if no_other_side(s, parts).is_none() || fillet_runs_closed(s, parts) || fillet_picks_closed(s, parts) || around_picks(s, parts).is_some() {
         return false;
+    }
+    if no_other_side(s, parts).is_none() {
+        return ends_bare(s, parts);
     }
     let Ok(line) = picked(s, "line", parts) else { return false };
     let more = |pick: &FilletPick| foot_sides(pick, parts, TOUCH).is_some_and(|sides| sides.iter().flatten().count() > 1);
@@ -5344,6 +5683,12 @@ pub fn no_way_around(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
 /// slot (capped on top), for a weld all around the plates (every end is welded already), or
 /// where a plate has no flat far end.
 pub fn no_other_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'static str> {
+    if let Some(told) = surfaces::stands(s, parts) {
+        return told;
+    }
+    if let Some(told) = asked_whole(s, parts, no_other_side) {
+        return told;
+    }
     match s.weld_type.as_str() {
         "fillet" => {
             // (a ring lying on a flat face has an inside and an outside; a bar sawn off against a round one
@@ -5364,6 +5709,9 @@ pub fn no_other_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'stat
             if let Some(why) = through::no_other_side(s, parts) {
                 return why;
             }
+            if let Some(ends) = open_corner::by_outer_picks(s, parts) {
+                return no_other_side(&ends, parts);
+            }
             // (a tube standing off its plate has the inside it has when it touches, a plate loose on a bar
             // both its faces)
             let both = WeldSettings { both_sides: true, ..s.clone() };
@@ -5377,15 +5725,19 @@ pub fn no_other_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'stat
             }
             let (picks, _) = fillet_joints(&line, parts);
             if picks.is_empty() {
-                // (two walls of one part, their corner notched away: one bead in the corner of their
-                // planes, with nothing behind it)
+                // (two walls of one part, their corner notched away wider than that: one bead in the corner
+                // of their planes)
                 return planes_fillet(s, parts).map(|_| NO_FAR_CORNER);
             }
             let closed = picks.iter().all(|p| closed_joint(p, parts));
             let around = if s.all_around && !closed { around_picks(s, parts) } else { None };
             // (all around a web or a bar that gets a bead a side: both sides are welded already)
             if closed || s.all_around {
-                return (!has_inside(&around.unwrap_or(picks), parts)).then_some(NO_INSIDE);
+                // (round walls that make a box together: outside and inside that box, B32-U5)
+                // (an inside not built yet is still a side: it stays offered, and the bead tells it, W476)
+                let joints = around.unwrap_or(picks);
+                let sides = has_inside(&joints, parts) || hollow_foot(&joints, parts);
+                return (!sides).then_some(NO_INSIDE);
             }
             // (the kernel's own other side: the second corner at a T of sheets' edge)
             let part = named(&[&line]).first().map(|&i| parts[i].1);
@@ -5396,11 +5748,15 @@ pub fn no_other_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'stat
             let behind = |pick: &FilletPick| far_pick(pick, parts).is_some() || matches!(*pick, FilletPick::Edge(q) if second_corner(q));
             // (a joint between two faces without one is left out, [`with_far_corner`])
             let offered = picks.iter().any(behind) && picks.iter().all(|p| matches!(p, FilletPick::Faces(_)) || behind(p));
-            (!offered).then_some(NO_FAR_CORNER)
+            (!offered && open_corner::across_a_gap(s, parts).is_none()).then_some(NO_FAR_CORNER)
+        }
+        "butt" if crate::weld::FLARE_GROOVES.contains(&s.groove.as_str()) => {
+            let far = WeldSettings { side: "other".into(), both_sides: false, all_around: false, ..s.clone() };
+            matches!(flare(&far, parts), Err(WeldBuildRefusal::Flare(FlareRefusal::NoOther))).then_some(NO_FAR_ROUND)
         }
         "edge" => {
             let tops: Vec<Picked> = picked(s, "line", parts).ok()?.into_iter().chain(picked(s, "area", parts).ok()?).collect();
-            if slot_of(parts, &tops).is_some() {
+            if !slots::slots_of(parts, &tops, slot_of).0.is_empty() {
                 return Some(NO_SLOT_BACK);
             }
             let (pair, joints, _) = joints_between(s, parts, Some(JointKind::Flush), "").ok()?;
@@ -5431,7 +5787,8 @@ pub fn no_other_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'stat
 /// Both (that is a K, cut from both faces). One plate picked: the other is the part nearest the
 /// pick, as [`groove_shape_for`] finds it.
 pub fn t_cut_one_face(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
-    if s.weld_type != "butt" {
+    // (a round lying on a plate is no stem: a flare's far side is its other channel)
+    if s.weld_type != "butt" || crate::weld::FLARE_GROOVES.contains(&s.groove.as_str()) {
         return false;
     }
     let Ok(groove) = picked(s, "groove", parts) else { return false };
@@ -5514,6 +5871,8 @@ const NO_RING_BACK: &str = "No other side here: the seam runs all the way round,
 const NO_SLOT_BACK: &str = "No other side here: a tab in a slot is capped on top; weld its underside with a fillet.";
 /// Why an edge weld all around the plates has no other side ([`no_other_side`]).
 const NO_BACK_ALL_AROUND: &str = "No other side here: the weld runs all around the plates, so every end is welded already.";
+/// Why a flare weld has no other side beside a sheet's bend ([`no_other_side`]).
+const NO_FAR_ROUND: &str = "No other side here: the part has no round on the far side of the joint.";
 /// Why an edge weld has no other side where a plate has no flat far end ([`no_other_side`]).
 const NO_FAR_ENDS: &str = "No other side here: the plates have no flat ends behind the joint to weld.";
 /// Why an edge weld has no other side where one plate runs on past the other's far end ([`no_other_side`]).
@@ -6513,6 +6872,22 @@ fn stopped_fillet(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, 
     c.prisms(&c.region)
 }
 
+/// Whether the foot at each joint of the fillet `s` has a corner along two sides at most that do not meet (a
+/// web as long as its plate): what All around gives there Both gives already (B10-U5). Not a bent sheet lying
+/// on its bends, nor walls or steps that all around goes on along.
+fn ends_bare(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    let Ok(line) = picked(s, "line", parts) else { return false };
+    let joints = fillet_joints(&line, parts).0;
+    let two = |pick: &FilletPick| foot_sides(pick, parts, TOUCH).is_some_and(|sides| sides.iter().flatten().count() <= 2);
+    let round = WeldSettings { all_around: true, ..s.clone() };
+    !joints.is_empty()
+        && joints.iter().all(two)
+        && around_picks(s, parts).is_none()
+        && !heels::lies_on_one(&joints, parts)
+        && steps::around(&round, parts).is_none()
+        && !walls::goes_round(&round, parts)
+}
+
 /// A fillet's size: the one it is given by (`size_by_leg`: z, else a), the other one when only it
 /// is saved; unequal legs where both are given, or one and the other the equal-leg size (z, or a·√2).
 pub(crate) fn fillet_size(s: &WeldSettings) -> Result<FilletSize> {
@@ -6565,6 +6940,10 @@ fn fillet_faces(s: &WeldSettings) -> (FilletFace, Option<FilletFace>) {
     }
 }
 
+/// A fillet on a face that ends right beside the joint, where no size at all is laid (B41-7: size 0 was offered).
+const NO_LEDGE: WeldBuildRefusal =
+    WeldBuildRefusal::WrongJoint("a face of this joint ends right beside it, with no room for a fillet's leg: weld it as a butt or an edge weld");
+
 /// Told where the beads of runs that meet round an outside corner are laid apart (B42-3).
 const CORNER_OPEN: &str = "The beads meet at an outside corner that could not be filled: it stays open between them.";
 /// Told where a corner between two runs that do not line up is turned at the smaller one's size.
@@ -6598,8 +6977,14 @@ fn fillet_side(
     shift: f64,
     second: bool,
 ) -> Result<(BuiltWeld, Option<WeldPick>)> {
-    let (mut built, start) = fillet_side_built(s, parts, level, far, around, shift, second)?;
+    let mut no_room = 0;
+    let (mut built, start) = fillet_side_built(s, parts, level, far, around, shift, second, &mut no_room)?;
     sized::told(s, far, &mut built.notices);
+    // (told already where it was built by way of another such call)
+    let left_out = WeldNotice::JointsTooNarrow { count: no_room, fits: Some(0.0) };
+    if no_room > 0 && !built.notices.contains(&left_out) {
+        built.notices.push(left_out);
+    }
     Ok((built, start))
 }
 
@@ -6614,6 +6999,7 @@ fn fillet_side_built(
     around: Option<Vec<FilletPick>>,
     shift: f64,
     second: bool,
+    no_room: &mut usize,
 ) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let _span = solidcraft_profile::span("weld", "fillet_side");
     // intermittent lengths, from the end of the joint the saved start's face touches (T345)
@@ -6663,10 +7049,12 @@ fn fillet_side_built(
     // touches no other part named: two posts on a plate, an edge of each, name no plate
     if line.iter().all(|p| p.edge) {
         // (or buried in it: SY21, a plate made thicker under its web's foot edge)
-        let buried = |i: usize, q: [f64; 3]| {
-            !box_beyond(parts[i].1, q, 0.0) && matches!(parts[i].1.classify_point(q.into()), Ok(solidcraft_kernel::PointClass::Inside))
+        let buried = |i: usize, q: [f64; 3]| holds(parts[i].1, q);
+        // (a part under the one the edge is buried in is not touched: a web lying on another plate, W525)
+        let touches = |i: usize, q: [f64; 3]| {
+            let off = distance_within(parts[i].1, q, BELOW_REACH);
+            buried(i, q) || off <= TOUCH || (off <= BELOW_REACH && !(0..parts.len()).any(|k| buried(k, q)))
         };
-        let touches = |i: usize, q: [f64; 3]| distance_within(parts[i].1, q, BELOW_REACH) <= BELOW_REACH || buried(i, q);
         let alone: Vec<[f64; 3]> = line.iter().filter_map(|p| p.at.filter(|&q| !order.iter().any(|&i| i != p.part && touches(i, q)))).collect();
         let under: Vec<usize> = (0..parts.len()).filter(|i| !order.contains(i) && alone.iter().any(|&q| touches(*i, q))).collect();
         order.extend(under);
@@ -6695,6 +7083,8 @@ fn fillet_side_built(
             }
         }
     }
+    // (a joint along a rod or a bend with no room for a leg stops none of the others, W893)
+    let picks = if wrapped { picks } else { lying::with_room(s, parts, picks, far, no_room)? };
     let one_pick = picks.len() == 1;
     let size = fillet_size(s)?;
     let (face, second_face) = fillet_faces(s);
@@ -6756,6 +7146,8 @@ fn fillet_side_built(
     let (mut undone, mut quick_share, mut unread): (Vec<FilletPick>, f64, usize) = (Vec::new(), 1.0, skipped);
     // (every joint the prisms were tried on, for the roots under the ones kept to fall back on)
     let mut joints_asked: Vec<FilletPick> = Vec::new();
+    // (told where only some of the prisms had to be made smaller)
+    let mut on_some: Option<WeldNotice> = None;
     // the prisms of runs meeting at a corner, left to the general builder
     // (and how many picks made none)
     let (mut met, mut met_left): (Vec<Body>, usize) = (Vec::new(), 0);
@@ -6774,13 +7166,12 @@ fn fillet_side_built(
     // meet in it (B12-10, B42-10), so its own builder comes before them
     if !far
         && !wrapped
-        && ends == [End::Square; 2]
         && row.is_none()
         && second_face.is_none()
-        && run_out.is_none()
-        && !s.size.contains_key("s")
         && corners::under_leaning_walls(&picks, parts)
-        && let Some(mut built) = foot::along(s, parts, &picks, size, face, None, level)
+        && box_corner::vertices(&picks, parts).is_empty()
+        && let Some(mut built) =
+            foot::along(s, parts, &picks, size, face, run_out, level).or_else(|| foot::along_outside(s, parts, &picks, size, face, run_out, level))
     {
         if skipped > 0 {
             built.notices.push(WeldNotice::PicksSkipped { count: skipped });
@@ -6793,13 +7184,15 @@ fn fillet_side_built(
     let shaped_lying = shaped && (row.is_none() || (picks.len() == 1 && ends != [End::Square; 2])) && lying::all(&picks, parts, far);
     // (such joints picked beside others: these here, the rest by the general builder)
     let mut lying_told: Vec<WeldNotice> = Vec::new();
+    // (and the share of the size asked each of these has)
+    let mut lying_sizes: Vec<(FilletPick, f64)> = Vec::new();
     if shaped && !shaped_lying && row.is_none() && !far {
         let (own, others): (Vec<FilletPick>, Vec<FilletPick>) = picks.iter().copied().partition(|pick| lying::lies(pick, parts));
         if !own.is_empty()
-            && let Ok((built, _)) =
-                lying::laid(s, parts, &order, &own, &vec![size; own.len()], &vec![(face, second_face); own.len()], ends, None, start, second)
+            && let Some((built, sizes, rest)) = lying::laid_beside(s, parts, &order, &own, size, (face, second_face), ends, start, second)
         {
-            (quick_bodies, lying_told, picks) = (built.bodies, built.notices, others);
+            (quick_bodies, lying_told, lying_sizes, picks) = (built.bodies, built.notices, sizes, others);
+            picks.extend(rest);
         }
     }
     let quick_span = solidcraft_profile::span("weld", "fillet_side_quick");
@@ -6807,7 +7200,7 @@ fn fillet_side_built(
         // (two halves are laid on the flat face's section below)
         let faces = (face, second_face);
         let face = if second_face.is_some() { FilletFace::Flat } else { face };
-        let across = if far { picks.iter().map(|p| far_pick(p, parts)).collect::<Option<Vec<FilletPick>>>() } else { Some(picks.clone()) };
+        let across = if far { far_joints(&picks, parts) } else { Some(picks.clone()) };
         if let Some(mut quick_picks) = across {
             let scaled = |k: f64| match size {
                 FilletSize::Legs([z1, z2]) => FilletSize::Legs([z1 * k, z2 * k]),
@@ -6817,7 +7210,21 @@ fn fillet_side_built(
             // sheets): the joint made with the sheet's thickness as its size, and the user told
             // (one that runs onto a rounded edge follows it, told by its own notice where it is made smaller)
             let mut over_told: Vec<WeldNotice> = Vec::new();
+            // (the joints too narrow for the face asked, each with the one it is laid with)
+            let mut own_faces: Vec<(FilletPick, FilletFace)> = Vec::new();
+            // (the two halves each lying joint is laid with, W841)
+            let mut own_halves: Vec<(FilletPick, [FilletFace; 2])> = Vec::new();
             let quick = |pick: &FilletPick| -> Option<(Body, f64)> {
+                if let Some(second) = second_face {
+                    let (bead, k, halves, told) = lying::halves_fit(pick, parts, size, [faces.0, second])?;
+                    own_halves.push((*pick, halves));
+                    for notice in told {
+                        if !over_told.contains(&notice) {
+                            over_told.push(notice);
+                        }
+                    }
+                    return Some((bead, k));
+                }
                 if let Some(body) = quick_fillet(pick, parts, size, face, run_out) {
                     return Some((body, 1.0));
                 }
@@ -6841,8 +7248,17 @@ fn fillet_side_built(
                     over_told.extend(told);
                     return Some((body, k));
                 }
+                let own = if run_out.is_none() { face_fit::own(pick, parts, size, face) } else { None };
+                let face = own.as_ref().map_or(face, |(lower, _)| *lower);
                 let (fitted, k) = fitted::largest(pick, parts, size, face, run_out)?;
-                quick_fillet(pick, parts, fitted, face, run_out).map(|body| (body, k))
+                let body = quick_fillet(pick, parts, fitted, face, run_out)?;
+                if let Some((lower, told)) = own {
+                    own_faces.push((*pick, lower));
+                    if !over_told.contains(&told) {
+                        over_told.push(told);
+                    }
+                }
+                Some((body, k))
             };
             let mut made: Vec<Option<(Body, f64)>> = quick_picks.iter().map(quick).collect();
             let face_of = |pick: &FilletPick| own_faces.iter().find(|(own, _)| own == pick).map_or(face, |(_, lower)| *lower);
@@ -6861,7 +7277,7 @@ fn fillet_side_built(
             // general builder tells them
             let good = quick_picks.iter().zip(&made).filter_map(|(pick, made)| Some((pick, made.as_ref()?)));
             let told: Vec<Option<direct::Told>> =
-                good.enumerate().map(|(i, (pick, (bead, k)))| direct::told(s, parts, pick, bead, scaled(*k), face, level, i + 1)).collect();
+                good.enumerate().map(|(i, (pick, (bead, k)))| direct::told(s, parts, pick, bead, scaled(*k), face_of(pick), level, i + 1)).collect();
             // picks that name no joint at all, beside ones that built (a tube's outer edges picked
             // with its foot's): left out here, as the general builder leaves them out, one at a time and
             // reading every joint before them again each time (31 % of a frame's reopening, W202)
@@ -6908,6 +7324,7 @@ fn fillet_side_built(
             joints_asked.clone_from(&quick_picks);
             undone = quick_picks.iter().zip(&made).filter(|(_, made)| made.is_none()).map(|(pick, _)| *pick).collect();
             quick_share = made.iter().flatten().map(|(_, k)| *k).fold(1.0, f64::min);
+            on_some = sized::on_some(made.iter().flatten().map(|(_, k)| *k), fillet_leg(s).unwrap_or(0.0));
             // a concave face taking a joint's throat below its legs' (#24180 W21), told as the
             // general builder tells it (the faces' angle: 180° less the angle of their normals)
             let (family, own) = (Family::of_weld(&s.symbol_standard, s.quality.as_deref()), s.tolerances.get(Deviation::Concavity.key()).copied());
@@ -6919,7 +7336,8 @@ fn fillet_side_built(
                 .filter_map(|(i, (pick, made))| {
                     let (_, on) = joint_faces(pick, parts)?;
                     let angle = std::f64::consts::PI - dot(on[0].2, on[1].2).clamp(-1.0, 1.0).det_acos();
-                    crate::weld_fillet::concavity_told(family, level, own, scaled(made.as_ref()?.1), face, angle, i + 1).map(WeldNotice::Fillet)
+                    crate::weld_fillet::concavity_told(family, level, own, scaled(made.as_ref()?.1), face_of(pick), angle, i + 1)
+                        .map(WeldNotice::Fillet)
                 })
                 .collect();
             // a hole under a toe (#24180 W19 item 2), told as the general builder tells it
@@ -6954,6 +7372,50 @@ fn fillet_side_built(
                     .collect()
             };
             drop(concavity_span);
+            if let Some(boxed) = boxed {
+                let (mut bodies, mut notices) = (boxed.bodies, short);
+                notices.extend(holes(&made));
+                notices.extend(told_direct);
+                notices.extend(over_told);
+                if quick_share < 1.0 {
+                    notices.push(WeldNotice::SizeReduced { share: quick_share });
+                }
+                notices.extend(boxed.notices);
+                if let Some(&deep) = s.size.get("s") {
+                    // each bead's root at the size that bead was made (W865)
+                    let beads = quick_picks.iter().zip(&made).filter_map(|(pick, made)| Some((pick, made.as_ref()?.1)));
+                    let roots = beads.map(|(pick, k)| FusedRoot::of(pick, parts, scaled(k), face_of(pick), deep)).collect();
+                    let (fused, told) = with_roots(roots, parts, bodies, false);
+                    bodies = fused;
+                    notices.extend(told);
+                }
+                if skipped + undone.len() > 0 {
+                    notices.push(WeldNotice::PicksSkipped { count: skipped + undone.len() });
+                }
+                return Ok((BuiltWeld { bodies, notices }, None));
+            }
+            // blended toes on round a bend, which neither the prisms nor the general builder lay (W672)
+            if let Some(asked) = run_out
+                && made.iter().any(Option::is_none)
+                && let Some((mut bodies, length, toes)) = blended_run::laid(&quick_picks, parts, size, face, asked)
+            {
+                let mut notices = short;
+                notices.extend(holes(&made));
+                // (the toes as laid here, not as each prism alone would have them)
+                let of_toes = |n: &WeldNotice| n.text().is_some_and(|t| t.starts_with("Blended toes:"));
+                notices.extend(told_direct.into_iter().filter(|n| !matches!(n, WeldNotice::PathLength { .. }) && !of_toes(n)));
+                notices.extend(toes);
+                notices.push(WeldNotice::PathLength { length });
+                if let Some(&deep) = s.size.get("s") {
+                    let (fused, told) = with_fused_roots(&quick_picks, parts, bodies, size, face, deep, false);
+                    bodies = fused;
+                    notices.extend(told);
+                }
+                if skipped > 0 {
+                    notices.push(WeldNotice::PicksSkipped { count: skipped });
+                }
+                return Ok((BuiltWeld { bodies, notices }, None));
+            }
             // runs meeting at a corner (a cover's edges all round, SM47): the general builder,
             // which closes the corner the square-ended prisms leave open
             // (kept to fall back on where that builder refuses)
@@ -7018,8 +7480,8 @@ fn fillet_side_built(
                 if let Some(&deep) = s.size.get("s") {
                     // each bead again at the size it was made, its root fused past the corner
                     for ((pick, &k), bead) in done_picks.iter().zip(&shares).zip(&mut quick_bodies) {
-                        let fused = quick_fused(pick, parts, scaled(k), face, run_out, Some(deep))
-                            .or_else(|| over_round::quick_rooted(pick, parts, scaled(k), face, deep));
+                        let fused = quick_fused(pick, parts, scaled(k), face_of(pick), run_out, Some(deep))
+                            .or_else(|| over_round::quick_rooted(pick, parts, scaled(k), face_of(pick), deep));
                         let why = match fused {
                             Some(Ok(fused)) => {
                                 *bead = fused;
@@ -7039,12 +7501,28 @@ fn fillet_side_built(
                     notices.retain(|n| !matches!(n, WeldNotice::SizeReduced { .. }));
                 }
                 notices.extend(over_told);
-                // runs along bends ending in reliefs: on round the corners (SM16)
-                // shortcut: not with a size cut to a sheet, until a bend in such a weld asks for it
+                if notices.iter().any(|n| matches!(n, WeldNotice::SizeReduced { .. })) {
+                    notices.extend(on_some.clone());
+                    if on_some.is_some() {
+                        let runs = done_picks.iter().zip(&shares).filter_map(|(pick, &share)| heels::run_of(pick, share, parts)).collect();
+                        notices.push(WeldNotice::RunSizes { runs });
+                    }
+                }
+                // runs along bends ending in reliefs: on round the corners (SM16), each at the size it is laid
+                // (sizes a hair apart are one)
+                let own = |k: f64| scaled(if on_some.is_some() { k } else { share });
                 let mut chosen = None;
                 if shaped_lying {
-                    let sizes: Vec<FilletSize> = shares.iter().map(|&k| scaled(k)).collect();
-                    let halves = vec![faces; done_picks.len()];
+                    let sizes: Vec<FilletSize> = shares.iter().map(|&k| own(k)).collect();
+                    // (of one size: the halves of the joint that size is of)
+                    let least = done_picks.iter().zip(&shares).min_by(|a, b| a.1.total_cmp(b.1)).map(|(pick, _)| pick);
+                    let halves: Vec<(FilletFace, Option<FilletFace>)> = done_picks
+                        .iter()
+                        .map(|pick| {
+                            let of = least.filter(|_| on_some.is_none()).unwrap_or(pick);
+                            own_halves.iter().find(|(own, _)| own == of).map_or(faces, |(_, [one, other])| (*one, Some(*other)))
+                        })
+                        .collect();
                     let (built, start) = lying::laid(s, parts, &order, &done_picks, &sizes, &halves, ends, row.as_ref(), start, second)?;
                     quick_bodies = built.bodies;
                     notices.retain(|n| !built.notices.contains(n));
@@ -7105,7 +7583,13 @@ fn fillet_side_built(
         return Ok((built, None));
     }
     let attempt_faces = |picks: &[FilletPick], size: FilletSize, other_side: bool, face: FilletFace, second: Option<FilletFace>| {
-        fillet_weld(&FilletWeld {
+        let past: Vec<_> = if wrapped { Vec::new() } else { picks.iter().filter_map(|p| past_low_end(p, parts, size, face)).collect() };
+        if let ([pick], [(_, why)]) = (picks, &past[..])
+            && undone.contains(pick)
+        {
+            return Err(why.clone());
+        }
+        let built = fillet_weld(&FilletWeld {
             part: parts[order[0]].1,
             others: order[1..].iter().map(|&i| parts[i].1).collect(),
             picks: picks.to_vec(),
@@ -7116,7 +7600,7 @@ fn fillet_side_built(
             row: row.clone(),
             start,
             start_at,
-            way: None,
+            way: s.near_ways.clone(),
             ends,
             // mitred round outside corners only when asked (pg2: wrapped by default, as rounded is
             // on a fillet, whose root runs on the corner), single corners as clicked (W2), the
@@ -7157,7 +7641,7 @@ fn fillet_side_built(
         return Err(WeldBuildRefusal::WrongJoint(NO_FAR_CORNER_PICK));
     }
     let mut other_side = far;
-    if far && let Some(mut across) = picks.iter().map(|p| far_pick(p, parts)).collect::<Option<Vec<FilletPick>>>() {
+    if far && let Some(mut across) = far_joints(&picks, parts) {
         // all around: the whole loop behind the wall, a box section's rounded inside corners too
         // (pg2: only the walls opposite the outside's sides were welded, the corners left open)
         if wrapped && let Some(inside) = across.first().and_then(|p| open_foot::round(p, parts, fillet_leg(s).unwrap_or(0.0))).map(|f| f.picks) {
@@ -7176,7 +7660,8 @@ fn fillet_side_built(
     // a gap that grows along the joint (a web touching its plate at one end only) is the gap builder's:
     // the general one reads no gap there, leaves shaped ends out and fails on unequal legs (B14-9)
     let widens = |pick: &FilletPick| matches!(order[..], [a, b] if matches!(growing_joint(pick, parts, [a, b]), Ok(Some(_))));
-    let mut built = if !wrapped && !other_side && picks.iter().all(widens) {
+    let growing = !wrapped && !other_side && picks.iter().all(widens);
+    let mut built = if growing {
         Err(R::FacesApart { joint: 1 })
     } else {
         let _span = solidcraft_profile::span("weld", "fillet_try_first");
@@ -7185,7 +7670,9 @@ fn fillet_side_built(
     let asked_joints = picks.clone();
     // a pick that names no corner is left out, as long as another one builds: the kernel says
     // which joint it is before it builds anything
-    while picks.len() > 1
+    // (not where all of them are the gap builder's: it takes them together)
+    while !growing
+        && picks.len() > 1
         && let Err(R::NoCorner { joint } | R::NoFace { joint } | R::FacesApart { joint }) = &built
     {
         let index = joint.saturating_sub(1);
@@ -7196,6 +7683,22 @@ fn fillet_side_built(
         skipped += 1;
         let _span = solidcraft_profile::span("weld", "fillet_try_skip");
         built = attempt_sharp(&picks, size, other_side);
+    }
+    // shaped ends the kernel refuses on faces that end with the bead (the ends of two plates at an open
+    // corner), where the joint takes the size: never a smaller bead, nor "too large" (B33-14)
+    if matches!(&built, Err(R::Kernel(_)))
+        && ends != [End::Square; 2]
+        && !wrapped
+        && !other_side
+        && run_out.is_none()
+        && second_face.is_none()
+        && let [pick] = picks[..]
+        && let Some((mut built, chosen)) = edge_corner::shaped(s, parts, &order, &pick, (size, face), level, row.as_ref(), start, second)
+    {
+        if skipped > 0 {
+            built.notices.push(WeldNotice::PicksSkipped { count: skipped });
+        }
+        return Ok((built, chosen));
     }
     // (the kernel's bead has no blended toes: only the gap builder below runs them out)
     if run_out.is_some() && !matches!(built, Err(R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) {
@@ -7315,7 +7818,9 @@ fn fillet_side_built(
     // straight joints whose leg runs off its face only at an end (a channel's flanges cut at a
     // slant, W133), refused or left out above: each made with that end stopped where the leg does,
     // at the size asked, with the prisms made of the others
-    if (built.is_err() || skipped > unread) && !undone.is_empty() {
+    // (blended toes along a wall that runs out to a point are the gap builder's: these have none)
+    let toes_lost = run_out.is_some() && undone.iter().any(|p| foot::runs_out(p, parts) && !foot::on_slanted_wall(p, parts));
+    if (built.is_err() || skipped > unread) && !undone.is_empty() && !toes_lost {
         let stopped = |p: &FilletPick| pointed_fillet(p, parts, size, face).or_else(|| cut_back_fillet(p, parts, size, face).map(|bead| (bead, 1.0)));
         let cut_back: Option<Vec<(Body, f64)>> = undone.iter().map(stopped).collect();
         if let Some(cut_back) = cut_back {
@@ -7342,8 +7847,11 @@ fn fillet_side_built(
     // a sheet's thickness tried as the size and not built: the size that fits, refused (FG11)
     let mut sheet_refused = None;
     // a size that does not fit the joint: the largest of a few smaller ones that does (weld
-    // playground; the joint's own refusals, which the gap builder below takes, are kept)
-    if matches!(&built, Err(e) if !matches!(e, R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) {
+    // playground; the joint's own refusals, which the gap builder below takes, are kept, and lengths that
+    // this builder does not lay on such a path are no matter of size: B44-11)
+    let of_joint =
+        |e: &R| matches!(e, R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. } | R::RowOnSeveralJoints { .. } | R::RowNotOnePath { .. });
+    if matches!(&built, Err(e) if !of_joint(e)) {
         let smaller = |k: f64| match size {
             FilletSize::Legs([z1, z2]) => FilletSize::Legs([z1 * k, z2 * k]),
             FilletSize::Throat(a) => FilletSize::Throat(a * k),
@@ -7411,27 +7919,47 @@ fn fillet_side_built(
         let mut notices = vec![WeldNotice::PicksSkipped { count }];
         if quick_share < 1.0 {
             notices.push(WeldNotice::SizeReduced { share: quick_share });
+            notices.extend(on_some);
         }
+        notices.extend(lying_told);
+        lying::sizes_told(&mut notices, &lying_sizes, parts, fillet_leg(s).unwrap_or(0.0));
         let bodies = if unrooted { rooted(&joints_asked, quick_bodies, &mut notices) } else { quick_bodies };
         return Ok((BuiltWeld { bodies, notices }, None));
     }
     // runs meeting at a corner the general builder refuses: their prisms, square-ended, as before
     // (made at a sheet's thickness: the user told, W134)
     if built.is_err() && !met.is_empty() && quick_share < 1.0 && !s.size.contains_key("s") {
-        let mut notices = vec![WeldNotice::SizeReduced { share: quick_share }];
-        if skipped + met_left > 0 {
-            notices.push(WeldNotice::PicksSkipped { count: skipped + met_left });
+        let mut notices = vec![WeldNotice::SizeReduced { share: quick_share }, WeldNotice::Curved(CORNER_OPEN.to_owned())];
+        notices.extend(on_some);
+        if unread + met_left > 0 {
+            notices.push(WeldNotice::PicksSkipped { count: unread + met_left });
         }
         return Ok((BuiltWeld { bodies: met, notices }, None));
     }
     if built.is_err() && !met.is_empty() {
-        let mut notices = if skipped + met_left > 0 { vec![WeldNotice::PicksSkipped { count: skipped + met_left }] } else { Vec::new() };
+        // (`unread`: a joint that builder had left out before it gave up has its prism here)
+        let mut notices = if unread + met_left > 0 { vec![WeldNotice::PicksSkipped { count: unread + met_left }] } else { Vec::new() };
         let bodies = rooted(&joints_asked, met, &mut notices);
+        notices.push(WeldNotice::Curved(CORNER_OPEN.to_owned()));
         return Ok((BuiltWeld { bodies, notices }, None));
     }
     if built.is_err()
         && let Some(refused) = sheet_refused
     {
+        let WeldBuildRefusal::TooLarge { asked, fits, .. } = refused else { return Err(refused) };
+        if fits <= 0.0 {
+            return Err(NO_LEDGE);
+        }
+        // (one joint on a ledge where [`leg_room`] reads no room for a leg, so that its face was not lowered with
+        // the size: built at the size that fits it, which lowers it, B41-7)
+        if one_pick && !wrapped && fits <= MARK_HEIGHT && asked > MARK_HEIGHT {
+            let share = fits / asked;
+            let small = fillet_side_built(&with_size_share(s, share), parts, level, far, None, shift, second, &mut 0);
+            return small.map_err(|_| NO_LEDGE).map(|(mut built, start)| {
+                built.notices.push(WeldNotice::SizeReduced { share });
+                (built, start)
+            });
+        }
         return Err(refused);
     }
     // edges picked along several joints across a gap (a slot's top edges round the tab, W92): built
@@ -7458,7 +7986,10 @@ fn fillet_side_built(
         return Err(WeldBuildRefusal::WrongJoint(NO_FAR_CORNER_PICK));
     }
     match built {
-        Ok(f) => {
+        Ok(mut f) => {
+            if wrapped {
+                crate::weld_fillet::short_throat_told_once(&mut f.notices);
+            }
             // a solid's edge has one corner: asked for its other side, it has none to give
             if far && f.notices.iter().any(|n| matches!(n, crate::weld_fillet::FilletNotice::OtherSideIsAnotherEdge { .. })) {
                 return Err(WeldBuildRefusal::Picks("this joint has no other side: nothing stands behind the part picked"));
@@ -7481,7 +8012,9 @@ fn fillet_side_built(
             notices.extend(lowered);
             notices.extend(halves_lowered.take());
             notices.extend(capped);
-            notices.extend(f.length.map(|length| WeldNotice::PathLength { length }));
+            if let Some(length) = f.length {
+                notices.push(WeldNotice::PathLength { length });
+            }
             let corners = |mitred: bool| if mitred { "mitred" } else { "wrapped" };
             notices.extend(f.corners.iter().map(|c| WeldNotice::Corner {
                 at: c.at,
@@ -7536,6 +8069,11 @@ fn fillet_side_built(
             if quick_left.is_none() {
                 bodies.extend(quick_bodies);
                 notices.extend(lying_told);
+                if !lying_sizes.is_empty() {
+                    let rest = shrunk.filter(|_| shrunk_told).unwrap_or(1.0);
+                    lying_sizes.extend(picks.iter().map(|pick| (*pick, rest)));
+                    lying::sizes_told(&mut notices, &lying_sizes, parts, fillet_leg(s).unwrap_or(0.0));
+                }
             }
             Ok((BuiltWeld { bodies, notices }, f.start.and_then(|st| start_pick(parts, &order, st))))
         }
@@ -7547,7 +8085,7 @@ fn fillet_side_built(
         // comes out of the other part
         Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 && !one_pick => {
             let pair = [parts[order[0]].1, parts[order[1]].1];
-            let joints = find_joints(pair, DEFAULT_REACH_MM)?;
+            let joints = find_sunk_joints(pair, DEFAULT_REACH_MM, sunk_depth(&asked, parts) + TOUCH)?;
             let named_by = |group: &[Picked]| {
                 nearest(&joints, Some(JointKind::InsideCorner), group, order[0]).filter(|j| names_joint(j, group, order[0])).cloned()
             };
@@ -7574,20 +8112,30 @@ fn fillet_side_built(
             if by_picks.is_empty() {
                 return Err(e.into());
             }
-            if row.is_some() {
-                return Err(WeldBuildRefusal::NotBuiltYet("intermittent lengths on a fillet across a gap between two parts"));
-            }
             // (each joint picked on all its stretches, where an opening cuts it, B14-4)
-            let mut chosen: Vec<FoundJoint> = Vec::new();
+            let mut by_joint: Vec<Vec<FoundJoint>> = Vec::new();
             let mut stops = Vec::new();
             for (k, joint) in by_picks.iter().enumerate() {
                 let stretches = openings::mates(&joints, joint);
-                if stretches.iter().any(|one| chosen.contains(one)) {
+                if by_joint.iter().flatten().any(|one| stretches.contains(one)) {
                     continue;
                 }
                 stops.extend(openings::stop(k + 1, &openings::runs(&stretches)).map(WeldNotice::Fillet));
-                chosen.extend(stretches);
+                by_joint.push(stretches);
             }
+            // (one foot edge, or its wall, over a face in pieces is one joint, as over a face with an opening in it: W569)
+            if let Some(one) = by_joint.first().and_then(|own| own.first()).cloned()
+                && (line.len() == 1 || line.iter().all(|p| !p.edge))
+                && by_joint.len() > 1
+            {
+                let all = by_joint.concat();
+                let own = openings::in_line(&all, &one);
+                if own.len() == all.len() {
+                    stops = openings::stop(1, &openings::runs(&own)).map(WeldNotice::Fillet).into_iter().collect();
+                    by_joint = vec![own];
+                }
+            }
+            let chosen = by_joint.concat();
             let Some(legs) = chosen
                 .iter()
                 .map(|j| apart_legs(pair, j, size, (face, second_face)))
@@ -7596,24 +8144,47 @@ fn fillet_side_built(
             else {
                 return Err(e.into());
             };
-            let mut legs = legs_by_part(size, legs, asked.first(), &order, parts);
+            // (in the order of each joint's picks, for its root: W865)
+            let used = if matches!(size, FilletSize::Throat(_)) { FilletSize::Legs([legs; 2]) } else { size };
+            let legs = legs_by_part(size, legs, asked.first(), &order, parts);
             let halves = second_face.map(|second| (first_part(asked.first(), &order, parts), [face, second]));
             let own = if halves.is_some() { Contour::Flat } else { contour(s) };
             let options = FillOptions { run_out, face: own, second_face: None, depth: None };
-            let mut notices = stops;
-            let mut made = fillet_weld_between_joints_shaped(pair, &chosen, legs, &options, halves, s, level, ends);
-            // a leg past the edge of its face (a sunk plate shows less of its side): built with the
-            // legs that end on it, the user told, as along one joint ([`fillet_apart`])
-            if let Err(crate::weld_fillet_apart::FilletRefusal::LegPastFace { part, fits: Some(fits), .. }) = made
-                && let Some(on) = chosen.first().and_then(|j| j.faces.get(part)).map(|face| face.part)
-            {
-                let asked = legs[on];
-                legs = if legs[0] == legs[1] { [fits; 2] } else { std::array::from_fn(|k| if k == on { fits } else { legs[k] }) };
-                if let Ok(f) = fillet_weld_between_joints_shaped(pair, &chosen, legs, &options, halves, s, level, ends) {
-                    let name = order.get(on).map(|&i| parts[i].0.to_owned()).unwrap_or_default();
-                    notices.push(WeldNotice::LegCapped { part: name, rising: part == 1, asked, legs: fits });
-                    made = Ok(f);
+            // one bead along `joints`, and what is told of it, once
+            let bead = |joints: &[FoundJoint], ends: [End; 2], notices: &mut Vec<WeldNotice>| -> Result<Body> {
+                let build = |legs: [f64; 2]| fillet_weld_between_joints_shaped(pair, joints, legs, &options, halves, s, level, ends);
+                let mut told = Vec::new();
+                let mut made = build(legs);
+                // a leg past the edge of its face (a sunk plate shows less of its side): built with the
+                // legs that end on it, the user told, as along one joint ([`fillet_apart`])
+                if let Err(crate::weld_fillet_apart::FilletRefusal::LegPastFace { part, fits: Some(fits), .. }) = made
+                    && let Some(on) = joints.first().and_then(|j| j.faces.get(part)).map(|face| face.part)
+                {
+                    let fitted = if legs[0] == legs[1] { [fits; 2] } else { std::array::from_fn(|k| if k == on { fits } else { legs[k] }) };
+                    if let Ok(f) = build(fitted) {
+                        let name = order.get(on).map(|&i| parts[i].0.to_owned()).unwrap_or_default();
+                        told.push(WeldNotice::LegCapped { part: name, rising: part == 1, asked: legs[on], legs: fits });
+                        made = Ok(f);
+                    }
                 }
+                let f = made?;
+                told.extend(f.notices.into_iter().map(WeldNotice::FilletApart));
+                told.retain(|n| !notices.contains(n));
+                notices.extend(told);
+                for (at, mut crown) in f.crown {
+                    // (the joint this is a stretch of, or a length, as the notices count them)
+                    let same = |one: &FoundJoint| joints.get(at).is_some_and(|j| (one.faces, one.edge) == (j.faces, j.edge));
+                    let own: Vec<usize> = by_joint.iter().position(|joint| joint.iter().any(same)).into_iter().collect();
+                    corners::number(&mut crown, &own);
+                    fillet_told(notices, [crown]);
+                }
+                Ok(f.body)
+            };
+            // From/To and lengths: each a bead of its own stretches of the joints (W511)
+            let mut roots: Vec<Vec<[[f64; 3]; 2]>> = Vec::new();
+            for own in &by_joint {
+                let lines = own.iter().map(|joint| crate::weld_fillet_apart::root_of(pair, joint));
+                roots.push(lines.collect::<std::result::Result<_, _>>()?);
             }
             let along = lengths::on_joints(s, parts, &order, &by_joint, &roots, shift, second)?;
             let (mut bodies, mut notices) = (Vec::new(), Vec::new());
@@ -7631,11 +8202,17 @@ fn fillet_side_built(
             if missed > 0 {
                 notices.push(WeldNotice::PicksSkipped { count: missed });
             }
-            // shortcut: no fused roots on several joints across a gap; upgrade when one is asked for
-            if s.size.contains_key("s") {
-                notices.push(WeldNotice::PenetrationNotDrawn);
+            // a penetration is fused past each joint's corner and across its opening, as at one joint (W865)
+            if let Some(&deep) = s.size.get("s") {
+                // (a click that made no joint has no root to miss)
+                let made =
+                    |pick: &&FilletPick| joint_picks(pick, parts).is_some_and(|group| by_picks.iter().any(|j| names_joint(j, &group, order[0])));
+                let roots = asked.iter().filter(made).map(|pick| FusedRoot::of(pick, parts, used, face, deep)).collect();
+                let (fused, told) = with_roots(roots, parts, bodies, ends != [End::Square; 2]);
+                bodies = fused;
+                notices.extend(told);
             }
-            Ok((BuiltWeld { bodies: vec![f.body], notices }, None))
+            Ok((BuiltWeld { bodies, notices }, along.start))
         }
         // two parts apart, one joint picked: the fillet across the gap between them (flat faces
         // only for now); the gap builder takes one joint, so more picks keep the refusal
@@ -7650,7 +8227,7 @@ fn fillet_side_built(
                 .filter(|&q| matches!(pair[1].classify_point(q.into()), Ok(solidcraft_kernel::PointClass::Inside)))
                 .map(|q| distance(pair[1], q))
                 .fold(0.0, f64::max);
-            let joints = find_joints(pair, DEFAULT_REACH_MM.max(depth + 1.0))?;
+            let joints = find_sunk_joints(pair, DEFAULT_REACH_MM.max(depth + 1.0), sunk_depth(&asked, parts) + TOUCH)?;
             // the picks name the arrow side: the other side is looked for by the two faces of the
             // corner behind the standing part, read above (B14-2: the arrow side's bead was laid again)
             let clicked = line.clone();
@@ -7671,6 +8248,8 @@ fn fillet_side_built(
             let along_edges =
                 |j: &FoundJoint| line.iter().filter(|p| p.edge).filter_map(|p| p.at).all(|q| to_segment(q, j.path) <= DEFAULT_REACH_MM + TOUCH);
             let corner = nearest(&joints, Some(JointKind::InsideCorner), &line, order[0]).filter(on_picked).filter(|j| along_edges(j));
+            // (of two corners along one edge the one its pick names: B33-11)
+            let corner = edge_corner::named(&joints, corner, &line, picks.first(), &order, parts).or(corner);
             // picked where the parts are level with each other (a tube frame's flush sides): no
             // corner for a fillet to lie in, and the user is told which weld goes there
             let point = line.iter().find_map(|p| p.at);
@@ -7709,9 +8288,7 @@ fn fillet_side_built(
                     return Err(refused);
                 }
                 if pair.iter().any(|b| b.is_surface()) {
-                    return Err(WeldBuildRefusal::NotBuiltYet(
-                        "a fillet between surface bodies where one stands on the other's face away from its edges: thicken them into solids to weld them",
-                    ));
+                    return Err(WeldBuildRefusal::Picks("no edge of one surface body lies on the other part here: pick the edge that stands on it"));
                 }
                 if apart(pair[0], pair[1]) > GAP_SLACK {
                     if let Some(built) = curved_gap_side(s, parts, [order[0], order[1]], [&clicked, &line], &joints, far) {
@@ -7766,14 +8343,28 @@ fn fillet_side_built(
                 .map(|i| points.iter().map(|&q| distance_within(parts[i].1, q, NEIGHBOUR_REACH)).fold(f64::INFINITY, f64::min))
                 .fold(f64::INFINITY, f64::min);
             match crate::weld_joints::max_gap(s, None) {
-                Some(limit) if gap.is_finite() && gap > limit.mm + GAP_SLACK => {
-                    Err(WeldBuildRefusal::TooFarApart { gap, max: limit.mm, what: "a fillet weld", standard: limit.source })
-                }
+                Some(limit) if gap.is_finite() && gap > limit.mm + GAP_SLACK => Err(edge_alone(&points, order[0], gap, limit, parts)),
                 _ => Err(e.into()),
             }
         }
         Err(e) => Err(leg_that_fits(&e).map_or_else(|| e.into(), |fits| WeldBuildRefusal::LegTooLarge { fits })),
     }
+}
+
+/// Why a fillet picked by edges of part `own` that lie beside no other part is refused; `near`: how far the
+/// clicks are from the nearest one. The gap is the parts' own, not the click's: parts that touch elsewhere
+/// have none, the edge only runs away from the joint (B37-19: a web's upright edge, "18.0 mm apart").
+fn edge_alone(points: &[[f64; 3]], own: usize, near: f64, limit: crate::weld_joints::GapLimit, parts: &[(&str, &Body)]) -> WeldBuildRefusal {
+    let gap = (0..parts.len())
+        .filter(|&i| i != own && points.iter().any(|&q| !box_beyond(parts[i].1, q, NEIGHBOUR_REACH)))
+        .map(|i| apart(parts[own].1, parts[i].1).min(walked_apart([parts[own].1, parts[i].1], limit.mm)))
+        .fold(near, f64::min);
+    if gap > limit.mm + GAP_SLACK {
+        return WeldBuildRefusal::TooFarApart { gap, max: limit.mm, what: "a fillet weld", standard: limit.source };
+    }
+    WeldBuildRefusal::WrongJoint(
+        "no inside corner with another part runs along the edge picked, so a fillet has no place there: pick the edge where one part stands on the other, or one face of each part",
+    )
 }
 
 /// The most times a face of two halves is lowered to fit: each half once, and once more each where
@@ -8664,6 +9255,8 @@ fn fillet_joints_made(line: &[Picked], parts: &[(&str, &Body)]) -> (Vec<FilletPi
     let _span = solidcraft_profile::span("weld", "fillet_joints");
     let bent: Option<Vec<Picked>> = bends::feet(line, parts).map(|feet| feet.into_iter().map(|(_, p)| p).collect());
     let line = bent.as_deref().unwrap_or(line);
+    let beside = over_corner::read(line, parts);
+    let line = beside.as_deref().unwrap_or(line);
     let mut joints: Vec<FilletPick> = Vec::new();
     let mut seen: Vec<[(usize, usize); 2]> = Vec::new();
     let mut dropped = 0;
@@ -8709,6 +9302,8 @@ fn fillet_joints_made(line: &[Picked], parts: &[(&str, &Body)]) -> (Vec<FilletPi
     let faces: Vec<(&Picked, [f64; 3])> = line.iter().filter(|p| !p.edge).filter_map(|p| Some((p, p.at?))).collect();
     let mut used = vec![false; faces.len()];
     let split = pieces::split(&faces, parts);
+    // (two faces alone are one joint below, however they lie)
+    let several = faces.iter().map(|(p, _)| (p.part, p.index)).collect::<std::collections::BTreeSet<_>>().len() > 2;
     // whether two faces meet depends on the faces alone, not where on them they were picked: each
     // pair of faces asked once (a weld over 32 joints picks one plate face 32 times: item 20)
     let mut asked: std::collections::BTreeMap<[(usize, usize); 2], bool> = std::collections::BTreeMap::new();
@@ -8721,6 +9316,7 @@ fn fillet_joints_made(line: &[Picked], parts: &[(&str, &Body)]) -> (Vec<FilletPi
     // a round bar on two or more of the flat faces picked, a rod in a corner: a joint along each, and none
     // where those faces meet behind it, closed in by the bar (B19-8; TRIAGE 10, AlexanderMech, 22 Dec)
     let behind: Vec<Vec<usize>> = faces.iter().map(|&(p, at)| lies_on(p, at, &faces, parts)).collect();
+    let mut behind_gusset: Vec<[usize; 2]> = Vec::new();
     for (rod, on) in behind.iter().enumerate().filter(|(_, on)| on.len() > 1) {
         used[rod] = true;
         for &flat in on {
@@ -8738,10 +9334,13 @@ fn fillet_joints_made(line: &[Picked], parts: &[(&str, &Body)]) -> (Vec<FilletPi
         }
         let mut key = [(faces[i].0.part, faces[i].0.index), (faces[j].0.part, faces[j].0.index)];
         key.sort_unstable();
-        // (nor the floor and the wall behind a gusset picked with them)
-        let meets = |i: usize, j: usize| faces_meet(faces[i], faces[j], parts).is_some();
+        // (nor the floor and the wall behind a gusset picked with them, one it stands a gap off too, W551)
+        let meets = |i: usize, j: usize| {
+            faces_meet(faces[i], faces[j], parts).is_some() || !faces_across(faces[i].0, faces[i].1, &[faces[j]], parts).is_empty()
+        };
         if !asked.contains_key(&key) && one_by_one::past_a_gusset(&faces, [i, j], meets, parts) {
             asked.insert(key, false);
+            behind_gusset.push([i, j]);
         }
         let met = match asked.get(&key) {
             Some(&met) => met,
@@ -8793,7 +9392,7 @@ fn fillet_joints_made(line: &[Picked], parts: &[(&str, &Body)]) -> (Vec<FilletPi
         // two faces of two parts that meet at no edge: one joint all the same (parts standing
         // apart, a round bar lying on a plate), for the builders that take such a joint
         // (the side of the part the bar lies across: the face it lies on)
-        [(a, at_a), (b, at_b)] if a.part != b.part => {
+        [(a, at_a), (b, at_b)] if a.part != b.part && !lying => {
             let on = [on_round::lies_across((a, at_a), (b, at_b), parts), on_round::lies_across((b, at_b), (a, at_a), parts)];
             let pair = [on[0].unwrap_or(at_a), on[1].unwrap_or(at_b)];
             add(FilletPick::Faces(pair), on.iter().any(Option::is_some).then_some(pair));
@@ -8820,7 +9419,17 @@ fn fillet_joints_made(line: &[Picked], parts: &[(&str, &Body)]) -> (Vec<FilletPi
             }
         }
     }
+    // (a wall clicked over several feet, and the curved floor they stand a gap off: one joint, as one click and the floor is, W617)
+    if joints.is_empty()
+        && let Some(&(a, at_a)) = left.first()
+        && let Some(&(b, at_b)) = left.iter().find(|(b, _)| b.part != a.part)
+        && left.iter().all(|(p, _)| [a, b].iter().any(|face| (face.part, face.index) == (p.part, p.index)))
+    {
+        joints.push(FilletPick::Faces([at_a, at_b]));
+        dropped -= left.len();
+    }
     if let Some((first, rest)) = joints.split_first_mut() {
+        *first = meant::led(*first, line, parts);
         rest.iter_mut().for_each(|joint| in_order_of(first, joint, parts));
     }
     (joints, dropped)
@@ -8898,6 +9507,16 @@ fn sunk_under(x: (usize, usize), y: (usize, usize), parts: &[(&str, &Body)]) -> 
         inside.map(|w| under(w[0]).max(under(w[1]))).reduce(f64::max)
     })
     .reduce(f64::max)
+}
+
+/// How deep one part stands inside the other at the joints `picks` name, at the deepest; 0 where none does.
+/// Where each of a joint's two faces has a foot in the other part, the joint is found by the nearer one.
+fn sunk_depth(picks: &[FilletPick], parts: &[(&str, &Body)]) -> f64 {
+    let named = picks.iter().filter_map(|pick| joint_faces(pick, parts)).map(|(_, on)| on.map(|(part, face, _)| (part, face)));
+    named
+        .filter(|[a, b]| a.0 != b.0)
+        .filter_map(|[a, b]| [sunk_under(a, b, parts), sunk_under(b, a, parts)].into_iter().flatten().reduce(f64::min))
+        .fold(0.0, f64::max)
 }
 
 /// Whether two picked faces make an inside corner, as the two points naming that joint. Faces of
@@ -10098,6 +10717,8 @@ struct LyingRun {
     root: Vec2,
     toes: [Vec2; 2],
     corner: Vec2,
+    /// The angle between its legs there.
+    wedge: f64,
     /// How its ends are shaped at `from` and at `to`: square but where [`lying`] shapes them.
     ends: [End; 2],
 }
@@ -10635,6 +11256,7 @@ fn lying_run(
             toes: [toe_flat, toe_round],
             // (round a bar under its widest point)
             corner: if gauge { Vec2::new(side * radius, 0.0) } else { start_flat },
+            wedge,
             ends: [End::Square; 2],
         })
     };
@@ -11175,8 +11797,9 @@ fn to_segment(q: [f64; 3], [a, b]: [[f64; 3]; 2]) -> f64 {
 }
 
 /// The tab through a slot, its top flush with the plate's, that two top faces picked name (T264),
-/// or an edge of the gap round it (pg2: the slot's top edge or the tab's), and which part is the
-/// plate; None for any other picks. A read that fails is not a tab in a slot: the weld builds as
+/// or an edge of the gap round it (pg2: the slot's top edge or the tab's), or the tab's top alone
+/// (B37-11), and which part is the plate; None for any other picks. Several slots:
+/// [`slots::slots_of`]. A read that fails is not a tab in a slot: the weld builds as
 /// it would anyway.
 fn slot_of(parts: &[(&str, &Body)], picks: &[Picked]) -> Option<(TabInSlot, usize)> {
     let faces: Vec<&Picked> = picks.iter().filter(|p| !p.edge).collect();
@@ -11189,7 +11812,7 @@ fn slot_of(parts: &[(&str, &Body)], picks: &[Picked]) -> Option<(TabInSlot, usiz
         });
     }
     if let [p] = faces[..] {
-        return slot_at_wall(parts, p);
+        return slot_at_wall(parts, p).or_else(|| slots::slot_at_top(parts, p));
     }
     if !faces.is_empty() {
         return None;
@@ -11254,11 +11877,13 @@ const ROOT_BEAD: f64 = 1.0;
 
 fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     if crate::weld::FLARE_GROOVES.contains(&s.groove.as_str()) {
-        return flare(s, parts);
+        return flare_to_fit(s, parts);
     }
     // a flush tab in a slot: the clearance filled all round, or with none a flat mark round it;
-    // as welded (no finish given, or convex) with a cap on top, a flat face flush (pg2, 12 Dec)
-    if let Some((slot, plate)) = slot_of(parts, &picked(s, "groove", parts)?) {
+    // as welded (no finish given, or convex) with a cap on top, a flat face flush (pg2, 12 Dec);
+    // one in each slot picked (B7-4)
+    let (tabs, skipped) = round_groove::butt_slots(parts, &picked(s, "groove", parts)?);
+    if !tabs.is_empty() {
         if s.add_fillet {
             return Err(WeldBuildRefusal::NotBuiltYet("a butt weld's added fillet from the saved weld"));
         }
@@ -11470,7 +12095,19 @@ fn butt_read(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool, throug
     let sides_bent = bent.is_some();
     // (the other plate found, not picked: its side of the groove is read, not told from the face nearest the pick)
     let found = !other_side && !through && groove.iter().any(|p| p.at.is_none());
-    let read = if area.is_empty() && bent.is_none() { groove_sides(parts[a].1, parts[b].1, groove.iter().find_map(|p| p.at), found) } else { None };
+    // (a part round at the joint, a rolled shell's long seam or a rolled tube's end: read over its edges)
+    let rolled = if area.is_empty() && bent.is_none() { shell::read([parts[a].1, parts[b].1], &shell::clicks(&groove, [a, b])) } else { None };
+    let over_edges = rolled.is_some();
+    // (the two halves of a rolled tube touch across from its slit, where [`read_plate`] finds no gap, W815)
+    let apart_there = rolled.as_ref().is_some_and(|r| r.open);
+    let read = if area.is_empty() && bent.is_none() {
+        rolled
+            .map(|r| r.sides)
+            .or_else(|| round_groove::flush_in_hole(parts[a].1, parts[b].1))
+            .or_else(|| groove_sides(parts[a].1, parts[b].1, groove.iter().find_map(|p| p.at), found))
+    } else {
+        None
+    };
     // both sides of a groove open one way whose picks alone say it (a V, bevel, U or J with no root
     // face): read for one bead through it too, not the same bead laid again from the back (W97)
     let read = read.or_else(|| {
@@ -11493,6 +12130,7 @@ fn butt_read(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool, throug
         let rest = sides[1].iter().flat_map(|(_, faces)| faces).filter(|f| !arrow.contains(f));
         Some((vec![*outer], arrow.iter().chain(rest).copied().collect()))
     };
+    let mut turned = None;
     let ((oa, fa), (ob, fb)) = match read.as_ref().map(|r| (&r[0][side], &r[1][side])) {
         _ if bent.is_some() => bent.unwrap_or_default(),
         // (a V shut at its root is not filled through: its bead from the arrow side, the backing run
@@ -11506,11 +12144,26 @@ fn butt_read(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool, throug
         },
         Some((Some((oa, fa)), Some((ob, fb)))) => ((vec![*oa], fa.clone()), (vec![*ob], fb.clone())),
         Some(_) if other_side => return Err(WeldBuildRefusal::Picks("this groove is not open on the other side")),
-        _ => (plate(parts[a].1, &groove, a, outer(a), parts[b].1, other_side)?, plate(parts[b].1, &groove, b, outer(b), parts[a].1, other_side)?),
+        _ => {
+            let mut sides =
+                [plate(parts[a].1, &groove, a, outer(a), parts[b].1, other_side)?, plate(parts[b].1, &groove, b, outer(b), parts[a].1, other_side)?];
+            if area.is_empty() {
+                (sides, turned) = arrow_side::settled(parts, &groove, [a, b], sides, other_side, s.penetration == "partial");
+            }
+            let [left, right] = sides;
+            (left, right)
+        }
+    };
+    let meet = read.as_ref().and_then(|r| between_sides(parts[a].1, &r[0]).or_else(|| between_sides(parts[b].1, &r[1])));
+    let double = match meet {
+        Some(at) if through => DoubleGroove::Through(at),
+        Some(_) => DoubleGroove::OneSide,
+        None => DoubleGroove::No,
     };
     // a touching mitre (B18 SM45: two mitred angles, their cut faces touching): one body along
     // the seam, before a bent end takes the cut face for a channel's end
     if !through
+        && !over_edges
         && let ([f], [g]) = (fa.as_slice(), fb.as_slice())
         && touching_mitre(parts[a].1, *f, parts[b].1, *g)
         // (a leaning sheet's foot on a plate: a T, with no groove to fill, as an upright one's)
@@ -11524,7 +12177,7 @@ fn butt_read(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool, throug
     // sides, so the joint runs round the bends as one (B15 SM34); sides already read round the
     // bends by [`bent_sides`] stay as read
     let round_end = |part: usize, side: (Vec<usize>, Vec<usize>)| {
-        if through || sides_bent { side } else { bent_end(parts[part].1, &side.1, &side.0).unwrap_or(side) }
+        if through || sides_bent || over_edges { side } else { bent_end(parts[part].1, &side.1, &side.0).unwrap_or(side) }
     };
     let ((oa, fa), (ob, fb)) = (round_end(a, (oa, fa)), round_end(b, (ob, fb)));
     // (an added fillet is built over a T's groove in [`butt_bead`])
@@ -11631,16 +12284,41 @@ fn butt_faces_as_set(
             Err(refused) => refused,
             done => return done,
         };
-        let low = match &refused {
-            WeldBuildRefusal::Groove(GrooveRefusal::Fill { why, fit })
-            | WeldBuildRefusal::Bent(BentRefusal::Groove(GrooveRefusal::Fill { why, fit })) => lowered_face(face, why, *fit),
-            _ => None,
-        };
-        let Some((low, told)) = low else { return Err(refused) };
-        // (through the whole groove, the face on the other side is the same one)
-        let mut built = filled(low, if through { Some(low) } else { second_face }).map_err(|_| refused)?;
-        built.notices.extend(told);
-        Ok(built)
+        use solidcraft_kernel::{FillFailure, FillSide};
+        let (mut first, mut second) = (face, second_face);
+        let mut told: Vec<WeldNotice> = Vec::new();
+        let mut last: Option<WeldBuildRefusal> = None;
+        for _ in 0..MOST_HALVES_LOWERED {
+            let Some((why, fit)) = fill_refusal(last.as_ref().unwrap_or(&refused)) else { break };
+            let at_root = matches!(
+                why,
+                FillFailure::ConvexFaceTooHigh { side: FillSide::Second, .. }
+                    | FillFailure::ConcaveFaceCrossesWall { side: FillSide::Second, .. }
+                    | FillFailure::ConcaveFaceTooDeep { side: FillSide::Second, .. }
+            );
+            // (through the whole groove the root side has the face asked for too; else it has a root
+            // bead, lowered in steps of its own below)
+            let asked = if at_root { second.filter(|_| through) } else { Some(first) };
+            let Some((low, notice)) = asked.and_then(|asked| lowered_face(asked, why, fit)) else { break };
+            if at_root {
+                second = Some(low);
+            } else {
+                first = low;
+            }
+            if let Some(notice) = notice
+                && !told.iter().any(|t| t.text() == notice.text())
+            {
+                told.push(notice);
+            }
+            match filled(first, second) {
+                Ok(mut built) => {
+                    built.notices.extend(told);
+                    return Ok(built);
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(refused)
     };
     if through {
         return build(Some(face));
@@ -11658,11 +12336,16 @@ fn butt_faces_as_set(
     let full = build(Some(Contour::Convex { height }));
     let Err(refused) = full else { return full };
     // the groove builds without a root bead: the one asked for is too high for the root opening,
-    // so the highest of a few lower ones that builds, else none, and the user is told
+    // so the highest the opening takes (no backing run lower than a melt-through, B22-11), else the
+    // highest of a few lower ones that builds, else none, and the user is told
     let Ok(mut plain) = build(None) else { return Err(refused) };
-    for k in [0.6, 0.35, 0.2] {
-        if let Ok(mut built) = build(Some(Contour::Convex { height: height * k })) {
-            built.notices.push(WeldNotice::RootBead { height: Some(height * k) });
+    let highest = match fill_refusal(&refused) {
+        Some((solidcraft_kernel::FillFailure::ConvexFaceTooHigh { side: solidcraft_kernel::FillSide::Second, .. }, fit)) => fit,
+        _ => None,
+    };
+    for lower in highest.into_iter().chain([0.6, 0.35, 0.2].map(|k| height * k)).filter(|h| *h > 0.0 && *h < height) {
+        if let Ok(mut built) = build(Some(Contour::Convex { height: lower })) {
+            built.notices.push(WeldNotice::RootBead { height: Some(lower) });
             return Ok(built);
         }
     }
@@ -11841,6 +12524,20 @@ fn butt_bead(
         return Err(WeldBuildRefusal::Picks("a butt weld needs each plate's face on the arrow side"));
     };
     let (left, right) = (GroovePick { part: parts[a].1, faces: fa, outer: oa0 }, GroovePick { part: parts[b].1, faces: fb, outer: ob0 });
+    // a hole or a notch through a plate at the seam (B35-2, B46-8): the run stops at it and starts
+    // again after it (#24198), whichever piece of the wall was read
+    // shortcut: as below, not on a backing strip, with an added fillet or on a stretch of the joint
+    if backing.is_empty()
+        && !s.add_fillet
+        && s.stretch.is_none()
+        && let Some(built) = broken_seam::laid(s, parts, [a, b], [&left, &right], options, double, unmarked)
+    {
+        let mut built = built?;
+        if s.add_fillet && !backing.is_empty() {
+            built.notices.push(WeldNotice::Curved(NO_FILLET_ON_STRIP.to_owned()));
+        }
+        return Ok(built);
+    }
     let straight = match backing.first() {
         Some(strip) => {
             let body = parts[strip.part].1;
@@ -11933,11 +12630,6 @@ fn butt_bead(
     let g = match straight {
         Ok(g) => g,
         Err(GrooveRefusal::NoGroove(ng)) => return unmarked(ng),
-        // shortcut: round tubes end to end at a root gap asked are refused; move the turned
-        // groove's walls as the plates' are if it is asked for
-        Err(GrooveRefusal::OuterFaceNotPlane { .. } | GrooveRefusal::GrooveFaceNotStraight { .. }) if s.root_gap.is_some() => {
-            return Err(WeldBuildRefusal::NotBuiltYet("a root gap on round tubes end to end"));
-        }
         // round parts (tubes end to end, a disc in a ring, BR11): the groove turned about their axis
         Err(
             e @ (GrooveRefusal::OuterFaceNotPlane { .. }
@@ -11945,7 +12637,19 @@ fn butt_bead(
             | GrooveRefusal::GrooveFaceNotProved { .. }
             | GrooveRefusal::DirectionUndetermined),
         ) => {
-            let r = match revolved_groove_weld([&left, &right], options) {
+            // (a root gap asked on tubes apart: the bead of the two moved to that gap, each half the way, as between plates; the
+            // parts stay. Round any other joint the groove's walls alone move)
+            if let Some(apart) = s.root_gap.and_then(|gap| round_at_gap(parts, [(a, oa0, fa), (b, ob0, fb)], gap, false)) {
+                let mut moved = parts.to_vec();
+                for (part, body) in [a, b].into_iter().zip(&apart) {
+                    if let Some(own) = moved.get_mut(part) {
+                        own.1 = body;
+                    }
+                }
+                let own = WeldSettings { root_gap: None, ..s.clone() };
+                return butt_bead(&own, &moved, [a, b], [(oa, fa), (ob, fb)], backing, options, double, groove_notes, unmarked);
+            }
+            let r = match revolved_groove_fillet_fill([&left, &right], options, s.add_fillet.then(|| added_fillet(s)), s.root_gap) {
                 Ok(r) => r,
                 // the turned groove's fill refused: its words, with the size that builds
                 Err(fill @ RevolvedRefusal::Groove(GrooveRefusal::Fill { .. })) => return Err(fill.into()),
@@ -11973,7 +12677,7 @@ fn butt_bead(
             let whole = || r.turned().map_err(|_| WeldBuildRefusal::from(e.clone()));
             // a backing ring: the turned fill's root lies on it, as a strip's on its face
             if let Some(strip) = backing.first()
-                && !lies_against(&r.body, parts[strip.part].1)
+                && !lies_against(&whole()?, parts[strip.part].1)
             {
                 return Err(GrooveRefusal::BackingNotUnderRoot { face: strip.index }.into());
             }
@@ -11993,10 +12697,15 @@ fn butt_bead(
             let below = solidcraft_kernel::affine::region_extent_along(&r.fill.region, across, 1e-9).is_some_and(|(_, hi)| hi <= 0.0);
             let out = if below { -side } else { side };
             let ring = |frame: &Plane| {
+                // the ring is the same all round: its section in the turned plane is the fill's own
+                if *frame == seamless {
+                    return Ok(Section::turned(frame, &r.fill.region, r.turn));
+                }
+                let Ok(body) = r.turned() else { return Err(PassRefusal::Invalid("a ring the kernel does not turn")) };
                 let at = |v: Vec3| {
                     Vec2::new(dot([v.x, v.y, v.z], [frame.x.x, frame.x.y, frame.x.z]), dot([v.x, v.y, v.z], [frame.y.x, frame.y.y, frame.y.z]))
                 };
-                Section::ring(&r.body, frame, Vec2::new(0.0, 0.0), at(axis), at(out))
+                Section::ring(&body, frame, Vec2::new(0.0, 0.0), at(axis), at(out))
             };
             // (a double groove's root in the section: along the axis, or out from it)
             let root = double.root().map(|at| {
@@ -12228,6 +12937,13 @@ fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: 
         }
         out
     };
+    // whether face `f` is a square wall between the plate's two sides
+    let square = |f: usize| {
+        let way = |g: usize| body.face_plane_normal(g).ok().flatten().map(|n| n.value);
+        let beside = neighbours(f);
+        let [Some(n), Some(p), Some(q)] = [Some(f), largest.first().copied(), largest.get(1).copied()].map(|g| g.and_then(way)) else { return false };
+        dot(p, q) < -0.999 && dot(n, p).abs() < SQUARE_FACE && largest.iter().all(|g| beside.contains(g))
+    };
     // whether face `f` faces the other plate (a face in the gap, a bevel) rather than lying beside
     // it (the top): a millimetre's step along its normal changes the distance to the other plate
     // (flat or curved: a tube's bevel is a cone, a U groove's wall a cylinder)
@@ -12258,7 +12974,8 @@ fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: 
         // (the middle of a plate much longer than the other lies far past that one)
         let across = || nearest_point(other, v).and_then(|(_, w)| on_face(body, f, w, GROOVE_REACH));
         // (a cone shut at its root is stepped from there, which tells nothing: W139)
-        (step(1.0) - step(-1.0)).abs() > 0.5
+        nears(v)
+            || (square(f) && across().is_some_and(|(w, _)| nears(w)))
             || (body.planar_face(f).is_none() && {
                 let ends: Vec<Vec3> = pts.iter().map(|&p| Vec3::from(p)).collect();
                 let rims: Vec<([f64; 3], f64)> = pts.iter().copied().zip(distances(other, &ends)).collect();
@@ -13654,7 +14371,7 @@ fn past_reach(s: &WeldSettings, parts: &[(&str, &Body)], top: &Picked, start: [f
     } else if two_largest(part).contains(&hit.face) {
         // a sheet lying flat under it, as a fusion seam on picked sheets says it
         let apart = SeamRefusal::AtJoint { joint: 0, why: SpotRefusal::SheetsApart { sheet: 1, gap } };
-        Err(apart.into())
+        Err(WeldBuildRefusal::from(apart))
     } else {
         Err(StakeRefusal::WebApart { gap, reach: t }.into())
     })
@@ -14615,11 +15332,34 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Buil
         _ => EdgeSide::Arrow,
     };
     // a flush tab in a slot: a cap round it on top, with the face asked (built whole: no From/To
-    // round a slot yet)
+    // round a slot yet), one round each tab picked (B7-4, B7-6)
     let tops: Vec<Picked> = picked(s, "line", parts)?.into_iter().chain(picked(s, "area", parts)?).collect();
-    if let Some((slot, plate)) = slot_of(parts, &tops) {
-        let cap = slot_cap_told(&slot, parts[plate].1, s.size.get("w").copied(), face, corner_of(s))?;
-        let mut notices: Vec<WeldNotice> = cap.notices.into_iter().map(|n| edge_told(s, n)).collect();
+    let (tabs, skipped) = slots::slots_of(parts, &tops, slot_of);
+    if !tabs.is_empty() {
+        let (mut bodies, mut notices) = (Vec::new(), Vec::<WeldNotice>::new());
+        for tab in &tabs {
+            // (what else stands level in the slot lies beside the tab as the plate does)
+            let Some(slot) = slots::tabs_in(parts, tab).into_iter().next() else { continue };
+            let cap = slot_cap_told(&slot, parts[tab.1].1, s.size.get("w").copied(), face, corner_of(s))?;
+            slots::lay(&mut bodies, cap.body);
+            for notice in cap.notices.into_iter().map(edge_told) {
+                if !notices.contains(&notice) {
+                    notices.push(notice);
+                }
+            }
+        }
+        if skipped > 0 {
+            notices.push(WeldNotice::PicksSkipped { count: skipped });
+        }
+        depth_not_drawn(s, "round a part let in another", &mut notices);
+        row_not_shown(s, &mut notices);
+        return Ok((BuiltWeld { bodies, notices }, None));
+    }
+    // a lid let in flush between a folded box's walls, asked all round: one cap, as round a slot (W419)
+    if let Some((slot, walls)) = let_in::capped(s, parts, &tops) {
+        let cap = slot_cap_told(&slot, parts[walls].1, s.size.get("w").copied(), face, corner_of(s))?;
+        let mut notices: Vec<WeldNotice> = cap.notices.into_iter().map(edge_told).collect();
+        depth_not_drawn(s, "round a part let in another", &mut notices);
         row_not_shown(s, &mut notices);
         return Ok((BuiltWeld { bodies: vec![cap.body], notices }, None));
     }
@@ -14666,9 +15406,9 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Buil
     let mut far_row: Option<(Vec<[f64; 2]>, Vec<[Option<End>; 2]>)> = None;
     let mut asked = None;
     if row_of(s, 0.0, false).is_some() {
-        match &joints[..] {
+        match &row {
             // (round a bend the joint's two ends say nothing of how long it is)
-            [joint] if joint.arc.is_none() => {
+            Some((joint, pieces)) => {
                 if let Some(extent) = extent_on(s, parts, &order, joint.path)? {
                     far_row = Some((extent.spans.clone(), extent.ends.clone()));
                     if s.staggered && s.both_sides && s.spans.is_some() {
@@ -15014,7 +15754,7 @@ fn edge_on_pick(s: &WeldSettings, parts: &[(&str, &Body)], asked: &EdgeAsked, fl
     let other = parts[b].1;
     let r = other.exact_bounds().ok()?;
     // from beyond the other part: it lies within reach of the pick
-    let far = 1.0 + reach + (r.max.x - r.min.x) + (r.max.y - r.min.y) + (r.max.z - r.min.z);
+    let far = cad_geom::space_points::sides_past(1.0 + reach, r.min, r.max);
     let from = vadd(vadd(q, vscale(m, gap + OFF_JOINT / 5.0)), vscale(n, far));
     let down = other.face_hits_by_ray(from, vscale(n, -1.0)).ok()?;
     let other_end = down.first()?.face;
@@ -15416,7 +16156,7 @@ pub fn weld_type_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64;
             // across a gap from it: a butt weld in that groove
             (1, true) if picks.iter().any(|p| !p.2 && part_of(p.0).is_some_and(|i| hole_wall(parts, i, p.1, p.3))) => Some("plug"),
             // (not a groove with the part it stands on, a little below the click: W117)
-            (1, true) if picks.iter().any(round_side) => Some("fillet"),
+            (1, true) if picks.iter().any(round_side) || faces.iter().any(|p| !side_foot::feet(p, parts).is_empty()) => Some("fillet"),
             (1, true) => {
                 let (a, at) = (named[0], picks.first()?.3);
                 (0..parts.len())
@@ -16056,11 +16796,27 @@ fn read_plate_afresh(body: &Body, other: &Body) -> Option<PlateRead> {
             *c = 1;
         }
     }
+    // a rounding of the plate's outline beside a wall in the gap (a laser cut sheet's corner, the
+    // wall of a hole on the seam) looks at the other plate too, but is no groove face: the walls on
+    // each side of it are joined through it (B35-7, B35-2)
+    let rounded: Vec<usize> = {
+        let in_gap = |f: usize| class.get(f).is_some_and(|&c| c > 0);
+        candidates.iter().map(|(f, ..)| *f).filter(|&f| broken_seam::ends_a_wall(body, f, &sides, &in_gap)).collect()
+    };
+    for f in rounded {
+        if let Some(c) = class.get_mut(f) {
+            *c = 2;
+        }
+    }
     let fitting: Vec<usize> = (0..count).filter(|&f| class.get(f) == Some(&1)).collect();
     let closed: Vec<usize> = (0..count).filter(|&f| class.get(f) == Some(&2)).collect();
     // from the one nearest the other plate, through the edges they share
     let nearest_of = |f: usize| points.get(f).map_or(f64::INFINITY, |pts| pts.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min));
-    let start = fitting.iter().copied().min_by(|x, y| nearest_of(*x).total_cmp(&nearest_of(*y)))?;
+    // (a plate that touches the other has its groove at that place: a wall standing up at its far side
+    // looks at the other plate too, and made a T of two flanged sheets edge to edge, B38-2)
+    let at_joint =
+        |f: usize| closed.is_empty() || nearest_of(f) <= TOUCH || adjacency.iter().any(|(fs, _)| has(fs, f) && closed.iter().any(|&c| has(fs, c)));
+    let start = fitting.iter().copied().filter(|&f| at_joint(f)).min_by(|x, y| nearest_of(*x).total_cmp(&nearest_of(*y)))?;
     let mut faces = vec![start];
     let mut at = 0;
     while let Some(&f) = faces.get(at) {
@@ -16320,6 +17076,16 @@ fn groove_read(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])])
             .min_by(|x, y| x.0.total_cmp(&y.0))
             .map(|(_, o)| o)
     })?;
+    // a part round at the joint is read as it is built, over its edges
+    let clicked = |p: &(&str, usize, bool, [f64; 3])| {
+        let part = [a, b].iter().position(|&i| Some(i) == part_of(p.0))?;
+        Some(shell::Click { part, index: p.1, edge: p.2, at: p.3 })
+    };
+    let clicks: Vec<shell::Click> = picks.iter().filter_map(clicked).collect();
+    if let Some(read) = shell::read([parts[a].1, parts[b].1], &clicks) {
+        let [pa, pb] = read.cuts;
+        return Some(shape_of(pa, pb, read.straight, [a, b]));
+    }
     // a T joint: the through part shows no groove faces (its face is one of its large sides), so
     // the stem's preparation alone, against a square plate (ISO 9692-1:2003 Table 1 No. 1.9.1,
     // 1.11; Table 2 No. 2.9, 2.10)
@@ -16393,12 +17159,34 @@ pub fn groove_shape_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Opti
     if settings.weld_type != "butt" || settings.path.is_some() {
         return None;
     }
+    if let Some(shape) = asked_whole(settings, parts, groove_shape_of) {
+        return shape;
+    }
+    if picked(settings, "groove", parts).is_ok_and(|groove| side_by_side::channel(&groove, parts)) {
+        return Some("flare_v");
+    }
     let shape = |s: &WeldSettings, parts: &[(&str, &Body)]| {
         let groove = picked(s, "groove", parts).ok()?;
         let picks: Vec<(&str, usize, bool, [f64; 3])> = groove.iter().filter_map(|p| Some((parts.get(p.part)?.0, p.index, p.edge, p.at?))).collect();
         groove_shape_for(parts, &picks)
     };
-    shape(settings, parts).or_else(|| {
+    // (first: a plate or a bend beside the seam read as its groove, a U or a double J)
+    if square_seam::between_picks(settings, parts) {
+        return Some("square");
+    }
+    let read = shape(settings, parts);
+    let flare = || side_by_side::flare_shape(read, &picked(settings, "groove", parts).ok()?, parts);
+    if read.is_some() {
+        return flare().or(read);
+    }
+    let square = || {
+        if square_seam::across_from_pick(settings, parts) {
+            return Some("square");
+        }
+        // plates end to end with no gap: neither shows a groove face
+        if touching::square(settings, parts) {
+            return Some("square");
+        }
         // a seam between two ends of one part (a rolled tube's, SM39): read between its two halves,
         // as it is built; ends the reader does not take (a round tube's, or ends a degree off
         // parallel, as rolled ones are) stand square, face to face
@@ -16410,7 +17198,8 @@ pub fn groove_shape_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Opti
             let p = picked(settings, "groove", parts).ok()?.into_iter().find(|p| !p.edge)?;
             end_across(parts.get(p.part)?.1, p.index, p.at?).map(|_| "square")
         })
-    })
+    };
+    square().or_else(flare)
 }
 
 /// The flat face of `body` that its flat face `face`, clicked at `at`, looks at across a slit of at
@@ -16623,7 +17412,9 @@ fn t_sides(stem: &PlateRead, through: &Body, near: Option<[f64; 3]>) -> Option<[
         // (the root face with the open side's faces, as the arrow side has it)
         let (open, side) =
             if top.is_empty() { (&bottom, other.map(|(o, _)| (o, bottom.iter().chain(&root).copied().collect()))) } else { (&top, arrow) };
-        if open.len() < 2 {
+        // (a bevel over a gap has its root face beside it, and the gap under that face is filled too, as
+        // under a K's; shut, the root face is no groove face)
+        if open.len() + root.len() < 2 {
             return None;
         }
         return Some([[side, None], [Some(under(stem_root(stem)?)?), None]]);

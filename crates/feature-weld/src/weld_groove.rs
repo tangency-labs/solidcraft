@@ -373,6 +373,61 @@ fn outer_normal(pick: &GroovePick<'_>, part: JointPart) -> Result<UnitNormal> {
     }
 }
 
+/// The outward normal of `pick`'s outer face at its toe: a plane's ([`outer_normal`]), or a cylinder's that
+/// runs straight along the joint, a rolled shell's side at its long seam (B6-2, B6-3).
+///
+/// # Errors
+/// [`GrooveRefusal::OuterFaceNotPlane`] for any other face, a tube's side at its end and a T joint's
+/// through part among them.
+fn side_normal(pick: &GroovePick<'_>, part: JointPart) -> Result<UnitNormal> {
+    let round = matches!(solidcraft_kernel::face_surface(pick.part, pick.outer), Some(solidcraft_kernel::FaceSurface::Cylinder { .. }));
+    if round
+        && !pick.faces.contains(&pick.outer)
+        && let Some(toe) = toe_edge(pick, pick.faces)?
+        && let [solidcraft_kernel::PathSeg::Line { .. }] = solidcraft_kernel::edge_path(pick.part, toe)?.as_slice()
+    {
+        let [x, y, z] = edge_middle(pick.part, toe)?;
+        if let Some(n) = pick.part.face_normal_at(pick.outer, Vec3::new(x, y, z))? {
+            // shortcut: rounded, not certified; a proved bound for it if a side this near 45° comes up
+            return Ok(UnitNormal { value: point(n), bound: f64::EPSILON });
+        }
+    }
+    outer_normal(pick, part)
+}
+
+/// The way out between the sides of a butt joint where one of them or both are round at it: halfway between
+/// their normals at the toes, which lean apart across the groove of a rolled shell, so that both sides are
+/// level there. `None` for flat sides, and for sides more than 45° apart, a corner joint ([`same_side`]).
+///
+/// # Errors
+/// As [`side_normal`].
+fn round_seam(picks: [&GroovePick<'_>; 2]) -> Result<Option<[f64; 3]>> {
+    let [left, right] = picks;
+    if left.part.face_plane_normal(left.outer)?.is_some() && right.part.face_plane_normal(right.outer)?.is_some() {
+        return Ok(None);
+    }
+    let (l, r) = (side_normal(left, JointPart::Left)?.value, side_normal(right, JointPart::Right)?.value);
+    let butt = affine::distance_along([0.0; 3], l, r) >= std::f64::consts::FRAC_1_SQRT_2;
+    Ok(butt.then(|| affine::parallelogram_point(l, r, [0.0; 3], 1.0, 0.0)))
+}
+
+/// The radius of the sides of `picks` at their seam where both lie on one cylinder: out from its axis, or
+/// negative for two bores. `None` for any other sides.
+///
+/// # Errors
+/// As [`side_normal`].
+fn seam_radius(picks: [&GroovePick<'_>; 2], tol: f64) -> Result<Option<f64>> {
+    let mut radii = [0.0; 2];
+    for ((pick, part), radius) in picks.into_iter().zip([JointPart::Left, JointPart::Right]).zip(&mut radii) {
+        let Some(solidcraft_kernel::FaceSurface::Cylinder { origin, .. }) = solidcraft_kernel::face_surface(pick.part, pick.outer) else {
+            return Ok(None);
+        };
+        let Some(toe) = toe_edge(pick, pick.faces)? else { return Ok(None) };
+        *radius = -affine::distance_along(edge_middle(pick.part, toe)?, side_normal(pick, part)?.value, point(origin));
+    }
+    Ok(((radii[0] - radii[1]).abs() <= tol).then_some(radii[0]))
+}
+
 /// How far short of 45° back over the groove or down into the joint [`same_side`] refuses rather
 /// than decides (brett19's point A on #22033 review 6): the two outer normals' proved bounds
 /// ([`Body::face_plane_normal`]), the product of the two outer faces' band half widths for the
@@ -389,6 +444,8 @@ fn side_margin(picks: [&GroovePick<'_>; 2], outer: &[UnitNormal; 2], zone: f64) 
     for ((pick, part), slope) in picks.into_iter().zip([JointPart::Left, JointPart::Right]).zip(&mut slopes) {
         match pick.part.face_plane_band(pick.outer, zone)? {
             Some(s) => *slope = s,
+            // (a round side has no band: its normal is read at its toe, [`side_normal`])
+            None if pick.part.face_plane_normal(pick.outer)?.is_none() => {}
             None => return Err(GrooveRefusal::OuterFaceNotPlane { part, face: pick.outer }),
         }
     }
@@ -635,19 +692,32 @@ fn whole_joint(picks: [&GroovePick<'_>; 2], options: &FillOptions, to_part_end: 
     let [(s, walls)] = joint.stretches.as_slice() else {
         return Err(joint.refusal());
     };
+    let [starts, stops] = if to_part_end { joint.roundings(picks, zone * ALLOWANCE)? } else { [Vec::new(), Vec::new()] };
+    let rounds = |places: &[f64], at: f64| places.iter().any(|p| (p - at).abs() <= zone * ALLOWANCE);
+    let (from_round, to_round) = (rounds(&starts, s.from), rounds(&stops, s.to));
+    let built = || {
+        let built = build(picks, &joint, *s, walls, options, zone, gap);
+        if from_round || to_round { rounded_off(built, s.to - s.from) } else { built }
+    };
     if s.from <= zone && s.to >= length - zone {
-        return build(picks, &joint, *s, walls, options, zone, gap);
+        return built();
     }
     let shared = joint.shared().is_some_and(|[lo, hi]| (s.from - lo).abs() <= zone && (s.to - hi).abs() <= zone);
     // each end of the stretch inside the joint is where a part itself ends, not where its picked
     // faces do (a partial pick; CodeRabbit on #27997)
     let reach = joint.reach(picks);
-    let from_end = s.from <= zone || reach.iter().any(|r| (r[0] - s.from).abs() <= zone);
-    let to_end = s.to >= length - zone || reach.iter().any(|r| (r[1] - s.to).abs() <= zone);
+    // (or at a rounding of the part's outline: a laser cut sheet's corner, B35-7)
+    let from_part = s.from > zone && reach.iter().any(|r| (r[0] - s.from).abs() <= zone);
+    let to_part = s.to < length - zone && reach.iter().any(|r| (r[1] - s.to).abs() <= zone);
+    let from_end = s.from <= zone || from_part || from_round;
+    let to_end = s.to >= length - zone || to_part || to_round;
     if !(to_part_end && shared && from_end && to_end) {
         return Err(joint.refusal());
     }
-    let mut weld = build(picks, &joint, *s, walls, options, zone, gap)?;
+    let mut weld = built()?;
+    if !(from_part || to_part) {
+        return Ok(weld);
+    }
     let built = s.to - s.from;
     weld.own.push(WeldNote {
         text: format!("a part ends before the other along the joint: the weld stops there, {built:.2} mm of the joint's {length:.2} mm"),
@@ -992,6 +1062,36 @@ impl Joint {
         (hi > lo).then_some([lo, hi])
     }
 
+    /// Where a part's groove faces start, and where they end, at a rounding of its outline
+    /// ([`rounds_outline`]), from the joint's start. None on a T joint's through part, whose outer
+    /// face is no groove face.
+    fn roundings(&self, picks: [&GroovePick<'_>; 2], tol: f64) -> Result<[Vec<f64>; 2]> {
+        let o = point(self.frame.origin);
+        let (mut starts, mut stops) = (Vec::new(), Vec::new());
+        let grooved = if self.through { 1 } else { 2 };
+        for ((pick, reads), part) in picks.into_iter().zip(&self.reads).zip(self.parts).take(grooved) {
+            // (a rolled shell's side is round: its normal at the seam)
+            let square = side_normal(pick, part)?.value;
+            let topology = pick.part.topology();
+            for read in reads {
+                for e in pick.part.rim_edges(&[read.face])? {
+                    if !topology.edge_faces(e).into_iter().any(|g| g != read.face && rounds_outline(pick.part, g, square)) {
+                        continue;
+                    }
+                    let Some([a, b]) = topology.edge_vertices(e) else { continue };
+                    let (Some(p), Some(q)) = (pick.part.vertex_point(a as usize), pick.part.vertex_point(b as usize)) else { continue };
+                    let (p, q) = (affine::distance_along(o, self.d, point(p)), affine::distance_along(o, self.d, point(q)));
+                    if p.max(q) <= read.span[0] + tol {
+                        starts.push(read.span[0] - self.start);
+                    } else if p.min(q) >= read.span[1] - tol {
+                        stops.push(read.span[1] - self.start);
+                    }
+                }
+            }
+        }
+        Ok([starts, stops])
+    }
+
     /// How far each part reaches along the joint, from the joint's start: from its first vertex
     /// to its last along `d`, over all its faces, picked or not.
     fn reach(&self, picks: [&GroovePick<'_>; 2]) -> Vec<[f64; 2]> {
@@ -1025,7 +1125,7 @@ fn cut(picks: [&GroovePick<'_>; 2], parts: [JointPart; 2], through: bool, zone: 
         picked(picks[1], parts[1])?
     };
     let faces = [picked(picks[0], parts[0])?, second];
-    let outer = [outer_normal(picks[0], parts[0])?, outer_normal(picks[1], parts[1])?];
+    let outer = [side_normal(picks[0], parts[0])?, side_normal(picks[1], parts[1])?];
     let mut all: Vec<(JointPart, &GroovePick<'_>, usize)> = Vec::new();
     for ((pick, part), f) in picks.into_iter().zip(parts).zip(&faces) {
         all.extend(f.iter().chain([&pick.outer]).map(|&f| (part, pick, f)));
@@ -1035,7 +1135,7 @@ fn cut(picks: [&GroovePick<'_>; 2], parts: [JointPart; 2], through: bool, zone: 
     let Some(toe) = toe_edge(left, &faces[0])? else {
         return Err(GrooveRefusal::ArrowFaceNotAtToe { part: parts[0], face: left.outer });
     };
-    let (frame, d) = signed_frame(left, toe, d, outer[0].value)?;
+    let (mut frame, mut d) = signed_frame(left, toe, d, outer[0].value)?;
     // a T's through part is found by the ray from the stem's toe ([`through_wall`])
     if !through {
         let right = picks[1];
@@ -1043,6 +1143,9 @@ fn cut(picks: [&GroovePick<'_>; 2], parts: [JointPart; 2], through: bool, zone: 
             return Err(GrooveRefusal::ArrowFaceNotAtToe { part: parts[1], face: right.outer });
         };
         same_side(right, parts[1], right_toe, &frame, outer[1].value, side_margin(picks, &outer, zone)?)?;
+        if let Some(up) = round_seam(picks)? {
+            (frame, d) = signed_frame(left, toe, d, up)?;
+        }
     }
 
     // each groove face's span along the joint and its section, read from its own edges
@@ -1564,7 +1667,10 @@ fn build(
     // a butt joint measures the depth from the plates' outer faces, square to the frame's y (only
     // whether the right one is square is read: its level, and so the origin, does not matter)
     let right = picks[1];
-    let butt = right.part.face_square_level(right.outer, frame.y, frame.origin)?.is_some();
+    // (or both sides within 45° of it, one of them round: a rolled shell's long seam)
+    let butt = right.part.face_square_level(right.outer, frame.y, frame.origin)?.is_some() || (!joint.through && round_seam(picks)?.is_some());
+    // (and plates off flat by no more than their weld tolerance, as level ones: W30)
+    let butt = butt || (!joint.through && off_flat::as_level(picks)?);
     let depth_normal = butt.then_some(Vec2::new(0.0, 1.0));
     // square ends a little inside each other (B20-8): built as if they touched, in the middle
     let lap = if butt && !joint.through && gap_asked.is_none() { lap(&walls[0], &walls[1], zone) } else { None };
@@ -1798,10 +1904,30 @@ pub(crate) fn lowest(walls: [&[Seg2]; 2], depth_normal: Option<Vec2>, options: &
 /// The channel between `left` and `right` filled as `options` asks ([`fill_channel`]), its
 /// refusal in weld words.
 fn fill_of(left: &[Seg2], right: &[Seg2], depth_normal: Option<Vec2>, options: &FillOptions) -> Result<ChannelFill> {
-    match fill_channel(left, right, depth_normal, options)? {
+    let [left, right] = roots_met(left, right)?;
+    match fill_channel(&left, &right, depth_normal, options)? {
         Ok(fill) => Ok(fill),
         Err(refusal) => Err(GrooveRefusal::Fill { why: refusal.why, fit: refusal.fit }),
     }
+}
+
+/// Both walls with their roots at one point where they meet within what two reads of it may differ
+/// ([`ALLOWANCE`]). The fill took a millionth of a millimetre between the roots of a hopper's corner, off
+/// rounded numbers in its sketches, for an opening and closed it with an edge too short to extrude (B33-6).
+fn roots_met(left: &[Seg2], right: &[Seg2]) -> Result<[Vec<Seg2>; 2]> {
+    let tol = zone_tolerance()? * ALLOWANCE;
+    let (mut left, mut right) = (left.to_vec(), right.to_vec());
+    if let (Some(l), Some(r)) = (left.last_mut(), right.last_mut()) {
+        let (p, q) = (ends(l).1, ends(r).1);
+        if near(p, q, tol) {
+            if let Seg2::Line { b: root, .. } = l {
+                *root = q;
+            } else if let Seg2::Line { b: root, .. } = r {
+                *root = p;
+            }
+        }
+    }
+    Ok([left, right])
 }
 
 /// The step between butt plates whose square ends touch with no gap (T202): each wall one line
@@ -1910,6 +2036,9 @@ pub struct NoGroove {
     /// not (a thicker plate, an upright plate's side or a rib below the root), so no mark goes
     /// into a part.
     pub other: Option<Seam>,
+    /// The radius of the sides at the arrow side's seam where they are round (a rolled shell's), negative
+    /// for two bores: the mark lies on them.
+    pub round: Option<f64>,
     /// What the weld tool tells the user: plates offset past ISO 5817 level B ([`misalignment`]).
     pub notes: Vec<WeldNote>,
 }
@@ -1989,9 +2118,25 @@ impl NoGroove {
             // mirrored back, its corners turned to run anticlockwise again
             corners = corners.into_iter().rev().map(|p| Vec2::new(p.x, -p.y)).collect();
         }
-        let region = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
+        // shortcut: over a step between round sides the mark stays flat; upgrade when one is asked for
+        let round = self.round.filter(|r| up > 0.0 && s.abs() <= 0.0 && r.abs() > width.max(height));
+        let outer = round.map_or_else(|| Loop2::polygon(&corners), |radius| mark_on_round(seam.at, radius, width, height));
+        let region = Region2 { outer, holes: Vec::new() };
         Ok(extrude_planar_regions(&self.frame, &[region], self.along[0], self.along[1])?)
     }
+}
+
+/// The outline of a mark `width` wide and `height` high on a round side through the seam at `at`, `radius` as
+/// [`seam_radius`] gives it: between the side and an arc round the same axis.
+fn mark_on_round(at: Vec2, radius: f64, width: f64, height: f64) -> Loop2 {
+    let center = Vec2::new(at.x, at.y - radius);
+    let half = (width / 2.0 / radius.abs()).det_asin();
+    // from left to right along the side, then back over the top
+    let (middle, turn) = if radius > 0.0 { (std::f64::consts::FRAC_PI_2, -half) } else { (-std::f64::consts::FRAC_PI_2, half) };
+    let arc = |radius: f64, turn: f64| Seg2::Arc { center, radius: radius.abs(), start: middle - turn, sweep: 2.0 * turn };
+    let (low, high) = (arc(radius, turn), arc(radius + height, -turn));
+    let ((a, b), (c, d)) = (ends(&low), ends(&high));
+    Loop2 { segs: vec![low, Seg2::Line { a: b, b: c }, high, Seg2::Line { a: d, b: a }] }
 }
 
 /// How far apart two walls are where they are the same number of lines and arcs of the same
