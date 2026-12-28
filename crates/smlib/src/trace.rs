@@ -399,7 +399,7 @@ mod tests {
             assert_eq!(ends.len(), 2, "{params}");
             // the index is the edge's in the record the sheet is written as, where a replay reads it
             let index = params["edges"]["picked"][0]["index"].as_u64().unwrap() as usize;
-            for v in record.edges[index].vertices.unwrap() {
+            for v in record.edges[index].vertices {
                 let p = record.vertices[v as usize].point;
                 assert!(ends.iter().any(|q| p.iter().zip(q).all(|(a, b)| (a - b).abs() < 1e-9)), "{corner:?}: edge {index}, {params}");
             }
