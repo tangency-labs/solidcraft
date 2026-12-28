@@ -1762,15 +1762,8 @@ fn c2_sort_points(
         // which on large or arc-length-parameterized edges can exceed `approx_tol_3d`
         // in 3D and drop a distinct corner rail crossing (#40547). Confirm in 3D along
         // `st.curve` before dropping, and at the ends keep the outermost point.
-        match c2_insert_or_collide(&proj_params, t, d_scale) {
-            C2Insert::At(index) => {
-                if index > st.tsect_pnts.len() {
-                    return Err(invalid("sorted intersection point index out of range"));
-                }
-                proj_params.insert(index, t);
-                st.store.get_mut(cx.fillets, r)?.curve_parameter = -BIG_DOUBLE;
-                st.tsect_pnts.insert(index, r);
-            }
+        let new_place = match c2_insert_or_collide(&proj_params, t, d_scale) {
+            C2Insert::At(index) => Some(index),
             C2Insert::Near(kk) => {
                 let Some(&p) = proj_params.get(kk) else {
                     return Err(invalid("sorted intersection point index out of range"));
@@ -1779,23 +1772,28 @@ fn c2_sort_points(
                 let dist_3d = (t - p).abs() * speed;
                 let dedup_tol = 0.25 * approx_tol_3d;
                 if dist_3d >= dedup_tol {
-                    let index = proj_params.partition_point(|&q| q < t);
-                    if index > st.tsect_pnts.len() {
-                        return Err(invalid("sorted intersection point index out of range"));
+                    Some(proj_params.partition_point(|&q| q < t))
+                } else {
+                    if (kk == 0 && t < p) || (kk + 1 == proj_params.len() && t > p) {
+                        if let (Some(p_slot), Some(r_slot)) =
+                            (proj_params.get_mut(kk), st.tsect_pnts.get_mut(kk))
+                        {
+                            *p_slot = t;
+                            st.store.get_mut(cx.fillets, r)?.curve_parameter = -BIG_DOUBLE;
+                            *r_slot = r;
+                        }
                     }
-                    proj_params.insert(index, t);
-                    st.store.get_mut(cx.fillets, r)?.curve_parameter = -BIG_DOUBLE;
-                    st.tsect_pnts.insert(index, r);
-                } else if (kk == 0 && t < p) || (kk + 1 == proj_params.len() && t > p) {
-                    if let (Some(p_slot), Some(r_slot)) =
-                        (proj_params.get_mut(kk), st.tsect_pnts.get_mut(kk))
-                    {
-                        *p_slot = t;
-                        st.store.get_mut(cx.fillets, r)?.curve_parameter = -BIG_DOUBLE;
-                        *r_slot = r;
-                    }
+                    None
                 }
             }
+        };
+        if let Some(index) = new_place {
+            if index > st.tsect_pnts.len() {
+                return Err(invalid("sorted intersection point index out of range"));
+            }
+            proj_params.insert(index, t);
+            st.store.get_mut(cx.fillets, r)?.curve_parameter = -BIG_DOUBLE;
+            st.tsect_pnts.insert(index, r);
         }
     }
     Ok(())
@@ -1826,7 +1824,7 @@ fn c2_insert_or_collide(proj_params: &[f64], t: f64, d_scale: f64) -> C2Insert {
 }
 
 fn c2_curve_speed(k: &Kernel, curve: &Curve, ivl: &Extent1d, param: f64) -> Result<f64> {
-    let clamped = param.clamp(ivl.min(), ivl.max());
+    let clamped = crate::math::clamp_to(param, ivl.min(), ivl.max());
     let pv = curve.evaluate(k, clamped, 1, true, false)?;
     let deriv = pv
         .get(1)
