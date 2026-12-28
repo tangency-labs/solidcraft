@@ -1077,7 +1077,10 @@ pub fn sketch_line(st: &ModelState, sketch: u64, curve: &str) -> Result<(Vec3, V
 
 /// Where the corner is whose edges are named `names`, else what stands in for it (`gone`).
 fn vertex_point(ctx: &Ctx, at: Vec3, names: Option<&[String]>, gone: Option<GoneCorner>) -> Result<Vec3> {
-    let Some(names) = names else { return nearest_vertex(ctx.st, at, anywhere).ok_or_else(|| bad("there is no vertex")) };
+    // (a corner is kept by two names or more)
+    let Some(names) = names.filter(|names| (2..=MAX_VERTEX_EDGES).contains(&names.len())) else {
+        return nearest_vertex(ctx.st, at, anywhere).ok_or_else(|| bad("there is no vertex"));
+    };
     if gone == Some(GoneCorner::Nearest) {
         return named_vertex_of(bodies(ctx.st), at, names, point_tolerance, any_edge)
             .or_else(|| nearest_vertex(ctx.st, at, anywhere))
@@ -1095,14 +1098,9 @@ fn vertex_point(ctx: &Ctx, at: Vec3, names: Option<&[String]>, gone: Option<Gone
     {
         return Ok(v);
     }
-    let near = if gone == Some(GoneCorner::Here) {
-        at_place
-    } else if lost.is_some() {
-        at_pick
-    } else {
-        anywhere
-    };
-    nearest_vertex(ctx.st, at, near).ok_or_else(|| lost.map_or_else(|| bad("there is no vertex"), |name| gone_corner(name, at)))
+    // Named edges that are all there but no longer meet are no corner either.
+    let near = if gone == Some(GoneCorner::Here) { at_place } else { at_pick };
+    nearest_vertex(ctx.st, at, near).ok_or_else(|| gone_corner(lost.or(names.first()).map_or("", String::as_str), at))
 }
 
 /// How far from the point asked for a corner of `b` may lie to stand in for one that is gone: at the
