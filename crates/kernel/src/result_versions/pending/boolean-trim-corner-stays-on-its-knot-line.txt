@@ -1,0 +1,1 @@
+boolean: a trim that turns where its surface's parameters change speed keeps that corner on its line when its end is moved to its vertex. Cuts through thickened forms that were refused for a kink in a 2D curve are made.
