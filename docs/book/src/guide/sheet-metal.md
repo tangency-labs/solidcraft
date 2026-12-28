@@ -235,7 +235,8 @@ corner of the base (the base runs on past it, like the leg of an L), the rest of
 stays, and the rule's **bend relief** (`relief_width` and `relief_depth`; Relief Width and
 Relief Depth in Sheet Metal Rules) is cut into it beside the bend's end: a slot the relief
 width wide, from the relief depth before the bend line to the relief width past the flange's
-far edge in the flat pattern. The bend and the flange are then free of the base, folded and
+far edge in the flat pattern. Where the corner isn't square the flange's side leans, and the
+slot follows it. The bend and the flange are then free of the base, folded and
 flat. Where the base runs on past the bend's end by less than the relief width, no slot is
 cut: the base is cut back to the bend's tangent line there instead, so that none of it lies
 against the bend's end. A relief that can't be
@@ -817,7 +818,9 @@ positive retained or removed depth layer must meet the kernel's 0.000001 mm extr
 resolution; smaller layers report an error rather than being rounded away. To Object can
 retain a tool that trims to a straight prism, using its actual trimmed footprint. A curved
 tool with varying depth is refused before changing sheet geometry. Pocket profiles can move with planar panels when forming,
-but a pocket crossing a bend zone cannot yet be refolded. Machining folded bend material,
+but a pocket crossing a bend zone cannot yet be refolded. A pocket cut into the unfolded sheet across a
+bend's edge is refused where Refold would lose more than 5% of it; where it would lose less, the cut
+gets a warning with the amount. Machining folded bend material,
 tapered sheet cuts and other unsupported 3D sheet Cut/Intersect operations report an error before changing
 the design; they cannot silently restore removed material during a later sheet rebuild.
 
