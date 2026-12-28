@@ -449,8 +449,13 @@ type Case<'a> = (fn() -> Session, &'a str, f64, &'a [[f64; 3]], f64, f64);
 /// moved one step of the surface's parameter (on the torus moved 25, at the angle it leaves the
 /// meridians at: its geodesic turns back). The torus's circles moved 12 can still be offset, and an
 /// offset runs on past its end straight, not round the circle: of the 2003.1814 with both circles
-/// carried on that takes 0.3066 at the low one and 0.7362 at the high one. Curvature: 0.74.0's areas,
-/// whose first side was moved one parameter step, not the distance all along, within 1 in 200.
+/// carried on that takes 0.3066 at the low one and 0.7362 at the high one.
+///
+/// Curvature: the wavy sheet's worked out the same way, on the surface the mode carries on past its
+/// right side: the last span of the rows along x mirrored in the plane across their end, the second
+/// point from the end's second derivative; past the wavy side it runs on straight, as in Natural.
+/// (0.74.0's 1769.336 is 9.3 less, in Natural 3.9: it moved the right side one parameter step, 6 at its
+/// middle only.) The others' are 0.74.0's areas, with that difference in them, so within 1 in 200.
 #[test]
 fn a_side_extends_after_another_step_moved_the_one_beside_it() {
     let (left, right, wave) = ([0.0, 15.0, 1.0], [40.0, 18.0, 1.0], [20.0, 5.0, 0.0]);
@@ -463,7 +468,7 @@ fn a_side_extends_after_another_step_moved_the_one_beside_it() {
         (torus, "natural", 12.0, &[MERIDIAN, LOW, HIGH], 2002.1386, 1e-5),
         (torus, "natural", 25.0, &[MERIDIAN, HIGH], 2283.9237, 1e-5),
         (torus, "natural", 25.0, &[MERIDIAN, LOW], 2294.3623, 1e-5),
-        (wavy, "curvature", 6.0, &[right, wave], 1769.336, 5e-3),
+        (wavy, "curvature", 6.0, &[right, wave], 1778.60173, 2e-6),
         (waved, "curvature", 5.0, &[west, far], 14100.459, 5e-3),
         (waved, "curvature", 5.0, &[west, near], 13996.746, 5e-3),
         (waved, "curvature", 5.0, &[east, far], 14092.491, 5e-3),

@@ -350,6 +350,21 @@ fn gap_at_quarters(
     Ok(worst)
 }
 
+/// The cubic B-spline through `points` at the parameters `params`, one each.
+fn spline_through(params: &[f64], points: &[Point3]) -> Result<Curve> {
+    let made = BSplineCurve::create_interpolating_curve_with_params(
+        ParamMethod::ChordLength,
+        3,
+        3,
+        points,
+        &[],
+        None,
+        false,
+        Some(params),
+    );
+    Ok(Curve::from(made.map_err(GeodesicError::Kernel)?))
+}
+
 /// The cubic B-spline through the points `stations(count)` gives at its parameters, measured at
 /// the middle of every span against `truth` there, the stations doubled from
 /// [`FIRST_STATIONS`] while the worst is past `tolerance` (at most [`MAX_STATIONS`]): the one
@@ -363,19 +378,7 @@ fn fitted(
     let mut count = FIRST_STATIONS;
     loop {
         let (params, points) = stations(count)?;
-        let fit = Curve::from(
-            BSplineCurve::create_interpolating_curve_with_params(
-                ParamMethod::ChordLength,
-                3,
-                3,
-                &points,
-                &[],
-                None,
-                false,
-                Some(&params),
-            )
-            .map_err(GeodesicError::Kernel)?,
-        );
+        let fit = spline_through(&params, &points)?;
         let mut worst = 0.0_f64;
         for (a, b) in params.iter().zip(params.iter().skip(1)) {
             let mid = 0.5 * (a + b);
@@ -569,10 +572,13 @@ pub(crate) fn from_point(
 /// included, it turns nowhere the surface does not.
 ///
 /// The rate of the other parameter by `across` is integrated by the classical Runge-Kutta rule, cut at
-/// the knot lines of both, in twice as many steps until the end settles as a geodesic's does; the
-/// curve is fitted as a geodesic is ([`from_point`]), on how far `across` has changed, from 0. (Where
-/// a knot line of `across` lies is known; where the curve comes to one of the other parameter, as to
-/// a joint of a cylinder's circle, is searched for within the step that crosses it: [`meets`].)
+/// the knot lines of both, once along all the stations, in twice as many steps until every one of them
+/// settles as a geodesic's end does. (Where a knot line of `across` lies is known; where the curve
+/// comes to one of the other parameter, as to a joint of a cylinder's circle, is searched for within
+/// the step that crosses it: [`meets`].) The curve is fitted as a geodesic is, on the length run from
+/// 0: by how far `across` has changed it would be no smoother than the parameters are, and across a
+/// knot line where their speed bends the fit would gain only by the square of the stations' spacing.
+/// The stations are even in `across`, and measured at the one between each two.
 ///
 /// # Errors
 /// `InvalidInput` for a point with no foot, a direction that does not run towards `to` or lies
@@ -633,8 +639,8 @@ pub(crate) fn at_constant_angle(
     if !(with.is_finite() && square.is_finite() && with > 0.0) {
         return Err(invalid("a direction that does not run towards the line"));
     }
-    // how fast the other parameter changes by the length run in `across`
-    let rate = |t: f64, y: f64, ahead: bool, toward: f64| -> Result<f64> {
+    // how fast the other parameter changes, and the length of the curve grows, as `across` changes
+    let rate = |t: f64, y: f64, ahead: bool, toward: f64| -> Result<[f64; 2]> {
         let (d, e, f) = frame(start + sign * t, y, ahead, toward)?;
         let (a, b) = Shoot::parameter_direction(&d, e * with + f * square)?;
         let (along, beside) = if on_u { (a, b) } else { (b, a) };
@@ -644,7 +650,7 @@ pub(crate) fn at_constant_angle(
                 "a direction along the parameter lines it is to come to",
             ));
         }
-        Ok(beside / (along * sign))
+        Ok([beside / (along * sign), 1.0 / (along * sign)])
     };
     let mut cuts: Vec<f64> = knots
         .iter()
@@ -652,90 +658,101 @@ pub(crate) fn at_constant_angle(
         .filter(|t| *t > CUT_MARGIN * length && *t < length)
         .collect();
     cuts.sort_by(f64::total_cmp);
-    // one step of `h` from `y` at `t`, `y` moving by `toward`: its end and the rate there. A stage
-    // past `line`, the knot line of `y` the step is cut at, is read on it, on the step's side.
-    let step = |t: f64, y: f64, h: f64, toward: f64, line: Option<f64>| -> Result<(f64, f64)> {
+    // one step of `h` from `y` at `t`, `y` moving by `toward`: its end, the length it runs and the rate
+    // of `y` at its end. A stage past `line`, the knot line of `y` the step is cut at, is read on it,
+    // on the step's side.
+    let step = |t: f64, y: f64, h: f64, toward: f64, line: Option<f64>| -> Result<[f64; 3]> {
         let read = |t: f64, at: f64, ahead: bool| match line {
             Some(line) if (at - line) * toward >= 0.0 => rate(t, line, ahead, -toward),
             _ => rate(t, at, ahead, toward),
         };
-        let k1 = rate(t, y, true, toward)?;
-        let k2 = read(t + 0.5 * h, y + 0.5 * h * k1, true)?;
-        let k3 = read(t + 0.5 * h, y + 0.5 * h * k2, true)?;
+        let [k1, l1] = rate(t, y, true, toward)?;
+        let [k2, l2] = read(t + 0.5 * h, y + 0.5 * h * k1, true)?;
+        let [k3, l3] = read(t + 0.5 * h, y + 0.5 * h * k2, true)?;
         // (the last step's end is the knot line, read from this side of it)
-        let k4 = read(t + h, y + h * k3, false)?;
-        Ok((y + h / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4), k4))
+        let [k4, l4] = read(t + h, y + h * k3, false)?;
+        let mean = |a: f64, b: f64, c: f64, d: f64| h / 6.0 * (a + 2.0 * b + 2.0 * c + d);
+        Ok([y + mean(k1, k2, k3, k4), mean(l1, l2, l3, l4), k4])
     };
-    let setting_out = rate(0.0, other, true, 0.0)?;
-    let run = |t: f64, steps: usize| -> Result<f64> {
-        let (mut y, mut toward) = (other, setting_out);
+    let [setting_out, _] = rate(0.0, other, true, 0.0)?;
+    // the length run and the point where `across` has changed by each of `marks` (growing, from past
+    // 0), in `steps` steps from each to the next, or to a knot line of `across` between them
+    let march = |marks: &[f64], steps: usize| -> Result<Vec<(f64, Point3)>> {
+        let (mut y, mut toward, mut ran, mut at) = (other, setting_out, 0.0, 0.0);
         // past so many cuts a step is taken whole: it then differs from the finer steps, and the
         // doubling goes on
-        let mut most = steps.saturating_mul(MAX_CUTS);
-        let mut at = 0.0;
-        for end in cuts
-            .iter()
-            .copied()
-            .take_while(|cut| *cut < t)
-            .chain(std::iter::once(t))
-        {
-            #[allow(clippy::cast_precision_loss)] // at most MAX_STEPS
-            let h = (end - at) / steps as f64;
-            for i in 0..steps {
+        let mut most = steps.saturating_mul(marks.len()).saturating_mul(MAX_CUTS);
+        let mut out = Vec::new();
+        for &mark in marks {
+            let from = at;
+            for end in cuts
+                .iter()
+                .copied()
+                .filter(|cut| *cut > from && *cut < mark)
+                .chain(std::iter::once(mark))
+            {
                 #[allow(clippy::cast_precision_loss)] // at most MAX_STEPS
-                let mut x = at + h * i as f64;
-                let mut left = h;
-                while left > CUT_MARGIN * h {
-                    y = onto_line(y, toward, others, period);
-                    let (end, turned) = step(x, y, left, toward, None)?;
-                    let same = rounding(y, others, period);
-                    let knot = if most == 0 {
-                        None
-                    } else {
-                        knot_ahead(y, end, 1.0, (0.0, same), others, period)?
-                    };
-                    let met = match knot {
-                        Some((f, line)) => {
-                            let way = line - y;
-                            let to = |cut: f64| -> Result<Option<[f64; 4]>> {
-                                let (y, rate) = step(x, y, cut, way, Some(line))?;
-                                Ok(Some([y, x + cut, rate, 1.0]))
-                            };
-                            let line = Line {
-                                axis: 0,
-                                from: y,
-                                at: line,
-                                same,
-                            };
-                            meets(to, line, f * left, left, false)?.map(|(cut, _)| (cut, line.at))
-                        }
-                        None => None,
-                    };
-                    let Some((cut, line)) = met else {
-                        (y, toward) = (end, turned);
-                        break;
-                    };
-                    most -= 1;
-                    toward = line - y;
-                    y = line;
-                    x += cut;
-                    left -= cut;
+                let h = (end - at) / steps as f64;
+                for i in 0..steps {
+                    #[allow(clippy::cast_precision_loss)] // at most MAX_STEPS
+                    let mut x = at + h * i as f64;
+                    let mut left = h;
+                    while left > CUT_MARGIN * h {
+                        y = onto_line(y, toward, others, period);
+                        let [end, long, turned] = step(x, y, left, toward, None)?;
+                        let same = rounding(y, others, period);
+                        let knot = if most == 0 {
+                            None
+                        } else {
+                            knot_ahead(y, end, 1.0, (0.0, same), others, period)?
+                        };
+                        let met = match knot {
+                            Some((f, line)) => {
+                                let way = line - y;
+                                let to = |cut: f64| -> Result<Option<[f64; 4]>> {
+                                    let [y, long, rate] = step(x, y, cut, way, Some(line))?;
+                                    Ok(Some([y, long, rate, 0.0]))
+                                };
+                                let line = Line {
+                                    axis: 0,
+                                    from: y,
+                                    at: line,
+                                    same,
+                                };
+                                meets(to, line, f * left, left, false)?
+                                    .map(|(cut, [_, long, ..])| (cut, long, line.at))
+                            }
+                            None => None,
+                        };
+                        let Some((cut, long, line)) = met else {
+                            (y, toward) = (end, turned);
+                            ran += long;
+                            break;
+                        };
+                        most -= 1;
+                        toward = line - y;
+                        y = line;
+                        ran += long;
+                        x += cut;
+                        left -= cut;
+                    }
                 }
+                at = end;
             }
-            at = end;
+            out.push((ran, frame(start + sign * mark, y, false, 0.0)?.0.p));
         }
-        Ok(y)
+        Ok(out)
     };
-    let point = |t: f64| -> Result<Point3> {
-        if t <= 0.0 {
-            return Ok(first.p);
-        }
-        let mut steps = FIRST_STEPS;
-        let mut last = frame(start + sign * t, run(t, steps)?, false, 0.0)?.0.p;
-        while steps < MAX_STEPS {
+    let settled = |marks: &[f64]| -> Result<Vec<(f64, Point3)>> {
+        let mut steps = 1;
+        let mut last = march(marks, steps)?;
+        while steps * marks.len() < MAX_STEPS {
             steps *= 2;
-            let next = frame(start + sign * t, run(t, steps)?, false, 0.0)?.0.p;
-            if next.distance(last) <= shoot.settle {
+            let next = march(marks, steps)?;
+            let near = |((s, p), (t, q)): (&(f64, Point3), &(f64, Point3))| {
+                (s - t).abs() <= shoot.settle && p.distance(*q) <= shoot.settle
+            };
+            if last.iter().zip(&next).all(near) {
                 return Ok(next);
             }
             last = next;
@@ -745,16 +762,28 @@ pub(crate) fn at_constant_angle(
             iterations: u32::try_from(MAX_STEPS).unwrap_or(u32::MAX),
         }))
     };
-    fitted(
-        k,
-        |count| {
-            let params = station_params(&Extent1d::from_raw(0.0, length), count);
-            let points = params.iter().map(|&t| point(t)).collect::<Result<_>>()?;
-            Ok((params, points))
-        },
-        &point,
-        tolerance,
-    )
+    let mut count = FIRST_STATIONS;
+    loop {
+        // the stations, and one to measure at between each two
+        let marks = station_params(&Extent1d::from_raw(0.0, length), 2 * count - 1);
+        let mut read = vec![(0.0, first.p)];
+        read.extend(settled(marks.get(1..).unwrap_or_default())?);
+        let (params, points): (Vec<f64>, Vec<Point3>) = read.iter().copied().step_by(2).unzip();
+        let curve = spline_through(&params, &points)?;
+        let mut worst = 0.0_f64;
+        for (s, p) in read.iter().skip(1).step_by(2) {
+            let on = curve.evaluate_point(k, *s).map_err(GeodesicError::Kernel)?;
+            worst = worst.max(on.distance(*p));
+        }
+        if worst <= tolerance || count >= MAX_STATIONS {
+            return Ok(GeodesicOffset {
+                curve,
+                worst,
+                stations: count,
+            });
+        }
+        count = (2 * count - 1).min(MAX_STATIONS);
+    }
 }
 
 /// The geodesic circle's arc of radius `radius` about `center` (its foot on `surface` over

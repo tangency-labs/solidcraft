@@ -1252,8 +1252,8 @@ fn an_arc_about_a_point_on_a_sphere_is_the_small_circle() {
 }
 
 /// Round the cylinder of radius 5 the curve that keeps 30 degrees to the circles round it from
-/// (5, 0, 1) up to z = 9 is the helix its geodesic is, on the height gone, across the seam: 8 / tan 30
-/// round, 2.771 rad. One that runs down, or along the circle, does not come to z = 9, and one up past
+/// (5, 0, 1) up to z = 9 is the helix its geodesic is, on the length run, 8 / sin 30 = 16, across the seam: 8 / tan
+/// 30 round, 2.771 rad. One that runs down, or along the circle, does not come to z = 9, and one up past
 /// the wall's top (z = 10) leaves it.
 #[test]
 fn a_curve_at_a_constant_angle_round_a_cylinder_is_the_helix() {
@@ -1286,6 +1286,8 @@ fn a_curve_at_a_constant_angle_round_a_cylinder_is_the_helix() {
     let (ca, sa) = (det::cos(a), det::sin(a));
     let g = run(Vec3::new(0.0, ca, sa), high).unwrap();
     assert!(g.worst <= 1e-7, "{}", g.worst);
+    let long = g.curve.natural_interval().length();
+    assert!((long - 16.0).abs() <= 1e-7, "{long}");
     for (i, p) in along(&k, &g.curve).into_iter().enumerate() {
         let up = 8.0 * i as f64 / 200.0;
         let th = up * ca / sa / 5.0;
@@ -1303,7 +1305,8 @@ fn a_curve_at_a_constant_angle_round_a_cylinder_is_the_helix() {
 
 /// On a flat sheet whose lines along one parameter are parallel and straight ([`flat_sheet`]) the
 /// curve that keeps its angle to them is the straight line, across a knot line of the other parameter
-/// of each multiplicity, plain and weighted, that parameter across u and across v, up and down.
+/// of each multiplicity, plain and weighted, that parameter across u and across v, up and down. It
+/// runs at an even speed however uneven the parameters are, so the first stations are enough.
 #[test]
 fn a_curve_at_a_constant_angle_crosses_a_knot_line_straight() {
     let k = Kernel::default();
@@ -1330,9 +1333,11 @@ fn a_curve_at_a_constant_angle_crosses_a_knot_line_straight() {
                 let g = at_constant_angle(&shoot, from, w, across, 0.6, 1e-7).unwrap();
                 let what = format!("{times} times, weighted {weighted}, turned {turned}, up {up}");
                 assert!(g.worst <= 1e-7, "{what}: {}", g.worst);
+                assert_eq!(g.stations, FIRST_STATIONS, "{what}");
+                let long = g.curve.natural_interval().length();
                 let points = along(&k, &g.curve);
-                for p in &points {
-                    let off = (*p - from).cross(w).length();
+                for (i, p) in points.iter().enumerate() {
+                    let off = p.distance(from + w * (long * i as f64 / 200.0));
                     assert!(off <= 1e-6, "{what}: {off:e} off at {p:?}");
                 }
                 let knot = shoot.derivs(on(0.6, 1.0), (0.0, 0.0)).unwrap().p;
