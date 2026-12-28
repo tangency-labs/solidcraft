@@ -1,6 +1,6 @@
 {
   "ar": {
-    "ui.weld.notice.clash_part": "يمتد خط اللحام داخل {part}، وهو جزء لا يربطه هذا اللحام."
+    "ui.weld.notice.clash_part": "تمتد الدرزة إلى داخل {part}، وهو جزء لا يربطه هذا اللحام."
   },
   "de": {
     "ui.weld.notice.clash_part": "Die Naht läuft in {part}, ein Teil, das diese Schweißnaht nicht verbindet."

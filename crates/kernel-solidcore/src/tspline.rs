@@ -170,7 +170,7 @@ fn nurbs_region_sheet_with_budget(surface: &NurbsSurface, boundaries: &[Vec<[f64
             let (curve, interval) = spline_curve(&controls, knots)?;
             let edge = index(parts.edges.len())?;
             parts.edges.push(b::Edge { nurbs: None, curve, interval, vertices: ends, tolerance: 0.0, uses: Vec::new() });
-            uses.push(b::OrientedEdge { edge, forward, pcurve: uv_line(from, to, interval) });
+            uses.push(b::OrientedEdge { edge, forward, pcurve: uv_line(from, to, interval).into() });
         }
         loops.push(b::Loop::Edges { edges: uses });
     }
@@ -324,7 +324,7 @@ pub(crate) mod before_keys {
                         }
                     };
                     let pcurve = uv_line(local(made.0), local(made.1), [0.0, 1.0]);
-                    pieces.push(b::OrientedEdge { edge, forward: made == (ka, kb), pcurve });
+                    pieces.push(b::OrientedEdge { edge, forward: made == (ka, kb), pcurve: pcurve.into() });
                 }
                 if side >= 2 {
                     pieces.reverse();
@@ -430,7 +430,7 @@ pub(crate) mod before_keys {
                     };
                     let interval = parts.edges.get(edge as usize).map(|e| e.interval).ok_or_else(|| fail("an edge reference"))?;
                     let pcurve = uv_line(st(made.0), st(made.1), interval);
-                    pieces.push(b::OrientedEdge { edge, forward: made == (ka, kb), pcurve });
+                    pieces.push(b::OrientedEdge { edge, forward: made == (ka, kb), pcurve: pcurve.into() });
                 }
                 if side >= 2 {
                     pieces.reverse();
@@ -627,7 +627,7 @@ mod tests {
             for boundary in &r.faces[0].loops {
                 let b::Loop::Edges { edges } = boundary else { panic!("edge loop") };
                 for edge_use in edges {
-                    assert!(matches!(edge_use.pcurve, Curve2::RationalSpline { .. }));
+                    assert!(matches!(&*edge_use.pcurve, Curve2::RationalSpline { .. }));
                     let edge = &r.edges[edge_use.edge as usize];
                     assert!(matches!(edge.curve, b::Curve::RationalSpline { .. }));
                     let exact = ExactCurve::read(edge.parameters()).unwrap();
