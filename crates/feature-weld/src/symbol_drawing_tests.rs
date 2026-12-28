@@ -935,6 +935,9 @@ fn melt_through_is_a_filled_half_round_opposite_the_groove_under_aws_only() {
             }
         }
     }
+    // (named here, not by the helper the check itself uses: a layer on a surface has no root)
+    let n = Weld { arrow_side: Some(plain(Kind::Surfacing)), other_side: melt.clone(), all_round: false, field: false, tail: None };
+    assert!(n.validate().is_err(), "{n:?}");
     for (arrow_side, other_side) in [(None, melt.clone()), (melt.clone(), None)] {
         let n = Weld { arrow_side, other_side, all_round: false, field: false, tail: Some("135".into()) };
         assert!(n.validate().is_err(), "alone: {n:?}");
