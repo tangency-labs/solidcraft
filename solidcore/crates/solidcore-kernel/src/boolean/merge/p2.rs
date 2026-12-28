@@ -236,6 +236,7 @@ impl<O: ClassObject + SolutionObject + Ord> MergeState<TopologyIntersector<O>> {
         state.manifold_boolean = Some(true);
         state.intersection_loop_closed = Some(true);
         state.set_merge_options(options);
+        state.intersector.mated_contacts = k.contact_readings().mated_contacts().clone();
 
         // The user can ask us to calculate a tolerance based on the geometry by
         // specifying a zero tolerance.

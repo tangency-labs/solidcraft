@@ -687,6 +687,11 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
         })?
     }
 
+    /// Carry the whole operation's contact-edge attempt into the shared intersector.
+    pub(crate) fn set_mated_contacts(&mut self, contacts: crate::kernel::MatedContacts) {
+        self.intersector.mated_contacts = contacts;
+    }
+
     /// Set the same explicit intersection tolerances supplied to `SmMerge`.
     /// Leaving them at zero retains the context-only intersector defaults;
     /// automatic tolerance selection belongs to the merge constructor's owner.
@@ -741,6 +746,7 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
                 self.keys.object(true, e)
             });
         }
+        self.set_mated_contacts(kernels.primary.contact_readings().mated_contacts().clone());
         let options = self.merge.options;
         let brought = primary
             .as_ref()

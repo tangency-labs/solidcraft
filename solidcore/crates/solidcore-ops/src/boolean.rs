@@ -62,8 +62,8 @@ use crate::body::{
 };
 use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{
-    failed_so_far, failure_back, later_try, read_locked, run_on, run_taking, trying_again,
-    BallReading,
+    failed_so_far, failure_back, later_try, read_locked, run_on, run_taking,
+    settling_mated_contacts, trying_again, BallReading,
 };
 use crate::{Error, OpenLoop, Order, PointLocation, Result};
 
@@ -607,7 +607,7 @@ fn without_the_gap(
 ) -> KernelResult<Option<Done>> {
     let (a, b) = operands.matched(k)?;
     let (first, second) = (brep_copy(k, &a)?, brep_copy(k, &b)?);
-    let mut done = matched_pair(k, a, b, op, expect, Contract::Proved);
+    let mut done = trying_again(|| matched_pair(k, a, b, op, expect, Contract::Proved));
     if refused_or_unsound(k, &mut done)? {
         return Ok(None);
     }
@@ -691,36 +691,165 @@ fn matched_pair(
         .ids()
         .next_back()
         .map_or(0, |f| f.index().saturating_add(1));
-    let witnesses = Witnesses::of(k, &a, &b, op, expect)?;
+    let mut witnesses = Witnesses::of(k, &a, &b, op, expect)?;
     let coarser = CoarserTolerance::of([&a, &b]);
     let held = if op == BooleanOp::Union {
         Held::of(k, &[&a, &b], expect)?
     } else {
         Held::default()
     };
-    let res = if op == BooleanOp::Union {
-        sm::boolean_union_constrained(k, a, b).map(|body| (body, None))
+    // Retain only the subtraction primary that main's checks do not already keep.
+    // No geometric preflight runs before the ordinary Boolean: even a read-only
+    // face query may fill caches or consume the operation's remaining work budget.
+    let eligible = expect.solid()
+        && !later_try()
+        && !k.contact_readings().mated_contacts().is_active()
+        && !crate::session::mated_contacts().is_active();
+    let primary = if eligible && op == BooleanOp::Subtract {
+        a.clone_for_trial_keeping_definitions().ok()
     } else {
-        sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(op))
+        None
     };
-    let done = finish_or_refute_empty(
-        k,
-        res,
-        witnesses,
-        expect,
-        contract,
-        primary_orig_slots,
-        coarser,
-    )
-    .and_then(|d| held.refute(k, d));
-    let done = match op {
-        BooleanOp::Union => misplaced_as_refusal(done),
-        _ => done,
+    let eligible = eligible && (op != BooleanOp::Subtract || primary.is_some());
+    let readings = k.contact_readings().clone();
+    let mut inputs = Some((a, b));
+    // The selector owns the attempt; the kernel call is already open, so carry that
+    // attempt into its intersector explicitly rather than opening another call.
+    let mut attempt = || {
+        // Inherited attempts keep their kernel readings. Only this selector may
+        // install a new attempt, and only its second invocation is a retry here.
+        let retry = inputs.is_none();
+        if eligible {
+            let contacts = crate::session::mated_contacts();
+            k.set_contact_readings(readings.clone().with_mated_contacts(contacts));
+        }
+        let mut done = (|| {
+            let (a, b) = if let Some(inputs) = inputs.take() {
+                inputs
+            } else {
+                let Some((a, b)) = contact_operands(&held, &witnesses, primary.as_ref(), op) else {
+                    return Err(SolidError::invalid_input(
+                        "boolean::matched_pair",
+                        "contact retry has no retained operands",
+                    ));
+                };
+                (
+                    a.clone_for_trial_keeping_definitions()?,
+                    b.clone_for_trial_keeping_definitions()?,
+                )
+            };
+            let primary_orig_slots = if retry {
+                a.faces()
+                    .ids()
+                    .next_back()
+                    .map_or(0, |f| f.index().saturating_add(1))
+            } else {
+                primary_orig_slots
+            };
+            let res = if op == BooleanOp::Union {
+                sm::boolean_union_constrained(k, a, b).map(|body| (body, None))
+            } else {
+                sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(op))
+            };
+            let done = finish_or_refute_empty(
+                k,
+                res,
+                &mut witnesses,
+                expect,
+                if retry { Contract::Proved } else { contract },
+                primary_orig_slots,
+                coarser,
+            )
+            .and_then(|d| held.refute(k, d));
+            let done = match op {
+                BooleanOp::Union => misplaced_as_refusal(done),
+                _ => done,
+            };
+            let done = done.and_then(|d| match held.operands.as_slice() {
+                [a, b] => other_order(k, d, a, b, expect),
+                _ => Ok(d),
+            });
+            // The consuming entry point needs the same ordinary recovery as
+            // union_copies before it considers changing the contact construction.
+            // Accepted results never reach another merge or another query here.
+            if let ([a, b], Some(whole)) = (held.operands.as_slice(), open_union(&done, expect)) {
+                let cb = brep_copy(k, b)?;
+                let ca = brep_copy(k, a)?;
+                return match union_other_way_round(k, cb, ca, expect, whole)? {
+                    Some(again) => Ok(again),
+                    None => done,
+                };
+            }
+            done
+        })();
+        // A body or empty answer accepted by main is final. In particular, do
+        // not run level2 on it: that query can mutate the body or stop the call.
+        // The extra certification and piece checks belong exclusively to a retry.
+        if !retry {
+            let stands = !contact_retry_needed(&done);
+            return (done, stands);
+        }
+        let judged = (|| {
+            if refused_or_unsound(k, &mut done)? {
+                return Ok(false);
+            }
+            match (
+                &done,
+                contact_operands(&held, &witnesses, primary.as_ref(), op),
+            ) {
+                (Ok(Done::Body(body, _)), Some((a, b))) => has_every_piece(k, body, a, b, op),
+                _ => Ok(false),
+            }
+        })();
+        let stands = match judged {
+            Ok(stands) => stands,
+            Err(stop) if stop.is_cancelled() => return (Err(stop), true),
+            // An inconclusive retry check cannot replace the first refusal.
+            Err(_) => false,
+        };
+        let stopped = done.as_ref().is_err_and(SolidError::is_cancelled);
+        (done, stands || stopped)
     };
-    done.and_then(|d| match held.operands.as_slice() {
-        [a, b] => other_order(k, d, a, b, expect),
-        _ => Ok(d),
-    })
+    let (done, _) = if eligible {
+        settling_mated_contacts(&mut attempt, |(_, stands)| *stands)
+    } else {
+        attempt()
+    };
+    if eligible {
+        k.set_contact_readings(readings);
+    }
+    done
+}
+
+/// Only an existing refusal can start the contact retry. An accepted body or
+/// empty answer is never subjected to a new query or result contract here.
+fn contact_retry_needed(done: &KernelResult<Done>) -> bool {
+    match done {
+        Ok(Done::Body(..) | Done::Empty) => false,
+        Ok(Done::Refused(_)) => true,
+        Err(e) => !e.is_unported_or_cancelled() && !e.root_cause().is_not_certified(),
+    }
+}
+
+/// The untouched pair already retained by the ordinary result checks, plus the
+/// subtraction primary retained only for an eligible contact retry.
+fn contact_operands<'a>(
+    held: &'a Held,
+    witnesses: &'a Witnesses,
+    primary: Option<&'a Brep>,
+    op: BooleanOp,
+) -> Option<(&'a Brep, &'a Brep)> {
+    match op {
+        BooleanOp::Union => match held.operands.as_slice() {
+            [a, b] => Some((a, b)),
+            _ => None,
+        },
+        BooleanOp::Intersect => match witnesses.0.as_slice() {
+            [b, a] => Some((&a.against, &b.against)),
+            _ => None,
+        },
+        BooleanOp::Subtract => Some((primary?, &witnesses.0.first()?.against)),
+    }
 }
 
 /// Union copies of two bodies under [`Contract::Closed`]. For a failed radial search at a
@@ -871,6 +1000,22 @@ pub fn union_after_leak(a: &Body, b: &Body, by_rule: bool) -> Result<Option<Body
     result(d, Ok(None))
 }
 
+/// A solid union that leaked or did not close may use the existing reverse-order
+/// recovery. A leak also requires the repeated result to hold the whole boundary.
+/// Accepted bodies, empty results and stopped work are final here.
+fn open_union(first: &KernelResult<Done>, expect: Expect) -> Option<bool> {
+    if !expect.solid() {
+        return None;
+    }
+    match first {
+        Err(e) if matches!(e.boolean_failure(), Some(BooleanFailure::SolidLeaks { .. })) => {
+            Some(true)
+        }
+        Ok(Done::Refused(Error::NotSolid)) => Some(false),
+        _ => None,
+    }
+}
+
 /// The union of copies of two solids in the order given, the reverse of the one refused: the body
 /// it gives where that is a proved solid, `None` where it is not. After a refusal for a leak
 /// (`whole`) also `None` where that body lacks a piece of an operand's boundary.
@@ -997,10 +1142,7 @@ fn union_in_either_order(
     matched_tolerances(k, &mut ca, &mut cb)?;
     pair_past_leaning_walls(k, ca, cb, |k, ca, cb| {
         let first = united(k, ca, cb, expect, Contract::Closed).map(|(_, done)| done);
-        let leaks = first
-            .as_ref()
-            .is_err_and(|e| matches!(e.boolean_failure(), Some(BooleanFailure::SolidLeaks { .. })));
-        if expect.solid() && (leaks || matches!(first, Ok(Done::Refused(Error::NotSolid)))) {
+        if let Some(leaks) = open_union(&first, expect) {
             // A test ray along a wall that only just misses the other operand can put one piece
             // on the wrong side in this order and on the right side in the other (#38420); so can
             // a piece that ends a rounding from the other operand's face (#29354).
@@ -1279,14 +1421,14 @@ fn intersect_pair(
             .ids()
             .next_back()
             .map_or(0, |f| f.index().saturating_add(1));
-        let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
+        let mut witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
         let coarser = CoarserTolerance::of([&a, &b]);
         let res =
             sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(BooleanOp::Intersect));
         finish_or_refute_empty(
             k,
             res,
-            witnesses,
+            &mut witnesses,
             expect,
             contract,
             primary_orig_slots,
@@ -1303,7 +1445,7 @@ fn intersect_pair(
 fn finish_or_refute_empty(
     k: &mut Kernel,
     res: KernelResult<(Brep, Option<BooleanFailure>)>,
-    mut witnesses: Witnesses,
+    witnesses: &mut Witnesses,
     expect: Expect,
     contract: Contract,
     primary_orig_slots: u32,
@@ -1349,7 +1491,7 @@ fn finish_or_refute_empty(
         }
         Err((err @ (Error::NotSolid | Error::NotSolidBecause(..)), mut refused)) => {
             let found = k.with_diagnostic_query(|query| {
-                probe_not_solid_operands(query, &mut refused, primary_orig_slots, &mut witnesses)
+                probe_not_solid_operands(query, &mut refused, primary_orig_slots, witnesses)
             });
             match found {
                 Ok(Some(failure)) => {
@@ -1526,7 +1668,7 @@ impl Witnesses {
         Ok(None)
     }
 
-    fn refute(self, k: &Kernel) -> Done {
+    fn refute(&self, k: &Kernel) -> Done {
         for check in &self.0 {
             let located = locate_points_with_tolerances(k, &check.against, &check.points);
             let on_its_side = |l: &std::result::Result<Located, _>| matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if *m == check.material);

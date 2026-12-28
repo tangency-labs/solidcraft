@@ -5431,6 +5431,244 @@ fn a_notch_whose_tip_ends_inside_the_bottom_face_cuts_on_as_a_block_touching_its
     }
 }
 
+/// #39221: the V groove is made closed at both ends, not closed later by a union.
+/// Its walls x = +/-0.4 z remove a triangle of area 2.4 * 3 / 2 = 3.6 mm²
+/// over 1 < y < 5. The block therefore holds 180 - 4 * 3.6 = 165.6 mm³.
+/// A transverse slice over 2 < y < 4 removes 2 * (30 - 3.6) = 52.8 mm³,
+/// leaving two pieces of 56.4 mm³ each. Cutting past the bottom is the neighbour
+/// that already worked. Swapping y and z makes the contact face vertical.
+#[test]
+fn a_block_cuts_across_a_groove_closed_at_both_ends() {
+    all_fixes();
+    for vertical in [false, true] {
+        for bottom in [0.0, -1.0] {
+            check_cut_across_closed_groove(vertical, false, bottom, false);
+        }
+    }
+}
+
+/// Reflection in y = 0 and exchanging y and z preserve the triangle's area,
+/// the one-mm end webs and both 56.4 mm³ pieces. The deeper slice is checked first:
+/// its overlap with the block is identical, so it must still leave 112.8 mm³.
+/// Reversing subtraction keeps just the V inside the slice: two mm of a
+/// 3.6 mm² triangle is 7.2 mm³. A slice starting one mm below the block also
+/// keeps its 10 * 2 * 1 = 20 mm³ base. The base and V meet only along the
+/// tip, so their interiors are separate: two solids touching along an edge.
+#[test]
+fn a_block_cuts_across_a_groove_closed_at_both_ends_when_reflected() {
+    all_fixes();
+    for vertical in [false, true] {
+        for bottom in [-1.0, 0.0] {
+            for swapped in [false, true] {
+                check_cut_across_closed_groove(vertical, true, bottom, swapped);
+            }
+        }
+    }
+}
+
+fn check_cut_across_closed_groove(vertical: bool, reflected: bool, bottom: f64, swapped: bool) {
+    let at = |[x, y, z]: [f64; 3]| {
+        let y = if reflected { -y } else { y };
+        if vertical {
+            [x, z, y]
+        } else {
+            [x, y, z]
+        }
+    };
+    let sized = |[x, y, z]: [f64; 3], [dx, dy, dz]: [f64; 3]| {
+        let corner = at([x, if reflected { y + dy } else { y }, z]);
+        let size = if vertical { [dx, dz, dy] } else { [dx, dy, dz] };
+        make_box(corner, size).unwrap()
+    };
+    let corners = [[0.0, 1.0, 0.0], [2.0, 1.0, 5.0], [-2.0, 1.0, 5.0]];
+    let outline = [(0, 1), (1, 2), (2, 0)].map(|(a, b)| Curve::Line {
+        start: at(corners[a]),
+        end: at(corners[b]),
+    });
+    let vee = extrude(
+        &outline,
+        at([0.0, 1.0, 0.0]),
+        4.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let grooved = boolean(
+        sized([-5.0, 0.0, 0.0], [10.0, 6.0, 3.0]),
+        vee,
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let grade = |b: &Body, solids, want| {
+        let report = b.check(CheckLevel::All).unwrap();
+        let case =
+            format!("vertical={vertical} reflected={reflected} bottom={bottom} swapped={swapped}");
+        assert!(report.is_valid(), "{case}:\n{}", report.text);
+        assert_eq!(b.solid_count().unwrap(), solids, "{case}");
+        assert!(near(volume(b), want), "{case}: {} vs {want}", volume(b));
+    };
+    grade(&grooved, 1, 165.6);
+    for tripped in [false, true] {
+        let operand = if tripped {
+            round_tripped(&grooved)
+        } else {
+            grooved.copy().unwrap()
+        };
+        let slice = sized([-5.0, 2.0, bottom], [10.0, 2.0, 3.0 - bottom]);
+        let (primary, other, solids, want) = if swapped {
+            let solids = if bottom < 0.0 { 2 } else { 1 };
+            (slice, operand, solids, 7.2 - 20.0 * bottom)
+        } else {
+            (operand, slice, 2, 112.8)
+        };
+        let cut = boolean(primary, other, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        grade(&cut, solids, want);
+        grade(&round_tripped(&cut), solids, want);
+    }
+}
+
+/// #39221, filling a closed groove from below. At height z the triangular cutter
+/// is (4.6843241 + 6.1666894) z / 2.9685467 wide. Up to the block's height
+/// h = 2.1203905 its area is A = (4.6843241 + 6.1666894) h² / (2 * 2.9685467).
+/// The join fills the groove up to y = 6.7398915, leaving it over
+/// L = 2.920253 + 9.0800837 - 6.7398915. Thus the union holds
+/// 16.0711073 * 13.9865043 * h - A * L = 433.39188 mm³ (rounded).
+/// Turning about x preserves this volume and puts the contact face upright.
+/// The consuming union leaked in the swapped row. The application uses
+/// `union_copies`, which already recovers that refusal in the other order; the
+/// consuming entry point must share that recovery before a contact-edge retry.
+#[test]
+fn a_block_filling_part_of_a_closed_groove_still_joins() {
+    all_fixes();
+    let height = 2.1203905_f64;
+    let area = (4.6843241 + 6.1666894) * height * height / (2.0 * 2.9685467);
+    let remaining = 2.920253 + 9.0800837 - 6.7398915;
+    let want = 16.0711073 * 13.9865043 * height - area * remaining;
+    for turned in [false, true] {
+        check_join_to_closed_groove(
+            ([-8.0355536, 0.0, 0.0], [16.0711073, 13.9865043, height]),
+            [
+                [0.0, 2.920253, 0.0],
+                [4.6843241, 2.920253, 2.9685467],
+                [-6.1666894, 2.920253, 2.9685467],
+            ],
+            9.0800837,
+            ([-8.0355536, 0.0, 0.0], [16.0711073, 6.7398915, height]),
+            (1, want),
+            turned,
+        );
+    }
+}
+
+/// #39221, a block against the underside of a closed groove. Integrating the
+/// triangle's width (11.021742 + 19.9219377) z / 29.3293699 up to
+/// h = 20.9495499 gives A = (11.021742 + 19.9219377) h² / (2 * 29.3293699).
+/// The grooved block holds V = 58.6922467 * 20.960977 * h - A * 12.8041705.
+/// The added box meets it only at z = 0, so the union adds its entire
+/// 64.6922467 * 17.4336684 * 9, giving 32959.1037 mm³ (rounded).
+/// Turning about x and exchanging operands preserve the volume. A neighbour
+/// one mm below the bottom already worked: the same volume in two separate solids.
+/// The consuming union refused the exact-contact row with `NotSolid`. The
+/// application's `union_copies` already tries the other order for that refusal;
+/// the consuming entry point must share it before a contact-edge retry.
+#[test]
+fn a_block_under_a_closed_groove_still_joins() {
+    all_fixes();
+    let height = 20.9495499_f64;
+    let area = (11.021742 + 19.9219377) * height * height / (2.0 * 29.3293699);
+    let grooved_volume = 58.6922467 * 20.960977 * height - area * 12.8041705;
+    let want = grooved_volume + 64.6922467 * 17.4336684 * 9.0;
+    for turned in [false, true] {
+        for (bottom, solids) in [(-9.0, 1), (-10.0, 2)] {
+            check_join_to_closed_groove(
+                ([-29.3461233, 0.0, 0.0], [58.6922467, 20.960977, height]),
+                [
+                    [0.0, 5.0828847, 0.0],
+                    [11.021742, 5.0828847, 29.3293699],
+                    [-19.9219377, 5.0828847, 29.3293699],
+                ],
+                12.8041705,
+                ([-32.3461233, -3.0, bottom], [64.6922467, 17.4336684, 9.0]),
+                (solids, want),
+                turned,
+            );
+        }
+    }
+}
+
+fn check_join_to_closed_groove(
+    blank: ([f64; 3], [f64; 3]),
+    triangle: [[f64; 3]; 3],
+    distance: f64,
+    joined: ([f64; 3], [f64; 3]),
+    (solids, want): (usize, f64),
+    turned: bool,
+) {
+    let at = |[x, y, z]: [f64; 3]| {
+        if turned {
+            [x, -z, y]
+        } else {
+            [x, y, z]
+        }
+    };
+    let sized = |([x, y, z], [dx, dy, dz]): ([f64; 3], [f64; 3])| {
+        if turned {
+            make_box([x, -z - dz, y], [dx, dz, dy]).unwrap()
+        } else {
+            make_box([x, y, z], [dx, dy, dz]).unwrap()
+        }
+    };
+    let outline = [(0, 1), (1, 2), (2, 0)].map(|(a, b)| Curve::Line {
+        start: at(triangle[a]),
+        end: at(triangle[b]),
+    });
+    let vee = extrude(
+        &outline,
+        at([0.0, 1.0, 0.0]),
+        distance,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let grooved = boolean(sized(blank), vee, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    for swapped in [false, true] {
+        for tripped in [false, true] {
+            let operand = if tripped {
+                round_tripped(&grooved)
+            } else {
+                grooved.copy().unwrap()
+            };
+            let addition = sized(joined);
+            let addition = if tripped {
+                round_tripped(&addition)
+            } else {
+                addition
+            };
+            let (a, b) = if swapped {
+                (addition, operand)
+            } else {
+                (operand, addition)
+            };
+            let union = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+            for body in [&union, &round_tripped(&union)] {
+                let report = body.check(CheckLevel::All).unwrap();
+                let case = format!("turned={turned} swapped={swapped} tripped={tripped}");
+                assert!(report.is_valid(), "{case}:\n{}", report.text);
+                assert_eq!(body.solid_count().unwrap(), solids, "{case}");
+                let got = volume(body);
+                assert!(near(got, want), "{case}: {got} vs {want}");
+            }
+        }
+    }
+}
+
 /// #38620: material joined to a notched block that touches itself along the notch's tip, where the
 /// join seals a cavity in the block. The merge lists the cavity's shell before the block's outer
 /// one, and put that right only for a body whose every edge has two faces, so the next record of

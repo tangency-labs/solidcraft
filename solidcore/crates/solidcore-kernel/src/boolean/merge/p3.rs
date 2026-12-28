@@ -153,6 +153,7 @@ impl MergeEngine {
     /// None in practice (namespace 0 is valid); those of [`KernelManifoldIntersector::new`].
     pub fn from_merge(merge: &MergeState<TopologyIntersector<MergeOperand>>) -> Result<Self> {
         let mut intersector = KernelManifoldIntersector::new(0)?;
+        intersector.set_mated_contacts(merge.intersector.mated_contacts.clone());
         intersector.merge.options = merge.options;
         intersector.merge.tag_id = merge.tag_id;
         intersector.merge.manifold_boolean = merge.manifold_boolean;

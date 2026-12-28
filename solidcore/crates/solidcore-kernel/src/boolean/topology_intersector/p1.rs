@@ -1332,6 +1332,8 @@ impl<O> Default for ExistingSsi<O> {
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // upstream's SmBoolean controls
 pub struct TopologyIntersector<O> {
+    /// Whole-operation contact-edge attempt, shared with the merge and its caller.
+    pub(crate) mated_contacts: crate::kernel::MatedContacts,
     /// `m_bSkipSSI`: don't intersect surfaces (default `false`).
     pub skip_ssi: bool,
     /// `m_bSkipManifoldEdges`: don't intersect manifold edges (default `true`).
@@ -1864,6 +1866,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     #[must_use]
     pub fn with_context() -> Self {
         Self {
+            mated_contacts: crate::kernel::MatedContacts::default(),
             skip_ssi: false,
             skip_manifold_edges: true,
             intersect_tangent_edges: true,
