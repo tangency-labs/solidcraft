@@ -1,0 +1,1 @@
+exchange: STEP spheres recover a safe axis from separate pole-to-pole seams and retain their outer bound before fitting the hole rims (#40551)

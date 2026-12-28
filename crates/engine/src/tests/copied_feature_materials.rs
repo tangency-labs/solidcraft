@@ -313,3 +313,30 @@ fn an_opened_design_has_the_materials_of_bodies_made_from_features() {
         only_extra_is_steel(&mut host, made.len(), &format!("{command}, linked"));
     }
 }
+
+/// A pattern that joins its copies: the pieces that stay apart are Steel, also once they have joined and come
+/// apart again while the pattern was suppressed in a file.
+#[test]
+fn joined_copies_of_a_feature_are_what_its_body_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("joined.sc");
+    let mut s = Session::default();
+    solid_box(&mut s, "Seed", [10, 10, 10], [0, 0, 0], json!({"body_name": "Block"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Block"], "material": "Steel"}));
+    let row = json!({"features": ["Seed"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 15, "join": true, "name": "Row"});
+    run(&mut s, "solid.pattern.rectangular", row);
+    let apart = weighed(&mut s);
+    assert_eq!(apart.len(), 3, "{apart:?}");
+    assert!(apart.iter().all(|b| b.2 == "Steel"), "{apart:?}");
+
+    run(&mut s, "timeline.edit", json!({"feature": "Seed", "set": {"length": "16"}}));
+    let joined = weighed(&mut s);
+    assert!(joined.len() == 1 && joined[0].2 == "Steel", "{joined:?}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Row", "suppressed": true}));
+    run(&mut s, "timeline.edit", json!({"feature": "Seed", "set": {"length": "10"}}));
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    run(&mut opened, "timeline.suppress", json!({"feature": "Row", "suppressed": false}));
+    assert_eq!(weighed(&mut opened), apart, "apart again");
+}
