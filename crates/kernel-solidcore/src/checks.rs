@@ -5,7 +5,7 @@
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
-use crate::{KernelError, Result};
+use crate::{KernelError, MAX_BLEND_EDGES, Result};
 
 /// The smallest and the largest size, in mm, that a fillet or a chamfer takes.
 const BLEND_SIZE: (f64, f64) = (1e-6, 1e6);
@@ -34,8 +34,8 @@ pub fn fillet_g2(edges: &[Vec3], radius: f64) -> Result<()> {
     if !blend_size_ok(radius) {
         return Err(blend_size_refusal(radius, "G2 fillet size", "G2 fillet size must be positive and finite"));
     }
-    if edges.is_empty() || edges.len() > 1000 || edges.iter().any(|p| ![p.x, p.y, p.z].into_iter().all(f64::is_finite)) {
-        return Err(KernelError::Invalid("G2 fillet needs 1 to 1000 finite edge points".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES || edges.iter().any(|p| ![p.x, p.y, p.z].into_iter().all(f64::is_finite)) {
+        return Err(KernelError::Invalid(format!("G2 fillet needs 1 to {MAX_BLEND_EDGES} finite edge points")));
     }
     Ok(())
 }
@@ -59,8 +59,8 @@ pub fn fillet_two_distances(edges: &[Vec3], distances: [f64; 2]) -> Result<()> {
     if let Some(bad) = distances.into_iter().find(|d| !blend_size_ok(*d)) {
         return Err(blend_size_refusal(bad, "fillet distances", "fillet distances must be positive"));
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
     Ok(())
 }
@@ -97,8 +97,8 @@ pub fn fillet_chord(edges: &[Vec3], chord: f64) -> Result<()> {
     if !blend_size_ok(chord) {
         return Err(blend_size_refusal(chord, "the chord length", "the chord length must be positive"));
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
     Ok(())
 }
@@ -108,8 +108,8 @@ pub fn fillet_chord(edges: &[Vec3], chord: f64) -> Result<()> {
 /// # Errors
 /// [`KernelError::Invalid`] naming the input refused.
 pub fn fillet_radii(edges: &[(Vec3, f64)]) -> Result<()> {
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
     if edges.iter().any(|(p, _)| !p.is_finite()) {
         return Err(KernelError::Invalid("the edge points must be finite".into()));

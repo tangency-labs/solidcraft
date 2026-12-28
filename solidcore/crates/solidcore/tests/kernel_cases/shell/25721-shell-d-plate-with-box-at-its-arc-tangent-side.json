@@ -211,16 +211,13 @@
       }
     },
     {
-      "code": {
-        "call": "SmApiShellBrepFull",
-        "kind": 6,
-        "operation": "boolean::topology_intersector::p1::relate"
-      },
-      "error": "solidcore: smlib_shell: status 1001",
       "inputs": [
         "b10"
       ],
       "op": "shell",
+      "outputs": [
+        "b11"
+      ],
       "params": {
         "open_faces": {
           "kind": "face",
@@ -245,36 +242,21 @@
       "tangency-labs/solidcraft#25721"
     ],
     "volume_mm3": 5386.064975149844,
-    "what": "a plate of 40 x 25 closed on its left by a half circle (centre (0, 12.5), r 12.5), 22.5 tall, with a 7.5 x 10 x 12.5 box joined at x -12.5..-5, y 2.5..12.5, z 0..12.5 (its left face x = -12.5 touches the half cylinder along the line y = 12.5), shelled 1 mm inward with the box's face y = 2.5 open. SMLib fails with a bare status 1001 (the offset's merge relates an edge near (-11.5, 12.5, 11.5) to two edges that differ by 3e-8); walls of 0.99 and 1.01 mm build and match the derivation below"
+    "what": "a plate of 40 x 25 closed on its left by a half circle (centre (0, 12.5), r 12.5), 22.5 tall, with a 7.5 x 10 x 12.5 box joined at x -12.5..-5, y 2.5..12.5, z 0..12.5 (its left face x = -12.5 touches the half cylinder along the line y = 12.5), shelled 1 mm inward with the box's face y = 2.5 open. It was refused with a bare status 1001 (the offset's merge related an edge near (-11.5, 12.5, 11.5) to two edges that differ by 3e-8), while walls of 0.99 and 1.01 mm built"
   },
   "expressible": true,
   "operation_expressible": true,
-  "outcome": {
-    "engine_error": "step 7 (solid.shell): SMLib shell: operation: solidcore: smlib_shell: status 1001",
-    "kernel_error": "solidcore: smlib_shell: status 1001",
-    "ran": false
-  },
   "records": "25721-shell-d-plate-with-box-at-its-arc-tangent-side.bodies.json.gz",
-  "result": [],
-  "rig": {
-    "error": "step 7 (solid.shell): SMLib shell: operation: solidcore: smlib_shell: status 1001",
-    "known_failing": null,
-    "measured": null,
-    "refused_with": null,
-    "status": "fail"
-  },
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b11"
+    }
+  ],
   "sources": [
     "tangency-labs/solidcraft#25721"
   ],
-  "traced_ops": [
-    "extrude",
-    "extrude",
-    "boolean_tagged",
-    "copy",
-    "tagged",
-    "shell"
-  ],
   "ungraded": [],
-  "what": "a plate of 40 x 25 closed on its left by a half circle (centre (0, 12.5), r 12.5), 22.5 tall, with a 7.5 x 10 x 12.5 box joined at x -12.5..-5, y 2.5..12.5, z 0..12.5 (its left face x = -12.5 touches the half cylinder along the line y = 12.5), shelled 1 mm inward with the box's face y = 2.5 open. SMLib fails with a bare status 1001 (the offset's merge relates an edge near (-11.5, 12.5, 11.5) to two edges that differ by 3e-8); walls of 0.99 and 1.01 mm build and match the derivation below",
+  "what": "a plate of 40 x 25 closed on its left by a half circle (centre (0, 12.5), r 12.5), 22.5 tall, with a 7.5 x 10 x 12.5 box joined at x -12.5..-5, y 2.5..12.5, z 0..12.5 (its left face x = -12.5 touches the half cylinder along the line y = 12.5), shelled 1 mm inward with the box's face y = 2.5 open. It was refused with a bare status 1001 (the offset's merge related an edge near (-11.5, 12.5, 11.5) to two edges that differ by 3e-8), while walls of 0.99 and 1.01 mm built",
   "why_not": []
 }

@@ -207,10 +207,22 @@ fn band(target: &Brep, solver: &SolverObject, rail: usize) -> Result<Option<Band
         .get(rail)
         .copied()
         .ok_or_else(|| missing(BandInput::ChamferSetback))?;
-    let inward_offset = offsets
+    let other_offset = offsets
         .get(other_rail)
         .copied()
         .ok_or_else(|| missing(BandInput::OtherOffset))?;
+    let own_offset = offsets
+        .get(rail)
+        .copied()
+        .ok_or_else(|| missing(BandInput::FirstOffset))?;
+    // The other support's inward side is the one this rail's foot is on. Its own offset alone
+    // does not tell it: the offset of the support an angle is measured from is 0 or negative
+    // where the wall leans as far as the angle or further. (An extrusion along the plane's
+    // normal is square to the plane, so there the second term is 0.)
+    let inward_offset = match other.kind() {
+        SurfaceKind::Plane(p) => other_offset - own_offset * p.evaluate_normal().dot(plane_normal),
+        _ => other_offset,
+    };
     if !(width.is_finite() && width > 0.0 && inward_offset.is_finite() && inward_offset != 0.0) {
         return Err(SolidError::invalid_input(OP, "invalid constant band width"));
     }

@@ -24,6 +24,7 @@
 //! | [`create_torus_surface`]           | `SmApiCreateTorus` (`SmSurface*&` overload)           |
 //! | [`create_pyramid`]                 | `SmApiCreatePyramid`                                  |
 //! | [`create_wedge`]                   | (none: ACIS `api_wedge`, OCCT `BRepPrimAPI_MakeWedge`) |
+//! | [`create_tetrahedron`]             | (none)                                                |
 //! | [`create_cylindrical_box`]         | `SmApiCreateCylindricalBox`                           |
 //! | [`create_partial_sphere`]          | `SmApiCreatePartialSphere`                            |
 //! | [`create_sphere_no_pole`]          | `SmApiCreateSphereNoPole`                             |
@@ -106,6 +107,7 @@ const OP_CONE: &str = "primitive::api_primitives::create_cone";
 const OP_CONE_SURFACE: &str = "primitive::api_primitives::create_cone_surface";
 const OP_PYRAMID: &str = "primitive::api_primitives::create_pyramid";
 const OP_WEDGE: &str = "primitive::api_primitives::create_wedge";
+const OP_TETRAHEDRON: &str = "primitive::api_primitives::create_tetrahedron";
 const OP_CYLINDRICAL_BOX: &str = "primitive::api_primitives::create_cylindrical_box";
 const OP_SPHERE_NO_POLE: &str = "primitive::api_primitives::create_sphere_no_pole";
 const OP_PARTIAL_SPHERE: &str = "primitive::api_primitives::create_partial_sphere";
@@ -586,6 +588,30 @@ pub fn create_wedge(
         }
     }
     planar_polyhedron(k, &faces)
+}
+
+/// The solid tetrahedron with its corners at `corners`, in either order round (no upstream
+/// symbol): four exact planes.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a corner that is not finite and for corners in one plane
+/// (no volume); then those of [`planar_polyhedron`].
+pub fn create_tetrahedron(k: &mut Kernel, corners: [Point3; 4]) -> Result<Brep> {
+    let [p, q, r, s] = corners;
+    let volume = (q - p).cross(r - p).dot(s - p);
+    if !volume.is_finite() || volume == 0.0 {
+        return Err(SolidError::invalid_input(
+            OP_TETRAHEDRON,
+            "corners not finite or in one plane",
+        ));
+    }
+    // seen from outside, a face goes round counter-clockwise: `p q r` does where `s` lies
+    // under it
+    let (q, r) = if volume > 0.0 { (r, q) } else { (q, r) };
+    planar_polyhedron(
+        k,
+        &[vec![p, q, r], vec![p, s, q], vec![q, s, r], vec![r, s, p]],
+    )
 }
 
 /// The closed solid of planar faces, each the polygon of its corners in order (its edges are the

@@ -128,7 +128,8 @@ fn cube(s: f64) -> Record {
                 pcurve: Curve2::Spline {
                     knots: vec![0.0, 0.0, 1.0, 1.0],
                     points: vec![uv(c[s0]), uv(c[t0])],
-                },
+                }
+                .into(),
             });
         }
         out.push(Face {
@@ -281,7 +282,8 @@ fn a_pcurve_span_shorter_than_the_kernels_knot_zero_goes_round() {
             edges[0].pcurve = Curve2::Spline {
                 knots: vec![0.0, 0.0, 1.0, 1.0 + d, 1.0 + d],
                 points: vec![[0.0, 0.0], [1.0, 0.0], [1.0 + d, 0.0]],
-            };
+            }
+            .into();
             vec![Loop::Edges { edges }]
         }
         _ => panic!("square loop"),
@@ -304,6 +306,7 @@ fn a_pcurve_span_shorter_than_the_kernels_knot_zero_goes_round() {
             knots: vec![0.0, 0.0, 1.0 + d, 1.0 + d],
             points: vec![[0.0, 0.0], [1.0, 0.0]],
         }
+        .into()
     );
     let (mut back, _) = to_kernel(&mut k, &saved, true).unwrap();
     valid(&mut k, &mut back);
@@ -477,7 +480,8 @@ fn square(s: f64) -> Record {
             pcurve: Curve2::Spline {
                 knots: vec![0.0, 0.0, 1.0, 1.0],
                 points: vec![uv(c[i]), uv(c[(i + 1) % 4])],
-            },
+            }
+            .into(),
         })
         .collect();
     Record {
@@ -713,7 +717,8 @@ fn polyhedron(corners: &[[f64; 3]], cycles: &[&[usize]], tol: f64, body_tol: f64
                 pcurve: Curve2::Spline {
                     knots: vec![0.0, 0.0, 1.0, 1.0],
                     points: vec![uv(corners[s]), uv(corners[t])],
-                },
+                }
+                .into(),
             });
         }
         faces.push(Face {
@@ -1104,6 +1109,39 @@ fn lumps_and_solids_touching_along_an_edge_go_round() {
     round_trip(&mut k, "touching", &mut touching);
 }
 
+/// Two closed cavities in a block that share an edge, part of one, or only a corner: the
+/// material keeps one boundary round both where they share an edge, and the record gives each
+/// cavity its own shell and void, with its own copy of what they share. The block is
+/// 30 x 25 x 20 and each cavity 5 x 10 x 6: 15000 - 2 * 300 = 14400.
+#[test]
+fn cavities_touching_go_round() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let cut = |k: &mut Kernel, b: Brep, o: [f64; 3]| {
+        let tool = primitives::create_box(k, Vec3::new(o[0], o[1], o[2]), 5.0, 10.0, 6.0).unwrap();
+        boolean_difference(k, b, tool).unwrap()
+    };
+    // the whole edge, its far half shifted along it, and a corner alone
+    for (name, first_y, second_y) in [
+        ("edge", 5.0, 5.0),
+        ("part", 5.0, 11.0),
+        ("corner", 2.0, 12.0),
+    ] {
+        let mut k = kernel();
+        let block =
+            primitives::create_box(&mut k, Vec3::new(0.0, 0.0, 0.0), 30.0, 25.0, 20.0).unwrap();
+        let one = cut(&mut k, block, [5.0, first_y, 2.0]);
+        let mut two = cut(&mut k, one, [10.0, second_y, 8.0]);
+        assert!((volume(&k, &mut two) - 14_400.0).abs() < 1e-8, "{name}");
+        let (r, _) = round_trip(&mut k, name, &mut two);
+        assert_eq!(
+            (r.regions.len(), r.shells.len(), r.faces.len()),
+            (4, 3, 18),
+            "{name}"
+        );
+        assert_eq!(r.regions.iter().filter(|g| g.void).count(), 2, "{name}");
+    }
+}
+
 /// An analytic body's record: its curved faces are labels on their NURBS forms, its circles
 /// labels on theirs, its lines as the kernel holds them (its point and unit vector, over the
 /// height); each pcurve on its edge's interval.
@@ -1172,7 +1210,7 @@ fn a_conic_edge_off_its_form_reads_as_its_nurbs() {
     let mut forms = circles.clone();
     for &i in &rims {
         let e = &mut forms.edges[i];
-        e.curve = e.nurbs.take().unwrap();
+        e.curve = e.nurbs.take().unwrap().into_inner();
     }
     let read = |k: &mut Kernel, name: &str, r: &Record| {
         r.validate_built().unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1218,7 +1256,8 @@ fn bare_uses_come_back_with_the_kernels_trims() {
         u.pcurve = Curve2::Spline {
             knots: vec![0.0, 0.0, 1.0, 1.0],
             points: vec![[0.0; 2]; 2],
-        };
+        }
+        .into();
     }
     let bare: Vec<(u32, u32, u32)> = (0..4).map(|p| (0, 0, p)).collect();
     let (mut b, _) = to_kernel_with_bare_uses(&mut k, &placeholder, true, &bare).unwrap();
@@ -1326,7 +1365,8 @@ fn cube_with_fin() -> Record {
             pcurve: Curve2::Spline {
                 knots: vec![0.0, 0.0, 1.0, 1.0],
                 points: vec![uv(a), uv(b)],
-            },
+            }
+            .into(),
         });
     }
     r.faces.push(Face {
@@ -1392,7 +1432,7 @@ fn split_edge(r: &mut Record, e: usize, at: [f64; 3]) {
                 continue;
             };
             let u = edges[i].clone();
-            let Curve2::Spline { points, .. } = &u.pcurve else {
+            let Curve2::Spline { points, .. } = &*u.pcurve else {
                 panic!("a line pcurve")
             };
             let (p0, p1) = (points[0], points[1]);
@@ -1414,23 +1454,23 @@ fn split_edge(r: &mut Record, e: usize, at: [f64; 3]) {
             };
             let (first, last) = (line(p0, pm), line(pm, p1));
             if u.forward {
-                edges[i].pcurve = first;
+                edges[i].pcurve = first.into();
                 edges.insert(
                     i + 1,
                     OrientedEdge {
                         edge: second,
                         forward: true,
-                        pcurve: last,
+                        pcurve: last.into(),
                     },
                 );
             } else {
-                edges[i].pcurve = last;
+                edges[i].pcurve = last.into();
                 edges.insert(
                     i,
                     OrientedEdge {
                         edge: second,
                         forward: false,
-                        pcurve: first,
+                        pcurve: first.into(),
                     },
                 );
             }
@@ -1583,7 +1623,7 @@ fn ball_faces(r: &Record) -> Vec<usize> {
 
 /// A record face's net, its homogeneous control points as bits.
 fn record_net_bits(f: &Face) -> Vec<[u64; 4]> {
-    let Some(Surface::RationalSpline { homogeneous, .. }) = &f.nurbs else {
+    let Some(Surface::RationalSpline { homogeneous, .. }) = f.nurbs.as_deref() else {
         panic!("a ball patch face on a rational net");
     };
     homogeneous
@@ -1710,7 +1750,8 @@ fn a_ball_patch_off_its_sphere_reads_as_its_nurbs() {
         );
 
         let mut off = r.clone();
-        if let Some(Surface::RationalSpline { homogeneous, .. }) = &mut off.faces[i].nurbs {
+        if let Some(Surface::RationalSpline { homogeneous, .. }) = off.faces[i].nurbs.as_deref_mut()
+        {
             let (u, v) = (homogeneous.len() / 2, homogeneous[0].len() / 2);
             let h = &mut homogeneous[u][v];
             h[0] += 1e-7 * h[3];
@@ -1724,7 +1765,7 @@ fn a_ball_patch_off_its_sphere_reads_as_its_nurbs() {
         let e = &mut off.edges[edges[0].edge as usize];
         // the curve and its NURBS form move together, so the record stays consistent and the
         // loop curve lies 1e-7 off the sphere
-        let moved = match &mut e.nurbs {
+        let moved = match e.nurbs.as_deref_mut() {
             Some(n) => move_curve(n, 1e-7) && move_curve(&mut e.curve, 1e-7),
             None => move_curve(&mut e.curve, 1e-7),
         };

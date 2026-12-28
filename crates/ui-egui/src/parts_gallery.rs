@@ -430,7 +430,9 @@ fn hand_over(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(dialog) = &app.dialog else { return };
     let crate::dialogs::Kind::Part(k) = &dialog.kind else { return };
     let Some(family) = app.parts_gallery.lib.as_ref().and_then(|lib| lib.get(k.family)) else { return };
-    if dialogs_parts::preview_resource_of(family, k) != dialogs_parts::family_picture_resource(family) {
+    if dialogs_parts::preview_resource_of(family, k, crate::prefs::unit_scale(&app.session.doc.units).0)
+        != dialogs_parts::family_picture_resource(family)
+    {
         return;
     }
     let Some(Some(picture)) = app.parts_gallery.pictures.get(&family.id) else { return };
@@ -569,6 +571,15 @@ mod tests {
         assert_eq!(match_material(thin, "M6 iso4035 a2"), Some("A2".into()));
         let thin_recipe = dialogs_parts::picture_recipe(thin).expect("hex_nut_thin picture recipe");
         assert!(s.scratch().execute("parts.insert", &thin_recipe).is_ok());
+
+        let flange = lib.iter().find(|f| f.id == "hex_nut_flange").expect("hex_nut_flange in gallery");
+        assert!(in_system(flange, 1) && !in_system(flange, 2));
+        assert_eq!((dialogs_parts::family_name(flange), pill_standard(&flange.standard)), ("Hex flange nut".into(), "ISO 4161"));
+        assert_eq!(size_range(flange), "M5 – M20");
+        assert_eq!(flange.materials, thin.materials);
+        assert_eq!(match_family(flange, "flange nut m8"), Some(Some("M8".into())));
+        let flange_recipe = dialogs_parts::picture_recipe(flange).expect("hex_nut_flange picture recipe");
+        assert!(s.scratch().execute("parts.insert", &flange_recipe).is_ok());
 
         let pin = lib.iter().find(|f| f.id == "parallel_pin_unhardened").expect("parallel_pin_unhardened in gallery");
         assert!(in_system(pin, 0) && in_system(pin, 1) && !in_system(pin, 2));

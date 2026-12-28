@@ -27,8 +27,9 @@ fn setup(h: &mut Harness) -> (u64, u64, u64) {
     (id(h, "Base"), id(h, "Top"), id(h, "R"))
 }
 
+/// Presses OK once the preview has answered: a row its answer adds moves the button.
 fn ok(h: &mut Harness) {
-    h.frames(2);
+    h.frames_after_preview(2);
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?} {:?}", h.app.dialog.as_ref().map(|d| &d.error), h.app.session.log);
 }
@@ -428,6 +429,90 @@ fn a_loft_to_a_point_keeps_the_point_section_when_reopened_for_editing() {
     assert_eq!(sections(&h), stored);
 }
 
+/// A loft to a point never has connector dots or end arrows, so its dialog does not say that they
+/// are missing, and OK stays where it is when the preview arrives.
+#[test]
+fn a_loft_to_a_point_adds_no_note_about_handles_when_its_preview_arrives() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"name": "Apex", "plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+    h.app.run("sketch.point", json!({"point": [0, 0], "id": "p1"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let id = |h: &Harness, n: &str| h.app.session.doc.find_feature(n).unwrap().id;
+    let (base, apex) = (id(&h, "Base"), id(&h, "Apex"));
+
+    h.step(&json!({"call": "ui.start", "params": {"command": "solid.loft"}})).unwrap();
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch: base, index: 0 }, Sel::SketchPoint { id: format!("{apex}:p1") }];
+    let (command, params) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    let why = h.app.session.loft_handles(&command, &params).expect_err("no handles on a loft to a point");
+    h.frames(1);
+    let before = h.widget("OK").unwrap();
+    h.frames_after_preview(3);
+    assert!(matches!(h.app.preview.answer(), Some(Ok(()))), "the loft builds");
+    h.step(&json!({"expect": {"not_shown": format!("No connector dots or end arrows: {why}")}})).unwrap();
+    assert_eq!(h.widget("OK").unwrap(), before, "OK does not move under the pointer");
+}
+
+/// Starts Loft on a circle `Base` (radius 10, z = 0) with what `draw` puts in a sketch `Tip` at
+/// z = 30, clicks inside `Base` and at `at`: the ids of the two sketches.
+fn click_loft_to(h: &mut Harness, draw: (&str, serde_json::Value), at: [f64; 3]) -> (u64, u64) {
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 30, "name": "Tip"})).unwrap();
+    h.app.run(draw.0, draw.1).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.call("ui.camera", json!({"target": [0, 0, 15], "distance": 150}));
+    h.settle();
+    h.step(&json!({"start": "solid.loft"})).unwrap();
+    h.step(&json!({"click": {"world": [5, -5, 0]}})).unwrap();
+    h.step(&json!({"move": {"world": at}})).unwrap();
+    h.step(&json!({"click": {"world": at}})).unwrap();
+    let id = |n: &str| h.app.session.doc.find_feature(n).unwrap().id;
+    (id("Base"), id("Tip"))
+}
+
+/// #40483: a sketch point on its sketch's origin, drawn there or projected, is picked by a click
+/// as one beside it is. The origin itself, which a finished sketch doesn't draw, took its place
+/// and was then refused.
+#[test]
+fn a_click_picks_a_loft_tip_that_lies_on_its_sketchs_origin() {
+    let cases = [
+        ("beside it", ("sketch.point", json!({"point": [3, 0]})), 3.0),
+        ("drawn on it", ("sketch.point", json!({"point": [0, 0]})), 0.0),
+        ("projected onto it", ("sketch.project", json!({"refs": ["origin"]})), 0.0),
+    ];
+    for (case, draw, x) in cases {
+        let mut h = Harness::new();
+        let (base, tip) = click_loft_to(&mut h, draw, [x, 0.0, 30.0]);
+        let point = h.app.session.model.state().sketch(tip).unwrap().sketch.points[1].id.clone();
+        assert_eq!(
+            h.app.dialog.as_ref().unwrap().inputs[0].items,
+            vec![Sel::Profile { sketch: base, index: 0 }, Sel::SketchPoint { id: format!("{tip}:{point}") }],
+            "{case}"
+        );
+        ok(&mut h);
+        // A cone, upright or leaning: a third of its base times its height.
+        let cone = std::f64::consts::PI * 100.0 * 30.0 / 3.0;
+        let volume = solidcraft_kernel::measure(&h.app.session.model.state().bodies[0].body).unwrap().volume;
+        assert!((volume - cone).abs() < 1e-6 * cone, "{case}: {volume}, wanted {cone}");
+    }
+}
+
+/// A click in the middle of a circle drawn around its sketch's origin takes the circle, not its
+/// centre, which a finished sketch doesn't draw (#40483 leaves this as it was).
+#[test]
+fn a_click_in_the_middle_of_a_circle_on_the_origin_lofts_to_the_circle() {
+    let mut h = Harness::new();
+    let (base, top) = click_loft_to(&mut h, ("sketch.circle.center", json!({"center": [0, 0], "radius": 5})), [0.0, 0.0, 30.0]);
+    let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert_eq!(items, &vec![Sel::Profile { sketch: base, index: 0 }, Sel::Profile { sketch: top, index: 0 }]);
+}
+
 /// #12195: the Loft dialog's Tip row shows once a sketch point is among the profiles. Tangent
 /// reaches the command as the point section's `tip`, is saved on that section, and comes back
 /// when the loft is edited; Pointed, the default, is left out of the design.
@@ -471,6 +556,34 @@ fn the_loft_dialogs_tip_row_makes_a_tangent_tip_and_keeps_it_through_an_edit() {
     *tip = 0;
     ok(&mut h);
     assert_eq!(tips(&h), [LoftTip::Pointed, LoftTip::Pointed]);
+}
+
+/// Keep circle start points, saved ticked, is ticked when the loft is edited; unticked there, the
+/// loft is saved without it and the box is empty the next time.
+#[test]
+fn keep_circle_start_points_can_be_unticked_in_an_edit() {
+    let mut h = Harness::new();
+    setup(&mut h);
+    let sections = json!([{"sketch": "Base"}, {"sketch": "Top"}]);
+    h.app.run("solid.loft", json!({"sections": sections, "keep_circle_starts": true})).unwrap();
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let kept = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::Loft { keep_circle_starts, .. } => *keep_circle_starts,
+        k => panic!("{k:?}"),
+    };
+    let edit = |h: &mut Harness| {
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+        h.frames(8);
+        h.app.dialog.as_ref().unwrap().extra.get("keep_circle_starts").and_then(serde_json::Value::as_bool)
+    };
+    assert_eq!(edit(&mut h), Some(true));
+    ok(&mut h);
+    assert!(kept(&h), "an edit that leaves the box alone keeps it");
+    edit(&mut h);
+    h.step(&json!({"widget": "Keep circle start points"})).unwrap();
+    ok(&mut h);
+    assert!(!kept(&h));
+    assert_ne!(edit(&mut h), Some(true));
 }
 
 /// The rail rows of a Loft or Surface Loft dialog, by label, in order.
@@ -772,7 +885,7 @@ fn loft_join_joins_the_target_bodies_picked_in_the_dialog() {
         let labels = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect::<Vec<_>>();
         assert_eq!(labels(&h).last(), Some(&"Target Bodies"), "{:?}", labels(&h));
         let y = |text: &str| h.widget(text).map(|at| at[1]).unwrap_or_else(|| panic!("no {text} row"));
-        assert!(y("Operation") < y("Target Bodies") && y("Target Bodies") < y("Rail Type"), "Target Bodies under Operation");
+        assert!(y("Operation") < y("Target bodies") && y("Target bodies") < y("Rail Type"), "Target Bodies under Operation");
         if !picked.is_empty() {
             crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &picked);
             h.frames(2);
@@ -870,6 +983,90 @@ fn a_surface_loft_that_samples_its_3d_sections_keeps_that_through_an_edit() {
         ok(&mut h);
         assert_eq!(says(&h), sampled, "{body}");
     }
+}
+
+/// Keep part between sections (#36116): the toggle shows the two section steppers, the command
+/// gets the 0-based pair, and an edit brings the pair back into the dialog and keeps it.
+#[test]
+fn a_surface_loft_kept_between_two_sections_keeps_them_through_an_edit() {
+    let mut h = Harness::new();
+    let mut circles = Vec::new();
+    for (name, z, r) in [("Base", 0, 10), ("Mid", 20, 14), ("Top", 40, 10)] {
+        h.app.run("sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": r})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        circles.push(h.app.session.doc.find_feature(name).unwrap().id);
+    }
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.loft"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("From section").is_none());
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = circles.iter().map(|&sketch| Sel::Profile { sketch, index: 0 }).collect();
+    h.step(&json!({"widget":"Keep part between sections"})).unwrap();
+    h.frames(3);
+    assert!(h.widget("From section").is_some() && h.widget("To section").is_some());
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Surface(Surf::Loft { keep_between, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
+    assert_eq!(*keep_between, Some([0, 1]), "the toggle starts on the first two sections");
+    *keep_between = Some([1, 2]);
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let kept = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::SurfaceLoft { keep_between, .. } => *keep_between,
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(kept(&h), Some([1, 2]));
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    assert!(h.widget("From section").is_some());
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Surface(Surf::Loft { keep_between: Some([1, 2]), .. })), "{:?}", d.kind);
+    ok(&mut h);
+    assert_eq!(kept(&h), Some([1, 2]));
+    // A loft along a centerline is not cut at its sections: no rows while the rail type says one.
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    for (centerline, shown) in [(1, false), (0, true)] {
+        let Kind::Surface(Surf::Loft { rail_type, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("a surface loft") };
+        *rail_type = centerline;
+        h.frames(3);
+        assert_eq!(h.widget("Keep part between sections").is_some(), shown);
+        assert_eq!(h.widget("From section").is_some(), shown);
+    }
+    ok(&mut h);
+    assert_eq!(kept(&h), Some([1, 2]));
+    // Turning it off in an edit gives the whole loft back.
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    h.step(&json!({"widget":"Keep part between sections"})).unwrap();
+    h.frames(3);
+    ok(&mut h);
+    assert_eq!(kept(&h), None);
+}
+
+/// A loft with a section on a flat 3D sketch loop (#32026) opens no Loft dialog, which would
+/// drop the section: the status line says so and names what edits it, and the design is as it
+/// was.
+#[test]
+fn editing_a_loft_through_a_3d_sketch_loop_says_what_edits_it() {
+    let mut h = Harness::new();
+    for (name, z) in [("Lo", 0), ("Hi", 30)] {
+        h.app.run("sketch.create3d", json!({"name": name})).unwrap();
+        h.app.run("sketch.line3d", json!({"points": [[-10, -10, z], [10, -10, z], [10, 10, z], [-10, 10, z], [-10, -10, z]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    h.app
+        .run("solid.loft", json!({"sections": [{"sketch": "Lo", "profiles_3d": [0]}, {"sketch": "Hi", "profiles_3d": [0]}], "operation": "new"}))
+        .unwrap();
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let before = h.app.session.doc.to_json();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    let (text, _, error) = h.app.status.as_ref().expect("a status explains the missing editor");
+    assert!(text.contains("3D sketch loop") && text.contains("timeline.redefine"), "{text}");
+    assert!(!error, "an informational notice");
+    assert_eq!(h.app.session.doc.to_json(), before);
 }
 
 /// Click a widget the dialog publishes by its handle, then let the dialog draw again.
@@ -1258,5 +1455,88 @@ fn an_older_loft_moves_onto_its_rails_only_when_its_edit_changes_them_and_says_s
         assert_eq!(said, swap, "{:?}", h.app.status);
         let now = area(&mut h);
         assert!((now - want).abs() < 1e-6 * want, "swapped {swap}: {now}, wanted {want}");
+    }
+}
+
+/// Two open 3D sketch sections with a corner have connector dots at g0 and none above it. Where
+/// the loft builds there, the dots go once the dialog says so, and stay gone through further
+/// changes. A loft that does not build (it takes no stored connector above g0) keeps them. Back at
+/// g0 they return, the stored connector with them.
+#[test]
+fn a_surface_loft_that_builds_without_handles_draws_none() {
+    let mut h = Harness::new();
+    let mut picks = Vec::new();
+    for (name, z) in [("Lo", 0), ("Hi", 30)] {
+        h.app.run("sketch.create3d", json!({"name": name})).unwrap();
+        let made = h.app.run("sketch.line3d", json!({"points": [[-20, 0, z], [0, 10, z], [20, 0, z]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = Some(h.app.session.doc.find_feature(name).unwrap().id);
+        picks.extend(made["curves"].as_array().unwrap().iter().map(|id| Sel::SketchCurve { id: id.as_str().unwrap().into(), sketch }));
+    }
+    let Sel::SketchCurve { id: first, .. } = picks[0].clone() else { panic!("a curve") };
+    h.step(&json!({"start": "surface.loft"})).unwrap();
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = picks;
+    let end = |h: &mut Harness, g: Continuity| {
+        let Kind::Surface(Surf::Loft { continuity, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("a Surface Loft") };
+        continuity[0] = g;
+    };
+    let dots = ["loft.connector.0.0", "loft.connector.0.1"];
+    let shown = json!({"until": {"shown_handles": dots}});
+    let hidden = json!({"expect": {"hidden_handles": dots}});
+    h.step(&shown).unwrap();
+    end(&mut h, Continuity::G1);
+    let (command, params) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    let why = h.app.session.loft_handles(&command, &params).expect_err("no handles above g0");
+    h.step(&json!({"until": {"shown": format!("No connector dots or end arrows: {why}")}})).unwrap();
+    h.step(&hidden).unwrap();
+    end(&mut h, Continuity::G2);
+    for _ in 0..10 {
+        h.frames(1);
+        h.step(&hidden).unwrap();
+    }
+    end(&mut h, Continuity::G0);
+    h.step(&shown).unwrap();
+
+    let connector = json!([[{"curve": first, "at": 0.4}, {"curve": first, "at": 0.6}]]);
+    h.app.dialog.as_mut().unwrap().extra.insert("connectors".into(), connector.clone());
+    let stored = json!({"until": {"shown_handles": ["loft.stored.0.0", "loft.stored.0.1"]}});
+    h.step(&stored).unwrap();
+    end(&mut h, Continuity::G1);
+    h.frames(2);
+    for _ in 0..600 {
+        if matches!(h.app.preview.answer(), Some(Err(_))) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.frames(1);
+    }
+    assert!(matches!(h.app.preview.answer(), Some(Err(_))), "a connector above g0 is refused");
+    h.frames(2);
+    h.step(&json!({"expect": {"shown_handles": ["loft.stored.0.0"]}})).unwrap();
+    end(&mut h, Continuity::G0);
+    h.frames(2);
+    h.step(&stored).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra["connectors"], connector);
+}
+
+/// #36983: every pick of the Surface Loft dialog says on hover what it expects, the rail rows it
+/// adds included; a Loft's and a sweep's rails, which follow other rules, have their own text.
+#[test]
+fn the_surface_loft_dialogs_picks_explain_themselves_on_hover() {
+    let mut h = Harness::new();
+    setup(&mut h);
+    let tips = |h: &Harness| -> Vec<Option<&'static str>> { h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.tip).collect() };
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.loft"}})).unwrap();
+    h.frames(3);
+    let (sections, rail) = (Some("ui.surface_loft_sections_tip"), Some("ui.surface_loft_rail_tip"));
+    assert_eq!(tips(&h), [sections, rail, rail]);
+    pick_rail(&mut h, 2);
+    assert_eq!(tips(&h), [sections, rail, rail, rail], "a row added for a third rail");
+    for (command, tip) in [("solid.loft", "ui.loft_rail_tip"), ("solid.sweep", "ui.sweep_rail_tip"), ("surface.sweep", "ui.sweep_rail_tip")] {
+        h.step(&json!({"call":"ui.start","params":{"command":command}})).unwrap();
+        h.frames(3);
+        let rails: Vec<_> = h.app.dialog.as_ref().unwrap().inputs.iter().filter(|i| i.label.contains("Rail")).map(|i| i.tip).collect();
+        assert_eq!(rails, [Some(tip), Some(tip)], "{command}");
     }
 }
