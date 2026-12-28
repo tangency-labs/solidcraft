@@ -114,10 +114,14 @@ const FLATPAK: &str = "flatpak";
 /// What [`FLATPAK`] needs before the CLI's own arguments.
 const FLATPAK_RUN: [&str; 3] = ["run", "--command=solidcraft-cli", solidcraft_io::APP_ID];
 
+/// What the command `exe` needs before the CLI's own arguments.
+fn lead(exe: &str) -> &'static [&'static str] {
+    if exe == FLATPAK { &FLATPAK_RUN } else { &[] }
+}
+
 /// The arguments for the command `exe` that make it run the CLI with `args`.
 fn full_args<'a>(exe: &str, args: &[&'a str]) -> Vec<&'a str> {
-    let lead: &[&str] = if exe == FLATPAK { &FLATPAK_RUN } else { &[] };
-    lead.iter().chain(args).copied().collect()
+    lead(exe).iter().chain(args).copied().collect()
 }
 
 /// The server entries to write: `solidcraft`, and `solidcraft-live` with `--live`, each with the
@@ -343,7 +347,7 @@ fn judge(existing: Option<&Value>, exe: &str, args: &[&str]) -> Verdict {
     let Some((cmd, got)) = command_and_args(existing) else { return Verdict::Custom };
     if cmd == exe && got == full_args(exe, args) {
         Verdict::Same
-    } else if is_solidcraft_cli(&cmd) && got == args {
+    } else if (is_solidcraft_cli(&cmd) || cmd == FLATPAK) && got == full_args(&cmd, args) {
         Verdict::Stale
     } else {
         Verdict::Custom
@@ -660,8 +664,8 @@ fn edit_toml(text: &mut String, exe: &str, live: bool, mode: Mode) -> Result<Vec
             Verdict::Stale => {
                 if let Some(entry) = doc.get_mut("mcp_servers").and_then(|t| t.get_mut(name)) {
                     entry["command"] = value(exe);
-                    if full_args(exe, &args) != args {
-                        entry["args"] = toml_args();
+                    if let Some(a) = entry.get_mut("args").and_then(Item::as_array_mut) {
+                        set_lead(a, lead(exe), args.len());
                     }
                 }
                 Change::Updated
@@ -676,6 +680,23 @@ fn edit_toml(text: &mut String, exe: &str, live: bool, mode: Mode) -> Result<Vec
         text.push('\n');
     }
     Ok(out)
+}
+
+/// Put `lead` before the last `own` values of `args`, in place of what is there. Those values keep
+/// the comments and line breaks around them.
+fn set_lead(args: &mut toml_edit::Array, lead: &[&str], own: usize) {
+    while args.len() > own {
+        args.remove(0);
+    }
+    for (i, a) in lead.iter().enumerate() {
+        args.insert(i, *a);
+    }
+    // One line reads `["run", "mcp"]`: a space between two values, none before the first.
+    for (i, v) in args.iter_mut().enumerate() {
+        if v.decor().prefix().and_then(|p| p.as_str()).is_none_or(|p| p.trim_matches(' ').is_empty()) {
+            v.decor_mut().set_prefix(if i == 0 { "" } else { " " });
+        }
+    }
 }
 
 /// The `command` and `args` of a TOML table, as JSON for `judge`.
@@ -998,9 +1019,18 @@ mod tests {
         let v: Value = serde_json::from_str(&t).unwrap();
         assert_eq!(v["mcpServers"]["solidcraft"], json!({"command": "flatpak", "args": run, "env": {"A": "1"}}));
         assert_eq!(edit_json(&mut t, Shape::McpServers, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Unchanged)]);
-        // Another install on the same computer leaves it alone.
-        assert_eq!(edit_json(&mut t, Shape::McpServers, EXE, false, Mode::Add).unwrap(), [("solidcraft", Change::Custom)]);
-        assert_eq!(edit_json(&mut t, Shape::McpServers, FLATPAK, false, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+        // Another install takes it over, as it does any other install's, and back; one with arguments
+        // of the user's own stays.
+        assert_eq!(edit_json(&mut t, Shape::McpServers, EXE, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(v["mcpServers"]["solidcraft"], json!({"command": EXE, "args": ["mcp"], "env": {"A": "1"}}));
+        assert_eq!(edit_json(&mut t, Shape::McpServers, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+        for exe in [EXE, FLATPAK] {
+            let mut t = t.clone();
+            assert_eq!(edit_json(&mut t, Shape::McpServers, exe, false, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+        }
+        let mut mine = t.replace("\"mcp\"", "\"mcp\", \"--headless\"");
+        assert_eq!(edit_json(&mut mine, Shape::McpServers, EXE, false, Mode::Add).unwrap(), [("solidcraft", Change::Custom)]);
 
         let mut t = format!(r#"{{"mcp": {{"solidcraft": {{"type": "local", "command": ["{INSIDE}", "mcp"], "enabled": false}}}}}}"#);
         assert_eq!(edit_json(&mut t, Shape::OpenCode, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
@@ -1016,6 +1046,18 @@ mod tests {
             let doc: toml_edit::DocumentMut = t.parse().unwrap();
             assert_eq!(toml_to_json(doc["mcp_servers"]["solidcraft"].as_table().unwrap()), json!({"command": "flatpak", "args": run}));
             assert_eq!(edit_toml(t, FLATPAK, false, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+        }
+
+        // Comments and line breaks in the arguments stay, there and back.
+        for args in ["[\"mcp\"] # keep", "[\n  # keep\n  \"mcp\", # this too\n]"] {
+            let src = format!("[mcp_servers.solidcraft]\ncommand = \"{EXE}\"\nargs = {args}\n");
+            let mut t = src.clone();
+            assert_eq!(edit_toml(&mut t, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+            let doc: toml_edit::DocumentMut = t.parse().unwrap();
+            assert_eq!(toml_to_json(doc["mcp_servers"]["solidcraft"].as_table().unwrap()), json!({"command": "flatpak", "args": run}));
+            assert_eq!(t.matches('#').count(), src.matches('#').count(), "{t}");
+            assert_eq!(edit_toml(&mut t, EXE, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+            assert_eq!(t, src);
         }
 
         let v: Value = serde_json::from_str(&snippet(FLATPAK)).unwrap();

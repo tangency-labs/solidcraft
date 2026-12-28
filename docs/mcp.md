@@ -683,9 +683,9 @@ solidcraft-cli mcp setup --client opencode --live
 ```
 
 (`mcp install` is the same.) It adds a `solidcraft` server, using the full path of the
-`solidcraft-cli` that runs it (in the Flatpak, the `flatpak run` command above), so nothing has to be
-on `PATH`. A client counts as installed when its
-configuration folder exists, and no client program is started. Supported:
+`solidcraft-cli` that runs it, so nothing has to be on `PATH`. In the Flatpak it writes the
+`flatpak run` command above instead, so the client must find `flatpak` on its `PATH`. A client counts
+as installed when its configuration folder exists, and no client program is started. Supported:
 
 | `--client` | Configuration file |
 | --- | --- |
