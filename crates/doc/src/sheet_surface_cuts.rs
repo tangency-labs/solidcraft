@@ -3502,9 +3502,10 @@ fn onto_panels(
     // that no wall reaches is read by region (see [`held`]), and whether the body still has it at
     // one point of it; where it has not, the stretch is a cut of the sheet's. A cut that ends
     // where the bend does takes the stretch and nothing of the panel beside it, which by region
-    // holds it still (#39520): there it went if the body had it before the cut. So is what is left
-    // of a bend that lies flat with one panel, gone with that panel's material beside it: read in
-    // the panel alone, a sliver of it stays, joined to nothing (#40451).
+    // holds it still (#39520): there it went if the body had the bend's faces before the cut and
+    // has none of them after. So is what is left of a bend that lies flat with one panel, gone with
+    // that panel's material beside it: read in the panel alone, a sliver of it stays, joined to
+    // nothing (#40451).
     if let Some((fold, pieces)) = &whole {
         for (k, (piece, region)) in pieces.iter().enumerate() {
             if region.outer.segs.is_empty() || touched.contains(&k) {
@@ -3516,30 +3517,27 @@ fn onto_panels(
             // thickness, at the region's inner point (its centroid, or the middle of a span across
             // it), so no face of the body lies at it.
             let inner = region.interior_point();
-            let (middle, holds) = match *piece {
+            let (middle, held_skins) = match *piece {
                 Piece::Zone(z) => {
                     let Some(zone) = dev.zones.get(z) else { continue };
                     let holds = held(&dev, zone, region, pieces, &gone_from, 0, tol)? || held(&dev, zone, region, pieces, &gone_from, 1, tol)?;
                     let Some(bent) = fold.bends.get(zone.joint).copied().flatten() else { continue };
-                    (bent.point(inner, t / 2.0), holds)
+                    (bent.point(inner, t / 2.0), holds.then(|| [bent.point(inner, 0.0), bent.point(inner, t)]))
                 }
                 Piece::Tab(_, p) if gone_from.iter().any(|(q, _)| *q == p) => {
                     let (Some(at), Some(frame)) = (dev.placements.get(p).copied().flatten(), fold.places.get(p).copied().flatten()) else { continue };
-                    (frame.point(at.inverse().point(inner).extend(t / 2.0)), false)
+                    (frame.point(at.inverse().point(inner).extend(t / 2.0)), None)
                 }
                 Piece::Tab(..) | Piece::Panel(_) => continue,
             };
-            if holds {
-                // Read already with a cut across it, or not there to take (or not to be told).
-                let is = |b: &Body, class: solidcraft_kernel::PointClass| match shadow_step(b.classify_point(middle)) {
-                    Ok(c) => Ok(c == class),
-                    Err(ShadowStep::Cancel(why)) => Err(why),
-                    Err(ShadowStep::Keep) => Ok(false),
-                };
-                if across.iter().any(|r| region_holds(r, inner))
-                    || !is(now, solidcraft_kernel::PointClass::Outside)?
-                    || !is(was, solidcraft_kernel::PointClass::Inside)?
-                {
+            if let Some(skins) = held_skins {
+                // Read already with a cut across it, or not there to take. Asked of the bend's own
+                // faces over the inner point, one of which a bend that stands has there, and not of
+                // a point between them: the end of a bend at a torn relief lies on the side of the
+                // plate beside it, and a ray along the bend meets both at once, so which side of
+                // the material the point is on came out by chance (#43023).
+                let stands = |q: &Query| skins.iter().any(|p| !q.faces_at(*p, tol * 10.0).is_empty());
+                if across.iter().any(|r| region_holds(r, inner)) || stands(&qb) || !stands(&qa) {
                     continue;
                 }
             } else if now.classify_point(middle).map_err(|e| e.to_string())? != solidcraft_kernel::PointClass::Outside {
