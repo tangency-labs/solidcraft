@@ -16267,6 +16267,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     FilletStyle::Chord => {
                         d.extra.insert("type".into(), json!("chord"));
                     }
+                    FilletStyle::Inverted => {
+                        d.extra.insert("type".into(), json!("inverted"));
+                    }
                     FilletStyle::TwoDistance { distance2: second, flip: swapped } => {
                         d.extra.insert("type".into(), json!("two_distance"));
                         if let Kind::Fillet { distance2, flip, .. } = &mut d.kind {
@@ -16291,6 +16294,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                             | FilletStyle::AcrossChamfer
                             | FilletStyle::FullRound
                             | FilletStyle::Chord
+                            | FilletStyle::Inverted
                             | FilletStyle::Curvature
                             | FilletStyle::TwoDistance { .. } => {}
                         }

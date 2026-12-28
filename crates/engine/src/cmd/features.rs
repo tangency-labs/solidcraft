@@ -4901,6 +4901,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some("constant") | Some("rolling_ball") => solidcraft_doc::FilletStyle::Constant,
         Some("full_round") => solidcraft_doc::FilletStyle::FullRound,
         Some("chord") | Some("chord_length") => solidcraft_doc::FilletStyle::Chord,
+        Some("inverted") | Some("reverse") | Some("concave") => solidcraft_doc::FilletStyle::Inverted,
         Some("two_distance") => {
             let distance2 = req_expr(cmd, p, "distance2")?;
             check_expr(s, &distance2, Kind::Length, cmd, "distance2")?;

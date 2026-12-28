@@ -3859,6 +3859,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                 FilletStyle::FullRound => return Err("cannot convert a full round to a chamfer".into()),
                 FilletStyle::TwoDistance { distance2, flip } => (Some(distance2.clone()), *flip),
                 FilletStyle::Chord => return Err("cannot convert a chord-length fillet to a chamfer".into()),
+                FilletStyle::Inverted => return Err("cannot convert an inverted fillet to a chamfer".into()),
                 FilletStyle::Curvature => return Err("cannot convert a curvature (G2) fillet to a chamfer".into()),
                 FilletStyle::Variable { .. } => return Err("cannot convert a variable-radius fillet to a chamfer".into()),
                 FilletStyle::Spline { .. } => return Err("cannot convert a spline-radius fillet to a chamfer".into()),
@@ -5492,6 +5493,7 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
             | solidcraft_doc::FilletStyle::AcrossChamfer
             | solidcraft_doc::FilletStyle::FullRound
             | solidcraft_doc::FilletStyle::Chord
+            | solidcraft_doc::FilletStyle::Inverted
             | solidcraft_doc::FilletStyle::Curvature => {}
         }
     }

@@ -1431,7 +1431,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 if picked != shown_type_index(rtype) {
                     rtype = picked;
                 }
-                if matches!(rtype, FILLET_CONSTANT | FILLET_CURVATURE) {
+                let mut inverted = d.extra.get("type").and_then(Value::as_str) == Some("inverted");
+                if matches!(rtype, FILLET_CONSTANT | FILLET_CURVATURE) && !inverted {
                     let mut level = if rtype == FILLET_CURVATURE { 2 } else { 1 };
                     let note = tr!("ui.fillet_continuity_curvature_note");
                     let levels = fillet_levels(level);
@@ -1440,12 +1441,24 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     rtype = if level >= 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
                 }
                 if previous != rtype {
+                    inverted = false;
                     choose_fillet_type(&mut d.extra, rtype, radius);
                     if previous == FULL_ROUND || rtype == FULL_ROUND {
                         fillet_input(&mut d.inputs, &mut d.picked_edges, rtype == FULL_ROUND);
                         // a full round takes its own three faces, not the edges two of them share
                         d.extra.remove("between_faces");
                         between = false;
+                    }
+                }
+                if rtype == FILLET_CONSTANT && !between {
+                    let was_inverted = inverted;
+                    render(host, [Field::toggle("fillet_invert", "Invert", &mut inverted)]);
+                    if inverted != was_inverted {
+                        if inverted {
+                            d.extra.insert("type".into(), json!("inverted"));
+                        } else {
+                            d.extra.remove("type");
+                        }
                     }
                 }
             }
