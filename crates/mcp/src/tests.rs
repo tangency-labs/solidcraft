@@ -2925,6 +2925,25 @@ fn execute_checks_its_expect_like_batch() {
 /// and adds one cylindrical wall and three edges: the two circles where it meets the top and the
 /// bottom, and the wall's one seam line (a closed cylinder face carries a seam). A
 /// parameter change that makes the hole deeper than the box fails the hole, which the delta
+/// Two holes moved apart about a plate's middle keep its volume, area, box, face count and centre
+/// of mass: the report's inertia is all that shows the change.
+#[test]
+fn batch_report_sees_holes_moved_apart_symmetrically() {
+    let mut s = server();
+    tool(&mut s, "set_parameter", json!({"name": "s", "value": "20 mm"}));
+    let hole = |x: &str| json!({"command": "solid.hole", "params": {"position": [x, "15 mm", "10 mm"], "diameter": 5, "depth": 10}});
+    let box_ = json!({"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]}});
+    tool(&mut s, "batch", json!({"commands": [box_, hole("20 mm - s / 2"), hole("20 mm + s / 2")]}));
+    let widen = json!({"command": "parameters.change", "params": {"name": "s", "expression": "26 mm"}});
+    let r = tool(&mut s, "batch", json!({"report": true, "commands": [widen]}));
+    let report = &r["report"];
+    assert_eq!(report["changed"], true, "{report}");
+    let changed = &report["bodies"]["changed"][0];
+    assert!(changed.get("volume_mm3").is_none() && changed.get("center_of_mass").is_none(), "{report}");
+    let iyy = |k: &str| changed["inertia_g_mm2"][k][1][1].as_f64().unwrap();
+    assert!(iyy("after") < iyy("before"), "the holes moved out: {report}");
+}
+
 /// names. Reads keep no undo step and get no delta.
 #[test]
 fn execute_delta_reports_what_each_step_did() {

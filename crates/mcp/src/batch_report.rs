@@ -18,7 +18,8 @@
 //!   mass, area, centre, box and face count). Only a one-to-one match counts, never a guess among
 //!   several;
 //! - bodies present in both whose figures moved: volume, mass, area, centre of mass, bounding box
-//!   and face count, each as `{before, after, delta}`;
+//!   and face count, each as `{before, after, delta}`, and the inertia tensor as `{before, after}`:
+//!   holes moved apart symmetrically change no other figure;
 //! - features that are in error now and were not before (or did not exist), and joints that
 //!   conflict or fail now and did not before, each with the reason.
 //!
@@ -393,6 +394,15 @@ fn turned_or_mirrored(a: &Body, b: &Body, scale: f64) -> bool {
     tensor_moved || offset_moved
 }
 
+/// The inertia tensor before and after when an entry moved by more than [`TENSOR_TOL`] of the
+/// trace; nothing when either is not known.
+fn tensors(a: Option<Tensor>, b: Option<Tensor>) -> Option<Value> {
+    let (p, q) = (a?, b?);
+    let trace = |t: &Tensor| (t[0][0] + t[1][1] + t[2][2]).abs();
+    let limit = (TENSOR_TOL * trace(&p).max(trace(&q))).max(ABS_TOL);
+    (0..3).any(|i| (0..3).any(|j| (p[i][j] - q[i][j]).abs() > limit)).then(|| json!({"before": p, "after": q}))
+}
+
 fn put(out: &mut Map<String, Value>, key: &str, v: Option<Value>) {
     if let Some(v) = v {
         out.insert(key.to_string(), v);
@@ -411,6 +421,7 @@ fn changes(a: &Body, b: &Body) -> Map<String, Value> {
     put(&mut out, "area_mm2", scalar(a.area, b.area));
     put(&mut out, "center_of_mass", point(a.com, b.com, scale));
     put(&mut out, "bbox", boxes(a.bbox, b.bbox, scale));
+    put(&mut out, "inertia_g_mm2", tensors(a.inertia, b.inertia));
     if a.faces != b.faces {
         out.insert("faces".into(), json!({"before": a.faces, "after": b.faces}));
     }
