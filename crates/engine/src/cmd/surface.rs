@@ -9205,6 +9205,10 @@ mod tests {
     }
 
     fn stitched_fan(sheets: &[(f64, f64, f64, f64)], order: &[&str]) -> Session {
+        stitched_fan_with(sheets, order, true)
+    }
+
+    fn stitched_fan_with(sheets: &[(f64, f64, f64, f64)], order: &[&str], faces_one_way: bool) -> Session {
         let mut s = Session::default();
         for (i, &(x, y, length, height)) in sheets.iter().enumerate() {
             let plane = json!({"origin":[0,0,0], "x_dir":[x,y,0.0], "y_dir":[-y,x,0.0]});
@@ -9214,7 +9218,7 @@ mod tests {
             run(&mut s, "sketch.finish", json!({}));
             run(&mut s, "surface.extrude", json!({"sketch":sketch, "curves":["l1"], "distance":height, "body_name":format!("A{i}")}));
         }
-        run(&mut s, "surface.stitch", json!({"bodies":order, "allow_open":true, "body_name":"Z"}));
+        run(&mut s, "surface.stitch", json!({"bodies":order, "allow_open":true, "faces_one_way":faces_one_way, "body_name":"Z"}));
         s
     }
 
@@ -9519,6 +9523,15 @@ mod tests {
     /// In each height interval take the union of the strips from the seam
     /// to the tips, mitred as above. A0/A1 continue above 9.787. Below it
     /// A3/A4 form the second corner and A2 ends square against the seam.
+    ///
+    /// A1 (+x) and A3 (-x) are coplanar in y = 0. Without `faces_one_way`,
+    /// both corners face into their smaller sectors (A1 faces -y, A3 faces
+    /// +y, A2 faces -x) in every pick order: 604.189599 / 613.710044 mm³.
+    /// With `faces_one_way` (the default), `stitch_sheets` turns the
+    /// later-picked pair over so A1 and A3 face the same way: both -y when
+    /// A0 or A1 precedes A3 and A4 (606.497515 / 612.204418 mm³), or both
+    /// +y when A3 or A4 precedes A0 and A1 (610.338951 / 609.612806 mm³),
+    /// while symmetric thickening is 610.074537 mm³ in every order.
     #[test]
     fn thicken_stitched_fan_with_two_tall_sheets() {
         let sheets = [
@@ -9528,8 +9541,16 @@ mod tests {
             (-1., 0., 23.09, 9.787),
             (-0.474034148, 0.88050646, 15.134, 9.787),
         ];
-        for order in [["A2", "A1", "A3", "A0", "A4"], ["A4", "A0", "A3", "A1", "A2"], ["A0", "A1", "A2", "A3", "A4"]] {
-            check_fan_walls(stitched_fan(&sheets, &order), &[(0.5, false, 604.189599), (-0.5, false, 613.710044), (0.5, true, 610.074537)]);
+        for (order, one_way_walls) in [
+            (["A2", "A1", "A3", "A0", "A4"], [(0.5, false, 606.497515), (-0.5, false, 612.204418), (0.5, true, 610.074537)]),
+            (["A4", "A0", "A3", "A1", "A2"], [(0.5, false, 610.338951), (-0.5, false, 609.612806), (0.5, true, 610.074537)]),
+            (["A0", "A1", "A2", "A3", "A4"], [(0.5, false, 606.497515), (-0.5, false, 612.204418), (0.5, true, 610.074537)]),
+        ] {
+            check_fan_walls(
+                stitched_fan_with(&sheets, &order, false),
+                &[(0.5, false, 604.189599), (-0.5, false, 613.710044), (0.5, true, 610.074537)],
+            );
+            check_fan_walls(stitched_fan(&sheets, &order), &one_way_walls);
         }
     }
 

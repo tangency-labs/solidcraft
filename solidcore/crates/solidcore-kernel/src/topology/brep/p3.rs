@@ -7088,13 +7088,18 @@ fn orient_trimmed_surfaces_in(
     res
 }
 
-/// A seam whose endpoints are also joined by a separate pair of faces.
+/// A seam whose endpoints are also joined by a separate pair of faces: either
+/// faces on another sheet, or faces on the same sheet when the seam continues
+/// past an endpoint onto a split stretch (leaving an unsplit self-touching open
+/// sheet to keep its first-face orientation).
 fn parallel_seam(
     k: &Kernel,
     b: &Brep,
-    faces: impl Iterator<Item = FaceId>,
+    same: &[FaceId],
+    reverse: &[FaceId],
 ) -> Result<Option<(EdgeId, EdgeId)>> {
-    for face in faces {
+    let in_sheet = |f: FaceId| same.contains(&f) || reverse.contains(&f);
+    for &face in same.iter().chain(reverse) {
         for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
             if !edge::is_manifold(b, e)? {
                 continue;
@@ -7102,16 +7107,22 @@ fn parallel_seam(
             let (Some(a), Some(z)) = edge::start_end_vertices(b, e)? else {
                 continue;
             };
+            let pair = edge::faces(b, e, None)?;
             for other in vertex::common_edges(b, a, Some(z), None)? {
                 if other != e
                     && edge::is_manifold(b, other)?
                     && crate::heal::stitch::p2::same_seam(k, b, e, other)?
                 {
-                    let pair = edge::faces(b, e, None)?;
-                    if edge::faces(b, other, None)?
-                        .iter()
-                        .all(|f| !pair.contains(f))
-                    {
+                    let other_faces = edge::faces(b, other, None)?;
+                    if other_faces.iter().any(|f| pair.contains(f)) {
+                        continue;
+                    }
+                    if other_faces.iter().all(|&f| !in_sheet(f)) {
+                        return Ok(Some((e, other)));
+                    }
+                    let mut all = pair.clone();
+                    all.extend(other_faces);
+                    if crate::heal::stitch::p2::seam_continues(b, e, &all)? {
                         return Ok(Some((e, other)));
                     }
                 }
@@ -7135,7 +7146,7 @@ fn keep_reverse_side(
 ) -> Result<bool> {
     use std::collections::BTreeSet;
 
-    let Some((seam, other)) = parallel_seam(k, b, same.iter().chain(reverse).copied())? else {
+    let Some((seam, other)) = parallel_seam(k, b, same, reverse)? else {
         return Ok(false);
     };
     if let ([a], [_]) = (same, reverse) {
