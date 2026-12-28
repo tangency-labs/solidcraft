@@ -18000,14 +18000,15 @@ mod tests {
         }
     }
 
-    /// The sheet's waves run from its lower side to its upper one, and between those sides and a
-    /// 5 mm hole in the middle it has control points that no edge hangs on. A surface held only at its
+    /// The sheet's waves run from its lower side to its upper one, and between those sides and a hole of
+    /// 2 mm radius in the middle it has control points that no edge hangs on: the sides hold two rows
+    /// each, the hole the five columns and five rows round it, of 11 by 9. A surface held only at its
     /// edges flattens between them, so the energy falls strictly and the area changes, while the
     /// edges stay on the surface. Undo, redo, and a cold reopen keep it.
     #[cfg(feature = "solidcore")]
     #[test]
     fn fairing_a_wavy_sheet_lowers_its_energy_and_moves_it_between_its_edges() {
-        let mut s = wavy_sheet(&[(15, 5)]);
+        let mut s = wavy_sheet(&[(15, 2)]);
         let area_before = area(&s, "S");
         let reply = run(&mut s, "surface.fair", json!({"body": "S", "tolerance": 1.0, "iterations": 3}));
         let (energy_before, energy_after) = energies(&reply);

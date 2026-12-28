@@ -1616,6 +1616,21 @@ mod tests {
         Body::from_record(made.brep).unwrap()
     }
 
+    /// The same edges between the same vertices, their points within 1e-12 mm: a rational curve
+    /// comes back from a body with some last bits of its control points turned.
+    fn assert_same_edges(before: &[b::Edge], after: &[b::Edge]) {
+        assert_eq!(before.len(), after.len());
+        for (i, (was, is)) in before.iter().zip(after).enumerate() {
+            assert_eq!((was.interval, was.vertices), (is.interval, is.vertices), "edge {i}");
+            let curves = [was, is].map(|e| ExactCurve::read(e.parameters()).unwrap());
+            for k in 0..=24 {
+                let t = was.interval[0] + (was.interval[1] - was.interval[0]) * f64::from(k) / 24.0;
+                let [p, q] = curves.each_ref().map(|c| c.point(t).unwrap());
+                assert!(p.dist(q) <= 1e-12, "edge {i} at {t}: {p:?} and {q:?}");
+            }
+        }
+    }
+
     fn assert_fair_edges_on_face(body: &Body) {
         let record = crate::native::brep_record(body).unwrap();
         let surface = solidcore_ops::eval_surface::ExactSurface::new(record.faces[0].parameters()).unwrap();
@@ -1650,7 +1665,7 @@ mod tests {
                     let opts = FairOptions::new(1.0, 20, keep_edges, 1.0).unwrap();
                     let (faired, report) = fair_faces(&body, &[0], &opts).unwrap();
                     let after = crate::native::brep_record(&faired).unwrap();
-                    assert_eq!(before.edges, after.edges);
+                    assert_same_edges(&before.edges, &after.edges);
                     assert_eq!(before.faces[0].loops, after.faces[0].loops);
                     assert_fair_edges_on_face(&faired);
                     let cartesian = |s: &b::Surface| match s {
