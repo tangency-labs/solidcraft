@@ -372,7 +372,7 @@ pub struct WeldPanelState {
     pub no_way_around: bool,
     /// A butt weld joins a T whose stem is cut from one face only, as read from the parts: its
     /// side is offered (the bead stays in the cut, the other side is where the arrow points), and
-    /// Both is greyed (that is a K).
+    /// Both is that bead and a fillet of its own behind the stem ([`Self::other`]).
     pub t_one_face: bool,
     /// A butt weld whose face can only be level, as read from the parts (a tube as wide as the round one it stands on): no
     /// convex, concave or blended finish is offered.

@@ -379,7 +379,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             let side_hint = if state.fills_relief() {
                 "Other side: the face on the inside of the corner. Both: a face on each side."
             } else if state.weld_type == WeldType::Butt && state.t_one_face {
-                "Other side: the same bead in the bevel, the arrow on the stem's flat face (the symbol under the line)."
+                "Other side: the same bead in the bevel, the arrow on the stem's flat face (the symbol under the line). Both: the bevel, and a fillet of its own size behind the stem."
             } else if state.hollow_joint {
                 "Other side: inside the tube or box section. Both: inside and outside."
             } else if groove && state.groove_name() == "square" {
@@ -503,13 +503,8 @@ pub(super) const SIDE_LABELS: [&str; 3] = ["ui.weld.arrow", "ui.weld.other", "ui
 /// Arrow side, other side or both sides, as one control of three icons (the words did not fit
 /// the panel: they are the icons' hover text). Both sides is kept as `both_sides` with the arrow
 /// side: the document knows the two sides only, and a flag for both. Not shown where the parts
-/// give the weld no other side ([`WeldPanelState::no_other_side`], W116). A T cut from one face
-/// ([`WeldPanelState::t_one_face`]) greys Both alone.
+/// give the weld no other side ([`WeldPanelState::no_other_side`], W116).
 pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, id: &'static str, label: &str) {
-    let no_both = state.weld_type == WeldType::Butt && state.t_one_face;
-    if no_both {
-        state.both_sides = false;
-    }
     if state.both_sides {
         state.side = 0;
     }
@@ -533,9 +528,6 @@ pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState,
         },
     );
     render(sink, [field]);
-    if no_both && selected == 2 {
-        return;
-    }
     if selected != current {
         state.both_sides = selected == 2;
         state.side = usize::from(selected == 1);

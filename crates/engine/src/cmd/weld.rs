@@ -101,10 +101,17 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
     if let Some(raw) = p.as_object_mut() {
         raw.remove("replace");
     }
-    let (mut settings, symbol) = settings_from(s, CMD, &p)?;
+    let (mut settings, mut symbol) = settings_from(s, CMD, &p)?;
     // the old key sharp_mitre: corners mitred, unless corners are named (ruling of 18 Dec)
     if settings.sharp_mitre && settings.corners.is_empty() && matches!(settings.weld_type.as_str(), "fillet" | "edge") {
         settings.corners = "mitred".into();
+    }
+    if let Some(saved) = replace.and_then(|id| s.doc.welds.iter().find(|w| w.id == id)) {
+        keep_unsaid(&mut settings, &saved.settings, |key| p.get(key).is_none());
+        // (the symbol was made before: its tail names what lies in the root)
+        if settings.root_insert.is_some() && p.get("symbol").is_none_or(Value::is_null) {
+            symbol = settings.symbol().ok();
+        }
     }
     // a pick's point lies on the drawn edge or faces, up to their chord off a curved one: put on
     // the exact edge or face here, so preview and weld.create read the same settings (F11)
@@ -114,6 +121,115 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
         solidcraft_doc::weld_follow::snap_picks(&mut settings, &state);
     }
     Ok((settings, symbol, replace))
+}
+
+/// What an edit (`replace`) keeps of the weld `saved` it replaces, where its parameters leave it
+/// `unsaid`: the settings the Weld panel has no box for, and those weld.create has no parameter
+/// for. A setting of one weld type stays only with that type, and the stretch and the run of its
+/// joint only with the picks they were read from.
+fn keep_unsaid(new: &mut WeldSettings, saved: &WeldSettings, unsaid: impl Fn(&str) -> bool) {
+    new.tolerances = saved.tolerances.clone();
+    new.all_around_kept_off = saved.all_around_kept_off;
+    let picked = |s: &WeldSettings| -> Vec<(String, Option<String>, Option<usize>)> {
+        let groups = s.picks.iter().filter(|(group, _)| group.as_str() != "start");
+        groups.flat_map(|(group, picks)| picks.iter().map(move |p| (group.clone(), p.body.clone(), p.index))).collect()
+    };
+    if picked(new) == picked(saved) {
+        (new.stretch, new.contact) = (saved.stretch, saved.contact);
+    }
+    if unsaid("treatment") {
+        new.treatment = saved.treatment.clone();
+    }
+    if unsaid("merge_crossing") {
+        new.merge_crossing = saved.merge_crossing;
+    }
+    if new.weld_type != saved.weld_type {
+        return;
+    }
+    // the shape of its projections, while it is a projection weld
+    if unsaid("projection") && new.process.as_deref().is_some_and(|p| p.starts_with("23")) {
+        new.projection = saved.projection;
+    }
+    if unsaid("nugget_depth") {
+        new.nugget_depth = saved.nugget_depth;
+    }
+    // (another process may press the sheets, where neither is anything: refused, [`not_built`])
+    if solidcraft_doc::weld_build::melts_sheets(new) {
+        if unsaid("fusion_depth") {
+            new.fusion_depth = saved.fusion_depth;
+        }
+        if unsaid("fusion_shape") {
+            new.fusion_shape = saved.fusion_shape.clone();
+        }
+    }
+    if solidcraft_doc::weld_build::presses_seam(new) && unsaid("seam_pitch") {
+        new.seam_pitch = saved.seam_pitch;
+    }
+    // (drawn only where the weld has a depth: refused on another, [`not_built`])
+    if unsaid("penetration_shown") && (new.weld_type == "butt" || new.size.contains_key("s")) {
+        new.penetration_shown = saved.penetration_shown;
+    }
+    // (a smooth layer's: refused beside a row width, [`not_built`])
+    if unsaid("smooth_edges") && !new.size.contains_key("w") {
+        new.smooth_edges = saved.smooth_edges.clone();
+    }
+    // (where its joint can still have it: refused on another, [`not_built`])
+    if unsaid("root_insert") && saved.root_insert.is_some() {
+        let kept = WeldSettings { root_insert: saved.root_insert.clone(), ..new.clone() };
+        if insert_misplaced(&kept).is_none() {
+            new.root_insert = kept.root_insert;
+        }
+    }
+    if unsaid("root_insert_note") && new.root_insert.is_some() && new.root_insert == saved.root_insert {
+        new.root_insert_note = saved.root_insert_note.clone();
+    }
+    if new.path.is_none() && saved.path.is_none() {
+        if unsaid("root_gap") {
+            new.root_gap = saved.root_gap;
+        }
+        if unsaid("add_fillet") {
+            new.add_fillet = saved.add_fillet;
+        }
+    }
+    // the added fillet's size, and an edge weld's bulge `c`
+    let sizes: &[&str] = match new.weld_type.as_str() {
+        // (sized by the other of the two now: the saved one goes)
+        "butt" if new.add_fillet && !["a", "z"].iter().any(|key| new.size.contains_key(*key)) => &["a", "z"],
+        "edge" => &["c"],
+        _ => &[],
+    };
+    for key in sizes {
+        if let Some(&value) = saved.size.get(*key) {
+            new.size.entry((*key).to_owned()).or_insert(value);
+        }
+    }
+    // a spot's id in the system it came from is kept for good, with its point
+    let old: Vec<_> = saved.picks.values().flatten().filter(|p| p.source.is_some()).collect();
+    for pick in new.picks.values_mut().flatten().filter(|p| p.point.is_some() && p.source.is_none()) {
+        pick.source = old.iter().find(|p| p.point == pick.point).and_then(|p| p.source.clone());
+    }
+}
+
+/// Why the root of `settings` cannot have the spacer or the insert it names. A spacer lies between the edges of a groove
+/// welded from both sides, an insert melts into the root bead of one welded from one side, whose far side then has no
+/// other sign (ISO 2553:2019 Table 3 No. 8 and 9).
+fn insert_misplaced(settings: &WeldSettings) -> Option<String> {
+    let insert = settings.root_insert.as_deref()?;
+    // (on a sketch a double groove is welded on both faces)
+    let both = settings.both_sides || (settings.path.is_some() && matches!(settings.groove.as_str(), "x" | "k" | "uu" | "jj"));
+    if settings.weld_type != "butt" {
+        return Some("`root_insert`: a spacer or a consumable insert lies in a butt weld's root (ISO 2553:2019 Table 3 No. 8 and 9)".into());
+    }
+    match insert {
+        "spacer" if !both => Some("`root_insert` spacer: a spacer lies between the edges of a butt weld on both sides (ISO 2553:2019 Table 3 No. 8)".into()),
+        "consumable" if both || settings.penetration == "partial" => {
+            Some("`root_insert` consumable: it melts into the root bead of a full penetration butt weld on one side (ISO 2553:2019 Table 3 No. 9)".into())
+        }
+        "consumable" if !matches!(settings.root.as_str(), "as_welded" | "melt_through") => {
+            Some("`root_insert` consumable: it makes the root bead itself; leave out the backing".into())
+        }
+        _ => None,
+    }
 }
 
 /// Why a setting `settings` names cannot be built as asked, naming its key: a setting is built or
@@ -170,7 +286,8 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
     if settings.root_gap.is_some() && kind != "butt" {
         return Some("`root_gap`: a root gap belongs to a butt weld's groove".into());
     }
-    if settings.blend_toes && !matches!(kind, "fillet" | "butt") {
+    let other_blended = settings.other_side.as_ref().is_some_and(|o| o.blend_toes && !matches!(o.weld_type.as_str(), "fillet" | "butt"));
+    if other_blended || (settings.blend_toes && !matches!(kind, "fillet" | "butt")) {
         return Some("`blend_toes`: toes are blended on fillet and butt welds (ISO 2553:2019 Table 3 No. 4)".into());
     }
     if settings.overlap.is_some() && !(kind == "surfacing" || (settings.blend_toes && matches!(kind, "fillet" | "butt"))) {
@@ -431,7 +548,7 @@ fn size_up_to(s: &mut Session, p: &Value) -> Result<Value> {
     // the weld's own sizes and symbol are not read: a size half typed never stops the measure
     weld.remove("size");
     weld.remove("symbol");
-    let (settings, _) = settings_from(s, CMD, &Value::Object(weld))?;
+    let (mut settings, _) = settings_from(s, CMD, &Value::Object(weld))?;
     let key = p.get("size").and_then(Value::as_str).ok_or_else(|| bad(CMD, "size must be a size name"))?;
     let mut target = p.get("target").cloned().ok_or_else(|| bad(CMD, "target is required"))?;
     exact_coordinates(CMD, &mut target)?;
@@ -837,7 +954,7 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     // builds what is still shown by a stand-in, so the bodies are the beads themselves
     let _ = s.with_weld_beads(world.clone());
     let already = s.converted_welds();
-    let flat = solidcraft_doc::weld_follow::flat_sheets(&s.doc.features, s.doc.marker, &s.model.state());
+    let flat = s.flat_sheets();
     let mut scratch = s.scratch();
     let (mut made, mut skipped) = (Vec::new(), Vec::new());
     for id in ids {

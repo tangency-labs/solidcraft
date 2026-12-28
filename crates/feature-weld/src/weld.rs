@@ -421,6 +421,9 @@ impl WeldOtherSide {
             face: s.face.clone(),
             size_by_leg: s.size_by_leg,
             size: s.size.clone(),
+            blend_toes: s.blend_toes,
+            spans: None,
+            face2: s.face2.clone().filter(|_| s.different_halves && s.weld_type == "fillet"),
         }
     }
 }

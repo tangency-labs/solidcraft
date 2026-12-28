@@ -1481,7 +1481,7 @@ fn weld_filling_a_relief_shows_only_the_settings_it_has_w390() {
 /// pg2 W2: where the parts give the weld no other side (as read with the preview), the side
 /// choice is not shown (W116), nor its hint; elsewhere it is offered with the usual hint. Corners
 /// is not shown for a bead that turns none. A butt weld on a T cut from one face (14 Dec, the side follows the model)
-/// offers its side with Both alone greyed, its hover text saying why.
+/// offers its side, Both too (AlexanderMech, 21 Dec: the bevel and a fillet behind the stem).
 #[test]
 fn weld_side_and_corners_are_shown_only_where_the_parts_have_them() {
     use crate::dialogs::tool_body::{Picks, ToolBody};
@@ -1524,7 +1524,8 @@ fn weld_side_and_corners_are_shown_only_where_the_parts_have_them() {
     assert_eq!(shown(&mut state), (None, None, false));
     state.no_corners = false;
     assert!(shown(&mut state).2, "an edge weld that turns a corner");
-    // a single-bevel T: Both greyed once read as one, set off if it was on
+    // a single-bevel T: no side offered until read as one; then Both as well
+    // (Test change: Both was greyed there until his ruling of 21 Dec)
     state.no_other_side = None;
     state.pick_type(WeldType::Butt);
     // a single groove: Both, a backing run on its back; the other side alone greyed with why (W97)
@@ -1542,8 +1543,8 @@ fn weld_side_and_corners_are_shown_only_where_the_parts_have_them() {
     state.t_one_face = true;
     state.both_sides = true;
     let (side, ..) = shown(&mut state);
-    assert_eq!(side, Some((true, None, Some((2, solidcraft_engine::doc::weld_build::NO_BOTH_T.to_owned())))));
-    assert!(!state.both_sides, "Both is off on a T cut from one face");
+    assert_eq!(side, Some((true, None, None)));
+    assert!(state.both_sides, "Both stays on a T cut from one face");
 }
 
 /// pg2 task 8: a point of a sketch picked for spots offers all the sketch's points; a fillet, or

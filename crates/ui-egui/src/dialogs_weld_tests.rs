@@ -109,6 +109,184 @@ fn weld_picks_in_the_view_are_saved_as_references_and_edit_brings_them_back() {
     assert_eq!(state.panel.root, 0);
 }
 
+/// W62 (AlexanderMech, 21 Dec): Both on a T bevelled from one face is the bevel and a fillet behind the stem,
+/// on a new weld, in its preview, saved, opened again and saved again; asked of weld.create without
+/// naming the fillet too. The web (x -4..4) is cut 5 x 45° at its +x foot: the bevel's bead lies at
+/// x -1 and up, the fillet a3 (legs 3√2) behind x -4.
+#[test]
+fn both_on_a_bevelled_t_lays_a_fillet_behind_the_stem_and_edit_keeps_it() {
+    use solidcraft_feature_weld::symbol_drawing::Kind as Sign;
+    let mut app = app();
+    tee(&mut app, 0);
+    app.run("solid.chamfer", json!({"body":"Web0","edges":[[4, 0, 0]],"distance":5})).unwrap();
+    let world = app.session.world_state().unwrap();
+    let at = |name: &str, p: [f64; 3]| {
+        let (_, index) = world.body(name).unwrap().body.nearest_face(p.into()).unwrap();
+        Sel::Face { body: name.into(), index, point: cad_values::Vec3::new(p[0], p[1], p[2]) }
+    };
+    let previewed = |d: &Dialog| {
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        assert!(state.why.is_none(), "{:?}", state.why);
+        let held = state.preview.0.lock().unwrap();
+        let bounds: Vec<_> = held.beads.iter().map(|b| b.body.exact_bounds().unwrap()).collect();
+        let leg = 3.0 * std::f64::consts::SQRT_2;
+        let behind = bounds.iter().any(|b| b.max.x <= -4.0 + 1e-6 && (b.min.x + 4.0 + leg).abs() < 1e-6);
+        (bounds.iter().any(|b| b.min.x >= -1.0 - 1e-6), behind)
+    };
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.pick_type(WeldType::Butt);
+    d.inputs[0].items = vec![at("Web0", [1.5, 0.0, 2.5]), at("Base0", [15.0, 0.0, 0.0])];
+    follow_picks(&mut app, &mut d);
+    assert_eq!(previewed(&d), (true, false), "the bevel alone");
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    assert!(state.panel.t_one_face && state.panel.other.is_none());
+    // Both clicked
+    state.panel.both_sides = true;
+    follow_picks(&mut app, &mut d);
+    assert_eq!(previewed(&d), (true, true), "the bevel and the fillet behind");
+    let asked = request(&d).unwrap();
+    let id = app.run("weld.create", asked.clone()).unwrap()["id"].as_u64().unwrap();
+    let saved = app.session.doc.welds[0].clone();
+    let other = saved.settings.other_side.clone().expect("the fillet behind is saved");
+    assert_eq!((other.weld_type.as_str(), other.size.get("a")), ("fillet", Some(&3.0)));
+    let symbol = saved.symbol.unwrap();
+    let signs = [symbol.arrow_side, symbol.other_side].map(|side| side.map(|side| side.kind));
+    assert_eq!(signs, [Some(Sign::SingleBevelButt), Some(Sign::Fillet)]);
+
+    edit(&mut app, id);
+    let mut d = app.dialog.take().expect("Edit Weld opens the Weld panel");
+    follow_picks(&mut app, &mut d);
+    assert_eq!(previewed(&d), (true, true), "opened again");
+    app.run("weld.create", request(&d).unwrap()).unwrap();
+    let again = &app.session.doc.welds;
+    assert_eq!((again.len(), again[0].settings.both_sides, again[0].settings.other_side.as_ref()), (1, true, Some(&other)));
+
+    // weld.create with both sides alone: the same fillet, at its own basic size
+    let bare = json!({"weld_type":"butt","replace":id,"both_sides":true,"face":"flat","picks":asked["picks"]});
+    app.run("weld.create", bare).unwrap();
+    let made = app.session.doc.welds[0].settings.clone();
+    assert_eq!((made.groove.as_str(), made.other_side), ("bevel", Some(solidcraft_engine::doc::weld::WeldOtherSide::default())));
+}
+
+/// w876b: "Fillet on top" on the bevelled T above: offered once its joint is read, a fillet a 4 (legs 4√2) from the web's
+/// face x 4 out over the base, told in the symbol's tail, kept by Edit Weld and taken off there.
+#[test]
+fn a_fillet_on_top_of_a_bevelled_t_is_ticked_kept_and_taken_off_w876b() {
+    let mut app = app();
+    tee(&mut app, 0);
+    app.run("solid.chamfer", json!({"body":"Web0","edges":[[4, 0, 0]],"distance":5})).unwrap();
+    let world = app.session.world_state().unwrap();
+    let at = |name: &str, p: [f64; 3]| {
+        let (_, index) = world.body(name).unwrap().body.nearest_face(p.into()).unwrap();
+        Sel::Face { body: name.into(), index, point: cad_values::Vec3::new(p[0], p[1], p[2]) }
+    };
+    let out = |d: &Dialog| {
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        assert!(state.why.is_none(), "{:?}", state.why);
+        let held = state.preview.0.lock().unwrap();
+        held.beads.iter().map(|b| b.body.exact_bounds().unwrap().max.x).fold(f64::NEG_INFINITY, f64::max)
+    };
+    let leg = 4.0 * std::f64::consts::SQRT_2;
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.pick_type(WeldType::Butt);
+    assert_eq!(state.panel.takes_fillet, None);
+    d.inputs[0].items = vec![at("Web0", [1.5, 0.0, 2.5]), at("Base0", [15.0, 0.0, 0.0])];
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    assert_eq!((state.panel.takes_fillet, state.panel.size_letters().contains(&"a")), (Some(true), false));
+    (state.panel.add_fillet, state.panel.size.a) = (true, "4".into());
+    assert!(state.panel.size_letters().contains(&"a"));
+    follow_picks(&mut app, &mut d);
+    assert!((out(&d) - 4.0 - leg).abs() < 1e-3, "{}", out(&d));
+    let id = app.run("weld.create", request(&d).unwrap()).unwrap()["id"].as_u64().unwrap();
+    let saved = app.session.doc.welds[0].clone();
+    assert_eq!((saved.settings.add_fillet, saved.settings.size.get("a")), (true, Some(&4.0)));
+
+    edit(&mut app, id);
+    let mut d = app.dialog.take().expect("Edit Weld opens the Weld panel");
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    assert!(state.panel.fillet_on_top());
+    // sized by its leg now: the saved throat goes
+    (state.panel.size_by_leg, state.panel.size.z) = (true, "6".into());
+    let by_leg = app.session.weld_settings(&request(&d).unwrap()).unwrap();
+    assert_eq!((by_leg.size.get("a"), by_leg.size.get("z")), (None, Some(&6.0)));
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.add_fillet = false;
+    follow_picks(&mut app, &mut d);
+    assert!(out(&d) < 4.0 + leg / 2.0, "{}", out(&d));
+    let bare = app.session.weld_settings(&request(&d).unwrap()).unwrap();
+    assert_eq!((bare.add_fillet, bare.size.get("a"), bare.size.get("z")), (false, None, None));
+}
+
+/// W62: a saved bevel with its own blended fillet behind keeps it through Edit Weld and Done; and an
+/// other side's fillet takes no deep penetration from the arrow side.
+#[test]
+fn edit_weld_keeps_the_other_side_s_own_weld() {
+    let mut app = app();
+    let bevel = json!({"weld_type":"butt","groove":"bevel","size":{"h":"1 mm"},"face":"flat","both_sides":true,"overlap":"2 mm",
+        "other_side":{"weld_type":"fillet","face":"convex","blend_toes":true,"size":{"a":"4 mm"}}});
+    let id = saved_unplaced(&mut app.session, &bevel);
+    let saved = app.session.doc.welds[0].settings.clone();
+    edit(&mut app, id);
+    let d = app.dialog.take().expect("Edit Weld opens the Weld panel");
+    let kept = app.session.weld_settings(&request(&d).unwrap()).unwrap();
+    assert!(kept.both_sides);
+    assert_eq!(kept.other_side, saved.other_side);
+    assert_eq!((saved.overlap, kept.overlap), (Some(2.0), Some(2.0)), "the overlap of toes blended on the other side alone");
+
+    let fillet = json!({"weld_type":"fillet","face":"flat","size":{"a":"5 mm","s":"7 mm"},"both_sides":true,
+        "other_side":{"weld_type":"fillet","face":"flat","size":{"a":"3 mm"}}});
+    let id = saved_unplaced(&mut app.session, &fillet);
+    edit(&mut app, id);
+    let kept = app.session.weld_settings(&request(app.dialog.as_ref().unwrap()).unwrap()).unwrap();
+    assert_eq!(kept.other_side, app.session.doc.welds[1].settings.other_side);
+}
+
+
+/// W62: what the Weld panel has no box for stays as saved through Edit Weld and Done, unless a
+/// request names it; the stretch and the run of the joint go with the picks they were read from.
+#[test]
+fn edit_weld_keeps_what_the_panel_has_no_box_for() {
+    let mut app = app();
+    let elsewhere = tee(&mut app, 0);
+    let id = saved_unplaced(
+        &mut app.session,
+        &json!({"weld_type":"butt","size":{"h":"1 mm","a":"4 mm"},"add_fillet":true,"root_gap":"2 mm","penetration_shown":true,
+            "merge_crossing":false,"treatment":{"preheat":"min 100 C"}}),
+    );
+    let settings = &mut app.session.doc_mut().welds[0].settings;
+    settings.tolerances.insert("gap".into(), 6.0);
+    settings.all_around_kept_off = true;
+    (settings.stretch, settings.contact) = (Some([0.25, 0.75]), Some([0, 2]));
+    let saved = settings.clone();
+    edit(&mut app, id);
+    let mut d = app.dialog.take().expect("Edit Weld opens the Weld panel");
+    let kept = app.session.weld_settings(&request(&d).unwrap()).unwrap();
+    assert_eq!((kept.add_fillet, &kept.size, kept.root_gap), (true, &saved.size, Some(2.0)));
+    assert_eq!((kept.penetration_shown, kept.merge_crossing, &kept.treatment), (true, false, &saved.treatment));
+    assert_eq!((&kept.tolerances, kept.all_around_kept_off), (&saved.tolerances, true));
+    assert_eq!((kept.stretch, kept.contact), (saved.stretch, saved.contact));
+    let mut named = request(&d).unwrap();
+    named["treatment"] = Value::Null;
+    assert_eq!(app.session.weld_settings(&named).unwrap().treatment, None);
+    d.inputs[0].items = elsewhere;
+    let moved = app.session.weld_settings(&request(&d).unwrap()).unwrap();
+    assert_eq!((moved.stretch, moved.contact, moved.root_gap), (None, None, Some(2.0)));
+    // a seam's nugget depth, and the id a spot came with
+    let seam = json!({"weld_type":"seam","size":{"w":"6 mm"},"nugget_depth":0.3});
+    let spot = json!({"weld_type":"spot","size":{"d":"5 mm"},"picks":{"point":[{"point":[1.0, 2.0, 3.0],"source":{"id":"S1"}}]}});
+    for weld in [seam, spot] {
+        let id = saved_unplaced(&mut app.session, &weld);
+        let saved = app.session.doc.welds.last().unwrap().settings.clone();
+        edit(&mut app, id);
+        let kept = app.session.weld_settings(&request(app.dialog.as_ref().unwrap()).unwrap()).unwrap();
+        assert_eq!((kept.nugget_depth, &kept.picks), (saved.nugget_depth, &saved.picks), "{weld}");
+    }
+}
+
 /// 6c: the start end and the last end are saved apart, the last only where it differs, and Edit
 /// Weld brings both back (a weld saved before has one shape for both).
 #[test]
@@ -1967,6 +2145,29 @@ fn a_weld_with_a_face_on_each_half_is_edited_as_saved() {
     assert_eq!((state.panel.face, state.panel.face2), (Face::Convex, Face::Concave));
     let p = params(state).unwrap();
     assert_eq!((&p["face2"], &p["size"]["h"], &p["size"]["h2"]), (&json!("concave"), &json!("0.7"), &json!("0.9")));
+}
+
+/// H46: so does the other side's own weld, its halves its own: the arrow side beside it has one face.
+#[test]
+fn the_other_sides_halves_are_edited_as_saved_w920b() {
+    use crate::weld_panel::Face;
+    let mut app = app();
+    let own = json!({"weld_type":"fillet","size":{"a":4,"h":0.7,"h2":0.9},"face":"convex","face2":"concave"});
+    let weld = json!({"weld_type":"fillet","size":{"a":4},"face":"flat","both_sides":true,"other_side":own,"picks":{"line":[{"point":[0,0,0]}]}});
+    let id = saved_unplaced(&mut app.session, &weld);
+    edit(&mut app, id);
+    let Some(Kind::Weld(state)) = app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the Weld panel is open") };
+    let halves = |p: &crate::weld_panel::WeldPanelState| (p.different_halves, p.face, p.face2);
+    assert!(!state.panel.different_halves);
+    assert_eq!(state.panel.other.as_deref().map(halves), Some((true, Face::Convex, Face::Concave)));
+    let p = params(state).unwrap();
+    let sent = &p["other_side"];
+    assert_eq!((&sent["face2"], &sent["size"]["h"], &sent["size"]["h2"]), (&json!("concave"), &json!("0.7"), &json!("0.9")));
+    assert!(p.get("face2").is_none(), "{p}");
+    // switched off there: one face again
+    state.panel.other.as_mut().unwrap().different_halves = false;
+    let p = params(state).unwrap();
+    assert!(p["other_side"].get("face2").is_none() && p["other_side"]["size"].get("h2").is_none(), "{p}");
 }
 
 /// A flat half's leftover height does not block Apply (#29353): a 0 typed in a half's height, then

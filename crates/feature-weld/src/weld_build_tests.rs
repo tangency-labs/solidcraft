@@ -26245,7 +26245,6 @@ fn a_t_s_groove_takes_blended_toes_w464() {
 /// groove weld, picked only on the plain side: the fillet in front and the bevel behind filled,
 /// with no "other side not built".
 #[test]
-#[ignore = "BT11: the bevel behind fails in prism::fill (\"the two toes at one point\"), as FT11's butt; waits for pg-merge 10 item 8"]
 fn a_fillet_in_front_with_its_own_bevel_behind_fills_the_bevel_otherbevel() {
     let (base, stem) = bevelled_t();
     let (plain, on_base) = ([60.0, 0.0, 30.0], [60.0, -20.0, 0.0]);

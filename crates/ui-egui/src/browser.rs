@@ -3693,15 +3693,21 @@ pub(crate) fn weld_top(app: &SolveApp, folder: &str) -> Vec<BrowserEntry> {
 }
 
 /// The group a weld is listed in by type and size (W41): "Fillet a4", the size its type is
-/// given by first; the type alone for a weld with no size.
+/// given by first; the type alone for a weld with no size. A weld with its own other side names
+/// both, "Fillet a5 + Fillet a3" (ISO 2553:2019 5.4.2, 5.5.1: each side dimensioned on its own).
 pub(crate) fn weld_kind_label(w: &solidcraft_engine::doc::weld::WeldRecord) -> String {
-    let kind = crate::i18n::tr_dyn(&format!("ui.weld.type.{}", w.settings.weld_type));
-    let size = solidcraft_engine::doc::weld::size_keys(&w.settings.weld_type).iter().find_map(|k| w.settings.size.get(*k).map(|v| (*k, *v)));
-    match size {
-        // `{}` writes 4 for 4.0; to the thousandth, as sizes are typed
-        Some((k, v)) => format!("{kind} {k}{}", (v * 1000.0).round() / 1000.0),
-        None => kind,
-    }
+    let label = |s: &solidcraft_engine::doc::weld::WeldSettings| {
+        let kind = crate::i18n::tr_dyn(&format!("ui.weld.type.{}", s.weld_type));
+        let size = solidcraft_engine::doc::weld::size_keys(&s.weld_type).iter().find_map(|k| s.size.get(*k).map(|v| (*k, *v)));
+        match size {
+            // `{}` writes 4 for 4.0; to the thousandth, as sizes are typed
+            Some((k, v)) => format!("{kind} {k}{}", (v * 1000.0).round() / 1000.0),
+            None => kind,
+        }
+    };
+    let Some((arrow, other)) = w.settings.sides_apart() else { return label(&w.settings) };
+    let (arrow, other) = (label(&arrow), label(&other));
+    if arrow == other { arrow } else { format!("{arrow} + {other}") }
 }
 
 /// The rows of a weld folder below its folder row (W41): `ids`, the welds it lists, in the

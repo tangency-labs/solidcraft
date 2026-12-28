@@ -1228,7 +1228,9 @@ use std::collections::BTreeMap;
 pub struct WeldCreateParams {
     /// Type id: fillet, butt, edge, plug, spot, seam, stud, surfacing or tack.
     pub weld_type: String,
-    /// The weld this one replaces (Edit Weld), keeping its identity and number.
+    /// The weld this one replaces (Edit Weld), keeping its identity and number, and as saved what
+    /// is left out here of treatment, nugget_depth, merge_crossing, penetration_shown, add_fillet
+    /// and root_gap (null resets one).
     pub replace: Option<u64>,
     /// Symbol convention: iso2553_2019_a (default), iso2553_2019_b or aws_a2_4_2020.
     pub symbol_standard: Option<String>,
@@ -1322,7 +1324,8 @@ pub struct WeldCreateParams {
     #[serde(default)]
     pub both_sides: Option<bool>,
     /// With both_sides: the other side's own weld where it differs from the arrow side's (its
-    /// type, groove, penetration, face and sizes). Omitted: the same weld on both sides.
+    /// type, groove, penetration, face, sizes and spans). Omitted: the same weld on both sides; on a T
+    /// bevelled from one face, a fillet a 3 mm behind the stem.
     #[serde(default)]
     pub other_side: Option<WeldOtherSideParams>,
     /// staggered. Default: false.

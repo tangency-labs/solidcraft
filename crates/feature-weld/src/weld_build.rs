@@ -1778,13 +1778,14 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
     }
     // a weld on both sides with its own weld on the other side: each side built as a weld of its
     // own, the other side's bead cut back where the arrow side's already fills
-    if let Some((arrow, other)) = s.sides_apart() {
+    if let Some((arrow, other)) = halves(s, parts) {
         let mut built = build_weld(&arrow, parts)?;
         // (a mitre's seam that closes on itself is both sides: one bead, not a second in its place)
         if matches!(other.weld_type.as_str(), "edge" | "butt") && mitre::one_ring(&arrow, parts) {
             built.notices.push(WeldNotice::OtherSideNotBuilt { why: "the seam runs all the way round, so both sides are one bead".to_owned() });
             return Ok((built, None));
         }
+        let near = built.notices.len();
         // (the root of a single V is this weld's backing run: not refused as a weld on the other
         // side alone is, [`other_side_closed`])
         let far = lengths::build(&other, parts, None, false).map(|(far, _)| far);
@@ -1797,6 +1798,12 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
             Ok(far)
         });
         other_side_added(&mut built, far, true);
+        // (its lengths told as the other side's, so the Weld panel edits them there)
+        for notice in built.notices.iter_mut().skip(near) {
+            if let WeldNotice::Sections { sections, .. } = notice {
+                sections.iter_mut().for_each(|p| p.other_side = true);
+            }
+        }
         // shortcut: no start saved for a weld on both sides apart, until its sides save their own
         return Ok((built, None));
     }
@@ -4136,6 +4143,49 @@ fn root(shell: &mut [usize], mut f: usize) -> usize {
         f = shell[f];
     }
     f
+}
+
+/// The two sides of a weld whose other side is a weld of its own ([`WeldSettings::sides_apart`]), the
+/// other side with the picks of its own side where the ones clicked name the arrow side only.
+fn halves(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(WeldSettings, WeldSettings)> {
+    let (arrow, mut other) = s.sides_apart()?;
+    if let Some((group, picks)) = behind_t(&arrow, &other, parts) {
+        other.picks.retain(|group, _| group == "start");
+        other.picks.insert(group.to_owned(), picks);
+        other.side = "arrow".into();
+    }
+    Some((arrow, other))
+}
+
+/// On a T cut from one face only, a groove weld on one side and a fillet on the other (W62, guide
+/// BT11): the picks of the `other` one, and their group. The fillet lies in the corner of the stem's
+/// uncut face, the groove weld in the cut; neither is told from picks on the stem's far side. `None`
+/// for any other weld or joint, and for a fillet picked over the cut itself: no groove is behind it.
+fn behind_t(arrow: &WeldSettings, other: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(&'static str, Vec<WeldPick>)> {
+    let fillet_behind = match (arrow.weld_type.as_str(), other.weld_type.as_str()) {
+        ("butt", "fillet") => true,
+        ("fillet", "butt") => false,
+        _ => return None,
+    };
+    let groove = picked(if fillet_behind { arrow } else { other }, "groove", parts).ok()?;
+    let pair = match named(&[&groove])[..] {
+        [a, b] => [a, b],
+        [a] => [a, plate_across(&groove, parts)?.0],
+        _ => return None,
+    };
+    let t = cut_t(parts, pair, groove.iter().find_map(|p| p.at))?;
+    let pick = |part: usize, index: usize, p: [f64; 3]| {
+        let (name, body) = parts[part];
+        let at = on_face(body, index, p, GROOVE_REACH).map_or(p, |(w, _)| w);
+        WeldPick { point: None, edge: None, face: Some(at), body: Some(name.to_owned()), index: Some(index), name: None, from_edges: None, source: None }
+    };
+    let ((back, n), (floor, up)) = (t.back, t.floor);
+    if fillet_behind {
+        let wall = pick(t.stem, back, vadd(t.corner, vscale(up, OFF_JOINT)));
+        return Some(("line", vec![wall, pick(t.through, floor, vadd(t.corner, vscale(n, OFF_JOINT)))]));
+    }
+    let in_front = groove.iter().filter_map(|p| p.at).any(|q| dot(vsub(q, t.corner), n).abs() <= TOUCH);
+    in_front.then(|| ("groove", vec![pick(t.stem, t.cut.0, t.cut.1), pick(t.through, floor, vsub(t.root, vscale(n, OFF_JOINT)))]))
 }
 
 /// Which side's size was made smaller, where the arrow side's builder told `near` and the other
@@ -19333,6 +19383,30 @@ fn opens_one_way(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
 /// through part, a fillet with legs `height` in the corner between the stem's uncut face and the
 /// through part, along the stem's root. `None` for any other joint, or where it does not build.
 fn t_back_run(parts: &[(&str, &Body)], pair: [usize; 2], near: Option<[f64; 3]>, height: f64) -> Option<Body> {
+    let t = cut_t(parts, pair, near)?;
+    let pick = FilletPick::Faces([vadd(t.corner, vscale(t.floor.1, OFF_JOINT)), vadd(t.corner, vscale(t.back.1, OFF_JOINT))]);
+    quick_fillet(&pick, parts, FilletSize::Legs([height; 2]), FilletFace::Flat, None)
+}
+
+/// A T joint whose stem is cut from one face only ([`cut_t`]).
+struct CutT {
+    /// The stem and the through part, their places in `parts`.
+    stem: usize,
+    through: usize,
+    /// A face of the stem's cut, and a point of it.
+    cut: (usize, [f64; 3]),
+    /// The stem's uncut face, and its normal.
+    back: (usize, [f64; 3]),
+    /// The through part's face under the stem's root, and its normal.
+    floor: (usize, [f64; 3]),
+    /// The middle of the stem's root ([`stem_root`]), and the same on the stem's uncut face.
+    root: [f64; 3],
+    corner: [f64; 3],
+}
+
+/// The plates `pair` read as a stem cut from one face only standing on a through part; `None` for
+/// any other joint.
+fn cut_t(parts: &[(&str, &Body)], pair: [usize; 2], near: Option<[f64; 3]>) -> Option<CutT> {
     let [a, b] = pair;
     let (stem, through, stem_part) = match (read_plate(parts[a].1, parts[b].1), read_plate(parts[b].1, parts[a].1)) {
         (Some(read), None) => (read, b, a),
@@ -19353,11 +19427,11 @@ fn t_back_run(parts: &[(&str, &Body)], pair: [usize; 2], near: Option<[f64; 3]>,
     // (one of the stem's two large sides: the uncut one shares no edge with the bevel, so it is
     // not among the faces read beside the groove)
     let body = parts[stem_part].1;
-    let (n, m) = two_largest(body).into_iter().find_map(|f| {
+    let (uncut, n, m) = two_largest(body).into_iter().find_map(|f| {
         let n = body.face_plane_normal(f).ok().flatten()?.value;
         let o = body.planar_face(f)?.origin;
         let m = [o.x, o.y, o.z];
-        (back * up.facing(n, m) > 0.5).then_some((n, m))
+        (back * up.facing(n, m) > 0.5).then_some((f, n, m))
     })?;
     let root = stem_root(&stem)?;
     let (_, g) = parts[through].1.nearest_face(root.into())?;
@@ -19365,8 +19439,10 @@ fn t_back_run(parts: &[(&str, &Body)], pair: [usize; 2], near: Option<[f64; 3]>,
     let up_base = [up_base.x, up_base.y, up_base.z];
     // the corner's line on the stem's uncut face, at the through part's face
     let corner = vsub(root, vscale(n, dot(vsub(root, m), n)));
-    let pick = FilletPick::Faces([vadd(corner, vscale(up_base, OFF_JOINT)), vadd(corner, vscale(n, OFF_JOINT))]);
-    quick_fillet(&pick, parts, FilletSize::Legs([height; 2]), FilletFace::Flat, None)
+    let open = if top.is_empty() { &bottom } else { &top };
+    let flat = stem.flat.iter().find(|(f, ..)| open.contains(f)).map(|(f, _, p)| (*f, *p));
+    let cut = flat.or_else(|| stem.gap.iter().find(|(f, _)| open.contains(f)).and_then(|(f, pts)| Some((*f, pts.first()?.0))))?;
+    Some(CutT { stem: stem_part, through, cut, back: (uncut, n), floor: (g, up_base), root, corner })
 }
 
 /// The middle of a T joint's stem's root, where its groove faces come nearest the through part:

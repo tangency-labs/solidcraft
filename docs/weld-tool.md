@@ -77,7 +77,7 @@ identify existing exact topology; these are saved references, with no automatic
 reattachment after topology changes in this first step. The `symbol` is a validated `geom::weld::Weld`, built by the panel on every save.
 Butt keeps face, side and process even when penetration `s` is empty.
 A weld on both sides may give its other side a weld of its own in `other_side` (type, groove,
-penetration, face and sizes; ISO 2553:2019 4.4.3 and 5.4.2): each side is built on its own, and
+penetration, face, blended toes and sizes; ISO 2553:2019 4.4.3 and 5.4.2): each side is built on its own, and
 where the parts cannot take the other side the arrow side is built with a notice saying why.
 
 **Preferences → Design → Weld symbol standard** selects `iso2553_2019_a`

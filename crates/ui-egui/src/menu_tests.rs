@@ -3194,6 +3194,11 @@ fn picked_welds_go_into_a_new_group_and_the_folder_lists_them_by_kind() {
     w.settings.size.insert("a".into(), 4.0);
     w.settings.size.insert("z".into(), 5.7);
     assert_eq!(crate::browser::weld_kind_label(&w), format!("{fillet} a4"));
+    // W62: a weld with its own other side names both sizes
+    let mut other = solidcraft_engine::doc::weld::WeldOtherSide::of(&w.settings);
+    other.size = [("a".to_owned(), 3.0)].into_iter().collect();
+    (w.settings.both_sides, w.settings.other_side) = (true, Some(other));
+    assert_eq!(crate::browser::weld_kind_label(&w), format!("{fillet} a4 + {fillet} a3"));
 }
 
 #[test]

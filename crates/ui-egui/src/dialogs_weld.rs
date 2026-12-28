@@ -66,6 +66,11 @@ pub struct WeldDialog {
     /// Where the view drew the From/To arrows' heads on a sketch path that turns, this frame: a
     /// press there is theirs, not a pick of the curve under them.
     pub(crate) extent_grips: Vec<egui::Rect>,
+    /// The panel's own other side is the fillet behind the stem that Both turned on
+    /// ([`fillet_behind`]): it goes with the T it was made for.
+    fillet_behind: bool,
+    /// The seam's process is the one proposed for a stake weld ([`read_stake`]).
+    beam_proposed: bool,
     /// The picks name joints of different types (#24180 W7): the welds one OK makes.
     mixed: Mixed,
 }
@@ -1190,11 +1195,12 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                 state.panel.side = 0;
                 state.panel.both_sides = false;
             }
-            // a T cut from one face: its side offered, Both greyed (that is a K)
+            // a T cut from one face: its side offered
             state.panel.t_one_face = built.t_one_face;
             state.panel.level_only = built.level_only;
-            if built.t_one_face {
-                state.panel.both_sides = false;
+            // (other plates than that T's: the fillet Both laid behind its stem goes)
+            if state.fillet_behind && !built.t_one_face {
+                (state.fillet_behind, state.panel.other, state.panel.both_sides) = (false, None, false);
             }
             // the figure shows the groove the plates are cut to: set when the plates read as
             // another groove than before, so a groove named by hand after that is kept
@@ -2106,6 +2112,13 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     p.other = s.sides_apart().map(|(_, other)| {
         let mut panel = (*p).clone();
         shape_from(&mut panel, &other);
+        // a size it was not saved with is not the arrow side's, nor a box's first value
+        let size = &mut panel.size;
+        for (key, text) in [("s", &mut size.s), ("h", &mut size.h), ("w", &mut size.w), ("z1", &mut size.z1), ("z2", &mut size.z2)] {
+            if !other.size.contains_key(key) {
+                text.clear();
+            }
+        }
         halves_from(&mut panel, &other);
         Box::new(panel)
     });

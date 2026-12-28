@@ -985,7 +985,8 @@ pub fn weld_face_level_only(settings: &WeldSettings, world: &ModelState) -> bool
 }
 
 /// Whether a butt weld of `settings` joins a T whose stem is cut from one face only on the model
-/// `world` ([`solidcraft_doc::weld_build::t_cut_one_face`]): its side is offered, Both greyed.
+/// `world` ([`solidcraft_doc::weld_build::t_cut_one_face`]): its side is offered, and
+/// Both is the groove and a fillet behind the stem.
 /// For a thread of its own, like the preview.
 pub fn weld_t_cut_one_face(settings: &WeldSettings, world: &ModelState) -> bool {
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
