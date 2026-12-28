@@ -1240,6 +1240,10 @@ pub(crate) fn planar_union(mut regions: Regions, work: &mut FlatWork) -> Result<
                 None => next.push(a),
             }
         }
+        // The next round refuses an outline this one left open (#41748).
+        if next.len() > 1 {
+            next.iter_mut().for_each(|g| ends_met(&mut g.geometry));
+        }
         groups = next;
     }
     Ok(groups.pop().unwrap_or_else(|| Regions::unknown(Vec::new())))
