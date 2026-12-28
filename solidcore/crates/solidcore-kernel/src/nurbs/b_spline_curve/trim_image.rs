@@ -88,9 +88,11 @@
 //! **Rounding.** Every coefficient is computed in rounded interval arithmetic
 //! ([`Ivl`]): the surface's homogeneous control points and a non-rational trim's control
 //! points enter exactly (`Nurbs::of` and `NurbsCurve::of` copy them; a weight 1 multiplies
-//! exactly; a rational trim's `x_i - u0 w_i` is rounded), the basis functions'
-//! derivatives are rounded intervals, and so
-//! is every sum and product after them. A NaN or an infinite bound clears nothing.
+//! exactly; a rational trim's homogeneous `x_i w_i` reaches [`NurbsCurve`] through a division
+//! by `w_i` and a product with it, three roundings, so where `w_i` is not 1 it enters widened
+//! by `gamma(4)` of itself, [`entered`]; and its `x_i - u0 w_i` is rounded), the basis
+//! functions' derivatives are rounded intervals, and so is every sum and product after them.
+//! A NaN or an infinite bound clears nothing.
 //!
 //! Deviations: not upstream. No recursion: a queue of pieces, at most
 //! [`MAX_PIECES`] enclosed and each halved at most [`MAX_HALVINGS`] times. Every piece in the
@@ -113,6 +115,7 @@ use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::curve_enclosure::{curve_derivs_over, curve_derivs_over_about, NurbsCurve};
+use crate::nurbs::math::gamma;
 use crate::surface::surface::{Surface, SurfaceKind};
 
 /// The operation path for cancellation.
@@ -816,7 +819,9 @@ enum TrimPiece<'a> {
 /// enters as an exact zero), the basis functions' derivatives at `m` in rounded intervals
 /// ([`ders_basis`]), the coefficient of `s^d` the `d`-th derivative times `h^d / d!`. The
 /// homogeneous trim is a polynomial of degree `p` on the span, so the coefficients are
-/// exact but for rounding. `None` where a control is missing or a coefficient is not finite.
+/// exact but for rounding. A control's `x_i w_i` and `y_i w_i` enter as [`entered`] widens
+/// them; its weight is stored, exact. `None` where a control is missing or a coefficient is
+/// not finite.
 fn homogeneous_piece(
     curve: &NurbsCurve,
     k: usize,
@@ -834,9 +839,10 @@ fn homogeneous_piece(
         let mut acc = [Ivl::from(0.0); 3];
         for (j, &n) in row.iter().enumerate() {
             let i = (k + j).checked_sub(curve.p)?;
-            let x = Ivl::from(*curve.pw.get(4 * i)?);
-            let y = Ivl::from(*curve.pw.get(4 * i + 1)?);
-            let w = Ivl::from(*curve.pw.get(4 * i + 3)?);
+            let wi = *curve.pw.get(4 * i + 3)?;
+            let x = entered(*curve.pw.get(4 * i)?, wi);
+            let y = entered(*curve.pw.get(4 * i + 1)?, wi);
+            let w = Ivl::from(wi);
             acc[0] = acc[0] + n * (x - Ivl::from(about[0]) * w);
             acc[1] = acc[1] + n * (y - Ivl::from(about[1]) * w);
             acc[2] = acc[2] + n * w;
@@ -867,6 +873,19 @@ fn nearer_end_control(curve: &NurbsCurve, m: f64) -> Option<[f64; 3]> {
     }
 }
 
+/// The coordinate `v` of a control's homogeneous point as [`NurbsCurve`] holds it, enclosing
+/// the one the curve stores: [`NurbsCurve::of`] forms it from the curve's Euclidean control
+/// point (`BSplineCurve::control_polygon`, the stored point times `1 / w`) times the weight
+/// `w`, three roundings, so `|v - stored| <= gamma(3) |stored| <= gamma(4) |v|`. A weight of 1
+/// changes nothing (its reciprocal and its products are exact): the point enters exactly.
+fn entered(v: f64, w: f64) -> Ivl {
+    if w == 1.0 {
+        return Ivl::from(v);
+    }
+    let e = round_up(gamma(4) * v.abs());
+    Ivl::from(v) + Ivl::new(-e, e)
+}
+
 /// The (u, v) range of a piece of the polynomial trim `curve` inside its knot span `k`:
 /// what `taylor` (the ranges of the piece's power coefficients about its middle, its
 /// constant term widened by the other terms' magnitudes) and the range of the span's
@@ -875,9 +894,9 @@ fn nearer_end_control(curve: &NurbsCurve, m: f64) -> Option<[f64; 3]> {
 /// so a trim whose control points lie within the surface's knots has no piece that passes
 /// them by the rounding of its coefficients.
 ///
-/// A rational trim's control points are `x_i / w_i` (in rounded intervals; a weight of 1
-/// divides exactly): with positive weights its piece is still a convex combination of
-/// them (Piegl and Tiller, *The NURBS Book*, section 4.2).
+/// A rational trim's control points are `x_i / w_i` (in rounded intervals, `x_i` as
+/// [`entered`] gives it; a weight of 1 divides exactly): with positive weights its piece is
+/// still a convex combination of them (Piegl and Tiller, *The NURBS Book*, section 4.2).
 ///
 /// `None` where the span has no control points, one of their weights is not positive, or
 /// the two ranges share nothing.
@@ -891,8 +910,8 @@ fn piece_range(curve: &NurbsCurve, k: usize, taylor: (Ivl, Ivl)) -> Option<(Ivl,
             return None;
         }
         let (x, y) = (
-            Ivl::from(*curve.pw.get(4 * i)?) / Ivl::from(w),
-            Ivl::from(*curve.pw.get(4 * i + 1)?) / Ivl::from(w),
+            entered(*curve.pw.get(4 * i)?, w) / Ivl::from(w),
+            entered(*curve.pw.get(4 * i + 1)?, w) / Ivl::from(w),
         );
         hull = Some(hull.map_or((x, y), |(u, v)| (u.hull(x), v.hull(y))));
     }

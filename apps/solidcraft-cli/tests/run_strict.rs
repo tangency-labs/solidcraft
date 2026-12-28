@@ -727,24 +727,28 @@ fn eval_names_a_failing_feature_and_what_the_measurement_left_out() {
 /// Replays the grazing cylinder cut from #27977 through the actual CLI diagnostic producer. The
 /// section's bottom edge runs from y = -(7.55 - rise) to y = -(7.55 + rise) over 4.7862, so a
 /// Ø15.10 cylinder leaves a slit on it that ends in a tip of radius 7.55 * 2 rise / 4.7862, half
-/// way along the edge. The kernel holds the radius to a ten-thousandth of the slit's size, 2.394.
-/// With a rise of 0.0001 the tip is 3.15e-4, over 2.39e-4: the cut is made (#29630), and what is
-/// left is the prism's 910.03472 less the integral of 2 sqrt(r^2 - y^2) over the section, in closed
-/// form 846.063239004. With a rise of 0.00005 the tip is 1.58e-4, and the refusal names the face.
+/// way along the edge. The kernel held the radius to a ten-thousandth of the slit's size, 2.394:
+/// with a rise of 0.0001 the tip is 3.15e-4, over 2.39e-4, and the cut was made (#29630); with a
+/// rise of 0.00005 it is 1.58e-4, and the cut was refused naming the face. That tip is the
+/// plane's own section of the cylinder, an ellipse whose least radius is the tip's, and a trim on
+/// an edge between a plane and a cylinder is now held to half that radius instead (#38974), so
+/// every rise is cut. What is left is the prism's 910.03472 less the integral of
+/// 2 sqrt(r^2 - y^2) over the section, worked out to 40 digits: 846.063239004 with a rise of
+/// 0.0001, 846.024944700 with 0.00005. No cut of this section is refused any more, so none names
+/// a face here; `name_grazing_cut_face`'s own test in `crates/doc/src/eval.rs` covers the hint.
 #[test]
-fn grazing_cut_names_the_original_selectable_face() {
+fn grazing_cut_is_made_with_its_closed_form_volume() {
     let cases = [
-        (15.10, 0.00005, false, Some("F2:side:l2"), 0.0),
-        (15.10, 0.00005, true, Some("F2:side:l1"), 0.0),
-        (15.10, 0.0001, false, None, 846.063239004219),
-        (15.10, 0.0001, true, None, 846.063239004219),
-        (15.09, 0.0001, false, None, 846.3059867290938),
-        (15.11, 0.0001, false, None, 845.8286778246106),
+        (15.10, 0.00005, false, 846.0249446999287),
+        (15.10, 0.00005, true, 846.0249446999287),
+        (15.10, 0.0001, false, 846.063239004219),
+        (15.10, 0.0001, true, 846.063239004219),
+        (15.09, 0.0001, false, 846.3059867290938),
+        (15.11, 0.0001, false, 845.8286778246106),
     ];
     let hint_prefix = "Near-tangent cut at face `";
-    let mut missing_hints = Vec::new();
     for mode in ["each_step", "each_feature"] {
-        for (diameter, rise, reordered, face, volume) in cases {
+        for (diameter, rise, reordered, volume) in cases {
             let dir = Scratch::new();
             // Rotate the DXF entity order without changing the section geometry.
             let (a, b, c) = ((8.2373, -3.7476), (-2.3934, -(7.55 - rise)), (2.3928, -(7.55 + rise)));
@@ -774,26 +778,16 @@ fn grazing_cut_names_the_original_selectable_face() {
                 .unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
             let label = format!("{mode}, diameter {diameter}, rise {rise}, reordered={reordered}");
-            if let Some(face) = face {
-                assert_eq!(output.status.code(), Some(1), "{label}: {stderr}");
-                assert!(stderr.contains("Bad CurveCusp"), "{label}: {stderr}");
-                let hint = format!("{hint_prefix}{face}` of body `Body1`:");
-                if stderr.matches(hint_prefix).count() != 1 || !stderr.contains(&hint) {
-                    missing_hints.push(format!("{label}: expected exactly one hint naming {face} on Body1; got {stderr}"));
-                }
-            } else {
-                assert!(output.status.success(), "{label}: {stderr}");
-                assert!(!stderr.contains(hint_prefix), "{label}: {stderr}");
-                let report: Value = serde_json::from_slice(&std::fs::read(dir.0.join("out.json")).unwrap()).unwrap();
-                let bodies = report["bodies"].as_array().unwrap();
-                let [body] = bodies.as_slice() else {
-                    panic!("{label}: expected one body, got {report}");
-                };
-                assert_eq!(body["closed"], true, "{label}: {body}");
-                let actual = body["volume_mm3"].as_f64().unwrap();
-                assert!((actual - volume).abs() < 1e-6, "{label}: expected {volume} mm³, got {actual}");
-            }
+            assert!(output.status.success(), "{label}: {stderr}");
+            assert!(!stderr.contains(hint_prefix), "{label}: {stderr}");
+            let report: Value = serde_json::from_slice(&std::fs::read(dir.0.join("out.json")).unwrap()).unwrap();
+            let bodies = report["bodies"].as_array().unwrap();
+            let [body] = bodies.as_slice() else {
+                panic!("{label}: expected one body, got {report}");
+            };
+            assert_eq!(body["closed"], true, "{label}: {body}");
+            let actual = body["volume_mm3"].as_f64().unwrap();
+            assert!((actual - volume).abs() < 1e-6, "{label}: expected {volume} mm³, got {actual}");
         }
     }
-    assert!(missing_hints.is_empty(), "missing or incorrect grazing-cut face hints:\n{}", missing_hints.join("\n"));
 }
