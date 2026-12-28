@@ -43,6 +43,7 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
+use crate::offset::offset_geometry_creation::OffsetGeometryCreation;
 use crate::query::edge::closest_point;
 use crate::query::edge_turn;
 use crate::surface::plane::Plane;
@@ -1296,6 +1297,20 @@ impl OffsetExecutive {
             // (a face's outline touches itself at a pinched vertex: no section is sought there)
             None
         } else {
+            // the other edge at the vertex, as it runs up to it
+            let other_edge = match eu::edge(b, other)? {
+                Some(e) => edge::create_trimmed_nurbs_curve(kernel, b, e)?,
+                None => None,
+            };
+            let other_run = match other_edge.as_ref().map(Curve::kind) {
+                Some(CurveKind::BSpline(c)) => {
+                    let ivl = c.natural_interval();
+                    let [start, end] = [ivl.min(), ivl.max()].map(|t| c.evaluate_point(t));
+                    let at_start = start?.distance(vertex_point) <= end?.distance(vertex_point);
+                    Some(edge_run(c, at_start)?)
+                }
+                _ => None,
+            };
             let made = self.section_bridge(
                 kernel,
                 original,
@@ -1305,6 +1320,7 @@ impl OffsetExecutive {
                 original_vertex,
                 [vertex_point, gap_end],
                 straight.then_some(&chord),
+                [other_run, Some(edge_run(&curve, at_curve_start)?)],
                 tol,
                 notifications,
             );
@@ -1620,14 +1636,17 @@ impl OffsetExecutive {
     /// through both ends is found ([`held_section`]); a face whose section is empty
     /// (`IntersectFailure::NoIntersection`) is passed over for the next. Returns `None` too
     /// where `chord`, the straight segment between the ends, given where it lies on `ext`
-    /// within `tol`, lies on the holding face within it: it is the section.
+    /// within `tol`, lies on the holding face within it: it is the section. `runs` are the edges
+    /// of `f` that stop at the two ends.
     ///
     /// # Errors
     ///
     /// Those of the topology queries, the extension, the curve solves and the trim; a
     /// cancelled intersection; [`OffsetFailure::LoopGapUncertified`] caused by the
     /// intersection's error where the intersection of a plane holding both ends fails other
-    /// than by finding no section (whether that section is the bridge is not known).
+    /// than by finding no section (whether that section is the bridge is not known);
+    /// the same where an edge that stops at an end lies on the holding face too, and the section
+    /// leaves that end along another of the branches that cross there (solidcraft#36413).
     #[allow(clippy::too_many_arguments)]
     fn section_bridge(
         &mut self,
@@ -1639,6 +1658,7 @@ impl OffsetExecutive {
         original_vertex: Option<VertexId>,
         ends: [Point3; 2],
         chord: Option<&BSplineCurve>,
+        runs: [Option<EdgeRun>; 2],
         tol: f64,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<Option<BSplineCurve>> {
@@ -1832,6 +1852,33 @@ impl OffsetExecutive {
                 return Ok(None);
             }
             if let Some(piece) = found {
+                // (solidcraft#36413) an edge that stops at an end of the gap and lies on `g` too:
+                // the section is the rest of it, and where branches of the section cross there, only
+                // the one the edge comes along is. Another that reaches the other end is no reason
+                // to take it: that end is where this other one leaves the face. (Where the
+                // branches cross within a few tolerances of the end, both end at one corner.)
+                let ivl = piece.natural_interval();
+                let ways = [
+                    (from, derivative_at(&piece, ivl.min(), false)?),
+                    (to, -derivative_at(&piece, ivl.max(), true)?),
+                ];
+                for (run, (end, way)) in runs.into_iter().zip(ways) {
+                    if let Some(run) = run {
+                        if !goes_on(run.leaving, way)
+                            && strays(&piece, end, run.leaving)? > BESIDE_THE_EDGE * tol
+                            && on_g(run.middle)?
+                            && parallel_at(kernel, [ext, &g_ext], end, tol)?
+                        {
+                            return Err(Failure::new(
+                                OP,
+                                OffsetFailure::LoopGapUncertified {
+                                    face: self.original_face(original, f),
+                                },
+                            )
+                            .into_error());
+                        }
+                    }
+                }
                 return Ok(Some(piece));
             }
         }
@@ -3338,6 +3385,114 @@ fn kink_at(curve: &BSplineCurve, param: f64, joint: Point3, tol: f64) -> Result<
         }
     }
     Ok(best.unwrap_or(param))
+}
+
+/// An edge that stops at an end of a gap, for [`OffsetExecutive::section_bridge`].
+#[derive(Debug, Clone, Copy)]
+struct EdgeRun {
+    /// A point halfway along it.
+    middle: Point3,
+    /// The way it runs where it stops, out of it.
+    leaving: Vec3,
+}
+
+/// [`EdgeRun`] of the edge curve `curve`, which stops at the gap with its start (`at_start`) or its
+/// end.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn edge_run(curve: &BSplineCurve, at_start: bool) -> Result<EdgeRun> {
+    let ivl = curve.natural_interval();
+    let stop = if at_start { ivl.min() } else { ivl.max() };
+    let along = derivative_at(curve, stop, !at_start)?;
+    Ok(EdgeRun {
+        middle: curve.evaluate_point(ivl.evaluate(0.5))?,
+        leaving: if at_start { -along } else { along },
+    })
+}
+
+/// The derivative of `curve` at `t`, from the left where `from_left`.
+///
+/// # Errors
+///
+/// That of the evaluation.
+fn derivative_at(curve: &BSplineCurve, t: f64, from_left: bool) -> Result<Vec3> {
+    curve
+        .evaluate(t, 1, from_left, true)?
+        .get(1)
+        .copied()
+        .ok_or_else(|| null("curve without a derivative"))
+}
+
+/// Whether an edge that runs out of its end along `leaving` goes on along a section that leaves that
+/// end along `way`: within the angle at which two faces count as tangent.
+fn goes_on(leaving: Vec3, way: Vec3) -> bool {
+    let (Some((_, way)), Some((_, leaving))) = (way.length_and_unit(), leaving.length_and_unit())
+    else {
+        // (no direction to hold against)
+        return true;
+    };
+    let sine = det::sin(OffsetGeometryCreation::default_tangency_tol_radians());
+    way.dot(leaving) > 0.0 && way.cross(leaving).length() <= sine
+}
+
+/// The tolerances by which the rest of an edge may stray from the way the edge runs before it is held
+/// to go on along it: ten, within which ends of the pieces of a section are one point too
+/// (`OffsetGeometryCreation::goes_on_at_both_ends`).
+const BESIDE_THE_EDGE: f64 = 10.0;
+
+/// How far `section` strays from the line through its end `end` along `leaving`: the largest
+/// distance at sixteen equal steps of its parameter.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn strays(section: &BSplineCurve, end: Point3, leaving: Vec3) -> Result<f64> {
+    let ivl = section.natural_interval();
+    let mut farthest = 0.0_f64;
+    if let Some((_, way)) = leaving.length_and_unit() {
+        for i in 0..=16 {
+            let p = section.evaluate_point(ivl.evaluate(f64::from(i) / 16.0))?;
+            farthest = max2(farthest, (p - end).cross(way).length());
+        }
+    }
+    Ok(farthest)
+}
+
+/// The sine of the normals up to which two surfaces are parallel at a gap's end: branches of their
+/// section can cross there. (A marched edge stops within the tolerance of the point, and the normals
+/// turn by that length times the curvatures.)
+const PARALLEL_AT_GAP: f64 = 1.0e-3;
+
+/// Whether the two `surfaces`, which both hold `p` within `tol`, have parallel normals there.
+///
+/// # Errors
+///
+/// Those of the solves and the evaluations.
+fn parallel_at(kernel: &Kernel, surfaces: [&Surface; 2], p: Point3, tol: f64) -> Result<bool> {
+    let mut normals = Vec::new();
+    for surface in surfaces {
+        let domain = surface.natural_uv_domain_with_nurb(kernel)?;
+        let sols = global_point_solve_starts(
+            kernel,
+            surface,
+            &domain,
+            SolverOperation::Minimize,
+            p,
+            tol,
+            SolutionRequested::Single,
+        )?;
+        let Some(at) = sols.first() else {
+            return Ok(false);
+        };
+        let uv = Point2::new(at.parameters[0], at.parameters[1]);
+        normals.push(surface.evaluate_normal(kernel, uv, Side::Right, Side::Right)?);
+    }
+    let [a, b] = normals.as_slice() else {
+        return Ok(false);
+    };
+    Ok(a.cross(*b).length() <= PARALLEL_AT_GAP)
 }
 
 /// `curve` run the other way, keeping its interval.

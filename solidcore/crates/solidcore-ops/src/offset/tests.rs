@@ -12135,6 +12135,76 @@ fn the_flat_top_of_a_loft_moves_in_beside_a_corner_where_three_curves_meet() {
     }
 }
 
+/// The loft `record`, closed, with its floor at z = 0 open and walls `t` thick inside, as the Shell
+/// tool tries it; `None` where that is refused. The solid is checked.
+fn shelled_from_below(record: &str, t: f64) -> Option<f64> {
+    let record: solidcore_record::brep::Brep = serde_json::from_str(record).unwrap();
+    let made = session::settling_node_ends(
+        || {
+            let (b, o) = Body::from_record(&record, true).unwrap();
+            let floor = through(&b, &o, [0.0, 0.0, 0.0]);
+            shell_with(&b, &o, &[floor], -t, Contract::Closed).ok()?;
+            Some(b)
+        },
+        Option::is_some,
+    )?;
+    assert!(made.is_manifold_solid().unwrap(), "{t}");
+    made.check_solid().unwrap();
+    Some(made.volume(1e-9).unwrap())
+}
+
+/// solidcraft#36413: the loft (degree 2) of a circle r 12.494299533194031 on z = 0, a circle
+/// r 7.8907163890908745 about x = -1.5487563508443947 at z = 7.674834210050006 and a hexagon
+/// (corners 19.009267847251383 from its centre, y = -2.8035362273839137) at
+/// z = 15.349668420100013, open at the bottom. Copies of a corner's curve that ended 1e-4 apart at
+/// a point where branches cross, or that no solve split there, kept its halves from being joined,
+/// and the wall ended on another branch: 0.070 mm^3 too much at 0.975, in a closed solid.
+///
+/// The volumes are the loft's own less the cavity's, whose section at a height is bounded by the
+/// walls' exact offsets (the points `S + t n` of each side's rational quadratic), cut where two of
+/// them meet nearest the loft's own corner: Green's theorem at 40 Gauss points a side, over the
+/// height at 20.
+#[test]
+fn a_loft_of_two_circles_and_a_hexagon_shells_from_below() {
+    all_fixes();
+    let record =
+        include_str!("../../tests/data/issue_36413_circle_circle_hexagon_loft.record.json");
+    for (t, expected) in [
+        (0.95, 1821.210619),
+        (0.975, 1858.165478),
+        (1.4, 2424.853255),
+        (1.65, 2711.282674),
+    ] {
+        let got = shelled_from_below(record, t).unwrap();
+        assert!((got - expected).abs() < 2e-3, "{t}: {got}, not {expected}");
+    }
+}
+
+/// solidcraft#36413: the loft (degree 2) of a circle r 12.54 on z = 0, a circle r 7.85 about
+/// x = 1.945 at z = 6.96 and an octagon at z = 15.456, open at the bottom. Two branches of a
+/// corner's curve run 2e-3 apart below the floor. One trace stepped across between them, and was
+/// split there and not at the point where they cross; and a gap below the point where branches
+/// cross was closed along another branch than the one the corner's edge comes along: 0.037 mm^3
+/// too much at 1.41. Such a gap is refused; a wall that is built has the volume computed as in
+/// [`a_loft_of_two_circles_and_a_hexagon_shells_from_below`].
+#[test]
+fn a_loft_of_two_circles_and_an_octagon_shells_right_or_not_at_all() {
+    all_fixes();
+    let record =
+        include_str!("../../tests/data/issue_36413_circle_circle_octagon_loft.record.json");
+    for (t, expected, must_build) in [
+        (1.41, 1909.408770, false),
+        (1.548, 2051.669554, false),
+        (2.163, 2610.304519, true),
+    ] {
+        let got = shelled_from_below(record, t);
+        assert!(got.is_some() || !must_build, "{t} refused");
+        if let Some(got) = got {
+            assert!((got - expected).abs() < 2e-3, "{t}: {got}, not {expected}");
+        }
+    }
+}
+
 /// A 90.5 x 52 x 50 box less a tunnel lofted (degree 2) from a circle r 16 about (4, -5) on its
 /// floor, through a circle r 13.5 on the plane through its edges x = 69, z = 0 and
 /// x = -21.5, z = 50, to a circle r 11.07 about y = -4.5, z = 34 on its side x = 69: the body

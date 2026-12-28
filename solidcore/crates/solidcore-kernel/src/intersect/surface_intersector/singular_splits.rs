@@ -1136,8 +1136,16 @@ pub(crate) fn split_curves_at_singular_points(
     let mut tracer = TangentTracer::new([srf1, srf2], uv_domains, tol_3d, size);
     let reach = node_reach(tol_3d, size);
 
-    let count = curves_3d.len();
-    for ii in 0..count {
+    // (solidcraft#36413) the singular points solved so far, and the curves still to split. The
+    // solve can fail from one trace's points and find the point from another's, a hair beside
+    // them (where patches of an extended surface join, its curvature jumps); a trace that then
+    // stayed whole was a second copy of the pieces the others were split into. So a trace on
+    // which it fails where the normals are parallel waits until the others are done, and is
+    // split at the point one of them gave.
+    let mut nodes: Vec<TcPt> = Vec::new();
+    let mut order: std::collections::VecDeque<(usize, bool)> =
+        (0..curves_3d.len()).map(|ii| (ii, false)).collect();
+    'curves: while let Some((ii, again)) = order.pop_front() {
         let (Some(c3), Some(uv1), Some(uv2)) =
             (curves_3d.get(ii), uv1_curves.get(ii), uv2_curves.get(ii))
         else {
@@ -1232,15 +1240,44 @@ pub(crate) fn split_curves_at_singular_points(
             {
                 continue;
             }
-            let Some(node) = singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t_star, reach)?
-            else {
-                continue;
+            let solved = singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t_star, reach)?;
+            let (node, given) = match solved {
+                // (a contact that solves only within the tolerance: held against the others')
+                Some(node) if node.gap > EFF_ZERO * (1.0 + size) => {
+                    if !again {
+                        order.push_back((ii, true));
+                        continue 'curves;
+                    }
+                    if beside_a_node(k, c3, &nodes, (&ts, &ss), t_star, reach, tol_3d)? {
+                        continue;
+                    }
+                    (node, false)
+                }
+                Some(node) => {
+                    nodes.push(node);
+                    (node, false)
+                }
+                None if s_star < PARALLEL && !again => {
+                    order.push_back((ii, true));
+                    continue 'curves;
+                }
+                None => {
+                    let near = nodes
+                        .iter()
+                        .map(|n| (n.p.distance(p), n))
+                        .filter(|&(d, _)| d <= reach)
+                        .min_by(|(a, _), (b, _)| a.total_cmp(b));
+                    let Some((_, &node)) = near else {
+                        continue;
+                    };
+                    (node, true)
+                }
             };
             // parallel to numerical precision there, or (solidcore's, solidcraft#36413) a
             // trace that turned at the point from one branch onto the other: it cuts the
             // corner between them, so its sine never falls to zero, yet it passes the point
             // as near as a trace of either branch may, and is split where it comes closest
-            let split = if s_star < 1.0e-6 {
+            let split = if s_star < 1.0e-6 && !given {
                 t_star
             } else if min2(rise_before, rise_after) < 10.0 * s_star {
                 // no dip: beside a curve along which the surfaces touch the sine stays level
@@ -1472,7 +1509,7 @@ pub(crate) fn split_curves_at_singular_points(
             let [c3, uv1, uv2] = pieces;
             let traced = [&*c3, &*uv1, &*uv2];
             let Some(([n3, n1, n2], off)) =
-                super::node_ends::straighten_hook(k, [srf1, srf2], tol_3d, traced, start)?
+                super::node_ends::straighten_hook(k, &tracer, [srf1, srf2], tol_3d, traced, start)?
             else {
                 return Ok(());
             };
@@ -1644,6 +1681,45 @@ pub(crate) fn end_curves_at_singular_points(
         }
     }
     Ok(())
+}
+
+/// The sine of the normals under which a trace is taken to run through a singular point even where
+/// none solves from its points ([`split_curves_at_singular_points`]).
+const PARALLEL: f64 = 1.0e-4;
+
+/// The sine of the normals up to which the surfaces between two minima along a trace read as one
+/// near contact ([`beside_a_node`]).
+const NEAR_CONTACT: f64 = 0.01;
+
+/// Whether the contact a trace passes at `t`, solved only within the tolerance,
+/// is where the trace stepped across from one branch to another that runs beside it, and no
+/// branch point: one of `nodes`, the exact ones the other traces gave, lies on the trace too, and
+/// between the two the sine of the normals (`samples`: the parameters and the sines) never rises
+/// past [`NEAR_CONTACT`]. Near a point where branches cross at a small angle they lie closer
+/// together than the tolerance can tell apart, for hundreds of times that length.
+fn beside_a_node(
+    k: &Kernel,
+    c3: &Curve,
+    nodes: &[TcPt],
+    (ts, ss): (&[f64], &[f64]),
+    t: f64,
+    reach: f64,
+    tol: f64,
+) -> Result<bool> {
+    for node in nodes {
+        let Some((at, distance)) = nearest_on(k, c3, node.p, tol)? else {
+            continue;
+        };
+        if distance > reach {
+            continue;
+        }
+        let (lo, hi) = (at.min(t), at.max(t));
+        let mut between = ts.iter().zip(ss).filter(|&(&t, _)| lo <= t && t <= hi);
+        if between.all(|(_, &s)| s <= NEAR_CONTACT) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The least sine between the two branches through a branch point ([`branches_part`]).
@@ -1822,9 +1898,12 @@ fn worst_off(k: &Kernel, surfaces: [&Surface; 2], c: [&Curve; 3], tol_3d: f64) -
 /// in one such curve, and each of its pieces came back up to five times: the mate, which joins an
 /// end only to the one end that continues it, took every joint for a branching.
 ///
-/// Two curves are one piece when their ends are the same two points within `10 tol_3d` (in either
-/// order) and each runs along the other (`runs_along`). Closed and degenerate curves and the
-/// other types are left.
+/// Two curves are one piece when their ends are the same two points (in either order) and each runs
+/// along the other (`runs_along`). Two traces of one crossing need not stop at one point: each ends
+/// where its own last step met the side of a surface, or short of a point where the surfaces touch,
+/// so their ends are the same within the reach of such a point ([`node_reach`]), and of two that
+/// differ by more than `10 tol_3d` the longer is kept. Closed and degenerate curves and the other
+/// types are left.
 ///
 /// # Errors
 ///
@@ -1838,6 +1917,20 @@ pub(crate) fn drop_repeated_curves(
 ) -> Result<()> {
     // (the splits' own measure of a point at a curve's end)
     let (joint, reach) = (10.0 * tol_3d, node_reach(tol_3d, size));
+    // whether an end of `a` lies past the end of `b` there
+    let runs_past = |a: usize, b: usize, curves: &TsectCurves| -> Result<bool> {
+        let (Some(a), Some(b)) = (curves.curves_3d.get(a), curves.curves_3d.get(b)) else {
+            return Ok(false);
+        };
+        let ivl = a.natural_interval();
+        for t in [ivl.min(), ivl.max()] {
+            let end = a.evaluate_point(k, t)?;
+            if nearest_on(k, b, end, tol_3d)?.is_some_and(|(_, d)| d > joint) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
     // each curve that can repeat another: its place in the arrays and its two ends
     let mut open = Vec::new();
     for (i, (c, kind)) in curves.curves_3d.iter().zip(&curves.curve_types).enumerate() {
@@ -1874,14 +1967,22 @@ pub(crate) fn drop_repeated_curves(
         let turn_a = end_turn(k, a[0])?.max(SMOOTH_END);
         let turn_b = end_turn(k, b[0])?.max(SMOOTH_END);
         let deviation = |i: usize| curves.deviations.get(i).copied().unwrap_or(f64::INFINITY);
-        Ok(turn_a < turn_b || (turn_a == turn_b && deviation(i) < deviation(j)))
+        if turn_a != turn_b {
+            return Ok(turn_a < turn_b);
+        }
+        // (of two that end a hair apart, the longer: the crossing goes that far)
+        let (past_a, past_b) = (runs_past(i, j, curves)?, runs_past(j, i, curves)?);
+        if past_a != past_b {
+            return Ok(past_a);
+        }
+        Ok(deviation(i) < deviation(j))
     };
     let mut kept: Vec<(usize, [Point3; 2])> = Vec::new();
     let mut repeated = Vec::new();
     for (i, ends) in open {
         let mut same = None;
         for (at, &(j, other)) in kept.iter().enumerate() {
-            let meet = |p: Point3, q: Point3| p.distance(q) <= joint;
+            let meet = |p: Point3, q: Point3| p.distance(q) <= reach;
             let along = meet(ends[0], other[0]) && meet(ends[1], other[1]);
             let against = meet(ends[0], other[1]) && meet(ends[1], other[0]);
             if !(along || against) {
