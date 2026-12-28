@@ -877,14 +877,27 @@ impl WeldMetals {
         Ok(name)
     }
 }
-/// The body names of a design that are not a new body's to take: those its features keep, of bodies
-/// shown or not, those it reserves, and those it notes a property of a body under (a material, a
-/// look, a mass, a place: the ones [`solidcraft_doc::Document::rename_body_keys`] moves to a body's
-/// new name), now or in a configuration.
+/// The body names of a design that are not a new body's to take: those its features keep or were
+/// asked for, of bodies shown or not, those it reserves, and those it notes something of a body
+/// under (a material, a look, a mass, a place, a browser group, a saved selection: the ones
+/// [`solidcraft_doc::Document::rename_body_keys`] moves to a body's new name), now or in a
+/// configuration.
 fn body_names_held(doc: &solidcraft_doc::Document) -> std::collections::HashSet<String> {
     use solidcraft_doc::config::Column;
     // (a kept name is read without the spaces around it)
     let mut held: std::collections::HashSet<String> = super::component_link::stored_body_names(doc).iter().map(|n| n.trim().to_string()).collect();
+    held.extend(doc.features.iter().flat_map(|f| f.requested_body_names.iter().chain(&f.requested_kept_names)).map(|n| n.trim().to_string()));
+    let grouped = doc.browser_groups.iter().filter(|g| g.folder == "bodies").flat_map(|g| &g.items);
+    let ordered = doc.browser_order.iter().filter(|(folder, _)| folder.ends_with("/bodies")).flat_map(|(_, items)| items);
+    held.extend(grouped.chain(ordered).filter_map(|entry| entry.as_item()).map(str::to_string));
+    held.extend(doc.named_selections.iter().flat_map(|selection| &selection.items).filter_map(|item| {
+        let key = match item.get("type")?.as_str()? {
+            "body" => "name",
+            "face" | "edge" => "body",
+            _ => return None,
+        };
+        Some(item.get(key)?.as_str()?.to_string())
+    }));
     held.extend(doc.appearances.bodies.keys().chain(doc.appearances.faces.iter().map(|f| &f.body)).cloned());
     held.extend(doc.materials.keys().chain(doc.file_materials.keys()).chain(doc.plastic.assigned.keys()).cloned());
     held.extend(doc.body_masses.keys().chain(&doc.massless_bodies).chain(doc.collision_shapes.keys()).cloned());
@@ -907,6 +920,8 @@ fn body_names_held(doc: &solidcraft_doc::Document) -> std::collections::HashSet<
 fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.to_bodies";
     let params: WeldToBodiesParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    // (a design just opened can hold the numbers its expressions gave before its last change)
+    s.follow_weld_expressions();
     let asked = if params.ids.is_empty() { s.doc.welds.iter().map(|w| w.id).collect() } else { params.ids };
     let ids = named_welds(s, CMD, asked)?;
     let world = s.world_state()?;

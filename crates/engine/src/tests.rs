@@ -780,6 +780,14 @@ mod weld_tests {
             assert!((mass - 0.972).abs() < 1e-6, "{mass} g");
             assert_eq!(body["material"], "Weld metal (2)");
         }
+        // also in a design opened with a value its weld has not taken yet
+        delete(&mut s, &again);
+        let mut doc = (*s.doc).clone();
+        doc.change_param("rho", "7850", None, None).unwrap();
+        assert_eq!(doc.welds[0].settings.density, Some(2700.0));
+        let mut s = Session::new(doc);
+        let again = converted(&mut s);
+        assert!((grams(&mut s, &again[0]["body"]) - 2.826).abs() < 1e-6);
         // and with no density on the weld, no material is given: the default one, as any new body
         delete(&mut s, &again);
         s.doc_mut().welds[0].settings.density = None;
@@ -856,7 +864,18 @@ mod weld_tests {
         s.execute("timeline.suppress", &json!({"feature":"block","suppressed":true})).unwrap();
         let at = s.doc.features.iter().position(|f| f.name == "block").unwrap();
         s.doc_mut().features[at].body_names = vec![format!(" {name} (9) ")];
-        assert_eq!(first(&mut s), format!("{name} (10)"));
+        // a name that box was asked for once, and one in a Browser group, in the Browser's order
+        // and in a saved selection, of a body that is gone
+        s.doc_mut().features[at].requested_body_names = vec![format!("{name} (10)")];
+        let item = |k: usize| solidcraft_doc::BrowserEntry::item(&format!("{name} ({k})"));
+        let group = json!({"id":77,"name":"Group","folder":"bodies"});
+        let mut group: solidcraft_doc::BrowserGroup = serde_json::from_value(group).unwrap();
+        group.items.push(item(11));
+        s.doc_mut().browser_groups.push(group);
+        s.doc_mut().browser_order.insert("0/bodies".into(), vec![item(12)]);
+        let selection = json!({"name":"Kept","items":[{"type":"face","body":format!("{name} (13)")}]});
+        s.doc_mut().named_selections.push(serde_json::from_value(selection).unwrap());
+        assert_eq!(first(&mut s), format!("{name} (14)"));
         let mut s = welded();
         let every = std::iter::once(name.clone()).chain((2..100_002).map(|k| format!("{name} ({k})")));
         s.doc_mut().materials.extend(every.map(|n| (n, "Steel".to_string())));
