@@ -129,6 +129,7 @@ impl Scad {
                     ("log", [a]) => a.det_log10(),
                     ("pow", [a, b]) => a.det_powf(*b),
                     ("snapped", [a]) => snapped(*a),
+                    ("to_one", [a]) => super::snap_to_one(*a),
                     ("remainder", [a, b]) => remainder(*a, *b),
                     ("slack", [a, b]) => 1e-9 * a.abs().max(b.abs()).max(1.0),
                     ("slack", [a, b, one]) => 1e-9 * a.abs().max(b.abs()).max(*one),
@@ -248,7 +249,7 @@ fn literal(v: f64) -> f64 {
 /// what it is for: rounding takes a number an ulp or two off a whole one as that whole number, `mod`
 /// is never negative, and a comparison takes two values this close as equal. A function stands
 /// after those that read it.
-pub const FUNCTIONS: [(&str, &str); 4] = [
+pub const FUNCTIONS: [(&str, &str); 5] = [
     (
         "remainder",
         "// What is left of a after whole steps of b, never negative: nothing where they fit but for rounding.\nfunction remainder(a, b) = abs(a / b) >= 1e12 ? rest(a, b) : snapped(a / b) == round(a / b) ? 0 : rest(a, b);",
@@ -257,6 +258,10 @@ pub const FUNCTIONS: [(&str, &str); 4] = [
     (
         "snapped",
         "// A number a rounding error away from a whole one, as that whole number.\nfunction snapped(x) = abs(x - round(x)) <= min(8.9e-16 * abs(round(x)), 0.125) ? round(x) : x;",
+    ),
+    (
+        "to_one",
+        "// A number a rounding error away from 1 or -1, as that one: past it asin and acos have no angle.\nfunction to_one(x) = abs(abs(x) - 1) <= 8.9e-16 ? sign(x) : x;",
     ),
     ("slack", "// How far apart two values may be and still count as equal.\nfunction slack(a, b, one = 1) = 1e-9 * max(abs(a), abs(b), one);"),
 ];
@@ -535,8 +540,12 @@ impl Reader<'_> {
                 let a = if a.is.unitless() { a.scaled(Kind::Angle, d) } else { a };
                 Scad::call(["sin", "cos", "tan"].into_iter().find(|n| *n == name).unwrap_or("sin"), vec![a.says])
             }
-            "asin" | "acos" | "atan" | "sqrt" | "abs" | "sign" | "exp" | "ln" | "log" => {
-                let known = ["asin", "acos", "atan", "sqrt", "abs", "sign", "exp", "ln", "log"];
+            "asin" | "acos" => {
+                let x = Scad::call("to_one", vec![one(arguments)?.says]);
+                Scad::call(if name == "asin" { "asin" } else { "acos" }, vec![x])
+            }
+            "atan" | "sqrt" | "abs" | "sign" | "exp" | "ln" | "log" => {
+                let known = ["atan", "sqrt", "abs", "sign", "exp", "ln", "log"];
                 Scad::call(known.into_iter().find(|n| *n == name).unwrap_or("abs"), vec![one(arguments)?.says])
             }
             "log10" => Scad::call("log", vec![one(arguments)?.says]),
@@ -680,6 +689,8 @@ mod tests {
     fn rounding_remainders_and_comparisons_work_as_in_the_design() {
         for (e, says) in [
             ("floor(n * 0.9999999996)", "floor(snapped(n * 0.9999999996))"),
+            ("asin(n / 5)", "asin(to_one(n / 5))"),
+            ("acos(n / 5)", "acos(to_one(n / 5))"),
             ("mod(n, -7)", "remainder(n, -7)"),
             ("mod(-n, 7)", "remainder(-n, 7)"),
             ("if(eq(n, 5.0000000001), 10, 20)", "abs(n - 5.0000000001) <= slack(n, 5.0000000001) ? 10 : 20"),

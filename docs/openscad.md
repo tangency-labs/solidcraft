@@ -26,6 +26,11 @@ diameter dimension keeps the dimension. A dimension whose expression OpenSCAD ca
 (`sinh(n) * wall`, a point's coordinate) is written as the number it has now, and does not follow its
 parameters.
 
+A pattern of features or joined bodies is one loop, so its count follows its parameter too. A pattern
+that makes bodies writes each of them as a body of its own: their places follow the spacing or the
+angle, but there are as many as when the file was written. A step that changes nothing in the design,
+such as a pattern with a count of 1, is not written.
+
 Components stand where the view shows them, also after a move that is not captured yet.
 
 ## What doesn't

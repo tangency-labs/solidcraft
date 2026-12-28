@@ -746,6 +746,76 @@ fn a_pattern_of_two_keeps_its_parameters() {
     }
 }
 
+/// What turns follows the parameters it is made of: a whole revolve that becomes a half or is symmetric,
+/// a Move about its own line, and a pattern over part of a turn, whose gaps are shared by one copy
+/// fewer than a whole turn's, about an axis whose place is nought for now.
+#[test]
+fn turns_follow_their_parameters() {
+    let mut s = crate::session();
+    for (name, value, unit) in
+        [("sweep", "360 deg", "deg"), ("tilt", "30 deg", "deg"), ("part", "180 deg", "deg"), ("n", "3", "none"), ("shift", "0 mm", "mm")]
+    {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value, "unit": unit}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0], [20, 5], [10, 5]], "closed": true}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Sketch1", "axis": "Z", "angle": "sweep", "operation": "new_body"}));
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 30, "width": 4, "height": 5, "body_name": "Bar", "operation": "new_body"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Bar"], "axis": [0, 0, 1], "origin": [100, 0, 0], "angle": "tilt"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 200, 0], "radius": 40, "height": 5, "body_name": "Disc", "operation": "new_body"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 200, 5], "direction": [0, 0, -1], "diameter": 4, "name": "Drill"}));
+    run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"features": ["Drill"], "axis": {"origin": ["shift", 200, 0], "dir": [0, 0, 1]}, "count": "n", "angle": "part"}),
+    );
+    let (text, _) = written(&mut s, "turning");
+    assert!(!text.contains("polyhedron"), "{text}");
+    let of = |from: &str, to: &str| {
+        assert_eq!(text.matches(from).count(), 1, "`{from}` in\n{text}");
+        Reader::read(&text.replace(from, to)).0
+    };
+    let any = |bodies: &[Holds], p: [f64; 3]| bodies.iter().any(|b| b(p));
+    let half = of("sweep = 360;", "sweep = 180;");
+    s.execute("parameters.change", &json!({"changes": {"sweep": "180 deg"}})).unwrap();
+    let ring = s.model.state().bodies[0].body.clone();
+    for y in [15.0, -15.0] {
+        let inside = ring.classify_points(&[Vec3::new(0.0, y, -2.0)]).unwrap()[0] == solidcraft_kernel::PointClass::Inside;
+        assert_eq!(any(&half, [0.0, y, -2.0]), inside, "the half the design keeps, at y = {y}\n{text}");
+    }
+    let upright = of("tilt = 30;", "tilt = 90;");
+    assert!(any(&upright, [98.0, 20.0, 2.0]) && !any(&upright, [120.0, 14.0, 2.0]), "the bar turns\n{text}");
+    let four = of("n = 3;", "n = 4;");
+    let at = |degrees: f64| {
+        let (s, c) = degrees.to_radians().det_sin_cos();
+        [30.0 * c, 200.0 + 30.0 * s, 2.0]
+    };
+    for (degrees, hole) in [(0.0, true), (60.0, true), (120.0, true), (180.0, true), (90.0, false), (270.0, false)] {
+        assert_eq!(!any(&four, at(degrees)), hole, "at {degrees}\n{text}");
+    }
+    let whole = of("part = 180;", "part = 360;");
+    for (degrees, hole) in [(0.0, true), (120.0, true), (240.0, true), (180.0, false)] {
+        assert_eq!(!any(&whole, at(degrees)), hole, "a whole turn, at {degrees}\n{text}");
+    }
+    let beside = of("shift = 0;", "shift = 5;");
+    assert!(!any(&beside, [-20.0, 200.0, 2.0]) && any(&beside, [-30.0, 200.0, 2.0]), "the axis moves\n{text}");
+}
+
+/// A pattern that makes bodies writes each as its own, and their places follow the spacing.
+#[test]
+fn bodies_of_a_pattern_follow_its_spacing() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "pitch", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "body_name": "Post"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Post"], "dir1": [-1, 0, 0], "count1": 3, "spacing1": "pitch"}));
+    let (text, _) = written(&mut s, "posts");
+    let (wide, _) = Reader::read(&text.replace("pitch = 20;", "pitch = 50;"));
+    assert_eq!(wide.len(), 3);
+    for (x, there) in [(5.0, true), (-45.0, true), (-95.0, true), (-15.0, false), (-35.0, false)] {
+        assert_eq!(wide.iter().any(|b| b([x, 5.0, 2.0])), there, "at {x}\n{text}");
+    }
+}
+
 /// Posts and holes by turns nest the solid the code is compared with: past 64 its facets stand for
 /// it, and every step is still written as code.
 #[test]

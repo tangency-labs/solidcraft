@@ -214,6 +214,38 @@ fn nought() -> [Scad; 3] {
     coordinates(Vec3::ZERO)
 }
 
+/// Whether a move by this is none, whatever the parameters are.
+fn stands(by: &[Scad; 3]) -> bool {
+    !by.iter().any(|v| v.follows() || v.value() != 0.0)
+}
+
+/// The code of a turn by `turn` about the line along `axis` through `there`.
+fn about(there: &[Scad; 3], axis: Vec3, turn: &Scad) -> String {
+    let turn = format!("rotate(a = {turn}, v = {})", numbers(&[axis.x, axis.y, axis.z]));
+    if stands(there) {
+        return turn;
+    }
+    let back = there.clone().map(Scad::negated);
+    format!("translate({}) {turn} translate({})", list(there), list(&back))
+}
+
+/// Copies at equal steps, one way or two, as code: how the loop over them runs, and what places
+/// the one that many steps along each way.
+struct Repeat<'a> {
+    range: String,
+    head: Box<dyn Fn([Scad; 2]) -> String + 'a>,
+    /// Of each copy, how many steps it is along each way.
+    steps: Vec<[usize; 2]>,
+    /// Whether the place of a copy follows a parameter.
+    follows: bool,
+}
+
+impl Repeat<'_> {
+    fn every(&self) -> String {
+        format!("{} {}", self.range, (self.head)(["i", "j"].map(|n| Scad::Variable(n.into(), 1.0))))
+    }
+}
+
 /// A name OpenSCAD takes for `text`.
 fn identifier(text: &str) -> String {
     let mut out = String::new();
@@ -257,7 +289,7 @@ impl Shape {
         let turn = [*x, *y, *z, [0.0, 0.0, 0.0, 1.0]];
         let back = crate::mat_inverse(&crate::mat_mul(&moved(values(at)), &turn))?;
         let mut head = String::new();
-        if at.iter().any(|v| v.follows() || v.value() != 0.0) {
+        if !stands(at) {
             let _ = write!(head, "translate({}) ", list(at));
         }
         if !csg::same_placement(&turn, &crate::IDENTITY) {
@@ -273,6 +305,11 @@ impl Shape {
         }
         let code = if head.is_empty() { self.code.clone() } else { format!("{}\n{}", head.trim_end(), inner(&self.code)) };
         Some(Shape { code, solid: Solid::placed(back, self.solid.clone()) })
+    }
+
+    /// Placed by `m`, which `head` says in code.
+    fn under(&self, head: &str, m: &crate::Mat) -> Option<Shape> {
+        Some(Shape { code: format!("{head}\n{}", inner(&self.code)), solid: self.at(m)?.solid })
     }
 
     fn at(&self, m: &crate::Mat) -> Option<Shape> {
@@ -729,30 +766,39 @@ impl Writer<'_> {
     ) -> Vec<Shape> {
         let (code, rings) = self.outlines(vals, ss, regions);
         let whole = extent.sweep.abs() > TAU - 1e-9;
+        let sweep = extent.sweep.abs().min(TAU);
+        let says =
+            if (turn.value().abs() - sweep.to_degrees()).abs() < 1e-9 && turn.value() > 0.0 { turn.clone() } else { sweep.to_degrees().into() };
+        // A whole turn that follows a parameter may be less of one later: it starts where the design's
+        // does, which nothing in the shape it has now would tell.
+        let follows = whole && says.follows();
+        let own = if extent.sweep < 0.0 { -extent.rotation_axis } else { extent.rotation_axis };
+        let begins = if extent.sweep < 0.0 { -extent.start } else { extent.start };
         let mut out = Vec::new();
         // The profile is turned from its own plane: only the side it starts on differs.
-        for axis in [line, -line] {
+        for axis in if follows { [own, -own] } else { [line, -line] } {
             let Some((frame, turned)) = csg::turned_frame(&ss.plane, about, axis, &rings) else { return Vec::new() };
             let points: Vec<Vec<Vec2>> = turned;
             // The outlines keep their own code where the sketch already lies the way they turn.
             let as_drawn = csg::same_outlines(&points, &rings);
             let code = if as_drawn { code.clone() } else { polygons(&points) };
-            let sweep = extent.sweep.abs().min(TAU);
-            let says =
-                if (turn.value().abs() - sweep.to_degrees()).abs() < 1e-9 && turn.value() > 0.0 { turn.clone() } else { sweep.to_degrees().into() };
-            let head = if whole { "rotate_extrude()".to_string() } else { format!("rotate_extrude(angle = {says})") };
+            let head = if whole && !follows { "rotate_extrude()".to_string() } else { format!("rotate_extrude(angle = {says})") };
             let shape = Shape::new(format!("{head}\n{}", inner(&code)), Solid::Turned(points.into_iter().map(Ring::new).collect(), sweep));
-            let starts = if whole {
-                vec![0.0]
-            } else {
-                vec![0.0, -sweep, -sweep * 0.5, extent.start, -extent.start, extent.start - sweep, -extent.start - sweep]
-            };
-            for start in starts {
+            // A start that is the turn, or half of it, back follows it.
+            let mut starts = vec![(0.0, Scad::Number(0.0)), (-sweep, says.clone().negated()), (-sweep * 0.5, says.clone().over(2.0).negated())];
+            let others = [extent.start, -extent.start, extent.start - sweep, -extent.start - sweep];
+            starts.extend(others.map(|start| (start, Scad::from(start.to_degrees()))));
+            if follows {
+                starts = starts.into_iter().find(|(start, _)| (start - begins).abs() < 1e-9).into_iter().collect();
+            } else if whole {
+                starts.truncate(1);
+            }
+            for (start, turned_by) in starts {
                 let turned = if start == 0.0 {
                     Some(shape.clone())
                 } else {
                     let back = crate::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, -start);
-                    let code = format!("rotate([0, 0, {}])\n{}", number(start.to_degrees()), inner(&shape.code));
+                    let code = format!("rotate([0, 0, {turned_by}])\n{}", inner(&shape.code));
                     Some(Shape { code, solid: Solid::placed(back, shape.solid.clone()) })
                 };
                 out.extend(turned.and_then(|s| s.at(&frame)));
@@ -805,9 +851,24 @@ impl Writer<'_> {
 
     /// Bodies moved or copied by a Move.
     fn shifted(&self, f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Result<Vec<Shape>> {
-        let FeatureKind::Move { bodies, translate, .. } = &f.kind else { return Ok(Vec::new()) };
+        let FeatureKind::Move { bodies, translate, angle: turn, origin: pivot, rotate_about, follows_bodies, .. } = &f.kind else {
+            return Ok(Vec::new());
+        };
         let (t, origin, axis, angle) = move_motion(self.doc, vals, st, f, &mut None)?;
         let m = crate::rigid(t, origin, axis, angle);
+        // A turn that follows a parameter is written as one, about its own line.
+        let turn = turn.as_ref().map(|e| self.read(vals, e, Kind::Angle)).transpose()?.filter(Scad::follows);
+        if let Some(turn) = turn {
+            // A line or a middle found again on the model is where it is now.
+            let there = match pivot.as_ref().filter(|_| rotate_about.is_none() && follows_bodies.is_none()) {
+                Some(pivot) => self.stays(vals, pivot, origin),
+                None => coordinates(origin),
+            };
+            let (by, turn) = (self.stays(vals, translate, t), about(&there, axis, &turn));
+            let head = if stands(&by) { turn } else { format!("translate({}) {turn}", list(&by)) };
+            let shapes = bodies.iter().filter_map(|b| self.now.get(b.trim()));
+            return Ok(shapes.filter_map(|(_, s)| s.under(&head, &m)).collect());
+        }
         let [_, _, _, [x, y, z, _]] = m;
         let at = self.stays(vals, translate, Vec3::new(x, y, z));
         Ok(bodies.iter().filter_map(|b| self.now.get(b.trim())).filter_map(|(_, s)| s.placed(&at, &m)).collect())
@@ -829,7 +890,13 @@ impl Writer<'_> {
         }
         let shapes: Vec<&Shape> = bodies.iter().filter_map(|b| self.now.get(b.trim())).map(|(_, s)| s).collect();
         if !shapes.is_empty() {
-            let copies: Vec<Shape> = shapes.iter().flat_map(|s| mats.iter().filter_map(|m| s.at(m))).collect();
+            // Each copy is a body of its own, whose place follows the pattern's spacing.
+            let repeat = self.repeat(vals, &mats, pattern).filter(|r| !join && r.follows);
+            let copy = |s: &Shape, (k, m): (usize, &crate::Mat)| match repeat.as_ref().and_then(|r| Some((r, r.steps.get(k)?))) {
+                Some((r, steps)) => s.under(&(r.head)(steps.map(|n| Scad::from(n as f64))), m),
+                None => s.at(m),
+            };
+            let copies: Vec<Shape> = shapes.iter().flat_map(|s| mats.iter().enumerate().filter_map(|m| copy(s, m))).collect();
             let tools =
                 if join { vec![(Operation::Join, shapes.iter().filter_map(|s| self.loops(vals, s, &mats, pattern)).collect())] } else { Vec::new() };
             return Ok(Step { tools, copies });
@@ -851,7 +918,7 @@ impl Writer<'_> {
         let only = <&[Shape; 1]>::try_from(copies.as_slice()).ok();
         // One copy is a loop too where its count or its step may change.
         let repeats = only.is_none() || matches!(pattern, Some(PatternKind::Rectangular { .. } | PatternKind::Circular { .. }));
-        let head = repeats.then(|| self.row(vals, mats, pattern).or_else(|| self.ring(vals, mats, pattern))).flatten();
+        let head = repeats.then(|| self.repeat(vals, mats, pattern)).flatten().map(|r| r.every());
         if let (None, Some([only])) = (&head, only) {
             return Some(only.clone());
         }
@@ -868,24 +935,35 @@ impl Writer<'_> {
         Some(Shape::new(format!("{head}\n{}", inner(&shape.code)), Solid::Union(copies.into_iter().map(|c| c.solid).collect())))
     }
 
-    /// The loop of a row or a grid: placements that only move, by whole steps of one or two.
-    fn row(&self, vals: &BTreeMap<String, Value>, mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<String> {
+    fn repeat<'r>(&self, vals: &BTreeMap<String, Value>, mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<Repeat<'r>> {
+        self.row(vals, mats, pattern).or_else(|| self.ring(vals, mats, pattern))
+    }
+
+    /// A row or a grid: placements that only move, by whole steps of one or two.
+    fn row<'r>(&self, vals: &BTreeMap<String, Value>, mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<Repeat<'r>> {
         let first = mats.first()?;
+        let there = csg::Moves::new(mats);
         let step = |m: &crate::Mat| [m[3][0], m[3][1], m[3][2]];
-        let held = |by: [f64; 3]| mats.iter().any(|m| csg::same_placement(m, &moved(by)));
+        let held = |by: [f64; 3]| there.find(by).is_some();
         let times = |n: usize, d: [f64; 3]| d.map(|v| v * n as f64);
         let one = step(first);
         let across = (1..=mats.len()).take_while(|n| held(times(*n, one))).count();
         // The second way: the first placement that is no whole number of steps along the first.
-        let other = mats.iter().map(step).find(|t| !(1..=across).any(|n| csg::same_placement(&moved(*t), &moved(times(n, one)))));
+        let along: Vec<crate::Mat> = (1..=across).map(|n| moved(times(n, one))).collect();
+        let along = csg::Moves::new(&along);
+        let other = mats.iter().map(step).find(|t| along.find(*t).is_none());
         let two = other.unwrap_or([0.0; 3]);
         let down = if other.is_some() { (1..=mats.len()).take_while(|n| held(times(*n, two))).count() } else { 0 };
         let at = |i: usize, j: usize| {
             let (a, b) = (times(i, one), times(j, two));
             [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
         };
-        if across == 0 || (across + 1) * (down + 1) != mats.len() + 1 || !(0..=across).all(|i| (0..=down).all(|j| i + j == 0 || held(at(i, j)))) {
+        if across == 0 || (across + 1) * (down + 1) != mats.len() + 1 {
             return None;
+        }
+        let mut steps = vec![[0; 2]; mats.len()];
+        for (i, j) in (0..=across).flat_map(|i| (0..=down).map(move |j| (i, j))).skip(1) {
+            *steps.get_mut(there.find(at(i, j))?)? = [i, j];
         }
         // The count and the spacing by their expressions, where they say the same.
         let mut written = [(across, one, None, None), (down, two, None, None)];
@@ -910,28 +988,32 @@ impl Writer<'_> {
             }
         }
         let last = |n: usize, count: &Option<Scad>| count.clone().map_or(Scad::from(n as f64), |c| c.less(1.0));
-        let part = |k: usize, by: [f64; 3], spacing: &Option<Scad>, index: &str| {
+        let part = |k: usize, by: [f64; 3], spacing: &Option<Scad>, index: Scad| {
             let v = by.get(k).copied().unwrap_or(0.0);
-            let index = Scad::Variable(index.into(), 1.0);
             match spacing {
-                _ if v == 0.0 => Scad::Number(0.0),
+                _ if v == 0.0 || index == Scad::Number(0.0) => Scad::Number(0.0),
                 Some(s) if (s.value() - v).abs() < 1e-9 => index.times(s.clone()),
                 Some(s) => index.times(s.clone()).negated(),
                 None => index.times(v),
             }
         };
-        let [(n, one, c1, s1), (m, two, c2, s2)] = &written;
-        let by: Vec<String> = (0..3).map(|k| part(k, *one, s1, "i").plus(part(k, *two, s2, "j")).to_string()).collect();
-        Some(if *m == 0 {
-            format!("for (i = [1 : 1 : {}]) translate([{}])", last(*n, c1), by.join(", "))
+        let [(n, one, c1, s1), (m, two, c2, s2)] = written;
+        let range = if m == 0 {
+            format!("for (i = [1 : 1 : {}])", last(n, &c1))
         } else {
-            format!("for (i = [0 : 1 : {}], j = [0 : 1 : {}]) if (i + j > 0) translate([{}])", last(*n, c1), last(*m, c2), by.join(", "))
-        })
+            format!("for (i = [0 : 1 : {}], j = [0 : 1 : {}]) if (i + j > 0)", last(n, &c1), last(m, &c2))
+        };
+        let follows = [&s1, &s2].into_iter().flatten().any(Scad::follows);
+        let head = Box::new(move |[i, j]: [Scad; 2]| {
+            let by = [0, 1, 2].map(|k| part(k, one, &s1, i.clone()).plus(part(k, two, &s2, j.clone())));
+            format!("translate({})", list(&by))
+        });
+        Some(Repeat { range, head, steps, follows })
     }
 
-    /// The loop of placements that turn about one axis by whole steps.
-    fn ring(&self, vals: &BTreeMap<String, Value>, mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<String> {
-        let Some(PatternKind::Circular { origin, axis, count, .. }) = pattern else { return None };
+    /// Placements that turn about one axis by whole steps.
+    fn ring<'r>(&self, vals: &BTreeMap<String, Value>, mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<Repeat<'r>> {
+        let Some(PatternKind::Circular { origin, axis, count, angle, .. }) = pattern else { return None };
         let (axis, step) = csg::turn_about(mats.first()?, axis.0)?;
         let at = super::point(vals, origin).ok()?;
         let turned = |n: usize| crate::rigid(Vec3::ZERO, at, axis, step * n as f64);
@@ -939,21 +1021,35 @@ impl Writer<'_> {
             return None;
         }
         let count = self.read(vals, count, Kind::Unitless).ok().filter(|c| c.value() == mats.len() as f64 + 1.0);
-        let full = (step * (mats.len() as f64 + 1.0) - TAU).abs() < 1e-9;
-        let by = match &count {
-            Some(c) if full => Scad::from(360.0).over(c.clone()),
-            _ => step.to_degrees().into(),
+        // The step as the design works it out: a whole turn is shared by all of them, less of one by
+        // the gaps between the first and the last.
+        let total = self.read(vals, angle, Kind::Angle).ok();
+        let shared = count.clone().zip(total).map(|(c, total)| {
+            let whole = (total.value().abs() - 360.0).abs() < 1e-7;
+            let (all, gaps) = (c.clone(), c.less(1.0));
+            if total.follows() {
+                let off = Scad::call("abs", vec![Scad::call("abs", vec![total.clone()]).less(360.0)]);
+                let whole = Scad::Binary('<', Box::new(off), Box::new(Scad::from(1e-7)));
+                total.over(Scad::Choice(Box::new([whole, all, gaps])))
+            } else {
+                let total = if whole { Scad::from(360.0_f64.copysign(total.value())) } else { total };
+                total.over(if whole { all } else { gaps })
+            }
+        });
+        let now = step.to_degrees();
+        let by = match shared {
+            Some(s) if (s.value() - now).abs() < 1e-7 => s,
+            Some(s) if (s.value() + now).abs() < 1e-7 => s.negated(),
+            _ => now.into(),
         };
         let last = count.map_or(Scad::from(mats.len() as f64), |c| c.less(1.0));
-        let axis = numbers(&[axis.x, axis.y, axis.z]);
-        let index = Scad::Variable("i".into(), 1.0);
-        let turn = format!("rotate(a = {}, v = {axis})", index.times(by));
         let there = self.stays(vals, origin, at);
-        Some(if there.iter().all(|v| v.value() == 0.0) {
-            format!("for (i = [1 : 1 : {last}]) {turn}")
-        } else {
-            let back = there.clone().map(Scad::negated);
-            format!("for (i = [1 : 1 : {last}]) translate({}) {turn} translate({})", list(&there), list(&back))
+        let follows = by.follows() || there.iter().any(Scad::follows);
+        Some(Repeat {
+            range: format!("for (i = [1 : 1 : {last}])"),
+            head: Box::new(move |[i, _]: [Scad; 2]| about(&there, axis, &i.times(by.clone()))),
+            steps: (1..=mats.len()).map(|i| [i, 0]).collect(),
+            follows,
         })
     }
 

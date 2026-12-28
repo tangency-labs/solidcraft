@@ -3239,10 +3239,16 @@ impl Body {
         const WHAT: &str = "points inside the faces";
         let (ops, order) = &*form;
         // The queries fill in trims and tolerances, which must not reach the body others read.
-        let copy = ops.copy().map_err(|e| ops_failure(WHAT, e))?;
-        let points = copy.internal_points_of_faces(order, faces).map_err(|e| ops_failure(WHAT, e))?;
-        let at: Vec<(usize, [f64; 3])> = faces.iter().zip(&points).filter_map(|(&face, p)| Some((face, (*p)?))).collect();
-        let mut normals = copy.face_normals_at_points(order, &at).map_err(|e| ops_failure(WHAT, e))?.into_iter();
+        // The copy numbers its faces anew, so they are asked for by its own order.
+        let read = || {
+            let (copy, order) = ops.copy_with_order(order)?;
+            let points = copy.internal_points_of_faces(&order, faces)?;
+            let at: Vec<(usize, [f64; 3])> = faces.iter().zip(&points).filter_map(|(&face, p)| Some((face, (*p)?))).collect();
+            let normals = copy.face_normals_at_points(&order, &at)?;
+            Ok((points, normals))
+        };
+        let (points, normals) = crate::watch::under_stop(read).map_err(|e| ops_failure(WHAT, e))?;
+        let mut normals = normals.into_iter();
         Ok(points.into_iter().map(|p| p.and_then(|p| Some((Vec3::from(p), Vec3::from(normals.next()??.value))))).collect())
     }
 

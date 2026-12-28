@@ -61,6 +61,9 @@ pub struct Facets {
     runs: Vec<[[f64; 3]; 2]>,
 }
 
+/// How far round a corner material is looked for that a cut has left there.
+const NEAR: f64 = 1e-4;
+
 /// Triangles to a box of [`Facets`].
 const RUN: usize = 24;
 
@@ -337,15 +340,36 @@ impl Solid {
         }
     }
 
-    /// Whether a corner or a rim of a piece that nothing is taken from lies `out`, `place` taking
-    /// the solid there. However thin the piece is, the solid then has material there.
-    fn corner_out(&self, place: &Matrix, out: &impl Fn(&Vec3) -> bool) -> bool {
+    /// Whether a corner or a rim of a piece lies `out` with the piece's material still there, `place`
+    /// taking the solid there: however thin the piece is, the solid then reaches out. `kept` says
+    /// of such a corner whether what is taken from the piece leaves material at it.
+    fn corner_out(
+        &self,
+        place: &Matrix,
+        out: &dyn Fn(&Vec3) -> bool,
+        kept: &dyn Fn(&Vec3) -> bool,
+    ) -> bool {
         match self {
             Solid::Placed(back, solid) => {
-                return solid.corner_out(&concat(&undone(back), place), out);
+                return solid.corner_out(&concat(&undone(back), place), out, kept);
             }
-            Solid::Union(parts) => return parts.iter().any(|s| s.corner_out(place, out)),
-            Solid::Difference(_) | Solid::Intersection(_) => return false,
+            Solid::Union(parts) => return parts.iter().any(|s| s.corner_out(place, out, kept)),
+            Solid::Difference(parts) | Solid::Intersection(parts) => {
+                // A corner lies on the surface, where `contains` may answer either way, so the places
+                // close round it are asked.
+                let back = undone(place);
+                let left = |p: &Vec3| {
+                    let near = Vec3::from(apply_point(&back, [p.x, p.y, p.z]));
+                    let by = Vec3::new(NEAR, NEAR, NEAR);
+                    spread(near - by, near + by, 4)
+                        .into_iter()
+                        .any(|q| self.contains(q))
+                        && kept(p)
+                };
+                return parts
+                    .first()
+                    .is_some_and(|s| s.corner_out(place, out, &left));
+            }
             _ => {}
         }
         let mut boxes = Vec::new();
@@ -353,7 +377,10 @@ impl Solid {
         if !boxes.iter().flatten().any(out) {
             return false;
         }
-        let past = |p: [f64; 3]| out(&Vec3::from(apply_point(place, p)));
+        let past = |p: [f64; 3]| {
+            let p = Vec3::from(apply_point(place, p));
+            out(&p) && kept(&p)
+        };
         // Eight ways round Z, through `sweep`.
         let round = |r: f64, z: f64, sweep: f64| {
             (0..=8_u8).any(|k| {
@@ -386,8 +413,8 @@ impl Solid {
     }
 
     /// Whether the solid has material more than `slack` outside the box from `low` to `high`: a
-    /// corner of a piece nothing is taken from tells it, and where something is taken, points
-    /// through each piece that reaches out of the box, `n` a side. Points taken round one body
+    /// corner of a piece that is still there tells it, and points through each piece that reaches
+    /// out of the box, `n` a side. Points taken round one body
     /// alone cannot tell it from the same body beside a second one far away.
     #[must_use]
     pub fn reaches_past(&self, low: Vec3, high: Vec3, slack: f64, n: u32) -> bool {
@@ -398,7 +425,7 @@ impl Solid {
                 .zip(low.iter().zip(&high))
                 .any(|(v, (l, h))| *v < l - slack || *v > h + slack)
         };
-        if self.corner_out(&IDENTITY, &out) {
+        if self.corner_out(&IDENTITY, &out, &|_| true) {
             return true;
         }
         self.boxes()
@@ -649,6 +676,53 @@ pub fn same_placement(a: &Matrix, b: &Matrix) -> bool {
         .all(|(p, q)| (p - q).abs() <= 1e-7)
 }
 
+/// Placements that only move, found again by where they move to, within what [`same_placement`]
+/// takes as the same.
+#[derive(Debug, Default)]
+pub struct Moves(BTreeMap<[i64; 3], (usize, [f64; 3])>);
+
+impl Moves {
+    /// Of these, the ones that only move, each with its place among them all.
+    #[must_use]
+    pub fn new<'a>(placements: impl IntoIterator<Item = &'a Matrix>) -> Moves {
+        let mut out = Moves::default();
+        for (i, m) in placements.into_iter().enumerate() {
+            let [x, y, z, [a, b, c, w]] = *m;
+            if same_placement(&[x, y, z, [0.0, 0.0, 0.0, w]], &IDENTITY) {
+                let by = [a, b, c];
+                out.0.entry(by.map(cell)).or_insert((i, by));
+            }
+        }
+        out
+    }
+
+    /// The place among them of the one that moves by `by`.
+    #[must_use]
+    pub fn find(&self, by: [f64; 3]) -> Option<usize> {
+        // A place this close to the side of its cell may have been put in the next one.
+        let ends = [by.map(|v| cell(v - 1e-7)), by.map(|v| cell(v + 1e-7))];
+        (0..8_u8).find_map(|k| {
+            let [low, high] = ends;
+            let pick = |bit: u8, a: i64, b: i64| if k & bit == 0 { a } else { b };
+            let key = [
+                pick(1, low[0], high[0]),
+                pick(2, low[1], high[1]),
+                pick(4, low[2], high[2]),
+            ];
+            let (i, at) = self.0.get(&key)?;
+            at.iter()
+                .zip(by)
+                .all(|(p, q)| (p - q).abs() <= 1e-7)
+                .then_some(*i)
+        })
+    }
+}
+
+/// The cell, a thousandth of a micrometre wide, a coordinate lies in.
+fn cell(v: f64) -> i64 {
+    (v * 1e6).round() as i64
+}
+
 /// The turns about X, then Y, then Z, in whole quarter turns, that make the matrix's axes, when
 /// there are such turns.
 #[must_use]
@@ -803,6 +877,33 @@ mod tests {
         }
     }
 
+    /// Moves are found by where they go, also over the side of a cell; turns are not.
+    #[test]
+    fn moves_are_found_again() {
+        let by = |x: f64, y: f64| {
+            let mut m = IDENTITY;
+            m[3] = [x, y, 0.0, 1.0];
+            m
+        };
+        let quarter = frame(Vec3::X * 7.0, [Vec3::Y, -Vec3::X, Vec3::Z]);
+        let all = [
+            by(10.0, 0.0),
+            quarter,
+            by(20.0, -3.0),
+            by(0.5e-6 - 4e-8, 1.0),
+        ];
+        let moves = Moves::new(&all);
+        assert_eq!(moves.find([10.0, 0.0, 0.0]), Some(0));
+        assert_eq!(moves.find([20.0, -3.0 + 5e-8, 0.0]), Some(2));
+        assert_eq!(
+            moves.find([0.5e-6 + 4e-8, 1.0, 0.0]),
+            Some(3),
+            "the next cell"
+        );
+        assert_eq!(moves.find([7.0, 0.0, 0.0]), None, "it turns too");
+        assert_eq!(moves.find([20.0, -3.1, 0.0]), None);
+    }
+
     /// A block beside the box asked about is found, turned and moved ones too; one cut away again,
     /// and one inside the box, are not.
     #[test]
@@ -828,8 +929,13 @@ mod tests {
         let beside = Arc::new(Solid::Union(vec![block.clone(), strip.clone()]));
         assert!(past(&beside));
         assert!(
-            !past(&Solid::Difference(vec![beside, strip])),
+            !past(&Solid::Difference(vec![beside.clone(), strip])),
             "cut away again"
+        );
+        let hole = Solid::placed(IDENTITY, Arc::new(Solid::Block([4.0, 4.0, 5.0])));
+        assert!(
+            past(&Solid::Difference(vec![beside, hole])),
+            "a cut elsewhere leaves the strip"
         );
         // Turned a quarter about Z it lies where x is below nought.
         let quarter = frame(Vec3::ZERO, [Vec3::Y, -Vec3::X, Vec3::Z]);

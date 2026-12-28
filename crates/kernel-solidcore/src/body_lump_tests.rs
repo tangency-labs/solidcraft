@@ -363,6 +363,23 @@ fn points_inside_faces_come_with_their_normals() {
     assert!(body.points_inside_faces(&[99]).is_err());
 }
 
+/// A body that lost and gained faces numbers them with gaps, and its copy does not: each face still
+/// gets its own point and normal, as when it is asked for alone. A stop reaches the work.
+#[test]
+fn points_inside_faces_are_each_faces_own_and_stop() {
+    let corner = box_solid(Vec3::new(2.0, 3.0, 4.0), Vec3::new(20.0, 20.0, 20.0)).unwrap();
+    let body = boolean(&nested_island(), &corner, BoolOp::Cut).unwrap().unwrap();
+    let faces: Vec<usize> = (0..body.record().faces.len()).collect();
+    let found = body.points_inside_faces(&faces).unwrap();
+    for (&face, found) in faces.iter().zip(&found) {
+        let (p, n) = found.expect("a point and a normal");
+        assert!(p.dist(body.point_inside_face(face).unwrap()) < 1e-9, "face {face}: {p:?}");
+        assert!(n.dist(body.face_normal_at(face, p).unwrap().unwrap()) < 1e-12, "face {face}: {n:?}");
+    }
+    let (answer, stopped) = solidcraft_smlib::stop::within_polls(1, || body.points_inside_faces(&faces));
+    assert!(stopped && matches!(answer, Err(crate::KernelError::Stopped(_))), "{answer:?}");
+}
+
 #[test]
 fn face_normal_at_answers_through_solidcore() {
     // The query itself is tested in solidcore-ops (`measure.rs`); this is the wrapper. On the
