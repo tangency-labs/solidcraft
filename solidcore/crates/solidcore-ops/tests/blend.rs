@@ -26544,6 +26544,52 @@ fn symmetric_3x2_mixed_corners_on_cone_handle_pick_nearest_extended_end() {
     }
 }
 
+/// The volume a round of radius `big_r` adds to (or takes off) a corner of turn `theta` rounded
+/// `r < big_r`, over the kite between the sharp corner and the two flanks' feet: the piece under
+/// the ball's own surface (#42251), and the two slanted ends of the flanking rounds,
+/// `R^2 (R - r) tan(theta / 2) / 3`.
+///
+/// The ball of radius `r` has its centre at the height `R - (R - r) sin p`; with
+/// `sin a = cos p sin(theta / 2)`, its contacts at the station `p` are the arc `|x| <= a` about the
+/// middle, of height `R - (R - r) sin p - r cos x sin p / cos a` over the base. The surface's
+/// area element there is `r (A + B cos x) dx dp`, `A = (R - r) cos a / cos(theta / 2)` and
+/// `B = r cos(theta / 2) / cos^2 a`, and its slope to the base `cos x sin p / cos a`, so the sum
+/// over `x` is in closed form and the one over `p` is Simpson's rule (4000 panels and 8000 agree to
+/// 1e-13 of it). At `r = big_r` it is the ball's own corner.
+fn ball_corner(theta: f64, r: f64, big_r: f64) -> f64 {
+    let (sh, ch) = (0.5 * theta).sin_cos();
+    let q = big_r - r;
+    let at = |p: f64| {
+        let (s, c) = p.sin_cos();
+        let sin_a = c * sh;
+        let (a, cos_a) = (sin_a.asin(), (1.0 - sin_a * sin_a).sqrt());
+        let slope = s / cos_a;
+        let height = big_r - q * s;
+        let (along, turned) = (q * cos_a / ch, r * ch / (cos_a * cos_a));
+        // the integrals of cos x, cos^2 x and cos^3 x over the arc
+        let cos1 = 2.0 * sin_a;
+        let cos2 = a + sin_a * cos_a;
+        let cos3 = 2.0 * sin_a - 2.0 / 3.0 * sin_a.powi(3);
+        r * slope
+            * (height * along * cos1 + (height * turned - r * slope * along) * cos2
+                - r * slope * turned * cos3)
+    };
+    let panels = 4000;
+    let step = 0.5 * PI / f64::from(panels);
+    let sum: f64 = (0..=panels)
+        .map(|i| {
+            let weight = match i {
+                0 => 1.0,
+                _ if i == panels => 1.0,
+                _ if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            weight * at(f64::from(i) * step)
+        })
+        .sum();
+    sum * step / 3.0 + big_r * big_r * q * sh / ch / 3.0
+}
+
 /// Shell (both inward `-1.0` and outward `+1.0`, opening the `z = 0` bottom) of filleted parts
 /// crossing `TightCorner` faces (#17346 concave open pocket and convex rounded box): verifies that
 /// all four shells build valid solids (`check_solid` + `CheckLevel::All`) and satisfy:
@@ -26604,7 +26650,7 @@ fn tight_corner_filleted_parts_shell_in_both_directions() {
     let v_concave = |lx: f64, ly: f64, lz: f64, px: f64, py: f64, pz: f64, r: f64, big_r: f64| {
         let base = lx * ly * lz - px * py * pz + 2.0 * pz * (1.0 - 0.25 * PI) * r * r;
         let straight = (px + 2.0 * py - 4.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
-        let corners = 2.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r * r);
+        let corners = 2.0 * ball_corner(0.5 * PI, r, big_r);
         base + straight + corners
     };
     let vk0 = v_concave(40.0, 20.0, 20.0, 20.0, 10.0, 10.0, 2.0, 5.0);
@@ -26691,7 +26737,7 @@ fn tight_corner_filleted_parts_shell_in_both_directions() {
     let v_convex = |lx: f64, ly: f64, lz: f64, r: f64, big_r: f64| {
         let base = lx * ly * lz - 4.0 * lz * (1.0 - 0.25 * PI) * r * r;
         let straight = (2.0 * (lx + ly) - 8.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
-        let corners = 4.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r * r);
+        let corners = 4.0 * ball_corner(0.5 * PI, r, big_r);
         base - straight - corners
     };
     let vc0 = v_convex(40.0, 20.0, 20.0, 2.0, 5.0);
@@ -26758,6 +26804,84 @@ fn tight_corner_filleted_parts_shell_in_both_directions() {
         "TightCorner inward/outward deviation mismatch: {delta_concave_out} vs {}",
         0.5 * delta_convex_in
     );
+}
+
+/// #42251: a 60 x 40 x 30 block, its upright edge at the origin rounded 2.5 and then the two top
+/// edges there 6, shelled inward with the bottom open. From a wall of 1.7 the shell was refused
+/// ("the wall is thicker than the face curves"): the corner where the large round runs over the
+/// small one bent to 1.77, though the ball that makes it has a radius of 2.5. The hollow is the
+/// same block with every size less the wall, down to the ball itself: the corner's inset is the
+/// ball's surface for the radii less the wall. Turned and moved, it builds the same.
+#[test]
+fn a_round_over_a_smaller_upright_round_shells_to_the_upright_rounds_radius() {
+    all_fixes();
+    let g = 1.0 - 0.25 * PI;
+    let solid = |l: f64, w: f64, h: f64, r: f64, big_r: f64| {
+        l * w * h
+            - g * r * r * h
+            - g * big_r * big_r * (l + w - 2.0 * big_r)
+            - ball_corner(0.5 * PI, r, big_r)
+    };
+    let turned = [
+        [2.0 / 3.0, -2.0 / 3.0, 1.0 / 3.0, 210.0],
+        [2.0 / 3.0, 1.0 / 3.0, -2.0 / 3.0, -140.0],
+        [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 75.0],
+    ];
+    for wall in [0.5, 1.6, 1.7, 2.0, 2.4] {
+        for turn in [false, true] {
+            let part = make_box([0.0; 3], [60.0, 40.0, 30.0]).unwrap();
+            let upright = edge_at(&part, [0.0, 0.0, 15.0]);
+            blend(
+                &part,
+                Blend::Round,
+                &[upright],
+                &[2.5],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+            let d = 2.5 * (1.0 - 0.5_f64.sqrt());
+            let tops =
+                [[30.0, 0.0, 30.0], [d, d, 30.0], [0.0, 20.0, 30.0]].map(|p| edge_at(&part, p));
+            blend(&part, Blend::Round, &tops, &[6.0], &[], Corners::Filled).unwrap();
+            let whole = solid(60.0, 40.0, 30.0, 2.5, 6.0);
+            let volume = part.volume(1e-10).unwrap();
+            assert!(rel(volume, whole) < 1e-8, "solid {volume}, not {whole}");
+            let mut floor = [30.0, 20.0, 0.0];
+            if turn {
+                // the rows of a body's matrix are what each axis, then the origin, goes to
+                let mut matrix = [[0.0; 4]; 4];
+                for (i, row) in turned.iter().enumerate() {
+                    for (j, x) in row.iter().enumerate() {
+                        matrix[j][i] = *x;
+                    }
+                }
+                matrix[3][3] = 1.0;
+                part.transform(&matrix).unwrap();
+                floor = turned.map(|[a, b, _, t]| 30.0 * a + 20.0 * b + t);
+            }
+            let (_, order) = part.to_record().unwrap();
+            let open = part.face_at(&order, floor, 1e-6).unwrap().unwrap();
+            solidcore_ops::shell(&part, &order, &[open], -wall)
+                .unwrap_or_else(|e| panic!("wall {wall} turned {turn}: {e}"));
+            part.check_solid().unwrap();
+            let report = part.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "wall {wall} turned {turn}: {report}");
+            let want = whole
+                - solid(
+                    60.0 - 2.0 * wall,
+                    40.0 - 2.0 * wall,
+                    30.0 - wall,
+                    2.5 - wall,
+                    6.0 - wall,
+                );
+            let volume = part.volume(1e-10).unwrap();
+            assert!(
+                rel(volume, want) < 1e-6,
+                "wall {wall} turned {turn}: {volume}, not {want}"
+            );
+        }
+    }
 }
 
 /// A 70 x 50 x 30 box with its four upright edges rounded curvature-continuous (G2, 11) and
@@ -26967,7 +27091,7 @@ fn tight_corner_testfillet01_r4_and_seam_continuity_report() {
         .unwrap();
         let base_r2 = 14_000.0 + 2.0 * 10.0 * (1.0 - 0.25 * PI) * 4.0;
         let straight = (40.0 - 4.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
-        let corners = 2.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * 4.0);
+        let corners = 2.0 * ball_corner(0.5 * PI, 2.0, big_r);
         check_seams(
             &format!("TestFillet01 R={big_r}"),
             &part,
@@ -27008,7 +27132,7 @@ fn tight_corner_testfillet01_r4_and_seam_continuity_report() {
         .unwrap();
         let base_r2 = 16_000.0 - 4.0 * 20.0 * (1.0 - 0.25 * PI) * 4.0;
         let straight = (120.0 - 40.0) * (1.0 - 0.25 * PI) * 25.0;
-        let corners = 4.0 * (5.0 / 3.0) * (25.0 - (1.0 - 0.25 * PI) * 4.0);
+        let corners = 4.0 * ball_corner(0.5 * PI, 2.0, 5.0);
         check_seams("convex box R=5", &part, 4, base_r2 - straight - corners);
     }
 }
@@ -34480,7 +34604,7 @@ fn a_round_ending_where_a_ball_runs_on_smoothly_past_its_side_edge_ends_on_the_b
 ///    the closed-form Pappus volume to `< 1e-9` relative error across acute (`30°`, `45°`,
 ///    `60°`, `75°`), right (`90°`), and obtuse (`120°`, `150°`) convex wedges — `[10, 22, 14]`,
 ///    zero B-spline setback splices.
-/// 2. `R < r`: exact rational biquadratic `TightCorner` patch across acute (`30°`, `45°`,
+/// 2. `R < r`: exact rational `TightCorner` patch across acute (`30°`, `45°`,
 ///    `60°`, `75°`), right (`90°`), and obtuse (`120°`) convex wedges — including small ratios
 ///    like `R = 0.5, r = 2.0` on `30°/45°/60°` where `overflow_first` previously split the
 ///    `TightCorner` bridge from its flanks — `[10, 21, 13]`, strictly monotonic volume.

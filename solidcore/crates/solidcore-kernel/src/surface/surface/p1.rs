@@ -2832,9 +2832,20 @@ impl Surface {
             SurfaceKind::BallPatch(s) => Ok(Some(Self::from(
                 s.create_offset_surface(k, signed_offset_distance)?,
             ))),
+            // Not upstream (#42251): the surface a ball rolls out at a tight corner offsets to
+            // the same surface of a smaller or larger ball, exactly
+            SurfaceKind::BSpline(net) => {
+                match crate::blend::blend_corner::tight_spec::offset_ball_patch(
+                    net,
+                    signed_offset_distance,
+                    approx_tol_3d,
+                )? {
+                    Some(offset) => Ok(Some(Self::from(offset))),
+                    None => base_create_offset_surface(k, self, signed_offset_distance).map(Some),
+                }
+            }
             // (SmSurfOfExtrusion's override is commented out upstream)
-            SurfaceKind::BSpline(_)
-            | SurfaceKind::ProceduralBlend(_)
+            SurfaceKind::ProceduralBlend(_)
             | SurfaceKind::SurfOfExtrusion(_)
             | SurfaceKind::CurveBounded(_)
             | SurfaceKind::Step(_)

@@ -46620,8 +46620,9 @@ mod chain_tests {
     /// edge runs on tangentially into the round's end arc and on down the front vertical edge, so
     /// by default (tangent propagation) the three are rounded together. The r3 ball rolls past
     /// the r2 arc as an exact tight corner (#24283), so the chain builds, removing
-    /// (L + H − 2R)(1 − π/4)R² + (R/3)(R² − r²(1 − π/4)) with L = H = 20, R = 3, r = 2 from the
-    /// r2-rounded box (8000 − 80(1 − π/4)). With propagation off the edge is rounded alone,
+    /// (L + H − 2R)(1 − π/4)R² with L = H = 20, R = 3, and at the corner the 8.110136 mm³ over the
+    /// surface a ball of radius 2 rolls out there (by Simpson's rule over its stations, #42251),
+    /// from the r2-rounded box (8000 − 80(1 − π/4)). With propagation off the edge is rounded alone,
     /// ending on the r2 round.
     #[test]
     fn a_propagated_chain_past_a_smaller_round_builds_its_tight_corner() {
@@ -46645,9 +46646,9 @@ mod chain_tests {
             (m.result(last).and_then(|r| r.error.clone()), first.map(|f| f.0), first.map(|f| f.1))
         };
         let k = 1.0 - std::f64::consts::FRAC_PI_4;
-        let (big, small) = (3.0_f64, 2.0_f64);
+        let (big, corner) = (3.0_f64, 8.110_136_254_480_12);
         let rounded = 8000.0 - 80.0 * k;
-        let removed = (40.0 - 2.0 * big) * k * big * big + big / 3.0 * (big * big - small * small * k);
+        let removed = (40.0 - 2.0 * big) * k * big * big + corner;
         let (on, _, volume) = build(true);
         assert_eq!(on, None, "the propagated chain builds");
         let volume = volume.expect("a body");

@@ -1877,6 +1877,67 @@ fn the_ruled_product_form_extends_past_a_second_side() {
     }
 }
 
+/// The surface a ball rolls out at a tight corner (#42251), a ball of radius 0.1 under a round of
+/// 3.6: its rows' weight ratios differ along both seams, each row's own line past them ends within
+/// 0.2, and the product form's degree would double at each seam, to 32. The side's weight divides
+/// out, so all sides reach 4.8 (here and 900 away) on the source's own net and degrees, straight
+/// past the seams along the surface's own tangent there.
+#[test]
+fn a_rolling_balls_corner_extends_past_both_seams_on_its_own_net() {
+    use crate::blend::blend_corner::tight_spec::TightCornerSpec;
+    for origin in [Vec3::ZERO, Vec3::new(500.0, -700.0, 300.0)] {
+        let spec = TightCornerSpec::new(
+            origin,
+            Vec3::new(0.0, 0.0, 1.0),
+            [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)],
+            0.1,
+            3.6,
+        )
+        .unwrap();
+        let s = Surface::from(
+            spec.ball_patch_from_points(
+                false,
+                spec.sharp_corner().unwrap(),
+                spec.base_apex().unwrap(),
+            )
+            .unwrap(),
+        );
+        let e = s
+            .extended_sides_keeping_parameters(&k(), &BoxSide::ALL, Continuity::Ruled, 4.8)
+            .unwrap();
+        assert!(e.source.abs() <= 0.0, "{}", e.source);
+        assert!(e.extension <= 1e-6 * 4.8, "{}", e.extension);
+        let SurfaceKind::BSpline(b) = e.surface.kind() else {
+            panic!()
+        };
+        let net = b.gw_nurb().unwrap();
+        assert_eq!((net.p(), net.q()), (2, 8));
+        let d = dom(&e.surface);
+        for (joint, far) in [(0.0, d.min().x), (1.0, d.max().x)] {
+            for t in [0.0, 0.2, 0.5, 0.8, 1.0] {
+                let at = |u: f64| {
+                    e.surface
+                        .evaluate_point(&k(), Vec2::new(joint + u * (far - joint), t))
+                        .unwrap()
+                };
+                let c = extract_iso_crv(net, t, Direction::U).unwrap();
+                let l = c.derivs(joint, Side::Left, 1).unwrap()[1];
+                let r = c.derivs(joint, Side::Right, 1).unwrap()[1];
+                assert!(
+                    l.distance(r) <= 1e-8 * l.length() + 1e-10,
+                    "{t}: {l:?} {r:?}"
+                );
+                let chord = at(1.0) - at(0.0);
+                for i in 1..8 {
+                    let p = at(f64::from(i) / 8.0) - at(0.0);
+                    let off = p.cross(chord).length();
+                    assert!(off <= 1e-9 * chord.length().max(1.0), "{t}: {off}");
+                }
+            }
+        }
+    }
+}
+
 /// A degree across whose double has no B-spline form here keeps the rows' refusal, naming a
 /// distance that works.
 #[test]

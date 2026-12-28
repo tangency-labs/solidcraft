@@ -229,8 +229,10 @@ pub struct MixedDefinition {
 /// A tight-corner bridge patch's definition (#17346 / solidcore#2546): a round of radius `R >= r`
 /// crossing a same-convexity vertical cylinder of radius `r` (concave pocket corner or convex
 /// outer corner) between two planar walls square to the base plane, derived in closed form from
-/// its four actual support surfaces (`base`, `cylinder`, `walls`) and represented by the exact
-/// `3 x 3` rational biquadratic Bézier patch (bound 0).
+/// its four actual support surfaces (`base`, `cylinder`, `walls`) and represented exactly (bound 0)
+/// by the surface the ball of radius `r` rolls out, a rational Bézier patch of degree `(2, 8)`
+/// ([`TightCornerSpec::ball_patch_from_points`]). Bodies saved before #42251 hold the
+/// `3 x 3` biquadratic patch with the same sides ([`TightCornerSpec::patch_from_points`]).
 #[derive(Debug, Clone)]
 pub struct TightCornerDefinition {
     /// The base plane face (floor / top plane `F`).
@@ -278,9 +280,9 @@ impl TightCornerDefinition {
 
     /// Re-certifies `net` against the four actual support surfaces (`base`, `cylinder`, `walls`):
     /// re-derives the corner centre (intersection of `base` and both walls offset by `R`), virtual
-    /// sharp corner, and exact `3 x 3` rational biquadratic patch directly from the supports,
-    /// verifies agreement with the stored specification, and proves `net` matches the derived
-    /// patch within `self.tol`. As an exact corner kind, returns `Ok(0.0)`.
+    /// sharp corner, and exact patch directly from the supports, verifies agreement with the
+    /// stored specification, and proves `net` matches the derived patch (the ball's surface, or
+    /// an older body's biquadratic) within `self.tol`. As an exact corner kind, returns `Ok(0.0)`.
     fn recertify(&self, k: &Kernel, net: &Surface) -> Result<f64> {
         let (derived, v_sharp, p_apex) = TightCornerSpec::derive_from_supports(
             k,
@@ -306,13 +308,19 @@ impl TightCornerDefinition {
                 "a tight corner's stored spec disagrees with its support faces",
             ));
         }
-        let patch = derived.patch_from_points(false, v_sharp, p_apex)?;
-        match net_distance(&patch, &form_of(k, net)?) {
-            Some(d) if d <= self.tol => Ok(0.0),
-            _ => Err(refuse(
-                "a tight corner's net is not its exact biquadratic patch",
-            )),
+        let form = form_of(k, net)?;
+        // the ball's own surface; a body saved before it (#42251) holds the biquadratic patch
+        for patch in [
+            derived.ball_patch_from_points(false, v_sharp, p_apex)?,
+            derived.patch_from_points(false, v_sharp, p_apex)?,
+        ] {
+            if net_distance(&patch, &form).is_some_and(|d| d <= self.tol) {
+                return Ok(0.0);
+            }
         }
+        Err(refuse(
+            "a tight corner's net is neither the ball's surface nor its biquadratic patch",
+        ))
     }
 }
 
