@@ -98,7 +98,7 @@ fn wake() -> Outcome {
 enum Source {
     Pair { operation: NodeId, values: [Option<f64>; 2], edited: [bool; 2] },
     Spatial { operation: NodeId, capture: Capture, sequence: u64 },
-    Surface { operation: NodeId, location: super::surface::Location },
+    Surface { operation: NodeId, location: super::surface::Location, edited: [bool; 4] },
     Exact(NodeId),
 }
 
@@ -369,11 +369,15 @@ impl<D: Clone> EditSession<D> {
             (Act::Activate, Phase::Commit) => Err(stale()),
             (Act::SetAt { revision, value }, phase) if *revision == self.attempt_revision() => {
                 let coord = surface.binding.coordinates.iter().position(|id| id == &intent.node);
-                let support = surface.binding.support == intent.node;
-                if !support && coord.is_none() {
-                    return Err(Rejection::Invalid);
-                }
+                let component = match coord {
+                    Some(axis) => axis,
+                    None if surface.binding.support == intent.node => surface.binding.coordinates.len(),
+                    None => return Err(Rejection::Invalid),
+                };
                 if phase == Phase::Cancel {
+                    if !matches!(&self.active, Some(Active { source: Source::Surface { edited, .. }, .. }) if edited[component]) {
+                        return Err(stale());
+                    }
                     return self.disconnect(host).then(wake).ok_or_else(stale);
                 }
                 let mut next = match &self.active {
@@ -397,10 +401,13 @@ impl<D: Clone> EditSession<D> {
                 if !surface.accepts(next) {
                     return Err(Rejection::Invalid);
                 }
-                if let Some(Active { source: Source::Surface { location, .. }, .. }) = &mut self.active {
+                if let Some(Active { source: Source::Surface { location, edited, .. }, .. }) = &mut self.active {
                     *location = next;
+                    edited[component] = true;
                 } else {
-                    self.start(host, Source::Surface { operation: operation.clone(), location: next });
+                    let mut edited = [false; 4];
+                    edited[component] = true;
+                    self.start(host, Source::Surface { operation: operation.clone(), location: next, edited });
                 }
                 Ok(wake())
             }
@@ -410,7 +417,7 @@ impl<D: Clone> EditSession<D> {
     }
 
     pub fn staged_surface(&self) -> Option<(&NodeId, super::surface::Location)> {
-        let Source::Surface { operation, location } = &self.active.as_ref()?.source else { return None };
+        let Source::Surface { operation, location, .. } = &self.active.as_ref()?.source else { return None };
         Some((operation, *location))
     }
 

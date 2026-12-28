@@ -189,8 +189,14 @@ bindings where the tool exposes those operations.
 
 A version 2 host also accepts version 1 canvases. Project version 2 canvases
 to their semantic fallback for version 1 and exact-only hosts before
-serialization. Surface exact fields use revision-bearing SetAt to stage one location.
-Submit sends the complete support and point to the same owner for validation. The egui presenter
+serialization. The projected support choice and each coordinate retain
+their Value node IDs and revisions. A writable Surface fallback requires
+revision-bearing SetAt and Activate. Read the revision from the projected
+Value node and use the projected Submit and Cancel action IDs. A host
+without SetAt can display the fields and must report editing as unsupported.
+Submit sends the staged support and point to the same owner for validation.
+A field cancellation must come from a field that contributed to that
+attempt. The Cancel action can discard the whole attempt. The egui presenter
 renders a single enclosed cross with the shared capture and picking paths.
 
 **Editing.** Queue exact input on the original node. A manipulation field uses

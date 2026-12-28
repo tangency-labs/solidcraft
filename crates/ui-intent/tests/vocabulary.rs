@@ -1382,8 +1382,15 @@ fn surface_canvas_negotiates_and_edits_one_support_and_point() {
     invalid.version = 1;
     assert!(invalid.canvas(fallback.clone()).is_err());
     let canvas = node("tool/canvas", set.canvas(fallback.clone()).unwrap());
-    assert_eq!(canvas.for_manipulation_version(Some(1)).as_ref(), &projected_group("tool/canvas", fallback));
+    let projected = canvas.for_manipulation_version(Some(1));
+    assert_eq!(projected.as_ref(), &projected_group("tool/canvas", fallback));
     assert_eq!(canvas.for_manipulation_version(Some(2)).as_ref(), &canvas);
+    let legacy: Node = serde_json::from_slice(&serde_json::to_vec(projected.as_ref()).unwrap()).unwrap();
+    let group = legacy.children().next().unwrap();
+    let picker = group.children().find(|child| child.id == binding.support).unwrap();
+    let NodeKind::Value(picker) = &picker.kind else { panic!("missing projected support picker") };
+    let revision = picker.revision;
+    assert_eq!(revision, 3);
 
     let initial = surface::Location { support: 0, point_mm: [0.; 3] };
     let expected = vec![
@@ -1414,13 +1421,35 @@ fn surface_canvas_negotiates_and_edits_one_support_and_point() {
     spatial.handle(host, send(Edit::Begin { operation: op_id.clone(), capture }), reduce).unwrap();
     spatial.handle(host, send(Edit::Commit { capture, sequence: 1, value: Candidate::Surface(location) }), reduce).unwrap();
 
-    for (node, value) in expected.iter().take(2).cloned() {
-        let intent = Intent { node, instance: epoch.clone(), phase: Phase::Commit, act: Act::SetAt { revision: 3, value } };
-        exact.handle_surface(host, intent, &op_id, initial, reduce).unwrap();
+    let set =
+        |(node, value): (NodeId, ValueData), phase, revision| Intent { node, instance: epoch.clone(), phase, act: Act::SetAt { revision, value } };
+    let accept = |node| Intent { node, instance: epoch.clone(), phase: Phase::Commit, act: Act::Activate };
+    let stale = |result: Result<Outcome, Rejection>| assert!(matches!(result, Err(Rejection::Stale(_))));
+    let pick = set(expected[0].clone(), Phase::Commit, revision);
+    let sibling_cancel = set(expected[1].clone(), Phase::Cancel, revision);
+    let picker_cancel = set(expected[0].clone(), Phase::Cancel, revision);
+    exact.handle_surface(host, pick.clone(), &op_id, initial, reduce).unwrap();
+    stale(exact.handle_surface(host, sibling_cancel, &op_id, initial, reduce));
+    assert_eq!(exact.staged_surface(), Some((&op_id, surface::Location { support: 1, ..initial })));
+    exact.handle_surface(host, picker_cancel.clone(), &op_id, initial, reduce).unwrap();
+    assert!(exact.staged_surface().is_none());
+    stale(exact.handle_surface(host, pick, &op_id, initial, reduce));
+
+    let retry = exact.attempt_revision();
+    exact.handle_surface(host, set(expected[1].clone(), Phase::Commit, retry), &op_id, initial, reduce).unwrap();
+    stale(exact.handle_surface(host, picker_cancel, &op_id, initial, reduce));
+    let [_, cancel] = binding.actions(retry).unwrap();
+    exact.handle_surface(host, accept(cancel.clone()), &op_id, initial, reduce).unwrap();
+    assert!(exact.staged_surface().is_none());
+
+    let retry = exact.attempt_revision();
+    for field in expected.iter().take(2).cloned() {
+        exact.handle_surface(host, set(field, Phase::Commit, retry), &op_id, initial, reduce).unwrap();
         assert!(exact.draft().is_empty());
     }
-    let [accept, _] = binding.actions(3).unwrap();
-    exact.handle_surface(host, Intent { node: accept, instance: epoch, phase: Phase::Commit, act: Act::Activate }, &op_id, initial, reduce).unwrap();
+    stale(exact.handle_surface(host, accept(cancel), &op_id, initial, reduce));
+    let [submit, _] = binding.actions(retry).unwrap();
+    exact.handle_surface(host, accept(submit), &op_id, initial, reduce).unwrap();
     assert_eq!(exact.draft(), spatial.draft());
     assert_eq!(exact.draft(), &expected);
 }

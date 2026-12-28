@@ -606,6 +606,44 @@ mod conformance {
     }
 
     #[test]
+    fn surface_support_requires_revisioned_input_and_current_actions() {
+        use solidcraft_ui_intent::manipulation::{SURFACE_VERSION, surface};
+        let view = canvas(START, 1, 1);
+        let pair = pair(START);
+        let mut set = decode(&view);
+        // Reuse the fallback action pair to exercise capability reporting
+        // independently of the Surface schema validation fixture.
+        set.version = SURFACE_VERSION;
+        set.operations[2].motion = Motion::Surface(Box::new(surface::Motion {
+            binding: surface::Binding {
+                support: id("fixture/support"),
+                coordinates: [id("fixture/x"), id("fixture/y"), id("fixture/z")],
+                accept: pair.accept.clone(),
+                cancel: pair.cancel.clone(),
+            },
+            recipe: surface::Recipe {
+                version: surface::VERSION,
+                revision: surface::Revision { instance: epoch(), draft: 1, model: 1 },
+                support: surface::Support { occurrence: id("body/one"), face: id("body/top") },
+                attachment: None,
+                turn: None,
+                span: None,
+            },
+            transitions: vec![],
+        }));
+        let host = caps(InputSource::Mouse);
+        let route = |version, set_at, attempt_revision| {
+            let exact = ExactRoutes { set_at, canvas: &view, pairs: &[], attempt_revision };
+            report(&set, &host, version, exact, |_| true).operations[2].1
+        };
+        assert_eq!(route(Some(1), true, 1), Route::ExactOnly(Reason::Version));
+        assert_eq!(route(Some(1), false, 1), Route::Unsupported(Reason::NoSetAt));
+        assert_eq!(route(Some(SURFACE_VERSION), false, 1), Route::Unsupported(Reason::NoSetAt));
+        assert_eq!(route(Some(SURFACE_VERSION), true, 2), Route::Unsupported(Reason::NoSurfaceActions));
+        assert_eq!(route(Some(SURFACE_VERSION), true, 1), Route::Direct);
+    }
+
+    #[test]
     fn unsupported_operations_and_fallbacks_never_count_as_full_spatial_support() {
         let view = canvas(START, 1, 1);
         let set = decode(&view);
@@ -619,7 +657,7 @@ mod conformance {
         });
         assert!(!partial.all_direct());
         assert_eq!(partial.operations[2], (&id("fixture/plane"), Route::ExactOnly(Reason::MissingPresenter)));
-        for version in [None, Some(VERSION + 1)] {
+        for version in [None, Some(solidcraft_ui_intent::manipulation::SURFACE_VERSION + 1)] {
             let legacy = report(&set, &host, version, exact, |_| true);
             assert!(legacy.operations.iter().all(|(_, route)| *route == Route::ExactOnly(Reason::Version)));
             assert!(!legacy.all_direct());
