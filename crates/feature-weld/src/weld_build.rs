@@ -8229,6 +8229,8 @@ struct LegRoom {
     fits: f64,
     /// Both legs asked lie on their faces in the joint's middle.
     middle: bool,
+    /// What the leg reaches there is the rim of a hole in the face, not the face's own end.
+    hole: bool,
 }
 
 /// The room for the legs of a fillet of `size` along the joint `pick`, read off its two flat faces'
@@ -8257,8 +8259,11 @@ fn leg_room(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: 
             let w = vsub(arr(p), c.root);
             [dot(w, c.along), dot(w, ways[i])]
         };
-        let mut room = f64::INFINITY;
-        for (_, points) in parts[part].1.edge_faces_and_points().iter().filter(|(fs, _)| fs.contains(&(f as u32))) {
+        let (mut room, mut hole) = (f64::INFINITY, false);
+        // (the face's own outline first, then its holes)
+        let loops = parts[part].1.topology().face_edge_loops(f).unwrap_or_default();
+        let rim = |edge: usize| loops.iter().skip(1).flatten().any(|&(e, _)| e as usize == edge);
+        for (edge, (_, points)) in parts[part].1.edge_faces_and_points().iter().enumerate().filter(|(_, (fs, _))| fs.contains(&(f as u32))) {
             for w in points.windows(2) {
                 let (p, q) = (place(w[0]), place(w[1]));
                 // the piece of the edge over the joint; of one that starts on the joint's line, short of
@@ -8277,7 +8282,10 @@ fn leg_room(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: 
                 if low {
                     return None;
                 }
-                room = highs.into_iter().fold(room, f64::min);
+                let near = highs.into_iter().fold(f64::INFINITY, f64::min);
+                if near < room {
+                    (room, hole) = (near, rim(edge));
+                }
             }
         }
         let share = match size {
@@ -8285,7 +8293,7 @@ fn leg_room(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: 
             FilletSize::Throat(a) => (room * half - dip) / a,
         };
         if share < 1.0 && tight.as_ref().is_none_or(|t| share < t.share) {
-            tight = Some(LegRoom { share, part, rising: foot::rises(pick, parts, (part, f)), asked: legs[i], fits: room, middle: false });
+            tight = Some(LegRoom { share, part, rising: foot::rises(pick, parts, (part, f)), asked: legs[i], fits: room, middle: false, hole });
         }
     }
     let middle = vadd(c.root, vscale(c.along, 0.5 * (c.from + c.to)));

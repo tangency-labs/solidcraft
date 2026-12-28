@@ -21,8 +21,10 @@ const ROUND_PLACES: u32 = 64;
 /// a joint that does not take `size` itself. Between two flat faces the leg ends where the lower face does
 /// ([`leg_room`]); else, and on a round part, it is searched for, up from the thinner sheet's thickness.
 /// `None` where the size is not what stops the bead, or none fits.
-/// shortcut: an opening beyond the joint counts as its flat face's end; upgrade when a bead asked too large
-/// beside a hole is to pass it.
+/// `None` too where the leg reaches the rim of a hole in a flat face: a hole beside the joint does not end the
+/// face, and the general builder lays the bead over it at its size and tells the user.
+/// shortcut: a notch beyond the joint counts as its flat face's end; upgrade when a bead asked too large
+/// beside one is to pass it.
 pub(super) fn largest(
     pick: &FilletPick,
     parts: &[(&str, &Body)],
@@ -92,7 +94,11 @@ pub(super) fn largest(
 
     let sheet = thinner_sheet(std::slice::from_ref(pick), parts, false).filter(|t| *t < leg(1.0));
     // (a face too low near an end only has a builder of its own: `legs_at_low_end`)
-    let room = leg_room(pick, parts, size, face).filter(|room| sheet.is_some() || !room.middle);
+    let room = leg_room(pick, parts, size, face);
+    if room.as_ref().is_some_and(|room| room.hole) {
+        return None;
+    }
+    let room = room.filter(|room| sheet.is_some() || !room.middle);
     let end = room.as_ref().map(|room| room.share);
     let mut starts: Vec<f64> = room.map(|room| room.share).into_iter().chain(sheet.map(share)).collect();
     // (a ring on a ledge narrower than the sheet is thick)
