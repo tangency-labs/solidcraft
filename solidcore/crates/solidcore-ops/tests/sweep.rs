@@ -888,9 +888,10 @@ fn a_normal_plane_coil_grooves_a_bore_without_absorbing_its_thin_mouth_strips() 
         let corner = (radius * radius + s * s * b * b).sqrt();
         let (record, order) = result.to_record().unwrap();
         let mut rises = [0.0_f64; 2];
-        for e in 0..record.edges.len() {
+        for (e, edge) in record.edges.iter().enumerate() {
+            let [low, high] = [0, 1].map(|i| record.vertices[edge.vertices[i] as usize].point[2]);
+            let rise = (high - low).abs();
             let points = result.edge_points(&order, e, 9).unwrap();
-            let rise = (points[points.len() - 1][2] - points[0][2]).abs();
             let mean = points.iter().map(|p| p[0].hypot(p[1])).sum::<f64>() / points.len() as f64;
             if rise > 1e-3 && (mean - radius).abs() < 10.0 * (corner - radius) {
                 rises[usize::from(mean > 0.5 * (radius + corner))] += rise;
