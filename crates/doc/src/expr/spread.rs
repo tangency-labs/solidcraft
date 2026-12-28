@@ -4,6 +4,7 @@
 //! range shrinks. A sampled check can step over a narrow bump; this cannot (#10404).
 
 use cad_geom::det::DetMath;
+use cad_geom::interval::Interval;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::{Defaults, Dims, Number, Value, call, scale_bare};
@@ -12,28 +13,31 @@ use crate::DocError;
 type Result<T> = std::result::Result<T, DocError>;
 
 /// The values an expression can take: from `lo` to `hi`, both of the same unit. Without bounds
-/// where it may be undefined or infinite.
+/// where it may be infinite.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spread {
     pub lo: Value,
     pub hi: Value,
+    /// The expression may be undefined somewhere in the range (the root of a number that may be
+    /// below 0). The bounds hold for its values where it is defined.
+    pub gaps: bool,
 }
 
 impl From<Value> for Spread {
     fn from(v: Value) -> Self {
-        Spread { lo: v, hi: v }
+        Spread { lo: v, hi: v, gaps: false }
     }
 }
 
 impl Spread {
     /// The values between `a` and `b`, which have the same unit.
     pub fn between(a: Value, b: Value) -> Self {
-        Self::hull(&[a.v, b.v], a.dims())
+        Self::of(a.v.min(b.v), a.v.max(b.v), a.dims())
     }
 
     /// One value, not a range.
     fn point(self) -> Option<Value> {
-        (self.lo.v == self.hi.v).then_some(self.lo)
+        (self.lo.v == self.hi.v && !self.gaps).then_some(self.lo)
     }
 
     fn dims(self) -> Dims {
@@ -48,12 +52,25 @@ impl Spread {
         self.lo.v <= x && x <= self.hi.v
     }
 
+    /// What nothing is known of but its unit: where a divisor may be 0, say.
     fn no_bounds(dims: Dims) -> Self {
-        Self::of(f64::NEG_INFINITY, f64::INFINITY, dims)
+        Self::of(f64::NEG_INFINITY, f64::INFINITY, dims).with_gaps(true)
+    }
+
+    fn with_gaps(self, gaps: bool) -> Self {
+        Spread { gaps: self.gaps || gaps, ..self }
+    }
+
+    fn interval((lo, hi): (f64, f64)) -> Interval {
+        Interval { lo, hi }
+    }
+
+    fn from_interval(i: Interval, dims: Dims) -> Self {
+        if i.is_finite() { Self::of(i.lo, i.hi, dims) } else { Self::no_bounds(dims) }
     }
 
     fn of(lo: f64, hi: f64, dims: Dims) -> Self {
-        Spread { lo: Value::with_dims(lo, dims), hi: Value::with_dims(hi, dims) }
+        Spread { lo: Value::with_dims(lo, dims), hi: Value::with_dims(hi, dims), gaps: false }
     }
 
     /// The range that holds all of `xs`, a hair wider than the rounding of the arithmetic.
@@ -76,11 +93,13 @@ impl Spread {
     /// unit of its result, for an argument without bounds.
     fn ends(self, f: &str, d: Defaults) -> Result<Self> {
         let (a, b) = (call(f, &[self.lo], d)?, call(f, &[self.hi], d)?);
-        Ok(Self::hull(&[a.v, b.v], a.dims()))
+        Ok(Self::hull(&[a.v, b.v], a.dims()).with_gaps(self.gaps))
     }
 
+    /// The part of the range from `lo` to `hi`, where a function is defined: with gaps when there
+    /// is another.
     fn clamped(self, lo: f64, hi: f64) -> Self {
-        Self::of(self.lo.v.clamp(lo, hi), self.hi.v.clamp(lo, hi), self.dims())
+        Self::of(self.lo.v.clamp(lo, hi), self.hi.v.clamp(lo, hi), self.dims()).with_gaps(self.lo.v < lo || self.hi.v > hi)
     }
 
     /// Does the range hold `at` plus a whole number of `period`s?
@@ -96,6 +115,10 @@ impl Spread {
             return Self::of(-1.0, 1.0, [0; 3]);
         }
         let mut out = Self::hull(&[lo.det_sin(), hi.det_sin()], [0; 3]);
+        // An angle a rounding off a half turn is one ([`super::quarter_turns`]), and its sine 0.
+        if Self::holds_every(lo, hi, 0.0, PI) {
+            (out.lo.v, out.hi.v) = (out.lo.v.min(0.0), out.hi.v.max(0.0));
+        }
         if Self::holds_every(lo, hi, FRAC_PI_2, 2.0 * PI) {
             out.hi.v = 1.0;
         }
@@ -112,11 +135,11 @@ impl Number for Spread {
     }
 
     fn neg(self) -> Self {
-        Self::of(-self.hi.v, -self.lo.v, self.dims())
+        Self::of(-self.hi.v, -self.lo.v, self.dims()).with_gaps(self.gaps)
     }
 
     fn plus_inches(self, inches: Self) -> Self {
-        Self::of(self.lo.v + inches.lo.v, self.hi.v + inches.hi.v, self.dims())
+        Self::of(self.lo.v + inches.lo.v, self.hi.v + inches.hi.v, self.dims()).with_gaps(self.gaps || inches.gaps)
     }
 
     fn add(self, b: Self, sub: bool, d: Defaults) -> Result<Self> {
@@ -125,8 +148,10 @@ impl Number for Spread {
         if let (Some(a), Some(b)) = (self.point(), b.point()) {
             return Ok(super::add(a, b, sub, d)?.into());
         }
+        let gaps = self.gaps || b.gaps;
         let (a, b) = (self.beside(unit, d)?, b.beside(unit, d)?);
-        Ok(if sub { Self::hull(&[a.0 - b.1, a.1 - b.0], unit) } else { Self::hull(&[a.0 + b.0, a.1 + b.1], unit) })
+        let (a, b) = (Self::interval(a), Self::interval(b));
+        Ok(Self::from_interval(if sub { a.sub(b) } else { a.add(b) }, unit).with_gaps(gaps))
     }
 
     fn mul(self, b: Self, div: bool) -> Result<Self> {
@@ -134,11 +159,9 @@ impl Number for Spread {
             return Ok(super::mul(a, b, div)?.into());
         }
         let unit = super::mul(Value { v: 1.0, ..self.lo }, Value { v: 1.0, ..b.lo }, div)?.dims();
-        if div && b.holds(0.0) {
-            return Ok(Self::no_bounds(unit));
-        }
-        let of = |x: Value, y: Value| if div { x.v / y.v } else { x.v * y.v };
-        Ok(Self::hull(&[of(self.lo, b.lo), of(self.lo, b.hi), of(self.hi, b.lo), of(self.hi, b.hi)], unit))
+        let (x, y) = (Self::interval((self.lo.v, self.hi.v)), Self::interval((b.lo.v, b.hi.v)));
+        // Without bounds when the divisor may be 0.
+        Ok(Self::from_interval(if div { x.div(y) } else { x.mul(y) }, unit).with_gaps(self.gaps || b.gaps))
     }
 
     fn modulo(self, b: Self, d: Defaults) -> Result<Self> {
@@ -147,16 +170,20 @@ impl Number for Spread {
         }
         let unit = super::modulo(Value { v: 1.0, ..self.lo }, Value { v: 1.0, ..b.lo }, d)?.dims();
         let ((lo, hi), by) = (self.beside(unit, d)?, b.beside(unit, d)?);
+        if b.holds(0.0) {
+            return Ok(Self::no_bounds(unit));
+        }
+        let gaps = self.gaps || b.gaps;
         let most = by.0.abs().max(by.1.abs());
         if by.0 == by.1 && most > 0.0 {
             let (first, last) = ((lo / most).floor(), (hi / most).floor());
             let hair = 1e-12 * (1.0 + (lo / most).abs().max((hi / most).abs()));
             if first == last && lo / most - first > hair && last + 1.0 - hi / most > hair {
-                return Ok(Self::hull(&[lo.rem_euclid(most), hi.rem_euclid(most)], unit));
+                return Ok(Self::hull(&[lo.rem_euclid(most), hi.rem_euclid(most)], unit).with_gaps(gaps));
             }
         }
         // A remainder is never negative and never past what it is a remainder of.
-        Ok(Self::of(0.0, most, unit))
+        Ok(Self::of(0.0, most, unit).with_gaps(gaps))
     }
 
     fn pow(self, e: Self) -> Result<Self> {
@@ -167,7 +194,7 @@ impl Number for Spread {
                 return Ok(Self::no_bounds(unit));
             }
             let of = |a: Value, b: Value| a.v.det_powf(b.v);
-            return Ok(Self::hull(&[of(self.lo, e.lo), of(self.lo, e.hi), of(self.hi, e.lo), of(self.hi, e.hi)], unit));
+            return Ok(Self::hull(&[of(self.lo, e.lo), of(self.lo, e.hi), of(self.hi, e.lo), of(self.hi, e.hi)], unit).with_gaps(self.gaps || e.gaps));
         };
         if let Some(base) = self.point() {
             return Ok(super::pow(base, n)?.into());
@@ -183,7 +210,7 @@ impl Number for Spread {
         if self.holds(0.0) && n.v > 0.0 {
             out = Self::of(out.lo.v.min(0.0), out.hi.v.max(0.0), unit);
         }
-        Ok(out)
+        Ok(out.with_gaps(self.gaps || (!whole && self.lo.v < 0.0)))
     }
 
     fn call(f: &str, args: &[Self], d: Defaults) -> Result<Self> {
@@ -197,7 +224,7 @@ impl Number for Spread {
         let bounded = args.iter().all(|a| a.finite());
         let ends = |a: &Self| if bounded { a.ends(f, d) } else { Ok(Self::no_bounds(unit)) };
         let radians = |a: &Self| if a.lo.unitless() { (a.lo.v * d.ang, a.hi.v * d.ang) } else { (a.lo.v, a.hi.v) };
-        Ok(match (f, args) {
+        let out = match (f, args) {
             ("sin", [a]) => {
                 let (lo, hi) = radians(a);
                 Self::sine(lo, hi)
@@ -269,7 +296,9 @@ impl Number for Spread {
             }
             ("lt" | "le" | "gt" | "ge" | "eq" | "ne", _) => Self::of(0.0, 1.0, unit),
             _ => Self::no_bounds(unit),
-        })
+        };
+        // Every argument is worked out, also the one an `if` leaves.
+        Ok(out.with_gaps(args.iter().any(|a| a.gaps)))
     }
 }
 
@@ -371,7 +400,10 @@ mod tests {
                 };
                 for k in 0..=40 {
                     let x = Value::num(a + (b - a) * (k as f64 / 40.0));
-                    let Ok(v) = eval_with_defaults(f, &|_| Ok(x), d) else { continue };
+                    let Ok(v) = eval_with_defaults(f, &|_| Ok(x), d) else {
+                        assert!(s.gaps, "{f} is undefined at {}, and {s:?} says it is not ({a}..{b})", x.v);
+                        continue;
+                    };
                     asked += 1;
                     assert!(s.holds(v.v) && s.dims() == v.dims(), "{f} at {}: {v:?} is not in {s:?} ({a}..{b})", x.v);
                 }
@@ -391,5 +423,23 @@ mod tests {
         }
         let gap = eval_spread("1 / x", &|_| Ok(Spread::between(Value::num(-1.0), Value::num(1.0))), d).unwrap();
         assert_eq!((gap.lo.v, gap.hi.v), (f64::NEG_INFINITY, f64::INFINITY));
+    }
+
+    /// A formula undefined in part of its range says so, however the gap is used after that, and
+    /// one that is defined all over does not. A half turn's sine is 0 also a rounding beside it.
+    #[test]
+    fn a_spread_says_where_its_formula_may_be_undefined() {
+        let d = Defaults::default();
+        let over = |f: &str, a: f64, b: f64| eval_spread(f, &|_| Ok(Spread::between(Value::num(a), Value::num(b))), d).unwrap();
+        for f in
+            ["sqrt(x * x - 0.04)", "1 % x", "x ^ 0.5", "asin(x * 2)", "acosh(x + 1)", "ln(x)", "1 / x", "if(1, 2, sqrt(x))", "max(0 * sqrt(x), 3)"]
+        {
+            assert!(over(f, -1.0, 1.0).gaps, "{f}");
+        }
+        for f in ["sqrt(x + 1.1)", "7 % (x + 2)", "(x + 2) ^ 0.5", "asin(x)", "acosh(x + 2.1)", "ln(x + 1.1)", "x ^ 3 / 5"] {
+            assert!(!over(f, -1.0, 1.0).gaps, "{f}");
+        }
+        assert!(over("sin(x rad)", PI + 1e-15, PI + 2e-15).holds(0.0));
+        assert!(over("cos(x rad)", FRAC_PI_2 + 1e-15, FRAC_PI_2 + 2e-15).holds(0.0));
     }
 }

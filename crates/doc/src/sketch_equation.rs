@@ -337,12 +337,25 @@ fn deviation3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, (a, b): (f64, 
 /// How many places [`stray`] asks the formulas at, at most.
 const MAX_PLACES: usize = 4_000;
 
+/// The narrowest gap [`stray`] looks for in a formula (a root that may be of a number below 0),
+/// as a share of the stretch between two samples. A narrower one draws nothing, and rounding makes
+/// some: `sqrt(x ^ 2 - 2 * x + 1)` is refused beside 1, where it is 0.
+const NARROWEST_GAP: f64 = 1e-6;
+
 /// A stretch of a span whose curve is not yet known to be near the spline: at most `bound` away.
 struct Stretch {
     bound: f64,
+    /// The formulas may be undefined somewhere in it.
+    gaps: bool,
     span: usize,
     from: f64,
     to: f64,
+}
+
+impl Stretch {
+    fn done(&self, tolerance: f64) -> bool {
+        self.bound <= tolerance && !(self.gaps && self.to - self.from > NARROWEST_GAP)
+    }
 }
 
 impl PartialEq for Stretch {
@@ -357,9 +370,10 @@ impl PartialOrd for Stretch {
     }
 }
 impl Ord for Stretch {
-    /// The one that can stray furthest first, then the first along the curve.
+    /// One that may have a gap first, then the one that can stray furthest, then the first along
+    /// the curve.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.bound.total_cmp(&other.bound).then(other.span.cmp(&self.span)).then(other.from.total_cmp(&self.from))
+        self.gaps.cmp(&other.gaps).then(self.bound.total_cmp(&other.bound)).then(other.span.cmp(&self.span)).then(other.from.total_cmp(&self.from))
     }
 }
 
@@ -370,28 +384,34 @@ impl Ord for Stretch {
 /// box is all near the spline is done; the one that can stray furthest is halved and asked again.
 /// It ends when nothing is left that could be outside the tolerance, or at [`MAX_PLACES`]: then
 /// only a bump smaller than the boxes left, about a thousandth of the curve's length, is not seen.
+/// The boxes hold the curve's own length too, so an ordinary curve ends there, and that is no
+/// reason to refuse it. A stretch where a formula may be undefined is halved like the others, and
+/// a place where it is undefined refuses the curve.
 ///
 /// `spans`: how many pieces the spline has, one between each two samples. `at` gives the curve's
-/// point at a place of the variable, `within` the box of its points between two, and `distance`
-/// how far a point is from a piece.
+/// point at a place of the variable, `within` the box of its points between two and whether it may
+/// have a gap there, and `distance` how far a point is from a piece.
 fn stray<const N: usize>(
     (a, b): (f64, f64),
     spans: usize,
     tolerance: f64,
     at: impl Fn(f64) -> Result<[f64; N]>,
-    within: impl Fn(f64, f64) -> Option<[(f64, f64); N]>,
+    within: impl Fn(f64, f64) -> Option<([(f64, f64); N], bool)>,
     distance: impl Fn(usize, [f64; N]) -> f64,
 ) -> Result<f64> {
     let step = (b - a) / spans.max(1) as f64;
+    let place = |span: usize, k: f64| a + step * (span as f64 + k);
     let mut worst: f64 = 0.0;
     let ask = |span: usize, from: f64, to: f64| -> Result<(f64, Stretch)> {
-        let q = at(a + step * (span as f64 + 0.5 * (from + to)))?;
+        let q = at(place(span, 0.5 * (from + to)))?;
         let here = distance(span, q);
-        let reach = within(a + step * (span as f64 + from), a + step * (span as f64 + to)).map_or(f64::INFINITY, |sides| {
+        let known = within(place(span, from), place(span, to));
+        let gaps = known.is_none_or(|(_, gaps)| gaps);
+        let reach = known.map_or(f64::INFINITY, |(sides, _)| {
             sides.iter().zip(q).map(|((lo, hi), q)| (q - lo).max(hi - q).max(0.0)).fold(0.0, |sum: f64, side| sum.det_hypot(side))
         });
         let bound = here + reach;
-        Ok((here, Stretch { bound: if bound.is_nan() { f64::INFINITY } else { bound }, span, from, to }))
+        Ok((here, Stretch { bound: if bound.is_nan() { f64::INFINITY } else { bound }, gaps, span, from, to }))
     };
     let mut open = std::collections::BinaryHeap::new();
     let mut left = MAX_PLACES;
@@ -399,7 +419,7 @@ fn stray<const N: usize>(
         let (here, stretch) = ask(span, 0.0, 1.0)?;
         worst = worst.max(here);
         left = left.saturating_sub(1);
-        if stretch.bound > tolerance {
+        if !stretch.done(tolerance) {
             open.push(stretch);
         }
     }
@@ -409,15 +429,18 @@ fn stray<const N: usize>(
         if left < 2 || worst > tolerance {
             break;
         }
-        // A jump of the formulas stays a jump however short the stretch is.
-        if to - from < 1e-9 {
+        // No number lies between its ends: every place in it has been asked. A jump that the
+        // formulas make up for themselves (the angle of `atan2` where it turns over, under a
+        // cosine) keeps its box however short the stretch is, and ends here.
+        let t = place(span, middle);
+        if t == place(span, from) || t == place(span, to) {
             continue;
         }
         left -= 2;
         for (from, to) in [(from, middle), (middle, to)] {
             let (here, stretch) = ask(span, from, to)?;
             worst = worst.max(here);
-            if stretch.bound > tolerance {
+            if !stretch.done(tolerance) {
                 open.push(stretch);
             }
         }
@@ -425,9 +448,9 @@ fn stray<const N: usize>(
     Ok(worst)
 }
 
-/// A formula's values (mm) while the variable is between `from` and `to`; none where it may be
-/// undefined or out of range there.
-fn formula_within(vals: &BTreeMap<String, Value>, e: &str, variable: &str, (from, to): (Value, Value), d: Defaults) -> Option<(f64, f64)> {
+/// A formula's values (mm) while the variable is between `from` and `to`, and whether it may be
+/// undefined somewhere there; none where nothing is known of it.
+fn formula_within(vals: &BTreeMap<String, Value>, e: &str, variable: &str, (from, to): (Value, Value), d: Defaults) -> Option<((f64, f64), bool)> {
     let lookup = |n: &str| {
         if n == variable {
             Ok(Spread::between(from, to))
@@ -437,7 +460,7 @@ fn formula_within(vals: &BTreeMap<String, Value>, e: &str, variable: &str, (from
     };
     let spread = expr::eval_spread(e, &lookup, d).ok()?;
     let side = |v: Value| v.to_kind_in(Kind::Length, d).ok();
-    Some((side(spread.lo)?, side(spread.hi)?))
+    Some(((side(spread.lo)?, side(spread.hi)?), spread.gaps))
 }
 
 /// Check an equation's text and tolerance before any evaluation.
@@ -492,11 +515,12 @@ fn stray_from(vals: &BTreeMap<String, Value>, eq: &EquationCurve, fit: &Equation
     };
     let within = |from: f64, to: f64| {
         let ends = (variable_value(eq, from, d), variable_value(eq, to, d));
-        let x = match &eq.x {
+        let (x, x_gaps) = match &eq.x {
             Some(e) => formula_within(vals, e, eq.variable(), ends, d)?,
-            None => (from.min(to) * d.len, from.max(to) * d.len),
+            None => ((from.min(to) * d.len, from.max(to) * d.len), false),
         };
-        Some([x, formula_within(vals, &eq.y, eq.variable(), ends, d)?])
+        let (y, y_gaps) = formula_within(vals, &eq.y, eq.variable(), ends, d)?;
+        Some(([x, y], x_gaps || y_gaps))
     };
     let distance = |i: usize, [x, y]: [f64; 2]| pieces.get(i).map_or(0.0, |piece| bezier_distance(piece, Vec2::new(x, y)));
     stray(range(vals, eq, d)?, pieces.len(), eq.tolerance, at, within, distance)
@@ -567,7 +591,8 @@ fn stray_from3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, fit: &Equatio
     let within = |from: f64, to: f64| {
         let ends = (variable_value(eq, from, d), variable_value(eq, to, d));
         let side = |e: &str| formula_within(vals, e, eq.variable(), ends, d);
-        Some([side(x)?, side(&eq.y)?, side(z)?])
+        let ((x, a), (y, b), (z, c)) = (side(x)?, side(&eq.y)?, side(z)?);
+        Some(([x, y, z], a || b || c))
     };
     let distance = |i: usize, [x, y, z]: [f64; 3]| pieces.get(i).map_or(0.0, |piece| bezier_distance3(piece, Vec3::new(x, y, z)));
     stray(range(vals, eq, d)?, pieces.len(), eq.tolerance, at, within, distance)
@@ -936,6 +961,17 @@ mod tests {
         assert!(fits("max(0, 1 - 200 * abs(x - 3.1))").is_err());
         assert!(fits("if(lt(abs(x - 3.1), 0.0001), 1, 0)").is_err());
         assert!(fits("1e-9 / (x - 3.1)").is_err());
+        // A bump so narrow that only a few thousand numbers lie in it.
+        assert!(fits("2 * exp(-((x - 3.1) * 1e12) ^ 2)").is_err());
+        // Undefined only within 0.00001 of 3.1, between two samples, with nothing to see beside it.
+        for y in ["0.001 * sqrt((x - 3.1) ^ 2 - 1e-10)", "0 * ln(abs(x - 3.1) - 1e-5)", "0.001 * asin(1.00001 - abs(x - 3.1))"] {
+            assert!(fits(y).is_err(), "{y}");
+        }
+        // Drawn as before: roots that reach 0, also where rounding puts them a hair below, and
+        // jumps in a part of a formula that the rest makes up for.
+        for y in ["0.1 * (sqrt(10 - x) + sqrt(x + 1))", "sqrt(x ^ 2 - 2 * x + 1)", "sin(360 * (x % 1))", "3 * cos(atan2(sin(x * 40), cos(x * 40)))"] {
+            assert!(fits(y).is_ok_and(|off| off <= DEFAULT_TOLERANCE), "{y}: {:?}", fits(y));
+        }
     }
 
     #[test]
