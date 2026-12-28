@@ -201,15 +201,15 @@ fn an_m4_nut_picked_by_the_centre_of_a_hole_with_its_bolt_sits_under_the_plate()
         let mut s = crate::session();
         run(&mut s, "component.create", json!({"name": "Rail", "grounded": false}));
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 26, "height": thick, "body_name": "Block"}));
-        for x in [17, 43] {
+        for x in [17, 30, 43] {
             run(&mut s, "solid.hole", json!({"position": [x, 11, thick], "direction": [0, 0, -1], "diameter": 4.5}));
         }
         run(&mut s, "component.activate", json!({"component": 0}));
-        for x in [17.0, 43.0] {
+        for x in [17.0, 30.0, 43.0] {
             run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M4", "length": length, "at": [[x + 2.25, 11.0, thick]]}));
         }
         // An M4 hex nut is 3.2 mm high (ISO 4032).
-        for (name, x, off, size) in [("Unsized", 17.0, 0.0, None), ("Sized", 43.0, 0.0, Some("M4")), ("Beside", 17.0, 0.05, None)] {
+        for (name, x, off, size) in [("Unsized", 17.0, 0.0, None), ("Sized", 43.0, 0.0, Some("M4")), ("Beside", 30.0, 0.05, None)] {
             let nut = |at: Value, name: &str| json!({"family": "hex_nut", "size": size, "at": [at], "name": name});
             let inserted = run(&mut s, "parts.insert", nut(json!([x + off, 11.0, 0.0]), name));
             assert_eq!(inserted["size"], "M4", "{thick} mm, {name}");
