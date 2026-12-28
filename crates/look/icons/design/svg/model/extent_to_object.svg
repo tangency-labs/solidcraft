@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>To object</title>
+  <path d="M32 54.58L32 37.58" fill="none" stroke="currentColor" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 25.57L40.5 38.58L23.5 38.58Z" fill="currentColor"/>
+  <path d="M8 57.58L56 57.58" fill="none" stroke="#6f879c" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8 5.57L56 5.57L56 14.57Q32 28.57 8 14.57Z" fill="none" stroke="#328bd3" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

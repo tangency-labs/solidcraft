@@ -16,6 +16,9 @@ pub(crate) const NEW_COMPONENT: usize = OP_LABELS.len();
 /// The Operation choices of the features that offer New Component.
 pub(crate) const LABELS: [&str; NEW_COMPONENT + 1] = ["New Body", "Join", "Cut", "Intersect", "New Component"];
 
+/// The icons of [`LABELS`], in the same order.
+pub(crate) const ICONS: [&str; NEW_COMPONENT + 1] = ["body", "operation_join", "operation_cut", "operation_intersect", "component"];
+
 /// The dialog's draft of the component's name, kept in [`Dialog::extra`].
 pub(crate) const NAME: &str = "component_name";
 

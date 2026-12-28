@@ -68,6 +68,9 @@ pub enum Element<'a> {
         selected: &'a mut usize,
         options: &'a [&'a str],
         targets: Option<&'a [&'a str]>,
+        /// The icon that stands for each option, in the order of `options`: the options are then
+        /// a row of icons, each named on hover. Empty shows their text.
+        icons: &'a [&'a str],
         /// An explicit pick also fires when the selected option is chosen again.
         picked: Option<&'a mut bool>,
     },
@@ -75,6 +78,8 @@ pub enum Element<'a> {
         label: &'a str,
         value: &'a mut bool,
         options: [&'a str; 2],
+        /// The icons that stand for the two options, as a [`Element::Choice`]'s do; empty shows text.
+        icons: &'a [&'a str],
     },
     Toggle(&'a str, &'a mut bool),
     Action {
@@ -90,6 +95,8 @@ pub enum Element<'a> {
         label: &'a str,
         expanded: bool,
         reveal: bool,
+        /// Put the section in its `expanded` state now, however the user last left it.
+        reset: bool,
         children: Vec<Field<'a>>,
     },
     /// Settings and actions owned by a selected reference. Its ID survives reordering.
@@ -135,6 +142,14 @@ impl<'a> Field<'a> {
         self.reveals = picks;
         self
     }
+    /// Show a choice's options as a row of icons, given in the order of the options, each named on
+    /// hover. Other controls have no options and ignore it.
+    pub fn with_icons(mut self, option_icons: &'a [&'a str]) -> Self {
+        if let Element::Choice { icons, .. } | Element::Binary { icons, .. } = &mut self.element {
+            *icons = option_icons;
+        }
+        self
+    }
     pub fn with_help(mut self, help: &'a str) -> Self {
         self.help = Some(help);
         self
@@ -156,19 +171,19 @@ impl<'a> Field<'a> {
         self
     }
     pub fn binary(id: &'a str, label: &'a str, value: &'a mut bool, options: [&'a str; 2]) -> Self {
-        Self::new(id, Element::Binary { label, value, options })
+        Self::new(id, Element::Binary { label, value, options, icons: &[] })
     }
     pub fn toggle(id: &'a str, label: &'a str, value: &'a mut bool) -> Self {
         Self::new(id, Element::Toggle(label, value))
     }
     pub fn choice(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str]) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: None, picked: None })
+        Self::new(id, Element::Choice { label, selected, options, targets: None, icons: &[], picked: None })
     }
     pub fn segments(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], targets: &'a [&'a str]) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: Some(targets), picked: None })
+        Self::new(id, Element::Choice { label, selected, options, targets: Some(targets), icons: &[], picked: None })
     }
     pub fn segments_picked(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], picked: &'a mut bool) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: Some(&[]), picked: Some(picked) })
+        Self::new(id, Element::Choice { label, selected, options, targets: Some(&[]), icons: &[], picked: Some(picked) })
     }
     pub fn step(
         id: &'a str,
@@ -181,7 +196,7 @@ impl<'a> Field<'a> {
         Self::new(id, Element::Step { label, value, hint, step, advance })
     }
     pub fn pick_choice(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], picked: &'a mut bool) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: None, picked: Some(picked) })
+        Self::new(id, Element::Choice { label, selected, options, targets: None, icons: &[], picked: Some(picked) })
     }
     pub fn text(id: &'a str, label: &'a str, value: &'a mut String, placeholder: &'a str) -> Self {
         Self::new(id, Element::Text { label, value, placeholder, changed: None })
@@ -205,13 +220,21 @@ impl<'a> Field<'a> {
         Self::new(id, Element::Value(label, text))
     }
     pub fn section(id: &'a str, label: &'a str, expanded: bool, children: Vec<Self>) -> Self {
-        Self::new(id, Element::Section { label, expanded, reveal: false, children })
+        Self::new(id, Element::Section { label, expanded, reveal: false, reset: false, children })
     }
     pub fn options(id: &'a str, children: Vec<Self>) -> Self {
         Self::section(id, "Options", true, children)
     }
     pub fn advanced(id: &'a str, children: Vec<Self>) -> Self {
         Self::section(id, "Advanced", false, children)
+    }
+    /// Start a section in its `expanded` state each time its window opens (`opening`), where a
+    /// section otherwise stays as the user left it in the last window.
+    pub fn starts_afresh(mut self, opening: bool) -> Self {
+        if let Element::Section { reset, .. } = &mut self.element {
+            *reset = opening;
+        }
+        self
     }
     /// Open a disclosure once when a command specifically requests its contents.
     pub fn reveal(mut self, requested: bool) -> Self {
@@ -959,6 +982,16 @@ pub fn validate(fields: &[Field<'_>]) -> Result<(), String> {
             }
             if !siblings.insert(field.id) {
                 return Err(format!("duplicate field ID {:?} under {:?}", field.id, path));
+            }
+            let icons = match &field.element {
+                Element::Choice { options, icons, .. } => Some((options.len(), icons.len())),
+                Element::Binary { options, icons, .. } => Some((options.len(), icons.len())),
+                _ => None,
+            };
+            if let Some((options, icons)) = icons
+                && icons > 0
+            {
+                same_length(field.id, options, icons, "icons")?;
             }
             match &field.element {
                 Element::Choice { options, targets: Some(targets), .. } if !targets.is_empty() => {

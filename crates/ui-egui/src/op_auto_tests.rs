@@ -146,6 +146,7 @@ fn a_cut_that_keeps_what_it_removes_is_checked_without_an_error() {
         *distance = "4 mm".into();
     }
     checked(&mut h);
+    crate::test_support::open_extrude_options(&mut h);
     h.step(&json!({"widget": "Reverse Direction"})).unwrap();
     checked(&mut h);
     errors(&mut h, "reversed");
@@ -1160,5 +1161,40 @@ fn an_extrude_join_names_the_hidden_bodies_it_takes_in() {
         ok(&mut h);
         assert_eq!(h.app.session.body_visible("Plate"), reaches, "{distance}");
         assert_eq!(bodies(&h).len(), if reaches { 1 } else { 2 }, "{distance}: {:?}", bodies(&h));
+    }
+}
+
+/// Every window with an operation shows it as a row of icons, as Extrude does, and the surface
+/// Extrude its Extent Type: each option is in view with artwork of its own, and one click chooses.
+#[test]
+fn the_other_windows_with_an_operation_show_it_as_icons() {
+    let results = [("New Body", "body"), ("Join", "operation_join"), ("Cut", "operation_cut"), ("Intersect", "operation_intersect")];
+    let with_component = [&results[..], &[("New Component", "component")]].concat();
+    let extents = [("Distance", "extent_distance"), ("To Object", "extent_to_object"), ("To Next", "extent_to_next")];
+    for (tool, row, options) in [
+        ("solid.revolve", "Operation", &with_component[..]),
+        ("solid.pipe", "Operation", &with_component[..]),
+        ("surface.thicken", "Operation", &with_component[..]),
+        ("solid.combine", "Operation", &results[1..]),
+        ("solid.mirror", "Operation", &results[..2]),
+        ("solid.rib", "Operation", &results[..2]),
+        ("surface.boundary", "Operation", &results[..2]),
+        ("surface.extrude", "Extent Type", &extents[..]),
+    ] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.start(tool);
+        h.frames(4);
+        for (option, icon) in options {
+            assert!(!crate::icon_svg::resolve(icon).placeholder, "{tool}: no artwork for {icon}");
+            // Read again for each option: a choice can add rows above this one.
+            let control = crate::scenario::rect_of(&format!("dialog:segments:{row}")).unwrap_or_else(|| panic!("{tool}: {row} is a row of icons"));
+            let target = format!("dialog:{row}:{option}");
+            let at = crate::scenario::rect_of(&target).unwrap_or_else(|| panic!("{tool}: {row} shows {option}"));
+            assert!(control.expand(0.5).contains_rect(at), "{tool}: {option} stands in the row");
+            crate::test_support::click(&mut h, &target);
+            let chosen = crate::scenario::handle_at(&format!("dialog:{row}")).unwrap();
+            assert!(at.x_range().contains(chosen.x), "{tool}: one click chooses {option}");
+        }
     }
 }

@@ -173,6 +173,10 @@ explode	false
 export	false
 export_tray	false
 extend	false
+extent_all	false
+extent_distance	false
+extent_to_next	false
+extent_to_object	false
 extrude	false
 extrude_cut	false
 eye	false
@@ -250,6 +254,9 @@ normal	false
 offset	false
 offset_face	false
 open	false
+operation_cut	false
+operation_intersect	false
+operation_join	false
 orbit	false
 origin	false
 overhang_analysis	false
@@ -362,6 +369,9 @@ sheet_rules	false
 sheet_tab	false
 shell	false
 shield	false
+side_one	false
+side_symmetric	false
+side_two	false
 silhouette	false
 sketch	false
 sketch3d	false

@@ -22,7 +22,9 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::expr("diameter", "Diameter", diameter, "").with_quantity(Quantity::Length),
                 Field::choice("pipe_type", "Type", hollow, &super::PIPE_TYPES),
                 Field::expr("wall", "Wall", wall, "").with_quantity(Quantity::Length).enabled(tube),
-                Field::choice("pp_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[super::targets::TARGETS]),
+                Field::choice("pp_op", "Operation", operation, &crate::dialogs_new_component::LABELS)
+                    .with_icons(&crate::dialogs_new_component::ICONS)
+                    .reveals(&[super::targets::TARGETS]),
             ]
         }
         Kind::Scale { factor, per_axis, factor_x, factor_y, factor_z } => {
@@ -50,7 +52,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::binary("direction", "Direction", normal, ["In plane", "Normal"]),
                 Field::positive("thickness", "Thickness", thickness, ""),
                 Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")),
-                Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]),
+                Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]).with_icons(&["operation_join", "body"]),
                 Field::expr("fillet", "ui.rib_root_fillet", fillet, solidcraft_ui_text::tr_label("none"))
                     .with_quantity(Quantity::Length)
                     .enabled(joined),
