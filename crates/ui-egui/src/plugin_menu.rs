@@ -3420,18 +3420,23 @@ fn run_plugin<'a>(app: &'a SolveApp, dialog: Option<u64>, request: &Value) -> Op
         .find(|plugin| path.map_or(plugin.id == id, |path| plugin.path == path) && approval.is_none_or(|approval| plugin.approval == approval))
 }
 
+/// The permission `plugin`'s own run was refused for, from the reply's `plugin_error`. A form's run
+/// says it with the plugin's name; a run called by the command's name (a panel's action) says which
+/// grant is missing, with the plugin's id. A refusal of another plugin that this one ran is not its own.
+fn refused_permission<'a>(plugin: &Listed, refusal: &'a Value) -> Option<&'a str> {
+    if refusal["kind"] == "permission_denied" {
+        return refusal["permission"].as_str().filter(|_| refusal["plugin"] == plugin.name.as_str());
+    }
+    refusal["grant"].as_str().filter(|_| refusal["plugin"] == plugin.id.as_str())
+}
+
 /// The optional folder `plugin`'s run was refused for (`refusal`: the reply's `plugin_error`), when
-/// the window can ask for it now. A refusal of another plugin that this one ran is not its own.
+/// the window can ask for it now.
 fn folder_to_ask(app: &SolveApp, plugin: &Listed, refusal: &Value) -> Option<craft_plugin::FilePermission> {
-    if refusal["kind"] != "permission_denied"
-        || refusal["plugin"] != plugin.name.as_str()
-        || app.services.pick_folder.is_none()
-        || app.file_picker_busy()
-        || app.plugin_menu.folder_ask.is_some()
-    {
+    if app.services.pick_folder.is_none() || app.file_picker_busy() || app.plugin_menu.folder_ask.is_some() {
         return None;
     }
-    let (access, name) = refusal["permission"].as_str()?.split_once(':')?;
+    let (access, name) = refused_permission(plugin, refusal)?.split_once(':')?;
     let folder = plugin.folder_requests.iter().find(|folder| {
         let asked = match access {
             "files.read" => folder.read,
@@ -3504,7 +3509,7 @@ fn show_folder_ask(app: &mut SolveApp, ctx: &egui::Context) {
         .actions(tr!("parts_library.choose"), tr!("plugin_install.cancel"), None)
         .show(ctx, true, |ui| {
             let purpose = purpose.as_deref().map(|purpose| ToolField::content("plugin_folder_ask_purpose", Content::Note(purpose)));
-            let fields = std::iter::once(ToolField::content("plugin_folder_ask_name", Content::Heading(&folder)))
+            let fields = std::iter::once(ToolField::content("plugin_folder_ask_name", Content::Note(&folder)))
                 .chain(purpose)
                 .chain(std::iter::once(ToolField::hint("plugin_folder_ask_kept", &kept)));
             render(ui, fields);

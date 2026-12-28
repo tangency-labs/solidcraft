@@ -2424,8 +2424,10 @@ impl SolveApp {
                 Ok(reply)
             });
             // A run refused for a folder the window now asks for has not failed yet.
-            let asks =
-                result.is_err() && plugin_refusal.as_ref().is_some_and(|refusal| crate::plugin_menu::asks_for_folder(self, job.req.serial, refusal));
+            let asks = result.as_ref().err().is_some_and(|error| {
+                let refusal = solidcraft_engine::plugin::structured_tool_error(error).or_else(|| plugin_refusal.clone());
+                refusal.is_some_and(|refusal| crate::plugin_menu::asks_for_folder(self, job.req.serial, &refusal))
+            });
             let result = if asks { result } else { self.command_completed("plugin.run", result) };
             let mut reply = match result {
                 Ok(result) => json!({"ok":true,"result":result}),
