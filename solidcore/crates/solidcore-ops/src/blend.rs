@@ -2398,6 +2398,10 @@ fn pass_on(
         if wall_rolls() == WallRolls::Withheld {
             s.withhold_rolls_past_walls();
         }
+        // read as the faces are trimmed
+        if matches!(earlier_round_rolls(), EarlierRoundRolls::Refused { .. }) {
+            s.refuse_rolls_onto_earlier_rounds();
+        }
         // read as the chamfers are prepared
         s.set_chamfers_as_before(CHAMFERS_AS_BEFORE.with(std::cell::Cell::get));
         // read as the corners are made
@@ -2550,6 +2554,9 @@ fn pass_on(
         // [`blend_session`]'s retry
         if s.took_concave_overflow_trim() {
             p.trim.taken.set(true);
+        }
+        if s.refused_onto_an_earlier_round() {
+            note_earlier_round_refused();
         }
         if s.passed_end_rim() && END_RIMS.with(std::cell::Cell::get) != EndRims::Off {
             END_RIMS.with(|c| c.set(EndRims::Watching(true)));
@@ -6202,6 +6209,93 @@ fn or_refused_at_the_wall<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     }
 }
 
+/// Whether this thread's sessions may roll a round over a sharp edge onto a round an earlier pass
+/// of the same blend made ([`FilletSession::refuse_rolls_onto_earlier_rounds`],
+/// [`or_onto_an_earlier_round`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EarlierRoundRolls {
+    /// They may: outside [`or_onto_an_earlier_round`], and in its second try.
+    Allowed { trying: bool },
+    /// The first try: they may not; `met` once one was refused for it.
+    Refused { met: bool },
+}
+
+thread_local! {
+    static EARLIER_ROUND_ROLLS: std::cell::Cell<EarlierRoundRolls> =
+        const { std::cell::Cell::new(EarlierRoundRolls::Allowed { trying: false }) };
+}
+
+fn earlier_round_rolls() -> EarlierRoundRolls {
+    EARLIER_ROUND_ROLLS
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(EarlierRoundRolls::Allowed { trying: false })
+}
+
+/// Notes that a session of this try refused a round for rolling onto one of an earlier pass.
+fn note_earlier_round_refused() {
+    let _ = EARLIER_ROUND_ROLLS.try_with(|c| c.set(EarlierRoundRolls::Refused { met: true }));
+}
+
+/// `run` with the state `state`, put back as it was afterwards; the state `run` left.
+fn with_earlier_round_rolls<T>(
+    state: EarlierRoundRolls,
+    run: impl FnOnce() -> T,
+) -> (T, EarlierRoundRolls) {
+    let outside = EarlierRoundRolls::Allowed { trying: false };
+    let was = EARLIER_ROUND_ROLLS
+        .try_with(|c| c.replace(state))
+        .unwrap_or(outside);
+    let made = run();
+    let left = EARLIER_ROUND_ROLLS
+        .try_with(|c| c.replace(was))
+        .unwrap_or(outside);
+    (made, left)
+}
+
+/// (tangency-labs/solidcraft#43194) `run`, a whole blend, with no round rolled over a sharp edge
+/// onto a round an earlier pass of the same blend made; where it is refused and that was met, once
+/// more with such rolls.
+///
+/// A round of several that overflows goes first ([`overflow_first`]) and rolls past the far edge
+/// of a face it is wider than. A low rib's top edge and its foot on the other side meet at that
+/// edge, and the top edge's round takes it off: the foot's round then has a lower wall, rolls onto
+/// the new edge, and the body is built too low though both rounds were asked to keep their edges.
+/// One after the other ([`sides_in_turns`]) the first keeps the edge and the second ends on it.
+/// The trim refused every such roll until #40901, so those blends were built one after the other;
+/// what is built only by the roll stays built by it. A blend inside a blend is part of its try.
+fn or_onto_an_earlier_round<T>(run: impl Fn() -> Result<T>) -> Result<T> {
+    if earlier_round_rolls() != (EarlierRoundRolls::Allowed { trying: false }) {
+        return run();
+    }
+    let first = EarlierRoundRolls::Refused { met: false };
+    let refused = match with_earlier_round_rolls(first, &run) {
+        (Err(e), EarlierRoundRolls::Refused { met: true })
+            if !matches!(
+                e,
+                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+            ) =>
+        {
+            e
+        }
+        (made, _) => return made,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let second = EarlierRoundRolls::Allowed { trying: true };
+    match with_earlier_round_rolls(second, || {
+        crate::attempts::run("ops.blend.onto_an_earlier_round", &run)
+    })
+    .0
+    {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+    }
+}
+
 /// Which try at a blend this thread is in ([`or_at_a_looser_tolerance`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToleranceTry {
@@ -6324,9 +6418,12 @@ fn blend_impl_in(
     split: SplitEnds,
 ) -> Result<Blended> {
     let run = || {
-        blend_routes(
-            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn, split,
-        )
+        or_onto_an_earlier_round(|| {
+            blend_routes(
+                body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn,
+                split,
+            )
+        })
     };
     if band_seams_asked() {
         return or_split_at_crossings(run);

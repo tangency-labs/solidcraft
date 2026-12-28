@@ -2960,3 +2960,130 @@ fn a_sloped_low_step_beside_a_hole_is_refused_not_built_foot_first() {
         }
     }
 }
+
+/// The section of a low rib over its plate, `w` wide and `h` high, its top edge on one side and its
+/// foot on the other rounded by `r > w`. The top round is wider than the rib and ends on the rib's
+/// far top edge, `s` over its own axis there. The foot's round starts on the wall under that edge,
+/// or where the wall is lower than `r`, on the edge itself.
+#[allow(clippy::disallowed_methods)] // closed-form test expectation, not kernel geometry
+fn low_rib_section(r: f64, w: f64, h: f64) -> f64 {
+    let pi = std::f64::consts::PI;
+    let s = (r * r - (r - w) * (r - w)).sqrt();
+    let under_the_arc = 0.5 * (r * r * ((r - w) / r).acos() - (r - w) * s);
+    // the foot's contact on the wall, and its axis `r` over the plate, `out` from the wall
+    let on_the_wall = h.min(r);
+    let out = (r * r - (r - on_the_wall) * (r - on_the_wall)).sqrt();
+    // the foot, the plate's contact, the axis and the wall's contact, less the arc's sector
+    let four = 0.5 * out * (r + on_the_wall);
+    let sector = 0.5 * r * r * (0.5 * pi - ((r - on_the_wall) / r).asin());
+    w * (h - s) + under_the_arc + four - sector
+}
+
+/// A plate 40 x 30 x 8 with a rib on it, `length` x `w` x `h`.
+fn plate_with_a_rib(length: f64, w: f64, h: f64) -> Body {
+    let plate = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 8.0]).unwrap();
+    let rib = make_box([1.5, 4.0, 8.0], [length, w, h]).unwrap();
+    boolean(plate, rib, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// solidcraft#43194: a low rib's top edge and its foot on the other side, rounded in one blend
+/// with a radius near the rib's height. The top round went first and rolled past the rib's far
+/// top edge, the foot's round then rolled onto the lower edge it left, and the rib came out too
+/// low without a word, at some of its lengths. The top round keeps that edge.
+#[test]
+fn a_low_ribs_top_and_foot_rounded_together_meet_at_its_far_edge() {
+    all_fixes();
+    for (r, w, h) in [
+        (2.0, 1.0, 2.0),
+        (2.0, 1.2, 2.0),
+        (2.0, 1.5, 2.0),
+        (2.0, 1.9, 2.0),
+        (3.0, 2.5, 3.0),
+        (5.0, 3.0, 5.0),
+        // the rib higher than the radius, and lower
+        (3.27, 1.18, 3.67),
+        (4.29, 0.8, 2.88),
+    ] {
+        for length in [8.0, 20.0, 21.0, 22.05, 30.0] {
+            let part = plate_with_a_rib(length, w, h);
+            let top = edge_at(&part, [1.5 + length / 2.0, 4.0, 8.0 + h]);
+            let foot = edge_at(&part, [1.5 + length / 2.0, 4.0 + w, 8.0]);
+            let want = 9600.0 + length * low_rib_section(r, w, h);
+            for edges in [[top, foot], [foot, top]] {
+                let out = part.copy().unwrap();
+                blend(&out, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("r={r} w={w} h={h} length={length}: {e}"));
+                assert!(
+                    out.check(CheckLevel::All).unwrap().is_valid(),
+                    "r={r} w={w} h={h} length={length}"
+                );
+                let got = volume(&out);
+                assert!(
+                    rel(got, want) < 1e-7,
+                    "r={r} w={w} h={h} length={length}: {got}, want {want}"
+                );
+            }
+        }
+    }
+}
+
+/// The same with the part turned, so that no face stands along an axis.
+#[test]
+fn a_turned_low_ribs_top_and_foot_rounded_together_meet_at_its_far_edge() {
+    all_fixes();
+    let turn = rotation([3.0, -2.0, 1.0], [0.36, 0.48, 0.8], 0.61).unwrap();
+    for (r, w, h, length) in [
+        (2.0, 1.5, 2.0, 20.0),
+        (3.0, 2.5, 3.0, 21.0),
+        (3.27, 1.18, 3.67, 22.05),
+    ] {
+        let part = plate_with_a_rib(length, w, h);
+        let top = edge_at(&part, [1.5 + length / 2.0, 4.0, 8.0 + h]);
+        let foot = edge_at(&part, [1.5 + length / 2.0, 4.0 + w, 8.0]);
+        part.transform(&turn).unwrap();
+        blend(
+            &part,
+            Blend::Round,
+            &[top, foot],
+            &[r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("r={r} w={w} h={h} length={length}: {e}"));
+        assert!(
+            part.check(CheckLevel::All).unwrap().is_valid(),
+            "r={r} w={w} h={h} length={length}"
+        );
+        let (got, want) = (volume(&part), 9600.0 + length * low_rib_section(r, w, h));
+        assert!(
+            rel(got, want) < 1e-7,
+            "r={r} w={w} h={h} length={length}: {got}, want {want}"
+        );
+    }
+}
+
+/// Beside #43194: both top edges of a rib and a foot, the rib just wide enough for the two top
+/// rounds. One top round takes `r^2 (1 - pi/4)` off its section; the other and the foot's on it make
+/// the S of [`low_step_s_curve_volume`], which takes `h (r - dy/2)`, `r^2 (1 - sqrt(3)/2)` here.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form test expectation, not kernel geometry
+fn a_ribs_two_top_edges_and_a_foot_round_together() {
+    all_fixes();
+    let r = 2.0;
+    let section_off = r * r * (2.0 - std::f64::consts::FRAC_PI_4 - 0.5 * 3.0_f64.sqrt());
+    for (w, length) in [(4.0, 20.0), (4.0, 21.0), (5.0, 30.0)] {
+        let part = plate_with_a_rib(length, w, r);
+        let mid = 1.5 + length / 2.0;
+        let edges = [
+            edge_at(&part, [mid, 4.0, 8.0 + r]),
+            edge_at(&part, [mid, 4.0 + w, 8.0 + r]),
+            edge_at(&part, [mid, 4.0 + w, 8.0]),
+        ];
+        blend(&part, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+        let (got, want) = (volume(&part), 9600.0 + length * (w * r - section_off));
+        assert!(
+            rel(got, want) < 1e-7,
+            "w={w} length={length}: {got}, want {want}"
+        );
+    }
+}

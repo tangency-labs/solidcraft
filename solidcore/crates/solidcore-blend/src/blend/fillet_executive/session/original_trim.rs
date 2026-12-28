@@ -1,6 +1,6 @@
 //! Original-face selection using the session's actual topology marks.
 
-use super::{invalid, FilletBody, FilletObject, FilletSession, SessionObjects};
+use super::{invalid, EarlierRounds, FilletBody, FilletObject, FilletSession, SessionObjects};
 use crate::blend::fillet_executive::p3::{
     FilletExecutive, OriginalSurfaceDeletionAccess, OriginalSurfaceTrimAccess,
 };
@@ -209,10 +209,27 @@ impl OriginalSurfaceTrimAccess<FilletObject, FaceId> for TrimAccess<'_, '_> {
                 _ => None,
             };
         let key = |edge| topology_ref(self.fillet_serial, EntityRef::Edge(edge));
+        // the rounds an earlier pass made, where the caller builds without a roll onto them first
+        // ([`FilletSession::refuse_rolls_onto_earlier_rounds`])
+        let held_faces: Vec<FaceId> = if self.objects.earlier_rounds == EarlierRounds::Ridden {
+            Vec::new()
+        } else {
+            executive
+                .earlier_pass_faces
+                .iter()
+                .filter_map(|f| match f {
+                    FilletObject::Topology(FilletBody::Target, EntityRef::Face(f)) => Some(*f),
+                    _ => None,
+                })
+                .collect()
+        };
+        let met_held = core::cell::Cell::new(false);
         let env = TrimOriginalSurfacesEnv {
             brep_mate: &mate,
             fillet_edge_key: &key,
             target_context: Some(0),
+            held_faces: &held_faces,
+            met_held: &met_held,
         };
         let mut marks = TrimMarks {
             records: &mut self.objects.notification_records,
@@ -236,6 +253,9 @@ impl OriginalSurfaceTrimAccess<FilletObject, FaceId> for TrimAccess<'_, '_> {
             id,
             solver,
         )?;
+        if met_held.get() {
+            self.objects.earlier_rounds = EarlierRounds::Refused;
+        }
         if let Some(record) = self.kept_by.as_deref_mut() {
             for &f in kept.get(kept_before..).unwrap_or_default() {
                 record.push((f, id));
