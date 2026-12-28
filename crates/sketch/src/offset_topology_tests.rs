@@ -97,6 +97,54 @@ fn convex_legacy_upgrade_preserves_all_reserved_curve_ids() {
     assert_eq!(sk.offsets[0].outputs, made.curves);
 }
 
+/// The right side leans, so it no longer runs smoothly into the arc below it, which ends
+/// `angle` early.
+fn lean(sk: &mut Sketch, r: f64, angle: f64) {
+    let at = Vec2::new(37., -32.) + Vec2::from_angle(-angle) * r;
+    sk.points.iter_mut().find(|p| p.id == "source-p2").unwrap().pos = at;
+}
+
+/// A corner in an outline that was rounded all the way round when it was offset refused the
+/// whole sketch (#29482): the offset now follows it as one of any other outline does.
+#[test]
+fn convex_offset_follows_an_outline_that_got_a_corner() {
+    // with room for every arc, and with the arcs left out at 1.4 mm inside a round of 1 mm; a
+    // clear corner, and ones as slight as a solve or a projected edge may leave
+    for (radius, curves, angle) in [2e-6, 1e-5, 1e-3, 0.2].into_iter().flat_map(|angle| [(2., 8, angle), (1., 4, angle)]) {
+        let (mut sk, sources) = rounded(radius);
+        let made = sk.add_convex_offset(sources.clone(), 1.4).unwrap();
+        assert_eq!(made.curves.len(), curves);
+        let round = area(&sk, &made.curves);
+        lean(&mut sk, radius, angle);
+        assert!(!sk.convex_offset_supported(&sources).unwrap());
+        sk.refresh_offsets().unwrap();
+        sk.validate_offset_topologies().unwrap();
+        // a feature made of the offset finds it, by the same curves
+        assert_eq!(sk.offset_boundary(&made.association).unwrap(), made.curves);
+        for (role, (source, _)) in sk.offsets[0].topology.as_ref().unwrap().roles.iter().zip(&sources).filter(|(role, _)| !role.retired) {
+            let output = &role.output;
+            let ends = |id: &str| match sk.curves[sk.curve_index(id).unwrap()].kind {
+                CurveKind::Line { a, b } => Some((sk.points[a].pos, sk.points[b].pos)),
+                _ => None,
+            };
+            let (Some((a, b)), Some((p, q))) = (ends(source), ends(output)) else { continue };
+            let left = (b - a).normalized().unwrap().perp();
+            for end in [p, q] {
+                assert!(((end - a).dot(left) - 1.4).abs() < 1e-9, "{source}: {}", (end - a).dot(left));
+            }
+        }
+        let leaning = area(&sk, &made.curves);
+        assert!(leaning < round + 1e-8 && leaning > round - 2. * 32., "{angle}: {leaning} {round}");
+        let again = sk.clone();
+        sk.refresh_offsets().unwrap();
+        assert_eq!(json(&sk), json(&again), "it stays so");
+
+        resize(&mut sk, 2.);
+        sk.refresh_offsets().unwrap();
+        assert_eq!(sk.offset_boundary(&made.association).unwrap().len(), 8, "rounded again, with room for every arc");
+    }
+}
+
 #[test]
 fn convex_break_detaches_arc_centres_and_preserves_released_geometry() {
     let (mut sk, sources) = rounded(2.);

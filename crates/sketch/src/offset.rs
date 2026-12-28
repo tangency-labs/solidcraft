@@ -27,6 +27,18 @@ impl OffsetChain {
         self.free_ends && !self.closed && self.topology.is_none()
     }
 
+    /// This offset as an ordinary one of the curves it draws now: a convex offset whose outline
+    /// is no longer rounded all the way round is worked out as that, the arcs with no copy left
+    /// out. Its record keeps the convex one's identities, for the features that use them and for
+    /// an outline that is rounded again.
+    fn of_its_curves(mut self) -> Self {
+        let Some(topology) = self.topology.take() else { return self };
+        let (left_out, followed): (Vec<_>, Vec<_>) = self.sources.into_iter().zip(topology.roles).partition(|(_, role)| role.retired);
+        self.left_out = left_out.into_iter().map(|((id, _), _)| id).collect();
+        self.sources = followed.into_iter().map(|(source, _)| source).collect();
+        self
+    }
+
     /// Includes reserved corner roles that may temporarily disappear from the boundary.
     pub fn owns_output(&self, output: &str) -> bool {
         self.outputs.iter().any(|id| id == output) || self.topology.as_ref().is_some_and(|t| t.roles.iter().any(|r| r.output == output))
@@ -894,7 +906,7 @@ impl Sketch {
                 curve_at = None;
                 continue;
             }
-            let offset = self.offsets.get(index).cloned().ok_or_else(|| SketchError::Invalid("missing offset chain".into()))?;
+            let offset = self.offsets.get(index).cloned().ok_or_else(|| SketchError::Invalid("missing offset chain".into()))?.of_its_curves();
             let count = offset.sources.len();
             if !(count..=2 * count).contains(&offset.outputs.len()) || count > 10_000 || !offset.distance.is_finite() {
                 return Err(SketchError::Invalid("damaged offset chain".into()));
