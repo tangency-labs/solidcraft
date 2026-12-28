@@ -549,6 +549,7 @@ pub(super) fn inner(b: &mut ProceduralBlendRecord, short: Short) -> Stated<bool>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// `x(t) = 1 + t` over [0, 1] as a law, its values multiplied by `weights` where given.
     fn line(values: [f64; 2], weights: Option<[f64; 2]>) -> NurbsCurveRecord {
@@ -602,14 +603,14 @@ mod tests {
     fn a_curve_carried_round_keeps_its_own_knots_where_they_are() {
         // Far along its parameter, where a rounding is 2^-22: a station that near a corner of the
         // curve's own does not draw it over.
-        let far = 2.0_f64.powi(30);
+        let far = 2.0_f64.det_powi(30);
         let c = square(far, 1.0);
-        let stations = [far - 4.0, far - 3.0, far - 2.0, far - 1.0, far, far + 1.0 - 2.0_f64.powi(-21), far + 1.0];
+        let stations = [far - 4.0, far - 3.0, far - 2.0, far - 1.0, far, far + 1.0 - 2.0_f64.det_powi(-21), far + 1.0];
         let round = carried_round(&c, [far - 4.0, far + 1.0], &stations, "it").unwrap();
         assert_eq!(round.knots[1..=9], [-4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0].map(|i| far + i));
         assert_eq!(round.points, [&c.points[..4], &c.points[..]].concat());
         // One of the copy's own, with a station on each side of it and none on it, is not guessed.
-        let either = [far - 3.0 - 2.0_f64.powi(-21), far - 3.0 + 2.0_f64.powi(-21)];
+        let either = [far - 3.0 - 2.0_f64.det_powi(-21), far - 3.0 + 2.0_f64.det_powi(-21)];
         assert!(carried_round(&c, [far - 4.0, far + 1.0], &either, "it").unwrap_err().contains("too close together"));
         // Nor is it moved by more than a section is solved to: here 2^-21 mm.
         assert!(carried_round(&c, [far - 4.0, far + 1.0], &either[..1], "it").unwrap_err().contains("would move it"));
@@ -651,7 +652,7 @@ mod tests {
 
         // The same of one that reaches 0 within what the parameters may be out by: 2^-36 + t, to
         // -2^-35, is missing 3e-11 of its range, and is refused for its sign on either side.
-        let (least, to) = (2.0_f64.powi(-36), [-(2.0_f64.powi(-35)), 1.0]);
+        let (least, to) = (2.0_f64.det_powi(-36), [-(2.0_f64.det_powi(-35)), 1.0]);
         let radius = line([least, least + 1.0], None);
         let weight = line([1.0, 1.0], Some([least, least + 1.0]));
         for (c, says) in [(&radius, "stay over 0"), (&weight, "its weights over 0")] {

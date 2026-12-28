@@ -2344,7 +2344,7 @@ fn a_bump_in_a_walls_profile_as_narrow_as_rounding_costs_the_wall() {
     let face = &body.record().faces[held(&body)[0]];
     let (Surface::Sweep { definition }, Some(net)) = (&face.surface, &face.nurbs) else { panic!("a wall") };
     // The place of a break is known less well the farther the parameter's origin is.
-    for (origin, gap) in [(0.0, 2.0_f64.powi(-45)), (64.0, 2.0_f64.powi(-40))] {
+    for (origin, gap) in [(0.0, 2.0_f64.det_powi(-45)), (64.0, 2.0_f64.det_powi(-40))] {
         let mut d = (**definition).clone();
         let Curve::Spline { knots, points } = &mut d.profile else { panic!("a plain side") };
         assert_eq!(points.len(), 2, "a straight side");
@@ -2380,7 +2380,7 @@ fn a_peak_in_a_walls_taper_as_narrow_as_rounding_costs_the_wall() {
     let (Surface::Sweep { definition }, Some(net)) = (&face.surface, &face.nurbs) else { panic!("a wall") };
     let peak = |stations: &[f64]| {
         let top = stations[1] + 0.375 * (stations[2] - stations[1]);
-        vec![top - 2.0_f64.powi(-45), top, top + 2.0_f64.powi(-45)]
+        vec![top - 2.0_f64.det_powi(-45), top, top + 2.0_f64.det_powi(-45)]
     };
     let mut d = (**definition).clone();
     let angles = peak(&d.stations);
@@ -2412,7 +2412,7 @@ fn a_net_that_runs_back_along_its_circle_or_line_is_not_taken_for_it() {
         assert!(homogeneous.iter().all(|h| h[3] > 0.0), "{homogeneous:?}");
         Curve::RationalSpline { knots: [[0.0; 5], [1.0; 5]].concat(), homogeneous }
     };
-    let d = 2.0_f64.powi(-12);
+    let d = 2.0_f64.det_powi(-12);
     let (w, s) = ([d, d, 1.0], [0.0, -d, 0.5]);
     let at = |c: [f64; 3], t: f64| c[0] * (1.0 - t) * (1.0 - t) + 2.0 * c[1] * t * (1.0 - t) + c[2] * t * t;
     let back = 10.0 * 2.0 * at(s, 2.0 * d).det_atan2(at(w, 2.0 * d));
