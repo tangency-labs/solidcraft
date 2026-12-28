@@ -160,8 +160,13 @@ pub(crate) fn reveal_joint(app: &mut SolveApp, id: u64) {
     set_open(app, &format!("{}/own-joints", occurrence_key(&path)), true, true);
 }
 
-/// Open the rows of the placements down to the one at `path`, itself included.
+/// Open the rows of the placements down to the one at `path`, itself included, and the groups they are in.
 pub(crate) fn open_placements(app: &mut SolveApp, path: &[u64]) {
+    let mut groups = Vec::new();
+    open_component_group_ancestors(app, path, rows_start_open(app), &mut groups);
+    for (key, start_open) in groups {
+        set_open(app, &key, start_open, true);
+    }
     for depth in 1..=path.len() {
         set_open(app, &occurrence_key(&path[..depth]), true, true);
     }

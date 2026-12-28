@@ -2572,6 +2572,9 @@ pub struct ModelState {
     /// Not in the digest (the definitions before a pattern, which its key covers, decide them).
     /// Saved models share these points between states, keeping copies editable after reopening.
     named_faces: BTreeMap<u64, Vec<Vec3>>,
+    /// Bounds of a wall before its join changes the supports it meets. Reference-driven
+    /// patterns measure from the wall the seed made, in its sketch's frame.
+    rib_bounds: BTreeMap<u64, solidcraft_geom::Aabb3>,
     /// The radius per edge a fillet used when it reduced a radius too large for some of its edges
     /// (by feature id, see `FilletFit::Reduce`).
     fitted: BTreeMap<u64, Vec<f64>>,
@@ -2819,6 +2822,7 @@ impl ModelState {
             sketch_keys,
             blend_edges,
             named_faces,
+            rib_bounds,
             fitted,
             tapered,
             kept_separate,
@@ -2868,6 +2872,7 @@ impl ModelState {
             sketch_keys: sketch_keys.clone(),
             blend_edges: blend_edges.clone(),
             named_faces: named_faces.clone(),
+            rib_bounds: rib_bounds.clone(),
             fitted: fitted.clone(),
             tapered: tapered.clone(),
             kept_separate: kept_separate.clone(),
@@ -9728,6 +9733,7 @@ struct ModelChange {
     member_ends: Option<Vec<crate::frame_corners::MemberEnds>>,
     /// Where the feature found its named faces.
     named_faces: Option<Vec<Vec3>>,
+    rib_bounds: Option<solidcraft_geom::Aabb3>,
     /// Cosmetic threads appended by this feature (`t.feature == feature`), in order.
     added_threads: Arc<[ThreadInfo]>,
     /// Modelled threads this feature made (`t.feature == feature`), in order.
@@ -10214,6 +10220,7 @@ impl ModelState {
             && self.moved == before.moved
             && self.member_ends == before.member_ends
             && self.named_faces == before.named_faces
+            && self.rib_bounds == before.rib_bounds
             && self.modelled_threads == before.modelled_threads
             && self.cut_extents.len() == before.cut_extents.len();
         if !same_rest || self.bodies.len() < before.bodies.len() || self.threads.len() < before.threads.len() {
@@ -10279,6 +10286,7 @@ impl ModelState {
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
             && others_same(&self.member_ends, &before.member_ends, feature)
             && others_same(&self.named_faces, &before.named_faces, feature)
+            && others_same(&self.rib_bounds, &before.rib_bounds, feature)
             && others_same(&self.feature_bodies, &before.feature_bodies, feature)
             && others_same(&self.modelled_threads, &before.modelled_threads, feature);
         if !same_rest {
@@ -10363,6 +10371,7 @@ impl ModelState {
             pattern_body_layout: self.pattern_body_layouts.get(&feature).cloned(),
             member_ends: self.member_ends.get(&feature).cloned(),
             named_faces: self.named_faces.get(&feature).cloned(),
+            rib_bounds: self.rib_bounds.get(&feature).copied(),
             added_threads: Arc::from(added_threads.to_vec()),
             modelled_threads: self.modelled_threads.get(&feature).cloned(),
             clear_of: Arc::from(clear_boxes),
@@ -10553,6 +10562,10 @@ impl ModelState {
         next.named_faces.remove(&feature);
         if let Some(p) = &change.named_faces {
             next.named_faces.insert(feature, p.clone());
+        }
+        next.rib_bounds.remove(&feature);
+        if let Some(bounds) = change.rib_bounds {
+            next.rib_bounds.insert(feature, bounds);
         }
         next
     }
@@ -14584,6 +14597,9 @@ impl Model {
                                             apart = Some((detached, replaced(&state, &next)));
                                             Ok(())
                                         } else {
+                                            // For tests, by the rigor of the run whose bodies these are.
+                                            #[cfg(test)]
+                                            overlap::refused_for_test()?;
                                             // At the design's rigor, as a detached check runs: with "Certify
                                             // geometry" off, a certified retry may keep faces that fast features
                                             // before it built, whose stated bounds nothing proved. Checked
@@ -16879,7 +16895,7 @@ fn absorb_sheet_cuts(
             }
             _ => true,
         };
-        let (mut sk, built) = match absorbed {
+        let (mut sk, built, note) = match absorbed {
             crate::sheet_surface_cuts::Absorbed::Read(read) if same => *read,
             crate::sheet_surface_cuts::Absorbed::OnSavedBody => {
                 if let Some(sk) = after.surface_sheets.get_mut(i) {
@@ -16906,6 +16922,9 @@ fn absorb_sheet_cuts(
                 continue;
             }
         };
+        if let Some(note) = note {
+            append_warning(warning, note);
+        }
         // Read back, the sheet and its holes are the body's again.
         sk.scaled = None;
         // The sheet remembers where the cut's letters went.
@@ -20915,10 +20934,11 @@ fn named_body(st: &ModelState, name: &str, p: Vec3, names: &[&str]) -> Option<us
     let token = bare.find(':').map(|k| &bare[..=k]);
     let mut hits: Vec<(usize, bool)> = Vec::new();
     for (i, b) in st.bodies.iter().enumerate() {
-        // A face merged into another keeps its name as an alias (#37119).
+        // A face merged into another keeps its name as an alias (#37119). A face may also
+        // answer to a synonym, including its old body-number name past the depth limit.
         let held = |t: &str| {
             let names = crate::naming::names(b);
-            names.faces.iter().chain(names.info.iter().flat_map(|i| &i.aliases)).any(|n| n.contains(t))
+            names.faces.iter().chain(names.info.iter().flat_map(|i| i.aliases.iter().chain(&i.synonyms))).any(|n| n.contains(t))
         };
         if b.body.is_mesh() || token.is_some_and(|t| !held(t)) {
             continue;
@@ -25776,15 +25796,54 @@ fn join_apart_tools(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     Ok(out)
 }
 
-/// Whether an extrude's tools are being built again with the hairline slivers beside its
-/// profiles ([`with_slivers`]), and whether it found any.
+/// What becomes of the hairline slivers beside an extrude's picked profiles while its tools are
+/// built.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slivers {
+    /// Those picked are built, the others are not.
+    AsPicked,
+    /// The ones along the picked profiles are taken along ([`with_slivers`]).
+    TakenAlong,
+    /// The picked ones beside the others are left out ([`LeftOutSlivers`]).
+    LeftOut,
+}
+
+/// How an extrude's tools treat hairline slivers now, and whether that changed its profiles.
 struct SliverRetry {
-    wanted: std::cell::Cell<bool>,
+    wanted: std::cell::Cell<Slivers>,
     taken: std::cell::Cell<bool>,
 }
 
 thread_local! {
-    static SLIVERS: SliverRetry = const { SliverRetry { wanted: std::cell::Cell::new(false), taken: std::cell::Cell::new(false) } };
+    static SLIVERS: SliverRetry = const { SliverRetry { wanted: std::cell::Cell::new(Slivers::AsPicked), taken: std::cell::Cell::new(false) } };
+}
+
+/// While it lives, this thread builds an extrude without the hairline slivers it picked beside
+/// its other profiles ([`solidcraft_sketch::without_slivers_beside`], #40959).
+struct LeftOutSlivers;
+
+impl LeftOutSlivers {
+    fn scope() -> LeftOutSlivers {
+        SLIVERS.with(|s| {
+            s.wanted.set(Slivers::LeftOut);
+            s.taken.set(false);
+        });
+        LeftOutSlivers
+    }
+
+    /// Whether the extrude had such slivers.
+    fn any(&self) -> bool {
+        SLIVERS.with(|s| s.taken.get())
+    }
+}
+
+impl Drop for LeftOutSlivers {
+    fn drop(&mut self) {
+        SLIVERS.with(|s| {
+            s.wanted.set(Slivers::AsPicked);
+            s.taken.set(false);
+        });
+    }
 }
 
 /// An extrude that failed in the kernel, built again with the hairline slivers lying along its
@@ -25808,18 +25867,19 @@ fn with_slivers(
 ) -> Option<Result<Vec<Traced>>> {
     if !matches!(&f.kind, FeatureKind::Extrude { thin: None, .. })
         || !matches!(failure, DocError::Kernel(_))
+        || SLIVERS.with(|s| s.wanted.get()) == Slivers::LeftOut
         || kernel::watch::cancelled()
         || crate::progress::cancelled()
     {
         return None;
     }
     SLIVERS.with(|s| {
-        s.wanted.set(true);
+        s.wanted.set(Slivers::TakenAlong);
         s.taken.set(false);
     });
     let tools = feature_tools_with_constructor(doc, vals, f, st, constructor, ModelBody::traced, to_body, warning, true);
     let taken = SLIVERS.with(|s| {
-        s.wanted.set(false);
+        s.wanted.set(Slivers::AsPicked);
         s.taken.replace(false)
     });
     taken.then_some(tools)
@@ -25900,7 +25960,7 @@ fn feature_tools_with_constructor(
                     closed_walls = closed;
                     regions
                 }
-                None if SLIVERS.with(|s| s.wanted.get()) => {
+                None if SLIVERS.with(|s| s.wanted.get()) == Slivers::TakenAlong => {
                     let picked = select_profiles(&ss, profiles)?;
                     let all: Vec<Region2> = ss.profiles.iter().map(|p| p.region.clone()).collect();
                     let with = solidcraft_sketch::with_slivers_between(&all, &picked);
@@ -25910,6 +25970,16 @@ fn feature_tools_with_constructor(
                     }
                     SLIVERS.with(|s| s.taken.set(true));
                     solidcraft_sketch::merge_regions(&with)
+                }
+                None if SLIVERS.with(|s| s.wanted.get()) == Slivers::LeftOut => {
+                    let picked = select_profiles(&ss, profiles)?;
+                    let without = solidcraft_sketch::without_slivers_beside(&picked);
+                    if without.len() == picked.len() {
+                        // Nothing to leave out: the first failure stands.
+                        return Err(DocError::Invalid("no hairline sliver among the profiles".into()));
+                    }
+                    SLIVERS.with(|s| s.taken.set(true));
+                    solidcraft_sketch::merge_regions(&without)
                 }
                 None => solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?),
             };
@@ -30625,6 +30695,12 @@ pub fn pattern_marker_info_within(
                     markers.push(copy.slot.marker(FeatureId(src.id), index, key.clone(), positions));
                 }
             }
+        } else if let FeatureKind::Rib { new_body: false, curves, web, .. } = &src.kind {
+            // Walls have no individual marker identity. As in source_keys, count them
+            // without resolving a reference that the join may have consumed.
+            let count = copies.len().saturating_mul(if *web { curves.len() } else { 1 });
+            unavailable_members = unavailable_members.saturating_add(count);
+            budget(markers.len().checked_add(unavailable_members))?;
         } else {
             let body_undo_from = copies.first().and_then(|c| c.body_undo_from);
             let seed = pattern_tool_positions(doc, &vals, st, component, src, body_undo_from, copier)?;
@@ -30718,8 +30794,12 @@ fn pattern_seed_center(
                 bounds = bounds.union(&seed);
                 continue;
             } else if matches!(src.kind, FeatureKind::Rib { .. }) {
-                for tool in more::rib_source_tools(vals, st, src)? {
-                    seed = seed.union(&tool.body.exact_bounds()?);
+                if let Some(bounds) = st.rib_bounds.get(&src.id) {
+                    seed = *bounds;
+                } else {
+                    for tool in more::rib_source_tools(doc, vals, st, src)? {
+                        seed = seed.union(&tool.body.exact_bounds()?);
+                    }
                 }
             } else {
                 let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
@@ -34329,6 +34409,8 @@ mod pattern_faces;
 mod pattern_markers;
 #[path = "eval_pattern_members.rs"]
 mod pattern_members;
+#[path = "eval_pattern_overlap.rs"]
+mod pattern_overlap;
 pub use pattern_members::{pattern_member_catalogue, pattern_member_catalogue_at};
 
 fn pattern_source_at_faces(
@@ -34405,7 +34487,7 @@ fn pattern_tool_positions(
             })
             .collect(),
         FeatureKind::Rib { .. } => {
-            let tools = more::rib_source_tools(vals, st, src)?;
+            let tools = more::rib_source_tools(doc, vals, st, src)?;
             let keys = pattern_members::tool_keys(st, src, &tools);
             tools.iter().zip(keys).map(|(tool, key)| Ok((key, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
         }
@@ -34818,6 +34900,8 @@ struct ReplayBuilt {
     probe_boxes: Vec<Option<solidcraft_geom::Aabb3>>,
     /// Rays along a sketch normal used by [`sketch_hole_dir`]: must stay clear of pending cuts.
     probe_rays: Vec<(Vec3, Vec3)>,
+    /// The frame the copies are made in, when it is not the pattern's own.
+    frame: Option<Mat>,
 }
 
 /// The fewest copies worth blending together: one is blended on its own first, to learn how many
@@ -36054,11 +36138,21 @@ fn replay_planned(
                 }
             }
             cut_slots = slot_stride.unwrap_or(1);
-        } else if let FeatureKind::Rib { new_body, .. } = &src.kind {
+        } else if let FeatureKind::Rib { new_body, growth, .. } = &src.kind {
             // A rib is built again at each copy of its sketch, against the bodies there (#4593):
             // its walls run until they meet the body, which may not lie the same way there. It
             // meets every body where its sketch's frame shows it (#17655).
             let shown = targets_as_shown(st, src, &["*".to_string()])?;
+            // The join can consume the edge defining the seed's direction. Resolve
+            // that vector once before the join, but stop each copy on today's bodies.
+            let direction = if let Some(growth @ crate::RibGrowth::Reference { .. }) = growth {
+                let before = inputs.before(sources, src)?;
+                let _frames = ToolFrames::install(doc, src, before);
+                let original = targets_as_shown(before, src, &["*".to_string()])?;
+                Some(more::rib_direction(doc, vals, &original, src.component, growth)?)
+            } else {
+                None
+            };
             // A separate rib or web makes one fitted tool, even for crossing walls.
             // Reserve its slot even when all placements of this source are skipped.
             if *new_body {
@@ -36066,7 +36160,7 @@ fn replay_planned(
             }
             // The sides its walls took are the rib's own, as it was built.
             let own = if more::rib_copies_keep_sides(src) {
-                more::rib_sides(vals, &*targets_as_shown(inputs.before(sources, src)?, src, &["*".to_string()])?, src)?
+                more::rib_sides(doc, vals, &*targets_as_shown(inputs.before(sources, src)?, src, &["*".to_string()])?, src)?
             } else {
                 Vec::new()
             };
@@ -36082,7 +36176,7 @@ fn replay_planned(
                 let m = transform(placement)?;
                 // A separate rib's or web's copy with nothing left to make is left out; its
                 // slot stays its own, so the other copies keep their names.
-                let walls = match more::rib_walls(vals, &shown, src, Some(&m), &own)? {
+                let walls = match more::rib_walls(doc, vals, &shown, src, Some(&m), &own, direction)? {
                     Ok(walls) => walls,
                     Err(why) => {
                         buried.push((placement.slot.number, copies.len()));
@@ -36181,6 +36275,7 @@ fn replay_planned(
             buried,
             probe_boxes,
             probe_rays,
+            frame,
         })
     }
 
@@ -36465,6 +36560,8 @@ fn replay_planned(
     };
 
     let mut pending: Option<ReplayCutBatch<'_>> = None;
+    // The instances of a Pattern on Path whose cuts overlap (#31019).
+    let mut overlapping = pattern_overlap::Overlaps::default();
     // The copies joins of `plan` have joined so far, each with its box (`None`: not known).
     let mut joined: Vec<JoinedCopy> = Vec::new();
     // A pattern that joins its copies joins a new body's copies to it only after the replay
@@ -37006,7 +37103,8 @@ fn replay_planned(
                 None => (None, Some(first_copies().ok_or_else(missing)?), true),
             };
             let at = kept_in(doc, st, own, src);
-            let mut sewn: Vec<String> = Vec::new();
+            // The bodies sewn, each with the distance its edges were last paired at.
+            let mut sewn: Vec<(String, f64)> = Vec::new();
             for (k, placement) in mats.iter().enumerate() {
                 if !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
                     continue;
@@ -37035,6 +37133,7 @@ fn replay_planned(
                         (false, true) => kernel::stitch_sheets(bodies, tol),
                         (false, false) => kernel::stitch(bodies, tol),
                     })?;
+                let distance = kernel::stitch_distance(&refs, tol);
                 let onto = mb.traced();
                 let operands: Vec<&Traced> = std::iter::once(&onto).chain(&copies).collect();
                 let mut sewn_copy = Traced::step(made, &operands);
@@ -37048,15 +37147,19 @@ fn replay_planned(
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = out;
                 }
-                if !sewn.contains(&name) {
-                    sewn.push(name);
+                match sewn.iter_mut().find(|(n, _)| *n == name) {
+                    Some((_, last)) => *last = distance,
+                    None => sewn.push((name, distance)),
                 }
             }
             if !*allow_open {
-                for name in &sewn {
+                for (name, distance) in &sewn {
                     let open = st.body(name).map(|b| b.body.open_edge_count()).transpose()?.unwrap_or(0);
                     if open > 0 {
                         append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
+                        if let Some(b) = st.body(name) {
+                            surface::note_shared_edges(&b.body, *distance, warning)?;
+                        }
                     }
                 }
             }
@@ -37329,6 +37432,25 @@ fn replay_planned(
             can_batch && pending.is_some(),
             sources,
         )?;
+        // Copies of a Pattern on Path that overlap where it bends (#31019). Not for a source a Move
+        // carried since: the material it was cut from is no longer where it was.
+        if op == Operation::Cut
+            && let FeatureKind::Pattern { pattern: pattern @ PatternKind::Path { .. }, .. } = &f.kind
+            && features.iter().any(|id| id.0 == src.id)
+            && mats.iter().all(|p| p.slot.transform == Some(p.transform))
+            && let Some(crowd) = pattern_overlap::Crowd::find(pattern, vals, &built, mats)
+            && let Ok(before) = inputs.before(sources, src)
+        {
+            let _frames = ToolFrames::install(doc, src, st);
+            if let (Ok(before), Ok(now)) = (targets_as_shown(before, &scoped, &targets), targets_as_shown(st, &scoped, &targets)) {
+                // Nor is that of one body among them that a Move carried alone.
+                let since = doc.feature_index(src.id);
+                let carried = |b: &ModelBody| st.moved.iter().any(|(id, r)| doc.feature_index(*id) > since && r.bodies.contains(&b.name));
+                let before: Vec<&ModelBody> = miss_scope(&before, &scoped, &targets).filter(|b| !carried(b)).collect();
+                let now: Vec<&ModelBody> = miss_scope(&now, &scoped, &targets).collect();
+                crowd.overlapping(&before, &now, &mut overlapping);
+            }
+        }
         if !built.buried.is_empty() {
             any_buried = true;
             let numbers: Vec<usize> = built.buried.iter().map(|&(number, _)| number).collect();
@@ -37558,6 +37680,9 @@ fn replay_planned(
     record(&mut previous, &mut produced, st);
     if missed > 0 {
         append_warning(warning, format!("{missed} of {total} cut copies remove no material"));
+    }
+    if let Some(note) = overlapping.note() {
+        append_warning(warning, note);
     }
     Ok(())
 }
@@ -37858,6 +37983,7 @@ pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_surface.rs"]
 mod surface;
 pub use surface::boundary_notice;
+pub use surface::extend_picks_now;
 pub use surface::refined_symmetric_uses_half_walls;
 pub use surface::{patch_names_kept, surface_edge_names};
 #[path = "eval_tab_slot.rs"]
@@ -40163,6 +40289,10 @@ pub const KEEP_EDGES_ROLLED_PAST: &str = "Couldn't keep the edge here, so the ro
 /// [`KEEP_EDGES_ROLLED_PAST`], for a chamfer (#36390).
 pub const KEEP_EDGES_CHAMFER_CUT_PAST: &str = "Couldn't keep the edge here, so the chamfer cuts past it.";
 
+/// The note of an extrude built without the hairline slivers among its profiles, as the kernel
+/// refused it with them (#40959).
+pub const SLIVERS_LEFT_OUT: &str = "Profiles thinner than 0.005 mm beside the others were left out, because the extrude failed with them.";
+
 /// What a Fillet or Chamfer that left `body` in more pieces says (#36291).
 fn came_apart_note(body: &str, pieces: usize) -> String {
     format!("{body} is now {pieces} separate pieces: this feature cut away what joined them.")
@@ -40439,23 +40569,38 @@ fn eval_feature(
     // costs a reference count and a name per body, not a copy of the geometry (#30466: 50
     // fillets beside 400 bodies time the same with and without it, within the run's noise).
     let before_keeping = keeping_edges.then(|| (st.clone(), warning.clone()));
+    let before_slivers = matches!(&f.kind, FeatureKind::Extrude { thin: None, .. }).then(|| (st.clone(), warning.clone()));
     let forced = keeping_edges && keep_edges_forced_to_fail();
     let mut result = if forced {
         Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
     } else {
-        eval_feature_kind(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)
+        eval_feature_kind(
+            doc,
+            vals,
+            f,
+            st,
+            warning,
+            import_report,
+            repair,
+            heal,
+            prepared_meshes,
+            prepared_import,
+            previous_import,
+            history,
+            sources,
+            overflow_scope.as_ref(),
+        )
     };
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
     // blends kept edges (a round of several edges rolls past whatever is asked), the blends
     // rolling past are the ones that just failed, step for step, and fail the same way.
-    // A Chamfer is always built again: the kernel counts what this thread kept, and a chamfer over
-    // several bodies blends them on others.
+    // A Chamfer is always built again, also where it is refused before its blend starts.
     let kept =
         forced || matches!(f.kind, FeatureKind::Chamfer { .. }) || overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::kept_edges);
     // (a cancelled evaluation stops the retry at the kernel's next check, as it stopped the first)
     if let (Err(_), Some((st0, warning0))) = (&result, before_keeping) {
         let mut again = |f: &Feature, overflow: kernel::FilletOverflow| {
-            let _scope = kernel::fillet_overflow_scope(overflow);
+            let scope = kernel::fillet_overflow_scope(overflow);
             let (mut again_st, mut again_warning) = (st0.clone(), warning0.clone());
             JOINED_TARGETS.with(|n| n.borrow_mut().clear());
             let made = eval_feature_kind(
@@ -40472,6 +40617,7 @@ fn eval_feature(
                 previous_import,
                 history,
                 sources,
+                Some(&scope),
             );
             made.ok().map(|()| (again_st, again_warning))
         };
@@ -40498,6 +40644,52 @@ fn eval_feature(
                 *st = ridden_st;
                 *warning = ridden_warning;
                 result = Ok(());
+            }
+        }
+    } else if keeping_edges && overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::rolled_past) {
+        // Built, but wider than its faces reach: no round ends on their far edges, and it moved
+        // one (#41793).
+        append_warning(warning, KEEP_EDGES_ROLLED_PAST.to_string());
+    }
+    // An extrude refused by the kernel, once more without the hairline slivers picked beside its
+    // other profiles: an outline drawn twice leaves them all round (#40959). Only after a failure,
+    // so a design that builds keeps its result; without such slivers the first failure stands.
+    if let (Err(failure @ DocError::Kernel(_)), Some((st0, warning0))) = (&result, before_slivers)
+        && !matches!(failure, DocError::Kernel(kernel::KernelError::Stopped(_)))
+        && !kernel::watch::cancelled()
+        && !crate::progress::cancelled()
+    {
+        let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
+        let slivers = LeftOutSlivers::scope();
+        let (mut again_st, mut again_warning) = (st0, warning0);
+        let made = eval_feature_kind(
+            doc,
+            vals,
+            f,
+            &mut again_st,
+            &mut again_warning,
+            import_report,
+            repair,
+            heal,
+            prepared_meshes,
+            prepared_import,
+            previous_import,
+            history,
+            sources,
+            overflow_scope.as_ref(),
+        );
+        if made.is_ok() && slivers.any() {
+            *st = again_st;
+            *warning = again_warning;
+            append_warning(warning, SLIVERS_LEFT_OUT.to_string());
+            result = Ok(());
+        } else {
+            JOINED_TARGETS.with(|n| *n.borrow_mut() = notes);
+            // Work stopped here is no answer: the stop is passed on, not the first failure.
+            if let Err(e) = made
+                && (matches!(&e, DocError::Kernel(kernel::KernelError::Stopped(_))) || kernel::watch::cancelled() || crate::progress::cancelled())
+            {
+                result = Err(e);
             }
         }
     }
@@ -40608,6 +40800,7 @@ fn revolve_retry_succeeds(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fe
                 None,
                 None,
                 &ReplayHistory { doc, results: &[], empty: st },
+                None,
                 None,
             )
         });
@@ -40904,6 +41097,7 @@ fn eval_feature_kind(
     previous_import: Option<(&ImportLayout, &FeatureResult)>,
     history: &ReplayHistory<'_>,
     sources: Option<&SourceStates>,
+    overflow_scope: Option<&kernel::FilletOverflowScope>,
 ) -> Result<()> {
     let resolved_feature: std::borrow::Cow<'_, Feature> = if !f.participant_features.is_empty()
         && !matches!(
@@ -41476,16 +41670,16 @@ fn eval_feature_kind(
                             // The opened faces pushed out of the way in the cavity give a clean cut, and what every design
                             // saved so far has. The push can also cut a wall beside or across from the opening, or leave
                             // an opening closed that moved along with a wall it joins smoothly: kept if it did neither.
-                            let push = match numbered {
+                            let far_side = match numbered {
                                 Some(w) => w.pushed(&open.iter().map(|q| (crate::appearance::face_index_at(&mb, *q), *q)).collect::<Vec<_>>()),
                                 None => open.clone(),
                             };
                             let pushed = || -> Result<_> {
-                                if push.is_empty() {
+                                if far_side.is_empty() {
                                     return Ok(None);
                                 }
                                 let far = 2.0 * t + 1.0;
-                                let clear = Traced::step(kernel::offset_faces(&cavity.body, &push, far)?, &[&cavity]);
+                                let clear = Traced::step(kernel::offset_faces(&cavity.body, &far_side, far)?, &[&cavity]);
                                 let Some(cut) = kernel::boolean(&outer.body, &clear.body, BoolOp::Cut)? else { return Ok(None) };
                                 let good = if stay.is_ok() {
                                     crate::shell_outward::push_cut_no_wall(&mb.body, &open_whole, &outer.body, &cavity.body, &cut)?
@@ -41494,7 +41688,17 @@ fn eval_feature_kind(
                                 };
                                 Ok(good.then_some((cut, clear)))
                             };
-                            let made = match (pushed(), &stay) {
+                            let mut push = pushed();
+                            // A push the fast work refuses is tried with the proofs before the cavity is cut as it is:
+                            // the opened faces of the two bodies lie on each other there, which takes minutes where
+                            // they are curved (the long side of a sweep).
+                            if stay.is_ok()
+                                && kernel::rigor::certified_retry_follows()
+                                && matches!(&push, Err(e) if !rebuild_stopped(e) && !proofs_cannot_change(&f.kind, e))
+                            {
+                                push = kernel::with_rigor(kernel::rigor::Rigor::Certified, pushed);
+                            }
+                            let made = match (push, &stay) {
                                 (Err(e), _) if rebuild_stopped(&e) => return Err(e),
                                 // (the pick is on no face of the cavity: proofs change nothing about that, so the refusal is
                                 // of the kind that isn't tried again with them, `proofs_cannot_change`)
@@ -41510,6 +41714,8 @@ fn eval_feature_kind(
                                 }
                                 None => {
                                     stay?;
+                                    #[cfg(test)]
+                                    cost_tests::count(|c| c.level_shell_cuts += 1);
                                     kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
                                         .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?
                                 }
@@ -42937,10 +43143,14 @@ fn eval_feature_kind(
                 Ok(BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes, rounds })
             };
             let group_results: Vec<Result<BlendGroupOut>> = if active_groups.len() > 1 {
-                kernel::map_on_threads(&active_groups, 16, run_group)
-                    .into_iter()
-                    .map(|r| r.unwrap_or_else(|| Err(DocError::Invalid("blend worker failed".into()))))
-                    .collect()
+                // The overflow asked holds on each worker too, and what its rounds did is told here.
+                kernel::map_on_threads(&active_groups, 16, |group| match overflow_scope {
+                    Some(scope) => scope.on_worker(|| run_group(group)),
+                    None => run_group(group),
+                })
+                .into_iter()
+                .map(|r| r.unwrap_or_else(|| Err(DocError::Invalid("blend worker failed".into()))))
+                .collect()
             } else {
                 active_groups.iter().map(run_group).collect()
             };
@@ -43762,7 +43972,8 @@ fn eval_feature_kind(
                 Ok::<_, DocError>(match (records, body_index) {
                     (Some(r), None) => (kernel::records_import_shared(r)?, kernel::records_digest(r)?.sha256.clone()),
                     (None, index) => {
-                        (kernel::step_import_selection_shared_mode(step, *index, f.closed_surface_models)?, crate::config::payload_digest(step))
+                        let imp = kernel::step_import_of_design(step, None, *index, f.closed_surface_models, components)?;
+                        (imp, crate::config::payload_digest(step))
                     }
                     (Some(_), Some(_)) => {
                         return Err(DocError::Invalid("a body_index selects from STEP text, which this import does not hold".into()));
@@ -43812,7 +44023,10 @@ fn eval_feature_kind(
                 });
                 let body = was.map_or(body, |was| &was.body);
                 let imported = kernel::rigor::with_fast_blend_faces(body.clone().with_import_certificate(&digest, f.id)?);
-                let b = crate::lineage::linked_tool_from(imported, f.id, carried, source);
+                let b = match b.face_numbers.as_ref().filter(|_| was.is_none()) {
+                    Some(numbers) => crate::lineage::imported_tool(imported, f.id, carried, source, numbers),
+                    None => crate::lineage::linked_tool_from(imported, f.id, carried, source),
+                };
                 for record in f.link_threads.get(k).into_iter().flatten() {
                     if !record.axis_point.is_finite()
                         || !record.start.is_finite()
@@ -48902,6 +49116,26 @@ mod blend_reference_hardening_tests {
         assert_eq!(named_body(&st, &edge_name, Vec3::new(10.0, 5.0, 10.0), &[]), None);
         // Pick lies directly on Body2's matching edge: resolves uniquely to Body2.
         assert_eq!(named_body(&st, &edge_name, on_b2, &[]), Some(1));
+    }
+
+    #[test]
+    fn named_body_keeps_numbered_synonyms_on_the_unique_copy_at_the_pick() {
+        let mut source = ModelBody::new("Source".into(), kernel::box_solid(Vec3::new(100., 0., 0.), Vec3::new(110., 10., 10.)).unwrap(), 1);
+        let on_source = Vec3::new(110., 5., 10.);
+        let saved = crate::naming::edge_names_at(&source, &[on_source]).pop().unwrap();
+        // As on a late body, current history names answer to the old numbers as synonyms.
+        let numbers = crate::naming::face_names(&source);
+        let faces = (0..numbers.len()).map(|i| format!("F1:face:{i}")).collect();
+        let info = numbers.iter().map(|n| crate::history_names::FaceInfo { synonyms: vec![n.clone()], ..Default::default() }).collect();
+        source.names = crate::naming::NameCell::saved(Arc::new(crate::history_names::Names::new(faces, info)), Some(403));
+        let mut copy = ModelBody::new("Copy".into(), kernel::box_solid(Vec3::new(20., 0., 0.), Vec3::new(30., 10., 10.)).unwrap(), 2);
+        copy.names = crate::naming::NameCell::same(&source);
+        let mut state = ModelState::default();
+        state.bodies.extend([source, copy]);
+        assert_eq!(named_body(&state, &saved, on_source, &[]), Some(0));
+        assert_eq!(named_body(&state, &saved, Vec3::new(30., 5., 10.), &[]), Some(1));
+        // Neither copy holds the saved point. A closer copy is still no reason to take it.
+        assert_eq!(named_body(&state, &saved, Vec3::new(10., 5., 10.), &[]), None);
     }
 
     /// #4341: `resolve_edges` must refuse a disappeared edge instead of jumping to an unrelated
