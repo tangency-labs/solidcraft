@@ -358,7 +358,9 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     // never fits the view. It adds no undo step either, so the history stays short and the check
     // below placed the world, the last step's shown moves included, before every step: about 50
     // ms a step on a large assembly, most of the time a script playing a study live took.
-    let shows_only = fit_id == "motion.play" && params.get("preview").and_then(Value::as_bool) == Some(true);
+    // Nor does a reading.
+    let shows_only = (fit_id == "motion.play" && params.get("preview").and_then(Value::as_bool) == Some(true))
+        || solidcraft_engine::control_pending::command_reads_only(fit_id);
     // Placement failure does not establish an empty model. Keep its camera and
     // let the existing placement diagnostic explain the unavailable world.
     let was_empty = fit_command && !shows_only && history_may_fit && app.session.world_state().is_ok_and(|world| world.bodies.is_empty());
@@ -579,7 +581,10 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     let clock = timing::Clock::start();
     // The time of the readings answered ahead on a copy, before the run here (in `total_ms`).
     let mut ahead_ms = 0.0;
-    let checkpoint = if rollback { app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    // A held one: it takes no place of the checkpoints kept for a person, an agent or a tool, and none
+    // that its steps take pushes it out.
+    let own = json!({"internal": true, "held": true});
+    let checkpoint = if rollback { app.run("edit.checkpoint", own).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
     let mut failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
     let mut results = Vec::with_capacity(steps.len());
     // Whether the step before left the design for the next edit to evaluate.
@@ -3154,7 +3159,10 @@ fn execute_background(
 
     let fit_command = !matches!(id, "view.fit" | "view.home" | "view.navigate" | "select.mode");
     let history_may_fit = session.undo.len() <= 2 || matches!(id, "edit.undo" | "edit.restore_checkpoint" | "sketch.finish");
-    let was_empty = fit_command && history_may_fit && session.world_state().is_ok_and(|world| world.bodies.is_empty());
+    // A reading adds no body, so it never fits the view. A design just opened behind another tab
+    // has a short history and was never placed: its first list placed every part of it here.
+    let adds_bodies = !solidcraft_engine::control_pending::command_reads_only(id);
+    let was_empty = fit_command && adds_bodies && history_may_fit && session.world_state().is_ok_and(|world| world.bodies.is_empty());
 
     let saved_from = if matches!(id, "file.save" | "file.save_as") { session.path.clone() } else { None };
     let t0 = crate::now_ms();
@@ -3305,7 +3313,9 @@ pub(crate) fn batch_on(
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
     let mut ahead_ms = 0.0;
-    let checkpoint = if rollback { session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    // Held, as the window's (`batch_steps`).
+    let own = json!({"internal": true, "held": true});
+    let checkpoint = if rollback { session.execute("edit.checkpoint", &own).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
     let coalesce = q.coalesce_parameters;
@@ -3407,6 +3417,36 @@ fn script_background(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Runs command `id` on `session` as the design of a background tab.
+    pub(crate) fn run_behind(session: &mut solidcraft_engine::Session, id: &str, params: Value) -> Result<Value, String> {
+        let mut h = crate::scenario::Harness::new();
+        let mut bg = super::BackgroundContext {
+            preferences: &mut h.app.preferences,
+            library_places: &mut h.app.library_places,
+            policy: &h.app.policy,
+            keymap: &h.app.keymap,
+            viewport_dark: false,
+            show_grid: true,
+            view_fov: 45.0,
+            has_gpu: false,
+            help_gpu: None,
+            custom_titlebar: false,
+            persist_design_present: false,
+            open_documents: Vec::new(),
+            shown_document_id: h.app.session.document_id.clone(),
+            start_page: false,
+            open_paths: Vec::new(),
+            inspection_versions: &mut h.app.plugins.inspection_versions,
+            saved_events: Vec::new(),
+            saved_recent_paths: Vec::new(),
+            revoked_plugins: Vec::new(),
+            starred_look: false,
+            read_answers: None,
+        };
+        let (mut cam, mut big, mut sketch_views) = (h.app.cam, false, crate::SketchLastViews::default());
+        super::execute_background(session, &mut cam, &mut big, &mut sketch_views, &mut bg, id, params)
+    }
+
     /// The drag scope is the window's choice: asked of a design in a background tab, it is
     /// refused rather than answered without reaching the window.
     #[test]
@@ -3982,6 +4022,43 @@ pub(crate) mod tests {
         assert_ne!(h.app.session.document_id, original);
         assert!(!h.app.session.is_dirty());
         assert!(h.app.docs.closing.is_none());
+    }
+
+    /// A batch that puts another design in the tab and then fails leaves the design as it was, with
+    /// its own file: the next save goes there, not over the other design's file (#42257).
+    #[test]
+    fn a_batch_taken_back_leaves_the_design_its_file() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-batch-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (own, other, recovery) = (dir.join("a.sc"), dir.join("c.sc"), dir.join("recovery"));
+        let boxed = json!({"length": 5, "width": 5, "height": 5, "operation": "new"});
+        let mut lost = solidcraft_engine_app::session();
+        lost.execute("solid.box", &boxed).unwrap();
+        lost.execute("file.save_as", &json!({"path": other})).unwrap();
+        lost.execute("solid.box", &boxed).unwrap();
+        let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+        assert!(saver.save(&lost).unwrap());
+        drop(saver);
+        let entry = solidcraft_engine::recovery::orphans(&recovery).pop().unwrap().id;
+        let held = std::fs::read(&other).unwrap();
+
+        for step in [json!({"command": "file.new", "params": {}}), json!({"command": "doc.recover", "params": {"dir": recovery, "id": entry}})] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("solid.box", boxed.clone()).unwrap();
+            h.app.run("file.save_as", json!({"path": own})).unwrap();
+            h.app.run("solid.box", boxed.clone()).unwrap();
+            let failing = json!({"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}});
+            let reply = h.call("engine.batch", json!({"commands": [step, failing]}));
+            assert_eq!((&reply["result"]["rolled_back"], &reply["result"]["completed"]), (&json!(true), &json!(1)), "{reply}");
+            assert_eq!((h.app.session.path.as_deref(), h.app.session.is_dirty()), (own.to_str(), true), "{step}");
+            h.app.run("file.save", json!({})).unwrap();
+            assert_eq!(std::fs::read(&other).unwrap(), held, "{step}: the other design's file is as it was");
+            let mut read = solidcraft_engine_app::session();
+            read.execute("doc.open", &json!({"path": own})).unwrap();
+            assert_eq!(read.doc.features.len(), 2, "{step}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// #35440: `document.export` and `document.saved` act on a design in a background tab when
@@ -6539,6 +6616,50 @@ pub(crate) mod tests {
             assert_eq!(without_timings(&after["timeline"]), without_timings(&before["timeline"]));
             assert!(volume(&mut h).is_some_and(|vol| (vol - 2000.0).abs() < 1e-6), "rolled back volume: {:?}", volume(&mut h));
             assert!(!h.app.session.defers_edit_refresh());
+        }
+    }
+
+    /// #40374: the checkpoint a batch goes back to takes none of the 16 places: the 16 taken before a
+    /// batch are all there after it, and a batch that takes 16 of its own still goes back to its
+    /// start. The same in the window and on a background tab's session, and the batch's own is gone
+    /// once it ends.
+    #[test]
+    fn a_batch_s_own_checkpoint_takes_no_place_of_the_kept_ones() {
+        let run = |h: &mut crate::scenario::Harness, params: serde_json::Value, shown: bool| {
+            if shown {
+                return batch(h, params)["result"].clone();
+            }
+            let q = super::params::parse(&params).expect("batch params");
+            super::batch_on(&mut h.app.session, &q, None, |session, id, params| session.execute(id, &params).map_err(|e| e.to_string()))
+        };
+        let boxed =
+            |x: i32| json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new"}});
+        for shown in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            let kept: Vec<u64> =
+                (0..16).map(|_| h.app.run("edit.checkpoint", json!({})).expect("a checkpoint")["checkpoint"].as_u64().unwrap()).collect();
+            let v = run(&mut h, json!({"commands": [boxed(0), boxed(20)]}), shown);
+            assert_eq!(v["completed"], 2, "shown {shown}: {v}");
+            // The batch's own had the id after the last of them.
+            let own = kept.last().unwrap() + 1;
+            assert!(h.app.run("edit.restore_checkpoint", json!({"checkpoint": own, "keep": true})).is_err(), "shown {shown}: its own is gone");
+            for id in &kept {
+                let r = h.app.run("edit.restore_checkpoint", json!({"checkpoint": id, "keep": true}));
+                assert!(r.is_ok(), "shown {shown}: checkpoint {id}: {r:?}");
+            }
+            assert!(h.app.session.doc.features.is_empty());
+
+            // 16 checkpoint steps, ordinary or internal.
+            for params in [json!({}), json!({"internal": true})] {
+                let before = h.app.session.doc.clone();
+                let mut commands = vec![boxed(0)];
+                commands.extend((0..16).map(|_| json!({"command": "edit.checkpoint", "params": params})));
+                commands.push(json!({"command": "solid.box", "params": {"length": 0, "width": 10, "height": 10}}));
+                let v = run(&mut h, json!({"commands": commands}), shown);
+                assert_eq!(v["failed"]["index"], 17, "shown {shown}, {params}: {v}");
+                assert_eq!(v["rolled_back"], true, "shown {shown}, {params}: {v}");
+                assert!(*before == *h.app.session.doc, "shown {shown}, {params}: the design is as it was before the batch");
+            }
         }
     }
 

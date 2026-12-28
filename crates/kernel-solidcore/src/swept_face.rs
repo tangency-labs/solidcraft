@@ -52,7 +52,7 @@ fn stopped() -> bool {
 }
 
 /// `None` for an error that is no stop: the caller keeps the kernel's own result.
-fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
+pub(crate) fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
     match r {
         Ok(t) => Ok(Some(t)),
         Err(e) if stopped() => Err(e),
@@ -157,6 +157,179 @@ pub(crate) fn instead(op: &str, body: &Body, faces: &[usize], along: f64) -> Res
         Swept::Trimmed(body) => Some(*body),
         Swept::Right | Swept::Untold => None,
     })
+}
+
+/// The body with its flat face moved by `along`, where the kernel refused the move because an edge
+/// beside the face closes to nothing on the way (#41711): the face goes past the parallel face next
+/// to it, and the wall between the two turns round. Where every face beside it runs along the move,
+/// the body is the old one less (or with) the space the face sweeps. Taken only where that space
+/// lies wholly in the body (or wholly out of it), which the volume tells. `None` for any other move.
+///
+/// # Errors
+/// A stop, or the move cuts the body into more pieces than it had.
+pub(crate) fn past_a_neighbour(body: &Body, faces: &[usize], along: f64) -> Result<Option<Body>> {
+    let &[face] = faces else { return Ok(None) };
+    let Some(plane) = body.planar_face(face) else { return Ok(None) };
+    let way = plane.normal();
+    if body.shell_count() > 1 || !walls_run_along(body, face, way) || a_wall_ends_askew(body, face, &plane, along)? {
+        return Ok(None);
+    }
+    let Some(sheet) = unless_stopped(crate::surfaces::face_sheet(body, face))? else { return Ok(None) };
+    let Some(swept) = unless_stopped(crate::offset_backend::thicken(&sheet, along, false))? else { return Ok(None) };
+    let how = if along < 0.0 { BoolOp::Cut } else { BoolOp::Union };
+    let Some(Some(step)) = unless_stopped(crate::boolean(body, &swept, how))? else { return Ok(None) };
+    let Some(made) = crate::delete_face::on_neighbours(body, step, |g| source(body, face, &sheet, &swept, g))? else { return Ok(None) };
+    let volume = |b: &Body| unless_stopped(b.measured_volume());
+    let (Some(before), Some(space), Some(after)) = (volume(body)?, volume(&swept)?, volume(&made)?) else { return Ok(None) };
+    let clean = (after - before - space.copysign(along)).abs() <= SWEPT_SHARE * space + BODY_SHARE * before;
+    if !clean || made.shell_count() > 1 || pieces(&made, face).is_empty() {
+        return Ok(None);
+    }
+    let history = made.history().cloned();
+    Ok(Some(crate::offset_backend::moved_faces(made, history, body, faces)))
+}
+
+/// `body` without the flat walls beside its flat face `face` that the face takes in whole when it
+/// moves by `along`, where the kernel refused the move (#41723): a wall between the face and where it
+/// goes is gone after the move, and what the kernel makes of its leftovers can be no solid. The
+/// faces round such a wall are carried on to meet without it, and new corners are allowed on the
+/// face's own plane only, so that nothing changes outside the space the face sweeps. `None` where
+/// there is no such wall or it cannot be taken out so.
+///
+/// # Errors
+/// A stop.
+pub(crate) fn without_walls_taken_in(body: &Body, face: usize, along: f64) -> Result<Option<Body>> {
+    let Some(plane) = body.planar_face(face) else { return Ok(None) };
+    let (way, tol) = (plane.normal() * along.signum(), body.tolerance());
+    let record = body.record();
+    let edges: Vec<Vec<usize>> = record.edges.iter().map(faces_of).collect();
+    let height = |p: Vec3| plane.height(p) * along.signum();
+    let mut taken = BTreeSet::new();
+    for &wall in edges.iter().filter(|f| f.contains(&face)).flatten().filter(|&&f| f != face).collect::<BTreeSet<_>>() {
+        if body.planar_face(wall).is_none() {
+            continue;
+        }
+        // (every edge of it: a wall may be cut by a round face, whose edge is highest at neither end)
+        let mut highest = 0.0f64;
+        let mut inside = true;
+        for (e, _) in edges.iter().enumerate().filter(|(_, sides)| sides.contains(&wall)) {
+            let Some(points) = body.edge_curve(e).and_then(|c| c.extremes(way)) else {
+                inside = false;
+                break;
+            };
+            for h in points.into_iter().map(height) {
+                inside &= h >= -tol && h <= along.abs() + tol;
+                highest = highest.max(h);
+            }
+        }
+        // (one that lies level with the face is no wall)
+        if inside && highest > tol {
+            taken.insert(wall);
+        }
+    }
+    if taken.is_empty() {
+        return Ok(None);
+    }
+    let taken: Vec<usize> = taken.into_iter().collect();
+    let Some(healed) = unless_stopped(crate::delete_faces(body, &taken))? else { return Ok(None) };
+    let bits = |p: [f64; 3]| p.map(f64::to_bits);
+    let before: BTreeSet<[u64; 3]> = record.vertices.iter().map(|v| bits(v.point)).collect();
+    let kept = |p: [f64; 3]| {
+        height(Vec3::from(p)).abs() <= tol
+            || before.contains(&bits(p))
+            || record.vertices.iter().any(|v| (Vec3::from(v.point) - Vec3::from(p)).length() <= tol)
+    };
+    let same = healed.shell_count() == body.shell_count() && healed.record().vertices.iter().all(|v| kept(v.point));
+    Ok(same.then_some(healed))
+}
+
+/// Whether each new corner of the flat face `face` lies on the faces it may lie on (#42523). `healed`
+/// is the body [`without_walls_taken_in`] left, `face` its number in the body before that, and
+/// `moved` is `healed` with it moved by `along`. Where more than three faces meet, the kernel can
+/// carry one on past the crease where it ended (#42393), and a corner then stands off the body the
+/// move means. Asked the way back too, from `moved` to the old corners in `healed`: that tells of the
+/// faces the move makes longer. Nor may there be a face that comes from none of `healed` and lies on
+/// the plane of none: the kernel can close the step between two faces that part with a sliver.
+/// `false` where the bodies do not tell.
+///
+/// # Errors
+/// A stop.
+pub(crate) fn corners_stay_on_faces(healed: &Body, face: usize, along: f64, moved: &Body) -> Result<bool> {
+    let (own, Some(history)) = (pieces(healed, face), moved.history()) else { return Ok(false) };
+    let now: Vec<usize> = own.iter().flat_map(|&f| pieces(moved, f)).collect();
+    let tol = healed.tolerance().max(moved.tolerance());
+    // (the kernel can cut a face in two and name only one of the pieces)
+    let on_its_plane = |g: usize| -> Vec<usize> {
+        let Some(plane) = moved.planar_face(g) else { return Vec::new() };
+        let same = |p: Plane| plane.matches_oriented_face(p.origin, p.normal(), SAME_WAY, tol);
+        (0..healed.face_count()).filter(|&f| healed.planar_face(f).is_some_and(same)).collect()
+    };
+    let was: Vec<Vec<usize>> = (0..moved.face_count())
+        .map(|g| {
+            let named: Vec<usize> = history.faces.get(g).into_iter().flat_map(|f| faces_from(&f.origins)).collect();
+            if named.is_empty() { on_its_plane(g) } else { named }
+        })
+        .collect();
+    if was.iter().any(Vec::is_empty) {
+        return Ok(false);
+    }
+    let was = |g: usize| was.get(g).cloned().unwrap_or_default();
+    Ok(corners_on(healed, &own, along, moved, &now, was)? && corners_on(moved, &now, -along, healed, &own, |f| pieces(moved, f))?)
+}
+
+/// Whether each corner of the flat face in `to`, its pieces `now` there, lies on the flat faces of
+/// `from` it touches, where the face is `own` in `from` and moves by `along` to `to`. Only a face
+/// beside it that ends at it, on the side it comes from, is carried on to meet it: every other one
+/// at a corner is there as it was. `was` gives the faces of `from` that a face of `to` is made of.
+fn corners_on(from: &Body, own: &[usize], along: f64, to: &Body, now: &[usize], was: impl Fn(usize) -> Vec<usize>) -> Result<bool> {
+    let Some(plane) = own.first().and_then(|&f| from.planar_face(f)).filter(|_| !now.is_empty()) else { return Ok(false) };
+    let way = plane.normal() * along.signum();
+    let tol = 10.0 * from.tolerance().max(to.tolerance());
+    let step = (100.0 * tol).max(1e-3 * along.abs());
+    let distance = |f: usize, p: Vec3| -> Result<Option<f64>> {
+        Ok(unless_stopped(from.closest_to_point(&[f], &[], [p.x, p.y, p.z]))?.flatten().map(|c| c.distance))
+    };
+    // The faces carried on: those that do not reach the way it goes from the middle of an edge
+    // they share with it.
+    let mut carried_on: BTreeSet<usize> = own.iter().copied().collect();
+    for (e, sides) in from.record().edges.iter().map(faces_of).enumerate().filter(|(_, sides)| sides.iter().any(|f| own.contains(f))) {
+        for f in sides.into_iter().filter(|f| !own.contains(f)) {
+            let Some(up) = from.planar_face(f).and_then(|p| cad_geom::lean_geom::shadow_dir(way, p.normal())) else { continue };
+            let Some(Some(middle)) = unless_stopped(crate::curvature_comb::edge_middle(from, e))? else { return Ok(false) };
+            let Some(off) = distance(f, middle + up * step)? else { return Ok(false) };
+            if off > tol {
+                carried_on.insert(f);
+            }
+        }
+    }
+    let record = to.record();
+    let around: Vec<Vec<usize>> = record.edges.iter().map(faces_of).collect();
+    let corners: BTreeSet<u32> =
+        record.edges.iter().zip(&around).filter(|(_, sides)| sides.iter().any(|f| now.contains(f))).flat_map(|(e, _)| e.vertices).collect();
+    for v in corners {
+        let Some(p) = record.vertices.get(v as usize).map(|v| Vec3::from(v.point)) else { return Ok(false) };
+        let there: BTreeSet<usize> =
+            record.edges.iter().zip(&around).filter(|(e, _)| e.vertices.contains(&v)).flat_map(|(_, sides)| sides).copied().collect();
+        for was in there.into_iter().map(&was) {
+            if was.is_empty() || was.iter().any(|&f| carried_on.contains(&f) || from.planar_face(f).is_none()) {
+                continue;
+            }
+            // (one made of several faces that lay on one plane is on any of them)
+            let mut on = false;
+            for f in was {
+                on = on || distance(f, p)?.is_some_and(|off| off <= tol);
+            }
+            if !on {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The faces of the body before among `origins`.
+fn faces_from(origins: &[FaceOrigin]) -> impl Iterator<Item = usize> + '_ {
+    origins.iter().filter_map(|o| if let FaceOrigin::Face { operand: 0, face } = o { Some(*face) } else { None })
 }
 
 /// Refuses `made`, `body` with its one picked face moved, where a second face lies on the picked one
