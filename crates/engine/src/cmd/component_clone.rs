@@ -2979,3 +2979,7 @@ fn bring_motion_parameters(
 #[cfg(test)]
 #[path = "component_clone_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "component_clone_annotations_tests.rs"]
+mod annotations_tests;
