@@ -10000,3 +10000,39 @@ fn extrude_and_revolve_split_spline_sliver() {
         assert!(rel(volume, 50. * angle * area) < 1e-6, "{volume}");
     }
 }
+
+#[test]
+fn extrude_touching_hole_at_interior_spline_knot() {
+    rig_fixes();
+    let outer = Curve::Nurbs {
+        degree: 1,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+            [10.0, 6.0, 0.0, 1.0],
+            [0.0, 6.0, 0.0, 1.0],
+            [0.0, 3.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 6.0],
+    };
+    let hole = [
+        Curve::Line {
+            start: [0.0, 3.0, 0.0],
+            end: [2.0, 2.5, 0.0],
+        },
+        Curve::Line {
+            start: [2.0, 2.5, 0.0],
+            end: [2.0, 3.5, 0.0],
+        },
+        Curve::Line {
+            start: [2.0, 3.5, 0.0],
+            end: [0.0, 3.0, 0.0],
+        },
+    ];
+    let profile = [outer, hole[0].clone(), hole[1].clone(), hole[2].clone()];
+    let body = extrude(&profile, Z, 2.0, 0.0, DraftCorner::Tangent, true).unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let volume = body.volume(1e-9).unwrap();
+    assert!(rel(volume, 118.0) < 1e-6, "{volume}");
+}

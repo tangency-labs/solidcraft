@@ -12,6 +12,7 @@
 
 use crate::blend::blend_corner::on_face::{bezier_pieces, Hom};
 use crate::blend::fillet_cliff_overflow::{plane_within, PlaneFrame};
+use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result};
@@ -19,7 +20,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::solution_array::{SolutionArray, SolutionType};
 use crate::geom::tol::contact_tol_3d;
 use crate::kernel::Kernel;
-use crate::math::{Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::math::{Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
 use crate::surface::plane::Plane;
@@ -402,11 +403,37 @@ fn edges_cross(k: &Kernel, b: &Brep, e1: EdgeId, e2: EdgeId) -> Result<bool> {
     crosses_at(k, c1, c2, edges_meet(k, b, e1, e2)?)
 }
 
-/// Only an end shared by both curves is a joint. An end of one curve
-/// can lie on the interior of another when a side is drawn in pieces.
+/// Endpoints and full-multiplicity interior spline knots where continuity
+/// subdivision can split a profile curve into separate edges.
+fn curve_joints(k: &Kernel, c: &Curve) -> Result<Vec<Point3>> {
+    let ends = c.ends(k)?;
+    let mut joints = vec![ends.start, ends.end];
+    if let CurveKind::BSpline(bs) = c.kind() {
+        let degree = bs.degree()?;
+        let (knots, mults) = bs.knots(None)?;
+        let inner = knots.len().saturating_sub(2);
+        for (&u, &mult) in knots
+            .iter()
+            .skip(1)
+            .take(inner)
+            .zip(mults.iter().skip(1).take(inner))
+        {
+            if mult >= degree {
+                let pt = bs.evaluate(u, 0, true, false)?;
+                if let Some(&v) = pt.first() {
+                    joints.push(Point3::new(v.x, v.y, v.z));
+                }
+            }
+        }
+    }
+    Ok(joints)
+}
+
+/// Only a joint shared by both curves is skipped. An end of one curve can
+/// still lie on the smooth interior of another when a side is drawn in pieces.
 pub(super) fn sides_cross(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<bool> {
-    let ends = a.ends(k)?;
-    let other = b.ends(k)?;
+    let joints_a = curve_joints(k, a)?;
+    let joints_b = curve_joints(k, b)?;
     // Use the same contact rule as the swept walls. Rounding a tangent
     // arc's radius can put two roots well outside the shared vertex zone
     // even though the overlap is smaller than the contact tolerance.
@@ -419,9 +446,9 @@ pub(super) fn sides_cross(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<
         &CurveIntersectOptions::default(),
         contact_tol_3d(k),
     )?;
-    let shared: Vec<_> = [ends.start, ends.end]
+    let shared: Vec<_> = joints_a
         .into_iter()
-        .filter(|p| p.distance(other.start) <= tol || p.distance(other.end) <= tol)
+        .filter(|p| joints_b.iter().any(|q| p.distance(*q) <= tol))
         .map(|p| (p, tol))
         .collect();
     let meetings = curve_meetings(k, a, b, &found, tol, &shared)?;
