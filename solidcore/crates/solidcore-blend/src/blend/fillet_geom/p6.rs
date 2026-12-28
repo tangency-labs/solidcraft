@@ -482,7 +482,7 @@ pub(crate) fn rail_end_inside_body(
     let Some(fil_edge) = eu1::edge(target, fil_eu)? else {
         return Ok(false);
     };
-    if !crate::blend::fillet_solver::p5::edge_bounds_material(target, fil_edge)?
+    if !edge_bounds_material(target, fil_edge)?
         || !crate::blend::fillet_solver::p5::is_concave_edge(k, target, fil_edge)?
     {
         return Ok(false);
