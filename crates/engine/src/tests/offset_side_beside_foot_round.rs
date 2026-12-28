@@ -513,3 +513,37 @@ fn a_side_beside_a_hole_that_ends_the_corner_round_moves_with_the_round() {
     assert!((want - 27_350.774_3).abs() < 1e-3, "{want}");
     assert!(rel(got, want) < 1e-7, "{got}, want {want}");
 }
+
+/// #41440 by Transform Face: a notch starts on the corner round of a plate's right side, so a scrap
+/// of that round is left between the notch and the side, and no piece of it runs from side to side.
+/// Moved in, the side went without the corner: the scrap was cut off at the new side, and what
+/// lies below the notch stayed. It is refused, as a slot through the corner is, and the part stays
+/// as it was.
+#[test]
+fn a_side_moved_in_beside_a_corner_a_notch_or_a_slot_cuts_through_is_refused() {
+    let (l, w, t, c) = (75.0, 58.0, 7.0, 9.0);
+    // each cut's outline, open past the right side
+    let notch = [[71.75, 5.5], [87.0, 5.5], [87.0, 7.0], [71.75, 7.0]];
+    let slot = [[73.3, 7.4], [87.8, -0.8], [85.0, -5.7], [70.5, 2.5]];
+    let mut built = Vec::new();
+    for (what, cut, moves) in [("notch", notch, &[-0.5, -1.5][..]), ("slot", slot, &[-0.5][..])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": t, "body_name": "P"}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "radius": c, "edges": [[l, 0, t / 2.0], [l, w, t / 2.0]]}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 0, "name": "Cut"}));
+        run(&mut s, "sketch.line", json!({"points": cut, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Cut", "profiles": "all", "distance": t, "operation": "cut", "targets": ["P"]}));
+        let before = volume(&mut s);
+        for d in moves {
+            let side = json!({"body": "P", "face": [l, 0.55 * w, t / 2.0], "translate": [d, 0, 0]});
+            let said = s.execute("solid.transform_face", &side);
+            if said.is_ok() {
+                built.push(format!("a {what}, by {d}: {}", volume(&mut s)));
+                run(&mut s, "edit.undo", json!({}));
+            }
+            assert_eq!(volume(&mut s), before, "a {what}, by {d}");
+        }
+    }
+    assert!(built.is_empty(), "{built:?}");
+}

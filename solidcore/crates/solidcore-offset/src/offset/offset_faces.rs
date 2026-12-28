@@ -6784,6 +6784,18 @@ impl OffsetFacesExecutive {
         self.followed = 0;
         match refused {
             _ if follows => {
+                // (tangency-labs/solidcraft#41440) a corner that a hole, a slot or a notch cuts
+                // through is none of the rounds that follow: the face would move without it
+                if split_rounds::any_split_round(k, b, &[face], tol)? {
+                    return Err(match refused {
+                        Some(e) => e,
+                        None => self.refuse(
+                            OffsetFacesRefusal::Unsupported,
+                            "a hole, a slot or a notch cuts through a round beside the moved face, so the round cannot follow it",
+                            None,
+                        ),
+                    });
+                }
                 let curved = curved_faces(b)?;
                 let cylinders = cylinders(b)?;
                 self.cut_rounds = CutRounds::Refused;
