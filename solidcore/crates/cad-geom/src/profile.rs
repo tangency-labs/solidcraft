@@ -689,6 +689,12 @@ pub trait Seg2Geom {
         }
         pieces
     }
+    /// The stretch of this line that lies on the line `other`, which may run on past either end of
+    /// it: a cover for [`Seg2Geom::uncovered_by`], which takes only one that lies on the segment all
+    /// along. It runs this line's way between the closest points to the ends of `other`, each within
+    /// `tol` of `other` as drawn, and is longer than `tol`: lines that only cross or touch share
+    /// nothing. `None` unless both are lines.
+    fn shared_with(&self, other: &Seg2, tol: f64) -> Option<Seg2>;
     /// The two halves of the segment (same kind, exact).
     fn split_half(&self) -> (Seg2, Seg2);
     /// Contribution to the loop's signed area (shoelace integral ½∮(x dy − y dx)).
@@ -1131,6 +1137,18 @@ impl Seg2Geom for Seg2 {
             }
         }
         t
+    }
+    fn shared_with(&self, other: &Seg2, tol: f64) -> Option<Seg2> {
+        let (Seg2::Line { .. }, Seg2::Line { .. }) = (self, other) else {
+            return None;
+        };
+        let (s, e) = (
+            self.closest_param(other.start()),
+            self.closest_param(other.end()),
+        );
+        let (a, b) = (self.point_at(s.min(e)), self.point_at(s.max(e)));
+        let on_other = other.distance_to(a) <= tol && other.distance_to(b) <= tol;
+        (on_other && a.dist(b) > tol).then_some(Seg2::Line { a, b })
     }
     fn split_half(&self) -> (Seg2, Seg2) {
         match *self {
@@ -1694,6 +1712,24 @@ pub fn cubic_cleanup_chord(points: [Vec2; 4], tolerance: f64, others: &[Vec<Seg2
             || max_y < a.y.min(b.y) - tolerance
             || min_y > a.y.max(b.y) + tolerance
     })
+}
+
+/// [`cubic_cleanup_chord`] for a quadratic Bezier (its start, apex and end), as the same curve one
+/// degree up. Only a curve that turns back past one of its ends qualifies; a short or flat one that
+/// runs forward all the way never does.
+pub fn quadratic_cleanup_chord(points: [Vec2; 3], tolerance: f64, others: &[Vec<Seg2>]) -> bool {
+    let [a, apex, b] = points;
+    let chord = b - a;
+    if (apex - a).dot(chord) >= 0.0 && (b - apex).dot(chord) >= 0.0 {
+        return false;
+    }
+    let raised = [
+        a,
+        a + (apex - a) * (2.0 / 3.0),
+        b + (apex - b) * (2.0 / 3.0),
+        b,
+    ];
+    cubic_cleanup_chord(raised, tolerance, others)
 }
 
 // A pair of outward-rounded coordinates. Every subdivision below encloses the
@@ -2812,6 +2848,28 @@ mod tests {
         }
     }
 
+    /// A quadratic is replaced by its chord only when it turns back past an end by less than the
+    /// tolerance: not when it runs forward, however short its handle, and not by a longer hook.
+    #[test]
+    fn a_quadratic_is_its_chord_only_where_it_turns_back_a_little() {
+        let (a, b) = (Vec2::ZERO, Vec2::new(10.0, 0.0));
+        let near = |x, y| quadratic_cleanup_chord([a, Vec2::new(x, y), b], 0.02, &[]);
+        assert!(near(10.02, 0.001) && near(-0.02, 0.001));
+        assert!(!near(5.0, 0.001) && !near(9.999, 0.001) && !near(0.001, 0.0));
+        assert!(!near(14.0, 0.001) && !near(10.02, 1.0));
+        assert!(!near(f64::NAN, 0.0));
+        let beside = Seg2::Line {
+            a: Vec2::new(4.0, 0.01),
+            b: Vec2::new(5.0, 0.01),
+        };
+        let apex = Vec2::new(10.02, 0.001);
+        assert!(!quadratic_cleanup_chord(
+            [a, apex, b],
+            0.02,
+            &[vec![beside]]
+        ));
+    }
+
     /// #1602: the largest circle inside a region, which bounds how far a taper can go.
     /// A line's box is its ends'; an arc's takes each quarter point it passes, whichever way it runs
     /// and wherever its angles start; a curve's follows it, not its control points.
@@ -3216,6 +3274,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The stretch 0 … 10 of the x axis shares with a line on it what the two overlap in, whichever
+    /// way that line runs and however far past either end; with one that crosses or touches it, runs
+    /// beside it or on its line past its end, or with an arc, nothing. What is shared is covered.
+    #[test]
+    fn shared_with_is_the_overlap_of_two_lines() {
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line {
+            a: Vec2::new(a.0, a.1),
+            b: Vec2::new(b.0, b.1),
+        };
+        let base = line((0.0, 0.0), (10.0, 0.0));
+        let tol = 1e-3;
+        for (from, to, want) in [
+            (4.0, 20.0, (4.0, 10.0)),
+            (20.0, 4.0, (4.0, 10.0)),
+            (-5.0, 3.0, (0.0, 3.0)),
+            (-5.0, 20.0, (0.0, 10.0)),
+            (6.0, 2.0, (2.0, 6.0)),
+        ] {
+            // On the axis, and off it by less than the tolerance.
+            for y in [0.0, 5e-4] {
+                let shared = base.shared_with(&line((from, y), (to, y)), tol);
+                let near = shared.is_some_and(|s| {
+                    s.start().dist(Vec2::new(want.0, 0.0)) < 1e-9
+                        && s.end().dist(Vec2::new(want.1, 0.0)) < 1e-9
+                });
+                assert!(near, "{from} to {to} at {y}: {shared:?}");
+                let left: f64 = base
+                    .uncovered_by(&shared.into_iter().collect::<Vec<_>>(), tol)
+                    .iter()
+                    .map(Seg2::length)
+                    .sum();
+                assert!((left - (10.0 - want.1 + want.0)).abs() < 1e-9, "{left}");
+            }
+        }
+        let arc = Seg2::Arc {
+            center: Vec2::new(5.0, 0.0),
+            radius: 5.0,
+            start: 0.0,
+            sweep: PI,
+        };
+        for other in [
+            line((5.0, -3.0), (5.0, 3.0)),
+            line((5.0, 0.0), (5.0, 3.0)),
+            line((0.0, 1.0), (10.0, 1.0)),
+            line((10.0, 0.0), (20.0, 0.0)),
+            line((12.0, 0.0), (20.0, 0.0)),
+            arc,
+        ] {
+            assert_eq!(base.shared_with(&other, tol), None, "{other:?}");
+        }
+        assert_eq!(arc.shared_with(&base, tol), None);
     }
 
     /// The parts of a segment that no cover runs along: a line half covered leaves its other half,
