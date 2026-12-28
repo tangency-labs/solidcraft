@@ -209,7 +209,8 @@ fn contains(boundary: &Boundary, p: Vec2, tol: f64) -> Option<bool> {
     Some(crossings % 2 == 1)
 }
 /// For each round shape, the earlier one it lies on from end to end. A round wall seen along its
-/// axis projects both of its rims to one circle (#29732), which the link holds twice.
+/// axis projects both of its rims to one circle (#29732), which the link holds twice. The earlier
+/// one is never a copy itself: a shape within the tolerance of a copy alone stands for itself.
 fn drawn_before(shapes: &[Shape]) -> Vec<Option<usize>> {
     let same = |a: &Shape, b: &Shape| match (*a, *b) {
         (Shape::Round { c, r, sweep, .. }, Shape::Round { c: d, r: s, sweep: other, .. }) => {
@@ -225,7 +226,12 @@ fn drawn_before(shapes: &[Shape]) -> Vec<Option<usize>> {
     if shapes.len() > 4096 {
         return vec![None; shapes.len()];
     }
-    shapes.iter().enumerate().map(|(i, a)| shapes.iter().take(i).position(|b| same(a, b))).collect()
+    let mut copies: Vec<Option<usize>> = Vec::new();
+    for shape in shapes {
+        let first = shapes.iter().zip(&copies).position(|(earlier, copy)| copy.is_none() && same(shape, earlier));
+        copies.push(first);
+    }
+    copies
 }
 fn boundaries(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<Boundary>> {
     let get = |i| pts.get(i).copied();
@@ -249,6 +255,12 @@ fn boundaries(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<Boundary>> {
     }
     // A curve drawn twice bounds the face once: only its first copy is walked and compared.
     let copies = drawn_before(&shapes);
+    let mut again: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, copy) in copies.iter().enumerate() {
+        if let Some(first) = copy {
+            again.entry(*first).or_default().push(i);
+        }
+    }
     for (i, (ep, copy)) in ends.iter().zip(&copies).enumerate() {
         if let (Some((a, b)), None) = (*ep, copy) {
             incidence.get_mut(a)?.push(i);
@@ -302,7 +314,8 @@ fn boundaries(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<Boundary>> {
             }] += 1;
             bound_shapes.push(shape);
         }
-        let twice: Vec<usize> = (0..curves.len()).filter(|i| copies.get(*i).copied().flatten().is_some_and(|j| members.contains(&j))).collect();
+        let mut twice: Vec<usize> = members.iter().filter_map(|i| again.get(i)).flatten().copied().collect();
+        twice.sort_unstable();
         members.extend(twice);
         out.push(Boundary { curves: members, shapes: bound_shapes, bounds, depth: 0, signature });
     }
