@@ -4307,6 +4307,76 @@ mod tests {
         }
     }
 
+    /// What the cuts of a trim of several sheets kept is extended at an end of its own (#42906). An
+    /// arch of radius 5 about z = 1, from its middle on the right over the top and down through the
+    /// floor on the left, of which the right quarter is kept: the whole reaches the floor, the
+    /// quarter stops 1 above it. It runs on through asin(1/5) of the circle, 30 asin(1/5) more, to
+    /// x = √24, also where the floor ends at 4.5 and is kept there: that part runs on to √24 too.
+    /// With that floor kept left of the arch's middle, where it meets the arch already, the quarter
+    /// ends the same: on the floor as it would run on. A floor beside the arch (y = 10…20) is not
+    /// there to meet, so the quarter is left, and why is told.
+    #[test]
+    fn a_kept_part_is_extended_at_an_end_of_its_own() {
+        let (low, root) = (0.2_f64.det_asin(), 24.0_f64.sqrt());
+        let (whole, quarter) = (arch(1.0, &[(0.0, 7.0 / 6.0 * PI)]), arch(1.0, &[(0.0, PI / 2.0)]));
+        let floor = |x0: f64, x1: f64| rect(&Plane::XY, x0, 0.0, x1, 10.0);
+        let meets = 30.0 * (PI / 2.0 + low);
+        for swapped in [false, true] {
+            let ends = |part: &Body, sheet: &Body| {
+                let (arch, floor) = ([&quarter, &whole, &whole], [part, sheet, sheet]);
+                let (mut grown, told) = if swapped { kept_ends_to_meet(floor, arch) } else { kept_ends_to_meet(arch, floor) }.unwrap();
+                if swapped {
+                    grown.reverse();
+                }
+                (grown.map(|part| part.map(|(body, of_the_sheet)| (!of_the_sheet).then_some(body).unwrap())), told)
+            };
+            let ([arch, none], told) = ends(&floor(0.0, root), &floor_36215());
+            assert!(rel(area(&arch.unwrap()), meets) < 1e-9 && none.is_none() && told.is_empty(), "{told:?}");
+            let ([arch, wider], told) = ends(&floor(0.0, 4.5), &floor(-10.0, 4.5));
+            assert!(rel(area(&arch.unwrap()), meets) < 1e-9 && rel(area(&wider.unwrap()), 10.0 * root) < 1e-9 && told.is_empty(), "{told:?}");
+            let ([arch, none], told) = ends(&floor(-root, 0.0), &floor(-10.0, 4.5));
+            assert!(rel(area(&arch.unwrap()), meets) < 1e-9 && none.is_none() && told.is_empty(), "{told:?}");
+            let beside = |x0: f64, x1: f64| rect(&Plane::XY, x0, 10.0, x1, 20.0);
+            let (left, told) = ends(&beside(0.0, root), &beside(-10.0, 10.0));
+            assert!(left.iter().all(Option::is_none));
+            let [side] = told.as_slice() else { panic!("{told:?}") };
+            assert_eq!(side.surface, if swapped { "second" } else { "first" });
+            assert!(side.at.is_some_and(|p| (p - Vec3::new(5.0, 5.0, 1.0)).len() < 1e-9), "{side:?}");
+            assert!(side.left_short.as_ref().is_some_and(|why| why.contains("past the end of the other")), "{side:?}");
+        }
+    }
+
+    /// A side that a cut runs into is not extended, and that is told where it would have come down on
+    /// the other sheet (#42906): the quarter of [`a_kept_part_is_extended_at_an_end_of_its_own`], cut
+    /// along y = 5 too, whose foot ends at that cut.
+    #[test]
+    fn a_kept_side_that_runs_into_a_cut_is_told() {
+        let whole = arch(1.0, &[(0.0, 7.0 / 6.0 * PI)]);
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 1.0), radius: 5.0, start: 0.0, sweep: PI / 2.0 }];
+        let quarter = extrude_sheet(&xz, &[arc], -5.0, -2.0).unwrap();
+        let floor = rect(&Plane::XY, 0.0, 0.0, 24.0_f64.sqrt(), 10.0);
+        let sheet = floor_36215();
+        let (grown, told) = kept_ends_to_meet([&quarter, &whole, &whole], [&floor, &sheet, &sheet]).unwrap();
+        assert!(grown.iter().all(Option::is_none));
+        assert!(matches!(told.as_slice(), [side] if side.left_short.as_ref().is_some_and(|why| why.contains("a cut runs into it"))), "{told:?}");
+    }
+
+    /// A part the next sheet passes by stays as it is (#41914): of an upright sheet y = 5,
+    /// x = −10…50, 10 high, the part left of x = 0, and a sheet leaning over it from (40, 0) at 45°,
+    /// which crosses it right of there. Its own end at x = −10 heads away; its bottom comes nearer
+    /// the leaning sheet's plane run downwards, but runs into the cut: extended it would be a taller
+    /// part, not a longer one.
+    #[test]
+    fn a_kept_part_the_next_sheet_passes_by_is_not_extended() {
+        let upright = Plane { origin: Vec3::new(0.0, 5.0, 0.0), x: Vec3::X, y: Vec3::Z };
+        let (sheet, part) = (rect(&upright, -10.0, 0.0, 50.0, 10.0), rect(&upright, -10.0, 0.0, 0.0, 10.0));
+        let up = Vec3::new(1.0, 0.0, 1.0) * 0.5_f64.sqrt();
+        let leaning = rect(&Plane { origin: Vec3::new(40.0, 0.0, 0.0), x: Vec3::Y, y: up }, 0.0, -5.0, 10.0, 20.0);
+        let (grown, told) = kept_ends_to_meet([&part, &sheet, &sheet], [&leaning; 3]).unwrap();
+        assert!(grown.iter().all(Option::is_none) && told.is_empty(), "{told:?}");
+    }
+
     /// #36215: an arch whose two ends both stop short of the floor comes down to it at both, so
     /// each of the floor's two cuts has an edge of the arch on it and the two sew along both.
     ///
