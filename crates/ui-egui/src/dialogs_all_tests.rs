@@ -1434,7 +1434,13 @@ fn mirror_cut_keeps_the_draft_plane_and_picked_body() {
     assert!(params.get("bodies").is_none() && params.get("combine").is_none());
     let draft = h.app.dialog.as_mut().unwrap().inputs[0].items.pop().unwrap();
     assert_eq!(commands(&h)["participants"], json!(["Plate"]), "dropping the draft must not cut the hidden spare");
-    h.app.dialog.as_mut().unwrap().inputs[0].items.push(draft);
+    let extra = Sel::Feature { id: h.app.session.doc.features[0].id };
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(extra);
+    assert_eq!(commands(&h)["participants"], json!(["Plate"]), "adding a feature must not widen the cut either");
+    let picks = &mut h.app.dialog.as_mut().unwrap().inputs[0].items;
+    let notch = picks.remove(0);
+    assert!(commands(&h).get("participants").is_none(), "an unrelated selection has its own scope");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![notch, draft];
     mirror_object_type(&mut h, "Bodies");
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [plate]);
     assert!(commands(&h).get("participants").is_none());

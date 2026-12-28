@@ -16,9 +16,9 @@ pub(super) struct MirrorCut {
 pub(super) fn selected_mirror_cut(d: &Dialog) -> Option<&MirrorCut> {
     let cut = d.mirror_cut.as_ref()?;
     let picked = sels(d, 0);
-    // Removing the optional draft or picking it first must not broaden a cut to
-    // hidden bodies. Unrelated feature selections have their own target scope.
-    (picked.contains(cut.features.first()?) && picked.iter().all(|f| cut.features.contains(f))).then_some(cut)
+    // While the cut is selected, adding another step or removing the optional
+    // draft must not broaden the cut to hidden bodies.
+    picked.contains(cut.features.first()?).then_some(cut)
 }
 
 /// Only suggest the last modelling step, ignoring sketches and construction geometry
