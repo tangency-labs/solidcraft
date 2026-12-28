@@ -197,6 +197,7 @@ fn a_shell_left_solid_under_bosses_by_0_73_0_is_said_and_kept() {
     assert!((got - 21_698.074).abs() < 1e-3, "as saved: {got}");
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("Shell1 can't be rebuilt in this version") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(said.contains("Use Rebuilt Body would show the part without Shell1"), "{said}");
     let got = volume(&mut s);
     assert!((got - 21_698.074).abs() < 1e-3, "kept: {got}");
     run(&mut s, "edit.undo", json!({}));
