@@ -4067,40 +4067,87 @@ fn resized_name(d: &solidcraft_doc::Document, comp: u64, default: &str, copy_num
     if copy_number.is_empty() || !taken(&name) { name } else { solidcraft_doc::copy_name(default, taken) }
 }
 
-/// The names of the features that deleting those of the standard part `comp`, of shape `sh`, would
-/// lose for good (#42548): a hole or a cut someone added to it, and what another component built on
-/// its sketches, which goes with them. The part is built in an empty design, and the component's
-/// features, in the order they were made, are matched with that one's by kind; what is left over
-/// was added. Names say nothing, they can be changed. A step the part lacks is no fault: a nut from
-/// before nuts had face chamfers has two features fewer. An added feature can pass for such a step
-/// if it is of the same kind and no later step of the library follows it: a sketch and a revolve
-/// added to an old inch nut, which has no thread. The ids can't tell them apart, they run on
-/// without a gap from the library's to those of a feature made right after it.
-fn added_features(s: &Session, comp: u64, family: &str, sh: &Shape, mode: ThreadMode) -> Result<Vec<String>> {
+/// What building a standard part again would lose for good, by name.
+#[derive(Debug, Default)]
+struct Lost {
+    /// Added to the part itself: a hole, a cut.
+    added: Vec<String>,
+    /// Built on one of the part's own sketches, in the part or in another component.
+    on_sketches: Vec<String>,
+}
+
+/// What a sketch draws, and the kinds of the features built on it.
+#[derive(PartialEq)]
+struct Drawn {
+    shape: (usize, Vec<(String, std::mem::Discriminant<solidcraft_sketch::CurveKind>)>),
+    users: Vec<&'static str>,
+}
+
+fn drawn(s: &Session, ids: &[u64]) -> Vec<Drawn> {
+    outlines(s, ids)
+        .into_iter()
+        .map(|o| {
+            let on_it = s.doc.features.iter().filter(|f| ids.contains(&f.id) && o.users.contains(&f.id));
+            let mut users: Vec<&'static str> = on_it.map(|f| f.kind.type_name()).collect();
+            users.sort_unstable();
+            Drawn { shape: o.shape, users }
+        })
+        .collect()
+}
+
+/// Whether each of `own` has one of `library` to itself.
+fn all_among<T: PartialEq>(own: &[T], mut library: Vec<T>) -> bool {
+    own.iter().all(|x| library.iter().position(|y| y == x).map(|at| library.swap_remove(at)).is_some())
+}
+
+/// The features that deleting those of the standard part `comp`, of shape `sh`, would lose for
+/// good (#42548). The part is built in an empty design and the component's features are compared
+/// with that one's. If each is one of the library's by kind, and each sketch by its outline and
+/// what is built on it, nothing was added, whatever the order: a copy of a part whose features
+/// were reordered has its ids in the new order. Otherwise they are matched by kind in the order
+/// they were made, and what is left over was added. Names say nothing, they can be changed. A step
+/// the part lacks is no fault: a nut from before nuts had face chamfers has two features fewer. An
+/// added feature can pass for such a step if it is of the same kind and no later step of the
+/// library follows it: a sketch and a revolve added to an old inch nut, which has no thread. The
+/// ids can't tell them apart, they run on without a gap from the library's to those of a feature
+/// made right after it.
+fn lost_features(s: &Session, comp: u64, family: &str, sh: &Shape, mode: ThreadMode) -> Result<Lost> {
     let mut library = Session::default();
     build(&mut library, family, sh, ThreadMode::Cosmetic, None)?;
-    let mut steps: Vec<&str> = library.doc.features.iter().map(|f| f.kind.type_name()).collect();
+    let library_ids: Vec<u64> = library.doc.features.iter().map(|f| f.id).collect();
+    let mut steps: Vec<&'static str> = library.doc.features.iter().map(|f| f.kind.type_name()).collect();
     // A cut thread takes seconds and is the same one feature as a cosmetic one, which is left off
     // where the part can't take it.
     let thread = "ThreadFeature";
     if mode == ThreadMode::Modeled && !steps.contains(&thread) {
         steps.push(thread);
     }
-    let mut left = steps.as_slice();
     let mut own: Vec<_> = s.doc.features.iter().filter(|f| f.component == comp).collect();
     own.sort_by_key(|f| f.id);
     let ids: Vec<u64> = own.iter().map(|f| f.id).collect();
-    let mut added = Vec::new();
-    for f in own {
-        let step = left.iter().position(|kind| *kind == f.kind.type_name());
-        match step.and_then(|at| left.get(at + 1..)) {
-            Some(rest) => left = rest,
-            None => added.push(f.name.clone()),
+    let kinds: Vec<&'static str> = own.iter().map(|f| f.kind.type_name()).collect();
+    let mut added: Vec<u64> = Vec::new();
+    if !all_among(&kinds, steps.clone()) || !all_among(&drawn(s, &ids), drawn(&library, &library_ids)) {
+        let mut left = steps.as_slice();
+        for (id, kind) in ids.iter().zip(&kinds) {
+            let step = left.iter().position(|k| k == kind);
+            match step.and_then(|at| left.get(at + 1..)) {
+                Some(rest) => left = rest,
+                None => added.push(*id),
+            }
         }
     }
-    let elsewhere = s.doc.features.iter().filter(|f| f.component != comp && f.kind.deleted_with_sketches().iter().any(|sketch| ids.contains(sketch)));
-    added.extend(elsewhere.map(|f| f.name.clone()));
-    Ok(added)
+    let mut lost = Lost::default();
+    for f in s.doc.features.iter().filter(|f| f.component != comp || added.contains(&f.id)) {
+        // An added feature on an added sketch can be moved out together with it.
+        let of_part = |sketch: &u64| ids.contains(sketch) && (f.component != comp || !added.contains(sketch));
+        if f.kind.deleted_with_sketches().iter().any(of_part) {
+            lost.on_sketches.push(f.name.clone());
+        } else if f.component == comp {
+            lost.added.push(f.name.clone());
+        }
+    }
+    Ok(lost)
 }
 
 fn resize(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4125,13 +4172,25 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let mode = thread_mode(p, cmd, &part.family, ThreadMode::of(&part))?;
     check_turns(&part.family, &sh, mode).map_err(|e| bad(cmd, e))?;
     let old_shape = shape(&part.family, &part.size, part.length).ok();
-    let added = added_features(s, comp, &part.family, old_shape.as_ref().unwrap_or(&sh), ThreadMode::of(&part))?;
-    if !added.is_empty() {
-        let names = added.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+    let lost = lost_features(s, comp, &part.family, old_shape.as_ref().unwrap_or(&sh), ThreadMode::of(&part))?;
+    let quoted = |names: &[String]| names.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+    let mut refused = Vec::new();
+    if !lost.added.is_empty() {
         // Features of a part placed more than once can't be moved out of it.
         let placed_once = s.doc.occurrences.iter().filter(|o| o.component == comp).count() == 1;
         let first = if placed_once { "Delete that yourself or move it to another component first" } else { "Delete that yourself first" };
-        return Err(bad(cmd, format!("building the part again would delete what was added to it: {names}. {first}, or keep the part as it is")));
+        refused.push(format!("building the part again would delete what was added to it: {}. {first}", quoted(&lost.added)));
+    }
+    if !lost.on_sketches.is_empty() {
+        // Moved, it would still be on the part's sketch.
+        let start = if refused.is_empty() { "building the part again would" } else { "It would also" };
+        let names = quoted(&lost.on_sketches);
+        refused.push(format!(
+            "{start} delete what is built on the part's sketches: {names}. Delete that yourself or draw it on a sketch of its own first"
+        ));
+    }
+    if !refused.is_empty() {
+        return Err(bad(cmd, format!("{}, or keep the part as it is", refused.join(". "))));
     }
     // A feature already failing is not the resize's to answer for (#28328).
     let failing: std::collections::HashSet<u64> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
@@ -6233,7 +6292,8 @@ mod tests {
         assert!(drilled < whole - 10.0, "{drilled} {whole}");
     }
 
-    /// A feature of another component that uses the part's sketch goes with the sketch.
+    /// A feature that uses the part's sketch goes with the sketch, in another component or in the
+    /// part, and moving it doesn't take it off the sketch.
     #[test]
     fn a_resize_that_would_delete_a_feature_built_on_the_parts_sketch_is_refused() {
         let mut s = Session::default();
@@ -6241,14 +6301,56 @@ mod tests {
         let comp = part["component"].as_u64().unwrap();
         run(&mut s, "solid.extrude", json!({"sketch":"Sketch2","distance":4,"operation":"new","name":"Key"}));
         let error = refused_resize(&mut s, json!({"component":comp,"length":25}));
-        assert!(error.contains("`Key`"), "{error}");
+        assert!(error.contains("built on the part's sketches: `Key`.") && error.contains("sketch of its own"), "{error}");
+        assert!(!error.contains("move it") && !error.contains("added to it"), "{error}");
+        // In the part itself, with a hole that can be moved out: each has its own advice.
+        run(&mut s, "component.activate", json!({"component":comp}));
+        run(&mut s, "solid.extrude", json!({"sketch":"Sketch2","distance":6,"operation":"new","name":"Inner"}));
+        wire_hole(&mut s, "WireHole", 3.0);
+        run(&mut s, "component.activate", json!({"component":"root"}));
+        let error = refused_resize(&mut s, json!({"component":comp,"length":25}));
+        assert!(error.contains("added to it: `WireHole`. Delete that yourself or move it to another component first. It would also"), "{error}");
+        assert!(error.contains("built on the part's sketches: `Key`, `Inner`."), "{error}");
+        run(&mut s, "timeline.delete", json!({"features":["Key","Inner","WireHole"]}));
+        run(&mut s, "parts.resize", json!({"component":comp,"length":25}));
+        assert_eq!(s.doc.parts[&comp].length, Some(25.0));
+    }
+
+    /// A copy numbers its features in timeline order. One made after a reorder has the library's
+    /// features in another order, and nothing was added to it.
+    #[test]
+    fn a_copy_of_a_reordered_part_still_resizes() {
+        for (family, moved, position, size) in [("socket_head_cap_screw", "Sketch2", 0, "M8"), ("hex_nut", "Thread1", 3, "M8")] {
+            let mut s = Session::default();
+            let part = run(&mut s, "parts.insert", json!({"family":family,"size":"M6"}));
+            run(&mut s, "timeline.reorder", json!({"feature":moved,"position":position}));
+            let copy = run(&mut s, "component.paste_new", json!({"component":part["component"]}))["component"].as_u64().unwrap();
+            let kinds = |s: &Session, comp: u64| {
+                let mut own: Vec<_> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| (f.id, f.kind.type_name())).collect();
+                own.sort_unstable();
+                own.into_iter().map(|(_, kind)| kind).collect::<Vec<_>>()
+            };
+            assert_ne!(kinds(&s, copy), kinds(&s, part["component"].as_u64().unwrap()), "{family}: the copy's ids follow the new order");
+            // A hole added to the copy is still named.
+            let mut drilled = s.scratch();
+            run(&mut drilled, "component.activate", json!({"component":copy}));
+            run(
+                &mut drilled,
+                "solid.cylinder",
+                json!({"radius":1,"height":30,"base":[0,-15,2.5],"axis":[0,1,0],"operation":"cut","name":"WireHole"}),
+            );
+            let error = drilled.execute("parts.resize", &json!({"component":copy,"size":size})).unwrap_err().to_string();
+            assert!(error.contains("`WireHole`"), "{family}: {error}");
+            run(&mut s, "parts.resize", json!({"component":copy,"size":size}));
+            assert_eq!(s.doc.parts[&copy].size, size, "{family}");
+        }
     }
 
     /// Nothing the library made counts as added, under any name: every family, at its first and its
     /// last size.
     #[test]
     fn no_feature_of_a_library_part_counts_as_added() {
-        use super::{FAMILIES, ThreadMode, added_features, family_sizes, shape};
+        use super::{FAMILIES, ThreadMode, family_sizes, lost_features, shape};
         for (family, _, _) in FAMILIES {
             let sizes = family_sizes(family);
             for size in [sizes.first(), sizes.last()].into_iter().flatten().map(|row| &row["size"]) {
@@ -6260,8 +6362,8 @@ mod tests {
                 }
                 let part = s.doc.parts[&comp].clone();
                 let sh = shape(&part.family, &part.size, part.length).unwrap();
-                let added = added_features(&s, comp, family, &sh, ThreadMode::of(&part)).unwrap();
-                assert!(added.is_empty(), "{family} {size}: {added:?}");
+                let lost = lost_features(&s, comp, family, &sh, ThreadMode::of(&part)).unwrap();
+                assert!(lost.added.is_empty() && lost.on_sketches.is_empty(), "{family} {size}: {lost:?}");
             }
         }
     }
