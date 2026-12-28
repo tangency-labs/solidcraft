@@ -565,6 +565,8 @@ mod tests {
             sky: [0.0; 4],
             ssaa: 1.0,
             moving: None,
+            edge_layer: None,
+            edge_layer_fade: 1.0,
             motions: Default::default(),
             ground: None,
             occlusion: false,

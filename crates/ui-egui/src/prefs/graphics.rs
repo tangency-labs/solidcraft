@@ -166,6 +166,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui.add_enabled_ui(app.preferences.viewport_material_finish, |ui| look_choice(app, ui))
                 .response
                 .on_hover_text(tr!(app, "prefs.viewport_look_help"));
+            let response = setting::exact_hidden_edges(app, ui).backing_on_hover_text(app.tr("prefs.exact_hidden_edges_help"));
+            crate::scenario::publish_target("prefs:exact_hidden_edges", response.rect);
         });
         ui_kit::settings_section(ui, "current_view", tr!(app, "prefs.graphics_page.current_view"), |ui| {
             ui_kit::settings_badge(ui, tr!(app, "prefs.graphics_page.view_bar"), false);

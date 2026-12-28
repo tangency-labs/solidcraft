@@ -53,6 +53,12 @@ impl Prepared {
         match self.never {}
     }
 
+    /// The body's box where it was modelled.
+    #[must_use]
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        match self.never {}
+    }
+
     /// Leave the named record edges out of the drawing.
     pub fn omit_edges(&mut self, edges: impl IntoIterator<Item = usize>) {
         let _ = edges.into_iter();
@@ -103,6 +109,13 @@ impl Workers for Threads {
 
 /// The stub's refusal of a drawing.
 const REFUSED: HlrError = HlrError::Unsupported(NO_KERNEL);
+
+/// Whether the placement is a rotation and a translation: unanswered in the stub build, which
+/// places no body.
+#[must_use]
+pub fn rigid(p: &Placement) -> bool {
+    unanswered("hlr::rigid", false)
+}
 
 /// The view looking along `d` with `up` up the screen: refused.
 ///
@@ -223,4 +236,57 @@ pub fn silhouettes(def: &Prepared, p: &Placement, view: &View, opts: &Options) -
 /// None: no prepared body exists.
 pub fn silhouettes_on(def: &Prepared, p: &Placement, view: &View, opts: &Options, workers: &dyn Workers) -> Result<Vec<Silhouette>, HlrError> {
     match def.never {}
+}
+
+/// Which parts of a view's edges the exact faces hide: refused, as no body is prepared.
+pub mod occlusion {
+    use super::{HlrError, Never, Placement, Prepared, REFUSED, Vec3};
+
+    pub use solidcraft_kernel_api::hlr::occlusion::{EdgePieces, Eye};
+
+    /// The faces of a view that can hide its edges: none in the stub build.
+    pub struct Occluders<'a>(Never, std::marker::PhantomData<&'a Prepared>);
+
+    impl<'a> Occluders<'a> {
+        /// The faces that hide edges: refused.
+        ///
+        /// # Errors
+        /// Always: no kernel.
+        pub fn new(defs: &[&'a Prepared], scene: &[Placement], occludes: &[bool], cancel: &dyn Fn() -> bool) -> Result<Self, HlrError> {
+            Err(REFUSED)
+        }
+
+        /// The parameter range of an edge's curve.
+        #[must_use]
+        pub fn edge_domain(&self, placement: usize, edge: usize) -> Option<[f64; 2]> {
+            match self.0 {}
+        }
+
+        /// Points along an edge.
+        #[must_use]
+        pub fn edge_points(&self, placement: usize, edge: usize, r: [f64; 2], tol: &dyn Fn(Vec3) -> f64) -> Vec<(f64, Vec3)> {
+            match self.0 {}
+        }
+
+        /// The normals of the faces an edge bounds.
+        #[must_use]
+        pub fn edge_normals(&self, placement: usize, edge: usize, t: f64) -> [Vec3; 2] {
+            match self.0 {}
+        }
+
+        /// The visible and hidden stretches of an edge.
+        ///
+        /// # Errors
+        /// None: no faces exist to ask.
+        pub fn edge_pieces(
+            &self,
+            placement: usize,
+            edge: usize,
+            eye: Eye,
+            spacing: &dyn Fn(Vec3) -> f64,
+            cancel: &dyn Fn() -> bool,
+        ) -> Result<EdgePieces, HlrError> {
+            match self.0 {}
+        }
+    }
 }

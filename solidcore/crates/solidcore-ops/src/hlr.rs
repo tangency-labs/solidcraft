@@ -18,6 +18,8 @@ pub use k::{
     Visibility, Workers, MAX_COORDINATE, MAX_ITEMS, MAX_THREADS, MAX_TRIM_SAMPLES,
 };
 
+pub mod occlusion;
+
 /// How exactly a drawn curve stands for its source: the record's data type
 /// ([`solidcore_record::CurveAccuracy`]).
 pub use solidcore_record::CurveAccuracy;
@@ -146,6 +148,14 @@ fn kernel_placement(p: &Placement) -> k::Placement {
         body: p.body,
         rotation: p.rotation.map(vec3),
         translation: vec3(p.translation),
+    }
+}
+
+impl Placement {
+    /// Whether the placement is a rotation and a translation (the only ones hidden lines take).
+    #[must_use]
+    pub fn rigid(&self) -> bool {
+        kernel_placement(self).rigid()
     }
 }
 
