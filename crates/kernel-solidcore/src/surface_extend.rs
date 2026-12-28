@@ -2054,6 +2054,11 @@ fn too_far(at: Option<Vec3>, distance: f64, why: ExtendRefusal, largest: Option<
                 "not supported yet: extending this edge that far: the grown trim crosses the face's own outline (a shorter distance may not)".into(),
             );
         }
+        ExtendRefusal::EdgeGone => {
+            return KernelError::Invalid(format!(
+                "one of the picked edges is gone once the edges beside it are extended {distance} mm: they run along it to its other end (leave it out, or extend a shorter distance)"
+            ));
+        }
         why => reason(why),
     };
     KernelError::Invalid(format!("the surface cannot be extended {distance} mm past {edge}: {because}{}", fit_note(largest)))
@@ -2066,6 +2071,7 @@ fn reason(why: ExtendRefusal) -> &'static str {
         ExtendRefusal::LeavesSurface => "the moved edge's offset leaves the surface",
         ExtendRefusal::PastContinuation => "the grown trim runs past the surface's continuation",
         ExtendRefusal::CrossesOutline => "the grown trim crosses the face's own outline",
+        ExtendRefusal::EdgeGone => "one of the picked edges is gone once the edges beside it are extended",
         ExtendRefusal::PastPole => "it would run past a pole of its surface",
         ExtendRefusal::PastApex => "it would run past the apex of its cone",
         ExtendRefusal::OverATurn => "it would wrap round its surface past a full turn",
@@ -3964,6 +3970,7 @@ mod tests {
             (ExtendRefusal::LeavesSurface, "cannot be extended 25 mm: the offset leaves the surface"),
             (ExtendRefusal::PastContinuation, "the grown trim runs past the surface's continuation"),
             (ExtendRefusal::CrossesOutline, "the grown trim crosses the face's own outline"),
+            (ExtendRefusal::EdgeGone, "one of the picked edges is gone once the edges beside it are extended"),
         ] {
             let e = too_far_for(why, 25.0).error().to_string();
             assert!(e.contains(says), "{why:?}: {e}");
@@ -3989,6 +3996,7 @@ mod tests {
             (ExtendRefusal::LeavesSurface, "the moved edge's offset leaves the surface"),
             (ExtendRefusal::PastContinuation, "the grown trim runs past the surface's continuation"),
             (ExtendRefusal::CrossesOutline, "the grown trim crosses the face's own outline"),
+            (ExtendRefusal::EdgeGone, "one of the picked edges is gone once the edges beside it are extended"),
             (ExtendRefusal::PastPole, "it would run past a pole of its surface"),
             (ExtendRefusal::PastApex, "it would run past the apex of its cone"),
             (ExtendRefusal::OverATurn, "it would wrap round its surface past a full turn"),

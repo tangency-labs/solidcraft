@@ -151,6 +151,12 @@ pub(super) fn grown(
     for ((part, start), end) in parts.iter().zip(&turns).zip(turns.iter().cycle().skip(1)) {
         match part {
             Part::Moved(m) => {
+                // (what takes all of it away is an edge moved beside it, or a kept one)
+                let used_up = if matches!((start, end), (Turn::Both(_), _) | (_, Turn::Both(_))) {
+                    ExtendRefusal::EdgeGone
+                } else {
+                    ExtendRefusal::CrossesOutline
+                };
                 let start = match start {
                     Turn::Both([_, met]) => met,
                     Turn::One(end) => &end.met,
@@ -161,7 +167,7 @@ pub(super) fn grown(
                     Turn::One(end) => &end.met,
                     Turn::Kept => return Err(no_corner()),
                 };
-                push_moved(k, m, start, end, tol, &mut run)?;
+                push_moved(k, m, [start, end], used_up, tol, &mut run)?;
             }
             Part::Kept(u) => {
                 push_kept(k, u, start.one(), end.one(), tol, &mut run)?;
@@ -309,12 +315,12 @@ fn joint(k: &Kernel, before: &Out, after: &Out, by: &Frame) -> Result<[Meeting; 
 }
 
 /// The moved edge `m` from `start` to `end` as curves of the new loop, with the straight edges
-/// that carry a curved one on.
+/// that carry a curved one on; refused with `used_up` where nothing of it is left between them.
 fn push_moved(
     k: &Kernel,
     m: &Out,
-    start: &Meeting,
-    end: &Meeting,
+    [start, end]: [&Meeting; 2],
+    used_up: ExtendRefusal,
     tol: f64,
     to: &mut Run,
 ) -> Result<()> {
@@ -324,7 +330,7 @@ fn push_moved(
         // by its parameters at the ends, below: its chord need not run along its start tangent,
         // as an arc's does not)
         if (w1 - w0).dot(m.was.direction(k, false)?) <= tol {
-            return Err(too_far(ExtendRefusal::CrossesOutline));
+            return Err(too_far(used_up));
         }
         let mut c = segment(w0, w1)?;
         c.from = Some(m.was.edge);
@@ -332,7 +338,7 @@ fn push_moved(
         return Ok(());
     }
     if start.t == end.t || (end.t > start.t) != m.was.same {
-        return Err(too_far(ExtendRefusal::CrossesOutline));
+        return Err(too_far(used_up));
     }
     let mut curve = m.now.run.curve.copy(k)?;
     let mut span = Extent1d::from_raw(start.t.min(end.t), start.t.max(end.t));
