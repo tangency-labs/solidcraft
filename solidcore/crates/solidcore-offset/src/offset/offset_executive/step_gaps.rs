@@ -2230,9 +2230,15 @@ impl OffsetExecutive {
         // where there is one. Both faces take the chord within the same tolerance, so that they
         // close the gap alike.
         //
-        // Only by the rules of a shell's second try: without them the chord on this face is
-        // taken.
-        let section = if pinched || (straight && !kernel.touching_wall_rules()) {
+        // A local operation must ask on its first try: a plane always holds the chord, but
+        // its curved neighbour may hold only the section. Choosing the chord here and the
+        // section on the neighbour leaves two different boundary edges. Shells retain their
+        // usual first try and ask for the shared section under the touching-wall rules.
+        let section = if pinched
+            || (straight
+                && self.operation() != OffsetOperation::LocalOperation
+                && !kernel.touching_wall_rules())
+        {
             // (a face's outline touches itself at a pinched vertex: no section is sought there)
             None
         } else {

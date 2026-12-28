@@ -1,0 +1,1 @@
+split: a cut whose rim runs on a hair past where its flat end touches a bore keeps that piece of the rim as one edge instead of drawing it twice (#41462)
