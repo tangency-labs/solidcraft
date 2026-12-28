@@ -94,6 +94,49 @@ fn an_equal_chamfer_wider_than_its_wall_is_refused_naming_the_largest_that_fits(
     run(&mut s, "solid.chamfer", json!({"edges": edge, "distance": fits}));
 }
 
+/// #40839: a block 28 mm long whose end slopes at 45 degrees between two rounds of 3.0941520243478253,
+/// that end's five edges chamfered just past the room there, `round tan 22.5 degrees` = 1.28164.
+/// Asked 1.2868, the certificate ran out of its work and the refusal said so, naming no size, where
+/// every larger one asked was told how much fits. Each is refused naming a size next under the room,
+/// which builds.
+#[test]
+#[cfg(feature = "solidcore")]
+fn a_chamfer_just_past_the_room_of_a_slope_end_names_the_largest_that_fits() {
+    let mut s = Session::default();
+    let (x, z, top) = (27.775154570459964, 18.100762688540662, 32.26546249104667);
+    let (width, round) = (7.769260606196605, 3.0941520243478253);
+    run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [x, 0], [x, z], [13.610454767953955, top], [0, top]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": width, "direction": "negative", "operation": "new_body", "body_name": "B"}));
+    let uprights = json!([[x, 0, 9.050381344270331], [x, width, 9.050381344270331]]);
+    run(&mut s, "solid.fillet", json!({"body": "B", "edges": uprights, "radius": round}));
+    let before = volume(&mut s);
+    let edges = json!([
+        [19.27633468895636, 0, 26.599582570044262],
+        [19.27633468895636, width, 26.599582570044262],
+        [26.86889842455057, 0.9062561459093944, 19.007018834450058],
+        [26.86889842455057, 6.86300446028721, 19.007018834450058],
+        [x, 3.8846303030983025, z]
+    ]);
+    let chamfer = |d: f64| json!({"body": "B", "edges": edges.clone(), "tangent_chain": false, "distance": d});
+    let room = round * (2.0_f64.sqrt() - 1.0);
+    let mut fits = 0.0;
+    for asked in [1.2867662914591524, 2.0 * room] {
+        let e = s.execute("solid.chamfer", &chamfer(asked)).unwrap_err().to_string();
+        let named: f64 = e
+            .split_once("the largest distance that fits is ")
+            .and_then(|(_, rest)| rest.split_once(" mm"))
+            .and_then(|(n, _)| n.parse().ok())
+            .unwrap_or_else(|| panic!("{asked}: no distance named: {e}"));
+        assert!(named > 0.995 * room && named < room, "{asked}: {named}, room for {room}: {e}");
+        assert_eq!(volume(&mut s).to_bits(), before.to_bits(), "{asked}: the part stays as it was");
+        fits = named;
+    }
+    run(&mut s, "solid.chamfer", chamfer(fits));
+    assert!(volume(&mut s) < before, "the chamfer of {fits} takes from the block");
+}
+
 /// #25210: a periodic spline plate 1 mm thick shelled to a 0.24 mm wall, the upper rim of its
 /// sealed cavity chamfered 0.2 mm, with Certify geometry off. The fast run fails inside the blend
 /// (status 1001), and refusing that as too large (#12906) named 0.167 mm and ended the feature
