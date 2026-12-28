@@ -3082,6 +3082,7 @@ mod imported_strips_on_two_rounds_saved;
 mod join_beside_chamfered_bore;
 mod join_copies_saved;
 mod join_cylinder_sliver_saved;
+mod join_pieces_copied;
 mod join_targets_merged_saved;
 mod join_touching_cylinders_saved;
 mod joined_body_made_a_part;
