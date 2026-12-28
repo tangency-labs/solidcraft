@@ -11,8 +11,8 @@ place it builds its bead after every feature, display only, for the Welds folder
 adds `(2)`, `(3)`…), in a bronze colour. A bead is not a body: it is not listed
 under Bodies, does not count in mass properties and is not exported. Most welds
 need no real body. Beads become bodies only through `weld.to_bodies`, which adds an
-ordinary body for each bead: the welds stay, and the new bodies do not follow the welds
-or their parts. A weld that does not build when the design is opened, or
+ordinary body for each bead. The welds stay, but their own beads are not drawn while the new
+bodies are there, and the new bodies do not follow the welds or their parts. A weld that does not build when the design is opened, or
 that never built in this session, has no bead; `weld.status` says why. A weld that
 built earlier in the session and then stops building (its part or face is gone, or
 the size does not fit) keeps its last good shape: the bead it last built stays in
@@ -157,7 +157,8 @@ seam keeps `nugget_depth` but does not draw it; `reference_plane` is `sketch`; `
 `standard` (no finish given, so the symbol shows no contour), `flat`, `convex` or
 `concave`. Butt and plug open flat; the others open convex.
 `field_weld` is a mark on the symbol. `all_around` also builds a fillet's bead round the whole
-joint; on most other types it is only a mark. Both are set in the panel's symbol editor. Tack is a type.
+joint; on most other types it is only a mark. It turns on by itself when a bead along a joint
+closes on itself, unless the user keeps it off. Both are set in the panel's symbol editor. Tack is a type.
 
 `density` (kg/m³) and `overlap` (mm) are optional and empty by default. `density` is saved
 only: it changes no mass yet. `overlap` is how far a surfacing layer's
