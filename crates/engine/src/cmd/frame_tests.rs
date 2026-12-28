@@ -12799,6 +12799,22 @@ fn a_pasted_gusset_goes_between_the_pasted_supports() {
     paste_all_beside(&mut s);
 }
 
+/// Pasted without its member and moved, an end plate would lie on the original's: it is refused, as
+/// a trim to a face left behind is. Pasted in place, it stays on that member.
+#[test]
+fn a_moved_end_plate_pasted_without_its_member_is_refused() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [top], "direction": "outward"}))["feature"].as_u64().unwrap();
+    run(&mut s, "timeline.copy", json!({"features": [id]}));
+    let before = s.doc.to_json();
+    let refused = s.execute("timeline.paste", &json!({"translate": [0, 500, 0]})).unwrap_err().to_string();
+    assert!(refused.contains("external exact face attachment"), "{refused}");
+    assert_eq!(s.doc.to_json(), before);
+    let pasted = run(&mut s, "timeline.paste", json!({}));
+    assert!(pasted["errors"].as_array().unwrap().is_empty(), "{pasted}");
+}
+
 /// A pasted end plate names the pasted member, not the original's.
 #[test]
 fn a_pasted_end_plate_names_its_own_member() {
