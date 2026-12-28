@@ -1,1 +1,1 @@
-offset: the shell of a box with a round post a hair out of its side can have a face more, and other shells move by up to 1.3e-5 mm (#40621)
+offset: the shell of a box with a sloping top and a round post flush with its side, or a hair in or out of it, has its edges split at other points and can have a face more (#40621)
