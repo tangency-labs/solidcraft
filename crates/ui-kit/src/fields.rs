@@ -1880,6 +1880,35 @@ pub fn dropdown_picked(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&
     picked
 }
 
+/// The dropdown [`super::segmented`] shows when its words don't fit side by side. Like a segment,
+/// an option picked again counts, and option `n` answers to `targets[n]` too. Tokens: the dropdown's.
+pub(super) fn dropdown_in_place_of_segments(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], targets: &[&str]) -> bool {
+    let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
+    let row = label(ui).to_string();
+    let mut picked = false;
+    let mut restore_focus = false;
+    let trigger = dropdown_menu(ui, id, text, |ui| {
+        for (index, option) in options.iter().enumerate() {
+            let response = ui.selectable_value(selected, index, solidcraft_ui_text::tr_label(option));
+            picked |= response.clicked();
+            // Non-pointer activation does not trigger the popup's click-to-close.
+            if response.clicked() && !response.clicked_by(egui::PointerButton::Primary) {
+                ui.close();
+                restore_focus = true;
+            }
+            for target in std::iter::once(format!("dialog:{row}:{option}")).chain(targets.get(index).map(|target| (*target).to_string())) {
+                solidcraft_ui_registry::publish_target(&target, response.rect);
+            }
+        }
+    });
+    note_choice_width(ui, options.iter().copied(), 0.0);
+    if restore_focus {
+        trigger.request_focus();
+        ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    }
+    picked
+}
+
 /// [`dropdown`] over a long list, its options under group headings, that opens with its current
 /// choice in the middle of its view, the options on either side of it shown ([`dropdown`] always
 /// opens at the top of its list). `headings` puts a heading over the option at its index; headings
@@ -1916,6 +1945,7 @@ pub fn dropdown_grouped(ui: &mut Ui, id: &str, selected: &mut usize, options: &[
         }
     });
     ui.ctx().data_mut(|d| d.insert_temp(was_open, open));
+    note_choice_width(ui, options.iter().copied(), 0.0);
     trigger
 }
 
@@ -2061,10 +2091,17 @@ pub struct Selection {
 }
 
 /// Three looks: the active input in accent, a filled one in a quiet neutral tint, an empty one plain.
+/// Tab reaches it, and the focus ring goes around any of the three. Enter or Space clicks it and
+/// leaves it the keyboard; a pointer click does not, as on the icon buttons.
 pub fn selection_field(ui: &mut Ui, text: &str, options: Selection) -> Response {
     let Selection { active, filled } = options;
     let t = Tokens::get();
-    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::CLICK);
+    let sense = if crate::value_focus::tab_passes_pick_fields(ui.ctx()) { egui::Sense::CLICK } else { egui::Sense::click() };
+    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), sense);
+    crate::value_focus::note_pick_field(&response);
+    if response.clicked_by(egui::PointerButton::Primary) {
+        response.surrender_focus();
+    }
     // A separate action fill lets two-colour palettes reserve the focus accent for inverted ink.
     let inverted = t.form_primary_fill != t.form_primary;
     if active && !filled && !inverted {
@@ -2108,6 +2145,9 @@ pub fn selection_field(ui: &mut Ui, text: &str, options: Selection) -> Response 
         },
         false,
     );
+    if response.has_focus() {
+        crate::app_bar::paint_focus(ui.painter(), rect, t.control_radius);
+    }
     publish(ui, &response, egui::Role::Button);
     solidcraft_ui_registry::publish_rect(&format!("dialog:field:{}", label(ui)), rect);
     solidcraft_ui_registry::publish_count(&format!("dialog:selection:{}:filled", label(ui)), f64::from(filled));

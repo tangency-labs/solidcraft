@@ -392,9 +392,10 @@ pub struct Body {
     pub(crate) unchecked: Option<std::sync::Arc<crate::validation::Unchecked>>,
     /// The constant-radius rounds that made this body from another, when they did
     /// ([`crate::blend_corner::Rounds`]): a later round at a corner where they meet blends them
-    /// again with it. Anything else that makes a body leaves it out, and so does every new
-    /// history: the rounds are over the body its history is over.
-    pub(crate) rounds: Option<std::sync::Arc<crate::blend_corner::Rounds>>,
+    /// again with it. A move that keeps lengths carries them ([`crate::blend_corner::moved_rounds`]);
+    /// anything else that makes a body leaves them out, and so does every new history: the rounds
+    /// are over the body its history is over, unless they carry their own step.
+    pub(crate) rounds: Option<std::sync::Arc<crate::blend_corner::RoundsOf>>,
     /// What is known of this record ([`crate::validation::Known`]): SMLib's check of it and the
     /// heals tried on it that kept nothing, made once and shared by clones, which share the
     /// record. A body made of another record starts with nothing known.
@@ -674,6 +675,14 @@ impl<T> Default for Remembered<T> {
     }
 }
 
+impl<T> Remembered<T> {
+    /// What is kept now, in a list of its own: the same allocations, not copies.
+    fn share(&self) -> Self {
+        let made = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        Remembered { made: std::sync::Mutex::new(made), making: std::sync::Mutex::new(Vec::new()) }
+    }
+}
+
 impl<T> std::ops::Deref for Remembered<T> {
     type Target = std::sync::Mutex<Vec<((u64, u64), std::sync::Arc<T>)>>;
     fn deref(&self) -> &Self::Target {
@@ -723,6 +732,20 @@ fn remembered<T>(kept: &Remembered<T>, t: &MeshTolerance, make: impl FnOnce() ->
     Ok(m)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Plans solidcore made on this thread, not those found kept ([`plans_made`]).
+    static PLANS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f`; its answer and how many times it had a body planned on this thread.
+#[cfg(test)]
+pub(crate) fn plans_made<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = PLANS_MADE.with(std::cell::Cell::get);
+    let answer = f();
+    (answer, PLANS_MADE.with(std::cell::Cell::get) - before)
+}
+
 /// The display mesh of a body that several placed copies show (see `Body::display_of`): the
 /// body, and its mesh and plan once made.
 #[derive(Debug)]
@@ -733,8 +756,11 @@ pub(crate) struct SharedDisplay {
 }
 
 impl SharedDisplay {
+    /// The display of `original`, starting from the plans it keeps ([`Body::keeping_plans`]): an
+    /// imported part placed many times is drawn from the plan its import's check made.
     pub(crate) fn new(original: Body) -> Self {
-        SharedDisplay { original: Body { display_of: None, meshes: None, ..original }, meshes: Remembered::default(), plans: Remembered::default() }
+        let plans = original.memo().and_then(|memo| memo.plans.as_ref()).map(Remembered::share).unwrap_or_default();
+        SharedDisplay { original: Body { display_of: None, meshes: None, ..original }, meshes: Remembered::default(), plans }
     }
 
     /// The original's mesh at `t`. When its plan at `t` is made already (the viewport asks for
@@ -1298,6 +1324,20 @@ impl Body {
         Ok(Body::made(Body::bare(solid_record(record)?, None).with_unchecked_faces(fast)))
     }
 
+    /// This body, just made from `operands`, holding the geometry it kept from them once with
+    /// them ([`Brep::share_geometry_with`]): each step of a feature chain then costs what it
+    /// changed, not the whole body again. Only ready records are read, so none is made for this.
+    pub(crate) fn sharing_geometry_with(mut self, operands: &[&Body]) -> Body {
+        if let RecordCell::Ready(record) = &mut self.record
+            && let Some(record) = std::sync::Arc::get_mut(record)
+        {
+            let ready = |b: &&Body| matches!(b.record, RecordCell::Ready(_));
+            let sources: Vec<&Brep> = operands.iter().copied().filter(ready).map(|b| &**b.kernel_record()).collect();
+            record.share_geometry_with(&sources);
+        }
+        self
+    }
+
     /// A body solidcore made, as the build keeps it: itself, or held by the loopback kernel
     /// when a build with it asks for it ([`crate::loopback`]).
     #[cfg(feature = "backend-loopback")]
@@ -1649,7 +1689,11 @@ impl Body {
             .map(|l| match l {
                 Loop::Edges { edges } => edges
                     .iter()
-                    .map(|e| solidcraft_kernel_api::body_values::UsePcurve { edge: e.edge, forward: e.forward, pcurve: e.pcurve.clone() })
+                    .map(|e| solidcraft_kernel_api::body_values::UsePcurve {
+                        edge: e.edge,
+                        forward: e.forward,
+                        pcurve: e.pcurve.clone().into_inner(),
+                    })
                     .collect(),
                 Loop::Vertex { .. } => Vec::new(),
             })
@@ -1696,7 +1740,11 @@ impl Body {
         match self.held_item_answer("face exact", face, crate::topology::Numbering::face_id, |b, id| b.face_exact(id)) {
             Err(()) => None,
             Ok(Some(exact)) => Some(exact),
-            Ok(None) => self.record().faces.get(face).map(|f| solidcraft_kernel_api::FaceExact { surface: f.surface.clone(), form: f.nurbs.clone() }),
+            Ok(None) => self
+                .record()
+                .faces
+                .get(face)
+                .map(|f| solidcraft_kernel_api::FaceExact { surface: f.surface.clone(), form: f.nurbs.as_deref().cloned() }),
         }
     }
 
@@ -1804,7 +1852,7 @@ impl Body {
             regions: Vec::new(),
             shells: Vec::new(),
             faces,
-            edges: vec![brep::Edge { curve, nurbs: form, interval, vertices: ends, tolerance, uses }],
+            edges: vec![brep::Edge { curve, nurbs: form.map(Into::into), interval, vertices: ends, tolerance, uses }],
             vertices,
         })
     }
@@ -2344,16 +2392,19 @@ impl Body {
     /// radius), turning at sharp side edges as `turn` says, made it from `before`
     /// ([`crate::blend_corner::Rounds`]).
     pub(crate) fn with_rounds(mut self, before: &Body, edges: Vec<(usize, f64)>, turn: crate::FilletTurn) -> Self {
-        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::Rounds { before: before.clone(), edges, turn }));
+        let rounds = crate::blend_corner::Rounds { before: before.clone(), edges, turn, step: None };
+        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::RoundsOf::Made(Box::new(rounds))));
         self
     }
 
     /// The constant-radius rounds that made this body, when they did: the body they were made
     /// on, each edge they rounded (its index in that body's edge order) with its radius, and how
     /// they turn at sharp side edges. A later round at a corner where they meet blends them again
-    /// with it, so a saved model keeps this with the body ([`Body::with_rounds_of`]).
+    /// with it, so a saved model keeps this with the body ([`Body::with_rounds_of`]). The rounds
+    /// of a body this one is a moved or mirrored copy of are not given: they are not over this
+    /// body's history; a saved model keeps the body moved instead ([`Body::rounds_moved_from`]).
     pub fn rounds(&self) -> Option<(&Body, &[(usize, f64)], crate::FilletTurn)> {
-        self.rounds.as_deref().map(|r| (&r.before, r.edges.as_slice(), r.turn))
+        self.rounds.as_deref().and_then(crate::blend_corner::RoundsOf::made).map(|r| (&r.before, r.edges.as_slice(), r.turn))
     }
 
     /// This body as the rounds of `edges` (turning as `turn` says) made it from `before`, as
@@ -2372,6 +2423,41 @@ impl Body {
             .check_counts((self.face_count(), self.edge_count()), &[(before.face_count(), before.edge_count())])
             .map_err(crate::history::history_failed)?;
         Ok(self.with_rounds(before, edges, turn))
+    }
+
+    /// The body this one is a moved or mirrored copy of, and the matrix that moved it, where the
+    /// move carried that body's rounds ([`crate::blend_corner::moved_rounds`]): a saved model keeps
+    /// them so ([`Body::with_rounds_moved_from`]), the rounds themselves being over `from`.
+    pub fn rounds_moved_from(&self) -> Option<(&Body, [[f64; 4]; 4])> {
+        self.rounds.as_deref().and_then(crate::blend_corner::RoundsOf::moved_from)
+    }
+
+    /// This body as `from` moved by `matrix`, carrying `from`'s rounds, as
+    /// [`Body::rounds_moved_from`] gave them (read back from a saved model). Refused unless
+    /// `from` has rounds, the matrix keeps lengths, and this body's history is over `from`.
+    pub fn with_rounds_moved_from(self, from: &Body, matrix: [[f64; 4]; 4]) -> Result<Body> {
+        let bad = |what: &str| KernelError::Invalid(format!("moved rounds: {what}"));
+        if from.rounds.is_none() {
+            return Err(bad("the body moved has no rounds"));
+        }
+        if matrix.iter().flatten().any(|x| !x.is_finite()) || !crate::placement::keeps_lengths(&matrix) {
+            return Err(bad("a matrix that does not keep lengths"));
+        }
+        let history = self.history().filter(|h| h.operands == 1).ok_or_else(|| bad("the body has no history over the body moved"))?;
+        history
+            .check_counts((self.face_count(), self.edge_count()), &[(from.face_count(), from.edge_count())])
+            .map_err(crate::history::history_failed)?;
+        // The rounds are moved only when first asked for, and only over a history that takes each
+        // face and edge of `from` to one of this body's: one that doesn't is refused now, not left
+        // to give the copy no rounds then.
+        if crate::blend_corner::renumbering(history, (from.face_count(), from.edge_count())).is_none() {
+            return Err(bad("the body's history is not one face and edge for each of the body moved"));
+        }
+        let moved = crate::blend_corner::moved_rounds(from, self, matrix);
+        if moved.rounds.is_none() {
+            return Err(bad("the move carries no rounds"));
+        }
+        Ok(moved)
     }
 
     /// This body with no history: an operation whose history is not known.
@@ -4220,6 +4306,8 @@ impl Body {
         {
             return Ok(remembered(&shared.plans, t, || shared.original.mesh_plan_untimed(t).map(MadePlan::new))?.plan.transformed(m));
         }
+        #[cfg(test)]
+        PLANS_MADE.with(|n| n.set(n.get() + 1));
         let size = self.size();
         let (plan, stats) = guard("mesh", || solidcore_tess::plan(&self.record, t, size).map_err(crate::tess_error))?;
         // A face filled leniently has no hole on screen, but its pcurves or seams are still wrong:
@@ -4584,6 +4672,16 @@ impl Body {
     /// that read only the points (picking an edge, its ends), which run on every pick.
     pub fn edge_polylines(&self, tol: f64) -> Result<Vec<Vec<Vec3>>> {
         self.each_edge(tol, |_, _, points| points)
+    }
+
+    /// Edge `edge` (its index in the record) as the polyline the mesher draws it by at `t`, without
+    /// sampling the body's other edges: its own curve's points, its ends at its vertices. A face
+    /// too crowded for `t` can have it drawn by fewer points in the mesh.
+    #[track_caller]
+    pub fn edge_polyline(&self, edge: usize, t: &MeshTolerance) -> Result<Vec<Vec3>> {
+        self.require_brep("an edge's polyline")?;
+        let points = solidcore_tess::edge_curve_points(self.record(), edge, *t, self.size()).map_err(crate::tess_error)?;
+        Ok(points.into_iter().map(Into::into).collect())
     }
 
     /// Each edge's two ends, in record order: the first and last points of its
@@ -5676,6 +5774,20 @@ impl Body {
         let form = self.exact_form("flush faces")?;
         let (body, order) = &*form;
         body.faces_flush_with(order, face, among).map_err(|e| ops_failure("flush faces", e))
+    }
+
+    /// Each face against the faces of the body's other solids, in face order
+    /// ([`solidcore_ops::Body::touching_faces`]). `None` where a face lies between two solids or
+    /// bounds none.
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn touching_faces(&self) -> Result<Option<Vec<solidcraft_kernel_api::TouchingFace>>> {
+        let form = self.exact_form("faces of touching solids")?;
+        let (body, order) = &*form;
+        let found = body.touching_faces(order).map_err(|e| ops_failure("faces of touching solids", e))?;
+        let face = |t: solidcore_ops::TouchingFace| solidcraft_kernel_api::TouchingFace { free: t.free, point: t.point, touched: t.touched };
+        Ok(found.map(|faces| faces.into_iter().map(face).collect()))
     }
 
     /// The outward unit normal of face `face` when it is flat, with its proved bound
@@ -6862,6 +6974,12 @@ enum EdgeCurveForm {
 }
 
 impl EdgeCurve {
+    /// Wrap a `HeldCurve` directly for unit tests.
+    #[cfg(test)]
+    pub(crate) fn from_held(curve: Box<dyn solidcraft_kernel_api::HeldCurve>) -> Self {
+        Self(EdgeCurveForm::Held(curve))
+    }
+
     /// The edge's parameter range, from its start vertex to its end vertex.
     pub fn interval(&self) -> [f64; 2] {
         match &self.0 {
@@ -6953,13 +7071,13 @@ impl EdgeCurve {
 
 /// Record edge `e`'s curve exactly, in the exchange form.
 fn edge_exact_of(e: &brep::Edge) -> solidcraft_kernel_api::EdgeExact {
-    solidcraft_kernel_api::EdgeExact { curve: e.curve.clone(), form: e.nurbs.clone(), interval: e.interval }
+    solidcraft_kernel_api::EdgeExact { curve: e.curve.clone(), form: e.nurbs.as_deref().cloned(), interval: e.interval }
 }
 
 /// An edge on `exact`'s curve alone (no vertices, no uses), for reading points along it.
 fn edge_of_exact(exact: solidcraft_kernel_api::EdgeExact) -> brep::Edge {
     let solidcraft_kernel_api::EdgeExact { curve, form, interval } = exact;
-    brep::Edge { curve, nurbs: form, interval, vertices: [0, 0], tolerance: 0.0, uses: Vec::new() }
+    brep::Edge { curve, nurbs: form.map(Into::into), interval, vertices: [0, 0], tolerance: 0.0, uses: Vec::new() }
 }
 
 /// The kind of record edge `e`, by its curve's label ([`EdgeCurveKind`]).
