@@ -461,6 +461,40 @@ fn a_sheets_title_block_by_command() {
     unchanged(&mut s, json!({"sheet": "Sheet 1", "title_block": "gost-form-3"}), "`title_block`");
 }
 
+/// A sheet's border switches between the ISO 5457 and GOST 2.104 profiles by name; a new sheet can
+/// take either, or inherit its neighbour's, and another name is refused without changing the sheet.
+#[test]
+fn a_sheets_border_by_command() {
+    use solidcraft_doc::drawing::gost;
+    use solidcraft_geom::drawing_sheet::DrawingBorderProfile;
+
+    let mut s = drawing_session();
+    assert_eq!(sheets(&s)[0].border, Some(DrawingBorderProfile::iso()));
+    let steps = s.undo.len();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "border": "gost"}));
+    assert_eq!(sheets(&s)[0].border, Some(gost::border()));
+    assert_eq!(s.undo.len(), steps + 1);
+    // Not given keeps the sheet's own; margins still edit the chosen profile.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "margins": {"top_mm": 7.0}}));
+    let mut edited = gost::border();
+    edited.margins.top_mm = 7.0;
+    assert_eq!(sheets(&s)[0].border, Some(edited));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "border": "iso"}));
+    assert_eq!(sheets(&s)[0].border, Some(DrawingBorderProfile::iso()));
+    // A new sheet inherits the border, or takes the named standard outright.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "border": "gost"}));
+    run(&mut s, "drawing.sheet.add", json!({}));
+    assert_eq!(sheets(&s)[1].border, Some(gost::border()), "inherits the previous sheet's border");
+    run(&mut s, "drawing.sheet.add", json!({"border": "iso", "title_block": "built-in"}));
+    assert_eq!(sheets(&s)[2].border, Some(DrawingBorderProfile::iso()), "the named border");
+    assert_eq!(sheets(&s)[2].title_block, Some(solidcraft_geom::title_block::default_block()));
+    // Another name changes neither the sheet nor the undo stack.
+    let (before, undo) = (s.drawing("test").unwrap().clone(), s.undo.len());
+    let refusal = refused(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "border": "ansi"}));
+    assert!(refusal.contains("`border` is \"iso\" or \"gost\""), "{refusal}");
+    assert_eq!((s.drawing("test").unwrap(), s.undo.len()), (&before, undo));
+}
+
 /// A view a new block covers is listed with the ones the drawing space leaves out, and nothing
 /// moves; a block clear of every view lists none.
 #[test]

@@ -1,0 +1,29 @@
+{
+  "ar": {
+    "ui.drawing_panel.border_gost": "GOST 2.104-2006"
+  },
+  "de": {
+    "ui.drawing_panel.border_gost": "GOST 2.104-2006"
+  },
+  "en": {
+    "ui.drawing_panel.border_gost": "GOST 2.104-2006"
+  },
+  "he": {
+    "ui.drawing_panel.border_gost": "GOST 2.104-2006"
+  },
+  "ja": {
+    "ui.drawing_panel.border_gost": "GOST 2.104-2006"
+  },
+  "ko": {
+    "ui.drawing_panel.border_gost": "GOST 2.104-2006"
+  },
+  "ru": {
+    "ui.drawing_panel.border_gost": "ГОСТ 2.104-2006"
+  },
+  "vi": {
+    "ui.drawing_panel.border_gost": "GOST 2.104-2006"
+  },
+  "zh": {
+    "ui.drawing_panel.border_gost": "GOST 2.104-2006"
+  }
+}

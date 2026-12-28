@@ -7,8 +7,20 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    let settings =
-        ["documents", "dpi", "excluded", "line_group", "name", "orientation", "scale", "size", "terminator", "title_block", "title_block_overrides"];
+    let settings = [
+        "border",
+        "documents",
+        "dpi",
+        "excluded",
+        "line_group",
+        "name",
+        "orientation",
+        "scale",
+        "size",
+        "terminator",
+        "title_block",
+        "title_block_overrides",
+    ];
     let with = |extra: &[&'static str]| -> Vec<&'static str> {
         let mut keys = settings.to_vec();
         keys.extend_from_slice(extra);
@@ -29,6 +41,7 @@ fn strict_keeps_todays_errors() {
         ("drawing.sheet.add", json!({"name": null})),
         ("drawing.sheet.add", json!({"size": {"standard": "b7"}})),
         ("drawing.sheet.add", json!({"orientation": "upright"})),
+        ("drawing.sheet.add", json!({"border": "ansi"})),
         ("drawing.sheet.add", json!({"dpi": "high"})),
         ("drawing.sheet.set", json!({"sheet": 5})),
         ("drawing.sheet.set", json!({"sheet":"Sheet 1", "margins":{"top_mm":-1}})),

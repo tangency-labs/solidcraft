@@ -42,6 +42,13 @@ fn orientation<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
     }
 }
 
+fn border_kind<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::String(s) if matches!(s.as_str(), "iso" | "gost") => Ok(Some(s)),
+        _ => Err(serde::de::Error::custom(whole("`border` is \"iso\" or \"gost\""))),
+    }
+}
+
 /// A title block's definition, as `TitleBlock` reads it, a block's name (`template::named_block`), or
 /// `null` for none.
 fn title_block<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
@@ -190,6 +197,11 @@ pub struct SheetSettings {
     #[serde(default, deserialize_with = "orientation", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub orientation: Option<String>,
+    /// Its drawing border: `"iso"` for the ISO 5457 border or `"gost"` for GOST 2.104's (20 mm left,
+    /// 5 mm elsewhere, 0.5 mm line). Not given: kept, or for a new sheet that of the sheet it follows.
+    #[serde(default, deserialize_with = "border_kind", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub border: Option<String>,
     /// Its title block: a definition (`size_mm`, `outline_line_mm`, `cell_line_mm`, `cells`) that
     /// sits on the drawing border's lower-right corner and must fit inside it, `"built-in"` for the
     /// built-in block (170 x 45 mm), `"iso-7200"` for the 180 x 61 mm one with every ISO 7200 cell,

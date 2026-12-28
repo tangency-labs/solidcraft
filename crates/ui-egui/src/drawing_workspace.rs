@@ -4133,6 +4133,11 @@ mod tests {
             let drawing = h.app.session.drawing("test").unwrap();
             built_in_block(drawing.sheets[sheet].title_block.as_ref().expect("it has a title block"))
         };
+        let border = |h: &Harness, sheet: usize| h.app.session.drawing("test").unwrap().sheets[sheet].border.expect("it has a border");
+        let wanted_border = |block: BuiltInBlock| match block {
+            BuiltInBlock::GostForm1 | BuiltInBlock::GostForm1Assembly | BuiltInBlock::GostForm2a => solidcraft_engine::doc::drawing::gost::border(),
+            _ => solidcraft_engine::geom::drawing_sheet::DrawingBorderProfile::iso(),
+        };
         // The list beside its label, by the block it shows now: the sheet's row in the browser and the panel's
         // heading say Title block too.
         let pick = |h: &mut Harness, now: &str, row: &str| {
@@ -4159,6 +4164,7 @@ mod tests {
             pick(&mut h, now, row);
             now = row;
             assert_eq!((block(&h, 0), h.app.session.undo.len()), (Some(*wanted), undo + 1), "{at}: {row}");
+            assert_eq!(border(&h, 0), wanted_border(*wanted), "{at}: {row} brings its standard's border");
         }
         toggle_sheet_settings(&mut h.app);
         h.frames(3);
@@ -4184,6 +4190,7 @@ mod tests {
             assert_eq!(h.app.session.drawing("test").unwrap().sheets.len(), count + 2, "{wanted:?}: the sheet is added");
             let added = h.app.session.drawing("test").unwrap().sheets.iter().position(|sheet| !before.contains(&sheet.id)).unwrap();
             assert_eq!(block(&h, added), Some(wanted));
+            assert_eq!(border(&h, added), wanted_border(wanted), "{wanted:?}: its standard's border");
         }
     }
 

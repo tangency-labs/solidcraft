@@ -7,6 +7,7 @@ use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
     dimension::{DimensionKind, DimensionRole, DimensionTolerance, SecondUnit},
+    gost,
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
     template,
@@ -1282,6 +1283,7 @@ pub(super) struct AddSheet {
     name: String,
     after: usize,
     paper: PaperChoice,
+    border: usize,
     title_block: usize,
 }
 
@@ -1326,6 +1328,7 @@ impl AddSheet {
             name: String::new(),
             after,
             paper,
+            border: 0,
             title_block: 0,
         })
     }
@@ -1370,6 +1373,57 @@ pub(super) fn add_sheet_block(choice: usize) -> Option<Value> {
     }
 }
 
+fn standard_border_name(kind: &str) -> &'static str {
+    match kind {
+        "iso" => "ISO 5457",
+        "gost" => tr!("ui.drawing_panel.border_gost"),
+        _ => tr!("ui.graphics_custom"),
+    }
+}
+
+fn standard_border_label(kind: &str, paper: Option<Paper>) -> String {
+    let name = standard_border_name(kind);
+    match paper.map(|paper| paper.size) {
+        Some(SheetSize::Standard(size)) => format!("{name} · {}", size_name(size)),
+        _ => name.to_owned(),
+    }
+}
+
+/// A sheet's drawing border as its controls name it: ISO 5457, GOST 2.104, Custom or None.
+pub(super) fn border_label(paper: Option<Paper>, border: Option<&DrawingBorderProfile>) -> String {
+    match border {
+        Some(border) if *border == DrawingBorderProfile::iso() => standard_border_label("iso", paper),
+        Some(border) if *border == gost::border() => standard_border_label("gost", paper),
+        Some(_) => tr!("ui.graphics_custom").to_owned(),
+        None => tr!("ui.drawing_panel.none").to_owned(),
+    }
+}
+
+/// The border Add Sheet gives a sheet: 0 inherits the one it follows, 1 is ISO 5457, 2 is GOST 2.104.
+pub(super) fn add_sheet_border(choice: usize, inherited: Option<&DrawingBorderProfile>) -> Option<DrawingBorderProfile> {
+    match choice {
+        1 => Some(DrawingBorderProfile::iso()),
+        2 => Some(gost::border()),
+        _ => inherited.copied(),
+    }
+}
+
+/// The border a named title block switches to when it is picked: ISO blocks take ISO 5457 and GOST
+/// blocks take GOST 2.104. Inherit and None leave the border as chosen.
+fn title_block_border(choice: usize) -> Option<usize> {
+    let Value::String(name) = add_sheet_block(choice)? else { return None };
+    named_border(&name).map(|kind| if kind == "gost" { 2 } else { 1 })
+}
+
+/// The standard border that goes with a named title block: GOST forms take GOST 2.104, ISO forms
+/// take ISO 5457. None for Inherit, None (the no-block choice) or a custom block.
+fn named_border(name: &str) -> Option<&'static str> {
+    if !template::BLOCK_NAMES.contains(&name) {
+        return None;
+    }
+    Some(if name.starts_with("gost-") { "gost" } else { "iso" })
+}
+
 pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddSheet) -> Option<AddSheet> {
     let drawing = app.session.drawing("drawing.inspect").ok()?.clone();
     let after = drawing.sheets.get(form.after)?;
@@ -1382,13 +1436,31 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
         .actions(tr!("ui.drawing_sheets.add"), tr!("ui.cancel"), None)
         .show(ctx, ready, |ui| {
             sheet_columns(ui, &mut form.paper, |fields, paper| {
+                // Inherit, ISO 5457, GOST 2.104: the positions `add_sheet_border` reads.
+                let border_choices =
+                    vec![tr!("ui.drawing_panel.inherit").to_owned(), standard_border_label("iso", paper), standard_border_label("gost", paper)];
+                let effective_border = add_sheet_border(form.border, after.border.as_ref());
                 let block = match add_sheet_block(form.title_block) {
                     None => after.title_block.is_some(),
                     Some(sent) => !sent.is_null(),
                 };
-                paper_preview(fields, paper, after.border.is_some(), block);
+                paper_preview(fields, paper, effective_border.is_some(), block);
                 ui_kit::text_row(fields, tr!("ui.drawing_panel.name"), &mut form.name, &default_name);
-                paper_border(fields, paper, after.border.as_ref());
+                let current_border = border_choices
+                    .get(form.border)
+                    .filter(|_| form.border != 0)
+                    .cloned()
+                    .unwrap_or_else(|| border_label(paper, after.border.as_ref()));
+                ui_kit::row(fields, tr!("ui.drawing_panel.border"), |ui| {
+                    ui_kit::dropdown_menu(ui, "drawing_add_sheet_border", &current_border, |ui| {
+                        for (index, label) in border_choices.iter().enumerate() {
+                            if ui_kit::list_picker(ui, &format!("drawing_add_sheet_border_{index}"), label, form.border == index).clicked() {
+                                form.border = index;
+                                ui.close();
+                            }
+                        }
+                    })
+                });
                 // Inherit, each named block, then none: the positions `add_sheet_block` reads.
                 let choices = std::iter::once(tr!("ui.drawing_panel.inherit"))
                     .chain(NAMED_BLOCKS.iter().map(|(name, _)| named_label(name)))
@@ -1405,6 +1477,11 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
                         for (index, label) in choices.iter().enumerate() {
                             if ui_kit::list_picker(ui, &format!("drawing_add_sheet_block_{index}"), label, form.title_block == index).clicked() {
                                 form.title_block = index;
+                                // Choosing a named block brings its standard's border along; Inherit and None
+                                // leave the border chosen above alone.
+                                if let Some(border) = title_block_border(index) {
+                                    form.border = border;
+                                }
                                 ui.close();
                             }
                         }
@@ -1435,6 +1512,9 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
         }
         if let Some(block) = add_sheet_block(form.title_block) {
             params["title_block"] = block;
+        }
+        if form.border != 0 {
+            params["border"] = json!(if form.border == 1 { "iso" } else { "gost" });
         }
         match app.run("drawing.sheet.add", params) {
             Ok(result) => {
@@ -1609,14 +1689,7 @@ pub(super) fn paper_preview(ui: &mut egui::Ui, paper: Option<Paper>, has_border:
 }
 
 pub(super) fn paper_border(ui: &mut egui::Ui, paper: Option<Paper>, border: Option<&DrawingBorderProfile>) {
-    let label = match border {
-        Some(border) if *border == DrawingBorderProfile::iso() => match paper.map(|paper| paper.size) {
-            Some(SheetSize::Standard(size)) => format!("ISO 5457 · {}", size_name(size)),
-            _ => "ISO 5457".to_owned(),
-        },
-        Some(_) => tr!("ui.graphics_custom").to_owned(),
-        None => tr!("ui.drawing_panel.none").to_owned(),
-    };
+    let label = border_label(paper, border);
     ui.add_enabled_ui(false, |ui| choice(ui, tr!("ui.drawing_panel.border"), 0, &[&label]));
 }
 
@@ -2016,7 +2089,26 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u6
     }
     sheet_scale_field(app, ui, sheet);
     next_sheet_section(ui, "ui.drawing_panel.border_title");
-    paper_border(ui, Some(sheet.sheet), sheet.border.as_ref());
+    let current_border = border_label(Some(sheet.sheet), sheet.border.as_ref());
+    let mut border_change: Option<&'static str> = None;
+    ui_kit::row(ui, tr!("ui.drawing_panel.border"), |ui| {
+        ui_kit::dropdown_menu(ui, "drawing_sheet_border", &current_border, |ui| {
+            for kind in ["iso", "gost"] {
+                let label = standard_border_label(kind, Some(sheet.sheet));
+                let profile = if kind == "iso" { DrawingBorderProfile::iso() } else { gost::border() };
+                let selected = sheet.border == Some(profile);
+                if ui_kit::list_picker(ui, &format!("drawing_sheet_border_{kind}"), &label, selected).clicked() {
+                    if !selected {
+                        border_change = Some(kind);
+                    }
+                    ui.close();
+                }
+            }
+        })
+    });
+    if let Some(kind) = border_change {
+        change_sheet(app, sheet.id, "border", json!(kind));
+    }
     if let Some(border) = &sheet.border {
         let edit = ui_kit::button(ui, tr!("ui.drawing_settings.edit_margins"), Button::Normal);
         crate::scenario::publish_target("drawing:margins:edit", edit.rect);
@@ -2027,22 +2119,27 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u6
     }
     let none = tr!("ui.drawing_panel.none");
     let current = block_label(sheet.title_block.as_ref());
-    let mut replacement = None;
+    let mut replacement: Option<(Value, Option<&'static str>)> = None;
     ui_kit::row(ui, tr!("ui.drawing_panel.title_block"), |ui| {
         ui_kit::dropdown_menu(ui, "drawing_sheet_title_block", current, |ui| {
             let named = NAMED_BLOCKS.iter().map(|(name, _)| (named_label(name), json!(name)));
             for (label, value) in named.chain([(none, Value::Null)]) {
                 if ui_kit::list_picker(ui, label, label, current == label).clicked() {
                     if current != label {
-                        replacement = Some(value);
+                        let border = value.as_str().and_then(named_border);
+                        replacement = Some((value, border));
                     }
                     ui.close();
                 }
             }
         });
     });
-    if let Some(value) = replacement {
-        change_sheet(app, sheet.id, "title_block", value);
+    if let Some((value, border)) = replacement {
+        let mut params = json!({"title_block": value});
+        if let Some(kind) = border {
+            params["border"] = json!(kind);
+        }
+        set_sheet(app, sheet.id, params);
     }
     let template = tr!("ui.drawing_panel.template");
     ui.add_enabled_ui(false, |ui| choice(ui, template, 0, &[none]));
