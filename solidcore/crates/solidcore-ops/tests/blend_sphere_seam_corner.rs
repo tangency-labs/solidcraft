@@ -420,15 +420,17 @@ fn a_chamfer_on_an_off_centre_bores_rim_is_the_same_all_round_the_ball() {
         b.check_solid().unwrap();
         whole - volume(&b)
     };
+    // (`rel` measures against 1 at least, and these volumes are a few hundredths)
+    let apart = |got: f64, want: f64| (got / want - 1.0).abs();
     for d in [0.08, 0.1] {
         let plain = removed(30.0, true, d);
         // the next order in d is about d / 10 of the first
         let first = first_order_chamfer(d);
-        assert!(rel(plain, first) < 0.02, "{d}: {plain} against {first}");
+        assert!(apart(plain, first) < 0.02, "{d}: {plain} against {first}");
         for (turn, both) in [(120.0, false), (130.0, false), (233.0, true)] {
             let got = removed(turn, both, d);
             assert!(
-                rel(got, plain) < 1e-4,
+                apart(got, plain) < 1e-4,
                 "{turn} degrees, both {both}, {d}: {got} against {plain}"
             );
         }
