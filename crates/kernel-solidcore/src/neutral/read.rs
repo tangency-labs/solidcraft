@@ -14,7 +14,6 @@
 //! the model's size alone. A face no shell lists is refused, never left out.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::f64::consts::PI;
 
 use solidcore_ops::label::curve_interval;
 use solidcore_record::brep::{Brep, Curve, Curve2, Frame, Loop, MAX_SHELLS, Region, Shell, Surface, VERSION};
