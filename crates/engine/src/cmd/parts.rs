@@ -3520,20 +3520,25 @@ fn flat_seat_at(
         let Ok(near) = body.body.faces_within(at, tol) else { continue };
         for (face, distance) in near {
             let pick = BorePick { body: body.name.clone(), kind: BorePickKind::Face, index: face, point: crate::schema::types::Point3(at) };
-            let Some((wall, bore)) = picked_wall(body, &pick, false) else { continue };
-            let Some((supported, support_face)) = flat_wall(&body.body, wall, bore, sh) else { continue };
+            let Some((wall, bore)) = picked_wall(body, &pick, true) else { continue };
             let Some((_, source, component, path, _)) = names.placements.iter().find(|(name, ..)| name == &body.name) else { continue };
-            let Some(origin) = named_bore_origin(s, &names.document, &names.state, source, *component, path, &supported, support_face, cmd) else {
-                continue;
-            };
-            hits.push((distance, supported, path.clone(), origin));
+            // A hole without such a support counts too: a point as near to it as to a chamfered one is ambiguous.
+            let seat = flat_wall(&body.body, wall, bore, sh).and_then(|(supported, face)| {
+                let origin = named_bore_origin(s, &names.document, &names.state, source, *component, path, &supported, face, cmd)?;
+                Some((supported, origin))
+            });
+            hits.push((distance, wall, path.clone(), seat));
         }
     }
     let Ok(Some((wall, path))) = nearest_hole(hits.iter().map(|(distance, wall, path, _)| (*distance, *wall, path.clone())).collect()) else {
         // An uncertain promotion must not make a previously valid coordinate pick fail.
         return None;
     };
-    hits.into_iter().find(|(_, w, p, _)| p == &path && w.same_hole(&wall)).map(|(_, _, _, origin)| (wall, path, SeatOrigin::Named(origin)))
+    let of_hole = hits.into_iter().filter(|(_, w, p, _)| p == &path && w.same_hole(&wall));
+    let (_, supported, origin) = of_hole
+        .filter_map(|(distance, _, _, seat)| seat.map(|(supported, origin)| (distance, supported, origin)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    Some((supported, path, SeatOrigin::Named(origin)))
 }
 
 /// Where a pick on a hole's rim seats a part.
@@ -3993,6 +3998,31 @@ fn countersink_bore(body: &solidcraft_kernel::Body, face: usize) -> Option<(usiz
     None
 }
 
+/// [`countersink_bore`] from any cone of a chamfer made in several steps: in over the narrow rim of
+/// each internal cone to the next one, down to the cone that meets the bore.
+fn stepped_countersink_bore(body: &solidcraft_kernel::Body, mut face: usize) -> Option<(usize, solidcraft_kernel::CylinderFace, Vec3)> {
+    let topology = body.topology();
+    loop {
+        if let Some(seat) = countersink_bore(body, face) {
+            return Some(seat);
+        }
+        let (cone, _) = solidcraft_kernel::cone_face(body, face).filter(|(cone, _)| cone.internal)?;
+        // Each cone is narrower than the one before, so the walk ends.
+        face = solidcraft_kernel::face_edge_indices(body, face).into_iter().find_map(|edge| {
+            let rim = solidcraft_kernel::edge_circle(body, edge)?;
+            let tolerance = body.edge_tolerance(edge)?.max(body.tolerance());
+            if rim.radius + tolerance >= cone.radius {
+                return None;
+            }
+            topology.edge_uses(edge)?.map(|u| u.face as usize).find(|&next| {
+                next != face
+                    && solidcraft_kernel::cone_face(body, next)
+                        .is_some_and(|(inner, _)| inner.internal && (inner.radius - rim.radius).abs() <= tolerance)
+            })
+        })?;
+    }
+}
+
 /// A structured pick identifies the surface and placement, including coincident copies.
 fn picked_wall(body: &solidcraft_doc::ModelBody, pick: &BorePick, require_internal: bool) -> Option<(HoleWall, usize)> {
     let tol = body.display_tol().max(1e-6);
@@ -4015,12 +4045,19 @@ fn picked_wall(body: &solidcraft_doc::ModelBody, pick: &BorePick, require_intern
         on_face(face)?;
         Some(seat)
     });
-    let (face, c, on) = countersink.or_else(|| {
+    let found = countersink.or_else(|| {
         faces.into_iter().find_map(|face| {
             let c = solidcraft_kernel::cylinder_between_rims(&body.body, face).filter(|c| !require_internal || c.internal)?;
             Some((face, c, on_face(face)?))
         })
-    })?;
+    });
+    // The outer cone of a chamfer in steps meets no bore itself.
+    let stepped = || {
+        let face = matches!(pick.kind, BorePickKind::Face).then_some(pick.index)?;
+        on_face(face)?;
+        stepped_countersink_bore(&body.body, face)
+    };
+    let (face, c, on) = found.or_else(stepped)?;
     let along = (on - c.axis_point).dot(c.axis);
     // A point just inside the wall makes a rim pick unambiguous for the circle joint.
     let inset = (c.end - c.start).min(1.0) * 0.1;
@@ -4781,12 +4818,56 @@ mod tests {
         run(&mut s, "solid.chamfer", json!({"edges":[[43.3,15,20]], "distance":1}));
         let mut picks = chamfered_fastener_picks(&s, 20., 20.);
         picks.extend(chamfered_fastener_picks(&s, 40., 20.));
-        let inserted = run(&mut s, "parts.fastener", json!({"family":"washer", "picks":picks}));
+        let inserted = run(&mut s, "parts.fastener", json!({"family":"socket_head_cap_screw", "picks":picks}));
         assert_eq!(inserted["size"], "M6", "size is chosen from the 6.6 mm bore");
         assert_eq!(inserted["joints"].as_array().unwrap().len(), 2);
         for (joint, x) in inserted["joints"].as_array().unwrap().iter().zip([20., 40.]) {
             assert!(fastener_seat(&s, &json!({"joint":joint})).dist(Vec3::new(x, 15., 20.)) < 1e-6);
         }
+    }
+
+    /// A 0.5 mm chamfer on the 1 mm one's mouth, r=4.3, goes 0.5 out along the plate and 0.5 down
+    /// the cone: rims at r=4.8, z=20 and r=4.3-0.5/sqrt(2), z=20-0.5/sqrt(2). The point halfway
+    /// between is on the outer cone, which meets no bore. A cap's r=5 rests on the outer rim.
+    #[test]
+    fn the_outer_cone_of_a_chamfer_in_two_steps_leads_to_its_bore() {
+        let (base, _) = chamfered_fastener_plate(false);
+        let mut s = base.scratch();
+        run(&mut s, "solid.chamfer", json!({"edges":[[24.3,15,20]], "distance":0.5, "name":"Second"}));
+        let half = 0.25 * 0.5_f64.sqrt();
+        let point = Vec3::new(20. + (4.8 + 4.3 - 2. * half) / 2., 15., 20. - half);
+        let index = {
+            let state = s.model.state();
+            let b = &state.body("Plate").unwrap().body;
+            (0..b.face_count())
+                .find(|&f| solidcraft_kernel::cone_face(b, f).is_some() && b.point_lies_on_face(f, point, 1e-6).unwrap().is_some())
+                .unwrap()
+        };
+        for pick in [json!({"picks":[{"body":"Plate", "type":"face", "index":index, "point":point}]}), json!({"at":point})] {
+            let mut s = s.scratch();
+            let mut args = json!({"family":"socket_head_cap_screw", "size":"M6"});
+            for (key, value) in pick.as_object().unwrap() {
+                args[key.as_str()] = value.clone();
+            }
+            let inserted = run(&mut s, "parts.fastener", args);
+            assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 15., 20.)) < 1e-6, "{pick}");
+        }
+    }
+
+    /// Two plates overlap beside x=0, each with a bore of r=1.1 whose wall is 0.003 from the point:
+    /// as near to the chamfered bore as to the plain one. Only one has a chamfer to seat on, and
+    /// that must not decide which hole was meant.
+    #[test]
+    fn a_point_as_near_to_a_plain_hole_as_to_a_chamfered_one_is_still_ambiguous() {
+        let mut s = Session::default();
+        for (name, x) in [("Left", -1.103), ("Right", 1.103)] {
+            run(&mut s, "solid.box", json!({"corner":[-10,-10,0], "length":20, "width":20, "height":8, "operation":"new", "body_name":name}));
+            run(&mut s, "solid.cylinder", json!({"base":[x,0,-1], "radius":1.1, "height":10, "operation":"cut", "targets":[name]}));
+        }
+        run(&mut s, "solid.chamfer", json!({"body":"Left", "edges":[[-0.003,0,8]], "distance":0.2}));
+        let pick = json!({"family":"socket_head_cap_screw", "size":"M2", "at":[0,0,4]});
+        let refused = s.execute("parts.fastener", &pick).unwrap_err().to_string();
+        assert!(refused.contains("equidistant from multiple holes"), "{refused}");
     }
 
     #[test]
