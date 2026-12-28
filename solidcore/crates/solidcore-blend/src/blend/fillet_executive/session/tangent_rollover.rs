@@ -411,6 +411,7 @@ impl FilletSession<'_> {
                     &mut kept,
                     onto_edge_only,
                     alone,
+                    self.objects.past_walls != PastWalls::Withheld,
                     &mut tangency,
                 )?;
                 self.objects.kept_a_side_at_a_joint |= kept;
@@ -1465,7 +1466,9 @@ const LIMIT_BISECTIONS: usize = 40;
 /// solved only while a side with a tangent edge may still roll over (none where neither face has
 /// one), a probe that fails finds no rollover ([`probe`]), and the solver is as before after.
 /// `alone` as in [`sides_wholly_off`]; the flag returned with the rolls says that a side rolls
-/// over and the probe read past a face's end to find it ([`Sides`]).
+/// over and the probe read past a face's end to find it ([`Sides`]), or that two sharp rims
+/// carry the ball only together: a blend that fails after either is refused as it is without
+/// ([`FilletSession::withhold_rolls_past_walls`]). `rims_together` is whether two rims may.
 ///
 /// # Errors
 /// [`SolidError::Unported`] and a cancellation from the probes; those of restoring the solver
@@ -1480,6 +1483,7 @@ fn rails_wholly_past(
     kept: &mut bool,
     onto_edge_only: bool,
     alone: bool,
+    rims_together: bool,
     tangency: &mut Tangency,
 ) -> Result<([Option<Rollover>; 2], bool)> {
     let none = [None, None];
@@ -1542,7 +1546,7 @@ fn rails_wholly_past(
     // both contacts can lie past their faces until the ball rests on both edges together.
     // Try those pairs before leaving both sides unrolled. The same fan and section checks
     // apply, including the tangency margin for a ball carried on two edges.
-    if out.iter().all(Option::is_none) && sides.wholly_off.iter().all(|off| *off) {
+    if rims_together && out.iter().all(Option::is_none) && sides.wholly_off.iter().all(|off| *off) {
         let [first, second] = &sides.candidates;
         for &a in first.iter().filter(|r| r.onto_edge) {
             for &b in second.iter().filter(|r| r.onto_edge) {
@@ -1550,7 +1554,7 @@ fn rails_wholly_past(
                 let trial = [Some(a), Some(b)];
                 let on = copy_of(&mut copy, target)?;
                 if carried(k, on, solver, inputs, &sides, trial, true)? {
-                    return Ok((trial, sides.past_a_wall));
+                    return Ok((trial, true));
                 }
             }
         }
