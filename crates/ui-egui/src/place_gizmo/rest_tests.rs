@@ -149,26 +149,25 @@ fn a_press_off_centre_does_not_jump_the_pad() {
     assert!((end[1] - (start[1] + dy)).abs() < 6.0, "y jumped: start {start:?} end {end:?}");
 }
 
-/// A value box deliberately dropped against the marker still leaves its edge to the marker.
-/// The box's grip must not take a press that belongs to the marker.
+/// A value box dropped against the marker leaves the overlapping point to the marker.
 #[test]
-fn a_press_on_the_value_box_edge_by_the_marker_takes_the_marker() {
+fn a_pinned_value_box_clears_the_marker_and_keeps_its_drop_point() {
     let mut h = plate();
     h.step(&json!({"start": "plastic.rest"})).unwrap();
     h.step(&json!({"click": {"world": [40, 25, 10]}})).unwrap();
     h.settle();
     let start = h.at(&json!({"handle": "rest:position"})).unwrap();
-    // Automatic placement now keeps the box off every marker. Recreate the intentional
-    // contact by pinning a user-dropped box, which keeps its place beside the marker.
+    // Pin the box where its left edge would cover the marker.
     let shown = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the value box");
     let marker = egui::pos2(start[0] as f32, start[1] as f32);
     assert!(!shown.intersects(super::super::hit_area(marker)), "the automatic value box clears the position marker: {shown:?} {marker:?}");
     let pinned = egui::pos2(marker.x + 8.0, marker.y - shown.height() * 0.5);
     h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("sc_canvas_box_dropped"), Some(pinned)));
     h.settle();
-    let edge = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the value box");
-    let from = egui::pos2(edge.left(), (start[1] as f32).clamp(edge.top(), edge.bottom()));
-    assert!(edge.contains(from), "the press is on the box: {edge:?} {from:?}");
+    let box_rect = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the value box");
+    assert!(!box_rect.intersects(super::super::hit_area(marker)), "the pinned box clears the marker: {box_rect:?}");
+    assert_eq!(h.ctx.data(|d| d.get_temp::<Option<egui::Pos2>>(egui::Id::unique("sc_canvas_box_dropped"))), Some(Some(pinned)));
+    let from = egui::pos2(pinned.x, marker.y);
     assert!(from.distance(marker) <= super::super::REACH, "the press reaches this position marker: {marker:?} {from:?}");
     let state = h.app.viewport.surface_placement.as_ref().unwrap();
     assert!(

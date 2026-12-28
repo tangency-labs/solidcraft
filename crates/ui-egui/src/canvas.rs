@@ -1980,7 +1980,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // Also without an arrow (the value does not evaluate yet): the box still keeps off the handles.
     // Clear of the command window first, then off the placement handles: the handles have the
     // last word, as a box over a grip takes the press meant for it (#6608).
-    let mut place = BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) };
+    let mut place = BoxPlace { handle_obstacles: &handles, placement_grips: &placement_grips, ..box_place(app, proj) };
     let size = box_size(ui, egui::Id::unique("sc_canvas_area"), label, note.as_deref());
     let rect = match past_tip {
         Some((from, ts)) => {
@@ -2120,6 +2120,8 @@ pub(crate) struct BoxPlace<'a> {
     pub handles: Option<egui::Rect>,
     /// Separate actual hit regions, so space between independent arrows remains available.
     pub handle_obstacles: &'a [egui::Rect],
+    /// Shared placement grips also keep their clearance from a pinned box.
+    pub placement_grips: &'a [egui::Rect],
     /// The open part of the drawing area: the view less the ribbon, the panels and bars over it
     /// and its own controls ([`open_area`]). A box that would sit on any of them moves clear of
     /// them (#32697).
@@ -2485,7 +2487,14 @@ fn value_box_full(
     let view = place.view.unwrap_or_else(|| ui.clip_rect());
     let pinned = main.then(|| dropped(ui.ctx())).flatten().map(|p| {
         let size = box_size(ui, area, label, note);
-        (p.clamp(view.min, (view.max - size).max(view.min)), egui::Align2::LEFT_TOP)
+        let rect = egui::Rect::from_min_size(p.clamp(view.min, (view.max - size).max(view.min)), size);
+        // Keep the drop point for when the grip moves away.
+        let rect = if place.placement_grips.iter().any(|grip| grip.intersects(rect)) {
+            clear_of_dialog(rect, BoxPlace { view: Some(view), handle_obstacles: place.placement_grips, ..Default::default() })
+        } else {
+            rect
+        };
+        (rect.min, egui::Align2::LEFT_TOP)
     });
     let pinned = pinned.or_else(|| {
         let (dock, bar) = (main.then(|| box_dock(ui.ctx())).flatten()?, nav_bar_in(ui.ctx(), view)?);
