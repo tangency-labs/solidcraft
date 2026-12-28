@@ -747,6 +747,14 @@ impl TightCornerSpec {
             .all(|n| n.dot(self.base_normal) == 0.0)
     }
 
+    /// Whether the walls stand on the base to the rounding of unit vectors: a square corner
+    /// turned in space, whose dot products are a few ulps, not zero.
+    fn square_walls_to_rounding(&self) -> bool {
+        self.wall_normals
+            .iter()
+            .all(|n| n.dot(self.base_normal).abs() <= 8.0 * f64::EPSILON)
+    }
+
     fn base_intersection(&self, distances: [f64; 2]) -> Point3 {
         let [n0, n1] = self.wall_normals;
         let [d0, d1] = distances;
@@ -1812,7 +1820,7 @@ impl TightCornerSpec {
     ///
     /// `InvalidInput` for oblique walls or a degenerate `half_turn_cos`.
     pub fn patch_volume_delta(&self) -> Result<f64> {
-        if !self.square_walls() {
+        if !self.square_walls_to_rounding() {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
                 "this closed-form volume requires walls perpendicular to the base",
@@ -1841,7 +1849,7 @@ impl TightCornerSpec {
     ///
     /// `InvalidInput` for oblique walls or a degenerate `half_turn_cos`.
     pub fn corner_volume_delta(&self) -> Result<f64> {
-        if !self.square_walls() {
+        if !self.square_walls_to_rounding() {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
                 "this closed-form volume requires walls perpendicular to the base",

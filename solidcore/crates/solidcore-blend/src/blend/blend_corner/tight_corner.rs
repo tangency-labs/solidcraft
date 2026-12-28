@@ -1461,9 +1461,11 @@ pub fn build_bridge_join_edge(
         };
 
         if flank_surface.natural_uv_domain_with_nurb(k)? != flank_domain {
-            pseudo
-                .geom_mut(flank_geom)?
-                .set_fillet_surface(Some(flank_surface));
+            // The same cylinder with a longer domain: it keeps the class it was built with.
+            let flank = pseudo.geom_mut(flank_geom)?;
+            let exact_class = flank.exact_class;
+            flank.set_fillet_surface(Some(flank_surface));
+            flank.exact_class = exact_class;
         }
 
         set_edge_curve(pseudo.brep_mut(), section, Some(curve_3d))?;
@@ -2598,6 +2600,28 @@ mod tests {
                 "deg={deg}: num={vol} exact={exact}"
             );
         }
+    }
+
+    /// A square corner turned in space: its normals' dot products are a few ulps, not zero.
+    /// The volumes are those of the upright corner; a wall leaning by 0.01 is refused.
+    #[test]
+    fn closed_form_volume_of_a_turned_square_corner() {
+        let upright = make_spec_angle(0.5 * PI, 2.0, 5.0);
+        let nf = Vec3::new(1.0, 2.0, 3.0) * (1.0 / 14.0_f64.sqrt());
+        let n0 = Vec3::new(2.0, -1.0, 0.0) * (1.0 / 5.0_f64.sqrt());
+        let n1 = nf.cross(n0);
+        let corner = |w1| TightCornerSpec::new(Point3::new(1.0, 2.0, 3.0), nf, [n0, w1], 2.0, 5.0);
+        let turned = corner(n1).unwrap();
+        for (got, want) in [
+            (turned.patch_volume_delta(), upright.patch_volume_delta()),
+            (turned.corner_volume_delta(), upright.corner_volume_delta()),
+        ] {
+            let (got, want) = (got.unwrap(), want.unwrap());
+            assert!((got - want).abs() < 1e-13 * want, "{got} {want}");
+        }
+        let leaning = corner(n1 * (1.0 - 1e-4_f64).sqrt() + nf * 0.01).unwrap();
+        assert!(leaning.patch_volume_delta().is_err());
+        assert!(leaning.corner_volume_delta().is_err());
     }
 
     #[test]
