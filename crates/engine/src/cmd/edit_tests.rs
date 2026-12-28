@@ -8381,6 +8381,32 @@ fn bodies_an_edit_can_t_tell_apart_are_named_in_its_reply() {
     assert!(note.contains("`Foot`, `Foot (2)`"), "{note}");
 }
 
+/// #42755: a body a later Remove takes away is not renamed ahead, and the reply names it: the Remove
+/// doesn't find it under its new name and says so. The other body keeps its material.
+#[test]
+fn a_body_removed_later_is_named_in_the_reply_when_its_name_changes() {
+    for (picks, names, left, want) in [
+        (vec![0, 40], json!({"body_names": ["A", "B"]}), "Foot (2)", vec![("A", 0, "Steel"), ("B", 40, "Default")]),
+        (vec![0], json!({"body_name": "A"}), "Foot", vec![("A", 0, "Default")]),
+    ] {
+        let mut s = feet(&picks, json!({"body_name": "Foot"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new", "body_name": "Other"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+        let remove = run(&mut s, "solid.remove", json!({"bodies": [left]}))["feature"].as_u64().unwrap();
+        assert!(s.model.state().body(left).is_none());
+        let reply = edit_feet(&mut s, &picks, names);
+        let note = reply["note"].as_str().unwrap();
+        assert!(note.starts_with(&format!("what was set on `{left}` ")), "{note}");
+        let error = s.model.result(remove).unwrap().error.clone().unwrap();
+        assert!(error.contains(&format!("unknown body `{left}`")), "{error}");
+        let mut want = rows(&want);
+        want.extend(rows(&[("Other", 200, "Default")]));
+        assert_eq!(made_of(&s), want);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.model.result(remove).unwrap().error.is_none());
+    }
+}
+
 /// #42755: a pattern's renamed copies keep the material set on them.
 #[test]
 fn copies_renamed_in_their_pattern_keep_their_own_material() {

@@ -230,7 +230,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "features: [id|name], position: insertion slot in the current history | after: id|name | before: id|name (exactly one; a feature not in `features`, found in the timeline as it is when the command runs); selected features keep their relative order; active?: bool (as timeline.reorder's); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke",
     ),
-    CommandSpec::new("timeline.redefine", "Edit Feature", crate::checked!("timeline.redefine", redefine))
+    CommandSpec::new("timeline.redefine", "Edit Feature", crate::checked!("timeline.redefine", redefine_keeping_bodies))
         .icon("edit")
         .contract(&REDEFINE_CONTRACT)
         .output(output_schema_for::<TimelineRedefined>)
@@ -6058,7 +6058,8 @@ fn made_bodies_of(s: &Session, id: u64) -> Vec<String> {
 /// so do the selection and whether it is hidden (#42755). A rename `body.rename` refuses is left to
 /// the redefinition as before. Several bodies, a frame's members and a pattern's copies take the
 /// names the edit gives them on a copy of the design rolled back to the feature. Returns the bodies
-/// left out, as the edit doesn't tell which of its bodies is which or the new name is in use.
+/// left out: the edit doesn't tell which of its bodies is which, the new name is in use, or a later
+/// feature takes the body away.
 fn rename_the_bodies_first(s: &mut Session, p: &Value) -> Result<Vec<String>> {
     let cmd = "timeline.redefine";
     // What is wrong with the edit is the redefinition's to say.
@@ -6067,6 +6068,15 @@ fn rename_the_bodies_first(s: &mut Session, p: &Value) -> Result<Vec<String>> {
     };
     let Some(f) = s.doc.feature(id).filter(|f| !f.keep_removed).cloned() else { return Ok(Vec::new()) };
     let asked = asked_body_names(params);
+    let frame = matches!(f.kind, FeatureKind::FrameMember { .. });
+    if !frame {
+        // Behind a body kept as it was saved, the body shown is renamed, not the one it hides; also
+        // where the history is rolled back to before the feature, which then makes none here.
+        let names: Vec<&str> = asked.iter().map(String::as_str).collect();
+        if names.iter().all(|n| n.is_empty()) || super::kept_body::name_kept_instead(s, cmd, id, &names)? {
+            return Ok(Vec::new());
+        }
+    }
     let made = made_bodies_of(s, id);
     let several = made.len() > 1 || matches!(f.kind, FeatureKind::Pattern { .. });
     let renames = match (&f.kind, params.as_object()) {
@@ -6078,14 +6088,10 @@ fn rename_the_bodies_first(s: &mut Session, p: &Value) -> Result<Vec<String>> {
         _ if several => Feature::requests(&asked) != f.requested_body_names,
         _ => true,
     };
-    if made.is_empty() || !renames || asked.iter().all(String::is_empty) && !matches!(f.kind, FeatureKind::FrameMember { .. }) {
+    if made.is_empty() || !renames {
         return Ok(Vec::new());
     }
-    // Behind a body kept as it was saved, the body shown is renamed, not the one it hides.
-    if super::kept_body::name_kept_instead(s, cmd, id, &asked.iter().map(String::as_str).collect::<Vec<_>>())? {
-        return Ok(Vec::new());
-    }
-    if several || matches!(f.kind, FeatureKind::FrameMember { .. }) {
+    if several || frame {
         return Ok(rename_as_the_edit_does(s, p, id, &made));
     }
     if let ([body], Some(name)) = (made.as_slice(), asked.first().filter(|n| !n.is_empty()))
@@ -6095,6 +6101,7 @@ fn rename_the_bodies_first(s: &mut Session, p: &Value) -> Result<Vec<String>> {
         let before = s.doc.clone();
         if super::browser::rename_one(s, cmd, body, name, false).is_err() {
             s.doc = before;
+            return Ok(made);
         } else if super::features::copy_sources_of(s, Some(id), &f.kind).is_some() {
             // What was set on a copy stays where the model shows the copy the design names.
             s.refresh_from(&before, false);
@@ -6112,7 +6119,7 @@ fn rename_as_the_edit_does(s: &mut Session, p: &Value, id: u64, made: &[String])
     let mut edited = s.scratch();
     super::browser::set_marker(&mut edited, s.doc.feature_index(id).map(|at| at + 1));
     // The redefinition itself says why it is refused.
-    if redefine_feature(&mut edited, p).is_err() {
+    if redefine(&mut edited, p).is_err() {
         return Vec::new();
     }
     let found = same_bodies(s, &edited, id).unwrap_or_default();
@@ -6123,11 +6130,19 @@ fn rename_as_the_edit_does(s: &mut Session, p: &Value, id: u64, made: &[String])
     let removed =
         |name: &str| s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == name)));
     let mut pairs: Vec<(String, usize, String)> = found.into_iter().filter(|(old, new)| old != new).map(|(old, new)| (old, 0, new)).collect();
-    // A name is free when no body has it, or one that takes another name here.
-    while let Some(at) = pairs.iter().position(|(_, _, new)| removed(new) || state.body(new).is_some() && !pairs.iter().any(|(old, ..)| old == new)) {
+    // A body a later feature takes away is not there to rename. A name is free when no body has it,
+    // or one that takes another name here.
+    let used = |name: &String| state.body(name).is_some() || made.contains(name);
+    while let Some(at) =
+        pairs.iter().position(|(old, _, new)| state.body(old).is_none() || removed(new) || used(new) && !pairs.iter().any(|(other, ..)| other == new))
+    {
         left.push(pairs.remove(at).0);
     }
     super::browser::rename_import_bodies_batch(s, "timeline.redefine", id, &pairs, &mut Vec::new());
+    // One it refused has its old name still.
+    let renamed = made_bodies_of(s, id);
+    let followed = |old: &String, new: &String| made.iter().position(|n| n == old).and_then(|at| renamed.get(at)) == Some(new);
+    left.extend(pairs.into_iter().filter(|(old, _, new)| !followed(old, new)).map(|(old, ..)| old));
     left
 }
 
@@ -6216,17 +6231,17 @@ fn keep_saved_values(old: &FeatureKind, new: &mut FeatureKind, kept: &Value) -> 
     Ok(())
 }
 
-/// Rebuild a feature in its original timeline slot and authoring context before accepting the edit.
-fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
+/// `timeline.redefine`: [`redefine`], with what is kept under the names of the feature's bodies.
+fn redefine_keeping_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     // The selection follows a renamed body, and goes back when the edit is refused: the session
     // puts back the rest.
     let selection = s.selection.clone();
-    let done = rename_the_bodies_first(s, p).and_then(|left| Ok((left, redefine_feature(s, p)?)));
+    let done = rename_the_bodies_first(s, p).and_then(|left| Ok((left, redefine(s, p)?)));
     let (left, mut reply) = done.inspect_err(|_| s.selection = selection)?;
     if !left.is_empty() {
         let names = left.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
         let left = format!(
-            "what was set on {names} (material, colour) and what names them stay with those names: the edit doesn't tell which body each became, or its new name is in use"
+            "what was set on {names} (material, colour) and what names them stay with those names: the edit doesn't tell which body each became, its new name is in use, or a later feature takes it away"
         );
         let note = reply.get("note").and_then(Value::as_str).map_or_else(|| left.clone(), |note| format!("{note}. {left}"));
         reply["note"] = json!(note);
@@ -6234,8 +6249,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-/// [`redefine`]'s work.
-fn redefine_feature(s: &mut Session, p: &Value) -> Result<Value> {
+/// Rebuild a feature in its original timeline slot and authoring context before accepting the edit.
+fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
     let cid = str_(p, "command").ok_or_else(|| bad(cmd, "`command` must name the feature's command"))?;
