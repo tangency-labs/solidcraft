@@ -4557,6 +4557,73 @@ fn a_chamfer_as_deep_as_a_slot_that_runs_out_is_refused_not_built_too_small() {
     }
 }
 
+/// The same where the slot ends in one quarter round, from one side to the other's line, or in a
+/// point of two arcs: with one side picked, its arc is the chain's end. The offsets of the side left
+/// the arc up to 22 % too small, the more so the further it turns. As deep as the slot such a
+/// chamfer is refused with a size that fits. A smaller one is built.
+#[test]
+fn a_chamfer_of_a_slot_that_ends_in_a_point_is_not_built_too_small_along_its_arc() {
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let combine =
+        |a: Body, b: Body, op| solidcore_ops::boolean::boolean(a, b, op).unwrap().unwrap();
+    let up = [0.0, 1.0, 0.0];
+    let (r, depth, half, top) = (22.0_f64, 1.4747_f64, 1.64649_f64, 26.4_f64);
+    let y = r - depth - 5.0;
+    let line = |start, end| Curve::Line { start, end };
+    let arc = |x: f64, radius: f64, start: f64, end: f64| Curve::Arc {
+        center: [x, y, top],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start,
+        end,
+    };
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let wide = 2.0 * half;
+    // two arcs of twice the width meet in the middle, each round a centre 3 half widths out
+    let turn = det::acos(0.75);
+    let bottom = [
+        line([-half, y, -5.0], [half, y, -5.0]),
+        line([half, y, -5.0], [half, y, top]),
+    ];
+    let quarter_round = [
+        arc(-half, wide, 0.0, quarter),
+        line([-half, y, top + wide], [-half, y, -5.0]),
+    ];
+    let point = [
+        arc(-3.0 * half, 2.0 * wide, 0.0, turn),
+        arc(3.0 * half, 2.0 * wide, 2.0 * quarter - turn, 2.0 * quarter),
+        line([-half, y, top], [-half, y, -5.0]),
+    ];
+    for (name, end) in [("quarter round", &quarter_round[..]), ("point", &point[..])] {
+        let outline = [&bottom[..], end].concat();
+        let tool = extrude(&outline, up, 15.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        let core = solidcore_ops::make_cylinder([0.0, 0.0, -9.0], r - depth, 60.0).unwrap();
+        let tool = combine(tool, core, BooleanOp::Subtract);
+        let cylinder = solidcore_ops::make_cylinder([0.0; 3], r, 44.0).unwrap();
+        let slotted = combine(cylinder, tool, BooleanOp::Subtract);
+        let side = edge_at(&slotted, [half, det::sqrt(r * r - half * half), 12.0]);
+        let chain = solidcore_ops::tangent_chain(&slotted, None, &[side], &[], 0.17)
+            .unwrap()
+            .members;
+        assert_eq!(chain.len(), 2, "{name}");
+        let chamfered = |size: f64| {
+            let b = slotted.copy().unwrap();
+            let second = ChamferSecond::Distance(size);
+            chamfer_sides_facing(&b, &chain, size, second, up).map(|()| b)
+        };
+        match chamfered(depth) {
+            Err(Error::TooLarge { size, .. }) => {
+                assert!(size > 0.9 * depth && size < depth, "{name}: {size}");
+            }
+            other => panic!("{name}: {:?}", other.map(|_| "built")),
+        }
+        let b = chamfered(depth / 2.0).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{name}");
+    }
+}
+
 /// The L of solidcraft#41764, 12 high, its inside corner's edge upright at the origin and its
 /// walls 30 long, with the wall `y = 0`'s foot chamfered `first`, then the wall `x = 0`'s
 /// `second`, each its height up the wall and its width along the floor.

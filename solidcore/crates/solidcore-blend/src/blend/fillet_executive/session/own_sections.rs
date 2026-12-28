@@ -10,7 +10,7 @@
 //!
 //! Not upstream (solidcore's). No recursion.
 
-use super::two_offsets::{section_bends, section_is_exact};
+use super::two_offsets::{section_bends, section_is_exact, wedge_at};
 use crate::blend::chamfer_section::{self, Section};
 use crate::blend::fillet_standard_solver::p1::{FilletLaw, OffsetRatio};
 use crate::geom::extent1d::Extent1d;
@@ -162,8 +162,8 @@ fn laws_of(from: [f64; 2], to: [f64; 2], least: f64) -> Result<Option<OffsetLaws
 /// How each of `members` is chamfered where its chain is one of this module's, `None` for the
 /// others. Such a chain is open, of one size and without a knife edge. Each edge on it lies
 /// between planes or has an exact section ([`section_is_exact`]), or lies between two edges that
-/// do (or at the chain's end beside one) and does not go round from one bent section to another
-/// alike ([`goes_round`]). The edges with a section of their own agree on the straight section's
+/// do and does not go round from one bent section to another alike ([`goes_round`]), or lies at the
+/// chain's end beside one whose offsets its own sections ask for too ([`offsets_at`]). The edges with a section of their own agree on the straight section's
 /// offsets within half the body's tolerance: where they do not, the chain is held station by
 /// station. On at least one of them a face bends across the edge so that its own offsets are not
 /// those within it, and two edges with offsets of their own do not meet unless
@@ -228,6 +228,35 @@ fn goes_round(k: &Kernel, b: &crate::Brep, e: EdgeId) -> Result<bool> {
     }
     let [start, end] = ways;
     Ok(start.dot(end) < -0.5)
+}
+
+/// The offsets the section across `m` at `part` of its edge (0 its start, 1 its end) asks for, the
+/// first size's face first. `None` where there are none, or the section cannot be measured.
+///
+/// # Errors
+///
+/// A cancel, and those of the topology reads.
+fn offsets_at(k: &Kernel, b: &mut crate::Brep, m: &Member, part: f64) -> Result<Option<[f64; 2]>> {
+    let t = b.edge(m.id)?.interval.evaluate(part);
+    let [u0, u1] = m.uses;
+    let mut measured = || -> Result<Option<[f64; 2]>> {
+        let wedge = wedge_at(k, b, u0, u1, t)?;
+        let Some(bends) = section_bends(k, b, u0, u1, t)? else {
+            return Ok(None);
+        };
+        if bends.iter().all(|x| x.abs() <= chamfer_section::STRAIGHT) {
+            return Ok(straight(m.size, wedge));
+        }
+        let bends = turned(bends, m.on_second);
+        Ok(match chamfer_section::offsets(wedge, bends, m.size)? {
+            Section::Fits(own) => Some(own),
+            Section::NoChamfer(_) => None,
+        })
+    };
+    match measured() {
+        Err(e) if e.is_cancelled() => Err(e),
+        found => Ok(found.ok().flatten()),
+    }
 }
 
 /// [`own_sections`] of one chain, in its members' order; `None` where it is not one of them.
@@ -323,14 +352,25 @@ fn own_chain(
         }
         let ((from, bent_there), (to, _)) = match next {
             [Some(from), Some(to)] => (from, to),
-            [Some(one), None] | [None, Some(one)] => (one, one),
+            // At the chain's end there is no other to go to: the one's offsets are right all along
+            // only where the sections in the middle and at the end ask for them too. The point or
+            // the quarter round of a slot that runs out at a cylinder's end asks for others.
+            [Some(one), None] | [None, Some(one)] => {
+                let end = if next[0].is_none() { 0.0 } else { 1.0 };
+                for part in [0.5, end] {
+                    if offsets_at(k, b, m, part)?.is_none_or(|own| apart(own, one.0)) {
+                        return Ok(None);
+                    }
+                }
+                (one, one)
+            }
             [None, None] => return Ok(None),
         };
         // An edge that goes round from one bent section to another alike (the round end of a slot
-        // that runs out at a cylinder's end) needs other offsets in its middle, as above. At the
-        // chain's end there is no other to compare with: how far the edge turns says it.
+        // that runs out at a cylinder's end) needs other offsets in its middle, as above; and so
+        // does one that turns that far between two that are not quite alike.
         let both = next.iter().all(Option::is_some);
-        if (both && bent_there && !apart(from, to)) || goes_round(k, b, m.id)? {
+        if both && ((bent_there && !apart(from, to)) || goes_round(k, b, m.id)?) {
             return Ok(None);
         }
         let [from, to] = [from, to].map(|offsets| turned(offsets, m.on_second));
