@@ -853,24 +853,31 @@ fn profile_cycles(profile: &[ProfileEdge]) -> Option<Vec<Vec<Piece>>> {
 /// The closed outline `cycle` with each run of lines that go on straight into one another
 /// (every inner end within `tol` of the whole) as one line, also across its start.
 fn joined_lines(cycle: Vec<Piece>, tol: f64) -> Vec<Piece> {
-    let whole = |p: &Piece, q: &Piece| match (*p, *q) {
-        (Piece::Line { a, b }, Piece::Line { b: c, .. }) => {
-            let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
-            let w = [c[0] - a[0], c[1] - a[1]];
-            let off = (w[0] * u[1] - w[1] * u[0]).abs();
-            (u[0] * v[0] + u[1] * v[1] > 0.0 && off <= tol * det::hypot(w[0], w[1]))
-                .then_some(Piece::Line { a, b: c })
-        }
-        _ => None,
+    // A line with the ends inside it, which every longer line is measured against again.
+    type Run = (Piece, Vec<[f64; 2]>);
+    let whole = |(p, inner): &Run, (q, more): &Run| -> Option<Run> {
+        let (Piece::Line { a, b }, Piece::Line { b: c, .. }) = (*p, *q) else {
+            return None;
+        };
+        let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
+        let w = [c[0] - a[0], c[1] - a[1]];
+        let room = tol * det::hypot(w[0], w[1]);
+        let inner: Vec<_> = inner.iter().chain([&b]).chain(more).copied().collect();
+        (u[0] * v[0] + u[1] * v[1] > 0.0
+            && inner
+                .iter()
+                .all(|x| (w[0] * (x[1] - a[1]) - w[1] * (x[0] - a[0])).abs() <= room))
+        .then_some((Piece::Line { a, b: c }, inner))
     };
-    let mut joined: Vec<Piece> = Vec::new();
+    let mut joined: Vec<Run> = Vec::new();
     for piece in cycle {
+        let next = (piece, Vec::new());
         match joined.last_mut() {
-            Some(last) => match whole(last, &piece) {
+            Some(last) => match whole(last, &next) {
                 Some(line) => *last = line,
-                None => joined.push(piece),
+                None => joined.push(next),
             },
-            None => joined.push(piece),
+            None => joined.push(next),
         }
     }
     if joined.len() > 1 {
@@ -883,7 +890,7 @@ fn joined_lines(cycle: Vec<Piece>, tol: f64) -> Vec<Piece> {
             joined.pop();
         }
     }
-    joined
+    joined.into_iter().map(|(piece, _)| piece).collect()
 }
 
 /// Limits at the pinches for a straight chain between the same two planes. Joining the
@@ -1363,6 +1370,34 @@ mod tests {
         assert_eq!(joined.len(), 4);
         assert_eq!(joined.iter().map(Piece::twice_area).sum::<f64>(), 48.0);
         assert_eq!(joined[0].ends(), ([0.0, 0.0], [6.0, 0.0]));
+    }
+
+    /// A side of three lines that bends a little at each cut, with 0.01 to stay within. The
+    /// whole side from (0, 0) to (30, -0.0126) passes (10, 0.009) at 0.009 + 0.0126/3 = 0.0132,
+    /// although it passes (20, 0) at 0.0084: the third line stays apart, also when the outline
+    /// starts inside the side. Ending at (30, 0) every cut is within 0.009, and it is one line.
+    #[test]
+    fn a_side_is_joined_only_while_every_cut_stays_within_the_tolerance() {
+        for (end, lines) in [(-0.0126, 5), (0.0, 4)] {
+            let points = [
+                [0.0, 0.0],
+                [10.0, 0.009],
+                [20.0, 0.0],
+                [30.0, end],
+                [30.0, 10.0],
+                [0.0, 10.0],
+            ];
+            for start in 0..points.len() {
+                let cycle = (0..points.len())
+                    .map(|i| Piece::Line {
+                        a: points[(start + i) % points.len()],
+                        b: points[(start + i + 1) % points.len()],
+                    })
+                    .collect();
+                let joined = joined_lines(cycle, 0.01);
+                assert_eq!(joined.len(), lines, "end {end}, start {start}");
+            }
+        }
     }
 
     #[test]
