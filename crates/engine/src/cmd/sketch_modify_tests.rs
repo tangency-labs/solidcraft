@@ -2172,6 +2172,29 @@ fn extend_lengthens_a_line_off_a_fixed_corner_another_curve_keeps() {
 }
 
 #[test]
+fn extend_keeps_the_added_line_in_line_with_the_line_it_grew_from() {
+    // A length dimension keeps the free end where it is, so Extend adds a line from it. Turning
+    // the first line afterwards turns the added one with it.
+    let mut s = new_sketch();
+    let wall = ids(&run(&mut s, "sketch.line", json!({"points":[[30,-40],[30,40]],"connect":false,"infer":false}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [wall]}));
+    let l1 = ids(&run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]],"connect":false,"infer":false}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{l1}.start"), "b": "origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [l1.clone()], "value": 10}));
+    let before = sketch(&s).curves.len();
+    run(&mut s, "sketch.extend", json!({"curve": l1, "at": [9, 0]}));
+    assert_eq!(sketch(&s).curves.len(), before + 1, "a line is added");
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", format!("{l1}.end")], "type": "vertical", "value": 6}));
+    let sk = sketch(&s);
+    let added = sk.curves.last().expect("the added line");
+    let CurveKind::Line { a, b } = added.kind else { panic!("a line") };
+    let (a, b) = (sk.point(a).expect("start"), sk.point(b).expect("end"));
+    assert!((a.y.abs() - 6.0).abs() < 1e-6, "the first line turned: {a:?}");
+    assert!((b.x - 30.0).abs() < 1e-6, "still reaches the wall: {b:?}");
+    assert!(a.cross(b).abs() < 1e-6, "in line with the first line: {a:?} {b:?}");
+}
+
+#[test]
 fn extend_names_the_length_dimension_that_holds_a_shared_end() {
     // #25534: a length dimension stops the line from lengthening. Extend says so and changes nothing.
     let mut s = new_sketch();

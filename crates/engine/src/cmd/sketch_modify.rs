@@ -2486,7 +2486,7 @@ pub(super) fn stop_point(sk: &Sketch, ci: usize, q: Vec2) -> Option<usize> {
 /// when the stop already is one, a new point otherwise. A new point stopped in the middle of a
 /// curve is pinned onto it, as the free-end path pins its end, so the extension is attached to
 /// the curve it stops on instead of lying loose over it.
-fn add_line_extension(sk: &mut Sketch, end: usize, q: Vec2, stop: Option<usize>, cutter: Option<usize>) -> Result<String> {
+fn add_line_extension(sk: &mut Sketch, ci: usize, end: usize, q: Vec2, stop: Option<usize>, cutter: Option<usize>) -> Result<String> {
     let b = match stop {
         Some(p) => p,
         None => {
@@ -2497,7 +2497,9 @@ fn add_line_extension(sk: &mut Sketch, end: usize, q: Vec2, stop: Option<usize>,
             p
         }
     };
-    sk.add_curve(CurveKind::Line { a: end, b }, None)?;
+    let new = sk.add_curve(CurveKind::Line { a: end, b }, None)?;
+    // The new line is the rest of line `ci`, so it stays in line with it through later edits.
+    add_c(sk, ConstraintKind::Collinear { a: ci, b: new })?;
     Ok(sk.points.get(b).map(|x| x.id.clone()).unwrap_or_default())
 }
 
@@ -2710,7 +2712,7 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
         if let Some(why) = constraint_on_the_line(sk, ci) {
             return Err(bad("sketch.extend", format!("{why} holds this end, so the line cannot extend")));
         }
-        return add_line_extension(sk, end, q, stop, cutter);
+        return add_line_extension(sk, ci, end, q, stop, cutter);
     }
 
     // An end held by a constraint, or lying on a circle or arc, stays where it is too: the
@@ -2729,13 +2731,13 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
     };
 
     if end_is_held {
-        return add_line_extension(sk, end, q, stop, cutter);
+        return add_line_extension(sk, ci, end, q, stop, cutter);
     }
 
     // A free end moves along instead, if the solver lets it; else a new line.
     match move_end(sk, end, q, stop, cutter)? {
         Some(moved) => Ok(moved),
-        None => add_line_extension(sk, end, q, stop, cutter),
+        None => add_line_extension(sk, ci, end, q, stop, cutter),
     }
 }
 
