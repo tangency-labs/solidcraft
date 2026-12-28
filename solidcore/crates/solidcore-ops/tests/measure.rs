@@ -1950,6 +1950,72 @@ fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
     );
 }
 
+/// #41983: the wall of a half-round notch in an extruded outline is read in as few steps as the
+/// wall of the same arc bulging outward, and either way the interval holds the closed form. The
+/// arc is of radius 1 about (10, 5), in the side at x = 10 of a 10 mm square: from `+z` every
+/// normal is a quarter turn away, and from `+x` they turn from 0, at the arc's middle, to a
+/// quarter turn at its ends. The notch's wall has its arc along its second parameter: its
+/// pieces were halved along the wall's straight lines too, so there were as many as the square
+/// of the bulge's.
+#[test]
+fn a_notch_s_wall_is_read_in_as_few_steps_as_a_bulge_s() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    use solidcore_ops::sweep::{extrude, DraftCorner};
+    all_fixes();
+    let corners = [
+        [10.0, 6.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 4.0, 0.0],
+    ];
+    let mut steps = Vec::new();
+    // from (10, 4) to (10, 6): the bulge anticlockwise by (11, 5), the notch clockwise by (9, 5)
+    for axis in [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
+        let mut outline = vec![SweepCurve::Arc {
+            center: [10.0, 5.0, 0.0],
+            axis,
+            reference: [0.0, -1.0, 0.0],
+            radius: 1.0,
+            start: 0.0,
+            end: PI,
+        }];
+        outline.extend(corners.windows(2).map(|w| SweepCurve::Line {
+            start: w[0],
+            end: w[1],
+        }));
+        let up = [0.0, 0.0, 1.0];
+        let body = extrude(&outline, up, 10.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        let (_, order) = body.to_record().unwrap();
+        let walls: Vec<usize> = (0..order.faces.len())
+            .filter(|&f| body.face_plane_normal(&order, f).unwrap().is_none())
+            .collect();
+        assert_eq!(walls.len(), 1, "{walls:?}");
+        for (d, want) in [
+            (up, [PI / 2.0, PI / 2.0]),
+            ([1.0, 0.0, 0.0], [0.0, PI / 2.0]),
+        ] {
+            let token = CancelToken::after_polls(u64::MAX);
+            let got = cancel::within(&token, || {
+                body.face_normal_angle_interval(&order, walls[0], d)
+            });
+            let [lo, hi] = got.unwrap().unwrap();
+            assert!(
+                lo <= want[0] && want[0] - lo < 0.021,
+                "{lo} against {want:?}"
+            );
+            assert!(
+                hi >= want[1] && hi - want[1] < 0.021,
+                "{hi} against {want:?}"
+            );
+            steps.push(token.polls().unwrap());
+        }
+    }
+    let (bulge, notch) = (steps[0] + steps[1], steps[2] + steps[3]);
+    assert!(notch <= 2 * bulge, "{notch} against {bulge}: {steps:?}");
+}
+
 /// `Body::curve_face_gap_bound` bounds a spline and a conic on a face near 0, bounds a lifted
 /// spline at its shift, rejects out-of-range face indices, returns `None` for invalid interval
 /// or floor, and honours cancellation.
