@@ -1029,6 +1029,15 @@ fn a_lofted_shell_whose_edge_steps_sideways_builds() {
     quarters_are_alike(&[&round[..], &both.map(|(t, whole)| (BOTH_ENDS, t, whole))].concat());
 }
 
+/// #35649: a wall of that shell which the usual way refuses and a later one builds, its quarters alike.
+/// The usual way made once more with its edges as traced builds this wall too, but tried before
+/// that later way it left the quarters 10.6 mm^3 apart: 18198.222 and 18187.612 instead of
+/// 18185.635 four times.
+#[test]
+fn a_later_way_that_builds_a_lofted_shell_keeps_its_corners_alike() {
+    quarters_are_alike(&[(ROUND_END, 4.7, 72_742.541)]);
+}
+
 /// #34749: the dome of #25995, hollowed. The dome is a loft through 15 arches, each a cosine from
 /// its ridge down to a straight foot 3 mm high. `main` refuses these walls: 2 and 2.9 mm with the
 /// wide end open, 1 mm with the narrow end open, and 2.999 and 4 mm with the bottom open. The last
