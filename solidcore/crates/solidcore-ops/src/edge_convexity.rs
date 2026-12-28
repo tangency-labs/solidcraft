@@ -54,7 +54,7 @@ pub(crate) fn edge_middle(
         return Ok(None);
     };
     let fa = record.faces.get(a.face as usize).ok_or(Error::Exception)?;
-    let along = solidcore_convert::curve(edge.nurbs.as_ref().unwrap_or(&edge.curve))
+    let along = solidcore_convert::curve(edge.nurbs.as_deref().unwrap_or(&edge.curve))
         .map_err(|e| Error::Record(e.to_string()))?;
     let Some((point, tangent)) = kernel::edge_point(&along, edge.interval) else {
         return Ok(None);

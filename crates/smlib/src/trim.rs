@@ -3,7 +3,7 @@
 //! chosen by points, as [`crate::ops`] chooses them.
 
 use serde_json::json;
-pub use solidcore_ops::extend::{ExtendNote, Measure};
+pub use solidcore_ops::extend::{ExtendNote, Measure, TurnRoom};
 /// What [`Brep::untrim_face`] does with the face's outer boundary (`true` and `false` convert:
 /// back on the surface's box, kept).
 pub use solidcore_ops::untrim::Outer;
@@ -140,7 +140,38 @@ impl Brep {
         how: Continuation,
         measure: Measure,
     ) -> Result<(Brep, Option<ExtendNote>)> {
-        let (r, note) = match core::trim::extend_sheet_measured(self.core(), point, tolerance, distance, how, measure) {
+        self.extend_sheet_impl(point, tolerance, distance, how, measure, false)
+    }
+
+    /// [`Brep::extend_sheet_measured`] preserving interior split vertices along ungrown sides of a
+    /// whole-box face, for a caller growing one face taken from a multi-face sheet whose edge
+    /// count or neighbour sewing relies on those splits.
+    pub fn extend_sheet_keeping_splits(
+        &self,
+        point: [f64; 3],
+        tolerance: f64,
+        distance: f64,
+        how: Continuation,
+        measure: Measure,
+    ) -> Result<(Brep, Option<ExtendNote>)> {
+        self.extend_sheet_impl(point, tolerance, distance, how, measure, true)
+    }
+
+    fn extend_sheet_impl(
+        &self,
+        point: [f64; 3],
+        tolerance: f64,
+        distance: f64,
+        how: Continuation,
+        measure: Measure,
+        keep_side_splits: bool,
+    ) -> Result<(Brep, Option<ExtendNote>)> {
+        let res = if keep_side_splits {
+            core::trim::extend_sheet_keeping_splits(self.core(), point, tolerance, distance, how, measure)
+        } else {
+            core::trim::extend_sheet_measured(self.core(), point, tolerance, distance, how, measure)
+        };
+        let (r, note) = match res {
             Ok((b, note)) => (Ok(Brep::made_core(b)), note),
             Err(e) => (Err(e), None),
         };
@@ -160,6 +191,13 @@ impl Brep {
         r.map(|b| (b, note))
     }
 
+    /// The edge, by its index in SMLib's order, that [`Brep::extend_sheet`] picks at `point`: the one
+    /// nearest it within `tolerance`, on a sheet of one face the first of equal ones in the face's
+    /// loop order. `None` where it is near none.
+    pub fn extend_pick(&self, point: [f64; 3], tolerance: f64) -> Result<Option<usize>> {
+        core::trim::extend_pick(self.core(), point, tolerance)
+    }
+
     /// How far each edge of `self` nearest one of `points` (within `tolerance`) moves across its
     /// face when they are extended `distance` together as `how` says, in the order of the points:
     /// the distance, or farther for a face whose trimmed edge moves on to meet its neighbour's at
@@ -175,10 +213,27 @@ impl Brep {
         core::trim::extend_distances_at_corners(self.core(), points, tolerance, distance, how)
     }
 
+    /// How far the edges of `self` nearest `points` (within `tolerance`) may be extended together
+    /// naturally before the sheet meets itself again round the cylinder their faces lie on, read
+    /// off the sheet's own boundary (solidcore's `trim_extend::turn`): the point whose edge has
+    /// the least room, the limit, and the distance to name as building where every edge builds at
+    /// it. Each point picks the edge [`Brep::extend_sheet_measured`] extends there. `None`
+    /// where no edge's room is certain. Bad picks are [`crate::Error::NoMatch`] or
+    /// [`crate::Error::Argument`].
+    pub fn extend_room_to_a_turn(&self, points: &[[f64; 3]], tolerance: f64) -> Result<Option<TurnRoom>> {
+        core::trim::extend_room_to_a_turn(self.core(), points, tolerance)
+    }
+
     /// A point inside each face, in SMLib's face order: on the face's surface, inside its trims
     /// (`SmFace::CalculateAnInternalPoint`).
     pub fn face_points(&self) -> Result<Vec<[f64; 3]>> {
         core::trim::face_points(self.core())
+    }
+
+    /// A point inside face `face` in SMLib's face order: the one [`Self::face_points`] gives it,
+    /// with no other face looked at. `None` for a body with no such face.
+    pub fn face_point(&self, face: usize) -> Result<Option<[f64; 3]>> {
+        core::trim::face_point(self.core(), face)
     }
 
     /// A copy cut along `chains` (each a list of curves meeting end to end) dropped square onto its
