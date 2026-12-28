@@ -8,7 +8,7 @@ use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::ids::ObjectId;
-use solidcraft_geom::MeshGeom;
+use solidcraft_geom::{MeshGeom, Vec3Geom};
 
 use crate::{EngineError, Sel, Session};
 
@@ -2156,6 +2156,7 @@ fn remove_plate_step(s: &mut Session) {
 #[test]
 fn inspect_pick_uses_the_checkpoint_input_and_leaves_history_alone() {
     let mut s = Session::default();
+    let absent = s.checkpoint();
     checkpoint_plate(&mut s, json!([[100, 40, 7], [60, 40, 7], [60, 70, 7], [0, 70, 7]]));
     run(&mut s, "solid.draft", json!({"faces":[[80,40,7],[60,55,7]],"neutral":"XY","angle":"2 deg","name":"Side draft"}));
     let intact = s.checkpoint();
@@ -2170,6 +2171,10 @@ fn inspect_pick_uses_the_checkpoint_input_and_leaves_history_alone() {
     for (feature, input, name, x) in [("Corner rounds", "edges", "F2:side:l2|F2:side:l3", 100.0), ("Side draft", "faces", "F2:side:l3", 80.0)] {
         let mut p = json!({"feature":feature,"index":0,"checkpoint":broken,"outline":true});
         assert!(s.execute(command, &p).is_err());
+        assert_eq!(snapshot(&s), saved);
+        p["checkpoint"] = json!(absent);
+        assert!(s.execute(command, &p).is_err());
+        assert_eq!(snapshot(&s), saved);
         p["checkpoint"] = json!(intact);
         let hit = run(&mut s, command, p.clone());
         assert_eq!(hit["checkpoint"], intact);
@@ -2185,6 +2190,8 @@ fn inspect_pick_uses_the_checkpoint_input_and_leaves_history_alone() {
     }
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.feature(2).unwrap().name, "Plate");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.feature(2).unwrap().name, "Edited plate");
 }
 
 #[test]
@@ -2219,7 +2226,9 @@ fn inspect_pick_checks_the_slot_and_document_even_when_names_match() {
 #[test]
 fn inspect_pick_requires_the_same_placed_source() {
     let mut s = Session::default();
-    let part = run(&mut s, "component.create", json!({"name":"Part"}))["component"].as_u64().unwrap();
+    let created = run(&mut s, "component.create", json!({"name":"Part"}));
+    let part = created["component"].as_u64().unwrap();
+    let first = created["occurrence"].as_u64().unwrap();
     checkpoint_plate(&mut s, json!([[100, 40, 7]]));
     let shift = solidcraft_doc::rigid(Vec3::new(0.0, 0.0, 90.0), Vec3::ZERO, Vec3::Z, 0.0);
     let copy = s.doc_mut().add_occurrence(part, 0, shift).unwrap();
@@ -2232,8 +2241,14 @@ fn inspect_pick_requires_the_same_placed_source() {
     assert!(s.execute(cmd, &p).is_err(), "two placements need an explicit path");
     p["path"] = json!([]);
     assert!(s.execute(cmd, &p).is_err(), "the root is not the part");
+    p["path"] = json!([first]);
+    let original = run(&mut s, cmd, p.clone());
+    assert_eq!(original["path"], json!([first]));
+    assert_eq!(original["point_mm"], json!([100.0, 40.0, 7.0]));
     p["path"] = json!([copy]);
     let hit = run(&mut s, cmd, p.clone());
+    assert_eq!(hit["component"], part);
+    assert_eq!(hit["source_feature"], original["source_feature"]);
     assert_eq!(hit["path"], json!([copy]));
     assert_eq!(hit["point_mm"], json!([100.0, 40.0, 97.0]));
     s.doc_mut().occurrences.retain(|o| o.id != copy);
