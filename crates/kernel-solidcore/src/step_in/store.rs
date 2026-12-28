@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::checks::{Ended, HealedBody, ImportChecks};
-use super::{FileMaterial, ImportIssue, ImportReport, ImportedBody, StepImport, StepNode, StepReadMode};
+use super::{FileMaterial, ImportIssue, ImportReport, ImportedBody, PartShape, ReadMode, StepImport, StepNode};
 use crate::{KernelError, Result};
 
 /// Where converted imports are kept, and who computed them: kernel-api's trait, so a build with
@@ -62,8 +62,9 @@ pub fn with_import_store<R>(store: Arc<dyn ImportStore>, f: impl FnOnce() -> R) 
 }
 
 /// The installed store, with the key of `text` read selecting `body_index`, healing or not
-/// (`heal`), and reading it as `mode` says under this thread's rigor.
-pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, mode: StepReadMode) -> Option<(Arc<dyn ImportStore>, String)> {
+/// (`heal`), and reading it as `mode` says (a new import's way, or that of a saved design and in
+/// the shapes it holds), under this thread's rigor.
+pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, mode: ReadMode) -> Option<(Arc<dyn ImportStore>, String)> {
     let store = ON_THREAD.with(|s| s.borrow().clone()).or_else(|| STORE.read().unwrap_or_else(PoisonError::into_inner).clone())?;
     let key = key(store.identity(), text, body_index, heal, mode, &format!("{:?}", crate::rigor::rigor()));
     Some((store, key))
@@ -72,10 +73,12 @@ pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, mode: Step
 /// The bytes' format: a reader of another one finds nothing.
 /// 3: bodies keep their exact mass properties and tight bounding box.
 /// 4: bodies keep the material the file states, so an import kept before that is read again.
-const MAGIC: &[u8; 8] = b"SCSTEPI4";
+/// 5: the import keeps the shapes of the parts the file gives alternatives of.
+const MAGIC: &[u8; 8] = b"SCSTEPI5";
 
-fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: StepReadMode, rigor: &str) -> String {
+fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: ReadMode, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
+    let saved = mode.saved.map(super::outline);
     let what = serde_json::json!([
         MAGIC.as_slice(),
         identity,
@@ -83,8 +86,9 @@ fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: 
         body_index,
         heal,
         rigor,
-        mode.closed_surface_models,
-        mode.complex_unit_factors
+        mode.read.closed_surface_models,
+        mode.read.complex_unit_factors,
+        saved
     ]);
     format!("{:x}", Sha256::digest(what.to_string().as_bytes()))
 }
@@ -192,6 +196,8 @@ struct Kept {
     report: ImportReport,
     /// How the SMLib check of the parts ended, when the read ran one.
     check: Option<KeptCheck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    representations: Vec<PartShape>,
     schema: String,
     system: String,
     preprocessor: String,
@@ -505,6 +511,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
         warnings: read.warnings.clone(),
         report: read.report.clone(),
         check,
+        representations: read.representations.clone(),
         schema: read.schema.clone(),
         system: read.system.clone(),
         preprocessor: read.preprocessor.clone(),
@@ -631,6 +638,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
         tree: kept.tree,
         warnings: kept.warnings,
         report: ImportReport { checks, ..kept.report },
+        representations: kept.representations,
         schema: kept.schema,
         system: kept.system,
         preprocessor: kept.preprocessor,
@@ -759,6 +767,7 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
         tree: kept.tree,
         warnings: kept.warnings,
         report: ImportReport { checks, ..kept.report },
+        representations: kept.representations,
         schema: kept.schema,
         system: kept.system,
         preprocessor: kept.preprocessor,
