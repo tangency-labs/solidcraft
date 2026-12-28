@@ -5888,6 +5888,73 @@ fn measure_items() {
     assert!(s.execute("inspect.measure", &json!({"items": [{"type": "nonsense"}]})).is_err());
 }
 
+#[test]
+fn measure_part_offsets_for_a_tilted_plate_keep_its_thickness() {
+    let mut s = Session::default();
+    let id = run(&mut s, "component.create", json!({"name":"Plate","grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"body_name":"Block","corner":[-10,-6,0],"length":20,"width":12,"height":4}));
+    run(&mut s, "occurrence.move", json!({"occurrence":id,"axis":[0,1,0],"angle":"30 deg","translate":[20,8,5],"capture":true}));
+    // Rotating (0, 0, 4) about Y gives (2, 0, 2√3). The translation cancels.
+    let z = 2. * 3f64.sqrt();
+    let face = |point: [f64; 3]| json!({"type":"face","body":"Block","point":point});
+    let r = run(&mut s, "inspect.measure", json!({"items":[face([20.,8.,5.]),face([22.,8.,5.+z])]}));
+    let read = |v: &Value| serde_json::from_value::<cad_values::Vec3>(v.clone()).unwrap();
+    assert!((r["distance_mm"].as_f64().unwrap() - 4.).abs() < 1e-9);
+    assert!(read(&r["delta"]).dist(cad_values::Vec3::new(2., 0., z)) < 1e-9);
+    assert!(read(&r["part_offsets"]["delta"]).dist(cad_values::Vec3::new(0., 0., 4.)) < 1e-9);
+    assert_eq!(r["part_offsets"]["name"], s.occurrence_placement(&[id]).unwrap().name);
+}
+
+#[test]
+fn measure_part_offsets_keep_the_distance_and_the_order_of_the_faces() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name":"Leaf","grounded":false}));
+    let id = &made["occurrence"];
+    for (body, corner) in [("A", [0, 0, 0]), ("B", [0, -15, 14])] {
+        run(&mut s, "solid.box", json!({"body_name":body,"corner":corner,"length":10,"width":10,"height":2,"operation":"new"}));
+    }
+    run(&mut s, "occurrence.move", json!({"occurrence":id,"axis":[0,0,1],"angle":"90 deg","capture":false}));
+    let a = json!({"type":"face","body":"A","point":[-5,5,2]});
+    let b = json!({"type":"face","body":"B","point":[10,5,14]});
+    for (items, sign) in [(json!([a, b]), 1.), (json!([b, a]), -1.)] {
+        let r = run(&mut s, "inspect.measure", json!({"items":items}));
+        let local = &r["part_offsets"];
+        assert_eq!(local["path"], json!([id]));
+        let read = |v: &Value| serde_json::from_value::<cad_values::Vec3>(v.clone()).unwrap();
+        // The planes are 12 mm apart. The closest points are 13 mm apart.
+        assert!((r["distance_mm"].as_f64().unwrap() - 13.).abs() < 1e-9);
+        assert!(read(&r["delta"]).dist(cad_values::Vec3::new(5., 0., 12.) * sign) < 1e-9);
+        assert!(read(&local["delta"]).dist(cad_values::Vec3::new(0., -5., 12.) * sign) < 1e-9);
+        let far = read(&r["max_delta"]);
+        assert!(read(&local["max_delta"]).dist(cad_values::Vec3::new(far.y, -far.x, far.z)) < 1e-9);
+        assert!(local.get("center_delta").is_none());
+    }
+}
+
+#[test]
+fn measure_part_offsets_require_the_whole_path_even_with_coincident_copies() {
+    let mut s = Session::default();
+    let holder = run(&mut s, "component.create", json!({"name":"Holder","grounded":false}))["occurrence"].as_u64().unwrap();
+    let leaf = run(&mut s, "component.create", json!({"name":"Leaf","parent":"Holder","grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"body_name":"Plate","length":10,"width":10,"height":2}));
+    run(&mut s, "occurrence.move", json!({"occurrence":leaf,"axis":[1,0,0],"angle":"90 deg","translate":[3,8,11],"capture":true}));
+    run(&mut s, "occurrence.move", json!({"occurrence":holder,"axis":[0,0,1],"angle":"90 deg","translate":[50,20,5],"capture":true}));
+    let copy = run(&mut s, "occurrence.copy", json!({"occurrence":holder}))["occurrence"].as_u64().unwrap();
+    let face = |parent: u64, x: i32| {
+        let name = s.occurrence_placement(&[parent, leaf]).unwrap().bodies[0].world.clone();
+        json!({"type":"face","body":name,"point":[x,28,21]})
+    };
+    // X then Z takes the part's +Z to world +X. Both paths end at the same leaf id.
+    let (a, b, other) = (face(copy, 42), face(copy, 44), face(holder, 44));
+    let r = run(&mut s, "inspect.measure", json!({"items":[a,b]}));
+    assert_eq!(r["part_offsets"]["path"], json!([copy, leaf]));
+    let delta: cad_values::Vec3 = serde_json::from_value(r["part_offsets"]["delta"].clone()).unwrap();
+    assert!(delta.dist(cad_values::Vec3::new(0., 0., 2.)) < 1e-9);
+    let mixed = run(&mut s, "inspect.measure", json!({"items":[a,other]}));
+    assert!(mixed.get("part_offsets").is_none());
+    assert!((mixed["distance_mm"].as_f64().unwrap() - 2.).abs() < 1e-9);
+}
+
 /// Three or more round items measure as a row or a bolt circle (#10170): the gaps centre to
 /// centre in order along the row, the span and whether the spacing is even. A 400 × 40 × 5 panel
 /// with 3 mm holes at x = 22.5, 111.25, 200 and 377.5 on y = 20: three at a pitch of 88.75 and

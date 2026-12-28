@@ -251,6 +251,85 @@ fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
 }
 
 #[test]
+fn measure_shows_signed_part_offsets_on_request_without_replacing_world_distances() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.language = "en".into();
+    h.app.preferences.length_decimals = 3;
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    let made = h.app.run("component.create", json!({"name":"Plate","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"length":20,"width":12,"height":4,"corner":[-10,-6,0],"body_name":"Block"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":made["occurrence"],"axis":[0,1,0],"angle":"30 deg","capture":true})).unwrap();
+    let world = h.app.session.world_state().unwrap();
+    let body = world.body("Block").unwrap();
+    h.call("ui.view", json!({"view":"fit"}));
+    h.app.session.selection = [[2., 0., 2. * 3f64.sqrt()], [0., 0., 0.]]
+        .into_iter()
+        .map(|p| {
+            let point = cad_values::Vec3::from(p);
+            let index = solidcraft_engine::doc::appearance::face_index_at(body, point).unwrap();
+            Sel::Face { body: "Block".into(), index, point }
+        })
+        .collect();
+    h.app.start("inspect.measure");
+    let before = result(&h).clone();
+    check_plate_readout(&mut h, "world", false);
+    h.step(&json!({"click":{"handle":"measure:part_axes"}})).unwrap();
+    check_plate_readout(&mut h, "part", true);
+    assert_eq!(*result(&h), before);
+    h.call("ui.resize", json!({"width":960,"height":600}));
+    check_plate_readout(&mut h, "small", true);
+    h.step(&json!({"click":{"handle":"measure:part_axes"}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("dialog:report:part_z").is_none());
+}
+
+fn check_plate_readout(h: &mut Harness, name: &str, local: bool) {
+    use crate::scenario::rect_of;
+    let save = |h: &mut Harness, suffix: &str| {
+        if let Ok(dir) = std::env::var("SOLIDCRAFT_PART_AXES_EVIDENCE") {
+            h.picture().save(std::path::Path::new(&dir).join(format!("{name}{suffix}.png"))).unwrap();
+        }
+    };
+    h.frames(5);
+    save(h, "");
+    let body = rect_of("dialog:body:viewport").unwrap();
+    let scroll = |h: &mut Harness, delta: f32| {
+        let at = body.center();
+        h.call("ui.scroll", json!({"x":at.x,"y":at.y,"delta":delta}));
+        h.frames(28);
+        h.call("ui.move", json!({"x":5,"y":5}));
+        h.frames(3);
+    };
+    assert_eq!(rect_of("dialog:report:part_z").is_some(), local);
+    for (first, last, suffix) in [("distance", "ΔZ", "-world"), ("part_frame", "part_z", "-part")] {
+        if !local && first == "part_frame" {
+            break;
+        }
+        let cell = |key: &str| rect_of(&format!("dialog:report:{key}")).unwrap();
+        scroll(h, body.center().y - cell(first).union(cell(last)).center().y);
+        save(h, suffix);
+        // Check the text inside the actual scroll viewport at this window size.
+        let visible = |label: &str| {
+            h.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label
+                && s.clip_rect.intersect(body).contains(t.pos + t.galley.size() * 0.5))
+            })
+        };
+        let expected = if first == "distance" {
+            [if local { "World ΔX" } else { "ΔX" }, "2.000 mm", "3.464 mm", "4.000 mm"]
+        } else {
+            ["Part ΔX", "Part ΔY", "Part ΔZ", "-4.000 mm"]
+        };
+        for label in expected {
+            assert!(visible(label), "{name} {suffix}: {label} in {body:?}");
+        }
+        assert!(!visible("-0.000 mm"));
+    }
+    scroll(h, 1000.);
+}
+
+#[test]
 fn measurement_axis_distances_show_absolute_world_components_in_every_view() {
     for reverse in [false, true] {
         let (a, b) = ([0., 0., 0.], [-3., 4., -12.]);
