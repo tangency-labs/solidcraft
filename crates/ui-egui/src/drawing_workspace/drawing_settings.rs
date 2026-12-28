@@ -221,9 +221,15 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
 /// `line_weights` value `drawing.set` takes, `null` for an emptied field. A field that can't be read
 /// is sent as typed, so the engine's refusal says why on the status line.
 fn weight_rows(ui: &mut egui::Ui, drawing: &Drawing, typed: &mut ([String; 9], Option<LineWeights>)) -> Option<Value> {
+    // Only a field whose saved weight changed is refilled, so text typed in another and not yet
+    // entered stays. A saved weight fills its field in full (`0.3556 mm`, not rounded), so entering
+    // it unchanged saves the same width.
     if typed.1 != Some(drawing.line_weights) {
         for (text, pen) in typed.0.iter_mut().zip(Pen::ALL) {
-            *text = drawing.line_weights.get(pen).map(|weight| format!("{} mm", trimmed(weight.get()))).unwrap_or_default();
+            let saved = drawing.line_weights.get(pen);
+            if typed.1.is_none_or(|was| was.get(pen) != saved) {
+                *text = saved.map(|weight| format!("{} mm", weight.get())).unwrap_or_default();
+            }
         }
         typed.1 = Some(drawing.line_weights);
     }
@@ -245,7 +251,7 @@ fn weight_rows(ui: &mut egui::Ui, drawing: &Drawing, typed: &mut ([String; 9], O
     change
 }
 
-/// A width in millimetres as short as it reads: `0.5`, `0.35`, `0.13`.
+/// A width in millimetres as short as it reads, for a hint: `0.5`, `0.35`, `0.13`.
 fn trimmed(mm: f64) -> String {
     let text = format!("{mm:.3}");
     text.trim_end_matches('0').trim_end_matches('.').to_string()

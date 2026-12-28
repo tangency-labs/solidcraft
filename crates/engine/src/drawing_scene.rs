@@ -1841,7 +1841,13 @@ fn draw_sketch(s: &Session, drawing: &Drawing, record: &SheetSketch) -> DrawnSke
         ))
     };
     let result = drawing.open_sheet_sketch(&s.doc, id).map_err(|e| bad(CMD, e.to_string())).and_then(|solved| {
-        let group = sketch::styled_group_by_curve(&solved, |curve| record.weights.of(curve).width_mm(&pens), pens, iso)?;
+        let group = sketch::styled_group_by_curve(
+            &solved,
+            pens.width_mm(Pen::Sketch),
+            |curve| record.weights.own(curve).map(|choice| choice.width_mm(&pens)),
+            pens,
+            iso,
+        )?;
         Ok((group, solved.missing))
     });
     match result {
@@ -3357,8 +3363,12 @@ fn cutting_line_strokes(points: &[Vec2], pens: Pens) -> Vec<Item> {
     let mut items = vec![Item::Stroke { path: segs.clone(), closed: false, width_mm: thin, pattern }];
     // The long dash of the chain above: 24 widths of the line group's narrow line.
     let long = 24.0 * LineKind::Thin.width_mm(group);
-    // The ends and turns: twice the cutting line's width, a visible edge's in the line group's own.
-    let wide = 2.0 * thin;
+    // The ends and turns: a visible edge's width in the line group, as before line weights; with a
+    // section line weight of its own, twice that weight, at most the heaviest weight a DXF holds.
+    let wide = match pens.weights.section_line {
+        None => LineKind::Visible.width_mm(group),
+        Some(_) => (2.0 * thin).min(solidcraft_geom::paper::line::MAX_WEIGHT_MM),
+    };
     // The point `along` mm from `from` towards `to`, never past the segment's middle.
     let toward = |from: Vec2, to: Vec2, along: f64| {
         let d = to - from;

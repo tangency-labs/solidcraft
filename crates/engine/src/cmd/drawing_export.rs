@@ -319,10 +319,12 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
             let sheet_pens = d.sheet_pens(sheet);
             let wide = |object: u64| {
                 // A placed symbol's lines are in the line group of the view it is anchored to, else the sheet's.
-                let view = d.placed_symbols.by_id(object).and_then(|placed| placed.anchor.view()).unwrap_or(object);
+                let symbol = d.placed_symbols.by_id(object);
+                let view = symbol.and_then(|placed| placed.anchor.view()).unwrap_or(object);
                 let pens = d.resolve_view(view).map_or(sheet_pens, |view| view.pens());
-                // A symbol's wide lines stay its line group's; a view's are its visible layer's.
-                if view == object { pens.width_mm(Pen::Visible) } else { LineKind::Visible.width_mm(pens.group) }
+                // A symbol's wide lines stay its line group's, wherever it is anchored; a view's are
+                // its visible layer's.
+                if symbol.is_some() { LineKind::Visible.width_mm(pens.group) } else { pens.width_mm(Pen::Visible) }
             };
             let (dxf, report) = solidcraft_io::paper::paper_dxf(prepared, &wide).map_err(|e| bad(CMD, e.to_string()))?;
             pictures_left_out = Some(report.pictures_left_out);

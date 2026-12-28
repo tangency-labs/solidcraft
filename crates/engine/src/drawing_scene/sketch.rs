@@ -11,7 +11,7 @@ use cad_values::{Seg2, Vec2};
 use solidcraft_doc::drawing::SolvedSheetSketch;
 use solidcraft_doc::ids;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::line::{LineGroup, Pens};
+use solidcraft_geom::paper::line::{LineGroup, LineKind, Pens};
 use solidcraft_geom::paper::{Group, Item, MAX_LINE_MM, MAX_RECORDS, ObjectKind, Scene};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{EPS, Similarity2};
@@ -33,18 +33,21 @@ pub(super) fn styled_group(solved: &SolvedSheetSketch, width_mm: f64, group_styl
     if !width_mm.is_finite() || width_mm <= 0.0 || width_mm > MAX_LINE_MM {
         return Err(error(solved, None, "paper line width must be finite, above zero and at most 10 mm"));
     }
-    styled_group_by_curve(solved, |_| width_mm, group_style, iso)
+    styled_group_by_curve(solved, width_mm, |_| None, group_style, iso)
 }
 
-/// [`paper_group`] with each curve's width from `width_of`, given the curve's id.
+/// [`paper_group`] with each curve's width from `width_of`, given the curve's id, a centerline's too.
 pub fn paper_group_by_curve(solved: &SolvedSheetSketch, width_of: impl Fn(&str) -> f64) -> Result<Group> {
-    styled_group_by_curve(solved, width_of, LineGroup::DEFAULT, true)
+    styled_group_by_curve(solved, LineKind::Visible.width_mm(LineGroup::DEFAULT), |id| Some(width_of(id)), LineGroup::DEFAULT, true)
 }
 
-/// [`styled_group`] with each curve's width from `width_of`, given the curve's id.
+/// [`styled_group`] with a curve's own width from `own_of`, given its id (#25625): none draws an
+/// ordinary curve `width_mm` wide and a centerline as its style's; one of its own draws either at
+/// that width, a centerline keeping its chain.
 pub(super) fn styled_group_by_curve(
     solved: &SolvedSheetSketch,
-    width_of: impl Fn(&str) -> f64,
+    width_mm: f64,
+    own_of: impl Fn(&str) -> Option<f64>,
     group_style: impl Into<Pens>,
     iso: bool,
 ) -> Result<Group> {
@@ -82,7 +85,8 @@ pub(super) fn styled_group_by_curve(
             CurveKind::Spline { periodic, .. } => periodic || same_ends(),
             CurveKind::Arc { .. } | CurveKind::Conic { .. } => same_ends(),
         };
-        let width_mm = width_of(&curve.id);
+        let own = own_of(&curve.id);
+        let width_mm = own.unwrap_or(width_mm);
         if !width_mm.is_finite() || width_mm <= 0.0 || width_mm > MAX_LINE_MM {
             return Err(error(solved, Some(&curve.id), "paper line width must be finite, above zero and at most 10 mm"));
         }
@@ -90,7 +94,11 @@ pub(super) fn styled_group_by_curve(
             let [line @ Seg2::Line { .. }] = path.as_slice() else {
                 return Err(error(solved, Some(&curve.id), "a centerline must have one straight segment"));
             };
-            super::marks::stroke(*line, group_style, iso)
+            let mut stroke = super::marks::stroke(*line, group_style, iso);
+            if let (Some(own), Item::Stroke { width_mm, .. }) = (own, &mut stroke) {
+                *width_mm = own;
+            }
+            stroke
         } else {
             Item::Stroke { path, closed, width_mm, pattern: None }
         };

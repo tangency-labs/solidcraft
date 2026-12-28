@@ -83,7 +83,20 @@ impl SketchWeights {
 
     /// What curve `id` is drawn with.
     pub fn of(&self, id: &str) -> LineChoice {
-        self.curves.get(id).copied().or(self.line).unwrap_or(LineChoice::Pen(Pen::Sketch))
+        self.own(id).unwrap_or(LineChoice::Pen(Pen::Sketch))
+    }
+
+    /// What curve `id` was given to be drawn with, its own or the whole sketch's; none when it
+    /// follows the default (the `sketch` layer, a centerline the `centre` one).
+    pub fn own(&self, id: &str) -> Option<LineChoice> {
+        self.curves.get(id).copied().or(self.line)
+    }
+
+    /// Drops the choices of curves `sketch` no longer has: whether any was dropped.
+    pub fn prune(&mut self, sketch: &Sketch) -> bool {
+        let before = self.curves.len();
+        self.curves.retain(|id, _| sketch.curves.iter().any(|curve| &curve.id == id));
+        self.curves.len() != before
     }
 }
 

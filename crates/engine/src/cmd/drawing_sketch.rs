@@ -186,7 +186,7 @@ fn line_weight(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // A curve no longer in the sketch keeps no choice.
-    weights.curves.retain(|curve, _| record.sketch.curves.iter().any(|one| &one.id == curve));
+    weights.prune(&record.sketch);
     if weights != record.weights {
         s.edit_drawing(cmd, |drawing| {
             let at = drawing.sketches.iter().position(|one| one.id == sketch).ok_or_else(|| bad(cmd, "the open drawing has no such sketch"))?;
@@ -239,6 +239,20 @@ pub(super) fn finish(s: &mut Session, p: &Value) -> Result<Value> {
     let _: contract::Empty = parsed("sketch.finish", p)?;
     let entry = sketch_store::sheet_target(s, &Value::Null, "sketch.finish")?;
     super::sketch_group::close_on_leaving_checked(s, "sketch.finish")?;
+    // A curve the edit took out keeps no line weight (#25625).
+    let stale = s.drawing("sketch.finish")?.sheet_sketch(entry.sketch).is_some_and(|record| {
+        let mut weights = record.weights.clone();
+        weights.prune(&record.sketch)
+    });
+    if stale {
+        s.edit_drawing("sketch.finish", |drawing| {
+            if let Some(record) = drawing.sketches.iter_mut().find(|record| record.id == entry.sketch) {
+                let record = Arc::make_mut(record);
+                record.weights.prune(&record.sketch);
+            }
+            Ok(())
+        })?;
+    }
     let mut result = reading(s, entry.sketch, "sketch.finish")?;
     s.active_sheet_sketch = None;
     s.clear_selection();

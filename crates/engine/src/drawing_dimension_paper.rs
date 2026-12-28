@@ -28,7 +28,7 @@ use solidcraft_geom::drawing_break::BreakMap;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::gdt::Standard;
 use solidcraft_geom::paper::annotate::{ArrowShape, DOT_PER_LINE_WIDTH, EndStyle, Terminator};
-use solidcraft_geom::paper::line::{Pen, Pens};
+use solidcraft_geom::paper::line::{LineKind, Pen, Pens};
 use solidcraft_geom::paper::text::{Font, TextRun};
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
@@ -173,8 +173,23 @@ struct Edges<'a> {
     lines: Option<&'a Group>,
     /// The view's turn: its lines are drawn turned, and a layout is worked out on its own axes.
     turn: Turn,
-    /// A visible edge's width in the view's line group.
+    /// A visible edge's width in the view's line group: a solid stroke at least this wide is one.
     width_mm: f64,
+    /// With a visible or tangent line weight of its own (#25625), the widths of the view's visible and
+    /// tangent edges instead: only a solid stroke of one of them is an edge, since a thinner visible
+    /// weight would otherwise admit its thin reference lines, and a thinner tangent one leave out its
+    /// tangent edges.
+    own: Option<[f64; 2]>,
+}
+
+impl Edges<'_> {
+    /// Whether a solid stroke `width_mm` wide is one of the view's visible edges.
+    fn is_edge(&self, width_mm: f64) -> bool {
+        match self.own {
+            None => width_mm >= self.width_mm,
+            Some(widths) => widths.iter().any(|w| (width_mm - w).abs() <= 1e-9),
+        }
+    }
 }
 
 impl<'a> Edges<'a> {
@@ -184,7 +199,7 @@ impl<'a> Edges<'a> {
     /// no visible edge is in line, or the view's lines aren't known.
     fn reach(self, p: Vec2, across: Vec2) -> Option<(Vec2, Vec2)> {
         let visible = move |item: &'a Item| match item {
-            Item::Stroke { path, width_mm, pattern: None, .. } if *width_mm >= self.width_mm => Some(path),
+            Item::Stroke { path, width_mm, pattern: None, .. } if self.is_edge(*width_mm) => Some(path),
             _ => None,
         };
         let strokes = self.lines?.items.iter().filter_map(visible).flatten();
@@ -485,7 +500,9 @@ pub(crate) fn laid_out(
     } else {
         // A dimension from an older drawing starts its extension lines from its points, as it did.
         let lines = if dimension.extension_from_point { None } else { shape.lines };
-        let edges = Edges { lines, turn, width_mm: pens.width_mm(Pen::Visible) };
+        let own =
+            (pens.weights.visible.is_some() || pens.weights.tangent.is_some()).then(|| [pens.width_mm(Pen::Visible), pens.width_mm(Pen::Tangent)]);
+        let edges = Edges { lines, turn, width_mm: LineKind::Visible.width_mm(pens.group), own };
         let centre_strokes: Vec<(Vec2, Vec2)> = if matches!(dimension.kind, DimensionKind::Linear { .. }) && !shape.centre_strokes.is_empty() {
             shape.centre_strokes.iter().map(|&(a, b)| (turn.back(a), turn.back(b))).collect()
         } else {
