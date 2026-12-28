@@ -1,0 +1,1 @@
+offset: extensions up to a target carry every arc of a closed planar cylindrical rim along the rulings, including rims split at their section curve's start (#42095)

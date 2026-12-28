@@ -346,9 +346,9 @@ pub(crate) mod config;
 mod design_link;
 mod documents;
 mod file;
-pub use file::save_all_skip_reason;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
+pub use file::{save_all_failure, save_all_skip_reason};
 mod file_library;
 pub(crate) use file_library::uses_file as file_library_uses_file;
 mod file_locks;
@@ -358,6 +358,7 @@ mod frame_end_cap;
 mod frame_end_plate;
 mod frame_gusset;
 mod frame_joint_plate;
+pub mod frame_profile_file;
 mod frame_rotate_member;
 mod free_occurrences;
 mod gear_profile;
