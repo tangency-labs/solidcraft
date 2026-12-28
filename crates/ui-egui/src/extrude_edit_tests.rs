@@ -1783,6 +1783,52 @@ fn let_go(h: &mut Harness) {
     h.frames(2);
 }
 
+// The shared viewport presenter (#34576) owns unavailable arrow samples and release.
+#[test]
+fn shared_extrude_arrow_perspective_resumes_and_commits_after_unavailable_samples() {
+    use cad_values::Vec3;
+
+    for release_past_vanishing in [false, true] {
+        let mut h = make(json!({"distance":"12 mm"}));
+        open(&mut h);
+        let (base, Some(axis)) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() else { panic!("missing Extrude axis") };
+        let mut camera = h.app.cam.looking_from(Vec3::new(0., -1., 3.));
+        camera.target = base;
+        camera.distance = 45.;
+        camera.fov = 1.4;
+        h.app.cam = camera;
+        h.frames(2);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let center = proj.to_screen(base).unwrap();
+        let (eye, _) = proj.ray(center);
+        let vanishing = proj.to_screen(eye - axis * 100.).unwrap();
+        let invalid = vanishing + (vanishing - center);
+        assert!(proj.rect.contains(invalid));
+
+        let destination: [f64; 3] = (base + axis * 24.).into();
+        hold_arrow_at(&mut h, json!({"world": destination}));
+        let live = dialog_distance(&h);
+        assert_ne!(live, 12.);
+        let move_pointer = |h: &mut Harness, p| {
+            h.app.synthetic.push(egui::Event::PointerMoved(p));
+            h.frame();
+        };
+        move_pointer(&mut h, invalid);
+        assert_eq!(dialog_distance(&h), live);
+        assert!(!crate::extrude_session::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
+        move_pointer(&mut h, proj.to_screen(base + axis * 30.).unwrap());
+        let resumed = dialog_distance(&h);
+        assert!(resumed > live);
+        if release_past_vanishing {
+            move_pointer(&mut h, invalid);
+            assert_eq!(dialog_distance(&h), resumed);
+        }
+        let_go(&mut h);
+        assert_eq!(dialog_distance(&h), resumed);
+        assert!(crate::extrude_session::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
+    }
+}
+
 /// Extrude Cut depth stops at the far face (#2398): dragged near the block's underside, the
 /// cut's arrow takes its exact depth (not a round step) and outlines that face; OK cuts through.
 #[test]
@@ -4048,7 +4094,7 @@ fn shared_extrude_out_of_range_taper_keeps_a_recovery_grip() {
     let d = h.app.dialog.as_ref().unwrap();
     let (lo, hi) = crate::canvas::taper_limits((2., 6.), 10.);
     let accepted = Slot::Taper.value(d, &h.app).unwrap().to_degrees();
-    assert!(accepted >= lo - 0.01 && accepted <= hi + 0.01, "{accepted}");
+    assert!(accepted >= lo - 1e-10 && accepted <= hi + 1e-10, "{accepted}");
     assert!(edit::can_apply(&h.app, d));
     assert_eq!(h.app.session.undo.len(), history);
 }

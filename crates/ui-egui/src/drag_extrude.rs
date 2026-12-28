@@ -16,7 +16,7 @@ use solidcraft_engine::geom::prelude::*;
 use crate::dialogs::{Kind, planar_face};
 use crate::viewport::{Hit, Proj};
 use crate::{SolveApp, extrude_fields as fields, extrude_session as session};
-use solidcraft_manipulation::{Resolver, Sample, Snap};
+use solidcraft_manipulation::{ResolveError, Resolver, Sample, Snap};
 use solidcraft_ui_intent::{
     InstanceEpoch, NodeId, NodeKind,
     manipulation::{Candidate, Capture, Edit, ManipulationSet},
@@ -169,15 +169,25 @@ pub fn to(app: &mut SolveApp, p: Pos2) {
         g = Gesture { started: true, x0: p.x, ..g };
     }
     g.at = p;
-    g.step = STEPS[step_index(g.step0, p.x - g.x0)] * step_scale(&app.session.doc);
-    let step = (!crate::tool_modifiers::manipulator_free()).then_some(g.step);
+    let rung = STEPS[step_index(g.step0, p.x - g.x0)] * step_scale(&app.session.doc);
+    let step = (!crate::tool_modifiers::manipulator_free()).then_some(rung);
     let Some(mut pull) = app.viewport.drag_extrude.pull.take() else { return };
-    if pull.update(app, g.projection, p, step).is_err() {
-        session::cancel(app);
-        app.viewport.drag_extrude.gesture = None;
-        return;
+    match pull.update(app, g.projection, p, step) {
+        Ok(true) => {
+            g.step = rung;
+            app.viewport.drag_extrude.last_step = Some(rung);
+        }
+        Ok(false) => {
+            if pull.sequence == 0 {
+                g.step = rung;
+            }
+        }
+        Err(_) => {
+            session::cancel(app);
+            app.viewport.drag_extrude.gesture = None;
+            return;
+        }
     }
-    app.viewport.drag_extrude.last_step = Some(g.step);
     app.viewport.drag_extrude.gesture = Some(g);
     app.viewport.drag_extrude.pull = Some(pull);
 }
@@ -230,18 +240,21 @@ impl Pull {
         session::flush(app, self.step)
     }
 
-    fn update(&mut self, app: &mut SolveApp, projection: Proj, p: Pos2, step: Option<f64>) -> Result<(), String> {
+    fn update(&mut self, app: &mut SolveApp, projection: Proj, p: Pos2, step: Option<f64>) -> Result<bool, String> {
         let value = match self.resolver.resolve(ray(projection, p), step.map_or(Snap::Free, Snap::Step)) {
             Ok(value) => value,
-            // A perspective ray can miss the usable part of the axis.
-            // Keep the last accepted sample and its sequence for release.
-            Err(solidcraft_manipulation::ResolveError::Unavailable) => return Ok(()),
+            Err(ResolveError::Unavailable) => {
+                // Check the target even when the ray has no point in front of the camera.
+                session::flush(app, self.step)?;
+                return Ok(false);
+            }
             Err(error) => return Err(error.to_string()),
         };
         self.sequence = self.sequence.checked_add(1).ok_or("pull sequence overflow")?;
         self.step = step;
         self.last = value;
-        self.send(app, Edit::Update { capture: self.capture, sequence: self.sequence, value })
+        self.send(app, Edit::Update { capture: self.capture, sequence: self.sequence, value })?;
+        Ok(true)
     }
 }
 
@@ -307,6 +320,15 @@ mod tests {
 
     #[test]
     fn direct_pull_crosses_the_threshold_once_and_measures_from_the_press() {
+        check_direct_pull(false);
+    }
+
+    #[test]
+    fn direct_pull_perspective_keeps_the_last_value_across_the_vanishing_point() {
+        check_direct_pull(true);
+    }
+
+    fn check_direct_pull(perspective: bool) {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.run("sketch.create", serde_json::json!({"plane":"XY","name":"Base"})).unwrap();
@@ -314,14 +336,22 @@ mod tests {
         h.app.run("sketch.finish", serde_json::json!({})).unwrap();
         h.frames(4);
         let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
-        let mut camera = h.app.cam.looking_from(Vec3::new(0., -1., 1.));
-        camera.distance = 100.;
-        camera.fov = 0.;
+        let base = Vec3::new(5., 5., 0.);
+        let mut camera = h.app.cam.looking_from(Vec3::new(0., -1., if perspective { 3. } else { 1. }));
+        if perspective {
+            camera.target = base;
+        }
+        camera.distance = if perspective { 45. } else { 100. };
+        camera.fov = if perspective { 1.4 } else { 0. };
         h.app.cam = camera;
         let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-        let base = Vec3::new(5., 5., 0.);
         let at = proj.to_screen(base).unwrap();
         let normal = Vec3::new(0., 0., 1.);
+        let invalid = perspective.then(|| {
+            let (eye, _) = proj.ray(at);
+            let vanishing = proj.to_screen(eye - normal * 100.).unwrap();
+            vanishing + (vanishing - at)
+        });
         h.app.viewport.drag_extrude.gesture = Some(Gesture {
             press: at,
             sel: Sel::Profile { sketch, index: 0 },
@@ -362,6 +392,14 @@ mod tests {
             let d = h.app.dialog.as_ref().unwrap();
             assert!(!session::can_apply(&h.app, d));
             assert_eq!(fields::Slot::Distance.value(d, &h.app).unwrap(), mm);
+            if let Some(invalid) = invalid {
+                let live = session::preview(&h.app).unwrap().clone();
+                to(&mut h.app, invalid);
+                assert!(started(&h.app));
+                let d = h.app.dialog.as_ref().unwrap();
+                assert_eq!(fields::Slot::Distance.value(d, &h.app).unwrap(), mm);
+                assert_eq!(session::preview(&h.app), Some(&live));
+            }
         }
         end(&mut h.app, true);
         let d = h.app.dialog.as_ref().unwrap();

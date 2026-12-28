@@ -106,8 +106,8 @@ pub(crate) struct Contact {
 }
 
 impl Contact {
-    pub(crate) fn owns(self, e: &crate::input_sources::PointerEvent) -> bool {
-        self.source == e.source && self.id == e.id
+    pub(crate) fn owns(self, event: &crate::input_sources::PointerEvent) -> bool {
+        event.source == self.source && event.id == self.id
     }
 }
 

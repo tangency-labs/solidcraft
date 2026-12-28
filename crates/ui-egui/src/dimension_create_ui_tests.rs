@@ -3443,6 +3443,8 @@ fn a_parameter_driven_shown_dimension_edits_its_own_expression() {
 
 #[test]
 fn a_driven_shown_dimension_is_read_only() {
+    use crate::feature_dims::provider::{Route, activate};
+
     let (mut h, sketch) = shown_dimensions();
     h.app.run("sketch.edit", json!({"sketch":sketch})).unwrap();
     h.app.run("sketch.dimension", json!({"entities":["l3"],"driven":true,"text_at":[10,14]})).unwrap();
@@ -3451,6 +3453,7 @@ fn a_driven_shown_dimension_is_read_only() {
     let id = h.app.session.world_state().unwrap().sketch(sketch).unwrap().sketch.constraints.iter().find(|c| c.driven).unwrap().id.clone();
     let (_, _, p) = crate::dim_view::model_drawn().into_iter().find(|(_, d, _)| *d == id).unwrap();
     let doc = h.app.session.doc.to_json();
+    assert!(matches!(activate(&mut h.app, false, sketch, &id), Some(Route::ReadOnly)));
     h.step(&json!({"click":[p.x, p.y],"double":true})).unwrap();
     assert!(!crate::dim_view::editing());
     assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains("driven")), "{:?}", h.app.status);
@@ -5169,7 +5172,7 @@ fn measure_the_window_held_by_a_shown_dimension_value() {
 }
 
 #[test]
-fn selection_dimensions_reveal_the_sketch_driver_and_apply_one_change() {
+fn selection_dimensions_edit_a_link_and_highlight_its_shown_driver() {
     use crate::feature_dims::provider::emphasis;
     use solidcraft_ui_intent::manipulation::selection::Emphasis;
     let (mut h, distance) = plate_values_shown();
@@ -5184,23 +5187,72 @@ fn selection_dimensions_reveal_the_sketch_driver_and_apply_one_change() {
     let at = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
     h.step(&json!({"click":[at.x,at.y]})).unwrap();
     h.frames(2);
-    assert!(!crate::feature_dims::editing());
+    assert!(crate::feature_dims::editing());
+    assert!(h.widget("d2").is_some(), "the box opens with the linked expression");
     assert_eq!(h.app.session.selection, selected);
     assert_eq!(h.app.session.undo.len(), before);
     assert_eq!(emphasis(&h.app, true, feature, &distance), Emphasis::Active);
     assert_eq!(emphasis(&h.app, false, sketch, &driver), Emphasis::Chosen);
-    let at = model_text(&h, "d2");
-    h.step(&json!({"click":at,"double":true})).unwrap();
-    assert!(crate::dim_view::editing());
-    type_value(&mut h, "14");
+    let driver_expression = h.app.session.doc.param("d2").unwrap().expr.clone();
+    crate::feature_dims::set_text("14");
     h.step(&json!({"key":"Enter"})).unwrap();
     h.settle();
     assert_eq!(emphasis(&h.app, false, sketch, &driver), Emphasis::Passive);
     assert_eq!(plate_height(&h), 14.0);
-    assert_eq!(plate_max(&h), [20.0, 14.0]);
+    assert_eq!(plate_max(&h), [20.0, 10.0]);
     assert_eq!(h.app.session.undo.len(), before + 1);
-    let inputs = crate::feature_dims::inputs(&h.app, feature);
-    assert_eq!(inputs.iter().find(|i| i.name == distance).unwrap().expression, "d2");
+    assert_eq!(h.app.session.doc.param("d2").unwrap().expr, driver_expression);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.param(&distance).unwrap().expr, "d2");
+    assert_eq!(plate_height(&h), 10.0);
+}
+
+#[test]
+fn selection_dimensions_edit_a_link_to_a_hidden_hole_diameter() {
+    crate::feature_dims::cancel();
+    let (mut h, _) = plate_without_dimensions();
+    let hole =
+        h.app.run("solid.hole", json!({"position":[10,5,5],"direction":[0,0,-1],"diameter":3,"depth":4})).unwrap()["feature"].as_u64().unwrap();
+    let live = h.app.session.model.state().driven_params();
+    let diameter = h
+        .app
+        .session
+        .doc
+        .param_completion_rows_with(Some(&live))
+        .into_iter()
+        .find(|row| row.input == Some("Diameter") && h.app.session.doc.feature(hole).unwrap().param_names.contains(&row.name))
+        .unwrap()
+        .name;
+    assert!(!crate::feature_dims::inputs(&h.app, hole).iter().any(|input| input.name == diameter));
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[24,0],"p1":[34,10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let extrude = h.app.run("solid.extrude", json!({"sketch":sketch,"distance":diameter})).unwrap()["feature"].as_u64().unwrap();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.settle();
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Feature { id: extrude });
+    edit_dimensions(&mut h, &items);
+    let distance = crate::feature_dims::inputs(&h.app, extrude).into_iter().find(|input| input.label == "Distance").unwrap();
+    assert_eq!(distance.value, 3.0);
+    let at = crate::scenario::handle_at(&format!("feature_value_text:{}", distance.name)).unwrap();
+    let before = h.app.session.undo.len();
+    let original = h.app.session.doc.param(&diameter).unwrap().expr.clone();
+    h.step(&json!({"click":[at.x,at.y]})).unwrap();
+    h.frames(2);
+    assert!(crate::feature_dims::editing());
+    assert!(h.widget(&diameter).is_some(), "the box opens with the hole diameter's name");
+    assert_eq!(h.app.viewport.edit_feature, Some(extrude));
+    crate::feature_dims::set_text("7");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    let edited = crate::feature_dims::inputs(&h.app, extrude).into_iter().find(|input| input.name == distance.name).unwrap();
+    assert_eq!(edited.value, 7.0);
+    assert_eq!(h.app.session.doc.param(&diameter).unwrap().expr, original);
+    assert_eq!(h.app.session.undo.len(), before + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.param(&distance.name).unwrap().expr, diameter);
 }
 
 #[test]
