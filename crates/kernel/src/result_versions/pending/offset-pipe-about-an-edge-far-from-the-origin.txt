@@ -1,0 +1,1 @@
+offset: a round put back by Move or Offset Faces that rolls over a curved sharp edge far from the origin finds that edge's pipe (blend-pipe-about-an-edge-far-from-the-origin); the offset put-back shares the crate (#39661)
