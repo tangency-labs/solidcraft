@@ -1562,6 +1562,9 @@ pub struct SolveApp {
     /// switching tabs or saving the active design outside the caller's folders before capture or
     /// collection refuses the screenshot rather than capturing another design (#26031).
     shot_guards: std::collections::HashMap<u64, (String, solidcraft_engine::io::vfs::PathScope)>,
+    /// The folders of each `ui.screenshot` request that names a file: the picture is written on a later
+    /// frame, and there the file is judged by them once more (#42449 review).
+    shot_scopes: std::collections::HashMap<u64, solidcraft_engine::io::vfs::PathScope>,
     styled: bool,
     fitted: bool,
     /// A framing to settle once the viewport's layout is known: the camera to frame from, the
@@ -1970,6 +1973,7 @@ impl SolveApp {
             agent: Default::default(),
             shots: solidcraft_control_egui::screenshot::Shots::new("no frame was presented (window hidden?); use ui.render"),
             shot_guards: std::collections::HashMap::new(),
+            shot_scopes: std::collections::HashMap::new(),
             styled: false,
             fitted: false,
             pending_fit: None,
@@ -8014,10 +8018,15 @@ impl SolveApp {
             }
             control::Outcome::Screenshot { path } => {
                 let guard = control::confined_request_scope(&self.session, &req);
-                if let Some(token) = self.shots.request_token(ctx, path, reply, req.chat_turn, now_ms())
-                    && let Some(scope) = guard
-                {
-                    self.shot_guards.insert(token, (self.session.document_id.clone(), scope));
+                // Without a name it goes to the temporary folder, which no caller has to name.
+                let writes = path.as_ref().and_then(|_| control::request_scope_for_control(&self.session, &req).ok().flatten());
+                if let Some(token) = self.shots.request_token(ctx, path, reply, req.chat_turn, now_ms()) {
+                    if let Some(scope) = guard {
+                        self.shot_guards.insert(token, (self.session.document_id.clone(), scope));
+                    }
+                    if let Some(scope) = writes {
+                        self.shot_scopes.insert(token, scope);
+                    }
                 }
             }
             control::Outcome::Deferred => {}
@@ -8060,7 +8069,10 @@ impl SolveApp {
     fn collect_screenshots(&mut self, ctx: &egui::Context) {
         self.refuse_out_of_scope_shots();
         let report = issue_report::pending(self) || review_pins::pending(self);
-        let shots = self.shots.collect(ctx, now_ms(), report, control::save_screenshot);
+        let scopes = &self.shot_scopes;
+        let shots = self.shots.collect(ctx, now_ms(), report, |token, image, path| control::save_requested_screenshot(scopes, token, image, path));
+        let pending = &self.shots.pending;
+        self.shot_scopes.retain(|token, _| pending.iter().any(|(t, ..)| t == token));
         for (token, image) in shots {
             review_pins::receive(self, token, image.clone());
             issue_report::receive(self, token, image);

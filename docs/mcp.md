@@ -339,7 +339,7 @@ folders. A folder the server itself links elsewhere (a junction on the NAS) can'
 from an ordinary one, so name only folders whose contents you trust. A folder on a local drive that
 is a link to a share doesn't open the share, and neither does a folder on one share that is a link
 to another: name the network folder itself. SolidCraft's own folders (recovery, scratch and the Assistant's working folder) open no
-share either: to use one, name the folder above it. `file.locks` and `where_used`
+share either, and stay out of reach there when another folder on the share is named: to use one, name the folder above it. `file.locks` and `where_used`
 keep to the network rule for files that a design names as well: with a `\\server\share` path they also
 need that server allowed under Preferences › General › Network locations, or the mapped drive's spelling.
 

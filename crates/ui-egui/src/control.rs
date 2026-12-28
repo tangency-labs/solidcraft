@@ -2769,6 +2769,17 @@ pub fn save_screenshot(image: &egui::ColorImage, path: Option<&str>) -> Value {
     }
 }
 
+/// [`save_screenshot`] for the request `token`, inside the folders it may use, kept in `scopes` until
+/// its frame came.
+pub(crate) fn save_requested_screenshot(
+    scopes: &std::collections::HashMap<u64, vfs::PathScope>,
+    token: u64,
+    image: &egui::ColorImage,
+    path: Option<&str>,
+) -> Value {
+    vfs::scoped(scopes.get(&token).cloned(), || save_screenshot(image, path))
+}
+
 /// Write `image` to `path` in the format its extension names (a PNG for `.png`), through
 /// [`vfs`] like every other save: the disk natively, a download or browser storage in the web
 /// app (#7192).
@@ -7395,11 +7406,40 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// The picture of `ui.screenshot` is written frames after the request was judged, so the request's
+    /// folders are kept for it, and the file is judged by them again where it is written. One that has
+    /// come to lie outside them by then is refused, and nothing is written there.
+    #[test]
+    fn a_screenshot_is_judged_again_where_it_is_written() {
+        let root = std::env::temp_dir().join(format!("solidcraft-late-shot-{}", std::process::id()));
+        let (given, outside) = (root.join("given"), root.join("outside"));
+        for folder in [&given, &outside] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let at = |folder: &std::path::Path| folder.join("a.png").to_string_lossy().to_string();
+        let (mut app, ctx) = (SolveApp::new(Session::default(), Services::default()), crate::fonts::test_context());
+        let (request, _reply) = ControlRequest::new("ui.screenshot", json!({"path": at(&given), "allow_paths": [given.to_string_lossy()]}));
+        app.run_control(&ctx, request);
+        let token = app.shots.pending.first().expect("the request waits for its frame").0;
+        let image = egui::ColorImage::filled([4, 3], egui::Color32::RED);
+        let save = |app: &SolveApp, path: &str| save_requested_screenshot(&app.shot_scopes, token, &image, Some(path));
+        let refused = save(&app, &at(&outside));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(!outside.join("a.png").exists());
+        assert_eq!(save(&app, &at(&given))["ok"], true);
+        assert!(given.join("a.png").exists());
+        // Once it is answered, nothing of it is kept.
+        app.shots.pending.clear();
+        app.collect_screenshots(&ctx);
+        assert!(app.shot_scopes.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A screenshot is written through `vfs`, as other saves are, so the web app can hand it out
     /// as a download (#7192). On the disk it is the same PNG with the same reply. A folder scope
     /// active while it is written refuses a path outside it, which shows the write goes through
-    /// `vfs`. (`ui.screenshot` checks an agent's folders when the request arrives; the write comes
-    /// in a later frame, outside the request's scope, as before.)
+    /// `vfs`. (`ui.screenshot` checks an agent's folders when the request arrives, and
+    /// [`save_requested_screenshot`] again in the later frame that writes it.)
     #[test]
     fn screenshots_are_written_through_vfs_with_the_same_reply() {
         let base = vfs::temp_dir().join(format!("solidcraft-shot-scope-{}", std::process::id()));

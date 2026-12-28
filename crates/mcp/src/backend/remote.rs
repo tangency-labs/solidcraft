@@ -194,7 +194,7 @@ impl Remote {
     fn scoped(params: Value) -> Value {
         let mut params = params;
         if let (Some(scope), Some(o)) = (solidcraft_engine::io::vfs::current_scope(), params.as_object_mut()) {
-            o.insert("allow_paths".into(), json!(scope.roots_to_send().map(|r| r.to_string_lossy()).collect::<Vec<_>>()));
+            o.insert("allow_paths".into(), json!(scope.roots().iter().map(|r| r.to_string_lossy()).collect::<Vec<_>>()));
             if !scope.design_roots().is_empty() {
                 o.insert("design_folders".into(), json!(scope.design_roots().iter().map(|r| r.to_string_lossy()).collect::<Vec<_>>()));
             }
