@@ -126,6 +126,38 @@ fn chamfers_on_the_leaning_flats_other_edge_and_turned() {
     }
 }
 
+/// SolidCraft #42546: a chamfer whose border on the cylinder crosses the cylinder's seam past the
+/// edge's end. From 20.05 to 20.98 mm it took far too much off, 88712.257 for 11584.252 at 20.9, or
+/// was refused at 19.95 and 21; on the flat's other edge, away from the seam, it was right.
+#[test]
+fn a_chamfer_that_crosses_the_seam_past_its_end_is_as_on_the_other_edge() {
+    let part = Shaft {
+        radius: 50.0,
+        height: 70.661,
+        off: -1.741_68,
+        lean: 0.183_072,
+        seam: 0.0,
+        turn: 0.0,
+    };
+    for (d, want) in [
+        (19.95, 209_175.811),
+        (20.05, 209_086.109),
+        (20.4, 208_770.715),
+        (20.8, 208_407.624),
+        (20.9, 208_316.426),
+        (20.98, 208_243.350),
+        (21.0, 208_225.064),
+    ] {
+        for side in [1.0, -1.0] {
+            let got = part.chamfered(side, d);
+            assert!(
+                (got - want).abs() < 2e-3,
+                "side {side}, chamfer {d}: {got} against {want}"
+            );
+        }
+    }
+}
+
 /// Three more parts whose chamfer took too much off, with no message: 339.8047, 264316.5 and
 /// 52663.75 were left.
 #[test]
