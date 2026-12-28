@@ -814,6 +814,8 @@ pub struct Updater {
     job: Option<(Receiver<Result<install::Outcome, String>>, Arc<install::Progress>)>,
     /// The last one-click update's result.
     pub installed: Option<Result<install::Outcome, String>>,
+    /// The version on disk when another program put it there while this one runs ([`look_for_replaced`]).
+    replaced: Option<String>,
     /// A program for the host to start as SolidCraft exits (restart, installer).
     launch: Option<(PathBuf, Vec<String>)>,
     /// The host should drop process-local graphics fallback overrides for this restart.
@@ -868,6 +870,27 @@ fn forget_cancelled_restart(app: &mut SolveApp) {
     }
 }
 
+/// The version of the `.app` on disk, when it is not the one that runs: on macOS a user can drag a
+/// new version over an open one, and the system then may not make its file dialogs any more (#37497).
+/// The bundle has the version without a nightly's or candidate's suffix, so only the numbers count.
+fn version_on_disk(app: &mut SolveApp) -> Option<String> {
+    let InstallKind::MacApp(bundle) = app.updater.kind() else { return None };
+    let found = solidcraft_engine::slicers::bundle_version(bundle)?;
+    let numbers = |v: &str| parse_version(v).map(|v| (v.major, v.minor, v.patch));
+    (numbers(&found)? != numbers(current_version())?).then_some(found)
+}
+
+/// Look whether the app on disk was replaced, and return its version. The Update window opens for it
+/// once, with Restart now.
+pub(crate) fn look_for_replaced(app: &mut SolveApp) -> Option<&str> {
+    let found = version_on_disk(app);
+    if found != app.updater.replaced {
+        app.updater.open |= found.is_some();
+        app.updater.replaced = found;
+    }
+    app.updater.replaced.as_deref()
+}
+
 /// Per frame: the first frame of each launch starts an automatic check, the open app checks
 /// again once a day (an hour after a failure), and a finished check is collected.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
@@ -882,6 +905,10 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     forget_cancelled_restart(app);
+    // The user comes back from Finder, or from whatever else installs a new version.
+    if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
+        look_for_replaced(app);
+    }
     if !app.updater.started {
         app.updater.started = true;
         #[cfg(not(target_arch = "wasm32"))]
@@ -1292,6 +1319,15 @@ pub fn restart(app: &mut SolveApp) {
     }
 }
 
+/// Restart now, when the app on disk was replaced: macOS opens the new one as it does from Finder.
+fn restart_replaced(app: &mut SolveApp) {
+    if let InstallKind::MacApp(bundle) = app.updater.kind().clone() {
+        app.updater.launch = Some(("/usr/bin/open".into(), vec!["-n".into(), bundle.display().to_string()]));
+        app.updater.graphics_restart = false;
+        crate::documents::request_quit(app);
+    }
+}
+
 /// Apply a saved graphics choice through the ordinary quit/save flow. Cancellation
 /// leaves the app open and tick clears the scheduled relaunch.
 pub fn restart_graphics(app: &mut SolveApp) {
@@ -1347,6 +1383,10 @@ const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 /// The Update card.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.updater.open {
+        return;
+    }
+    if let Some(version) = app.updater.replaced.clone() {
+        show_replaced(app, ctx, &version);
         return;
     }
     // The verified DMG can be gone: another instance's update clears downloads
@@ -1537,6 +1577,27 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
             app.updater.installed = None;
         }
+        _ if closed => app.updater.open = false,
+        _ => {}
+    }
+}
+
+/// The Update card when the app on disk is another version than the one that runs.
+fn show_replaced(app: &mut SolveApp, ctx: &egui::Context, version: &str) {
+    let id = egui::Id::unique("sc_update");
+    let (closed, action) = ui_kit::Window::new(id, "update", tr!("update.title"))
+        .cards(1.7)
+        .actions(tr!("update.restart"), tr!("update.restart_later"), None)
+        .show(ctx, true, |ui| {
+            ui_kit::text(ui, &tr!("update.installed", version = version), ui_kit::Text::Report("installed", false));
+            ui_kit::text(ui, &tr!("update.you_have", version = current_version()), ui_kit::Text::Note("have"));
+        });
+    if let Some(area) = ctx.memory(|m| m.area_rect(id)) {
+        crate::scenario::publish_rect("update:window", area);
+    }
+    match action {
+        ui_kit::Action::Ok => restart_replaced(app),
+        ui_kit::Action::Cancel => app.updater.open = false,
         _ if closed => app.updater.open = false,
         _ => {}
     }

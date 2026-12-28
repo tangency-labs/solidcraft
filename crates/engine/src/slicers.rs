@@ -850,7 +850,7 @@ const MAX_PLIST_BYTES: u64 = 256 * 1024;
 /// `PrusaSlicer PrusaSlicer-2.9.7` and `PrusaSlicer-2.9.7`; both give `2.9.7`). Read from the file,
 /// never by running the program; `None` when there is no such file, it is not an XML property list,
 /// or neither value has a version in it.
-fn bundle_version(app: &Path) -> Option<String> {
+pub fn bundle_version(app: &Path) -> Option<String> {
     plist_version(&read_small_file(&app.join("Contents/Info.plist"), MAX_PLIST_BYTES)?)
 }
 
