@@ -146,7 +146,13 @@ as its marks and nugget, anything else as its marks); `nugget_depth`, a seam's o
 is the fraction of each sheet its nugget reaches into, over 0 and under 1, half when
 left out. The nugget is built only for a resistance seam through two flat sheets: on
 curved sheets `ball` and `marks_ball` are refused (pick `marks` there), and a fusion
-seam keeps `nugget_depth` but does not draw it; `reference_plane` is `sketch`; `face` is `flat`, `convex` or
+seam keeps `nugget_depth` but does not draw it; a fusion spot or seam (an arc, friction
+stir, electron beam or laser process) has `fusion_depth`, the fraction of the last sheet it
+reaches into, over 0 and at most 1 (it melts through), half when left out, and
+`fusion_shape`, `straight` or `tapered`, by its process when left out; a resistance seam has
+`seam_pitch`, a length: single spots that far apart along it, one band when left out. None is on the
+symbol: it gives the size where the sheets meet (ISO 2553:2019 5.8, 5.9), read from the
+built weld, while `d` and `w` are the width on the face; `reference_plane` is `sketch`; `face` is `flat`, `convex` or
 `concave`. Butt and plug open flat; the others open convex.
 `field_weld` and `all_around` remain saved settings for the future symbol editor
 and closed-path detection; they have no panel controls. Tack is a type.

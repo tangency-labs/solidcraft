@@ -7,17 +7,21 @@ use crate::{Model, ModelState};
 /// Three 1 mm sheets, 100 by 60, stacked from z = 0: features 1 (bottom), 2 and 3 (top, its outer
 /// face at z = 3), a block (4) standing on the top sheet around x = 80, and a sheet (5) far off.
 fn stack() -> Model {
-    let boxed = |id: u64, corner: [f64; 3], size: [f64; 3]| {
-        json!({"id": id, "name": format!("Box{id}"), "type": "box", "corner": corner,
-            "length": size[0].to_string(), "width": size[1].to_string(), "height": size[2].to_string()})
-    };
-    let features = vec![
+    model(vec![
         boxed(1, [0.0, 0.0, 0.0], [100.0, 60.0, 1.0]),
         boxed(2, [0.0, 0.0, 1.0], [100.0, 60.0, 1.0]),
         boxed(3, [0.0, 0.0, 2.0], [100.0, 60.0, 1.0]),
         boxed(4, [75.0, 25.0, 3.0], [10.0, 10.0, 5.0]),
         boxed(5, [300.0, 0.0, 0.0], [100.0, 60.0, 1.0]),
-    ];
+    ])
+}
+
+fn boxed(id: u64, corner: [f64; 3], size: [f64; 3]) -> Value {
+    json!({"id": id, "name": format!("Box{id}"), "type": "box", "corner": corner,
+        "length": size[0].to_string(), "width": size[1].to_string(), "height": size[2].to_string()})
+}
+
+fn model(features: Vec<Value>) -> Model {
     let doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), ..crate::Document::default() };
     let doc = crate::format::read(&doc.to_json()).unwrap();
     let mut model = Model::new();
@@ -90,6 +94,30 @@ fn a_point_becomes_one_spot_through_every_sheet_under_it() {
     let out = placed(&[named], &st, &[], &Options::default());
     let area: Vec<_> = out.placed[0].settings.picks["area"].iter().map(|p| p.body.clone().unwrap()).collect();
     assert_eq!(area, [middle]);
+}
+
+/// w933: a sheet 12 thick on one 12 thick, the lower one named by the file or not: both rows are placed, and the second
+/// is told to be the first one's spot. One named 13 below the upper sheet, farther than that is thick, is not under it.
+#[test]
+fn a_sheet_under_one_thicker_than_the_reach_is_under_the_spot_w933() {
+    let size = |thick: f64| [100.0, 60.0, thick];
+    let model = model(vec![boxed(1, [0.0, 0.0, 0.0], size(12.0)), boxed(2, [0.0, 0.0, 12.0], size(12.0)), boxed(3, [0.0, 0.0, -2.0], size(1.0))]);
+    let st = model.state();
+    let (lower, upper, far) = (name(&st, 1), name(&st, 2), name(&st, 3));
+    let at = [25.0, 40.0, 24.0];
+    let named = |sheet: &str| {
+        let mut r = row(2, None, at);
+        (r.top_sheet, r.sheets) = (Some(upper.clone()), vec![sheet.to_owned()]);
+        r
+    };
+    let out = placed(&[named(&lower)], &st, &[], &Options::default());
+    assert!(out.failed.is_empty(), "{:?}", out.failed);
+    let mut clicked = out.placed[0].settings.clone();
+    clicked.picks.remove("area");
+    clicked.picks.get_mut("point").unwrap().truncate(1);
+    let again = failed(&[named(&lower)], &st, &[record(9, &clicked)]);
+    assert_eq!(again, ["row 2: weld W9 already has a spot at this place, on the same sheets"]);
+    assert!(failed(&[named(&far)], &st, &[])[0].contains("within 24 mm below the point"));
 }
 
 #[test]

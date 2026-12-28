@@ -515,6 +515,24 @@ pub struct WeldSettings {
     /// the file when none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nugget_depth: Option<f64>,
+    /// How deep a fusion spot or seam reaches into the last of its sheets (Q133): the fraction of that
+    /// sheet, over 0 and at most 1, where it melts through; none: half ([`crate::weld_fusion::DEPTH`]).
+    /// A stake weld's depth is its size `s`. Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fusion_depth: Option<f64>,
+    /// A resistance seam laid as single spots, one every so many mm along it (Q110), overlapping where that is
+    /// under its width; none: one band. Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seam_pitch: Option<f64>,
+    /// The shape of a fusion spot's or seam's melted zone, `straight` or `tapered`, where it is not its
+    /// process's own (Q132). Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fusion_shape: Option<String>,
+    /// The shape of a projection weld's projections where they are not round (W15), with the sizes beside `d`, which
+    /// is a long one's width or a ring's outer diameter; read only with a projection welding process (23). Left out of
+    /// the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projection: Option<crate::weld_projected::ProjectionForm>,
     pub reference_plane: String,
     pub density: Option<f64>,
     /// How far neighbouring bead rows of a surfacing layer lap, mm (0: they only touch; none: half a row), or
@@ -672,6 +690,10 @@ impl Default for WeldSettings {
             process: None,
             spot_look: "marks".into(),
             nugget_depth: None,
+            fusion_depth: None,
+            seam_pitch: None,
+            fusion_shape: None,
+            projection: None,
             reference_plane: "sketch".into(),
             density: None,
             overlap: None,
@@ -1220,10 +1242,21 @@ impl WeldSettings {
         if self.stretch.is_some_and(|[a, b]| !(a.is_finite() && b.is_finite() && 0.0 <= a && a < b && b <= 1.0)) {
             return Err("a stretch is a start and an end, 0 <= start < end <= 1".into());
         }
+        crate::weld_projected::check(self)?;
         if let Some(f) = self.nugget_depth
             && (self.weld_type != "seam" || !(f.is_finite() && f > 0. && f < 1.))
         {
             return Err("a nugget depth is a seam weld's, over 0 and under 1".into());
+        }
+        let sheets = matches!(self.weld_type.as_str(), "spot" | "seam");
+        if self.fusion_depth.is_some_and(|f| !(sheets && f.is_finite() && f > 0. && f <= 1.)) {
+            return Err("a fusion depth is a spot or a seam weld's, over 0 and at most 1".into());
+        }
+        if self.fusion_shape.as_deref().is_some_and(|shape| !(sheets && matches!(shape, "straight" | "tapered"))) {
+            return Err("a fusion shape is a spot or a seam weld's, straight or tapered".into());
+        }
+        if self.seam_pitch.is_some_and(|p| self.weld_type != "seam" || !(p.is_finite() && p > 0. && p <= MAX_DIMENSION_MM)) {
+            return Err("a spot pitch along a seam is a seam weld's, over 0".into());
         }
         if self.extent.is_some_and(|[from, length]| !(from.is_finite() && (0.0..=MAX_DIMENSION_MM).contains(&from) && dimension(length))) {
             return Err("a weld's From/To is a start of 0 or more and a positive length, finite".into());
@@ -1289,7 +1322,7 @@ fn label_valid(label: &str) -> bool {
     let number_like = label.strip_prefix('W').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     plain("label", Some(label), MAX_LABEL_BYTES).is_ok() && label.trim() == label && !number_like
 }
-fn dimension(v: f64) -> bool {
+pub(crate) fn dimension(v: f64) -> bool {
     v.is_finite() && (MIN_DIMENSION_MM..=MAX_DIMENSION_MM).contains(&v)
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

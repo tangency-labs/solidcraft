@@ -200,9 +200,10 @@ use crate::weld_groove_revolved::{RevolvedRefusal, revolved_groove_fillet_fill};
 use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, cut, find_joints, find_sunk_joints};
 use crate::weld_mitre::{MITRE_TOES, MitreFace, MitreRefusal, MitreRun, mitre_weld, touching_mitre};
 use crate::weld_passes::{PassRefusal, Section, auto_layout, check_layout, pass_limits};
-use crate::weld_plug::{PROPOSED_CROWN, PlugFace, PlugFill, PlugRefusal, PlugStyle, gap_below, shut_weld};
-use crate::weld_projection::{Projection, ProjectionRefusal, ProjectionShape, projection_weld_as_found};
-use crate::weld_seam::{NUGGET_DEPTH, SeamNotice, SeamPiece, SeamRefusal, SeamShows, Turn, seam_site_as_found, seam_weld_fitted};
+use crate::weld_plug::{PROPOSED_CROWN, PlugFace, PlugFill, PlugRefusal, PlugStyle, gap_below, is_bore, is_bore_round, shut_weld, walled_by};
+use crate::weld_projection::{Projection, ProjectionRefusal, projection_weld_as_found};
+use crate::weld_seam::{NUGGET_DEPTH, SeamNotice, SeamPiece, SeamRefusal, SeamShows, seam_site_as_found};
+use crate::weld_seam::{SeamLook, seam_laid_fitted};
 use crate::weld_spot::{
     SpotFound, SpotLook, SpotNotice, SpotRefusal, SpotSide, SpotSite, folded_under, spot_site, spot_site_as_found, spot_site_curved_as_found,
     spot_weld_found, spot_weld_on,
@@ -14607,13 +14608,38 @@ enum Heat {
     Fusion(FusionShape),
 }
 
+/// Whether a spot or a seam of `s` is a fusion weld, by its process: its sheets are melted through, with
+/// a depth and a shape of their own.
+pub fn melts_sheets(s: &WeldSettings) -> bool {
+    matches!(s.weld_type.as_str(), "spot" | "seam") && matches!(heat(s), Ok(Heat::Fusion(_)))
+}
+
+/// Whether `s` is a resistance seam, by its process: it can be laid as single spots at a pitch.
+pub fn presses_seam(s: &WeldSettings) -> bool {
+    s.weld_type == "seam" && matches!(heat(s), Ok(Heat::Resistance))
+}
+
+/// How deep the fusion weld `s` reaches into the last of its sheets, as a fraction of it.
+fn fusion_depth(s: &WeldSettings) -> f64 {
+    s.fusion_depth.unwrap_or(FUSION_DEPTH)
+}
+
+/// A fusion weld by its process, its shape as set, else the process's `own` (Q132).
+fn fusion(s: &WeldSettings, own: FusionShape) -> Heat {
+    Heat::Fusion(match s.fusion_shape.as_deref() {
+        Some("straight") => FusionShape::Straight,
+        Some("tapered") => FusionShape::Tapered,
+        _ => own,
+    })
+}
+
 fn heat(s: &WeldSettings) -> Result<Heat> {
     match s.process.as_deref() {
         None => Ok(Heat::Resistance),
         Some(p) if p.starts_with("23") => Ok(Heat::Projection),
         Some(p) if p.starts_with('2') || p.starts_with("41") => Ok(Heat::Resistance),
-        Some(p) if ["43", "51", "52"].iter().any(|beam| p.starts_with(beam)) => Ok(Heat::Fusion(FusionShape::Tapered)),
-        Some(p) if p.starts_with('1') => Ok(Heat::Fusion(FusionShape::Straight)),
+        Some(p) if ["43", "51", "52"].iter().any(|beam| p.starts_with(beam)) => Ok(fusion(s, FusionShape::Tapered)),
+        Some(p) if p.starts_with('1') => Ok(fusion(s, FusionShape::Straight)),
         Some(_) => Err(WeldBuildRefusal::NotBuiltYet("a spot or seam weld of this process")),
     }
 }
@@ -15039,18 +15065,28 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
             if places.iter().any(|&(_, (part, f, _))| (part, f) != (top, face)) {
                 return Err(WeldBuildRefusal::Picks("a projection weld's projections are picked on one face"));
             }
-            let projections = places.iter().map(|&(_, at)| Projection { at, shape: ProjectionShape::Round { d1: d } }).collect::<Vec<_>>();
+            let shape = projected::shape(s, parts[top].1, face, first, d)?;
+            let projections = places.iter().map(|&(_, (_, _, at))| Projection { at, shape }).collect::<Vec<_>>();
             let mut order = sheets_under(s, top, face, &named_sheets, first, parts)?;
             // the dimple on the picked face, the first sheet's outer face; as found (W24)
             let weld = |order: &[usize]| {
                 let sheets: Vec<&Body> = order.iter().map(|&i| parts[i].1).collect();
-                projection_weld_as_found(&sheets, 0, face, &projections, Some(SpotSide::Lower))
+                let build = |dimple| projection_weld_as_found(&sheets, 0, face, &projections, dimple);
+                // a long or a ring projection whose dish the kernel does not build on a curved face: its marks alone, told (W15)
+                let (built, dished) = match build(Some(SpotSide::Lower)) {
+                    Err(ProjectionRefusal::DimpleNotBuilt { .. }) => (build(None), false),
+                    built => (built, true),
+                };
+                built.map(|found| (found, dished)).map_err(|e| WeldBuildRefusal::from(e).on_sheets(order, parts))
             };
-            let mut found = weld(&order)?;
+            let (mut found, mut dished) = weld(&order)?;
             // on sheets found (not picked), one apart past the second is not of the stack
             if !picked_below && order.len() > 2 && apart_past_second(&found.notices.iter().map(|n| n.notice).collect::<Vec<_>>(), |i| i) {
                 order.truncate(2);
-                found = weld(&order)?;
+                (found, dished) = weld(&order)?;
+            }
+            if !dished {
+                built.notices.push(WeldNotice::Curved(projected::NO_DIMPLE.to_owned()));
             }
             built.bodies.extend(found.pieces.into_iter().flatten().map(|x| x.body));
             built.notices.extend(found.notices.iter().map(|n| fit_up(n.notice, Some(n.projection), &order, parts)));

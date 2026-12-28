@@ -11,6 +11,8 @@ use solidcraft_ui_intent::form::weld::{SizeRow, SizeSection};
 pub(super) mod chrome;
 #[path = "weld_panel/look.rs"]
 pub(super) mod look;
+#[path = "weld_panel/projection.rs"]
+pub(super) mod projection;
 #[path = "weld_panel/size.rs"]
 pub(super) mod size;
 #[path = "weld_panel/symbol_form.rs"]
@@ -158,6 +160,9 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
                 && let Some((_, process)) = kinds.get(selected)
             {
                 state.process = (*process).into();
+            }
+            if state.projects() {
+                projection::shape(sink, state);
             }
         }
     });

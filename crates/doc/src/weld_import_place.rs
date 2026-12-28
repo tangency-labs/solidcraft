@@ -237,9 +237,22 @@ fn top_sheet(row: &PointRow, parts: &[&ModelBody]) -> Result<(usize, usize), Row
 /// The first face of `part` the line from `at` along `inward` meets within the builder's reach:
 /// the face, where it is met, and how far in.
 fn first_met(part: &ModelBody, at: [f64; 3], inward: [f64; 3]) -> Result<Option<(usize, [f64; 3], f64)>, String> {
+    met_within(part, at, inward, STACK_REACH)
+}
+
+/// How far below a point on `top` a sheet still is of its stack: the builder's reach, and under a sheet thicker than
+/// that, as the builder takes it, one that lies nearer to it than it is thick.
+fn reach(top: &ModelBody, at: [f64; 3], inward: [f64; 3]) -> Result<f64, String> {
+    let hits = top.body.face_hits_by_ray(at, inward).map_err(|e| format!("`{}`: {e}", top.name))?;
+    let thick = hits.iter().map(|hit| hit.distance).filter(|&d| d > TOUCH).min_by(f64::total_cmp);
+    Ok(thick.map_or(STACK_REACH, |t| STACK_REACH.max(2.0 * t)))
+}
+
+/// [`first_met`], no farther in than `reach`.
+fn met_within(part: &ModelBody, at: [f64; 3], inward: [f64; 3], reach: f64) -> Result<Option<(usize, [f64; 3], f64)>, String> {
     let hits = part.body.face_hits_by_ray(at, inward).map_err(|e| format!("`{}`: {e}", part.name))?;
     let nearest = hits.into_iter().min_by(|a, b| a.distance.total_cmp(&b.distance));
-    Ok(nearest.filter(|hit| hit.distance <= STACK_REACH).map(|hit| (hit.face, hit.point, hit.distance)))
+    Ok(nearest.filter(|hit| hit.distance <= reach).map(|hit| (hit.face, hit.point, hit.distance)))
 }
 
 /// The way into the stack at `at` on `face` of the top sheet: against the face's outward normal.
@@ -258,11 +271,15 @@ fn sheets_below(row: &PointRow, top: usize, face: usize, parts: &[&ModelBody]) -
     let mut met: Vec<(f64, usize, (usize, [f64; 3]))> = Vec::new();
     if row.sheets.is_empty() {
         for (i, part) in parts.iter().enumerate().filter(|(i, part)| *i != top && !part.body.is_mesh()) {
-            if let Some((face, at, distance)) = first_met(part, row.point, inward).map_err(|why| row_error(row.row, None, why))? {
+            // (one met at the point itself lies on the other side, against the top sheet's inner face)
+            if let Some((face, at, distance)) = first_met(part, row.point, inward).map_err(|why| row_error(row.row, None, why))?
+                && distance > TOUCH
+            {
                 met.push((distance, i, (face, at)));
             }
         }
     }
+    let reach = reach(parts[top], row.point, inward).map_err(|why| row_error(row.row, None, why))?;
     for name in &row.sheets {
         let part = named_part(row.row, "sheets", name, parts)?;
         if part == top {
@@ -271,12 +288,12 @@ fn sheets_below(row: &PointRow, top: usize, face: usize, parts: &[&ModelBody]) -
         if met.iter().any(|(_, i, _)| *i == part) {
             return Err(row_error(row.row, Some("sheets"), format!("`{name}` is named twice")));
         }
-        let hit = first_met(parts[part], row.point, inward).map_err(|why| row_error(row.row, Some("sheets"), why))?;
+        let hit = met_within(parts[part], row.point, inward, reach).map_err(|why| row_error(row.row, Some("sheets"), why))?;
         let Some((face, at, distance)) = hit else {
             return Err(row_error(
                 row.row,
                 Some("sheets"),
-                format!("the spot's line does not meet `{name}` within {STACK_REACH} mm below the point: the sheet is not under this spot"),
+                format!("the spot's line does not meet `{name}` within {reach:.0} mm below the point: the sheet is not under this spot"),
             ));
         };
         met.push((distance, part, (face, at)));
@@ -325,12 +342,21 @@ fn found_below(top: usize, at: [f64; 3], parts: &[&ModelBody]) -> Option<Vec<usi
     let face = parts[top].body.face_within(at.into(), TOUCH).ok().flatten()?;
     let inward = inward(parts[top], face, at).ok()?;
     let mut met: Vec<(f64, usize)> = Vec::new();
+    let reach = reach(parts[top], at, inward).ok()?;
     for (i, part) in parts.iter().enumerate().filter(|(i, part)| *i != top && !part.body.is_mesh()) {
-        if let Some((_, _, distance)) = first_met(part, at, inward).ok()? {
+        if let Some((_, _, distance)) = met_within(part, at, inward, reach).ok()? {
             met.push((distance, i));
         }
     }
     met.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // (past the reach the builder takes the nearest alone, and only where none lies within it)
+    if let Some((nearest, _)) = met.first() {
+        if *nearest > STACK_REACH {
+            met.truncate(1);
+        } else {
+            met.retain(|(distance, _)| *distance <= STACK_REACH);
+        }
+    }
     Some(met.into_iter().map(|(_, part)| part).collect())
 }
 

@@ -145,6 +145,7 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         filler: kept(&state.filler),
         wps: kept(&state.wps),
         tail_text: kept(&state.tail_text),
+        projection: state.projection_form(),
         ..Default::default()
     })
 }

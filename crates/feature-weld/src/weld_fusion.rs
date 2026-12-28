@@ -30,6 +30,8 @@
 use crate::weld_seam::{SeamFound, seam_site_as_found};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
+use cad_geom::round_dome;
+use cad_geom::slant::{self, Slant};
 use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
@@ -317,7 +319,8 @@ fn swept(weld: &FusionWeld, sizes: &Sizes, tol: f64) -> Result<Fusion> {
 ///
 /// # Errors
 /// [`FusionRefusal::Path`] with the seam site's refusal, [`SeamRefusal::ArcTighterThanSeam`] for
-/// an arc the weld cannot follow.
+/// an arc the weld cannot follow, [`SeamRefusal::NotBuiltOnCurved`] for a path across a sheet's curve
+/// but one run square round a tube, and one on a face that is neither flat nor a tube's.
 pub fn fusion_seam_site(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], path: &[SeamPiece], width: f64) -> Result<SeamSite> {
     match site(sheets, picked, face, start, path, width, 0.5 * width) {
         Err(SeamRefusal::AtJoint { why: SpotRefusal::FaceNotFlat { .. }, .. }) => {
@@ -334,6 +337,48 @@ pub fn fusion_seam_site(sheets: &[&Body], picked: usize, face: usize, start: [f6
     }
 }
 
+/// Whether the path of the site `on` is one straight run, seen from its start, square to the axis of a round
+/// first sheet: a seam round the tube.
+fn square_round(sheets: &[&Body], on: &SeamSite) -> Result<bool> {
+    let ([SeamPiece::Line { to }], Some(first)) = (&on.path[..], on.sheets.first()) else { return Ok(false) };
+    let Some(&body) = sheets.get(first.sheet) else { return Ok(false) };
+    let top = add(on.start, scale(on.normal, -first.thickness));
+    let round = Round::at(body, first.near, top, on.normal, profiles::zone_tolerance()?);
+    Ok(round.is_some_and(|round| affine::distance_along(on.start, round.axis, *to).abs() <= TOUCH))
+}
+
+/// [`fusion_seam_site`] on sheets as found (W30): a gap or an overlap between two of them, or a face
+/// tilted off square to the seam's line, builds and comes back as a notice past the zone tolerance, as
+/// [`seam_site_as_found`] takes a resistance seam.
+///
+/// # Errors
+/// [`fusion_seam_site`]'s, but for the sheets apart, overlapping or tilted; there
+/// [`seam_site_as_found`]'s.
+pub fn fusion_seam_site_as_found(
+    sheets: &[&Body],
+    picked: usize,
+    face: usize,
+    start: [f64; 3],
+    path: &[SeamPiece],
+    width: f64,
+) -> Result<SeamFound> {
+    match fusion_seam_site(sheets, picked, face, start, path, width) {
+        Ok(site) => Ok(SeamFound { site, notices: Vec::new(), gaps: Vec::new() }),
+        Err(FusionRefusal::Path(SeamRefusal::AtJoint {
+            why: SpotRefusal::SheetsApart { .. } | SpotRefusal::SheetsOverlap { .. } | SpotRefusal::FaceNotSquare { .. },
+            ..
+        })) => {
+            let found = seam_site_as_found(sheets, picked, face, start, path, width)?;
+            if path.iter().any(|piece| affine::distance_along(start, found.site.normal, piece.to()).abs() > TOUCH)
+                && !found.site.sheets.first().is_some_and(|first| sheets.get(first.sheet).is_some_and(|body| any_form(body, first.near)))
+            {
+                return Err(SeamRefusal::NotBuiltOnCurved("a fusion seam across the curve").into());
+            }
+            Ok(found)
+        }
+        Err(e) => Err(e),
+    }
+}
 /// Which body of the weld.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {

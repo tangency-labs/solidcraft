@@ -80,12 +80,15 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, KernelError, PointClass, affine, face_surface, thicken};
 
+use crate::weld_build::TOUCH;
+use crate::weld_fusion::{FusionRefusal, any_form, faying_places, seen_between};
 use crate::weld_repeat;
 use crate::weld_rolled::{Round, cross};
 use crate::weld_spot::{
     MARKS, MarkTop, SpotNotice, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotSite, SpotZone, all_planes, along, check_sheets, crossed_sheets,
     curved_site as curved_spot, cut_down, hundredth, positive, reach as sheet_reach, spot_site, spot_site_as_found, stack_reach, told_by_surface,
 };
+use crate::weld_tack::SQUARE;
 
 /// Why a seam is refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -289,23 +292,7 @@ pub fn seam_weld(seam: &SeamWeld) -> Result<Seam> {
     };
     let depths = match depth {
         None => None,
-        Some(f) => {
-            let [lower, upper] = seam.thicknesses[..] else {
-                return bad("a seam nugget on more than two sheets");
-            };
-            if !(f.is_finite() && f > 0.0 && f < 1.0) {
-                return bad("a seam nugget depth that is not over 0 and under 1");
-            }
-            if f * lower.min(upper) < tol {
-                return bad("a seam nugget so shallow that it is thinner than the zone tolerance");
-            }
-            // a circular side deeper than half the width would pass its widest point before
-            // the rim and bulge past the band
-            if f * lower.max(upper) > radii[1] {
-                return Err(SeamRefusal::NuggetDeeperThanWide { fits: radii[1] / lower.max(upper) });
-            }
-            Some([f * lower, f * upper])
-        }
+        Some(f) => Some(nugget_depths(&seam.thicknesses, f, radii[1], tol)?),
     };
     let quarter = affine::rotation([0.0; 3], n, FRAC_PI_2)?;
     let loops = |r: f64, lift: [f64; 3]| -> Result<Vec<Vec<Curve>>> {
@@ -368,6 +355,25 @@ pub fn seam_weld(seam: &SeamWeld) -> Result<Seam> {
         pieces.push(SpotPiece { body, zone: SpotZone::Inside, side: SpotSide::Through });
     }
     Ok(Seam { pieces, notices })
+}
+
+/// How far a nugget of half width `a` reaches into each of the two sheets `thicknesses`, `f` of each.
+fn nugget_depths(thicknesses: &[f64], f: f64, a: f64, tol: f64) -> Result<[f64; 2]> {
+    let [lower, upper] = *thicknesses else {
+        return bad("a seam's nugget is drawn between two sheets only: choose the marks alone for more sheets");
+    };
+    if !(f.is_finite() && f > 0.0 && f < 1.0) {
+        return bad("a seam nugget depth that is not over 0 and under 1");
+    }
+    if f * lower.min(upper) < tol {
+        return bad("a seam nugget so shallow that it is thinner than the zone tolerance");
+    }
+    // a circular side deeper than half the width would pass its widest point before
+    // the rim and bulge past the band
+    if f * lower.max(upper) > a {
+        return Err(SeamRefusal::NuggetDeeperThanWide { fits: a / lower.max(upper) });
+    }
+    Ok([f * lower, f * upper])
 }
 
 /// The nugget's section across the path: half width `a`, reaching `depths` (against `n`, along
@@ -914,7 +920,11 @@ pub fn seam_weld_fitted(sheets: &[&Body], found: &SeamFound, width: f64, shows: 
         SeamShows::Marks => return marks_on_faces(sheets, site, width),
         SeamShows::MarksAndNugget { depth } | SeamShows::Nugget { depth } => depth,
     };
-    let shift = scale(site.normal, found.gaps.first().copied().unwrap_or(0.0) / 2.0);
+    let gap = found.gaps.first().copied().unwrap_or(0.0);
+    if !all_planes(sheets, &site.sheets).map_err(|why| SeamRefusal::AtJoint { joint: 0, why })? {
+        return on_curved(sheets, site, gap, width, (look, shows));
+    }
+    let shift = scale(site.normal, gap / 2.0);
     let nugget = seam_weld(&SeamWeld {
         start: add(site.start, shift),
         path: site.path.iter().map(|p| p.moved(shift)).collect(),
@@ -940,8 +950,8 @@ pub fn seam_weld_fitted(sheets: &[&Body], found: &SeamFound, width: f64, shows: 
 /// thickness (module docs).
 ///
 /// # Errors
-/// [`seam_weld`]'s; on curved sheets also [`SeamRefusal::NotBuiltOnCurved`] for the nugget, and
-/// the kernel's refusal of a thickening.
+/// [`seam_weld`]'s; on curved sheets also [`SeamRefusal::NotBuiltOnCurved`] for a nugget where
+/// [`nugget_builds`] says no, and the kernel's refusal of a thickening.
 pub fn seam_weld_on(sheets: &[&Body], site: &SeamSite, width: f64, shows: SeamShows) -> Result<Seam> {
     let weld = SeamWeld {
         start: site.start,
@@ -956,8 +966,50 @@ pub fn seam_weld_on(sheets: &[&Body], site: &SeamSite, width: f64, shows: SeamSh
     if flat_stack(sheets, site)? {
         return seam_weld(&weld);
     }
-    if shows != SeamShows::Marks {
-        return Err(SeamRefusal::NotBuiltOnCurved("a seam's nugget"));
+    on_curved(sheets, site, 0.0, width, (look, shows))
+}
+
+/// [`seam_laid_on`]'s bodies on sheets not all flat, `gap` apart at the seam's start: the marks on the
+/// faces as they are, the nugget in the middle of the gap.
+fn on_curved(sheets: &[&Body], site: &SeamSite, gap: f64, width: f64, (look, shows): (SeamLook, SeamShows)) -> Result<Seam> {
+    let (marks, depth) = match shows {
+        SeamShows::Marks => return marks_on_faces(sheets, site, width, look),
+        SeamShows::MarksAndNugget { depth } => (true, depth),
+        SeamShows::Nugget { depth } => (false, depth),
+    };
+    let body = nugget_on_rolled(sheets, site, gap, width, (look, depth))?;
+    let mut seam = if marks { marks_on_faces(sheets, site, width, look)? } else { Seam { pieces: Vec::new(), notices: Vec::new() } };
+    seam.pieces.push(SpotPiece { body, zone: SpotZone::Inside, side: SpotSide::Through });
+    Ok(seam)
+}
+
+/// Whether a seam from `start` on the faying face along `path`, its line `u` through the sheets `on`, can
+/// show its nugget: between two flat sheets, or two round ones along one straight run, level along their
+/// axis or square to it.
+pub(crate) fn nugget_builds(sheets: &[&Body], on: &[SpotSheet], start: [f64; 3], u: [f64; 3], path: &[SeamPiece]) -> bool {
+    let rolled = || -> Result<bool> {
+        let [SeamPiece::Line { to }] = *path else { return Ok(false) };
+        let tol = profiles::zone_tolerance()?;
+        let seen = SeamPiece::Line { to: along(to, u, -dot(sub(to, start), u)) };
+        Ok(rolled_run(sheets, on, &lay(start, &[seen], u, tol)?, u, tol)?.is_some())
+    };
+    on.len() == 2 && (all_planes(sheets, on).unwrap_or(false) || rolled().unwrap_or(false))
+}
+
+/// The first sheet's inner face where the seam `laid`, seen along unit `u`, is one straight run on round
+/// sheets, and whether it runs round them, square to their axis, or level along it, both within [`TOUCH`].
+/// `None` for any other seam.
+fn rolled_run(sheets: &[&Body], on: &[SpotSheet], laid: &[Laid], u: [f64; 3], tol: f64) -> Result<Option<(Round, bool)>> {
+    let [Laid::Line { a, t, length, .. }] = *laid else { return Ok(None) };
+    let mut faces = Vec::new();
+    for s in on {
+        let Some(&b) = sheets.get(s.sheet) else {
+            return bad("a sheet of the site not in the list");
+        };
+        for face in [s.near, s.far] {
+            let Some(round) = Round::at(b, face, a, u, tol) else { return Ok(None) };
+            faces.push(round);
+        }
     }
     marks_on_faces(sheets, site, width)
 }

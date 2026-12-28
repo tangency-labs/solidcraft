@@ -127,7 +127,10 @@ pub(super) fn size_rows<'a>(
     letters: &[&'static str],
     leg: &'a str,
 ) -> (Vec<SizeRow<'a>>, &'a mut Option<&'static str>) {
-    let (weld_type, face) = (state.weld_type, state.face);
+    let (weld_type, face, projected) = (state.weld_type, state.face, state.projection_label());
+    // (a size held by an edge is told with its reason, and is not the one proposed)
+    let pressed = state.presses_sheets() && state.held_spot().is_none();
+    let melted = state.melts_sheets();
     // the design's unit, as the boxes read their bare numbers (item 18)
     let unit: &'a str = if state.unit.0 == "mm" { tr!("ui.weld.mm") } else { state.unit.0.as_str() };
     // (h1 and h2, a face set on each half, have their boxes under Advanced)
@@ -147,18 +150,28 @@ pub(super) fn size_rows<'a>(
         ("w", Some(w)),
         ("o", Some(&mut state.overlap)),
     ];
-    let mut rows = Vec::new();
+    let mut rows: Vec<SizeRow<'_>> = Vec::new();
     for letter in letters.iter().copied() {
         if let Some(value) = boxes.iter_mut().find(|slot| slot.0 == letter).and_then(|slot| slot.1.take()) {
             rows.push(SizeRow {
                 name: letter,
-                label: words(weld_type, face, letter),
+                label: projected.filter(|_| letter == "d").unwrap_or_else(|| words(weld_type, face, letter)),
                 letter: Some(letter),
                 value,
                 placeholder: placeholder(weld_type, letter, leg),
                 unit: if letter == "n" { tr!("ui.weld.unit.count") } else { unit },
                 hint: (weld_type == WeldType::Spot && pressed && letter == "d").then_some("ui.weld.size.proposed"),
             });
+        }
+    }
+    if melted {
+        // typed as wide as on the face; the symbol gives the size where the sheets meet
+        for row in &mut rows {
+            match row.name {
+                "d" => row.label = tr!("ui.weld.size.face_diameter"),
+                "w" => row.label = tr!("ui.weld.size.face_width"),
+                _ => {}
+            }
         }
     }
     (rows, &mut state.focus_dimension)
@@ -322,7 +335,10 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
             let (rows, focus) = size_rows(state, &letters, &leg);
             render(
                 sink,
-                [Field::accessory("size_figure", crate::tool_form::Accessory::WeldSize(SizeSection { sketch, rows, focus, reveal: false }))],
+                [Field::accessory(
+                    "size_figure",
+                    crate::tool_form::Accessory::WeldSize(SizeSection { sketch, rows, focus, reveal: false }),
+                )],
             );
         }
         if let Some(before) = before {
@@ -394,6 +410,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
             WeldType::Plug => {
                 render(sink, [Field::hint("size_hole", tr!("ui.weld.size.hole"))]);
             }
+            WeldType::Spot if state.projects() => super::projection::rows(sink, state),
             WeldType::Stud if state.stud_picked => {
                 render(sink, [Field::hint("size_stud", "The stud's size comes from the stud part picked.")]);
             }

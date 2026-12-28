@@ -1721,6 +1721,25 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         // a colour still being typed does not stop the preview: Done refuses it
         object.insert("symbol_look".into(), json!(crate::weld_panel::symbol::look(p).unwrap_or_else(|_| p.symbol_look.clone())));
         object.insert("reference_plane".into(), json!("sketch"));
+        // (left unsaid while no nugget is drawn: an edited weld keeps its saved one)
+        if p.nugget_drawn() {
+            let depth = p.nugget_fraction().ok_or("Nugget depth: type a percentage over 0 and under 100")?;
+            object.insert("nugget_depth".into(), json!(depth));
+        }
+        if p.melts_sheets() {
+            let shape = [None, Some("straight"), Some("tapered")].get(p.fusion_shape).copied().flatten();
+            object.insert("fusion_shape".into(), json!(shape));
+        }
+        if p.fusion_depth_offered() {
+            let depth = p.fusion_fraction().ok_or_else(|| tr!("ui.weld.fusion_depth.bad").to_string())?;
+            object.insert("fusion_depth".into(), json!(depth));
+        }
+        let edges = p.smooth_edges.filter(|_| p.weld_type == WeldType::Surfacing && !p.surfacing_rows);
+        object.insert("smooth_edges".into(), json!(edges.and_then(|i| solidcraft_engine::doc::weld::LAYER_EDGES.get(i))));
+        if p.depths_shown() && !p.depths.is_empty() {
+            let place = |[at, depth]: &[String; 2]| json!({"at": if at.trim().is_empty() { "0" } else { at.as_str() }, "depth": depth});
+            object.insert("depths".into(), p.depths.iter().map(place).collect());
+        }
         object.insert("different_halves".into(), json!(p.different_halves));
         object.insert("face2".into(), json!(halves.then(|| face_name(p.face2))));
         object.insert("density".into(), json!((!p.density.trim().is_empty()).then_some(&p.density)));
@@ -2048,6 +2067,17 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     p.both_sides = s.both_sides;
     p.side = if s.both_sides { 0 } else { usize::from(s.side == "other") };
     p.spots_grouped = s.spots_grouped;
+    p.load_projection(s.projection);
+    if let Some(depth) = s.nugget_depth {
+        p.nugget_depth = format!("{}", (depth * 1e8).round() / 1e6);
+    }
+    if let Some(depth) = s.fusion_depth {
+        p.fusion_depth = format!("{}", (depth * 1e8).round() / 1e6);
+    }
+    p.fusion_shape = s.fusion_shape.as_deref().map_or(0, |shape| if shape == "straight" { 1 } else { 2 });
+    if let Some(pitch) = s.seam_pitch {
+        (p.seam_row, p.seam_pitch) = (1, p.shown(pitch));
+    }
     let look = s.symbol_look.clone().unwrap_or_default();
     p.symbol_colour = look.colour.map(crate::weld_panel::symbol::hex).unwrap_or_default();
     p.symbol_look = solidcraft_engine::doc::weld_symbol_place::Look { colour: None, ..look };

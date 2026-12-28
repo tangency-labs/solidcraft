@@ -58,12 +58,23 @@ mod tests {
             json!({"weld_type":"fillet","nugget_depth":0.3}),
             json!({"weld_type":"seam","nugget_depth":1}),
             json!({"weld_type":"seam","nugget_depth":0}),
+            json!({"weld_type":"seam","process":"52","fusion_depth":1.2}),
+            json!({"weld_type":"seam","process":"22","seam_pitch":0}),
+            json!({"weld_type":"spot","process":"21","seam_pitch":3}),
+            json!({"weld_type":"spot","process":"52","fusion_shape":"round"}),
         ] {
             assert!(saved(invalid.clone()).is_err(), "{invalid}");
         }
         // (of another process than the setting is for: weld.create's own rule, which names the processes)
+        for (process, key, value) in [("22", "fusion_depth", 0.3), ("52", "seam_pitch", 3.0)] {
+            let other = json!({"weld_type":"seam","process":process,key:value});
+            assert!(crate::cmd::weld::not_built(&saved(other.clone()).unwrap()).is_some(), "{other}");
+        }
         let seam = saved(json!({"weld_type":"seam","spot_look":"marks_ball","nugget_depth":0.3})).unwrap();
         assert_eq!((seam.spot_look.as_str(), seam.nugget_depth), ("marks_ball", Some(0.3)));
+        let laser = saved(json!({"weld_type":"seam","process":"52","fusion_depth":1,"fusion_shape":"straight"})).unwrap();
+        assert_eq!((laser.fusion_depth, laser.fusion_shape.as_deref()), (Some(1.0), Some("straight")));
+        assert_eq!(saved(json!({"weld_type":"seam","process":"22","seam_pitch":2.8})).unwrap().seam_pitch, Some(2.8));
         let spans = saved(json!({"weld_type":"fillet","spans":{"count":2,"length_mm":"1 cm","pitch_mm":"40 mm"}})).unwrap().spans.unwrap();
         assert_eq!((spans.count, spans.length_mm, spans.pitch_mm), (2, 10., 40.));
         // the other side's own weld: its sizes evaluated, or its type's basic ones
@@ -108,6 +119,11 @@ mod tests {
         ] {
             assert!(matches!(settings(invalid.clone()), Err(crate::EngineError::BadParams { .. })), "{invalid}");
         }
+        // the other side's own (H46)
+        let own = json!({"weld_type":"fillet","face2":"concave","size":{"a":4,"h":1,"h2":"0.5 mm"}});
+        let both = settings(json!({"weld_type":"fillet","both_sides":true,"other_side":own})).unwrap();
+        let other = both.other_side.unwrap();
+        assert_eq!((both.different_halves, other.face2.as_deref(), other.size.get("h2")), (false, Some("concave"), Some(&0.5)));
     }
     #[test]
     fn weld_schemas_match_keys_and_replies() {
@@ -137,6 +153,8 @@ mod tests {
                 "field_weld",
                 "filler",
                 "flip_up",
+                "fusion_depth",
+                "fusion_shape",
                 "groove",
                 "last_end",
                 "merge_crossing",
@@ -155,6 +173,7 @@ mod tests {
                 "plain_texture",
                 "position",
                 "process",
+                "projection",
                 "quality",
                 "reference_plane",
                 "replace",
@@ -178,6 +197,7 @@ mod tests {
                 "tack_mode",
                 "tail_text",
                 "tangent_chain",
+                "three_sides",
                 "treatment",
                 "weld_type",
                 "wps",
@@ -423,6 +443,40 @@ mod tests {
         let alone = spot(&mut s, "Lone", 80.0);
         assert_eq!(alone["status"], "failed", "{alone}");
         assert!(alone["why"].as_str().is_some_and(|why| why.contains("joins nothing")), "{alone}");
+    }
+    /// W15: a projection weld's long and ring projections, the sizes left out those of ISO 8167:2021 for d (Table 3:
+    /// 4 wide, 8 to 12.8 long; Table 2: 4 out, 2 in), none where it lists none; and in the symbol's tail, a long one
+    /// with no diameter before its sign.
+    #[test]
+    fn weld_create_takes_long_and_ring_projections_w15() {
+        use solidcraft_doc::weld_projected::ProjectionForm::{Long, Ring};
+        use solidcraft_feature_weld::symbol_drawing::Size;
+        let s = Session::default();
+        let read = |projection: serde_json::Value, d: f64| {
+            crate::cmd::weld::settings_of(&s, &json!({"weld_type":"spot","process":"23","size":{"d":d},"projection":projection}))
+        };
+        for (given, d, form, tail, size) in [
+            (json!({"shape":"long"}), 4.0, Some(Long { length: 8.0, angle: 0.0 }), Some("23/projection EP 4\u{d7}8"), None),
+            (
+                json!({"shape":"long","length":"1 cm","angle":30}),
+                4.0,
+                Some(Long { length: 10.0, angle: 30.0 }),
+                Some("23/projection EP 4\u{d7}10"),
+                None,
+            ),
+            (json!({"shape":"ring"}), 4.0, Some(Ring { inner: 2.0 }), Some("23/projection RP 4, inner 2"), Some(Size::Nominal(4.0))),
+            (json!({"shape":"round"}), 4.0, None, Some("23"), Some(Size::Nominal(4.0))),
+        ] {
+            let settings = read(given.clone(), d).unwrap();
+            assert_eq!(settings.projection, form, "{given}");
+            let symbol = settings.symbol().unwrap();
+            assert_eq!((symbol.tail.as_deref(), symbol.arrow_side.unwrap().size), (tail, size), "{given}");
+        }
+        for wrong in [json!({"shape":"long"}), json!({"shape":"ring"}), json!({"shape":"ring","length":8}), json!({"shape":"oval"})] {
+            assert!(read(wrong.clone(), 7.0).is_err(), "{wrong}");
+        }
+        let resistance = crate::cmd::weld::settings_of(&s, &json!({"weld_type":"spot","size":{"d":4},"projection":{"shape":"ring"}})).unwrap();
+        assert!(crate::cmd::weld::not_built(&resistance).is_some_and(|why| why.contains("process 23")));
     }
     /// W83: a built weld's notices reach weld.status in the builder's words: a spot on two sheets
     /// 0.15 mm apart (past 0.2 it is refused) builds and says the sheet before the lower one ends 0.15 mm short of it.
@@ -1190,6 +1244,13 @@ pub struct WeldCreateParams {
     pub tack_mode: Option<String>,
     /// Optional root gap in mm (zero is allowed).
     pub root_gap: Option<LengthExpr>,
+    /// What lies in a butt weld's root before welding: spacer (a weld on both sides) or consumable (an insert that
+    /// melts into the root bead of a weld on one side). On the symbol only, never drawn in 3D. Default: none.
+    #[serde(default)]
+    pub root_insert: Option<String>,
+    /// With root_insert: its material and dimensions, for the symbol's tail; at most 128 bytes.
+    #[serde(default)]
+    pub root_insert_note: Option<String>,
     /// Add a fillet to the butt weld. Default: false.
     pub add_fillet: Option<bool>,
     /// Pick groups: line, groove, point, hole, ring, area or backing (the face of a butt weld's
@@ -1231,6 +1292,11 @@ pub struct WeldCreateParams {
     /// in the row (1 the first from the weld's start). Omitted: the row as laid.
     #[serde(default)]
     pub sections: Option<Vec<WeldSectionParams>>,
+    /// A partial penetration butt weld's depth at two or more places along a straight joint between two
+    /// plates, straight from one to the next over at least four times the change; the first is size s too.
+    /// Omitted: one depth, s.
+    #[serde(default)]
+    pub depths: Option<Vec<WeldDepthParams>>,
     /// A floating weld (fillet, butt, edge, tack or surfacing; spot, seam, plug and stud welds
     /// need their parts): sketch curves it runs along, in place of picks. A floating groove takes
     /// its plates' thickness as size t (s with partial penetration; a flare groove's rounds'
@@ -1353,10 +1419,27 @@ pub struct WeldCreateParams {
     /// false, one symbol per spot.
     #[serde(default)]
     pub spots_grouped: Option<bool>,
+    /// The projections of a projection weld (a spot weld with process 23). Omitted: round ones of diameter d; with
+    /// replace, as saved.
+    #[serde(default)]
+    pub projection: Option<WeldProjectionParams>,
     /// A seam weld's nugget depth: the fraction, over 0 and under 1, of each sheet it reaches
     /// into. Omitted: half. Drawn when spot_look is ball (the nugget alone) or marks_ball.
     #[serde(default)]
     pub nugget_depth: Option<f64>,
+    /// How deep a fusion spot or seam (an arc, friction stir, electron beam or laser process) reaches into
+    /// the last of its sheets: a fraction of that sheet, over 0 and at most 1, where it melts through and
+    /// its root stands off the far side. Omitted: half. A stake weld's depth is size s.
+    #[serde(default)]
+    pub fusion_depth: Option<f64>,
+    /// The shape of its melted zone: straight (as wide all the way down) or tapered (narrowing with depth).
+    /// Omitted: by its process, tapered for a beam or friction stir, straight for an arc.
+    #[serde(default)]
+    pub fusion_shape: Option<String>,
+    /// A resistance seam (process 22) laid as single spots, one every so far along it (length expression):
+    /// overlapping where that is under its width w, apart where it is over. Omitted: one band.
+    #[serde(default)]
+    pub seam_pitch: Option<LengthExpr>,
     /// Reference plane: sketch.
     #[serde(default)]
     pub reference_plane: Option<String>,
@@ -1367,6 +1450,10 @@ pub struct WeldCreateParams {
     /// row), or of blended toes over the parts (omitted: 2).
     #[serde(default)]
     pub overlap: Option<LengthExpr>,
+    /// How a smooth surfacing layer (no size w) ends at its edges: square, run_out (45 degrees) or rounded, as wide as
+    /// one layer is thick. Omitted: rounded on a part, square on a sketch.
+    #[serde(default)]
+    pub smooth_edges: Option<String>,
     /// Welding symbol built from the settings; validated using the geometry record's rules.
     #[serde(default)]
     #[schemars(with = "Option<SymbolSchema>")]
@@ -1435,6 +1522,9 @@ pub struct WeldOtherSideParams {
     /// Butt penetration, as penetration. Default: full.
     #[serde(default)]
     pub penetration: Option<String>,
+    /// blend toes, on this side alone. Default: false.
+    #[serde(default)]
+    pub blend_toes: Option<bool>,
     /// Face, as face. Default: convex.
     #[serde(default)]
     pub face: Option<String>,
@@ -1444,6 +1534,33 @@ pub struct WeldOtherSideParams {
     /// Sizes, as size. Omitted: the type's basic sizes.
     #[serde(default)]
     pub size: Option<BTreeMap<String, LengthExpr>>,
+    /// This side's own intermittent elements, as spans. null: continuous, beside an intermittent
+    /// arrow side. Omitted: laid as the arrow side.
+    #[serde(default)]
+    pub spans: Option<WeldSpansParams>,
+    /// A fillet's second half's face on this side: flat, convex or concave, its height the size h2. Omitted: one face.
+    #[serde(default)]
+    pub face2: Option<String>,
+}
+
+/// A projection weld's projections by their shape; size d is a round one's diameter, a long one's width or a ring's
+/// outer diameter.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WeldProjectionParams {
+    /// round, long or ring.
+    pub shape: String,
+    /// A long one's length over all. Omitted: the least ISO 8167:2021 Table 3 gives its width (twice it), where it
+    /// lists that width.
+    #[serde(default)]
+    pub length: Option<LengthExpr>,
+    /// A long one's direction in degrees, 0 to 180, turned from along the edge of the clicked face nearest the first
+    /// projection. Default: 0.
+    #[serde(default)]
+    pub angle: Option<f64>,
+    /// A ring's inner diameter. Omitted: ISO 8167:2021 Table 2's for d 3, 4 or 4.5 mm.
+    #[serde(default)]
+    pub inner: Option<LengthExpr>,
 }
 
 /// A weld's treatment; at least one field set.
@@ -1700,6 +1817,9 @@ pub struct WeldSizeUpToParams {
     pub size: String,
     /// The edge, face or fixed point (a vertex) the size goes up to.
     pub target: WeldPickParams,
+    /// Measure the other side's own weld (the weld's other_side) instead of the arrow side's. Default: false.
+    #[serde(default)]
+    pub other_side: Option<bool>,
 }
 /// weld.create's parameters read for a measure: `size` and `symbol` are dropped before they are
 /// checked, so a size half typed in the panel never stops the measure that replaces it.

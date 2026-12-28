@@ -148,6 +148,25 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
             format!("`root` {}: a root finish belongs to a butt weld", settings.root)
         });
     }
+    if settings.smooth_edges.is_some() && (kind != "surfacing" || settings.size.contains_key("w")) {
+        return Some("`smooth_edges`: edges are chosen for a surfacing weld's smooth layer; leave the row width `w` out for one".into());
+    }
+    if settings.projection.is_some() && !settings.process.as_deref().is_some_and(|p| p.starts_with("23")) {
+        return Some("`projection`: long and ring projections belong to a projection weld, process 23".into());
+    }
+    if settings.seam_pitch.is_some() && !solidcraft_doc::weld_build::presses_seam(settings) {
+        return Some(
+            "`seam_pitch`: only a resistance seam (`process` 22) is laid as single spots; for spots of another process use a spot weld".into(),
+        );
+    }
+    if let Some(why) = insert_misplaced(settings) {
+        return Some(why);
+    }
+    if (settings.fusion_depth.is_some() || settings.fusion_shape.is_some()) && !solidcraft_doc::weld_build::melts_sheets(settings) {
+        return Some(
+            "`fusion_depth`, `fusion_shape`: they belong to a spot or seam weld that melts through its sheets: an arc (1x), friction stir (43), electron beam (51) or laser (52) `process`".into(),
+        );
+    }
     if settings.root_gap.is_some() && kind != "butt" {
         return Some("`root_gap`: a root gap belongs to a butt weld's groove".into());
     }
@@ -616,6 +635,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
             spans[key] = serde_json::json!(value);
         }
     }
+    projection_in_mm(s, cmd, &mut raw)?;
     if let Some(extent) = raw.get_mut("extent") {
         let pair = extent.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "extent must be [start, length]"))?;
         let mut mm = Vec::new();
@@ -661,6 +681,80 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     // symbol after evaluation, retaining null for unsupported types and groove shapes.
     let symbol = symbol.or_else(|| settings.symbol().ok());
     Ok((settings, symbol))
+}
+
+/// A floating weld's angle (degrees) read from `from`, `angle_from`'s plane or direction, where the
+/// model has them now (Q183): the weld saves the angle, not the pick.
+fn picked_angle(s: &Session, cmd: &str, settings: &WeldSettings, from: &Value) -> Result<f64> {
+    use super::scan_align::{ResolvedPlane, resolve_direction, resolve_plane};
+    use solidcraft_doc::weld_float::{AnglePick, angle_along};
+    use solidcraft_feature_mesh_fit::ops::scan_align::DirectionInput;
+    if settings.angle.is_some() {
+        return Err(bad(cmd, "give `angle` or `angle_from`, not both"));
+    }
+    let given = |key: &str| from.get(key).filter(|v| !v.is_null());
+    let pick = match (given("plane"), given("direction")) {
+        (Some(plane), None) => match resolve_plane(s, plane, cmd)? {
+            ResolvedPlane::Explicit { normal, .. } => AnglePick::Plane(normal),
+            ResolvedPlane::Points(_) => {
+                return Err(bad(cmd, "`angle_from.plane` is a plane's name, {face: [x, y, z]} or {origin, normal}, not points"));
+            }
+        },
+        (None, Some(direction)) => AnglePick::Direction(match resolve_direction(s, direction, cmd)? {
+            DirectionInput::Vector(way) => way,
+            DirectionInput::Points { from, to } => {
+                cad_geom::vector::direction_between(from, to).ok_or_else(|| bad(cmd, "`angle_from.direction`: its two points are one"))?
+            }
+        }),
+        _ => return Err(bad(cmd, "`angle_from` takes a `plane` or a `direction`, one of them")),
+    };
+    let path = solidcraft_doc::weld_path::float_path(settings, &*s.world_state()?)
+        .ok_or_else(|| bad(cmd, "`angle_from` belongs to a floating weld (with a path): a weld on parts has their angle"))?
+        .map_err(|e| bad(cmd, e.to_string()))?;
+    angle_along(settings, &path, pick).map_err(|e| bad(cmd, format!("`angle_from`: {e}")))
+}
+
+/// The projections of `raw` with their sizes evaluated. A long one's length and a ring's inner diameter left out are
+/// the ones ISO 8167:2021 gives the size `d` (Tables 3 and 2), where it lists it; round ones save nothing.
+fn projection_in_mm(s: &Session, cmd: &str, raw: &mut serde_json::Map<String, Value>) -> Result<()> {
+    use solidcraft_doc::weld_projected::{listed_inner, listed_length};
+    let Some(given) = raw.remove("projection") else { return Ok(()) };
+    let shape = given.get("shape").and_then(Value::as_str).unwrap_or_default();
+    let has = |key: &str| given.get(key).is_some_and(|v| !v.is_null());
+    if let Some((key, of)) = [("length", "long"), ("angle", "long"), ("inner", "ring")].into_iter().find(|&(key, of)| has(key) && shape != of) {
+        return Err(bad(cmd, format!("`projection.{key}` belongs to the shape {of}")));
+    }
+    let d = raw.get("size").and_then(|size| size.get("d")).and_then(Value::as_f64).unwrap_or_default();
+    let size = |key: &str, listed: Option<f64>| -> Result<f64> {
+        if has(key) {
+            return length(s, cmd, &req_expr(cmd, &given, key)?);
+        }
+        listed.ok_or_else(|| bad(cmd, format!("`projection.{key}`: ISO 8167:2021 lists none for a projection {d:.2} mm across: give it")))
+    };
+    let form = match shape {
+        "round" => return Ok(()),
+        "long" => {
+            let length = size("length", listed_length(d).map(|[least, _]| least))?;
+            serde_json::json!({"shape": "long", "length": length, "angle": given.get("angle").and_then(Value::as_f64).unwrap_or(0.0)})
+        }
+        "ring" => serde_json::json!({"shape": "ring", "inner": size("inner", listed_inner(d))?}),
+        _ => return Err(bad(cmd, "`projection.shape`: give round, long or ring")),
+    };
+    raw.insert("projection".into(), form);
+    Ok(())
+}
+
+/// The lengths of `raw`'s `spans`, the weld's or its other side's, evaluated. Their keys say
+/// millimetres: a bare number there is mm in any design (a unit may be typed), but beside a
+/// parameter it is in the design's unit, as in every other expression.
+fn spans_in_mm(s: &Session, cmd: &str, raw: &mut serde_json::Map<String, Value>) -> Result<()> {
+    let Some(spans) = raw.get_mut("spans").filter(|v| !v.is_null()) else { return Ok(()) };
+    for key in ["length_mm", "pitch_mm"] {
+        let expr = req_expr(cmd, spans, key)?;
+        let value = super::sketch::rebuilt_value(&s.doc, &expr, Kind::Length, false).map_err(|e| bad(cmd, e.to_string()))?;
+        spans[key] = serde_json::json!(value);
+    }
+    Ok(())
 }
 
 /// A floating weld's contours given as profile indices (`path.profiles`, as the view picks them)

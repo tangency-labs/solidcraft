@@ -667,9 +667,13 @@ fn a_seam_along_a_tube_s_axis_has_each_zone_its_closed_form() {
         close(volume(&piece.body), want, &format!("{:?} {:?}", piece.side, piece.zone));
         check(&piece.body, "tube seam zone");
     }
-    // the nugget is not built on curved sheets yet
-    let nugget = seam_weld_on(&[&lower, &upper], &site, W, SeamShows::MarksAndNugget { depth: 0.5 });
-    assert!(matches!(nugget, Err(SeamRefusal::NotBuiltOnCurved(_))), "{nugget:?}");
+    // the nugget (w692): the flat one's lens, its rims on the faying face, which falls 0.0607 away 2.5
+    // across (51.5 - root(51.5² - 2.5²)): 0.5607 high into the picked sheet, 0.6893 into the other
+    let got = seam_weld_on(&[&lower, &upper], &site, W, SeamShows::MarksAndNugget { depth: 0.5 }).unwrap();
+    assert_eq!(got.pieces.len(), 7);
+    let sag = 51.5 - (51.5_f64 * 51.5 - 2.5 * 2.5).sqrt();
+    close(volume(&got.pieces[6].body), nugget_volume(20.0, [0.5 + sag, 0.75 - sag]), "nugget along a tube");
+    check(&got.pieces[6].body, "nugget along a tube");
     // an end picked 10 mm off the picked face is refused, not seen along the line onto it
     let (_, _, off) = on_shells(1.0, phi, -10.0, &[SeamPiece::Line { to: at(62.5, phi, 10.0) }], W);
     assert!(matches!(off, Err(SeamRefusal::AtJoint { joint: 1, why: SpotRefusal::PointOffFace })), "{off:?}");

@@ -440,6 +440,8 @@ pub struct WeldPanelState {
     pub notices: Vec<WeldNotice>,
     pub type_picker_open: bool,
     pub tack_mode: usize,
+    /// A projection weld's projections: their shape, and the sizes beside `d` as typed (W15).
+    pub projection: sections::projection::ProjectionDraft,
     /// A stud weld's stud is picked by its own part (its foot edge or side), which gives its size.
     pub stud_picked: bool,
     /// A butt weld's picks are two cut faces touching on a mitre (B18): its toes' width `w` is
@@ -620,6 +622,7 @@ impl Default for WeldPanelState {
             notices: Vec::new(),
             type_picker_open: false,
             tack_mode: 0,
+            projection: Default::default(),
             stud_picked: false,
             mitre_joint: false,
             hollow_joint: false,

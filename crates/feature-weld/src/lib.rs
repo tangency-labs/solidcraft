@@ -28,6 +28,7 @@ pub mod weld_mitre;
 pub mod weld_passes;
 pub mod weld_plug;
 pub mod weld_process;
+pub mod weld_projected;
 pub mod weld_projection;
 mod weld_repeat;
 mod weld_rolled;
