@@ -2377,6 +2377,43 @@ fn a_sphere_face_with_its_seam_and_one_more_bound_keeps_its_axis() {
     }
 }
 
+/// #40551: the detached seam from -z to +z through +x still belongs to the sphere when the
+/// file writes its north pole just inside the +y opening and its south pole inside the -y
+/// opening. It must reach the same frame-recovery rule as an attached seam, and regain its
+/// outer mark before slit removal. This checks the dispatch and bound bookkeeping directly;
+/// the STEP test with three blind bores checks the corresponding closed-form mass.
+#[test]
+fn a_separate_pole_to_pole_seam_recovers_its_safe_frame_and_outer_mark() {
+    use std::f64::consts::FRAC_PI_2;
+    let (x, z) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let mut asm = sphere_between_rims(&[
+        ([-1.0, 0.0, 0.0], 24.0_f64.sqrt(), true),
+        ([0.0, -1.0, 0.0], 21.0_f64.sqrt(), true),
+        ([0.0, 1.0, 0.0], 24.0_f64.sqrt(), true),
+    ]);
+    let (south, north) = (asm.add_vertex([0.0, 0.0, -5.0]).unwrap(), asm.add_vertex([0.0, 0.0, 5.0]).unwrap());
+    let meridian = BCurve::Circle { frame: Frame { origin: [0.0; 3], x_axis: x, y_axis: z }, radius: 5.0 };
+    let (e, way) = asm.add_edge(10, meridian, [-FRAC_PI_2, FRAC_PI_2], [south, north]).unwrap();
+    let seam = Bound::Edges(vec![(e, way), (e, !way)]);
+    let before: Vec<Bound> = std::iter::once(seam).chain(asm.faces[0].loops.clone()).collect();
+    asm.faces[0].loops = before.clone();
+    asm.faces[0].outer = Some(0);
+    let (s, c) = det::sin_cos(det::atan2(1.0, 24.0_f64.sqrt()) - 1e-3);
+    let up = Vec3::new(0.0, c, s);
+    let ey = up.cross(Vec3::from(x));
+    asm.faces[0].surface = BSurface::Sphere { frame: Frame { origin: [0.0; 3], x_axis: x, y_axis: [ey.x, ey.y, ey.z] }, radius: 5.0 };
+    asm.complete_slits().unwrap();
+    assert_eq!(asm.faces[0].outer, None, "the seam is not a meridian of the written frame");
+    asm.complete_outsides(&[vec![(0, true)]]).unwrap();
+    assert_eq!(asm.faces[0].loops, before, "recover the frame on the existing seam, retaining every rim");
+    assert_eq!(asm.faces[0].outer, Some(0), "the recovered seam must survive slit removal");
+    let BSurface::Sphere { frame, .. } = &asm.faces[0].surface else { panic!("sphere missing") };
+    let axis = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis));
+    assert!(axis.cross(Vec3::from(z)).len() < 1e-12, "the seam's poles define the safe axis");
+    assert_eq!(asm.drop_inner_slits(), Ok(0));
+    assert_eq!(asm.faces[0].loops, before);
+}
+
 /// Add a full-turn horizontal circle edge of `radius` at height `z` about the z axis, with its
 /// start/end vertex at angle `phase`.
 fn add_circle_edge(asm: &mut Assembly<'_>, id: u64, radius: f64, z: f64, phase: f64) -> (u32, bool) {
