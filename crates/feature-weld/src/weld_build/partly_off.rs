@@ -5,8 +5,8 @@
 //! bead lies where the wall carried on meets the other part, the root under it left open, both legs
 //! grown by the widest gap and the user told. Where the other part falls away further than the document's
 //! standard lets a fillet bridge, the bead stops, in an ISO document at the size asked ([`grows`]), and the
-//! user is told how much of the foot has none ([`bare_told`]). The rest is a flare-bevel groove, which the
-//! notice does not say: no Butt weld is built there yet (`weld_flare` wants a straight wall over the round).
+//! user is told how much of the foot has none ([`bare_told`]). The rest is a flare-bevel groove, a
+//! Butt weld's ([`super::foot_flare`]), which the notice says where one builds there.
 //! So does the bead of a round foot that opens past that limit because it leans on a flat face, or was cut to fit
 //! a round part and stands wedged on it ([`to_the_limit`], W889).
 
@@ -93,8 +93,9 @@ fn foot(line: &[Picked], parts: &[(&str, &Body)], around: bool, near: f64) -> Op
             [f, g] if flat(g) && !flat(f) => Some((g as usize, f as usize)),
             _ => None,
         };
-        let floors: Vec<usize> =
-            (0..parts.len()).filter(|&b| b != part && (named.len() == 1 || named.contains(&b)) && !boxes_beyond(body, parts[b].1, near)).collect();
+        let floors: Vec<usize> = (0..parts.len())
+            .filter(|&b| b != part && (named.len() == 1 || named.contains(&b)) && !boxes_beyond(body, parts[b].1, near))
+            .collect();
         let mut found: Option<(usize, usize)> = None;
         let mut walls: Vec<usize> = Vec::new();
         for (e, (fs, pts)) in edges.iter().enumerate() {
@@ -201,15 +202,25 @@ pub(crate) fn grows(s: &WeldSettings, stops: bool) -> bool {
     !stops || Family::of(&s.symbol_standard) == Family::Aws
 }
 
-/// What the user is told where `bare` of the `whole` length round the foot of part `name` has no bead, part
-/// `floor` falling away there past `limit`. `None` for less than a millimetre.
-pub(super) fn bare_told(s: &WeldSettings, [bare, whole]: [f64; 2], [name, floor]: [&str; 2], limit: &GapLimit) -> Option<WeldNotice> {
+/// What the user is told where `bare` of the `whole` length round a foot has no bead, the part it stands on falling away
+/// there past `limit`. `feet` are the foot's part and that one, `radius` is the wall's the bead runs round, where that is a
+/// cylinder. `None` for less than a millimetre.
+pub(super) fn bare_told(
+    s: &WeldSettings,
+    [bare, whole]: [f64; 2],
+    feet: [(&str, &Body); 2],
+    radius: Option<f64>,
+    limit: &GapLimit,
+) -> Option<WeldNotice> {
+    let [name, floor] = feet.map(|(name, _)| name);
     let open = if s.all_around { format!("{}: ", curved::STAYS_OPEN) } else { String::new() };
     let size = if grows(s, true) { "" } else { " The bead stops there and keeps the size asked." };
     (bare > 1.0).then(|| {
+        let butt = radius.is_some_and(|radius| super::foot_flare::fills(s, feet, radius));
+        let rest = if butt { " Weld the rest as a Butt, flare-bevel." } else { "" };
         WeldNotice::Curved(format!(
             "{open}{bare:.0} mm of the {whole:.0} mm round the foot of {name} carries no bead: {floor} falls away there by more than the \
-             {:.2} mm {} allows.{size}",
+             {:.2} mm {} allows.{size}{rest}",
             limit.mm, limit.source
         ))
     })
@@ -263,7 +274,8 @@ fn laid(
     let of_rim = |fs: &[u32]| fs.iter().any(|f| foot.faces.contains(f)) && fs.iter().any(|&f| walls.contains(&(f as usize)));
     let whole: f64 = edges.iter().filter(|(fs, _)| of_rim(fs)).map(|(_, pts)| seen_length(pts, foot.down)).sum();
     let bare = whole - roots.iter().map(|r| r.length).sum::<f64>();
-    let stops = bare_told(s, [bare, whole], [name, parts[foot.floor].0], limit);
+    let radius = walls.first().and_then(|&wall| super::sawn::skin(parts[foot.part].1, wall)).map(|(_, _, radius)| radius);
+    let stops = bare_told(s, [bare, whole], [parts[foot.part], parts[foot.floor]], radius, limit);
     let mut told = Vec::new();
     if grows(s, stops.is_some()) {
         let largest = roots.iter().map(|r| r.gap).fold(0.0, f64::max);

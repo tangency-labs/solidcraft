@@ -46,6 +46,7 @@ pub mod emboss_patch;
 pub mod endpoint_incidence;
 pub mod exact;
 pub mod extrude;
+pub mod foot_channel;
 pub mod fair_chain;
 pub mod fold;
 pub mod forms;

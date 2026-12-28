@@ -7,16 +7,17 @@
 //! ([`crate::weld_fillet_apart`]). Where the gap at the bar's sides passes the standard's limit the bead
 //! stops, as round a foot that stands partly off ([`super::partly_off`]): the bar is carried on that far only.
 //!
-//! Not here: a bar wider than the round one, a flat bar or a box section, an end that touches at one
-//! point only, a round one that is no cylinder.
+//! So it does beside a bar wider than the round one, which gapes past any limit where it stands out.
+//!
+//! Not here: a flat bar or a box section, an end that touches at one point only, a round one that is no cylinder.
 
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface};
 
 use super::crossing::{Bar, off_skin};
 use super::{
-    Asking, BuiltWeld, GAP_SLACK, NO_INSIDE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, boxes_beyond, carried, cross, dot, fillet_leg,
-    lengths, named, on_face, partly_off, picked_as_saved, plate_thickness, row_of, run_length, vadd, vscale, vsub, walked_apart,
+    Asking, BuiltWeld, GAP_SLACK, NO_INSIDE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, boxes_beyond, carried, cross, dot,
+    fillet_leg, lengths, named, on_face, partly_off, picked_as_saved, plate_thickness, row_of, run_length, vadd, vscale, vsub, walked_apart,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet_apart::FilletRefusal;
@@ -58,6 +59,8 @@ pub(super) struct Sawn {
     gap: [f64; 2],
     /// From where to where the bar's end reaches along the round part's axis.
     along: [f64; 2],
+    /// Whether the bar's rim stands out past the round part's sides.
+    wide: bool,
 }
 
 /// The round skin of face `face`.
@@ -174,11 +177,15 @@ fn standing([a, b]: [usize; 2], end: u32, n: P3, clicked: Option<Bar>, edges: &[
     let (deep, across) = (dot(vsub(centre, foot), n), cross(axis, n));
     let (mut most, mut along) = (deep - radius, [f64::INFINITY, f64::NEG_INFINITY]);
     let mut lands: Vec<Vec3> = Vec::with_capacity(rim.len());
+    let mut wide = false;
     for &p in &rim {
         let w = vsub(p, centre);
         let (y, t) = (dot(w, across), dot(w, axis));
         if y.abs() > radius + TOUCH {
-            return None;
+            // (nothing under it: as far off as the round part's sides are deep, and more)
+            (wide, most) = (true, most.max(deep));
+            along = [along[0].min(t), along[1].max(t)];
+            continue;
         }
         let way = deep - (radius * radius - y * y).max(0.0).sqrt();
         most = most.max(way);
@@ -188,12 +195,20 @@ fn standing([a, b]: [usize; 2], end: u32, n: P3, clicked: Option<Bar>, edges: &[
     if lands.is_empty() || !other.points_within_faces(&lands, TOUCH).is_ok_and(|on| on.iter().all(|on| *on)) {
         return None;
     }
+    // a bar wider than a round post, whose two sides are there; not one on a box's rounded corner
+    if wide {
+        let level = vadd(centre, vscale(axis, 0.5 * (along[0] + along[1])));
+        let sides: Vec<Vec3> = [radius, -radius].iter().map(|&out| vadd(level, vscale(across, out)).into()).collect();
+        if !other.points_within_faces(&sides, TOUCH).is_ok_and(|on| on.iter().all(|on| *on)) {
+            return None;
+        }
+    }
     // it is the round part's outside, met from outside (not a bar inside a tube)
     let top = vadd(vadd(centre, vscale(axis, 0.5 * (along[0] + along[1]))), vscale(n, -radius));
     let face = other.face_within(top.into(), TOUCH).ok().flatten()?;
     let (_, out) = on_face(other, face, top, TOUCH)?;
     let inside = inner_point(bar, end as usize);
-    (dot(out, n) < 0.0).then_some(Sawn { parts: [a, b], foot, n, inside, wall, behind, on, gap: [deep - radius, most], along })
+    (dot(out, n) < 0.0).then_some(Sawn { parts: [a, b], foot, n, inside, wall, behind, on, gap: [deep - radius, most], along, wide })
 }
 
 impl Sawn {
@@ -334,6 +349,10 @@ fn laid(
         if stops && least > GAP_SLACK {
             return Err(FilletRefusal::GapPastStandard { gap: most, limit: limit.mm, standard: limit.source }.into());
         }
+        // (a round part so thin that a fillet may bridge the gap to its sides: past them there is nothing to weld to)
+        if x.wide && !stops {
+            return Err(NOT_CLOSED);
+        }
         let reach = if stops { limit.mm } else { most };
         let bar = x.parts[0];
         bodies[bar] = x.closed(&bodies[bar], reach).ok_or(NOT_CLOSED)?;
@@ -360,8 +379,8 @@ fn laid(
         if let Some(q) = line.first().and_then(|p| p.at) {
             roots.sort_by(|a, b| run_length([a.1, q]).total_cmp(&run_length([b.1, q])));
         }
-        let names = x.parts.map(|part| parts[part].0);
-        told.extend(limit.as_ref().and_then(|limit| partly_off::bare_told(s, length, names, limit)));
+        let feet = x.parts.map(|part| parts[part]);
+        told.extend(limit.as_ref().and_then(|limit| partly_off::bare_told(s, length, feet, Some(wall.2), limit)));
         if roots.is_empty() {
             return Err(NOT_CLOSED);
         }

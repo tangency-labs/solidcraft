@@ -57,11 +57,12 @@ fn between_rounds([a, b]: [Picked; 2], parts: &[(&str, &Body)]) -> Option<f64> {
 /// The flare-bevel beside two picks on two parts, a round of one lying on a flat of the other.
 fn on_flat([a, b]: [Picked; 2], parts: &[(&str, &Body)]) -> Option<FlareBead> {
     let bead = round_and_flat([parts[a.part].1, parts[b.part].1], [a.at?, b.at?], &PLAIN, false).ok()?;
-    bridged("flare_bevel", bead.gap).then_some(bead)
+    // (a bar or tube wider than its box is no plate or wall over a round: its foot is read by itself, W509)
+    (bridged("flare_bevel", bead.gap) && !super::foot_flare::wide(parts, [&a, &b], false)).then_some(bead)
 }
 
 /// The two parts' picks a flare weld is read between: both, or the one and the parts beside it.
-fn pairs(picks: &[Picked], parts: &[(&str, &Body)]) -> Vec<[Picked; 2]> {
+pub(super) fn pairs(picks: &[Picked], parts: &[(&str, &Body)]) -> Vec<[Picked; 2]> {
     match picks {
         [p, q] if p.part != q.part => vec![[*p, *q]],
         [p] => p.at.map_or_else(Vec::new, |from| parts_beside(p, from, parts).into_iter().map(|q| [*p, q]).collect()),
@@ -74,6 +75,12 @@ fn pairs(picks: &[Picked], parts: &[(&str, &Body)]) -> Vec<[Picked; 2]> {
 fn names_end(end: &OpenEnd, picks: &[Picked]) -> bool {
     let out: Vec<f64> = picks.iter().filter_map(|p| Some(dot(vsub(p.at?, end.at), end.out))).collect();
     out.iter().any(|d| d.abs() <= TOUCH) || (!out.is_empty() && out.iter().all(|d| (-end.deep..=TOUCH).contains(d)))
+}
+
+/// Whether the picks name a hollow part's wall ending over the round of a part as wide (B17-8): no inside
+/// corner for a fillet, but a flare-bevel.
+pub(super) fn wall_over_round(picks: &[Picked], parts: &[(&str, &Body)]) -> bool {
+    pairs(picks, parts).into_iter().any(|pair| on_flat(pair, parts).and_then(|b| b.open_end).is_some_and(|end| names_end(&end, picks)))
 }
 
 /// The flare the picks of a butt weld name, where the plates' own reader made `read` of them: nothing, or a

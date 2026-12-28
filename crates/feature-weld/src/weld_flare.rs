@@ -1202,6 +1202,34 @@ mod tests {
         }
     }
 
+    /// N4: a brace wider than its run, 60 wide with r 8. A tube 60.3 x 60.3 x 4, r 8: its wall lies over the round from 4.15
+    /// out, so the bead is 8 (8 - 4.15) less the integral of sqrt(64 - u^2) from 4.15 to 8, 12.17871, flush with the run's side, along
+    /// what is straight over that side, 2 (22.15 + sqrt(64 - 7.85^2)) = 47.38383. A solid square bar 80 wide: the whole channel,
+    /// 64 - 16 pi = 13.73452, along all of its 80.
+    #[test]
+    fn a_brace_wider_than_its_run_gets_the_flare_bevel_flush_with_the_run_n4() {
+        let run = rounded_bar([-30.0, 0.0], [30.0, 60.0], 8.0);
+        let plane = Plane { origin: Vec3::new(50.0, 0.0, 60.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
+        let upright = |segs: Vec<Seg2>, from: f64, to: f64| {
+            extrude_planar_regions(&plane, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], from, to).unwrap()
+        };
+        let (outside, bore) = (rounded([-30.15; 2], [30.15; 2], 8.0), rounded([-26.15; 2], [26.15; 2], 4.0));
+        let tube = boolean(&upright(outside, 0.0, 80.0), &upright(bore, -1.0, 81.0), BoolOp::Cut).unwrap().unwrap();
+        let corners = [[-40.0, -40.0], [40.0, -40.0], [40.0, 40.0], [-40.0, 40.0]].map(|[x, y]| Vec2::new(x, y));
+        let bar = upright(Loop2::polygon(&corners).segs, 0.0, 80.0);
+        let d = 8.0 * std::f64::consts::FRAC_1_SQRT_2;
+        for (what, brace, half, area, long) in [("tube", &tube, 30.15, 12.178_71, 47.383_83), ("bar", &bar, 40.0, 64.0 - 16.0 * PI, 80.0)] {
+            for (other, ys) in [(false, [22.0, 30.0]), (true, [-30.0, -22.0])] {
+                let bead = round_and_flat([brace, &run], [[50.0, half, 100.0], [50.0, 22.0 + d, 52.0 + d]], &FLUSH, other);
+                let bead = bead.unwrap_or_else(|e| panic!("{what}, {other}: {e}"));
+                let (got, want) = (bead.body.volume_at(1e-9).unwrap(), area * long);
+                assert!((got - want).abs() <= 1e-4 * want, "{what}, {other}: {got} against {want}");
+                let b = bead.body.exact_bounds().unwrap();
+                assert!(b.min.y > ys[0] - 1e-3 && b.max.y < ys[1] + 1e-3 && (b.max.x - b.min.x - long).abs() < 1e-3, "{what}, {other}: {b:?}");
+            }
+        }
+    }
+
     /// A rod sunk 1 mm into the plate, a tilted one, a plate too narrow for the toe (it ends at
     /// y = 33, the toe picked on +y is at y = 35), the rod picked on its top, a box's face picked
     /// as the rod, the rod's side picked as the plate and a point on no face are refused, each by

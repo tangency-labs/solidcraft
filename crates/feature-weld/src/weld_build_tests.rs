@@ -34360,6 +34360,9 @@ fn a_fillet_round_a_tube_nearly_as_wide_as_its_box_section_goes_down_its_corners
             assert_eq!(got.notices.iter().any(left), !whole, "{wide} {standard} {around}: {:?}", got.notices);
             let kept = |n: &WeldNotice| matches!(n, WeldNotice::Curved(told) if told.contains("keeps the size asked"));
             assert_eq!(got.notices.iter().any(kept), !aws, "{wide} {standard} {around}: {:?}", got.notices);
+            // the Butt that goes on from there builds in either standard (W509)
+            let butt = |n: &WeldNotice| matches!(n, WeldNotice::Curved(told) if told.ends_with(" Weld the rest as a Butt, flare-bevel."));
+            assert_eq!(got.notices.iter().any(butt), !whole, "{wide} {standard} {around}: {:?}", got.notices);
         }
     }
 }
@@ -34377,6 +34380,268 @@ fn a_tube_cut_off_by_a_plane_goes_down_its_box_section_s_corners_w684() {
     let volume: f64 = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
     assert!(volume < 1.005 * 4293.0 && volume > 0.9 * 4293.0 && got.bodies.len() == 1, "{volume}, {} beads", got.bodies.len());
 }
+
+/// W509: where the fillet above stops at the box section's rounded corners, a Butt as a flare-bevel fills the rest
+/// (ISO, a3 on a 3 mm wall: from the 0.8 mm gap on, 15.824 either way along the box, and out to 17.744 where it
+/// meets the fillet's leaning ends). Its sections are the box's side carried up to the tube's rim, less the corner's
+/// round and what lies inside the tube's bore; summed along the box 252.43 mm3,
+/// 199.42 filled 2 deep with square ends, and 85.29 over a From/To of 10 from 5 on. Clicked on the tube alone it is
+/// read as that groove; Both and All around fill both corners.
+#[test]
+fn a_flare_bevel_fills_a_box_section_s_corner_under_a_round_tube_w509() {
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let run = box_section([0.0, 240.0], 4.0, 8.0, false);
+    let round = |r: f64, z: f64, h: f64| solidcraft_kernel::cylinder([120.0, 30.0, z].into(), UP.into(), r, h).unwrap();
+    let tube = cut(&round(30.0, 60.0, 80.0), &round(27.0, 50.0, 100.0));
+    let parts = [("tube", &tube), ("run", &run)];
+    let (on_tube, on_run) = (face_pick_at(&tube, "tube", [120.0, 0.0, 100.0]), face_pick_at(&run, "run", [100.0, 0.0, 30.0]));
+    let weld = |groove: Vec<WeldPick>, size: &[(&str, f64)], edit: &dyn Fn(&mut WeldSettings)| {
+        let s = saved("butt", size, vec![("groove", groove)], |s| {
+            (s.groove, s.face, s.symbol_standard) = ("flare_bevel".into(), "flat".into(), "iso2553_2019_a".into());
+            edit(s);
+        });
+        (build_weld(&s, &parts), s)
+    };
+    let ok = |what: &str, got: super::Result<super::BuiltWeld>| got.unwrap_or_else(|e| panic!("{what}: {e}"));
+    for (what, groove) in [("tube", vec![on_tube.clone()]), ("both", vec![on_run.clone(), on_tube.clone()])] {
+        let (got, s) = weld(groove, &[("h", 1.0)], &|_| ());
+        let got = ok(what, got);
+        assert_eq!(got.bodies.len(), 1, "{what}: {:?}", got.notices);
+        about(what, &got, 252.43, 2e-3);
+        let (lo, hi) = span_of(&got.bodies);
+        for (got, want) in [(lo[0], 102.256), (hi[0], 137.744), (lo[1], 0.0), (hi[2], 60.0)] {
+            assert!((got - want).abs() < 0.02, "{what}: {lo:?} {hi:?}");
+        }
+        // 2 mm in from the box's side the corner lies 2.71 down: the bead over it
+        let inside = |z: f64| got.bodies[0].classify_point([120.0, 2.0, z].into()).unwrap() == solidcraft_kernel::PointClass::Inside;
+        assert!(inside(58.0) && !inside(57.0) && !inside(60.5), "{what}");
+        let told = |n: &WeldNotice| n.text().is_some_and(|t| t.contains("32 mm of the foot of tube") && t.contains("0.80 mm"));
+        assert!(got.notices.iter().any(told), "{what}: {:?}", got.notices);
+        assert_eq!(super::groove_shape_of(&s, &parts), Some("flare_bevel"), "{what}");
+        assert_eq!(super::no_other_side(&s, &parts), None, "{what}");
+    }
+    let one = || vec![on_tube.clone()];
+    for edit in [(|s: &mut WeldSettings| s.both_sides = true) as fn(&mut WeldSettings), |s: &mut WeldSettings| s.all_around = true] {
+        let got = ok("both corners", weld(one(), &[("h", 1.0)], &edit).0);
+        assert_eq!(got.bodies.len(), 2, "{:?}", got.notices);
+        about("both corners", &got, 2.0 * 252.43, 2e-3);
+    }
+    let far = ok("other", weld(one(), &[("h", 1.0)], &|s| s.side = "other".into()).0);
+    assert!((span_of(&far.bodies).1[1] - 60.0).abs() < 0.02, "the corner across");
+    let deep = ok("2 deep", weld(one(), &[("h", 1.0), ("s", 2.0)], &|s| s.penetration = "partial".into()).0);
+    about("2 deep", &deep, 199.42, 2e-3);
+    let part = ok("From/To", weld(one(), &[("h", 1.0)], &|s| s.extent = Some([5.0, 10.0])).0);
+    about("From/To", &part, 85.29, 5e-3);
+    let high = ok("convex", weld(one(), &[("h", 1.0)], &|s| s.face = "convex".into()).0);
+    assert!(volume_of(&high.bodies) > 380.0, "a bow of 1 over it");
+    // a dip cuts into the round, and the tube ends at the toe: laid flat, and with plain toes
+    let dip = ok("concave", weld(one(), &[("h", 1.0)], &|s| s.face = "concave".into()).0);
+    about("concave", &dip, 252.43, 2e-3);
+    assert!(ok("blended", weld(one(), &[("h", 1.0)], &|s| s.blend_toes = true).0).bodies.len() == 1);
+    // AWS lets a fillet bridge 5 mm: 5.89 either way is left past it
+    let aws = ok("AWS", weld(one(), &[("h", 1.0)], &|s| s.symbol_standard = "aws_a2_4_2020".into()).0);
+    about("AWS", &aws, 124.46, 3e-3);
+
+    // a Butt of another shape there is told the fillet, and this one for where that stops
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", one())], |s| s.groove = "square".into());
+    let told = super::beside_a_bar(&s, &parts, WeldBuildRefusal::Groove(super::GrooveRefusal::DirectionUndetermined)).to_string();
+    assert!(told.contains("choose Flare-bevel"), "{told}");
+}
+
+/// W509: the same under a tube a little wider than its box, 60.3 x 3 on 60. Its rim stands 0.15 out past the box's
+/// side over 3.004 either way (sqrt(30.15² - 30²)); there the bead runs from the rim to where the corner ends in the
+/// side, 8 down. The gap is 0.8 at 16.107 either way, and the ends lean out 1.954 more. Its sections summed along the
+/// box: 265.03 mm3, 208.59 filled 2 deep, 142.83 past the 5 mm of an AWS document. A 48.3 x 3 tube on a 50 mm box
+/// is narrower than it, 12.787 either way and 169.15 mm3, as the 60 on 60 is laid. A 76.1 x 3.2 on 60 has its bore
+/// 38.05 - 3.2 - 22 = 12.85 out, past the 8 of the corner: open beside the box, and refused so.
+#[test]
+fn a_flare_bevel_fills_the_corner_under_a_tube_wider_than_its_box_section_w509() {
+    use solidcraft_kernel::api::{Plane, Vec3};
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let tube = |r: f64, wall: f64| {
+        let round = |r: f64, z: f64, h: f64| solidcraft_kernel::cylinder([120.0, 30.0, z].into(), UP.into(), r, h).unwrap();
+        cut(&round(r, 60.0, 80.0), &round(r - wall, 50.0, 100.0))
+    };
+    let run = box_section([0.0, 240.0], 4.0, 8.0, false);
+    let across = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+    let hollow = rounded_bar(across, [9.0, 14.0], [51.0, 56.0], 4.0, -1.0, 241.0);
+    let small = cut(&rounded_bar(across, [5.0, 10.0], [55.0, 60.0], 8.0, 0.0, 240.0), &hollow);
+    let weld = |tube: &Body, run: &Body, picks: &[(bool, [f64; 3])], size: &[(&str, f64)], edit: &dyn Fn(&mut WeldSettings)| {
+        let parts = [("tube", tube), ("run", run)];
+        let pick = |&(on_tube, p): &(bool, [f64; 3])| if on_tube { face_pick_at(tube, "tube", p) } else { face_pick_at(run, "run", p) };
+        let s = saved("butt", size, vec![("groove", picks.iter().map(pick).collect())], |s| {
+            (s.groove, s.face, s.symbol_standard) = ("flare_bevel".into(), "flat".into(), "iso2553_2019_a".into());
+            edit(s);
+        });
+        let named = super::foot_flare::names(&super::picked(&s, "groove", &parts).unwrap(), &parts);
+        (build_weld(&s, &parts), named.then(|| super::groove_shape_of(&s, &parts)).flatten())
+    };
+    let ok = |what: &str, got: super::Result<super::BuiltWeld>| got.unwrap_or_else(|e| panic!("{what}: {e}"));
+
+    let wide = tube(30.15, 3.0);
+    let (on_wide, on_run) = ((true, [120.0, -0.15, 100.0]), (false, [100.0, 0.0, 30.0]));
+    for (what, picks) in [("tube", vec![on_wide]), ("both", vec![on_run, on_wide])] {
+        let (got, shape) = weld(&wide, &run, &picks, &[("h", 1.0)], &|_| ());
+        let got = ok(what, got);
+        assert_eq!((got.bodies.len(), shape), (1, Some("flare_bevel")), "{what}: {:?}", got.notices);
+        about(what, &got, 265.03, 2e-3);
+        let (lo, hi) = span_of(&got.bodies);
+        for (got, want) in [(lo[0], 101.939), (hi[0], 138.061), (lo[1], -0.15), (lo[2], 52.127), (hi[2], 60.0)] {
+            assert!((got - want).abs() < 0.02, "{what}: {lo:?} {hi:?}");
+        }
+        // out to the rim under the tube, and down beside the end of the corner; nothing outside the box's side there
+        let inside = |y: f64, z: f64| got.bodies[0].classify_point([120.0, y, z].into()).unwrap() == solidcraft_kernel::PointClass::Inside;
+        assert!(inside(-0.1, 59.9) && inside(0.02, 53.0) && !inside(-0.1, 53.0), "{what}");
+        let told = |n: &WeldNotice| n.text().is_some_and(|t| t.contains("32 mm of the foot of tube") && t.contains("0.80 mm"));
+        assert!(got.notices.iter().any(told), "{what}: {:?}", got.notices);
+    }
+    let both = ok("both corners", weld(&wide, &run, &[on_wide], &[("h", 1.0)], &|s| s.both_sides = true).0);
+    assert_eq!(both.bodies.len(), 2, "{:?}", both.notices);
+    about("both corners", &both, 2.0 * 265.03, 2e-3);
+    let deep = ok("2 deep", weld(&wide, &run, &[on_wide], &[("h", 1.0), ("s", 2.0)], &|s| s.penetration = "partial".into()).0);
+    about("2 deep", &deep, 208.59, 2e-3);
+    let aws = ok("AWS", weld(&wide, &run, &[on_wide], &[("h", 1.0)], &|s| s.symbol_standard = "aws_a2_4_2020".into()).0);
+    about("AWS", &aws, 142.83, 3e-3);
+
+    let (got, shape) = weld(&tube(24.15, 3.0), &small, &[(true, [120.0, 5.85, 100.0])], &[("h", 1.0)], &|_| ());
+    let got = ok("48.3 on 50", got);
+    assert_eq!((got.bodies.len(), shape), (1, Some("flare_bevel")), "{:?}", got.notices);
+    about("48.3 on 50", &got, 169.15, 2e-3);
+
+    let (refused, shape) = weld(&tube(38.05, 3.2), &run, &[(true, [120.0, -8.05, 100.0])], &[("h", 1.0)], &|_| ());
+    let told = refused.map(|b| b.notices).unwrap_err().to_string();
+    assert!(told.contains("its bore is open") && shape.is_none(), "{told}");
+}
+
+/// W509: the same beside a 20 mm bar sawn off square on a 20 mm post: from the 1.9 mm gap of an a3 (ISO 5817 level D,
+/// 1 + 0.3 x 3) on, 8.1 either way along the post, 292.36 mm3 (as above). A 12 mm bar parts no more than 2 mm from its
+/// post: 1.27 either way. On an AWS document's 5 mm no such stretch is left, and the fillet is named.
+#[test]
+fn a_flare_bevel_fills_the_sides_of_a_bar_sawn_square_on_a_round_post_w509() {
+    let post = solidcraft_kernel::cylinder([0.0; 3].into(), UP.into(), 10.0, 100.0).unwrap();
+    let weld = |r: f64, standard: &str| {
+        let bar = solidcraft_kernel::cylinder([10.0, 0.0, 50.0].into(), [1.0, 0.0, 0.0].into(), r, 60.0).unwrap();
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![face_pick_at(&bar, "bar", [30.0, r, 50.0])])], |s| {
+            (s.groove, s.face, s.symbol_standard) = ("flare_bevel".into(), "flat".into(), standard.into());
+        });
+        build_weld(&s, &[("post", &post), ("bar", &bar)])
+    };
+    for (r, want) in [(10.0, 292.36), (6.0, 15.75)] {
+        let got = weld(r, "iso2553_2019_a").unwrap_or_else(|e| panic!("{r}: {e}"));
+        assert_eq!(got.bodies.len(), 1, "{r}: {:?}", got.notices);
+        about("the bar's side", &got, want, 3e-3);
+        let (lo, hi) = span_of(&got.bodies);
+        assert!(lo[1] > 0.5 && hi[1] <= 10.0 + 1e-3 && hi[0] <= 10.0 + 1e-3, "beside the post's crest, under the bar: {lo:?} {hi:?}");
+    }
+    let refused = weld(6.0, "aws_a2_4_2020").map(|b| b.notices).unwrap_err().to_string();
+    assert!(refused.contains("weld it with a fillet"), "{refused}");
+}
+
+/// N4: more feet, each from the 1.9 mm gap of an a3 on (0.8 on a 3 mm wall). A 24 mm bar on a 20 mm post, filled to where the post
+/// is widest: 438.06 mm3, its rim past that bare, and the fillet round it stops at 5.864 from the middle, leaving 4 x 12
+/// acos(5.864 / 12) = 50.9 mm of its rim. A 16 mm bar 1 off the middle of the post: 69.15 on the near side and 188.06 on the far
+/// one; 7 off the middle the far side is refused in its own words. A 60 x 3 tube leaning 30 degrees along its box, cut to lie
+/// on it: 252.43 / cos 30 = 291.48 mm3.
+#[test]
+fn a_flare_bevel_fills_under_wide_bars_ones_off_the_middle_and_leaning_tubes_n4feet() {
+    let post = solidcraft_kernel::cylinder([0.0; 3].into(), UP.into(), 10.0, 100.0).unwrap();
+    let weld = |r: f64, off: f64, kind: &str, both: bool| {
+        let bar = solidcraft_kernel::cylinder([10.0, off, 50.0].into(), [1.0, 0.0, 0.0].into(), r, 60.0).unwrap();
+        let (key, at) = if kind == "butt" { ("groove", [30.0, off + r, 50.0]) } else { ("line", [30.0, off, 50.0 + r]) };
+        let s = saved(kind, &[(if kind == "butt" { "h" } else { "a" }, if kind == "butt" { 1.0 } else { 3.0 })], vec![(key, vec![face_pick_at(&bar, "bar", at)])], |s| {
+            (s.face, s.symbol_standard, s.both_sides) = ("flat".into(), "iso2553_2019_a".into(), both);
+            if kind == "butt" {
+                s.groove = "flare_bevel".into();
+            }
+        });
+        build_weld(&s, &[("post", &post), ("bar", &bar)])
+    };
+    let wide = weld(12.0, 0.0, "butt", false).unwrap_or_else(|e| panic!("wide: {e}"));
+    about("24 on 20", &wide, 438.06, 3e-3);
+    let (lo, hi) = span_of(&wide.bodies);
+    assert!(hi[1] <= 10.0 + 1e-3 && lo[0] < 0.7 && hi[0] <= 10.0 + 1e-3, "flush with the post's side: {lo:?} {hi:?}");
+    assert!(wide.notices.iter().filter_map(WeldNotice::text).any(|t| t.contains("stays bare")), "{:?}", wide.notices);
+    let fillet = weld(12.0, 0.0, "fillet", false).unwrap_or_else(|e| panic!("fillet: {e}"));
+    let told = fillet.notices.iter().filter_map(WeldNotice::text).find(|t| t.contains("carries no bead"));
+    assert!(told.is_some_and(|t| t.starts_with("51 mm of the 75 mm")), "{:?}", fillet.notices);
+
+    let both = weld(8.0, 1.0, "butt", true).unwrap_or_else(|e| panic!("1 off: {e}"));
+    assert_eq!(both.bodies.len(), 2, "{:?}", both.notices);
+    about("1 off the middle", &both, 69.15 + 188.06, 3e-3);
+    let far = weld(8.0, 7.0, "butt", false).map(|b| b.notices).unwrap_err().to_string();
+    assert!(far.contains("so far off the middle"), "{far}");
+
+    let run = box_section([0.0, 240.0], 4.0, 8.0, false);
+    let lean = 30.0_f64.to_radians();
+    let way = [lean.det_sin(), 0.0, lean.det_cos()];
+    let round = |r: f64, back: f64| {
+        solidcraft_kernel::cylinder([120.0 - back * way[0], 30.0, 60.0 - back * way[2]].into(), way.into(), r, 80.0 + 2.0 * back).unwrap()
+    };
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let tube = cut(&cut(&round(30.0, 40.0), &round(27.0, 50.0)), &block([0.0, -40.0, -40.0], [240.0, 100.0, 60.0]));
+    // (on the tube's side 40 up along it)
+    let on_tube = [120.0 + 40.0 * way[0], 0.0, 60.0 + 40.0 * way[2]];
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![face_pick_at(&tube, "tube", on_tube)])], |s| {
+        (s.groove, s.face, s.symbol_standard) = ("flare_bevel".into(), "flat".into(), "iso2553_2019_a".into());
+    });
+    let got = build_weld(&s, &[("tube", &tube), ("run", &run)]).unwrap_or_else(|e| panic!("leaning: {e}"));
+    assert_eq!(got.bodies.len(), 1, "{:?}", got.notices);
+    about("leaning", &got, 291.48, 3e-3);
+}
+
+/// N4: w509's 20 mm bar 0.8 off its 20 mm post, as a rail comes out short: filled in to the line where they are nearest, from the
+/// 1.9 mm gap of an a3 on, 8.9 either way along the post: 456.60 mm3 a side. It was refused. 2.5 off it is refused with both numbers.
+#[test]
+fn a_flare_bevel_fills_beside_a_bar_that_stands_off_its_post_n4gap() {
+    let post = solidcraft_kernel::cylinder([0.0; 3].into(), UP.into(), 10.0, 100.0).unwrap();
+    let weld = |gap: f64| {
+        let bar = solidcraft_kernel::cylinder([10.0 + gap, 0.0, 50.0].into(), [1.0, 0.0, 0.0].into(), 10.0, 60.0).unwrap();
+        let picks = vec![face_pick_at(&bar, "bar", [30.0, 10.0, 50.0]), face_pick_at(&post, "post", [0.0, 10.0, 20.0])];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", picks)], |s| {
+            (s.groove, s.face, s.both_sides) = ("flare_bevel".into(), "flat".into(), true);
+            s.symbol_standard = "iso2553_2019_a".into();
+        });
+        build_weld(&s, &[("post", &post), ("bar", &bar)])
+    };
+    let got = weld(0.8).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(got.bodies.len(), 2, "{:?}", got.notices);
+    about("0.8 off", &got, 2.0 * 456.60, 3e-3);
+    let (lo, hi) = span_of(&got.bodies);
+    assert!(lo[0] > 0.0 && hi[0] <= 10.8 + 1e-3 && (hi[1] - 10.0).abs() < 0.1, "from the post to the bar's end: {lo:?} {hi:?}");
+    assert!(got.notices.iter().filter_map(WeldNotice::text).any(|t| t.contains("stands 0.80 mm off")), "{:?}", got.notices);
+    let far = weld(2.5).map(|b| b.notices).unwrap_err().to_string();
+    assert!(far.contains("2.5") && far.contains("1.9"), "{far}");
+}
+
+
+/// W500, W509: the notice of a fillet that stops at its limit names the Butt only where one builds. Beside a bar sawn square
+/// on a 20 mm post an a2 stops at 1.6 mm (ISO 5817 level D, 1 + 0.3 x 2), and a Butt goes by an a3's 1.9. Under a 12 mm bar the
+/// gap grows to 10 - sqrt(100 - 36) = 2: named. Under an 11.7 to 10 - sqrt(100 - 5.85²) = 1.89: not named, though
+/// 4 x 5.85 acos(5.426 / 5.85) = 9 mm of its rim are bare. Inside a tube's bore it fills nothing, whatever stays bare there.
+#[test]
+fn a_fillet_that_stops_names_the_butt_only_where_one_builds_w509() {
+    let post = solidcraft_kernel::cylinder([0.0; 3].into(), UP.into(), 10.0, 100.0).unwrap();
+    let told = |r: f64| {
+        let bar = solidcraft_kernel::cylinder([10.0, 0.0, 50.0].into(), [1.0, 0.0, 0.0].into(), r, 60.0).unwrap();
+        let line = vec![face_pick_at(&bar, "bar", [30.0, 0.0, 50.0 + r])];
+        let s = saved("fillet", &[("a", 2.0)], vec![("line", line)], |s| {
+            (s.face, s.symbol_standard) = ("flat".into(), "iso2553_2019_a".into());
+        });
+        let got = build_weld(&s, &[("post", &post), ("bar", &bar)]).unwrap_or_else(|e| panic!("{r}: {e}"));
+        got.notices.iter().filter_map(WeldNotice::text).find(|t| t.contains("carries no bead")).unwrap_or_else(|| panic!("{r}: {:?}", got.notices))
+    };
+    let (named, bare) = (told(6.0), told(5.85));
+    assert!(named.ends_with("keeps the size asked. Weld the rest as a Butt, flare-bevel."), "{named}");
+    assert!(bare.starts_with("9 mm of the 37 mm") && bare.ends_with("keeps the size asked."), "{bare}");
+
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let round = |r: f64, z: f64, h: f64| solidcraft_kernel::cylinder([120.0, 30.0, z].into(), UP.into(), r, h).unwrap();
+    let (run, tube) = (box_section([0.0, 240.0], 4.0, 8.0, false), cut(&round(30.0, 60.0, 80.0), &round(27.0, 50.0, 100.0)));
+    let s = saved("fillet", &[("a", 3.0)], Vec::new(), |s| s.symbol_standard = "iso2553_2019_a".into());
+    let fills = |radius: f64| super::foot_flare::fills(&s, [("tube", &tube), ("run", &run)], radius);
+    assert!(fills(30.0) && !fills(27.0), "outside, not in the bore");
+}
+
 
 /// Item 18 (Test_Frame's round tube on a box section's rounded edge, picked by its faces): the
 /// joint runs on from the face picked below onto the rounded edge beside it, so the arc over the

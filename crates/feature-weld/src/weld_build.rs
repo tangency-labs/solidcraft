@@ -91,6 +91,7 @@ mod float_passes;
 mod float_root;
 mod face_fit;
 mod foot;
+mod foot_flare;
 mod foot_picks;
 mod gapped;
 mod pieces;
@@ -5273,7 +5274,17 @@ fn flare_between(s: &WeldSettings, parts: &[(&str, &Body)], [p, q]: [Picked; 2])
         } else {
             // the round is either pick: the plate's face is not a bar's side, though the plate may be
             // a box section with rounds of its own
-            let bead = round_and_flat([bp, bq], [at(&p)?, at(&q)?], &options, other)?;
+            // (a bar or tube wider than its box goes to the reader of its foot at once)
+            let flat = if foot_flare::wide(parts, [&p, &q], other) {
+                Err(FlareRefusal::PlateShort)
+            } else {
+                round_and_flat([bp, bq], [at(&p)?, at(&q)?], &options, other)
+            };
+            let bead = match flat {
+                Ok(bead) => bead,
+                // (the end of a round bar standing over the round: its groove changes along the joint)
+                Err(why) => return foot_flare::laid(s, parts, [&p, &q], &options, other).unwrap_or_else(|| Err(why.into())),
+            };
             if let Some(refused) = too_far(bead.gap, "a flare-bevel groove weld") {
                 return Err(refused);
             }
@@ -12899,6 +12910,13 @@ fn beside_a_bar(s: &WeldSettings, parts: &[(&str, &Body)], e: WeldBuildRefusal) 
             on == 0 || on == faces.len() || !matches!(body.edge_curve_kind(edge), EdgeCurveKind::Line)
         })
     };
+    // (a bar's end over a round of the other part: what gapes there is a butt weld's, W509)
+    if foot_flare::names(&groove, parts) {
+        return WeldBuildRefusal::WrongJoint(
+            "this butt weld cannot be built beside the foot of this round bar or tube: a groove there fills only what gapes too wide for a \
+             fillet. Weld it with a fillet, and where that stops choose Flare-bevel",
+        );
+    }
     if over_corner::bar_on_flat(&groove, parts) || groove.iter().any(|p| !side_foot::feet(p, parts).is_empty() && round(p)) {
         return WeldBuildRefusal::WrongJoint(
             "this butt weld cannot be built: a round side picked stands or lies on the other part. Weld the corner there with a fillet, or a stud with Stud; a hole can be filled with a plug weld",
@@ -19397,6 +19415,9 @@ pub fn groove_shape_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Opti
     }
     if picked(settings, "groove", parts).is_ok_and(|groove| side_by_side::channel(&groove, parts)) {
         return Some("flare_v");
+    }
+    if picked(settings, "groove", parts).is_ok_and(|groove| foot_flare::names(&groove, parts)) {
+        return Some("flare_bevel");
     }
     let shape = |s: &WeldSettings, parts: &[(&str, &Body)]| {
         let groove = picked(s, "groove", parts).ok()?;
