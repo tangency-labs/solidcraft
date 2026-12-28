@@ -2011,6 +2011,38 @@ pub fn first_on_boundary(
     Ok(None)
 }
 
+/// Not upstream: whether each of `points`, each with its tolerance, can lie on a face of `b`
+/// that bounds material: `false` only where one of them lies on none. A point with a vertex of
+/// `b` beside it lies there; one without is looked for on the faces ([`first_on_boundary`]),
+/// which fires no ray, and after a few such found there the rest are taken to lie there too.
+///
+/// # Errors
+///
+/// A cancellation; a read of the B-rep.
+pub fn can_hold_all(k: &Kernel, b: &Brep, points: &[(crate::math::Point3, f64)]) -> Result<bool> {
+    const LOOKED_FOR: usize = 8;
+    let mut vertices = Vec::new();
+    for &v in b.vertex_list() {
+        vertices.push(b.vertex(v)?.point);
+    }
+    vertices.sort_by(|p, q| p.x.total_cmp(&q.x));
+    let at_a_vertex = |&(at, tol): &(crate::math::Point3, f64)| {
+        let from = vertices.partition_point(|p| p.x < at.x - tol);
+        let near = vertices.get(from..).unwrap_or_default().iter();
+        near.take_while(|p| p.x <= at.x + tol)
+            .any(|p| p.distance(at) <= tol)
+    };
+    for &alone in points.iter().filter(|p| !at_a_vertex(p)).take(LOOKED_FOR) {
+        match first_on_boundary(k, b, &[alone]) {
+            Ok(None) => return Ok(false),
+            Err(stop) if stop.is_cancelled() => return Err(stop),
+            // (a read that fails is no evidence)
+            Ok(Some(_)) | Err(_) => {}
+        }
+    }
+    Ok(true)
+}
+
 /// Not upstream: the post-condition of the union, intersection or difference of two manifold
 /// solids, read exactly from the result's B-rep (its region labels and its edges' faces), never
 /// from a mesh. A result that keeps faces must hold material: one whose every region is void
