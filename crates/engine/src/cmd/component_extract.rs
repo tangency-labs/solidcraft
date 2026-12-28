@@ -23,8 +23,9 @@ use std::path::Path;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::config::Column;
+use solidcraft_doc::construct::GeoRef;
 use solidcraft_doc::metadata::{DESCRIPTION, FINISH, MATERIAL, PART_NUMBER, PART_NUMBER_EXPRESSION, REVISION};
-use solidcraft_doc::{DesignLink, Document, FeatureKind, Metadata, ModelBody, ModelState, PlaneRef};
+use solidcraft_doc::{DesignLink, Document, FeatureKind, Metadata, ModelBody, ModelState, ObjectRef, PlaneRef};
 
 use super::{
     absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
@@ -780,9 +781,11 @@ fn face_anchors(f: &solidcraft_doc::Feature) -> Vec<&solidcraft_doc::FaceAnchor>
     use crate::cmd::sketch::face::anchor;
     let mut out = Vec::new();
     match &f.kind {
-        FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. } => {
-            out.extend(anchor(plane))
-        }
+        FeatureKind::Sketch { plane, .. }
+        | FeatureKind::ConstructionPlane { plane }
+        | FeatureKind::FramePlate { plane, .. }
+        | FeatureKind::Mirror { plane, .. } => out.extend(anchor(plane)),
+        FeatureKind::Revolve { to_ref: Some(ObjectRef(GeoRef::Plane { plane })), .. } => out.extend(anchor(plane)),
         FeatureKind::FrameEndCap { ends, .. } => out.extend(ends.iter().filter_map(|end| anchor(&end.plane))),
         FeatureKind::FrameEndPlate { ends, .. } => out.extend(ends.iter().filter_map(|end| anchor(&end.plane))),
         FeatureKind::FrameJointPlate { joints, .. } => out.extend(joints.iter().filter_map(|joint| anchor(&joint.plane))),
@@ -799,7 +802,11 @@ fn face_anchors(f: &solidcraft_doc::Feature) -> Vec<&solidcraft_doc::FaceAnchor>
 /// The planes [`face_anchors`] reads, to change.
 fn attached_planes(kind: &mut FeatureKind) -> Vec<&mut PlaneRef> {
     match kind {
-        FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. } => vec![plane],
+        FeatureKind::Sketch { plane, .. }
+        | FeatureKind::ConstructionPlane { plane }
+        | FeatureKind::FramePlate { plane, .. }
+        | FeatureKind::Mirror { plane, .. }
+        | FeatureKind::Revolve { to_ref: Some(ObjectRef(GeoRef::Plane { plane })), .. } => vec![plane],
         FeatureKind::FrameEndCap { ends, .. } => ends.iter_mut().map(|end| &mut end.plane).collect(),
         FeatureKind::FrameEndPlate { ends, .. } => ends.iter_mut().map(|end| &mut end.plane).collect(),
         FeatureKind::FrameJointPlate { joints, .. } => joints.iter_mut().map(|joint| &mut joint.plane).collect(),
@@ -4418,6 +4425,45 @@ mod tests {
             run(&mut s, command, p);
             extracts_unchanged(s, command, 2);
         }
+    }
+
+    /// So do a mirror across a face of the component and a revolve that ends in one.
+    #[test]
+    fn a_mirror_and_a_revolve_to_a_face_go_with_their_component() {
+        let block = |s: &mut Session| {
+            run(s, "component.create", json!({"name": "Part"}));
+            run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        };
+        let mut s = Session::default();
+        block(&mut s);
+        let side = end_pick(&s, "Block", [40.0, 15.0, 5.0], [1.0, 0.0, 0.0]);
+        run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": side}));
+        extracts_unchanged(s, "mirror", 2);
+
+        // A ring's quarter, turned about z from the xz plane to the fence's far side.
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, -2], "length": 2, "width": 12, "height": 4, "body_name": "Fence"}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Ring"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [8, 4]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Ring", "axis": "Z", "operation": "new", "to": {"face": [0, 11, 0]}, "body_name": "Bend"}));
+        extracts_unchanged(s, "revolve to a face", 2);
+    }
+
+    /// An end plate on a tube that stays outside the extracted component is refused by name.
+    #[test]
+    fn an_end_plate_on_an_outside_tube_is_refused_by_name() {
+        let dir = folder("outside-end-plate");
+        let mut s = tube_part();
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let outer = run(&mut s, "component.create", json!({"name": "Plates"}))["component"].as_u64().unwrap();
+        let mut end = end_pick(&s, "Tube", [0.0, 47.5, 0.0], [-1.0, 0.0, 0.0]);
+        end["path"] = json!([s.doc.occurrences.iter().find(|o| o.component != outer).unwrap().id]);
+        run(&mut s, "frame.end_plate", json!({"faces": [end], "direction": "outward"}));
+        let err = s.execute("component.extract", &json!({"component": "Plates", "path": dir.join("plates.solidcraft")})).unwrap_err().to_string();
+        assert!(err.contains("sits on Tube") && err.contains("stays outside Plates"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// So do the other frame parts attached to a face: a gusset, a joint plate, and a trim to one.
