@@ -1038,39 +1038,38 @@ fn an_undrafted_notch_rim_keeps_its_volume_with_separable_joins() {
     check_notch_rim(5.0, false, false, 820_220.741_246_373);
 }
 
-/// An independent pocket, in mm: block `140*90*54`, pocket `54*36` from
-/// `(42,40,18)`, upright corner rounds `R=11.3`, all four walls drafted 4 degrees
-/// about z=0. The 30-degree chamfer has top width `d=15`; the rim round is
-/// `r=2.85`. At the top the far wall is `y=76+54*t`, `t=tan(4deg)`, so the
-/// chamfer reaches past that rim by `e=d-(90-76-54*t)>r`. The chamfer's lower
-/// edge remains above the pocket floor. This has the review's proportions but
-/// independently chosen dimensions; no measured volume supplies an expectation.
+/// The pocket of #42811's review, in mm: block `160*100*60`, pocket `60*40` from
+/// `(50,45,20)`, upright corner rounds `R=12.604`, all four walls drafted 4 degrees
+/// about z=0. The 30-degree chamfer has top width `d=14.217`; the rim round is
+/// `r=3.172`. At the top the far wall is `y=85+60*t`, `t=tan(4deg)`, so the
+/// chamfer reaches past that rim by `e=d-(100-85-60*t)>r`. The chamfer's lower
+/// edge remains above the pocket floor. The expected bounds are derived below.
 #[allow(clippy::disallowed_methods)] // test geometry and independently derived picks
 fn pocket_at_wide_chamfer() -> Body {
     use solidcore_ops::blend::{chamfer_sides_facing, ChamferSecond};
 
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
-    let block = solidcore_ops::make_box([0.0; 3], [140.0, 90.0, 54.0]).unwrap();
-    let tool = solidcore_ops::make_box([42.0, 40.0, 18.0], [54.0, 36.0, 54.0]).unwrap();
+    let block = solidcore_ops::make_box([0.0; 3], [160.0, 100.0, 60.0]).unwrap();
+    let tool = solidcore_ops::make_box([50.0, 45.0, 20.0], [60.0, 40.0, 60.0]).unwrap();
     let b = solidcore_ops::boolean::boolean(block, tool, solidcore_ops::BooleanOp::Subtract)
         .unwrap()
         .unwrap();
     let upright = notch_rim_edges(
         &b,
         &[
-            [42.0, 40.0, 36.0],
-            [96.0, 40.0, 36.0],
-            [42.0, 76.0, 36.0],
-            [96.0, 76.0, 36.0],
+            [50.0, 45.0, 40.0],
+            [110.0, 45.0, 40.0],
+            [50.0, 85.0, 40.0],
+            [110.0, 85.0, 40.0],
         ],
     );
-    blend(&b, Blend::Round, &upright, &[11.3], &[], Corners::Filled).unwrap();
+    blend(&b, Blend::Round, &upright, &[12.604], &[], Corners::Filled).unwrap();
     let order = b.own_order();
     let faces: Vec<usize> = [
-        [69.0, 40.0, 36.0],
-        [42.0, 58.0, 36.0],
-        [96.0, 58.0, 36.0],
-        [69.0, 76.0, 36.0],
+        [80.0, 45.0, 40.0],
+        [50.0, 65.0, 40.0],
+        [110.0, 65.0, 40.0],
+        [80.0, 85.0, 40.0],
     ]
     .iter()
     .map(|p| {
@@ -1089,11 +1088,11 @@ fn pocket_at_wide_chamfer() -> Body {
         4.0_f64.to_radians(),
     )
     .unwrap();
-    let edge = notch_rim_edges(&b, &[[70.0, 90.0, 54.0]]);
+    let edge = notch_rim_edges(&b, &[[81.0, 100.0, 60.0]]);
     chamfer_sides_facing(
         &b,
         &edge,
-        15.0,
+        14.217,
         ChamferSecond::Angle(30.0_f64.to_radians()),
         [0.0, 0.0, 1.0],
     )
@@ -1102,18 +1101,18 @@ fn pocket_at_wide_chamfer() -> Body {
 }
 
 /// Hand-derived enclosing solids for the ENTIRE pocketed, chamfered, rounded block.
-/// Put `H=54`, `h=18`, `W=54`, `L=36`, `R=11.3`, `r=2.85`,
-/// `s=sin(4deg)`, `c=cos(4deg)`, `t=s/c`, `q=tan(30deg)`, `d=15`.
+/// Put `H=60`, `h=20`, `W=60`, `L=40`, `R=12.604`, `r=3.172`,
+/// `s=sin(4deg)`, `c=cos(4deg)`, `t=s/c`, `q=tan(30deg)`, `d=14.217`.
 /// At height z the four drafted wall planes enclose `(W+2*t*z)*(L+2*t*z)`.
 /// Each cylindrical corner restores
 /// `A=R²*(1-sqrt(1+2*t²)*acos(s²)/2)` (the horizontal ellipse sector between
 /// two drafted walls, as in the notch derivation). Integrating from h to H gives
 /// the pre-chamfer body
-/// `B=140*90*H-(W*L-4*A)*(H-h)-t*(W+L)*(H²-h²)-4*t²*(H³-h³)/3`.
+/// `B=160*100*H-(W*L-4*A)*(H-h)-t*(W+L)*(H²-h²)-4*t²*(H³-h³)/3`.
 ///
-/// The full chamfer wedge is `C=140*d²*q/2`. It overlaps the pocket, so subtracting
+/// The full chamfer wedge is `C=160*d²*q/2`. It overlaps the pocket, so subtracting
 /// C alone is NOT the pre-rim volume. At `w=H-z`, overlap depth along y is
-/// `e-a*w`, where `e=d-(90-76-H*t)>0`, `a=t+1/q`, `0<=w<=u=e/a`.
+/// `e-a*w`, where `e=d-(100-85-H*t)>0`, `a=t+1/q`, `0<=w<=u=e/a`.
 /// Each corner's tangent seam is R*c from the sharp corner, so the rectangle
 /// between x margins R/c is inside the rounded pocket's far strip. Its width
 /// is at least `W+2*t*(H-u)-2*R/c`; the containing sharp rectangle has width
@@ -1145,15 +1144,15 @@ fn check_pocket_rim_keeps_the_first_split(mirrored: bool) {
     let b = pocket_at_wide_chamfer();
     let (s, c) = 4.0_f64.to_radians().sin_cos();
     let t = s / c;
-    let (h, floor, w, l, corner, r, d) = (54.0_f64, 18.0_f64, 54.0, 36.0, 11.3, 2.85, 15.0);
+    let (h, floor, w, l, corner, r, d) = (60.0_f64, 20.0_f64, 60.0, 40.0, 12.604, 3.172, 14.217);
     let q = 30.0_f64.to_radians().tan();
     let area = corner * corner * (1.0 - (1.0 + 2.0 * t * t).sqrt() * (s * s).acos() / 2.0);
-    let base = 140.0 * 90.0 * h
+    let base = 160.0 * 100.0 * h
         - (w * l - 4.0 * area) * (h - floor)
         - t * (w + l) * (h * h - floor * floor)
         - 4.0 * t * t * (h.powi(3) - floor.powi(3)) / 3.0;
-    let wedge = 140.0 * d * d * q / 2.0;
-    let e = d - (90.0 - 76.0 - h * t);
+    let wedge = 160.0 * d * d * q / 2.0;
+    let e = d - (100.0 - 85.0 - h * t);
     let a = t + 1.0 / q;
     let u = e / a;
     assert!(e > r && e < corner * c && h - u > floor);
@@ -1169,26 +1168,26 @@ fn check_pocket_rim_keeps_the_first_split(mirrored: bool) {
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     let shift = h * t;
     let mut points = [
-        [69.0, 40.0 - shift, h],
-        [42.0 - shift + 3.0, 40.0 - shift + 3.0, h],
-        [96.0 + shift - 3.0, 40.0 - shift + 3.0, h],
-        [42.0 - shift, 58.0, h],
-        [96.0 + shift, 58.0, h],
-        [42.0 - shift + 2.0, 76.0 + shift - 6.0, h],
-        [96.0 + shift - 2.0, 76.0 + shift - 6.0, h],
+        [80.0, 45.0 - shift, h],
+        [50.0 - shift + 3.35, 45.0 - shift + 3.35, h],
+        [110.0 + shift - 3.35, 45.0 - shift + 3.35, h],
+        [50.0 - shift, 65.0, h],
+        [110.0 + shift, 65.0, h],
+        [50.0 - shift + 2.2, 85.0 + shift - 6.7, h],
+        [110.0 + shift - 2.2, 85.0 + shift - 6.7, h],
     ];
     if mirrored {
         b.transform(&[
             [-1.0, 0.0, 0.0, 0.0],
             [0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
-            [140.0, 0.0, 0.0, 1.0],
+            [160.0, 0.0, 0.0, 1.0],
         ])
         .unwrap();
         assert!((b.volume(1e-8).unwrap() - before).abs() < 1e-3);
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         for point in &mut points {
-            point[0] = 140.0 - point[0];
+            point[0] = 160.0 - point[0];
         }
         points.reverse();
     }
