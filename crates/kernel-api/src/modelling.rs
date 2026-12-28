@@ -359,12 +359,24 @@ impl OffsetKeptApart {
     /// that do not all move them to one side: a face at zero beside moved ones, or faces moved
     /// out and in. The joined construction offsets every face of a sheet to one side.
     pub const SIDES_DIFFER: &'static str = "SidesDiffer";
+    /// [`Self::SIDES_DIFFER`] where the faces, each offset on its own, were sewn along every edge they
+    /// share all the same: their offsets lie within the tolerance of each other there.
+    pub const SIDES_DIFFER_SEWN: &'static str = "SidesDifferSewn";
 }
 
 impl std::fmt::Display for OffsetKeptApart {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let faces: Vec<String> = self.faces.iter().map(ToString::to_string).collect();
         let named = |what: &str, i: Option<usize>| i.map_or_else(|| format!("one {what}"), |i| format!("{what} {i}"));
+        if self.defect == Self::SIDES_DIFFER_SEWN {
+            return write!(
+                f,
+                "faces {} moved each on its own, and sewn where their offsets meet within the tolerance: their distances do not all \
+                 move them to one side (one is 0, or some are negative and some positive), so none was extended or trimmed to meet \
+                 the others",
+                faces.join(", ")
+            );
+        }
         write!(f, "faces {} kept apart: ", faces.join(", "))?;
         match self.defect.as_str() {
             Self::FACE_VANISHES => return write!(f, "joined, nothing of {}'s offset would be left", named("face", self.face)),
@@ -800,6 +812,12 @@ mod tests {
         assert_eq!(
             note(OffsetKeptApart::JOIN_FAILED, None, None, Some("the operation failed: SMLib offset: check")),
             "faces 0, 1, 2 kept apart: the joined offset could not be made (the operation failed: SMLib offset: check)"
+        );
+        assert_eq!(
+            note(OffsetKeptApart::SIDES_DIFFER_SEWN, None, None, None),
+            "faces 0, 1, 2 moved each on its own, and sewn where their offsets meet within the tolerance: their distances do not all \
+             move them to one side (one is 0, or some are negative and some positive), so none was extended or trimmed to meet the \
+             others"
         );
         for defect in [OffsetKeptApart::FACING_APART, OffsetKeptApart::EDGE_OF_THREE, OffsetKeptApart::CLOSED_BESIDE_OPEN] {
             assert!(!note(defect, None, None, None).contains("apart\""), "no option the window lacks");

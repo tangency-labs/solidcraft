@@ -104,9 +104,9 @@ fn distances_an_older_build_left_alone_are_kept() {
 /// Distances of a design in inches, 2 mm and `second`, its units made millimetres by an older build,
 /// which writes the old unit into the lengths it reads and leaves these as they were written. They are
 /// kept where each is as long as before: with a unit, a bare number (saved in millimetres whatever the
-/// units), and a parameter that says inches. A sum and a parameter that is only a number were 6.35 mm and
-/// 101.6 mm and would be 0.25 mm and 4 mm: the list is dropped, with a warning. So it is where the
-/// length is the same now and wouldn't be once `w` changes: `(w - 4) / 4` is 0 in both, and 6.35 mm or
+/// units), numbers alone that come to 0, and a parameter that says inches. A sum and a parameter that
+/// is only a number were 6.35 mm and 101.6 mm and would be 0.25 mm and 4 mm: the list is dropped,
+/// with a warning. So it is where the length is the same now and wouldn't be once `w` changes: `(w - 4) / 4` is 0 in both, and 6.35 mm or
 /// 0.25 mm with `w` at 5; `max(w, 1)` is 4 in, and 1 in or 1 mm with `w` at 0.
 #[test]
 fn distances_that_read_otherwise_in_new_units_are_dropped_with_a_warning() {
@@ -115,6 +115,10 @@ fn distances_that_read_otherwise_in_new_units_are_dropped_with_a_warning() {
         ("1/4 in", "", true),
         ("4", "", true),
         ("0", "", true),
+        ("(0)", "", true),
+        ("1 - 1", "", true),
+        ("0 * 2", "", true),
+        ("2 - 1", "", false),
         ("w", "in", true),
         ("(w - 4) * 1 in", "", true),
         ("1/4", "", false),
@@ -385,9 +389,9 @@ fn distances_given_on_their_own_are_kept_or_said_to_be_dropped() {
 /// A Surface Offset given on its own as an older build wrote it, with no names for the distances of
 /// its faces, `y` (5 mm) and `z` (`y * 2`): they get those they were saved under, in a design that has
 /// them free, and a name the step gives stays. Where something else in the design, or a parameter of
-/// the step, is `y`, the distances are dropped: `y * 2` would read that. Where it is `z`, which nothing
-/// reads, that one is left without a name. A name of distances that are dropped is no
-/// reason to refuse the step: with the design's units changed from inches to mm, `1 mm + (w - 1)` is
+/// the step, is `y`, the distances are dropped: `y * 2` would read that. Where it is `z`, which none of
+/// them reads, that one is left without a name, and it is said that `z` is another input. A name of
+/// distances that are dropped is no reason to refuse the step: with the design's units changed from inches to mm, `1 mm + (w - 1)` is
 /// 1 mm in both while the count `w` is 1, and 26.4 mm or 2 mm once it is 2.
 #[test]
 fn distances_given_on_their_own_get_their_names_back_or_are_dropped_before_the_step_goes_in() {
@@ -420,7 +424,7 @@ fn distances_given_on_their_own_get_their_names_back_or_are_dropped_before_the_s
         ("free", "y * 2", "mm", older(), "", &["d1", "y", "z"][..], None),
         ("given", "10", "mm", json!(["d1", "q"]), "", &["d1", "q", "z"], None),
         ("as this build has it", "y * 2", "mm", all(), "", &["d1", "y", "z"], None),
-        ("one nothing reads is taken", "y * 2", "mm", older(), "z", &["d1", "y", ""], None),
+        ("one none of them reads is taken", "y * 2", "mm", older(), "z", &["d1", "y", ""], Some("something else in this design has (`z`)")),
         ("one a distance reads is taken", "y * 2", "mm", older(), "y", &["d1"], Some("depends on `y`")),
         ("other units", "1 mm + (w - 1)", "in", older(), "", &["d1"], Some("saved with `in`")),
         ("other units, a name taken", "1 mm + (w - 1)", "in", all(), "z", &["d1"], Some("saved with `in`")),
@@ -431,11 +435,12 @@ fn distances_given_on_their_own_get_their_names_back_or_are_dropped_before_the_s
             let mut into = design(if with_the_step { "" } else { has });
             let params: Vec<_> = design(has).params.into_iter().filter(|p| with_the_step && p.name != "w").collect();
             let dropped = crate::settle_recorded_in(&into, &params, &mut feature, inputs);
+            let gone = names.len() == 1;
             assert_eq!(dropped.is_some(), said.is_some(), "{what}: {dropped:?}");
-            assert!(said.is_none_or(|why| dropped.is_some_and(|dropped| dropped.contains(why) && dropped.contains("are dropped"))), "{what}");
+            assert!(said.is_none_or(|why| dropped.is_some_and(|said| said.contains(why) && said.contains("are dropped") == gone)), "{what}");
             assert_eq!(feature.param_names, names, "{what}");
             let FeatureKind::SurfaceOffset { face_distances, .. } = &feature.kind else { panic!("{what}") };
-            assert_eq!(face_distances.is_empty(), said.is_some(), "{what}");
+            assert_eq!(face_distances.is_empty(), gone, "{what}");
             into.insert_feature(feature, params).unwrap_or_else(|e| panic!("{what}: {e}"));
         }
     }

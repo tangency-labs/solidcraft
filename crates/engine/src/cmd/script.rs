@@ -98,12 +98,12 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (Recorded { mut feature, params, dropped, inputs }, step_raw) = read;
     capture_pick_names(s, &step_raw, &mut feature);
-    let dropped = dropped.or_else(|| solidcraft_doc::settle_recorded_in(&s.doc, &params, &mut feature, inputs?));
+    let of_sizes = dropped.or_else(|| solidcraft_doc::settle_recorded_in(&s.doc, &params, &mut feature, inputs?));
     let id = s.doc_mut().insert_feature(feature, params)?;
     s.refresh();
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let r = s.model.result(id);
-    let said: Vec<String> = dropped.into_iter().chain(r.and_then(|r| r.warning.clone())).collect();
+    let said: Vec<String> = of_sizes.into_iter().chain(r.and_then(|r| r.warning.clone())).collect();
     let reply = AddResult {
         feature: id,
         name,

@@ -1208,6 +1208,25 @@ mod tests {
         }
     }
 
+    /// Faces not moved to one side whose offsets meet within the tolerance of 0.01 all the same (one at 0
+    /// beside one by 0.001, or by 0.001 to each side) are sewn there, as corners "apart" sews them, on the
+    /// square L and where they meet smoothly: the two faces have their 7 edges, one of them shared. The note
+    /// says that, and not that they are apart.
+    #[test]
+    fn faces_moved_to_different_sides_within_the_tolerance_are_sewn_saying_so() {
+        for sheet in [l_sheet(90.0), tangent_sheet()] {
+            for distances in [[0.0, 0.001], [-0.001, 0.001]] {
+                let (out, notes) = offset_surface_each(&sheet, &[0, 1], &distances, 0.01, OffsetCorners::Extended).unwrap();
+                let apart = offset_surface_each(&sheet, &[0, 1], &distances, 0.01, OffsetCorners::Apart).unwrap().0;
+                assert_eq!(format!("{:?}", out.record()), format!("{:?}", apart.record()), "{distances:?}");
+                assert_eq!((out.face_count(), edges(&out)), (2, 7), "{distances:?}");
+                let [note] = notes.as_slice() else { panic!("{distances:?}: one note: {notes:?}") };
+                assert_eq!((note.faces.as_slice(), note.defect.as_str()), ([0, 1].as_slice(), OffsetKeptApart::SIDES_DIFFER_SEWN), "{note}");
+                assert!(!note.to_string().contains("apart"), "{note}");
+            }
+        }
+    }
+
     /// The distances are checked: one per picked face, a face picked twice takes one distance (the
     /// same twice is the one pick), and none may be past 1e6 or not finite.
     #[test]

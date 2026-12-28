@@ -5656,6 +5656,15 @@ fn edited_placement(s: &Session, feature: &Feature, sheet: &str) -> Option<Strin
     Some(s.placed_document().world_body_name(&before, sheet, owner, &path))
 }
 
+/// Whether an edit of `feature`, whose picks are on the sheet `was`, picks on another one, `now` (both by
+/// their own names), with `was` still there before the feature. A piece `was` was split into isn't
+/// another one: a saved pick on it follows it there. Nor is what stands where `was` is gone (a sheet it
+/// was stitched into): the picks can only be matched by their points then.
+fn picked_on_another_sheet(s: &Session, feature: &Feature, was: &str, now: &str) -> bool {
+    let before = s.model.state_before(feature.id);
+    was != now && before.body(was).is_some() && before.body(now).is_some_and(|body| body.split_from.as_deref() != Some(was))
+}
+
 /// Key each "Face distance" of a Surface Offset by the pick it is set on, so that its name, and
 /// the expressions that read it, go with the pick when an edit reorders the picks, and a name
 /// whose pick is taken away lands on no other. `kept` names the saved pick each new pick is.
@@ -6639,6 +6648,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let mut offset_box_kept = false;
     let mut offset_list_given = false;
     let mut offset_picks = None;
+    let mut offset_other_sheet = None;
     if let FeatureKind::SurfaceOffset { distance, face_distances, faces, body, shown_pick, picks_on_bodies, .. } = &old.kind
         && !face_distances.is_empty()
         && cid == "surface.offset"
@@ -6659,7 +6669,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             crate::frames::saved_pick_frames(s, &old, body.as_ref().map(|b| &**b), saved.first().copied(), named.as_deref(), on_body)
         };
-        let kept = crate::frames::match_saved_picks(&given, &saved, &frames);
+        let mut kept = crate::frames::match_saved_picks(&given, &saved, &frames);
+        // the faces of another sheet are new picks, also where they lie on those of the saved one
+        if let (Some(was), Some(now)) = (body, parameters.get("body").and_then(Value::as_str))
+            && picked_on_another_sheet(s, &old, was, now)
+        {
+            kept.from.fill(None);
+            offset_other_sheet = Some(now.to_owned());
+        }
         offset_box_kept = super::varying_size::is_stored_length(s, parameters.get("distance"), distance);
         offset_list_given = parameters.get("distance").is_some_and(Value::is_array);
         // (an edit with no picks is `surface.offset`'s to refuse)
@@ -7046,8 +7063,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let offset_dropped =
-        offset_picks.as_ref().filter(|_| offset_box_kept).and_then(|(given, kept)| dropped_face_distances(&trial, &old.kind, given, kept));
+    let offset_dropped = offset_picks.as_ref().filter(|_| offset_box_kept).and_then(|(given, kept)| match &offset_other_sheet {
+        Some(sheet) => face_distances_left_behind(&old.kind, sheet),
+        None => dropped_face_distances(&trial, &old.kind, given, kept),
+    });
     // The edited feature keeps its name. Its temporary replacement needs a fresh one while
     // the original remains in the trial as a placeholder (including construction planes).
     if let Some(parameters) = params.as_object_mut() {
@@ -7835,6 +7854,27 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 
+/// A stored length as a message names it: a bare number is millimetres, whatever the design's units.
+fn shown_length(e: &solidcraft_doc::Expr) -> String {
+    if solidcraft_doc::expr::is_bare_number(e) { format!("{} mm", e.trim()) } else { e.to_string() }
+}
+
+/// What an edit of a Surface Offset with a distance per face (`old`) drops by picking on another sheet
+/// (`now`): the distances were set on the faces of the one before. The first eight are named.
+fn face_distances_left_behind(old: &FeatureKind, now: &str) -> Option<String> {
+    let FeatureKind::SurfaceOffset { distance, face_distances, body: Some(was), .. } = old else { return None };
+    if face_distances.iter().all(|own| own == distance) {
+        return None;
+    }
+    let named: Vec<String> = face_distances.iter().take(8).map(shown_length).collect();
+    let more = if face_distances.len() > named.len() { ", …" } else { "" };
+    Some(format!(
+        "its faces are picked on {now} now: the distances set on the faces of {was} ({}{more}) are dropped for {}",
+        named.join(", "),
+        shown_length(distance)
+    ))
+}
+
 /// What an edit of a Surface Offset with a distance per face (`old`) drops though its face stays
 /// picked: a distance goes with the pick it was set on, so a face picked at a new point instead
 /// of its saved one takes the window's distance. A pick taken away, its face picked nowhere else,
@@ -7859,8 +7899,6 @@ fn dropped_face_distances(trial: &Session, old: &FeatureKind, given: &[cad_value
         let [x, y, z] = [p.x, p.y, p.z].map(|v| (v * 1e4).round() / 1e4 + 0.0);
         format!("({x}, {y}, {z})")
     };
-    // a stored bare number is millimetres, whatever the design's units
-    let length = |e: &solidcraft_doc::Expr| if solidcraft_doc::expr::is_bare_number(e) { format!("{} mm", e.trim()) } else { e.to_string() };
     let dropped: Vec<String> = gone
         .into_iter()
         .filter(|(_, at)| new.iter().any(|p| crate::frames::on_one_face(trial, &world, body.as_ref().map(|b| &**b), *at, *p)))
@@ -7868,8 +7906,8 @@ fn dropped_face_distances(trial: &Session, old: &FeatureKind, given: &[cad_value
             format!(
                 "the face picked at {} is picked at another point now: its own distance, {}, is dropped for {}",
                 point(at),
-                length(own),
-                length(distance)
+                shown_length(own),
+                shown_length(distance)
             )
         })
         .collect();

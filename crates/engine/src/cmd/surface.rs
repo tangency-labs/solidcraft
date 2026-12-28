@@ -11938,10 +11938,21 @@ mod tests {
         let mut older = in_file(&s);
         let names = older["param_names"].clone();
         older["param_names"] = json!([names[0]]);
-        run(&mut t, "timeline.add", json!({ "feature": older }));
+        let reply = run(&mut t, "timeline.add", json!({ "feature": older }));
+        assert!(reply["warning"].is_null(), "{reply}");
         assert_eq!(json!(t.doc.find_feature("Off").unwrap().param_names), names);
         run(&mut t, "solid.box", json!({"length": names[2], "width": 5, "height": 5, "corner": [0, 50, 0], "body_name": "Follows"}));
         assert!((volume(&t, "Follows") - 4.0 * 5.0 * 5.0).abs() < 1e-9, "{}", volume(&t, "Follows"));
+        // where something else has that name, the distance is kept under a new one, and it is said that
+        // what follows reads the other, 30 mm
+        let mut t = Session::default();
+        l(&mut t);
+        run(&mut t, "parameters.add", json!({"name": names[2], "expression": "30 mm"}));
+        let reply = run(&mut t, "timeline.add", json!({ "feature": older }));
+        assert!(reply["warning"].as_str().is_some_and(|said| said.contains(&format!("has (`{}`)", names[2].as_str().unwrap()))), "{reply}");
+        assert_eq!(in_file(&t)["face_distances"], older["face_distances"]);
+        let new = t.doc.find_feature("Off").unwrap().param_names.clone();
+        assert!(json!(new[1]) == names[1] && !new[2].is_empty() && json!(new[2]) != names[2], "{new:?}");
     }
 
     /// A list given in an edit says each pick's own distance, also where they are all as long (#34044):
@@ -11978,6 +11989,38 @@ mod tests {
         run(&mut s, "timeline.delete", json!({"features": [follows]}));
         edit(&mut s, &faces, json!(3));
         assert!((area(&s, "O") - 460.0).abs() < 1e-9 && names(&s).len() == 1, "{}: {:?}", area(&s, "O"), names(&s));
+    }
+
+    /// Two sheets in one place (#34044): the L of `offset_surface_takes_a_distance_per_face`, 10 · (40 + d1 +
+    /// d2), and `M`, extruded from the same sketch. Its offset at 2 and 4 is 460. An edit that picks the same
+    /// points on `M`, the box left at 2, picks other faces: both take 2, 440, and the edit says that 2 and 4
+    /// are dropped. With [2, 4] given for `M` it is 460, and the names of the distances on `L`'s faces go to
+    /// none of its. The same points on the sheet it is on keep both, whose names stay.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_edit_takes_the_faces_of_another_sheet_in_the_same_place_as_new_picks() {
+        for (sheet, distance, want, dropped) in [("L", json!("2"), 460.0, false), ("M", json!("2"), 440.0, true), ("M", json!([2, 4]), 460.0, false)]
+        {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            for name in ["L", "M"] {
+                run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": name}));
+            }
+            let faces = json!([[10, 0, 5], [20, 10, 5]]);
+            run(&mut s, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+            let own_names = |s: &Session| s.doc.find_feature("Off").unwrap().param_names[1..].to_vec();
+            let were = own_names(&s);
+            let params = json!({"body": sheet, "faces": faces, "distance": distance, "body_name": "O"});
+            let reply = run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+            assert!((area(&s, "O") - want).abs() < 1e-9, "{sheet} by {distance}: {}", area(&s, "O"));
+            let note = reply["note"].as_str().unwrap_or_default();
+            assert_eq!(note.contains("picked on M now: the distances set on the faces of L (2 mm, 4 mm) are dropped for 2 mm"), dropped, "{reply}");
+            let are = own_names(&s);
+            assert_eq!(are.len(), if dropped { 0 } else { 2 }, "{sheet} by {distance}: {are:?}");
+            assert!(if sheet == "L" { are == were } else { are.iter().all(|name| !were.contains(name)) }, "{sheet} by {distance}: {were:?}, {are:?}");
+        }
     }
 
     /// An edit's picks are matched to the saved ones through the placement it picks on (#34044).

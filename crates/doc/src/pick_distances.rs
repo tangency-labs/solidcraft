@@ -506,7 +506,9 @@ fn read_otherwise(design: &Document, kept: &[(usize, SavedInputs)]) -> Vec<usize
     let look = |name: &str| values.get(name).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{name}`")));
     // `1 mm + (w - 1)` is 1 mm in every unit while `w` is 1, and `max(w, 1)` is `w` while that is
     // longer: they are other lengths once `w` changes, so being as long now says nothing of them
-    let in_every_unit = |e: &str| is_literal(e) || units_given(e, &look).is_some_and(|value| !value.unitless());
+    // (a number that is always 0, `(0)` or `1 - 1`, is as long in every unit; one that reads a parameter
+    // has no value here)
+    let in_every_unit = |e: &str| is_literal(e) || units_given(e, &look).is_some_and(|value| !value.unitless() || value.v == 0.0);
     let as_long = |e: &str| match (read_now(e), read_then(e)) {
         (Some(now), Some(then)) => (now - then).abs() <= 1e-9 * then.abs().max(1.0),
         (now, then) => now == then,
@@ -579,7 +581,8 @@ pub fn settle_recorded(feature: &mut Feature, saved_with: SavedWith) -> Option<S
 /// under where the design has them free. All are dropped where a length of them is another one in this
 /// design's units ([`read_otherwise`]: `1/4` typed in inches is 6.35 mm there and 0.25 mm in a design
 /// in mm), or reads one of those names that something else has here ([`readers_of_lost`]). What to say
-/// of those dropped.
+/// of those dropped; or, where all are kept, of the names that something else has here: their sizes get
+/// new ones, and what is added after the step and reads the old one reads that other input.
 pub fn settle_recorded_in(design: &Document, params: &[Param], feature: &mut Feature, saved: SavedInputs) -> Option<String> {
     own(feature, &[])?;
     // (as an older build saves none for them)
@@ -606,8 +609,20 @@ pub fn settle_recorded_in(design: &Document, params: &[Param], feature: &mut Fea
         Some(format!("they were saved with `{units}` as the design's units, and with this design's one of its lengths is another"))
     };
     let Some(why) = why else {
+        let [(_, saved)] = &kept;
+        let now = names_of_sizes(&with, at, saved);
+        let others: Vec<String> =
+            saved.names.iter().zip(now).filter(|(was, now)| !was.is_empty() && now.is_empty()).map(|(was, _)| format!("`{was}`")).collect();
         feature.param_names = with.features.pop()?.param_names;
-        return None;
+        let more = others.len().saturating_sub(NAMED);
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        return (!others.is_empty()).then(|| {
+            format!(
+                "sizes of it were saved under names that something else in this design has ({}{more}) and get new ones: \
+                 what is added after it and reads one of those names doesn't read its size",
+                others.into_iter().take(NAMED).collect::<Vec<_>>().join(", ")
+            )
+        });
     };
     let sizes = sizes_it_had(&feature.kind);
     take(&mut feature.kind, true);
