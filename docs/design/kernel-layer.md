@@ -740,6 +740,13 @@ a definition made from other surfaces and curves of the model.
 | Ball patch | centre and radius |
 | Screw wall (a thread's flank, a coil's side) | the profile, axis, pitch, taper and stations |
 
+- **A radius law goes by the spine's parameter.** The ball at the spine's parameter t has the
+  law's value at that same t, whatever the law's shape: it is not even along the length. The law
+  and the spine cross together with their parameters as stored. The surface is the envelope of the
+  balls (`Stations::RollingBall`); one swept by their great circles is refused by name.
+- **A bound is stated as proved only where the kernel proved it for what is stated.** A round whose
+  two sizes the kernel works out a rounding apart crosses with one size, and its bound is then an
+  estimate (`ClaimBasis::Estimated`).
 - **A support may itself be a round by its definition**, three deep, as in the record.
 - **The bits cross.** A net's points are written multiplied by their weights, as the record keeps
   them, so the bound beside a definition is still about the net the reader has.

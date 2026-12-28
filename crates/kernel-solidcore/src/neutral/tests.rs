@@ -8,13 +8,13 @@ use std::mem::discriminant;
 
 use cad_geom::det::DetMath;
 use solidcore_record::brep::blend::{
-    BlendDefinition, BlendDefinitionRecord, BlendOffsetRecord, NurbsCurveRecord, NurbsSurfaceRecord, ProceduralBlendRecord, RadiusRecord,
-    SupportRecord,
+    BlendDefinition, BlendDefinitionRecord, BlendOffsetRecord, ChamferKindRecord, ChamferRecord, ChamferSizeRecord, NurbsCurveRecord,
+    NurbsSurfaceRecord, ProceduralBlendRecord, RadiusRecord, SupportRecord,
 };
 use solidcore_record::brep::{Curve, Edge, Frame, Shell, Surface, Vertex};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::neutral::definition::{AskedSize, Defined, Fullness, Section, Size, SmoothOrder, Stations, SurfaceDefinition};
+use solidcraft_kernel_api::neutral::definition::{AskedSize, ClaimBasis, Defined, Fullness, Section, Size, SmoothOrder, Stations, SurfaceDefinition};
 use solidcraft_kernel_api::{DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason, neutral as model};
 use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_kernel_services::brep::form;
@@ -996,6 +996,74 @@ fn g3_and_g4_rounds_cross_by_their_order() {
             }
         }
         falls_to_its_net(&what, &other, "not proved");
+    }
+}
+
+#[test]
+fn a_round_of_two_sizes_apart_by_rounding_claims_an_estimate() {
+    let (mut d, net) = procedural(&crate::fillet_g2(&block(), &[v(10.0, 5.0, 4.0)], 1.0).unwrap());
+    let claim = |d: &BlendDefinitionRecord| {
+        let label = Surface::Blend { definition: Box::new(BlendDefinition::Procedural(Box::new(d.clone()))) };
+        let (stated, _) = stated_and_read("two sizes", &label, &net);
+        let SurfaceDefinition::Blend(b) = &stated.definition else { panic!("a round") };
+        assert_eq!(b.size, Size::Constant(1.0));
+        stated.claim
+    };
+    d.radius = RadiusRecord::Constant { offsets: [1.0; 2] };
+    let one = claim(&d);
+    assert_eq!((one.bound, one.basis), (Some(d.bound), ClaimBasis::Proved));
+    d.radius = RadiusRecord::Constant { offsets: [1.0, 1.0 - 2.0 * f64::EPSILON] };
+    let two = claim(&d);
+    assert!(two.bound.unwrap() > d.bound, "{two:?}");
+    assert_eq!(two.basis, ClaimBasis::Estimated);
+    // As it is where the round is another's support.
+    let mut outer = d.clone();
+    outer.radius = RadiusRecord::Constant { offsets: [1.0; 2] };
+    outer.supports[0] = SupportRecord::Blend(Box::new(ProceduralBlendRecord { definition: d, net: net_record(&net) }));
+    let label = Surface::Blend { definition: Box::new(BlendDefinition::Procedural(Box::new(outer))) };
+    let mut made = super::define::Made::default();
+    let defined = super::define::defined("d", &label, &net, false, &mut made).unwrap();
+    assert_eq!(defined.claim.basis, ClaimBasis::Proved);
+    let inner = made.surfaces.iter().find_map(|s| match &s.carrier {
+        model::SurfaceCarrier::Defined(d) => Some(d.claim),
+        _ => None,
+    });
+    assert_eq!(inner.expect("the round it stands on").basis, ClaimBasis::Estimated);
+}
+
+#[test]
+fn a_chamfers_offset_takes_no_sign_from_rounding_in_a_narrow_wedge() {
+    let asked = |sizes: [f64; 2], wedge: f64| ChamferRecord { size: ChamferSizeRecord::Distances(sizes), wedge, kind: ChamferKindRecord::Offsets };
+    let read = |offsets: [f64; 2], c: ChamferRecord| super::rebuild::by_its_sizes(offsets, Some(&c));
+    // 1 and 2 at 60 degrees: offsets of √3 and 0, whichever side of 0 rounding put it.
+    let wide = asked([1.0, 2.0], PI / 3.0);
+    let s3 = 3.0_f64.sqrt();
+    let [a, b] = [1e-17, -1e-17].map(|x| read([s3, x], wide).unwrap());
+    assert!(a[1].signum() == b[1].signum() && a[1].abs().max(b[1].abs()) <= 1e-15, "{a:?} {b:?}");
+    // Two sizes of 1 in a wedge w ask for offsets of tan(w/2). Their rounding, 128 epsilon over
+    // sin w, is a thousandth of them at w = √(256 epsilon 1000) = 7.54e-6.
+    let limit = (256.0 * f64::EPSILON * 1000.0).sqrt();
+    let above = [(0.5 * 1.01 * limit).det_tan(); 2];
+    assert_eq!(read(above, asked([1.0; 2], 1.01 * limit)).unwrap(), above, "just wider");
+    let below = [(0.5 * 0.99 * limit).det_tan(); 2];
+    let why = read(below, asked([1.0; 2], 0.99 * limit)).unwrap_err();
+    assert!(why.contains("too narrow"), "{why}");
+    // At 1e-7 the rounding is several times the offsets: one on the other side is not turned over.
+    let turned = [-(0.5e-7_f64).det_tan(); 2];
+    assert!(read(turned, asked([1.0; 2], 1e-7)).unwrap_err().contains("too narrow"));
+    // And as a whole face: a chamfer said to be in such a wedge keeps its net.
+    let cut = crate::chamfer(&arch(), &[v(3.0, 7.0, 5.0)], 0.5).unwrap();
+    for (wedge, says) in [(0.99 * limit, "too narrow"), (1.01 * limit, "not proved")] {
+        let mut given = to_neutral(&cut).unwrap();
+        for s in &mut given.model.surfaces {
+            if let model::SurfaceCarrier::Defined(d) = &mut s.carrier
+                && let SurfaceDefinition::Blend(b) = &mut d.definition
+            {
+                b.size = Size::Offsets([0.5 * (0.5 * wedge).det_tan(); 2]);
+                b.asked.as_mut().unwrap().wedge = wedge;
+            }
+        }
+        falls_to_its_net(says, &given, says);
     }
 }
 

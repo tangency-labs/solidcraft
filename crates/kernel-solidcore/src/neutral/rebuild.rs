@@ -46,6 +46,8 @@ use crate::placement::{Rigid, take_in_rounding};
 const LEAST_WEIGHT: f64 = 1e-12;
 /// The bound a net is proved within where the giver states none, mm: the design's own tolerance.
 const UNSTATED: f64 = 1e-6;
+/// How much of a chamfer's larger offset the rounding of its offsets may be.
+const SMALL: f64 = 1e-3;
 /// Most points a foot on an analytic support is carried over by.
 const MAX_FOOT: usize = 4096;
 /// How many times such a foot is brought nearer the points it goes through.
@@ -410,7 +412,7 @@ impl<'m> Recipes<'m> {
         let chamfer = chamfer(b, mm)?;
         let radius = match &b.size {
             Size::Constant(r) => RadiusRecord::Constant { offsets: [r * mm; 2] },
-            Size::Offsets(d) => RadiusRecord::Constant { offsets: by_its_sizes(d.map(|d| d * mm), chamfer.as_ref()) },
+            Size::Offsets(d) => RadiusRecord::Constant { offsets: by_its_sizes(d.map(|d| d * mm), chamfer.as_ref())? },
             Size::Setbacks(_) => RadiusRecord::EqualSetback,
             Size::Law(law) => {
                 if law.stations != Stations::RollingBall {
@@ -557,23 +559,29 @@ fn chamfer(b: &Blend, mm: f64) -> Stated<Option<ChamferRecord>> {
 /// the sizes comes out with: it refuses an offset on the other side of the support from that,
 /// however near. Sizes of 1 and 2 at 60 degrees ask for an offset of 0, which that sum makes
 /// 2.6e-16 below or above. An offset off by more than that rounding is left for the kernel's own
-/// check to refuse.
-fn by_its_sizes(offsets: [f64; 2], chamfer: Option<&ChamferRecord>) -> [f64; 2] {
-    let Some(c) = chamfer else { return offsets };
+/// check to refuse. In a wedge so narrow that the rounding is not small beside the offsets
+/// themselves, no sign can be told, and the chamfer is refused.
+pub(super) fn by_its_sizes(offsets: [f64; 2], chamfer: Option<&ChamferRecord>) -> Stated<[f64; 2]> {
+    let Some(c) = chamfer else { return Ok(offsets) };
     let [p, q] = match c.size {
         ChamferSizeRecord::Distances(d) => d,
         ChamferSizeRecord::DistanceAngle { distance, angle } => [distance, distance * angle.det_sin() / (c.wedge + angle).det_sin()],
         ChamferSizeRecord::Chord(chord) => [chord / (2.0 * (0.5 * c.wedge).det_sin()); 2],
     };
     let (sin, cos) = c.wedge.det_sin_cos();
-    let rounding = 64.0 * f64::EPSILON * (p + q) / sin;
+    let sums = [(q - p * cos) / sin, (p - q * cos) / sin];
+    let rounding = 64.0 * f64::EPSILON * ((p + q) / sin).abs();
+    let largest = sums[0].abs().max(sums[1].abs());
+    if rounding.is_nan() || largest.is_nan() || rounding > SMALL * largest {
+        return Err(format!("its faces meet at {} rad, too narrow for the sides its offsets are on to be told", c.wedge));
+    }
     let mut out = offsets;
-    for (offset, sum) in out.iter_mut().zip([(q - p * cos) / sin, (p - q * cos) / sin]) {
+    for (offset, sum) in out.iter_mut().zip(sums) {
         if offset.signum() != sum.signum() && (*offset - sum).abs() <= rounding {
             *offset = sum;
         }
     }
-    out
+    Ok(out)
 }
 
 fn turned(f: &Frame, radius: f64, half_angle: f64) -> RevolutionRecord {

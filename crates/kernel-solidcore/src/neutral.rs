@@ -14,7 +14,8 @@
 //! surface and the distance; the centre and the radius; the profile and its screw. The net is the
 //! record's to the bit, its points multiplied by their weights, and so are its pcurves.
 //! [`write::definition`] is the place that knows such a face, [`define`] states it and
-//! [`rebuild`] reads it. A definition read is the kernel's only once the kernel has proved the
+//! [`rebuild`] reads it. A varying round's ball at the spine's parameter t has the radius its law
+//! has at that same t, and the round is the envelope of those balls. A definition read is the kernel's only once the kernel has proved the
 //! net is it. One that says too little for solidcore, contradicts itself or is not its net leaves
 //! the face on that net, and is named with the reason.
 //!
@@ -26,14 +27,15 @@
 //!   does not read its own record of one back;
 //! - the line a thread's flank was offset from: the wall crosses, with its profile as fitted;
 //! - as read, a varying round swept by its balls' great circles and not their envelope, a chamfer
-//!   without the sizes it was asked by, and a plane, cylinder, cone, sphere or torus held on a
-//!   net: the record has none of them;
+//!   without the sizes it was asked by or in a wedge too narrow to tell its offsets' sides, and a
+//!   plane, cylinder, cone, sphere or torus held on a net: the record has none of them;
 //! - a torus whose tube reaches its axis is its net; a traced intersection curve is the curve it
 //!   is held on, within its tolerance; an extrusion read from a model is its exact spline.
 //!
 //! An edge the record holds on a NURBS form of its circle, ellipse or line crosses as that curve,
 //! its interval stated on it; the form, with the interval and pcurves over it, does not, and each
 //! such edge is named ([`FormParameters`](solidcraft_kernel_api::NotKeptReason::FormParameters)).
+//! Its pcurves are then stated over the curve's own parameter or not at all.
 //! An edge read on a net the model says is a circle, an ellipse or a line is on that curve where
 //! the net is it, and is named the same way. The same is so of every round face, revolution included: its NURBS form, its (u, v) box and its pcurves are made
 //! again by the reader. That is always so of these kinds, so the faces are not listed one by one.

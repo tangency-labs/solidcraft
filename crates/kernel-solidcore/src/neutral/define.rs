@@ -34,7 +34,8 @@ pub(super) const EQUAL_AREA: f64 = 2.0;
 
 /// How far apart, of their size, two sizes of a round are one but for rounding.
 const SIZE_ROUNDING: f64 = 8.0 * f64::EPSILON;
-/// How many times the difference of two such sizes the round may move by.
+/// How many times the difference of two such sizes the round is taken to move by. An estimate: the
+/// section moves by the difference over the sine of the wedge, and no wedge is measured here.
 const SIZE_REACH: f64 = 1e4;
 /// How far a wall's profile may end outside its curve, of the curve's range, and end at its end.
 const SAME_END: f64 = 1e-9;
@@ -65,12 +66,16 @@ impl Made {
 /// its net.
 pub(super) fn defined(id: &str, surface: &Surface, net: &Surface, unproved: bool, made: &mut Made) -> Stated<Defined> {
     let (net, weighted) = face_net(net)?;
-    let basis = if unproved { ClaimBasis::Estimated } else { ClaimBasis::Proved };
+    let mut basis = if unproved { ClaimBasis::Estimated } else { ClaimBasis::Proved };
     // The definition, its map, the bound and what the bound is to.
     let (definition, map, bound, against) = match surface {
         Surface::Blend { definition } => match definition.as_ref() {
             BlendDefinition::Procedural(d) => {
-                (SurfaceDefinition::Blend(Box::new(blend(id, d, made)?)), Some(uv_map(&d.map)), stated_bound(d), Against::Definition)
+                let (bound, as_built) = stated_bound(d);
+                if !as_built {
+                    basis = ClaimBasis::Estimated;
+                }
+                (SurfaceDefinition::Blend(Box::new(blend(id, d, made)?)), Some(uv_map(&d.map)), bound, Against::Definition)
             }
             // Its net is its definition, and nothing is said of its parameters but along the spine.
             BlendDefinition::ExactRound(d) => (SurfaceDefinition::Blend(Box::new(exact(id, d, made)?)), None, 0.0, Against::Definition),
@@ -174,6 +179,8 @@ fn uv_map(m: &ParameterMapRecord) -> UvMap {
 fn nested(id: String, b: &ProceduralBlendRecord, made: &mut Made) -> Stated<String> {
     let blend = blend(&id, &b.definition, made)?;
     let (net, weighted) = net_surface(&b.net);
+    let (bound, as_built) = stated_bound(&b.definition);
+    let basis = if as_built { ClaimBasis::Proved } else { ClaimBasis::Estimated };
     let defined = Defined {
         net,
         weighted,
@@ -181,7 +188,7 @@ fn nested(id: String, b: &ProceduralBlendRecord, made: &mut Made) -> Stated<Stri
         source: None,
         placement: None,
         map: Some(uv_map(&b.definition.map)),
-        claim: Claim { bound: Some(stated_bound(&b.definition)), basis: ClaimBasis::Proved, against: Against::Definition, aim: None },
+        claim: Claim { bound: Some(bound), basis, against: Against::Definition, aim: None },
     };
     Ok(made.surface(id, model::SurfaceCarrier::Defined(Box::new(defined))))
 }
@@ -278,13 +285,13 @@ fn one_size(a: f64, b: f64) -> bool {
     (a - b).abs() <= SIZE_ROUNDING * a.abs().max(b.abs())
 }
 
-/// The bound of a round to the definition stated: its own, and the most that stating its two
-/// sizes as one moves it. A section moves by the difference over the sine of half the wedge, and
-/// a net is no round of a wedge finer than [`SIZE_REACH`] takes in.
-fn stated_bound(d: &BlendDefinitionRecord) -> f64 {
+/// How far a round's net is from the definition stated, and whether that is the record's own bound.
+/// Where the round's two sizes are stated as one it is not: what that moves the round by is added
+/// as an estimate, and the claim is an estimate with it.
+fn stated_bound(d: &BlendDefinitionRecord) -> (f64, bool) {
     match &d.radius {
-        RadiusRecord::Constant { offsets: [a, b] } if d.order != 0 => d.bound + SIZE_REACH * (a - b).abs(),
-        _ => d.bound,
+        RadiusRecord::Constant { offsets: [a, b] } if d.order != 0 && a != b => (d.bound + SIZE_REACH * (a - b).abs(), false),
+        _ => (d.bound, true),
     }
 }
 
@@ -319,7 +326,9 @@ fn blend(id: &str, d: &BlendDefinitionRecord, made: &mut Made) -> Stated<Blend> 
         RadiusRecord::Constant { offsets: [a, b] } => return Err(format!("its ball stands {a} off one support and {b} off the other")),
         RadiusRecord::Law(law) => Size::Law(RadiusLaw {
             // The kernel's varying round is the envelope of its balls (solidcore's
-            // docs/generic-blend.md, 2.2), never their great circles.
+            // docs/generic-blend.md, 2.2), never their great circles. The ball at the spine's
+            // parameter t has the law's value at that same t, whatever the law's shape and not by
+            // length, so the law and the leader both go with their parameters as stored.
             stations: Stations::RollingBall,
             degree: law.degree,
             knots: law.knots.clone(),
