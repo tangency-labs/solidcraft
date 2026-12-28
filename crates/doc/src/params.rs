@@ -567,7 +567,7 @@ impl Document {
 
     /// Every name a parameter, a text parameter or a feature input has (the names `name_taken` refuses), to gather once:
     /// asking `name_taken` for each candidate searched the whole design once per candidate, quadratic in the named inputs.
-    fn taken_names(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn taken_names(&self) -> impl Iterator<Item = &str> {
         let inputs = self.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str));
         self.params
             .iter()
@@ -612,7 +612,7 @@ impl Document {
     }
 
     /// The names of the sketches' named driven dimensions (read-only parameters).
-    fn driven_names(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn driven_names(&self) -> impl Iterator<Item = &str> {
         self.features
             .iter()
             .filter_map(|f| match &f.kind {
@@ -815,7 +815,7 @@ impl Document {
 
     /// How a length expression reads, with the design's parameters as they are now: the one rule
     /// of [`Document::length_inputs`] and [`Document::length_input`].
-    fn length_reader(&self) -> impl Fn(&str) -> Option<f64> {
+    pub(crate) fn length_reader(&self) -> impl Fn(&str) -> Option<f64> {
         let (vals, _) = self.param_values();
         let scale = expr::unit_info(self.units.trim()).filter(|(k, _)| *k == Kind::Length).map(|(_, s)| s).unwrap_or(1.0);
         move |e: &str| {

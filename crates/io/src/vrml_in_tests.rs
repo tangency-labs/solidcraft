@@ -204,3 +204,18 @@ fn a_route_or_a_prototype_leaves_the_shape_after_it() {
         assert_eq!(both.triangles.len(), 24, "{before}");
     }
 }
+
+#[test]
+fn utf8_bom_is_ignored_in_vrml_header_and_root_nodes() {
+    let v1 = b"\xEF\xBB\xBF#VRML V1.0 ascii\nSeparator { Cube {} }\n";
+    let err = read_vrml(v1, "old.wrl").unwrap_err().to_string();
+    assert!(err.contains("VRML 1.0 models are not supported"), "{err}");
+
+    let plain = b"Shape { geometry Box { size 2 2 2 } }\n";
+    let mut with_bom = b"\xEF\xBB\xBF".to_vec();
+    with_bom.extend_from_slice(plain);
+    let a = read_vrml(plain, "box.wrl").unwrap();
+    let b = read_vrml(&with_bom, "box.wrl").unwrap();
+    assert_eq!(a.positions, b.positions);
+    assert_eq!(a.triangles, b.triangles);
+}

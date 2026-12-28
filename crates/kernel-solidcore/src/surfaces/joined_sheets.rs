@@ -913,7 +913,7 @@ mod tests {
                 sheets.rotate_left(3);
             }
             let sheets: Vec<&Body> = sheets.iter().collect();
-            let empty = crate::surfaces::stitch_as_surface(&sheets, 0.0, true).unwrap();
+            let empty = crate::surfaces::stitch_as_surface(&sheets, 0.0, true, false).unwrap();
             for (body, solids) in [(empty, 0), (stitch(&sheets, 0.0).unwrap(), 1)] {
                 let what = format!("box first {box_first}, {solids} solids");
                 let is = |b: &Body, want: (usize, usize, usize), op: &str| {
