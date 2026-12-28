@@ -716,6 +716,20 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   regions kept, a pocket of the cavity was lost, and the offset is refused. The margin is ten
   times the largest tolerance at stake (the offsets' approximation tolerance, and the body's and
   the offset's tolerances). A lost pocket that no point reaches still passes.
+  Any inward shell can lose its hollow so, not only one with such a rebuild: a wall that the merge
+  does not close is dropped, and another closed region hides the loss. A row of bosses whose
+  hollows the wall parts leaves the top's inset open, and the inset of a pocket cut up from below
+  passes the top's and closes a ring with it (solidcraft#40635). So every inward shell is also
+  asked beside each of its walls (`cavity::hollow_lost_beside_a_wall`), by points on which no wall
+  has a hold however far it runs on past its edges: each lies the wall and a margin or more behind
+  every wall's whole plane, cylinder, cone, sphere or torus, or in front of it. That leaves out
+  the mitres, the wall beside a leaning opening and the middle between two parted bosses, all
+  farther than the wall from the trimmed faces and still rightly solid, so these points need no
+  second look near a sharp corner. A body with a wall on any other surface is not asked this. Two
+  losses still pass: one around which every wall has some hollow left elsewhere (each wall's points
+  are asked only until one lies in the hollow), and one so narrow beside the wall that some wall
+  run on holds every point in it
+  (`a_shell_never_comes_out_without_its_main_hollow`, `solidcore-ops/src/offset/tests.rs`).
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
@@ -762,8 +776,10 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   Where a sharp inward shell of a solid is then refused because a merged vertex reaches another
   one (`BooleanFailure::MergedVertexReaches`), it is offset once more with every gap past the
   edges' own tolerance closed (`LoopGaps::PastTolerance`, `run_shell_offset`); where that makes no
-  solid, the first refusal stands. Test: the engine's
-  `a_shell_beside_a_slight_turn_builds_at_every_wall`.
+  solid, the first refusal stands. The app makes the shell every other way first, with those gaps
+  left open (`session::settling_narrow_gaps`, `GapClosing`). Tests: the engine's
+  `a_shell_beside_a_slight_turn_builds_at_every_wall` and
+  `a_thin_shell_of_an_off_centre_reducer_builds`.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices
 with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`).
@@ -1279,6 +1295,24 @@ than the one asked for. From the wall at which N1's and N2's insets no longer me
 (5/8 in the example) the near side's inset is refused: its faces part along E, which is the
 arrangement's job (§5.1).
 
+**An opening the wall covers** (`offset_executive/covered_opening.rs`). An open face O on a
+plane P runs between a concave edge, with a face that stands on it, and a convex edge, with a
+face that falls away from it: a pocket's floor that is only a rim round a recess with shallow
+sides. The inset by `t` moves the wall's edge out of O by `t / sin α` and the recess' edge into
+O by `t / sin β`, with α and β the angles of the two faces to P. Once the second passes the
+first, O's loops cross in its inset, which was refused, or lost a lump of the hollow without a
+refusal. The event is decided in closed form before anything is offset, for segments between
+planes and for whole circles of cones and cylinders square to P (`outlines_pass`). The cavity is
+then the union of two insets without it: the body's with O closed, in which no wall is thinner
+than asked and which so lies in the cavity whatever is open, and that of the body's side of P
+(the cut of `past_opening.rs`), open on P, which adds what the opening does. For a recess that
+falls 4 over 238 beside a rim of 0.5 that is from a wall of 0.0085 on; a wall that covers the
+whole rim leaves the cavity closed, as in a rib the wall fills
+(`a_rim_narrower_than_the_wall_beside_a_shallow_recess_is_shelled`,
+`solidcore-ops/tests/shell_narrow_faces.rs`). The construction declines, and the ordinary offset
+runs, where a face beyond P that does not stand on O comes nearer to P than the wall: the second
+inset does not know it and could leave less than the wall below it.
+
 **A strip beside an opening that its inset runs backwards** (`eliminated_strip::beside_opening`).
 A plane strip P has a reflex edge with an open face N2, which stays, and a convex edge with a face
 N1, which is inset. From some wall on, P' meets N2's plane past N1', and the cavity built from it
@@ -1404,6 +1438,17 @@ footprint touching the face's outer edge pinched the face, and the offset refuse
 With faces left open, only a feature clear of the opening comes off (`clear_of`): none of its faces
 is open and it stands on no open face, so it is still filled by the wall of its own sides and the
 face it stands on is kept. A feature on an open face leaves the refusal as it was.
+
+**An edge through a point where its two offset faces touch** (`ContactReadings::keeping_edges_whole`,
+solidcraft#37302). Two sides of a loft can turn from meeting convexly to meeting concavely along
+their seam. Their offsets touch there, and two curves they share cross. The seam's offset comes out
+of the intersection in halves, which `join_through_tangent_points` joins where each has one way on.
+Where one half was traced twice, the other had two ways on and was joined to neither, and the edge
+ran on along the wrong curve: a wall up to 2 mm out of place, with no message. In this reading a
+piece that lies wholly on its rival is taken out first. And where a neighbour's offset cuts a rim
+more than once near a corner, the rim ends where the mated edge at that corner ends, not at the cut
+nearest the old vertex. SolidCraft's shell is made this way first (`settling_node_ends`). Where that
+made a difference and the shell is refused, it is made without, as before, so no shell is lost.
 
 **The rules for a touching wall** (`Kernel::with_touching_wall_rules`, solidcore#3776). Three of
 the rules of §5.2 are for a curved wall that touches its neighbours at a corner of four faces: an

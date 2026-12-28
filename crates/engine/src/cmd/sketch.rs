@@ -1010,6 +1010,36 @@ fn full_round_radius(sk: &Sketch, curve: &str) -> Option<f64> {
     Some(sk.radius(first)?.max(sk.radius(second)?))
 }
 
+/// Why a value edit that turns the solved sketch `before` over is refused, when a rounded corner
+/// has no room for the radius `asked` gives it (#41698): the corner and the radius it must stay
+/// below. `None` when the edit changes anything but radii or moves what the sketch projects, since
+/// the lines then move too.
+pub(crate) fn round_too_large(doc: &solidcraft_doc::Document, before: &Sketch, asked: &Sketch) -> Option<String> {
+    let was = before.driving_values();
+    let only_radii = asked
+        .constraints
+        .iter()
+        .filter(|c| !c.driven)
+        .all(|c| matches!(c.kind, ConstraintKind::Radius { .. } | ConstraintKind::Diameter { .. }) || was.get(&c.id).copied() == c.kind.value());
+    // Each projected point, and each projected curve with the numbers it has besides its points.
+    let projected = |sk: &Sketch| -> (Vec<_>, Vec<_>) {
+        let points = sk.points.iter().filter(|p| p.link.is_some()).map(|p| (p.id.clone(), p.pos.x, p.pos.y));
+        let curves = sk.curves.iter().filter(|c| c.link.is_some()).map(|c| (c.id.clone(), c.kind.clone()));
+        (points.collect(), curves.collect())
+    };
+    if !only_radii || projected(before) != projected(asked) {
+        return None;
+    }
+    let round = before.round_without_room(asked)?;
+    let shown = |v: f64| super::sketch_modify::length_shown(doc, v, || format!("{} mm", super::sketch_modify::plain_millimetres(v)));
+    Some(format!(
+        "the radius {} is too large for the rounded corner {}: with the lines beside it as they are, it must be smaller than {}",
+        shown(round.radius),
+        round.arc,
+        shown(round.largest)
+    ))
+}
+
 /// A solve moving some point further than this many times the sketch's size (and its largest
 /// dimension value) has thrown the geometry to a far solution.
 const FLUNG: f64 = 1000.0;
@@ -7275,8 +7305,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // What remained of these projections is normal geometry now, and why.
     let broken_links = broken.into_iter().map(|(link, why)| BrokenLink { link, why }).collect();
-    let released_patterns =
-        if patterns.is_empty() { Vec::new() } else { sketch_store::read_for_command(s, p, cmd)?.patterns_released_since(&patterns) };
+    let released_patterns = super::sketch_modify::released_patterns(s, p, cmd, &patterns)?;
     reply(cmd, DeleteResult { deleted: n, sketch: info, broken_links, released_patterns, param_warnings: Vec::new() })
 }
 
