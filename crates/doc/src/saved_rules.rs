@@ -15,7 +15,7 @@ use crate::{Feature, FeatureKind};
 /// missing here is built as before the rule, also when new.
 type Row = (Rule, fn(&FeatureKind) -> bool);
 
-const TABLE: &[Row] = &[(Rule::ExtendAlongLines, measures_along_faces)];
+const TABLE: &[Row] = &[(Rule::ExtendAlongLines, measures_along_faces), (Rule::ExtendFollowsEdges, measures_along_faces)];
 
 /// The features that extend a sheet or inset one, or may: whether one does is up to its own fields and
 /// the shape. Not a sketch: each of its offset curves on a face says it for itself
@@ -53,6 +53,18 @@ pub(crate) fn built_by(f: &Feature) -> Rules {
     Rule::ALL.into_iter().filter(|rule| names_it(f, *rule)).collect()
 }
 
+/// The features of `d`, a design last saved by 0.76.0 or a build since, from before features named their
+/// rules, name the one 0.76.0 had already: it followed the edges picked ([`Rule::ExtendFollowsEdges`]),
+/// where releases before it took the edge nearest each point by then, and it saves the same picks. Which
+/// of the two a feature is built by, only the design's format tells.
+pub(crate) fn mark_followed_edges(d: &mut crate::Document) {
+    for f in d.features.iter_mut().filter(|f| measures_along_faces(&f.kind)) {
+        if !names_it(f, Rule::ExtendFollowsEdges) {
+            f.rules.push(Rule::ExtendFollowsEdges.name().to_owned());
+        }
+    }
+}
+
 fn new_in(table: &[Row], kind: &FeatureKind) -> Vec<String> {
     table.iter().filter(|(_, reaches)| reaches(kind)).map(|(rule, _)| rule.name().to_owned()).collect()
 }
@@ -86,7 +98,7 @@ pub(crate) mod built {
 
     /// Features whose name starts with this are noted: other tests run beside.
     pub const NOTED: &str = "Noted by its rules";
-    static NOTES: Mutex<Vec<(What, String, [bool; 2])>> = Mutex::new(Vec::new());
+    static NOTES: Mutex<Vec<(What, String, [bool; Rule::ALL.len()])>> = Mutex::new(Vec::new());
 
     /// What of a feature is built. (Not every feature is made from its tools: a box that is a body of
     /// its own is not, while a copy of it is.)
@@ -107,7 +119,7 @@ pub(crate) mod built {
 
     /// The features of which `what` was built since the last call, each with which rules it was built
     /// by, in no order. What else was noted is dropped.
-    pub fn taken(what: What) -> std::collections::BTreeSet<(String, [bool; 2])> {
+    pub fn taken(what: What) -> std::collections::BTreeSet<(String, [bool; Rule::ALL.len()])> {
         NOTES.lock().unwrap().drain(..).filter(|(of, ..)| *of == what).map(|(_, name, by)| (name, by)).collect()
     }
 }
@@ -201,7 +213,7 @@ mod tests {
             let f = &mut doc.features[i];
             f.rules = after_edit_in(ROWS, f, kind);
             f.kind = kind.clone();
-            Rule::ALL.map(|rule| built_by(f).has(rule))
+            [Rule::FlatToolReach, Rule::ExtendAlongLines].map(|rule| built_by(f).has(rule))
         };
         assert_eq!(edit(0, &ball_kind), [false, true]);
         assert_eq!(edit(0, &box_kind), [false, true], "the box is as it was");
@@ -233,8 +245,8 @@ mod tests {
         for (f, name) in doc.features.iter_mut().zip(["older", "flat", "lines"]) {
             f.name = format!("{} {name}", built::NOTED);
         }
-        let rules_of = |names: &[&str]| -> std::collections::BTreeSet<(String, [bool; 2])> {
-            let by = |name: &str| if name == "older" { [false, false] } else { [name == "flat", name == "lines"] };
+        let rules_of = |names: &[&str]| -> std::collections::BTreeSet<(String, [bool; Rule::ALL.len()])> {
+            let by = |name: &str| if name == "older" { [false; 3] } else { [name == "flat", name == "lines", false] };
             names.iter().map(|name| (format!("{} {name}", built::NOTED), by(name))).collect()
         };
         let mut model = Model::new();

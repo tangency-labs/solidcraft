@@ -11,8 +11,9 @@
 //!
 //! With the join's knot `p - 2` times (once below degree 4) the spline is C2 there (at degree 2
 //! C1) for any points, so the surface stays as smooth across the join wherever its rows go. The
-//! knots taken out are those the surface does not need: the points move by their rounding. A
-//! knot it needs (a crease, or a surface only C1 there) stays.
+//! knots taken out are those the surface does not need: the points move by their rounding
+//! ([`ROUNDINGS`]). A knot it needs (a crease, or a surface only C1 there) stays, also where it says
+//! less than the modelling tolerance: an extension keeps its source.
 //!
 //! No recursion.
 
@@ -22,32 +23,45 @@ use crate::nurbs::srf_basic::Direction;
 use crate::nurbs::srf_tool::p2::remove_knot_conditional_with_status;
 use crate::surface::surface::{Surface, SurfaceKind};
 
+/// How far a knot taken out may move a point of the net, in units of rounding (`f64::EPSILON`) of the
+/// net's point farthest from the origin. What the removal of a join's knots finds on a cubic row grows
+/// with how many times longer the span before the join is than the extension: worked out apart in
+/// doubles, one to two units each time, 1500 for a span a thousand times as long. Past what this takes
+/// in the knot stays, and with it the surface as it was.
+const ROUNDINGS: f64 = 4096.0;
+
 /// `s` with every interior knot it has more than `max(1, p - 2)` times (`p` the degree in its
 /// direction) taken out down to that, one at a time as long as each moves the surface by no more
-/// than `within`: the same parameters, the same box. `None` where nothing is taken out, and for
+/// than its rounding ([`ROUNDINGS`]): the same parameters, the same box. `None` where nothing is taken out, and for
 /// any kind but a B-spline (every other keeps its definition).
 ///
 /// # Errors
 ///
 /// Those of the knot removal.
-pub(crate) fn with_plain_joins(s: &Surface, within: f64) -> Result<Option<Surface>> {
+pub(crate) fn with_plain_joins(s: &Surface) -> Result<Option<Surface>> {
     let SurfaceKind::BSpline(spline) = s.kind() else {
         return Ok(None);
     };
     let Some(net) = spline.gw_nurb() else {
         return Ok(None);
     };
+    let within = ROUNDINGS * f64::EPSILON * net.min_max_weight_pos_vectors().pmax;
     let mut plain = None;
     for (dir, degree, knots) in [
         (Direction::U, net.p(), net.u_knots()),
         (Direction::V, net.q(), net.v_knots()),
     ] {
         for (knot, spare) in spare_knots(knots, degree) {
-            // (a search for a basis maximum that fails takes 1 for it, more than it can be: the
-            // removal is held to a stricter bound, not to none)
-            let from = plain.as_ref().unwrap_or(net);
-            let (out, _) = remove_knot_conditional_with_status(from, knot, spare, within, dir)?;
-            if out.removed > 0 {
+            // One removal a call: it works on each row of the net in turn, and one refused at a later
+            // row leaves the rows before it moved. What it gives back then is dropped.
+            for _ in 0..spare {
+                // (a search for a basis maximum that fails takes 1 for it, more than it can be: the
+                // removal is held to a stricter bound, not to none)
+                let from = plain.as_ref().unwrap_or(net);
+                let (out, _) = remove_knot_conditional_with_status(from, knot, 1, within, dir)?;
+                if out.removed == 0 {
+                    break;
+                }
                 plain = Some(out.surface);
             }
         }
@@ -178,7 +192,7 @@ mod tests {
         };
         let one = past(&surface(patch()), BoxSide::VMax);
         assert_eq!(times(&knots(&one)[1], 1.0), 3);
-        let plain = with_plain_joins(&one, 1e-8)
+        let plain = with_plain_joins(&one)
             .expect("a removal")
             .expect("a plain join");
         assert_eq!(times(&knots(&plain)[1], 1.0), 1);
@@ -197,15 +211,13 @@ mod tests {
         let net = insert_knots(&patch(), &[0.5, 0.5, 0.5], Direction::U).expect("knots");
         let net = insert_knots(&net, &[0.25], Direction::V).expect("a knot");
         let whole = surface(net.clone());
-        let plain = with_plain_joins(&whole, 1e-8)
+        let plain = with_plain_joins(&whole)
             .expect("a removal")
             .expect("fewer knots");
         let [u, v] = knots(&plain);
         assert_eq!((times(&u, 0.5), times(&v, 0.25)), (1, 1));
         assert!(apart(&whole, &plain) < 1e-11);
-        assert!(with_plain_joins(&plain, 1e-8)
-            .expect("nothing to do")
-            .is_none());
+        assert!(with_plain_joins(&plain).expect("nothing to do").is_none());
 
         // rows 0 to 6: the one on the crease is row 3
         let mut points = net.cpts();
@@ -214,8 +226,49 @@ mod tests {
         }
         let (u, v) = (net.u_knots().to_vec(), net.v_knots().to_vec());
         let creased = surface(Net::new(points, 3, 3, u, v).expect("a creased patch"));
-        assert!(with_plain_joins(&creased, 1e-8)
-            .expect("a refusal")
-            .is_none());
+        assert!(with_plain_joins(&creased).expect("a refusal").is_none());
+    }
+
+    /// A crease a billionth high, far below the modelling tolerance and far above the rounding of a net
+    /// 30 across, is part of the surface: none of its knots is taken out.
+    #[test]
+    fn a_crease_below_the_tolerance_keeps_its_knots() {
+        let net = insert_knots(&patch(), &[0.5, 0.5, 0.5], Direction::U).expect("knots");
+        let mut points = net.cpts();
+        for c in &mut points[3] {
+            c.z += 1e-9;
+        }
+        let (u, v) = (net.u_knots().to_vec(), net.v_knots().to_vec());
+        let creased = surface(Net::new(points, 3, 3, u, v).expect("a creased patch"));
+        assert!(with_plain_joins(&creased).expect("a refusal").is_none());
+    }
+
+    /// Degree 3 by 1, `x = i / 2`, `y = j`, and a height only at `j = 1` from the sixth row on, over
+    /// the knot 0.5 three times: the two rows of points along v allow different numbers of removals.
+    /// The first is flat and loses the spare knots; the second does not, and the surface stays where
+    /// it was: at (0.75, 0.5) `N3 .. N6` of the Bezier span are 1/8, 3/8, 3/8, 1/8, so
+    /// `x = (3 + 12 + 15 + 6) / 16`, that is 2.25, and the height is half of 3/8 + 1/8.
+    #[test]
+    fn a_removal_one_row_refuses_moves_no_other_row() {
+        let net = (0..7)
+            .map(|i| {
+                (0..2)
+                    .map(|j| {
+                        let z = if i >= 5 { j as f64 } else { 0.0 };
+                        CPoint::new(0.5 * i as f64, j as f64, z, NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let whole = surface(Net::new(net, 3, 1, u, vec![0.0, 0.0, 1.0, 1.0]).expect("a net"));
+        let plain = with_plain_joins(&whole).expect("a removal");
+        let s = plain.as_ref().unwrap_or(&whole);
+        let p = s
+            .evaluate_point(&kernel(), Point2::new(0.75, 0.5))
+            .expect("a point");
+        let off = (p - crate::math::Point3::new(2.25, 0.5, 0.25)).length();
+        assert!(off < 1e-11, "{p:?}");
+        assert!(apart(&whole, s) < 1e-11, "{}", apart(&whole, s));
     }
 }

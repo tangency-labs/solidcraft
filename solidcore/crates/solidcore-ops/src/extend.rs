@@ -62,6 +62,7 @@
 //! free past the corner, or into it, where it may not.
 
 use solidcore::curve::curve::Curve;
+use solidcore::error::native_failure;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::edge_closest_point;
@@ -780,7 +781,11 @@ fn all_along(
 /// parameters, the distance met at the edge's middle ([`trim_grown_at_middle`]), as [`all_along`]
 /// has it for a whole side. Said ([`ExtendNote::MiddleOnly`], with why the offset was refused) but
 /// where that step is the distance all along the edge too. Refused as the offset is where neither is
-/// built: that reason says which shorter distance to ask.
+/// built, the step's solve not settling included: the offset's reason says which shorter distance to
+/// ask, which a caller searching for one goes by.
+///
+/// # Errors
+/// A stop or a port defect of either ([`native_failure`]): neither is a refusal of this edge.
 fn trimmed_side(
     k: &mut Kernel,
     b: &Brep,
@@ -796,11 +801,11 @@ fn trimmed_side(
         Err(why @ (Error::Argument | Error::NoEffect)) => return Ok(Err(why)),
         Err(why) => why,
     };
-    match trim_grown_at_middle(k, b, f, picked, how, distance, beside) {
-        Ok(Ok((r, true))) => Ok(Ok(plain(r))),
-        Ok(Ok((r, false))) => Ok(Ok((r, Some(middle_only(why))))),
-        Err(e) if e.is_cancelled() => Err(e),
-        Ok(Err(_)) | Err(_) => Ok(Err(why)),
+    let made = trim_grown_at_middle(k, b, f, picked, how, distance, beside);
+    match native_failure(made)? {
+        Some(Ok((r, true))) => Ok(Ok(plain(r))),
+        Some(Ok((r, false))) => Ok(Ok((r, Some(middle_only(why))))),
+        Some(Err(_)) | None => Ok(Err(why)),
     }
 }
 

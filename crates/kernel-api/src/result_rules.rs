@@ -18,11 +18,14 @@ pub enum Rule {
     /// that starts a rounding off a knot line reads the face it runs into: extensions, insets and
     /// offset curves (#37166).
     ExtendAlongLines,
+    /// Of several edges extended, each after the first is the one its point picked on the sheet as it
+    /// was, wherever those before it moved it (#37052, in 0.76.0).
+    ExtendFollowsEdges,
 }
 
 impl Rule {
     /// Every rule.
-    pub const ALL: [Rule; 2] = [Rule::FlatToolReach, Rule::ExtendAlongLines];
+    pub const ALL: [Rule; 3] = [Rule::FlatToolReach, Rule::ExtendAlongLines, Rule::ExtendFollowsEdges];
 
     /// The name a design saves.
     #[must_use]
@@ -30,6 +33,7 @@ impl Rule {
         match self {
             Rule::FlatToolReach => "flat_tool_reach",
             Rule::ExtendAlongLines => "extend_along_lines",
+            Rule::ExtendFollowsEdges => "extend_follows_edges",
         }
     }
 
@@ -37,6 +41,7 @@ impl Rule {
         match self {
             Rule::FlatToolReach => 1,
             Rule::ExtendAlongLines => 1 << 1,
+            Rule::ExtendFollowsEdges => 1 << 2,
         }
     }
 }
@@ -123,7 +128,7 @@ mod tests {
             {
                 let _other = hold([Rule::ExtendAlongLines].into_iter().collect());
                 assert!(!has(Rule::FlatToolReach) && has(Rule::ExtendAlongLines));
-                assert_eq!(current().with(Rule::FlatToolReach), Rule::ALL.into_iter().collect());
+                assert_eq!(current().with(Rule::FlatToolReach).with(Rule::ExtendFollowsEdges), Rule::ALL.into_iter().collect());
             }
             assert!(has(Rule::FlatToolReach) && !has(Rule::ExtendAlongLines));
         }

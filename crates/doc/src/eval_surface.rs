@@ -132,7 +132,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         done => return done,
     }
     (*st, *warning) = (before, said);
-    let _new = result_rules::hold(result_rules::current().with(Rule::ExtendAlongLines));
+    let _new = result_rules::hold(result_rules::current().with(Rule::ExtendAlongLines).with(Rule::ExtendFollowsEdges));
     eval_by_its_rules(doc, vals, f, st, warning)
 }
 

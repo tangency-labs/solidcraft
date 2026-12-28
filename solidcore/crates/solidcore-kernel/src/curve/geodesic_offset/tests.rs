@@ -1493,6 +1493,25 @@ fn a_curve_at_a_constant_angle_round_a_cylinder_is_the_helix() {
     }
     assert!(run(Vec3::new(0.0, ca, -sa), high).is_err());
     assert!(run(Vec3::new(0.0, 1.0, 0.0), high).is_err());
+    // it is asked at every step whether to stop: the first two marches alone take one step and two to
+    // each station
+    use crate::kernel::CancelToken;
+    let mut asked = Kernel::default();
+    let count = CancelToken::after_polls(u64::MAX);
+    asked.set_cancel_token(count.clone());
+    let up = Vec3::new(0.0, ca, sa);
+    let on = |k: &Kernel| {
+        let shoot = Shoot::new(k, &s, &dom, None, 1.0, Side::Left, 1e-7).unwrap();
+        at_constant_angle(&shoot, from, up, across, high, 1e-7)
+    };
+    on(&asked).unwrap();
+    let polls = count.polls().unwrap();
+    assert!(polls >= 3 * FIRST_STATIONS as u64, "{polls}");
+    asked.set_cancel_token(CancelToken::with_fuel(polls - 1));
+    assert!(matches!(
+        on(&asked),
+        Err(GeodesicError::Kernel(SolidError::OutOfFuel { .. }))
+    ));
     let past = high + 0.5 * (high - low);
     assert!(matches!(
         run(Vec3::new(0.0, ca, sa), past),
