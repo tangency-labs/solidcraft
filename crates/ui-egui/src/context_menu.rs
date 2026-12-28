@@ -1503,7 +1503,7 @@ pub(crate) fn rows(app: &SolveApp, target: &Target) -> Vec<Row> {
             if items.is_empty() { vec![Row::action("ui.editSketch", tr!(app, "ui.edit_sketch_empty"), "sketch").on(false)] } else { items }
         }
         Target::MoveToFolder => {
-            crate::timeline_folders::destinations(app, &crate::timeline::selected_feature_ids(app), &app.tree.picked_timeline_groups)
+            legacy_rows(crate::timeline_folders::destinations(app, &crate::timeline::selected_feature_ids(app), &app.tree.picked_timeline_groups))
         }
         Target::JointLimits => crate::dialogs_assembly::limit_choices(app)
             .into_iter()
