@@ -363,6 +363,28 @@ impl Joint {
         Ok(built)
     }
 
+    /// What is told of the groove's preparation (W70).
+    // shortcut: read across the first wall picked; every wall if ends come up that are not cut alike all round
+    fn told(&self, s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<WeldNotice> {
+        let [ours, theirs] = &self.sides;
+        let [a, b] = self.pair.map(|i| parts[i].1);
+        let read = || {
+            let first = *self.chosen.first()?;
+            let far = s.side == "other" && !s.both_sides;
+            let i = if far { nearest_side(ours, ours[first].at, !ours[first].bore)? } else { first };
+            let own = &ours[i];
+            let mut read = self.section(parts, &[i], s.both_sides)?.ok()?.prepared(false)?;
+            // (two tubes end to end: the other part hollow too, its wall in line with this one, not a plate stood on)
+            let beside = &theirs[nearest_side(theirs, own.at, own.bore)?];
+            let up = a.face_plane_normal(own.face).ok().flatten()?.value;
+            let off = b.face_square_level(beside.face, up.into(), a.planar_face(own.face)?.origin).ok().flatten();
+            let within = read.thickness[0]?;
+            read.butt = theirs.iter().any(|side| side.bore) && off.is_some_and(|off| off.level.abs() < within);
+            Some(read)
+        };
+        super::pulled::of_read(s, read().as_ref(), true)
+    }
+
     /// The weld `s`: from the side picked, the other one, or both.
     fn weld(&self, s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         if !s.both_sides {
@@ -396,7 +418,8 @@ pub(super) fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result<B
     };
     let backing = picked(s, "backing", parts).ok()?;
     Some(within_gap(s, joint.pair.map(|i| parts[i].1), groove_name(s)).and_then(|()| {
-        let built = joint.weld(s, parts)?;
+        let mut built = joint.weld(s, parts)?;
+        built.notices.extend(joint.told(s, parts));
         // (a sleeve or strip in the bore: the wall is filled down to it, as a pipe's is to its ring)
         match backing.iter().find(|p| !built.bodies.iter().any(|b| lies_against(b, parts[p.part].1))) {
             Some(strip) => Err(GrooveRefusal::BackingNotUnderRoot { face: strip.index }.into()),

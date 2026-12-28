@@ -111,6 +111,7 @@ pub(crate) mod part_size;
 mod partly_off;
 mod pieces;
 pub(crate) mod plate_edge;
+mod pulled;
 mod relief;
 mod rolled;
 mod round_joint;
@@ -352,6 +353,13 @@ pub enum WeldNotice {
     /// A fillet across a gap between two parts.
     FilletApart(crate::weld_fillet_apart::FilletNotice),
     Groove(WeldNote),
+    /// What is off in the joint's preparation, or a part pulled on through its thickness (W70).
+    Inspected(crate::weld_inspected::Inspected),
+    /// What was found of the joint before welding hangs on the design's unit, and was told for a design in inches
+    /// or in mm: the weld is built again when that changes. No words of its own.
+    InspectedIn {
+        inches: bool,
+    },
     /// A resistance seam's, a fusion weld's or a stake weld's path.
     Seam(SeamNotice),
     Stake(StakeNotice),
@@ -1056,6 +1064,7 @@ impl WeldNotice {
                 Some(format!("{left} of the row's tacks would lie over an opening in the joint (a hole, slot or notch): left out."))
             }
             Self::Tack(TackNotice::Gap { tack, gap }) => Some(format!("At tack {} the parts stand {gap:.2} mm apart: the tack bridges the gap.", tack + 1)),
+            Self::Inspected(finding) => Some(finding.text()),
             Self::Stake(StakeNotice::OneHalf) => Some(
                 "The ends lie opposite each other on the round web: the stake weld runs the half counterclockwise seen from the top sheet. Click a point on the other half to run there."
                     .to_owned(),
@@ -1850,6 +1859,7 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
     toe_openings::told(asked, parts, &mut built);
     plate_edge::told(asked, parts, &mut built);
     ends_untold(asked, &mut built.notices);
+    pulled::told(asked, parts, &mut built.notices);
     least_throat_told(asked, &mut built.notices);
     if built.bodies.is_empty() { Err(NO_METAL) } else { Ok((built, start)) }
 }
@@ -13640,6 +13650,7 @@ fn butt_as_set(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         let mut built = butt_from(s, parts, false, false).map_err(|e| beside_a_bar(s, parts, closed_groove(e)))?;
         let mut far = butt_from(s, parts, true, false);
         if let Ok(far) = &mut far {
+            pulled::drop_told(&mut far.notices);
             sides_in_passes(&mut built.notices, &mut far.notices);
         }
         other_side_added(&mut built, far, true);
@@ -14014,6 +14025,30 @@ fn butt_read(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool, throug
             built.notices.extend(crate::weld_groove::off_flat_note(s, [&left, &right]).map(WeldNotice::Groove));
         }
     }
+    // (a groove cut from both faces and welded from both: its preparation, read from each, W70; its root face may lie
+    // against the other part, so the two sides need not meet)
+    let cut_twice = |sides: &[Option<GrooveSide>; 2]| {
+        let own = |x: &[usize], y: &[usize]| x.iter().any(|f| !y.contains(f));
+        matches!(sides, [Some((_, arrow)), Some((_, other))] if own(arrow, other) && own(other, arrow))
+    };
+    if s.both_sides
+        && !other_side
+        && let Some([left, right]) = &read
+        && (double != DoubleGroove::No || cut_twice(left) || cut_twice(right))
+    {
+        let side = |k: usize| {
+            let ((oa, fa), (ob, fb)) = left[k].as_ref().zip(right[k].as_ref())?;
+            Some([GroovePick { part: parts[a].1, faces: fa, outer: *oa }, GroovePick { part: parts[b].1, faces: fb, outer: *ob }])
+        };
+        if let (Some([a, b]), Some([p, q])) = (side(0), side(1)) {
+            // (between flat plates, else round parts: read about their axis)
+            let flat = crate::weld_groove::prepared_from_both([&a, &b], [&p, &q]).map(|read| (read, false));
+            let read = flat.or_else(|| crate::weld_groove_revolved::prepared_from_both([&a, &b], [&p, &q]));
+            if let Some((read, tubes)) = read {
+                built.notices.extend(pulled::of_read(s, Some(&read), tubes));
+            }
+        }
+    }
     // shortcut: no root bead behind a bent groove shut at its root, told; sweep it round the bends if asked for
     // (a seam with no groove has its run, a body of its own, or is told already)
     let run_known = built.bodies.len() > 1 || built.notices.iter().any(|n| matches!(n, WeldNotice::RootBead { .. }));
@@ -14246,6 +14281,8 @@ fn mitre_told(s: &WeldSettings, (bodies, around): (Vec<Body>, MitreRun)) -> Buil
     if around.ring && s.weld_type == "edge" {
         notices.push(WeldNotice::AllAround);
     }
+    // (its cut faces touch: no gap and no angle, whatever its symbol asks, W70)
+    notices.extend(pulled::touching(s, None, false));
     // (the seam's own run for [`butt_extent`], which read it off the bead, 0.02 mm short: W556)
     if s.weld_type == "butt" {
         notices.extend(around.run.map(|ends| WeldNotice::PathRun { ends }));
@@ -14418,6 +14455,7 @@ fn butt_bead(
             }
         };
         let mut notices = groove_notes(g.notes().into_iter().chain(stops).collect());
+        notices.extend(pulled::of_read(s, g.prepared.as_ref(), false));
         if s.add_fillet {
             notices.push(WeldNotice::Curved(NO_FILLET_ROUND_A_BEND.to_owned()));
         }
@@ -14638,6 +14676,7 @@ fn butt_bead(
             let seam_told = seam_told.into_iter().chain(under_fillet.into_iter().chain(strays).map(WeldNotice::Groove));
             // (whether its passes are shown is told where they are laid: B22-9)
             let mut notices: Vec<WeldNotice> = r.notes().into_iter().map(WeldNotice::Groove).chain(seam_told).collect();
+            notices.extend(pulled::of_groove(s, [&left, &right], r.prepared.as_ref(), double, r.between_tubes()));
             // in passes as a straight groove is (BR04), each pass a ring: read in the plane
             // through the axis, on the side the fill lies (below the axis in the section's
             // own coordinates for a weld made from the bore); a disc in a ring has the axis
@@ -14845,7 +14884,9 @@ fn straight_bead(
     let behind = run_behind(s, parts, pair, options, g.fill.through, &|height| Ok(g.back_run(picks, shut, height)?))?;
     // (a bead on walls that drift has no straight edge to tell From/To its run)
     let run = g.drifting_run().map(|run| WeldNotice::PathRun { ends: one_way(run).0 });
+    let told = pulled::of_groove(s, picks, g.prepared.as_ref(), double, false);
     let mut built = in_passes(s, g, double.root())?;
+    built.notices.extend(told);
     built.notices.extend(run.into_iter().chain(depth_along::told(s)));
     // (nor under an added fillet, where the groove is filled whole)
     if s.penetration == "partial" && !s.add_fillet {

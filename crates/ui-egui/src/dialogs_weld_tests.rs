@@ -3704,6 +3704,20 @@ fn ok_refuses_a_box_of_the_symbol_alone_it_cannot_read_w517() {
     assert_eq!(by_hand, [true, true, false]);
 }
 
+/// W70: a gap or an angle set on an AWS butt weld's symbol alone asks for the preview again; what else is set there, another
+/// weld's values and an ISO document's do not.
+#[test]
+fn a_preview_follows_what_an_aws_groove_reads_of_its_symbol_w70() {
+    let read =
+        |kind: &str, standard: &str, set: Value| read_on_symbol(&json!({"weld_type":kind,"symbol_standard":standard,"symbol":{"by_hand":set}}));
+    let gap = |mm: f64| read("butt", "aws_a2_4_2020", json!({"arrow_side":{"gap_mm":mm}}));
+    assert!(gap(5.0).is_some() && gap(5.0) != gap(6.0));
+    assert_eq!(read("butt", "aws_a2_4_2020", json!({"arrow_side":{"contour":"flush"}})), None);
+    assert_eq!(read("fillet", "aws_a2_4_2020", json!({"arrow_side":{"gap_mm":5}})), None);
+    assert_eq!(read("butt", "iso2553_2019_a", json!({"arrow_side":{"gap_mm":5}})), None);
+    assert_eq!(read_on_symbol(&json!({"weld_type":"butt","symbol_standard":"aws_a2_4_2020","symbol":null})), None);
+}
+
 /// W517: a size set on the symbol alone, or cleared, builds no new preview. What was told of the size drawn (a3
 /// at 47 %: 3 x 0.47 = 1.41) then says of the symbol what it shows now, whichever was set when it was built.
 #[test]

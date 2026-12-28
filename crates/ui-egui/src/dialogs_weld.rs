@@ -1509,6 +1509,10 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                 fields.remove(look);
             }
         }
+        // (but what the build reads of it: Done would build the weld again for it, on the window thread, W70)
+        if let Some(read) = read_on_symbol(&p) {
+            asked["symbol"] = read;
+        }
         // (built for its path, which a weld opened as it stands does not tell)
         if counting { format!("path {asked}") } else { asked.to_string() }
     };
@@ -2736,6 +2740,16 @@ fn fill_basic(p: &WeldPanelState, size: &mut serde_json::Map<String, Value>) {
             size.insert((*key).to_owned(), if bare { json!(basic) } else { json!(format!("{basic} mm")) });
         }
     }
+}
+
+/// Of the request `p`: the gap and the angle set on the symbol alone of an AWS butt weld, which what is told of its groove
+/// reads (`WeldSettings::groove_asked_on_symbol`); none for another weld, or with none set.
+fn read_on_symbol(p: &Value) -> Option<Value> {
+    use solidcraft_feature_weld::weld_tolerance::Family;
+    let aws = p.get("weld_type")?.as_str()? == "butt" && Family::of(p.get("symbol_standard")?.as_str()?) == Family::Aws;
+    let set = p.get("symbol")?.get("by_hand").filter(|_| aws)?;
+    let read = ["arrow_side", "other_side"].map(|side| ["gap_mm", "angle_deg"].map(|key| set[side][key].clone()));
+    read.iter().flatten().any(|v| !v.is_null()).then(|| json!(read))
 }
 
 /// The weld.create request the panel stands for: its settings, the picks in the view in the

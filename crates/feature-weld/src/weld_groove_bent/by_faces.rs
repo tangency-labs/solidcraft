@@ -21,6 +21,8 @@ pub(crate) struct ByFaces {
     pub(crate) offset: Option<HighLow>,
     /// Whether every one is filled through to the far side of the sheets.
     pub(crate) through: bool,
+    /// The groove as it is cut on each of them (W70).
+    pub(crate) prepared: Vec<Prepared>,
     /// The backing run on the back of each, where asked for and the groove is cut from the weld's side only (W97).
     pub(crate) behind: Vec<Body>,
     /// Whether one of them has no flat, free place there.
@@ -65,6 +67,7 @@ pub(crate) fn bent_groove_by_faces(picks: [&BentPick<'_>; 2], options: &FillOpti
                 }
             }
             built.through &= fill.through;
+            built.prepared.extend(read.prepared(on_plate));
             built.notes.extend(fill.notes.iter().map(|note| weld_note(note, read.zone)));
             built.bodies.push(swept_along(left, &read, &fill.region)?.0);
             continue;
@@ -96,6 +99,7 @@ pub(crate) fn bent_groove_by_faces(picks: [&BentPick<'_>; 2], options: &FillOpti
                             None => built.bare = true,
                         }
                     }
+                    built.prepared.extend(weld.prepared);
                     built.notes.extend(weld.notes());
                     let by = |off: Option<HighLow>| off.map_or(0.0, |off| off.by);
                     if by(weld.offset) > by(built.offset) {

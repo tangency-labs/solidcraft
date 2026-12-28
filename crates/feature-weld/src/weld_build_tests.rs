@@ -11,6 +11,7 @@ use solidcraft_kernel::{Body, BoolOp};
 
 use super::{BuiltWeld, WeldBuildRefusal, WeldNotice, build_weld, presses_seam};
 use crate::weld::{WeldOtherSide, WeldPick, WeldRecord, WeldSection, WeldSettings, WeldSpans};
+use crate::weld_inspected::Looked;
 use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, same_moved, same_moved_within, sheet, sheets, vee_plates};
 use crate::weld_spot::SpotNotice;
 
@@ -49,6 +50,13 @@ fn a_file_full_of_texts_takes_no_room_from_the_next_w558() {
     assert!(!reads(512) && reads(0), "no new one more, the ones known as before");
     super::start_reading();
     assert!(reads(512));
+}
+
+/// What is told of the joint before it is welded (W70), a list for each notice: what was looked at, and its value.
+/// ([`shown`] leaves these out.)
+fn inspected(notices: &[WeldNotice]) -> Vec<Vec<(Looked, f64)>> {
+    let told = notices.iter().filter_map(|n| if let WeldNotice::Inspected(told) = n { Some(told) } else { None });
+    told.map(|told| told.found.iter().map(|f| (f.what, f.value)).collect()).collect()
 }
 
 /// `notices` without the path's length, which every weld along a path gives the panel (it has no
@@ -17534,6 +17542,51 @@ fn a_groove_with_a_root_face_builds_on_bars_narrower_than_its_bevel() {
     }
 }
 
+/// W70: a V in plates 12 thick that opens 70 degrees, its root face 3 high and its gap 2, is outside
+/// ISO 9692-1:2004 Table 1 ref. 1.3 by its thickness (over 3 to 10), its angle (40 to 60) and its root face (at
+/// most 2), not by its gap (at most 4); 8 thick, 60 degrees and 1 is inside. An AWS document is told what is
+/// off the values asked: D1.1:2025 Figure 7.3 takes 50 to 65 for 55 degrees and 3 to 7 for a gap of 5, and 55
+/// to 70 for 60 degrees. A gap of 3.8 asked over one of 2 is within its 2 mm and past its 1/16 in (2.21 to 5.39):
+/// told in an inch design alone.
+#[test]
+fn a_groove_outside_its_preparation_is_told_w70() {
+    use crate::weld_symbol_by_hand::{SideByHand, SymbolByHand};
+    let told = |t: f64, opening: f64, c: f64, inches: bool, edit: &dyn Fn(&mut WeldSettings)| {
+        let run = (t - c) * (opening / 2.0).to_radians().det_tan();
+        let plate = |side: f64| {
+            let corners = [[40.0, 0.0], [1.0, 0.0], [1.0, c], [1.0 + run, t], [40.0, t]];
+            let end = |i: usize| [side * corners[i % 5][0], corners[i % 5][1], 0.0];
+            let outline: Vec<Curve> = (0..5).map(|i| Curve::Line { start: end(i), end: end(i + 1) }).collect();
+            profiles::extrude_curves(&outline, [0.0, 0.0, 1.0], 100.0, true).unwrap()
+        };
+        let (a, b, up) = (plate(-1.0), plate(1.0), [0.0, 1.0, 0.0]);
+        let (p, q) = ([-30.0, t, 50.0], [30.0, t, 50.0]);
+        let tops = vec![face("a", face_at(&a, up, p), p), face("b", face_at(&b, up, q), q)];
+        let mut s = saved("butt", &[], vec![("groove", tops)], |s| {
+            (s.face, s.process) = ("flat".into(), Some("141".into()));
+            edit(s);
+        });
+        s.inches = inches;
+        inspected(&build_weld(&s, &[("a", &a), ("b", &b)]).unwrap_or_else(|e| panic!("{t} thick, {opening} degrees: {e}")).notices)
+    };
+    assert_eq!(told(12.0, 70.0, 3.0, false, &|_| ()), [[(Looked::PlateThickness, 12.0), (Looked::GrooveAngle, 70.0), (Looked::RootFace, 3.0)]]);
+    assert!(told(8.0, 60.0, 1.0, false, &|_| ()).is_empty());
+    let aws = |angle: Option<f64>, gap: Option<f64>, inches: bool| {
+        told(12.0, 70.0, 3.0, inches, &|s| {
+            s.symbol_standard = "aws_a2_4_2020".into();
+            let arrow_side = SideByHand { angle_deg: angle.map(Some), gap_mm: gap.map(Some), ..SideByHand::default() };
+            s.symbol_by_hand = Some(SymbolByHand { arrow_side, ..SymbolByHand::default() }).filter(|set| !set.is_empty());
+        })
+    };
+    assert!(aws(None, None, false).is_empty() && aws(Some(60.0), None, false).is_empty());
+    assert_eq!(aws(Some(55.0), Some(5.0), false), [[(Looked::GrooveAngle, 70.0), (Looked::RootGap, 2.0)]]);
+    assert!(aws(None, Some(3.8), false).is_empty());
+    assert_eq!(aws(None, Some(3.8), true), [[(Looked::RootGap, 2.0)]]);
+    // the same gap asked on the weld itself is the one it is built at, whatever the plates' own: nothing off
+    let at_gap = told(12.0, 70.0, 3.0, true, &|s| (s.symbol_standard, s.root_gap) = ("aws_a2_4_2020".into(), Some(3.8)));
+    assert!(at_gap.is_empty(), "{at_gap:?}");
+}
+
 /// The edge of `body` through `p`, picked there.
 fn edge_through(name: &str, body: &Body, p: [f64; 3]) -> WeldPick {
     let apart = |[x, y, z]: [f64; 3]| (x * x + y * y + z * z).sqrt();
@@ -23967,6 +24020,39 @@ fn a_fillet_whose_leg_runs_past_a_tab_s_top_is_built_to_it_and_says_so() {
     // the refusal, where nothing builds, says which face in words too
     let words = crate::weld_fillet_apart::FilletRefusal::LegPastFace { part: 1, legs: 4.24, fits: Some(3.0) }.to_string();
     assert_eq!(words, "the fillet's leg 4.24 mm runs past the end of the face rising from the joint: legs up to 3.00 mm fit");
+}
+
+/// W70: AWS D1.1:2025 4.8.3 asks special attention from a branch or a weld of 20 mm on, where one part pulls on
+/// another's surface: told of a web 20 thick standing on a plate, not of one 19 thick unless its fillet has legs
+/// of 20. A plate 25 thick lapped on another pulls along its layers: nothing to tell.
+#[test]
+fn a_thick_web_or_a_large_fillet_on_a_plate_is_told_w70() {
+    let base = block([-80.0, -20.0, 0.0], [80.0, 20.0, 10.0]);
+    // the fillet at the side of `top` that looks to +x, at `x`
+    let notices = |top: &Body, x: f64, z: f64, inches: bool| {
+        let (p, q) = ([x, 0.0, 20.0], [x + 25.0, 0.0, 10.0]);
+        let line = vec![face("top", face_at(top, [1.0, 0.0, 0.0], p), p), face("base", face_at(&base, UP, q), q)];
+        let mut s = saved("fillet", &[("z", z)], vec![("line", line)], |s| s.face = "flat".into());
+        s.inches = inches;
+        build_weld(&s, &[("top", top), ("base", &base)]).unwrap_or_else(|e| panic!("at {x}, legs of {z}: {e}")).notices
+    };
+    let web = |thick: f64| block([-thick / 2.0, -20.0, 10.0], [thick / 2.0, 20.0, 70.0]);
+    let told = notices(&web(20.0), 10.0, 6.0, false);
+    assert_eq!(inspected(&told), [[(Looked::BranchThickness, 20.0)]]);
+    let words = told.iter().find(|n| matches!(n, WeldNotice::Inspected(_))).and_then(WeldNotice::text).unwrap();
+    assert!(words.contains("20.00 mm thick") && words.contains("lamellar tearing") && words.contains("AWS D1.1:2025 4.8.3"), "{words}");
+    assert!(inspected(&notices(&web(19.0), 9.5, 6.0, false)).is_empty());
+    assert_eq!(inspected(&notices(&web(19.0), 9.5, 20.0, false)), [[(Looked::LegOnFace, 20.0)]]);
+    // 3/4 in: told in a design in inches, by the standard's own 3/4 in, not in one in mm, and either way the weld
+    // is known to hang on the unit; 19 is under both
+    let plate = web(19.05);
+    let (inch, metric) = (notices(&plate, 9.525, 6.0, true), notices(&plate, 9.525, 6.0, false));
+    assert_eq!(inspected(&inch), [[(Looked::BranchThickness, 19.05)]]);
+    assert!(inspected(&metric).is_empty());
+    assert!(inch.contains(&WeldNotice::InspectedIn { inches: true }) && metric.contains(&WeldNotice::InspectedIn { inches: false }));
+    assert!(inspected(&notices(&web(19.0), 9.5, 6.0, true)).is_empty());
+    let lapped = block([-40.0, -20.0, 10.0], [0.0, 20.0, 35.0]);
+    assert!(inspected(&notices(&lapped, 0.0, 6.0, false)).is_empty());
 }
 
 #[test]
@@ -33637,6 +33723,37 @@ fn each_weld_s_widest_gap_comes_from_its_standard() {
     assert_eq!(gap(&groove("flare_bevel"), None), Some(3.0));
     assert_eq!(gap(&groove("flare_v"), None), Some(3.0));
     assert_eq!(gap(&|s| s.weld_type = "spot".into(), None), None);
+
+    // W31: an AWS document of an inch design takes the inch column, here in sixteenths (R 5/8 + 1/4 = 14, 3/8 + 1/4 = 10,
+    // 1/8 + 1/16 = 3); an ISO document of an inch design keeps the millimetres
+    let sixteenths = |edit: &dyn Fn(&mut WeldSettings), t: Option<f64>| {
+        let inch = |s: &mut WeldSettings| {
+            (s.symbol_standard, s.inches) = ("aws_a2_4_2020".into(), true);
+            edit(s);
+        };
+        gap(&inch, t).map(|mm: f64| (mm * 16.0 / 25.4 * 1e6).round() / 1e6)
+    };
+    let backed = |g: &'static str| move |s: &mut WeldSettings| (s.groove, s.root) = (g.into(), "backing_permanent".into());
+    let both = |g: &'static str| move |s: &mut WeldSettings| (s.groove, s.both_sides) = (g.into(), true);
+    let three_eighths = 0.375 * 25.4;
+    assert_eq!(sixteenths(&backed("v"), None), Some(14.0));
+    assert_eq!(sixteenths(&backed("bevel"), None), Some(10.0));
+    // (3/8 thick: 3/8 + 1/4)
+    assert_eq!(sixteenths(&backed("square"), Some(three_eighths)), Some(10.0));
+    assert_eq!([three_eighths, 10.0].map(|t| sixteenths(&both("square"), Some(t))), [Some(3.0), Some(1.0)]);
+    assert_eq!(["v", "u", "j", "bevel"].map(|g| sixteenths(&both(g), None)), [3.0, 3.0, 4.0, 4.0].map(Some));
+    assert_eq!(["x", "k", "uu", "jj"].map(|g| sixteenths(&groove(g), None)), [Some(3.0); 4]);
+    assert_eq!(["flare_v", "flare_bevel"].map(|g| sixteenths(&groove(g), None)), [Some(2.0); 2]);
+    assert_eq!(["fillet", "tack", "plug"].map(|kind| sixteenths(&|s| s.weld_type = kind.into(), None)), [3.0, 3.0, 1.0].map(Some));
+    for (t, most) in [(3.0 * 25.4, 5.0), (75.0, 3.0)] {
+        let partial = |s: &mut WeldSettings| (s.groove, s.root, s.penetration) = ("y".into(), "backing_permanent".into(), "partial".into());
+        assert_eq!(sixteenths(&partial, Some(t)), Some(most));
+    }
+    assert_eq!(gap(&|s| (s.weld_type, s.inches) = ("tack".into(), true), None), Some(5.0));
+    // (its words are in inches too: no millimetres to be read as inches)
+    let mut v = WeldSettings { weld_type: "butt".into(), groove: "v".into(), both_sides: true, ..WeldSettings::default() };
+    (v.symbol_standard, v.inches) = ("aws_a2_4_2020".into(), true);
+    assert_eq!(max_gap(&v, None).unwrap().source, "AWS D1.1:2025 Figure 5.1, B-U2(-GF) (R = 0 to 1/8 in, as fit-up +1/16 in)");
 }
 
 /// What plate `body` shows of its groove across from `other`, for a failing test's message: each
@@ -35996,6 +36113,172 @@ fn a_t_joint_groove_reads_bevel_or_k_and_its_back_run_lies_behind_the_stem() {
     let other = other.unwrap_or_else(|e| panic!("other side: {e}"));
     let arrow = built.unwrap();
     assert!(other.len() == 1 && (volume(&other) - volume(&arrow)).abs() < 1e-6 * volume(&arrow), "the same bead");
+}
+
+/// W70: a stem standing on a plate, its foot bevelled 3 x 45 degrees, touching it: outside ISO 9692-1:2004
+/// Table 1 ref. 1.9 by its thickness (over 3 to 10), its gap of 0 (2 to 4) and its root face, its thickness less
+/// 3 (1 to 2), not by its angle (35 to 60), told in one notice. From 20 mm thick (AWS D1.1:2025 4.8.3) told of the pull on the
+/// plate too; so is a K, welded from both faces, whose row is Table 2's ref. 2.9: 25 is over its 10, the gap of 0 is not 1 to 4,
+/// and the root face 25 - 2 x 3 = 19 not at most 2.
+#[test]
+fn a_thick_stem_s_groove_is_told_before_welding_w70() {
+    let base = block([-60.0, -20.0, 0.0], [60.0, 20.0, 8.0]);
+    let told = |thick: f64, k: bool| {
+        let square = block([4.0 - thick, -20.0, 8.0], [4.0, 20.0, 60.0]);
+        let mut feet: Vec<solidcraft_kernel::api::Vec3> = vec![[4.0, 0.0, 8.0].into()];
+        if k {
+            feet.push([4.0 - thick, 0.0, 8.0].into());
+        }
+        let stem = solidcraft_kernel::chamfer(&square, &feet, 3.0).unwrap();
+        let bevel = stem.face_hits_by_ray([10.0, 0.0, 9.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![face("stem", bevel.face, bevel.point)])], |s| {
+            (s.face, s.groove, s.both_sides) = ("flat".into(), if k { "k" } else { "bevel" }.into(), k);
+        });
+        inspected(&build_weld(&s, &[("stem", &stem), ("base", &base)]).unwrap_or_else(|e| panic!("{thick} thick, K {k}: {e}")).notices)
+    };
+    let row = |thick: f64| vec![(Looked::PlateThickness, thick), (Looked::RootGap, 0.0), (Looked::RootFace, thick - 3.0)];
+    assert_eq!(told(19.0, false), [row(19.0)]);
+    assert_eq!(told(25.0, false), [row(25.0), vec![(Looked::BranchThickness, 25.0)]]);
+    assert_eq!(told(25.0, true), [vec![(Looked::BranchThickness, 25.0)], vec![(Looked::RootGap, 0.0), (Looked::RootFace, 19.0)]]);
+}
+
+/// W70: grooves welded from both sides, ISO 9692-1:2004 Table 2, between plates 2 mm apart. A double V 20 thick, 60 degrees, with a
+/// root face of 2 is within ref. 2.5; opening 70 degrees with one of 8 it is outside ref. 2.4 by both (40 to 60, 2 to 6), by TIG by
+/// the root face alone ("about 60"). A V 30 thick with a root face of 2, too thick for Table 1's ref. 1.3 (over 3 to 10), is within
+/// ref. 2.2 (3 to 40) from both sides or with a run on its back. A partial penetration weld is told nothing (clause 1).
+#[test]
+fn a_groove_welded_from_both_sides_is_held_against_its_own_row_w70() {
+    let told = |[t, opening, c]: [f64; 3], double: bool, edit: &dyn Fn(&mut WeldSettings)| {
+        let h = if double { (t - c) / 2.0 } else { t - c };
+        let run = h * (opening / 2.0).to_radians().det_tan();
+        let plate = |side: f64| {
+            let nose = [[1.0, t - h], [1.0 + run, t], [40.0, t], [40.0, 0.0]];
+            let under = if double { vec![[1.0 + run, 0.0], [1.0, h]] } else { vec![[1.0, 0.0]] };
+            let corners: Vec<[f64; 2]> = nose.into_iter().chain(under).collect();
+            let end = |i: usize| [side * corners[i % corners.len()][0], corners[i % corners.len()][1], 0.0];
+            let outline: Vec<Curve> = (0..corners.len()).map(|i| Curve::Line { start: end(i), end: end(i + 1) }).collect();
+            profiles::extrude_curves(&outline, [0.0, 0.0, 1.0], 100.0, true).unwrap()
+        };
+        let (a, b, up) = (plate(-1.0), plate(1.0), [0.0, 1.0, 0.0]);
+        let (p, q) = ([-35.0, t, 50.0], [35.0, t, 50.0]);
+        let tops = vec![face("a", face_at(&a, up, p), p), face("b", face_at(&b, up, q), q)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", tops)], |s| {
+            (s.face, s.process, s.both_sides) = ("flat".into(), Some("135".into()), true);
+            s.groove = if double { "x" } else { "v" }.into();
+            edit(s);
+        });
+        inspected(&build_weld(&s, &[("a", &a), ("b", &b)]).unwrap_or_else(|e| panic!("{t} thick, {opening} degrees: {e}")).notices)
+    };
+    assert!(told([20.0, 60.0, 2.0], true, &|_| ()).is_empty());
+    assert_eq!(told([20.0, 70.0, 8.0], true, &|_| ()), [[(Looked::GrooveAngle, 70.0), (Looked::RootFace, 8.0)]]);
+    assert_eq!(told([20.0, 70.0, 8.0], true, &|s| s.process = Some("141".into())), [[(Looked::RootFace, 8.0)]]);
+    let thick = [30.0, 60.0, 2.0];
+    assert!(told(thick, false, &|_| ()).is_empty());
+    assert!(told(thick, false, &|s| (s.both_sides, s.root) = (false, "backing_run".into())).is_empty());
+    assert_eq!(told(thick, false, &|s| s.both_sides = false), [[(Looked::PlateThickness, 30.0)]]);
+    let partial = |s: &mut WeldSettings| {
+        (s.both_sides, s.penetration) = (false, "partial".into());
+        s.size.insert("s".into(), 5.0);
+    };
+    assert!(told(thick, false, &partial).is_empty());
+}
+
+/// W70: square ends, ISO 9692-1:2004 Table 1 ref. 1.2: 12 thick and touching is over its 8, 6 thick is not; by process 13 a gap of 2
+/// is not its 6 to 8. A mitre has no row, but where an AWS symbol asks a gap of 3 its cut faces, touching, are off by
+/// more than the 2 mm of D1.1:2025 Figure 7.3.
+#[test]
+fn square_ends_and_a_mitre_are_told_what_is_off_w70() {
+    use crate::weld_symbol_by_hand::{SideByHand, SymbolByHand};
+    let square = |t: f64, gap: f64, process: Option<&str>| {
+        let (a, b) = (block([-40.0, 0.0, 0.0], [0.0, 60.0, t]), block([gap, 0.0, 0.0], [40.0 + gap, 60.0, t]));
+        let (p, q) = ([-20.0, 30.0, t], [20.0 + gap, 30.0, t]);
+        let tops = vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
+        let s = saved("butt", &[], vec![("groove", tops)], |s| {
+            (s.groove, s.face, s.process) = ("square".into(), "flat".into(), process.map(Into::into));
+        });
+        inspected(&build_weld(&s, &[("a", &a), ("b", &b)]).unwrap_or_else(|e| panic!("{t} thick, {gap} apart: {e}")).notices)
+    };
+    assert_eq!(square(12.0, 0.0, None), [[(Looked::PlateThickness, 12.0)]]);
+    assert!(square(6.0, 0.0, Some("135")).is_empty() && square(6.0, 2.0, None).is_empty());
+    assert_eq!(square(6.0, 2.0, Some("135")), [[(Looked::RootGap, 2.0)]]);
+
+    let (a, b) = (mitred_angle(true, 0.0), mitred_angle(false, 0.0));
+    let at = [1.0, -1.0, 20.0];
+    let mitre = |standard: &str| {
+        let s = saved("butt", &[], vec![("groove", vec![face_pick_at(&a, "a", at), face_pick_at(&b, "b", at)])], |s| {
+            s.symbol_standard = standard.into();
+            let arrow_side = SideByHand { gap_mm: Some(Some(3.0)), ..SideByHand::default() };
+            s.symbol_by_hand = Some(SymbolByHand { arrow_side, ..SymbolByHand::default() });
+        });
+        inspected(&build_weld(&s, &[("a", &a), ("b", &b)]).unwrap_or_else(|e| panic!("{standard}: {e}")).notices)
+    };
+    assert_eq!(mitre("aws_a2_4_2020"), [[(Looked::RootGap, 0.0)]]);
+    assert!(mitre("iso2553_2019_a").is_empty());
+}
+
+/// W70: box sections 5 thick end to end, 2 mm apart, each wall a V 3 deep at 30 degrees over a root face of 2: 60 degrees in all.
+/// Where an AWS symbol asks 52, tubes take 47 to 57 (D1.1:2025 Table 10.13), told once all round; TIG has no row there and takes
+/// Figure 7.3's 47 to 62. In an ISO document it is within ISO 9692-1:2004 Table 1 ref. 1.3.
+#[test]
+fn a_hollow_section_s_groove_is_held_against_a_tube_s_tolerance_w70() {
+    use crate::weld_symbol_by_hand::{SideByHand, SymbolByHand};
+    let (a, b) = (box_section([0.0, 80.0], 5.0, 0.0, true), box_section([82.0, 162.0], 5.0, 0.0, true));
+    let told = |standard: &str, process: &str, all_around: bool| {
+        let groove = vec![face_pick_at(&a, "a", [40.0, 30.0, 60.0]), face_pick_at(&b, "b", [122.0, 30.0, 60.0])];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| {
+            (s.face, s.all_around) = ("flat".into(), all_around);
+            (s.symbol_standard, s.process) = (standard.into(), Some(process.into()));
+            let arrow_side = SideByHand { angle_deg: Some(Some(52.0)), ..SideByHand::default() };
+            s.symbol_by_hand = Some(SymbolByHand { arrow_side, ..SymbolByHand::default() });
+        });
+        inspected(&build_weld(&s, &[("a", &a), ("b", &b)]).unwrap_or_else(|e| panic!("{standard}, {process}: {e}")).notices)
+    };
+    for all_around in [false, true] {
+        assert_eq!(told("aws_a2_4_2020", "135", all_around), [[(Looked::GrooveAngle, 60.0)]]);
+    }
+    assert!(told("aws_a2_4_2020", "141", false).is_empty() && told("iso2553_2019_a", "135", false).is_empty());
+}
+
+/// N5: tubes 120 across with walls of 20, 2 apart, cut from outside and from the bore, 6 deep on each: opening 70 degrees over a
+/// root face of 8 the double V is outside ISO 9692-1:2004 Table 2 ref. 2.4 by both (40 to 60, 2 to 6), as between plates;
+/// opening 60 degrees over a root face of 2 it is within ref. 2.5. Nothing was told of either.
+#[test]
+fn a_groove_cut_from_both_faces_of_tubes_is_held_against_its_row_n5() {
+    let told = |opening: f64, c: f64| {
+        let h = (20.0 - c) / 2.0;
+        let run = h * (opening / 2.0).to_radians().det_tan();
+        let low = turned_about_z(&[(40.0, -60.0), (60.0, -60.0), (60.0, -1.0 - run), (60.0 - h, -1.0), (40.0 + h, -1.0), (40.0, -1.0 - run)]);
+        let high = turned_about_z(&[(40.0 + h, 1.0), (60.0 - h, 1.0), (60.0, 1.0 + run), (60.0, 60.0), (40.0, 60.0), (40.0, 1.0 + run)]);
+        let groove = vec![clicked("low", &low, [0.0, 60.0 - h / 2.0, -1.0 - run / 2.0])];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| {
+            (s.groove, s.face, s.process, s.both_sides) = ("x".into(), "flat".into(), Some("135".into()), true);
+        });
+        inspected(&build_weld(&s, &[("low", &low), ("high", &high)]).unwrap_or_else(|e| panic!("{opening} degrees: {e}")).notices)
+    };
+    assert_eq!(told(70.0, 8.0), [[(Looked::GrooveAngle, 70.0), (Looked::RootFace, 8.0)]]);
+    assert!(told(60.0, 2.0).is_empty());
+}
+
+/// W70: a disc of radius 40 in a plate 8 thick and solid bars 30 across are no tubes: their V of 90 degrees may be 5 under to 10
+/// over what an AWS symbol asks (D1.1:2025 Figure 7.3), not 5 over (Table 10.13). 82 asked: 77 to 92, nothing to tell; 78: past 88.
+#[test]
+fn a_disc_and_solid_bars_are_not_held_against_a_tube_s_tolerance_w70() {
+    use crate::weld_symbol_by_hand::{SideByHand, SymbolByHand};
+    let [plate, disc] = disc_in_a_chamfered_hole(40.0, 2.0, 8.0, 0.0);
+    let low = turned_about_z(&[(0.0, -60.0), (15.0, -60.0), (15.0, -11.0), (5.0, -1.0), (0.0, -1.0)]);
+    let high = turned_about_z(&[(0.0, 1.0), (5.0, 1.0), (15.0, 11.0), (15.0, 60.0), (0.0, 60.0)]);
+    let (cone, bevel) = (clicked("plate", &plate, [0.0, 45.0, 5.0]), clicked("low", &low, [0.0, 10.0, -6.0]));
+    for (what, parts, pick) in [("disc", [("plate", &plate), ("disc", &disc)], cone), ("bars", [("low", &low), ("high", &high)], bevel)] {
+        for (asked, want) in [(82.0, Vec::new()), (78.0, vec![vec![(Looked::GrooveAngle, 90.0)]])] {
+            let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![pick.clone()])], |s| {
+                (s.face, s.symbol_standard) = ("flat".into(), "aws_a2_4_2020".into());
+                let arrow_side = SideByHand { angle_deg: Some(Some(asked)), ..SideByHand::default() };
+                s.symbol_by_hand = Some(SymbolByHand { arrow_side, ..SymbolByHand::default() });
+            });
+            let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{what}, {asked}: {e}"));
+            assert_eq!(inspected(&got.notices), want, "{what}, {asked}");
+        }
+    }
 }
 
 /// The playground's pipes (42.4 x 4, a gap of 2), built as there: a cylinder, its bore cut out,

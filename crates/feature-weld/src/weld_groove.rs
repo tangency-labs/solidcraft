@@ -76,6 +76,8 @@ use solidcraft_kernel::{
     extrude_planar_regions, fill_channel, fill_margin, profiles, straight_direction,
 };
 
+use crate::weld_inspected::Prepared;
+
 mod tapered;
 mod toes;
 
@@ -616,6 +618,11 @@ pub struct GrooveWeld {
     own: Vec<WeldNote>,
     /// Butt plates' root, for [`GrooveWeld::back_run`]; `None` at a T or a corner joint.
     root: Option<Root>,
+    /// The groove as it is cut in the parts, for what is told of it before welding (W70), read in the middle of the
+    /// joint; `None` where a groove face drifts along it by more than [`DRIFT`].
+    pub(crate) prepared: Option<Prepared>,
+    /// Butt plates standing off each other (T202).
+    pub offset: Option<HighLow>,
 }
 
 /// The root of a groove between butt plates.
@@ -2422,7 +2429,46 @@ fn build(
         drifting.push((joint.start + (over.from + over.to) / 2.0, fill.region.clone()));
     }
     let run = along.map(|at| piece.at(Vec2::new(0.0, 0.0), at));
-    Ok(GrooveWeld { body, frame, fill, zone, along: (!lofted).then_some(along), drifting, flat, near, back, run, own, root })
+    Ok(GrooveWeld {
+        prepared: if back.is_none() { None } else { prepared(picks, walls, [joint.through, butt], &piece) },
+        body,
+        frame,
+        fill,
+        zone,
+        along: (!lofted).then_some(along),
+        drifting,
+        flat,
+        near,
+        back,
+        run,
+        own,
+        root,
+        offset,
+    })
+}
+
+/// The preparation of a groove cut from both faces of its parts, whose picks from the `arrow` side and from the `other`
+/// one name the groove faces that open there. `None` where a side keeps no one section along the joint, or a groove face
+/// drifts along it by more than [`DRIFT`].
+pub(crate) fn prepared_from_both(arrow: [&GroovePick<'_>; 2], other: [&GroovePick<'_>; 2]) -> Option<Prepared> {
+    let side = |picks: [&GroovePick<'_>; 2]| {
+        let zone = zone_tolerance().ok()?;
+        let (picks, parts, through) = stem_first(picks).ok()?;
+        let joint = cut(picks, parts, through, zone).ok()?;
+        let [(s, walls)] = joint.stretches.as_slice() else { return None };
+        if joint.drift.is_some_and(|(_, _, drift)| drift > DRIFT) {
+            return None;
+        }
+        let piece = Piece { frame: &joint.frame, d: joint.d, along: [joint.start + s.from, joint.start + s.to], zone };
+        prepared(picks, walls, [through, !through], &piece)
+    };
+    Some(side(arrow)?.and_other_side(&side(other)?))
+}
+
+/// The preparation of the groove whose `walls` are read in `piece` ([`Prepared::read`]).
+fn prepared(picks: [&GroovePick<'_>; 2], walls: &[Vec<Seg2>; 2], through_and_butt: [bool; 2], piece: &Piece<'_>) -> Option<Prepared> {
+    let down = point(piece.frame.y).map(|v| -v);
+    Prepared::read(picks, walls, through_and_butt, &|p| piece.in_space(p), down, piece.zone * ALLOWANCE)
 }
 
 /// [`fill_of`] the left and the right one of `walls`; with `from_root` a depth is filled from the bottom

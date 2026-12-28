@@ -75,7 +75,8 @@ fn shape_of(settings: &WeldSettings) -> WeldSettings {
         plain_texture: false,
         back_run_after: false,
         symbol_look: None,
-        symbol_by_hand: None,
+        // (an AWS groove's gap and angle asked there are read: its notices change with them, W70)
+        symbol_by_hand: settings.groove_asked_on_symbol(),
         field_weld: false,
         three_sides: false,
         joint_standard: None,
@@ -4209,6 +4210,229 @@ fn a_slot_weld_over_two_plates_is_tied_to_both_w562() {
     assert!((mass - 0.01413).abs() < 1e-8, "{mass}");
 }
 
+/// W206: a saved design opens with the bead it was saved with, taken from its file and not built: throat 3
+/// along a web 40 long, flat, is 3 x 3 x 40 = 360 mm3 and five faces. An edit builds it anew: throat 5,
+/// 1000 mm3. Another build's bead is drawn, and then built here.
+#[test]
+fn a_saved_design_opens_with_its_beads_w520() {
+    use serde_json::json;
+    let mut s = Session::default();
+    let mut weld = crate::tests::tee_weld(&mut s, 0, json!({"face":"flat","size":{"a":3}}));
+    s.execute("weld.create", &weld).unwrap();
+    let _ = s.weld_beads();
+    let id = s.doc.welds[0].id;
+    let bytes = s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap();
+    let (doc, model) = solidcraft_io::read_design_with_model(&bytes).unwrap();
+    let model = model.unwrap();
+    // the solid held for the weld, nothing asked to draw or build it
+    let held = |s: &Session, volume: f64| {
+        let held = s.weld_beads.lock().unwrap();
+        let bead = &held.built[&id].beads.as_ref().unwrap()[0].body;
+        let is = bead.volume_at(1e-9).unwrap();
+        assert!((is - volume).abs() < 1e-3 && bead.face_count() == 5 && !bead.is_mesh(), "{is}, not {volume}");
+        bead.solid_id()
+    };
+    let told = |s: &Session| s.weld_built_on(id, &s.world_state().unwrap());
+    let mut opened = Session::opened(doc.clone(), Some(&model));
+    let solid = held(&opened, 360.0);
+    assert!(told(&opened).is_some() && told(&opened) == told(&s), "told what its builder told");
+    let _ = opened.weld_beads();
+    assert_eq!(held(&opened, 360.0), solid, "drawn as it was saved");
+    (weld["size"], weld["replace"]) = (json!({"a":5}), json!(id));
+    opened.execute("weld.create", &weld).unwrap();
+    let _ = opened.weld_beads();
+    held(&opened, 1000.0);
+
+    let other = Session::opened(doc, None);
+    other.take_saved_beads(&model, false);
+    let theirs = held(&other, 360.0);
+    assert!(told(&other).is_none(), "no build of ours yet");
+    let _ = other.weld_beads();
+    assert!(told(&other).is_some() && held(&other, 360.0) != theirs, "built here");
+}
+
+/// W125: butt welds in other grooves are not alike; the groove a fillet still holds from the panel says nothing.
+#[test]
+fn butt_welds_in_other_grooves_are_not_alike_w596b() {
+    let weld = |kind: &str, groove: &str| WeldSettings { weld_type: kind.into(), groove: groove.into(), ..WeldSettings::default() };
+    assert!(same_but_place(&weld("butt", "v"), &weld("butt", "v")));
+    assert!(!same_but_place(&weld("butt", "v"), &weld("butt", "square")));
+    assert!(same_but_place(&weld("fillet", "v"), &weld("fillet", "square")));
+}
+
+/// W688: a treatment builds no bead again, and two welds that differ in it are not fused into one, which would lose it.
+#[test]
+fn a_treatment_is_no_part_of_the_bead_but_of_the_weld_w688() {
+    let treatment = Some(solidcraft_doc::weld::WeldTreatment { preheat: Some("min 100 °C".into()), ..Default::default() });
+    let (plain, treated) = (WeldSettings::default(), WeldSettings { treatment, ..WeldSettings::default() });
+    assert!(shape_of(&plain) == shape_of(&treated) && same_weld(&plain, &treated));
+    assert!(same_but_place(&treated, &treated) && !same_but_place(&plain, &treated));
+}
+
+/// W575: welds saved, opened and saved again are the same welds with the same beads, in a mm and in an inch design; so they
+/// are after an edit is undone and done again; a file without its beads builds the same ones.
+#[test]
+fn welds_saved_opened_and_saved_again_stay_the_same_w575() {
+    use serde_json::json;
+    let sets = [
+        json!({"size":{"a":3},"face":"flat","process":"135","wps":"12"}),
+        json!({"size":{"a":3},"both_sides":true,"other_side":{"weld_type":"fillet","size":{"z":4}},"bead_colour":[0,128,255],"density":7850}),
+        json!({"size":{"a":3},"spans":{"count":2,"length_mm":10,"pitch_mm":20},"treatment":{"low_hydrogen":true}}),
+        json!({"size":{"a":3},"extent":["5 mm","20 mm"],"symbol_look":{"font_size":20},
+            "symbol":{"by_hand":{"arrow_side":{"size":{"kind":"throat","mm":7}}}}}),
+    ];
+    let saved = |s: &Session, beads: bool| {
+        let bytes = s.design_container(solidcraft_io::DesignCompression::Fast, false, beads).unwrap();
+        solidcraft_io::read_design_with_model(&bytes).unwrap()
+    };
+    let beads = |s: &Session| -> Vec<(String, f64)> { s.weld_beads().iter().map(|b| (b.name.clone(), b.body.volume_at(1e-6).unwrap())).collect() };
+    let alike = |a: &[(String, f64)], b: &[(String, f64)]| {
+        a.len() == b.len() && a.iter().zip(b).all(|((name, v), (other, w))| name == other && (v - w).abs() <= 1e-4 * v)
+    };
+    let mut wrong: Vec<String> = Vec::new();
+    for unit in ["mm", "in"] {
+        let mut s = Session::default();
+        let mut first = serde_json::Value::Null;
+        for (n, set) in (0_u32..).zip(&sets) {
+            let weld = crate::tests::tee_weld(&mut s, n, set.clone());
+            s.execute("weld.create", &weld).unwrap_or_else(|e| panic!("{set}: {e}"));
+            if n == 0 {
+                first = weld;
+            }
+        }
+        s.execute("document.units", &json!({"units": unit})).unwrap();
+        let mut check = |s: &Session, when: &str, with_beads: bool| {
+            let when = format!("{unit}, {when}, {} its beads", if with_beads { "with" } else { "without" });
+            let was = beads(s);
+            let (doc, model) = saved(s, with_beads);
+            if doc.welds != s.doc.welds || doc.units != unit {
+                wrong.push(format!("{when}: the file holds other welds, or another unit ({})", doc.units));
+            }
+            let kept = |model: &Option<solidcraft_doc::SavedModel>| -> Vec<_> {
+                model.iter().flat_map(solidcraft_doc::SavedModel::weld_beads).map(|b| (b.weld, b.bodies.len(), b.notices)).collect()
+            };
+            let there = if with_beads { s.doc.welds.len() } else { 0 };
+            if kept(&model).len() != there {
+                wrong.push(format!("{when}: the file holds the beads of {} welds", kept(&model).len()));
+            }
+            let opened = Session::opened(doc, model.as_ref());
+            let now = beads(&opened);
+            if !alike(&was, &now) {
+                wrong.push(format!("{when}: beads {now:?}, not {was:?}"));
+            }
+            let (again, model_again) = saved(&opened, with_beads);
+            if serde_json::to_string(&again.welds).unwrap() != serde_json::to_string(&s.doc.welds).unwrap() || again.units != unit {
+                wrong.push(format!("{when}: saved again, other welds"));
+            }
+            if kept(&model_again) != kept(&model) {
+                wrong.push(format!("{when}: saved again, other beads"));
+            }
+        };
+        check(&s, "as made", true);
+        check(&s, "as made", false);
+        let as_made = s.doc.welds.clone();
+        // the throat of 3 mm made 5
+        (first["size"], first["replace"]) = (json!({"a": "5 mm"}), json!(as_made[0].id));
+        s.execute("weld.create", &first).unwrap();
+        let edited = s.doc.welds.clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.welds, as_made, "{unit}: undone");
+        check(&s, "undone", true);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc.welds, edited, "{unit}: done again");
+        assert!((edited[0].settings.size["a"] - 5.0).abs() < 1e-9, "{:?}", edited[0].settings.size);
+        check(&s, "done again", true);
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// W206: a bead that cannot be stored exactly costs its own weld a build, not the other weld's beads.
+#[test]
+fn a_bead_that_cannot_be_stored_costs_its_own_weld_alone_w520() {
+    let mut s = Session::default();
+    for n in 0..2 {
+        let weld = crate::tests::tee_weld(&mut s, n, serde_json::json!({"face":"flat","size":{"a":3}}));
+        s.execute("weld.create", &weld).unwrap();
+    }
+    let _ = s.weld_beads();
+    let model = s.model.saved_if_checked(&s.doc).unwrap();
+    let parts = model.bodies.len();
+    let saved = model.with_weld_beads(s.beads_to_save());
+    assert_eq!(saved.bodies.len(), parts + 2);
+    let mut unusable = vec![false; parts + 2];
+    assert!(saved.without_weld_beads(&unusable).is_none());
+    unusable[parts] = true;
+    let (rest, kept) = saved.without_weld_beads(&unusable).unwrap();
+    assert_eq!(rest.weld_beads().iter().map(|b| b.weld).collect::<Vec<_>>(), [s.doc.welds[1].id]);
+    assert_eq!(rest.bodies.len(), parts + 1);
+    assert!(kept.into_iter().eq((0..parts).chain([parts + 1])), "the parts and the second bead");
+}
+
+/// W206: a design file is hostile input. Of two welds' beads the first record is written by hand: a solid
+/// repeated or not there, or counts that overflow the sum or the "+ 1" they are told with, cost that weld
+/// its saved bead and nothing else. Another build's beads do not come with the features taken from it.
+#[test]
+fn hostile_bead_records_are_refused_w558() {
+    use serde_json::json;
+    let mut s = Session::default();
+    for n in 0..2 {
+        let weld = crate::tests::tee_weld(&mut s, n, json!({"face":"flat","size":{"a":3}}));
+        s.execute("weld.create", &weld).unwrap();
+    }
+    let _ = s.weld_beads();
+    let ids = [s.doc.welds[0].id, s.doc.welds[1].id];
+    let saved = || s.model.saved_if_checked(&s.doc).unwrap().with_weld_beads(s.beads_to_save());
+    let parts = saved().bodies.len() - 2;
+    let read = |key: &str, value: serde_json::Value| {
+        let mut file = saved();
+        file.records["weld_beads"][0][key] = value;
+        file.weld_beads()
+    };
+    let welds = |key: &str, value: serde_json::Value| read(key, value).iter().map(|b| b.weld).collect::<Vec<_>>();
+    assert_eq!(welds("bodies", json!([parts])), ids, "as it was saved");
+    for bodies in [json!([parts, parts]), json!([parts + 2]), json!(vec![parts; 100_000])] {
+        assert_eq!(welds("bodies", bodies), [ids[1]]);
+    }
+    assert_eq!(welds("bodies", json!([parts + 1])), [ids[0]], "the second weld's solid is taken");
+
+    // passes 2 + 3 are 5
+    let passes = |layout: [u32; 2]| json!([{"OtherSidePasses":{"layout":layout,"limit":[6.0,"a table"]}}]);
+    let told = read("notices", passes([2, 3]))[0].notices[0].text().unwrap();
+    assert!(told.contains("5 passes"), "{told}");
+    let tack = json!([{"Tack":{"Overlap":{"tack":u64::MAX}}}]);
+    let tacks = json!([{"TacksLaid":{"asked":[1,1],"there":[u64::MAX,1]}}]);
+    for notices in [passes([u32::MAX, 1]), tack, tacks] {
+        assert_eq!(welds("notices", notices), [ids[1]]);
+    }
+
+    assert!(saved().up_to_first_changed(&s.doc).unwrap().weld_beads().is_empty());
+}
+
+/// W206: the boxes a file says a bead's parts and beads take are not believed: with none, with the bead's alone, or
+/// without it the bead would stay as good when its plate is moved away. It is built again, as one saved with no region.
+/// (The web's box ends at x = 4, the plate's at z = 8; the bead, on the web's face, lies outside both.)
+#[test]
+fn a_saved_bead_whose_region_covers_nothing_is_built_again_w558() {
+    let mut s = Session::default();
+    let weld = crate::tests::tee_weld(&mut s, 0, serde_json::json!({"face":"flat","size":{"a":3}}));
+    s.execute("weld.create", &weld).unwrap();
+    let _ = s.weld_beads();
+    let id = s.doc.welds[0].id;
+    let file = s.model.saved_if_checked(&s.doc).unwrap().with_weld_beads(s.beads_to_save());
+    let honest = file.records["weld_beads"][0]["region"].as_array().unwrap().clone();
+    let stands = |region: &[serde_json::Value]| {
+        let mut file = solidcraft_doc::SavedModel { records: file.records.clone(), bodies: file.bodies.clone() };
+        file.records["weld_beads"][0]["region"] = region.to_vec().into();
+        s.take_saved_beads(&file, true);
+        s.weld_beads.lock().unwrap().built[&id].region.is_some()
+    };
+    assert!(stands(&honest), "as it was saved");
+    let (bead, parts) = honest.split_last().unwrap();
+    for forged in [&honest[..0], std::slice::from_ref(bead), parts] {
+        assert!(!stands(forged), "{forged:?}");
+    }
+}
+
 /// W121: a weld edited again while its beads as they were before are still built in the background
 /// keeps the ones placed since (size a 4, not the 3 being built); and once undone, nothing more is
 /// told of it.
@@ -4303,6 +4527,219 @@ fn a_frame_shown_ahead_ties_no_weld_w588c() {
     s.execute("joint.solve", &json!({})).unwrap();
     assert!(s.drag_preview.is_some());
     assert!(s.weld_beads.lock().unwrap().built[&id].beads.as_ref().is_ok_and(|beads| !beads.is_empty()), "built on the plate");
+}
+
+/// While a weld along the stem's foot edge is still being built, the same joint is asked for by the stem's side and the
+/// plate's top: the window is told to wait for it, a program is refused. The bead there, nothing is waited for; nor is
+/// it for a weld on parts 440 mm away. The foot's other side is welded.
+#[test]
+fn a_joint_is_not_welded_twice_while_its_weld_is_rebuilt_w623() {
+    use serde_json::json;
+    let (mut s, id, _) = stem_welded();
+    for (name, size, corner) in [("Far plate", [200, 60, 8], [-100, 470, -8]), ("Far stem", [100, 8, 40], [-50, 496, 0])] {
+        let p = json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"operation":"new","body_name":name});
+        s.execute("solid.box", &p).unwrap();
+    }
+    let _ = s.weld_beads();
+    let world = s.world_state().unwrap();
+    let faces = |stem: &str, plate: &str, y: f64, out: f64| {
+        let pick = |name: &str, p: [f64; 3]| {
+            let (_, index) = world.body(name).unwrap().body.nearest_face(p.into()).unwrap();
+            json!({"body":name,"index":index,"face":p})
+        };
+        json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":[pick(stem, [0.0, y, 20.0]), pick(plate, [0.0, y + out, 0.0])]}})
+    };
+    let preview = |s: &Session, asked: &serde_json::Value| {
+        let (settings, on) = s.weld_preview_plan(asked).unwrap().unwrap();
+        let shown = build_weld_preview(&settings, &on).unwrap();
+        s.keep_weld_preview(settings, &on, shown, Arc::from([]));
+    };
+    let building = |s: &Session, on: bool| s.weld_beads.lock().unwrap().building = on;
+    let (again, far) = (faces("Stem", "Plate", -4.0, -16.0), faces("Far stem", "Far plate", 496.0, -16.0));
+
+    preview(&s, &again);
+    building(&s, true);
+    assert_eq!(s.weld_to_compare(&again), None, "its bead is there");
+    s.keep_early_weld(id, Vec::new());
+    assert_eq!(s.weld_to_compare(&again), Some(s.doc.welds[0].name()));
+    let mut edited = again.clone();
+    edited["replace"] = json!(id);
+    assert_eq!(s.weld_to_compare(&edited), None, "it takes the weld's place");
+    preview(&s, &far);
+    assert_eq!(s.weld_to_compare(&far), None, "far from it");
+    preview(&s, &again);
+    building(&s, false);
+    assert_eq!(s.weld_to_compare(&again), None, "nothing is on the way");
+
+    building(&s, true);
+    let before = s.doc.clone();
+    let refused = s.execute("weld.create", &again).unwrap_err().to_string();
+    assert!(refused.contains("weld W1 is already here, on the same side"), "{refused}");
+    assert_eq!(s.doc, before);
+    s.execute("weld.create", &faces("Stem", "Plate", 4.0, 16.0)).unwrap();
+    assert_eq!(s.doc.welds.len(), 2);
+}
+
+/// A weld converted to a body is built for no status, its body on the joint or moved 500 mm off it; what lays it
+/// takes the very bead it was converted from, and so does the status after an undo.
+#[test]
+fn a_weld_that_is_a_body_is_not_built_again_w850() {
+    use serde_json::json;
+    let (mut s, id, world) = stem_welded();
+    let _ = s.with_weld_beads(world);
+    let held = |s: &Session| s.weld_beads.lock().unwrap().built.get(&id).map(|b| b.beads.as_ref().unwrap()[0].body.solid_id());
+    let bead = held(&s);
+    assert!(bead.is_some());
+    let status = |s: &mut Session| s.execute("weld.status", &json!({})).unwrap()["welds"][0]["status"].as_str().unwrap().to_owned();
+
+    let made = s.execute("weld.to_bodies", &json!({})).unwrap();
+    let body = made["converted"][0]["body"].clone();
+    let _ = s.with_weld_beads(s.world_state().unwrap());
+    assert_eq!(held(&s), None, "the view draws none beside the body");
+    let laid = s.weld_laid_on(id, &s.world_state().unwrap()).unwrap();
+    assert_eq!(laid.bodies.first().map(Body::solid_id), bead, "laid again for the list");
+    // (beads built for a status are kept, which `told` counts)
+    let told = s.weld_beads_told();
+    assert_eq!((status(&mut s).as_str(), s.weld_beads_told()), ("converted", told));
+    s.execute("solid.move", &json!({"bodies":[body],"translate":[0,0,500]})).unwrap();
+    let told = s.weld_beads_told();
+    assert_eq!((status(&mut s).as_str(), s.weld_beads_told()), ("converted", told), "its body moved off");
+
+    for _ in 0..2 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(status(&mut s), "built");
+    assert_eq!(held(&s), bead, "the bead it had");
+}
+
+/// W862: a weld renamed, renumbered or brought back by undo keeps the bead it has: it is not built again, only called
+/// by the new name.
+#[test]
+fn a_renamed_weld_keeps_its_bead_w862() {
+    use serde_json::json;
+    let (mut s, id, world) = stem_welded();
+    let _ = s.with_weld_beads(world);
+    let held = |s: &Session| {
+        let _ = s.with_weld_beads(s.world_state().unwrap());
+        let held = s.weld_beads.lock().unwrap();
+        let bead = &held.built[&id].beads.as_ref().unwrap()[0];
+        (bead.name.clone(), bead.body.solid_id())
+    };
+    let (first, bead) = held(&s);
+    assert!(first.starts_with("W1 "), "{first}");
+    let kind = first.strip_prefix("W1 ").unwrap().to_owned();
+    for (name, shown) in [("W12", "W12"), ("Rib", "Rib")] {
+        s.execute("weld.rename", &json!({"id": id, "name": name})).unwrap();
+        assert_eq!(held(&s), (format!("{shown} {kind}"), bead), "{name}");
+        assert_eq!(s.weld_of_body(&format!("{shown} {kind}")), Some(id));
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(held(&s), (format!("W12 {kind}"), bead), "undone");
+    s.execute("weld.renumber", &json!({})).unwrap();
+    assert_eq!(held(&s), (first, bead), "renumbered");
+}
+
+/// W892: a design saved with its weld converted to a body, and opened again, has no bead of that weld: the first
+/// list lays it, the next ones take that bead, and the view still draws none. With its plate 1 mm thicker below it is laid anew.
+#[test]
+fn a_converted_weld_of_an_opened_design_is_laid_once_w892() {
+    use serde_json::json;
+    let (mut s, id, world) = stem_welded();
+    let _ = s.with_weld_beads(world);
+    s.execute("weld.to_bodies", &json!({})).unwrap();
+    let bytes = s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap();
+    let (doc, model) = solidcraft_io::read_design_with_model(&bytes).unwrap();
+    let mut opened = Session::opened(doc, model.as_ref());
+    let kept = |s: &Session| -> Vec<usize> {
+        let held = s.weld_beads.lock().unwrap();
+        assert!(!held.built.contains_key(&id), "none for the view");
+        let of = held.before.iter().filter(|(of, _)| *of == id);
+        of.map(|(_, b)| b.beads.as_ref().unwrap()[0].body.solid_id()).collect()
+    };
+    assert!(kept(&opened).is_empty(), "none in the file");
+    // (held to the end: a solid is told by its address)
+    let first = opened.weld_laid_on(id, &opened.world_state().unwrap()).unwrap();
+    let solid = first.bodies[0].solid_id();
+    assert_eq!(kept(&opened), [solid]);
+    opened.execute("weld.export", &json!({})).unwrap();
+    let _ = opened.with_weld_beads(opened.world_state().unwrap());
+    assert_eq!(kept(&opened), [solid], "taken, not laid again");
+
+    let more = json!({"length":200,"width":60,"height":1,"corner":[-100,-30,-9],"operation":"join","targets":["Plate"]});
+    opened.execute("solid.box", &more).unwrap();
+    let again = opened.weld_laid_on(id, &opened.world_state().unwrap()).unwrap();
+    assert!(again.bodies[0].solid_id() != solid, "its plate changed");
+    assert_eq!(kept(&opened), [again.bodies[0].solid_id()]);
+}
+
+/// W979p: a suppressed weld of an opened design is laid once for the lists too, as a converted one is (W892): the next list
+/// takes that bead, and no weld is drawn.
+#[test]
+fn a_suppressed_weld_of_an_opened_design_is_laid_once_w979p() {
+    use serde_json::json;
+    let (mut s, id, _) = stem_welded();
+    s.doc_mut().welds[0].suppressed = true;
+    let bytes = s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap();
+    let (doc, model) = solidcraft_io::read_design_with_model(&bytes).unwrap();
+    let mut opened = Session::opened(doc, model.as_ref());
+    let laid = |s: &Session| s.weld_laid_on(id, &s.world_state().unwrap()).unwrap().bodies.remove(0);
+    // (held to the end: a solid is told by its address)
+    let first = laid(&opened);
+    opened.execute("weld.export", &json!({})).unwrap();
+    assert_eq!(laid(&opened).solid_id(), first.solid_id(), "taken, not laid again");
+    assert!(opened.weld_beads().is_empty(), "none drawn");
+}
+
+/// W921: a fillet with penetration is laid once without it for the lists: the next list takes that bead, the view keeps the
+/// one with its root. With its throat changed, or its plate 1 mm thicker below, it is laid anew.
+#[test]
+fn a_penetrated_weld_is_laid_once_without_its_root_for_the_lists_w921() {
+    use serde_json::json;
+    let (mut s, id, _) = stem_welded();
+    s.doc_mut().welds[0].settings.size.insert("s".into(), 5.0);
+    let _ = s.with_weld_beads(s.world_state().unwrap());
+    let drawn = |s: &Session| s.weld_beads.lock().unwrap().built[&id].beads.as_ref().unwrap()[0].body.clone();
+    let laid = |s: &Session| s.weld_laid_on(id, &s.world_state().unwrap()).unwrap().bodies.remove(0);
+    let volume = |b: &Body| b.volume_at(1e-6).unwrap();
+    let (root, first) = (drawn(&s), laid(&s));
+    assert!(volume(&first) < volume(&root) - 1.0, "without its root: {} of {}", volume(&first), volume(&root));
+    s.execute("weld.export", &json!({})).unwrap();
+    assert_eq!(laid(&s).solid_id(), first.solid_id(), "taken, not laid again");
+    assert_eq!(drawn(&s).solid_id(), root.solid_id(), "the view keeps its own");
+    assert_eq!(s.weld_beads.lock().unwrap().bare.len(), 1);
+
+    s.doc_mut().welds[0].settings.size.insert("a".into(), 3.0);
+    let thinner = laid(&s);
+    assert!(volume(&thinner) < volume(&first), "a 3 is laid anew");
+    let more = json!({"length":200,"width":60,"height":1,"corner":[-100,-30,-9],"operation":"join","targets":["Plate"]});
+    s.execute("solid.box", &more).unwrap();
+    assert!(laid(&s).solid_id() != thinner.solid_id(), "its plate changed");
+    assert_eq!(s.weld_beads.lock().unwrap().bare.len(), 1, "one kept of a weld");
+}
+
+/// W588: a move is told to wait while a bead is built, and not once it is there: then it builds none itself. Asked
+/// with no build under way, the build is started.
+#[test]
+fn a_move_waits_until_the_beads_are_built_w588() {
+    let (s, id, world) = stem_welded();
+    let _ = s.with_weld_beads(world.clone());
+    assert!(!s.waits_for_weld_beads("solid.move"), "the bead is there");
+    s.weld_beads.lock().unwrap().building = true;
+    assert!(s.waits_for_weld_beads("solid.move") && !s.waits_for_weld_beads("parameters.add"));
+    s.weld_beads.lock().unwrap().building = false;
+
+    assert_eq!(s.weld_awaited(), None);
+    s.keep_early_weld(id, Vec::new());
+    assert_eq!(s.weld_awaited(), Some(s.doc.welds[0].name()));
+    s.weld_beads.lock().unwrap().before.clear();
+    // (each turn finds the build it started under way, or over)
+    while s.waits_for_weld_beads("solid.move") {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(s.weld_beads.lock().unwrap().built[&id].beads.as_ref().is_ok_and(|beads| !beads.is_empty()));
+    let told = s.weld_beads_told();
+    s.tie_welds_to_model();
+    assert_eq!(s.weld_beads_told(), told, "nothing left for the move to build");
 }
 
 /// W121: two parts of an assembly, the web's weld still being worked out. The window's next edit, which no
@@ -4656,6 +5093,88 @@ fn a_spot_s_new_source_id_is_an_edit() {
     let saved = spot(serde_json::json!({"id":"S1"}));
     assert!(same_weld(&saved, &saved) && same_weld(&saved, &spot(serde_json::Value::Null)));
     assert!(!same_weld(&saved, &spot(serde_json::json!({"id":"S2"}))));
+}
+
+/// W30: past a gap of 1/16 in [2 mm] AWS D1.1:2025 7.21.1 grows a fillet's legs by it. A web 1.8 off its plate, z6 along
+/// 40: in a design in mm as asked, 36 / 2 x 40 = 720 mm3, in inches legs of 7.8, 1216.8. A change of the design's unit
+/// builds the weld again; nothing of the unit is saved with it.
+#[test]
+fn an_aws_weld_follows_the_design_s_unit_w30() {
+    use serde_json::json;
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":100,"width":40,"height":8,"corner":[-50,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+    s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,9.8],"operation":"new","body_name":"Web"})).unwrap();
+    let state = s.model.state();
+    let hit = |name: &str, from: [f64; 3], dir: [f64; 3]| state.body(name).unwrap().body.face_hits_by_ray(from, dir).unwrap()[0];
+    let (side, top) = (hit("Web", [20.0, 0.0, 20.0], [-1.0, 0.0, 0.0]), hit("Base", [20.0, 0.0, 50.0], [0.0, 0.0, -1.0]));
+    let weld = json!({"weld_type":"fillet","symbol_standard":"aws_a2_4_2020","face":"flat","size":{"z":6},"picks":{"line":[
+        {"face":side.point,"body":"Web","index":side.face},
+        {"face":top.point,"body":"Base","index":top.face}
+    ]}});
+    let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+    for (unit, want) in [("mm", 720.0), ("in", 1216.8), ("mm", 720.0)] {
+        s.execute("document.units", &json!({"units": unit})).unwrap();
+        let world = s.world_state().unwrap();
+        let laid = s.weld_laid_on(id, &world).unwrap_or_else(|| panic!("{unit}: not built"));
+        let volume: f64 = laid.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+        assert!((volume - want).abs() < 1e-3 * want, "{unit}: {volume}, not {want}");
+        assert!(!s.doc.welds[0].settings.inches);
+    }
+}
+
+/// W70: the gap and the angle asked on an AWS groove's symbol are read by what is told of the weld, so it is
+/// built again with them; an ISO document's are not read, nor what else is set on the symbol.
+#[test]
+fn a_groove_asked_on_an_aws_symbol_is_read_w70() {
+    let butt = |standard: &str, angle: Option<f64>| -> WeldSettings {
+        let mut s: WeldSettings = serde_json::from_value(serde_json::json!({"weld_type":"butt","symbol_standard":standard})).unwrap();
+        s.symbol_by_hand = angle.map(|a| serde_json::from_value(serde_json::json!({"arrow_side":{"angle_deg":a}})).unwrap());
+        s
+    };
+    let (asked, plain) = (butt("aws_a2_4_2020", Some(60.0)), butt("aws_a2_4_2020", None));
+    assert!(shape_of(&asked) != shape_of(&plain) && !same_weld(&plain, &asked) && same_weld(&asked, &asked));
+    let (asked, plain) = (butt("iso2553_2019_a", Some(60.0)), butt("iso2553_2019_a", None));
+    assert!(shape_of(&asked) == shape_of(&plain) && same_weld(&plain, &asked));
+}
+
+/// W70: two plates 10 thick stand 1 mm apart, an AWS butt weld in the gap. A gap of 6 set on its symbol alone is told once the
+/// weld is edited so (D1.1:2025 Figure 7.3 (A) takes 4 to 8), and no more once it is taken off; the bead stays 1 x 10 x 90.
+#[test]
+fn a_gap_set_on_an_aws_symbol_is_told_after_the_edit_w70() {
+    use serde_json::json;
+    let mut s = Session::default();
+    for (name, x) in [("PlateA", 0.0), ("PlateB", 60.0)] {
+        let p = json!({"length":59.0,"width":90.0,"height":10.0,"corner":[x, 0.0, 0.0],"operation":"new","body_name":name});
+        s.execute("solid.box", &p).unwrap();
+    }
+    let world = s.world_state().unwrap();
+    let pick = |name: &str, at: [f64; 3]| {
+        let index = world.body(name).unwrap().body.nearest_edge(at.into(), 1e-6).unwrap().unwrap().0;
+        json!({"body":name,"index":index,"edge":at})
+    };
+    let picks = json!({"groove":[pick("PlateA", [59.0, 45.0, 10.0]), pick("PlateB", [60.0, 45.0, 10.0])]});
+    let mut weld = json!({"weld_type":"butt","symbol_standard":"aws_a2_4_2020","groove":"square","face":"flat","size":{"h":1},"picks":picks});
+    let mut laid = |s: &mut Session, symbol: serde_json::Value| {
+        weld["symbol"] = symbol;
+        let placed = s.execute("weld.create", &weld).unwrap();
+        weld["replace"] = placed["id"].clone();
+        s.with_weld_beads(s.world_state().unwrap());
+        let held = s.weld_beads.lock().unwrap();
+        let built = &held.built[&s.doc.welds[0].id];
+        let volume = built.beads.as_ref().unwrap().iter().map(|b| b.body.volume_at(1e-9).unwrap()).sum::<f64>();
+        assert!((volume - 900.0).abs() < 0.01, "{volume}");
+        built.notices.iter().any(|n| matches!(n, WeldNotice::Inspected(_)))
+    };
+    assert!(!laid(&mut s, json!(null)));
+    assert!(laid(&mut s, json!({"by_hand":{"arrow_side":{"gap_mm":6.0}}})));
+    assert!(!laid(&mut s, json!(null)));
+}
+
+/// W70: a design in inches or feet takes a standard's inch values, one in mm or cm its metric ones.
+#[test]
+fn a_design_s_unit_picks_a_standard_s_own_values_w70() {
+    let inches = |units: &str| in_inches(&Document { units: units.into(), ..Document::default() });
+    assert_eq!(["in", "ft", "mm", "cm"].map(inches), [true, true, false, false]);
 }
 
 #[test]

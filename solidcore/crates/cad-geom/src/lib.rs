@@ -30,6 +30,7 @@ pub mod cage_symmetry;
 pub mod carried;
 pub mod cell_pairs;
 pub mod chain;
+pub mod channel_cut;
 pub mod channel_walls;
 pub mod chord_step;
 pub mod circle_points;

@@ -39,6 +39,7 @@ use crate::weld_groove::{
     near, reversed, run_section, stem_first, walls_at_gap, wedge_fill, weld_note, zone_tolerance,
 };
 use crate::weld_groove_broken::{Axis, Broken, Cuts};
+use crate::weld_inspected::Prepared;
 use crate::weld_mitre::RUN_OUT_LIFT;
 use crate::weld_tolerance::butt_gap_past;
 
@@ -163,6 +164,21 @@ pub(crate) struct RevolvedFill {
     /// Where holes or notches interrupt the groove: why it does not run all the way round, and what they
     /// leave of it. The fill and what is turned from it are whole ([`crate::weld_groove_broken`]).
     pub broken: Option<(RevolvedRefusal, Broken)>,
+    /// The groove as it is cut in the parts (W70); `None` where square ends touch.
+    pub prepared: Option<Prepared>,
+}
+
+/// The preparation of a groove cut from both faces of round parts, whose picks from the `arrow` side and from the `other`
+/// one name the groove faces that open there, and whether it lies between the ends of tubes. `None` where a side does not
+/// read, or square ends touch.
+pub(crate) fn prepared_from_both(arrow: [&GroovePick<'_>; 2], other: [&GroovePick<'_>; 2]) -> Option<(Prepared, bool)> {
+    let flat = FillOptions { run_out: None, face: Contour::Flat, second_face: None, depth: None };
+    let side = |picks| {
+        let read = revolved_groove_fillet_fill(picks, &flat, None, None).ok()?;
+        Some((read.prepared?, read.between_tubes()))
+    };
+    let ((near, tubes), (far, _)) = (side(arrow)?, side(other)?);
+    Some((near.and_other_side(&far), tubes))
 }
 
 impl RevolvedFill {
@@ -175,6 +191,11 @@ impl RevolvedFill {
     pub fn seam(&self) -> Seam {
         let [toe, _] = self.toe;
         Seam { at: toe, normal: Vec2::new(0.0, 1.0), thickness: (toe - self.root[0]).y.abs(), step: 0.0 }
+    }
+
+    /// Whether the groove lies between the ends of tubes: not round a disc in a hole, nor between solid bars.
+    pub(crate) fn between_tubes(&self) -> bool {
+        self.turn.x != 0.0 && !self.to_the_axis()
     }
 
     /// Whether the groove runs in to the axis (solid bars): it has no back.
@@ -666,7 +687,10 @@ fn fill_round(
         let walls = picks.iter().map(|p| p.part.clone()).zip(cuts).collect();
         (why, Broken { axis: Axis { origin, along: axis, out: radial, side: normal }, toe: *edge, walls, tol })
     });
-    Ok(RevolvedFill { section, turn, fill, zone, toe, root, fold, broken })
+    let [o, across_it, up] = [section.origin, section.x, section.y].map(|v| [v.x, v.y, v.z]);
+    let place = |p: Vec2| affine::parallelogram_point(o, across_it, up, p.x, p.y);
+    let prepared = if shut { None } else { Prepared::read(picks, &walls, [through, !through], &place, up.map(|v| -v), tol) };
+    Ok(RevolvedFill { section, turn, fill, zone, toe, root, fold, broken, prepared })
 }
 
 /// The groove's fill `flat` between parts end to end, flat from the left toe `l` to the right one `r`, with a face `height` high on it whose toes run

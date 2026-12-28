@@ -27,6 +27,7 @@ pub mod weld_groove;
 pub mod weld_groove_bent;
 mod weld_groove_broken;
 pub mod weld_groove_revolved;
+pub mod weld_inspected;
 pub mod weld_interface;
 pub mod weld_joints;
 pub mod weld_limits;

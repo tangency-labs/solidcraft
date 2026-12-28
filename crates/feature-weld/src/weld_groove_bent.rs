@@ -51,6 +51,7 @@ use crate::weld_groove::{
     walls_at_gap, weld_note, zone_tolerance,
 };
 use crate::weld_groove_revolved::seg;
+use crate::weld_inspected::Prepared;
 
 mod by_faces;
 mod free_curve;
@@ -138,6 +139,8 @@ pub struct BentGrooveWeld {
     /// The section's fill: its region in `section`, its depths and notes (in the kernel's words;
     /// [`BentGrooveWeld::notes`] says them in weld words).
     pub fill: ChannelFill,
+    /// The groove as it is cut in the parts (W70).
+    pub(crate) prepared: Option<Prepared>,
     /// The zone tolerance it was built with.
     zone: f64,
     /// Its notes that are not the fill's: where a rolled plate ends before the other, toes with less room than asked.
@@ -246,7 +249,7 @@ pub(crate) fn bent_groove_weld_as_asked(
     let (fill, told) = filled_over(picks, &read, options)?;
     let (body, section, path) = swept_along(picks[0], &read, &fill.region)?;
     let own = read.told.iter().cloned().chain(told).collect();
-    Ok(BentGrooveWeld { body, section, path, fill, zone: read.zone, own })
+    Ok(BentGrooveWeld { prepared: read.prepared(through(picks[1])), body, section, path, fill, zone: read.zone, own })
 }
 
 /// Sets the walls of `read` so far apart, each as far, that they stand `gap` apart at the root.
@@ -718,6 +721,12 @@ pub(crate) struct ToeSection {
 }
 
 impl ToeSection {
+    /// The groove as it is cut in the parts (W70), its walls read down to their backs; `on_plate`: a T joint's, the second
+    /// part its through part.
+    pub(crate) fn prepared(&self, on_plate: bool) -> Option<Prepared> {
+        Prepared::of_walls(&self.whole, [on_plate, !on_plate], self.tol)
+    }
+
     /// The first toe edge, a record edge of the first part.
     pub(crate) fn edge(&self) -> usize {
         self.toe.first().map_or(0, |t| t.edge)
