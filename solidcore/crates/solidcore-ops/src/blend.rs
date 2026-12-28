@@ -12417,6 +12417,9 @@ struct PlannedRunOut {
     seen: u64,
     plans: Vec<solidcore::blend::run_out::RunOut>,
     separation: Option<solidcore::blend::run_out::ChamferCutSeparation>,
+    /// For a round past a narrow end, the points beside the edge's outline that stay open if they
+    /// are ([`solidcore::blend::run_out::beside_outline`]).
+    beside: Vec<[f64; 3]>,
 }
 
 fn run_out_kind(kind: Blend) -> Option<solidcore::blend::run_out::RunOutKind> {
@@ -12438,7 +12441,7 @@ fn planned_run_out(
     which: RunOutPlan,
 ) -> Result<Option<PlannedRunOut>> {
     use solidcore::blend::run_out::{
-        plan, plan_chamfer_cut, plan_chamfer_through_walls, plan_past_narrow_ends,
+        beside_outline, plan, plan_chamfer_cut, plan_chamfer_through_walls, plan_past_narrow_ends,
         plan_past_narrow_side, plan_past_overlapping_strips, plan_past_swallowed_chain,
         plan_past_swallowed_strip, plan_past_swallowed_strips, plan_to_square_ends, RunOutKind,
     };
@@ -12467,6 +12470,7 @@ fn planned_run_out(
             }
         }
         let mut separation = None;
+        let mut beside = Vec::new();
         let planned = match which {
             RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
             // bands that overlap on a strip are the strip plans' to hold to what they take
@@ -12499,13 +12503,22 @@ fn planned_run_out(
                 plan_past_narrow_side(k, b, &picked, kind, each, keep_edges, rims)?
             }
         };
-        Ok(Ok::<_, Error>(planned.map(|plans| (plans, separation))))
+        if which == RunOutPlan::PastNarrowEnds && kind == RunOutKind::Round {
+            for (&e, p) in picked.iter().zip(planned.iter().flatten()) {
+                let points = beside_outline(k, b, e, p.reach, p.tolerance)?;
+                beside.extend(points.into_iter().map(|p| [p.x, p.y, p.z]));
+            }
+        }
+        Ok(Ok::<_, Error>(
+            planned.map(|plans| (plans, separation, beside)),
+        ))
     })??;
-    Ok(planned.map(|(plans, separation)| PlannedRunOut {
+    Ok(planned.map(|(plans, separation, beside)| PlannedRunOut {
         snapshot,
         seen,
         plans,
         separation,
+        beside,
     }))
 }
 
@@ -12528,6 +12541,7 @@ fn build_run_out(
         seen,
         plans,
         separation,
+        beside,
     } = plan;
     let expect = with_body("blend_running_out", &snapshot, |k, b| {
         Ok(Ok::<_, Error>(
@@ -12740,6 +12754,14 @@ fn build_run_out(
     let Some(out) = built else {
         return Ok(None);
     };
+    // a slot open at the end of the edge, which the fill has covered and partly filled
+    for at in beside {
+        if out.classify_point(at)? == crate::PointClass::Inside
+            && snapshot.classify_point(at)? == crate::PointClass::Outside
+        {
+            return Ok(None);
+        }
+    }
     // a strip's cuts leave the part in as many pieces as it was, nothing on its own; a closed void
     // they open is one shell less, and they close none off
     if matches!(

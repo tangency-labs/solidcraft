@@ -5499,6 +5499,73 @@ fn feature_in_band(
     Ok(!islands_in_band(k, b, &[(w.edge, radius)])?.is_empty())
 }
 
+/// How far beside a face's outline, and behind the face, [`beside_outline`] puts its points: this
+/// share of the round's reach. The strip that backs a fill is a tenth of the reach thick.
+const BESIDE: f64 = 1e-3;
+
+/// Points just behind the two flat faces of the edge `e`, on both sides of the outline `e` is part
+/// of, where that outline is nearer `e` than `reach`. Those in the open before a round is added
+/// along `e` stay open after it, whether a wall or a notch ends the round there: one that ends up
+/// inside the part is in a slot the round has covered and partly filled. [`feature_in_band`] does
+/// not see such a slot where it is open at the end of the edge, since its rim is then part of the
+/// edge's own outline. Empty where `e` is not a straight edge between flat faces.
+///
+/// # Errors
+/// The kernel's errors from the topology lookups and evaluations.
+pub fn beside_outline(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    reach: f64,
+    tolerance: f64,
+) -> Result<Vec<Point3>> {
+    /// Places looked at along each edge of the outline, in the middle of as many equal parts.
+    const PLACES: u32 = 8;
+    let mut points = Vec::new();
+    let Some(w) = straight_wedge(k, b, e, tolerance)? else {
+        return Ok(points);
+    };
+    let by = BESIDE * reach;
+    for (face, normal) in w.faces.into_iter().zip(w.normals) {
+        let loops = face_get_boundary_loops(b, face)?;
+        let mut rest = loops.edges.as_slice();
+        for n in loops.edge_counts {
+            let (own, after) = rest.split_at_checked(n).unwrap_or((rest, &[]));
+            rest = after;
+            if !own.contains(&e) {
+                continue;
+            }
+            for &side in own {
+                if side == e {
+                    continue;
+                }
+                let Some(curve) = edge::curve(b, side)? else {
+                    continue;
+                };
+                let interval = edge::interval(b, side)?;
+                for i in 0..PLACES {
+                    let t = interval.evaluate((f64::from(i) + 0.5) / f64::from(PLACES));
+                    let read = curve.evaluate(k, t, 1, true, true)?;
+                    let (Some(&p), Some(&d)) = (read.first(), read.get(1)) else {
+                        continue;
+                    };
+                    let p = Point3::new(p.x, p.y, p.z);
+                    let across = normal.cross(d);
+                    let length = across.length();
+                    if !(length > EFF_ZERO && length.is_finite())
+                        || edge_closest_point(k, b, e, p)?.closest.distance >= reach
+                    {
+                        continue;
+                    }
+                    let (behind, across) = (p - normal * by, across * (by / length));
+                    points.extend([behind + across, behind - across]);
+                }
+            }
+        }
+    }
+    Ok(points)
+}
+
 /// Whether a flat face at an end of `w` is narrower than its band of `reach` and turns into a
 /// curved face ([`narrow_end_into_curve`]).
 fn narrow_end(

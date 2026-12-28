@@ -9670,7 +9670,7 @@ fn chamfered_groove() -> Body {
     b
 }
 
-/// A pocket, a through hole or a boss on the upright face, inside the band of an inside round
+/// A pocket, a through hole, a boss or a slot open at the slanted end on the upright face, inside the band of an inside round
 /// that runs on past an oblique end wall's tangent seam: refused, the body left as it was. The
 /// round carried on past the seam covered the pocket's mouth and filled it a tenth of the radius
 /// deep, with no error. The part is the notch `y < 0, z > 0` of a block along x, met with a wall
@@ -9738,6 +9738,12 @@ fn an_inside_round_past_an_oblique_seam_is_refused_over_a_feature_in_its_band() 
                 BooleanOp::Subtract,
             ),
             ("boss", [2., -1., -4.], [2., 2., 2.], BooleanOp::Union),
+            (
+                "slot out through the end",
+                [2., -1., -4.],
+                [20., 4., 2.],
+                BooleanOp::Subtract,
+            ),
         ] {
             let b = boolean(part(), make_box(corner, size).unwrap(), op)
                 .unwrap()
