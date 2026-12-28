@@ -175,6 +175,7 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
 /// ([`solidcraft_engine::control_pending::command_reads_only`]) left on the window thread is
 /// listed with why in `copy_read_audit_tests`: a new one is classed there or here.
 const READ_ON_A_COPY: &[&str] = &[
+    "annotation.graphics.read",
     "drawing.scene",
     "drawing.view.snapshot",
     "model.mesh",

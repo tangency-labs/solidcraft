@@ -741,3 +741,42 @@ fn damaged_pmi_records_never_panic() {
         assert!(!read.not_read.is_empty(), "values {i}");
     }
 }
+
+#[test]
+fn drawn_pmi_text_keeps_links_on_members_and_does_not_infer_values_from_names() {
+    let records = r"#200=DRAUGHTING_CALLOUT('diameter 12',(#201,#202));
+#201=(ANNOTATION_CURVE_OCCURRENCE() ANNOTATION_OCCURRENCE() STYLED_ITEM('',(),#203));
+#203=GEOMETRIC_CURVE_SET('diameter',());
+#204=DIMENSIONAL_SIZE(#205,'diameter');
+#205=SHAPE_ASPECT('','',#13,.T.);
+#206=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#204,#100,#201);
+#207=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#204,#100,#200);
+#208=ANNOTATION_CURVE_OCCURRENCE('Flatness.1',(),#203);
+";
+    let file = |lines: &str| crate::STEP_WASHER.replace("ENDSEC;\nEND-ISO", &format!("{lines}ENDSEC;\nEND-ISO"));
+    let readings = step_read_callout_text(&file(records)).unwrap();
+    assert_eq!(readings.len(), 2);
+    assert_eq!(readings[0].semantic, [204]);
+    assert_eq!(readings[0].missing, [202]);
+    assert_eq!(readings[0].kinds, ["diameter"]);
+    assert!(readings[0].texts.is_empty());
+    assert_eq!(readings[1].item, 208);
+    assert!(readings[1].semantic.is_empty());
+    assert!(readings[1].texts.is_empty());
+    let duplicate = file("#200=DRAUGHTING_CALLOUT('a',());\n#200=DRAUGHTING_CALLOUT('b',());\n");
+    assert!(step_read_callout_text(&duplicate).is_err());
+}
+
+#[test]
+fn drawn_pmi_text_bounds_the_work_of_repeated_references() {
+    // The text itself fits. Expanding one long literal for every occurrence does not.
+    let text = "1".repeat(4096);
+    let members = vec!["#201"; 1025].join(",");
+    let records = format!(
+        "#200=DRAUGHTING_CALLOUT('a',({members}));\n#201=ANNOTATION_TEXT_OCCURRENCE('',(),#202);\n\
+         #202=TEXT_LITERAL('','{text}',#17,'',.RIGHT.,$);\n"
+    );
+    let file = crate::STEP_WASHER.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+    let error = step_read_callout_text(&file).unwrap_err();
+    assert!(error.to_string().contains("too much STEP annotation text"), "{error}");
+}

@@ -75,3 +75,26 @@ A tolerance comes in as the file has it or not at all: without one of its condit
 Not brought in yet, each listed in `not_read`: dimensions (on the model they are plane dimensions on projected edges, and the file names no plane) of every kind, datum targets by their letter and number, datum features and tolerances on a group of other features, spherical zones (S⌀), annotations on a vertex or a centre, frames naming a datum that did not come in, and records whose faces or edges did not come in as one item of the imported bodies. Text notes get one line with their number, and so do callouts that are only drawn: a file whose PMI is only graphical gives that one line.
 
 A name from the file is cut to its first 60 characters in these lines. A datum with more letters than that is listed and not read, and so is a frame that names it.
+
+## Review the text of a drawn annotation
+
+After `file.insert_step`, use the `feature` number from its reply. The original STEP file may be offline. The command reads the copy in the design, even if you imported without the PMI option.
+
+```json
+{
+  "command": "annotation.graphics.read",
+  "params": {"feature": 7, "search": "⌀10"}
+}
+```
+
+Omit `search` to see all callouts and standalone occurrences in the import. The search ignores case and checks the name, kind hints and each supplied text. To narrow the review to particular results, pass their `item` numbers in `items`, for example `[200, 220]`. An empty list selects none. Record numbers belong to one file.
+
+For each reading, compare the literal text with the validation property named `equivalent unicode string`. Each text names its source record and the occurrence or callout that owns it. A literal can also name its placement. The reply lists annotation plane records and directly linked advanced face records. These are references into the file. Check the actual target and units before entering any value.
+
+| State | What to check |
+| --- | --- |
+| `linked` | The file links the drawing to data. Check those records first, even if the importer could not use them. |
+| `unknown` | Look at `reasons` for missing text, a placeholder, differing strings or a broken reference. For example, `+0.02` and `+0.03` stay separate. |
+| `check` | Compare the supplied text with the drawing. A name such as “diameter” is only a hint. |
+
+The command does not recognise strokes, choose a value, or confirm a requirement. No reading enters `annotation.list`, inspection, or export. Reopening the design recomputes the readings on request. The reader refuses duplicate STEP ids and limits a review to 10,000 drawings, 100,000 occurrences, 200,000 link visits and 4 MiB of copied text.
