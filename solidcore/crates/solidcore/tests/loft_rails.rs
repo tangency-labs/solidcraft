@@ -8,6 +8,7 @@
 
 use solidcore::curve::arc::ArcDefinition;
 use solidcore::curve::curve::Curve;
+use solidcore::curve::ellipse::Ellipse;
 use solidcore::curve::hermite_curve::HermiteCurve;
 use solidcore::error::sweep::SweepFailure;
 use solidcore::error::{Reason, SolidError};
@@ -98,18 +99,15 @@ fn square_scale_rails_that_pass_are_refused_for_sheets_and_solids() {
 fn two_circles_with_a_scale_rail_past_the_other_are_refused() {
     let mut k = Kernel::default();
     let circle = |z| {
-        Curve::arc(
-            &k,
-            &ArcDefinition {
-                centre: Point3::new(0.0, 0.0, z),
-                axis: Vec3::Z,
-                reference: Vec3::X,
-                radius: 10.0,
-                start: 0.0,
-                end: std::f64::consts::TAU,
-            },
-        )
-        .unwrap()
+        let arc = ArcDefinition {
+            centre: Point3::new(0.0, 0.0, z),
+            axis: Vec3::Z,
+            reference: Vec3::X,
+            radius: 10.0,
+            start: 0.0,
+            end: std::f64::consts::TAU,
+        };
+        Curve::from(Ellipse::arc(&k, &arc).unwrap())
     };
     let (lower, upper) = ([circle(0.0)], [circle(40.0)]);
     let sections = scale_sections(&lower, &upper);

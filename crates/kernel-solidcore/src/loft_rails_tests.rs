@@ -304,7 +304,7 @@ fn scale_rails_that_cross_at_one_point_keep_the_prism() {
         assert!(close(v, 16_000.0, 1e-7), "volume {v} vs 16000");
     }
     let sheet: Vec<_> = sections.iter().map(|(plane, shape)| (*plane, shape.segs.clone())).collect();
-    let area = measure(&loft_sheet_with_rails(&sheet, &rails, RailFit::Scale).unwrap()).area;
+    let area = measure(&loft_sheet_with_rails(&sheet, &rails, RailFit::Scale).unwrap()).unwrap().area;
     assert!(close(area, 3200.0, 1e-7), "area {area} vs 3200");
 
     let bent = (0..=40).map(|i| f64::from(i) / 40.0).map(|f| Vec3::new(-5.0 * f, -10.0 - 4.0 * f * (1.0 - f), 40.0 * f)).collect();
