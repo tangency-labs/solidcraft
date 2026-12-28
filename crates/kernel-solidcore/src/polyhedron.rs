@@ -145,7 +145,7 @@ fn polyhedron_record(hs: &[HalfSpace], verts: &[Vec3], faces: &[(usize, Vec<usiz
                 }
             }
             // The line in the plane's parameters, on the edge's interval in its direction.
-            edges.push(OrientedEdge { edge: e, forward, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![ps, pt] } });
+            edges.push(OrientedEdge { edge: e, forward, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![ps, pt] }.into() });
         }
         let w = |x: Vec3| [x.x, x.y, x.z];
         out.push(rec::Face {
