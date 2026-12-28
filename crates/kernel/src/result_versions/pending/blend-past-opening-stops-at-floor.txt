@@ -1,0 +1,1 @@
+blend: past-opening rounds stop the opening column at its floor instead of extending past a thin back wall (#41236)

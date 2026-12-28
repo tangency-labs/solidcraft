@@ -146,7 +146,7 @@ fn a_cut_that_keeps_what_it_removes_is_checked_without_an_error() {
         *distance = "4 mm".into();
     }
     checked(&mut h);
-    h.step(&json!({"widget": "Reverse Direction"})).unwrap();
+    h.step(&json!({"widget": "Reverse direction"})).unwrap();
     checked(&mut h);
     errors(&mut h, "reversed");
     pick_extrude(&mut h, CUT);
