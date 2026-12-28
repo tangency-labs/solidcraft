@@ -84,7 +84,8 @@ pub fn fillet_g2_corners_removing(body: &Body, edges: &[Vec3], radius: f64, setb
 }
 
 /// [`fillet_g2`] (curvature-continuous sections) whose corners where three or more rounded edges
-/// meet are G2 patches, as [`fillet_g2_corners`] builds them, with the picks whose edges a larger,
+/// meet are G2, set back as [`fillet_g2_corners`] sets them back: solidcore's setback corner, or
+/// where it builds none the patch [`fillet_g2_corners`] fits. Also the picks whose edges a larger,
 /// overflowing round removed whole ([`adapter::fillet_g2_with_g2_corners_removing`]).
 ///
 /// # Errors
@@ -193,6 +194,24 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     }
     match which(op) {
         Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_variable_spline_chain(body, edges, start, spline)),
+    }
+}
+
+/// Round the seam at `edges` (a chain of edges between the same two faces) of a body sewn from two
+/// with the rolling ball whose contact with one of the faces follows the hold line `hold`, a
+/// polyline on or near that face from one end of the seam to the other: the face sewn from body
+/// `first` of the two (where the stitch's history does not say which, the face nearest `at`). The
+/// radius varies along the seam so that the round meets that face along the line
+/// ([`adapter::fillet_hold_line`]). Always solidcore's: a registered kernel is not asked, as its
+/// interface has no round along a line.
+///
+/// # Errors
+/// A hold line no round follows (it touches the other face, turns back along the seam, stops
+/// short of an end or bends too often), refused with why; those of
+/// [`fillet_variable_spline_chain`].
+pub fn fillet_hold_line(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<Body> {
+    match which(OpKind::Fillet) {
+        Which::Solidcore => adapter::fillet_hold_line(body, edges, hold, first, at),
     }
 }
 

@@ -123,25 +123,35 @@ fn import_reads_key(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
     h.finish()
 }
 
-enum ImportPayload {
-    Step { step: Arc<str>, digest: u64, closed_surface_models: bool },
-    Records { records: kernel::SharedRecords, digest: u64 },
+enum ImportPayload<'a> {
+    /// `saved`: the product tree the feature kept ([`kernel::step_import_of_design`]).
+    Step {
+        step: Arc<str>,
+        digest: u64,
+        closed_surface_models: bool,
+        saved: &'a [kernel::StepNode],
+    },
+    Records {
+        records: kernel::SharedRecords,
+        digest: u64,
+    },
 }
 
-impl ImportPayload {
+impl ImportPayload<'_> {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Step { step: a, digest: da, closed_surface_models: ca }, Self::Step { step: b, digest: db, closed_surface_models: cb }) => {
-                da == db && ca == cb && a.len() == b.len() && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
-            }
+            (
+                Self::Step { step: a, digest: da, closed_surface_models: ca, saved: sa },
+                Self::Step { step: b, digest: db, closed_surface_models: cb, saved: sb },
+            ) => da == db && ca == cb && a.len() == b.len() && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()) && sa == sb,
             (Self::Records { records: a, digest: da }, Self::Records { records: b, digest: db }) => da == db && a == b,
             _ => false,
         }
     }
 }
 
-struct ImportJob {
-    payload: ImportPayload,
+struct ImportJob<'a> {
+    payload: ImportPayload<'a>,
     features: Vec<u64>,
 }
 
@@ -196,7 +206,7 @@ pub(super) fn prefetch_imports(
         if f.suppressed || subset_imports.contains(&f.id) {
             continue;
         }
-        let FeatureKind::Import { step, records, body_index, .. } = &f.kind else {
+        let FeatureKind::Import { step, records, body_index, components, .. } = &f.kind else {
             continue;
         };
         // A selected read is made by the main loop, which knows the selection.
@@ -231,7 +241,10 @@ pub(super) fn prefetch_imports(
             None => {
                 let d = import_digests.get(f.id, step).unwrap_or(0);
                 let tag = if f.closed_surface_models { 2u8 } else { 0u8 };
-                ((tag, d, step.len()), ImportPayload::Step { step: step.clone(), digest: d, closed_surface_models: f.closed_surface_models })
+                (
+                    (tag, d, step.len()),
+                    ImportPayload::Step { step: step.clone(), digest: d, closed_surface_models: f.closed_surface_models, saved: components },
+                )
             }
         };
         let existing = by_digest.get(&bucket_key).and_then(|indices| indices.iter().copied().find(|&idx| jobs[idx].payload.same(&payload)));
@@ -259,8 +272,8 @@ pub(super) fn prefetch_imports(
             return None;
         }
         match &job.payload {
-            ImportPayload::Step { step, closed_surface_models, .. } => {
-                let imp = kernel::step_import_shared_with_workers_mode(step, inner, *closed_surface_models).ok()?;
+            ImportPayload::Step { step, closed_surface_models, saved, .. } => {
+                let imp = kernel::step_import_of_design(step, Some(inner), None, *closed_surface_models, saved).ok()?;
                 if kernel::watch::cancelled() {
                     return None;
                 }
@@ -302,6 +315,7 @@ fn relative_chain_candidate(kind: &FeatureKind) -> bool {
             | FeatureKind::Cylinder { .. }
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
+            | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
             | FeatureKind::Coil { sketch: None, axis_ref: None, .. }
             | FeatureKind::Sketch { .. }
@@ -625,7 +639,7 @@ fn eval_component_chain(
                 note_cut_cavity(doc, &state, &next, f, &mut warning);
             }
             r.and_then(|()| {
-                absorb_sheet_cuts(doc, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
+                absorb_sheet_cuts(doc, vals, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
             })
             // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
             .map(|()| note_cut_removed(doc, &state, &next, f, &mut warning))
@@ -813,7 +827,7 @@ mod tests {
             f.component = comp;
             f.body_names = vec![if k < 2 { "SharedBlock".into() } else { format!("ImpBody{k}") }];
             if k == 2 {
-                f.link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]];
+                f.link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]].into();
                 f.link_threads = vec![vec![ThreadInfo {
                     feature: 0,
                     body: String::new(),

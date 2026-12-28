@@ -1516,6 +1516,12 @@ fn isolate_in_a_placed_copys_group_menu_goes_by_that_copys_bodies() {
         let isolate = items.iter().find(|i| i.id == "ui.isolate").map(|i| i.params.clone());
         isolate.flatten().map(|p| p["bodies"].clone())
     };
+    let moved = |scope: &str| {
+        let items = crate::browser::group_items(&h.app, group, scope);
+        items.iter().find(|i| i.id == "ui.moveBodies").and_then(|i| i.params.clone()).map(|p| p["bodies"].clone())
+    };
+    assert_eq!(moved(&format!("o:{first}")), Some(json!(["KB"])), "Move/Copy takes the first placement's body (#36443)");
+    assert_eq!(moved(&format!("o:{second}")), Some(json!([copy])), "and in the copy the copy's body");
     assert_eq!(isolated(&format!("o:{first}")), Some(json!(["KB"])), "the first placement isolates its own body");
     assert_eq!(isolated(&format!("o:{second}")), Some(json!([copy])), "the copy isolates the copy's body");
 
@@ -3848,4 +3854,48 @@ fn exploded_views_folder_waits_while_the_exploded_view_dialog_previews() {
     crate::dialogs::cancel(&mut h.app);
     h.settle();
     assert!(h.app.session.exploded.is_empty() && h.app.session.pending_moves.is_empty(), "cancel leaves the design assembled");
+}
+
+/// #40317: F2 renames the named selection or saved section whose row was clicked last, and their
+/// menus show F2.
+#[test]
+fn f2_renames_a_clicked_named_selection_or_saved_section() {
+    use crate::context_menu::{RenameWhat, Target, items};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"One"})).unwrap();
+    h.app.run("named_selection.save", json!({"items":[{"type":"body","name":"One"}],"name":"Picked"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY"})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Cut"})).unwrap();
+    h.app.tree.expanded.insert("namedselections".into());
+    h.app.tree.expanded.insert("analysis".into());
+    h.settle();
+    for (row, target, what) in [
+        ("namedselection:0", Target::NamedSelection { name: "Picked".into() }, RenameWhat::Selection("Picked".into())),
+        ("saved_section:Cut", Target::SavedSection { name: "Cut".into() }, RenameWhat::SavedSection("Cut".into())),
+    ] {
+        let menu = items(&h.app, &target);
+        assert_eq!(menu.iter().find(|i| i.label == "Rename").map(|i| i.shortcut.as_str()), Some("F2"), "{row}");
+        let label = match &what {
+            RenameWhat::SavedSection(_) => "row:Cut",
+            _ => "row:Picked",
+        };
+        h.step(&json!({"click":{"handle":label}})).unwrap();
+        h.step(&json!({"key":"F2"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.menu.rename.as_ref().map(|r| r.what.clone()), Some(what), "{row}");
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+    }
+    // A saved section that is not on show is still the row picked.
+    crate::browser::set_saved_section_shown(&mut h.app, "Cut", false);
+    assert!(crate::dialogs::saved_section_planes(&h.app, "Cut").is_empty());
+    h.settle();
+    // Another row first: a second click on the same one would be a double click.
+    h.step(&json!({"click":{"handle":"row:Picked"}})).unwrap();
+    h.frames(30);
+    h.step(&json!({"click":{"handle":"row:Cut"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key":"F2"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.menu.rename.as_ref().map(|r| r.what.clone()), Some(RenameWhat::SavedSection("Cut".into())), "hidden");
 }
