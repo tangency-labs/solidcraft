@@ -1631,6 +1631,25 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn is_dropped_end(&self, original: Handle, vertex: Handle) -> bool {
+        matches!(
+            (original.object, vertex.object),
+            (
+                Object::Topology(Arena::Original, EntityRef::Edgeuse(u)),
+                Object::Topology(Arena::Original, EntityRef::Vertex(v)),
+            ) if self.inner.dropped_ends.contains(&(u, v))
+        )
+    }
+
+    fn closes_in_inset(&self, original: Handle) -> bool {
+        match original.object {
+            Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => {
+                !self.is_local_operation() && self.inner.closed_edgeuses.contains_key(&u)
+            }
+            _ => false,
+        }
+    }
+
     fn note_closed_edgeuse(&mut self, original: Handle, point: Point3) {
         if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
             self.inner.closed_edgeuses.insert(u, point);

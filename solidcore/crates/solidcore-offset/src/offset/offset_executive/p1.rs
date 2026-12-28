@@ -413,7 +413,8 @@ pub struct OffsetExecutive {
     pub(super) mated_edgeuses: BTreeSet<EdgeuseId>,
     /// Not upstream (#26099): in a local operation, the original edge uses whose offset
     /// closes to a point, and that point (`trim_extended_edge`); the gap search squeezes
-    /// their offset edges out (`squeeze_edges_closed_at_points`).
+    /// their offset edges out (`squeeze_edges_closed_at_points`). In an inset
+    /// (tangency-labs/solidcore#3411), [`OffsetExecutive::squeeze_closed_inset_edges`] does.
     pub(super) closed_edgeuses: BTreeMap<EdgeuseId, crate::math::Point3>,
     /// Not upstream: the source uses whose mated offset reached no neighbour's offset at
     /// either end (the trim took the drop of both its vertices): where both edges of a

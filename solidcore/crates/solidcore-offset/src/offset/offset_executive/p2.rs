@@ -3050,6 +3050,8 @@ impl OffsetExecutive {
                 }
             }
 
+            self.squeeze_closed_inset_edges(kernel, original, notifications)?;
+
             // Separate surviving walls before closing gaps or extracting solids.
             self.remove_empty_attachments(kernel, original, notifications)?;
             // (not upstream) a face of two edges whose offset is empty is taken out, its
@@ -3864,6 +3866,42 @@ impl OffsetExecutive {
             return Ok(None);
         }
         Ok(Some(first))
+    }
+
+    /// Not upstream (tangency-labs/solidcore#3411): in an inset, squeezes out of both its
+    /// faces' offsets each edge whose two ends met in one point (`closed_edgeuses`, noted by
+    /// `trim_extended_edge`): a wall as thick as the round under an overhang brings the
+    /// hollow's ceiling to the round's lower line, and the upright edge between them has no
+    /// length left. The edges mated beside it end at that point, one corner of four faces.
+    /// Both faces stay, and meet only there, so the edge is no longer one the merge has to
+    /// cut them along. It is, and so refused if they do not close, where either face keeps its
+    /// edge: none or several offset edges, or ends that did not both come to the point. (A local
+    /// operation's are squeezed by the gap search.)
+    fn squeeze_closed_inset_edges(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &Brep,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        if self.operation() == OffsetOperation::LocalOperation {
+            return Ok(());
+        }
+        for (closed, _) in std::mem::take(&mut self.closed_edgeuses) {
+            kernel.check_cancelled(OP_EXTENDED)?;
+            let edge = input_edgeuse_edge(original, closed, OP_EXTENDED)?;
+            let mut uses = crate::topology::edge::edgeuses(original, edge, None, None)?;
+            uses.retain(|&edgeuse| self.offset_edgeuse(edgeuse).is_some());
+            let &[one, other] = uses.as_slice() else {
+                continue;
+            };
+            if self.squeeze_collapsed_end_edge(kernel, one, notifications)?
+                && self.squeeze_collapsed_end_edge(kernel, other, notifications)?
+            {
+                self.unmated_edgeuses.remove(&one);
+                self.unmated_edgeuses.remove(&other);
+            }
+        }
+        Ok(())
     }
 
     /// Not upstream (WR-346): squeezes out the offset edge of original edge use
