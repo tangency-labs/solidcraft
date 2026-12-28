@@ -3001,7 +3001,9 @@ fn onto_panels(
     let mut through_laps: BTreeSet<usize> = BTreeSet::new();
     // Unfolded, the flat's pieces: what of a panel's chart lies on another's material there.
     let mut laid: Vec<(Piece, Region2)> = Vec::new();
-    if let Some(walls) = walls.filter(|w| !w.is_empty()) {
+    // A cut with no wall of its own is read too: each of its walls lies in one plane with an older
+    // cut's, and the bend between two such cuts goes with it (#40909).
+    if let Some(walls) = walls {
         let fold =
             if sk.unfolded { None } else { Some(crate::sheet_surface_convert::fold_onto(&sk.sheet, &dev, &sk.places).map_err(|e| e.to_string())?) };
         let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut FlatWork::new()).map_err(|e| e.to_string())?.geometry;
@@ -3437,7 +3439,8 @@ fn onto_panels(
     // that no wall reaches is read by region (see [`held`]), and whether the body still has it at
     // one point of it; where it has not, the stretch is a cut of the sheet's. A cut that ends
     // where the bend does takes the stretch and nothing of the panel beside it, which by region
-    // holds it still (#39520): there it went if the body had it before the cut.
+    // holds it still (#39520), and so does one between two older cuts (#40909): there it went if the
+    // body had it before the cut.
     if let Some((fold, pieces)) = &whole {
         for (k, (piece, region)) in pieces.iter().enumerate() {
             let (Piece::Zone(z), false, false) = (*piece, region.outer.segs.is_empty(), touched.contains(&k)) else { continue };
