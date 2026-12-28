@@ -747,6 +747,7 @@ sketch.insert_dxf                 2D sketch only (the sketch solver and engine t
 sketch.insert_svg                 2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.inspect                    2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.line.midpoint              2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.line.segment_kind          2D sketch only (lines or arcs in the window's Line tool); no kernel operation
 sketch.link_visibility            projection links: engine tests in crates/engine/src/cmd/sketch_link_manage_tests.rs
 sketch.loose_ends                 2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.loose_ends.tie             2D sketch only (the sketch solver and engine tests); no kernel operation
