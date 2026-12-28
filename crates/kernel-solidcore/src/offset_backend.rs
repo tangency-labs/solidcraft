@@ -643,6 +643,8 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         let first = match without_touching_rules {
             Err(first)
                 if !crate::smlib_boolean::stopped(&first.0)
+                    // (an internal failure is the answer, as for the closing hairs above: #40645 review)
+                    && !matches!(first.0, KernelError::Internal(_))
                     && first.1.as_ref().is_some_and(rules_may_cure)
                     && tagged.curved_wall_at_four_face_corner().unwrap_or(false) =>
             {
