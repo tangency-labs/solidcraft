@@ -263,6 +263,8 @@ pub(crate) use file::NAMES_MESSAGE;
 pub(crate) use file::READER_MESSAGE;
 pub(crate) use file::UP_MESSAGE;
 pub(crate) use file::import::realign_imports;
+#[cfg(test)]
+pub(crate) use file::import::{pairs_by_solid, placed_bodies};
 pub(crate) use file::mesh_crease_angle;
 pub(crate) use file::names_form;
 pub use file::open_steps::OpenSteps;

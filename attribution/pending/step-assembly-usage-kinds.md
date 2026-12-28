@@ -1,0 +1,5 @@
+| File | Author | Source | Licence |
+|---|---|---|---|
+| tests/step-regressions/assembly_deeper_placement_name.step | SolidCraft contributors | Original synthetic assembly (one plate in a sub-assembly, and a record that names it from the top), written entity by entity from the public EXPRESS schema by a script; no user part, no third-party geometry; STEP import regression fixture | CC0-1.0 |
+| tests/step-regressions/assembly_top_part_with_documents.step | SolidCraft contributors | Original synthetic assembly (two plates, the top part with a document), written entity by entity from the public EXPRESS schema by a script; no user part, no third-party geometry; STEP import regression fixture | CC0-1.0 |
+| tests/step-regressions/assembly_usage_with_quantity.step | SolidCraft contributors | Original synthetic assembly (one screw, its usage with the quantity 4), written entity by entity from the public EXPRESS schema by a script; no user part, no third-party geometry; STEP import regression fixture | CC0-1.0 |

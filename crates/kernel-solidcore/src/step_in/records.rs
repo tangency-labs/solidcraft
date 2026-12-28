@@ -294,6 +294,7 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
         file_name: String::new(),
         time_stamp: String::new(),
         authorization: String::new(),
+        attributes: super::FileAttributes::default(),
     })
 }
 
@@ -486,6 +487,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         file_name: String::new(),
         time_stamp: String::new(),
         authorization: String::new(),
+        attributes: super::FileAttributes::default(),
     });
     super::remember(key, false, &imp, digest.bytes <= super::KEEP_SMALL_BYTES);
     Ok((records, imp))

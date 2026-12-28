@@ -3,7 +3,7 @@
 //! GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT's distance uncertainty. Missing or malformed units read
 //! as millimetres and radians; nothing here fails.
 
-use crate::p21::{Exchange, Param};
+use crate::p21::{Entity, Exchange, Param};
 use crate::read::Units;
 use std::collections::HashSet;
 
@@ -159,6 +159,48 @@ fn grams_at(ex: &Exchange, id: u64, depth: usize) -> Option<f64> {
     let mp = &factor.records.iter().find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2)?.params;
     let g = mp.first()?.as_f64()? * grams_at(ex, mp.get(1)?.as_ref_id()?, depth + 1)?;
     (g.is_finite() && g > 0.0).then_some(g)
+}
+
+/// The most elements and bytes of a unit's name; what is past them is left out.
+const NAME_ELEMENTS: usize = 16;
+const NAME_BYTES: usize = 128;
+
+/// The name of unit `#id`, in the file's own words: a conversion based or a context dependent
+/// unit's label (`INCH`, `each`), an SI unit's prefix and name (`millimetre`), and a derived
+/// unit's elements with their powers (`gram centimetre^-3`). `None` for a unit that gives none.
+pub fn name(ex: &Exchange, id: u64) -> Option<String> {
+    let e = ex.get(id)?;
+    if let Some(own) = own_name(e) {
+        return Some(own);
+    }
+    let elements = e.record("DERIVED_UNIT")?.first()?.as_list()?;
+    let mut out = String::new();
+    for p in elements.iter().take(NAME_ELEMENTS).filter_map(|x| ex.get(x.as_ref_id()?)?.record("DERIVED_UNIT_ELEMENT")) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let unit = p.first().and_then(Param::as_ref_id).and_then(|u| ex.get(u)).and_then(own_name);
+        out.push_str(unit.as_deref().unwrap_or("?"));
+        if let Some(power) = p.get(1).and_then(Param::as_f64).filter(|x| *x != 1.0) {
+            out.push_str(&format!("^{power}"));
+        }
+    }
+    Some(out).filter(|n| !n.is_empty())
+}
+
+/// The name unit `e` has without its elements, in at most [`NAME_BYTES`] bytes.
+fn own_name(e: &Entity) -> Option<String> {
+    if let Some(p) = e.record("CONVERSION_BASED_UNIT").or_else(|| e.record("CONTEXT_DEPENDENT_UNIT")) {
+        let label = p.iter().find_map(Param::as_str)?;
+        let end = label.char_indices().map(|(at, c)| at + c.len_utf8()).take_while(|end| *end <= NAME_BYTES).last()?;
+        return label.get(..end).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    }
+    // Some derived units have a name of their own, as `SI_FORCE_UNIT((…),*,$,.NEWTON.)`.
+    let si = e.records.iter().find(|r| r.name.starts_with("SI_") && r.name.ends_with("UNIT"))?;
+    let (name, rest) = si.params.split_last()?;
+    let name = name.as_enum().filter(|n| n.len() <= NAME_BYTES)?;
+    let prefix = rest.last().filter(|p| is_si_prefix(p)).and_then(Param::as_enum).unwrap_or("");
+    Some(prefix.to_ascii_lowercase() + &name.to_ascii_lowercase())
 }
 
 /// The units and uncertainty of the representation context `id`.

@@ -73,7 +73,8 @@ pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, closed_sur
 /// The bytes' format: a reader of another one finds nothing.
 /// 3: bodies keep their exact mass properties and tight bounding box.
 /// 4: bodies keep the material the file states, so an import kept before that is read again.
-const MAGIC: &[u8; 8] = b"SCSTEPI4";
+/// 5: the import keeps what the file states of its parts, and what became of it.
+const MAGIC: &[u8; 8] = b"SCSTEPI5";
 
 fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, closed_surface_models: bool, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
@@ -202,6 +203,8 @@ struct Kept {
     time_stamp: String,
     #[serde(default)]
     authorization: String,
+    #[serde(default)]
+    attributes: super::FileAttributes,
 }
 
 /// What an import's check found, and the parts it healed (their B-reps follow the bodies').
@@ -508,6 +511,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
         file_name: read.file_name.clone(),
         time_stamp: read.time_stamp.clone(),
         authorization: read.authorization.clone(),
+        attributes: read.attributes.clone(),
     };
     let record = serde_json::to_vec(&kept).map_err(invalid)?;
     let mut out = Vec::with_capacity(16 + record.len() + breps.iter().map(Vec::len).sum::<usize>());
@@ -634,6 +638,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
         file_name: kept.file_name,
         time_stamp: kept.time_stamp,
         authorization: kept.authorization,
+        attributes: kept.attributes,
     })
 }
 
@@ -762,5 +767,6 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
         file_name: kept.file_name,
         time_stamp: kept.time_stamp,
         authorization: kept.authorization,
+        attributes: kept.attributes,
     })
 }

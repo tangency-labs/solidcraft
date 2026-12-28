@@ -53,7 +53,7 @@ pub struct LeftOut {
 
 /// Product metadata read from a STEP file: the product definition's own fields and its
 /// `PROPERTY_DEFINITION`s, already checked and mapped to SolidCraft's names.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct StepMetadata {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub part_number: String,
@@ -79,6 +79,151 @@ impl StepMetadata {
             && self.finish.is_empty()
             && self.properties.is_empty()
     }
+}
+
+/// A value a file states of a part, a placement, a shape or a material, as it writes it, and what
+/// the import made of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileAttribute {
+    /// The part it is of, by the file's name for it; empty when the file says none.
+    pub part: String,
+    pub on: AttributeOn,
+    /// The file's name for the placement it is on ([`AttributeOn::Occurrence`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<String>,
+    pub name: String,
+    /// The name of this one of the attribute's several values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    pub class: AttributeClass,
+    /// `None`: the file gives none, or none that can be read.
+    pub value: Option<AttributeValue>,
+    /// A measure's unit, in words; `None` when the file gives none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    pub fate: AttributeFate,
+}
+
+/// What a [`FileAttribute`] is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributeOn {
+    Part,
+    /// One placement of the part.
+    Occurrence,
+    /// Some of the part's shape, such as a face.
+    Shape,
+    /// A dimension, a tolerance or a datum.
+    Pmi,
+    /// Something else in the file.
+    Other,
+}
+
+/// Whose a [`FileAttribute`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributeClass {
+    /// The user's, or the file does not say.
+    User,
+    /// Product data: a part number, a revision, a property the file marks as such.
+    Pdm,
+    /// The writing system's own.
+    System,
+    /// A value of a material.
+    Material,
+}
+
+/// A [`FileAttribute`]'s value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributeValue {
+    Text(String),
+    Integer(i64),
+    Real(f64),
+    Boolean(bool),
+    /// In [`FileAttribute::unit`].
+    Measure(f64),
+}
+
+/// What an import made of a [`FileAttribute`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributeFate {
+    /// It is a field of its part's metadata ([`StepNode::metadata`]): the first product of the
+    /// tree with that name and metadata, by its place in [`tree_nodes`].
+    Metadata(usize),
+    /// It is one of the free properties there ([`StepMetadata::properties`]).
+    Property(usize),
+    /// It is in the material of this body (an index into [`StepImport::bodies`]).
+    Material(usize),
+    /// It is nowhere in the import.
+    Unused(AttributeUnused),
+}
+
+/// Why a [`FileAttribute`] is nowhere in the import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributeUnused {
+    /// Its part is no component: the file does not place it, or it has no body.
+    NoComponent,
+    /// Its part has no body to give the material to.
+    NoBody,
+    /// Only texts are read as a part's properties.
+    NotText,
+    /// It is on a placement, a dimension or something else that keeps no properties.
+    NotOnAPart,
+    /// The file gives no value.
+    NoValue,
+    /// Its value is of a kind that is not read, or one of more than the reader looks at.
+    NotRead,
+    /// Its part has another value of that name, which is kept.
+    OtherValueKept,
+    /// Its name is one of the design's own metadata.
+    ReservedName,
+    /// Its name is empty, too long or has a control character.
+    NameNotUsable,
+    /// Its value is too long, has a control character or is a placeholder.
+    ValueNotUsable,
+    /// Its part has as many properties as one keeps.
+    TooMany,
+    /// It is a value of a material other than the one name and density a body keeps.
+    MaterialValue,
+    /// The file states the material in a form that is not read: a designation, or a product the
+    /// part is made from.
+    MaterialForm,
+}
+
+/// The values a file states ([`FileAttribute`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FileAttributes {
+    /// The first [`Self::LISTED`] of those in the metadata, of those in a material and of the rest,
+    /// and the first [`Self::LISTED_EACH`] of every other fate: a part or a body whose values the
+    /// design does not take is named wherever the file has it. In the file's order, and then each
+    /// part's own fields. A long text is cut and ends in `…`.
+    pub listed: Vec<FileAttribute>,
+    /// How many there are of each fate, the listed ones too, in the order of the fates.
+    pub counts: Vec<(AttributeFate, usize)>,
+}
+
+impl FileAttributes {
+    /// How many are listed of those in the metadata, of those in a material, and of the rest.
+    pub const LISTED: usize = 100;
+    /// How many are listed of each fate past that, up to [`Self::LISTED_MOST`] of the three kinds
+    /// each.
+    pub const LISTED_EACH: usize = 4;
+    /// The most that are listed of a kind.
+    pub const LISTED_MOST: usize = 5000;
+}
+
+/// The products of an import's `tree`, each before those it holds, in the file's order.
+pub fn tree_nodes(tree: &[StepNode]) -> Vec<&StepNode> {
+    let mut out = Vec::new();
+    let mut pending: Vec<&StepNode> = tree.iter().rev().collect();
+    while let Some(node) = pending.pop() {
+        out.push(node);
+        pending.extend(node.children.iter().rev());
+    }
+    out
 }
 
 /// What an import warning is about, so a window can word a summary of them (the warning's
@@ -276,6 +421,9 @@ pub struct StepImport<B, C> {
     pub time_stamp: String,
     /// FILE_NAME authorization.
     pub authorization: String,
+    /// The attributes, part numbers and material values the file states, each with what the
+    /// import made of it. For a read of one body, those of its part alone.
+    pub attributes: FileAttributes,
 }
 
 /// A body read from a STEP file. `B` is the kernel's body.
