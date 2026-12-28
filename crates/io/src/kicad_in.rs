@@ -2379,8 +2379,7 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
                     (Vec::new(), Some("the model file is too large".to_string()), Vec::new())
                 } else {
                     // KiCad 10's library ships `….stpZ`: one STEP file inside a zip archive.
-                    let unpacked = if format.eq_ignore_ascii_case("stpz") { unzip_stpz(&model_bytes) } else { Ok(model_bytes) };
-                    let model_bytes = match unpacked {
+                    let model_bytes = match unpacked_model(&model_bytes) {
                         Ok(bytes) => bytes,
                         Err(reason) => {
                             warnings.push(format!("{}: not imported ({reason})", model_label(&model_path)));
@@ -2535,20 +2534,49 @@ fn component_name(path: &str) -> String {
     if stem.is_empty() { path.to_string() } else { stem.to_string() }
 }
 
-/// The STEP file inside a KiCad `….stpZ` (a zip archive holding one `….step`).
-fn unzip_stpz(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
+/// The STEP text of a board's STEP model, packed (`….stpZ`) or not, as File > Open reads one.
+/// A model has always been the first file of its archive, whatever that is called and whatever is
+/// beside it. A board that names such an archive keeps its model: where Open refuses the archive
+/// (it holds several STEP files, or a name no folder could take), the first file is still read, and
+/// so is an archive with other bytes in front of it, which its first bytes do not give away.
+/// Nothing is written to the disk under that name.
+fn unpacked_model(bytes: &[u8]) -> std::result::Result<Cow<'_, [u8]>, String> {
+    use crate::step_package::{is_packed, starts_step, unpack};
+    let limit = crate::MAX_STEP_BYTES as u64;
+    let first = || first_file(bytes, limit).map(Cow::Owned);
+    match unpack(bytes, limit) {
+        Ok(text) if is_packed(bytes) || starts_step(bytes) => Ok(text),
+        Ok(text) => Ok(first().unwrap_or(text)),
+        Err(refused) => first().ok_or_else(|| refused_model(&refused).to_string()),
+    }
+}
+
+/// Why a packed model was refused, in a few words for the status line. The error itself names the
+/// entry and says what to do, which is too long for it, and [`short_reason`] would cut it at a dot
+/// in a file's name.
+fn refused_model(error: &crate::step_package::Error) -> &'static str {
+    use crate::{safe_zip::Error as Zip, step_package::Error};
+    match error {
+        Error::Zip(Zip::NotAZip(_)) => "the ZIP archive is damaged",
+        Error::Zip(Zip::UnsafeEntry { .. }) => "the archive has an entry with an unsafe path or type",
+        Error::Zip(Zip::Encrypted { .. }) => "the archive is encrypted",
+        Error::Zip(Zip::TooManyEntries(_)) => "the archive has too many entries",
+        Error::Zip(Zip::EntryTooLarge { .. } | Zip::TooLarge { .. }) | Error::TooLarge { .. } => "the model file is too large",
+        Error::GZip(_) => "the GZip data is damaged or cut short",
+        Error::Empty => "the archive is empty",
+        Error::NoStepFile(_) => "the archive holds no STEP file",
+        Error::SeveralStepFiles { .. } => "the archive holds several STEP files",
+        Error::Nested => "the packed file holds another packed file",
+    }
+}
+
+/// The first file of a zip archive, when it unpacks to at most `limit` bytes.
+fn first_file(bytes: &[u8], limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| short_reason(&e.to_string()))?;
-    if archive.is_empty() {
-        return Err("the stpZ archive is empty".into());
-    }
-    let entry = archive.by_index(0).map_err(|e| short_reason(&e.to_string()))?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
     let mut out = Vec::new();
-    entry.take(crate::MAX_STEP_BYTES as u64 + 1).read_to_end(&mut out).map_err(|e| short_reason(&e.to_string()))?;
-    if out.len() > crate::MAX_STEP_BYTES {
-        return Err("the model file is too large".into());
-    }
-    Ok(out)
+    archive.by_index(0).ok()?.take(limit.saturating_add(1)).read_to_end(&mut out).ok()?;
+    (!out.is_empty() && out.len() as u64 <= limit).then_some(out)
 }
 
 /// Collect the `embedded_files` blocks of a board: the board's own and each footprint's.
@@ -3617,7 +3645,7 @@ fn extrude_regions(regions: &[Region2], z0: f64, z1: f64) -> Result<Vec<solidcra
     let mut root: Vec<usize> = (0..faces.len()).collect();
     for (&(a, b), &index) in &owner {
         let Some(&other) = owner.get(&(b, a)) else { continue };
-        let (x, y) = (find_root(&root, index), find_root(&root, other));
+        let (x, y) = (find_root(&mut root, index), find_root(&mut root, other));
         if x != y
             && let Some(slot) = root.get_mut(x)
         {
@@ -3627,7 +3655,7 @@ fn extrude_regions(regions: &[Region2], z0: f64, z1: f64) -> Result<Vec<solidcra
     let mut pieces: Vec<(usize, Vec<[u32; 3]>)> = Vec::new();
     let mut by_root: HashMap<usize, Vec<[u32; 3]>> = HashMap::new();
     for (index, face) in faces.iter().enumerate() {
-        by_root.entry(find_root(&root, index)).or_default().push(*face);
+        by_root.entry(find_root(&mut root, index)).or_default().push(*face);
     }
     for (root, group) in by_root {
         pieces.push((root, group));
@@ -3701,13 +3729,20 @@ fn extrude_regions(regions: &[Region2], z0: f64, z1: f64) -> Result<Vec<solidcra
     Ok(out)
 }
 
-/// The representative of a set in a union-find whose parents are `root`.
-fn find_root(root: &[usize], mut index: usize) -> usize {
+/// The representative of a set in a union-find whose parents are `root`. Each entry on the way is
+/// pointed at the one after its next, so a chain of joins stays short however the joins are ordered.
+fn find_root(root: &mut [usize], mut index: usize) -> usize {
     while let Some(&up) = root.get(index) {
         if up == index {
             break;
         }
-        index = up;
+        #[cfg(test)]
+        ROOT_STEPS.with(|steps| steps.set(steps.get() + 1));
+        let next = root.get(up).copied().unwrap_or(up);
+        if let Some(slot) = root.get_mut(index) {
+            *slot = next;
+        }
+        index = next;
     }
     index
 }
@@ -3746,7 +3781,7 @@ fn split_pinches(points: &mut Vec<[f64; 2]>, faces: &mut [[u32; 3]]) {
         }
         for (next, &slot) in &outgoing {
             let Some(&other) = incoming.get(next) else { continue };
-            let (x, y) = (find_root(&parent, slot), find_root(&parent, other));
+            let (x, y) = (find_root(&mut parent, slot), find_root(&mut parent, other));
             if x != y
                 && let Some(slot) = parent.get_mut(x)
             {
@@ -3755,7 +3790,7 @@ fn split_pinches(points: &mut Vec<[f64; 2]>, faces: &mut [[u32; 3]]) {
         }
         let mut fans: HashMap<usize, Vec<usize>> = HashMap::new();
         for slot in 0..at.len() {
-            fans.entry(find_root(&parent, slot)).or_default().push(slot);
+            fans.entry(find_root(&mut parent, slot)).or_default().push(slot);
         }
         if fans.len() < 2 {
             continue;
@@ -6539,6 +6574,8 @@ pub(crate) mod tests;
 thread_local! {
     /// Regions whose outline was tested for a drill (test counter).
     static REGION_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Steps [`find_root`] took from one entry to the next (test counter).
+    static ROOT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

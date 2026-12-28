@@ -833,6 +833,36 @@ fn transform_face_leaves_no_filleted_round_past_the_moved_edge() {
     }
 }
 
+/// #41279: a fillet in the moved side's inside corner comes along when the side moves in (#42585), and
+/// the boss's filleted foot is not left past the edge on that way either. The block has a flange
+/// 10 x 7 x 20 on its side, the corner between them filleted 2. Moved in by 1 the side stays outside
+/// the boss's round, and by 4 it passes it: refused, and the part stays. With the boss's foot sharp
+/// the side moves by 4 too. The block loses 30 x 20 a mm, and each fillet adds r^2 (1 - pi/4) a mm.
+#[test]
+fn a_side_whose_corner_fillet_comes_along_leaves_no_filleted_round_past_its_edge() {
+    let bow = 1.0 - PI / 4.0;
+    for (foot, by, passes) in [(true, 1.0, false), (true, 4.0, true), (false, 4.0, false)] {
+        let mut s = block_for_rib();
+        run(&mut s, "solid.box", json!({"corner": [40.3, 30, 0], "length": 10, "width": 7, "height": 20, "operation": "join"}));
+        run(&mut s, "solid.box", json!({"corner": [28.1, 12, 20], "length": 6, "width": 10, "height": 12, "operation": "join"}));
+        if foot {
+            run(&mut s, "solid.fillet", json!({"edges": [[34.1, 17, 20]], "radius": 4}));
+        }
+        run(&mut s, "solid.fillet", json!({"edges": [[40.3, 30, 10]], "radius": 2}));
+        let whole = 740.0 * 40.3 + 1400.0 + 720.0 + 80.0 * bow + if foot { 160.0 * bow } else { 0.0 };
+        assert!((volume(&mut s) - whole).abs() < 1e-5, "foot {foot}: {} against {whole}", volume(&mut s));
+        let made = s.execute("solid.transform_face", &json!({"body": "P", "face": [40.3, 3, 3], "translate": [-by, 0, 0]}));
+        if passes {
+            let e = made.unwrap_err().to_string();
+            assert!(e.contains("a round beside the moved face would run on past its edge"), "{e}");
+        } else {
+            made.unwrap();
+        }
+        let want = if passes { whole } else { whole - 600.0 * by };
+        assert!((volume(&mut s) - want).abs() < 1e-5, "foot {foot}, by {by}: {} against {want}", volume(&mut s));
+    }
+}
+
 /// #39445: rib A drawn flush beside a boss filleted alike: the two rounds are joined into one face,
 /// named after the Fillet, half of it drawn. The history can't tell the halves apart, so the part
 /// builds as before, whichever of the two came first.
