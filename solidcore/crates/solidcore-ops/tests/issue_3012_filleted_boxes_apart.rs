@@ -14,8 +14,11 @@
 mod common;
 
 use common::{edge_at, kernel_copy, volume};
+use solidcore::mass::enclosure::enclose_face_area;
+use solidcore::mass::integrator::properties::edge_length;
 use solidcore::surface::surface::SurfaceKind;
 use solidcore::topology::face::p2 as face;
+use solidcore::topology::face::p4::edges as face_edges;
 use solidcore::topology::vertex::corner;
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
@@ -144,6 +147,41 @@ fn issue_3012_cut_of_filleted_boxes_a_sliver_apart() {
                 "dx {dx} reversed {reversed}: area {area} vs {faces} + {ends} - dx^2"
             );
             let (k, mut brep) = kernel_copy(&r);
+            // #16854: a cap's certified area is the one inside its edges, the section above, and
+            // says how far off it can be: its trims enclose dx^2 / 2 less, and the enclosure of
+            // that area alone left the section out. The caps are the two faces of an area near
+            // the section: every other face is at least three times larger or smaller. The strip
+            // between an edge and its trim is no wider than the edge's tolerance, so the
+            // enclosure is no wider than the edges' tubes seen on the cap, twice the tolerance
+            // times the length.
+            let mut caps = 0;
+            for f in brep.face_list().to_vec() {
+                let e = enclose_face_area(&k, &mut brep, &[f], 1e-9).unwrap();
+                if (0.5 * (e.lo + e.hi) - section).abs() > 0.1 * section {
+                    continue;
+                }
+                caps += 1;
+                assert!(
+                    e.lo <= section && section <= e.hi,
+                    "dx {dx} reversed {reversed}: a cap's area in [{}, {}] for {section}",
+                    e.lo,
+                    e.hi
+                );
+                let tubes: f64 = face_edges(&brep, f, None, false, None)
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| {
+                        let length = edge_length(&k, &brep, e, 1e-6).unwrap();
+                        2.0 * brep.edge(e).unwrap().tolerance * length
+                    })
+                    .sum();
+                assert!(
+                    e.width() < tubes,
+                    "dx {dx} reversed {reversed}: a cap's area {} wide, the tubes {tubes}",
+                    e.width()
+                );
+            }
+            assert_eq!(caps, 2, "dx {dx} reversed {reversed}");
             // What the fix does: every vertex of the result, the four tangent ends among them,
             // lies below XSectTol3d off each of its faces, and none has grown past the 5e-5 the
             // four tangent ends have at dx 1e-4, where nothing is moved (measured): the fix passes
