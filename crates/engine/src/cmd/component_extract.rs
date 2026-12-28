@@ -529,6 +529,84 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
     d.named_selections = selections;
 }
 
+/// The references the design's drawings keep to the linked bodies `old_bodies` (dimensions,
+/// balloons, notes and the like) follow them to the features of the history that build them now
+/// (#43002): the body keeps its name, but another feature makes it and names its faces and edges,
+/// and a body the history puts in a component of the part is placed through that one too. `s` is
+/// the design before, `comp` the linked component. Undo and Redo follow it too
+/// ([`solidcraft_doc::Document::remake_drawing_references`]). Returns each drawing with references
+/// that still read lost, and how many: those whose face or edge the history doesn't build, or
+/// whose body it puts in a component placed more than once.
+fn follow_drawings(
+    next: &mut Session,
+    s: &Session,
+    comp: u64,
+    old: &ModelState,
+    old_bodies: &[&ModelBody],
+    ids: &BTreeSet<u64>,
+) -> Vec<(String, usize)> {
+    use solidcraft_doc::drawing::remade::{RemadeBody, names_used};
+    if next.doc.drawings.is_empty() {
+        return Vec::new();
+    }
+    let placements: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.component == comp).map(|o| o.id).collect();
+    let state = next.model.state();
+    let now: Vec<&ModelBody> = state.bodies.iter().filter(|b| ids.contains(&b.feature)).collect();
+    let mut remade = Vec::new();
+    for was in old_bodies.iter().filter(|b| !b.body.is_mesh()) {
+        let Some(new) = now.iter().find(|b| b.name == was.name) else { continue };
+        let mut used: Vec<String> = Vec::new();
+        for drawing in &next.doc.drawings {
+            for name in names_used(drawing, &was.name, was.feature, &placements) {
+                if !used.contains(&name) {
+                    used.push(name);
+                }
+            }
+        }
+        if used.is_empty() {
+            continue;
+        }
+        // A component the part places twice leaves two paths the body may mean: none is taken, and
+        // its names follow none, so its references read lost and are counted.
+        let below = placed_below(&next.doc, comp, next.doc.model_body_component(new));
+        let names = match below {
+            Some(_) => used.iter().filter_map(|n| Some((n.clone(), linked_rename(old, old_bodies, &now, n, Vec3::ZERO)?))).collect(),
+            None => Vec::new(),
+        };
+        remade.push(RemadeBody {
+            body: was.name.clone(),
+            placements: placements.clone(),
+            from: was.feature,
+            to: new.feature,
+            below: below.unwrap_or_default(),
+            names,
+        });
+    }
+    drop(state);
+    if remade.is_empty() {
+        return Vec::new();
+    }
+    next.doc_mut().remake_drawing_references(remade)
+}
+
+/// The placements from component `comp` down to component `c`, each the only one of its
+/// component, from the top: empty when `c` is `comp`, `None` when a component on the way is
+/// placed more than once or `c` is not under `comp`.
+fn placed_below(doc: &Document, comp: u64, mut c: u64) -> Option<Vec<u64>> {
+    let mut below = Vec::new();
+    for _ in 0..=doc.components.len() {
+        if c == comp {
+            below.reverse();
+            return Some(below);
+        }
+        let mut placed = doc.occurrences.iter().filter(|o| o.component == c);
+        let (Some(o), None) = (placed.next(), placed.next()) else { return None };
+        below.push(o.id);
+        c = o.parent;
+    }
+    None
+}
+
 /// What the splits, cuts and joins of the design record of the piece of a linked body that keeps its
 /// name (`Feature::name_kept_by`) names the body's feature and its faces as the history that now builds
 /// the body does. `s` is the design before. One at a time: a later one may be on a piece of an earlier.
@@ -2295,6 +2373,12 @@ fn history_brought_in(
     let ids: BTreeSet<u64> = new_ids.iter().copied().collect();
     rename_joint_faces_on(&mut next, &old_state, &|b| ids.contains(&b.feature), &own, false);
     rename_picks_of_linked_bodies(&mut next, &old_state, &old_bodies, &ids);
+    for (drawing, n) in follow_drawings(&mut next, s, comp, &old_state, &old_bodies, &ids) {
+        let what = if n == 1 { "reference" } else { "references" };
+        out.warnings.push(format!(
+            "{name}: {n} {what} of drawing `{drawing}` to its bodies could not be carried over and read lost: Check Drawing lists them"
+        ));
+    }
     next.refresh();
     rename_kept_pieces(&mut next, s, &ids);
     number_the_only_part(&mut next, s, comp, &new_ids);
@@ -3231,6 +3315,58 @@ mod tests {
         run(&mut part, "parameters.add", json!({"name": "w", "expression": w}));
         run(&mut part, "solid.box", json!({"length": 10, "width": "w", "height": 5, "body_name": "Plate"}));
         run(&mut part, "file.save", json!({"path": path}));
+    }
+
+    /// The kinds of what Check Drawing finds on the open drawing (`lost` and the like).
+    fn check_kinds(s: &mut Session) -> Vec<String> {
+        let out = run(s, "drawing.check", json!({}));
+        out["findings"].as_array().into_iter().flatten().filter_map(|f| f["kind"].as_str()).map(str::to_string).collect()
+    }
+
+    /// #43002: Break Link brought the part's history in and the drawing's dimension and balloon on
+    /// the part lost their edge, without a word.
+    #[test]
+    fn break_link_keeps_the_drawings_dimensions_and_balloons_on_their_edges() {
+        let dir = folder("break-drawing");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "Plate"}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        let occ = s.doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+        run(&mut s, "drawing.create", json!({"name": "Drawing"}));
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1"}));
+        let edge = |at: [f64; 3]| json!({"point": at, "path": [occ]});
+        run(&mut s, "drawing.dimension.add", json!({"view": "Top", "kind": {"length": {"edge": edge([20.0, 0.0, 5.0])}}}));
+        run(&mut s, "drawing.balloon.add", json!({"view": "Top", "edge": edge([20.0, 20.0, 5.0]), "at": [30, 20]}));
+        let lost = |s: &mut Session| check_kinds(s).into_iter().filter(|k| k == "lost").count();
+        assert_eq!(lost(&mut s), 0);
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!((&out["history"], &out["warnings"]), (&json!(true), &json!([])), "{out}");
+        assert_eq!(lost(&mut s), 0, "after Break Link");
+        // The balloon names the feature that builds the box now.
+        let made_by = s.model.state().body("Plate").unwrap().feature;
+        assert_eq!(s.doc.drawings[0].balloons[0].edge.origin_feature, made_by);
+        // Undo in the model takes the drawing back to the link's names, and Redo on to the
+        // history's. The drawing keeps its own steps, so it is closed for them.
+        run(&mut s, "drawing.close", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.links.contains_key(&comp));
+        run(&mut s, "drawing.open", json!({"drawing": "Drawing"}));
+        assert_eq!(lost(&mut s), 0, "after Undo");
+        run(&mut s, "drawing.close", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert!(s.doc.links.is_empty());
+        run(&mut s, "drawing.open", json!({"drawing": "Drawing"}));
+        assert_eq!(lost(&mut s), 0, "after Redo");
+        // Saved and opened again, they stay on their edges.
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": dir.join("asm.sc")}));
+        run(&mut again, "drawing.open", json!({"drawing": "Drawing"}));
+        assert_eq!(lost(&mut again), 0, "opened again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn total_volume(s: &Session) -> f64 {

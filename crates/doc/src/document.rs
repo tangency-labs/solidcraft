@@ -8796,6 +8796,10 @@ pub struct Document {
     /// The same for parameters, whose names the sketches on a drawing's sheets use (#39397).
     #[serde(skip)]
     pub param_name_log: NameLog,
+    /// The same for bodies another feature builds now, whose faces and edges the drawings name
+    /// (#43002, [`crate::drawing::remade`]).
+    #[serde(skip)]
+    pub remade_log: crate::drawing::remade::RemadeLog,
     /// Set when a newer SolidCraft saved the file this came from: what to tell the user, and what
     /// this build couldn't read and keeps for the next save ([`crate::newer_file`]).
     #[serde(skip)]
@@ -9684,6 +9688,7 @@ impl Document {
             joins_saved_as_one: Default::default(),
             body_name_log: NameLog::default(),
             param_name_log: NameLog::default(),
+            remade_log: Default::default(),
             newer_file: None,
             container_generator: None,
             weld_touches: Default::default(),
@@ -10052,6 +10057,38 @@ impl Document {
         crate::drawing::with_bodies_renamed(drawing, &renames.into_iter().collect::<Vec<_>>())
     }
 
+    /// Give the references of this design's drawings to the bodies `remade` the features, paths
+    /// and names that build them now, and keep the change for Undo and Redo, which follow it
+    /// ([`Document::drawing_as_remade_in`]). Returns each drawing with references that keep a face
+    /// or edge name the change has no other name for, so they read lost: its name and how many.
+    pub fn remake_drawing_references(&mut self, remade: Vec<crate::drawing::remade::RemadeBody>) -> Vec<(String, usize)> {
+        let mut missed = Vec::new();
+        for drawing in &mut self.drawings {
+            // An untouched drawing keeps its `Arc`: history tells changes by it.
+            if let Some((followed, n)) = crate::drawing::remade::with_bodies_remade(drawing, &remade, false) {
+                if n > 0 {
+                    missed.push((followed.name.clone(), n));
+                }
+                *drawing = std::sync::Arc::new(followed);
+            }
+        }
+        self.remade_log.note(remade);
+        missed
+    }
+
+    /// `drawing`, saved with this design, with its references to bodies another feature builds
+    /// in `other` ([`Document::remake_drawing_references`]) as `other` names them, as
+    /// [`Document::drawing_as_named_in`] does for renamed bodies. `None` when none changes.
+    pub fn drawing_as_remade_in(&self, drawing: &crate::drawing::Drawing, other: &Document) -> Option<crate::drawing::Drawing> {
+        let mut out: Option<crate::drawing::Drawing> = None;
+        for (step, back) in self.remade_log.steps_to(&other.remade_log) {
+            if let Some((followed, _)) = crate::drawing::remade::with_bodies_remade(out.as_ref().unwrap_or(drawing), &step, back) {
+                out = Some(followed);
+            }
+        }
+        out
+    }
+
     /// The single body rename (old name, new name) that turns `previous` into this design,
     /// when that is all that changed: the features' stored body names (`made` gives the names
     /// each feature's bodies have now, by feature id, and the name slots its evaluation left
@@ -10193,6 +10230,7 @@ impl Document {
             copied_bodies: _,
             body_name_log: _,
             param_name_log: _,
+            remade_log: _,
             newer_file,
             container_generator,
             render,
