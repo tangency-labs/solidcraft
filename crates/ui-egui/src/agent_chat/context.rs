@@ -3,7 +3,8 @@
 //! `selection` block; this is the chat's view of it.
 
 pub use solidcraft_engine::selection_context::{
-    Context, Entry, Kind, MAX_ITEMS, NameCache, clicked, current_sels, describe, describe_groups, describe_selection, is_gone, selection_count,
+    Context, Entry, Kind, MAX_ITEMS, NameCache, clicked, current_sels, cut_is_gone, describe, describe_groups, describe_selection, is_gone,
+    selection_count,
 };
 
 /// The message as the agent gets it: the text, then what was selected.

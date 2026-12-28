@@ -1,0 +1,1 @@
+offset: a chamfer along an edge whose faces' angle changes, refused with its size held, is tried again with its section and its trace ended at the edge's end, instead of being made at once by one offset, far too wide (#41804, part of #41907)

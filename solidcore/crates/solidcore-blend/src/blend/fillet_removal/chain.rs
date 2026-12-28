@@ -8,9 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::chain_edit::{remove_chain, Junction, Section};
+use super::ring::install_extended_surface;
 use super::{
     bspline_part_with_nurb, defect, delete_fillet_face, edge_curve, editing_disabled, face_surface,
-    null, own, refused,
+    null, own, refused, refused_for,
 };
 use crate::blend::fillet_exact::{
     circle_spine_station, classify_blend_spine, BlendQuadric, BlendSpine, ExactBlend, QuadricKind,
@@ -19,14 +20,18 @@ use crate::curve::curve::Curve;
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
 use crate::curve::line::Line;
 use crate::error::blend::{BlendFailure, RemovalRefusal as R};
-use crate::error::{Result, SolidError};
+use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::context::Context;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::geom_utility::p2::{intersect_two_planes, PlanesIntersection};
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use crate::surface::implicit::{curve_lies_on, curve_off_bound, AnalyticSupport};
+use crate::surface::implicit::{curve_lies_on, curve_off_bound, AnalyticSupport, SupportKind};
+use crate::surface::surface::{Surface, SurfaceKind};
+use crate::sweep::skin_flat_walls::flat_spline_plane;
+use crate::topology::brep::p2::{replace_surface, OldSurface};
+use crate::topology::brep::p3::with_kernel_callbacks;
 use crate::topology::brep::validation;
 use crate::topology::{edge, face, vertex, Brep, EdgeId, FaceId, VertexId};
 
@@ -170,6 +175,7 @@ fn delete_group(k: &mut Kernel, b: &mut Brep, group: &BTreeSet<FaceId>, tol: f64
             third.insert((id, c), *face);
         }
     }
+    name_supports(k, b, &bands)?;
     let mut sections = Vec::new();
     let mut junctions = BTreeMap::new();
     for (&id, band) in &bands {
@@ -193,6 +199,71 @@ fn delete_group(k: &mut Kernel, b: &mut Brep, group: &BTreeSet<FaceId>, tol: f64
     let junctions: Vec<_> = junctions.into_values().collect();
     let corners: Vec<_> = corners.into_keys().collect();
     remove_checked(k, b, &sections, &junctions, &corners, tol)
+}
+
+/// The supports of `bands` held as B-splines given the analytic surface they are, so that they can
+/// run on to the sharp edge. A bar swept without turning has such walls: along a line and an arc of
+/// its path a straight side of its section sweeps planes and a cylinder, each kept as the sweep's
+/// B-spline. A support that is none of the analytic kinds stays as it is, and [`Band::plan`]
+/// refuses it. The caller's rollback covers these edits too.
+///
+/// # Errors
+///
+/// A stop asked for; those of giving a face its surface; a body whose check that breaks.
+fn name_supports(k: &mut Kernel, b: &mut Brep, bands: &BTreeMap<FaceId, Band>) -> Result<()> {
+    let mut splines = BTreeSet::new();
+    for f in bands.values().flat_map(|band| band.supports) {
+        if AnalyticSupport::of(face_surface(b, f)?).is_none() {
+            splines.insert(f);
+        }
+    }
+    if splines.is_empty() {
+        return Ok(());
+    }
+    let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+    for f in splines {
+        let surface = face_surface(b, f)?;
+        if let Some(plane) = flat_spline_plane(k, surface) {
+            // The plane has parameters of its own: the trims are made again from the edges.
+            let owner = b.owner_identity(EntityRef::Face(f));
+            with_kernel_callbacks(k, b, |k, b, env| {
+                replace_surface(k, b, env, f, plane, owner, OldSurface::Delete, true)
+            })?;
+        } else if let Some(curved) = curved_support(k, surface)? {
+            // The same surface at the same parameters: the trims stay.
+            install_extended_surface(k, b, f, curved)?;
+        }
+    }
+    // The removal is checked against the body it starts from, which these edits changed.
+    let named = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+    validate_chain(&input, &named)
+}
+
+/// The cylinder, cone, sphere or torus the B-spline `surface` is, at its own parameters, proved on
+/// its control net ([`AnalyticSupport::build`]); `None` where it is none of them, or is not held as
+/// a B-spline: a round's or a ball patch's net only stands for the surface that defines it.
+fn curved_support(k: &Kernel, surface: &Surface) -> Result<Option<Surface>> {
+    let SurfaceKind::BSpline(form) = surface.kind() else {
+        return Ok(None);
+    };
+    for kind in [
+        SupportKind::Cylinder,
+        SupportKind::Cone,
+        SupportKind::Sphere,
+        SupportKind::Torus,
+    ] {
+        let named = AnalyticSupport::derive(k, kind, form).and_then(|a| a.build(k, form.copy()));
+        match named {
+            Ok(named) => return Ok(Some(named)),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    // An arc of a few degrees is too short for the recogniser: read off the control rows instead.
+    match AnalyticSupport::short_arc_cylinder(k, form) {
+        Err(e) if !e.is_cancelled() => Ok(None),
+        named => named,
+    }
 }
 
 /// A corner of a chain: a three-sided face each of whose edges meets a face of the chain
@@ -497,7 +568,7 @@ fn lens_plan(
         return Ok(None);
     };
     let surfaces = [face_surface(b, s0)?, face_surface(b, s1)?];
-    let quadric = |s: &crate::surface::surface::Surface| {
+    let quadric = |s: &Surface| {
         BlendQuadric::from_surface(k, s, s.natural_uv_domain_with_nurb(k)?.mid(), tol)
     };
     // a support off its quadric is no lens's; a stop asked for is passed on
@@ -771,7 +842,7 @@ impl Band {
         let surfaces = [face_surface(b, a)?, face_surface(b, z)?];
         // At zero offset the existing blend spine classifier intersects the support
         // surfaces themselves. The nearest meridian crossing picks the local branch.
-        let quadric = |s: &crate::surface::surface::Surface| {
+        let quadric = |s: &Surface| {
             BlendQuadric::from_surface(k, s, s.natural_uv_domain_with_nurb(k)?.mid(), tol)
         };
         let faces = [quadric(surfaces[0])?, quadric(surfaces[1])?];
@@ -816,32 +887,42 @@ impl Band {
             orientation = sense;
             let near = (vertex::point(b, vertices[0])? + vertex::point(b, vertices[1])?) * 0.5;
             let corner = next.filter(|n| corner_faces.contains_key(n));
-            let (origin, normal) = if let Some(c) = corner {
+            let point = if let Some(c) = corner {
                 // At a corner the sharp edge runs on to the third support, where the three
-                // meet: a plane, the place it crosses.
+                // meet: a plane, or for a straight sharp edge a cylinder.
                 let face = *third
                     .get(&(id, c))
                     .ok_or_else(|| defect("each band at a corner has its third support"))?;
-                let plane = face_surface(b, face)?.is_planar(k, tol)?;
-                if !plane.is_planar {
-                    return Err(refused(R::CornerNeedsFittedIntersection));
+                let surface = face_surface(b, face)?;
+                let plane = surface.is_planar(k, tol)?;
+                if plane.is_planar {
+                    sharp_corner(&spine, near, plane.point, plane.normal.unitize()?)?
+                } else {
+                    // a support that stands off its quadric is no exact kind, so the corner is
+                    // refused for that; a stop asked for is passed on
+                    let support = match quadric(surface) {
+                        Err(e) if !e.is_cancelled() => {
+                            return Err(refused_for(R::CornerNeedsFittedIntersection, e));
+                        }
+                        read => read?,
+                    };
+                    straight_corner(&spine, near, &support)
+                        .ok_or_else(|| refused(R::CornerNeedsFittedIntersection))?
                 }
-                (plane.point, plane.normal.unitize()?)
             } else if next.is_some() {
                 // A shared circular section lies in the rolling ball's normal plane.
                 let curve = edge_curve(b, eid)?;
                 let arc = Ellipse::is_nurb_curve_circle(k, curve, None)?
                     .ok_or_else(|| refused(R::CornerNeedsFittedIntersection))?;
                 let placement = arc.canonical().position;
-                (placement.origin(), placement.z_axis())
+                sharp_corner(&spine, near, placement.origin(), placement.z_axis())?
             } else {
                 let end = face_surface(b, end_face)?.is_planar(k, tol)?;
                 if !end.is_planar {
                     return Err(refused(R::CornerNeedsFittedIntersection));
                 }
-                (end.point, end.normal.unitize()?)
+                sharp_corner(&spine, near, end.point, end.normal.unitize()?)?
             };
-            let point = sharp_corner(&spine, near, origin, normal)?;
             let joint = junctions.entry(eid).or_insert(Junction {
                 cross_edge: eid,
                 vertices,
@@ -902,6 +983,34 @@ impl Band {
             rail_orientation: orientation,
         })
     }
+}
+
+/// Where the straight sharp edge of two flat supports crosses a corner's third support `q`, a
+/// cylinder: the crossing nearest `near`. `None` where the edge is no line, runs along the
+/// cylinder or misses it, or `q` is of another kind.
+fn straight_corner(spine: &ExactBlend, near: Point3, q: &BlendQuadric) -> Option<Point3> {
+    if spine.spine != BlendSpine::Line || q.kind != QuadricKind::Cylinder {
+        return None;
+    }
+    // Square to the axis the cylinder is a circle about it.
+    let across = |w: Vec3| w - q.dir * w.dot(q.dir);
+    // The line from its point beside `near`, so that the crossing is worked out from close by.
+    let start = spine.point + spine.dir * (near - spine.point).dot(spine.dir);
+    let (d, w) = (across(spine.dir), across(start - q.point));
+    let square = d.dot(d);
+    if square <= EFF_ZERO {
+        return None;
+    }
+    let half = d.dot(w);
+    let inside = half * half - square * (w.dot(w) - q.radius * q.radius);
+    if inside <= 0.0 {
+        return None;
+    }
+    let root = inside.sqrt();
+    [(root - half) / square, (-root - half) / square]
+        .into_iter()
+        .min_by(|s, t| s.abs().total_cmp(&t.abs()))
+        .map(|t| start + spine.dir * t)
 }
 
 /// Intersect the sharp support curve with the section or the real terminal face.
