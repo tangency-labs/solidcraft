@@ -164,6 +164,7 @@ pub(crate) fn curved_wall_at_four_face_corner(body: &Body) -> Result<bool> {
 /// not a solid, or an offset refused as unsound.
 fn is_bare_failure(e: &Error) -> bool {
     e.is_no_solid()
+        || e.is_solid_leak()
         || matches!(e, Error::Status(_) | Error::Solidcore(_) | Error::Exception | Error::Refused(solidcore_ops::Error::OffsetRefused { .. }))
 }
 

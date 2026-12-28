@@ -3498,6 +3498,84 @@ fn a_corner_equal_to_a_circle_leaves_its_lines_where_they_are() {
     }
 }
 
+/// #41698: a corner radius raised past what fits is refused with the corner and the radius it must
+/// stay below, not as a sketch that flips over. The limits follow from the outline: a round of
+/// radius r takes r / tan(half the corner's angle) of each line beside it.
+#[test]
+fn a_corner_radius_past_what_fits_names_the_corner_and_the_limit() {
+    let refused = |points: Value, rounds: Value, radius: &str| {
+        let mut s = new_sketch();
+        run(&mut s, "parameters.add", json!({"name": "r", "expression": "3 mm"}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        for end in ["l1.start", "l1.end", "l2.end", "l3.end"] {
+            run(&mut s, "sketch.constraint.fix", json!({"entity": end}));
+        }
+        run(&mut s, "sketch.fillet", json!({"points": rounds, "radius": "r"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let why = s.execute("parameters.change", &json!({"name": "r", "expression": radius})).unwrap_err().to_string();
+        assert_eq!(s.doc.param("r").unwrap().expr, "3 mm", "the value was changed: {why}");
+        assert!(why.contains("the values were not changed") && !why.contains("flip"), "{why}");
+        why
+    };
+    let four = json!(["l1.start", "l1.end", "l2.end", "l3.end"]);
+    let rectangle = json!([[0, 0], [40, 0], [40, 30], [0, 30]]);
+    // Two rounds share the 30 mm side, each taking its own radius of it: 15.
+    let why = refused(rectangle.clone(), four.clone(), "20 mm");
+    assert!(why.contains("radius 20 mm") && why.contains("smaller than 15 mm"), "{why}");
+    // One round has the whole 30 mm side.
+    let why = refused(rectangle, json!(["l1.end"]), "31 mm");
+    assert!(why.contains("radius 31 mm") && why.contains("rounded corner a1") && why.contains("smaller than 30 mm"), "{why}");
+    // The short side of this trapezoid is 30 long. The slanted sides run (45, 154), so at its ends
+    // tan(half)^2 = (L + 45) / (L - 45) with L = |(45, 154)|, and each round has 15 mm: r = 15 tan(half).
+    let why = refused(json!([[60, 0], [15, -154], [-15, -154], [-60, 0]]), four, "21 mm");
+    let slant = (45.0 * 45.0 + 154.0 * 154.0_f64).sqrt();
+    let limit = 15.0 * ((slant + 45.0) / (slant - 45.0)).sqrt();
+    let named: f64 = why.split("smaller than ").nth(1).and_then(|t| t.split(" mm").next()).unwrap().parse().unwrap();
+    assert!((named - limit).abs() < 1e-5, "{named}, not {limit}: {why}");
+
+    // One round of the 30 mm side shrinks as the other grows (10 and 10, then 24 and 7.2): the side
+    // has room up to r = 22.5, not the 20 it has beside a round of 10, so no limit is named.
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    for end in ["l1.start", "l1.end", "l2.end", "l3.end"] {
+        run(&mut s, "sketch.constraint.fix", json!({"entity": end}));
+    }
+    run(&mut s, "sketch.fillet", json!({"points": ["l1.end"], "radius": "r"}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l2.end"], "radius": "12 mm - r / 5"}));
+    let why = s.execute("parameters.change", &json!({"name": "r", "expression": "24 mm"})).unwrap_err().to_string();
+    assert!(why.contains("the values were not changed") && !why.contains("smaller than"), "{why}");
+}
+
+/// #41698: the outline is tied to a projected rectangle that the same edit makes shorter, 30 to 20
+/// mm, as the radii grow from 3 to 16 mm. There is room up to 10 mm then, and not the 15 mm the
+/// outline had room for before the edit, so no limit is named.
+#[test]
+fn no_radius_limit_is_named_when_the_projected_outline_moves_too() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "3 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "30 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Source"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "h"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    let refs: Vec<Value> = ["l1", "l2", "l3", "l4"].iter().map(|c| json!({"sketch": "Source", "curve": c})).collect();
+    run(&mut s, "sketch.project", json!({"refs": refs}));
+    let outline = run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [0, 30]], "closed": true}));
+    let lines: Vec<String> = curve_ids(&outline);
+    let corners: Vec<String> = lines.iter().map(|l| format!("{l}.start")).collect();
+    run(&mut s, "sketch.fillet", json!({"points": corners, "radius": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let alone = s.execute("parameters.change", &json!({"name": "r", "expression": "16 mm"})).unwrap_err().to_string();
+    assert!(alone.contains("smaller than 15 mm"), "{alone}");
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "30 mm - (r - 3 mm) * 10 / 13"}));
+    let both = s.execute("parameters.change", &json!({"name": "r", "expression": "16 mm"})).unwrap_err().to_string();
+    assert!(both.contains("the values were not changed") && !both.contains("smaller than"), "{both}");
+}
+
 /// #7912: a dimension can measure a model edge: the edge is projected into the sketch and the
 /// dimension measures the distance from the sketch's point to it.
 #[test]

@@ -49,6 +49,47 @@ patterns, faces) catches that kind; such cases go to solidcore's corpus.
 
 # Design loading
 
+## STEP import: a part away from the origin is planned once, not three times (2026-12-25, #2814)
+
+An import checks that every face of a part has triangles (`step.mesh_check`). For a part whose first
+instance sits at the origin that check already planned the body at display tolerance and kept the
+plan for the display. An assembly places nearly every part elsewhere. Such a part was planned at the
+coarse tolerance, the plan was thrown away, and the display planned it again: twice in the window,
+which asks for the plan before the mesh, and three times in `bench-open`, which asks for the mesh
+first. A part placed more than once lost its kept plan as well, because the display its copies share
+started empty.
+
+Now the check plans the body where its first instance puts it, at display tolerance, and keeps the
+plan, and the shared display starts from the plans its body keeps.
+`a_part_moved_by_its_assembly_is_planned_once_however_often_it_is_placed` counts the plans (one per
+part at import, none for the display, in either order; without the change the display made three
+more) and compares the meshes with freshly planned ones, to the bit.
+
+`solidcraft-cli bench-open FILE --display normal --profile` with `SOLIDCRAFT_NO_MODEL_CACHE=1`, main
+(5b14efd7fd) and the change alternating, Linux container with 4 threads of an Intel Xeon at 2.30 GHz,
+`ci` build, medians (range). Both files are generated, every part away from the origin: 190 parts
+(150 drilled blocks, 40 covers with a spline top), three times each; and two blocks with 400 holes,
+twice each.
+
+| | 190 parts, 570 bodies, before | after | 400 holes, before | after |
+|---|---:|---:|---:|---:|
+| Runs | 5 | 5 | 3 | 3 |
+| `mesh_plan`, summed over threads | 7.8 s (7.3–9.5) | 2.3 s (2.0–2.4) | | |
+| Reading (`parse`) | 5.87 s (5.79–6.00) | 6.40 s (6.12–7.45) | 0.81 s (0.81–0.83) | 0.97 s (0.94–0.99) |
+| Meshes and display plans | 2.13 s (2.08–2.73) | 0.40 s (0.35–0.46) | 0.68 s (0.67–0.68) | 0.09 s (0.07–0.09) |
+| Until all is shown | 8.03 s (7.96–8.81) | 6.82 s (6.58–7.99) | 1.50 s (1.50–1.53) | 1.08 s (1.03–1.09) |
+| CPU time | 28.9 s | 27.6 s | 3.9 s | 2.9 s |
+| Peak memory | 663 MB (612–664) | 623 MB (621–626) | 321 MB | 302 MB |
+| Triangles, meshes and plans | 1,400,988 each | the same | 548,028 each | the same |
+
+The whole run of the first file goes only from 8.15 s to 7.81 s: the checks, which used to run beside
+the display's planning, now end after it (the window doesn't wait for them). The check itself plans
+finer than before, so an import nobody draws pays for a plan it does not use: `solidcraft-cli eval`
+takes 2.33 s instead of 2.15 s on the file with 400 holes and the same on one with spline faces.
+
+No model changed: `solidcraft-cli eval` of four generated files gives the same bodies, measurements
+and messages with both builds.
+
 ## STEP import: solids are read on up to 32 threads, not at most eight (2026-12-17)
 
 An import reads and orients its solids on worker threads (`step_in::parallel`). `workers()` gave

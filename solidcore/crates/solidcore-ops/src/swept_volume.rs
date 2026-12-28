@@ -301,7 +301,7 @@ fn swept_by_faces(body: &Body, motion: &Motion, other_ways: bool) -> Result<Body
 fn sphere_of(edge: &Edge, motion: &Motion) -> Result<Option<kernel::SphereWall>> {
     let circle = solidcore_convert::curve(&edge.curve).map_err(invalid)?;
     let along =
-        solidcore_convert::curve(edge.nurbs.as_ref().unwrap_or(&edge.curve)).map_err(invalid)?;
+        solidcore_convert::curve(edge.nurbs.as_deref().unwrap_or(&edge.curve)).map_err(invalid)?;
     kernel::sphere_wall(motion, &circle, &along, edge.interval).map_err(refused)
 }
 
@@ -361,7 +361,7 @@ fn try_rounds_read(body: &Body) -> Result<Option<Body>> {
                 over.push((i, against));
                 (with, Some(form))
             }
-            None => (form, None),
+            None => (form.into_inner(), None),
         };
     }
     let (read, _) = Body::from_record_bare(&record, false, &[])?;
@@ -925,7 +925,7 @@ fn left_within_tolerance(
         return Ok(false);
     }
     let id = *order.faces.get(i).ok_or(Error::Exception)?;
-    let surface = surface_of(face.nurbs.as_ref().unwrap_or(&face.surface))?;
+    let surface = surface_of(face.nurbs.as_deref().unwrap_or(&face.surface))?;
     let found = crate::session::with_body("swept_volume::left", swept, |k, b| {
         let mut points = Vec::new();
         for uv in kernel::grid(face.domain) {
@@ -997,7 +997,7 @@ fn convex(cut: &Body, s: &Sorted) -> Result<bool> {
     }
     for (face, &(p, n)) in record.faces.iter().zip(&s.inside) {
         let surface = surface_of(&face.surface)?;
-        let carrier = face.nurbs.as_ref().map(surface_of).transpose()?;
+        let carrier = face.nurbs.as_deref().map(surface_of).transpose()?;
         if !kernel::face_bulges_out(&surface, carrier.as_ref(), face.domain, p, n) {
             return Ok(false);
         }
@@ -1085,7 +1085,7 @@ fn tools(record: &Record, motion: &Motion, trace: bool) -> Result<Cuts> {
                 // traced over the face's own box, on the NURBS it is parameterised on where it
                 // has one (its box is in that NURBS's parameters)
                 let face = record.faces.get(i).ok_or(Error::Exception)?;
-                let carrier = face.nurbs.as_ref().map(surface_of).transpose()?;
+                let carrier = face.nurbs.as_deref().map(surface_of).transpose()?;
                 let on = carrier.as_ref().unwrap_or(surface);
                 // a characteristic that cannot be traced keeps the reason it has no closed form
                 let traced =
@@ -1224,7 +1224,7 @@ fn face_curves(record: &Record, face: &Face) -> Result<Vec<solidcore::eval::geom
     face_edges(face)
         .map(|oe| {
             let edge = record.edges.get(oe.edge as usize).ok_or(Error::Exception)?;
-            solidcore_convert::curve(edge.nurbs.as_ref().unwrap_or(&edge.curve)).map_err(invalid)
+            solidcore_convert::curve(edge.nurbs.as_deref().unwrap_or(&edge.curve)).map_err(invalid)
         })
         .collect()
 }
@@ -1396,7 +1396,7 @@ fn prove_one_sided(
             .first()
             .and_then(|&i| record.faces.get(i))
             .ok_or(Error::Exception)?;
-        let on = surface_of(face.nurbs.as_ref().unwrap_or(&face.surface))?;
+        let on = surface_of(face.nurbs.as_deref().unwrap_or(&face.surface))?;
         let proved = crate::session::with_body("swept_volume::one_sided", cut, |k, b| {
             use solidcore::intersect::point_class::PointClassType;
             let r = kernel::one_sided::one_sided(&on, motion, &pieces, length, |at| {
@@ -1438,7 +1438,7 @@ fn side_inside(
     motion: &Motion,
 ) -> Result<Side> {
     let id = *order.faces.get(i).ok_or(Error::Exception)?;
-    let surface = surface_of(face.nurbs.as_ref().unwrap_or(&face.surface))?;
+    let surface = surface_of(face.nurbs.as_deref().unwrap_or(&face.surface))?;
     let grid = kernel::grid(face.domain);
     let found = crate::session::with_body("swept_volume::side", cut, |k, b| {
         for &uv in &grid {
@@ -1721,7 +1721,7 @@ fn assemble(
     for &(e, (fi, forward)) in &walled {
         let source = record.edges.get(e).ok_or(Error::Exception)?;
         let &(shell, face_forward) = s.shell_side.get(&fi).ok_or(Error::Exception)?;
-        let along = solidcore_convert::curve(source.nurbs.as_ref().unwrap_or(&source.curve))
+        let along = solidcore_convert::curve(source.nurbs.as_deref().unwrap_or(&source.curve))
             .map_err(invalid)?;
         let t = source.interval;
         let unit = [0.0, 1.0];
@@ -1778,26 +1778,26 @@ fn assemble(
         let mut edges = vec![OrientedEdge {
             edge: lookup(&kept_edge, index(e)?)?,
             forward: true,
-            pcurve: segment(t, [t[0], 0.0], [t[1], 0.0]),
+            pcurve: segment(t, [t[0], 0.0], [t[1], 0.0]).into(),
         }];
         // an end on the axis has no path: the wall comes to a point there
         if !stays(end) {
             edges.push(OrientedEdge {
                 edge: lookup(&path_edge, end)?,
                 forward: true,
-                pcurve: segment(unit, [t[1], 0.0], [t[1], 1.0]),
+                pcurve: segment(unit, [t[1], 0.0], [t[1], 1.0]).into(),
             });
         }
         edges.push(OrientedEdge {
             edge: lookup(&moved_edge, index(e)?)?,
             forward: false,
-            pcurve: segment(t, [t[0], 1.0], [t[1], 1.0]),
+            pcurve: segment(t, [t[0], 1.0], [t[1], 1.0]).into(),
         });
         if !stays(start) {
             edges.push(OrientedEdge {
                 edge: lookup(&path_edge, start)?,
                 forward: false,
-                pcurve: segment(unit, [t[0], 0.0], [t[0], 1.0]),
+                pcurve: segment(unit, [t[0], 0.0], [t[0], 1.0]).into(),
             });
         }
         // a sphere whose normal is the other way: its loop runs the other way round
@@ -1818,7 +1818,7 @@ fn assemble(
         ));
         out.faces.push(Face {
             surface,
-            nurbs,
+            nurbs: nurbs.map(Into::into),
             domain,
             loops: vec![Loop::Edges { edges }],
         });
@@ -2226,7 +2226,7 @@ fn along_curve_at_once(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body
     let curves = record
         .edges
         .iter()
-        .map(|e| solidcore_convert::curve(e.nurbs.as_ref().unwrap_or(&e.curve)).map_err(invalid))
+        .map(|e| solidcore_convert::curve(e.nurbs.as_deref().unwrap_or(&e.curve)).map_err(invalid))
         .collect::<Result<Vec<_>>>()?;
     let corners: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
     let reach = kernel::revolution_reach(point, axis, &surfaces, &curves, &corners);
@@ -2471,7 +2471,7 @@ fn piece_body(piece: &kernel::tumbled::Piece, version: u32, tolerance: f64) -> R
                 edges.push(OrientedEdge {
                     edge: index(u.edge)?,
                     forward: u.forward,
-                    pcurve: solidcore_convert::record_curve2(u.pcurve.clone()),
+                    pcurve: solidcore_convert::record_curve2(u.pcurve.clone()).into(),
                 });
             }
             loops.push(Loop::Edges { edges });
@@ -2781,7 +2781,7 @@ fn section_profile(record: &Record, face: &Face) -> Result<Vec<crate::sweep::Cur
                     end: ends[1],
                 }),
                 solidcore_record::brep::Curve::Circle { frame, radius } => {
-                    let on = edge.nurbs.as_ref().unwrap_or(&edge.curve);
+                    let on = edge.nurbs.as_deref().unwrap_or(&edge.curve);
                     let (middle, _) = crate::eval_curve::ExactCurve::new(on)?
                         .at(edge.interval, 0.5)
                         .ok_or(Error::Argument)?;
@@ -2850,7 +2850,7 @@ fn upright_along(
                 "swept volume along a curve: a face of the tool has no normal inside it to judge",
             ));
         };
-        let carrier = face.nurbs.as_ref().map(surface_of).transpose()?;
+        let carrier = face.nurbs.as_deref().map(surface_of).transpose()?;
         if !kernel::faces_off_axis(
             &surface_of(&face.surface)?,
             carrier.as_ref(),
@@ -3052,7 +3052,7 @@ fn screw_cut_by_shadow(stock: &Body, tool: &Body, motion: &Motion) -> Result<Opt
     let mut faces = Vec::new();
     for face in &record.faces {
         if !matches!(face.surface, Surface::Plane { .. }) {
-            let on = surface_of(face.nurbs.as_ref().unwrap_or(&face.surface))?;
+            let on = surface_of(face.nurbs.as_deref().unwrap_or(&face.surface))?;
             faces.push((on, face.domain));
         }
     }
@@ -3200,7 +3200,7 @@ fn outline_edges(s: &Sorted) -> Result<Option<Vec<(usize, bool)>>> {
 
 /// The kernel's curve of `edge`, in the parameter its interval is in.
 fn edge_curve(edge: &Edge) -> Result<solidcore::eval::geometry::Curve> {
-    solidcore_convert::curve(edge.nurbs.as_ref().unwrap_or(&edge.curve)).map_err(invalid)
+    solidcore_convert::curve(edge.nurbs.as_deref().unwrap_or(&edge.curve)).map_err(invalid)
 }
 
 /// The parts of `edge` (as fractions along the outline, the edge running backwards along it
@@ -3214,7 +3214,8 @@ fn edge_within_reach(
     reach: f64,
 ) -> Result<Option<Vec<[f64; 2]>>> {
     if matches!(edge.curve, solidcore_record::brep::Curve::Line { .. }) {
-        let exact = crate::eval_curve::ExactCurve::new(edge.nurbs.as_ref().unwrap_or(&edge.curve))?;
+        let exact =
+            crate::eval_curve::ExactCurve::new(edge.nurbs.as_deref().unwrap_or(&edge.curve))?;
         let point = |f: f64| -> Option<[f64; 3]> {
             exact.at(edge.interval, f).map(|(p, _)| [p.x, p.y, p.z])
         };
@@ -3355,7 +3356,7 @@ fn shadow_curve(
     let Some(path) = kernel::shadow::EdgePath::new(frame, &edge_curve(edge)?, edge.interval) else {
         return Ok(None);
     };
-    let exact = crate::eval_curve::ExactCurve::new(edge.nurbs.as_ref().unwrap_or(&edge.curve))?;
+    let exact = crate::eval_curve::ExactCurve::new(edge.nurbs.as_deref().unwrap_or(&edge.curve))?;
     let at = |fraction: f64, near: f64| -> Option<(f64, f64, f64)> {
         let (p, _) = exact.at(edge.interval, fraction)?;
         frame.coordinates([p.x, p.y, p.z], near)
