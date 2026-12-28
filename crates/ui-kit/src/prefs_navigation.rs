@@ -736,6 +736,7 @@ pub const FIELDS: &[&str] = &[
     "mouse_gestures",
     "zoom_reverse",
     "catia_edge_roll",
+    "freecad_edge_roll",
     "maya_horizontal_zoom",
     "prefer_option_drag_rotation",
     "orbit_around",
@@ -825,6 +826,8 @@ pub struct NavigationSettings {
     pub zoom_reverse: bool,
     /// In a CATIA two-button drag, roll at the edge until the pointer enters the center circle.
     pub catia_edge_roll: bool,
+    /// Roll at the edge during a two-button turn with the `freecad` mouse preset.
+    pub freecad_edge_roll: bool,
     /// Maya Alt+right drag uses horizontal motion; off restores the former vertical zoom.
     pub maya_horizontal_zoom: bool,
     /// Lets an Option/Alt-drag rotate a free component or ink stroke. The mouse binding still
@@ -916,6 +919,7 @@ impl Default for NavigationSettings {
             mouse_gestures: MouseGestureSettings::default(),
             zoom_reverse: false,
             catia_edge_roll: false,
+            freecad_edge_roll: false,
             maya_horizontal_zoom: true,
             prefer_option_drag_rotation: false,
             orbit_around: OrbitAround::default(),

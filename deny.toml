@@ -26,6 +26,12 @@ ignore = [
   # curve25519-dalek 5.1, which clears all three ignores. Under the 14-day rule it can come in
   # on 2027-01-02; remove these three lines in that PR.
   { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend of curve25519-dalek 4.x needs a nightly compiler; we build with stable only" },
+  # zbus 4.4.0 comes through keyring and secret-service, 5.19.0 through accesskit_unix (eframe) and
+  # our own desktop app. A program that may already send messages on the user's own D-Bus can end
+  # our connection to it, and nothing remote reaches it. Look again on 2027-01-09, when the fixed
+  # 6.9.0 has been out for 14 days; remove this line once no older zbus is left
+  # (https://github.com/tangency-labs/solidcraft/issues/42323).
+  { id = "RUSTSEC-2026-0724", reason = "only a program on the user's own D-Bus can end our connection to it; the fix is in zbus 6.9.0, which keyring, secret-service and accesskit_unix don't use yet" },
 ]
 
 [bans]

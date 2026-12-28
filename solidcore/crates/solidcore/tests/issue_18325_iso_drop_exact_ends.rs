@@ -157,8 +157,8 @@ fn a_sub_interval_of_an_iso_edge_drops_to_its_exact_parameters() {
     let natural = s
         .create_natural_uv_trim_curves(&k, &domain(), SurfParamType::U, false)
         .unwrap();
-    for ii in 0..4 {
-        let full = natural.curves_3d[ii].natural_interval();
+    for (ii, curve) in natural.curves_3d[..4].iter().enumerate() {
+        let full = curve.natural_interval();
         let short = Extent1d::from_min_max(full.min() + 0.1, full.max() - 1e-9);
         let [start, end] = drop_ends(&k, &s, ii, Some(short));
         // the side is the fixed coordinate; the other is the curve parameter itself

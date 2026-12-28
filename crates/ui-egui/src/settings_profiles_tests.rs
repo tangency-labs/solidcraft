@@ -851,6 +851,7 @@ fn expected_profile_keys() -> &'static [&'static str] {
         "free_orbit",
         "free_orbit_key",
         "free_orbit_upright",
+        "freecad_edge_roll",
         "hidden_toolbar_tabs",
         "hide_constraint_glyphs_zoomed_out",
         "history_in_browser",
@@ -1007,6 +1008,7 @@ fn moved_profile_settings_survive_saved_roundtrip_and_apply() {
     h.app.preferences.navigation.navigator_fit = true;
     h.app.preferences.navigation.navigator_turn_around = false;
     h.app.preferences.navigation.invert_navigator_arrows = true;
+    h.app.preferences.navigation.freecad_edge_roll = true;
     h.app.preferences.navigation.home_fit_size = 0.5;
     h.app.preferences.ribbon_click_ends_tool = false;
     h.app.preferences.ribbon_menus_follow_hover = true;
@@ -1017,6 +1019,7 @@ fn moved_profile_settings_survive_saved_roundtrip_and_apply() {
     assert_eq!(doc["preferences"]["keep_work_on_tab_switch"], true);
     assert_eq!(doc["preferences"]["line_hover_tangent_arc"], true);
     for (key, value) in [
+        ("freecad_edge_roll", json!(true)),
         ("home_fit_size", json!(0.5)),
         ("invert_navigator_arrows", json!(true)),
         ("navigator_fit", json!(true)),
@@ -1050,6 +1053,7 @@ fn moved_profile_settings_survive_saved_roundtrip_and_apply() {
     h.app.preferences.navigation.navigator_fit = defaults.navigation.navigator_fit;
     h.app.preferences.navigation.navigator_turn_around = defaults.navigation.navigator_turn_around;
     h.app.preferences.navigation.invert_navigator_arrows = defaults.navigation.invert_navigator_arrows;
+    h.app.preferences.navigation.freecad_edge_roll = defaults.navigation.freecad_edge_roll;
     h.app.preferences.navigation.home_fit_size = defaults.navigation.home_fit_size;
     h.app.preferences.ribbon_click_ends_tool = defaults.ribbon_click_ends_tool;
     h.app.preferences.ribbon_menus_follow_hover = defaults.ribbon_menus_follow_hover;
