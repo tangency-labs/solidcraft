@@ -403,7 +403,7 @@ pub struct LoftHandles {
     /// Each section's outline, in the feature's section order.
     pub sections: Vec<LoftHandleSection>,
     /// Every connector the loft shows: each stored one, and each pair of vertices it pairs by
-    /// itself.
+    /// itself. None on a closed loft, which takes none.
     pub connectors: Vec<LoftHandleConnector>,
     /// The first section's arrows, then the last's.
     pub ends: Vec<LoftHandleEnd>,
@@ -413,7 +413,8 @@ pub struct LoftHandles {
     pub proposed: Option<LoftHandleConnector>,
     /// Why connectors are missing: each stored connector that does not resolve on its sections,
     /// and the loft's refusal of the connectors when it does not match them (the stored ones
-    /// are then shown as stored, and none the loft would find by itself).
+    /// are then shown as stored, and none the loft would find by itself). On a closed loft, that it
+    /// takes none, where one is stored or a new one was asked for.
     pub problems: Vec<String>,
 }
 
@@ -635,6 +636,9 @@ const RAILS_TAKE_NO_LEAVE: &str = "a loft that follows guide rails takes no end 
 /// Why a closed loft (#34056) takes no end angle or strength, along rails or not.
 const CLOSED_TAKES_NO_LEAVE: &str = "a closed loft has no ends, so it takes no end angle or strength: open the loft to set them";
 
+/// Why a closed loft shows no connectors and takes no new one, in the words the loft refuses them with.
+const CLOSED_TAKES_NO_CONNECTORS: &str = "not supported yet: loft connectors on a closed loft";
+
 /// A new connector through `at`: its point on every section, as the loft's skin pairs that point
 /// (solidcore's [`kernel::loft_paired_points`], through the sections matched with `shape`'s
 /// connectors and the `rails`), or why it cannot be placed.
@@ -665,7 +669,7 @@ type EndFrames<'a> = Box<dyn FnOnce(&kernel::LoftShape, &[(Plane, Vec<Seg2>)]) -
 /// of each section go on the drawn curve of the one before), `rails` (polylines), its stored
 /// `connectors` and `leave`, and the kernel's `frames` at its ends. `ring`: a surface loft with both
 /// ends g0, which takes closed sections in one plane ([`kernel::loft_shown`]). `steady_halves` as
-/// [`kernel::LoftShape::steady_halves`].
+/// [`kernel::LoftShape::steady_halves`]. A `closed` loft has its outlines and ends, and no connectors.
 fn handles_of(
     sections: &[ShapeSection],
     joins: &[Vec<bool>],
@@ -676,16 +680,24 @@ fn handles_of(
     refused: &LeaveRefused,
     ring: bool,
     steady_halves: bool,
+    closed: bool,
     at: Option<&LoftHandleAt>,
 ) -> Result<LoftHandles> {
+    let unasked = connectors.is_empty() && at.is_none();
     let (shape, places, mut problems) = kernel_shape_kept(connectors, leave, sections);
     let shape = kernel::LoftShape { steady_halves, ..shape };
     let secs: Vec<_> = sections.iter().map(|s| (s.ss.plane, s.segs.to_vec())).collect();
     // A loft that does not match its sections with these connectors still shows them, as stored.
-    let shown = kernel::loft_shown(&secs, joins, rails, &shape, ring).unwrap_or_else(|e| {
+    let mut shown = kernel::loft_shown(&secs, joins, rails, &shape, ring).unwrap_or_else(|e| {
         problems.push(e.to_string());
         shape.connectors.iter().enumerate().map(|(i, points)| kernel::LoftShown { connector: Some(i), points: points.clone() }).collect()
     });
+    if closed {
+        shown.clear();
+        if !unasked {
+            problems.push(CLOSED_TAKES_NO_CONNECTORS.into());
+        }
+    }
     let frames = frames(&shape, secs.as_slice());
     let [first, last] = match &frames {
         Some([a, b]) => [Some(a), Some(b)],
@@ -733,7 +745,7 @@ fn handles_of(
             end.side = side.map(<[f64; 3]>::from);
         }
     }
-    let proposed = at.and_then(|at| match proposed(sections, &secs, joins, rails, &shape, ring, at) {
+    let proposed = at.filter(|_| !closed).and_then(|at| match proposed(sections, &secs, joins, rails, &shape, ring, at) {
         Ok(points) => Some(connector(None, points.iter().zip(&lookups).map(|(p, l)| l.at(p.piece, p.fraction)).collect())),
         Err(why) => {
             problems.push(format!("a new connector: {why}"));
@@ -823,7 +835,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             } else {
                 LeaveRefused::default()
             };
-            handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, false, false, at)
+            handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, false, false, *closed, at)
         }
         FeatureKind::SurfaceLoft {
             sections,
@@ -890,7 +902,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                 LeaveRefused::default()
             };
             let ring = *continuity == [kernel::Continuity::G0; 2] && !*closed;
-            handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, ring, *steady_halves, at)
+            handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, ring, *steady_halves, *closed, at)
         }
         _ => Err(DocError::Invalid("only a loft or a surface loft has connectors".into())),
     }

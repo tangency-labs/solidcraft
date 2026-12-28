@@ -14664,6 +14664,31 @@ fn a_closed_loft_takes_no_end_arrows() {
     }
 }
 
+/// #34056: a closed loft takes no connectors, so its handles show none, not the vertex pairs it finds by
+/// itself either, and a new one is not proposed where the open loft's is, but refused in the loft's own
+/// words. The outlines and the ends stay. A stored connector is told of, not shown.
+#[test]
+fn a_closed_loft_offers_no_connectors() {
+    let s = square_and_circle();
+    let said = "not supported yet: loft connectors on a closed loft";
+    let stored = json!([[{"curve": "s1", "at": 0.5}, {"curve": "c", "at": 0.5}]]);
+    for cmd in ["solid.loft", "surface.loft"] {
+        let at = solidcraft_doc::LoftHandleAt { section: 0, curve: "s1".into(), fraction: 0.25 };
+        let ask = |extra: Value, at| s.loft_handles_at(cmd, &square_to_circle_params(cmd, extra), at).unwrap();
+        let open = ask(json!({}), Some(&at));
+        assert!(!open.connectors.is_empty() && open.proposed.is_some() && open.problems.is_empty(), "{cmd}: {open:?}");
+        let closed = ask(json!({"closed": true}), Some(&at));
+        assert!(closed.connectors.is_empty() && closed.proposed.is_none(), "{cmd}: {closed:?}");
+        assert_eq!(closed.problems.last().map(String::as_str), Some(said), "{cmd}");
+        assert_eq!((&closed.sections, closed.ends.len()), (&open.sections, 2), "{cmd}");
+        let plain = ask(json!({"closed": true}), None);
+        assert!(plain.connectors.is_empty() && plain.problems.is_empty(), "{cmd}: {plain:?}");
+        let kept = ask(json!({"closed": true, "connectors": stored}), None);
+        assert!(kept.connectors.is_empty(), "{cmd}: {kept:?}");
+        assert_eq!(kept.problems.last().map(String::as_str), Some(said), "{cmd}");
+    }
+}
+
 /// #34056: a closed loft builds whether or not its sections' vertices line up, at any size. The
 /// issue's ring with its second circle drawn as four arcs, the first vertex `d` mm of arc round
 /// from where the circles start, either way: the same circles, so the same ring (the volume moves

@@ -977,7 +977,9 @@ fn through_stack(
 /// [`through_stack`] for a closed skin (#34056), whose sections need be no stack: where the skin
 /// as it is is shown to run through itself ([`ring_walls`]) it is made again
 /// ([`skinned_surface_closed_again`]), leaning at the sections as their neighbours have it or, where
-/// that is wrong too, square there. A try that cannot be made is no better than one that is wrong.
+/// that is wrong too, square there: as [`through_stack`] chooses. Whether a wall runs through itself
+/// depends on all of it at once, so each is measured, whole, before one is taken. What cannot be made
+/// one way cannot be made the other (the lean plays no part in it), and is not tried again.
 fn round_ring(
     k: &crate::kernel::Kernel,
     surfaces: &[MappedSkin],
@@ -1009,12 +1011,14 @@ fn round_ring(
         let made = layer_curves
             .iter()
             .map(|curves| skinned_surface_closed_again(curves, ease, want_maps))
-            .collect::<Result<Vec<_>>>()
-            .and_then(|again| Ok((found(&again)? == RingWalls::NotWrong).then_some(again)));
-        match made {
-            Ok(Some(again)) => return Ok(ThroughStack::Again(again)),
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Ok(None) | Err(_) => {}
+            .collect::<Result<Vec<_>>>();
+        let again = match made {
+            // (two neighbouring sections about one middle)
+            Err(SolidError::InvalidInput { .. }) => return Ok(ThroughStack::AllWrong),
+            made => made?,
+        };
+        if found(&again)? == RingWalls::NotWrong {
+            return Ok(ThroughStack::Again(again));
         }
     }
     Ok(ThroughStack::AllWrong)

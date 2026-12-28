@@ -14,7 +14,10 @@
 //! The steps between sections are always measured by points on them
 //! ([`crate::sweep::skin_ends::SkinStarts::homogeneous_spacing`] has no effect here): there was no
 //! closed skin before #33625, so there is no shape made with the older spacing to keep, and where
-//! the sections lie does not change the skin.
+//! the sections lie does not change the skin. Two neighbours so near each other for the length of
+//! the ring that the kernel would move the knot of one ([`knots_fixup_would_move`]) are refused: the
+//! control points are solved for their own knots, and on others the skin misses that section and the
+//! seam is no longer smooth.
 //!
 //! The sections are made compatible on the union of their knots, each the curve it was. Where two
 //! of them have full breaks within a thousandth of the range of each other (a vertex, or the end of
@@ -49,6 +52,7 @@ use crate::nurbs::b_spline_surface_n_lib::p1::create_nlib_curve;
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_tool::p2::{share_full_breaks, KnotMap};
 use crate::nurbs::math::{CPoint, NOW};
+use crate::nurbs::nurbs_crv::knots_fixup_would_move;
 use crate::nurbs::srf_basic::Surface;
 #[cfg(doc)]
 use crate::sweep::ring_walls::ring_walls;
@@ -261,10 +265,12 @@ fn closed_skin(curves: &[Curve]) -> Result<Surface> {
     let mut chain = curves.to_vec();
     chain.push(first.clone());
     let breaks = measured_params(&chain)?;
-    if breaks.len() != curves.len() + 1 || breaks.windows(2).any(|w| !matches!(w, [a, b] if b > a))
+    if breaks.len() != curves.len() + 1
+        || breaks.windows(2).any(|w| !matches!(w, [a, b] if b > a))
+        || knots_fixup_would_move(&breaks, EFF_ZERO_PARAM).is_some()
     {
         return Err(bad(
-            "two neighbouring sections of the closed loft coincide: no parameter step between them",
+            "two neighbouring sections of the closed loft coincide, or are too near each other for the length of the loft: no parameter step between them",
         ));
     }
     let space = Space::with_breaks(CLOSED_SKIN_DEGREE, &breaks)?;
@@ -320,6 +326,11 @@ mod tests {
     /// The circle of radius 5 at angle `turn` quarters round Z on a ring of radius 50, as four
     /// rational quadratics on `[0, 1]` that meet at `breaks`.
     fn circle(turn: usize, breaks: [f64; 3]) -> BSplineCurve {
+        circle_moved(turn, breaks, 0.0)
+    }
+
+    /// [`circle`] moved by `by` on round the ring, square to its plane.
+    fn circle_moved(turn: usize, breaks: [f64; 3], by: f64) -> BSplineCurve {
         let (c, s) = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)][turn % 4];
         let around = [
             (1.0, 0.0),
@@ -342,12 +353,59 @@ mod tests {
                     std::f64::consts::FRAC_1_SQRT_2
                 };
                 let rho = w * (50.0 + 5.0 * out);
-                CPoint::new(rho * c, rho * s, w * 5.0 * up, w)
+                let on = w * by;
+                CPoint::new(rho * c - on * s, rho * s + on * c, w * 5.0 * up, w)
             })
             .collect();
         let [a, b, d] = breaks;
         let knots = vec![0.0, 0.0, 0.0, a, a, b, b, d, d, 1.0, 1.0, 1.0];
         BSplineCurve::from_nurb(Curve::new(net, 2, knots).unwrap(), 3, false)
+    }
+
+    /// Two circles 1e-5 apart on a ring about 283 long, a step of 3.5e-8 of it: the skin passes through
+    /// both, and leaves the first as fast as it comes back to it. 2e-6 apart the step is 7e-9, which
+    /// the kernel would widen to 1.2e-8 after the control points were solved for it: the skin would
+    /// miss the second circle by about 1e-6 and come back at 283 where it leaves at 165. Refused.
+    #[test]
+    fn sections_nearer_than_the_knots_can_be_are_refused() {
+        let even = [0.25, 0.5, 0.75];
+        let through = |by: f64| {
+            let sections = [
+                circle(0, even),
+                circle_moved(0, even, by),
+                circle(1, even),
+                circle(2, even),
+                circle(3, even),
+            ];
+            skinned_surface_closed(&sections, false).map(|(skin, _)| skin)
+        };
+        let skin = through(1e-5).unwrap();
+        let net = skin.gw_nurb().unwrap();
+        let across = net.u_knots().to_vec();
+        let step = across[4];
+        assert!(step > 3e-8 && step < 4e-8, "{step:e}");
+        let rows = net.cpts();
+        let second = create_nlib_curve(&circle_moved(0, even, 1e-5)).unwrap();
+        for (j, want) in second.cpts().iter().enumerate() {
+            let column = rows.iter().map(|row| row[j]).collect();
+            let column = Curve::new(column, 3, across.clone()).unwrap();
+            let at = |t: f64, side: Side| {
+                let mut d = [Vec3::ZERO; 2];
+                crv_derivs_into(&column, t, side, &mut d).unwrap();
+                d
+            };
+            let want = Vec3::new(want.x, want.y, want.z) / want.w;
+            let miss = (at(step, Side::Right)[0] - want).length();
+            assert!(miss < 1e-10, "point {j}: {miss:e}");
+            let (leaves, comes) = (at(0.0, Side::Right)[1], at(1.0, Side::Left)[1]);
+            let turn = (leaves - comes).length() / comes.length();
+            assert!(turn < 1e-6, "point {j}: {turn:e}");
+        }
+        let refused = through(2e-6).err();
+        assert!(
+            matches!(refused, Some(SolidError::InvalidInput { .. })),
+            "{refused:?}"
+        );
     }
 
     /// #34056: circles whose quarters end a hair apart make the skin of circles whose quarters

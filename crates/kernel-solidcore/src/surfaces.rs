@@ -6821,6 +6821,8 @@ mod imp {
             crate::watch::under_stop(|| solidcore_ops::sweep::loft_sheet_with_ends_noted(&curves, ends, homogeneous_spacing)).map_err(
                 |e| match e {
                     solidcore_ops::Error::Argument => invalid("surface loft: a section or an end refused"),
+                    // (stopped work is passed on as a stop, not read as a loft that can't be made)
+                    e if crate::body::ops_stopped(&e) => crate::body::ops_failure("surface loft", e),
                     e => failed(format!("surface loft: {e}")),
                 },
             )?;

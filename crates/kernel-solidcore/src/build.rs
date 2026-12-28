@@ -1442,7 +1442,8 @@ pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails
 /// the sections, and its ends leave as it says (an end angle or strength refused with rails;
 /// ends above g0 taken along rails, #7830). With one or two rails, each rail's point
 /// on a section pairs with its point on the next: the rails turn the pairing of smooth sections
-/// without cutting any.
+/// without cutting any. It says nothing of a closed loft's walls, which takes no rails:
+/// [`loft_regions_shaped`] does.
 pub fn loft_with_rails_shaped(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit, shape: &LoftShape) -> Result<Body> {
     loft_with_rails_by(sections, Some(joins), rails, fit, shape).map(|(body, _)| body)
 }

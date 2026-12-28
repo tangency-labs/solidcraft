@@ -1646,6 +1646,40 @@ fn a_closed_sheet_loft_between_sections_in_one_plane_is_refused() {
     }
 }
 
+/// A closed loft round four upright squares, solid and sheet, stopped at any check for a stop says it
+/// was stopped, not that it can't be made: at the first, at twice as many each time, and between the
+/// last that stops it and the first that does not.
+#[test]
+fn a_closed_loft_stopped_at_any_step_is_a_stop() {
+    use crate::{LoftShape, loft_sheet_shaped, loft_with_rails_shaped};
+    let sections: Vec<(Plane, Loop2)> =
+        [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y].map(|out| (Plane { origin: out * 50.0, x: out, y: Vec3::Z }, square(5.0))).to_vec();
+    let sides: Vec<(Plane, Vec<Seg2>)> = sections.iter().map(|(plane, l)| (*plane, l.segs.clone())).collect();
+    let shape = LoftShape { closed: true, ..LoftShape::default() };
+    let solid = || loft_with_rails_shaped(&sections, &[false; 16], &[], RailFit::Scale, &shape).map(|_| ());
+    let joins = [(); 4].map(|()| vec![false; 4]);
+    let sheet = || loft_sheet_shaped(&sides, &joins, &[], RailFit::Scale, true, &shape).map(|_| ());
+    let made: [(&str, &dyn Fn() -> crate::Result<()>); 2] = [("solid", &solid), ("sheet", &sheet)];
+    for (what, make) in made {
+        make().unwrap();
+        let stopped = |polls: u64| {
+            let (answer, spent) = solidcraft_smlib::stop::within_polls(polls, make);
+            assert!(if spent { matches!(answer, Ok(()) | Err(KernelError::Stopped(_))) } else { answer.is_ok() }, "{what} at {polls}: {answer:?}");
+            spent
+        };
+        assert!(stopped(1), "{what}: the loft never asks for a stop");
+        let mut most = 2;
+        while stopped(most) {
+            most *= 2;
+        }
+        let mut least = most / 2;
+        while most - least > 1 {
+            let polls = least + (most - least) / 2;
+            if stopped(polls) { least = polls } else { most = polls }
+        }
+    }
+}
+
 /// Two nested outlines in one plane with a side each on one line, y = 0: the strip between those
 /// two sides has no area and is left out (#32998), and the other three are the whole ring (#33031).
 /// The outer quad encloses 1320 by the shoelace sum, the square 100. Both orders.
