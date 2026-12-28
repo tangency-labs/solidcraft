@@ -549,7 +549,7 @@ pub use iso::MAX_ISO_COUNT;
 pub use iso::iso_curves;
 pub use iso::iso_grid;
 pub use loft_blend::closed_loft;
-pub use loft_blend::loft_blend;
+pub use loft_blend::{loft_blend, loft_blend_strips};
 pub use loft_centerline::loft_along_centerline;
 pub use loft_centerline::loft_rail_runs_through_middles;
 pub use loft_centerline::loft_sheet_along_centerline;
