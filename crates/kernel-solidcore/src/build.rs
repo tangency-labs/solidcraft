@@ -162,6 +162,10 @@ pub(crate) fn check_extrude_inputs(plane: &Plane, regions: &[Region2], start: f6
     if hi - lo < 1e-6 {
         return Err(KernelError::Invalid("extrude distance is zero".into()));
     }
+    // Within the kernel's tolerance (1e-5 mm) the two ends are one: no walls are left (#42645).
+    if hi - lo <= 1e-5 {
+        return Err(KernelError::Invalid("the extrusion is too thin: its distance must be longer than 0.00001 mm".into()));
+    }
     if regions.is_empty() {
         return Err(KernelError::Invalid("no profile selected".into()));
     }
