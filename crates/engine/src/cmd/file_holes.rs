@@ -487,18 +487,34 @@ fn faces_of(body: &ModelBody) -> Faces {
 }
 
 /// From the frame of `from` to that of `to`, which `gained` faces of the solid `of` it had: `None`
-/// where they are not in the same place on both.
+/// where they are not in the same place on both. A part joined to its copies has a face as often as
+/// they do, and a piece cut off it may have only the later ones: all of the piece's are then where
+/// `from` has one.
 fn between(of: Solid, from: &ModelBody, to: &Changed, gained: &[u64]) -> Option<Mat> {
     let region = from.body.exact_bounds().ok()?;
     let had = faces_of(from);
-    let surfaces = |body: &ModelBody, faces: &Faces, face: u64| -> Vec<FaceSurface> {
+    let surfaces = |body: &ModelBody, faces: &Faces, face: u64, most: usize| -> Vec<FaceSurface> {
         let faces = faces.get(&of).and_then(|f| f.get(&face)).into_iter().flatten();
-        faces.take(MAX_COMPARED).filter_map(|f| solidcraft_kernel::face_surface(&body.body, *f)).collect()
+        faces.take(most).filter_map(|f| solidcraft_kernel::face_surface(&body.body, *f)).collect()
+    };
+    let same = |a: &FaceSurface, b: &FaceSurface| solidcraft_kernel::same_surface(a, b, ON_AXIS_MM, &region);
+    // Each looked for from the last one's place on, as a piece mostly keeps the order of its faces.
+    // More than copies are told apart among are not compared.
+    let most = MAX_SHARED_FACES + 1;
+    let all_on = |there: &[FaceSurface], own: &[FaceSurface]| {
+        let mut at = 0;
+        let mut found = |b: &FaceSurface| {
+            let (before, after) = own.split_at(at.min(own.len()));
+            let next = after.iter().chain(before).position(|a| same(a, b));
+            next.map(|n| at = (at + n + 1) % own.len().max(1)).is_some()
+        };
+        (1..most).contains(&there.len()) && own.len() < most && there.iter().all(&mut found)
     };
     let mut compared = 0;
     for face in gained {
-        let Some(a) = surfaces(from, &had, *face).into_iter().next() else { continue };
-        if !surfaces(to.body, &to.has, *face).iter().any(|b| solidcraft_kernel::same_surface(&a, b, ON_AXIS_MM, &region)) {
+        let Some(first) = surfaces(from, &had, *face, 1).pop() else { continue };
+        let there = surfaces(to.body, &to.has, *face, MAX_COMPARED);
+        if !there.iter().any(|b| same(&first, b)) && !all_on(&surfaces(to.body, &to.has, *face, most), &surfaces(from, &had, *face, most)) {
             return None;
         }
         compared += 1;

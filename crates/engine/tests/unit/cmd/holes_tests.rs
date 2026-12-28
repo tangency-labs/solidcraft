@@ -1746,6 +1746,48 @@ fn a_part_joined_to_its_copies_has_its_file_hole_as_often() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The row above split between its second and third hole: whichever piece is said to keep the name,
+/// the holes on the other are listed there and not as gone from the first.
+#[test]
+fn a_split_row_of_copies_lists_each_hole_once_whichever_piece_keeps_the_name() {
+    for (keep, on_named) in [([0, 15, 1], 2), ([60, 15, 1], 1)] {
+        let (dir, path) = washer_file(&format!("row-{on_named}"), WASHER_HOLE);
+        let mut s = crate::session();
+        let washer = run(&mut s, "file.insert_step", json!({"path": path}))["bodies"][0].as_str().unwrap().to_string();
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": [washer], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30, "join": true}));
+        run(&mut s, "solid.split_body", json!({"body": washer, "plane": {"origin": [45, 0, 0], "normal": [1, 0, 0]}, "keep_name_at": keep}));
+        let r = run(&mut s, "inspect.holes", json!({}));
+        let all = file_holes(&r);
+        assert_eq!((all.len(), all.iter().filter(|(name, _)| *name == washer).count()), (3, on_named), "{r}");
+        for (name, hole) in &all {
+            assert!(!finding_kinds(hole).contains(&"face_gone".to_string()) && !hole["faces"].as_array().unwrap().is_empty(), "{name}: {r}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A row of washers joined, copied one spacing along: all but one of the copy's holes are where the
+/// row has one, and still each is a copy's, with its faces and without a place, in a long row too.
+#[test]
+fn a_row_of_copies_moved_by_one_spacing_is_a_copy_not_a_piece() {
+    for n in [3, 40] {
+        let (dir, path) = washer_file(&format!("shifted-row-{n}"), WASHER_HOLE);
+        let mut s = crate::session();
+        let washer = run(&mut s, "file.insert_step", json!({"path": path}))["bodies"][0].as_str().unwrap().to_string();
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": [washer], "dir1": [1, 0, 0], "count1": n, "spacing1": 30, "join": true}));
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": [washer], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+        let r = run(&mut s, "inspect.holes", json!({}));
+        let all = file_holes(&r);
+        assert_eq!((s.model.state().bodies.len(), all.len()), (2, 2 * n), "{n}: {r}");
+        for (name, hole) in &all {
+            assert!(!hole["faces"].as_array().unwrap().is_empty(), "{n}, {name}: {hole}");
+            assert!(hole.get("center").is_none() || (*name == washer && finding_kinds(hole).is_empty()), "{n}, {name}: {hole}");
+        }
+        assert_eq!(all.iter().filter(|(_, h)| h.get("center").is_some()).count(), 1, "{n}: {r}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// A STEP file of a plate with two holes, `Left` 8 mm wide and through at x = 15, `Right` 5 mm wide
 /// and 8 deep at x = 45, each with the record that says so, and the record of a thread.
 fn two_holes_file(tag: &str) -> (std::path::PathBuf, String) {
