@@ -19,7 +19,7 @@ use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::gpu::GpuScene;
 use crate::selection::{CUT_FACES, FACES, PLANAR_FACES};
-use crate::viewport::{Hit, Proj};
+use crate::viewport::{Hit, Proj, section_show};
 
 /// Why a tool that needs a face of the model doesn't take a cut face.
 const NO_MODEL_FACE: &str = "cut_face.no_model_face";
@@ -63,6 +63,7 @@ pub(crate) fn hit(app: &SolveApp, plane: &SectionPlane, body: String, point: Vec
     if crate::open_meshing::session_world(&app.session).body(&body).is_none_or(|b| b.body.is_mesh()) {
         return None;
     }
+    let point = section_show::on_own_plane(app, *plane, point);
     let face = Some(lit(app, &Sel::CutFace { body: body.clone(), plane: plane.id, point })).filter(|f| *f != 0);
     Some(Hit::CutFace { body, plane: plane.id, point, face })
 }
@@ -97,7 +98,7 @@ pub struct CutBy {
 /// leaves as it is. A measurement of `items` holds while this stays the same.
 pub(crate) fn cut_by(s: &Session, items: &[Sel]) -> Option<CutBy> {
     items.iter().any(|x| matches!(x, Sel::CutFace { .. })).then(|| CutBy {
-        planes: s.section_cuts(),
+        planes: s.section_face_walls(),
         moves: [s.pending_moves.clone(), s.drag_moves().clone()],
         poses: s.pending_poses.clone(),
     })
@@ -219,7 +220,7 @@ fn settle(app: &mut SolveApp) {
 /// Let go of what the open window has picked of a cut whose plane moved or went, as the session
 /// does with the selection.
 fn let_go_moved(app: &mut SolveApp) {
-    let now = app.session.section_cuts();
+    let now = app.session.section_face_walls();
     let Some((uid, before)) = app.cut_faces.cuts.replace((app.session.uid, now.clone())) else { return };
     if uid != app.session.uid || before == now {
         return;
@@ -250,15 +251,20 @@ fn drop_gone(app: &mut SolveApp) {
 }
 
 /// Light a cut face: its fill and its outline, exactly on the section's plane, where neither the
-/// section clips them nor the cut's own fill covers them.
+/// section clips them nor the cut's own fill covers them. A cut face shown alone is lit on its
+/// other side as well, which covers the plane from behind.
 pub(crate) fn light(sc: &mut GpuScene, app: &SolveApp, sel: &Sel, fill: Color32, edge: Color32) {
     let Some((_, mesh)) = known(&app.session, sel) else { return };
     let fill = sc.color(crate::viewport::c4(fill));
     let edge = sc.color(crate::viewport::c4(edge));
-    crate::viewport::mesh_faces(&mesh, |_| true, |_, p, _| sc.trans_tri(p, [0.0; 3], fill));
-    for line in &mesh.edges {
-        for pair in line.windows(2) {
-            sc.line(pair[0].to_f32(), pair[1].to_f32(), edge, 2.0, false);
+    let behind = if let Sel::CutFace { plane, .. } = sel { section_show::behind(app, *plane) } else { None };
+    let other_side = behind.map(|by| crate::viewport::carried_mesh(Some(by), mesh.clone()));
+    for mesh in std::iter::once(mesh).chain(other_side) {
+        crate::viewport::mesh_faces(&mesh, |_| true, |_, p, _| sc.trans_tri(p, [0.0; 3], fill));
+        for line in &mesh.edges {
+            for pair in line.windows(2) {
+                sc.line(pair[0].to_f32(), pair[1].to_f32(), edge, 2.0, false);
+            }
         }
     }
 }

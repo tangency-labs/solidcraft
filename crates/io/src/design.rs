@@ -7754,12 +7754,19 @@ mod tests {
             hidden: false,
             slice: None,
         };
-        doc.saved_sections.push(solidcraft_doc::SavedSection { id: 0, name: "Wall".into(), planes: vec![plane.clone()], hatch: true });
+        doc.saved_sections.push(solidcraft_doc::SavedSection {
+            id: 0,
+            name: "Wall".into(),
+            planes: vec![plane.clone()],
+            hatch: true,
+            show_as: Default::default(),
+        });
         doc.saved_sections.push(solidcraft_doc::SavedSection {
             id: 0,
             name: "Hidden".into(),
             planes: vec![solidcraft_doc::SavedSectionPlane { hidden: true, ..plane }],
             hatch: false,
+            show_as: solidcraft_doc::SectionShow::Outline,
         });
         let back = crate::read_design(&crate::write_design(&doc).unwrap()).unwrap();
         assert_eq!(back.saved_sections, doc.saved_sections);

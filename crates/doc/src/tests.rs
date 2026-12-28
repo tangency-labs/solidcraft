@@ -738,7 +738,7 @@ fn saved_section_attachment_survives_an_older_writers_name_based_round_trip() {
         stale: false,
     };
     let plane = SavedSectionPlane { id: 1, origin: Vec3::ZERO, normal: Vec3::Z, hidden: false, slice: None, attachment: Some(Box::new(attachment)) };
-    let saved = SavedSection { id: 8, name: "Bore".into(), planes: vec![plane], hatch: true };
+    let saved = SavedSection { id: 8, name: "Bore".into(), planes: vec![plane], hatch: true, show_as: Default::default() };
     let file = json!({"saved_sections":[saved]});
     // Before Follow reference, a section had a name and only its planes had ids.
     let mut legacy = json!({"saved_sections":[{"name":"Bore","planes":[{"id":1,"origin":[0.,0.,0.],"normal":[0.,0.,1.]}],"hatch":true}]});

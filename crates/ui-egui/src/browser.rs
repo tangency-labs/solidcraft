@@ -4934,7 +4934,7 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
 /// with the hidden Analysis folder).
 pub fn saved_section_shown(app: &SolveApp, name: &str) -> bool {
     let planes = crate::dialogs::saved_section_planes(app, name);
-    !planes.is_empty() && planes.iter().all(|c| section_plane_shown(app, c.id))
+    !planes.is_empty() && planes.iter().all(|c| section_plane_shown(app, c.id)) && !crate::viewport::section_show::another_shows(app, name, &planes)
 }
 
 /// Show a saved section beside the planes on show, or take its planes out of the section.

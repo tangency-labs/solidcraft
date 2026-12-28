@@ -84,14 +84,16 @@ pub fn run(app: &mut SolveApp, dashed: bool, tolerance: f64, zero_origin: bool, 
         app.preferences.view_dxf_zero = if zero_origin { "origin" } else { "target" }.into();
     }
     let camera = export_camera(app);
-    // The view as it is shown: cut by Section Analysis, or by a sketch's Slice (#22913).
-    let section: Vec<_> = crate::viewport::section_planes(app)
-        .iter()
-        .map(|plane| json!({"origin": [plane.origin.x, plane.origin.y, plane.origin.z], "normal": [plane.normal.x, plane.normal.y, plane.normal.z]}))
-        .collect();
+    // The view as it is shown (#22913). A Section Analysis is the design's own: the export reads it
+    // there, with what it shows of the model (#40154). A sketch's Slice stands in for it in the window alone.
+    let slice = crate::viewport::slice_plane(app)
+        .map(|(origin, normal)| json!([{"origin": [origin.x, origin.y, origin.z], "normal": [normal.x, normal.y, normal.z]}]));
     app.pick_save(&format!("{}-view.dxf", app.session.doc.name), &["dxf"], move |app, path| {
         if let Some(path) = path {
-            let params = json!({"camera":camera,"hidden":if dashed {"dashed"} else {"omit"},"tolerance":tolerance,"zero":if zero_origin {"origin"} else {"target"},"curves":"arcs","tangent_edges":!omit_tangent,"section":section,"path":path});
+            let mut params = json!({"camera":camera,"hidden":if dashed {"dashed"} else {"omit"},"tolerance":tolerance,"zero":if zero_origin {"origin"} else {"target"},"curves":"arcs","tangent_edges":!omit_tangent,"path":path});
+            if let Some(slice) = slice {
+                params["section"] = slice;
+            }
             let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::ExportDxf);
             request.options = params.as_object().cloned().unwrap_or_default();
             let _ = crate::file_load::begin_request(app, request);
@@ -252,6 +254,46 @@ mod tests {
         wait_for_export(&mut h);
         let (lo, hi) = entity_bounds(&std::fs::read_to_string(h.dir.join("script.dxf")).unwrap());
         assert!(near(lo, -20., -15.) && near(hi, 0., 15.), "half the plate: {lo:?} {hi:?}");
+    }
+
+    /// #40154: while the section shows only its cut faces, the dialog exports those, not the model
+    /// behind them: for two planes, and for a slice.
+    #[test]
+    fn view_dxf_exports_the_cut_faces_alone_while_the_section_shows_only_those() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10})).unwrap();
+        h.app.cam.fov = 0.0;
+        h.app.cam.distance = 150.;
+        h.app.cam.target = Vec3::new(20., 15., 5.);
+        h.app.cam.set_view(StandardView::Top);
+        h.frames(3);
+        // The lines the dialog exports, in the model's x and y.
+        let mut exported = |section: &[serde_json::Value], file: &str| -> Vec<[(f64, f64); 2]> {
+            for plane in section {
+                h.app.run("inspect.section", plane.clone()).unwrap();
+            }
+            h.app.start("file.export_view_dxf");
+            h.frames(3);
+            export_to(&mut h, file);
+            let drawn = solidcraft_engine::io::read_dxf(&std::fs::read_to_string(h.dir.join(file)).unwrap()).unwrap();
+            let line = |g| if let solidcraft_engine::io::Geom2::Line(a, b) = g { Some([a, b].map(|p| (p.x + 20., p.y + 15.))) } else { None };
+            drawn.into_iter().filter_map(line).collect()
+        };
+        let thin = solidcraft_engine::SLICE_MIN_MM + 1e-3;
+        let reaches = |lines: &[[(f64, f64); 2]], x: f64, y: f64| lines.iter().flatten().any(|e| (e.0 - x).abs() < thin && (e.1 - y).abs() < thin);
+        let across = json!({"origin":[20,0,0],"normal":[1,0,0]});
+
+        // The cuts at x = 20 and y = 12 are there, the corner of the plate they keep is not.
+        let planes = [json!({"plane":across,"show_as":"face"}), json!({"plane":{"origin":[0,12,0],"normal":[0,-1,0]},"add":true})];
+        let two = exported(&planes, "two.dxf");
+        assert!(reaches(&two, 20., 30.) && reaches(&two, 0., 12.) && !reaches(&two, 0., 30.), "{two:?}");
+        // The two walls of a slice, and no line across the slab between them.
+        let slab = exported(&[json!({"plane":across,"slice":10,"show_as":"face"})], "slice.dxf");
+        assert!(reaches(&slab, 15., 30.) && reaches(&slab, 25., 30.), "{slab:?}");
+        assert!(slab.iter().all(|[a, b]| (a.0 - b.0).abs() < thin), "{slab:?}");
+        // With the model shown again the slab is whole.
+        let open = exported(&[json!({"show_as":"model"})], "model.dxf");
+        assert!(open.iter().any(|[a, b]| (a.0 - b.0).abs() > 9.), "{open:?}");
     }
 
     /// #17917: the dialog writes a round hole as one `CIRCLE`, not as a ring of line chords, and has

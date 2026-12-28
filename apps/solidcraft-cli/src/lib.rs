@@ -2410,7 +2410,7 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
     let mut scene = solidcraft_engine::view::scene_with_thread_markings(
         &s,
         &cam,
-        &s.section,
+        &s.section_drawn(),
         solidcraft_engine::view::world_curve_parts,
         &solidcraft_engine::view::Palette::DEFAULT,
         guides,

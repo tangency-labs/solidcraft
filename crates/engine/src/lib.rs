@@ -69,6 +69,7 @@ pub mod sample;
 pub mod schema;
 pub mod script_api;
 mod section_attachment;
+mod section_show;
 pub mod selection_context;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod slicer_files;
@@ -1259,6 +1260,8 @@ pub struct SectionState {
     pub folder: Option<Vec<u64>>,
     /// Slice thickness by plane id ([`Session::section_slices`]).
     pub slices: std::collections::BTreeMap<u64, f64>,
+    /// What it draws of the model ([`Session::section_show`]).
+    pub show_as: SectionShow,
     pub sources: std::collections::BTreeMap<u64, (u64, u64)>,
 }
 
@@ -2193,6 +2196,9 @@ pub struct Session {
     /// The section's slices, by plane id: such a plane hides both sides and keeps only a slab
     /// that thick (mm) about it (`inspect.section`'s `slice`); see [`section_cuts`].
     pub section_slices: std::collections::BTreeMap<u64, f64>,
+    /// What the section draws of the model (`inspect.section`'s `show_as`; the model cut open by
+    /// default); see [`section_show`].
+    pub section_show: SectionShow,
     /// Attached display slot → (saved section identity, original slot), including hidden planes.
     pub section_sources: std::collections::BTreeMap<u64, (u64, u64)>,
     /// Component identification colours are enabled when present; view state only.
@@ -2543,6 +2549,9 @@ pub struct SectionPlane {
     pub normal: Vec3,
 }
 
+/// What a Section Analysis draws of the model it cuts.
+pub use solidcraft_doc::SectionShow;
+
 /// Thinnest slab a slice keeps: a slice of thickness 0 keeps this much, so its cut still draws.
 pub const SLICE_MIN_MM: f64 = 0.01;
 
@@ -2632,13 +2641,9 @@ impl Session {
             hatch: self.section_hatch,
             folder: self.section_folder.clone(),
             slices: self.section_slices.clone(),
+            show_as: self.section_show,
             sources: self.section_sources.clone(),
         }
-    }
-
-    /// The half-spaces the section cuts with now: [`section_cuts`] of the planes on show.
-    pub fn section_cuts(&self) -> Vec<SectionPlane> {
-        section_cuts(&self.section, &self.section_slices)
     }
 
     pub fn set_section_state(&mut self, state: SectionState) {
@@ -2646,6 +2651,7 @@ impl Session {
         self.section_sources = state.sources;
         (self.section, self.section_hidden, self.section_hatch, self.section_folder, self.section_slices) =
             (state.planes, state.hidden, state.hatch, state.folder, state.slices);
+        self.section_show = state.show_as;
         self.status_slot(crate::status_items::StatusId::Section, !self.section.is_empty());
         if !was_on && !self.section.is_empty() {
             self.status_activated(crate::status_items::StatusId::Section);
@@ -2932,9 +2938,10 @@ impl Session {
         self.surface_types = state.surface_types;
         // Passive view swaps restore the complete cut without publishing a display edit or
         // changing the shared window's status ordering on every tile paint.
-        let SectionState { planes, hidden, hatch, folder, slices, sources } = state.section;
+        let SectionState { planes, hidden, hatch, folder, slices, show_as, sources } = state.section;
         self.section_sources = sources;
         (self.section, self.section_hidden, self.section_hatch, self.section_folder, self.section_slices) = (planes, hidden, hatch, folder, slices);
+        self.section_show = show_as;
         if !current || state.moves != self.pending_moves {
             self.sync_section_sources();
         }
@@ -3455,6 +3462,7 @@ impl Session {
             section_slices: Default::default(),
             section_sources: Default::default(),
             section_hatch: true,
+            section_show: Default::default(),
             colored_components: None,
             surface_types: false,
             analysis: None,
@@ -7899,6 +7907,7 @@ impl Session {
             section_slices: Default::default(),
             section_sources: Default::default(),
             section_hatch: true,
+            section_show: Default::default(),
             colored_components: None,
             surface_types: false,
             analysis: None,
@@ -8011,7 +8020,8 @@ impl Session {
     /// [`Session::scratch`] to draw a picture of the view from, with what the view shows that a
     /// scratch copy leaves out: the poses and the joint drag a preview shows, the surface analysis
     /// and its curves (with the Thickness measurements already kept, which the window's thread
-    /// only reads), Surface Types, the components' colours and whether a cut face is hatched.
+    /// only reads), Surface Types, the components' colours, whether a cut face is hatched and what
+    /// the section draws of the model.
     /// The section planes are not copied: a picture passes the cut it shows.
     pub fn drawn_copy(&self) -> Session {
         let mut copy = self.scratch();
@@ -8024,6 +8034,7 @@ impl Session {
         copy.thickness_request = self.thickness_request;
         copy.thickness_limits.clone_from(&self.thickness_limits);
         copy.section_hatch = self.section_hatch;
+        copy.section_show = self.section_show;
         copy.isocurves.clone_from(&self.isocurves);
         copy.surface_types = self.surface_types;
         copy.colored_components = self.colored_components;
@@ -8200,6 +8211,7 @@ impl Session {
             section_slices: Default::default(),
             section_sources: Default::default(),
             section_hatch: true,
+            section_show: Default::default(),
             colored_components: None,
             surface_types: false,
             analysis: None,

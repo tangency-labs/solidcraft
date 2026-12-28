@@ -11,7 +11,7 @@ use crate::cut_face::SECTION_JOIN;
 use crate::params::{bad, bool_, expr, expr_problem, str_, string_list};
 use crate::schema::{TypedContract, output_schema_for, section as contract};
 use crate::view::MAX_SECTION_PLANES;
-use crate::{Result, SectionPlane, SectionState, Session};
+use crate::{Result, SectionPlane, SectionShow, SectionState, Session};
 use solidcraft_doc::saved_sections::{MAX_SAVED_SECTIONS, SavedSection, SavedSectionPlane, SectionAttachment};
 const SECTION: TypedContract<contract::SectionParams> = TypedContract::new();
 const SAVE: TypedContract<contract::SectionSaveParams> = TypedContract::new();
@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("section")
         .contract(&SAVE)
         .output(output_schema_for::<contract::SectionSaved>)
-        .params("name: what to call the Section Analysis on show (its planes, hidden ones too, and its hatch); a saved section of that name is replaced. Saved with the design; plane?: a plane's id, to keep only that plane (as one on show)"),
+        .params("name: what to call the Section Analysis on show (its planes, hidden ones too, its hatch and its `show_as`); a saved section of that name is replaced. Saved with the design; plane?: a plane's id, to keep only that plane (as one on show)"),
     CommandSpec::new("inspect.section.show", "Show Saved Section Analysis", crate::checked!("inspect.section.show", show))
         .icon("section")
         .contract(&SHOW)
@@ -49,8 +49,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<contract::SectionListResult>)
         .doc_only()
         .params(
-            "no parameters → sections: [{name, planes: [{id, origin, normal, hidden, slice?}], hatch}], the saved sections in the order they were made; \
-             shown: the name of the saved section that is on show exactly as saved (its planes shown and hidden, their slices and its hatch), \
+            "no parameters → sections: [{name, planes: [{id, origin, normal, hidden, slice?}], hatch, show_as}], the saved sections in the order they were made; \
+             shown: the name of the saved section that is on show exactly as saved (its planes shown and hidden, their slices, its hatch and its `show_as`), \
              or null, which it is also while the Analysis folder is hidden",
         ),
     CommandSpec::new("inspect.section.measure", "Measure Section", crate::checked!("inspect.section.measure", measure))
@@ -77,6 +77,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          flip?: bool (hide the other side; the plane stays where it is); slice?: expr, a thickness of 0 or more \
          (hide both sides, keeping only a slab that thick centred on the plane, 0 for just the cut; it counts as two planes; without it, \
          a plane made or moved hides one side); hatch?: bool (hatch the cut faces, in each body's colour; default true, or as it was with add or replace); \
+         show_as?: model (the model cut open, with its cut faces and their outlines) | face (only the cut faces and their outlines, the model hidden) | \
+         outline (the whole model, uncut, with the outlines drawn over it, inside the model too; it is then picked as if there were no section), \
+         default model, or as it was with add or replace; it goes for the whole section, and given alone it changes the section on show; \
          add?: bool (add the plane to the section, starting one if there is none, instead of replacing it: each plane hides what \
          lies on its positive side, so the section keeps only what every plane keeps, a quarter for two square planes; at most 6 planes, hidden ones included; \
          the new plane takes the lowest id no plane has); \
@@ -92,7 +95,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          are kept relative to the support. Omit follow to fix a cut in world space. \
          Returns section: the plane made {id, origin, normal, hatch, slice if a slice, and for a named plane axis and at} \
          (null when the section is off, or for remove, hide, show and folder), planes: [{id, origin, normal, hidden, slice?}], every plane \
-         of the section by id, and folder: null, or while the folder is hidden the ids that come back with it",
+         of the section by id, folder: null, or while the folder is hidden the ids that come back with it, and show_as",
     )];
 
 impl Session {
@@ -175,6 +178,10 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.section";
     // Every flag is read before the first return, so a flag that cannot be read is refused whatever else is asked.
     let (clear, add, flip, hatch) = (flag(p, "clear", cmd)?, flag(p, "add", cmd)?.unwrap_or(false), flag(p, "flip", cmd)?, flag(p, "hatch", cmd)?);
+    let show_as = shown_as(p, cmd)?;
+    if show_as.is_some() && (clear.unwrap_or(false) || ["folder", "hide", "show", "remove"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))) {
+        return Err(bad(cmd, "`show_as` goes with a `plane`, or alone for the section on show"));
+    }
     if clear.unwrap_or(false) {
         s.section.clear();
         s.section_hidden.clear();
@@ -251,6 +258,19 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         s.refresh_display();
         return Ok(Value::Null);
     }
+    let on = !(s.section.is_empty() && s.section_hidden.is_empty());
+    // Given alone, it is the section on show that is drawn so.
+    if let Some(show_as) = show_as
+        && !["plane", "replace", "offset", "at", "flip", "slice", "hatch", "save"].iter().any(|k| given(k))
+        && !add
+    {
+        if !on {
+            return Err(bad(cmd, "there is no Section Analysis on show: give a `plane` with `show_as`"));
+        }
+        s.section_show = show_as;
+        s.refresh_display();
+        return Ok(Value::Null);
+    }
     let (origin, normal, axis) = moved_plane(s, p, cmd)?;
     let normal = if flip.unwrap_or(false) { -normal } else { normal };
     // `+ 0.0` turns a negative zero (a flipped axis, a plane's own cross product) into a plain zero in the reply.
@@ -267,6 +287,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         None if add || replace.is_some() => s.section_hatch,
         None => true,
     };
+    let show_as = show_as.unwrap_or(if on && (add || replace.is_some()) { s.section_show } else { SectionShow::Model });
     let tol = 1e-9 * (1.0 + origin.len());
     let same = |c: &SectionPlane| Some(c.id) != replace && (c.normal - normal).len() <= 1e-9 && c.normal.dot(origin - c.origin).abs() <= tol;
     // The plane is one the hidden Analysis folder brings back: it cuts nothing now, so adding it
@@ -277,6 +298,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
     {
         set_shown(s, &[twin.id], true);
         s.section_hatch = hatch;
+        s.section_show = show_as;
         s.refresh_display();
         let mut made = json!({"id": twin.id, "origin": twin.origin, "normal": arr(twin.normal), "hatch": hatch});
         if let Some(t) = s.section_slices.get(&twin.id) {
@@ -342,6 +364,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         None => s.section_slices.remove(&id),
     };
     s.section_hatch = hatch;
+    s.section_show = show_as;
     s.refresh_display();
     let mut made = json!({"id": id, "origin": origin, "normal": normal, "hatch": hatch});
     if let Some(t) = slice {
@@ -360,6 +383,14 @@ fn flag(p: &Value, key: &str, cmd: &str) -> Result<Option<bool>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_bool().map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be true or false"))),
+    }
+}
+
+/// The `show_as` parameter: left out or null is `None`.
+fn shown_as(p: &Value, cmd: &str) -> Result<Option<SectionShow>> {
+    match p.get("show_as") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|_| bad(cmd, "`show_as` must be \"model\", \"face\" or \"outline\"")),
     }
 }
 
@@ -406,7 +437,7 @@ fn reply(s: &Session, made: Value) -> Value {
         })
         .collect();
     let made = if s.section.is_empty() && s.section_hidden.is_empty() { Value::Null } else { made };
-    json!({"section": made, "planes": planes, "folder": s.section_folder})
+    json!({"section": made, "planes": planes, "folder": s.section_folder, "show_as": s.section_show})
 }
 
 /// What an `{origin, normal}` plane's `origin` and `normal` may be: three numbers, each below 1e9
@@ -609,7 +640,7 @@ fn state_of(saved: &SavedSection) -> std::result::Result<crate::SectionState, St
     if saved.planes.len() > MAX_SECTION_PLANES {
         return Err(format!("the saved section `{}` has more than {MAX_SECTION_PLANES} planes", saved.name));
     }
-    let mut state = crate::SectionState { hatch: saved.hatch, ..Default::default() };
+    let mut state = crate::SectionState { hatch: saved.hatch, show_as: saved.show_as, ..Default::default() };
     for (i, c) in saved.planes.iter().enumerate() {
         let id_ok = c.id >= 1 && c.id <= MAX_SECTION_PLANES as u64 && !saved.planes.iter().take(i).any(|o| o.id == c.id);
         if !id_ok || !c.origin.is_finite() || !c.normal.is_finite() || (c.normal.len() - 1.0).abs() > 1e-6 {
@@ -700,9 +731,9 @@ fn room_for(s: &Session, name: &str, cmd: &str) -> Result<()> {
     Ok(())
 }
 
-/// Keep `planes` as the saved section `name` (checked by [`room_for`]), with the section's hatch,
-/// replacing one of that name. They come as the view shows them, and the design keeps an attached
-/// one by its own placements.
+/// Keep `planes` as the saved section `name` (checked by [`room_for`]), with the section's hatch
+/// and what it shows of the model, replacing one of that name. They come as the view shows them,
+/// and the design keeps an attached one by its own placements.
 fn keep(s: &mut Session, name: String, planes: Vec<SavedSectionPlane>) -> Result<()> {
     let planes = s.kept_section_planes(planes);
     let id = match s.doc.saved_sections.iter().find(|x| x.name == name).map(|x| x.id) {
@@ -716,7 +747,7 @@ fn keep(s: &mut Session, name: String, planes: Vec<SavedSectionPlane>) -> Result
             s.section_sources.entry(p.id).or_insert((id, p.id));
         }
     }
-    let saved = SavedSection { id, name, planes, hatch: s.section_hatch };
+    let saved = SavedSection { id, name, planes, hatch: s.section_hatch, show_as: s.section_show };
     let d = s.doc_mut();
     match d.saved_sections.iter().position(|x| x.name == saved.name) {
         Some(i) => {
@@ -739,14 +770,21 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
     if flag(p, "add", cmd)?.unwrap_or(false) {
         add_planes(s, &state, cmd)?;
         s.section_hatch = saved.hatch;
+        s.section_show = saved.show_as;
         s.refresh_display();
         s.status_slot(crate::status_items::StatusId::Section, !s.section.is_empty());
         s.status_activated(crate::status_items::StatusId::Section);
     } else {
         s.set_section_state(state);
     }
-    serde_json::to_value(contract::SectionShown { section: saved.name, planes: plane_states(s), hatch: s.section_hatch, param_warnings: Vec::new() })
-        .map_err(|e| bad(cmd, e.to_string()))
+    serde_json::to_value(contract::SectionShown {
+        section: saved.name,
+        planes: plane_states(s),
+        hatch: s.section_hatch,
+        show_as: s.section_show.into(),
+        param_warnings: Vec::new(),
+    })
+    .map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Put `planes` on show beside the section's own: one the section has already (the same origin,
@@ -846,6 +884,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
                 state_of(&shown_section(s, x)).is_ok_and(|st| {
                     st.sources == on.sources
                         && st.hatch == on.hatch
+                        && st.show_as == on.show_as
                         && same_planes(&st.planes, &on.planes)
                         && same_planes(&st.hidden, &on.hidden)
                         && st.slices == on.slices
@@ -874,6 +913,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
                 })
                 .collect(),
             hatch: x.hatch,
+            show_as: x.show_as.into(),
         })
         .collect();
     serde_json::to_value(contract::SectionListResult { sections, shown, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))

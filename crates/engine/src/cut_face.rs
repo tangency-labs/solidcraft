@@ -20,7 +20,7 @@ use solidcraft_kernel::{
     api::record::{Loop2, Region2, Seg2},
 };
 
-use crate::{SectionPlane, SectionState, Sel, Session, section_cuts};
+use crate::{SectionPlane, SectionShow, SectionState, Sel, Session};
 
 /// How closely a section's curves must meet to close a loop (mm), as `inspect.section.measure`.
 pub(crate) const SECTION_JOIN: f64 = 1e-6;
@@ -228,7 +228,10 @@ impl Session {
     /// one: no such plane on show, no such body, or a body with no exact inside.
     pub fn cut_face_work(&self, sel: &Sel) -> Result<CutFaceWork, String> {
         let Sel::CutFace { body, plane, point } = sel else { return Err("not a cut face".into()) };
-        let (at, others) = planes_at(&self.section_cuts(), *plane, *point)?;
+        if self.section_show == SectionShow::Outline && self.section.iter().any(|c| c.id == *plane) {
+            return Err("the section on show draws only outlines, so it has no cut faces".into());
+        }
+        let (at, others) = planes_at(&self.section_face_walls(), *plane, *point)?;
         let state = self.world_state().map_err(|e| e.to_string())?;
         let b = state.body(body).ok_or_else(|| format!("no body `{body}`"))?;
         if b.body.is_mesh() {
@@ -269,7 +272,7 @@ impl Session {
 
     /// The section's plane a cut face picked at `point` lies in: for a slice, its wall there.
     pub(crate) fn cut_plane_at(&self, plane: u64, point: Vec3) -> Option<SectionPlane> {
-        planes_at(&self.section_cuts(), plane, point).ok().map(|(at, _)| at)
+        planes_at(&self.section_face_walls(), plane, point).ok().map(|(at, _)| at)
     }
 
     /// Drop the picked cut faces the section let go of since `before` ([`let_go`]).
@@ -277,7 +280,7 @@ impl Session {
         if !self.selection.iter().any(|x| matches!(x, Sel::CutFace { .. })) {
             return;
         }
-        let (old, new) = (section_cuts(&before.planes, &before.slices), self.section_cuts());
+        let (old, new) = (before.face_walls(), self.section_face_walls());
         // A copy a command is computed on has no section ([`Session::scratch`]), and what is picked.
         if old != new {
             self.selection.retain(|x| !let_go(x, &old, &new));

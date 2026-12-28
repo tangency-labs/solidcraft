@@ -6619,6 +6619,39 @@ fn a_picked_cut_face_goes_with_its_section() {
     assert!(matches!(&s.selection[..], [Sel::CutFace { body, .. }] if body == "Plate"), "{:?}", s.selection);
 }
 
+/// A cut face stays picked while the section shows it, with the model or alone (#40154), and is the
+/// same 550 mm² there. It goes when its plane moves, or the section draws only outlines, which have
+/// no cut face to pick.
+#[test]
+fn a_picked_cut_face_follows_the_show_choice() {
+    let mut s = holed_block();
+    let cut = |y: f64| json!({"type": "cut_face", "body": "Block", "plane": 1, "point": [55, y, 5]});
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} is not {b}");
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
+    run(&mut s, "select.set", json!({"items": [cut(20.0)]}));
+    let picked = s.selection.clone();
+    for show in ["face", "model", "face"] {
+        run(&mut s, "inspect.section", json!({"show_as": show}));
+        run(&mut s, "body.rename", json!({"body": "Block", "name": "Plate"}));
+        run(&mut s, "body.rename", json!({"body": "Plate", "name": "Block"}));
+        assert_eq!(s.selection, picked, "{show}");
+        let (area, round) = cut_face_size(&s, cut(20.0));
+        near(area, 550.0);
+        near(round, 94.0);
+    }
+    run(&mut s, "view.normal_to", json!({}));
+    let back = s.camera.expect("a camera").back();
+    assert!(back.dist(Vec3::Y) < 2e-6, "{back:?}");
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 21, "replace": 1}));
+    assert!(s.section_show == crate::SectionShow::Face && s.selection.is_empty(), "the plane moved: {:?}", s.selection);
+
+    run(&mut s, "select.set", json!({"items": [cut(21.0)]}));
+    run(&mut s, "inspect.section", json!({"show_as": "outline"}));
+    assert!(s.selection.is_empty(), "outlines: {:?}", s.selection);
+    let e = s.execute("select.set", &json!({"items": [cut(21.0)]})).unwrap_err().to_string();
+    assert!(e.contains("draws only outlines"), "{e}");
+}
+
 /// A cut face described for the chat stands for the cut of that plane alone (#6620): it is gone
 /// once another plane, through the same point, has the plane's place, and while it is hidden.
 #[test]
@@ -6804,6 +6837,55 @@ fn saved_sections_far_from_the_origin_are_told_apart() {
     assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "B");
 }
 
+/// Section Analysis' Show choice: a new section shows the model cut open, `add` and `replace` keep
+/// the choice, given alone it changes the section on show, and a saved section remembers it. A
+/// design that says nothing of it opens as it always did.
+#[test]
+fn the_show_choice_stays_with_the_section_and_its_saved_one() {
+    use crate::SectionShow;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    assert!(s.execute("inspect.section", &json!({"show_as": "face"})).is_err(), "there is no section to show so");
+    let r = run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 15}));
+    assert_eq!((&r["show_as"], s.section_show), (&json!("model"), SectionShow::Model));
+    run(&mut s, "inspect.section.save", json!({"name": "Open"}));
+
+    s.mark_saved();
+    let doc = s.doc.clone();
+    let r = run(&mut s, "inspect.section", json!({"show_as": "outline"}));
+    assert_eq!((&r["show_as"], &r["section"], s.section.len()), (&json!("outline"), &Value::Null, 1), "{r}");
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc), "the design is untouched");
+    assert!(s.section_cuts().is_empty() && s.section_drawn().len() == 1, "drawn, and nothing cut away");
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 20, "add": true}));
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 10, "replace": 2}));
+    assert_eq!(s.section_show, SectionShow::Outline, "`add` and `replace` keep it");
+    for p in [json!({"show_as": "shell"}), json!({"show_as": 1}), json!({"show_as": "face", "hide": 1}), json!({"show_as": "face", "clear": true})] {
+        assert!(s.execute("inspect.section", &p).is_err(), "{p}");
+    }
+    assert_eq!((s.section_show, s.section.len()), (SectionShow::Outline, 2), "a refusal changes nothing");
+
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 15, "show_as": "face"}));
+    run(&mut s, "inspect.section.save", json!({"name": "Faces"}));
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 15}));
+    assert_eq!(s.section_show, SectionShow::Model, "a new section shows the model cut open");
+    assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "Open", "the same plane, shown otherwise");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.section_show, SectionShow::Face, "undo brings the choice back");
+
+    let text = serde_json::to_string(&*s.doc).unwrap();
+    assert_eq!(text.matches("show_as").count(), 1, "only a choice made is written: {text}");
+    let mut again = Session::new(serde_json::from_str(&text).unwrap());
+    let shown = run(&mut again, "inspect.section.show", json!({"section": "Faces"}));
+    assert_eq!((&shown["show_as"], again.section_show), (&json!("face"), SectionShow::Face));
+    let listed = run(&mut again, "inspect.section.list", json!({}));
+    assert_eq!(
+        (&listed["shown"], &listed["sections"][0]["show_as"], &listed["sections"][1]["show_as"]),
+        (&json!("Faces"), &json!("model"), &json!("face"))
+    );
+    run(&mut again, "inspect.section.show", json!({"section": "Open"}));
+    assert_eq!(again.section_show, SectionShow::Model);
+}
+
 #[test]
 fn attached_section_retains_direction_owner_and_position_across_views() {
     let mut s = Session::default();
@@ -6830,6 +6912,35 @@ fn attached_section_retains_direction_owner_and_position_across_views() {
     run(&mut s, "inspect.section.show", json!({"section":"Original","add":true}));
     run(&mut s, "inspect.section.show", json!({"section":"Original","add":true}));
     assert_eq!(s.section.len(), 2);
+}
+
+#[test]
+fn a_section_that_follows_a_plane_keeps_its_show_choice() {
+    use crate::SectionShow;
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"station","expression":"10 mm"}));
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20}));
+    run(&mut s, "construct.plane.offset", json!({"name":"Datum","base":"XY","offset":"station"}));
+    run(&mut s, "inspect.section", json!({"plane":"Datum","follow":true,"show_as":"face","save":"Inside"}));
+    let id = s.doc.saved_sections[0].id;
+    let check = |s: &mut Session, z: f64| {
+        assert_eq!(run(s, "inspect.section.list", json!({}))["shown"], "Inside");
+        assert_eq!((s.section[0].origin.z, s.section_show, s.section_sources[&1]), (z, SectionShow::Face, (id, 1)));
+        let kept = &s.doc.saved_sections[0];
+        assert_eq!(kept.show_as, SectionShow::Face);
+        assert!(!kept.planes[0].attachment.as_ref().unwrap().stale);
+    };
+    check(&mut s, 10.);
+    run(&mut s, "parameters.change", json!({"name":"station","expression":"12 mm"}));
+    check(&mut s, 12.);
+    // Another choice shows the same cut otherwise: it follows the plane still, and undo restores it.
+    run(&mut s, "inspect.section", json!({"show_as":"outline"}));
+    assert_eq!((run(&mut s, "inspect.section.list", json!({}))["shown"].is_null(), s.section_sources[&1]), (true, (id, 1)));
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, 12.);
+    let mut s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design(&s.doc).unwrap()).unwrap());
+    run(&mut s, "inspect.section.show", json!({"section":"Inside"}));
+    check(&mut s, 12.);
 }
 
 #[test]
@@ -7124,7 +7235,7 @@ fn saved_section_with_a_bad_plane_is_not_shown() {
         ("same id twice", vec![plane(1, cad_values::Vec3::X), plane(1, cad_values::Vec3::Y)]),
         ("too many", (1..=9).map(|i| plane(i, cad_values::Vec3::X)).collect()),
     ] {
-        doc.saved_sections.push(solidcraft_doc::SavedSection { id: 0, name: name.into(), planes, hatch: true });
+        doc.saved_sections.push(solidcraft_doc::SavedSection { id: 0, name: name.into(), planes, hatch: true, show_as: Default::default() });
     }
     let mut s = Session::new(doc);
     for name in ["zero normal", "id zero", "same id twice", "too many"] {
