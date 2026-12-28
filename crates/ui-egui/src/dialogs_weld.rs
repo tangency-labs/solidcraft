@@ -1414,9 +1414,12 @@ pub(crate) fn tell_news(app: &mut SolveApp) {
     use solidcraft_engine::weld_beads::WeldNews;
     for news in app.session.take_weld_news() {
         match news {
-            WeldNews::Placed(weld) => app.set_localized_status(format!("{weld} is still being calculated. It finishes in the background."), false),
-            WeldNews::Ready(weld) => app.set_localized_status(format!("{weld} is ready."), false),
-            WeldNews::Hidden(weld, why) => app.set_localized_status_sticky(format!("{weld}: {why}.")),
+            WeldNews::Placed(weld) => app.set_localized_status(tr!("ui.weld.news_placed", weld = &weld).to_string(), false),
+            WeldNews::Ready(weld) => app.set_localized_status(tr!("ui.weld.news_ready", weld = &weld).to_string(), false),
+            WeldNews::Hidden(weld, why) => {
+                let why = said::told(why.trim_end_matches('.'), solidcraft_ui_text::locale());
+                app.set_localized_status_sticky(format!("{weld}: {why}."))
+            }
             WeldNews::Failed(weld, why) => {
                 app.set_localized_status_sticky(format!("{weld} has no bead: {why}. Edit it or delete it in the Welds folder."))
             }

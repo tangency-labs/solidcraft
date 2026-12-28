@@ -513,6 +513,9 @@ impl LocaleNames for Locale {
     }
 
     fn diagnostic(self, text: &str) -> String {
+        if let Some(told) = crate::dialogs_weld::refused(text, self) {
+            return told;
+        }
         // A linked design's name is user text, even when it contains a backtick.
         if let Some((before, after)) = Locale::new(&ENGLISH).text("diagnostic.bom_missing_suppressions").split_once("{design}")
             && let Some(design) = text.strip_prefix(before).and_then(|rest| rest.strip_suffix(after))
