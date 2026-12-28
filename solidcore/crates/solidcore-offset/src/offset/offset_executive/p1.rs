@@ -350,6 +350,10 @@ pub struct OffsetExecutive {
     /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
     /// rails: the edges their neighbours' offsets are mated across.
     pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
+    /// Not upstream (solidcraft#33240): the original vertices at the floor end of a foot corner's
+    /// patch that is taken out, each with the point of the offset where its mitre meets the
+    /// floor's (`foot_corner`), which only touches the mated faces there.
+    pub(super) known_ends: BTreeMap<VertexId, crate::math::Point3>,
     /// Not upstream (solidcraft#40879): the original edges at the ends of the parts of a flat that
     /// close beside an open face, whose offsets have no length left ([`super::crossing_loops`]).
     pub(super) closed_ends: BTreeSet<EdgeId>,
@@ -643,6 +647,7 @@ impl OffsetExecutive {
             collapsed_displacements: Vec::new(),
             open_collapsed_faces: Vec::new(),
             eliminated_strips: BTreeMap::new(),
+            known_ends: BTreeMap::new(),
             closed_ends: BTreeSet::new(),
             strip_corners: BTreeMap::new(),
             eliminated_strip_extras: Vec::new(),
@@ -1335,7 +1340,7 @@ impl OffsetExecutive {
         let reach = if let Some(thread) = &self.thread_reach {
             thread.margin(face)
         } else if self.local_faces.is_empty() {
-            super::reach::extension_reach(
+            let margin = super::reach::extension_reach(
                 kernel,
                 original,
                 faceuse,
@@ -1343,7 +1348,20 @@ impl OffsetExecutive {
                 &self.shell_faces,
                 self.tangency_tol_radians,
             )?
-            .map_or(0.0, |reach| reach + self.offset_distance.abs())
+            .map_or(0.0, |reach| reach + self.offset_distance.abs());
+            // (solidcraft#33240) mated across a foot corner's patch, further on than any
+            // neighbour's offset meets it
+            if kernel.foot_corners.mitred() {
+                margin.max(super::foot_corner::mitre_margin(
+                    kernel,
+                    original,
+                    face,
+                    self.offset_distance,
+                    &self.shell_faces,
+                )?)
+            } else {
+                margin
+            }
         } else {
             // the moved faces' new surfaces, and the copies the others keep
             let (mut moved, mut kept) = (Vec::new(), Vec::new());
