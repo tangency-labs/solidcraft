@@ -546,6 +546,21 @@ fn difference_of_products(a: f64, b: f64, c: f64, d: f64) -> f64 {
 }
 
 impl Span {
+    /// [`Self::of`] for a curve whose `knots` are [exact](raw_knots_exact) and do not decrease
+    /// (the caller has checked both), the span found by bisection.
+    pub(crate) fn of_searchable(c: &BSplineCurve, knots: &[f64], mid: f64) -> Result<Self> {
+        let nurb = c.nurb_ref()?;
+        let cpts = nurb.cpts();
+        // the last knot not above `mid`, as `of` finds it
+        let j = knots
+            .partition_point(|&t| t <= mid)
+            .checked_sub(1)
+            .zip(cpts.len().checked_sub(1))
+            .map(|(j, last)| j.min(last))
+            .ok_or_else(|| SolidError::invalid_input(OP, "a malformed B-spline"))?;
+        Self::from_window(nurb.degree(), cpts, knots, j)
+    }
+
     /// The knot span of `c` that holds `mid`.
     pub(crate) fn of(c: &BSplineCurve, mid: f64) -> Result<Self> {
         let nurb = c.nurb_ref()?;

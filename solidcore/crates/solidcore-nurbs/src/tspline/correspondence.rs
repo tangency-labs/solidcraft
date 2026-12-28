@@ -77,6 +77,7 @@ use super::start::Role;
 use super::{grid_domain, sides_in, SplineError, SplineResult, TSpline};
 use crate::basis::{local_basis, Side as Limit};
 use crate::ordered_solve::{LinearSolveFailure, Normal};
+use cad_geom::bezier::HPoint;
 use cad_values::Vec3;
 
 /// The fit's energy weight μ (module notes, The fit): dimensionless, against one station's weight
@@ -176,9 +177,12 @@ fn star_square(
     })
 }
 
+/// Each point's share of a homogeneous sum, with its derivatives along s and t.
+type Shares = BTreeMap<usize, [f64; 3]>;
+
 /// The surface's rows at stations (module notes, The fit): `S(σ) = Σ_k R_k(σ) P_k` for a cage of
 /// weights 1.
-struct Rows<'a> {
+pub(super) struct Rows<'a> {
     cage: &'a TSpline,
     /// Each cage point round the star squares, with its share of every star face's coefficients
     /// (face by face, `a · 8 + b` for coefficient `(a, b)`, `a` along u).
@@ -186,7 +190,7 @@ struct Rows<'a> {
 }
 
 impl<'a> Rows<'a> {
-    fn new(cage: &'a TSpline) -> SplineResult<Rows<'a>> {
+    pub(super) fn new(cage: &'a TSpline) -> SplineResult<Rows<'a>> {
         cage.weights_one()?;
         let mut star = Vec::new();
         if let Some(net) = cage.fp_net()? {
@@ -210,10 +214,27 @@ impl<'a> Rows<'a> {
 
     /// The row at `st`: each point with a share, in point order.
     fn row(&self, st: Station) -> SplineResult<Vec<(usize, f64)>> {
+        let (num, [den, ..]) = self.shares(st, 0)?;
+        Ok(num.into_iter().map(|(k, [v, ..])| (k, v / den)).collect())
+    }
+
+    /// The rows of `S_s` and `S_t` at `st`: each point's part in both, in point order.
+    pub(super) fn partials(&self, st: Station) -> SplineResult<Vec<(usize, [f64; 2])>> {
+        let (num, [den, ds, dt]) = self.shares(st, 1)?;
+        let part = |v: f64, d: f64, dden: f64| (d - v * (dden / den)) / den;
+        Ok(num
+            .into_iter()
+            .map(|(k, [v, vs, vt])| (k, [part(v, vs, ds), part(v, vt, dt)]))
+            .collect())
+    }
+
+    /// Each point's share of the homogeneous sums at `st` and the shares' sums, each with its
+    /// derivatives along s and t (zero at `n = 0`).
+    fn shares(&self, st: Station, n: usize) -> SplineResult<(Shares, [f64; 3])> {
         let [s, t] = st.at;
         let cage = self.cage;
-        let mut num: BTreeMap<usize, f64> = BTreeMap::new();
-        let mut den = 0.0;
+        let mut num = Shares::new();
+        let mut den = [0.0; 3];
         match cage.atlas.as_deref() {
             None => {
                 if st.chart != 0 {
@@ -221,10 +242,10 @@ impl<'a> Rows<'a> {
                 }
                 let sides = cage.sides(s, t)?;
                 for (k, (b, c)) in cage.blends.iter().zip(&cage.ctrl).enumerate() {
-                    let v = TSpline::blend_at(b, s, t, sides, 0)[0] * c.w;
-                    if v != 0.0 {
-                        *num.entry(k).or_insert(0.0) += v;
-                        den += v;
+                    let v = TSpline::blend_at(b, s, t, sides, n).map(|x| x * c.w);
+                    if v != [0.0; 3] {
+                        add(num.entry(k).or_default(), v);
+                        add(&mut den, v);
                     }
                 }
             }
@@ -233,7 +254,7 @@ impl<'a> Rows<'a> {
                 let domain = grid_domain(&mesh.grid);
                 let sides = sides_in(domain, s, t)?;
                 if let Some(q) = star_square(atlas, st.chart, domain, s, t) {
-                    self.star_row(atlas, q, [s, t], &mut num, &mut den)?;
+                    self.star_row(atlas, q, [s, t], n, &mut num, &mut den)?;
                 } else {
                     for ((b, &g), c) in ext
                         .spline
@@ -242,8 +263,8 @@ impl<'a> Rows<'a> {
                         .zip(&ext.global)
                         .zip(&ext.spline.ctrl)
                     {
-                        let v = TSpline::blend_at(b, s, t, sides, 0)[0] * c.w;
-                        if v == 0.0 {
+                        let v = TSpline::blend_at(b, s, t, sides, n).map(|x| x * c.w);
+                        if v == [0.0; 3] {
                             continue;
                         }
                         if g == STAND_IN {
@@ -252,31 +273,32 @@ impl<'a> Rows<'a> {
                                 st.chart
                             ));
                         }
-                        *num.entry(g).or_insert(0.0) += v;
-                        den += v;
+                        add(num.entry(g).or_default(), v);
+                        add(&mut den, v);
                     }
                 }
             }
         }
-        if den.is_nan() || den <= 0.0 {
+        if den[0].is_nan() || den[0] <= 0.0 {
             return invalid(format!(
                 "the blending functions vanish at ({s}, {t}) of chart {}",
                 st.chart
             ));
         }
-        Ok(num.into_iter().map(|(k, v)| (k, v / den)).collect())
+        Ok((num, den))
     }
 
     /// Star square `q`'s share of each point at `(s, t)`, added to `num`, and its weight to `den`
     /// (module notes, The fit): the face read at `u = 9 (s − s₀)/d_s`, `v = 9 (t − t₀)/d_t`, as
-    /// its evaluation reads it.
+    /// its evaluation reads it; its derivatives with them for `n = 1`.
     fn star_row(
         &self,
         atlas: &Atlas,
         q: usize,
         [s, t]: [f64; 2],
-        num: &mut BTreeMap<usize, f64>,
-        den: &mut f64,
+        n: usize,
+        num: &mut Shares,
+        den: &mut [f64; 3],
     ) -> SplineResult<()> {
         let square = atlas.star.squares.get(q).ok_or_else(lost)?;
         let face = atlas.star.faces.get(q).ok_or_else(lost)?;
@@ -287,6 +309,11 @@ impl<'a> Rows<'a> {
         let [pu, pv] = face.degree;
         let [ku, kv] = &face.knots;
         let nu = ku.len().saturating_sub(pu + 1);
+        let basis = |knots: &[f64], x: f64, side: Limit, per: f64| {
+            let b = local_basis(knots, x, side, n);
+            let at = |k: usize| b.get(k).copied().unwrap_or(0.0);
+            (at(0), at(1) * per)
+        };
         for (k, c) in face.ctrl.iter().enumerate() {
             let (Some(i), Some(j)) = (k.checked_rem(nu), k.checked_div(nu)) else {
                 continue;
@@ -294,18 +321,19 @@ impl<'a> Rows<'a> {
             let (Some(a), Some(b)) = (ku.get(i..i + pu + 2), kv.get(j..j + pv + 2)) else {
                 continue;
             };
-            let n = local_basis(a, u, su, 0).first().copied().unwrap_or(0.0)
-                * local_basis(b, v, sv, 0).first().copied().unwrap_or(0.0);
-            if n == 0.0 {
+            let (a0, a1) = basis(a, u, su, 9.0 / (s1 - s0));
+            let (b0, b1) = basis(b, v, sv, 9.0 / (t1 - t0));
+            let r = [a0 * b0, a1 * b0, a0 * b1];
+            if r == [0.0; 3] {
                 continue;
             }
-            *den += n * c.w;
+            add(den, r.map(|x| x * c.w));
             if atlas.star.cubic {
                 let at = q * 64 + i * 8 + j;
                 for (p, shares) in &self.star {
                     let x = *shares.get(at).ok_or_else(lost)?;
                     if x != 0.0 {
-                        *num.entry(*p).or_insert(0.0) += n * x;
+                        add(num.entry(*p).or_default(), r.map(|y| y * x));
                     }
                 }
             } else {
@@ -318,10 +346,17 @@ impl<'a> Rows<'a> {
                     _ => 3,
                 };
                 let p = *square.corners.get(corner).ok_or_else(lost)?;
-                *num.entry(p).or_insert(0.0) += n * c.w;
+                add(num.entry(p).or_default(), r.map(|x| x * c.w));
             }
         }
         Ok(())
+    }
+}
+
+/// `b` added to `a`, term by term.
+fn add(a: &mut [f64; 3], b: [f64; 3]) {
+    for (x, y) in a.iter_mut().zip(b) {
+        *x += y;
     }
 }
 
@@ -392,6 +427,27 @@ impl TSpline {
             }
         }
         Ok(out)
+    }
+
+    /// ψ on a plane, this cage being the start (module notes, Planar exactness): each point read in
+    /// the plane's (u, v), `at` a point of the plane with its `uv` and `preimage` the step in (u, v)
+    /// of a step in the plane (the kernel's `tangent_preimage` with the plane's partials).
+    ///
+    /// # Errors
+    /// `Invalid` where `preimage` has none; the cage's own checks.
+    pub fn psi_on_plane(
+        &self,
+        (at, [u, v]): (Vec3, [f64; 2]),
+        preimage: &dyn Fn(Vec3) -> Option<[f64; 2]>,
+    ) -> SplineResult<TSpline> {
+        let mut ctrl = Vec::new();
+        for p in self.points() {
+            let Some([du, dv]) = preimage(p - at) else {
+                return invalid("a plane whose parameters do not chart it");
+            };
+            ctrl.push(HPoint::weighted(Vec3::new(u + du, v + dv, 0.0), 1.0));
+        }
+        TSpline::from_charts(self.degree, &self.chart_defs(), self.joins(), ctrl)
     }
 
     /// ψ at `st` (module notes, ψ), this cage being ψ's: its `(u, v)`, or `None` where ψ folds
