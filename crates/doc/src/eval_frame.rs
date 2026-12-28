@@ -332,7 +332,8 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         &unjointed,
         fitting,
         &mut Own { laid, near: &near, tool: &tool, tools },
-        (&middle, &extend, (!own_open).then_some(fitting_open.as_slice())),
+        (&middle, &|m, p| placed(m, p).to_world(centre), 2.0 * section_reach(&regions, centre)),
+        (&extend, (!own_open).then_some(fitting_open.as_slice())),
         &crossed,
         gap,
     )?;
@@ -2130,7 +2131,8 @@ struct Own<'a> {
 /// `made` (each member as built, by member) with each of `ends` fitted to the earlier Frame Members' tubes
 /// ([`frame_multi_trim::fit_end`]), a free end to this frame's members laid before its own too (`own`), each tool built
 /// once. A fitted face is named for the end it finishes and the body or line it fits, `corner_start:<body>:face:<k>`
-/// (`corner_end:…`). `middle(m)`: a point in member m's material half way along. A piece cut where tubes cross
+/// (`corner_end:…`). `middle(m)`: a point in member m's material half way along; `centre(m, p)`: its section's centre at `p` on its
+/// line; `room`: how wide the section is at most. A piece cut where tubes cross
 /// (`crossed`, [`cut_pieces`]) is fitted as [`frame_multi_trim::fit_piece_end`] fits it, and has no body (`None` in `made`)
 /// when nothing of it is left. A free end is first built on by `extend` (an open section at an angle, or a closed one
 /// into an open member); a closed one (`closed`: which `earlier` tools are open sections) is fitted as drawn unless
@@ -2141,7 +2143,8 @@ fn fit_to_earlier(
     ends: &[(usize, bool, bool)],
     earlier: &[(String, Traced)],
     own: &mut Own,
-    (middle, extend, closed): (&(dyn Fn(usize) -> Vec3 + Sync), &(dyn Fn(usize, bool, &Traced) -> Result<Traced> + Sync), Option<&[bool]>),
+    (middle, centre, room): (&(dyn Fn(usize) -> Vec3 + Sync), &(dyn Fn(usize, Vec3) -> Vec3 + Sync), f64),
+    (extend, closed): (&(dyn Fn(usize, bool, &Traced) -> Result<Traced> + Sync), Option<&[bool]>),
     crossed: &[bool],
     gap: f64,
 ) -> Result<Vec<(usize, bool)>> {
@@ -2178,13 +2181,41 @@ fn fit_to_earlier(
             members.push(m);
         }
     }
+    // The earlier tubes each end of member m (start, end) is not fitted to, where m runs right through one: its section's
+    // centre inside that tube half way along, and past it at both ends. Fitted to it, an end would drop what lies beyond
+    // it; so would one fitted to a tube beside the crossing (within `room` of it) that it ends clear of. Those cut m as
+    // they overlap ([`resolve_overlaps`]), both its sides kept (#42812). A piece of a crossed line keeps its farthest part.
+    let passed = |m: usize| -> Result<[Vec<bool>; 2]> {
+        let mut passed = [vec![false; earlier.len()], vec![false; earlier.len()]];
+        let Some((_, a, b)) = segments.get(m).filter(|_| crossed.get(m) != Some(&true)) else { return Ok(passed) };
+        let [start, half_way, end] = [*a, (*a + *b) * 0.5, *b].map(|p| centre(m, p));
+        let mut through = false;
+        for (k, (_, t)) in earlier.iter().enumerate() {
+            let near = t.body.exact_bounds()?;
+            if !(half_way.dist(half_way.max(near.min).min(near.max)) <= room) {
+                continue;
+            }
+            let clear = |p: Vec3| -> Result<bool> { Ok(t.body.classify_point(p)? == kernel::PointClass::Outside) };
+            let ends = [clear(start)?, clear(end)?];
+            through |= ends == [true; 2] && t.body.classify_point(half_way)? == kernel::PointClass::Inside;
+            for (passed, clear) in passed.iter_mut().zip(ends) {
+                if let Some(slot) = passed.get_mut(k) {
+                    *slot = clear;
+                }
+            }
+        }
+        Ok(if through { passed } else { passed.map(|p| vec![false; p.len()]) })
+    };
     let fit_ends_of = |m: usize| -> Result<(Option<Traced>, Vec<bool>)> {
         let mut body = made.get(m).cloned().flatten();
+        let [past_start, past_end] = passed(m)?;
         let mut refit = Vec::new();
         for &(_, at_start, free) in ends.iter().filter(|e| e.0 == m) {
             let Some(member) = body.as_ref() else { break };
+            let met = || if at_start { &past_start } else { &past_end }.iter().map(|past| !past);
             let (id, end, toward, role) = at(m, at_start).ok_or_else(|| DocError::Invalid(format!("no member {m}")))?;
-            let mut against: Vec<Traced> = earlier.iter().map(|(body, t)| named(role, body, &t.body)).collect();
+            let mut against: Vec<Traced> =
+                earlier.iter().zip(met()).filter(|(_, met)| *met).map(|((body, t), _)| named(role, body, &t.body)).collect();
             for k in own_for(m, at_start, free) {
                 if let (Some(Some(body)), Some((line, _, _))) = (tools.get(k), segments.get(k)) {
                     against.push(named(role, line, body));
@@ -2217,7 +2248,7 @@ fn fit_to_earlier(
                 // faces' names, which building on and cutting back would mark. A built-on fit the kernel refuses is
                 // passed over.
                 let plain = fit(member, &against)?;
-                let opens: Vec<&Traced> = earlier.iter().zip(open).filter(|(_, o)| **o).map(|((_, t), _)| t).collect();
+                let opens: Vec<&Traced> = earlier.iter().zip(open).zip(met()).filter(|((_, o), met)| **o && *met).map(|(((_, t), _), _)| t).collect();
                 // Changed by geometry, not by record: a cut by a tool whose box overlaps the member's gives a new record
                 // though nothing is cut (an open member beside an angled end, inside its box).
                 let changed = |fitted: Result<Option<Traced>>| match fitted {
