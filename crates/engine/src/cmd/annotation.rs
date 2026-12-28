@@ -13,6 +13,7 @@
 //! lost reference reads lost.
 
 use std::cell::LazyCell;
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource, check_name, is_size_dimension};
@@ -20,7 +21,7 @@ use solidcraft_doc::drawing::dimension::{EdgePick, Status};
 use solidcraft_doc::drawing::gdt::{Attention, check_letters, choices};
 use solidcraft_doc::expr::Expr;
 use solidcraft_doc::{Document, PlaneRef};
-use solidcraft_geom::gdt::{Characteristic, DatumReference, Feature, Standard, Zone, ZoneShape};
+use solidcraft_geom::gdt::{Characteristic, DatumReference, Feature, MaterialModifier, Standard, Zone, ZoneShape};
 use solidcraft_kernel::api::record::{Plane, Vec3};
 
 use super::CommandSpec;
@@ -28,11 +29,12 @@ use super::annotation_rules::{self as rules, Asked, Datum, Element, RULES, Verdi
 use super::drawing_dimension::status_words;
 use crate::params::bad;
 use crate::schema::annotation::{
-    ChangeResult, CheckKind, ChoicesParams, ChoicesResult, DatumAddParams, DatumEditParams, DatumParams, FrameAddParams, FrameEditParams,
-    FrameParams, ItemResult, KindParam, ListParams, ListResult, ModelChoiceResult, ModelControlsParam, ModelPickKind, PlaneAddParams,
-    PlaneEditParams, PlaneListParams, PlaneListResult, PlaneOnParam, PlaneParams, PlaneResult, ReferenceResult, StandardParams, StandardResult,
+    ChangeResult, CheckKind, ChoicesParams, ChoicesResult, DatumAddParams, DatumEditParams, DatumLink, DatumMember, DatumParams, DatumSystem,
+    DatumSystemListParams, DatumSystemListResult, FrameAddParams, FrameEditParams, FrameParams, ItemResult, KindParam, ListParams, ListResult,
+    ModelChoiceResult, ModelControlsParam, ModelPickKind, PlaneAddParams, PlaneEditParams, PlaneListParams, PlaneListResult, PlaneOnParam,
+    PlaneParams, PlaneResult, ReferenceResult, StandardParams, StandardResult, UnresolvedFrame,
 };
-use crate::schema::drawing_gdt::{DatumRefParam, standard_word};
+use crate::schema::drawing_gdt::{DatumRefParam, MaterialParam, standard_word};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -52,6 +54,7 @@ const DATUM_ADD: &str = "annotation.datum.add";
 const DATUM_EDIT: &str = "annotation.datum.edit";
 const DATUM_DELETE: &str = "annotation.datum.delete";
 const DATUM_INSPECT: &str = "annotation.datum.inspect";
+const DATUM_SYSTEM_LIST: &str = "annotation.datum_system.list";
 const STANDARD: &str = "annotation.standard";
 const CHOICES: &str = "annotation.choices";
 const LIST: &str = "annotation.list";
@@ -66,6 +69,7 @@ const FRAME_CONTRACT: TypedContract<FrameParams> = TypedContract::new();
 const DATUM_ADD_CONTRACT: TypedContract<DatumAddParams> = TypedContract::new();
 const DATUM_EDIT_CONTRACT: TypedContract<DatumEditParams> = TypedContract::new();
 const DATUM_CONTRACT: TypedContract<DatumParams> = TypedContract::new();
+const DATUM_SYSTEM_LIST_CONTRACT: TypedContract<DatumSystemListParams> = TypedContract::new();
 const STANDARD_CONTRACT: TypedContract<StandardParams> = TypedContract::new();
 const CHOICES_CONTRACT: TypedContract<ChoicesParams> = TypedContract::new();
 const LIST_CONTRACT: TypedContract<ListParams> = TypedContract::new();
@@ -107,6 +111,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(DATUM_INSPECT, "Inspect Model Datum Feature", crate::checked!("annotation.datum.inspect", datum_inspect))
         .icon("inspect").noundo().read_only().contract(&DATUM_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("datum: id → the saved record, its references, its status, the frames that name its letters. Read-only."),
+    CommandSpec::new(DATUM_SYSTEM_LIST, "List Model Datum Systems", crate::checked!("annotation.datum_system.list", datum_system_list))
+        .icon("list").noundo().read_only().contract(&DATUM_SYSTEM_LIST_CONTRACT).output(output_schema_for::<DatumSystemListResult>)
+        .params("component?: id (default all) → systems: [{component, datums, frames}] in use on the model. Each datum reference gives letters, material (none|maximum|least), status and the datum id when resolved, in the frame's order. unresolved lists each frame with missing or ambiguous letters separately. Read-only."),
     CommandSpec::new(STANDARD, "Set Annotation Standard", crate::checked!("annotation.standard", standard))
         .icon("edit").doc_only().contract(&STANDARD_CONTRACT).output(output_schema_for::<StandardResult>)
         .params("component?: id (default 0); standard: iso|asme → the component's GD&T standard, and needs_attention: frames it now refuses. Unset, a design in inches or feet reads as ASME and any other as ISO. One undo step if changed."),
@@ -623,6 +630,53 @@ fn datum_delete(s: &mut Session, p: &Value) -> Result<Value> {
 fn datum_inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let id = crate::schema::read::<DatumParams>(DATUM_INSPECT, p)?.datum;
     json(datum_reply(s, &s.doc.annotations, id)?)
+}
+
+fn datum_system_list(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: DatumSystemListParams = crate::schema::read(DATUM_SYSTEM_LIST, p)?;
+    let planes = s.doc.annotations.planes.iter().filter(|plane| request.component.is_none_or(|c| c == plane.component));
+
+    // A letter can occur on a later plane. Index all matches first, including duplicates in
+    // old designs: the first match alone would silently assign the wrong datum (#36551).
+    let mut links = BTreeMap::new();
+    for plane in planes.clone() {
+        for datum in &plane.datums {
+            links
+                .entry((plane.component, datum.letters.as_str()))
+                .and_modify(|link| *link = DatumLink::Ambiguous)
+                .or_insert(DatumLink::Resolved { datum: datum.id });
+        }
+    }
+
+    let mut uses = BTreeMap::<_, Vec<u64>>::new();
+    let mut unresolved = Vec::new();
+    for plane in planes {
+        let component = plane.component;
+        for frame in plane.frames.iter().filter(|f| !f.datums.is_empty()) {
+            let datums: Vec<_> = frame
+                .datums
+                .iter()
+                .map(|d| DatumMember {
+                    letters: d.identifier.clone(),
+                    material: match d.material {
+                        None => MaterialParam::None,
+                        Some(MaterialModifier::Maximum) => MaterialParam::Maximum,
+                        Some(MaterialModifier::Least) => MaterialParam::Least,
+                    },
+                    link: links.get(&(component, d.identifier.as_str())).copied().unwrap_or(DatumLink::Missing),
+                })
+                .collect();
+            // The sequence, including the modifier in each place, is the key. Neither
+            // the tolerance value nor the plane a frame is drawn on changes its system.
+            if datums.iter().all(|d| matches!(d.link, DatumLink::Resolved { .. })) {
+                uses.entry((component, datums)).or_default().push(frame.id);
+            } else {
+                unresolved.push(UnresolvedFrame { component, frame: frame.id, datums });
+            }
+        }
+    }
+    let systems = uses.into_iter().map(|((component, datums), frames)| DatumSystem { component, datums, frames }).collect();
+    json(DatumSystemListResult { systems, unresolved })
 }
 
 fn datum_reply(s: &Session, annotations: &solidcraft_doc::annotations::Annotations, id: u64) -> Result<ItemResult> {

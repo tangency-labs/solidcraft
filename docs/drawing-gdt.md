@@ -79,6 +79,23 @@ that cited datums exist, are unique within the part, are size features when a
 material modifier requires that, or constrain the intended degrees of freedom.
 Those checks need a document/model context absent from this foundation slice.
 
+## Which model frames share datums
+
+`annotation.datum_system.list` reads the existing model frames across annotation planes.
+Omit `component` to list all components or pass `0` for the root. Each entry in `systems`
+gives the component, its ordered `datums` and the IDs of all `frames` that use them.
+
+For example, two tolerances relative to A then B share one entry even when their values
+differ. B then A is a different entry, as is A then B with a maximum material modifier on B.
+A frame without datum references uses no system.
+
+Each reference preserves its letters and material modifier. A unique match in the frame's
+component gives `status: "resolved"` and the datum feature ID in `datum`. If a letter has
+no match or several matches, the frame appears separately in `unresolved` with the affected
+references marked `missing` or `ambiguous`. Other references keep their IDs.
+This checks the saved links only. Use `annotation.datum.inspect` to check the geometry.
+The list is derived on each call and saves no new records.
+
 ## Which tolerances fit a model pick
 
 The grammar above doesn't know what a frame is on. For model annotations, five rules

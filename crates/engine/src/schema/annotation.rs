@@ -224,6 +224,58 @@ pub struct DatumParams {
     pub datum: u64,
 }
 
+/// Which model frames to read for `annotation.datum_system.list`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct DatumSystemListParams {
+    /// Omit for all components. Zero is the root.
+    #[serde(default)]
+    pub component: Option<u64>,
+}
+
+/// The match of one letter designation to a saved datum feature in the frame's component.
+/// This says nothing about the condition of the geometry the datum refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DatumLink {
+    Resolved { datum: u64 },
+    Missing,
+    Ambiguous,
+}
+
+/// One reference in precedence order, with the modifier on that reference.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+pub struct DatumMember {
+    pub letters: String,
+    pub material: MaterialParam,
+    #[serde(flatten)]
+    pub link: DatumLink,
+}
+
+/// Frames sharing exactly this ordered list of datum features and modifiers.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DatumSystem {
+    pub component: u64,
+    pub datums: Vec<DatumMember>,
+    pub frames: Vec<u64>,
+}
+
+/// A frame that cannot be assigned to a system without guessing.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UnresolvedFrame {
+    pub component: u64,
+    pub frame: u64,
+    pub datums: Vec<DatumMember>,
+}
+
+/// What `annotation.datum_system.list` returns. Frames without references use no system.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DatumSystemListResult {
+    pub systems: Vec<DatumSystem>,
+    pub unresolved: Vec<UnresolvedFrame>,
+}
+
 /// What `annotation.standard` takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

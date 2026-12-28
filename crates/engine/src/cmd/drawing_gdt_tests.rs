@@ -2483,6 +2483,103 @@ fn tolerance_on(s: &mut Session, plane: u64, controls: Value, characteristic: &s
     run(s, "annotation.frame.add", frame)["id"].as_u64().unwrap()
 }
 
+/// The list must not allocate system IDs, change a frame or consume a redo step.
+fn datum_systems(s: &mut Session, params: Value) -> Value {
+    let before = (serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len());
+    let reply = run(s, "annotation.datum_system.list", params);
+    assert_eq!((serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len()), before);
+    reply
+}
+
+#[test]
+fn datum_systems_share_across_planes_but_keep_order_and_each_material_modifier() {
+    let mut s = model_fixture();
+    let front = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let top = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    let a = datum_on(&mut s, front, [40., 20., 0.]);
+    let b = datum_on(&mut s, top, [0., 20., 15.]);
+    let hole = json!({"face": [46, 20, 15]});
+    tolerance_on(&mut s, front, hole.clone(), "cylindricity", 0.02, &[]);
+    assert_eq!(datum_systems(&mut s, json!({})), json!({"systems": [], "unresolved": []}));
+
+    let first = tolerance_on(&mut s, front, hole.clone(), "surface_profile", 0.1, &["A", "B"]);
+    let second = tolerance_on(&mut s, top, hole.clone(), "surface_profile", 0.2, &["A", "B"]);
+    let reverse = tolerance_on(&mut s, front, hole.clone(), "surface_profile", 0.1, &["B", "A"]);
+    let modified = tolerance_on(&mut s, front, hole, "surface_profile", 0.1, &["A", "B"]);
+    run(&mut s, "annotation.frame.edit", json!({"frame": modified, "set": {"datums": [{"letters": "A"}, {"letters": "B", "material": "least"}]}}));
+
+    let primary = json!({"letters": "A", "material": "none", "status": "resolved", "datum": a});
+    let secondary = json!({"letters": "B", "material": "none", "status": "resolved", "datum": b});
+    let least = json!({"letters": "B", "material": "least", "status": "resolved", "datum": b});
+    let expected = json!({"systems": [
+        {"component": 0, "datums": [primary, secondary], "frames": [first, second]},
+        {"component": 0, "datums": [primary, least], "frames": [modified]},
+        {"component": 0, "datums": [secondary, primary], "frames": [reverse]}
+    ], "unresolved": []});
+    assert_eq!(datum_systems(&mut s, json!({})), expected);
+
+    // Keep today's rename behaviour. The four consumers still ask for B, including the
+    // reverse order's first reference. Undo restores the original feature and sharing.
+    run(&mut s, "annotation.datum.edit", json!({"datum": b, "set": {"letters": "D"}}));
+    let lost = datum_systems(&mut s, json!({"component": 0}));
+    assert_eq!(lost["systems"], json!([]));
+    let rows = lost["unresolved"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for (row, id) in rows.iter().zip([first, reverse, modified, second]) {
+        assert_eq!(row["frame"], id);
+        let i = usize::from(id != reverse);
+        assert_eq!(row["datums"][1 - i], primary);
+        assert_eq!(row["datums"][i]["letters"], "B");
+        assert_eq!(row["datums"][i]["status"], "missing");
+        assert!(row["datums"][i].get("datum").is_none());
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(datum_systems(&mut s, json!({})), expected);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(datum_systems(&mut s, json!({})), lost);
+}
+
+#[test]
+fn datum_systems_never_borrow_a_letter_or_guess_between_duplicate_datums() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": part, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let a = datum_on(&mut s, plane, [20., 10., 0.]);
+    let side = json!({"face": [40, 10, 5]});
+    let inner = tolerance_on(&mut s, plane, side.clone(), "perpendicularity", 0.1, &["A"]);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let root = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let other = datum_on(&mut s, root, [20., 10., 0.]);
+    let outer = tolerance_on(&mut s, root, side, "perpendicularity", 0.1, &["A"]);
+    let both = datum_systems(&mut s, json!({}));
+    assert_eq!(both["systems"].as_array().unwrap().len(), 2);
+    assert_eq!(both["systems"][0]["datums"][0]["datum"], other);
+    assert_eq!(both["systems"][0]["frames"], json!([outer]));
+    assert_eq!(both["systems"][1]["datums"][0]["datum"], a);
+    assert_eq!(both["systems"][1]["frames"], json!([inner]));
+
+    run(&mut s, "annotation.datum.delete", json!({"datum": other}));
+    let missing = datum_systems(&mut s, json!({"component": 0}));
+    assert_eq!(missing["systems"], json!([]));
+    assert_eq!(missing["unresolved"][0]["frame"], outer);
+    assert_eq!(missing["unresolved"][0]["datums"][0]["status"], "missing");
+    run(&mut s, "edit.undo", json!({}));
+    // Simulate a saved design with a repeated letter, which the editor refuses to create.
+    datum_on(&mut s, root, [0., 10., 5.]);
+    s.doc_mut().annotations.plane_mut(root).unwrap().datums[1].letters = "A".into();
+    let repeated = datum_systems(&mut s, json!({}));
+    assert_eq!(repeated["systems"], json!([both["systems"][1]]));
+    assert_eq!(
+        repeated["unresolved"],
+        json!([{"component": 0, "frame": outer, "datums": [
+            {"letters": "A", "material": "none", "status": "ambiguous"}
+        ]}])
+    );
+    assert_eq!(datum_systems(&mut s, json!({"component": part})), json!({"systems": [both["systems"][1]], "unresolved": []}));
+    assert!(s.execute("annotation.datum_system.list", &json!({"component": -1})).is_err());
+}
+
 /// `annotation.zone` with `params`, which leaves the design and its undo steps as they were.
 fn zone(s: &mut Session, params: Value) -> Value {
     let before = (serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len());
