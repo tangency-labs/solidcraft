@@ -1,4 +1,4 @@
-//! Folder consent belongs to one entry invocation, never to a parameter or a saved design.
+//! Folder and file consent belongs to one entry invocation, never to a parameter or a saved design.
 use super::*;
 
 /// Trusted UI consent. No command accepts this type or deserialises it from JSON.
@@ -8,16 +8,29 @@ pub struct DialogFolders {
     pub approval: String,
     pub entry: String,
     pub folders: Vec<FileGrant>,
+    /// Files chosen in the entry's dialog for this run: the name is the input field's, the
+    /// `folder` the file's path.
+    pub files: Vec<FileGrant>,
+}
+
+/// What a chosen path must name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chosen {
+    Folder,
+    File,
 }
 
 /// Check path syntax without touching the filesystem (also used by the dialog each frame).
 pub fn check_directory_path(path: &Path) -> craft_plugin::Result<()> {
+    check_chosen_path(path, Chosen::Folder)
+}
+
+/// [`check_directory_path`] for a chosen folder or file.
+fn check_chosen_path(path: &Path, kind: Chosen) -> craft_plugin::Result<()> {
     let text = path.to_string_lossy();
     if !path.is_absolute() || text.len() > 4096 || text.chars().any(char::is_control) {
-        return Err(HostError::InvalidInput {
-            field: "folder".into(),
-            reason: "choose an absolute local directory path of at most 4096 bytes".into(),
-        });
+        let (field, what) = if kind == Chosen::File { ("file", "file") } else { ("folder", "directory") };
+        return Err(HostError::InvalidInput { field: field.into(), reason: format!("choose an absolute local {what} path of at most 4096 bytes") });
     }
     if cfg!(windows)
         && let Some(reason) = solidcraft_io::vfs::windows_refusal(&text)
@@ -30,15 +43,30 @@ pub fn check_directory_path(path: &Path) -> craft_plugin::Result<()> {
 /// Resolve links in the selected root. The runtime confines subsequent access beneath its
 /// opened directory handle. The definitive check runs again on the entry's worker.
 pub fn directory(path: &Path) -> craft_plugin::Result<PathBuf> {
-    check_directory_path(path)?;
+    chosen(path, Chosen::Folder)
+}
+
+/// Resolve links in a selected folder, or in a selected file, which must then be a regular file:
+/// the runtime opens its folder and reaches only that file in it.
+fn chosen(path: &Path, kind: Chosen) -> craft_plugin::Result<PathBuf> {
+    check_chosen_path(path, kind)?;
+    let field = if kind == Chosen::File { "file" } else { "folder" };
     let text = path.to_string_lossy();
     solidcraft_io::vfs::check(&text).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
-    let folder = std::fs::canonicalize(path).map_err(|e| HostError::InvalidInput { field: "folder".into(), reason: e.to_string() })?;
-    if !folder.is_dir() {
-        return Err(HostError::InvalidInput { field: "folder".into(), reason: "not a directory".into() });
+    let resolved = std::fs::canonicalize(path).map_err(|e| HostError::InvalidInput { field: field.into(), reason: e.to_string() })?;
+    let (kind_matches, wrong) = match kind {
+        Chosen::Folder => (resolved.is_dir(), "not a directory"),
+        Chosen::File => (resolved.is_file(), "not a file"),
+    };
+    if !kind_matches {
+        return Err(HostError::InvalidInput { field: field.into(), reason: wrong.into() });
     }
-    solidcraft_io::vfs::check(&folder.to_string_lossy()).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
-    Ok(folder)
+    solidcraft_io::vfs::check(&resolved.to_string_lossy()).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
+    Ok(resolved)
+}
+
+fn consent_for<'a>(consent: Option<&'a DialogFolders>, package: &Package, entry: &str) -> Option<&'a DialogFolders> {
+    consent.filter(|c| c.plugin == package.manifest.id && c.approval == package.approval && c.entry == entry)
 }
 
 pub(super) fn for_entry(
@@ -54,7 +82,7 @@ pub(super) fn for_entry(
     if fields.is_empty() {
         return Ok(Vec::new());
     }
-    let consent = consent.filter(|c| c.plugin == package.manifest.id && c.approval == package.approval && c.entry == entry);
+    let consent = consent_for(consent, package, entry);
     let approved: Vec<_> = session
         .plugin_state
         .grants
@@ -76,4 +104,67 @@ pub(super) fn for_entry(
         folders.push(FileGrant { name, folder, read: true, write: false });
     }
     Ok(folders)
+}
+
+/// A save target may not exist yet; its existing parent is resolved before consent is compared.
+pub fn run_file(path: &Path, write: bool) -> craft_plugin::Result<PathBuf> {
+    check_chosen_path(path, Chosen::File)?;
+    if !write || path.exists() {
+        return chosen(path, Chosen::File);
+    }
+    let parent = path.parent().ok_or_else(|| HostError::InvalidInput { field: "file".into(), reason: "no parent directory".into() })?;
+    let parent = directory(parent)?;
+    let name = path.file_name().ok_or_else(|| HostError::InvalidInput { field: "file".into(), reason: "no file name".into() })?;
+    let target = parent.join(name);
+    solidcraft_io::vfs::check_new(&target.to_string_lossy()).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
+    Ok(target)
+}
+
+/// The files an entry's dialog fields name for this run. Each needs the user's choice in the app for
+/// this run, the caller's own file scope, or an approved folder that holds it.
+pub(super) fn for_run_files(
+    session: &Session,
+    package: &Package,
+    entry: &str,
+    params: &Value,
+    consent: Option<&DialogFolders>,
+) -> Result<Vec<FileGrant>> {
+    let runtime = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
+    let declared = declared_entry(runtime, entry)?;
+    let consent = consent_for(consent, package, entry);
+    let mut files = Vec::new();
+    for (name, write) in craft_plugin::file_dialog_fields(&declared.input_schema)? {
+        let Some(answer) = params.get(&name) else { continue };
+        if answer.get("status").and_then(Value::as_str) == Some("cancelled") {
+            continue;
+        }
+        let path = answer.get("path").and_then(Value::as_str).ok_or_else(|| error("a selected file needs a path"))?;
+        let file = run_file(Path::new(path), write)?;
+        let consented = consent.is_some_and(|consent| {
+            consent.files.iter().any(|grant| grant.name == name && grant.folder == file && grant.write == write && grant.read != write)
+        });
+        if !consented {
+            // Programmatic calls can use their existing caller scope, or an installation grant.
+            if let Some(scope) = solidcraft_io::vfs::current_scope() {
+                let allowed = if write { scope.check_new(&file.to_string_lossy()) } else { scope.check(&file.to_string_lossy()) };
+                allowed.map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
+            } else {
+                let grants: Vec<_> = session
+                    .plugin_state
+                    .grants
+                    .get(&package.manifest.id)
+                    .filter(|grants| grants.package_hash.as_deref() == Some(package.approval.as_str()))
+                    .into_iter()
+                    .flat_map(|grants| &grants.folders)
+                    .filter(|grant| {
+                        runtime.permissions.files.iter().any(|request| request.name == grant.name && if write { request.write } else { request.read })
+                    })
+                    .cloned()
+                    .collect();
+                grant_covers(&grants, &file, write)?;
+            }
+        }
+        files.push(FileGrant { name, folder: file, read: !write, write });
+    }
+    Ok(files)
 }

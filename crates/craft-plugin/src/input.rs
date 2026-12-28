@@ -202,6 +202,20 @@ pub(crate) fn check_value(schema: &Value, value: &Value) -> Result<()> {
 /// The schema as a tool lists it, with the same default-closed object rules as [`check_input`].
 pub fn strict_input_schema(schema: &Value) -> Value {
     fn strict(schema: &mut Value, depth: usize, closed: bool, selection: bool) {
+        if schema.get("x-solidcraft-file-dialog").is_some() {
+            let annotations: Vec<_> = ["title", "description", "x-solidcraft-visible-when", "x-solidcraft-enabled-when"]
+                .into_iter()
+                .filter_map(|key| schema.get(key).cloned().map(|value| (key, value)))
+                .collect();
+            *schema = serde_json::json!({"oneOf":[
+                {"type":"object","properties":{"status":{"const":"cancelled"}},"required":["status"],"additionalProperties":false},
+                {"type":"object","properties":{"status":{"const":"selected"},"path":{"type":"string","minLength":1,"maxLength":4096,"pattern":r"^[^\u0000-\u001f\u007f-\u009f]*$","x-solidcraft-max-utf8-bytes":4096,"x-solidcraft-no-control-characters":true}},"required":["status","path"],"additionalProperties":false}
+            ]});
+            for (key, value) in annotations {
+                schema[key] = value;
+            }
+            return;
+        }
         if depth > MAX_DEPTH {
             return;
         }
@@ -327,6 +341,20 @@ fn check(schema: &Value, value: &Value, field: &str, depth: usize, steps: &mut u
         _ => roots.as_slice(),
     };
     let context = CheckContext { conditions, selection };
+    if schema.get("x-solidcraft-file-dialog").is_some() {
+        let valid = value.as_object().is_some_and(|object| match object.get("status").and_then(Value::as_str) {
+            Some("cancelled") => object.len() == 1,
+            Some("selected") => {
+                object.len() == 2
+                    && object
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|path| !path.is_empty() && path.len() <= 4096 && !path.chars().any(char::is_control))
+            }
+            _ => false,
+        });
+        return if valid { Ok(()) } else { Err(bad(field, "must be a selected file with a path, or cancelled")) };
+    }
     // `true`, `{}` or anything that is not a schema object: any value.
     let Some(schema) = schema.as_object() else {
         return if schema == &Value::Bool(false) { Err(bad(field, "is not allowed")) } else { Ok(()) };
@@ -402,6 +430,12 @@ fn check(schema: &Value, value: &Value, field: &str, depth: usize, steps: &mut u
         }
     }
     if let Some(text) = value.as_str() {
+        if count(schema, "x-solidcraft-max-utf8-bytes").is_some_and(|max| text.len() > max) {
+            return Err(bad(field, "has too many UTF-8 bytes"));
+        }
+        if schema.get("x-solidcraft-no-control-characters") == Some(&Value::Bool(true)) && text.chars().any(char::is_control) {
+            return Err(bad(field, "contains control characters"));
+        }
         let length = text.chars().count();
         if count(schema, "minLength").is_some_and(|min| length < min) {
             return Err(bad(field, "is too short"));

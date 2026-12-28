@@ -1,0 +1,32 @@
+{
+  "ar": {
+    "cmd.plugin.approve": "تغيير موافقات الإضافة",
+    "prefs.plugin_folder_apply": "تطبيق المجلد",
+    "prefs.plugin_folder_remove": "إزالة المجلد"
+  },
+  "en": {
+    "cmd.plugin.approve": "Change Plugin Approvals",
+    "prefs.plugin_folder_apply": "Apply folder",
+    "prefs.plugin_folder_remove": "Remove folder"
+  },
+  "he": {
+    "cmd.plugin.approve": "שינוי אישורי התוסף",
+    "prefs.plugin_folder_apply": "החלת התיקייה",
+    "prefs.plugin_folder_remove": "הסרת התיקייה"
+  },
+  "ja": {
+    "cmd.plugin.approve": "プラグインの承認を変更",
+    "prefs.plugin_folder_apply": "フォルダーを適用",
+    "prefs.plugin_folder_remove": "フォルダーを削除"
+  },
+  "vi": {
+    "cmd.plugin.approve": "Thay đổi quyền đã duyệt của plugin",
+    "prefs.plugin_folder_apply": "Áp dụng thư mục",
+    "prefs.plugin_folder_remove": "Xóa thư mục"
+  },
+  "zh": {
+    "cmd.plugin.approve": "更改插件批准",
+    "prefs.plugin_folder_apply": "应用文件夹",
+    "prefs.plugin_folder_remove": "移除文件夹"
+  }
+}
