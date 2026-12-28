@@ -596,11 +596,21 @@ pub(crate) fn extend_trace_to_its_rails(
     angle = smos_max(angle, PI / 180.0);
 
     // the largest radius over the trace's length: the edge, and for a variable round (its
-    // law growing on) as far past the ends as SmVariableRadiusFS::LoadInitialValues lets it run
-    let middle = smos_max(
+    // law growing on) as far past the ends as SmVariableRadiusFS::LoadInitialValues lets it run.
+    // For a constant-chord solver, a prior failed solve may have overwritten the offset distances,
+    // and the rolling radius grows past `L / sqrt(2)` where the faces meet at less than 90 deg.
+    let mut middle = smos_max(
         offsets[0].offset_distance().abs(),
         offsets[1].offset_distance().abs(),
     );
+    if let SolverObject::ConstantDistance(cd) = &*solver {
+        if cd.solver.station_size().is_none() && cd.distance().is_finite() && cd.distance() > 0.0 {
+            let chord_r = cd.distance() / (2.0 * det::sin(angle / 2.0));
+            if chord_r.is_finite() {
+                middle = smos_max(middle, chord_r);
+            }
+        }
+    }
     let mut radius = middle;
     let mut run_on = 0.0;
     let factor = base.extension_factor();

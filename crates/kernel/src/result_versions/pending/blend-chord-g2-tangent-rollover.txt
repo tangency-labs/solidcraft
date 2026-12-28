@@ -1,0 +1,1 @@
+blend: roll constant-chord and G2 rounds over smooth far edges onto the face beyond (#40751)
