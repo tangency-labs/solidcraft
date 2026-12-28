@@ -1,0 +1,1 @@
+offset: a crossing with a face that one of its ends alone reads as inside, while it runs outside the face, is no longer drawn on that face, and a union or an intersection that lost or kept a whole operand that way is right or refused (#37969)
