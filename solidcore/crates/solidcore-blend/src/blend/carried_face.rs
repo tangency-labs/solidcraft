@@ -582,6 +582,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
 }
 
 /// What stands up on a carried face ([`raised`]).
+#[allow(clippy::struct_excessive_bools)] // independent findings about the face
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Raised {
     /// The face and the faces it runs on into in its own plane ([`run_on_in_plane`]).
