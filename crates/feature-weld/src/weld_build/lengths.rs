@@ -271,11 +271,16 @@ fn cut_from_start(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, cu
 /// The start a weld along `path` has where none is saved, as a pick on a part it was picked on: a face
 /// at the path's start, chosen as by the builders that lay lengths themselves (T345).
 fn new_start(s: &WeldSettings, parts: &[(&str, &Body)], path: &Path) -> Option<WeldPick> {
+    start_between(s, parts, path.closed, [path.at(0.0), path.at(path.length())])
+}
+
+/// [`new_start`] of a path, `closed` or not, that runs from the first of `ends` to the second.
+fn start_between(s: &WeldSettings, parts: &[(&str, &Body)], closed: bool, ends: [[f64; 3]; 2]) -> Option<WeldPick> {
     let all: Vec<Picked> = ["line", "groove", "area"].into_iter().filter_map(|kind| picked(s, kind, parts).ok()).flatten().collect();
     let order = named(&[&all]);
     let bodies: Vec<&Body> = order.iter().filter_map(|&i| parts.get(i).map(|p| p.1)).collect();
-    let [at, end] = [path.at(0.0), path.at(path.length())].map(Vec3::from);
-    let found = if path.closed { ring_start(&bodies, at) } else { from_start(None, &bodies, Vec::new(), [at, end]).map(|f| f.1) };
+    let [at, end] = ends.map(Vec3::from);
+    let found = if closed { ring_start(&bodies, at) } else { from_start(None, &bodies, Vec::new(), [at, end]).map(|f| f.1) };
     start_pick(parts, &order, found.ok()??)
 }
 

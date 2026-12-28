@@ -108,6 +108,30 @@ fn past_the_standard_s_limit_the_gap_is_refused_naming_how_far_to_close_it() {
     assert!(matches!(weld(&p, &joint(&p, 6.0), &aws()), Err(FilletRefusal::GapPastStandard { limit, .. }) if limit == 5.0));
 }
 
+/// A face of its own on each half, on legs grown from 6 to 8 by a gap of 2: flat beside the base, convex 1 high
+/// beside the plate. 32 mm2 and the segment 1 high over half the chord, 4 root 2 (R 4.5): 3.86390, along 40.
+#[test]
+fn past_the_silent_band_two_halves_lie_on_the_grown_legs_w505() {
+    let p = parts(2.0, 40.0);
+    let halves = Some((0, [FilletFace::Flat, FilletFace::Convex { height: 1.0 }]));
+    let w = fillet_weld_between_shaped([&p[0], &p[1]], &joint(&p, DEFAULT_REACH_MM), [6.0; 2], &flat(), halves, &iso(), Level::C, [End::Square; 2]);
+    let w = w.unwrap();
+    let (got, want) = (w.body.volume_at(1e-9).unwrap(), 1434.555996);
+    assert!((got - want).abs() <= 1e-6 * want, "{got} against {want}");
+    assert!(matches!(w.notices.as_slice(), [FilletNotice::Gap { .. }]), "{:?}", w.notices);
+}
+
+/// B14-14: a gap at the limit (ISO 5817 level D, 1 + 0.3 a = 2.27), read a hair past it, was refused with
+/// "close it by 0.00 mm".
+#[test]
+fn a_gap_at_the_standard_s_limit_builds() {
+    let d = 1.0 + 0.3 * 6.0 / SQRT_2;
+    let p = parts(d + 0.005, 40.0);
+    check(&weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()).unwrap(), 6.0 + d + 0.005, "at the limit");
+    let p = parts(d + 0.02, 40.0);
+    assert!(matches!(weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()), Err(FilletRefusal::GapPastStandard { .. })));
+}
+
 #[test]
 fn the_standard_s_limit_holds_past_the_user_s_own_silent_band() {
     // the user's silent band (6) past AWS's 5 mm: a 5.5 mm gap is still refused

@@ -2,11 +2,13 @@
 //! faces, with the edges it runs on into, picked in their place. An edge pick brings those itself
 //! (`solidcraft_doc::weld_path::chain_edge_picks`), so both ways of picking weld the same path.
 
-use super::{DEFAULT_REACH_MM, OFF_JOINT, box_beyond, boxes_beyond, distance_within, dot, on_face, vadd, vscale, vsub};
 use solidcraft_kernel::{Body, curve_chain_of_edges, edge_middle};
 use solidcraft_weld_curved::Cover;
 
-use super::{Picked, TOUCH, arr, fillet_joints, joint_faces, picked};
+use super::{
+    DEFAULT_REACH_MM, OFF_JOINT, Picked, TOUCH, arr, boxes_beyond, distance_within, dot, fillet_joints, holds, joint_faces, on_face, picked, vadd,
+    vscale, vsub,
+};
 use crate::weld::{WeldPick, WeldSettings};
 
 /// The face picks of the fillet `s`, Tangent Chain on, swapped for the edges their joints run along,
@@ -69,11 +71,6 @@ pub fn open_edges(chain: Vec<usize>, own: usize, parts: &[(&str, &Body)]) -> Vec
     read
 }
 
-/// Whether `q` lies in the metal of `body`, not on its skin.
-fn in_metal(body: &Body, q: [f64; 3]) -> bool {
-    !box_beyond(body, q, 0.0) && matches!(body.classify_point(q.into()), Ok(solidcraft_kernel::PointClass::Inside))
-}
-
 /// The place nearest the middle of `edge` of `body` where it is a joint with one of the other parts `covers` and none of them
 /// fills the room for a bead, or its middle where it is an inside corner of `body` itself.
 /// shortcut: read at 15 places, so an opening shorter than a sixteenth of the edge can be missed; ask for the open stretches
@@ -88,7 +85,7 @@ fn open_place(body: &Body, edge: usize, covers: &[Cover]) -> Option<[f64; 3]> {
     if body.edge_inward(edge, f).is_ok_and(|inward| normals(middle).is_some_and(|[_, n]| dot(inward, n) > 0.1)) {
         return Some(middle);
     }
-    let covered = |q: [f64; 3]| covers.iter().any(|cover| in_metal(&cover.body, q) || cover.holds(q.into()));
+    let covered = |q: [f64; 3]| covers.iter().any(|cover| holds(&cover.body, q) || cover.holds(q.into()));
     let open = |p: &[f64; 3]| {
         let Some([m, n]) = normals(*p) else { return false };
         // off the wall and up from the seat, whichever of the two faces is the wall: the other way lies in the seat

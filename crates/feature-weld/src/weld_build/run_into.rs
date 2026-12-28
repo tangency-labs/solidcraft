@@ -110,6 +110,13 @@ fn flats(body: &Body) -> Vec<(P3, P3)> {
 /// the part left out. `None` where a face of the part beside the bead is not flat, a split is refused
 /// too, or nothing lies inside.
 fn by_its_flats(bead: &Body, part: &Body) -> Option<Vec<Body>> {
+    let [outside, inside] = split_by_flats(bead, part)?;
+    (!inside.is_empty()).then(|| rejoined(outside))
+}
+
+/// The pieces of `bead` along the planes of the part's flat faces: those outside `part`, and those inside it. `None`
+/// where a face of the part beside the bead is not flat, or a split is refused.
+pub(super) fn split_by_flats(bead: &Body, part: &Body) -> Option<[Vec<Body>; 2]> {
     let bounds = bead.exact_bounds().ok()?;
     let (lo, hi) = (arr(bounds.min), arr(bounds.max));
     let edges = part.edge_faces_and_points();
@@ -134,15 +141,15 @@ fn by_its_flats(bead: &Body, part: &Body) -> Option<Vec<Body>> {
         }
         cells = next;
     }
-    let (mut kept, mut inside) = (Vec::new(), false);
+    let (mut outside, mut inside) = (Vec::new(), Vec::new());
     for cell in cells {
         match part.classify_point(Vec3::from(point_in(&cell)?)) {
-            Ok(PointClass::Inside) => inside = true,
-            Ok(PointClass::Outside) => kept.push(cell),
+            Ok(PointClass::Inside) => inside.push(cell),
+            Ok(PointClass::Outside) => outside.push(cell),
             _ => return None,
         }
     }
-    inside.then(|| rejoined(kept))
+    Some([outside, inside])
 }
 
 /// `cell` in its pieces each side of the plane through `at` square to `normal`; whole where it does
@@ -183,7 +190,7 @@ fn point_in(cell: &Body) -> Option<P3> {
 }
 
 /// `cells` with those that lie face to face one again; two the kernel does not unite stay apart.
-fn rejoined(cells: Vec<Body>) -> Vec<Body> {
+pub(super) fn rejoined(cells: Vec<Body>) -> Vec<Body> {
     let mut out: Vec<Body> = Vec::new();
     for mut cell in cells {
         let mut k = 0;
@@ -242,7 +249,7 @@ fn rooted(bead: &Body, left: Vec<Body>, cut: &Body, parts: &[(&str, &Body)]) -> 
     left.into_iter().zip(held).filter_map(|(piece, held)| held.then_some(piece)).collect()
 }
 
-fn length(v: P3) -> f64 {
+pub(super) fn length(v: P3) -> f64 {
     dot(v, v).sqrt()
 }
 
@@ -252,7 +259,7 @@ fn middle_of(line: &[P3]) -> P3 {
 }
 
 /// How far `p` lies off the straight stretches of `line`.
-fn off_line(p: P3, line: &[P3]) -> f64 {
+pub(super) fn off_line(p: P3, line: &[P3]) -> f64 {
     line.windows(2)
         .map(|w| {
             let (along, to) = (vsub(w[1], w[0]), vsub(p, w[0]));

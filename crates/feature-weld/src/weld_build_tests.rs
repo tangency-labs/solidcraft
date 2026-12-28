@@ -10723,24 +10723,6 @@ fn different_halves_alone_builds_as_one_arc() {
     assert!((one_arc.0 - alone.0).abs() < 1e-12 && one_arc.1 == alone.1, "{one_arc:?} against {alone:?}");
 }
 
-/// W23: a face set on each half is not built across a gap between two parts yet: the tab through
-/// its slot of [`a_fillet_round_a_tab_through_a_slot_builds_one_ring_from_its_record`] says so.
-#[test]
-fn halves_across_a_gap_are_not_built_yet() {
-    let plate =
-        solidcraft_kernel::boolean(&block([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]), &block([-10.3, -3.3, -7.0], [10.3, 3.3, 1.0]), BoolOp::Cut)
-            .unwrap()
-            .unwrap();
-    let tab = block([-10.0, -3.0, -40.0], [10.0, 3.0, 3.0]);
-    let (side, p) = ([10.0, 0.0, 1.5], [15.0, 0.0, 0.0]);
-    let line = vec![face("tab", face_at(&tab, [1.0, 0.0, 0.0], side), side), face("plate", face_at(&plate, UP, p), p)];
-    let s = saved("fillet", &[("z", 2.5)], vec![("line", line)], |s| {
-        (s.face, s.size_by_leg, s.different_halves, s.face2) = ("flat".into(), true, true, Some("convex".into()));
-    });
-    let parts = [("tab", &tab), ("plate", &plate)];
-    let got = build_weld(&s, &parts);
-    assert!(matches!(got, Err(WeldBuildRefusal::NotBuiltYet("a face set on each half, across a gap between two parts"))), "{:?}", got.err());
-}
 // The spot fit-up notice test (CodeRabbit on #29090) lays beads, so it lives in doc's weld_follow_tests.
 
 /// The lowest and the highest corner of the boxes round `bodies`.

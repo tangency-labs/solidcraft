@@ -1,0 +1,429 @@
+//! All around a bent sheet that lies with a flange or its web on another part (#24180, B3-2, B8-3, B8-4,
+//! B32-5, B32-7, B34-7): along each side of the flat a bead on the upright edge, and under each bend a
+//! bead in its curve (its heel). The kernel's bead wraps the corners of the upright sides but has no
+//! corner where a bend starts, so the bead ended square there and the heel stayed bare or loose. Here
+//! the bead is carried on over the heel's end and trimmed by the heel's face: one body.
+
+use cad_geom::det::DetMath;
+use solidcraft_geom::PlaneGeom as _;
+use solidcraft_kernel::api::Plane;
+use solidcraft_kernel::{
+    Body, BoolOp, FaceSurface, PointClass, SplitTool, boolean, face_surface, half_space, levels_along_direction, offset_faces, split_body, union_all,
+};
+
+use super::{
+    BuiltWeld, FilletPick, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, distance_within, dot, face_at, fillet_joints, fillet_leg, fillet_side,
+    in_order_of, joint_faces, on_face, open_foot, picked, side_joint, standing_first, unread_picks, vadd, vscale, vsub, vunit,
+};
+use crate::weld::{WeldPick, WeldSettings};
+use crate::weld_tolerance::Level;
+
+type P3 = [f64; 3];
+
+/// A bend that starts flat on the floor along a foot's edge.
+struct Heel {
+    /// Its joint: a point on the bend, a point on the floor.
+    joint: FilletPick,
+    /// The way off the foot along the floor, under the bend; the bend's outside radius.
+    away: P3,
+    radius: f64,
+}
+
+/// What lies along one edge of the foot.
+enum Side {
+    /// A joint with the floor, and the way out from it along the floor.
+    Corner(FilletPick, P3),
+    Heel(Heel),
+    /// An edge of the cutout between two bends that turn a corner: the bead round the bends spans it.
+    Relief,
+    /// No corner there: flush with the floor's edge, or past it.
+    Bare,
+}
+
+/// A foot with a heel: its sides in order round it, each from its start to its end.
+struct Foot {
+    part: usize,
+    m: P3,
+    sides: Vec<([P3; 2], Side)>,
+}
+
+fn near(a: P3, b: P3) -> bool {
+    dot(vsub(a, b), vsub(a, b)) < 1e-6
+}
+
+fn middle([a, b]: [P3; 2]) -> P3 {
+    vscale(vadd(a, b), 0.5)
+}
+
+/// The heel along the foot's edge `ends` of part `part`, whose side face is `g`. `None` for any other
+/// face, and for a round that is no sheet's bend (a block's rounded edge: no round inside it).
+fn heel(parts: &[(&str, &Body)], part: usize, g: usize, ends: [P3; 2], m: P3) -> Option<Heel> {
+    let body = parts[part].1;
+    let Some(FaceSurface::Cylinder { origin, axis, radius }) = face_surface(body, g) else { return None };
+    let (o, axis) = (arr(origin), arr(axis.vec()));
+    let mid = middle(ends);
+    // (flat on the floor where it starts, its axis above it)
+    let (_, n) = on_face(body, g, mid, TOUCH)?;
+    if dot(n, m) > -0.999 || dot(vsub(o, mid), m) <= 0.0 {
+        return None;
+    }
+    let bent = (0..body.face_count()).any(|f| match face_surface(body, f) {
+        Some(FaceSurface::Cylinder { origin, axis: other, radius: inside }) => {
+            let off = vsub(arr(origin), o);
+            let off = vsub(off, vscale(axis, dot(off, axis)));
+            inside < radius && dot(arr(other.vec()), axis).abs() > 1.0 - 1e-9 && dot(off, off) < 1e-6
+        }
+        _ => false,
+    });
+    if !bent {
+        return None;
+    }
+    let centre = vadd(mid, vscale(m, radius));
+    let across = vunit(cross(vsub(ends[1], ends[0]), m))?;
+    // (a sixth of a quarter turn up the bend: on every bend a sheet has)
+    let (over, up) = 15.0_f64.to_radians().det_sin_cos();
+    [1.0, -1.0].into_iter().find_map(|way| {
+        let away = vscale(across, way);
+        let on_bend = vadd(centre, vscale(vsub(vscale(away, over), vscale(m, up)), radius));
+        let (on_bend, _) = on_face(body, g, on_bend, 1e-3)?;
+        let floor = vadd(mid, vscale(away, radius));
+        face_at(parts, floor).filter(|(other, ..)| *other != part)?;
+        Some(Heel { joint: FilletPick::Faces([on_bend, floor]), away, radius })
+    })
+}
+
+/// The foot of the joint `pick`, where a heel lies along one of its edges. `None` for any other joint, a
+/// foot whose edges do not close, and one with an opening through it.
+fn foot(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Foot> {
+    let (pair, on) = joint_faces(pick, parts)?;
+    standing_first(pair, on, parts).into_iter().find_map(|wall| {
+        let ((part, side, _), (floor, m)) = (on[wall], (pair[1 - wall], on[1 - wall].2));
+        let body = parts[part].1;
+        let edges = open_foot::level_edges(body, m, floor);
+        let start = edges.iter().position(|e| e.1 == side)?;
+        let mut walk = vec![(start, edges[start].2)];
+        while let Some(&(_, [_, end])) = walk.last()
+            && !near(end, walk[0].1[0])
+        {
+            let next = (0..edges.len()).find_map(|j| {
+                let (id, _, [a, b], ..) = edges[j];
+                if id != edges[start].0 || walk.iter().any(|w| w.0 == j) {
+                    return None;
+                }
+                if near(a, end) { Some((j, [a, b])) } else { near(b, end).then_some((j, [b, a])) }
+            })?;
+            walk.push(next);
+        }
+        let lines: Vec<(usize, [P3; 2])> = edges.iter().map(|e| (e.1, e.2)).collect();
+        if walk.iter().any(|w| open_foot::crosses(body, &lines, w.0)) {
+            return None;
+        }
+        let sides = walk.iter().map(|&(k, ends)| {
+            let (_, g, _, mid, _) = &edges[k];
+            let corner = side_joint(parts, part, *g, *mid, m).and_then(|joint| {
+                let (_, n) = on_face(body, *g, *mid, TOUCH)?;
+                Some(Side::Corner(joint, vunit(vsub(n, vscale(m, dot(n, m))))?))
+            });
+            (ends, corner.or_else(|| heel(parts, part, *g, ends, m).map(Side::Heel)).unwrap_or(Side::Bare))
+        });
+        let mut foot = Foot { part, m, sides: sides.collect() };
+        foot.sides.iter().any(|(_, side)| matches!(side, Side::Heel(_))).then(|| {
+            foot.mark_reliefs();
+            foot
+        })
+    })
+}
+
+impl Foot {
+    /// The sides from one heel to the next that stay within the corner the two bends' lines meet in:
+    /// the cutout there, not the sheet's own edges.
+    fn mark_reliefs(&mut self) {
+        let count = self.sides.len();
+        let heels: Vec<usize> = (0..count).filter(|&i| matches!(self.sides[i].1, Side::Heel(_))).collect();
+        let mut cut = Vec::new();
+        for (k, &i) in heels.iter().enumerate() {
+            let j = heels[(k + 1) % heels.len()];
+            let (a, b) = (self.sides[i].0, self.sides[j].0);
+            let (u, v) = (vsub(a[1], a[0]), vsub(b[1], b[0]));
+            let turn = dot(cross(u, v), self.m);
+            if turn * turn <= 1e-12 * dot(u, u) * dot(v, v) {
+                continue;
+            }
+            let meet = vadd(a[1], vscale(u, dot(cross(vsub(b[0], a[1]), v), self.m) / turn));
+            let off = |p: P3| dot(vsub(p, meet), vsub(p, meet));
+            let within = off(middle(a)).min(off(middle(b)));
+            let between: Vec<usize> = (1..count).map(|n| (i + n) % count).take_while(|&n| n != j).collect();
+            if between.iter().all(|&n| self.sides[n].0.iter().all(|&p| off(p) < within)) {
+                cut.extend(between);
+            }
+        }
+        for n in cut {
+            self.sides[n].1 = Side::Relief;
+        }
+    }
+
+    /// Whether `other` is this foot, read from another of its joints.
+    fn is(&self, other: &Foot) -> bool {
+        self.part == other.part && other.sides.first().is_some_and(|o| self.sides.iter().any(|s| near(middle(s.0), middle(o.0))))
+    }
+
+    /// The upright sides that meet end to end, each row of them in order.
+    fn rows(&self) -> Vec<Vec<FilletPick>> {
+        let count = self.sides.len();
+        let first = self.sides.iter().position(|(_, side)| matches!(side, Side::Heel(_))).unwrap_or(0);
+        let mut rows = vec![Vec::new()];
+        for i in (0..count).map(|n| (first + n) % count) {
+            if let Side::Corner(joint, _) = &self.sides[i].1
+                && let Some(row) = rows.last_mut()
+            {
+                row.push(*joint);
+            } else {
+                rows.push(Vec::new());
+            }
+        }
+        rows.retain(|row| !row.is_empty());
+        rows
+    }
+}
+
+/// Fillet `s` all around the feet it names, each with a heel. `None` for any other weld, and where a
+/// bead of it does not build (a bead a side then, as for any foot that is not closed).
+/// shortcut: whole beads with plain toes on the arrow side; upgrade when lengths or blended toes are
+/// asked for round a bend's heel.
+pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Option<BuiltWeld> {
+    if !s.all_around || s.side == "other" || s.blend_toes || s.spans.is_some() || s.extent.is_some() || s.stretch.is_some() {
+        return None;
+    }
+    let picks = fillet_joints(&picked(s, "line", parts).ok()?, parts).0;
+    let mut feet: Vec<Foot> = Vec::new();
+    for pick in &picks {
+        let found = foot(pick, parts)?;
+        if !feet.iter().any(|f| f.is(&found)) {
+            feet.push(found);
+        }
+    }
+    let first = picks.first()?;
+    let _span = solidcraft_profile::span("weld", "fillet_round_heels");
+    let arrow = WeldSettings { both_sides: false, side: "arrow".to_owned(), ..s.clone() };
+    let mut built = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
+    let (mut open, mut bare) = (0, 0);
+    for foot in &feet {
+        let mut bodies = Vec::new();
+        // the corners between upright sides are the kernel's; a side alone, and the heels, are prisms
+        let mut apart: Vec<FilletPick> = Vec::new();
+        for mut row in foot.rows() {
+            row.iter_mut().for_each(|joint| in_order_of(first, joint, parts));
+            if row.len() == 1 {
+                apart.append(&mut row);
+                continue;
+            }
+            // (the kernel refuses such a row on some sheets, an angle's three sides: the foot's own bead then)
+            let got = wrapped(&arrow, parts, level, &row).or_else(|| super::foot::upright(&arrow, parts, &row, level))?;
+            bodies.extend(got.bodies);
+            built.notices.extend(got.notices);
+        }
+        apart.extend(foot.sides.iter().filter_map(|(_, side)| match side {
+            Side::Heel(heel) => Some(heel.joint),
+            _ => None,
+        }));
+        apart.iter_mut().for_each(|joint| in_order_of(first, joint, parts));
+        let mut each = WeldSettings { all_around: false, ends: "square".into(), last_end: None, ..arrow.clone() };
+        each.picks.insert("line".to_owned(), face_picks(&apart, parts)?);
+        let (got, _) = fillet_side(&each, parts, level, false, None, 0.0, false).ok()?;
+        if got.notices.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { .. })) {
+            return None;
+        }
+        bodies.extend(got.bodies);
+        built.notices.extend(got.notices);
+        let (bodies, left) = joined(foot, bodies, fillet_leg(s)?);
+        built.bodies.extend(bodies);
+        open += left;
+        bare += foot.sides.iter().filter(|(_, side)| matches!(side, Side::Bare)).count();
+    }
+    // (one length for the whole weld; a course is one bead's, and they are joined)
+    let length: f64 = built.notices.iter().filter_map(|n| if let WeldNotice::PathLength { length } = n { Some(*length) } else { None }).sum();
+    built.notices.retain(|n| !matches!(n, WeldNotice::PathLength { .. } | WeldNotice::PathCourse { .. }));
+    if length > 0.0 {
+        built.notices.push(WeldNotice::PathLength { length });
+    }
+    if open > 0 {
+        built.notices.push(WeldNotice::AroundNotBuilt { why: format!("{open} corner(s) beside a bend stay open") });
+    }
+    if bare > 0 {
+        built.notices.push(WeldNotice::AroundSidesFlush { sides: bare });
+    }
+    if s.both_sides {
+        built.notices.push(WeldNotice::OtherSideNotBuilt { why: super::NO_INSIDE.to_owned() });
+    }
+    Some(built)
+}
+
+/// The faces of each of `joints`, as picks.
+pub(super) fn face_picks(joints: &[FilletPick], parts: &[(&str, &Body)]) -> Option<Vec<WeldPick>> {
+    let mut picks = Vec::new();
+    for joint in joints {
+        let (at, on) = joint_faces(joint, parts)?;
+        picks.extend(at.into_iter().zip(on).map(|(at, (part, index, _))| WeldPick {
+            point: None,
+            edge: None,
+            face: Some(at),
+            body: Some(parts[part].0.to_owned()),
+            index: Some(index),
+            name: None,
+            from_edges: None,
+            source: None,
+        }));
+    }
+    Some(picks)
+}
+
+/// One bead along the sides `row` of a foot, its corners wrapped, at the size that fits where the one
+/// asked does not (F7). `None` where it does not build or leaves a side out.
+fn wrapped(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, row: &[FilletPick]) -> Option<BuiltWeld> {
+    let bead = |s: &WeldSettings| fillet_side(s, parts, level, false, Some(row.to_vec()), 0.0, false).map(|(built, _)| built);
+    let built = match bead(s) {
+        Err(WeldBuildRefusal::TooLarge { asked, fits, .. }) if fits > 0.0 && fits < asked => {
+            let mut built = bead(&super::with_size_share(s, fits / asked)).ok()?;
+            built.notices.push(WeldNotice::SizeReduced { share: fits / asked });
+            built
+        }
+        built => built.ok()?,
+    };
+    let unread = unread_picks(s, parts);
+    let left_out = built.notices.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { count } if *count > unread));
+    (!left_out).then_some(built)
+}
+
+/// `bodies`, the beads laid along `foot`'s sides, those that meet at the end of a heel joined into one,
+/// and how many such corners stay open.
+fn joined(foot: &Foot, bodies: Vec<Body>, leg: f64) -> (Vec<Body>, usize) {
+    let count = foot.sides.len();
+    // which body each goes into, and the corner pieces of each
+    let mut into: Vec<usize> = (0..bodies.len()).collect();
+    let mut corners: Vec<(usize, Body)> = Vec::new();
+    let mut open = 0;
+    for (i, (ends, side)) in foot.sides.iter().enumerate() {
+        let Side::Heel(heel) = side else { continue };
+        let along = vunit(vsub(ends[1], ends[0]));
+        let under = vadd(middle(*ends), vscale(heel.away, heel.radius));
+        let of_heel = (0..bodies.len()).find(|&b| distance_within(&bodies[b], under, TOUCH) <= TOUCH);
+        for (e, j) in [(0, (i + count - 1) % count), (1, (i + 1) % count)] {
+            let Side::Corner(_, out) = &foot.sides[j].1 else { continue };
+            let at = End { p: ends[e], out: *out, away: heel.away, m: foot.m, leg };
+            let of_side = (0..bodies.len()).find(|&b| at.face_of(&bodies[b]).is_some());
+            let (Some(b), Some(h), Some(along)) = (of_side, of_heel, along) else {
+                open += 1;
+                continue;
+            };
+            // a side in line with the heel meets it end to end; one square to it is carried on over it
+            let pieces = if dot(*out, heel.away) > 0.999 {
+                Some(Vec::new())
+            } else if dot(*out, along).abs() > 0.999 {
+                at.corner(&bodies[b], &bodies[h])
+            } else {
+                None
+            };
+            let Some(pieces) = pieces else {
+                open += 1;
+                continue;
+            };
+            corners.extend(pieces.into_iter().map(|piece| (h, piece)));
+            let (from, to) = (into[b], into[h]);
+            into.iter_mut().filter(|x| **x == from).for_each(|x| *x = to);
+        }
+    }
+    let mut out = Vec::new();
+    for group in 0..bodies.len() {
+        let own: Vec<&Body> = bodies.iter().zip(&into).filter(|(_, x)| **x == group).map(|(body, _)| body).collect();
+        if own.len() < 2 && !corners.iter().any(|(h, _)| into[*h] == group) {
+            out.extend(own.into_iter().cloned());
+            continue;
+        }
+        let pieces = corners.iter().filter(|(h, _)| into[*h] == group).map(|(_, piece)| piece);
+        let all: Vec<&Body> = own.iter().copied().chain(pieces).collect();
+        match union_all(&all) {
+            Ok(one) => out.push(one),
+            Err(_) => {
+                open += own.len() - 1;
+                out.extend(own.into_iter().cloned());
+            }
+        }
+    }
+    (out, open)
+}
+
+/// The end of an upright side at `p`, where a heel starts: the way out from the side and the way off
+/// the foot under the bend, both along the floor of normal `m`.
+struct End {
+    p: P3,
+    out: P3,
+    away: P3,
+    m: P3,
+    leg: f64,
+}
+
+/// The flat face of `bead` at `q`, looking along `way`: its square end.
+fn square_end(bead: &Body, q: P3, way: P3) -> Option<usize> {
+    let face = bead.face_within(q.into(), 1e-3).ok().flatten()?;
+    let n = bead.face_plane_normal(face).ok().flatten()?.value;
+    (dot(n, way) > 0.999).then_some(face)
+}
+
+impl End {
+    /// A point inside a bead's square end here.
+    fn inside(&self) -> P3 {
+        vadd(self.p, vscale(vadd(self.out, self.m), 0.1 * self.leg))
+    }
+
+    /// The square end `bead` has here.
+    fn face_of(&self, bead: &Body) -> Option<usize> {
+        square_end(bead, self.inside(), self.away)
+    }
+
+    /// The corner between the side's bead and the heel's: the side's bead carried on past the heel's
+    /// toe, and of that what lies under the heel's face as it runs on out over the corner. In pieces.
+    fn corner(&self, bead: &Body, heel: &Body) -> Option<Vec<Body>> {
+        let toe = levels_along_direction(heel, self.p.into(), self.away.into()).ok()?[1];
+        let long = offset_faces(bead, &[self.inside().into()], toe + self.leg).ok()?;
+        let past = half_space(&long, &Plane::from_normal(self.p.into(), self.away)?, true).ok()?.0?;
+        // the heel's face: the one that looks up and off the bend
+        let (face, q, n) = (0..heel.face_count()).find_map(|f| {
+            let q = arr(heel.point_inside_face(f).ok()?);
+            let (_, n) = on_face(heel, f, q, 1e-3)?;
+            (dot(n, self.m) > 0.05 && dot(n, self.away) > 0.05).then_some((f, q, n))
+        })?;
+        // its two toes, and the plane through them
+        let edges = heel.edge_faces_and_points();
+        let toes: Vec<P3> = edges
+            .iter()
+            .filter(|(fs, _)| fs.contains(&(face as u32)))
+            .filter_map(|(_, points)| {
+                let (a, b) = (arr(*points.first()?), arr(*points.last()?));
+                (dot(vunit(vsub(b, a))?, self.out).abs() > 0.999).then_some(a)
+            })
+            .collect();
+        let [one, two] = toes[..] else { return None };
+        let across = vunit(cross(self.out, vsub(two, one)))?;
+        let up = if dot(across, n) < 0.0 { vscale(across, -1.0) } else { across };
+        let bulge = dot(vsub(q, one), up);
+        if bulge < -1e-6 {
+            // (concave: along the face itself, which bends up again only past its toes)
+            let near_root = vadd(self.inside(), vscale(self.away, 0.1 * self.leg));
+            let mut kept = split_body(&past, &SplitTool::Face { body: heel, face }).ok()?;
+            kept.retain(|piece| matches!(piece.classify_point(near_root.into()), Ok(PointClass::Inside)));
+            return (!kept.is_empty()).then_some(kept);
+        }
+        let mut pieces = vec![half_space(&past, &Plane::from_normal(one.into(), vscale(up, -1.0))?, true).ok()?.0?];
+        if bulge > 1e-6 {
+            // (convex: what its bow holds over that plane, from the heel's bead carried on out)
+            let end = (0..heel.face_count()).find_map(|f| {
+                let n = heel.face_plane_normal(f).ok().flatten()?.value;
+                let q = heel.point_inside_face(f).ok()?;
+                (dot(n, self.out) > 0.999 && dot(vsub(arr(q), self.p), self.out).abs() < 1e-3).then_some(q)
+            })?;
+            let on = offset_faces(heel, &[end], toe).ok()?;
+            pieces.push(boolean(&past, &on, BoolOp::Intersect).ok()??);
+        }
+        Some(pieces)
+    }
+}

@@ -36,6 +36,9 @@
 //! ends). Along several joints, a corner is wrapped only where the part's corner edge lies square
 //! to both beads (a box's corner, a tab's); a slanted one is left open. Spans are not built here.
 
+use crate::weld_build::in_halves;
+use crate::weld_fillet::FilletFace;
+use cad_geom::det::DetMath;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{
@@ -394,6 +397,21 @@ fn joint_normals(parts: [&Body; 2], joint: &FoundJoint) -> Result<[[f64; 3]; 2]>
     Ok([plane(parts[on.part], on.face)?, plane(parts[rising.part], rising.face)?])
 }
 
+/// Where the planes of `joint`'s faces (outward normals `n` and `m`) meet at each of its ends: from the edge
+/// down the rising face's plane (square to the edge) to the other face's plane, the gap along that face's
+/// normal. With how steeply the rising face rises from the other.
+fn root_line(joint: &FoundJoint, [n, m]: [[f64; 3]; 2], zone: f64) -> Result<([[f64; 3]; 2], f64)> {
+    let o = [0.0; 3];
+    let e = affine::directed_unit(affine::parallelogram_point(joint.path[1], joint.path[0], o, -1.0, 0.0))
+        .ok_or(FilletRefusal::Invalid("a joint of no length"))?;
+    let up = up_face(e, m, n, joint.air)?;
+    let rise = affine::distance_along(o, n, up);
+    if rise <= zone {
+        return Err(FilletRefusal::Invalid("the rising face runs along the other face"));
+    }
+    Ok(([0, 1].map(|i| affine::parallelogram_point(joint.path[i], up, o, -joint.gap[i] / rise, 0.0)), rise))
+}
+
 /// The root gap's and the overlap's bands `settings`' standard gives `joint` at `level` for
 /// `legs`, read at the thinner of its parts there (the zone tolerance where it gives none).
 fn bands(parts: [&Body; 2], joint: &FoundJoint, legs: f64, settings: &WeldSettings, level: Level, zone: f64) -> Result<[Band; 2]> {
@@ -427,6 +445,7 @@ fn bead(
     joint: &FoundJoint,
     legs: [f64; 2],
     options: &FillOptions,
+    halves: Option<(usize, [FilletFace; 2])>,
     settings: &WeldSettings,
     level: Level,
     group: Option<Group>,
@@ -475,16 +494,7 @@ fn bead(
         notices.push(FilletNotice::Overlap { by: -smallest });
     }
 
-    // where the faces' planes meet, C, at each end: from the edge down the rising face's plane
-    // (square to the edge) to the other face's plane, the gap along that face's normal
-    let e = affine::directed_unit(affine::parallelogram_point(joint.path[1], joint.path[0], o, -1.0, 0.0))
-        .ok_or(FilletRefusal::Invalid("a joint of no length"))?;
-    let up = up_face(e, m, n, joint.air)?;
-    let rise = affine::distance_along(o, n, up);
-    if rise <= zone {
-        return Err(FilletRefusal::Invalid("the rising face runs along the other face"));
-    }
-    let c = [0, 1].map(|i| affine::parallelogram_point(joint.path[i], up, o, -joint.gap[i] / rise, 0.0));
+    let (c, rise) = root_line(joint, [n, m], zone)?;
     let d = affine::directed_unit(affine::parallelogram_point(c[1], c[0], o, -1.0, 0.0)).ok_or(FilletRefusal::Invalid("a joint of no length"))?;
     let length = affine::distance_along(c[0], d, c[1]);
     // the section's frame: its normal along the joint, y the face's normal
@@ -546,13 +556,32 @@ fn bead(
         Ok(fill) => fill,
         Err(refusal) => return Err(FilletRefusal::Fill { why: refusal.why, fit: refusal.fit }),
     };
-    let mut body = extrude_planar_regions(&frame, std::slice::from_ref(&fill.region), 0.0, length)?;
+    let angle = cad_geom::vector::clamped_acos(away * in_frame(up).x);
+    let mut region = fill.region;
+    if let Some((first, faces)) = halves {
+        // (judged at the legs laid, grown by the gap)
+        let mut sides = [(on_base, z1), (on_web, z2)];
+        if on.part != first {
+            sides.reverse();
+        }
+        let [(p, a), (q, b)] = sides;
+        let (laid, _, told) = in_halves(&region, [p, q], [a, b], angle, faces);
+        notices.extend(told.into_iter().map(FilletNotice::HalfLowered));
+        region = laid.ok_or(FilletRefusal::Invalid("a face on each half that runs past the bead's toes: make them lower"))?;
+    }
+    let mut body = if ends == [End::Square; 2] {
+        extrude_planar_regions(&frame, std::slice::from_ref(&region), 0.0, length)?
+    } else {
+        // the same section along the same line, its ends shaped as a floating fillet's
+        let out = cad_geom::section_points::out_by_reciprocal(on_base, on_web);
+        prism_ended(&frame, &region, out, [0.0, length], ends).map_err(shape_refused)?
+    };
     for (part, end) in base_ends.iter().map(|e| (0, e)).chain(web_ends.iter().map(|e| (1, e))) {
         body = half_space(&body, end, true)?.0.ok_or(FilletRefusal::LegPastFace { part, legs: size[part], fits: None })?;
     }
     // shortcut: a corner wrap turns the untrimmed section; trim the wrap too if a trimmed bead
     // ever meets another at an outside corner
-    Ok(Bead { body, legs: size, notices, faces: joint.faces, normals: [n, m], ends: c, axes: [frame.x, frame.y], section: fill.region })
+    Ok(Bead { body, legs: z1.max(z2), notices, faces: joint.faces, normals: [n, m], ends: c, axes: [frame.x, frame.y], section: region })
 }
 
 /// The bead of `joint` (`length` long) on the stretches either side of `cut` (mm along it from
@@ -567,6 +596,7 @@ fn stretches(
     [cut_from, cut_to]: [f64; 2],
     legs: [f64; 2],
     options: &FillOptions,
+    halves: Option<(usize, [FilletFace; 2])>,
     settings: &WeldSettings,
     level: Level,
     ends: [End; 2],
@@ -586,7 +616,7 @@ fn stretches(
         }
         let ((p, gp), (q, gq)) = (at(from), at(to));
         let piece = FoundJoint { path: [p, q], gap: [gp, gq], ..joint.clone() };
-        beads.push(bead(parts, &piece, legs, options, settings, level, None, false)?);
+        beads.push(bead(parts, &piece, legs, options, halves, settings, level, None, false, ends)?);
     }
     let kept: f64 = [cut_from, length - cut_to].into_iter().filter(|s| *s > longest).sum();
     let Some(first) = beads.first() else {
