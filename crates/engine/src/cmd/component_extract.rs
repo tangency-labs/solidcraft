@@ -34,6 +34,8 @@ use crate::params::{bad, str_};
 use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, MAX_REPLACE, RenamedParameter, ReplaceWithLinkResult};
 use crate::{EngineError, Result, Session};
 
+#[path = "component_extract_annotations.rs"]
+mod annotations;
 #[path = "component_extract_references.rs"]
 mod references;
 
@@ -1161,6 +1163,8 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     }
     let parents: BTreeSet<solidcraft_doc::ids::ObjectId> = part.timeline_groups.iter().filter_map(|g| g.parent).collect();
     part.timeline_groups.retain(|g| !g.features.is_empty() || !g.joints.is_empty() || parents.contains(&g.id));
+    let own = annotations::Along { s, sc, stem };
+    notices.extend(own.take_annotations(&mut part));
     prune_params(&mut part);
     if !source.configs.is_empty() {
         notices.push(format!("the configurations stay in this design; {stem} has none"));
@@ -1185,6 +1189,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     if !failing.is_empty() {
         return Err(bad(cmd, format!("{name} does not build on its own: {}", failing.join("; "))));
     }
+    notices.extend(own.settle(&mut part));
     let (state, built) = (s.model.state(), part.model.state());
     let mut at = source.features.iter().rposition(|f| sc.inside.contains(&f.id)).unwrap_or(source.features.len());
     let mut used_up = 0;
@@ -1649,6 +1654,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
         }
     }
     let before = Before::take(s)?;
+    annotations::leave(s.doc_mut(), sc, &part.doc);
     // The bodies the link has in the same frame, for what the design keeps on their faces: the component's own,
     // not its subcomponents'. (One whose offset moves it is refused below: the design would look different.)
     let in_frame = |b: &&ModelBody| sc.bodies.contains(&b.name) && s.doc.model_body_component(b) == comp;

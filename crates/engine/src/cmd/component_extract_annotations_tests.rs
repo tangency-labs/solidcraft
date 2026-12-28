@@ -1,0 +1,184 @@
+//! The annotations, notes and named selections of a component in the file Extract to File writes (#42842).
+
+use cad_values::Vec3;
+use serde_json::{Value, json};
+use solidcraft_geom::Vec3Geom as _;
+
+use crate::Session;
+
+#[track_caller]
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+}
+
+fn id(v: &Value, key: &str) -> u64 {
+    v[key].as_u64().unwrap()
+}
+
+/// A point of the unit below, in its own frame, where the design has it: turned a quarter turn about Z and moved to
+/// x = 100, its second placement `y` further along Y.
+fn placed([x, y, z]: [f64; 3], along: f64) -> Value {
+    json!([100.0 - y, x + along, z])
+}
+
+fn plane(s: &mut Session, component: u64, name: &str, on: Value) -> u64 {
+    id(&run(s, "annotation.plane.add", json!({"component": component, "name": name, "on": on})), "plane")
+}
+
+fn datum(s: &mut Session, plane: u64, letters: &str, face: Value) {
+    run(s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": face}, "at": [30, 20], "letters": letters}));
+}
+
+const TOP: [f64; 3] = [25.0, 15.0, 8.0];
+const PIN_TOP: [f64; 3] = [5.5, 5.5, 18.0];
+
+/// A block `Base` in the assembly, and a component `Unit` with a subcomponent `Pin` on it, turned, moved and placed
+/// twice. All three have annotations, notes and named selections. Returns the unit and the pin.
+fn assembly() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    let block = |s: &mut Session, name: &str, size: [i32; 3], corner: [i32; 3]| {
+        let [length, width, height] = size;
+        let p = json!({"length": length, "width": width, "height": height, "corner": corner, "operation": "new", "body_name": name});
+        run(s, "solid.box", p);
+    };
+    block(&mut s, "Base", [10, 10, 10], [0, -50, 0]);
+    let unit = run(&mut s, "component.create", json!({"name": "Unit", "grounded": false}));
+    let (unit, first) = (id(&unit, "component"), id(&unit, "occurrence"));
+    block(&mut s, "UnitBody", [30, 20, 8], [0, 0, 0]);
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "parent": unit}));
+    let (pin, on_unit) = (id(&pin, "component"), id(&pin, "occurrence"));
+    block(&mut s, "PinBody", [4, 4, 10], [0, 0, 0]);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": on_unit, "translate": [5, 5, 8]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": first, "axis": [0, 0, 1], "angle": "90 deg"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": first, "translate": [100, 0, 0]}));
+    let second = id(&run(&mut s, "occurrence.copy", json!({"component": unit, "translate": [0, 200, 0]})), "occurrence");
+
+    let side = plane(&mut s, unit, "Side", json!({"view": "front"}));
+    plane(&mut s, unit, "Top", json!({"face": placed(TOP, 0.0)}));
+    let pin_side = plane(&mut s, pin, "Pin side", json!({"view": "front"}));
+    let front = plane(&mut s, 0, "Assembly", json!({"view": "front"}));
+    datum(&mut s, side, "A", placed(TOP, 0.0));
+    datum(&mut s, side, "B", json!({"point": placed(TOP, 200.0), "path": [second]}));
+    datum(&mut s, side, "C", json!([5, -45, 10]));
+    datum(&mut s, pin_side, "A", placed(PIN_TOP, 0.0));
+    datum(&mut s, front, "A", json!([5, -45, 10]));
+    run(&mut s, "sketch.project", json!({"sketch": side, "refs": [{"edge": [15, 0, 8]}]}));
+    run(&mut s, "sketch.dimension", json!({"sketch": side, "entities": ["l1"]}));
+    let size = s.doc.annotations.plane(side).unwrap().sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    for controls in [json!({"face": placed(PIN_TOP, 0.0)}), json!({"dimension": size})] {
+        let characteristic = if controls.get("face").is_some() { "flatness" } else { "straightness" };
+        run(
+            &mut s,
+            "annotation.frame.add",
+            json!({"plane": side, "controls": controls, "at": [30, 40], "characteristic": characteristic, "tolerance_mm": 0.05}),
+        );
+    }
+    run(&mut s, "note.add", json!({"plane": side, "anchor": placed(TOP, 0.0), "text": "unit"}));
+    run(&mut s, "note.add", json!({"component": pin, "anchor": placed(PIN_TOP, 0.0), "text": "pin"}));
+    run(&mut s, "note.add", json!({"component": 0, "anchor": [5, -45, 10], "text": "base"}));
+    run(&mut s, "annotation.standard", json!({"component": unit, "standard": "asme"}));
+    let copy = {
+        let world = s.world_state().unwrap();
+        world.bodies.iter().find(|b| b.definition_name() == "UnitBody" && b.name != "UnitBody").unwrap().name.clone()
+    };
+    let items = json!([
+        {"type": "face", "body": "UnitBody", "point": placed(TOP, 0.0)},
+        {"type": "face", "body": copy, "point": placed(TOP, 200.0)},
+        {"type": "face", "body": "PinBody", "point": placed(PIN_TOP, 0.0)},
+        {"type": "occurrence", "path": [first, on_unit]},
+        {"type": "body", "name": "Base"},
+    ]);
+    run(&mut s, "named_selection.save", json!({"name": "Unit", "items": items}));
+    run(&mut s, "named_selection.save", json!({"name": "Base only", "items": [{"type": "body", "name": "Base"}]}));
+    (s, unit, pin)
+}
+
+/// Kind or name, component and status of each annotation and plane.
+fn read(s: &mut Session) -> Vec<(String, u64, String)> {
+    let row = |v: &Value, name: &str| (v[name].as_str().unwrap().to_string(), id(v, "component"), v["status"].as_str().unwrap().to_string());
+    let planes = run(s, "annotation.plane.list", json!({}));
+    let list = run(s, "annotation.list", json!({}));
+    let planes = planes["planes"].as_array().unwrap().iter().map(|v| row(v, "name"));
+    planes.chain(list["items"].as_array().unwrap().iter().map(|v| row(v, "kind"))).collect()
+}
+
+fn ok(rows: &[(&str, u64)]) -> Vec<(String, u64, String)> {
+    rows.iter().map(|(name, component)| (name.to_string(), *component, "ok".to_string())).collect()
+}
+
+#[track_caller]
+fn at(v: &Value, want: [f64; 3]) {
+    let got = Vec3::from(serde_json::from_value::<[f64; 3]>(v.clone()).unwrap());
+    assert!(got.dist(Vec3::from(want)) < 1e-9, "{v} is not {want:?}");
+}
+
+/// In the new file the unit's annotations are the root's and the pin's its own, all found, with their points where
+/// the unit is there. What is on the assembly's block stays in the assembly, and is said. Nothing of the assembly's
+/// own comes along.
+#[test]
+fn an_extracted_file_has_the_components_own_annotations_notes_and_selections() {
+    let dir = crate::tests::Folder::new("extract-annotations");
+    let (mut s, unit, pin) = assembly();
+    let file = dir.path("unit.sc");
+    let out = run(&mut s, "component.extract", json!({"component": unit, "path": file}));
+    let notices: Vec<&str> = out["notices"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(notices, ["datum C on Side stays in this design: what it is on is not in unit"]);
+
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": file}));
+    let mut rows = read(&mut part);
+    rows.sort();
+    let mut want =
+        ok(&[("Side", 0), ("Top", 0), ("Pin side", pin), ("dimension", 0), ("datum", 0), ("datum", 0), ("frame", 0), ("frame", 0), ("datum", pin)]);
+    want.sort();
+    assert_eq!(rows, want);
+    assert_eq!(run(&mut part, "annotation.check", json!({}))["findings"], json!([]));
+    let list = run(&mut part, "annotation.list", json!({}));
+    for item in list["items"].as_array().unwrap().iter().filter(|item| !item["record"]["controls"]["face"].is_null()) {
+        let on_pin = item["references"][0]["body"] == "PinBody";
+        at(&item["record"]["controls"]["face"]["at"], if on_pin { PIN_TOP } else { TOP });
+    }
+    // The plane on the face is the face's, 8 mm up.
+    let top = part.doc.annotations.planes.iter().find(|p| p.name == "Top").unwrap();
+    let solidcraft_doc::annotations::PlaneSource::Face { plane, .. } = &top.on else { panic!("{top:?}") };
+    assert!((plane.origin.z - 8.0).abs() < 1e-9 && plane.x.z.abs() < 1e-9 && plane.y.z.abs() < 1e-9, "{plane:?}");
+    assert_eq!(part.doc.annotations.standards.keys().copied().collect::<Vec<_>>(), [0]);
+
+    let notes = run(&mut part, "note.list", json!({}));
+    let notes = notes["notes"].as_array().unwrap();
+    assert_eq!(notes.iter().map(|n| (n["text"].as_str().unwrap(), id(n, "component"))).collect::<Vec<_>>(), [("unit", 0), ("pin", pin)]);
+    at(&notes[0]["anchor"], TOP);
+    at(&notes[1]["anchor"], PIN_TOP);
+
+    // One item for the face picked on both placements, the pin's face and its placement.
+    assert_eq!(part.doc.named_selections.iter().map(|x| (x.name.as_str(), x.items.len())).collect::<Vec<_>>(), [("Unit", 3)]);
+    let applied = run(&mut part, "named_selection.apply", json!({"selection": "Unit"}));
+    assert_eq!((id(&applied, "selected"), id(&applied, "skipped")), (3, 0));
+    at(&part.doc.named_selections[0].items[0]["point"], TOP);
+}
+
+/// In the assembly the unit keeps what it had, once: a link brings in no annotations. The pin is not a component
+/// there any more, and what it had is in the file; Undo brings it back.
+#[test]
+fn an_extracted_component_keeps_its_annotations_in_the_assembly_once() {
+    let dir = crate::tests::Folder::new("extract-annotations-assembly");
+    let (mut s, unit, pin) = assembly();
+    let before = (s.doc.annotations.clone(), s.doc.notes.clone(), s.doc.named_selections.clone());
+    run(&mut s, "component.extract", json!({"component": unit, "path": dir.path("unit.sc")}));
+    let names = |s: &Session| s.doc.annotations.planes.iter().map(|p| (p.name.clone(), p.component)).collect::<Vec<_>>();
+    let kept = [("Side".to_string(), unit), ("Top".to_string(), unit), ("Assembly".to_string(), 0)];
+    assert_eq!(names(&s), kept);
+    assert_eq!(s.doc.notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["unit", "base"]);
+    let design = dir.path("assembly.sc");
+    run(&mut s, "file.save", json!({"path": design}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": design}));
+    assert_eq!(names(&reopened), kept);
+    run(&mut reopened, "component.break_link", json!({"component": unit}));
+    assert!(names(&reopened).iter().filter(|(_, component)| *component == unit).eq(&kept[..2]), "{:?}", names(&reopened));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((s.doc.annotations.clone(), s.doc.notes.clone(), s.doc.named_selections.clone()), before);
+    assert!(s.doc.annotations.planes.iter().any(|p| p.component == pin));
+}
