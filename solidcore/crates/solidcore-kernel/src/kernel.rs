@@ -1194,6 +1194,13 @@ pub struct Caches {
     /// each refit of a loose edge's trim at the edge's own tolerance raised it again. Elsewhere
     /// a trim is fitted once, as before. A [`Cell`] as [`Self::refit_raising_trims`].
     pub(crate) refit_loose_trims: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#37063): whether a shell or an offset is being made
+    /// ([`Kernel::with_inset_rules`]). There a crossing curve whose end is moved onto a point where
+    /// the surfaces cross is moved near that end only
+    /// (`intersect::surface_intersector::singular_splits`), and an edge keeps the zone the B-rep
+    /// check accepts where that covers a new trim (`topology::edgeuse::p3::trim_raise_distance`).
+    /// Elsewhere both are as before.
+    pub(crate) inset_rules: Cell<bool>,
     /// Not upstream (tangency-labs/solidcraft#38397): whether two UV trims that miss each other at
     /// a vertex always meet at the vertex's UV point, their edges' tolerances raised for it, as
     /// every release up to 0.70.0 did, and not at the end of one of them where that raises
@@ -1291,6 +1298,7 @@ impl Default for Caches {
             origin_shift_scale: Cell::new(0.0),
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
+            inset_rules: Cell::new(false),
             trims_meet_at_vertex: false,
             exact_plane_lift: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
@@ -1320,6 +1328,7 @@ impl Caches {
             origin_shift_scale: Cell::new(self.origin_shift_scale.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
+            inset_rules: Cell::new(self.inset_rules.get()),
             trims_meet_at_vertex: self.trims_meet_at_vertex,
             exact_plane_lift: Cell::new(self.exact_plane_lift.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
@@ -4289,6 +4298,8 @@ impl Kernel {
                 sample_long_trim_raise: k.caches.sample_long_trim_raise,
                 // (a boolean's workers build trims as the boolean does)
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
+                // (and a shell's or an offset's go by its rules)
+                inset_rules: Cell::new(k.caches.inset_rules.get()),
                 // (and trims meet at a vertex as the caller's do)
                 trims_meet_at_vertex: k.caches.trims_meet_at_vertex,
                 exact_plane_lift: Cell::new(k.caches.exact_plane_lift.get()),
@@ -4557,6 +4568,15 @@ impl Kernel {
         let held = self.caches.refit_loose_trims.replace(true);
         let out = f(self);
         self.caches.refit_loose_trims.set(held);
+        out
+    }
+
+    /// Runs `f` as a shell or an offset runs ([`Caches::inset_rules`]), then restores the previous
+    /// mode, whether `f` returns a value or an error (tangency-labs/solidcraft#37063).
+    pub fn with_inset_rules<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.inset_rules.replace(true);
+        let out = f(self);
+        self.caches.inset_rules.set(held);
         out
     }
 
