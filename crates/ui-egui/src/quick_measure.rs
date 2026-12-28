@@ -327,6 +327,18 @@ pub(crate) fn centre_distance_label(r: &Value) -> &'static str {
     }
 }
 
+/// Says that a pair's closest distance is approximate, and why, as the measurement gives it
+/// (`closest_exact`, `closest_note`); none for an exact one.
+pub(crate) fn approximate_note(r: &Value) -> Option<String> {
+    if r["closest_exact"].as_bool() != Some(false) {
+        return None;
+    }
+    let note = r["closest_note"].as_str().unwrap_or_default();
+    // The note starts with "approximate" itself.
+    let reason = note.strip_prefix("approximate").unwrap_or(note).trim_start_matches([',', ':', ' ']);
+    Some(if reason.is_empty() { tr!("measure.closest_approximate").to_string() } else { tr!("measure.closest_approximate_why", reason = reason) })
+}
+
 /// The readout's rows for a measurement.
 fn lines(app: &SolveApp, r: &Value) -> Vec<(String, String)> {
     let split = |line: String| match line.split_once("  ") {
@@ -356,7 +368,8 @@ fn lines(app: &SolveApp, r: &Value) -> Vec<(String, String)> {
         rows.push((centre_distance_label(r).to_string(), crate::prefs::show_mm(app, d, 1)));
     }
     if let Some(d) = r["distance_mm"].as_f64() {
-        rows.push((solidcraft_ui_text::tr_label("Distance").to_string(), crate::prefs::show_mm(app, d, 1)));
+        let about = if approximate_note(r).is_some() { "≈ " } else { "" };
+        rows.push((solidcraft_ui_text::tr_label("Distance").to_string(), format!("{about}{}", crate::prefs::show_mm(app, d, 1))));
     }
     if let Some(a) = r["angle_deg"].as_f64() {
         rows.push((solidcraft_ui_text::tr_label("Angle").to_string(), format!("{a:.2}°")));
@@ -412,6 +425,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &
     }
     let pair = app.quick_measure.result.as_ref().and_then(ends).is_some();
     let tip = if pair { tr!("measure.quick_copy_xyz") } else { tr!("measure.quick_copy") };
+    let note = app.quick_measure.result.as_ref().and_then(approximate_note);
+    let tip = note.map_or_else(|| tip.to_string(), |note| format!("{note}\n{tip}"));
     let response = ui.interact(r, egui::Id::unique("sc_quick_measure"), egui::Sense::click()).backing_on_hover_text(tip);
     crate::scenario::publish_rect("measure:quick", r);
     painter.rect_filled(r, t.radius_sm, if response.hovered() { t.hover } else { t.overlay });
