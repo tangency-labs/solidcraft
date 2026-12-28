@@ -1,0 +1,1 @@
+split: a plane flush with a body's flat face no longer cuts a sliver off a face tangent to it at a corner, so a slab with a tower on it splits flush with the tower's foot where it was refused
