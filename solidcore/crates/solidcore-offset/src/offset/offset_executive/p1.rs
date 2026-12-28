@@ -8687,7 +8687,7 @@ mod tests {
         let (lo, hi) = (5.0e-9, -5.0e-9);
         let corner = rows(1.0).iter().take(3).map(|r| r[..3].to_vec()).collect();
         let base = Nurb::new(corner, 2, 2, knots(lo, 1.0), knots(-1.0, hi)).unwrap();
-        let cut = super::on_patches_of(&net, &base).unwrap();
+        let cut = on_patches_of(&net, &base).unwrap();
         assert_eq!(cut.u_knots(), base.u_knots());
         assert_eq!(cut.v_knots(), base.v_knots());
 
