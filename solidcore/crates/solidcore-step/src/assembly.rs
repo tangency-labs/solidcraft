@@ -1292,7 +1292,7 @@ impl<'t> Assembly<'t> {
     /// and the record says how far its geometry agrees. The kernel holds that gap to half the
     /// tolerance (the zone, [`PROVED_GAP_FACTOR`]), so an edge whose zone holds its gap keeps its
     /// tolerance (a proved gap within [`GAP_PROOF_FLOOR`] or [`PROVED_GAP_ROOM`] of the zone may raise
-    /// it by that much).
+    /// it by about twice that).
     /// Where the kernel proves the gap over the whole edge
     /// ([`GapFace::same_parameter_gap`], #17740) the tolerance covers the bound
     /// [`PROVED_GAP_FACTOR`] times, with no margin but [`PROVED_GAP_ROOM`]: the bound holds between
