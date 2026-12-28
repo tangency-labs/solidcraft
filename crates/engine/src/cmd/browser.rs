@@ -87,7 +87,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane")
         .contract(&REDEFINE_SKETCH_CONTRACT)
         .output(output_schema_for::<RedefineSketchResult>)
-        .params("sketch: id or name; plane: as sketch.create; flip?: bool | \"x\" | \"y\" as sketch.create (not on a face; default: when the new plane faces the other way, it is turned so the sketch keeps facing the way it did and stays upright, and the reply's `flip` says about which axis; false keeps the new plane's own side); frame?: as sketch.create; author_path?: exact owner occurrence ids; explicitly rebinds or freezes the plane while preserving geometry and dimension names; a construction plane later in the timeline that the sketch can't use where it is moves the sketch to just after that plane in the same step (note says so), refused with why when the plane uses the sketch or the move breaks a feature"),
+        .params("sketch: id or name; plane?: as sketch.create (left out with an offset: the sketch stays on its plane, a face included, at that offset instead of the one it has); offset?: expr along the plane's normal (default 0 with a plane); flip?: bool | \"x\" | \"y\" as sketch.create (not on a face; default: when the new plane faces the other way, it is turned so the sketch keeps facing the way it did and stays upright, and the reply's `flip` says about which axis; false keeps the new plane's own side); frame?: as sketch.create; author_path?: exact owner occurrence ids; explicitly rebinds or freezes the plane while preserving geometry and dimension names; a construction plane later in the timeline that the sketch can't use where it is moves the sketch to just after that plane in the same step (note says so), refused with why when the plane uses the sketch or the move breaks a feature"),
     CommandSpec::new("browser.group", "New Group", crate::checked!("browser.group", group))
         .icon("folder")
         .contract(&GROUP_CONTRACT)
@@ -4460,12 +4460,20 @@ fn redefine_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         Some(f) => f.id,
         None => return Err(bad(cmd, format!("no sketch `{key}`"))),
     };
-    if p.get("plane").is_none() {
-        return Err(bad(cmd, "`plane` is required"));
+    let offset_given = !matches!(p.get("offset").map(|v| v.as_str().map_or_else(|| v.is_null(), |t| t.trim().is_empty())), None | Some(true));
+    let keeps_plane = p.get("plane").is_none();
+    if keeps_plane && !offset_given {
+        return Err(bad(cmd, "`plane` is required, or `offset` alone to move the sketch along the plane it is on"));
     }
     let feature = s.doc.feature(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?;
     let component = feature.component;
-    let author_path = super::sketch::author_path_for_rebind(s, feature, p, cmd)?;
+    // The plane a sketch keeps is saved in its component, so which placement it is seen in
+    // doesn't matter.
+    let author_path = if keeps_plane && p.get("author_path").is_none() {
+        s.placed_document().first_path(component)
+    } else {
+        super::sketch::author_path_for_rebind(s, feature, p, cmd)?
+    };
     let frame = super::sketch::plane_frame(p, cmd)?;
     let placement = solidcraft_doc::EmbossFace::component_frame(&s.placed_document(), component, &author_path)?;
     let target = RedefineTarget { author_path, frame, placement };
@@ -4566,12 +4574,27 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
             _ => None,
         })
         .cloned();
-    let mut plane = super::sketch::plane_ref_numbers_with(&trial, p, cmd, super::sketch::face::IndexMode::MayBeStale)?;
+    let keeps_plane = p.get("plane").is_none();
+    let mut plane = if keeps_plane {
+        // The saved plane itself, with its face or placement as it was captured (#30297).
+        let base = match trial.doc.feature(id).map(|feature| &feature.kind) {
+            Some(FeatureKind::Sketch { plane, .. }) => without_offset(plane).clone(),
+            _ => return Err(bad(cmd, "sketch disappeared")),
+        };
+        if p.get("flip").is_some_and(|flip| !flip.is_null()) && super::sketch::face::anchor(&base).is_some() {
+            return Err(bad(cmd, "`flip` is for origin, construction and explicit planes; a face already faces outward"));
+        }
+        super::sketch::at_offset(base, p, cmd)?
+    } else {
+        super::sketch::plane_ref_numbers_with(&trial, p, cmd, super::sketch::face::IndexMode::MayBeStale)?
+    };
     if super::sketch::face::is_face(p) {
         super::sketch::face::capture_positions(&mut trial, &plane)?;
     }
-    // Compare the destination in the author frame that the saved sketch will use.
-    solidcraft_doc::capture_sketch_plane_placement(&trial.design_document(), &mut plane, component, &trial.active_component_frame())?;
+    if !keeps_plane {
+        // Compare the destination in the author frame that the saved sketch will use.
+        solidcraft_doc::capture_sketch_plane_placement(&trial.design_document(), &mut plane, component, &trial.active_component_frame())?;
+    }
     let flipped = match p.get("flip") {
         None | Some(Value::Null) if !super::sketch::face::is_face(p) => keep_facing(&trial, id, evaluated_plane, &plane),
         _ => super::sketch::flip_param(&trial, p, &plane, cmd)?,
@@ -4620,7 +4643,10 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
     }
     if let Some(FeatureKind::Sketch { plane: slot, sketch }) = trial.doc_mut().feature_mut(id).map(|feature| &mut feature.kind) {
         *slot = plane;
-        sketch.plane_translation = None;
+        // Where a pasted sketch stands beside its plane goes with that plane.
+        if !keeps_plane {
+            sketch.plane_translation = None;
+        }
         // Somebody has picked this plane: a sketch started by 3D Sketch now draws on it.
         sketch.view.no_plane_chosen = false;
     }
@@ -4651,6 +4677,19 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
     let frame = target.frame.and_then(PlaneFrame::from_name);
     let flip = flipped.map(|about_y| if about_y { FlipAxis::Y } else { FlipAxis::X });
     Ok(RedefineSketchResult { sketch: id, attachment, flip, frame, note, created: None, param_warnings: Vec::new() })
+}
+
+/// The plane that a sketch's own offset is measured from: `plane` without its half turn and
+/// its offset, which are kept in that order (`Flipped { Offset { base } }`).
+fn without_offset(plane: &PlaneRef) -> &PlaneRef {
+    let plane = match plane {
+        PlaneRef::Flipped { base, .. } => base.as_ref(),
+        plane => plane,
+    };
+    match plane {
+        PlaneRef::Offset { base, .. } => base.as_ref(),
+        plane => plane,
+    }
 }
 
 /// Moved onto a plane whose normal points against the one it is on now, a sketch would come
@@ -7243,6 +7282,79 @@ mod tests {
         run(&mut s, "sketch.redefine", json!({"sketch": sk, "plane": "XY"}));
         assert!(s.doc.feature(sk).unwrap().param_names.is_empty());
         reopens(&s);
+    }
+
+    /// #30297: an offset alone moves a sketch along the plane it is on: an origin plane, one it
+    /// is turned on, and a face, which it stays attached to.
+    #[test]
+    fn a_sketch_redefined_with_an_offset_alone_stays_on_its_plane() {
+        use solidcraft_geom::Vec3Geom;
+        let mut s = Session::default();
+        let plane = |s: &Session, id: u64| match &s.doc.feature(id).unwrap().kind {
+            solidcraft_doc::FeatureKind::Sketch { plane, .. } => serde_json::to_value(plane).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let height = |s: &Session, id: u64| s.model.state().sketch(id).unwrap().plane;
+        // On XY at 5 mm, then at 12 mm, with the offset still one input that has a name.
+        let xy = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "5 mm"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.redefine", json!({"sketch": xy, "offset": "12 mm"}));
+        assert!((height(&s, xy).origin.z - 12.0).abs() < 1e-9, "{:?}", height(&s, xy));
+        assert_eq!(s.doc.feature(xy).unwrap().param_names.len(), 1);
+        // Straight on a plane it is turned on: it keeps the side it faces.
+        let turned = run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = height(&s, turned);
+        run(&mut s, "sketch.redefine", json!({"sketch": turned, "offset": 30}));
+        let after = height(&s, turned);
+        assert_eq!((after.x, after.y), (before.x, before.y), "it is not turned over");
+        assert!((after.origin.dist(before.origin) - 30.0).abs() < 1e-9, "{after:?}");
+        let there = plane(&s, turned);
+        run(&mut s, "sketch.redefine", json!({"sketch": turned, "offset": 30}));
+        assert_eq!(plane(&s, turned), there, "the same offset again changes nothing");
+        // On a face: still attached to it, so it follows the face.
+        let made = run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [100, 0, 0], "body_name": "Block"}));
+        let on_face = run(&mut s, "sketch.create", json!({"plane": {"face": [102, 3, 10]}, "offset": 10}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let out = run(&mut s, "sketch.redefine", json!({"sketch": on_face, "offset": -4}));
+        assert_eq!(out["attachment"], "exact_face");
+        assert!((height(&s, on_face).origin.z - 6.0).abs() < 1e-9, "{:?}", height(&s, on_face));
+        let block = made["feature"].as_u64().unwrap();
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({"feature": block, "command": "solid.box", "params": {"length": 20, "width": 20, "height": 25, "corner": [100, 0, 0], "body_name": "Block"}}),
+        );
+        assert!((height(&s, on_face).origin.z - 21.0).abs() < 1e-9, "it follows the face: {:?}", height(&s, on_face));
+        // Neither a plane nor an offset, and a turn on a face, are refused.
+        for (params, why) in [
+            (json!({"sketch": xy}), "`plane` is required"),
+            (json!({"sketch": xy, "offset": " "}), "`plane` is required"),
+            (json!({"sketch": on_face, "offset": 1, "flip": "x"}), "a face already faces outward"),
+            (json!({"sketch": xy, "offset": "nope"}), "unknown parameter `nope`"),
+        ] {
+            let error = s.execute("sketch.redefine", &params).unwrap_err().to_string();
+            assert!(error.contains(why), "{params}: {error}");
+        }
+    }
+
+    /// #30297: a sketch in a part that is placed twice takes a new offset from the design too:
+    /// its plane is saved in the part, so no placement has to be named.
+    #[test]
+    fn a_sketch_in_a_part_placed_twice_takes_an_offset_alone() {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        let id = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "occurrence.copy", json!({"occurrence": part["occurrence"], "translate": [0, 40, 0]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "sketch.redefine", json!({"sketch": id, "offset": 7}));
+        let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &s.doc.feature(id).unwrap().kind else { panic!("a sketch") };
+        assert!(matches!(plane, solidcraft_doc::PlaneRef::Offset { distance, .. } if distance.as_str() == "7"), "{plane:?}");
     }
 
     /// #11467: a sketch drawn from the front on XZ faces the viewer (XZ turned about its x

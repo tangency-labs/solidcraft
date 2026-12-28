@@ -964,6 +964,37 @@ fn plane_redefinition_offset_hints_zero_in_the_designs_unit_and_stays_empty() {
     assert_eq!(hint(&h), "0 in");
 }
 
+/// #30297: with no new plane chosen, a typed offset moves the sketch along the plane it is on.
+/// The view keeps that plane lit, the preview shows the sketch there, and OK applies it.
+#[test]
+fn plane_redefinition_takes_an_offset_alone_and_keeps_the_plane() {
+    use crate::sketch_attachment_ui::{commands, highlighted};
+    let mut h = Harness::new();
+    h.app.session.auto_project = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[-10,-10,0],"body_name":"Block"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":{"face":[2,3,10]},"offset":"10"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[5,5]})).unwrap();
+    h.app.finish_sketch();
+    crate::browser::redefine_sketch(&mut h.app, sketch);
+    h.frames(3);
+    assert!(commands(&h.app).is_none(), "nothing is changed yet");
+    h.app.tree.redefine_draft.as_mut().unwrap().offset = "-50".into();
+    h.app.tree.redefine_draft.as_mut().unwrap().flip = crate::sketch_attachment_ui::Flip::Vertical;
+    h.settle();
+    assert_eq!(commands(&h.app).unwrap(), vec![("sketch.redefine".into(), json!({"sketch":sketch,"offset":"-50","author_path":[]}))]);
+    assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+    assert_eq!(highlighted(&h.app).len(), 1, "the face it stays on is still lit");
+    h.step(&json!({"until":{"count":{"name":"sketch_preview_curves","value":4}}})).unwrap();
+    let shown: Vec<f64> = h.app.preview.sketches.iter().map(|s| s.sketch.plane.origin.z).collect();
+    assert!(matches!(shown[..], [z] if (z + 40.0).abs() < 1e-9), "the view draws the sketch where it will land: {shown:?}");
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    assert!(h.app.tree.redefine.is_none(), "OK applies the offset");
+    let at = h.app.session.model.state().sketch(sketch).unwrap().plane;
+    assert!((at.origin.z + 40.0).abs() < 1e-9, "50 mm below the face at 10 mm: {at:?}");
+    let FeatureKind::Sketch { plane: on, .. } = &h.app.session.doc.feature(sketch).unwrap().kind else { panic!("a sketch") };
+    assert!(matches!(on, PlaneRef::Offset { base, .. } if matches!(**base, PlaneRef::Face { anchor: Some(_), .. })), "still on the face: {on:?}");
+}
+
 /// Plane at Angle on a face whose history can't name it is refused as Create Sketch is, and its
 /// panel offers the same way out: "Use fixed plane" under the refusal, then a plane turned from
 /// the face's plane as it is now, with no attachment that could claim the wrong face (#29494).
@@ -1165,4 +1196,28 @@ fn palette_plane_previews_without_changing_visibility_and_asks_before_finishing(
     h.step(&json!({"widget":"Use XZ plane"})).unwrap();
     crate::test_support::click(&mut h, "dialog:cancel");
     assert!(matches!(h.app.session.doc.feature(id).unwrap().kind, FeatureKind::Sketch { plane: PlaneRef::Offset { .. }, .. }));
+}
+
+/// The saved fixed plane is where the sketch is, its offset included, so the offset the panel
+/// showed before is not added to it a second time (#30297).
+#[test]
+fn the_saved_fixed_plane_does_not_take_the_shown_offset_again() {
+    use crate::sketch_attachment_ui::commands;
+    let mut h = Harness::new();
+    h.app.session.auto_project = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[-10,-10,0],"body_name":"Block"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":{"face":[2,3,10]},"offset":"10"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[5,5]})).unwrap();
+    h.app.finish_sketch();
+    let at = |h: &Harness| h.app.session.model.state().sketch(sketch).unwrap().plane.origin.z;
+    assert!((at(&h) - 20.0).abs() < 1e-9);
+    crate::browser::redefine_sketch(&mut h.app, sketch);
+    h.frames(4);
+    h.step(&json!({"widget":"Use saved fixed plane"})).unwrap();
+    h.settle();
+    let params = commands(&h.app).unwrap()[0].1.clone();
+    assert!(params.get("plane").is_some() && params.get("offset").is_none(), "{params}");
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    assert!(h.app.tree.redefine.is_none(), "{:?}", h.app.preview.error);
+    assert!((at(&h) - 20.0).abs() < 1e-9, "it stays where it was: {}", at(&h));
 }

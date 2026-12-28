@@ -1782,6 +1782,11 @@ fn plane_ref_with(s: &Session, p: &Value, cmd: &str, index: face::IndexMode) -> 
         }
         _ => return Err(bad(cmd, PLANE_REF_FORMS)),
     };
+    at_offset(base, p, cmd)
+}
+
+/// `base` at the `offset` that `p` gives, or `base` itself when it gives none.
+pub(super) fn at_offset(base: PlaneRef, p: &Value, cmd: &str) -> Result<PlaneRef> {
     // An offset given that is no number or expression is refused, never a plane with no offset.
     let offset = match p.get("offset") {
         None | Some(Value::Null) => None,

@@ -1,0 +1,32 @@
+{
+  "en": {
+    "sketch_panel.offset_from_current": "The offset from the current plane, until you choose another one."
+  },
+  "ar": {
+    "sketch_panel.offset_from_current": "الإزاحة من المستوى الحالي، ما لم تختر مستوى آخر."
+  },
+  "de": {
+    "sketch_panel.offset_from_current": "Der Abstand bezieht sich auf die aktuelle Ebene, bis eine andere Ebene gewählt wird."
+  },
+  "es": {
+    "sketch_panel.offset_from_current": "El desfase respecto al plano actual, mientras no se elija otro plano."
+  },
+  "fr": {
+    "sketch_panel.offset_from_current": "Le décalage par rapport au plan actuel, tant qu’aucun autre n’est choisi."
+  },
+  "he": {
+    "sketch_panel.offset_from_current": "ההיסט מהמישור הנוכחי, כל עוד לא נבחר מישור אחר."
+  },
+  "ja": {
+    "sketch_panel.offset_from_current": "別の平面を選ぶまでは、現在の平面からのオフセットです。"
+  },
+  "nl": {
+    "sketch_panel.offset_from_current": "De afstand tot het huidige vlak, tot je een ander vlak kiest."
+  },
+  "vi": {
+    "sketch_panel.offset_from_current": "Độ lệch tính từ mặt phẳng hiện tại, cho đến khi bạn chọn mặt phẳng khác."
+  },
+  "zh": {
+    "sketch_panel.offset_from_current": "在选择其他平面之前，这是相对于当前平面的偏移。"
+  }
+}

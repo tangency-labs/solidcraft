@@ -3008,9 +3008,12 @@ pub(crate) fn sketch_changes(
     old: Option<&solidcraft_engine::doc::SolvedSketch>,
     sketch: &std::sync::Arc<solidcraft_engine::doc::SolvedSketch>,
 ) -> Option<SketchPreview> {
-    let old_curves = old.into_iter().flat_map(|s| s.sketch.curves.iter().map(|c| (c.id.as_str(), c))).collect::<std::collections::HashMap<_, _>>();
+    // On another plane, all of the sketch is somewhere else, however little changed within it.
+    let in_place = old.filter(|s| s.plane == sketch.plane);
+    let old_curves =
+        in_place.into_iter().flat_map(|s| s.sketch.curves.iter().map(|c| (c.id.as_str(), c))).collect::<std::collections::HashMap<_, _>>();
     let old_points =
-        old.into_iter().flat_map(|s| s.sketch.points.iter().map(|p| (p.id.as_str(), p.pos))).collect::<std::collections::HashMap<_, _>>();
+        in_place.into_iter().flat_map(|s| s.sketch.points.iter().map(|p| (p.id.as_str(), p.pos))).collect::<std::collections::HashMap<_, _>>();
     let indices = sketch
         .sketch
         .curves
@@ -3018,7 +3021,8 @@ pub(crate) fn sketch_changes(
         .enumerate()
         .filter_map(|(index, curve)| {
             let unchanged = old_curves.get(curve.id.as_str()).is_some_and(|previous| {
-                previous.kind == curve.kind && curve.kind.point_ids().iter().all(|i| old.and_then(|s| s.sketch.point(*i)) == sketch.sketch.point(*i))
+                previous.kind == curve.kind
+                    && curve.kind.point_ids().iter().all(|i| in_place.and_then(|s| s.sketch.point(*i)) == sketch.sketch.point(*i))
             });
             if unchanged { None } else { Some(index) }
         })
@@ -3204,16 +3208,20 @@ pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
     }
     // Offset Curve's result is a linked 3D curve of the sketch being edited, which only this
     // sketch preview draws (#22414).
-    if !app.dialog.as_ref().is_some_and(|d| {
-        matches!(
-            d.kind,
-            crate::dialogs::Kind::SketchModify(_)
-                | crate::dialogs::Kind::InsertDrawing(_)
-                | crate::dialogs::Kind::InsertAirfoil(_)
-                | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(_))
-                | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Helix(_))
-        ) && d.previews()
-    }) {
+    // Redefine Sketch Plane moves a sketch without changing a body, so this is all it shows (#30297).
+    let redefines = crate::sketch_attachment_ui::commands(app).is_some();
+    if !redefines
+        && !app.dialog.as_ref().is_some_and(|d| {
+            matches!(
+                d.kind,
+                crate::dialogs::Kind::SketchModify(_)
+                    | crate::dialogs::Kind::InsertDrawing(_)
+                    | crate::dialogs::Kind::InsertAirfoil(_)
+                    | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(_))
+                    | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Helix(_))
+            ) && d.previews()
+        })
+    {
         return;
     }
     // An Insert SVG/DXF window's preview is the drawing at the sketch's origin, moved here by

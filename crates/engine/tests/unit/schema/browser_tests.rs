@@ -1017,3 +1017,20 @@ fn view_frame_replies_match_the_output_schema() {
     let reset = run(json!({"reset": true, "set": null}));
     assert_eq!(reset["frame"], Value::Null, "{reset}");
 }
+
+/// `sketch.redefine` takes a plane, an offset, or both; a sketch alone says nothing to change.
+#[test]
+fn sketch_redefine_takes_an_offset_without_a_plane() {
+    let schema = input_schema_for::<RedefineSketchParams>();
+    let schema = schema.as_value();
+    for (p, takes) in [
+        (json!({"sketch": 3, "offset": 5}), true),
+        (json!({"sketch": 3, "offset": "w / 2"}), true),
+        (json!({"sketch": 3, "plane": "XZ", "offset": 5}), true),
+        (json!({"sketch": 3}), false),
+        (json!({"offset": 5}), false),
+    ] {
+        assert_eq!(conforms(schema, schema, &p), takes, "{p}");
+    }
+    assert!(crate::schema::issues("sketch.redefine", &json!({"sketch": 3, "offset": 5})).is_empty());
+}

@@ -1709,8 +1709,10 @@ fn camera_required(schema: &mut Schema) {
     require(schema, &["camera"]);
 }
 
-fn sketch_and_plane_required(schema: &mut Schema) {
-    require(schema, &["sketch", "plane"]);
+/// A sketch, and the plane or the offset it is given.
+fn sketch_and_plane_or_offset_required(schema: &mut Schema) {
+    require(schema, &["sketch"]);
+    schema.insert("anyOf".into(), json!([{"required": ["plane"]}, {"required": ["offset"]}]));
 }
 
 /// A named view, as `view.rename` and `view.delete` read `view`: text.
@@ -2287,19 +2289,22 @@ impl JsonSchema for AuthorPath {
 /// construction plane, an explicit plane, or a planar face of the model. A face it follows is
 /// refused where the sketch's own geometry would depend on later features. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = sketch_and_plane_required)]
+#[schemars(deny_unknown_fields, transform = sketch_and_plane_or_offset_required)]
 pub struct RedefineSketchParams {
-    // Optional in the type and required in the schema (`sketch_and_plane_required`): left out,
+    // Optional in the type and required in the schema (`sketch_and_plane_or_offset_required`): left out,
     // the handler refuses it with its own message.
     /// The sketch to move, by feature id or name.
     #[serde(default, deserialize_with = "some_sketch", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SketchKey")]
     pub sketch: Option<SketchKey>,
-    /// The new plane, as `sketch.create` takes it. A picked face is read as it reads one.
+    /// The new plane, as `sketch.create` takes it. A picked face is read as it reads one. Left
+    /// out, with an `offset`, the sketch stays on the plane or face it is on, at that offset
+    /// instead of the one it has. One of the two is needed.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CanvasPlane")]
     pub plane: Option<CanvasPlane>,
-    /// Move the plane this far along its normal (mm or a length expression). Default: 0.
+    /// How far the sketch is from the plane, along the plane's normal (mm or a length
+    /// expression). Default with a `plane`: 0.
     #[serde(default)]
     pub offset: Option<LengthExpr>,
     /// The placement the sketch is authored in, as occurrence ids from the outermost down. Default: the
