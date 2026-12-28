@@ -2366,10 +2366,9 @@ impl OriginFrames {
     /// Most frames kept; past it all are dropped, as the contact meshes' cache does.
     const MAX: usize = 1 << 14;
 
-    /// What was kept for `key`, if the bodies it
-    /// was found on are still the very same bodies as `bodies`: `ModelBody::body` is public, so a
-    /// body replaced in place keeps its [`ModelBody::geometry_key`] and must not be answered from
-    /// the old geometry.
+    /// What was kept for `key`, if the bodies it was found on are still the very same bodies as
+    /// `bodies`: `ModelBody::body` is public, so a body replaced in place keeps its
+    /// [`ModelBody::geometry_key`] and must not be answered from the old geometry.
     pub(crate) fn get(&self, key: &(String, u64, Vec<u64>), bodies: &[Body]) -> Option<KeptFrame> {
         let found = self.found.lock().ok()?;
         let (frame, kept) = found.get(key)?;

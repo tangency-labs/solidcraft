@@ -4978,7 +4978,8 @@ impl<'a> Prepared<'a> {
     /// active, flexible occurrences of linked subassemblies, component-pattern copies or
     /// associative mirror images placed from their sources, two joints of one id, two occurrences
     /// that more than one joint joins (the solve may take them as one rigid joint,
-    /// [`rigid_pairs`]), a joint to a body in a part that joints move ([`carried`]), or a stored value that is not finite. Such a design is solved as before.
+    /// [`rigid_pairs`]), a joint to a body in a part that joints move ([`carried`]), or a stored
+    /// value that is not finite. Such a design is solved as before.
     pub fn new(doc: &'a Document, st: &'a ModelState, held_contents: &'a [Joint]) -> Option<Self> {
         if !matches!(doc.active_assembly(), std::borrow::Cow::Borrowed(_)) || placed::expand(doc, st).is_some() {
             return None;
