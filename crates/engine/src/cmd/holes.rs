@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde_json::Value;
+use solidcraft_doc::bore_start::BoreStarts;
 use solidcraft_doc::persistent_name::FaceName;
 use solidcraft_doc::{Document, FeatureKind, ModelBody, ModelState, ThreadInfo};
 use solidcraft_feature_holes::hole_stacks;
@@ -219,6 +220,7 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
             body_threads.entry(t.body.as_str()).or_default().push((t, true));
         }
     }
+    let starts = BoreStarts::new(&s.doc, &s.model);
     let mut found = Vec::new();
     let mut unchecked = Vec::new();
     for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
@@ -227,7 +229,7 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let threads = body_threads.get(b.name.as_str()).map_or(&[][..], Vec::as_slice);
-        match body_holes(&s.doc, b, threads, tolerance) {
+        match body_holes(&s.doc, Some(&starts), b, threads, tolerance) {
             Ok(v) => found.extend(v),
             Err(reason) => unchecked.push(Unchecked { body: b.name.clone(), reason }),
         }
@@ -309,11 +311,17 @@ pub(super) fn stacks_of(doc: &Document, st: &ModelState, bodies: &[&ModelBody], 
 }
 
 /// The holes of one body, in coordinate order; the reason when the kernel can't read it.
-fn body_holes(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)], tolerance: f64) -> std::result::Result<Vec<Found>, String> {
+fn body_holes<'a>(
+    doc: &Document,
+    starts: Option<&'a BoreStarts<'a>>,
+    b: &ModelBody,
+    threads: &[(&ThreadInfo, bool)],
+    tolerance: f64,
+) -> std::result::Result<Vec<Found>, String> {
     let options = Options { touching: 0.05, axis_tolerance: 0.1, slots: false, diameters: Vec::new() };
     let read = solidcraft_feature_holes::hole_stacks_route::hole_stacks(&[&b.body], &options).map_err(|e| e.to_string())?;
     // One body makes no stack: every bore is a lone one.
-    let mut sources = Sources::default();
+    let mut sources = Sources { starts, ..Sources::default() };
     let ThreadedBores { mut bores, seats } = threaded_bores(doc, b, threads, &mut sources);
     bores.extend(read.lone.iter().map(|l| Bore { at: l.at, axis: l.axis, d: l.d, depth: l.depth, crest: None }));
     if bores.is_empty() {
@@ -352,7 +360,7 @@ struct ThreadedBores {
 /// A modeled thread breaks the bore wall into strips. Find the cylindrical strips beside each
 /// surviving flank made by the Thread or Hole feature. The record identifies the thread, but
 /// its radius predates sizing and its length may cover only part of the hole.
-fn threaded_bores(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)], sources: &mut Sources) -> ThreadedBores {
+fn threaded_bores(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)], sources: &mut Sources<'_>) -> ThreadedBores {
     let mut by_feature: HashMap<u64, Vec<&ThreadInfo>> = HashMap::new();
     for &(t, modeled) in threads {
         if modeled {
@@ -807,7 +815,7 @@ fn one_hole(
     hole: OpenRun,
     threads: &[(&ThreadInfo, bool)],
     tolerance: f64,
-    sources: &mut Sources,
+    sources: &mut Sources<'_>,
 ) -> Found {
     let OpenRun { run: laid, closed_lo, through, wall } = hole;
     let Run { first, narrowest, ref segments, lo, hi, r_lo, r_hi, .. } = *laid;
@@ -815,9 +823,19 @@ fn one_hole(
     let dmin = narrowest.d;
     let [(end_lo, _, _), (end_hi, _, _)] = laid.ends();
     // The way in: the open end of a blind hole; of a through one, the end with the counterbore or
-    // countersink, the first end otherwise.
+    // countersink; with one at both ends or neither, the end a Hole feature drilled it from, and
+    // the first end of a hole made another way.
     let dressed = |end: Vec3, into: Vec3, r: f64| r * 2.0 > dmin * (1.0 + WIDER) + 1e-6 || countersink_at(b, faces, end, into, r, false).is_some();
-    let from_hi = if through { dressed(end_hi, -axis, r_hi) && !dressed(end_lo, axis, r_lo) } else { closed_lo };
+    let from_hi = if through {
+        let [lo, hi] = [dressed(end_lo, axis, r_lo), dressed(end_hi, -axis, r_hi)];
+        if lo == hi {
+            wall.zip(sources.starts).and_then(|(face, starts)| starts.into_material(b, face)).is_some_and(|w| cosine(axis, w) < 0.0)
+        } else {
+            hi
+        }
+    } else {
+        closed_lo
+    };
     let (entry, into, entry_r) = if from_hi { (end_hi, -axis, r_hi) } else { (end_lo, axis, r_lo) };
     let run = |s: &Segment| if from_hi { [hi - s.hi, hi - s.lo] } else { [s.lo - lo, s.hi - lo] };
     let wider = |s: &&Segment| s.d > dmin * (1.0 + WIDER) + 1e-6;
@@ -1069,9 +1087,11 @@ fn beyond(x: &Aabb3, p: Vec3, r: f64) -> bool {
 }
 
 /// What [`source_of`] reads once for a body's holes, when the first needs it: the body's face
-/// names, and the design's parameter values a thread given as a parameter comes to.
+/// names, the design's parameter values a thread given as a parameter comes to, and where the
+/// design's Hole features started their bores.
 #[derive(Default)]
-struct Sources {
+struct Sources<'a> {
+    starts: Option<&'a BoreStarts<'a>>,
     names: Option<Arc<Vec<String>>>,
     values: Option<BTreeMap<String, solidcraft_doc::expr::Value>>,
 }
@@ -1083,7 +1103,7 @@ type Standard = (Option<HoleBolt>, Option<f64>, Option<solidcraft_doc::HoleDrill
 
 /// The feature the narrowest bore's wall traces to by its face name, its thread when that is a
 /// hole feature that taps it, and the standard a hole feature keeps ([`Standard`]).
-fn source_of(doc: &Document, b: &ModelBody, face: usize, sources: &mut Sources) -> Option<(SourceFeature, Option<HoleThread>, Standard)> {
+fn source_of(doc: &Document, b: &ModelBody, face: usize, sources: &mut Sources<'_>) -> Option<(SourceFeature, Option<HoleThread>, Standard)> {
     let names = sources.names.get_or_insert_with(|| solidcraft_doc::naming::face_names(b));
     let name = FaceName::parse(names.get(face)?).ok()?;
     let id = name.made_by().or_else(|| name.feature())?.0;
@@ -1398,7 +1418,7 @@ mod backing_face_tests {
         let st = s.world_state().unwrap();
         let (mut old, mut new) = (0, 0);
         for b in &st.bodies {
-            let found = body_holes(&s.doc, b, &[], DEFAULT_ANGLE_TOLERANCE_DEG).unwrap();
+            let found = body_holes(&s.doc, None, b, &[], DEFAULT_ANGLE_TOLERANCE_DEG).unwrap();
             let faces = BodyFaces::of(&b.body);
             for (entry, into, r) in probes(b, &found) {
                 calls();
