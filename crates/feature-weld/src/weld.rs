@@ -1731,6 +1731,10 @@ pub struct WeldRecord {
     /// Its symbol was deleted from the model (W87); the bead stays. Left out of the file when not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub symbol_deleted: bool,
+    /// How far its review is, as the user marked it (T283); the app never sets or clears it. Left out of the file when
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<WeldReview>,
 }
 /// How far a weld's review is (T283): the user's own mark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1774,6 +1778,8 @@ struct WrittenRecord {
     suppressed: bool,
     #[serde(default)]
     symbol_deleted: bool,
+    #[serde(default)]
+    review: Option<WeldReview>,
 }
 impl TryFrom<WrittenRecord> for WeldRecord {
     type Error = String;
@@ -1798,6 +1804,7 @@ impl TryFrom<WrittenRecord> for WeldRecord {
             symbol_place: r.symbol_place,
             suppressed: r.suppressed,
             symbol_deleted: r.symbol_deleted,
+            review: r.review,
         })
     }
 }

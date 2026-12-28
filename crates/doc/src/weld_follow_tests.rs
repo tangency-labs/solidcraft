@@ -60,8 +60,17 @@ fn face(part: &ModelBody, index: usize, p: [f64; 3]) -> WeldPick {
 
 /// `s` saved as a weld and read back.
 fn saved(s: WeldSettings) -> WeldSettings {
-    let record =
-        WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None, symbol_place: None, suppressed: false, symbol_deleted: false };
+    let record = WeldRecord {
+        id: 1,
+        number: 1,
+        label: None,
+        settings: s,
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+        review: None,
+    };
     serde_json::from_value::<WeldRecord>(serde_json::to_value(&record).unwrap()).unwrap().settings
 }
 
@@ -857,6 +866,7 @@ fn design(features: Vec<Value>, marker: Option<usize>, welds: Vec<WeldSettings>)
             symbol_place: None,
             suppressed: false,
             symbol_deleted: false,
+            review: None,
         })
         .collect();
     let doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), marker, welds, ..crate::Document::default() };

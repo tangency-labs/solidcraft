@@ -3634,7 +3634,12 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
     let converted = app.session.converted_welds();
     weld_tree(app, rows, "welds", &ids, depth + 1, folder_hidden, acts, &mut |app, rows, acts, id, place| {
         let Some(w) = app.session.doc.welds.iter().find(|w| w.id == id) else { return };
-        let label = format!("{} {}", w.name(), crate::i18n::tr_dyn(&format!("ui.weld.type.{}", w.settings.weld_type)));
+        let mut label = format!("{} {}", w.name(), crate::i18n::tr_dyn(&format!("ui.weld.type.{}", w.settings.weld_type)));
+        let emphasis = app.tree.search.hits().and_then(|h| h.span(&label));
+        // (its review mark behind its name, T283)
+        if w.review.is_some() {
+            label = format!("{label} ({})", review_label(w.review));
+        }
         let suppressed = w.suppressed;
         let shown = !app.session.weld_hidden(id);
         // a suppressed weld builds nothing: no problem to tell
@@ -3837,6 +3842,15 @@ pub(crate) fn weld_tree(
                 Some((_, members)) => members.push(w.id),
                 None => kinds.push((label, vec![w.id])),
             }
+        }
+        if welds_grouped_by(app, folder) == Some(WeldGroupsBy::Review) {
+            // (not marked first, then as far as the review goes)
+            use solidcraft_engine::doc::weld::WeldReview;
+            let mark = |id: &u64| app.session.doc.welds.iter().find(|w| w.id == *id).and_then(|w| w.review);
+            kinds.sort_by_key(|(_, members)| {
+                let mark = members.first().and_then(mark);
+                WeldReview::ALL.iter().position(|one| Some(*one) == mark).map_or(0, |k| k + 1)
+            });
         }
         for (label, members) in kinds {
             let key = format!("{folder}/kind/{label}");
@@ -4433,6 +4447,32 @@ pub fn weld_items(app: &SolveApp, id: u64) -> Vec<Item> {
     items.push(Item::sep());
     items.push(Item::action("ui.weldDelete", "Delete", "delete").key("Del").with(json!({ "welds": ids })));
     items
+}
+
+/// A review mark in words (T283).
+fn review_label(mark: Option<solidcraft_engine::doc::weld::WeldReview>) -> &'static str {
+    use solidcraft_engine::doc::weld::WeldReview;
+    match mark {
+        None => solidcraft_ui_text::tr_label("None"),
+        Some(WeldReview::Draft) => tr!("ui.weld.review.draft"),
+        Some(WeldReview::Checked) => tr!("ui.weld.review.checked"),
+        Some(WeldReview::Approved) => tr!("ui.weld.review.approved"),
+    }
+}
+
+/// Review Mark ▸ None, Draft, Checked, Approved for `welds` (T283), the one they all have ticked.
+fn review_item(welds: &[&solidcraft_engine::doc::weld::WeldRecord]) -> Item {
+    use solidcraft_engine::doc::weld::WeldReview;
+    let ids: Vec<u64> = welds.iter().map(|w| w.id).collect();
+    let choice = |mark: Option<WeldReview>| {
+        let params = json!({ "ids": ids, "review": mark.map_or("none", WeldReview::name) });
+        let mut item = Item::action("weld.review", review_label(mark), "weld").with(params);
+        item.checked = Some(!welds.is_empty() && welds.iter().all(|w| w.review == mark));
+        item
+    };
+    let mut menu = Item::action("ui.group.weld_review", tr!("cmd.weld.review"), "weld");
+    menu.children = std::iter::once(None).chain(WeldReview::ALL.map(Some)).map(choice).collect();
+    menu
 }
 
 /// Convert to Body, or to Bodies, for those of welds `ids` that are not bodies yet (W78); greyed

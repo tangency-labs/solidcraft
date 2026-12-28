@@ -2316,6 +2316,43 @@ pub struct WeldSuppressed {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+/// Mark how far the review of welds is (T283). The app never changes a mark, nor when the weld changes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldReviewParams {
+    /// Weld identities returned by weld.create.
+    pub ids: Vec<u64>,
+    pub review: ReviewMark,
+}
+/// How far a weld's review is; `none` takes the mark away.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewMark {
+    None,
+    Draft,
+    Checked,
+    Approved,
+}
+impl ReviewMark {
+    pub(crate) fn mark(self) -> Option<solidcraft_doc::weld::WeldReview> {
+        use solidcraft_doc::weld::WeldReview;
+        match self {
+            Self::None => None,
+            Self::Draft => Some(WeldReview::Draft),
+            Self::Checked => Some(WeldReview::Checked),
+            Self::Approved => Some(WeldReview::Approved),
+        }
+    }
+}
+/// The welds marked, and their mark now.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldReviewed {
+    pub ids: Vec<u64>,
+    pub review: ReviewMark,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
 /// Convert welds to bodies (W78): each bead copied into a body of its own, as any other.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

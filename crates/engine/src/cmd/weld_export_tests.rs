@@ -21,6 +21,7 @@ fn weld(s: &mut Session, id: u64, number: u32, settings: WeldSettings) {
         symbol_place: None,
         suppressed: false,
         symbol_deleted: false,
+        review: None,
     });
 }
 

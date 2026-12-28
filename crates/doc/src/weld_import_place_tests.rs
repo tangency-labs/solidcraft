@@ -58,6 +58,7 @@ fn record(number: u32, settings: &WeldSettings) -> WeldRecord {
         symbol_place: None,
         suppressed: false,
         symbol_deleted: false,
+        review: None,
     }
 }
 

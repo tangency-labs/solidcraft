@@ -280,7 +280,7 @@ carry the same `id`, and `side_count` says how many rows the weld has.
 - `symbol_standard`, `field_weld` and `all_around` are the symbol's saved settings. `symbol_look`
   holds the parts of its look set on the weld itself (colour, line width and lettering height in
   screen points, font, and in JSON alone `tail_lines` and `jogged`), in CSV `symbol_colour`, `symbol_line_width_pt`, `symbol_font` and
-  `symbol_font_size_pt`; `bead_colour` is the weld's own bead colour. A colour is `[r, g, b]` in
+  `symbol_font_size_pt`; `bead_colour` is the weld's own bead colour, and `review` the mark set by hand (`weld.review`, or Review Mark in the weld's menu): draft, checked or approved. A colour is `[r, g, b]` in
   JSON and `#RRGGBB` in CSV; what is not set on the weld is `null` / empty.
 - `finishing` is how its face is finished after welding (`chipping`, `grinding`, `machining`, `polishing`).
 - `three_sides` says the weld is marked as one on three sides of a part, which `gb_t_324_2008` alone has a sign for.

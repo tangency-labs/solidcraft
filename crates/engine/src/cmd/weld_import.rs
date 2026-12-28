@@ -80,6 +80,7 @@ fn import_points(s: &mut Session, p: &Value) -> Result<Value> {
             symbol_place: None,
             suppressed: false,
             symbol_deleted: false,
+            review: None,
         });
         numbers.push(number);
     }

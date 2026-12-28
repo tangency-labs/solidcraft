@@ -69,8 +69,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Welds", cr
         "→ {format, welds, rows? (csv), path?, text?}. Every saved weld is listed in number order, whether it builds or not: ",
         "id, number, label, weld_type, process, position, wps, execution_class, quality, ndt, filler, tail_text, root_insert, joint_length_mm, ",
         "deposited_length_mm, passes, layer_count, pass_total, status, status_reason, density_kg_m3, mass_kg, spots_or_studs, symbol_standard, field_weld, ",
-        "all_around, symbol_look, three_sides, bead_colour, finishing, symbol_text (what gost_2_312_72 writes, but for its signs on the knee and behind the text), ",
-        "and for each side its size and spans, as built where the weld could not be laid as asked ",
+        "all_around, symbol_look, three_sides, bead_colour, finishing, review (the user's mark: draft|checked|approved), ",
+        "symbol_text (what gost_2_312_72 writes, but for its signs on the knee and behind the text), and for each side its size and spans, as built where the weld could not be laid as asked ",
         "(a side that is not built is not listed; an other side of another weld type has its own weld_type). ",
         "JSON nests the sides in the weld; CSV has one row a side with the weld's values repeated. A value the record does not hold ",
         "is null in JSON and empty in CSV (execution_class where the design has none; status and status_reason ",
@@ -155,6 +155,8 @@ struct Entry {
     symbol_text: Option<String>,
     /// It is marked as one on three sides of a part, as weld.create takes it.
     three_sides: bool,
+    /// The user's review mark (T283): draft, checked or approved.
+    review: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -183,6 +185,7 @@ struct Side {
     #[serde(skip_serializing_if = "Option::is_none")]
     runs: Option<Vec<RunSize>>,
 }
+
 /// The runs of a side that are laid at one size.
 #[derive(Serialize)]
 struct RunSize {
@@ -190,6 +193,7 @@ struct RunSize {
     /// Their length together; none where the runs' lengths do not add up to the side's.
     deposited_length_mm: Option<f64>,
 }
+
 /// The sizes the runs of the weld `s`, laid on `parts` as `built`, have on its arrow side (or its only one) and on its
 /// other one, as its symbols give them ([`WeldSettings::runs_laid`]); none for a side of one size. `lengths`: the weld's.
 fn sizes_of_runs(
@@ -198,7 +202,7 @@ fn sizes_of_runs(
     built: &BuiltWeld,
     lengths: Option<SideLengths>,
 ) -> [Option<Vec<RunSize>>; 2] {
-    let runs = s.runs_of_sizes(None, &built.notices);
+    let runs = s.runs_laid(&built.notices);
     let long = lengths.map(|whole| solidcraft_doc::weld_build::run_lengths(&runs, parts, &built.bodies, whole.deposited));
     [false, true].map(|other| {
         let mut sizes: Vec<RunSize> = Vec::new();
@@ -214,6 +218,7 @@ fn sizes_of_runs(
         (sizes.len() > 1).then_some(sizes)
     })
 }
+
 /// `runs` in one CSV field: the sizes that differ, then the length, as a symbol gives them: "a1.4 104;a3 100".
 fn runs_text(runs: Option<&Vec<RunSize>>) -> String {
     let runs = runs.map_or(&[][..], Vec::as_slice);
@@ -322,6 +327,7 @@ fn entry(
         finishing: s.finishing.clone(),
         symbol_text: None,
         three_sides: s.three_sides,
+        review: record.review.map(solidcraft_doc::weld::WeldReview::name),
     }
 }
 
@@ -405,7 +411,7 @@ fn csv(entries: &[Entry]) -> (String, usize) {
     header.extend(["ndt_note", "filler", "tail_text", "status", "status_reason"].map(String::from));
     header.extend(LATER_SIZE_COLUMNS.iter().map(|key| format!("size_{key}_mm")));
     header.extend(BEAD_AND_SYMBOL_COLUMNS.iter().copied().map(String::from));
-    header.extend(["spots_or_studs", "symbol_text", "run_sizes_mm"].map(String::from));
+    header.extend(["spots_or_studs", "symbol_text", "run_sizes_mm", "review"].map(String::from));
     header.push("root_insert".into());
     let mut out = header.iter().map(|name| quote(name)).collect::<Vec<_>>().join(",");
     out.push('\n');
@@ -439,6 +445,7 @@ fn csv(entries: &[Entry]) -> (String, usize) {
             row.push(number(weld.spots_or_studs));
             row.push(text(&weld.symbol_text));
             row.push(runs_text(side.runs.as_ref()));
+            row.push(weld.review.unwrap_or_default().to_owned());
             row.push(text(&weld.root_insert));
             out.push_str(&row.iter().map(|field| quote(field)).collect::<Vec<_>>().join(","));
             out.push('\n');

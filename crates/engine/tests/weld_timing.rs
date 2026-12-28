@@ -290,6 +290,7 @@ fn weld_timing_on_the_playground_models() {
                 symbol_place: None,
                 suppressed: false,
                 symbol_deleted: false,
+                review: None,
             };
             let w = serde_json::from_value::<WeldRecord>(serde_json::to_value(&record).unwrap()).unwrap().settings;
             solidcraft_profile::reset();
@@ -336,6 +337,7 @@ fn weld_timing_on_the_playground_models() {
                 symbol_place: None,
                 suppressed: false,
                 symbol_deleted: false,
+                review: None,
             });
         }
         let start = Instant::now();

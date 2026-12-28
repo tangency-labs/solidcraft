@@ -4868,6 +4868,7 @@ fn a_weld_between_two_copies_of_a_sub_assembly_ties_them() {
         symbol_place: None,
         suppressed: false,
         symbol_deleted: false,
+        review: None,
     });
     let joints = s.doc.weld_joints(&s.model.state(), &[]);
     let [joint] = joints.as_slice() else { panic!("one joint: {joints:?}") };

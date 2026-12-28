@@ -53,7 +53,17 @@ fn saved_unplaced(s: &mut Session, p: &Value) -> u64 {
     let number = 1 + s.doc.welds.iter().map(|w| w.number).max().unwrap_or(0);
     let doc = s.doc_mut();
     let id = doc.allocate_id().unwrap();
-    doc.welds.push(WeldRecord { id, number, label: None, settings, symbol, symbol_place: None, suppressed: false, symbol_deleted: false });
+    doc.welds.push(WeldRecord {
+        id,
+        number,
+        label: None,
+        settings,
+        symbol,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+        review: None,
+    });
     id
 }
 

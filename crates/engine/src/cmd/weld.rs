@@ -9,6 +9,7 @@ use crate::schema::weld::{
     WeldStatusParams, WeldStatuses, WeldSuppressParams, WeldSuppressed, WeldSymbolDeleteParams, WeldSymbolDeleted, WeldSymbolLookParams,
     WeldSymbolLooked, WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility, WeldSymbolVisibilityParams, WeldToBodiesParams, WeldsToBodies,
 };
+use crate::schema::weld::{WeldReviewParams, WeldReviewed};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 use serde_json::Value;
@@ -28,6 +29,7 @@ const SIZE_UP_TO: TypedContract<WeldSizeUpToParams> = TypedContract::new();
 const STATUS: TypedContract<WeldStatusParams> = TypedContract::new();
 const SYMBOL_PLACE: TypedContract<WeldSymbolPlaceParams> = TypedContract::new();
 const SUPPRESS: TypedContract<WeldSuppressParams> = TypedContract::new();
+const REVIEW: TypedContract<WeldReviewParams> = TypedContract::new();
 const TO_BODIES: TypedContract<WeldToBodiesParams> = TypedContract::new();
 const SYMBOL_DELETE: TypedContract<WeldSymbolDeleteParams> = TypedContract::new();
 const SYMBOL_LOOK: TypedContract<WeldSymbolLookParams> = TypedContract::new();
@@ -42,6 +44,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.suppress", "Suppress Weld", crate::checked!("weld.suppress", suppress))
         .icon("suppress").contract(&SUPPRESS).output(output_schema_for::<WeldSuppressed>)
         .params("ids: weld graphic identities; suppressed: bool (true: no bead built or drawn, no symbol; false: back) → ids, suppressed"),
+    CommandSpec::new("weld.review", "Review Mark", crate::checked!("weld.review", review))
+        .icon("weld").contract(&REVIEW).output(output_schema_for::<WeldReviewed>)
+        .params("ids: weld graphic identities; review: none|draft|checked|approved, the user's own mark of how far their review is, kept until it is set again → ids, review"),
     CommandSpec::new("weld.to_bodies", "Convert Welds to Bodies", crate::checked!("weld.to_bodies", to_bodies)).begins_edit()
         .icon("body").contract(&TO_BODIES).output(output_schema_for::<WeldsToBodies>)
         .params("ids?: weld identities (else every weld) → converted: [{weld, feature, body}], a base feature per bead holding a copy of it, an ordinary body that does not follow the weld or its parts; skipped: [{id, name, why}]. The welds stay, their own beads not drawn while the bodies are there. One undo step; refused when none can be converted"),
@@ -686,7 +691,17 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         return Err(bad(CMD, "too many document identities"));
     }
     let id = s.doc_mut().allocate_id()?;
-    s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol, symbol_place: None, suppressed: false, symbol_deleted: false });
+    s.doc_mut().welds.push(WeldRecord {
+        id,
+        number,
+        label: None,
+        settings,
+        symbol,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+        review: None,
+    });
     if let Some((world, beads, notices)) = placed {
         s.keep_weld_beads(id, &world, beads, notices);
     } else if let Some(beads) = early {
@@ -1250,6 +1265,24 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     serde_json::to_value(WeldSuppressed { ids, suppressed: params.suppressed, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// T283: mark how far the review of welds is, or take the mark away, one undo step.
+fn review(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "weld.review";
+    let params: WeldReviewParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let ids = named_welds(s, CMD, params.ids)?;
+    let mark = params.review.mark();
+    // Asking for what they already are changes nothing (no undo step).
+    if s.doc.welds.iter().any(|w| ids.contains(&w.id) && w.review != mark) {
+        for w in s.doc_mut().welds.iter_mut().filter(|w| ids.contains(&w.id)) {
+            w.review = mark;
+        }
+    }
+    serde_json::to_value(WeldReviewed { ids, review: params.review, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// Whether `read`, the closed bead `bead` read back from a file, is open: a face of it was left out.
+pub(crate) fn lies_open(bead: &solidcraft_kernel::Body, read: &solidcraft_kernel::Body) -> bool {
+    !bead.is_surface() && read.is_surface()
 }
 /// The base feature that holds bead `bead` as it is, in its colour: its native records, else (a
 /// body the native check does not pass) its STEP text.
