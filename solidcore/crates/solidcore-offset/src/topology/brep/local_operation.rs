@@ -637,11 +637,30 @@ impl CutCylinderWall {
 ///
 /// Those of the evaluations.
 fn cylinder_wall(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Axis2Placement, f64, bool)>> {
-    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     let Some(surface) = face_ops::surface(b, f)? else {
         return Ok(None);
     };
     let Some(support) = cylinder_axis(surface) else {
+        return Ok(None);
+    };
+    Ok(is_boss(k, b, f, axis_line(&support))?.map(|boss| (support.0, support.1, boss)))
+}
+
+/// Whether the material of face `f`, on the cylinder of the axis through a point, its unit
+/// direction and its radius, is inside it (a boss) or round it (a hole); `None` where the
+/// surface does not say.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+pub(crate) fn is_boss(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    cylinder: (Point3, Vec3, f64),
+) -> Result<Option<bool>> {
+    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    let Some(surface) = face_ops::surface(b, f)? else {
         return Ok(None);
     };
     let Some(fu) = face_ops::outer_faceuse(b, f)? else {
@@ -649,8 +668,7 @@ fn cylinder_wall(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Axis2Placeme
     };
     let same = b.faceuse(fu)?.orientation == OrientType::Same;
     let middle = surface.natural_uv_domain_with_nurb(k)?.evaluate(0.5, 0.5);
-    Ok(away_from_axis(k, surface, &support, middle)?
-        .map(|away| (support.0, support.1, away == same)))
+    Ok(away_from_axis(k, surface, cylinder, middle)?.map(|away| away == same))
 }
 
 /// A complete cylinder wall's ring ([`complete_cylinder_ring`]): the solid between the
@@ -808,6 +826,41 @@ fn complete_cylinder_ring(
 /// Those of the Booleans and of the result's check.
 fn apply_cylinder_rings(k: &mut Kernel, b: &mut Brep, rings: Vec<CylinderRing>) -> Result<()> {
     let count = rings.len();
+    apply_tools(k, b, rings, |_, _| Ok(()))?;
+    // (counted here, and taken back by the caller's rollback where the call is not kept)
+    for _ in 0..count {
+        k.work_counters.add_cylinder_ring();
+    }
+    Ok(())
+}
+
+/// `tool` added to `b` (`adds`) or taken from it, as [`apply_cylinder_rings`] does with a ring, where
+/// `fits` takes the result; `b` rolled back on an error.
+///
+/// # Errors
+///
+/// Those of the Boolean, of `fits` and of the result's check.
+pub(crate) fn apply_tool(
+    k: &mut Kernel,
+    b: &mut Brep,
+    tool: Brep,
+    adds: bool,
+    fits: impl FnOnce(&mut Kernel, &Brep) -> Result<()>,
+) -> Result<()> {
+    apply_tools(k, b, vec![CylinderRing { tool, adds }], fits)
+}
+
+/// [`apply_cylinder_rings`] and [`apply_tool`].
+///
+/// # Errors
+///
+/// Those of the Booleans, of `fits` and of the result's check.
+fn apply_tools(
+    k: &mut Kernel,
+    b: &mut Brep,
+    rings: Vec<CylinderRing>,
+    fits: impl FnOnce(&mut Kernel, &Brep) -> Result<()>,
+) -> Result<()> {
     b.with_rollback_untouched(
         |b| {
             let mut input = InputStanding::of(b)?;
@@ -819,6 +872,7 @@ fn apply_cylinder_rings(k: &mut Kernel, b: &mut Brep, rings: Vec<CylinderRing>) 
                     crate::boolean::api_brep::boolean_difference(k, result, ring.tool)?
                 };
             }
+            fits(k, &result)?;
             let editing = b.editing_enabled();
             b.set_editing_enabled(true);
             let moved = move_faces(k, b, &mut result);
@@ -828,12 +882,7 @@ fn apply_cylinder_rings(k: &mut Kernel, b: &mut Brep, rings: Vec<CylinderRing>) 
             refuse_unsound(k, b, &mut input)
         },
         Result::is_ok,
-    )?;
-    // (counted here, and taken back by the caller's rollback where the call is not kept)
-    for _ in 0..count {
-        k.work_counters.add_cylinder_ring();
-    }
-    Ok(())
+    )
 }
 
 /// The heights `[low, high]` on its cylinder `c`'s axis between which `f` is the whole of `c`
@@ -2173,8 +2222,13 @@ fn cylinder_axis(s: &Surface) -> Option<(Axis2Placement, f64)> {
     }
 }
 
-/// Whether a cylinder's normal at `uv` points away from its axis (the placement's z
-/// axis through its origin). On a cylinder this is the same at every point: the
+/// A point on a cylinder's axis, the axis's unit direction, and the radius.
+fn axis_line((placement, radius): &(Axis2Placement, f64)) -> (Point3, Vec3, f64) {
+    (placement.origin(), placement.z_axis(), *radius)
+}
+
+/// Whether a cylinder's normal at `uv` points away from its axis (the unit direction
+/// `axis` through `origin`). On a cylinder this is the same at every point: the
 /// normal is radial, so its product with the radial offset is about the radius.
 /// `None` where that product is not at least half the radius (rounding far along the
 /// axis, a non-finite point) or the point does not evaluate, for the caller's other
@@ -2182,7 +2236,7 @@ fn cylinder_axis(s: &Surface) -> Option<(Axis2Placement, f64)> {
 fn away_from_axis(
     k: &Kernel,
     s: &Surface,
-    (placement, radius): &(Axis2Placement, f64),
+    (origin, axis, radius): (Point3, Vec3, f64),
     uv: crate::geom::vector2d::Point2,
 ) -> Result<Option<bool>> {
     let evaluated = s.evaluate_point(k, uv).and_then(|p| {
@@ -2194,9 +2248,8 @@ fn away_from_axis(
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => return Ok(None),
     };
-    let z = placement.z_axis();
-    let w = p - placement.origin();
-    let side = n.dot(w - z * w.dot(z));
+    let w = p - origin;
+    let side = n.dot(w - axis * w.dot(axis));
     Ok((side.abs() > 0.5 * radius.abs() * n.length()).then_some(side > 0.0))
 }
 
@@ -2297,8 +2350,8 @@ fn local_operation_on(
             // old one though both cylinders face their axes the same way.
             let sides = match (cylinder_axis(old), cylinder_axis(&new)) {
                 (Some(o), Some(n)) => (
-                    away_from_axis(k, old, &o, old_uv)?,
-                    away_from_axis(k, &new, &n, domain.evaluate(0.5, 0.5))?,
+                    away_from_axis(k, old, axis_line(&o), old_uv)?,
+                    away_from_axis(k, &new, axis_line(&n), domain.evaluate(0.5, 0.5))?,
                 ),
                 _ => (None, None),
             };

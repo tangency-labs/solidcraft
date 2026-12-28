@@ -210,6 +210,12 @@ pub mod ids {
     /// `PiecewiseMerge` with `Behavior::Copy` so split fragments carry it to winding-number
     /// region selection, and removed immediately after.
     pub const OFFSET_VOID_ORIENT: u64 = 144;
+    /// Not upstream (solidcraft#42393): the face of the body that a face of the strip between a
+    /// moved wall's two places comes from, set on copies of the body and the strip before the
+    /// Boolean that finds the strip, with `Behavior::Copy`, and read after it. The body moved never
+    /// carries it. Its own id: the attribute carried to a replacement face is an entity's first of
+    /// its id.
+    pub const STRIP_SOURCE: u64 = 146;
     /// `SM_AI_METRIC_BASE`: first of the ids used by metric attributes (150-199).
     pub const METRIC_BASE: u64 = 150;
     /// `SM_AI_MASS_PROPERTIES`.

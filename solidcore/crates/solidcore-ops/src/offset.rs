@@ -51,6 +51,7 @@ use solidcore::offset::offset_executive::p2::{
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
+use solidcore::offset::offset_faces::strip::{move_by_strip, offset_by_strip};
 use solidcore::offset::offset_faces::{
     may_rest_on_edges, outward_move, rounds_left_on_edges as rounds_left_on_edges_of,
     slide_out_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
@@ -1130,6 +1131,18 @@ pub fn offset_faces_with(
             },
             _ => false,
         };
+        // (solidcraft#42393) a flat wall that ends at a corner with a fold, moved past it: the strip
+        // it passes over comes off, or is added, by one Boolean. Anything else moves the general way.
+        let ring = ring
+            || match picked.as_slice() {
+                [f] => match offset_by_strip(k, b, *f, distance, |k, b| {
+                    OffsetFacesExecutive::new().offset_faces(k, b, &[*f], distance)
+                }) {
+                    Ok(found) => found.is_some(),
+                    Err(e) => return Ok(Err(status(e, &in_order(order)))),
+                },
+                _ => false,
+            };
         if !ring {
             // (not upstream) a wall that holes on its rim cut into arcs, for the retry below; where
             // it cannot be read there is none, and only a stop ends the call
@@ -1474,6 +1487,22 @@ fn transform_face_once(
         // and so does any other move, whose result designs already hold.
         if angle == 0.0 && matches!(surface.kind(), SurfaceKind::Plane(_)) {
             let by = Vec3::from_array(translate);
+            // (solidcraft#42393) a wall that ends at a corner with a fold, moved past it
+            let general = |k: &mut Kernel, b: &mut Brep| {
+                local_operation_simple(k, b, &[picked], vec![surface.clone()])
+            };
+            match move_by_strip(k, b, picked, by, general) {
+                Ok(None) => {}
+                Ok(Some(())) => {
+                    let moved = std::mem::take(b);
+                    return Ok(match contract {
+                        Contract::Proved => replace_keeping(k, b, moved, expect, kept)?,
+                        Contract::Closed => replace_closed(k, b, moved, expect)?,
+                    }
+                    .map(|()| true));
+                }
+                Err(e) => return Ok(Err(status(e, &in_order(order)))),
+            }
             match moved_out_with_fillets(k, b, picked, by, &surface, contract, expect, kept) {
                 Ok(Ok(false)) => {}
                 Ok(stop) => return Ok(stop),
