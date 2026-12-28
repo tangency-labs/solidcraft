@@ -352,15 +352,15 @@ pub(crate) fn joins_smoothly(b: &Body, open: &[usize]) -> crate::Result<bool> {
     Ok(!b.is_mesh() && !open.is_empty() && !joints(b, open, true)?.is_empty())
 }
 
-/// Whether the wall of a face that joins one of the faces `open` smoothly runs on over that opening in
-/// `made`, `b` shelled with walls `out` outward: there is material just outside the opened face, beside the
-/// joint.
+/// Where the wall of a face that joins one of the faces `open` smoothly runs on over that opening in
+/// `made`, `b` shelled with walls `out` outward: a place with material just outside the opened face, beside the
+/// joint. `None` if there is none.
 ///
 /// # Errors
 /// The kernel's, asked about a face or a point.
-pub(crate) fn runs_over(b: &Body, made: &Body, open: &[usize], out: f64) -> crate::Result<bool> {
+pub(crate) fn runs_over(b: &Body, made: &Body, open: &[usize], out: f64) -> crate::Result<Option<Vec3>> {
     if b.is_mesh() || open.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let near = 10.0 * b.tolerance();
     let mut over = Vec::new();
@@ -379,7 +379,8 @@ pub(crate) fn runs_over(b: &Body, made: &Body, open: &[usize], out: f64) -> crat
     }
     let ours = b.classify_points(&over)?;
     let there = made.classify_points(&over)?;
-    Ok(ours.into_iter().zip(there).any(|(ours, there)| ours == PointClass::Outside && there == PointClass::Inside))
+    let over = over.into_iter().zip(ours.into_iter().zip(there));
+    Ok(over.filter(|(_, both)| *both == (PointClass::Outside, PointClass::Inside)).map(|(p, _)| p).next())
 }
 
 /// Whether `made`, `b` shelled with walls `out` outward and `inn` inward, is closed solids with the
@@ -401,6 +402,11 @@ pub(crate) fn whole_walls(b: &Body, made: &Body, open: &[usize], (out, inn): (f6
 /// What a Shell says of a wall that runs out thin at `p` ([`thin_beside`]).
 pub fn thin_wall_notice(p: Vec3) -> String {
     format!("the wall beside the round at [{:.3}, {:.3}, {:.3}] runs out thin toward the opening; direction Inside keeps it whole", p.x, p.y, p.z)
+}
+
+/// What a Shell says of metal it leaves over the opening, at `p` ([`runs_over`]).
+pub fn over_opening_notice(p: Vec3) -> String {
+    format!("metal stands over the opening near [{:.3}, {:.3}, {:.3}]; direction Inside keeps the opening clear", p.x, p.y, p.z)
 }
 
 /// The box round the faces `open` of `b` and where they are in `clear`, pushed out of the way: what

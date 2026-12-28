@@ -41778,7 +41778,7 @@ fn eval_feature_kind(
                                 (grown, vec![input.clone(), inner.clone()])
                             };
                             let whole = crate::shell_outward::whole_walls(&mb.body, &made, &open_whole, (out, inn))?
-                                && !crate::shell_outward::runs_over(&mb.body, &made, &open_whole, out)?;
+                                && crate::shell_outward::runs_over(&mb.body, &made, &open_whole, out)?.is_none();
                             Ok(whole.then_some((made, operands)))
                         };
                         let (cut, outer, cavity) = match hollowed {
@@ -41803,15 +41803,16 @@ fn eval_feature_kind(
                             Err(stop) if rebuild_stopped(&stop) => return Err(stop),
                             asked => asked.unwrap_or_default(),
                         };
-                        if thin.is_some() || over {
+                        if thin.is_some() || over.is_some() {
                             match stepped() {
                                 Ok(Some((made, operands))) => return Ok((made, operands, Vec::new())),
                                 Err(stop) if rebuild_stopped(&stop) => return Err(stop),
                                 _ => {}
                             }
                         }
-                        let thin = thin.map(crate::shell_outward::thin_wall_notice);
-                        (cut, vec![outer, cavity], thin.into_iter().collect())
+                        let over = over.map(crate::shell_outward::over_opening_notice);
+                        let said = thin.map(crate::shell_outward::thin_wall_notice).into_iter().chain(over);
+                        (cut, vec![outer, cavity], said.collect())
                     }
                     o => return Err(DocError::Invalid(format!("unknown shell direction `{o}` (inside, outside or both)"))),
                 })

@@ -501,10 +501,15 @@ fn mutual_trim_extension_gap(locale: Locale, text: &str) -> Option<String> {
     changed.then(|| parts.join("; "))
 }
 
-/// A Shell's note of a wall that runs out thin beside its opening (`doc::thin_wall_notice`),
-/// wherever it stands in `text`.
-fn thin_wall_beside_round(locale: Locale, text: &str) -> Option<String> {
-    let id = "diagnostic.shell_thin_beside_round";
+/// A Shell's notes of a wall that runs out thin beside its opening (`doc::thin_wall_notice`) and of metal
+/// over it (`doc::over_opening_notice`), wherever they stand in `text`: it can have both.
+fn shell_opening_notes(locale: Locale, text: &str) -> Option<String> {
+    let thin = shell_opening_note(locale, text, "diagnostic.shell_thin_beside_round");
+    let over = shell_opening_note(locale, thin.as_deref().unwrap_or(text), "diagnostic.shell_metal_over_opening");
+    over.or(thin)
+}
+
+fn shell_opening_note(locale: Locale, text: &str, id: &str) -> Option<String> {
     let english = Locale::new(&ENGLISH).text(id);
     let (start, end) = english.split_once("{point}")?;
     let (before, from) = text.split_once(start)?;
@@ -884,7 +889,7 @@ impl LocaleNames for Locale {
         if let Some(message) = boundary_turns_back(self, text) {
             return message;
         }
-        if let Some(message) = thin_wall_beside_round(self, text) {
+        if let Some(message) = shell_opening_notes(self, text) {
             return message;
         }
         if let Some(message) = curve_pick_error(self, text) {
