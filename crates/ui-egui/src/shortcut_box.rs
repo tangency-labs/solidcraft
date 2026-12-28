@@ -132,8 +132,8 @@ impl ShortcutBox {
                 .map(|a| a.iter().take(64).filter_map(|x| x.as_str().filter(|s| s.len() <= 256).map(str::to_string)).collect())
                 .unwrap_or_default()
         };
-        self.recent = list("recent");
-        self.pinned = list("pinned");
+        self.recent = entries(list("recent"));
+        self.pinned = entries(list("pinned"));
     }
     /// A command was run from the box: it goes to the front of the recent list.
     pub fn used(&mut self, id: &str) {
@@ -141,6 +141,7 @@ impl ShortcutBox {
         let Some(id) = solidcraft_engine::find_command(id).map(|c| c.id) else {
             return;
         };
+        let id = crate::drawing_workspace::ribbon_entry(id).unwrap_or(id);
         self.recent.retain(|r| r != id);
         self.recent.insert(0, id.to_string());
         self.recent.truncate(RECENT);
@@ -152,6 +153,18 @@ impl ShortcutBox {
             self.pinned.push(id.to_string());
         }
     }
+}
+
+/// Saved recent or pinned ids, each under the id search lists it by, once (#17818).
+pub(crate) fn entries(ids: Vec<String>) -> Vec<String> {
+    let mut listed: Vec<String> = Vec::with_capacity(ids.len());
+    for id in ids {
+        let id = crate::drawing_workspace::ribbon_entry(&id).map_or(id, str::to_string);
+        if !listed.contains(&id) {
+            listed.push(id);
+        }
+    }
+    listed
 }
 
 /// Whether search lists command `c` (#9734): it has a place in the ribbon, runs with no values,
@@ -813,8 +826,37 @@ mod tests {
         let opening: Vec<&str> = command_specs().into_iter().map(|c| c.id).filter(|id| crate::drawing_workspace::can_open_options(id)).collect();
         assert!(!opening.is_empty());
         for id in opening {
-            assert!(ids.contains(&id), "{id} opens its options in Drawing, but search leaves it out");
+            let listed = crate::drawing_workspace::ribbon_entry(id).unwrap_or(id);
+            assert!(ids.contains(&listed), "{id} opens its options in Drawing, but search leaves it out");
         }
+    }
+
+    /// #17818: a drawing tool with a ribbon entry and a command of the same name is one row, the
+    /// one that does something; the exact command id still finds the command.
+    #[test]
+    fn drawing_search_lists_each_tool_once_and_keeps_saved_commands() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        crate::workspace::enter(&mut app, "drawing").unwrap();
+        app.run("drawing.create", json!({})).unwrap();
+        for (label, listed, other) in [
+            ("Base View", "drawing.view.base.planned", "drawing.view.base"),
+            ("Projected View", "drawing.view.projected.planned", "drawing.view.projected"),
+            ("Section View", "drawing.view.section.planned", "drawing.view.section"),
+            ("Detail View", "drawing.view.detail.planned", "drawing.view.detail"),
+            ("Check Drawing", "drawing.check.planned", "drawing.check"),
+            ("Update Drawing", "drawing.update.planned", "drawing.update"),
+            ("Issue Revision", "drawing.revise", "drawing.revise.planned"),
+        ] {
+            let ids: Vec<&str> = search(&app, label).into_iter().filter(|row| row.1 == label).map(|row| row.0).collect();
+            assert_eq!(ids, [listed], "one {label} row");
+            assert!(search(&app, other).iter().any(|row| row.0 == other), "the exact id {other} is still found");
+        }
+        // Recent and pinned commands saved under the command's id stay, under the listed row.
+        app.sbox.load(&json!({"recent": ["drawing.view.base", "drawing.view.base.planned"], "pinned": ["drawing.check"]}));
+        assert_eq!(app.sbox.prefs(), json!({"recent": ["drawing.view.base.planned"], "pinned": ["drawing.check.planned"]}));
+        app.sbox.used("drawing.view.projected");
+        assert_eq!(app.sbox.recent.first().map(String::as_str), Some("drawing.view.projected.planned"));
     }
 
     /// Every command `SolveApp::start` handles by name does something when picked, so search

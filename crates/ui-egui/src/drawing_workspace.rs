@@ -497,6 +497,23 @@ pub fn can_open_options(id: &str) -> bool {
         || to_sheet(id).is_some()
 }
 
+/// The ribbon's own entry for command `id` (`drawing.view.base.planned` for `drawing.view.base`)
+/// when picking that entry does the job. Command search lists the entry in place of the command,
+/// so the tool shows once (#17818).
+pub(crate) fn ribbon_entry(id: &str) -> Option<&'static str> {
+    let command = solidcraft_engine::find_command(id)?;
+    let entry = solidcraft_engine::find_command(&format!("{}.planned", command.id))?;
+    (entry.label == command.label && can_open_options(entry.id)).then_some(entry.id)
+}
+
+/// The command that ribbon entry `id` shares its name with when picking the entry does nothing:
+/// command search then lists the command alone.
+pub(crate) fn command_of_idle_entry(id: &str) -> Option<&'static str> {
+    let entry = solidcraft_engine::find_command(id)?;
+    let command = solidcraft_engine::find_command(entry.id.strip_suffix(".planned")?)?;
+    (entry.label == command.label && !can_open_options(entry.id)).then_some(command.id)
+}
+
 /// Planned ribbon ids whose click runs a working command on the open drawing (#18985, #18995). The
 /// ids stay planned, so a script calls the real commands; the click passes what the page knows.
 fn runs_for_the_sheet(id: &str) -> bool {
