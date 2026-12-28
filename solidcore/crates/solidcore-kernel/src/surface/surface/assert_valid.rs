@@ -1921,6 +1921,21 @@ fn turns_back(v1: Vec3, v0: Vec3) -> bool {
     rad_to_deg(ang_rad) > 170.0
 }
 
+/// (not upstream) Whether one open line of control points turns back on itself, read as test #5
+/// reads a net's rows and columns ([`grid_has_non_monotonic_points_to_rounding`]): two steps
+/// that follow each other, those within rounding passed over, more than 170 degrees apart.
+pub(crate) fn control_line_turns_back(line: &[Point3]) -> bool {
+    let mut last = None;
+    line.iter().zip(line.iter().skip(1)).any(|(&p, &q)| {
+        let step = q - p;
+        if Zero::Rounding.is_zero(step, p, q) {
+            return false;
+        }
+        last.replace(step)
+            .is_some_and(|last| turns_back(step, last))
+    })
+}
+
 /// Whether a closed line turns back at its seam, `last` being its last step and `first` its
 /// first, over a closing step `gap` that is only the line's closure (`None` where the closing
 /// step has no direction or is a step of the line, `first` then being that step). The turn
@@ -2447,14 +2462,10 @@ fn clean_plane_with_nurb_valid(k: &Kernel, s: &Surface, p: &Plane) -> Result<boo
     let p01 = Point3::new(c01.x, c01.y, c01.z);
     let p10 = Point3::new(c10.x, c10.y, c10.z);
     let p11 = Point3::new(c11.x, c11.y, c11.z);
-    if p00.distance(p10) <= min_side
+    Ok(!(p00.distance(p10) <= min_side
         || p01.distance(p11) <= min_side
         || p00.distance(p01) <= min_side
-        || p10.distance(p11) <= min_side
-    {
-        return Ok(false);
-    }
-    Ok(true)
+        || p10.distance(p11) <= min_side))
 }
 
 /// `SmPlane::AssertValid`.

@@ -17,7 +17,8 @@
 //!
 //! Not the fork's: [`band_breaks_through_the_part`] (WR-707, #2299), the same sections
 //! judged for breaking through the part into a hollow behind a wall, less the hollows a
-//! concave round of the same blend fills ([`ConcaveFill`]).
+//! concave round of the same blend fills ([`ConcaveFill`]). And one ray answers for the
+//! sections of a band that no face of the part comes between (#36542, [`material_run`]).
 //!
 //! Deviations: the fork's out-params are returned (`None` for no cut). The solutions of
 //! `SmSurface::GlobalCurveIntersect` carry no object handles (the fork reads only their
@@ -60,7 +61,11 @@ use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{face, vertex, Brep, EdgeuseId, FaceId, VertexId};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod material_run;
+use material_run::MaterialRun;
 
 const OP: &str = "blend::fillet_executive::session::band_cuts";
 
@@ -175,6 +180,9 @@ pub(crate) struct BandCutCache {
     /// break-through check judge the same stations, and a section solved from the same inputs
     /// is the same section.
     sections: BTreeMap<SectionInputs, Option<(TsectPnt, [Point3; 3])>>,
+    /// The last section's middle known to lie in the part's material (#36542): the next
+    /// one needs no ray where no face comes between them.
+    material: RefCell<MaterialRun>,
 }
 
 /// What a section at a solver's own radius is solved from: the solver's edge use and its two
@@ -242,6 +250,7 @@ impl BandCutCache {
             unseen,
             query,
             sections: BTreeMap::new(),
+            material: RefCell::default(),
         })
     }
 }
@@ -406,7 +415,10 @@ fn section_middle(
 }
 
 /// Whether `middle` lies in the part's material, off its boundary or on it, by one ray: `false`
-/// where the ray finds a void or none is found, which leaves the boundary to be asked.
+/// where the ray finds a void or none is found, which leaves the boundary to be asked. No ray
+/// is needed for a middle that no face of the part separates from the last one found in the
+/// material (#36542): both lie in one region. Not asked where a face without a surface is
+/// missing from the cache's faces.
 ///
 /// # Errors
 /// [`SolidError::Unported`](crate::error::SolidError::Unported) and a cancellation from the ray.
@@ -417,12 +429,24 @@ fn middle_in_material(
     middle: Point3,
     zone: f64,
 ) -> Result<bool> {
+    if !cache.unseen
+        && cache
+            .material
+            .borrow_mut()
+            .reaches(&cache.faces, middle, zone)
+    {
+        return Ok(true);
+    }
     k.work_counters.add_band_middle_classified();
     match cache.query.point_3d_classify(k, body, middle, zone, false) {
         Ok(fast) => {
             if fast.point_class() == PointClassType::Region {
                 if let Some(EntityRef::Region(region)) = fast.object() {
-                    return Ok(body.region(region)?.is_void() == 0);
+                    let kept = body.region(region)?.is_void() == 0;
+                    if kept {
+                        cache.material.borrow_mut().found(middle);
+                    }
+                    return Ok(kept);
                 }
             }
             Ok(false)
@@ -2612,6 +2636,7 @@ pub(crate) fn band_sections(
         Some(c) => c,
         None => cache_slot.insert(BandCutCache::new(k, target)?),
     };
+    cache.material.borrow_mut().start();
     let sym_sec = SymmetricSection::try_new(k, target, cache, solver, &curve, &ivl, own)?;
 
     let station = |j: usize| ivl.evaluate((j as f64 + 0.5) / STEPS as f64);
