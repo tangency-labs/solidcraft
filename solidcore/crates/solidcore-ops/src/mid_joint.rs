@@ -392,6 +392,7 @@ pub struct JointLine {
 }
 
 impl Answer for Vec<JointLine> {}
+impl Answer for Vec<[usize; 2]> {}
 
 /// The angle between two planes ([`planes_angle`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
