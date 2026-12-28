@@ -82,12 +82,10 @@ pub fn library_picture(s: &Session, placed: usize, fits: impl FnOnce(&Scene, &Ca
     if !s.pending_moves.is_empty() || !s.drag_moves().is_empty() {
         return None;
     }
-    if placed > MAX_BODIES {
-        return coarse::library_picture(s, fits);
-    }
     let world = match s.cached_world_state() {
+        // With the world already available, count only visible bodies as the full renderer does.
         Some(world) => world,
-        None if s.doc.occurrences.len() > MAX_UNPLACED => return coarse::library_picture(s, fits),
+        None if placed > MAX_BODIES || s.doc.occurrences.len() > MAX_UNPLACED => return coarse::library_picture(s, fits),
         None => s.world_state().ok()?,
     };
     if over_budget(s, &world, MAX_TRIANGLES) { coarse::library_picture(s, fits) } else { render(s) }
@@ -122,7 +120,7 @@ fn over_budget(s: &Session, world: &solidcraft_doc::ModelState, limit: usize) ->
         } else {
             // Avoid building full edit meshes for detailed, unmeshed STEP parts.
             faces = faces.saturating_add(body.body.face_count());
-            if faces > 8192 || cold.len() >= 96 {
+            if faces > 8192 {
                 return true;
             }
             cold.push(body);

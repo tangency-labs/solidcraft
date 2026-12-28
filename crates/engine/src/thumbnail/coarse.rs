@@ -128,4 +128,31 @@ mod tests {
         assert!((1..=DRAW_TRIANGLES).contains(&triangles));
         assert!(body.cached_mesh().is_none());
     }
+
+    /// A design of many plain bodies keeps every one of them: only the reduced picture leaves some out.
+    #[test]
+    fn many_plain_bodies_are_not_reduced() {
+        let mut session = Session::default();
+        for k in 0..120 {
+            let size = serde_json::json!({"corner": [10 * k, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": format!("B{k}")});
+            session.execute("solid.box", &size).unwrap();
+        }
+        let picture = super::super::library_picture(&session, 120, |_, _| panic!("expected a full picture")).unwrap();
+        let full = super::super::render(&session).unwrap();
+        assert!(picture.rgba == full.rgba && picture.shadow == full.shadow);
+    }
+
+    #[test]
+    fn hidden_bodies_in_an_already_placed_design_do_not_count_toward_the_visible_limit() {
+        let mut session = Session::default();
+        session.execute("solid.box", &serde_json::json!({"length":5,"width":5,"height":5,"body_name":"Box"})).unwrap();
+        let pattern = serde_json::json!({"bodies":["Box"],"dir1":[1,0,0],"count1":41,"spacing1":10,"dir2":[0,1,0],"count2":25,"spacing2":10});
+        session.execute("solid.pattern.rectangular", &pattern).unwrap();
+        session.execute("browser.visibility", &serde_json::json!({"items":["Box"],"visible":false})).unwrap();
+        let placed = session.cached_world_state().unwrap().bodies.len();
+        assert_eq!(placed, 1025);
+        let picture = super::super::library_picture(&session, placed, |_, _| panic!("only 1024 visible bodies")).unwrap();
+        let full = super::super::render(&session).unwrap();
+        assert!(picture.rgba == full.rgba && picture.shadow == full.shadow);
+    }
 }
