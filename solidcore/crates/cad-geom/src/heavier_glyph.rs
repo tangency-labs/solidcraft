@@ -391,10 +391,29 @@ fn moved_out(loops: &[Vec<Seg2>], by: f64) -> Option<(Vec<Vec<Seg2>>, f64)> {
     })
 }
 
+/// The lowest and highest x of the outlines `loops`, and the lowest and highest y.
+fn extents(loops: &[Vec<Seg2>]) -> Option<[(f64, f64); 2]> {
+    let all = loops
+        .iter()
+        .flatten()
+        .map(Seg2Geom::bounds)
+        .reduce(|a, b| a.union(&b))?;
+    Some([(all.min.x, all.max.x), (all.min.y, all.max.y)])
+}
+
+/// The scale and the shift that take `from` to `to`.
+fn onto(from: (f64, f64), to: (f64, f64)) -> Option<(f64, f64)> {
+    let scale = (to.1 - to.0) / (from.1 - from.0);
+    (scale.is_finite() && scale > 0.0).then_some((scale, to.0 - from.0 * scale))
+}
+
 /// The outline `loops` of a glyph that stands on y = 0 made heavier: every side moved out `by` (less
 /// where the glyph has no room for it), then moved `shift` along x and pressed together upwards from
 /// the line it stands on, so that it stands on that line again and what was `cap` high still is.
-/// `None` where the glyph has no room to get heavier, or for numbers that make no sense.
+/// A pointed corner goes further out than the sides do: the glyph is pressed together by that much
+/// too, so its width grows by exactly twice the move whatever its shape, and a pointed top is as high
+/// as a flat one. `None` where the glyph has no room to get heavier, or for numbers that make no
+/// sense.
 #[must_use]
 pub fn heavier_glyph(loops: &[Vec<Seg2>], by: f64, cap: f64, shift: f64) -> Option<Vec<Vec<Seg2>>> {
     if !(cap.is_finite() && cap > 0.0 && shift.is_finite()) {
@@ -402,8 +421,12 @@ pub fn heavier_glyph(loops: &[Vec<Seg2>], by: f64, cap: f64, shift: f64) -> Opti
     }
     let (mut heavy, moved) = moved_out(loops, by)?;
     let press = cap / (cap + 2.0 * moved);
+    let [(left, right), (low, high)] = extents(loops)?;
+    let [across, up] = extents(&heavy)?;
+    let (wide, along) = onto(across, (left - moved + shift, right + moved + shift))?;
+    let (tall, rise) = onto(up, (low * press, (high + 2.0 * moved) * press))?;
     for segment in heavy.iter_mut().flatten() {
-        *segment = segment.map_controls(|p| Vec2::new(p.x + shift, (p.y + moved) * press));
+        *segment = segment.map_controls(|p| Vec2::new(p.x * wide + along, p.y * tall + rise));
     }
     Some(heavy)
 }
@@ -440,6 +463,20 @@ mod tests {
             for p in heavy.iter().flatten().map(Seg2Geom::start) {
                 assert!((p.x - 1.0).abs().min((p.x - 2.5).abs()) < 1e-12, "{p:?}");
                 assert!(p.y.abs().min((p.y - 10.0).abs()) < 1e-12, "{p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pointed_glyph_grows_as_much_as_an_upright_one() {
+        // The corners of a triangle go further out than its sides do.
+        let up = polygon(&[(0.0, 0.0), (4.0, 0.0), (2.0, 10.0)]);
+        let down = polygon(&[(0.0, 10.0), (2.0, 0.0), (4.0, 10.0)]);
+        for pointed in [up, down] {
+            let heavy = heavier_glyph(&[pointed], 0.25, 10.0, 0.25).unwrap();
+            let [(left, right), (low, high)] = extents(&heavy).unwrap();
+            for (is, should) in [(left, 0.0), (right, 4.5), (low, 0.0), (high, 10.0)] {
+                assert!((is - should).abs() < 1e-12, "{is} {should}");
             }
         }
     }

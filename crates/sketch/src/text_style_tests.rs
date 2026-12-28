@@ -125,6 +125,20 @@ fn bold_without_a_bold_face_draws_the_letters_heavier() {
     // Each letter moves the next one on by as much more, so the gaps between them stay.
     let (thin, thick) = (extent(&styled("IIII", &plain, None)), extent(&styled("IIII", &bold, None)));
     assert!((thick.1.x - thin.1.x - 4.0 * 10.0 / 16.0).abs() < 1e-6, "{thin:?} {thick:?}");
+    // Slanted letters too, whose pointed corners go further out than their sides: two of them stand as far apart as in
+    // the regular style, and capitals stay as high.
+    for pair in ["AA", "VV", "WW", "vv", "XX"] {
+        let gap = |style: &TextStyle| {
+            let one = extent(&styled(&pair[..1], style, None));
+            let two = extent(&styled(pair, style, None));
+            // The second letter is the first one moved on.
+            (two.1.x - one.1.x - (one.1.x - one.0.x), one.1.y - one.0.y)
+        };
+        let (thin, thick) = (gap(&plain), gap(&bold));
+        assert!((thin.0 - thick.0).abs() < 1e-6, "{pair}: {thin:?} {thick:?}");
+        assert!(pair == "vv" || (thin.1 - thick.1).abs() < 1e-6, "{pair}: {thin:?} {thick:?}");
+        assert!(thick.0 > 0.0, "{pair}: {thick:?}");
+    }
     // Every letter and digit stays the same letter: as many profiles and as many counters, and more of it.
     for ch in ('0'..='9').chain('A'..='Z').chain('a'..='z') {
         let count = |style: &TextStyle| {
