@@ -72,6 +72,7 @@ fn schemas_and_the_key_check_agree() {
             "component_name",
             "convention",
             "corner",
+            "curve_features",
             "curves",
             "direction",
             "distance",

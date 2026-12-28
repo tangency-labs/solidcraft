@@ -17,11 +17,12 @@ use serde_json::{Value, json};
 
 use super::check::whole;
 use super::config::NameList;
+use super::hole::{blank_or_length, blank_or_length_schema};
 use super::motion::require;
 use super::types::{
-    AngleExpr, AxisDir, CoilAxis, CoilEndCutParam, CoilHeightMeasureParam, CoilSectionParam, CoilSectionPositionParam, DomeShapeParam,
-    EmbossFacePoint, EmbossModeParam, FaceRef, FeatureCommon, IdOrName, LengthExpr, NumberExpr, OperationParam, PlaneParam, Point3, PointExpr3,
-    ProfilesParam, RibDirectionParam, RibOperationParam, SketchRef, StringList, TouchingParam, feature_common, present,
+    AngleExpr, AxisDir, CoilAxis, CoilEndCutParam, CoilHeightMeasureParam, CoilSectionParam, CoilSectionPositionParam, Direction3, DomeShapeParam,
+    EmbossFacePoint, EmbossModeParam, FaceRef, FeatureCommon, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OperationParam, PlaneParam, Point3,
+    PointExpr3, ProfilesParam, RibDirectionParam, RibOperationParam, SketchRef, StringList, TouchingParam, feature_common, present,
 };
 use crate::params::{self, MAX_STRING_LIST};
 
@@ -60,6 +61,15 @@ fn rib_curves_schema(_: &mut SchemaGenerator) -> Schema {
     names_schema("The sketch's open curves, by id: 1 to 1000.", MAX_CURVES)
 }
 
+/// A unitless vector, or a construction reference whose straightness is checked
+/// against the current model when the feature evaluates.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum RibGrowthParam {
+    Vector(Direction3),
+    Reference(GeoRefParam),
+}
+
 pub(crate) const RIB_PULL_MESSAGE: &str = "`pull` must be X, Y, Z or a non-zero [x, y, z]";
 
 /// Read an axis with the same error message for `pull` as the command.
@@ -93,11 +103,15 @@ pub struct RibParams {
     #[serde(default)]
     pub curve_features: Option<super::types::FeatureRefList>,
     /// The wall's thickness: across the sketch plane, or across the curves with `direction:
-    /// normal`.
+    /// normal`, or perpendicular to the wall with `direction: custom`.
     pub thickness: LengthExpr,
     /// How far the wall grows. Default: until it meets the part.
     #[serde(default)]
     pub depth: Option<LengthExpr>,
+    /// Root fillet radius where the sides meet the part. Leave blank or set to zero for sharp roots.
+    #[serde(default, deserialize_with = "blank_or_length")]
+    #[schemars(schema_with = "blank_or_length_schema")]
+    pub fillet: Option<LengthExpr>,
     /// Angle on each wall face. Positive narrows the wall along the pull. Default: zero.
     #[serde(default)]
     pub draft: Option<AngleExpr>,
@@ -110,6 +124,12 @@ pub struct RibParams {
     pub flip: Option<bool>,
     #[serde(default)]
     pub direction: Option<RibDirectionParam>,
+    /// Required for custom growth. A nonzero [x,y,z] vector, {axis: name},
+    /// {edge: [x,y,z]} on a straight edge, or {sketch, curve} naming a line.
+    /// A rib takes one straight line and a web takes one or more.
+    #[serde(default)]
+    #[schemars(with = "RibGrowthParam")]
+    pub growth: Option<RibGrowthParam>,
     /// True: the curves' open ends run on in their own direction until they meet the part, so
     /// the wall reaches the face beyond them. Default: false.
     #[serde(default)]

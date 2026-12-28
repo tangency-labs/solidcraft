@@ -62,6 +62,27 @@ pub(crate) fn tab_menu_rules(mut item: Item, rules: &[&str]) -> Item {
     item
 }
 
+/// The key that closes the design shown, whatever views it has: Ctrl+Shift+W, unless the user gave
+/// that key to a command.
+pub(crate) fn close_design_key(app: &SolveApp) -> &'static str {
+    const KEY: &str = "Ctrl+Shift+W";
+    if crate::keymap::commands_for(app, KEY).is_empty() { KEY } else { "" }
+}
+
+/// Puts on the rows of a tab strip menu the keys their actions have now, as the user or the
+/// keyboard profile set them.
+pub(crate) fn show_live_keys(app: &SolveApp, rows: &mut [Item]) {
+    let shown = |command| crate::keymap::display_for(app, command).unwrap_or_default();
+    for row in rows {
+        match row.id.as_str() {
+            SWITCHER_OPEN => row.shortcut = shown("tab.view.open"),
+            SWITCHER_REOPEN | PLUS_REOPEN => row.shortcut = shown("tab.view.reopen"),
+            DESIGN_CLOSE => row.shortcut = crate::ui_kit::chord_label(close_design_key(app)),
+            _ => {}
+        }
+    }
+}
+
 /// A view's right-click actions, grouped with ordinary separator nodes.
 pub(crate) fn view_menu_definition() -> Vec<Item> {
     let local = |item| tab_menu_rules(item, &["needs_local_view"]);
@@ -114,7 +135,7 @@ pub(crate) fn window_menu_target(id: &str) -> Option<u32> {
 pub(crate) fn view_menu_rows(app: &SolveApp, window_rows: &[Item]) -> Vec<Item> {
     let pop_out = app.view_windows.is_child();
     let can_move = crate::view_windows::supports_pop_out(app);
-    view_menu_definition()
+    let mut rows: Vec<Item> = view_menu_definition()
         .into_iter()
         .filter(|row| (row.id != VIEW_MOVE_TO_WINDOW || can_move) && (row.id != DESIGN_CLOSE || !pop_out))
         .map(|mut row| {
@@ -123,7 +144,9 @@ pub(crate) fn view_menu_rows(app: &SolveApp, window_rows: &[Item]) -> Vec<Item> 
             }
             row
         })
-        .collect()
+        .collect();
+    show_live_keys(app, &mut rows);
+    rows
 }
 
 /// The plus menu retains the original view glyphs and their theme-derived colours.
@@ -324,7 +347,7 @@ pub(crate) fn window_layout(app: &SolveApp) -> solidcraft_ui_kit::view_layout_me
         },
         saved,
         matching_saved,
-        design: crate::i18n::tr_name(&documents::tab_name(app, &app.session)),
+        design: crate::i18n::tr_design_name(&documents::tab_name(app, &app.session)),
         window: app.view_windows.current_window(),
         native: crate::view_windows::supports_pop_out(app) && crate::view_windows::can_create(app),
         visible: visible.len(),
@@ -443,7 +466,7 @@ pub(crate) fn show_move_error(app: &mut SolveApp, reason: String) {
 /// that is not saved says so and stays; one that starts the new window leaves this one.
 fn open_new_window(app: &mut SolveApp, view: Option<&str>) {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
-    let name = crate::i18n::tr_name(&documents::tab_name(app, &app.session));
+    let name = crate::i18n::tr_design_name(&documents::tab_name(app, &app.session));
     let path = app.session.path.clone().filter(|_| !new_window::needs_save_first(app.session.path.as_deref(), app.session.is_dirty()));
     let Some(path) = path else {
         app.set_localized_status(tr!("ui.new_window.save_first", name = &name), false);
@@ -611,7 +634,7 @@ mod tests {
         open_new_window(&mut h.app, None);
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         let language = solidcraft_ui_text::Locale::for_language("de");
-        let name = crate::i18n::tr_name(&documents::tab_name(&h.app, &h.app.session));
+        let name = crate::i18n::tr_design_name(&documents::tab_name(&h.app, &h.app.session));
         assert!(name.contains(sentence), "{name}");
         assert_eq!(said, tr!(language, "ui.new_window.save_first", name = &name));
         assert!(!said.contains(&stitch), "{said}");
