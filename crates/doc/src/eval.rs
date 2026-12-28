@@ -25670,15 +25670,54 @@ fn join_apart_tools(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     Ok(out)
 }
 
-/// Whether an extrude's tools are being built again with the hairline slivers beside its
-/// profiles ([`with_slivers`]), and whether it found any.
+/// What becomes of the hairline slivers beside an extrude's picked profiles while its tools are
+/// built.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slivers {
+    /// Those picked are built, the others are not.
+    AsPicked,
+    /// The ones along the picked profiles are taken along ([`with_slivers`]).
+    TakenAlong,
+    /// The picked ones beside the others are left out ([`LeftOutSlivers`]).
+    LeftOut,
+}
+
+/// How an extrude's tools treat hairline slivers now, and whether that changed its profiles.
 struct SliverRetry {
-    wanted: std::cell::Cell<bool>,
+    wanted: std::cell::Cell<Slivers>,
     taken: std::cell::Cell<bool>,
 }
 
 thread_local! {
-    static SLIVERS: SliverRetry = const { SliverRetry { wanted: std::cell::Cell::new(false), taken: std::cell::Cell::new(false) } };
+    static SLIVERS: SliverRetry = const { SliverRetry { wanted: std::cell::Cell::new(Slivers::AsPicked), taken: std::cell::Cell::new(false) } };
+}
+
+/// While it lives, this thread builds an extrude without the hairline slivers it picked beside
+/// its other profiles ([`solidcraft_sketch::without_slivers_beside`], #40959).
+struct LeftOutSlivers;
+
+impl LeftOutSlivers {
+    fn scope() -> LeftOutSlivers {
+        SLIVERS.with(|s| {
+            s.wanted.set(Slivers::LeftOut);
+            s.taken.set(false);
+        });
+        LeftOutSlivers
+    }
+
+    /// Whether the extrude had such slivers.
+    fn any(&self) -> bool {
+        SLIVERS.with(|s| s.taken.get())
+    }
+}
+
+impl Drop for LeftOutSlivers {
+    fn drop(&mut self) {
+        SLIVERS.with(|s| {
+            s.wanted.set(Slivers::AsPicked);
+            s.taken.set(false);
+        });
+    }
 }
 
 /// An extrude that failed in the kernel, built again with the hairline slivers lying along its
@@ -25702,18 +25741,19 @@ fn with_slivers(
 ) -> Option<Result<Vec<Traced>>> {
     if !matches!(&f.kind, FeatureKind::Extrude { thin: None, .. })
         || !matches!(failure, DocError::Kernel(_))
+        || SLIVERS.with(|s| s.wanted.get()) == Slivers::LeftOut
         || kernel::watch::cancelled()
         || crate::progress::cancelled()
     {
         return None;
     }
     SLIVERS.with(|s| {
-        s.wanted.set(true);
+        s.wanted.set(Slivers::TakenAlong);
         s.taken.set(false);
     });
     let tools = feature_tools_with_constructor(doc, vals, f, st, constructor, ModelBody::traced, to_body, warning, true);
     let taken = SLIVERS.with(|s| {
-        s.wanted.set(false);
+        s.wanted.set(Slivers::AsPicked);
         s.taken.replace(false)
     });
     taken.then_some(tools)
@@ -25794,7 +25834,7 @@ fn feature_tools_with_constructor(
                     closed_walls = closed;
                     regions
                 }
-                None if SLIVERS.with(|s| s.wanted.get()) => {
+                None if SLIVERS.with(|s| s.wanted.get()) == Slivers::TakenAlong => {
                     let picked = select_profiles(&ss, profiles)?;
                     let all: Vec<Region2> = ss.profiles.iter().map(|p| p.region.clone()).collect();
                     let with = solidcraft_sketch::with_slivers_between(&all, &picked);
@@ -25804,6 +25844,16 @@ fn feature_tools_with_constructor(
                     }
                     SLIVERS.with(|s| s.taken.set(true));
                     solidcraft_sketch::merge_regions(&with)
+                }
+                None if SLIVERS.with(|s| s.wanted.get()) == Slivers::LeftOut => {
+                    let picked = select_profiles(&ss, profiles)?;
+                    let without = solidcraft_sketch::without_slivers_beside(&picked);
+                    if without.len() == picked.len() {
+                        // Nothing to leave out: the first failure stands.
+                        return Err(DocError::Invalid("no hairline sliver among the profiles".into()));
+                    }
+                    SLIVERS.with(|s| s.taken.set(true));
+                    solidcraft_sketch::merge_regions(&without)
                 }
                 None => solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?),
             };
@@ -34221,6 +34271,8 @@ mod pattern_faces;
 mod pattern_markers;
 #[path = "eval_pattern_members.rs"]
 mod pattern_members;
+#[path = "eval_pattern_overlap.rs"]
+mod pattern_overlap;
 pub use pattern_members::{pattern_member_catalogue, pattern_member_catalogue_at};
 
 fn pattern_source_at_faces(
@@ -34710,6 +34762,8 @@ struct ReplayBuilt {
     probe_boxes: Vec<Option<solidcraft_geom::Aabb3>>,
     /// Rays along a sketch normal used by [`sketch_hole_dir`]: must stay clear of pending cuts.
     probe_rays: Vec<(Vec3, Vec3)>,
+    /// The frame the copies are made in, when it is not the pattern's own.
+    frame: Option<Mat>,
 }
 
 /// The fewest copies worth blending together: one is blended on its own first, to learn how many
@@ -36073,6 +36127,7 @@ fn replay_planned(
             buried,
             probe_boxes,
             probe_rays,
+            frame,
         })
     }
 
@@ -36351,6 +36406,8 @@ fn replay_planned(
     };
 
     let mut pending: Option<ReplayCutBatch<'_>> = None;
+    // The instances of a Pattern on Path whose cuts overlap (#31019).
+    let mut overlapping = pattern_overlap::Overlaps::default();
     // The copies joins of `plan` have joined so far, each with its box (`None`: not known).
     let mut joined: Vec<JoinedCopy> = Vec::new();
     // A pattern that joins its copies joins a new body's copies to it only after the replay
@@ -37207,6 +37264,25 @@ fn replay_planned(
             can_batch && pending.is_some(),
             sources,
         )?;
+        // Copies of a Pattern on Path that overlap where it bends (#31019). Not for a source a Move
+        // carried since: the material it was cut from is no longer where it was.
+        if op == Operation::Cut
+            && let FeatureKind::Pattern { pattern: pattern @ PatternKind::Path { .. }, .. } = &f.kind
+            && features.iter().any(|id| id.0 == src.id)
+            && mats.iter().all(|p| p.slot.transform == Some(p.transform))
+            && let Some(crowd) = pattern_overlap::Crowd::find(pattern, vals, &built, mats)
+            && let Ok(before) = inputs.before(sources, src)
+        {
+            let _frames = ToolFrames::install(doc, src, st);
+            if let (Ok(before), Ok(now)) = (targets_as_shown(before, &scoped, &targets), targets_as_shown(st, &scoped, &targets)) {
+                // Nor is that of one body among them that a Move carried alone.
+                let since = doc.feature_index(src.id);
+                let carried = |b: &ModelBody| st.moved.iter().any(|(id, r)| doc.feature_index(*id) > since && r.bodies.contains(&b.name));
+                let before: Vec<&ModelBody> = miss_scope(&before, &scoped, &targets).filter(|b| !carried(b)).collect();
+                let now: Vec<&ModelBody> = miss_scope(&now, &scoped, &targets).collect();
+                crowd.overlapping(&before, &now, &mut overlapping);
+            }
+        }
         if !built.buried.is_empty() {
             any_buried = true;
             let numbers: Vec<usize> = built.buried.iter().map(|&(number, _)| number).collect();
@@ -37436,6 +37512,9 @@ fn replay_planned(
     record(&mut previous, &mut produced, st);
     if missed > 0 {
         append_warning(warning, format!("{missed} of {total} cut copies remove no material"));
+    }
+    if let Some(note) = overlapping.note() {
+        append_warning(warning, note);
     }
     Ok(())
 }
@@ -37736,6 +37815,7 @@ pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_surface.rs"]
 mod surface;
 pub use surface::boundary_notice;
+pub use surface::extend_picks_now;
 pub use surface::refined_symmetric_uses_half_walls;
 pub use surface::{patch_names_kept, surface_edge_names};
 #[path = "eval_tab_slot.rs"]
@@ -40041,6 +40121,10 @@ pub const KEEP_EDGES_ROLLED_PAST: &str = "Couldn't keep the edge here, so the ro
 /// [`KEEP_EDGES_ROLLED_PAST`], for a chamfer (#36390).
 pub const KEEP_EDGES_CHAMFER_CUT_PAST: &str = "Couldn't keep the edge here, so the chamfer cuts past it.";
 
+/// The note of an extrude built without the hairline slivers among its profiles, as the kernel
+/// refused it with them (#40959).
+pub const SLIVERS_LEFT_OUT: &str = "Profiles thinner than 0.005 mm beside the others were left out, because the extrude failed with them.";
+
 /// What a Fillet or Chamfer that left `body` in more pieces says (#36291).
 fn came_apart_note(body: &str, pieces: usize) -> String {
     format!("{body} is now {pieces} separate pieces: this feature cut away what joined them.")
@@ -40317,6 +40401,7 @@ fn eval_feature(
     // costs a reference count and a name per body, not a copy of the geometry (#30466: 50
     // fillets beside 400 bodies time the same with and without it, within the run's noise).
     let before_keeping = keeping_edges.then(|| (st.clone(), warning.clone()));
+    let before_slivers = matches!(&f.kind, FeatureKind::Extrude { thin: None, .. }).then(|| (st.clone(), warning.clone()));
     let forced = keeping_edges && keep_edges_forced_to_fail();
     let mut result = if forced {
         Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
@@ -40376,6 +40461,47 @@ fn eval_feature(
                 *st = ridden_st;
                 *warning = ridden_warning;
                 result = Ok(());
+            }
+        }
+    }
+    // An extrude refused by the kernel, once more without the hairline slivers picked beside its
+    // other profiles: an outline drawn twice leaves them all round (#40959). Only after a failure,
+    // so a design that builds keeps its result; without such slivers the first failure stands.
+    if let (Err(failure @ DocError::Kernel(_)), Some((st0, warning0))) = (&result, before_slivers)
+        && !matches!(failure, DocError::Kernel(kernel::KernelError::Stopped(_)))
+        && !kernel::watch::cancelled()
+        && !crate::progress::cancelled()
+    {
+        let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
+        let slivers = LeftOutSlivers::scope();
+        let (mut again_st, mut again_warning) = (st0, warning0);
+        let made = eval_feature_kind(
+            doc,
+            vals,
+            f,
+            &mut again_st,
+            &mut again_warning,
+            import_report,
+            repair,
+            heal,
+            prepared_meshes,
+            prepared_import,
+            previous_import,
+            history,
+            sources,
+        );
+        if made.is_ok() && slivers.any() {
+            *st = again_st;
+            *warning = again_warning;
+            append_warning(warning, SLIVERS_LEFT_OUT.to_string());
+            result = Ok(());
+        } else {
+            JOINED_TARGETS.with(|n| *n.borrow_mut() = notes);
+            // Work stopped here is no answer: the stop is passed on, not the first failure.
+            if let Err(e) = made
+                && (matches!(&e, DocError::Kernel(kernel::KernelError::Stopped(_))) || kernel::watch::cancelled() || crate::progress::cancelled())
+            {
+                result = Err(e);
             }
         }
     }
