@@ -25,6 +25,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::UrdfExport(_) => Some("file.export"),
         Kind::SdfExport(_) => Some("file.export"),
         Kind::StepExport { .. } => Some("file.export_step"),
+        Kind::IgesExport { .. } => Some("file.export"),
         Kind::Package(_) => Some("file.package"),
         Kind::ViewDxf { .. } => Some("file.export_view_dxf"),
         Kind::ViewNavigator(_) => Some("view.navigator"),
@@ -908,6 +909,14 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
     enter
 }
 
+/// The **Sketch curves** tick of the STEP and IGES options, with what it does under it.
+fn sketch_curves_fields<'a>(app: &SolveApp, on: &'a mut bool) -> [Field<'a>; 2] {
+    [
+        Field::toggle("sketch_curves", tr!(app, "Sketch curves"), on).target("dialog:export:sketch_curves"),
+        Field::content("sketch_curves_help", crate::tool_form::Content::Note(tr!(app, "step_export.sketch_curves_help"))),
+    ]
+}
+
 /// Build the common tool body in the order its values and picks depend on each other.
 pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     let mut enter = false;
@@ -1062,7 +1071,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
         Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
-        Kind::StepExport { named_selections, pmi, edition } => {
+        Kind::StepExport { named_selections, pmi, edition, sketch_curves } => {
             let mut fields = Vec::new();
             if app.session.named_face_selections().next().is_some() {
                 fields.push(
@@ -1071,7 +1080,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 );
                 fields.push(Field::content("step_names_help", crate::tool_form::Content::Note(tr!(app, "step_export.named_selections_help"))));
             }
-            let has = app.session.doc.annotations.has_pmi();
+            let has = app.session.doc.has_pmi();
             *pmi &= has;
             let help = if !has {
                 tr!(app, "step_export.pmi_none")
@@ -1085,8 +1094,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let editions = ["step_export.edition_1", "step_export.edition_3", "step_export.edition_4"];
             fields.push(Field::choice("step_edition", tr!(app, "step_export.edition"), edition, &editions).target("dialog:step:edition"));
             fields.push(Field::content("step_edition_help", crate::tool_form::Content::Note(tr!(app, "step_export.edition_help"))));
+            fields.extend(sketch_curves_fields(app, sketch_curves));
             enter |= render(host, fields)
         }
+        Kind::IgesExport { sketch_curves } => enter |= render(host, sketch_curves_fields(app, sketch_curves)),
         Kind::Package(f) => crate::dialogs_package::rows(host, f),
         Kind::ViewDxf { dashed, tolerance, zero_origin, omit_tangent } => {
             crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin, omit_tangent)
@@ -1189,6 +1200,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     Field::text("name", "Name", &mut name, ""),
                     Field::choice("ex_dir", "Direction", &mut new_mode, &["One Side", "Two Sides", "Symmetric"]),
                     Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All", "To Next"], &mut picked_extent)
+                        .with_help(&extrude_tip("Extent Type", tr!("ui.extrude_extent_tip")))
                         .reveals(&[TO_OBJECT]),
                 ],
             );
@@ -1312,17 +1324,22 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let second_wall = *wall_side == 3;
             let kept = keep_removed_value(&d.extra);
             let mut keep = kept;
-            let mut options = vec![Field::toggle("thin", "Thin Extrude", thin)];
+            let thin_tip = extrude_tip("Thin Extrude", tr!("ui.extrude_thin_tip"));
+            let reverse_tip = extrude_tip("Reverse Direction", tr!("ui.extrude_reverse_tip"));
+            let location_tip = extrude_tip("Wall Location", tr!("ui.extrude_location_tip"));
+            let wall_tip = extrude_tip("Wall Thickness", tr!("ui.extrude_wall_tip"));
+            let outside_tip = extrude_tip("Thickness Outside", tr!("ui.extrude_outside_tip"));
+            let mut options = vec![Field::toggle("thin", "Thin Extrude", thin).with_help(&thin_tip)];
             if *direction != 2 {
-                options.push(Field::toggle("reverse", "Reverse Direction", &mut reverse));
+                options.push(Field::toggle("reverse", "Reverse Direction", &mut reverse).with_help(&reverse_tip));
             }
             if was_thin {
                 options.extend([
-                    Field::choice("ex_wall", "Wall Location", wall_side, &WALL_LABELS),
-                    Field::positive("wall", "Wall Thickness", wall, ""),
+                    Field::choice("ex_wall", "Wall Location", wall_side, &WALL_LABELS).with_help(&location_tip),
+                    Field::positive("wall", "Wall Thickness", wall, "").with_help(&wall_tip),
                 ]);
                 if second_wall {
-                    options.push(Field::positive("wall2", "Thickness Outside", wall2, ""));
+                    options.push(Field::positive("wall2", "Thickness Outside", wall2, "").with_help(&outside_tip));
                 }
             }
             if cuts {
@@ -1352,6 +1369,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let old_start = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
             let mut start_mode = old_start;
             let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty();
+            let taper_tip = extrude_tip("Taper Angle", tr!("ui.extrude_taper_tip"));
             let mut fields =
                 vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])];
             if old_start != 0 {
@@ -1365,7 +1383,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let step_first = |text: &str, delta| angle_step(if text.trim().is_empty() { "0°" } else { text }, delta, 1.0, None);
             let step_second = |text: &str, delta| step_first(if text.trim().is_empty() { &first } else { text }, delta);
             if extrude_taper_shown(*direction, *thin, old_start == 1 && symmetric) {
-                fields.push(Field::step("taper", "Taper Angle", taper, "", "1°", &step_first));
+                fields.push(Field::step("taper", "Taper Angle", taper, "", "1°", &step_first).with_help(&taper_tip));
                 if two_sided(*direction) && !*all2 && !object_on(&d.inputs, TO_OBJECT2) {
                     fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1°", &step_second));
                 }
@@ -1663,6 +1681,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::choice("hole_far", "ui.hole_far_side", &mut opts.far, &crate::dialogs::FAR_SEAT_LABELS)]);
             }
             enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
+            // A print allowance on the diameter, whatever sizes it, and on a recess the screw's
+            // head sizes (#36051); empty for none. A modelled thread sets its own wall: none there.
+            // Below the section, which keeps its place.
+            if let Kind::Hole { opts, .. } = &mut d.kind
+                && !(opts.tapped && opts.modeled)
+            {
+                enter |= render(host, [Field::expr("allowance", "ui.hole_allowance", &mut opts.allowance, tr!("None"))]);
+            }
             // A blind hole deeper than its body goes right through: said here while the depth is set, not on the
             // finished hole.
             if let Some(note) = app.preview.hole_past_body.as_deref() {
@@ -2198,6 +2224,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     if let Some(fields) = super::tool_definitions::fields(d) {
         let mut enter = render(host, fields);
         scale_type_switched(&mut d.kind, scale_was_per_axis);
+        if let Kind::Rib { direction, .. } = &d.kind {
+            d.mode_drafts.pick(&mut d.inputs, &mut d.active, "Axis", RIB_AXIS_PICKS, *direction == 2);
+        }
         if matches!(d.kind, Kind::Pipe { .. }) {
             enter |= crate::dialogs_new_component::name_row(d, host);
         }
@@ -2532,6 +2561,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 // How smoothly each end meets its section's extrusion (#20545).
                 crate::dialogs_surface::loft_continuity_rows(host, "lf", continuity, None);
             }
+            keep_circle_starts_row(host, &mut d.extra);
         }
         Kind::Sweep { operation, opts } => {
             crate::dialogs_sweep::orientation_row(host, opts, "sw");
@@ -2549,7 +2579,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 crate::dialogs_move::ask_handles(d);
             }
             enter |= crate::dialogs_move::pivot_rows(host, &d.kind, &d.inputs, &mut d.extra);
+            crate::dialogs_move::direction_rows(host, app, d);
             crate::dialogs_move::kept_axis_note(host, &d.inputs, &d.extra);
+            crate::dialogs_move::zero_fields_row(host, app, d, &move_constraint);
             crate::dialogs_move::welded_note(host, app, d);
             if shared {
                 render(
@@ -2588,6 +2620,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 }
                 extra_options(host, "move_options", &mut d.extra, &choices);
             }
+            crate::dialogs_move::increment_rows(app, d, host);
         }
         Kind::Primitive { cmd, fields, operation, at, .. } => {
             let from_sketch =
@@ -2769,7 +2802,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, show, dual_units, spacing, labels, .. } => {
+        Kind::Measure { result, show, dual_units, spacing, enclosed, labels, .. } => {
             let mut quick = app.preferences.quick_measure;
             render(
                 host,
@@ -2781,16 +2814,13 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 let _ = app.run("view.quick_measure", json!({"on":quick}));
             }
             let drawn = labels.hovered_axis;
-            measure_rows(app, host, result.as_ref(), show, dual_units, spacing, &mut labels.hovered_axis);
+            measure_rows(app, host, result.as_ref(), show, dual_units, (spacing, enclosed), &mut labels.hovered_axis);
             // The view was painted before these rows: paint it again for the new hover.
             if labels.hovered_axis != drawn {
                 host.request_repaint();
             }
         }
         Kind::Section { .. } => {
-            if matches!(selection::items(&d.inputs, 0).first(), Some(Sel::Plane { name, .. }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ")) {
-                render(host, [Field::hint("section_plane_copy", tr!("section.plane_copy_hint"))]);
-            }
             enter |= section::rows(app, d, host);
             let Kind::Section { flip, hatch, add, edit, slice, thickness, .. } = &mut d.kind else { return enter };
             // A slice has its own thickness (0: the cut).
@@ -2832,6 +2862,19 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         enter |= crate::loft_handles::rows(app, host, d);
     }
     enter
+}
+
+/// Keep circle start points, on a loft: ticked, the loft saves `keep_circle_starts: true` and each
+/// section circle keeps the start it was drawn from (circles drawn at different angles twist the
+/// walls); unticked, the default, each circle starts in line with the one before.
+fn keep_circle_starts_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) {
+    let mut keep = extra.get("keep_circle_starts").and_then(Value::as_bool).unwrap_or(false);
+    let before = keep;
+    render(host, [Field::toggle("lf_keep_circle_starts", "ui.loft_keep_circle_starts", &mut keep).with_help(tr!("ui.loft_keep_circle_starts_tip"))]);
+    if keep != before {
+        // Unticked is said as such: an edit that does not name the choice keeps the saved one.
+        extra.insert("keep_circle_starts".into(), json!(keep));
+    }
 }
 
 /// Keep as Surface (#21969), on a surface feature saved while a result that closed became a
@@ -3062,26 +3105,38 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
 
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
-/// for three or more round items, their spacing ([`measure_spacing_rows`]).
+/// for three or more round items, their spacing ([`measure_spacing_rows`]); for the edges of a
+/// closed flat loop, the area inside and the perimeter.
 fn measure_rows(
     app: &SolveApp,
     host: &mut impl ToolBody,
     r: Option<&Value>,
     show: &mut Option<Shown>,
     dual: &mut bool,
-    spacing: &mut bool,
+    (spacing, enclosed): (&mut bool, &mut bool),
     hovered_axis: &mut Option<usize>,
 ) {
     *hovered_axis = None;
+    let before = (*spacing, *enclosed);
     render(
         host,
         [
             Field::toggle("dual_units", tr!("measure.dual_units"), dual).target("measure:dual_units"),
             Field::toggle("spacing", tr!("measure.spacing_option"), spacing).target("measure:spacing"),
+            Field::toggle("enclosed", tr!("measure.enclosed_option"), enclosed).target("measure:enclosed"),
         ],
     );
+    // The one just turned on turns the other off.
+    if *spacing && *enclosed {
+        *spacing = !before.0;
+        *enclosed = !before.1;
+    }
     let Some(r) = r else {
-        let hint = if *spacing { tr!("measure.spacing_hint") } else { tr("pick one or two vertices, edges or faces") };
+        let hint = match (*spacing, *enclosed) {
+            (true, _) => tr!("measure.spacing_hint"),
+            (_, true) => tr!("measure.enclosed_hint"),
+            _ => tr!("pick one or two vertices, edges or faces"),
+        };
         render(host, [crate::tool_form::Field::hint("measure", hint)]);
         return;
     };
@@ -3089,7 +3144,7 @@ fn measure_rows(
         render(host, [Field::content("measure_error", crate::tool_form::Content::Error(e))]);
         return;
     }
-    if let Some(sp) = r.get("spacing").filter(|sp| sp.is_object()) {
+    if let Some(sp) = r.get("spacing").filter(|sp| sp.is_object() && !*enclosed) {
         // Each item's diameter only: a row's own figures follow.
         for (i, it) in r["items"].as_array().into_iter().flatten().enumerate() {
             let label = tr!("measure.item", number = &(i + 1).to_string());
@@ -3118,7 +3173,11 @@ fn measure_rows(
             measurements.push(crate::tool_form::Report::line(&format!("measure_item_{i}_{k}"), text));
         }
     }
-    render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
+    // The area inside a loop is what was asked for: it comes before the length of every edge.
+    let items_last = r["enclosed"].is_object();
+    if !items_last {
+        render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
+    }
     area_moment_rows(app, host, &r["area_moments"], *dual);
     let distance = shown_distance(r, *show);
     let current = distance.as_ref().map(|(now, ..)| *now);
@@ -3160,6 +3219,19 @@ fn measure_rows(
         let formatted = format!("{angle:.3}°");
         rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), formatted.clone(), None, formatted, None, true));
     }
+    for (key, name, power) in [("area_mm2", tr!("measure.enclosed_area"), 2), ("perimeter_mm", tr!("measure.perimeter"), 1)] {
+        if let Some(value) = r["enclosed"][key].as_f64() {
+            rows.push((
+                format!("enclosed_{key}"),
+                name.to_owned(),
+                crate::prefs::show_mm(app, value, power),
+                (*dual).then(|| crate::prefs::show_measure_secondary(app, value, power)),
+                crate::prefs::show_measure(app, value, power, *dual),
+                None,
+                true,
+            ));
+        }
+    }
     if rows.is_empty() {
         return;
     }
@@ -3195,8 +3267,16 @@ fn measure_rows(
             },
         )],
     );
+    if distance.is_some()
+        && let Some(note) = crate::quick_measure::approximate_note(r)
+    {
+        render(host, [Field::hint("closest_approximate", &note).target("measure:closest_approximate")]);
+    }
     if let Some((_, _, _, _, _, Some(selection), _)) = chosen.and_then(|i| rows.get(i)) {
         *show = Some(*selection);
+    }
+    if items_last {
+        render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
     }
     *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
 }
@@ -3283,7 +3363,11 @@ mod tests {
                             time: Some(frame as f64 / 60.0),
                             ..Default::default()
                         },
-                        |ui| crate::ui_kit::scope(ui, |ui| measure_rows(&h.app, ui, Some(&r), &mut None, &mut true, &mut false, &mut None)),
+                        |ui| {
+                            crate::ui_kit::scope(ui, |ui| {
+                                measure_rows(&h.app, ui, Some(&r), &mut None, &mut true, (&mut false, &mut false), &mut None)
+                            })
+                        },
                     );
                     // Nothing is painted: drop the frame's texture changes.
                     output.textures_delta.clear();
@@ -3349,7 +3433,7 @@ mod tests {
                     },
                     |ui| {
                         ui.set_width(520.0);
-                        crate::ui_kit::scope(ui, |ui| measure_rows(app, ui, Some(result), shown, &mut dual, &mut false, &mut None));
+                        crate::ui_kit::scope(ui, |ui| measure_rows(app, ui, Some(result), shown, &mut dual, (&mut false, &mut false), &mut None));
                     },
                 )
             };
@@ -3618,6 +3702,58 @@ mod tests {
         cancel(&mut h.app);
         assert_eq!(serde_json::to_value(h.app.session.doc.feature(id).unwrap()).unwrap(), before);
         assert_eq!(h.app.session.doc.marker, None);
+    }
+
+    #[test]
+    fn feature_body_selection_action_dialogs() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A","operation":"new"})).unwrap();
+        let pat = h.app.run("solid.pattern.rectangular", json!({"bodies":["A"],"dir1":[1,0,0],"count1":3,"spacing1":20})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let pat_bodies: Vec<String> = h.app.session.model.state().feature_body_names(pat).into_iter().map(str::to_string).collect();
+        assert_eq!(pat_bodies.len(), 2);
+
+        for (cmd_id, expected_cmd, check_key) in [
+            ("component.from_bodies", "component.from_bodies", "bodies"),
+            ("component.create", "component.create", ""),
+            ("plastic.assign_rule", "plastic.assign_rule", "bodies"),
+            ("file.save_mesh", "file.save_mesh", "bodies"),
+        ] {
+            h.app.session.selection.clear();
+            h.app.start(cmd_id);
+            let mut dialog = h.app.dialog.take().unwrap();
+            assert_eq!(dialog.inputs[0].accept, crate::selection::BODY_OR_FEATURE, "{cmd_id}");
+            dialog.inputs[0].items = vec![Sel::Feature { id: pat }];
+            let cmds = apply_commands(&h.app, &dialog).unwrap();
+            assert_eq!(cmds[0].0, expected_cmd, "{cmd_id}");
+            if !check_key.is_empty() {
+                assert_eq!(cmds[0].1[check_key], json!(pat_bodies), "{cmd_id}");
+            } else {
+                // component.create appends a move command covering all resolved bodies.
+                assert_eq!(cmds.len(), 2, "{cmd_id}");
+                assert_eq!(cmds[1].1["bodies"], json!(pat_bodies), "{cmd_id}");
+            }
+        }
+
+        // Material dialog resolves upstream feature picks to live body names.
+        h.app.session.selection.clear();
+        h.app.start("material.assign");
+        let mut mat = h.app.dialog.take().unwrap();
+        assert_eq!(mat.inputs[0].accept, crate::selection::BODY_OR_FEATURE);
+        mat.inputs[0].items = vec![Sel::Feature { id: pat }];
+        if let Kind::Material { index, .. } = &mut mat.kind {
+            *index = 0;
+        }
+        let cmds = apply_commands(&h.app, &mat).unwrap();
+        assert_eq!(cmds[0].0, "material.assign");
+        assert_eq!(cmds[0].1["bodies"], json!(pat_bodies));
+
+        // Interference dialog accepts BODY_OR_FEATURE.
+        h.app.session.selection.clear();
+        h.app.start("inspect.interference");
+        let intf = h.app.dialog.take().unwrap();
+        assert_eq!(intf.inputs[0].accept, crate::selection::BODY_OR_FEATURE);
     }
 
     #[test]

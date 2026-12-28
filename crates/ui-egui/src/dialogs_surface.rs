@@ -104,8 +104,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             "keep_original": keep_original,
         });
         // The two faces are picked, each where its surface is kept (#24974): the command takes a
-        // point on each, which also says which side of the other surface stays.
-        Fillet("surface.fillet", "cmd.surface_fillet", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false)],
+        // point on each, which also says which side of the other surface stays. An optional hold
+        // line (#30367), sketch curves on the first surface, takes the radius's place.
+        Fillet("surface.fillet", "cmd.surface_fillet", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false), ("ui.surface_fillet_hold_line", CURVES, true)],
             FeatureKind::SurfaceFillet { radius, trim, extend, section, .. }) {
             radius: String = "2 mm".into() => radius.to_string(),
             trim: usize = 0 => trim_index(trim),
@@ -618,6 +619,19 @@ fn trim_params(mut p: Value, index: usize) -> Value {
     p
 }
 
+/// Surface Fillet's hold line input: the third, after the two faces.
+const FILLET_HOLD: usize = 2;
+
+/// Surface Fillet's hold line as the command takes it, {sketch, curves}, picked as a sweep's guide
+/// rail is (a piece in another sketch as {sketch, curve}); none when nothing is picked.
+fn hold_line(app: &SolveApp, picks: &[Sel]) -> Result<Option<Value>, String> {
+    let mut p = json!({});
+    if !crate::dialogs_sweep::rail_params(app, 0, &[picks], &mut p)? {
+        return Ok(None);
+    }
+    Ok(p.get_mut("rails").and_then(Value::as_array_mut).and_then(|rails| rails.pop()))
+}
+
 /// One of the two faces of a Surface Fillet or Chamfer as the command takes it: its body and the
 /// picked point, which also chooses the side of the other surface that is kept.
 fn fillet_face(picks: &[Sel], which: &str) -> Result<Value, String> {
@@ -849,10 +863,13 @@ pub(crate) fn rows(
             continuity_row(host, "Continuity", "match_order", order, &Construction::Match.offered());
         }
         Surf::Fillet { radius, trim, extend, ftype } => {
-            let labels = SURFACE_FILLET_TYPES.map(|(label, _)| label);
-            render(host, [Field::choice("fillet_type", "Type", ftype, &labels)]);
-            let chord = SURFACE_FILLET_TYPES.get(*ftype).is_some_and(|(_, t)| *t == SurfaceFilletType::Chord);
-            enter |= render(host, [Field::positive("radius", if chord { "Chord length" } else { "Radius" }, radius, "")]);
+            // A hold line sets the radius along the seam, and its round is circular: nothing to choose.
+            if items(inputs, FILLET_HOLD).is_empty() {
+                let labels = SURFACE_FILLET_TYPES.map(|(label, _)| label);
+                render(host, [Field::choice("fillet_type", "Type", ftype, &labels)]);
+                let chord = SURFACE_FILLET_TYPES.get(*ftype).is_some_and(|(_, t)| *t == SurfaceFilletType::Chord);
+                enter |= render(host, [Field::positive("radius", if chord { "Chord length" } else { "Radius" }, radius, "")]);
+            }
             enter |= fillet_trim_rows(host, trim, extend);
         }
         Surf::Chamfer { distance, ctype, distance2, angle, reference, flip, trim, extend } => {
@@ -1920,7 +1937,13 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             let a = fillet_face(items(inputs, 0), "first")?;
             let b = fillet_face(items(inputs, 1), "second")?;
             let cmd = if matches!(k, Surf::Fillet { .. }) { "surface.fillet" } else { "surface.chamfer" };
-            (cmd, json!({"a": a, "b": b}))
+            let mut p = json!({"a": a, "b": b});
+            if matches!(k, Surf::Fillet { .. })
+                && let Some(hold) = hold_line(app, items(inputs, FILLET_HOLD))?
+            {
+                p["hold"] = hold;
+            }
+            (cmd, p)
         }
         Surf::Match { .. } => {
             let (body, faces) = body_and_faces(items(inputs, 0))?;
@@ -2217,6 +2240,17 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         }
     };
     k.fill_simple_params(&mut p);
+    if let Surf::Fillet { radius, .. } = k
+        && p.get("hold").is_some()
+        && let Value::Object(m) = &mut p
+    {
+        // Radius and Type are not shown beside a hold line. The radius is kept for when the line is
+        // taken away, but one that is no length is left out: it cannot be seen to be put right.
+        m.remove("type");
+        if app.session.doc.eval(radius, ValueKind::Length).is_err() {
+            m.remove("radius");
+        }
+    }
     if let Value::Object(m) = &mut p {
         // A ruled surface's kept direction is used above, or dropped with its mode.
         // The Component name goes with New Component only (`dialogs_new_component::apply`).
@@ -2322,11 +2356,26 @@ fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
     s.placed_document().body_frames(&st).into_iter().find(|(world, ..)| world == name).map_or(*frame, |(.., m)| m)
 }
 
+/// `kind` with an extension's picks where their edges are in the model the window shows, before the
+/// feature: the stored points are where the edges were picked, which a change before it may have
+/// left on no edge or on another one (#38231).
+pub fn with_picks_now(s: &solidcraft_engine::Session, kind: &FeatureKind, edge_names: &[String]) -> FeatureKind {
+    let mut kind = kind.clone();
+    if let FeatureKind::SurfaceExtend { body, edges, picks_on_bodies: true, .. } = &mut kind
+        && let Some(sheet) = s.model.state().body(body)
+    {
+        *edges = solidcraft_engine::doc::extend_picks_now(sheet, edge_names, edges);
+    }
+    kind
+}
+
 /// The dialog for editing a surface feature.
 /// `frame` maps the feature's component frame to the world, for an axis stored as a line.
 pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: &[String]) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
     let s = &app.session;
     let edge = |p: &solidcraft_engine::doc::Position| crate::dialogs::edge_sel(s, p.0);
+    // An edge kept on `body`, in its frame: not one of another body that lies at that point in its own.
+    let edge_on = |body: &str, p: &solidcraft_engine::doc::Position| crate::dialogs::edge_sel_on(s, Some(body), p.0);
     // Stored values the dialog shows no box for, sent back unchanged on OK.
     let mut kept = Map::new();
     // A stored point is in the feature's component; the command takes it where it is shown.
@@ -2339,7 +2388,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
         }
         FeatureKind::SurfaceRevolve { sketch, profiles, curves, axis, angle, angle2, symmetric, .. } => {
             let (pick, stored) = match axis {
-                AxisRef::World { axis } => (Some(Sel::Axis { name: axis.to_ascii_uppercase(), feature: None }), None),
+                AxisRef::World { axis: name } => match crate::dialogs::placed_world_axis(frame, axis) {
+                    Some(line) => (None, Some(line)),
+                    None => (Some(Sel::Axis { name: name.to_ascii_uppercase(), feature: None }), None),
+                },
                 AxisRef::SketchAxis { axis } => (Some(Sel::Axis { name: axis.to_ascii_lowercase(), feature: None }), None),
                 AxisRef::SketchLine { curve, sketch: Some(owner) } => (Some(crate::selection::curve_pick(curve, *owner, s.active_sketch)), None),
                 AxisRef::SketchLine { curve, sketch: None } => (Some(crate::selection::curve_pick(curve, sketch.0, s.active_sketch)), None),
@@ -2542,7 +2594,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 let mut active = 0;
                 crate::dialogs::set_to_object(&mut ins, &mut active, true);
                 if let Some(input) = ins.iter_mut().find(|i| i.label == "To Object") {
-                    input.items = vec![crate::dialogs::face_sel(s, to.0).unwrap_or(Sel::Vertex { body: String::new(), point: to.0 })];
+                    // The face where the part is shown; with none there, the point itself.
+                    let point = solidcraft_engine::doc::apply_point(frame, to.0);
+                    input.items = vec![crate::dialogs::face_sel_shown(s, point).unwrap_or(Sel::Vertex { body: String::new(), point })];
                 }
             }
             // A symmetric extrude keeps the reading it was made with; a one-sided one made
@@ -2616,7 +2670,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             let on = body.as_ref().map(|b| b.as_ref());
             (Surf::simple_restore(kind)?, vec![faces.iter().filter_map(|p| crate::dialogs::saved_face_sel(s, on, p.0)).collect()])
         }
-        FeatureKind::SurfaceRuled { body, edges, distance, mode, angle, direction, flip, corners, face, .. } => {
+        FeatureKind::SurfaceRuled { body, edges, distance, mode, angle, direction, flip, corners, face, picks_on_bodies, .. } => {
             let k = Surf::Ruled {
                 distance: distance.to_string(),
                 mode: match mode {
@@ -2631,7 +2685,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             };
             let mut ins = inputs(&k);
             let fill = [
-                edges.iter().filter_map(edge).collect(),
+                edges.iter().filter_map(|p| if *picks_on_bodies { edge_on(body, p) } else { edge(p) }).collect(),
                 face.and_then(|p| crate::dialogs::saved_face_sel(s, Some(body.as_ref()), p.0)).into_iter().collect(),
             ];
             for (inp, items) in ins.iter_mut().zip(fill) {
@@ -2674,7 +2728,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     |f: &FaceAt, m: &Mat| crate::dialogs::face_sel_shown_on(s, f.body.as_ref(), solidcraft_engine::doc::apply_point(m, f.point.0));
                 Some(vec![vec![face(a, &of_a)?], vec![face(b, &of_b)?]])
             };
-            let fill = if *picks_on_bodies {
+            let mut fill = if *picks_on_bodies {
                 faces([shown_in(a), shown_in(b)])?
             } else {
                 // Saved before #37978, both points are read in the frame of the first surface.
@@ -2683,6 +2737,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 let a_solid = st.body(a.body.as_ref()).is_some_and(|m| !m.body.is_surface());
                 faces([shown_in(if a_solid { b } else { a }); 2]).or_else(|| faces([*frame; 2]))?
             };
+            if let FeatureKind::SurfaceFillet { hold: Some(hold), .. } = kind {
+                fill.extend(crate::dialogs_sweep::rail_sels(std::slice::from_ref(hold), s.active_sketch));
+            }
             (Surf::simple_restore(kind)?, fill)
         }
         FeatureKind::SurfaceMorph { body, faces, base, base_face, control, control_face, projection, .. } => {
@@ -2928,11 +2985,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 ],
             )
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, .. } => {
+        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, picks_on_bodies, .. } => {
             let (index, picked) = match holes {
                 None => (0, Vec::new()),
                 Some(points) if points.is_empty() => (2, Vec::new()),
-                Some(points) => (1, points.iter().filter_map(edge).collect()),
+                Some(points) => (1, points.iter().filter_map(|p| if *picks_on_bodies { edge_on(&face.body, p) } else { edge(p) }).collect()),
             };
             (
                 Surf::Untrim { holes: index, outer: *outer, in_place: *in_place, full: *full },

@@ -179,6 +179,22 @@ fn check_recipe_and_icon_refuse_what_they_would_leave_out() {
     }
 }
 
+/// A hole recipe whose point range can't be expanded (too long, backwards, not a number) said
+/// nothing: a 4-billion range aborted the process asking for 96 GB, the others wrote no points.
+#[test]
+fn recipe_refuses_a_hole_point_range_it_cannot_expand() {
+    let dir = Scratch::new("hole-range");
+    for range in ["p1..p4000000000", "p1..pX", "p1..", "p5..p1"] {
+        let file = dir.0.join("repro.json");
+        let recipe = json!({"features": [{"op": "hole", "positions_from": format!("sketch S points {range}")}]});
+        std::fs::write(&file, recipe.to_string()).unwrap();
+        let output = cli().arg("recipe").arg(&file).current_dir(&dir.0).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{range}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("error: recipe: hole positions_from point range") && stderr.contains(range), "{range}: {stderr}");
+    }
+}
+
 #[test]
 fn mcp_render_gpu_bridges_to_auto_discovered_running_app_with_note() {
     let dir = Scratch::new("mcp-render-gpu");

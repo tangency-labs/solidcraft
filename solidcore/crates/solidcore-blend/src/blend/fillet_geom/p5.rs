@@ -53,6 +53,11 @@
 //!   without edge uses trims too. Where the snap moves a rail end, the geometry's end
 //!   curves at that vertex follow it (`end_curves_follow_rail_end`); upstream's end curves
 //!   stay where the vertex is.
+//! - **A rail that passes an end twice (not upstream, solidcraft#41697).** Along the edge of
+//!   a face that closes on itself a rail built on past both ends of its edge runs round
+//!   again, and at a sharp closing corner it passes that corner twice. `TrimRailCurves` takes
+//!   the nearest place, which rounding decides; the rail's ends are the pair whose section
+//!   runs beside the edge (`rail_ends_on_one_pass`).
 //! - **Exact rail lines (not upstream, solidcraft#10850).** The rail's UV line on the
 //!   fillet surface that `TrimRailCurves` and `TrimCliffRails` make ends exactly on its
 //!   interval (`iso_v_line`), and after its trim with the rail its ends are put back on the
@@ -158,6 +163,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+use crate::geom::solution_array::{SolutionArray, SolutionObject};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -682,6 +688,28 @@ fn rail_solve_options(curve: &Curve) -> GlobalPointSolveOptions<'static, CurveOb
         analytic_handle: Some(CurveObjectHandle { id: 1, ivl }),
         ..GlobalPointSolveOptions::default()
     }
+}
+
+/// The places [`all_places_near`] finds.
+type PlacesNear = SolutionArray<CurveObjectHandle>;
+
+/// Every place on `rail`, within `ivl`, that is locally nearest to `point`.
+fn all_places_near(
+    k: &Kernel,
+    rail: &Curve,
+    ivl: &Extent1d,
+    point: Point3,
+    app_tol: f64,
+) -> Result<PlacesNear> {
+    rail.global_point_solve(
+        k,
+        ivl,
+        SolverOperation::Minimize,
+        point,
+        app_tol,
+        SolutionRequested::All,
+        &rail_solve_options(rail),
+    )
 }
 
 /// Ignores a status upstream does not check, but never an [`SolidError::Unported`].
@@ -3860,6 +3888,10 @@ impl FilletBrep {
             let mut param1 = trim_ivl.min();
             let mut param2 = trim_ivl.max();
             if pnt0.distance(pnt1) > app_tol {
+                // Not upstream (solidcraft#41697): the rail's two ends on the pass its edge runs
+                // along, where the ends found by their points alone lie on two passes
+                let mut one_pass: Option<[f64; 2]> = None;
+                let mut end_found: Option<PlacesNear> = None;
                 if v0_processed {
                     // drop V0->point to rail->Curve over sequence of ranges until we
                     // get a hit
@@ -3903,6 +3935,23 @@ impl FilletBrep {
                         return Err(rail_end_not_dropped(OP_TRIM, last_err));
                     }
 
+                    if v1_processed {
+                        let found = all_places_near(k, &rail_curve, &trim_ivl, pnt1, app_tol)?;
+                        one_pass = rail_ends_on_one_pass(
+                            k,
+                            &rail_curve,
+                            &trim_ivl,
+                            ([pnt0, pnt1], &found),
+                            t,
+                            || solver_edge_middle(k, resolve(sid, OP_TRIM)?, target),
+                            app_tol,
+                        )?;
+                        end_found = Some(found);
+                        if let Some([start, _]) = one_pass {
+                            t = start;
+                        }
+                    }
+
                     // clean up dT value from 3.000000001 to 3.0
                     t = clean_up_noise(t);
 
@@ -3939,31 +3988,15 @@ impl FilletBrep {
                 // when V1 vertex is processed
                 if v1_processed {
                     // find 3DCurve points close to V1
-                    let opts = rail_solve_options(&rail_curve);
-                    let sols = rail_curve.global_point_solve(
-                        k,
-                        &trim_ivl,
-                        SolverOperation::Minimize,
-                        pnt1,
-                        app_tol,
-                        SolutionRequested::All,
-                        &opts,
-                    )?;
-                    let n = sols.len();
-                    let first = sols
-                        .get(0)
-                        .ok_or_else(|| defect(OP_TRIM, RAIL_END_NO_SOLUTION))?;
-                    param2 = first.start.parameters[0];
-                    if n > 1 {
-                        let mut best = first.start.solution_value;
-                        for s in sols.as_slice().iter().skip(1) {
-                            // Check only those beyond dParam1
-                            if s.start.parameters[0] > param1 && s.start.solution_value <= best {
-                                param2 = s.start.parameters[0];
-                                best = s.start.solution_value;
-                            }
-                        }
-                    }
+                    let sols = match end_found {
+                        Some(found) => found,
+                        None => all_places_near(k, &rail_curve, &trim_ivl, pnt1, app_tol)?,
+                    };
+                    param2 = match one_pass {
+                        Some([_, end]) => end,
+                        None => rail_end_beyond(&sols, param1)
+                            .ok_or_else(|| defect(OP_TRIM, RAIL_END_NO_SOLUTION))?,
+                    };
 
                     // fork 7d79866: no end span shorter than the zone tolerance
                     let mut from_start = Extent1d::default();
@@ -4587,6 +4620,132 @@ fn user_surface(
         .surface
         .clone()
         .map(|s| crate::intersect::surface_intersector::p1::UserSurface(std::sync::Arc::new(s))))
+}
+
+/// The middle of the edge `solver` rounds, over its interval in `target`: `None` for a solver
+/// without an edge use, or an edge without a curve.
+///
+/// # Errors
+/// Those of the topology lookups and the evaluation.
+fn solver_edge_middle(k: &Kernel, solver: &FilletSolver, target: &Brep) -> Result<Option<Point3>> {
+    let Some(eu) = solver.edgeuses.iter().flatten().next() else {
+        return Ok(None);
+    };
+    let Some(e) = eu1::edge(target, *eu)? else {
+        return Ok(None);
+    };
+    let Some(curve) = edge::curve(target, e)? else {
+        return Ok(None);
+    };
+    let ivl = edge::interval(target, e)?;
+    Ok(Some(curve.evaluate_point(k, ivl.evaluate(0.5))?))
+}
+
+/// `TrimRailCurves`' choice among the end vertex's solutions `sols` on a rail whose start is at
+/// `start`: the first, or the nearest of the later ones beyond `start` that is no farther than
+/// it. `None` where there is no solution.
+fn rail_end_beyond<O>(sols: &SolutionArray<O>, start: f64) -> Option<f64>
+where
+    O: SolutionObject,
+{
+    let (first, later) = sols.as_slice().split_first()?;
+    let mut end = first.start.parameters[0];
+    let mut best = first.start.solution_value;
+    for s in later {
+        // Check only those beyond dParam1
+        if s.start.parameters[0] > start && s.start.solution_value <= best {
+            end = s.start.parameters[0];
+            best = s.start.solution_value;
+        }
+    }
+    Some(end)
+}
+
+/// Not upstream (solidcraft#41697): the parameters on `rail` of its two ends (`ends`, start then
+/// end, and the end's places [`all_places_near`] it), where the end found by its point alone
+/// ([`rail_end_beyond`]) lies before the start found so (`start`).
+///
+/// A rail is built on past both ends of its edge, and along the edge of a face that closes on
+/// itself it runs round again. Where the face closes in a sharp corner the round ends at that
+/// corner, and its rail passes the end's point twice, a whole turn apart and equally near: which
+/// of the two a search by the point alone returns is its rounding's, so it changed with the
+/// part's place. The section the edge rounds is the one that runs beside the edge: the nearest
+/// point to the edge's middle (`middle`), over the whole rail, lies inside it. Two corners that
+/// truly cut the rail back past each other leave no such section, since the way round between
+/// them does not pass the edge.
+///
+/// `None` where the ends are in order as found, and where no pair of the ends' places holds the
+/// middle's nearest point: the caller goes on as it did.
+///
+/// # Errors
+/// Those of the point solves, the evaluations and `middle`.
+fn rail_ends_on_one_pass(
+    k: &Kernel,
+    rail: &Curve,
+    ivl: &Extent1d,
+    (ends, ends_found): ([Point3; 2], &PlacesNear),
+    start: f64,
+    middle: impl FnOnce() -> Result<Option<Point3>>,
+    app_tol: f64,
+) -> Result<Option<[f64; 2]>> {
+    // the places of `solved` where the rail passes `p`
+    let places = |solved: &SolutionArray<_>, p: Point3| -> Result<Vec<f64>> {
+        let mut at = Vec::new();
+        for s in solved.as_slice() {
+            let t = s.start.parameters[0];
+            if rail.evaluate_point(k, t)?.distance(p) <= app_tol {
+                at.push(t);
+            }
+        }
+        Ok(at)
+    };
+    let [start_pnt, end_pnt] = ends;
+    // (written to go on only for an end before the start: a NaN keeps the ends as found)
+    if !rail_end_beyond(ends_found, start).is_some_and(|end| end < start) {
+        return Ok(None);
+    }
+    let to = places(ends_found, end_pnt)?;
+    let from = places(
+        &all_places_near(k, rail, ivl, start_pnt, app_tol)?,
+        start_pnt,
+    )?;
+    if from.len() < 2 && to.len() < 2 {
+        return Ok(None);
+    }
+    let Some(middle) = middle()? else {
+        return Ok(None);
+    };
+    let nearest = |over: &Extent1d| {
+        rail.drop_point(
+            k,
+            over,
+            middle,
+            None,
+            app_tol,
+            None,
+            SolverOperation::Minimize,
+        )
+    };
+    let beside = nearest(ivl)?;
+    if !beside.success {
+        return Ok(None);
+    }
+    let mut found: Option<[f64; 2]> = None;
+    for &a in &from {
+        for &b in to.iter().filter(|&&b| b > a) {
+            let over = Extent1d::from_min_max(a, b);
+            let foot = nearest(&over)?;
+            let at = rail.evaluate_point(k, foot.parameter)?;
+            let holds = foot.success
+                && foot.distance <= beside.distance + app_tol
+                && at.distance(start_pnt) > app_tol
+                && at.distance(end_pnt) > app_tol;
+            if holds && found.is_none_or(|[from, to]| b - a < to - from) {
+                found = Some([a, b]);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Not upstream (#32353): where a rail of the fillet surface `across.0` ends for a vertex found
