@@ -984,49 +984,29 @@ fn one_per_gap(
 
 /// The widest slot of each group of `found` that meet, directly or through others; of several as
 /// wide ([`AS_WIDE`]) the one of the first edge.
-fn widest_of_each(mut found: Vec<Found>) -> Vec<OpenSlot> {
-    found.sort_by(|a, b| b.slot.gap.total_cmp(&a.slot.gap));
-    // The first of those as wide (`AS_WIDE`) stands for them, so that rounding does not order them.
-    let mut first = f64::INFINITY;
-    let mut found: Vec<(f64, Found)> = found
-        .into_iter()
-        .map(|f| {
-            if f.slot.gap < first * (1.0 - AS_WIDE) {
-                first = f.slot.gap;
-            }
-            (first, f)
-        })
-        .collect();
-    // A gap both sides are short at is told with both, so it goes before one as wide with one.
-    found.sort_by(|(wa, a), (wb, b)| {
-        let (a, b) = (&a.slot, &b.slot);
-        wb.total_cmp(wa)
-            .then(b.other_short.is_some().cmp(&a.other_short.is_some()))
-            .then(a.short.edge.cmp(&b.short.edge))
-            .then(a.other.cmp(&b.other))
-    });
-    // Each group begins with its widest, as the slots come widest first. A slot that meets several
-    // makes them one, whose widest is that of the first of them: they stay in that order.
+fn widest_of_each(found: Vec<Found>) -> Vec<OpenSlot> {
     let mut gaps: Vec<Vec<Found>> = Vec::new();
-    for (_, s) in found {
-        let mut one = Vec::new();
-        let mut place = None;
-        let mut apart = Vec::new();
-        for g in gaps {
-            if g.iter().any(|f| f.meets(&s)) {
-                place.get_or_insert(apart.len());
-                one.extend(g);
-            } else {
-                apart.push(g);
-            }
-        }
+    for s in found {
+        // A slot that meets several groups makes them one.
+        let (met, mut apart): (Vec<_>, Vec<_>) = gaps
+            .into_iter()
+            .partition(|g| g.iter().any(|f| f.meets(&s)));
+        let mut one: Vec<Found> = met.into_iter().flatten().collect();
         one.push(s);
-        apart.insert(place.unwrap_or(apart.len()), one);
+        apart.push(one);
         gaps = apart;
     }
+    // Which are as wide is asked within a group, so that no other gap has a say in it. A gap both
+    // sides are short at is told with both, so it goes before one as wide with one.
     let mut out: Vec<OpenSlot> = gaps
         .iter()
-        .filter_map(|g| g.first().map(|f| f.slot))
+        .filter_map(|g| {
+            let widest = g.iter().fold(0.0, |w: f64, f| w.max(f.slot.gap));
+            g.iter()
+                .map(|f| f.slot)
+                .filter(|s| s.gap >= widest * (1.0 - AS_WIDE))
+                .min_by_key(|s| (s.other_short.is_none(), s.short.edge, s.other))
+        })
         .collect();
     out.sort_by(|a, b| a.short.edge.cmp(&b.short.edge).then(a.other.cmp(&b.other)));
     out
@@ -1156,5 +1136,11 @@ mod tests {
                 "{first:e}, {second:e}"
             );
         }
+        // So it is beside a gap elsewhere that is as wide as the second and not as the first.
+        let mut beside = vec![slot(1, a, [1, 2], 3.0), slot(2, a, [2, 3], 3.000_002)];
+        beside.push(slot(5, a, [7, 8], 3.000_003_5));
+        let told = widest_of_each(beside);
+        assert_eq!(told.len(), 2);
+        assert_eq!(told[0].short.edge, EdgeId::from_index(1));
     }
 }
