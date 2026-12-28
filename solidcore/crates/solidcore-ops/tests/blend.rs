@@ -17171,8 +17171,7 @@ fn a_round_on_a_revolved_end_cap_that_closes_to_a_cusp_builds() {
 
 /// Issue #36044: on a shelled, revolved ring sector, the inside edge along the end wall rounds
 /// across wall thicknesses, blend radii and sweep angles. The mirror-image edge along the
-/// revolve's start wall rounds to the same volume or is refused with the ring left as it was:
-/// #40985, which built all of them, is taken out again because it lost cuts on lofts.
+/// revolve's start wall rounds to the same volume (#41032).
 #[test]
 fn issue_36044_shelled_revolved_quarter_ring_inside_start_wall_edge() {
     use solidcore_ops::sweep::revolve;
@@ -17280,24 +17279,12 @@ fn issue_36044_shelled_revolved_quarter_ring_inside_start_wall_edge() {
             refused.push((wall, radius, angle.to_degrees().round()));
         }
     }
-    // all but the ring turned the other way
-    assert_eq!(
-        refused,
-        [
-            (1.0, 0.2, 90.0),
-            (1.0, 0.5, 90.0),
-            (1.0, 0.9, 90.0),
-            (0.5, 0.5, 90.0),
-            (2.0, 0.5, 90.0),
-            (1.0, 0.5, 45.0),
-            (1.0, 0.5, 180.0),
-        ]
-    );
+    assert!(refused.is_empty(), "{refused:?}");
 }
 
 /// Issue #38770: rings whose section curves touch the side of the start wall. The inside edge along
 /// the end wall rounds. Each ring is its own mirror image, so the edge along the start wall gives
-/// the same volume or is refused with the ring left as it was (#40985 taken out, as above).
+/// the same volume (#41032).
 #[test]
 fn issue_38770_shelled_ring_start_wall_edges_that_touch_the_side() {
     use solidcore_ops::sweep::revolve;
@@ -17382,7 +17369,83 @@ fn issue_38770_shelled_ring_start_wall_edges_that_touch_the_side() {
             assert!((end - want).abs() < 0.001, "{section:?}: {end} {want}");
         }
     }
-    assert_eq!(refused, 4, "each start wall is refused for now");
+    assert_eq!(refused, 0, "start walls refused");
+}
+
+/// Issue #41032: a curvature round of the inside edge along the start wall of a shelled ring
+/// builds as the one along the end wall does. Shell leaves the ring's cylinders 7e-8 short of
+/// the start wall, and a curvature round runs up to the wall along that side, so its edge was cut
+/// off up to 0.02 before its end. Each ring is its own mirror image, so the matching edge along
+/// the end wall gives the volume.
+#[test]
+fn issue_41032_curvature_rounds_along_a_shelled_rings_start_wall() {
+    use solidcore_ops::sweep::revolve;
+    all_fixes();
+
+    // the section's inner and outer radius and height, the wall, the round and the angle
+    for (section, wall, radius, degrees) in [
+        // the issue's ring
+        (
+            [6.81604841352149, 47.21400182477403, 7.998680740160689],
+            0.621,
+            1.554,
+            90.0_f64,
+        ),
+        ([10.4, 19.4, 16.0], 1.06, 1.9, 120.0),
+        ([25.0, 35.0, 18.0], 0.9, 1.9, 90.0),
+        ([33.7, 65.5, 10.4], 1.82, 1.5, 270.0),
+        // the edge runs furthest past the side
+        ([38.0, 74.0, 13.0], 1.4, 2.1, 120.0),
+    ] {
+        let [inner, outer, height] = section;
+        let angle = degrees.to_radians();
+        let mid = 0.5 * (inner + outer);
+        let (sin, cos) = (det::sin(angle), det::cos(angle));
+        let start_pick = [mid, wall, -wall];
+        let end_pick = [mid * cos + wall * sin, mid * sin - wall * cos, -wall];
+        let [start, end] = [start_pick, end_pick].map(|pick| {
+            let corners = [
+                [inner, 0.0, 0.0],
+                [outer, 0.0, 0.0],
+                [outer, 0.0, -height],
+                [inner, 0.0, -height],
+            ];
+            let profile: Vec<Curve> = (0..4)
+                .map(|i| Curve::Line {
+                    start: corners[i],
+                    end: corners[(i + 1) % 4],
+                })
+                .collect();
+            let body = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap();
+            let (rec, _) = body.to_record().unwrap();
+            let (body, order) = Body::from_record(&rec, true).unwrap();
+            let half = 0.5 * angle;
+            let bottom = [mid * det::cos(half), mid * det::sin(half), -height];
+            let bottom = body.face_at(&order, bottom, 1e-6).unwrap().unwrap();
+            solidcore_ops::shell(&body, &order, &[bottom], -wall).unwrap();
+            let (rec, _) = body.to_record().unwrap();
+            let body = Body::from_record(&rec, true).unwrap().0;
+            let sharp = volume(&body);
+            let edge = edge_at(&body, pick);
+            blend(
+                &body,
+                Blend::Curvature,
+                &[edge],
+                &[radius],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{section:?} at {pick:?}: {e:?}"));
+            assert!(body.check(CheckLevel::All).unwrap().is_valid());
+            assert_eq!(body.solid_count().unwrap(), 1);
+            assert!(volume(&body) > sharp, "{section:?}: the round adds");
+            volume(&body)
+        });
+        assert!(
+            (start - end).abs() < 1e-7 * end,
+            "{section:?}: {start} {end}"
+        );
+    }
 }
 
 /// A round of radius `r` in the corner `c` of a meridian section (x, rho), between the
@@ -23407,6 +23470,117 @@ fn delete_fillet_chain_takes_a_round_off_between_a_flat_wall_and_a_cylinder_wall
         assert!(report.is_valid(), "side {side}: {}", report.text);
         let v = back.volume(1e-10).unwrap();
         assert!(rel(v, sharp) < 1e-9, "side {side}: {v} {sharp}");
+    }
+}
+
+/// A round at the foot of a wall whose two ends reach the plate's own sides, taken off (#41955).
+/// The bowed wall leans across the 100 x 100 x 5 plate: one of its ends steps back from the plate's
+/// side and the other stands out past it, so the wall's upright edges on the round's side lie in
+/// the plate's sides x = 0 and x = 100. The round cuts each in two, and the plate's side was left
+/// running up the piece beside the sharp corner and back down on it. The part comes back as it
+/// was before the round: the same faces, edges and corners, and the same volume. A round wall's
+/// cylinder runs on below the plate's top, and growing the wall back down must not shift it.
+#[test]
+fn delete_fillet_chain_takes_a_wall_foot_round_off_at_the_plates_own_sides() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let curve = |points: &[[f64; 2]]| {
+        let degree = points.len() - 1;
+        let mut knots = vec![0.0; points.len()];
+        knots.extend(vec![1.0; points.len()]);
+        Curve::Nurbs {
+            degree,
+            points: points.iter().map(|q| [q[0], q[1], 0.0, 1.0]).collect(),
+            knots,
+        }
+    };
+    for (name, end, round_wall) in [
+        ("rising", 58.0, false),
+        ("falling", 43.0, false),
+        ("round, rising", 58.0, true),
+        ("round, falling", 43.0, true),
+    ] {
+        let foot: [[f64; 2]; 4] = [[0.0, 50.0], [33.0, 55.0], [66.0, 47.0], [100.0, end]];
+        // the wall's other side, a step square to its line off
+        let (a, z) = (foot[0], foot[3]);
+        let (dx, dy) = (z[0] - a[0], z[1] - a[1]);
+        let step = [4.0 * dy / dx.hypot(dy), -4.0 * dx / dx.hypot(dy)];
+        let back: Vec<[f64; 2]> = foot
+            .iter()
+            .rev()
+            .map(|p| [p[0] + step[0], p[1] + step[1]])
+            .collect();
+        // (a round wall is an arc of radius 200 that bows the wall outward, its centre on the
+        // middle line of its two ends)
+        let (half, radius) = (dx.hypot(dy) / 2.0, 200.0);
+        let drop = (radius * radius - half * half).sqrt();
+        let (nx, ny) = (-dy / (2.0 * half), dx / (2.0 * half));
+        let centre = [
+            (a[0] + z[0]) / 2.0 - drop * nx,
+            (a[1] + z[1]) / 2.0 - drop * ny,
+        ];
+        let front = if round_wall {
+            Curve::Arc {
+                center: [centre[0], centre[1], 0.0],
+                axis: [0.0, 0.0, -1.0],
+                reference: [
+                    (a[0] - centre[0]) / radius,
+                    (a[1] - centre[1]) / radius,
+                    0.0,
+                ],
+                radius,
+                start: 0.0,
+                end: 2.0 * (half / radius).asin(),
+            }
+        } else {
+            curve(&foot)
+        };
+        let wall = extrude(
+            &[
+                front,
+                curve(&[z, back[0]]),
+                curve(&back),
+                curve(&[back[3], a]),
+            ],
+            [0.0, 0.0, 1.0],
+            35.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let plate = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 5.0]).unwrap();
+        let mut b = solidcore_ops::boolean::boolean(plate, wall, solidcore_ops::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let (counts, volume) = (b.counts().unwrap(), b.volume(1e-10).unwrap());
+        let mid = |i: usize| (foot[0][i] + 3.0 * (foot[1][i] + foot[2][i]) + foot[3][i]) / 8.0;
+        let at = if round_wall {
+            [centre[0] + radius * nx, centre[1] + radius * ny, 5.0]
+        } else {
+            [mid(0), mid(1), 5.0]
+        };
+        let edge = nearest_edge(&b, at);
+        blend(&b, Blend::Round, &[edge], &[1.25], &[], Corners::Filled).unwrap();
+        let rounded = b.volume(1e-10).unwrap();
+        assert!(rounded > volume + 1.0, "{name}: {rounded} {volume}");
+        // (read back, as the app hands a part on)
+        let (record, _) = b.to_record().unwrap();
+        let order;
+        (b, order) = Body::from_record(&record, true).unwrap();
+        let round = (0..record.faces.len())
+            .find(|&i| matches!(record.faces[i].surface, S::Blend { .. } | S::Torus { .. }))
+            .unwrap();
+        let removed = blend::delete_fillet_chain(&b, &order, &[round])
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .unwrap_or_else(|| panic!("{name}: no removable round"));
+        assert_eq!(removed.face_sources.len(), record.faces.len() - 1, "{name}");
+        (b, _) = Body::from_record(&removed.record, true).unwrap();
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{name}: {}", report.text);
+        assert_eq!(b.counts().unwrap(), counts, "{name}");
+        let v = b.volume(1e-10).unwrap();
+        assert!(rel(v, volume) < 1e-9, "{name}: {v} {volume}");
     }
 }
 
@@ -32496,6 +32670,124 @@ fn spline_prism_rim_rounded_along(direction: [f64; 3], r: f64) -> Body {
     )
     .unwrap();
     body
+}
+
+/// SolidCraft #41697: a prism whose wall is one face that closes on itself in a sharp corner,
+/// with a box joined over part of its rim, takes a round of the rest of that rim wherever it
+/// stands. The round runs from the box to the sharp corner. It is built on past both ends of its
+/// edge, so it passes the corner twice, a whole turn apart; it was refused or built by which of
+/// the two places a search by the corner's point alone returned.
+///
+/// The round takes off what one of its sections does, a = r²(1 - π/4), along the edge's length
+/// L, less the edge's turning θ times the section's first moment about the wall,
+/// m = r³(5/6 - π/4). It ends on the box's side and on the wall's other piece, not square to its
+/// edge, within one section's reach of either end: by less than a r. L and θ are the natural
+/// cubic spline's through the outline's points, integrated apart from the kernel.
+#[test]
+fn a_rim_round_to_a_sharp_corner_of_a_closed_wall_builds_wherever_the_part_stands() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    const LENGTH: f64 = 6.983_180_762_8;
+    const TURNING: f64 = 4.315_805_188_4;
+    let outline = [
+        [1.6, 0.0],
+        [0.0, 1.325],
+        [-1.432, 0.0],
+        [0.0, -1.633],
+        [1.6, 0.0],
+    ];
+    let mut failures = Vec::new();
+    let (mut built, mut wanted) = (0, 0);
+    for (radius, reversed) in [(0.1, false), (0.02, false), (0.1, true)] {
+        for [x, y] in [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [2.0, 0.0],
+            [3.0, 0.0],
+            [5.0, 0.0],
+            [10.0, 0.0],
+            [50.0, 0.0],
+            [100.0, 0.0],
+            [1000.0, 0.0],
+            [0.0, 1.0],
+            [0.0, 5.0],
+            [100.0, 100.0],
+        ] {
+            wanted += 1;
+            let case = format!("radius {radius} at ({x}, {y}), reversed {reversed}");
+            let mut points: Vec<_> = outline
+                .iter()
+                .map(|p| solidcore_record::Vec2 {
+                    x: p[0] + x,
+                    y: p[1] + y,
+                })
+                .collect();
+            if reversed {
+                points.reverse();
+            }
+            let profile: Vec<Curve> =
+                solidcore_ops::fit_projection::fit_splines(&points, false, 1000)
+                    .unwrap()
+                    .iter()
+                    .map(|s| Curve::Nurbs {
+                        degree: s.degree,
+                        points: s.points.iter().map(|p| [p.x, p.y, 0.0, 1.0]).collect(),
+                        knots: s.knots.clone(),
+                    })
+                    .collect();
+            assert_eq!(profile.len(), 1, "{case}: the wall is one face");
+            let up = [0.0, 0.0, 1.0];
+            let prism = extrude(&profile, up, 2.0, 0.0, DraftCorner::default(), true).unwrap();
+            let corner = [0.123 + x, 1.082 + y, 1.711];
+            let block = make_box(corner, [1.622, 1.221, 0.408]).unwrap();
+            let body = boolean(prism, block, BooleanOp::Union).unwrap().unwrap();
+            assert_eq!(body.counts().unwrap(), [9, 21, 14], "{case}");
+            let before = body.volume(1e-10).unwrap();
+            let (record, order) = body.to_record().unwrap();
+            // the rim's piece from the box's side to the sharp corner, not the short one beside it
+            let at = |v: u32, p: [f64; 2]| {
+                let q = record.vertices[v as usize].point;
+                (q[0] - p[0]).abs() < 1e-6
+                    && (q[1] - p[1]).abs() < 1e-6
+                    && (q[2] - 2.0).abs() < 1e-6
+            };
+            let on_side = |v: u32| {
+                let q = record.vertices[v as usize].point;
+                (q[0] - corner[0]).abs() < 1e-6 && q[1] > corner[1] + 1e-3
+            };
+            let edge: Vec<usize> = (0..record.edges.len())
+                .filter(|&i| {
+                    let ends = &record.edges[i].vertices;
+                    ends.iter().any(|&v| at(v, [1.6 + x, y])) && ends.iter().any(|&v| on_side(v))
+                })
+                .collect();
+            assert_eq!(edge.len(), 1, "{case}");
+            if let Err(e) = blend_ordered(
+                &body,
+                &order,
+                Blend::Round,
+                &edge,
+                &[radius],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            ) {
+                failures.push(format!("{case}: {e}"));
+                continue;
+            }
+            built += 1;
+            assert_eq!(body.counts().unwrap(), [10, 24, 16], "{case}");
+            assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let section = radius * radius * (1.0 - PI / 4.0);
+            let moment = radius * radius * radius * (5.0 / 6.0 - PI / 4.0);
+            let taken = before - body.volume(1e-10).unwrap();
+            let want = section * LENGTH - moment * TURNING;
+            assert!(
+                (taken - want).abs() < section * radius,
+                "{case}: {taken}, want {want}"
+            );
+        }
+    }
+    assert_eq!(built, wanted, "{}", failures.join("\n"));
 }
 
 /// A check takes the gap samples of a body's rounds' edges side by side before it
@@ -48411,6 +48703,297 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// tangency-labs/solidcraft#41236: a round boss on a disc with a blind cross hole opening on
+/// `+X` only. Before the fix, `past_opening` extruded the opening's column `4 * radius` past its
+/// floor at `x = x0`, punching out the `-X` side of the boss into empty air so the cut-back tool
+/// carved a notch out of the `-X` side of the round (and failed at `r = 5` where `x0 - 4*r = -20`
+/// grazed the boss wall).
+///
+/// Expected volumes match the same features built in the other order (fillet the boss's foot
+/// first, then subtract the blind cross hole) to 1e-6 mm^3, across:
+/// - radii 3, 4, 5, 5.5, 6, 8 at `x0 = 0`;
+/// - hole starts `-19.5` (0.5 mm back wall), `-10`, `0`, `5`, `10` at `r = 6`;
+/// - the `-X` cutout box `[-29, -19] x [-10, 10] x [0, 25]` at `r = 6` (whole, no notch);
+/// - a rotated 3D placement with a 2 mm back wall (`x0 = -18`, where an AABB floor level would
+///   overshoot `-20`);
+/// - a 30-degree tilted blind-hole floor near the `-X` side (`floor_bound` plane cut);
+/// - a second flange standing past the hole mouth at `x = 45..52` (multi-lump `col - snapshot`
+///   filtered by `opening_lump`).
+#[test]
+fn boss_foot_round_keeps_side_without_blind_cross_hole_whole() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    use solidcore_ops::PointClass::{Inside, Outside};
+    all_fixes();
+
+    let make_disc_boss = || {
+        let disc = make_cylinder([0.0, 0.0, 0.0], 40.0, 12.0).unwrap();
+        let boss = make_cylinder([0.0, 0.0, 12.0], 20.0, 30.0).unwrap();
+        boolean(disc, boss, BooleanOp::Union).unwrap().unwrap()
+    };
+    let make_hole = |x0: f64| {
+        let hole = make_cylinder([0.0, 0.0, 0.0], 5.0, 60.0).unwrap();
+        hole.transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [x0, 0.0, 9.0, 1.0],
+        ])
+        .unwrap();
+        hole
+    };
+
+    for (x0, r) in [
+        (0.0, 3.0),
+        (0.0, 4.0),
+        (0.0, 5.0),
+        (0.0, 5.5),
+        (0.0, 6.0),
+        (0.0, 8.0),
+        (-19.5, 6.0),
+        (-10.0, 6.0),
+        (5.0, 6.0),
+        (10.0, 6.0),
+    ] {
+        // Expected: fillet first, then cut the blind cross hole.
+        let ref_body = make_disc_boss();
+        let ref_e = nearest_edge(&ref_body, [-20.0, 0.0, 12.0]);
+        blend(
+            &ref_body,
+            Blend::Round,
+            &[ref_e],
+            &[r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let expected_body = boolean(ref_body, make_hole(x0), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let expected = volume(&expected_body);
+
+        // Actual: cut the blind cross hole first, then fillet the boss's foot.
+        let b = boolean(make_disc_boss(), make_hole(x0), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let e = nearest_edge(&b, [-20.0, 0.0, 12.0]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("x0={x0} r={r}: {err:?}"));
+        b.check_solid().unwrap();
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "x0={x0} r={r}"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "x0={x0} r={r}");
+        let got = volume(&b);
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "x0={x0} r={r}: got={got} expected={expected}"
+        );
+        // Probe inside the -X fillet (z = 12 + r*(1 - sqrt(1/2)) ≈ 12 + 0.29r, r_xy = 20 + 0.29r):
+        // must stay solid; +X hole mouth at (21, 0, 12.5) stays open.
+        assert_eq!(
+            b.classify_point([-20.5, 0.0, 12.5]).unwrap(),
+            Inside,
+            "x0={x0} r={r}: -X round notched"
+        );
+        assert_eq!(
+            b.classify_point([21.0, 0.0, 12.5]).unwrap(),
+            Outside,
+            "x0={x0} r={r}: +X hole filled"
+        );
+        if (x0 - 0.0).abs() < 1e-12 && (r - 6.0).abs() < 1e-12 {
+            // Exact -X side cutout from the issue report: x in [-29, -19], z > 12.
+            let probe_box = || make_box([-29.0, -10.0, 12.0], [10.0, 20.0, 13.0]).unwrap();
+            let got_side = boolean(b.copy().unwrap(), probe_box(), BooleanOp::Intersect)
+                .unwrap()
+                .unwrap();
+            let exp_side = boolean(
+                expected_body.copy().unwrap(),
+                probe_box(),
+                BooleanOp::Intersect,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                (volume(&got_side) - volume(&exp_side)).abs() < 1e-6,
+                "-X cutout: {} vs {}",
+                volume(&got_side),
+                volume(&exp_side)
+            );
+        }
+    }
+
+    // Rotated 3D placement with a 2 mm back wall (x0 = -18): an axis-aligned box of the tilted
+    // circular floor face extends more than 2 mm behind the floor plane, so only the exact plane
+    // level keeps the column inside the boss.
+    {
+        let (cz, sz) = (37.0_f64.to_radians().cos(), 37.0_f64.to_radians().sin());
+        let (cx, sx) = (23.0_f64.to_radians().cos(), 23.0_f64.to_radians().sin());
+        // Row-vector rotation Rz(37 deg) * Rx(23 deg).
+        let rot = [
+            [cz, sz * cx, sz * sx, 0.0],
+            [-sz, cz * cx, cz * sx, 0.0],
+            [0.0, -sx, cx, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let xform_pt = |p: [f64; 3]| {
+            [
+                p[0] * rot[0][0] + p[1] * rot[1][0] + p[2] * rot[2][0],
+                p[0] * rot[0][1] + p[1] * rot[1][1] + p[2] * rot[2][1],
+                p[0] * rot[0][2] + p[1] * rot[1][2] + p[2] * rot[2][2],
+            ]
+        };
+        let pick = xform_pt([-20.0, 0.0, 12.0]);
+        let ref_body = make_disc_boss();
+        ref_body.transform(&rot).unwrap();
+        let ref_e = nearest_edge(&ref_body, pick);
+        blend(
+            &ref_body,
+            Blend::Round,
+            &[ref_e],
+            &[6.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let hole = make_hole(-18.0);
+        hole.transform(&rot).unwrap();
+        let expected = volume(
+            &boolean(ref_body, hole, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap(),
+        );
+
+        let b = boolean(make_disc_boss(), make_hole(-18.0), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        b.transform(&rot).unwrap();
+        let e = nearest_edge(&b, pick);
+        blend(&b, Blend::Round, &[e], &[6.0], &[], Corners::Filled).unwrap();
+        b.check_solid().unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let got = volume(&b);
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "tilted floor: got={got} expected={expected} diff={}",
+            expected - got
+        );
+    }
+
+    // Blind cross hole with a 30-degree tilted planar floor near the -X side of the boss
+    // (exercises `floor_bound` trimming a tilted planar floor).
+    {
+        let make_tilted_hole = || {
+            let hole = make_cylinder([0.0, 0.0, 0.0], 5.0, 80.0).unwrap();
+            hole.transform(&[
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [-25.0, 0.0, 9.0, 1.0],
+            ])
+            .unwrap();
+            // Half-space box rotated 30 deg about Z, passing through (-12, 0, 9), keeping the
+            // +X side so the floor tilts from x ≈ -14.9 to -9.1 while staying inside the boss.
+            let half = make_box([0.0, -100.0, -100.0], [200.0, 200.0, 200.0]).unwrap();
+            let (c, s) = (30.0_f64.to_radians().cos(), 30.0_f64.to_radians().sin());
+            half.transform(&[
+                [c, s, 0.0, 0.0],
+                [-s, c, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [-12.0, 0.0, 9.0, 1.0],
+            ])
+            .unwrap();
+            boolean(hole, half, BooleanOp::Intersect).unwrap().unwrap()
+        };
+        let ref_body = make_disc_boss();
+        let ref_e = nearest_edge(&ref_body, [-20.0, 0.0, 12.0]);
+        blend(
+            &ref_body,
+            Blend::Round,
+            &[ref_e],
+            &[6.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let expected = volume(
+            &boolean(ref_body, make_tilted_hole(), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap(),
+        );
+
+        let b = boolean(make_disc_boss(), make_tilted_hole(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let e = nearest_edge(&b, [-20.0, 0.0, 12.0]);
+        blend(&b, Blend::Round, &[e], &[6.0], &[], Corners::Filled).unwrap();
+        b.check_solid().unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let got = volume(&b);
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "tilted floor: got={got} expected={expected} diff={}",
+            expected - got
+        );
+    }
+
+    // A second wall standing past the +X mouth of the hole (x = 46..52, bridged beneath the disc)
+    // splits `col - snapshot` into two lumps (the hole + air gap, and space past x = 52):
+    // `opening_lump` keeps only the opening's lump.
+    {
+        let make_with_wall = || {
+            let base = make_disc_boss();
+            let bridge = make_box([30.0, -10.0, -4.0], [22.0, 20.0, 4.0]).unwrap();
+            let wall = make_box([46.0, -10.0, 0.0], [6.0, 20.0, 20.0]).unwrap();
+            let b = boolean(base, bridge, BooleanOp::Union).unwrap().unwrap();
+            boolean(b, wall, BooleanOp::Union).unwrap().unwrap()
+        };
+        // Short blind hole ending at x = 42 (before the wall at x = 46).
+        let make_short_hole = || {
+            let hole = make_cylinder([0.0, 0.0, 0.0], 5.0, 42.0).unwrap();
+            hole.transform(&[
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 9.0, 1.0],
+            ])
+            .unwrap();
+            hole
+        };
+        let ref_body = make_with_wall();
+        let ref_e = nearest_edge(&ref_body, [-20.0, 0.0, 12.0]);
+        blend(
+            &ref_body,
+            Blend::Round,
+            &[ref_e],
+            &[6.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let expected = volume(
+            &boolean(ref_body, make_short_hole(), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap(),
+        );
+
+        let b = boolean(make_with_wall(), make_short_hole(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let e = nearest_edge(&b, [-20.0, 0.0, 12.0]);
+        blend(&b, Blend::Round, &[e], &[6.0], &[], Corners::Filled).unwrap();
+        b.check_solid().unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let got = volume(&b);
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "tilted floor: got={got} expected={expected} diff={}",
+            expected - got
+        );
+    }
 }
 
 /// #41072: rounding the inside edge where a boss (R = 5 at (0, 19.2), H = 16) meets a drum

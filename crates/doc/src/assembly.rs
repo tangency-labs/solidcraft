@@ -839,6 +839,7 @@ impl FeatureKind {
                 | FeatureKind::SurfaceUntrim { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceInsertKnot { .. }
                 | FeatureKind::SurfaceRemoveKnots { .. }
+                | FeatureKind::Thicken { varying: Some(_), .. }
         )
     }
 
@@ -859,7 +860,7 @@ impl FeatureKind {
             }
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
             FeatureKind::SurfaceUntrim { face, .. } => vec![face.body.as_ref()],
-            _ => Vec::new(),
+            kind => crate::sheet_of_places(kind).into_iter().map(|sheet| &**sheet).collect(),
         }
     }
 
@@ -899,11 +900,16 @@ impl FeatureKind {
     /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too, and the picks of an
     /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`). All that a knot
     /// edit keeps, its pick and the directions u and v ran in there (`made_on`), is in its body's frame.
+    /// So are the places of a Thicken's varying thickness (#34045), all on one sheet; a Thicken has no
+    /// other point.
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
         if let FeatureKind::SurfaceInsertKnot { body, .. } | FeatureKind::SurfaceRemoveKnots { body, .. } = self {
             if let Some(d) = moved(body) {
                 self.transform_geometry(&d);
             }
+            return;
+        }
+        if crate::pick_distances::move_places(self, moved) {
             return;
         }
         if let Some((body, kept)) = self.picks_on_source() {

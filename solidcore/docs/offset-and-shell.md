@@ -1077,6 +1077,17 @@ move is refused and the part stays as it was. Two cases still leave the round wh
 that is no round hole, and a hole that leaves a strip of the moved side beside the round, which is
 then a face of its own.
 
+**A round that rests on an edge** (tangency-labs/solidcraft#42589). At a wall's foot, on a ledge
+narrower than the ball, the round is tangent to the wall alone and ends on the ledge's edge
+(`generic-blend.md`), so it is no blend that follows, and the move left it as it was, or cut or
+carried it on. Where the ball sits hangs on the wall, on the ledge and on the face past the edge.
+`offset_faces/edge_rests.rs` finds such a face from its definition (a support that has shrunk to a
+curve) or, a straight round being stored as its cylinder, from its shape: a concave cylinder or
+torus that is tangent to a wall and ends along its length on a sharp edge, and lies on no floor. An
+arc somebody drew there looks the same, so `rounds_left_on_edges` only names the faces, and the
+application, which knows that a fillet made one, refuses the move before it starts. A turn about the
+edge itself leaves the ball where it is. Test: `offset_side_beside_foot_round.rs`.
+
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane not square to the pull turns about its
 line on the neutral plane until its angle with the pull is its own lean plus the draft angle (a
 side parallel to the pull ends at the draft angle); a cone or cylinder about the
