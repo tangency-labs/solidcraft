@@ -1389,6 +1389,8 @@ mod tests {
             (3e-3, 5e-4, 0.5, 0.25, 3.03e-3),
             // A band too narrow to close along v, whose ends there lie farther apart.
             (2e-3, 0.02, 0.05, 0.03, 2.02e-3),
+            // One that closes along v only at a finer number than it takes along u.
+            (0.02, 1e-3, 0.075, 0.03, 0.0202),
             // The gap and its margin just past the loosest edge.
             (0.0299, 5.0, 2.0, 0.03, 0.03),
         ];

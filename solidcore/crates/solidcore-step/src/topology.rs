@@ -2320,17 +2320,18 @@ pub(crate) fn accuracy_closing(s: &BSurface, from: f64, most: f64) -> f64 {
     // Room for the rounding of the written file.
     let stated = |least: f64| (CLOSING_MARGIN * least).min(most).max(from);
     let least = |repair: &SeamRepair| stated(repair.gap.max(repair.moves));
-    let closes = |tol: f64| closed_within(s, tol).is_some();
-    let mut each: Vec<f64> = [&u, &v].into_iter().flatten().map(least).collect();
-    each.sort_by(f64::total_cmp);
+    let closes = |d: usize, tol: f64| close_spline_in(s, tol, d, None, EFF_ZERO).is_some() && closed_within(s, tol).is_some();
+    let mut each: Vec<(usize, f64)> = [&u, &v].into_iter().enumerate().filter_map(|(d, repair)| Some((d, least(repair.as_ref()?)))).collect();
+    each.sort_by(|(_, a), (_, b)| b.total_cmp(a));
     if let (Some(u), Some(v)) = (&u, &v) {
         // A ring closed along both is moved twice.
-        let both = each.iter().copied().fold(stated(u.moves + v.moves), f64::max);
-        if [0, 1].iter().all(|d| close_spline_in(s, both, *d, None, EFF_ZERO).is_some()) && closes(both) {
+        let both = each.iter().map(|(_, tol)| *tol).fold(stated(u.moves + v.moves), f64::max);
+        if closes(0, both) && closes(1, both) {
             return both;
         }
     }
-    each.into_iter().find(|tol| closes(*tol)).unwrap_or(from)
+    // The wider opening first: a surface narrow the other way closes there at a finer number only.
+    each.into_iter().find(|(d, tol)| closes(*d, *tol)).map_or(from, |(_, tol)| tol)
 }
 
 /// How much more than the least accuracy that closes a surface a file states.
