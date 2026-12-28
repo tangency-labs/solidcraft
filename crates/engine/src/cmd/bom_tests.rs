@@ -654,6 +654,24 @@ fn a_part_made_from_a_switched_off_body_leaves_the_bill_of_materials() {
     let state = s.model.state();
     let both = s.doc.find_component("Both").unwrap();
     assert_eq!(state.bodies.iter().zip(s.doc.model_body_components(&state)).map(|(b, c)| (b.name.as_str(), c)).collect::<Vec<_>>(), [("Base", both)]);
+
+    // The material a cut keeps and a renamed piece of a join are named apart from a feature's own bodies.
+    let slot = json!({"length": 1, "width": 30, "height": 30, "corner": [6, -10, -10], "operation": "cut", "targets": ["Bar"], "name": "Second", "keep_removed": true});
+    let block = json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "targets": ["Bar"], "name": "Second"});
+    for (second, body) in [(slot, "Body1"), (block, "Bar (1)")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Bar"}));
+        run(&mut s, "solid.box", second);
+        run(&mut s, "component.create", json!({"name": "Lug", "activate": false}));
+        run(&mut s, "body.rename", json!({"body": body, "name": "Piece"}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["Piece"], "component": "Lug"}));
+        let parts = |s: &mut Session| summary(&run(s, "assembly.bom", json!({}))).into_iter().map(|(_, part, _)| part).collect::<Vec<_>>();
+        assert!(parts(&mut s).contains(&"Lug".to_string()), "{body}: {:?}", parts(&mut s));
+        run(&mut s, "timeline.suppress", json!({"features": ["Second"], "suppressed": true}));
+        let said: Vec<_> = s.model.results.iter().flat_map(|r| [r.error.clone(), r.warning.clone()]).flatten().collect();
+        assert_eq!(said, ["`Piece` is left out: the feature that makes it is suppressed"], "{body}");
+        assert!(!parts(&mut s).contains(&"Lug".to_string()), "{body}: {:?}", parts(&mut s));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -29475,8 +29475,8 @@ enum PatternPrepError {
 }
 
 /// Whether `name` is made by a suppressed feature before `f` in the timeline.
-fn body_made_by_suppressed_feature(doc: &Document, f: &Feature, name: &str) -> bool {
-    doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed && g.body_names.iter().any(|n| n.trim() == name))
+pub(crate) fn body_made_by_suppressed_feature(doc: &Document, f: &Feature, name: &str) -> bool {
+    doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed && g.made_names().any(|n| n == name))
 }
 
 /// Why a pattern or mirror cannot copy Combine `f`, if it cannot: its tools are placed with
@@ -41017,7 +41017,7 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::BodyTransfer { bodies, from, to, transform } => {
-            crate::body_transfer::evaluate(doc, st, f.id, &crate::plain(bodies), *from, *to, *transform, warning)
+            crate::body_transfer::evaluate(doc, st, f, &crate::plain(bodies), *from, *to, *transform, warning)
         }
         FeatureKind::SheetBase { .. }
         | FeatureKind::SheetContour { .. }

@@ -88,7 +88,7 @@ pub(crate) fn switched_off_destinations(doc: &Document) -> impl Iterator<Item = 
     let mut at: BTreeMap<&str, u64> = BTreeMap::new();
     for f in doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)) {
         if f.suppressed {
-            unmade.extend(f.body_names.iter().map(|n| n.trim()));
+            unmade.extend(f.made_names());
         } else if let crate::FeatureKind::BodyTransfer { bodies, to, .. } = &f.kind {
             at.extend(bodies.iter().map(AsRef::<str>::as_ref).filter(|name| unmade.contains(name)).map(|name| (name, *to)));
         }
@@ -103,7 +103,7 @@ pub(crate) fn switched_off_destinations(doc: &Document) -> impl Iterator<Item = 
 pub(crate) fn evaluate(
     doc: &Document,
     st: &mut ModelState,
-    feature: u64,
+    feature: &crate::Feature,
     bodies: &[String],
     from: u64,
     to: u64,
@@ -114,8 +114,7 @@ pub(crate) fn evaluate(
     let mut moved = Vec::with_capacity(bodies.len());
     for name in bodies {
         let Some((slot, old)) = st.bodies.iter().enumerate().find(|(_, b)| b.name == *name) else {
-            let mut before = doc.features.iter().take_while(|g| g.id != feature);
-            if before.any(|g| g.suppressed && g.body_names.iter().any(|n| n.trim() == name)) {
+            if crate::eval::body_made_by_suppressed_feature(doc, feature, name) {
                 crate::eval::append_warning(warning, format!("`{name}` is left out: the feature that makes it is suppressed"));
                 continue;
             }
