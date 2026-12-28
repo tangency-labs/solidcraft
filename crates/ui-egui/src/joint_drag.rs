@@ -1082,7 +1082,7 @@ mod tests {
         assert_eq!(crate::render_workspace::interactive_command_info(&h.app, spec).icon, "drag_scope_none");
         let rows = crate::context_menu::items(&h.app, &crate::context_menu::Target::DragScope);
         let checked: Vec<_> = rows.iter().filter(|row| row.checked == Some(true)).map(|row| row.label.as_str()).collect();
-        assert_eq!((rows.len(), checked), (4, vec!["Nothing (selection box)"]));
+        assert_eq!((rows.len(), checked), (5, vec!["Nothing (selection box)"]));
         for assembling in [true, false] {
             if !assembling {
                 run(&mut h, "assemble.finish", json!({}));
