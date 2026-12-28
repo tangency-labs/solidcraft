@@ -95,7 +95,28 @@ impl Stop {
 /// already, that one stops `f` too. Returns `f`'s answer and whether the limit, rather than that
 /// token, stopped it.
 pub fn within_polls<R>(polls: u64, f: impl FnOnce() -> R) -> (R, bool) {
-    let mine = Stop(Arc::new(Token { cancel: CancelToken::after_polls(polls), ..Token::default() }));
+    limited(CancelToken::after_polls(polls), polls, f)
+}
+
+/// [`within_polls`] with the evaluations of blend faces counted instead
+/// ([`solidcore::kernel::CancelToken::after_evaluations`]): for work whose time goes into
+/// intersecting blend faces, where one check for a stop may stand for a hundred times the work of
+/// another. Stopped also where one pair of faces takes more than `each_pair` of them
+/// ([`solidcore::kernel::CancelToken::after_evaluations_or_pair`]).
+pub fn within_evaluations<R>(evaluations: u64, each_pair: u64, f: impl FnOnce() -> R) -> (R, bool) {
+    limited(CancelToken::after_evaluations_or_pair(evaluations, each_pair), evaluations, f)
+}
+
+/// The evaluations of blend faces a second try of a refused boolean may take where the doubt is
+/// how a curve's end is read, about two seconds of them. Of 2,000 joins of a block and a slab with
+/// two rounded edges, the tries that build take up to 98,000 and the refused ones up to 211,000,
+/// but for two slabs of 28,000,000 and more, which would be refused after twice the time (#42249).
+pub const SECOND_TRY_EVALUATIONS: u64 = 3_000_000;
+
+/// Run `f` under `cancel`, which counts its work and stops it at `most`, and under this thread's
+/// token. Returns `f`'s answer and whether the count, rather than that token, stopped it.
+fn limited<R>(cancel: CancelToken, most: u64, f: impl FnOnce() -> R) -> (R, bool) {
+    let mine = Stop(Arc::new(Token { cancel, ..Token::default() }));
     let over = current();
     if let Some(over) = &over {
         over.0.link(&mine.0);
@@ -105,7 +126,7 @@ pub fn within_polls<R>(polls: u64, f: impl FnOnce() -> R) -> (R, bool) {
     }
     let answer = scoped(Some(mine.clone()), f);
     let over_stopped = over.as_ref().is_some_and(Stop::is_stopped);
-    let spent = !over_stopped && mine.0.cancel.polls().is_some_and(|made| made >= polls);
+    let spent = !over_stopped && mine.0.cancel.polls().is_some_and(|made| made >= most);
     (answer, spent)
 }
 

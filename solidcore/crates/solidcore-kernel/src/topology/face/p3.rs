@@ -3745,6 +3745,9 @@ pub fn face_intersect_breps_cached(
         let this_handle = SideObject(0, CacheObject::Surface(f));
         let other_handle = SideObject(other_index, CacheObject::Surface(other));
         let mut sided = SidedFaceServices(services);
+        if let Some(token) = &k.cancel {
+            token.pair_of_faces(true);
+        }
         let step: Result<()> = (|| {
             let r = surface.global_surface_intersect_with_context(
                 k,
@@ -3899,6 +3902,9 @@ pub fn face_intersect_breps_cached(
             }
             Ok(())
         })();
+        if let Some(token) = &k.cancel {
+            token.pair_of_faces(false);
+        }
         // hand the caches back for the next call
         for (service, slot) in sided.0.into_iter().zip(face_caches.iter_mut()) {
             if let Some(slot) = slot.as_deref_mut() {

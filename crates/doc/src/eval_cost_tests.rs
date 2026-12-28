@@ -8702,6 +8702,114 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
     });
 }
 
+/// #42380: a round at the foot of a boss as wide as the flat it stands on, one side of which is
+/// refused, gives the same refusal with "Certify geometry" on and off, though the certified runs
+/// after a fast one do not make the sides again.
+#[test]
+fn a_foot_with_a_refused_side_is_refused_alike_with_certify_geometry_on_and_off() {
+    let round = |at: &[Vec3], radius: &str, overflow| FeatureKind::Fillet {
+        faces: Vec::new(),
+        edges: at.iter().copied().map(Position).collect(),
+        radius: radius.into(),
+        body: None,
+        style: Default::default(),
+        fit: Default::default(),
+        corner: Default::default(),
+        setbacks: Vec::new(),
+        turn: Default::default(),
+        tangent_chain: true,
+        edge_radii: Vec::new(),
+        overflow,
+        saved_radii: Vec::new(),
+    };
+    let refusal = || {
+        let mut doc = Document::new("boss as wide as its flat");
+        block(&mut doc, "Part", Vec3::ZERO, [25.2, 55.6, 13.4]);
+        let sides = [Vec3::new(25.2, 27.8, 13.4), Vec3::new(0.0, 27.8, 13.4)];
+        doc.add_feature(round(&sides, "5", crate::FilletOverflow::RollPast), None).unwrap();
+        let boss = FeatureKind::Cylinder {
+            base: point_expr(Vec3::new(12.6, 27.8, 13.4)),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: "7.6".into(),
+            height: "18.6".into(),
+            operation: Operation::Join,
+            references: Vec::new(),
+        };
+        doc.add_feature(boss, None).unwrap();
+        let foot = round(&[Vec3::new(12.6, 35.4, 13.4)], "4.14", crate::FilletOverflow::KeepEdges);
+        let foot = doc.add_feature(foot, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let errors = model.results.iter().filter(|r| r.error.is_some()).count();
+        assert_eq!(errors, 1, "only the foot is refused");
+        model.result(foot).and_then(|r| r.error.clone()).unwrap_or_default()
+    };
+    let on = refusal();
+    assert!(on.contains("the blend runs off the flat face beside its edge"), "{on}");
+    assert_eq!(kernel::rigor::following_designs(refusal), on);
+}
+
+/// #42380: with "Certify geometry" off, a round at the foot of a boss as wide as the flat it stands
+/// on, whose two sides take too long to join, is refused once. A certified run counts the same work
+/// and stops at the same place, and so does the round that rolls past the edges where keeping them
+/// fails: each only doubled the refusal's time.
+#[test]
+fn a_foot_whose_sides_take_too_long_to_join_is_refused_once_with_certify_geometry_off() {
+    kernel::rigor::following_designs(|| {
+        let mut doc = Document::new("boss as wide as its flat");
+        block(&mut doc, "Part", Vec3::ZERO, [600.0, 800.0, 200.0]);
+        let sides = [Vec3::new(600.0, 400.0, 200.0), Vec3::new(0.0, 400.0, 200.0)];
+        let edges = FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: sides.into_iter().map(Position).collect(),
+            radius: "50".into(),
+            body: None,
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: true,
+            edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::RollPast,
+            saved_radii: Vec::new(),
+        };
+        doc.add_feature(edges, None).unwrap();
+        let boss = FeatureKind::Cylinder {
+            base: point_expr(Vec3::new(300.0, 400.0, 200.0)),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: "250".into(),
+            height: "150".into(),
+            operation: Operation::Join,
+            references: Vec::new(),
+        };
+        doc.add_feature(boss, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        let foot = FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: [Vec3::new(300.0, 650.0, 200.0)].into_iter().map(Position).collect(),
+            radius: "10".into(),
+            body: None,
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: true,
+            edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::KeepEdges,
+            saved_radii: Vec::new(),
+        };
+        let foot = doc.add_feature(foot, None).unwrap();
+        let work = counted(|| model.evaluate(&doc));
+        let error = model.result(foot).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("the flat face beside the edge ends at (50, 400, 200) mm, where the edge touches its rim"), "{error}");
+        assert_eq!(work.blends, 1, "a join stopped at its limit is not tried again: {work:?}");
+    });
+}
+
 /// A round the kernel refuses without naming a radius that fits does not make the document
 /// search for the largest radius that fits (#4282): the search cannot be guided then, and it
 /// blends every edge again for each of the sizes it tries. On the design of #4282 (a cube with

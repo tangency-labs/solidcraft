@@ -12458,6 +12458,9 @@ fn ms_since(start: web_time::Instant) -> f64 {
 ///   certified run built one, and where its words differed it had spent its time proving a
 ///   round only to refuse it for want of work (a report's inner rim: 959 s of the 967 s), so
 ///   the fast run's cause, the corner, is the more useful refusal;
+/// - a round of a boss's foot stopped at the limit on the work of joining its sides
+///   ([`kernel::failure::stopped_at_its_limit`]): a certified run counts the same work and is
+///   stopped at the same place, ten seconds later (#42380);
 /// - an external geometry import ([`FeatureKind::Import`]) that failed STEP/record decoding or
 ///   coordinate-ceiling input checks (`DocError::Invalid` or `KernelError::Invalid` /
 ///   `CoordinateCeiling`): retrying under [`kernel::rigor::Rigor::Certified`] repeats the same
@@ -14410,80 +14413,90 @@ impl Model {
                             let mut stopped = false;
                             // Its steps made its bodies: a failure after that is the check's.
                             let mut made = false;
+                            // The certified run repeats a run that failed: an operation's own second
+                            // tries are not made again in it (`kernel::rigor::repeating`, #42249).
+                            // Where the fast run failed at an earlier step, the certified run is the
+                            // first to reach a later one, and that try is not made for it at all:
+                            // it is then refused as before #42249. None of 2,000 joins of a block to
+                            // a rounded slab was lost by this.
+                            let repeats = retry_refused || at != start_at;
                             let r = kernel::rigor::second_try(check_refusal.is_some(), || {
-                                kernel::with_rigor(at, || {
-                                    kernel::guard(&f.name, || {
-                                        let _val_guard = EvalValidationGuard::new(validation);
-                                        if let Ok(mut c) = self.cache.lock() {
-                                            c.built += 1;
-                                        }
-                                        let (r, steps) = kernel::validating_recorded(validation, records, || {
-                                            IMPORT_HEALS.with(|h| *h.borrow_mut() = self.import_digests.heals(f.id).cloned());
-                                            IMPORT_LAST.with(|l| *l.borrow_mut() = self.import_digests.last.get(&f.id).cloned());
-                                            let meshes = prepared_meshes.as_ref().filter(|(id, _)| *id == f.id).map(|(_, meshes)| meshes);
-                                            let r = eval_feature(
-                                                eval_doc,
-                                                vals,
-                                                f,
-                                                &mut next,
-                                                &mut warning,
-                                                &mut import_report,
-                                                &mut repair,
-                                                heal,
-                                                meshes,
-                                                prepared_imports.get(f.id),
-                                                self.import_layouts
-                                                    .get(&f.id)
-                                                    .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
-                                                    .zip(self.results.get(i).filter(|r| r.id == f.id)),
-                                                &ReplayHistory { doc, results: &out, empty: &self.empty },
-                                                Some(&before_states),
-                                            );
-                                            IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
-                                            IMPORT_LAST.with(|l| *l.borrow_mut() = None);
-                                            r
-                                        });
-                                        recorded = Some(steps);
-                                        // Recorded under off, the steps are checked only where an
-                                        // `each_feature` evaluation takes the build.
-                                        let deferred = steps.deferred && validation != kernel::Validation::Off;
-                                        r.map_err(|e| match e {
-                                            // A panic the kernel caught stays one.
-                                            crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
-                                            e => {
-                                                stopped = matches!(e, crate::DocError::Kernel(kernel::KernelError::Stopped(_)));
-                                                kernel_error_code = feature_failure_code(&e);
-                                                settled = proofs_cannot_change(&f.kind, &e)
-                                                    || kernel_error_code.as_ref().is_some_and(kernel::failure::corner_edges_not_computed);
-                                                if let crate::DocError::LostProjections { links, .. } = &e {
-                                                    lost_projections = Some(Arc::new(links.clone()));
-                                                }
-                                                if let crate::DocError::RefusedFaces { faces, .. } = &e {
-                                                    refused_faces = Some(Arc::new((**faces).clone()));
-                                                }
-                                                let e = crate::parting_draft::name_body_choices(eval_doc, f, &next, e);
-                                                let left = |id: u64| out.iter().find(|r| r.id == id && r.error.is_none()).map(|r| &*r.state);
-                                                let e = crate::pattern_pieces::explain_lost_piece(eval_doc, f, &left, e);
-                                                kernel::KernelError::Failed(e.in_feature(&f.name).to_string())
+                                kernel::rigor::repeating(repeats, || {
+                                    kernel::with_rigor(at, || {
+                                        kernel::guard(&f.name, || {
+                                            let _val_guard = EvalValidationGuard::new(validation);
+                                            if let Ok(mut c) = self.cache.lock() {
+                                                c.built += 1;
                                             }
-                                        })?;
-                                        made = true;
-                                        // The checks the feature's steps left to its end: the bodies it keeps.
-                                        if !deferred {
-                                            Ok(())
-                                        } else if !retry_refused
-                                            && at == first
-                                            && let Some(detached) = checks.detach(&state, &next)
-                                        {
-                                            apart = Some((detached, replaced(&state, &next)));
-                                            Ok(())
-                                        } else {
-                                            // At the design's rigor, as a detached check runs: with "Certify
-                                            // geometry" off, a certified retry may keep faces that fast features
-                                            // before it built, whose stated bounds nothing proved. Checked
-                                            // certified, reading those back would refuse a sound result.
-                                            kernel::with_rigor(feature_rigor(doc, f), || check_kept(&state, &next))
-                                        }
+                                            let (r, steps) = kernel::validating_recorded(validation, records, || {
+                                                IMPORT_HEALS.with(|h| *h.borrow_mut() = self.import_digests.heals(f.id).cloned());
+                                                IMPORT_LAST.with(|l| *l.borrow_mut() = self.import_digests.last.get(&f.id).cloned());
+                                                let meshes = prepared_meshes.as_ref().filter(|(id, _)| *id == f.id).map(|(_, meshes)| meshes);
+                                                let r = eval_feature(
+                                                    eval_doc,
+                                                    vals,
+                                                    f,
+                                                    &mut next,
+                                                    &mut warning,
+                                                    &mut import_report,
+                                                    &mut repair,
+                                                    heal,
+                                                    meshes,
+                                                    prepared_imports.get(f.id),
+                                                    self.import_layouts
+                                                        .get(&f.id)
+                                                        .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
+                                                        .zip(self.results.get(i).filter(|r| r.id == f.id)),
+                                                    &ReplayHistory { doc, results: &out, empty: &self.empty },
+                                                    Some(&before_states),
+                                                );
+                                                IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
+                                                IMPORT_LAST.with(|l| *l.borrow_mut() = None);
+                                                r
+                                            });
+                                            recorded = Some(steps);
+                                            // Recorded under off, the steps are checked only where an
+                                            // `each_feature` evaluation takes the build.
+                                            let deferred = steps.deferred && validation != kernel::Validation::Off;
+                                            r.map_err(|e| match e {
+                                                // A panic the kernel caught stays one.
+                                                crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
+                                                e => {
+                                                    stopped = matches!(e, crate::DocError::Kernel(kernel::KernelError::Stopped(_)));
+                                                    kernel_error_code = feature_failure_code(&e);
+                                                    settled = proofs_cannot_change(&f.kind, &e)
+                                                        || kernel_error_code.as_ref().is_some_and(kernel::failure::corner_edges_not_computed)
+                                                        || kernel_error_code.as_ref().is_some_and(kernel::failure::stopped_at_its_limit);
+                                                    if let crate::DocError::LostProjections { links, .. } = &e {
+                                                        lost_projections = Some(Arc::new(links.clone()));
+                                                    }
+                                                    if let crate::DocError::RefusedFaces { faces, .. } = &e {
+                                                        refused_faces = Some(Arc::new((**faces).clone()));
+                                                    }
+                                                    let e = crate::parting_draft::name_body_choices(eval_doc, f, &next, e);
+                                                    let left = |id: u64| out.iter().find(|r| r.id == id && r.error.is_none()).map(|r| &*r.state);
+                                                    let e = crate::pattern_pieces::explain_lost_piece(eval_doc, f, &left, e);
+                                                    kernel::KernelError::Failed(e.in_feature(&f.name).to_string())
+                                                }
+                                            })?;
+                                            made = true;
+                                            // The checks the feature's steps left to its end: the bodies it keeps.
+                                            if !deferred {
+                                                Ok(())
+                                            } else if !retry_refused
+                                                && at == first
+                                                && let Some(detached) = checks.detach(&state, &next)
+                                            {
+                                                apart = Some((detached, replaced(&state, &next)));
+                                                Ok(())
+                                            } else {
+                                                // At the design's rigor, as a detached check runs: with "Certify
+                                                // geometry" off, a certified retry may keep faces that fast features
+                                                // before it built, whose stated bounds nothing proved. Checked
+                                                // certified, reading those back would refuse a sound result.
+                                                kernel::with_rigor(feature_rigor(doc, f), || check_kept(&state, &next))
+                                            }
+                                        })
                                     })
                                 })
                             });
@@ -21403,6 +21416,16 @@ fn off_the_ends(mb: &ModelBody, edge: usize, p: Vec3) -> Vec3 {
 /// The edges a tapered fillet tapered (a point on each, with its taper).
 type Tapered = Vec<(Vec3, kernel::Taper)>;
 
+/// `e` with `words` said after its own. A blend stopped at a limit keeps its code, by which it is
+/// not run again with the proofs ([`kernel::failure::stopped_at_its_limit`], #42380).
+fn failed_with(e: kernel::KernelError, words: &str) -> kernel::KernelError {
+    if kernel::failure::code_for(&e).is_some_and(|code| kernel::failure::stopped_at_its_limit(&code)) {
+        kernel::failure::and_said(e, words)
+    } else {
+        e.failed_and(words)
+    }
+}
+
 /// A blend's refusal when the feature blended the picked edges' tangent chains too (tangent
 /// propagation, the default), saying so and how to blend the picked edges alone.
 fn with_propagation_hint(e: DocError) -> DocError {
@@ -21410,7 +21433,7 @@ fn with_propagation_hint(e: DocError) -> DocError {
     match e {
         DocError::Kernel(kernel::KernelError::TooLarge(m)) => DocError::Kernel(kernel::KernelError::TooLarge(m + HINT)),
         DocError::Kernel(kernel::KernelError::Invalid(m)) => DocError::Kernel(kernel::KernelError::Invalid(m + HINT)),
-        DocError::Kernel(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) => DocError::Kernel(e.failed_and(HINT)),
+        DocError::Kernel(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) => DocError::Kernel(failed_with(e, HINT)),
         DocError::Invalid(m) => DocError::Invalid(m + HINT),
         e => e,
     }
@@ -21438,7 +21461,7 @@ fn with_moved_picks_hint(e: DocError, moved: &[(Vec3, Vec3)]) -> DocError {
     match e {
         DocError::Kernel(kernel::KernelError::TooLarge(m)) => DocError::Kernel(kernel::KernelError::TooLarge(m + &hint)),
         DocError::Kernel(kernel::KernelError::Invalid(m)) => DocError::Kernel(kernel::KernelError::Invalid(m + &hint)),
-        DocError::Kernel(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) => DocError::Kernel(e.failed_and(&hint)),
+        DocError::Kernel(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) => DocError::Kernel(failed_with(e, &hint)),
         DocError::Invalid(m) => DocError::Invalid(m + &hint),
         e => e,
     }
@@ -40416,6 +40439,10 @@ fn eval_feature(
     let kept =
         forced || matches!(f.kind, FeatureKind::Chamfer { .. }) || overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::kept_edges);
     // (a cancelled evaluation stops the retry at the kernel's next check, as it stopped the first)
+    // Nor is a foot whose sides' rounds took too long to join asked again: rolling past the edges
+    // joins the same two rounds, for as long (#42380).
+    let too_long = |e: &DocError| feature_failure_code(e).as_ref().is_some_and(kernel::failure::stopped_at_its_limit);
+    let before_keeping = before_keeping.filter(|_| !result.as_ref().is_err_and(too_long));
     if let (Err(_), Some((st0, warning0))) = (&result, before_keeping) {
         let mut again = |f: &Feature, overflow: kernel::FilletOverflow| {
             let _scope = kernel::fillet_overflow_scope(overflow);

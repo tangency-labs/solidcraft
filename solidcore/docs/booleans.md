@@ -822,7 +822,7 @@ Still on the intersection tolerance:
   the other is past it, the curve may cross the edge at their closest approach. Each curve of
   a crossing is asked on its own, and askew or near an edge's end their answers differ, so an
   operation reads it so only on a second try, after the first failed or its result did not
-  pass the check (`session::settling_short_lines`). A curve that stays 1.5e-5 beside the edge,
+  pass the check (`session::settling_doubts`). A curve that stays 1.5e-5 beside the edge,
   both ends past the rule, is still along it, and so is a longer one that leaves the edge at a
   smaller angle.
 - a vertex of one operand on a line edge of the other (`split_edges_at_vertices`,

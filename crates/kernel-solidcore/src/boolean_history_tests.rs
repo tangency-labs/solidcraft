@@ -523,4 +523,57 @@ mod smlib {
         let b = boxed(5.0, 5.0, 5.0, 6.0, 6.0, 6.0);
         assert!(smlib_boolean(&a, &b, BoolOp::Intersect).unwrap().is_none());
     }
+
+    /// #42249: the second try of a refused join, with the ends of its curves left where they were
+    /// traced beside a point where two faces touch, stops at a count of its work. Below the count
+    /// this one takes, the join keeps the refusal of the first try; within the limit it builds.
+    /// Expected, by the parts themselves: both less what they share, at most 1e-7 under the block.
+    #[test]
+    fn a_second_try_of_a_join_past_its_limit_keeps_the_first_refusal() {
+        // The rounds as a design makes them with "Certify geometry" off, the second one with the
+        // end of the first, which its edge runs on into.
+        let slab = crate::rigor::with_rigor(crate::rigor::Rigor::Fast, || {
+            let slab = boxed(0.0, 0.0, 0.0, 10.0, 8.0, 2.0);
+            let slab = crate::fillet_g2(&slab, &[Vec3::new(5.0, 8.0, 2.0)], 0.5).unwrap();
+            let edges = crate::tangent_chain(&slab, &[Vec3::new(0.0, 3.2, 2.0)]).unwrap();
+            crate::blend_variable::fillet_chord(&slab, &edges, 0.3).unwrap()
+        });
+        let block = boxed(0.15947760109141657, -2.0, 1.9999999, 5.0, 7.837900484657686, 4.9999999);
+        let volume = |b: &Body| crate::measure(b).unwrap().volume;
+        let within = |evaluations: u64| {
+            crate::smlib_boolean::limit_second_tries(evaluations);
+            let tries = crate::smlib_boolean::tries();
+            let step = crate::validation::Validation::EachStep;
+            let (made, _) = crate::validation::validating(step, || crate::boolean(&slab, &block, BoolOp::Union));
+            crate::smlib_boolean::limit_second_tries(u64::MAX);
+            (made, crate::smlib_boolean::tries() - tries)
+        };
+        let (refused, tried) = within(1_000);
+        let refused = refused.map(|_| ()).unwrap_err().to_string();
+        assert!(tried >= 2 && !refused.contains("too long") && !refused.contains("cancelled"), "{tried} tries: {refused}");
+        // The certified repeat of a feature whose fast run failed makes that try no second time.
+        let (repeated, less) = crate::rigor::repeating(true, || within(u64::MAX));
+        assert!(repeated.is_err() && less < tried, "{less} tries, {tried} in the first run");
+        let made = within(u64::MAX).0.unwrap().unwrap();
+        let shared = volume(&slab) + volume(&block) - volume(&made);
+        assert!((-1e-5..=1e-5).contains(&shared), "shared {shared}");
+    }
+
+    /// #42255: a join that leaves a solid open and stays refused is not tried again on operands
+    /// rebuilt from scratch. All its tries take under 1,000,000 evaluations of blend faces; with the
+    /// rebuilt ones they took over 3,000,000, and the refusal ten times as long.
+    #[test]
+    fn a_join_refused_for_a_leak_is_not_tried_on_rebuilt_operands() {
+        let slab = boxed(0.0, 0.0, 0.0, 100.0, 80.0, 20.0);
+        let slab = crate::fillet(&slab, &[Vec3::new(50.0, 80.0, 20.0)], 1.728271269).unwrap();
+        let edges = crate::tangent_chain(&slab, &[Vec3::new(0.0, 32.0, 20.0)]).unwrap();
+        let slab = crate::fillet_g2(&slab, &edges, 1.40702473).unwrap();
+        let block = boxed(-1.578424, 6.850779000000005, 19.99999, 78.414019, 84.338409, 31.80168);
+        let step = crate::validation::Validation::EachStep;
+        let join = || crate::validation::validating(step, || crate::boolean(&block, &slab, BoolOp::Union)).0;
+        let (made, spent) = solidcraft_smlib::stop::within_evaluations(2_000_000, u64::MAX, join);
+        assert!(!spent, "the join took over 2,000,000 evaluations");
+        // Main refuses it too; a build that joins it needs another such join here.
+        assert!(made.is_err(), "joined: find another refused join for this test");
+    }
 }

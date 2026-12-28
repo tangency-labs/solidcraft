@@ -1829,6 +1829,16 @@ fn without_bites(sides: &[Vec<Point2>], tol: f64) -> Loop2 {
     polygon_through(&out)
 }
 
+/// Whether a body of volume `joined` has gained over the one of volume `before` what its parts, each
+/// rounded on its own to a volume of `parts`, gained together: the rounds of a foot in parts, which
+/// touch and do not overlap. The volumes are measured to about 1e-9 of the body's, so within 1e-8 of
+/// it and 1e-5 of the gain. `false` where the parts gained nothing.
+pub fn gained_as_its_parts(before: f64, parts: &[f64], joined: f64) -> bool {
+    let added: f64 = parts.iter().map(|part| part - before).sum();
+    let off = (joined - before - added).abs();
+    added > 0.0 && off <= 1e-5 * added + 1e-8 * before
+}
+
 /// A closed loop of concave edges round a boss's foot on a flat face, and the slab that carries
 /// that face on past where it turns away ([`carried_loop`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -2840,5 +2850,17 @@ mod tests {
         for e in leaning {
             assert!(carried_faces(&k, &mut tapered, e, 6.0).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn a_foot_joined_from_its_parts_has_gained_what_they_did() {
+        let is = |parts: &[f64], joined| gained_as_its_parts(1000.0, parts, joined);
+        assert!(is(&[1002.0, 1003.0], 1005.0));
+        assert!(is(&[1002.0, 1003.0], 1005.00005));
+        // one part lost, material added between them, nothing gained, not a number
+        assert!(!is(&[1002.0, 1003.0], 1003.0));
+        assert!(!is(&[1002.0, 1003.0], 1005.0001));
+        assert!(!is(&[1000.0, 1000.0], 1000.0));
+        assert!(!is(&[f64::NAN, 1003.0], 1005.0));
     }
 }

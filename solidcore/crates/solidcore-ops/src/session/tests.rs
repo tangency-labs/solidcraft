@@ -1466,8 +1466,9 @@ fn a_second_try_does_not_leave_the_crossings_out() {
 #[test]
 fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
     let run = |doubt: bool, stands: [bool; 2]| {
+        // (in the repeat of a failed feature too, as before)
         let mut ran = 0_usize;
-        let made = settling_short_lines(
+        let made = settling_doubts(
             || {
                 ran += 1;
                 CONTACTS.with(|c| {
@@ -1480,6 +1481,7 @@ fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
                 ran
             },
             |&r| stands[r - 1],
+            true,
         );
         (made, ran)
     };
@@ -1487,6 +1489,131 @@ fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
     assert_eq!(run(true, [false, false]), (1, 2));
     assert_eq!(run(true, [true, true]), (1, 1));
     assert_eq!(run(false, [false, true]), (1, 1));
+}
+
+/// `f` as the application runs an operation: inside [`settling_splits`], which here has no doubt of
+/// its own.
+fn as_an_operation<T>(f: impl FnMut() -> T) -> T {
+    settling_splits(f, |_| true, |_| true)
+}
+
+/// solidcraft#42249: an operation that fails after an end was moved onto a node beside it runs
+/// again with such ends left as traced, and that answer is taken where it stands; one that stands,
+/// or fails without such an end, runs once, as do a later try of the operation and the repeat of one
+/// that failed. An end moved by the operation before does not count.
+#[test]
+fn an_operation_that_moved_a_near_end_is_tried_with_it_left() {
+    let repeating = Cell::new(false);
+    let run = |moved: bool, stands: [bool; 2]| {
+        let mut ran = 0_usize;
+        let made = as_an_operation(|| {
+            settling_doubts(
+                || {
+                    ran += 1;
+                    CONTACTS.with(|c| {
+                        let c = c.borrow();
+                        assert_eq!(c.leaves_near_ends(), ran == 2);
+                        if moved && !c.leaves_near_ends() {
+                            c.note_near_end_moved();
+                        }
+                    });
+                    ran
+                },
+                |&r| stands[r - 1],
+                repeating.get(),
+            )
+        });
+        (made, ran)
+    };
+    assert_eq!(run(true, [false, true]), (2, 2));
+    assert_eq!(run(true, [false, false]), (1, 2));
+    assert_eq!(run(true, [true, true]), (1, 1));
+    assert_eq!(run(false, [false, true]), (1, 1));
+    assert_eq!(trying_again(|| run(true, [false, true])), (1, 1));
+    repeating.set(true);
+    assert_eq!(run(true, [false, true]), (1, 1));
+
+    // stopped in the second try: that is the answer, not the first try's refusal
+    let mut ran = 0_usize;
+    let stopped = as_an_operation(|| {
+        settling_doubts(
+            || {
+                ran += 1;
+                if ran == 2 {
+                    return Err(Error::Cancelled);
+                }
+                CONTACTS.with(|c| c.borrow().note_near_end_moved());
+                Err(Error::Refused {
+                    operation: "join",
+                    reason: "a leak",
+                })
+            },
+            |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled)),
+            false,
+        )
+    });
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(ran, 2);
+}
+
+/// solidcraft#42249 beside #29806: an operation that fails with both a short line and a moved end is
+/// tried once with each, from the first reading, never with both: three tries at most, and nested in
+/// nothing of its own. The first of the two that stands is the answer, and where neither does the
+/// first try's refusal, with its words.
+#[test]
+fn an_operation_with_two_doubts_is_tried_once_for_each() {
+    let run = |stands: Option<usize>| {
+        let mut ran = Vec::new();
+        let made = as_an_operation(|| {
+            settling_doubts(
+                || {
+                    CONTACTS.with(|c| {
+                        let c = c.borrow();
+                        ran.push((c.crosses_short_lines(), c.leaves_near_ends()));
+                        c.note_short_line();
+                        c.note_near_end_moved();
+                    });
+                    DETAIL.with(|d| d.replace(Some(format!("try {}", ran.len()))));
+                    ran.len()
+                },
+                |&r| Some(r) == stands,
+                false,
+            )
+        });
+        (made, ran, take_failure_detail())
+    };
+    let (first, crossing, leaving) = ((false, false), (true, false), (false, true));
+    let (made, ran, words) = run(None);
+    assert_eq!((made, ran), (1, vec![first, crossing, leaving]));
+    assert_eq!(words.as_deref(), Some("try 1"));
+    assert_eq!(run(Some(1)).1, [first]);
+    let (made, ran, _) = run(Some(2));
+    assert_eq!((made, ran), (2, vec![first, crossing]));
+    let (made, ran, _) = run(Some(3));
+    assert_eq!((made, ran), (3, vec![first, crossing, leaving]));
+
+    // the operation's other tries leave the ends no second time, and the next operation does again
+    let doubtful = |leaving: &Cell<usize>| {
+        settling_doubts(
+            || {
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    leaving.set(leaving.get() + usize::from(c.leaves_near_ends()));
+                    c.note_near_end_moved();
+                });
+            },
+            |()| false,
+            false,
+        );
+    };
+    for _ in 0..2 {
+        let leaving = Cell::new(0);
+        as_an_operation(|| {
+            doubtful(&leaving);
+            doubtful(&leaving);
+        });
+        assert_eq!(leaving.get(), 1);
+    }
 }
 
 /// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation

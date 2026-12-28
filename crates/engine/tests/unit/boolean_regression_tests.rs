@@ -5805,6 +5805,35 @@ fn a_block_sunk_a_hair_into_a_slab_with_two_rounded_edges_joins() {
     assert!((-1e-3..=3e-6 * length * 80.0 + 1e-3).contains(&shared), "shared {shared}");
 }
 
+/// #42249: two more such slabs with a block sunk a hair, joined both ways round. The block's bottom
+/// touches the rounds along their rims within the tolerance; an end of its curve on the corner
+/// between them was moved 2e-4 and less onto the point where they touch, off the next face's
+/// curve, and the join was refused. It is tried again with such an end left. Expected as above.
+#[test]
+fn a_block_sunk_a_hair_past_the_corner_of_two_rounds_joins_both_ways() {
+    let slabs = [
+        (0.5, json!({"edges": [[0, 3.2, 2]], "radius": 0.25, "body": "A", "type": "chord"}), 0.08788447874243321, 9.8939177324598, 3e-8),
+        (0.5, json!({"edges": [[0, 3.2, 2]], "radius": 0.3, "body": "A", "type": "chord"}), 0.15947760109141657, 9.837900484657686, 1e-7),
+    ];
+    for (radius, second, x, width, sunk) in slabs {
+        for (target, tool) in [("A", "B"), ("B", "A")] {
+            let mut s = crate::session();
+            s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 10, "width": 8, "height": 2, "operation": "new", "body_name": "A"}))
+                .unwrap();
+            s.execute("solid.fillet", &json!({"edges": [[5, 8, 2]], "radius": radius, "body": "A", "type": "curvature"})).unwrap();
+            s.execute("solid.fillet", &second).unwrap();
+            let block = json!({"corner": [x, -2, 2.0 - sunk], "length": 5.0 - x, "width": width, "height": 3, "operation": "new", "body_name": "B"});
+            s.execute("solid.box", &block).unwrap();
+            let both = volume(&s, "A") + volume(&s, "B");
+            s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": "join"}))
+                .unwrap_or_else(|e| panic!("{radius}, {tool} to {target}: {e}"));
+            assert_eq!(s.model.state().bodies.len(), 1);
+            let shared = both - volume(&s, target);
+            assert!((-1e-4..=sunk * 40.0 + 1e-4).contains(&shared), "{radius}, {tool} to {target}: shared {shared}");
+        }
+    }
+}
+
 /// #42255: another such join, of which only the union the other way round, with each face placed as
 /// in the first try, gives a body.
 /// Expected, by the parts themselves: both less what they share, the block's foot 3e-6 deep.

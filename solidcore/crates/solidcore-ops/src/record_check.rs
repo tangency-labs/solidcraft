@@ -154,15 +154,49 @@ pub fn faces_facing_apart(b: &Brep) -> Option<[u32; 2]> {
 /// by the record's topology only: two vertices in one place are two.
 #[must_use]
 pub fn parts_meeting_at_a_vertex(b: &Brep) -> Option<u32> {
+    parts_among(b, |_| true).0
+}
+
+/// `edges` (by index) grouped by the part of the faces `faces` each is on, where two of those parts
+/// meet at a vertex alone ([`parts_meeting_at_a_vertex`], of a sheet of `faces`): the groups by
+/// their parts' lowest faces, and each group's edges in the order given. `None` where no two parts
+/// meet so, where all the edges are on one part, or where one of them is on none or on two.
+#[must_use]
+pub fn edges_by_touching_part(
+    b: &Brep,
+    faces: &[usize],
+    edges: &[usize],
+) -> Option<Vec<Vec<usize>>> {
+    let (meeting, mut parent) = parts_among(b, |f| faces.contains(&f));
+    meeting?;
+    let mut groups = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+    for &e in edges {
+        let mut on = b.edges.get(e)?.uses.iter().map(|u| u.face as usize);
+        let face = on.find(|f| faces.contains(f))?;
+        if on.any(|f| faces.contains(&f)) {
+            return None;
+        }
+        groups
+            .entry(cad_geom::disjoint::root(&mut parent, face))
+            .or_default()
+            .push(e);
+    }
+    (groups.len() > 1).then(|| groups.into_values().collect())
+}
+
+/// [`parts_meeting_at_a_vertex`] of the faces `of` takes alone, with each face's part: a forest
+/// for [`cad_geom::disjoint::root`].
+fn parts_among(b: &Brep, of: impl Fn(usize) -> bool) -> (Option<u32>, Vec<usize>) {
     use cad_geom::disjoint::root;
+    let on = |e: &solidcore_record::brep::Edge| -> Vec<usize> {
+        let faces = e.uses.iter().map(|u| u.face as usize);
+        faces.filter(|&f| of(f)).collect()
+    };
     let mut parent: Vec<usize> = (0..b.faces.len()).collect();
     for edge in &b.edges {
-        for pair in edge.uses.windows(2) {
+        for pair in on(edge).windows(2) {
             let [u, v] = pair else { continue };
-            let (x, y) = (
-                root(&mut parent, u.face as usize),
-                root(&mut parent, v.face as usize),
-            );
+            let (x, y) = (root(&mut parent, *u), root(&mut parent, *v));
             if let Some(slot) = parent.get_mut(x.max(y)) {
                 *slot = x.min(y);
             }
@@ -171,17 +205,17 @@ pub fn parts_meeting_at_a_vertex(b: &Brep) -> Option<u32> {
     let mut part_at = std::collections::BTreeMap::new();
     let mut meeting = None::<u32>;
     for edge in &b.edges {
-        let Some(u) = edge.uses.first() else {
+        let Some(&face) = on(edge).first() else {
             continue;
         };
-        let part = root(&mut parent, u.face as usize);
+        let part = root(&mut parent, face);
         for v in edge.vertices {
             if *part_at.entry(v).or_insert(part) != part {
                 meeting = Some(meeting.map_or(v, |least| least.min(v)));
             }
         }
     }
-    meeting
+    (meeting, parent)
 }
 
 /// The faces of a flat sheet that `patches` would only double: closed by them, it would be a shell

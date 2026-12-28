@@ -585,32 +585,72 @@ fn settled<T>(
     settling(first, others, attempt, stands)
 }
 
-/// Runs `attempt` with this thread's readings, and once more where its answer does not stand
-/// (`stands`) and a short line that leaves an edge was taken as running along it: then with every
-/// such line crossing its edge ([`ContactReadings::crossing_short_lines`],
-/// tangency-labs/solidcraft#29806). Two boxes whose edges cross just past the tolerance may need
-/// it. The second answer is returned only where it stands, and else the first, with its failure's
-/// words and code for [`take_failure_detail`] and [`take_failure_code`]. It may be the attempt of
-/// [`settling_contacts`]: each reading of the contacts is then tried both ways.
+/// Runs `attempt` with this thread's readings, and where its answer does not stand (`stands`) once
+/// more for each doubt the operation noted, each of these tries with the readings of the first but
+/// for that doubt, never two together:
 ///
-/// `stands` is asked only where there was such a line. It is to be `true` for stopped work, which
+/// - a short line that leaves an edge was taken as running along it: then with every such line
+///   crossing its edge ([`ContactReadings::crossing_short_lines`], tangency-labs/solidcraft#29806).
+///   Two boxes whose edges cross just past the tolerance may need it.
+/// - an end of a crossing curve was moved onto a node beside it: then with such ends left where they
+///   were traced ([`ContactReadings::leaving_near_ends`], tangency-labs/solidcraft#42249). Once in
+///   an operation ([`settling_splits_held`]), whatever its other tries, and not in a later try of
+///   it ([`trying_again`]), nor where the operation repeats one that made this try and failed
+///   (`repeating`).
+///
+/// The first of their answers that stands is returned, and where none does the first try's, with
+/// its failure's words and code for [`take_failure_detail`] and [`take_failure_code`]. It may be the
+/// attempt of [`settling_contacts`]: each reading of the contacts is then tried so.
+///
+/// `stands` is asked only where there was such a doubt. It is to be `true` for stopped work, which
 /// is then passed on and not tried again.
-pub fn settling_short_lines<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+pub fn settling_doubts<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    repeating: bool,
+) -> T {
     let readings = CONTACTS.with(|c| c.borrow().clone());
     // (an operation before this one may have noted into the same record)
     readings.forget_short_lines();
-    let first = reading_contacts(readings.clone(), &mut attempt);
-    if !readings.had_short_line() || readings.crosses_short_lines() || stands(&first) {
+    readings.forget_near_ends();
+    let first = attempt();
+    // (asked now: the tries below note into the same record)
+    let crossing = readings.had_short_line() && !readings.crosses_short_lines();
+    let leaving = readings.moved_a_near_end()
+        && !readings.leaves_near_ends()
+        && !repeating
+        && !later_try()
+        && !LEFT_NEAR_ENDS.with(Cell::get);
+    let others = [
+        crossing.then(|| readings.crossing_short_lines()),
+        leaving.then(|| readings.leaving_near_ends()),
+    ];
+    if !(crossing || leaving) || stands(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
-    let second = reading_contacts(readings.crossing_short_lines(), &mut attempt);
-    if stands(&second) {
-        return second;
+    for other in others.into_iter().flatten() {
+        if other.leaves_near_ends() {
+            LEFT_NEAR_ENDS.with(|c| c.set(true));
+        }
+        let next = reading_contacts(other, &mut attempt);
+        if stands(&next) {
+            return next;
+        }
+        // (its failure's words and code are not the next answer's)
+        let _ = (take_failure_detail(), take_failure_code());
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
+}
+
+/// Whether this thread's operations leave an end of a crossing curve where it was traced beside a
+/// node: in the try [`settling_doubts`] makes with [`ContactReadings::leaving_near_ends`], for a
+/// caller that limits the work of that try.
+#[must_use]
+pub fn leaves_near_ends() -> bool {
+    CONTACTS.with(|c| c.borrow().leaves_near_ends())
 }
 
 /// Runs `attempt`, and again where its answer does not stand (`stands`) and an intersection drew
@@ -1089,6 +1129,13 @@ pub fn settling_splits_held<T>(
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
     shown: impl Fn(&T, &[[f64; 3]]) -> bool,
 ) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LEFT_NEAR_ENDS.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(LEFT_NEAR_ENDS.with(|c| c.replace(false)));
     let split = Cell::new(false);
     let left_edge = Cell::new(false);
     let line_beside = Cell::new(false);
@@ -1590,6 +1637,9 @@ thread_local! {
     static SECOND_TRY: Cell<bool> = const { Cell::new(false) };
     /// Whether this thread is in a later try of an operation ([`trying_again`]).
     static TRYING_AGAIN: Cell<bool> = const { Cell::new(false) };
+    /// Whether the operation this thread is in was tried with the ends of curves beside a node left
+    /// where they were traced ([`settling_doubts`]).
+    static LEFT_NEAR_ENDS: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
     /// When this thread's shells close their narrow gaps, and whether one was refused with them
@@ -2050,8 +2100,17 @@ fn run_work(
     let counted = counting_fuel
         || fuel_limit.is_some()
         || token.as_ref().is_some_and(|c| c.polls().is_some());
-    let mut k = if counted { fresh() } else { take() };
-    if let Some(memos) = thread_memos() {
+    // Under a limit on evaluations it shares none: that limit decides whether a part is built, and
+    // a part refused once is refused when asked again.
+    let apart = token.as_ref().is_some_and(CancelToken::counts_evaluations);
+    let mut k = if apart {
+        Kernel::new(&KernelOptions::default())
+    } else if counted {
+        fresh()
+    } else {
+        take()
+    };
+    if let Some(memos) = thread_memos().filter(|_| !apart) {
         k.share_memos(&memos);
     }
     start_clean(&mut k);

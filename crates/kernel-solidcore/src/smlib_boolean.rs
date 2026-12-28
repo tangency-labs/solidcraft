@@ -9,10 +9,11 @@
 
 pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all as smlib_union_all};
 #[cfg(test)]
-pub(crate) use smlib::{boolean_as_read, refuse_ahead, tries};
+pub(crate) use smlib::{boolean_as_read, limit_second_tries, refuse_ahead, tries};
 
 mod smlib {
     use solidcore_ops::session::BallTurn;
+    use solidcraft_smlib::stop::SECOND_TRY_EVALUATIONS;
     use solidcraft_smlib::{BooleanOp, CheckLevel};
 
     use crate::body::Body;
@@ -30,12 +31,20 @@ mod smlib {
         static TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// For tests: the answer the next cuts run ahead are to find refused.
         static REFUSE_AHEAD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+        /// For tests: the evaluations a second try may take ([`near_ends_limited`]).
+        static SECOND_TRY: std::cell::Cell<u64> = const { std::cell::Cell::new(SECOND_TRY_EVALUATIONS) };
     }
 
     /// For tests: the next [`cut_in_turn`] on this thread finds its answer `n` refused.
     #[cfg(test)]
     pub(crate) fn refuse_ahead(n: usize) {
         REFUSE_AHEAD.set(Some(n));
+    }
+
+    /// For tests: second tries on this thread take at most `evaluations`.
+    #[cfg(test)]
+    pub(crate) fn limit_second_tries(evaluations: u64) {
+        SECOND_TRY.set(evaluations);
     }
 
     /// For tests: the count of [`TRIES`].
@@ -488,14 +497,32 @@ mod smlib {
     }
 
     /// [`boolean`] with the contacts read as this thread's calls read them, tried again where two
-    /// edges that cross by a hair may need it
-    /// ([`solidcore_ops::session::settling_short_lines`], #29806), or once with whole balls
-    /// [`turned`] by `turn`: a turned ball's try starts no other.
+    /// edges that cross by a hair may need it (#29806), and where a curve's end was moved onto a
+    /// point beside it where two faces touch (#42249): once for each, never both together
+    /// ([`solidcore_ops::session::settling_doubts`]). The second only in a feature's first run, not in
+    /// the certified repeat of a failed one ([`crate::rigor::repeating`]). Or once with whole balls [`turned`] by
+    /// `turn`: a turned ball's try starts no other.
     pub(crate) fn boolean_as_read(a: &Body, b: &Body, op: BoolOp, turn: Option<BallTurn>) -> Result<Option<Body>> {
         if turn.is_some() {
             return boolean_once(a, b, op, turn);
         }
-        solidcore_ops::session::settling_short_lines(|| boolean_once(a, b, op, None), |r| stands(r.as_ref().map(Option::as_ref)))
+        let stands = |r: &Result<Option<Body>>| stands(r.as_ref().map(Option::as_ref));
+        solidcore_ops::session::settling_doubts(|| near_ends_limited(|| boolean_once(a, b, op, None)), stands, crate::rigor::is_repeating())
+    }
+
+    /// `attempt`, a try of [`solidcore_ops::session::settling_doubts`]. The one with near ends left
+    /// where they were traced takes no more than [`SECOND_TRY_EVALUATIONS`], so a boolean refused
+    /// after long work is not refused after twice as long: past them that try is a failure, and
+    /// the first try's answer stands.
+    fn near_ends_limited<R>(attempt: impl FnOnce() -> Result<R>) -> Result<R> {
+        if !solidcore_ops::session::leaves_near_ends() {
+            return attempt();
+        }
+        let most = SECOND_TRY_EVALUATIONS;
+        #[cfg(test)]
+        let most = most.min(SECOND_TRY.get());
+        let (made, spent) = solidcraft_smlib::stop::within_evaluations(most, u64::MAX, attempt);
+        if spent { Err(KernelError::Failed("the second try of the boolean took too long".into())) } else { made }
     }
 
     /// One try of [`boolean_as_read`].
@@ -655,7 +682,8 @@ mod smlib {
         if turn.is_some() {
             return union_all_once(bodies, turn);
         }
-        solidcore_ops::session::settling_short_lines(|| union_all_once(bodies, None), |r| stands(r.as_ref().map(Some)))
+        let stands = |r: &Result<Body>| stands(r.as_ref().map(Some));
+        solidcore_ops::session::settling_doubts(|| near_ends_limited(|| union_all_once(bodies, None)), stands, crate::rigor::is_repeating())
     }
 
     /// One try of [`union_all_as_read`].

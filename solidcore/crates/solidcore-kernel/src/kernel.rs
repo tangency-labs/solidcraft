@@ -272,6 +272,8 @@ enum Note {
     SteppedThrough = 1 << 20,
     /// An offset's edge was kept whole ([`ContactReadings::keeping_edges_whole`], #37302).
     EdgeKeptWhole = 1 << 21,
+    /// An end was moved onto a near node ([`ContactReadings::leaving_near_ends`], #42249).
+    NearEndMoved = 1 << 24,
     /// A plane and a cylinder were taken as coincident where neither of the two faces lies along
     /// the other's surface all over ([`ContactReadings::along_all_over`]).
     AlongInPart = 1 << 22,
@@ -305,6 +307,7 @@ impl Note {
         Self::KeptApart,
         Self::SteppedThrough,
         Self::EdgeKeptWhole,
+        Self::NearEndMoved,
         Self::AlongInPart,
         Self::LineBeside,
     ];
@@ -392,6 +395,8 @@ pub struct ContactReadings {
     reading: ContactReading,
     /// ([`Self::crossing_short_lines`])
     short_lines: bool,
+    /// ([`Self::leaving_near_ends`])
+    near_ends_left: bool,
     node_ends: NodeEnds,
     poles: PoleReadings,
     hook_turns: HookTurns,
@@ -971,6 +976,47 @@ impl ContactReadings {
     #[must_use]
     pub fn had_short_line(&self) -> bool {
         self.has(Note::ShortLine)
+    }
+}
+
+/// Whether an end of a crossing curve that turns off just beside a node, a point where the two
+/// surfaces touch within the tolerance, is moved onto it (not upstream,
+/// tangency-labs/solidcraft#38458), and whether one was. The halves of a turned face share an edge
+/// only where it is. Beside a round that touches a plane along its whole rim the curve runs on into
+/// the next face's at the place it was traced to, some 1e-4 from the node, so there either can be
+/// the way that builds (tangency-labs/solidcraft#42249).
+impl ContactReadings {
+    /// These readings with such ends left where they were traced. They note into the same record.
+    #[must_use]
+    pub fn leaving_near_ends(&self) -> Self {
+        Self {
+            near_ends_left: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such ends are left where they were traced ([`Self::leaving_near_ends`]).
+    #[must_use]
+    pub const fn leaves_near_ends(&self) -> bool {
+        self.near_ends_left
+    }
+
+    /// Notes that such an end was moved onto its node.
+    pub fn note_near_end_moved(&self) {
+        self.keep(Note::NearEndMoved);
+    }
+
+    /// Forgets such ends, for the next operation that notes into the same record.
+    pub fn forget_near_ends(&self) {
+        self.given
+            .fetch_and(!(Note::NearEndMoved as u32), Ordering::Relaxed);
+    }
+
+    /// Whether such an end was moved onto its node, so an operation that failed may succeed with
+    /// it left where it was traced.
+    #[must_use]
+    pub fn moved_a_near_end(&self) -> bool {
+        self.has(Note::NearEndMoved)
     }
 }
 
@@ -3768,6 +3814,11 @@ fn stopped_error(token: &CancelToken, operation: &'static str) -> SolidError {
 /// solver and its corners, the boolean's classification and merge, offset, stitch and heal,
 /// integration), so the count is a function of the input and never of the clock: the same
 /// call spends the same fuel on every machine. Polling changes nothing an operation computes.
+///
+/// Not upstream: a token made by [`Self::after_evaluations`] counts the evaluations of blend faces
+/// between its polls instead. One poll may stand for a hundred times the evaluations of another
+/// where two blend faces are intersected, so there a count of polls says little about the time an
+/// operation takes and this one says it closely.
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,
@@ -3786,7 +3837,8 @@ enum CancelObserver {
     Proof(crate::geom::context::ProofWork),
 }
 
-/// The polls a [`CancelToken::after_polls`] or [`CancelToken::with_fuel`] token counts.
+/// The polls a [`CancelToken::after_polls`] or [`CancelToken::with_fuel`] token counts, or the
+/// evaluations a [`CancelToken::after_evaluations`] one does.
 #[derive(Debug)]
 struct PollCount {
     /// The poll the token is cancelled from (1: the first).
@@ -3796,11 +3848,21 @@ struct PollCount {
     /// Whether the count is a fuel budget ([`CancelToken::with_fuel`]): its stop is
     /// [`SolidError::OutOfFuel`].
     fuel: bool,
+    /// Whether evaluations are counted ([`CancelToken::after_evaluations`]): a poll then only reads
+    /// the count.
+    evaluations: bool,
+    /// The evaluations one pair of faces may take ([`CancelToken::after_evaluations_or_pair`]).
+    each_pair: u64,
+    /// The count when the pair of faces now intersected began; `u64::MAX` between two pairs.
+    pair_from: AtomicU64,
 }
 
 impl PollCount {
     /// Counts one poll: whether the token is cancelled from it on.
     fn poll(&self) -> bool {
+        if self.evaluations {
+            return self.made.load(Ordering::Relaxed) >= self.from;
+        }
         let made = self.made.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         made >= self.from
     }
@@ -3824,6 +3886,7 @@ impl CancelToken {
         self.flag.store(false, Ordering::Relaxed);
         if let Some(p) = &self.polls {
             p.made.store(0, Ordering::Relaxed);
+            p.pair_from.store(u64::MAX, Ordering::Relaxed);
         }
     }
 
@@ -3837,9 +3900,84 @@ impl CancelToken {
                 from: n,
                 made: AtomicU64::new(0),
                 fuel: false,
+                evaluations: false,
+                each_pair: u64::MAX,
+                pair_from: AtomicU64::new(u64::MAX),
             })),
             ..Self::default()
         }
+    }
+
+    /// Not upstream: an uncancelled token that counts the evaluations of blend faces made under it,
+    /// and is cancelled at the first poll after `n` of them. An evaluation of a blend's net counts
+    /// as one, one of its definition as [`Self::DEFINITION_EVALUATION`], which is about what they
+    /// take. As [`Self::after_polls`]' count it is a function of the input alone, and clones and
+    /// joined tokens share it.
+    #[must_use]
+    pub fn after_evaluations(n: u64) -> Self {
+        Self::after_evaluations_or_pair(n, u64::MAX)
+    }
+
+    /// Not upstream: [`Self::after_evaluations`] that is also cancelled, for good, once the
+    /// intersection of one pair of faces has taken more than `each_pair` of them. Two faces that
+    /// touch along a curve can take minutes, where a whole boolean's other pairs take seconds: this
+    /// tells them from a long boolean of many quick ones. Its count then reads `n`, as if all were
+    /// spent.
+    #[must_use]
+    pub fn after_evaluations_or_pair(n: u64, each_pair: u64) -> Self {
+        Self {
+            polls: Some(Arc::new(PollCount {
+                from: n,
+                made: AtomicU64::new(0),
+                fuel: false,
+                evaluations: true,
+                each_pair,
+                pair_from: AtomicU64::new(u64::MAX),
+            })),
+            ..Self::default()
+        }
+    }
+
+    /// How many evaluations of a blend's net one of its definition counts as
+    /// ([`Self::after_evaluations`]): a station's solve and its section take about 12 microseconds
+    /// where a point of the net takes 0.7.
+    pub const DEFINITION_EVALUATION: u64 = 16;
+
+    /// Counts `n` evaluations for each token of the chain that counts them.
+    pub(crate) fn evaluated(&self, n: u64) {
+        for token in std::iter::successors(Some(self), |token| token.also.as_deref()) {
+            if let Some(count) = token.polls.as_deref().filter(|p| p.evaluations) {
+                let made = count.made.fetch_add(n, Ordering::Relaxed).saturating_add(n);
+                let pair = made.saturating_sub(count.pair_from.load(Ordering::Relaxed));
+                if pair > count.each_pair {
+                    count.made.fetch_max(count.from, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// The intersection of a pair of faces begins, or (`false`) ends, for each token of the chain
+    /// that limits one ([`Self::after_evaluations_or_pair`]). Work that is counted runs on one
+    /// thread ([`Self::counts_polls`]), one pair at a time.
+    pub(crate) fn pair_of_faces(&self, begins: bool) {
+        for token in std::iter::successors(Some(self), |token| token.also.as_deref()) {
+            if let Some(count) = token.polls.as_deref().filter(|p| p.evaluations) {
+                let from = if begins {
+                    count.made.load(Ordering::Relaxed)
+                } else {
+                    u64::MAX
+                };
+                count.pair_from.store(from, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether this token, or one it was joined with, counts evaluations
+    /// ([`Self::after_evaluations`]).
+    #[must_use]
+    pub fn counts_evaluations(&self) -> bool {
+        std::iter::successors(Some(self), |token| token.also.as_deref())
+            .any(|token| token.polls.as_deref().is_some_and(|p| p.evaluations))
     }
 
     /// Not upstream: an uncancelled token with `limit` units of fuel. Each poll spends one;
@@ -3853,6 +3991,9 @@ impl CancelToken {
                 from: limit.saturating_add(1),
                 made: AtomicU64::new(0),
                 fuel: true,
+                evaluations: false,
+                each_pair: u64::MAX,
+                pair_from: AtomicU64::new(u64::MAX),
             })),
             ..Self::default()
         }
@@ -3881,8 +4022,8 @@ impl CancelToken {
     }
 
     /// Not upstream: how many times this token has been polled since it was made or last
-    /// [`Self::reset`], for a token made by [`Self::after_polls`]; `None` for one made by
-    /// [`Self::new`], which counts nothing. A token made by [`Self::either`] counts as the
+    /// [`Self::reset`], for a token made by [`Self::after_polls`] (the evaluations made, for one by
+    /// [`Self::after_evaluations`]); `None` for one made by [`Self::new`], which counts nothing. A token made by [`Self::either`] counts as the
     /// token it was made from (`self`): a poll of it is a poll of `self` and of the token it
     /// was joined with, and is counted by each of them that counts.
     #[must_use]
@@ -5081,6 +5222,54 @@ mod tests {
                 .map_err(|e| e.kind()),
             Err(crate::error::ErrorKind::OutOfFuel)
         );
+    }
+
+    /// Polls spend nothing of a limit on evaluations; evaluations do, each blend face's by its kind,
+    /// and through every token of a chain. The stop is a cancel, at the first poll after them.
+    #[test]
+    fn after_evaluations_cancels_at_the_poll_after_its_nth_evaluation() {
+        let t = CancelToken::after_evaluations(20);
+        assert!(t.counts_polls() && t.counts_evaluations());
+        assert!((0..100).all(|_| !t.is_cancelled()));
+        let app = CancelToken::new();
+        assert!(!app.counts_evaluations());
+        let joined = app.either(&t);
+        assert!(joined.counts_evaluations());
+        let k = Kernel {
+            cancel: Some(joined),
+            ..Kernel::default()
+        };
+        crate::surface::procedural_blend::count_evaluation(&k);
+        assert_eq!(t.polls(), Some(CancelToken::DEFINITION_EVALUATION));
+        assert!(!k.is_cancelled());
+        (0..4).for_each(|_| crate::surface::procedural_blend::count_net_evaluation(&k));
+        assert_eq!(t.polls(), Some(20));
+        assert_eq!(
+            k.check_cancelled("kernel::a"),
+            Err(SolidError::cancelled("kernel::a"))
+        );
+        assert!(t.is_cancelled() && !app.is_cancelled());
+        assert_eq!(t.out_of_fuel(), None);
+        // a pair of faces past its own limit spends the whole count, for good; pairs within it and
+        // the work between them do not
+        let t = CancelToken::after_evaluations_or_pair(1000, 20);
+        for _ in 0..3 {
+            t.pair_of_faces(true);
+            t.evaluated(20);
+            t.pair_of_faces(false);
+            t.evaluated(50);
+        }
+        assert_eq!((t.is_cancelled(), t.polls()), (false, Some(210)));
+        app.either(&t).pair_of_faces(true);
+        t.evaluated(21);
+        assert_eq!((t.is_cancelled(), t.polls()), (true, Some(1000)));
+        t.pair_of_faces(false);
+        t.pair_of_faces(true);
+        assert!(t.is_cancelled());
+        // a count of polls takes no evaluation for one
+        let polls = CancelToken::after_polls(2);
+        polls.evaluated(5);
+        assert_eq!(polls.polls(), Some(0));
     }
 
     #[test]

@@ -186,6 +186,7 @@ mod wall_scan_tests;
 
 pub use blend::band_room;
 pub use blend::blend;
+pub use blend::blend_by_part;
 pub use blend::blend_ordered;
 pub use blend::blend_ordered_with_turns;
 pub use blend::blend_over_holes;

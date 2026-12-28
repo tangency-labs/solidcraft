@@ -80,7 +80,7 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     // The threads run under the caller's validation mode (`crate::validation`), rigor
     // (`crate::rigor`), stop token, watch (`crate::watch`), test heal preference and
     // traced run (`solidcraft_smlib::trace`), as a second try where it is one
-    // (`crate::rigor::second_try`), and inside its certified-retry scope
+    // (`crate::rigor::second_try`) or a repeat (`crate::rigor::repeating`), and inside its certified-retry scope
     // (`crate::rigor::within_retry`): a refusal an item words by its rigor is noted on the
     // caller's thread once all items are done.
     let scope = crate::validation::current();
@@ -91,6 +91,7 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     let rigor = crate::rigor::rigor();
     let retried = crate::rigor::retry_follows();
     let second = crate::rigor::is_second_try();
+    let repeating = crate::rigor::is_repeating();
     let worded = std::sync::atomic::AtomicBool::new(false);
     let one = |item: &T| {
         let (r, w) = crate::rigor::within_retry(retried, || {
@@ -100,7 +101,9 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
                         solidcraft_smlib::trace::scoped(traced.clone(), || {
                             solidcraft_smlib::stop::scoped(stop.clone(), || {
                                 crate::validation::within(scope.clone(), || {
-                                    crate::rigor::second_try(second, || guard("parallel item", || Ok(f(item))).ok())
+                                    crate::rigor::second_try(second, || {
+                                        crate::rigor::repeating(repeating, || guard("parallel item", || Ok(f(item))).ok())
+                                    })
                                 })
                             })
                         })
@@ -303,11 +306,16 @@ mod tests {
     /// and a worker thread keeps nothing of it (#35484).
     #[test]
     fn map_on_threads_carries_a_second_try() {
-        use crate::rigor::{is_second_try, second_try};
+        use crate::rigor::{is_repeating, is_second_try, repeating, second_try};
         let items: Vec<u32> = (0..64).collect();
         let seen = || map_on_threads(&items, 4, |_| is_second_try());
         assert!(second_try(true, seen).iter().all(|r| *r == Some(true)));
         assert!(!is_second_try());
+        assert!(seen().iter().all(|r| *r == Some(false)));
+        // so does the certified run of a feature whose fast run failed (#42249)
+        let seen = || map_on_threads(&items, 4, |_| is_repeating());
+        assert!(repeating(true, seen).iter().all(|r| *r == Some(true)));
+        assert!(!is_repeating());
         assert!(seen().iter().all(|r| *r == Some(false)));
     }
 

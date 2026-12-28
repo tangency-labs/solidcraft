@@ -401,10 +401,11 @@ fn the_vertices_of_an_edge_raised_to_state_its_gap_hold_its_tolerance() {
 
 /// Two sheets that share a vertex and no edge meet there alone (#42380); a box, one sheet and two
 /// sheets clear of one another have no such place. The sheets are a box's bottom and top, with a
-/// corner of the one then put on a corner of the other.
+/// corner of the one then put on a corner of the other. Only there are edges grouped by the sheet
+/// they are on, and only where each edge given is on one of the sheets.
 #[test]
 fn parts_that_share_a_vertex_and_no_edge_meet_there() {
-    use crate::record_check::parts_meeting_at_a_vertex;
+    use crate::record_check::{edges_by_touching_part, parts_meeting_at_a_vertex};
 
     all_fixes();
     let (record, _) = make_box([0.0; 3], [20.0, 20.0, 10.0])
@@ -441,6 +442,17 @@ fn parts_that_share_a_vertex_and_no_edge_meet_there() {
     assert_eq!(parts_meeting_at_a_vertex(&only(&[top])), None);
     let mut two = only(&[bottom, top]);
     assert_eq!(parts_meeting_at_a_vertex(&two), None);
+    let on = |f: usize| -> Vec<usize> {
+        let of = |e: &usize| {
+            let uses = &record.edges[*e].uses;
+            uses.iter().any(|u| u.face as usize == f)
+        };
+        (0..record.edges.len()).filter(of).collect()
+    };
+    let (low, high) = (on(bottom), on(top));
+    let picked = [high[0], low[0], high[1]];
+    let sheets = [bottom, top];
+    assert_eq!(edges_by_touching_part(&two, &sheets, &picked), None);
     let (from, to) = (corners(bottom)[0], corners(top)[0]);
     for v in two.edges.iter_mut().flat_map(|e| &mut e.vertices) {
         if *v == from {
@@ -448,6 +460,14 @@ fn parts_that_share_a_vertex_and_no_edge_meet_there() {
         }
     }
     assert_eq!(parts_meeting_at_a_vertex(&two), Some(to));
+    let mut parts = vec![vec![low[0]], vec![high[0], high[1]]];
+    parts.sort_by_key(|p| if p.len() == 1 { bottom } else { top });
+    assert_eq!(edges_by_touching_part(&two, &sheets, &picked), Some(parts));
+    assert_eq!(edges_by_touching_part(&two, &sheets, &high), None);
+    assert_eq!(edges_by_touching_part(&two, &[top], &picked), None);
+    let upright = (0..record.edges.len()).find(|e| !low.contains(e) && !high.contains(e));
+    let with_upright = [high[0], low[0], upright.unwrap()];
+    assert_eq!(edges_by_touching_part(&two, &sheets, &with_upright), None);
 }
 
 /// Patches along every free edge of a flat sheet only double it (#39294). Patches along some of
