@@ -420,7 +420,8 @@ mod tests {
             (json!({"size":{"z1":4,"z2":5,"s":5}}), Some("deep penetration")),
             (json!({"both_sides":true,"other_side":{"weld_type":"fillet","size":{"z1":4,"z2":5,"s":5}}}), Some("deep penetration")),
             (json!({"other_side":{"weld_type":"fillet","size":{"z1":4,"z2":5,"s":5}}}), None),
-            (json!({"extent":[0,37.999995]}), Some("From/To")),
+            (json!({"all_around":true}), Some("all around")),
+            (json!({"spans":{"count":3,"length_mm":6,"pitch_mm":15}}), Some("not the weld's")),
             (json!({"side":"other","sections":[{"number":2,"other_side":true,"skip":true}]}), Some("skipped, moved or resized")),
             (json!({"sections":[{"number":2,"start":15,"length":8}]}), Some("skipped, moved or resized")),
             (json!({"sections":[{"number":5,"skip":true}]}), Some("skipped, moved or resized")),
@@ -430,11 +431,11 @@ mod tests {
             let mut s = Session::default();
             let mut p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"4 mm"},"size_by_leg":true,"spans":row}));
             p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-            if why == Some("staggered") {
-                // the symbol of the same row not staggered, given with it
-                p["staggered"] = json!(false);
-                p["symbol"] = serde_json::to_value(s.weld_settings(&p).unwrap().symbol().unwrap()).unwrap();
-                p["staggered"] = json!(true);
+            if why.is_some_and(|why| ["staggered", "all around", "not the weld's"].contains(&why)) {
+                // the symbol of the plain row, 8 every 15, given with it
+                let mut plain = p.clone();
+                (plain["staggered"], plain["all_around"], plain["spans"]) = (json!(false), json!(false), row.clone());
+                p["symbol"] = serde_json::to_value(s.weld_settings(&plain).unwrap().symbol().unwrap()).unwrap();
             }
             s.execute("weld.create", &p).unwrap();
             let before = s.doc.clone();

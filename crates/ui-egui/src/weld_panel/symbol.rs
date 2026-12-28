@@ -17,7 +17,8 @@ pub(crate) fn uneven_row(state: &WeldPanelState) -> Option<&'static str> {
     if state.extent && state.extent_built() && (unread(&state.extent_start) || unread(&state.extent_length)) {
         return Some("the panel holds a From/To it cannot read");
     }
-    settings(state, true).ok()?.uneven_row()
+    let settings = settings(state, true).ok()?;
+    settings.uneven_row(&settings.symbol().ok()?)
 }
 
 /// The weld's settings as the symbol needs them. With `sized` off the sizes are left out (a
