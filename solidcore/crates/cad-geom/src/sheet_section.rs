@@ -101,7 +101,7 @@ pub fn ring_piece(
     let (ra, rb) = (a.len(), b.len());
     let from = if ra > rb { a } else { b };
     let side = from.cross(seen(view, mid) - center);
-    if !(ra.max(rb) > SAME_END) || side == 0.0 {
+    if ra.max(rb).is_nan() || ra.max(rb) <= SAME_END || side == 0.0 {
         return None;
     }
     Some(SectionPiece::Ring {
