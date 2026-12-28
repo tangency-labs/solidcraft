@@ -283,3 +283,69 @@ fn the_rational_bound_holds_the_sampled_distance_and_is_rounding_for_a_curve_and
     }
     assert!(certified_rational_distance_by_span(&a, &bezier(&[[0.0; 3], [1.0; 3]])).is_err());
 }
+
+/// `add_middle` reads only the knots of the span and those near a candidate; what it adds is what
+/// reading every knot for every candidate adds.
+#[test]
+fn the_middle_knot_added_is_the_one_a_search_of_every_knot_finds() {
+    let every = |inner: &[(f64, usize)], mult: &[usize], (a, b): (f64, f64), min_span: f64| {
+        let mid = 0.5 * a + 0.5 * b;
+        let mut best: Option<(usize, f64)> = None;
+        for (i, (u, _)) in inner.iter().enumerate() {
+            let spaced = *u >= min_span
+                && 1.0 - *u >= min_span
+                && (inner.iter().zip(mult)).all(|((v, _), m)| *m == 0 || (u - v).abs() >= min_span);
+            let d = (*u - mid).abs();
+            if *u > a && *u < b && mult[i] == 0 && spaced && best.is_none_or(|(_, e)| d < e) {
+                best = Some((i, d));
+            }
+        }
+        best.map(|(i, _)| i)
+    };
+    // knots at uneven steps, some of them much closer together than the others
+    let mut inner = Vec::new();
+    let mut u = 0.0;
+    for i in 0..200_u32 {
+        u += [1.0, 0.01, 0.4, 0.4, 0.003][(i * i % 7 % 5) as usize];
+        inner.push((u, 1));
+    }
+    for k in &mut inner {
+        k.0 /= u + 1.0;
+    }
+    let mut added = [0_usize; 3];
+    for (n, min_span) in added.iter_mut().zip([0.0, 0.002, 0.02]) {
+        let mut mult = vec![0; inner.len()];
+        loop {
+            // every span of the fit in turn, until none takes a knot
+            let mut ends = vec![0.0];
+            ends.extend(
+                inner
+                    .iter()
+                    .zip(&mult)
+                    .filter(|(_, m)| **m > 0)
+                    .map(|((u, _), _)| *u),
+            );
+            ends.push(1.0);
+            let before = *n;
+            for w in ends.windows(2) {
+                let want = every(&inner, &mult, (w[0], w[1]), min_span);
+                let mut held = mult.clone();
+                if let Some(i) = want {
+                    held[i] = 1;
+                    *n += 1;
+                }
+                let grew = add_middle(&inner, &mut mult, (w[0], w[1]), (0.0, 1.0), min_span);
+                assert_eq!((grew, &mult), (want.is_some(), &held), "{w:?} {min_span}");
+            }
+            if *n == before {
+                break;
+            }
+        }
+    }
+    // with no spacing asked for every knot goes in; spacing leaves some out
+    assert_eq!(added[0], inner.len());
+    assert!(
+        added[1] < added[0] && added[2] < added[1] && added[2] > 0,
+        "{added:?}"
+    );
+}

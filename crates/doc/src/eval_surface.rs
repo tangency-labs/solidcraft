@@ -2275,8 +2275,11 @@ fn names_at(bodies: &[&ModelBody], picks: &[crate::Position]) -> Vec<String> {
 /// picked for it in `st` (the model before it), so they are found again when a change before it
 /// moves them (#33103; `Feature::edge_names`). A patch: its loop's edges, then the edges with a
 /// continuity of their own. A boundary surface: the edges of its U curves, then of its V curves.
-/// `component` is the feature's. Empty for every other kind, and where no pick has a name.
-pub fn surface_edge_names(doc: &Document, st: &ModelState, component: u64, kind: &FeatureKind) -> Vec<String> {
+/// `component` and `exact_box_pick` are the feature's. Empty for every other kind, and where no pick has a name.
+pub fn surface_edge_names(doc: &Document, st: &ModelState, component: u64, kind: &FeatureKind, exact_box_pick: bool) -> Vec<String> {
+    // On the body a saved patch finds by its picks, as it is built.
+    let saved = exact_box_pick.then(|| ModelState { exact_box_pick, ..st.clone() });
+    let st = saved.as_ref().unwrap_or(st);
     let names = match kind {
         FeatureKind::Patch { body, edges, continuity, shown_pick, .. } if !edges.is_empty() => {
             // In the model the picks were made in, as the patch is built ([`from_shown`]).
@@ -3231,17 +3234,42 @@ fn several_trim(
 /// cut parted. Instead each point is carried through all the cuts alone, keeping only its own
 /// region each time, and the pieces the points end on are sewn into one body. A point on a
 /// piece another point already ended on adds nothing.
+///
+/// Whether the surface meets a tool is asked of all of it, not of the piece the cuts before left:
+/// a piece the next tool passes by stays as it is (#41914). So with `extend` a surface that stops
+/// short of a tool, or a tool that stops short of it, is extended before the first cut, and the
+/// extension is cut with the rest. One that can't be extended whole is extended from the piece
+/// left, and that extension is then cut again by the tools before.
 fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], extend: bool, short: &mut bool) -> Result<Traced> {
-    let mut cut_through = |mut cut: Traced, keep: kernel::TrimKeep<'_>| -> Result<Traced> {
-        for (tool, tool_picks) in tools {
-            let (kept, _, [left, right]) = kernel::mutual_trim_noted(&cut.body, &tool.body, keep, keep_of(tool_picks), extend)?;
+    let mut shown = shown.clone();
+    let mut tools: Vec<(Traced, &[Vec3])> = tools.iter().map(|(tool, tool_picks)| ((*tool).clone(), *tool_picks)).collect();
+    if extend {
+        for (tool, tool_picks) in &mut tools {
+            let ([own, other], [left, right]) = kernel::extended_to_meet(&shown.body, &tool.body, keep_of(picks), keep_of(tool_picks))?;
+            *short |= left || right;
+            if let Some(own) = own {
+                shown = Traced::step(own, &[&shown]);
+            }
+            if let Some(other) = other {
+                *tool = Traced::step(other, &[&*tool]);
+            }
+        }
+    }
+    let mut cut_through = |keep: kernel::TrimKeep<'_>| -> Result<Traced> {
+        let mut cut = shown.clone();
+        for (k, (tool, tool_picks)) in tools.iter().enumerate() {
+            let (kept, extended, [left, right]) = kernel::mutual_trim_part(&cut.body, &shown.body, &tool.body, keep, keep_of(tool_picks), extend)?;
             *short |= left || right;
             cut = Traced::step(kept, &[&cut]);
+            for (before, before_picks) in tools.iter().take(if extended && extend { k } else { 0 }) {
+                let (kept, _, _) = kernel::mutual_trim_part(&cut.body, &shown.body, &before.body, keep, keep_of(before_picks), false)?;
+                cut = Traced::step(kept, &[&cut]);
+            }
         }
         Ok(cut)
     };
     if picks.len() <= 1 {
-        return cut_through(shown.clone(), keep_of(picks));
+        return cut_through(keep_of(picks));
     }
     // Within a few millionths of the surface's size, a point lies on a piece already kept.
     let tolerance = 4e-6 * shown.body.size().max(1e-9);
@@ -3249,7 +3277,7 @@ fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], exte
     for p in picks {
         let on_a_cell = cells.iter().any(|c| (0..c.body.face_count()).any(|f| matches!(c.body.point_lies_on_face(f, *p, tolerance), Ok(Some(_)))));
         if !on_a_cell {
-            cells.push(cut_through(shown.clone(), kernel::TrimKeep::Regions(std::slice::from_ref(p)))?);
+            cells.push(cut_through(kernel::TrimKeep::Regions(std::slice::from_ref(p)))?);
         }
     }
     match cells.len() {

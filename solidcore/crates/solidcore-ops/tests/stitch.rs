@@ -1,4 +1,4 @@
-//! The stitch and merge family on boxes.
+//! Stitch and merge on solids and sheets.
 #![allow(clippy::unwrap_used)]
 
 use solidcore_ops::boolean::union_all;
@@ -310,4 +310,80 @@ fn a_tight_and_a_loose_sheet_sew_the_same_in_either_order() {
     }
     assert_eq!(tolerances[0], tolerances[1]);
     assert!(tolerances[0].0 < 1e-4, "{tolerances:?}");
+}
+
+fn rim(angle: f64, z: f64, sense: f64) -> Curve {
+    let start = sense * angle * std::f64::consts::TAU / 360.;
+    Curve::Arc {
+        center: [0., 0., z],
+        axis: [0., 0., sense],
+        reference: [1., 0., 0.],
+        radius: 20.,
+        start,
+        end: start + std::f64::consts::TAU,
+    }
+}
+
+fn tube(angle: f64, z: f64, sense: f64) -> Body {
+    extrude(
+        &[rim(angle, z, sense)],
+        [0., 0., 1.],
+        15.,
+        0.,
+        DraftCorner::Curvature,
+        false,
+    )
+    .unwrap()
+}
+
+// Both ends on z = 0 pick out the rim, excluding the longitudinal seam of each wall.
+// Each arc must belong to both faces and together they must cover one circumference.
+fn check_rim(a: &Body, b: &Body, free_rims: usize, angle: f64) {
+    let (body, closed) =
+        solidcore_ops::stitch::stitch_at_requested_tolerance(gather(&[a, b]).unwrap(), 1e-5)
+            .unwrap();
+    assert!(!closed);
+    let check = body.check(solidcore_ops::CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{angle}: {check}");
+    assert_eq!(open_edges(&body).unwrap().len(), free_rims, "{angle}");
+    let (record, order) = body.to_record().unwrap();
+    let on_rim = |&v: &u32| record.vertices.get(v as usize).unwrap().point[2].abs() < 1e-8;
+    let mut length = 0.;
+    for (i, edge) in record.edges.iter().enumerate() {
+        if edge.vertices.iter().all(on_rim) {
+            assert!(
+                matches!(edge.uses.as_slice(), [a, b] if a.face != b.face),
+                "{angle}: {edge:?}"
+            );
+            length += body.edge_length(&order, i, 1e-9).unwrap();
+        }
+    }
+    assert!(
+        (length - 20. * std::f64::consts::TAU).abs() < 1e-6,
+        "{angle}: {length}"
+    );
+}
+
+#[test]
+fn circular_rim_stitches_at_every_seam_angle() {
+    all_fixes();
+    let disc = planar_faces(&[rim(0., 0., 1.)]).unwrap();
+    for angle in (0..360).step_by(15).map(f64::from).chain([13.7, 271.23]) {
+        for sense in [1., -1.] {
+            check_rim(&disc, &tube(angle, 0., sense), 1, angle);
+        }
+    }
+}
+
+#[test]
+fn circular_rim_stitches_between_tubes_and_at_a_loft_end() {
+    all_fixes();
+    let lower = tube(0., -15., 1.);
+    let disc = planar_faces(&[rim(0., 0., 1.)]).unwrap();
+    for angle in (0..360).step_by(15).map(f64::from).chain([226.3]) {
+        check_rim(&lower, &tube(angle, 0., 1.), 2, angle);
+        let sections = [vec![rim(angle, 0., 1.)], vec![rim(angle, 15., 1.)]];
+        let (loft, _) = solidcore_ops::sweep::loft_sheet(&sections, 1).unwrap();
+        check_rim(&disc, &loft, 1, angle);
+    }
 }
