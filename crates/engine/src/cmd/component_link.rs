@@ -190,7 +190,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         "component: id or name of a component that is not linked; path: the .sc design to write → its history, subcomponents and their joints \
          move to that design, and the component becomes linked to it. A shared part linked to a file keeps its other placements here and \
          links to the same file in the new design. It must contain only the link's imported solids, with no local modeling history, mesh \
-         bodies or subcomponents. Returns path, file, feature, bodies, notices, warnings and copies (see component.replace_with_link)",
+         bodies or subcomponents. A sketch or construction plane that follows something outside the component goes as it is now: its \
+         plane is fixed, its projections are frozen, and notices names it. Returns path, file, feature, bodies, notices, warnings and copies (see component.replace_with_link)",
     ),
     CommandSpec::new("component.copies", "Find Identical Copies", crate::checked!("component.copies", extract::copies))
         .icon("inspect")

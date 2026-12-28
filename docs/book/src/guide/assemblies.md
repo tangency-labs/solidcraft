@@ -196,8 +196,11 @@ go to the new `.sc` file at its origin, with the parameters they use, and the co
 becomes linked to that file, as **Insert Design** makes it. Its placements and the joints to the
 rest of the assembly stay. Components whose own history builds the same bodies are offered to
 become placements of the new link too (`component.copies`, `component.replace_with_link`).
-A component can leave when nothing outside uses its sketches or changes its bodies, none of its
-sketches attaches to a face of, or projects, a body outside the component and its subcomponents,
+A sketch on a face or plane outside the component, or one that projects something outside it, goes
+to the new file as it is now: its plane is fixed there, the projected curves are frozen, and the
+status line names what it no longer follows. **Split into Part Files** and **Replace with Link**
+leave such a component as it is.
+A component can leave when nothing outside uses its sketches or changes its bodies,
 no bodies were moved into or out of it, and none of its subcomponents is joined to the rest of the
 design.
 When it can't, the menu shows Extract greyed out, and hovering it says why.

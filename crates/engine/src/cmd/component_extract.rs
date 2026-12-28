@@ -12,9 +12,10 @@
 //! replaced by an Import feature of those bodies, linked to the file, and this design has to look
 //! as it did before. A body of the component that a feature outside it built (a mirror or
 //! pattern into it, a body moved in) takes that history along when nothing else outside depends
-//! on it. Anything else that crosses the component's boundary (a feature outside that uses its
-//! sketches, one of its sketches on a body outside it, bodies moved out, a joint to one of its
-//! subcomponents) is refused.
+//! on it. A sketch or construction plane that follows something outside goes to the new design as
+//! it is now, on a fixed plane and with its projections frozen, and the reply says so. Anything
+//! else that crosses the component's boundary (a feature outside that uses its sketches, bodies
+//! moved out, a joint to one of its subcomponents) is refused.
 
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +26,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::config::Column;
 use solidcraft_doc::metadata::{DESCRIPTION, FINISH, MATERIAL, PART_NUMBER, PART_NUMBER_EXPRESSION, REVISION};
 use solidcraft_doc::{DesignLink, Document, FeatureKind, Metadata, ModelBody, ModelState, PlaneRef};
+use solidcraft_sketch::LinkSource;
 
 use super::{
     absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
@@ -679,6 +681,37 @@ struct Scope {
     /// Linked parts defined inside the component and placed outside it too: they stay here,
     /// moved up to the component's parent.
     stay: BTreeSet<u64>,
+    /// What its sketches and construction planes follow outside, which stays behind.
+    left: Vec<LeftBehind>,
+}
+
+/// A sketch or construction plane that follows something outside the component: it goes to the
+/// new design as it is now, and follows it no longer (#25099).
+struct LeftBehind {
+    feature: u64,
+    what: Followed,
+    /// Where it was attached, as a sentence without its end: `Sketch1 sits on Body1 of Base`.
+    why: String,
+}
+
+enum Followed {
+    /// The plane it is on, or the plane that one is moved or turned from.
+    Plane,
+    /// The projection or intersection with this id.
+    Link(String),
+}
+
+impl LeftBehind {
+    fn refusal(&self, name: &str) -> String {
+        format!("{}, which stays outside {name}", self.why)
+    }
+
+    fn notice(&self) -> String {
+        match self.what {
+            Followed::Plane => format!("{}: in the new design its plane stays where it is now", self.why),
+            Followed::Link(_) => format!("{}: in the new design those curves stay as they are now", self.why),
+        }
+    }
 }
 
 /// Whether component `c` is a linked part that can be placed in two designs at once: a link to a
@@ -805,6 +838,43 @@ fn construction_under(plane: &PlaneRef) -> Option<u64> {
     }
 }
 
+/// The plane `plane` is moved or turned from, itself when it is neither.
+fn base_of(mut plane: &mut PlaneRef) -> &mut PlaneRef {
+    while let PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } =
+        plane
+    {
+        plane = base;
+    }
+    plane
+}
+
+/// Sketch `id` of the design as its component's own design holds it: the plane it is on as a
+/// fixed plane where `plane` says so, and the projections named in `links` read once more from
+/// where their sources are now, then frozen.
+fn cut_off_sketch(s: &Session, id: u64, plane: bool, links: &[&str], cmd: &str) -> Result<FeatureKind> {
+    let f = s.doc.feature(id).ok_or_else(|| bad(cmd, format!("feature {id} is gone")))?;
+    let mut kind = f.kind.clone();
+    if let FeatureKind::Sketch { sketch, .. } = &mut kind
+        && !links.is_empty()
+    {
+        crate::cmd::sketch_project::refresh(s, &s.doc, id, sketch);
+        for link in links {
+            sketch.set_link_frozen(link, true)?;
+        }
+    }
+    if plane && let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
+        let base = base_of(plane);
+        let before = s.model.state_before(id);
+        let framed = match crate::cmd::sketch::face::anchor(base) {
+            Some(anchor) => solidcraft_doc::state_in_face_anchor_frame(&s.doc, &before, anchor, f.component)?,
+            None => solidcraft_doc::state_in_frame(&s.doc, &before, f.component)?,
+        };
+        let now = s.doc.resolve_plane_in(&s.doc.evaluation_values(), base, 0, f.component, Some(&framed))?;
+        *base = PlaneRef::Custom { plane: now };
+    }
+    Ok(kind)
+}
+
 /// Adds to `subtree` the components made outside it that are placed only inside it, with what
 /// was made in them. Moving placements in one at a time moves a component's definition only once
 /// all of them are in, so deleting the last one left outside keeps it where it was made, though
@@ -823,6 +893,16 @@ fn placed_only_inside(s: &Session, comp: u64, subtree: &mut BTreeSet<u64>) {
         }
         subtree.extend(doc.components.iter().filter(|c| adopted.iter().any(|a| doc.component_within(c.id, *a))).map(|c| c.id));
         subtree.extend(adopted);
+    }
+}
+
+/// [`scope`] for a component that has to build the same without what stays outside: one replaced
+/// by another's link, or split off with all the others, where nobody asked for it to be cut off.
+fn whole_scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
+    let sc = scope(s, comp, cmd)?;
+    match sc.left.first() {
+        Some(left) => Err(bad(cmd, left.refusal(&sc.name))),
+        None => Ok(sc),
     }
 }
 
@@ -921,42 +1001,50 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
         return Err(bad(cmd, format!("{} uses a sketch of {name}", f.name)));
     }
     // What the component reads from outside does not go with it: a sketch on a face of a body
-    // that stays behind, or its projection of one, cannot build in the new design (#25099).
+    // that stays behind, or its projection of one, goes as it is now (#25099).
     let of = |owner: u64| source.components.iter().find(|c| c.id == owner).map(|c| format!(" of {}", c.name)).unwrap_or_default();
-    for f in source.features.iter().filter(|f| inside.contains(&f.id) || carried.contains(&f.id)) {
+    let goes = |id: u64| inside.contains(&id) || carried.contains(&id);
+    let feature_name = |id: u64, or: &str| source.feature(id).map_or(or.to_string(), |f| f.name.clone());
+    let mut left = Vec::new();
+    for f in source.features.iter().filter(|f| goes(f.id)) {
+        let own_plane = match &f.kind {
+            FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } => Some(plane),
+            _ => None,
+        };
         for anchor in face_anchors(f) {
             let owner = source
                 .anchored_body(&state, &anchor.target)
                 .map(|body| source.model_body_component(body))
                 .or_else(|| owners.get(&anchor.target.body).copied());
             if let Some(owner) = owner.filter(|owner| !subtree.contains(owner)) {
-                return Err(bad(cmd, format!("{} sits on {}{}, which stays outside {name}", f.name, anchor.target.body, of(owner))));
+                let on = LeftBehind { feature: f.id, what: Followed::Plane, why: format!("{} sits on {}{}", f.name, anchor.target.body, of(owner)) };
+                if own_plane.is_none() {
+                    return Err(bad(cmd, on.refusal(&name)));
+                }
+                left.push(on);
             }
         }
-        if let FeatureKind::Sketch { plane, sketch } = &f.kind {
-            // Nor does a construction plane that belongs outside it (#30330), also under one
-            // of its own: each plane is made before what is built on it, so the chain ends.
-            let mut next = construction_under(plane);
-            while let Some(id) = next {
-                let used = source.feature(id);
-                if !inside.contains(&id) && !carried.contains(&id) {
-                    let used = used.map_or("a construction plane", |p| p.name.as_str());
-                    return Err(bad(cmd, format!("{} is drawn on {used}, which stays outside {name}", f.name)));
+        // Nor does a construction plane that belongs outside it (#30330).
+        if let Some(under) = own_plane.and_then(construction_under).filter(|under| !goes(*under)) {
+            let verb = if matches!(f.kind, FeatureKind::Sketch { .. }) { "is drawn on" } else { "is built on" };
+            let why = format!("{} {verb} {}", f.name, feature_name(under, "a construction plane"));
+            left.push(LeftBehind { feature: f.id, what: Followed::Plane, why });
+        }
+        let FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
+        for link in sketch.links.iter().filter(|link| !link.frozen) {
+            let body = link
+                .source
+                .bodies()
+                .into_iter()
+                .find_map(|body| owners.get(body).filter(|owner| !subtree.contains(owner)).map(|owner| format!("{body}{}", of(*owner))));
+            let feature = || match &link.source {
+                LinkSource::ConstructionPoint { feature } | LinkSource::ConstructionAxis { feature } | LinkSource::ConstructionPlane { feature } => {
+                    Some(*feature).filter(|id| !goes(*id))
                 }
-                next = match used.map(|u| &u.kind) {
-                    Some(FeatureKind::ConstructionPlane { plane }) => construction_under(plane).filter(|under| *under < id),
-                    _ => None,
-                };
-            }
-            for link in sketch.links.iter().filter(|link| !link.frozen) {
-                let outside = link
-                    .source
-                    .bodies()
-                    .into_iter()
-                    .find_map(|body| owners.get(body).filter(|owner| !subtree.contains(owner)).map(|owner| (body, *owner)));
-                if let Some((body, owner)) = outside {
-                    return Err(bad(cmd, format!("{} reads {}{}, which stays outside {name}", f.name, body, of(owner))));
-                }
+                source => solidcraft_doc::project::source_sketches(source).ok()?.into_iter().find(|id| !goes(*id)),
+            };
+            if let Some(read) = body.or_else(|| feature().map(|id| feature_name(id, "a feature"))) {
+                left.push(LeftBehind { feature: f.id, what: Followed::Link(link.id.clone()), why: format!("{} reads {read}", f.name) });
             }
         }
     }
@@ -1010,7 +1098,7 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
             along_bodies.insert(b.name.clone());
         }
     }
-    Ok(Scope { comp, name, subtree, children, own, inner, inside, carried, pulled, bodies, owners, occurrences, along, along_bodies, stay })
+    Ok(Scope { comp, name, subtree, children, own, inner, inside, carried, pulled, bodies, owners, occurrences, along, along_bodies, stay, left })
 }
 
 /// The design `sc` makes on its own, called `stem`, evaluated and checked to build the bodies it
@@ -1033,6 +1121,19 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.design_notes = Default::default();
     take_part_properties(source, comp, &mut part.metadata);
     part.features.retain(|f| sc.inside.contains(&f.id) || sc.carried.contains(&f.id));
+    let mut cut_off: BTreeMap<u64, (bool, Vec<&str>)> = BTreeMap::new();
+    for left in &sc.left {
+        let (plane, links) = cut_off.entry(left.feature).or_default();
+        match &left.what {
+            Followed::Plane => *plane = true,
+            Followed::Link(id) => links.push(id),
+        }
+    }
+    for f in &mut part.features {
+        if let Some((plane, links)) = cut_off.get(&f.id) {
+            f.kind = cut_off_sketch(s, f.id, *plane, links, cmd)?;
+        }
+    }
     // A name may be used again after Remove. Follow each body from the feature that created it.
     let results = &s.model.results;
     let positions: BTreeMap<_, _> = results.iter().enumerate().map(|(i, r)| (r.id, (i, r))).collect();
@@ -1188,6 +1289,8 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     let parents: BTreeSet<solidcraft_doc::ids::ObjectId> = part.timeline_groups.iter().filter_map(|g| g.parent).collect();
     part.timeline_groups.retain(|g| !g.features.is_empty() || !g.joints.is_empty() || parents.contains(&g.id));
     prune_params(&mut part);
+    let mut said: BTreeSet<String> = notices.iter().cloned().collect();
+    notices.extend(sc.left.iter().map(LeftBehind::notice).filter(|n| said.insert(n.clone())));
     if !source.configs.is_empty() {
         notices.push(format!("the configurations stay in this design; {stem} has none"));
     }
@@ -1482,7 +1585,7 @@ fn copies_of(s: &Session, linked: u64) -> Result<Vec<u64>> {
         if reference.is_empty() || owned.len() != reference.len() || (volume(&owned) - expected).abs() > 1e-4 * (1.0 + expected.abs()) {
             continue;
         }
-        let Ok(sc) = scope(s, c.id, CMD) else { continue };
+        let Ok(sc) = whole_scope(s, c.id, CMD) else { continue };
         let Ok((part, _, _)) = part_design(s, &sc, &c.name, CMD) else { continue };
         let world = part.world_state()?;
         let built: Vec<&ModelBody> = world.bodies.iter().collect();
@@ -1498,16 +1601,17 @@ fn named(s: &Session, ids: &[u64]) -> Vec<CopyInfo> {
 }
 
 impl Session {
-    /// Whether component `id` can leave the design for a file of its own or a link: what
-    /// `component.extract` and `component.replace_with_link` check before they build anything.
-    pub fn can_extract(&self, id: u64) -> bool {
-        self.extract_refusal(id).is_none()
-    }
-
     /// Why component `id` can't be extracted, as a sentence for a disabled menu entry's hover
-    /// text (#18623), or `None` when it can: the same check as [`Session::can_extract`].
+    /// text (#18623), or `None` when it can: what `component.extract` checks before it builds
+    /// anything.
     pub fn extract_refusal(&self, id: u64) -> Option<String> {
         scope(self, id, CMD).err().map(sentence)
+    }
+
+    /// Why Split into Part Files leaves component `id` in the design: what [`Session::extract_refusal`]
+    /// says, or what it follows outside itself, which Extract to File cuts it off from.
+    pub fn split_refusal(&self, id: u64) -> Option<String> {
+        whole_scope(self, id, CMD).err().map(sentence)
     }
 
     /// Why `component.extract` would refuse component `id` once it takes the history out: a
@@ -1780,7 +1884,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         if t == linked || s.doc.component_within(linked, t) || s.doc.component_within(t, linked) {
             return Err(bad(cmd, format!("{lname} can't replace itself")));
         }
-        let sc = scope(s, t, cmd)?;
+        let sc = whole_scope(s, t, cmd)?;
         let (part, _, _) = part_design(s, &sc, &sc.name, cmd)?;
         let state = s.model.state();
         let reference = linked_bodies(s, &state, linked, &link);
@@ -4569,87 +4673,142 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #25099: a sketch in one component on a face of another component's body reads something
-    /// that does not go with the component, so Extract is refused up front and by name. Before,
-    /// the command failed late, after the file dialog, with "does not build on its own".
+    /// The design `component` is extracted to, and what the reply said of what it no longer
+    /// follows. The assembly keeps every body where it was.
+    fn cut_off(s: &mut Session, component: &str, name: &str) -> (Session, Vec<String>) {
+        let dir = folder(name);
+        let file = dir.join("part.sc");
+        let before = (volumes(s), centroids(s));
+        let reply = run(s, "component.extract", json!({"component": component, "path": file}));
+        assert_eq!((volumes(s), centroids(s)), before);
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        let notices = reply["notices"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        (part, notices)
+    }
+
+    /// The plane and the sketch of the design's only sketch.
+    fn only_sketch(s: &Session) -> (PlaneRef, solidcraft_sketch::Sketch) {
+        let mut found = s.doc.features.iter().filter_map(|f| match &f.kind {
+            FeatureKind::Sketch { plane, sketch } => Some((plane.clone(), sketch.clone())),
+            _ => None,
+        });
+        let one = found.next().unwrap();
+        assert!(found.next().is_none());
+        one
+    }
+
+    /// #25099: a component drawn on another component's body goes to its own design with the
+    /// sketch where it was, and that design builds by itself.
     #[test]
-    fn a_sketch_on_another_components_body_is_refused_by_name() {
-        let dir = folder("foreign-face");
+    fn a_sketch_on_another_components_body_goes_as_it_is() {
         let mut s = Session::default();
         let base = run(&mut s, "component.create", json!({"name": "Base"}))["occurrence"].as_u64().unwrap();
         run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Body1"}));
         run(&mut s, "component.activate", json!({"component": 0}));
-        let bracket = run(&mut s, "component.create", json!({"name": "Bracket"}))["component"].as_u64().unwrap();
+        let made = run(&mut s, "component.create", json!({"name": "Bracket"}));
+        let bracket = made["component"].as_u64().unwrap();
         run(&mut s, "sketch.create", json!({"plane": {"face": [10, 10, 20], "path": [base]}}));
-        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-5, -5], "p1": [5, 3]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "new"}));
-        let file = dir.join("bracket.solidcraft");
-        let before = serde_json::to_value(&*s.doc).unwrap();
-        let err = s.execute("component.extract", &json!({"component": "Bracket", "path": file})).unwrap_err().to_string();
-        assert!(err.contains("Sketch1") && err.contains("Body1") && err.contains("Base"), "{err}");
-        // The component menu's disabled entry asks the same question (#18623): this is its text.
-        assert_eq!(s.extract_refusal(bracket).as_deref(), Some("Sketch1 sits on Body1 of Base, which stays outside Bracket"));
-        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
-        assert!(!file.exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        let placed = made["occurrence"].as_u64().unwrap();
+        run(&mut s, "occurrence.move", json!({"occurrence": placed, "translate": [50, 5, 7], "capture": true}));
+        // Splitting all of the design into files cuts nothing off by itself.
+        assert_eq!(s.split_refusal(bracket).as_deref(), Some("Sketch1 sits on Body1 of Base, which stays outside Bracket"));
+        assert_eq!(s.extract_refusal(bracket), None);
+        assert_eq!(s.extract_trial_refusal(bracket), None);
+
+        let (part, notices) = cut_off(&mut s, "Bracket", "foreign-face");
+        // The sketch projected the face it was drawn on by itself.
+        assert_eq!(
+            notices,
+            [
+                "Sketch1 sits on Body1 of Base: in the new design its plane stays where it is now",
+                "Sketch1 reads Body1 of Base: in the new design those curves stay as they are now"
+            ]
+        );
+        let (plane, sketch) = only_sketch(&part);
+        assert!(matches!(plane, PlaneRef::Custom { .. }) && sketch.links.iter().all(|l| l.frozen));
+        // 10 x 8 x 10 on the box's top at z = 20, in the component's own frame
+        let [(volume, centre)] = volumes(&part).into_values().zip(centroids(&part).into_values()).collect::<Vec<_>>()[..] else { panic!() };
+        assert_eq!((volume, centre[2]), (800_000, 25_000));
+        let there = centroids(&s).into_values().find(|c| c[2] == 32_000).unwrap();
+        assert_eq!([there[0] - centre[0], there[1] - centre[1]], [50_000, 5_000]);
     }
 
-    /// #30330: a sketch on a construction plane of the design reads something that stays behind,
-    /// so Extract is refused up front and by name.
+    /// #30330: so does a sketch on a construction plane of the design.
     #[test]
-    fn a_sketch_on_an_outside_construction_plane_is_refused_by_name() {
-        let dir = folder("outside-plane");
+    fn a_sketch_on_an_outside_construction_plane_goes_as_it_is() {
         let mut s = Session::default();
         run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Ref plane"}));
-        let part = run(&mut s, "component.create", json!({"name": "Part A"}))["component"].as_u64().unwrap();
+        run(&mut s, "component.create", json!({"name": "Part A"}));
         run(&mut s, "sketch.create", json!({"plane": "Ref plane"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"distance": 5}));
-        assert_eq!(s.extract_refusal(part).as_deref(), Some("Sketch1 is drawn on Ref plane, which stays outside Part A"));
-        let file = dir.join("part.solidcraft");
-        assert!(s.execute("component.extract", &json!({"component": "Part A", "path": file})).is_err());
-        assert!(!file.exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        let (part, notices) = cut_off(&mut s, "Part A", "outside-plane");
+        assert_eq!(notices, ["Sketch1 is drawn on Ref plane: in the new design its plane stays where it is now"]);
+        assert_eq!(centroids(&part).into_values().collect::<Vec<_>>(), [[15_000, 10_000, 12_500]]);
     }
 
-    /// #30330: the same when the sketch's plane is the component's own but built on an outside one.
+    /// A plane of the component's own, moved from an outside one, keeps its distance from it.
     #[test]
-    fn a_sketch_on_a_plane_built_on_an_outside_plane_is_refused_by_name() {
+    fn a_plane_built_on_an_outside_plane_keeps_its_offset() {
         let mut s = Session::default();
         run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Ref plane"}));
-        let part = run(&mut s, "component.create", json!({"name": "Part A"}))["component"].as_u64().unwrap();
+        run(&mut s, "component.create", json!({"name": "Part A"}));
         run(&mut s, "construct.plane.offset", json!({"base": "Ref plane", "offset": 5, "name": "Local"}));
         run(&mut s, "sketch.create", json!({"plane": "Local"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"distance": 5}));
-        assert_eq!(s.extract_refusal(part).as_deref(), Some("Sketch1 is drawn on Ref plane, which stays outside Part A"));
+        let (part, notices) = cut_off(&mut s, "Part A", "derived-plane");
+        assert_eq!(notices, ["Local is built on Ref plane: in the new design its plane stays where it is now"]);
+        assert_eq!(centroids(&part).into_values().collect::<Vec<_>>(), [[15_000, 10_000, 17_500]]);
+        let local = part.doc.features.iter().find(|f| f.name == "Local").unwrap();
+        let FeatureKind::ConstructionPlane { plane: PlaneRef::Offset { base, distance } } = &local.kind else { panic!("{:?}", local.kind) };
+        assert!(matches!(**base, PlaneRef::Custom { plane } if plane.origin.z == 10.0));
+        assert!(distance.contains('5'));
     }
 
-    /// #25099: a sketch on a fixed plane that projects another component's body reads it too, so
-    /// Extract is refused by name as well.
+    /// #25099: a projection of another component's body, and of an outside sketch, keeps the curves
+    /// it had last, after the body it reads has changed too.
     #[test]
-    fn a_sketch_that_projects_another_components_body_is_refused_by_name() {
-        let dir = folder("foreign-projection");
+    fn projections_of_what_stays_outside_are_kept_as_they_are() {
         let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "wide", "expression": "20 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        let circle = s.doc.features[0].id;
+        let curve = match &s.doc.features[0].kind {
+            FeatureKind::Sketch { sketch, .. } => sketch.curves[0].id.clone(),
+            other => panic!("{other:?}"),
+        };
         run(&mut s, "component.create", json!({"name": "Base"}));
-        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Body1"}));
+        run(&mut s, "solid.box", json!({"length": "wide", "width": 20, "height": 20, "body_name": "Body1"}));
         run(&mut s, "component.activate", json!({"component": 0}));
         run(&mut s, "component.create", json!({"name": "Bracket"}));
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
-        run(&mut s, "sketch.project", json!({"refs": [{"edge": [10, 0, 20], "body": "Body1"}]}));
-        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]}));
+        run(&mut s, "sketch.project", json!({"refs": [{"face": [10, 10, 20], "body": "Body1"}]}));
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": circle, "curve": curve}]}));
         run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "new"}));
-        let file = dir.join("bracket.solidcraft");
-        let before = serde_json::to_value(&*s.doc).unwrap();
-        let err = s.execute("component.extract", &json!({"component": "Bracket", "path": file})).unwrap_err().to_string();
-        assert!(err.contains("Sketch1") && err.contains("Body1") && err.contains("Base"), "{err}");
-        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
-        assert!(!file.exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "new", "profiles": [0]}));
+        // The stored curves are 20 wide until the sketch is edited; the model's are 30.
+        run(&mut s, "parameters.change", json!({"name": "wide", "expression": "30 mm"}));
+        let (part, notices) = cut_off(&mut s, "Bracket", "foreign-projection");
+        assert_eq!(
+            notices,
+            [
+                "Sketch2 reads Body1 of Base: in the new design those curves stay as they are now",
+                "Sketch2 reads Sketch1: in the new design those curves stay as they are now"
+            ]
+        );
+        let sketch = only_sketch(&part).1;
+        assert!(sketch.links.len() == 2 && sketch.links.iter().all(|l| l.frozen && !l.lost));
+        assert_eq!(volumes(&part).into_values().collect::<Vec<_>>(), [6_000_000]);
     }
 
     #[test]
