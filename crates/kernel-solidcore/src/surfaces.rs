@@ -2094,8 +2094,8 @@ enum Sew {
     Imported,
 }
 
-/// [`stitch`], the result's faces numbered by the `rank` of the body each came from (one rank a
-/// body, lowest first), as far as the record's order allows: a shell's faces stay together. The
+/// [`stitch`], the result's faces numbered by the `rank` of the face each came from (one rank a
+/// face, those of the first body, then the next one's; lowest first), as far as the record's order allows: a shell's faces stay together. The
 /// sewing numbers them by how the bodies met, which a caller that has to keep an earlier
 /// numbering cannot rely on.
 pub fn stitch_ranked(bodies: &[&Body], tol: f64, rank: &[usize]) -> Result<Body> {
@@ -2168,11 +2168,8 @@ fn joined_for_stitch(bodies: &[&Body], tol: f64) -> Result<(Canonical, Offsets, 
 
 fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank: Option<&[usize]>) -> Result<Body> {
     let (c, offsets, tol) = joined_for_stitch(bodies, tol)?;
-    // Each face of the joined record by its body's rank.
-    let rank: Option<Vec<usize>> = rank.map(|rank| {
-        let of = |part: &usize| owner(&offsets, *part, 0).and_then(|(k, _)| rank.get(k).copied()).unwrap_or(usize::MAX);
-        c.faces.iter().map(of).collect()
-    });
+    // The faces of the joined record are in its canonical order, each by its place among the bodies'.
+    let rank: Option<Vec<usize>> = rank.map(|rank| c.faces.iter().map(|part| rank.get(*part).copied().unwrap_or(usize::MAX)).collect());
     // Before the check left to the feature's end is kept with it: that check is of the body kept.
     let kept = |body: Body| if stays_surface { kept_a_surface(body) } else { Ok(body) };
     // Under an evaluation that checks each kept body at its feature's end, the stitch leaves its

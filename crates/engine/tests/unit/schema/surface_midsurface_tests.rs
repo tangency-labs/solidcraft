@@ -2156,6 +2156,54 @@ fn a_slot_under_a_wall_that_stops_on_the_plate_is_a_loop_of_its_own() {
     assert_eq!(loops, [1, 2]);
 }
 
+/// Turns in which the wall over two or three slots, over two plates in line or across another was
+/// refused as long as all the sheets were sewn at once: how the part lies decides which two of the
+/// three sheets on a line are joined first. Measured on 0.75.0 with walls on feet that bring them
+/// down to the plate's sheet whole.
+const TURNS_REFUSED: [([i32; 3], i32); 9] = [
+    ([1, 1, 2], 35),
+    ([0, 2, 2], 40),
+    ([-1, -1, 1], 126),
+    ([3, -2, -1], 45),
+    ([2, -2, 2], 74),
+    ([2, -1, 1], 48),
+    ([-3, -1, 2], 45),
+    ([-3, 2, -2], 129),
+    ([1, -3, -1], 6),
+];
+
+/// `part` is joined whole with area `want`, as it is and in each of [`TURNS`] and [`TURNS_REFUSED`].
+fn assert_joined_in_every_turn(part: impl Fn() -> Session, what: &str, want: f64) {
+    assert_joined_whole(&mut part(), what, json!({"min_aspect": 3}), want);
+    for (axis, angle) in TURNS.into_iter().chain(TURNS_REFUSED) {
+        let what = format!("{what}, turned {angle} about {axis:?}");
+        assert_joined_whole(&mut turned(part(), axis, angle), &what, json!({"min_aspect": 3}), want);
+    }
+}
+
+/// A slot 8 x 20 across y = 30 from x = `x`, through a plate.
+const fn narrow_slot_at(x: f64) -> Block {
+    ([x, 20.0, -1.0], [8.0, 20.0, 5.0])
+}
+
+/// A wall over three slots in each of two plates in line, 0 to 90 and 110 to 200.
+fn two_plates_under_a_wall() -> Session {
+    let mut s =
+        plate_with_walls([90.0, 90.0], &[12.0, 40.0, 62.0].map(narrow_slot_at), &[wall_on(-10.0, 210.0), ([110.0, 0.0, 0.0], [90.0, 90.0, 4.0])]);
+    for (corner, [l, w, h]) in [122.0, 150.0, 172.0].map(narrow_slot_at) {
+        let slot = json!({"corner": corner, "length": l, "width": w, "height": h, "operation": "cut", "targets": ["Part"]});
+        s.execute("solid.box", &slot).unwrap_or_else(|e| panic!("{e}"));
+    }
+    s
+}
+
+/// Two walls across the plate, 30 and 14 high, the higher one over two slots on each side of the
+/// other.
+fn crossing_walls_over_slots() -> Session {
+    let walls = [([-10.0, 28.0, 4.0], [110.0, 4.0, 30.0]), ([43.0, -10.0, 4.0], [4.0, 110.0, 14.0])];
+    plate_with_walls([90.0, 90.0], &[8.0, 24.0, 58.0, 74.0].map(narrow_slot_at), &walls)
+}
+
 /// A wall past both ends of the plate, over one, two and three slots: the two halves of the plate's
 /// sheet and the wall's end on one line in up to four pieces, and at every piece the halves are sewn to
 /// each other. Sewn piece by piece in the order they come, the three could be joined two and two in
@@ -2164,13 +2212,103 @@ fn a_slot_under_a_wall_that_stops_on_the_plate_is_a_loop_of_its_own() {
 fn a_wall_over_slots_past_both_ends_is_sewn_the_same_way_at_every_piece() {
     let slots = [slot_at(40.0), slot_at(20.0), slot_at(62.0)];
     for (n, gone) in [(1, 1.0), (2, 2.0), (3, 3.0)] {
-        let part = || plate_with_walls([90.0, 90.0], &slots[..n], &[wall_on(-10.0, 100.0)]);
         let want = 8_100.0 - 200.0 * gone + 110.0 * 20.0 + (90.0 - 10.0 * gone) * 2.0;
-        assert_joined_whole(&mut part(), &format!("{n} slots"), json!({}), want);
-        for (axis, angle) in TURNS {
-            assert_joined_whole(&mut turned(part(), axis, angle), &format!("{n} slots, turned {angle} about {axis:?}"), json!({}), want);
-        }
+        assert_joined_in_every_turn(|| plate_with_walls([90.0, 90.0], &slots[..n], &[wall_on(-10.0, 100.0)]), &format!("{n} slots"), want);
     }
+}
+
+/// On one line there can be more than one such pair of halves: two plates in line under one wall, and
+/// a plate parted by a wall that crosses. Each pair is sewn first. The plates less their slots, the
+/// walls as long and high as they are, and 2 more where they stand on the plate.
+#[test]
+fn every_plate_under_a_wall_over_slots_has_its_halves_sewn_first() {
+    let want = 2.0 * 8_100.0 - 6.0 * 160.0 + 220.0 * 20.0 + 2.0 * (180.0 - 48.0);
+    assert_joined_in_every_turn(two_plates_under_a_wall, "two plates in line", want);
+    let want = 8_100.0 - 4.0 * 160.0 + 110.0 * 30.0 + 2.0 * (90.0 - 32.0) + 110.0 * 14.0 + 2.0 * 90.0;
+    assert_joined_in_every_turn(crossing_walls_over_slots, "two walls crossing", want);
+}
+
+/// Slots cut through the plate and 2 up into the wall on it, after the wall is joined: the wall's
+/// sheet loses 10 x 2 at each. Past both ends of the plate, and stopping on it.
+#[test]
+fn a_slot_through_the_plate_and_the_foot_of_its_wall_is_joined_beside_it() {
+    let part = |xs: &[f64], x1: f64| {
+        let mut s = plate_with_walls([90.0, 90.0], &[], &[wall_on(-10.0, x1)]);
+        for x in xs {
+            let slot = json!({"corner": [x, 20, -1], "length": 10, "width": 20, "height": 7, "operation": "cut", "targets": ["Part"]});
+            s.execute("solid.box", &slot).unwrap_or_else(|e| panic!("{e}"));
+        }
+        s
+    };
+    assert_joined_in_every_turn(|| part(&[20.0, 40.0, 62.0], 100.0), "past both ends", 7_500.0 + 2_200.0 - 60.0 + 2.0 * 60.0);
+    // 0.75.0 refused this one turned like this.
+    assert_joined_whole(&mut turned(part(&[20.0, 40.0, 62.0], 100.0), [2, -3, -1], 31), "past both ends, turned", json!({}), 9_760.0);
+    assert_joined_in_every_turn(|| part(&[40.0], 70.0), "stopping on the plate", 7_900.0 + 1_600.0 - 20.0 + 2.0 * 60.0);
+}
+
+/// A saved design picks a sheet by its number, and the two halves of a plate lie between the same
+/// two walls, so the number tells them apart. The sheets come in the order 0.75.0 numbered them in,
+/// though the wall was not sewn to the plate there: a point on each, in the order of the numbers its
+/// release CLI saved for a pick there.
+#[test]
+fn the_sheets_beside_a_wall_over_slots_keep_the_numbers_0_75_0_gave_them() {
+    let three = || plate_with_walls([90.0, 90.0], &[slot_at(20.0), slot_at(40.0), slot_at(62.0)], &[wall_on(-10.0, 100.0)]);
+    let (near, far) = ([5.0, 5.0, 2.0], [5.0, 80.0, 2.0]);
+    let cases: [(&str, Session, Vec<[f64; 3]>); 3] = [
+        ("three slots", three(), vec![near, far, [5.0, 30.0, 15.0]]),
+        ("two plates", two_plates_under_a_wall(), vec![near, far, [100.0, 30.0, 15.0], [195.0, 5.0, 2.0], [195.0, 80.0, 2.0]]),
+        (
+            "two walls crossing",
+            crossing_walls_over_slots(),
+            vec![[85.0, 5.0, 2.0], near, far, [85.0, 80.0, 2.0], [45.0, 5.0, 10.0], [45.0, 85.0, 10.0], [5.0, 30.0, 25.0]],
+        ),
+    ];
+    for (what, mut s, points) in cases {
+        let (_, warning) = midsurface_area(&mut s, "Part", json!({"min_aspect": 3, "faces_one_way": false}));
+        let state = s.model.state();
+        let mid = state.body("Mid").unwrap_or_else(|| panic!("{what}: no midsurface: {warning}"));
+        assert_eq!(mid.body.face_count(), points.len(), "{what}");
+        let numbers: Vec<Option<usize>> = points
+            .iter()
+            .map(|[x, y, z]| {
+                let p = Vec3::new(*x, *y, *z);
+                (0..points.len()).find(|f| mid.body.point_lies_on_face(*f, p, 1e-6).is_ok_and(|on| on.is_some()))
+            })
+            .collect();
+        assert_eq!(numbers, (0..points.len()).map(Some).collect::<Vec<_>>(), "{what}");
+    }
+}
+
+/// `midsurface-wall-over-slots-offsets-0.75.0.sc` was saved by the SolidCraft 0.75.0 release CLI:
+/// [`two_plates_under_a_wall`], its midsurface (19640, the wall not joined) and an Offset by 5 of
+/// each sheet. Rebuilt it is 19904, and each Offset is still of the sheet it was drawn on: a near
+/// half 90 x 30 less three times 8 x 10, a far half 90 x 60 less the same, and the wall
+/// 220 x 20 and 2 more over 132.
+#[test]
+fn offsets_saved_by_0_75_0_stay_on_their_halves_of_the_plate() {
+    let mut opened = open_saved("midsurface-wall-over-slots-offsets-0.75.0.sc");
+    let shown = |s: &Session, when: &str, mid: f64, wall: f64| {
+        let (area, warning) = saved_mid(s);
+        assert!((area - mid).abs() < 1e-6, "{when}: {area}: {warning}");
+        for (name, area, right, far) in
+            [("near1", 2_460.0, false, false), ("far1", 5_160.0, false, true), ("near2", 2_460.0, true, false), ("far2", 5_160.0, true, true)]
+        {
+            let state = s.model.state();
+            let off = state.body(&format!("Off-{name}")).unwrap_or_else(|| panic!("{when}: no body {name}"));
+            let (got, at) = off.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"));
+            assert!((got - area).abs() < 1e-6, "{when}: {name} is {got} mm²");
+            assert!((at.x > 100.0) == right && (at.y > 30.0) == far && ((at.z - 2.0).abs() - 5.0).abs() < 1e-6, "{when}: {name} is at {at:?}");
+        }
+        let state = s.model.state();
+        let off = state.body("Off-wall").unwrap_or_else(|| panic!("{when}: no body of the wall"));
+        let (got, _) = off.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"));
+        assert!((got - wall).abs() < 1e-6, "{when}: the wall's is {got} mm²");
+    };
+    shown(&opened, "opened", 19_640.0, 4_400.0);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    shown(&opened, "rebuilt", 19_904.0, 4_664.0);
 }
 
 /// The step from the plate's sheet up to the rest of the wall runs along the plate's own end

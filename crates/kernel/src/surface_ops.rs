@@ -226,7 +226,8 @@ pub fn stitch_sheets(bodies: &[&Body], tol: f64) -> Result<Body> {
     crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_sheets(bodies, tol))
 }
 
-/// [`stitch`], the faces numbered by the `rank` of the body each came from
+/// [`stitch`], the faces numbered by the `rank` of the face each came from (one rank a face, the
+/// first body's, then the next one's)
 /// ([`adapter::surfaces::stitch_ranked`]).
 ///
 /// # Errors

@@ -842,7 +842,7 @@ pub struct Whole {
 /// An outline that comes apart into two that go the same way round (a sheet with a neck of no
 /// width) is not one sheet with holes: only its slits are left out.
 ///
-/// The kernel's cancel token is polled before each loop is searched.
+/// The kernel's cancel token is polled before each side of each loop searched.
 ///
 /// # Errors
 /// As [`without_slits`]; [`SolidError::Cancelled`] when the kernel's cancel token is set.
@@ -859,8 +859,7 @@ pub fn whole_outline(kernel: &Kernel, polygon: &[Point3]) -> Result<Option<Whole
     // Each stretch closed leaves out more than the zone tolerance of two sides, and each loop is of
     // the corners of the one it came from and the two the stretch ended at.
     while let Some(ring) = waiting.pop() {
-        kernel.check_cancelled(WHOLE)?;
-        let Some(two) = parted_at_a_slit(kernel, &ring) else {
+        let Some(two) = parted_at_a_slit(kernel, &ring)? else {
             loops.push(ring);
             continue;
         };
@@ -910,7 +909,10 @@ fn turned_about(ring: &[Point3]) -> Vec3 {
 
 /// `ring` parted in two at the first stretch two of its sides run along opposite ways, without the
 /// stretch ([`whole_outline`]); `None` where no two do.
-fn parted_at_a_slit(kernel: &Kernel, ring: &[Point3]) -> Option<[Vec<Point3>; 2]> {
+///
+/// # Errors
+/// [`SolidError::Cancelled`] when the kernel's cancel token is set, polled before each side.
+fn parted_at_a_slit(kernel: &Kernel, ring: &[Point3]) -> Result<Option<[Vec<Point3>; 2]>> {
     let zone = kernel.tolerances.zone_tol_3d;
     let sine = det::sin(kernel.tolerances.ang_tol_rad());
     // The sides in the order they begin along the axis the ring is longest in: two that share a
@@ -923,15 +925,19 @@ fn parted_at_a_slit(kernel: &Kernel, ring: &[Point3]) -> Option<[Vec<Point3>; 2]
         hi - lo
     };
     let axes: [fn(&Point3) -> f64; 3] = [|p| p.x, |p| p.y, |p| p.z];
-    let axis = axes
+    let Some(axis) = axes
         .into_iter()
-        .max_by(|a, b| spread(*a).total_cmp(&spread(*b)))?;
+        .max_by(|a, b| spread(*a).total_cmp(&spread(*b)))
+    else {
+        return Ok(None);
+    };
     let mut sides: Vec<(f64, f64, usize, Point3, Point3)> = sides_of(ring)
         .enumerate()
         .map(|(i, (a, b))| (axis(&a).min(axis(&b)), axis(&a).max(axis(&b)), i, a, b))
         .collect();
     sides.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.2.cmp(&y.2)));
     for (at, (_, end, i, a, b)) in sides.iter().enumerate() {
+        kernel.check_cancelled(WHOLE)?;
         let Some((length, u)) = (*b - *a).length_and_unit().filter(|(l, _)| *l > zone) else {
             continue;
         };
@@ -969,10 +975,13 @@ fn parted_at_a_slit(kernel: &Kernel, ring: &[Point3]) -> Option<[Vec<Point3>; 2]
                 without_corner(kernel, out, at)
             };
             let n = ring.len();
-            return Some([round(near, next(*j, n), *i), round(far, next(*i, n), *j)]);
+            return Ok(Some([
+                round(near, next(*j, n), *i),
+                round(far, next(*i, n), *j),
+            ]));
         }
     }
-    None
+    Ok(None)
 }
 
 /// `ring` with each corner once, and without the one at `at` where the side runs straight on
@@ -1017,9 +1026,11 @@ type Stretch = (f64, f64, Vec3);
 ///
 /// Read for each sheet `stood` marks and each line its sides lie on: of the other sheets that have
 /// a side along two or more of the pieces, the two that leave the line most nearly in opposite
-/// directions (the plate that runs on under the wall).
+/// directions (the plate that runs on under the wall), then the next two so on the pieces left. One
+/// line can have several such pairs: two plates in line under one long wall, or a plate that another
+/// wall parts.
 ///
-/// The kernel's cancel token is polled before each sheet marked.
+/// The kernel's cancel token is polled before each side of a sheet marked.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a sheet of fewer than three or more than [`MAX_CORNERS`]
@@ -1037,10 +1048,10 @@ pub fn sewn_first(kernel: &Kernel, sheets: &[(Vec<Point3>, bool)]) -> Result<Vec
     let zone = kernel.tolerances.zone_tol_3d;
     let mut out: Vec<[usize; 2]> = Vec::new();
     for (w, (wall, _)) in sheets.iter().enumerate().filter(|(_, (_, stood))| *stood) {
-        kernel.check_cancelled(FIRST)?;
         // The lines read already: a wall over a slot has several sides on one.
         let mut read: Vec<(Point3, Vec3)> = Vec::new();
         for (a, b) in sides_of(wall) {
+            kernel.check_cancelled(FIRST)?;
             let Some((_, u)) = (b - a).length_and_unit().filter(|(l, _)| *l > zone) else {
                 continue;
             };
@@ -1061,21 +1072,27 @@ pub fn sewn_first(kernel: &Kernel, sheets: &[(Vec<Point3>, bool)]) -> Result<Vec
                     beside.push((s, theirs));
                 }
             }
-            let mut best: Option<(f64, [usize; 2])> = None;
+            let mut pairs: Vec<(f64, [usize; 2], Vec<Stretch>)> = Vec::new();
             for (at, (x, on_x)) in beside.iter().enumerate() {
                 for (y, on_y) in beside.iter().skip(at + 1) {
-                    let pieces = shared(on_x, on_y, zone).len();
-                    let (Some(p), Some(q)) = (on_x.first(), on_y.first()) else {
-                        continue;
-                    };
-                    let turn = p.2.dot(q.2);
-                    if pieces > 1 && best.is_none_or(|(least, _)| turn < least) {
-                        best = Some((turn, [*x, *y]));
+                    let pieces = shared(on_x, on_y, zone);
+                    if let (Some(p), Some(q), true) = (on_x.first(), on_y.first(), pieces.len() > 1)
+                    {
+                        pairs.push((p.2.dot(q.2), [*x, *y], pieces));
                     }
                 }
             }
-            if let Some((_, pair)) = best.filter(|(_, pair)| !out.contains(pair)) {
-                out.push(pair);
+            pairs.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+            // The pieces two sheets are to be sewn along already.
+            let mut taken: Vec<Stretch> = Vec::new();
+            for (_, pair, mut pieces) in pairs {
+                pieces.retain(|p| shared(std::slice::from_ref(p), &taken, zone).is_empty());
+                if pieces.len() > 1 {
+                    taken.extend(pieces);
+                    if !out.contains(&pair) {
+                        out.push(pair);
+                    }
+                }
             }
         }
     }
@@ -2831,6 +2848,49 @@ mod tests {
         assert_eq!(first([(&near, false), (&wall, true), (&far, false)]), none);
         assert_eq!(first([(&low, false), (&high, false), (&over, false)]), none);
         assert!(sewn_first(&k, &[(low[..2].to_vec(), true)]).is_err());
+        // Two such plates in line under one long wall: both pairs of halves.
+        let along =
+            |c: &[Point3]| -> Vec<Point3> { c.iter().map(|p| *p + v(110.0, 0.0, 0.0)).collect() };
+        let long = up(&[
+            (0.0, 2.0),
+            (40.0, 2.0),
+            (40.0, 4.0),
+            (50.0, 4.0),
+            (50.0, 2.0),
+            (90.0, 2.0),
+            (90.0, 4.0),
+            (110.0, 4.0),
+            (110.0, 2.0),
+            (150.0, 2.0),
+            (150.0, 4.0),
+            (160.0, 4.0),
+            (160.0, 2.0),
+            (200.0, 2.0),
+            (200.0, 24.0),
+            (0.0, 24.0),
+        ]);
+        let sheets = [
+            (low.clone(), false),
+            (along(&high), false),
+            (long, true),
+            (along(&low), false),
+            (high.clone(), false),
+        ];
+        let mut pairs = sewn_first(&k, &sheets).unwrap();
+        pairs.sort_unstable();
+        assert_eq!(pairs, [[0, 4], [1, 3]]);
+        // Stopped before each side of the wall, and of the outline searched for a slit.
+        let mut k = kernel();
+        k.set_cancel_token(CancelToken::after_polls(3));
+        assert!(matches!(
+            sewn_first(&k, &sheets),
+            Err(SolidError::Cancelled { .. })
+        ));
+        k.set_cancel_token(CancelToken::after_polls(3));
+        assert!(matches!(
+            parted_at_a_slit(&k, &far),
+            Err(SolidError::Cancelled { .. })
+        ));
     }
 
     #[test]

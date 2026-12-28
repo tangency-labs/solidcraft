@@ -698,7 +698,7 @@ pub fn stitch_sheets(_bodies: &[&Body], _tol: f64) -> Result<Body> {
     refused("stitch")
 }
 
-/// [`stitch`], the faces numbered by the rank of the body each came from.
+/// [`stitch`], the faces numbered by the rank of the face each came from.
 ///
 /// # Errors
 /// Always, in the stub build.

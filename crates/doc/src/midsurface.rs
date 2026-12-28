@@ -3271,6 +3271,10 @@ pub struct Sheet {
     /// where they end on its line in several pieces, they are sewn to each other first
     /// ([`joined_first`]).
     pub stood: bool,
+    /// The sheet's corners where no side of any sheet is moved in parts, as releases up to 0.75.0
+    /// made it (none where nothing was left of it): they number the sewn sheets ([`sewn_bodies`]).
+    /// `None` where no sheet was moved so.
+    pub earlier: Option<Vec<[f64; 3]>>,
     /// The sheet's unit normal: toward the first face of its pair.
     pub normal: [f64; 3],
     /// The sheet's plane frame: the halfway plane, in the coordinates `holes` are read in.
@@ -3772,6 +3776,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
                     curved: true,
                     collapsed: false,
                     stood: false,
+                    earlier: None,
                     normal: [0.0, 0.0, 0.0],
                     frame: Plane::XY,
                     holes: Vec::new(),
@@ -3857,6 +3862,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
                     curved,
                     collapsed: false,
                     stood: false,
+                    earlier: None,
                     holes,
                     notes,
                 },
@@ -3868,38 +3874,55 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
     // never fails a build that does without it. Each time round at least one more pair is left
     // whole, so this ends.
     let uncut = built;
-    let mut whole: HashSet<usize> = if cut { HashSet::new() } else { (0..pairs.len()).collect() };
-    let (mut built, mut joining) = loop {
-        let mut built = uncut.clone();
-        let split = split_at_steps(&q, pairs, &mut built, &whole, matching, body.size())?;
-        let parted: Vec<usize> = split.groups.iter().filter_map(|g| built.get(g.start).map(|(i, _)| *i)).collect();
-        // The joints, and the faces closing the walls ([`join_flat`]).
-        let FlatPass { original, mut joining, by_joint } =
-            match join_flat(body, &q, pairs, &mut built, &split, [tol, matching], matches!(run, Run::Survey)) {
-                Ok(pass) if parted.is_empty() || pass.joining.failed.is_empty() => pass,
-                Err(e) if parted.is_empty() || stopped(&e) => return Err(e),
-                _ => {
-                    whole.extend(parted);
-                    continue;
+    let joined_up = |in_parts: bool| -> Result<(Vec<(usize, Sheet)>, FlatJoining)> {
+        let mut whole: HashSet<usize> = if cut { HashSet::new() } else { (0..pairs.len()).collect() };
+        loop {
+            let mut built = uncut.clone();
+            let split = split_at_steps(&q, pairs, &mut built, &whole, matching, body.size())?;
+            let parted: Vec<usize> = split.groups.iter().filter_map(|g| built.get(g.start).map(|(i, _)| *i)).collect();
+            // The joints, and the faces closing the walls ([`join_flat`]).
+            let FlatPass { original, mut joining, by_joint } =
+                match join_flat(body, &q, pairs, &mut built, &split, [tol, matching], matches!(run, Run::Survey), in_parts) {
+                    Ok(pass) if parted.is_empty() || pass.joining.failed.is_empty() => pass,
+                    Err(e) if parted.is_empty() || stopped(&e) => return Err(e),
+                    _ => {
+                        whole.extend(parted);
+                        continue;
+                    }
+                };
+            // A wall no taller than the plate it stands in (a rib between slots) has both its edges
+            // moved onto the plate's halfway line: nothing is left of it, and the plate already holds
+            // that material. Only a sheet a joint moved: a small plate no joint touched keeps its
+            // sheet, and so does one only moved onto the face closing its wall (no wall holds it).
+            for (((_, sheet), before), joint) in built.iter_mut().zip(&original).zip(&by_joint) {
+                if !sheet.curved && absorbed(sheet, before, *joint, matching)? {
+                    sheet.collapsed = true;
+                    sheet.notes.push("its edges met on the joint lines: it lies within the walls it joins and is absorbed into them".to_string());
                 }
-            };
-        // A wall no taller than the plate it stands in (a rib between slots) has both its edges
-        // moved onto the plate's halfway line: nothing is left of it, and the plate already holds
-        // that material. Only a sheet a joint moved: a small plate no joint touched keeps its
-        // sheet, and so does one only moved onto the face closing its wall (no wall holds it).
-        for (((_, sheet), before), joint) in built.iter_mut().zip(&original).zip(&by_joint) {
-            if !sheet.curved && absorbed(sheet, before, *joint, matching)? {
-                sheet.collapsed = true;
-                sheet.notes.push("its edges met on the joint lines: it lies within the walls it joins and is absorbed into them".to_string());
             }
+            let refused = merge_pieces(&mut built, split.groups)?;
+            if refused.is_empty() {
+                joining.cut = !parted.is_empty();
+                return Ok((built, joining));
+            }
+            whole.extend(refused);
         }
-        let refused = merge_pieces(&mut built, split.groups)?;
-        if refused.is_empty() {
-            joining.cut = !parted.is_empty();
-            break (built, joining);
-        }
-        whole.extend(refused);
     };
+    let (mut built, mut joining) = joined_up(true)?;
+    // The outlines without a side moved in parts, as releases up to 0.75.0 made them, number the
+    // sheets as those did ([`sewn_bodies`]).
+    if matches!(run, Run::Build(_)) && built.iter().any(|(_, s)| s.stood) {
+        match joined_up(false) {
+            Err(e) if stopped(&e) => return Err(e),
+            Ok((was, _)) if was.iter().map(|(i, _)| i).eq(built.iter().map(|(i, _)| i)) => {
+                for ((_, sheet), (_, was)) in built.iter_mut().zip(was).filter(|((_, s), _)| !s.curved) {
+                    sheet.earlier = Some(if was.collapsed { Vec::new() } else { was.corners });
+                }
+            }
+            // Refused, or in other pieces: no release numbered these sheets.
+            _ => {}
+        }
+    }
     // Never silent: a flat wall meeting a round one at an angle that is not joined keeps its own
     // edge there, and says why; so does the first of two round walls that meet.
     for j in &joints {
@@ -4952,7 +4975,8 @@ impl Standing<'_> {
 /// ([`Standing`]), each then a side of its own.
 /// In a `survey` a joint the kernel refuses is recorded and the others are made; in a build the
 /// refusal is the error. Work that was stopped ([`stopped`]) is the error in both. `tol` is the
-/// body's own tolerance, `matching` how near a side lies along an edge.
+/// body's own tolerance, `matching` how near a side lies along an edge. Without `in_parts` no side is
+/// moved in parts ([`Standing`]).
 fn join_flat(
     body: &Body,
     q: &Query,
@@ -4961,6 +4985,7 @@ fn join_flat(
     split: &Split,
     [tol, matching]: [f64; 2],
     survey: bool,
+    in_parts: bool,
 ) -> Result<FlatPass> {
     let mut original: Vec<Vec<[f64; 3]>> = built.iter().map(|(_, s)| s.corners.clone()).collect();
     let mut by_joint = vec![false; built.len()];
@@ -5006,7 +5031,9 @@ fn join_flat(
         on: HashSet::new(),
         left: Vec::new(),
     };
-    standing.all(&mut original, built)?;
+    if in_parts {
+        standing.all(&mut original, built)?;
+    }
     let Standing { on: stands, left, .. } = standing;
     let mut short: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(left.len());
     for (side @ (owner, other, ..), why) in left {
@@ -6017,14 +6044,14 @@ enum Sew {
     OneWay,
 }
 
-/// `patches` (each with the sheet it is of) with those to be sewn before the rest sewn: where a wall
+/// `patches` (each with its faces' ranks) with those to be sewn before the rest sewn: where a wall
 /// that stands on others in parts ([`Sheet::stood`]) ends on a line with two of them in several
 /// pieces (a plate's two halves either side of a wall over a slot), those two, so that they are
 /// joined at every piece and the wall at none ([`ms::sewn_first`]). Left to one sewing, each piece
 /// joins the two it comes to first, and three sheets joined two and two in turn face no one way. The
-/// two made one take the place of the first. `outlines` holds the corners of each sheet that is one
-/// flat patch, by the patch's place.
-fn joined_first(patches: Vec<(usize, Body)>, outlines: &[(usize, Vec<[f64; 3]>, bool)]) -> Result<Vec<(usize, Body)>> {
+/// two made one take the place of the first, each face with its own rank (`ranked`). `outlines`
+/// holds the corners of each sheet that is one flat patch, by the patch's place.
+fn joined_first(patches: Vec<(Vec<usize>, Body)>, outlines: &[(usize, Vec<[f64; 3]>, bool)], ranked: bool) -> Result<Vec<(Vec<usize>, Body)>> {
     if !outlines.iter().any(|(_, _, stood)| *stood) {
         return Ok(patches);
     }
@@ -6032,7 +6059,7 @@ fn joined_first(patches: Vec<(usize, Body)>, outlines: &[(usize, Vec<[f64; 3]>, 
     let pairs = ms::sewn_first(&read).map_err(ops_err("which sheets are sewn first"))?;
     // Where each patch is now, and what is there.
     let mut place: Vec<usize> = (0..patches.len()).collect();
-    let mut held: Vec<Option<(usize, Body)>> = patches.into_iter().map(Some).collect();
+    let mut held: Vec<Option<(Vec<usize>, Body)>> = patches.into_iter().map(Some).collect();
     for [a, b] in pairs {
         let at = |n: usize| outlines.get(n).and_then(|(patch, ..)| place.get(*patch)).copied();
         let (Some(a), Some(b)) = (at(a), at(b)) else { continue };
@@ -6040,10 +6067,14 @@ fn joined_first(patches: Vec<(usize, Body)>, outlines: &[(usize, Vec<[f64; 3]>, 
         if first == second {
             continue;
         }
-        let Some((_, with)) = held.get_mut(second).and_then(Option::take) else { continue };
-        if let Some(Some((_, body))) = held.get_mut(first) {
-            *body = stitch(&[&*body, &with], 0.0)
-                .map_err(|e| stop_or(e, |e| DocError::Invalid(format!("midsurface: sewing the sheets either side of a wall: {e}"))))?;
+        let Some((theirs, with)) = held.get_mut(second).and_then(Option::take) else { continue };
+        if let Some(Some((rank, body))) = held.get_mut(first) {
+            rank.extend(theirs);
+            let two = [&*body, &with];
+            let sewn = if ranked { stitch_ranked(&two, 0.0, rank) } else { stitch(&two, 0.0) };
+            *body = sewn.map_err(|e| stop_or(e, |e| DocError::Invalid(format!("midsurface: sewing the sheets either side of a wall: {e}"))))?;
+            // Sewn along a line, they are one shell: its faces came in the order of their ranks.
+            rank.sort_unstable();
         }
         for p in place.iter_mut().filter(|p| **p == second) {
             *p = first;
@@ -6056,16 +6087,17 @@ fn joined_first(patches: Vec<(usize, Body)>, outlines: &[(usize, Vec<[f64; 3]>, 
 fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<Vec<Body>> {
     let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
     let mut patches: Vec<(usize, Body)> = Vec::with_capacity(sheets.len());
-    // The patches with every slit left in, `None` where they do not build.
-    let mut slit: Option<Vec<(usize, Body)>> = Some(Vec::new());
-    let mut any_slit = false;
+    // The patches as an earlier release had them, `None` where they do not build: every slit left in,
+    // and no side moved in parts ([`Sheet::earlier`]).
+    let mut earlier: Option<Vec<(usize, Body)>> = Some(Vec::new());
+    let mut differs = false;
     // The corners of each sheet that is one flat patch ([`joined_first`]).
     let mut outlines: Vec<(usize, Vec<[f64; 3]>, bool)> = Vec::new();
     for (k, sheet) in sheets.iter().enumerate().filter(|(_, s)| !s.collapsed) {
         if let Some(made) = &sheet.body {
             patches.push((k, made.clone()));
-            if let Some(slit) = &mut slit {
-                slit.push((k, made.clone()));
+            if let Some(earlier) = &mut earlier {
+                earlier.push((k, made.clone()));
             }
             continue;
         }
@@ -6082,31 +6114,38 @@ fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<Vec<Body>> {
         if !sheet.curved && made.len() == 1 {
             outlines.push((patches.len(), corners.clone(), sheet.stood));
         }
-        slit = slit.and_then(|mut slit| {
-            let with_slit = if whole.is_some() { sheet_patches(sheet, &sheet.corners, &[]).ok()? } else { made.clone() };
-            slit.extend(with_slit.into_iter().map(|b| (k, b)));
-            Some(slit)
+        let same = whole.is_none() && sheet.earlier.is_none();
+        differs |= !same;
+        earlier = earlier.and_then(|mut earlier| {
+            let then = match sheet.earlier.as_ref().unwrap_or(&sheet.corners) {
+                _ if same => made.clone(),
+                corners if corners.is_empty() => Vec::new(),
+                corners => sheet_patches(sheet, corners, &[]).ok()?,
+            };
+            earlier.extend(then.into_iter().map(|b| (k, b)));
+            Some(earlier)
         });
-        any_slit |= whole.is_some();
         patches.extend(made.into_iter().map(|b| (k, b)));
     }
     match (patches.as_slice(), sew) {
         ([], _) => Err(bad("no sheets to make a body of".into())),
         ([_], _) | (_, None) => Ok(patches.into_iter().map(|(_, b)| b).collect()),
         (_, Some(sew)) => {
-            let many = joined_first(patches, &outlines)?;
-            let refs: Vec<&Body> = many.iter().map(|(_, b)| b).collect();
-            // Up to 0.71.0 a slit stayed in the sheet, sewn to its wall, and the faces came in the
-            // order that gave. A saved design picks a sheet by its number, so where the sheets
-            // sewed that way they keep those numbers (#39192). No design of then has its sheets
-            // facing one way.
+            // Up to 0.71.0 a slit stayed in the sheet, sewn to its wall, and up to 0.75.0 a wall partly on
+            // a plate was not sewn to it: the faces came in the order that gave. A saved design picks a
+            // sheet by its number, so where the sheets sewed that way they keep those numbers (#39192).
+            // No design of then has its sheets facing one way.
             let places = match sew {
-                Sew::InOrder if any_slit => slit.and_then(|slit| sewn_places(&slit, sheets.len())),
+                Sew::InOrder if differs => earlier.and_then(|earlier| sewn_places(&earlier, sheets.len())),
                 _ => None,
             };
-            let sewn = match (places, sew) {
-                (Some(places), _) => {
-                    let rank: Vec<usize> = many.iter().map(|(k, _)| places.get(*k).copied().unwrap_or(usize::MAX)).collect();
+            let place = |k: usize| places.as_ref().and_then(|places| places.get(k)).copied().unwrap_or(usize::MAX);
+            let patches = patches.into_iter().map(|(k, b)| (vec![place(k); b.face_count()], b)).collect();
+            let many = joined_first(patches, &outlines, places.is_some())?;
+            let refs: Vec<&Body> = many.iter().map(|(_, b)| b).collect();
+            let sewn = match (&places, sew) {
+                (Some(_), _) => {
+                    let rank: Vec<usize> = many.iter().flat_map(|(rank, _)| rank.iter().copied()).collect();
                     stitch_ranked(&refs, 0.0, &rank)
                 }
                 (None, Sew::InOrder) => stitch(&refs, 0.0),
@@ -10384,6 +10423,7 @@ mod tests {
             curved: false,
             collapsed: false,
             stood: false,
+            earlier: None,
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
@@ -10425,6 +10465,7 @@ mod tests {
             curved: false,
             collapsed: false,
             stood: false,
+            earlier: None,
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
@@ -10459,6 +10500,7 @@ mod tests {
             curved: false,
             collapsed: false,
             stood: false,
+            earlier: None,
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
@@ -10490,6 +10532,7 @@ mod tests {
             curved: false,
             collapsed: false,
             stood: false,
+            earlier: None,
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
@@ -10542,6 +10585,7 @@ mod tests {
                 curved: false,
                 collapsed: false,
                 stood: false,
+                earlier: None,
                 normal: [0.0, 0.0, 1.0],
                 frame: Plane::XY,
                 holes: vec![],
@@ -10620,6 +10664,7 @@ mod tests {
             curved: false,
             collapsed: false,
             stood: false,
+            earlier: None,
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: Vec::new(),
