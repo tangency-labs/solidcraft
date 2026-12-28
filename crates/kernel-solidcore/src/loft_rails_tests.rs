@@ -1723,7 +1723,7 @@ fn a_sheet_loft_between_nested_sections_that_its_connectors_fold_is_refused() {
             let shape = LoftShape { connectors: vec![vec![on(0, 0.0), to, to]], ..LoftShape::default() };
             loft_sheet_shaped(&sections, &joins, &[], RailFit::Scale, true, &shape)
         };
-        let m = measure(&ring(on(0, 0.0)).unwrap_or_else(|e| panic!("{what}: {e}"))).unwrap();
+        let m = measure(&ring(on(0, 0.0)).unwrap_or_else(|e| panic!("{what}: {e}")).0).unwrap();
         assert!(close(m.area, area, 1e-6), "{what}: area {}", m.area);
         let e = ring(turned).unwrap_err();
         assert!(matches!(&e, KernelError::Invalid(m) if m.contains(why)), "{what}: {e:?}");
