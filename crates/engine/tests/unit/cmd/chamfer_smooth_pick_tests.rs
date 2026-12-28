@@ -334,3 +334,27 @@ fn a_saved_chamfer_keeps_the_join_it_names() {
     assert!((took - 75.225662).abs() < 1e-4, "without names: took {took}");
     assert!(warning.is_null(), "{warning}");
 }
+
+/// #43051: a T-spline blends nothing, so a tangent join is an edge like any other to it. In place of
+/// the block's flat wall at x = 20 it meets the join at y = z = 0 and just short of it, 0.00002 mm down
+/// the join, where a sharp edge is within a pick's tie too: the join keeps the continuity given to
+/// it, as in 0.76.0, whether it is given as the face is replaced or after.
+#[test]
+fn a_tspline_takes_the_tangent_join_at_its_end() {
+    let named = |s: &mut Session, feature: &Value| run(s, "timeline.inspect", json!({"feature": feature})).to_string();
+    let (key, join) = ("\"edge_name\":", "\"edge_name\":\"F2:side:c1|F4:side:l1\"");
+    let wall = json!([20, 12, -15]);
+    for z in [0.0, -0.00002, -15.0] {
+        let mut s = rod_with_a_block(20.0);
+        let orders = json!([{"edge": [20.0, 0.0, z], "order": "g0"}]);
+        let made = run(&mut s, "surface.tspline.replace", json!({"face": wall, "orders": orders, "spans": 2}));
+        let kept = named(&mut s, &made["feature"]);
+        assert!(kept.contains(join) && kept.matches(key).count() == 1, "replaced, z = {z}: {kept}");
+
+        let mut s = rod_with_a_block(20.0);
+        let made = run(&mut s, "surface.tspline.replace", json!({"face": wall, "spans": 2}));
+        run(&mut s, "surface.tspline.edge_order", json!({"feature": made["feature"], "edge": [20.0, 0.0, z], "order": "g0"}));
+        let kept = named(&mut s, &made["feature"]);
+        assert!(kept.contains(join) && kept.matches(key).count() == 1, "ordered after, z = {z}: {kept}");
+    }
+}

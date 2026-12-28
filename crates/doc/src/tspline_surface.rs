@@ -545,10 +545,10 @@ impl Attachment {
     }
 }
 
-/// The edge of `b` at `at` (its index among `b`'s edges): the one a blend takes there, as the
-/// chain's picks are named ([`crate::edge_names_for`]).
+/// The edge of `b` at `at` (its index among `b`'s edges): the nearest, a tangent join as any other, as
+/// the chain's picks are named ([`crate::eval::nearest_edge_names`]).
 fn edge_at(b: &crate::ModelBody, at: Vec3) -> Option<usize> {
-    solidcraft_kernel::blend_edges(&b.body, &[at]).ok().and_then(|e| e.first().copied())
+    solidcraft_kernel::nearest_edges(&b.body, &[at]).ok().and_then(|e| e.first().copied())
 }
 
 /// Each pick of a chain of `b`'s edges as the edge its saved name finds (as [`found_on`] finds
@@ -688,14 +688,14 @@ pub fn named(doc: &crate::Document, st: &crate::ModelState, component: u64, atta
         // Named as a fillet names its edges: the edge the kernel finds at each pick.
         let body = Some(name.clone());
         if edge_names.len() != edges.len() || edge_names.iter().any(String::is_empty) {
-            *edge_names = crate::edge_names_for(&shown, &body, &crate::plain(edges.as_slice()));
+            *edge_names = crate::eval::nearest_edge_names(&shown, &body, &crate::plain(edges.as_slice()));
         }
         if edge_names.len() != edges.len() || edge_names.iter().any(String::is_empty) {
             return Err(invalid(format!("{side}: a point of `edges` is on no edge of body `{name}`")));
         }
         for pin in &mut a.pins {
             if pin.edge_name.is_empty() {
-                pin.edge_name = crate::edge_names_for(&shown, &body, &[pin.edge.0]).into_iter().next().unwrap_or_default();
+                pin.edge_name = crate::eval::nearest_edge_names(&shown, &body, &[pin.edge.0]).into_iter().next().unwrap_or_default();
             }
             if pin.edge_name.is_empty() {
                 return Err(invalid(format!("{side}: a pinned edge is on no edge of body `{name}`")));
@@ -1119,7 +1119,7 @@ fn named_rim(shown: &crate::ModelState, rim: &Rim) -> Result<Rim> {
     let b = shown.body(&rim.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rim.body)))?;
     let mut out = rim.clone();
     if out.edge_names.len() != out.edges.len() || out.edge_names.iter().any(String::is_empty) {
-        out.edge_names = crate::edge_names_for(shown, &Some(rim.body.clone()), &crate::plain(out.edges.as_slice()));
+        out.edge_names = crate::eval::nearest_edge_names(shown, &Some(rim.body.clone()), &crate::plain(out.edges.as_slice()));
     }
     if out.edge_names.len() != out.edges.len() || out.edge_names.iter().any(String::is_empty) {
         return Err(invalid(format!("a point of {RIM} is on no edge of body `{}`", rim.body)));
@@ -1147,7 +1147,7 @@ fn named_rim(shown: &crate::ModelState, rim: &Rim) -> Result<Rim> {
             c.edge_name = out.edge_names.iter().find(through).cloned().unwrap_or_default();
         }
         if c.edge_name.is_empty() {
-            c.edge_name = crate::edge_names_for(shown, &Some(rim.body.clone()), &[c.at.0]).into_iter().next().unwrap_or_default();
+            c.edge_name = crate::eval::nearest_edge_names(shown, &Some(rim.body.clone()), &[c.at.0]).into_iter().next().unwrap_or_default();
         }
         if c.edge_name.is_empty() {
             return Err(invalid(format!("a mark of {RIM} is on no edge of body `{}`", rim.body)));
@@ -1345,7 +1345,7 @@ pub fn replace_new(
         .ok_or_else(|| invalid(format!("the point is on no face of body `{body}` with a name to keep it by: pick the face to replace")))?;
     let mut named: Vec<EdgeOrder> = Vec::with_capacity(edge_orders.len());
     for own in edge_orders {
-        let edge_name = crate::edge_names_for(&shown, &Some(body.clone()), &[own.edge.0]).into_iter().next().unwrap_or_default();
+        let edge_name = crate::eval::nearest_edge_names(&shown, &Some(body.clone()), &[own.edge.0]).into_iter().next().unwrap_or_default();
         if edge_name.is_empty() {
             return Err(invalid(format!("a point of `orders` is on no edge of body `{body}`")));
         }
@@ -1509,7 +1509,7 @@ pub fn with_fill_order(
         return Err(face_not_before(body));
     }
     for at in edges {
-        let name = crate::edge_names_for(&shown, &Some(body.clone()), &[*at]).into_iter().next().unwrap_or_default();
+        let name = crate::eval::nearest_edge_names(&shown, &Some(body.clone()), &[*at]).into_iter().next().unwrap_or_default();
         if name.is_empty() {
             return Err(invalid("The point is on no edge of the replaced face. Tip: pick an edge round it."));
         }

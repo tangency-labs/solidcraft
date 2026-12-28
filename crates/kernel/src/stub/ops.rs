@@ -777,6 +777,15 @@ pub fn blend_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
     refused("blend edges")
 }
 
+/// The edge each pick takes for a caller that blends nothing: as [`blend_edges`], but a join of two
+/// faces that is only tangent counts as any other edge.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn nearest_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
+    refused("nearest edges")
+}
+
 /// The edge a copied blend takes for each edge of `sought`, and the point to blend it at: the edge
 /// through the point sought, or the one nearest across it that runs the same way. `None` where
 /// there is no such edge.

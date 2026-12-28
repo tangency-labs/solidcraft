@@ -3087,6 +3087,13 @@ pub fn blend_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
     crate::blend_smlib::picked_edges(body, picks).map(|(edges, _)| edges)
 }
 
+/// The edge each pick takes for a caller that blends nothing (a side attached to edges, an edge's own
+/// continuity), an index as [`blend_edges`] gives it: the same edge, but a join of two faces that is
+/// only tangent counts as any other, so at its end it does not give way to a sharp edge as near.
+pub fn nearest_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
+    crate::blend_smlib::nearest_edges(body, picks)
+}
+
 /// The least cosine between the direction an edge runs in and the one sought for the two to run
 /// the same way ([`blend_edges_along`]): 30 degrees. An edge that crosses the one sought, as the
 /// arc at the end of a round crosses the corner it rounded, is far past it. A rim moved off its
