@@ -574,6 +574,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         param_comments,
         materials,
         file_materials,
+        step_presentations,
         print_faces,
         plugin_screens,
         collision_shapes,

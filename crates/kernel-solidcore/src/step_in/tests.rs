@@ -2857,7 +2857,7 @@ fn parallel_import_does_not_prepare_past_body_budget_with_duplicates_or_mapped_i
         step_import_with_workers(&format!("{HEAD}{}#60=SHAPE_REPRESENTATION('',(#101),$);\n{TAIL}", cube_entities()), 1).unwrap().bodies.remove(0);
     for workers in [1, 8] {
         let mut reader = Reader::new(ex.clone(), workers);
-        reader.index();
+        reader.index().unwrap();
         reader.bodies = vec![seed.clone(); MAX_BODIES - 2];
         reader.node_items.insert(2000);
         let mut out = Vec::new();
@@ -5270,7 +5270,7 @@ fn repeated_items_are_shared_and_one_use_items_are_not() {
     let flat = step_export(&[&a, &b], "test").unwrap();
     let ex = std::sync::Arc::new(p21::parse(&flat).unwrap());
     let mut rd = Reader::new(ex.clone(), 1);
-    rd.index();
+    rd.index().unwrap();
     assert_eq!(rd.once.len(), 2, "each solid of a flat file is converted once");
     let imp = step_import(&flat).unwrap();
     assert_eq!(imp.bodies.len(), 2);
@@ -5281,7 +5281,7 @@ fn repeated_items_are_shared_and_one_use_items_are_not() {
     let assembly = two_instance_assembly();
     let ex = std::sync::Arc::new(p21::parse(&assembly).unwrap());
     let mut rd = Reader::new(ex.clone(), 1);
-    rd.index();
+    rd.index().unwrap();
     assert!(rd.once.is_empty(), "an assembly may convert an item again for the second instance");
     let imp = step_import(&assembly).unwrap();
     assert_eq!(imp.bodies.len(), 2);
@@ -9342,8 +9342,36 @@ fn an_invisibility_record_hides_its_styled_item_and_representation() {
     assert!(!shown.bodies[0].hidden);
 }
 
+/// A single assignment can reach the same body through its representation,
+/// a styled item and the body itself. Two assignments with the same label are distinct.
+#[test]
+fn step_layer_memberships_keep_identity_and_visibility_in_the_import_store() {
+    let mut t = String::from(HEAD);
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n";
+    t += "#70=STYLED_ITEM('',(),#101);\n#90=INVISIBILITY((#81,#70));\n";
+    t += "#81=PRESENTATION_LAYER_ASSIGNMENT('Same','',(#60,#70,#101));\n";
+    t += "#80=PRESENTATION_LAYER_ASSIGNMENT('Same','',(#101));\n";
+    t += TAIL;
+    let read = step_import(&t).unwrap();
+    let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+    for file in [&read, &kept] {
+        let p = &file.bodies[0].presentation;
+        assert!(p.direct_hidden);
+        let got: Vec<_> = p.layers.iter().map(|l| (l.id, l.name.as_str(), l.hidden)).collect();
+        assert_eq!(got, [(80, "Same", false), (81, "Same", true)]);
+        let mut edited = p.clone();
+        assert!(edited.remove_layer(81));
+        assert!(!edited.remove_layer(81));
+        assert_eq!(edited.layers.len(), 1);
+        assert!(edited.hidden());
+        assert_eq!(p.layers.len(), 2);
+    }
+}
+
 /// The presentation layer a file puts a body on is read with it, whether the layer lists the
-/// solid, its styled item or its representation; a body on two layers is on the first, a blank
+/// solid, its styled item or its representation; its folder uses the first named layer, a blank
 /// layer name is no layer, and a body on none has none.
 #[test]
 fn a_body_is_read_with_the_layer_it_is_assigned_to() {
@@ -10557,6 +10585,7 @@ fn the_checks_heal_a_shared_import_once_they_end() {
             file_faces: 8,
             refused: None,
             hidden: k > 1,
+            presentation: Default::default(),
             layer: None,
             material: None,
         })
@@ -12267,7 +12296,7 @@ fn repeated_mapped_placements_count_toward_the_discovery_limit() {
     let text = mapped_cube_row(MAPPED_CUBE_PRODUCT);
     let ex = Arc::new(p21::parse(&text).unwrap());
     let mut reader = Reader::new(ex, 1);
-    reader.index();
+    reader.index().unwrap();
     // The row lists five items, then visits the two items of the cube four times.
     // The four visits cost four more. The repeated placement still needs work.
     let mut work = MAX_CLOSURE_WORK - 16;
@@ -15135,7 +15164,7 @@ fn index_counts_the_solid_items_in_its_walk() {
     let meshes = ex.entities.values().filter(|&e| tessellated::is_item(e)).count();
     assert!(meshes > 0 && expected > meshes, "{expected} items, {meshes} tessellated");
     let mut rd = Reader::new(ex.clone(), 1);
-    rd.index();
+    rd.index().unwrap();
     assert_eq!(rd.solid_items, expected);
     let reading = LiveReading::with_selection_mode(&text, 1, true, None, None, None).unwrap();
     assert_eq!(reading.rd.solid_items, expected);
@@ -15154,7 +15183,7 @@ fn index_walks_the_entities_in_id_order() {
     let text = format!("{HEAD}{}{}#5=CARTESIAN_POINT('',(0.,0.,0.));\n{TAIL}", style(90, "0.,1.,0."), style(70, "1.,0.,0."));
     let ex = std::sync::Arc::new(p21::parse(&text).unwrap());
     let mut rd = Reader::new(ex, 1);
-    rd.index();
+    rd.index().unwrap();
     assert_eq!(rd.styled_items.len(), 2);
     assert_eq!(rd.colors.get(&5), Some(&[1.0, 0.0, 0.0]));
 }

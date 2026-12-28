@@ -53,6 +53,15 @@ fn export_body<'a>(b: &ExportBody<'a>) -> product::ExportBody<'a> {
     }
 }
 
+fn presentation(body: &Body) -> Option<product::Presentation<'_>> {
+    let p = body.step_presentation()?;
+    Some(product::Presentation {
+        source: p.source,
+        direct_hidden: p.rules.direct_hidden,
+        layers: p.rules.layers.iter().map(|l| product::Layer { id: l.id, name: &l.name, hidden: l.hidden }).collect(),
+    })
+}
+
 fn kernel_error(e: ExportError) -> KernelError {
     match e {
         ExportError::Body { .. } | ExportError::Curves { .. } | ExportError::Record { .. } => KernelError::Failed(e.to_string()),
@@ -91,7 +100,17 @@ pub fn step_export_products_with_curves(products: &[ExportProduct], curves: &[Ve
             children: p.children.clone(),
         })
         .collect();
-    product::products_with_curves(&list, curves, root, &product_header(header)).map(|written| written.text).map_err(kernel_error)
+    product::products_with_presentation(
+        &list,
+        curves,
+        root,
+        &product_header(header),
+        |_, _, _| String::new(),
+        |_, _, _| false,
+        |pi, bi| presentation(products.get(pi)?.bodies.get(bi)?.body),
+    )
+    .map(|written| written.text)
+    .map_err(kernel_error)
 }
 
 /// STEP text for bodies of one part, named after the file.
@@ -137,7 +156,10 @@ fn export_part(
         b.body.require_brep("STEP export")?;
     }
     let list = bodies.iter().map(export_body).collect();
-    let written = product::bodies_with_curves(list, curves.to_vec(), &product_header(header), face_name, keep_edge).map_err(kernel_error)?;
+    let written = product::bodies_with_presentation(list, curves.to_vec(), &product_header(header), face_name, keep_edge, |bi| {
+        presentation(bodies.get(bi)?.body)
+    })
+    .map_err(kernel_error)?;
     let face_ids = written.face_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product face map".into()))?;
     let edge_ids = written.edge_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product edge map".into()))?;
     let vertex_ids = written.vertex_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product vertex map".into()))?;
@@ -201,6 +223,33 @@ mod tests {
             assert_eq!(matches.len(), 1, "one imported face for each box face");
             assert!(read.body.point_lies_on_face(matches[0].0, center, 1e-8).unwrap().is_some(), "{source:?} at {center:?}");
         }
+    }
+
+    #[test]
+    fn step_layer_memberships_are_scoped_by_import_even_with_equal_names() {
+        use solidcraft_kernel_api::import::{ScopedPresentation, StepLayer, StepPresentation};
+        let body = |x, source, hidden| {
+            let layer = StepLayer { id: 80, name: "Panels".into(), hidden };
+            let rules = StepPresentation { layers: vec![layer.into()].into(), direct_hidden: false };
+            crate::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 1.0, 1.0))
+                .unwrap()
+                .with_step_presentation(Some(ScopedPresentation { source, rules }))
+        };
+        let a = body(0.0, 1, true);
+        let b = body(2.0, 2, false);
+        let c = body(4.0, 2, false);
+        let text = crate::step_export(&[&a, &b, &c], "layers").unwrap();
+        assert_eq!(text.matches("PRESENTATION_LAYER_ASSIGNMENT('Panels',").count(), 2);
+        let read = crate::step_import(&text).unwrap();
+        let layers: Vec<_> = read.bodies.iter().map(|b| &b.presentation.layers[0]).collect();
+        assert_eq!(layers.len(), 3);
+        assert!(layers[0].hidden);
+        assert!(!layers[1].hidden);
+        assert_ne!(layers[0].id, layers[1].id);
+        assert_eq!(layers[1].id, layers[2].id);
+        let conflict = body(6.0, 2, true);
+        let error = crate::step_export(&[&b, &conflict], "conflict").unwrap_err().to_string();
+        assert!(error.contains("Body2") && error.contains("layer #80"), "{error}");
     }
 
     /// A body's paint layer is written as the layer it is assigned to, and read back as it.

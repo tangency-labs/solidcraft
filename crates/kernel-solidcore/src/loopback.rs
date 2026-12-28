@@ -1166,6 +1166,7 @@ impl HeldBody for Loopback {
             color: None,
             paint: None,
             material: None,
+            step_presentation: None,
             splits: None,
             face_sources: None,
             regularization_protected: false,

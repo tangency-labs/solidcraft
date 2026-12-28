@@ -74,6 +74,7 @@ pub struct Body {
     splits: Option<Arc<Vec<Vec<Vec3>>>>,
     /// The physical material a STEP export is to state for it, as the solidcore build keeps it.
     material: Option<Arc<PhysicalMaterial>>,
+    step_presentation: Option<std::sync::Arc<solidcraft_kernel_api::import::ScopedPresentation>>,
 }
 
 /// A kernel form a body let go of, under the solidcore build's name. The stub makes none.
@@ -162,7 +163,7 @@ impl Body {
     /// The body `held`, which its own kernel holds.
     #[must_use]
     pub fn held(held: Arc<dyn HeldBody>) -> Body {
-        Body { held, numbered: Arc::new(OnceLock::new()), color: None, paint: None, splits: None, material: None }
+        Body { held, numbered: Arc::new(OnceLock::new()), color: None, paint: None, splits: None, material: None, step_presentation: None }
     }
 
     /// The body's topology in canonical order and the kernel's id of each index, walked once from
@@ -1210,6 +1211,18 @@ impl Body {
     #[must_use]
     pub fn with_color(mut self, c: Option<[f32; 3]>) -> Body {
         self.color = c.filter(|c| c.iter().all(|x| x.is_finite())).map(|c| c.map(|x| x.clamp(0.0, 1.0)));
+        self
+    }
+
+    /// The independent STEP assignments on the copy painted for export.
+    pub fn step_presentation(&self) -> Option<&solidcraft_kernel_api::import::ScopedPresentation> {
+        self.step_presentation.as_deref()
+    }
+
+    /// Set only on export copies. An empty set of layers still overrides the folder.
+    #[must_use]
+    pub fn with_step_presentation(mut self, rules: Option<solidcraft_kernel_api::import::ScopedPresentation>) -> Self {
+        self.step_presentation = rules.map(std::sync::Arc::new);
         self
     }
 

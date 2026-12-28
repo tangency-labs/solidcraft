@@ -473,6 +473,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SLICERS_CONTRACT)
         .output(output_schema_for::<SlicersResult>)
         .params("→ the slicers found on this machine: [{id, name, program, icon?}]; pass an id, a name or the program path as file.send_to_slicer's or file.save_mesh's `slicer`"),
+    CommandSpec::new("file.step_layers", "STEP Body Layers", crate::checked!("file.step_layers", step_layers))
+        .icon("folder")
+        .contract(&STEP_LAYERS_CONTRACT)
+        .output(output_schema_for::<crate::schema::file::StepLayersResult>)
+        .params("body: imported definition body name, remove_layer?: STEP layer entity number or direct_hidden?: bool. With just body, list the assignments. An edit changes only that rule on the definition, for all its placements. → body, feature, layers: [{id, name, hidden}], direct_hidden, hidden (from STEP rules)"),
     CommandSpec::new("file.import_cache_clear", "Clear Reused Imports", crate::checked!("file.import_cache_clear", clear_import_cache))
         .icon("delete")
         .noundo()
@@ -480,6 +485,60 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<crate::schema::file::ImportCacheClearResult>)
         .params("→ removed: number of local cached imports (and models kept for designs opened here) deleted; leaves open designs and remembered stand-up answers unchanged"),
 ];
+
+const STEP_LAYERS_CONTRACT: TypedContract<crate::schema::file::StepLayersParams> = TypedContract::new();
+
+fn step_layers(s: &mut Session, p: &Value) -> Result<Value> {
+    use crate::schema::file::{StepLayer, StepLayersParams, StepLayersResult};
+
+    let cmd = "file.step_layers";
+    let StepLayersParams { body, remove_layer, direct_hidden } = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if remove_layer.is_some() && direct_hidden.is_some() {
+        return Err(bad(cmd, "change one membership or the direct hiding instruction at a time"));
+    }
+    let mut scoped = s.doc.step_presentations.get(&body).cloned().ok_or_else(|| bad(cmd, format!("no imported STEP rules for body {body}")))?;
+    let feature = scoped.source;
+    let state = s.model.state();
+    let owner = state
+        .bodies
+        .iter()
+        .find(|b| b.name == body && b.feature == feature)
+        .ok_or_else(|| bad(cmd, format!("STEP import {feature} no longer owns body {body}")))?;
+    let old_folder = scoped.rules.folder().map(str::to_owned);
+    let was_hidden = scoped.rules.hidden();
+    if let Some(id) = remove_layer
+        && !scoped.rules.remove_layer(id)
+    {
+        return Err(bad(cmd, format!("body {body} of STEP import {feature} is not on layer #{id}")));
+    }
+    if let Some(hidden) = direct_hidden {
+        scoped.rules.direct_hidden = hidden;
+    }
+    let hidden = scoped.rules.hidden();
+    if remove_layer.is_some() || direct_hidden.is_some() {
+        // Only move the projection if the user has not moved it independently.
+        if old_folder.as_deref() != scoped.rules.folder() && old_folder == s.doc.model_body_folder(owner) {
+            let component = s.doc.model_body_component(owner);
+            for group in s.doc_mut().browser_groups.iter_mut().filter(|g| g.folder == "bodies" && g.component == component) {
+                group.items.retain(|entry| !entry.is_item(&body));
+            }
+            if let Some(folder) = scoped.rules.folder() {
+                import::put_in_folders(s, feature, &[(&body, folder)])?;
+            }
+        }
+        if hidden != was_hidden {
+            s.visibility.hidden_bodies.retain(|name| name != &body);
+            if hidden {
+                s.visibility.hidden_bodies.push(body.clone());
+            }
+        }
+        s.doc_mut().step_presentations.insert(body.clone(), scoped.clone());
+        s.refresh_display();
+    }
+    let layers = scoped.rules.layers.iter().map(|l| StepLayer { id: l.id, name: l.name.clone(), hidden: l.hidden }).collect();
+    serde_json::to_value(StepLayersResult { body, feature, layers, direct_hidden: scoped.rules.direct_hidden, hidden })
+        .map_err(|e| EngineError::Other(e.to_string()))
+}
 
 const CLEAR_IMPORT_CACHE_CONTRACT: crate::schema::TypedContract<crate::schema::file::ImportCacheClearParams> = crate::schema::TypedContract::new();
 

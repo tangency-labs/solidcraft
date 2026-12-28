@@ -2456,6 +2456,35 @@ pub enum FileExportResult {
     Sdf(SdfExportResult),
 }
 
+/// With just the definition body name, list its STEP layer and hiding rules.
+/// An edit targets one relationship at a time.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepLayersParams {
+    pub body: String,
+    /// Entity number of one assignment in this body's imported file.
+    pub remove_layer: Option<u64>,
+    /// Change the direct instruction without modifying a layer.
+    pub direct_hidden: Option<bool>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StepLayer {
+    pub id: u64,
+    pub name: String,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StepLayersResult {
+    pub body: String,
+    pub feature: u64,
+    pub layers: Vec<StepLayer>,
+    pub direct_hidden: bool,
+    /// The result of the STEP rules, independent of temporary browser overrides.
+    pub hidden: bool,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportCacheClearParams {}

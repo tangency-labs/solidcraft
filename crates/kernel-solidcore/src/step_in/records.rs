@@ -260,6 +260,7 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
             refused: surfaced.get(&item).cloned(),
             hidden: r.hidden,
             layer: None,
+            presentation: Default::default(),
             material: None,
         });
     }
@@ -455,6 +456,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
             refused,
             hidden: false,
             layer: None,
+            presentation: Default::default(),
             material: None,
         });
     }

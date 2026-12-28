@@ -73,7 +73,8 @@ pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, closed_sur
 /// The bytes' format: a reader of another one finds nothing.
 /// 3: bodies keep their exact mass properties and tight bounding box.
 /// 4: bodies keep the material the file states, so an import kept before that is read again.
-const MAGIC: &[u8; 8] = b"SCSTEPI4";
+/// 5: keep all layer memberships and the independent hiding instruction.
+const MAGIC: &[u8; 8] = b"SCSTEPI5";
 
 fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, closed_surface_models: bool, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
@@ -346,6 +347,7 @@ struct KeptBody {
     import_note: Option<String>,
     hidden: bool,
     layer: Option<String>,
+    presentation: solidcraft_kernel_api::import::StepPresentation,
     #[serde(default)]
     material: Option<FileMaterial>,
     /// The length of its encoded B-rep.
@@ -456,6 +458,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
             import_note: b.body.import_note.as_deref().map(str::to_owned),
             hidden: b.hidden,
             layer: b.layer.clone(),
+            presentation: b.presentation.clone(),
             material: b.material.clone(),
             bytes: brep.len() as u64,
             share: shares.of(&b.body),
@@ -599,6 +602,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
             refused: b.refused,
             hidden: b.hidden,
             layer: b.layer,
+            presentation: b.presentation,
             material: b.material,
         });
     }
@@ -728,6 +732,7 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
             refused: b.refused,
             hidden: b.hidden,
             layer: b.layer,
+            presentation: b.presentation,
             material: b.material,
         });
     }

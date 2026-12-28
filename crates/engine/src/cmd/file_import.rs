@@ -851,6 +851,17 @@ pub(crate) fn add_into_component(
     }
     let layered: Vec<(&str, &str)> = built_names.iter().zip(layers).filter_map(|(name, layer)| Some((name.as_deref()?, layer.as_deref()?))).collect();
     put_in_folders(s, id, &layered)?;
+    if let Some(imp) = imp {
+        // Use the very same slots as the import, including skipped placements.
+        // Placed copies read their definition's assignments at export time.
+        for (name, body) in built_names.iter().zip(&imp.bodies) {
+            let Some(name) = name else { continue };
+            if !body.presentation.layers.is_empty() || body.presentation.direct_hidden {
+                let scoped = solidcraft_kernel::api::import::ScopedPresentation { source: id, rules: body.presentation.clone() };
+                s.doc_mut().step_presentations.insert(name.clone(), scoped);
+            }
+        }
+    }
     let stated: Vec<(&str, &solidcraft_kernel::FileMaterial)> =
         built_names.iter().zip(materials).filter_map(|(name, m)| Some((name.as_deref()?, m.as_ref()?))).collect();
     assign_materials(s, id, &stated);
@@ -968,7 +979,7 @@ fn seed_component_metadata(doc: &mut Document, component: u64, meta: &StepMetada
 /// component's Bodies folder, so a file's layers come in as folders; `/` in a layer's name nests
 /// groups (`Frame/Rails`), as a nested folder is exported. A group of that name already there,
 /// under the same parent, is used; others are made.
-fn put_in_folders(s: &mut Session, feature: u64, layered: &[(&str, &str)]) -> Result<()> {
+pub(super) fn put_in_folders(s: &mut Session, feature: u64, layered: &[(&str, &str)]) -> Result<()> {
     if layered.is_empty() {
         return Ok(());
     }

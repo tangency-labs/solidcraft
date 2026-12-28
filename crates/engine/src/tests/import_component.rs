@@ -164,6 +164,97 @@ fn a_step_part_comes_in_as_one_component_named_after_the_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An invisible layer and an independent rule can hide the same body. Removing
+/// just the layer cannot reveal the body while the independent rule remains.
+#[test]
+fn step_layer_memberships_survive_an_edit_save_and_export() {
+    let dir = temp_dir("layer-edit");
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let base = solidcraft_kernel::step_export(&[&block], "Layers").unwrap();
+    let item = base.lines().find(|line| line.contains("MANIFOLD_SOLID_BREP(")).unwrap().split_once('=').unwrap().0.trim();
+    let (data, end) = base.rsplit_once("ENDSEC;").unwrap();
+    for (case, direct, layer) in [("A", false, true), ("B", true, false), ("C", true, true)] {
+        for reverse in [false, true] {
+            let stem = format!("{case}-{reverse}");
+            let input = dir.join(format!("{stem}.step"));
+            let design = dir.join(format!("{stem}.sc"));
+            let output = dir.join(format!("{stem}-edited.step"));
+            let (l1, l2) = if reverse { (9002, 9001) } else { (9001, 9002) };
+            let mut t = data.to_string();
+            for id in [9001, 9002] {
+                let name = if id == l1 { "L1" } else { "L2" };
+                t += &format!("#{id}=PRESENTATION_LAYER_ASSIGNMENT('{name}','',({item}));\n");
+            }
+            if layer {
+                t += &format!("#9003=INVISIBILITY((#{l2}));\n");
+            }
+            if direct {
+                t += &format!("#9004=STYLED_ITEM('',(),{item});\n#9005=INVISIBILITY((#9004));\n");
+            }
+            std::fs::write(&input, format!("{t}ENDSEC;{end}")).unwrap();
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": input}));
+            let name = body_names(&s).remove(0);
+            let rules = run(&mut s, "file.step_layers", json!({"body": name}));
+            assert_eq!(rules["layers"].as_array().unwrap().len(), 2);
+            assert_eq!(rules["direct_hidden"], direct);
+            assert!(!s.body_visible(&name));
+            // Inspect the Part 21 references directly, before our own reader
+            // gets a chance to interpret them. Only L2 can carry a layer rule.
+            run(&mut s, "file.export", json!({"path": output}));
+            let before = std::fs::read_to_string(&output).unwrap();
+            let id_of = |what: &str| before.lines().find(|line| line.contains(what)).unwrap().split_once('=').unwrap().0;
+            let solid = id_of("MANIFOLD_SOLID_BREP(");
+            let one = id_of("PRESENTATION_LAYER_ASSIGNMENT('L1',");
+            let two = id_of("PRESENTATION_LAYER_ASSIGNMENT('L2',");
+            assert_ne!(one, two);
+            for (id, label) in [(one, "L1"), (two, "L2")] {
+                assert!(before.contains(&format!("{id}=PRESENTATION_LAYER_ASSIGNMENT('{label}','',({solid}));")));
+            }
+            let targets = before.lines().find_map(|line| line.split_once("=INVISIBILITY((")).unwrap().1.strip_suffix("));").unwrap();
+            let mut expected = Vec::new();
+            if direct {
+                let style = before.lines().find(|line| line.contains("=STYLED_ITEM(") && line.ends_with(&format!(",{solid});"))).unwrap();
+                expected.push(style.split_once('=').unwrap().0);
+            }
+            if layer {
+                expected.push(two);
+            }
+            assert_eq!(targets, expected.join(","));
+            assert!(s.execute("file.step_layers", &json!({"body": name, "remove_layer": 9999})).is_err());
+            assert_eq!(run(&mut s, "file.step_layers", json!({"body": name})), rules);
+            let edited = run(&mut s, "file.step_layers", json!({"body": name, "remove_layer": l2}));
+            assert_eq!(edited["layers"], json!([{"id": l1, "name": "L1", "hidden": false}]));
+            assert_eq!(edited["hidden"], direct);
+            assert_eq!(s.body_visible(&name), !direct);
+            run(&mut s, "file.save_as", json!({"path": design}));
+            std::fs::remove_file(input).unwrap();
+            let mut reopened = Session::default();
+            run(&mut reopened, "doc.open", json!({"path": design}));
+            assert_eq!(run(&mut reopened, "file.step_layers", json!({"body": name})), edited);
+            let state = reopened.model.state();
+            assert_eq!(reopened.doc.model_body_folder(&state.bodies[0]).as_deref(), Some("L1"));
+            assert!((state.bodies[0].volume().unwrap() - 1000.0).abs() < 1e-6);
+            run(&mut reopened, "file.export", json!({"path": output}));
+            let text = std::fs::read_to_string(&output).unwrap();
+            assert_eq!(text.matches("PRESENTATION_LAYER_ASSIGNMENT(").count(), 1);
+            assert!(text.contains("PRESENTATION_LAYER_ASSIGNMENT('L1',"));
+            assert_eq!(text.matches("INVISIBILITY(").count(), usize::from(direct));
+            let read = solidcraft_kernel::step_import(&text).unwrap();
+            assert_eq!(read.bodies.len(), 1);
+            assert_eq!(read.bodies[0].presentation.direct_hidden, direct);
+            assert!(!read.bodies[0].presentation.layers[0].hidden);
+            assert!((solidcraft_kernel::measure(&read.bodies[0].body).unwrap().volume - 1000.0).abs() < 1e-6);
+            if direct {
+                let shown = run(&mut reopened, "file.step_layers", json!({"body": name, "direct_hidden": false}));
+                assert_eq!(shown["hidden"], false);
+                assert!(reopened.body_visible(&name));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Body folders go out as STEP layers and come back as folders: a body in a nested folder is on
 /// the layer its path names (`Frame/Rails`), and inserting the file puts each body into that
 /// folder of the import's component, nested as it was; a body in no folder is on no layer and

@@ -145,6 +145,7 @@ pub fn encoded_identity(body: &Body) -> EncodedIdentity {
         faces_measured: _,
         import_note: _,
         material: _,
+        step_presentation: _,
         display_of: _,
         meshes: _,
         unchecked: _,

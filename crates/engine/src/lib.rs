@@ -10043,6 +10043,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         param_comments,
         materials,
         file_materials,
+        step_presentations,
         kept_faces,
         print_faces,
         plugin_screens,
@@ -10125,6 +10126,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *param_comments == b.param_comments
         && *materials == b.materials
         && *file_materials == b.file_materials
+        && *step_presentations == b.step_presentations
         && *kept_faces == b.kept_faces
         && *print_faces == b.print_faces
         && *plugin_screens == b.plugin_screens

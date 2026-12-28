@@ -372,14 +372,8 @@ struct Reader {
     styled_items: HashMap<u64, u64>,
     /// Items, styled items and representations an `INVISIBILITY` record lists.
     invisible_targets: HashSet<u64>,
-    /// Items whose bodies the file marks invisible, after resolving the targets above.
-    invisible: HashSet<u64>,
-    /// Layers (`PRESENTATION_LAYER_ASSIGNMENT`) by name, with the items, styled items and
-    /// representations each assigns, in file order.
-    layer_targets: Vec<(String, Vec<u64>)>,
-    /// Item → the layer its body is on (the first layer that names it), after resolving the
-    /// targets above.
-    layers: HashMap<u64, String>,
+    /// Every assignment by item, in STEP entity order. The first named one supplies the folder.
+    presentation: HashMap<u64, solidcraft_kernel_api::import::StepPresentation>,
     /// Product definition → the physical material the file states for the part
     /// ([`Reader::read_materials`]).
     part_materials: HashMap<u64, FileMaterial>,
@@ -502,9 +496,7 @@ impl Reader {
             opacity: HashMap::new(),
             styled_items: HashMap::new(),
             invisible_targets: HashSet::new(),
-            invisible: HashSet::new(),
-            layer_targets: Vec::new(),
-            layers: HashMap::new(),
+            presentation: HashMap::new(),
             part_materials: HashMap::new(),
             aspect_materials: HashMap::new(),
             rep_owner: HashMap::new(),
@@ -583,10 +575,11 @@ impl Reader {
 
     /// Indexes what the read needs from the file's entities, in id order, and counts its solid
     /// items for progress.
-    fn index(&mut self) {
+    fn index(&mut self) -> Result<()> {
         let ex = self.ex.clone();
         let ex = &*ex;
         let mut pds: HashMap<u64, u64> = HashMap::new(); // PDS → definition
+        let mut layer_targets = Vec::new();
         let mut property_defs: BTreeMap<u64, (String, String, u64)> = BTreeMap::new(); // property → (name, description, definition)
         let mut property_reps: HashMap<u64, u64> = HashMap::new(); // property → representation
         let mut sdrs: Vec<(u64, u64)> = Vec::new(); // (PDS, rep)
@@ -692,64 +685,26 @@ impl Reader {
                 }
                 "PRESENTATION_LAYER_ASSIGNMENT" => {
                     let name = p.first().and_then(Param::as_str).map(str::trim).unwrap_or_default();
-                    if let (false, Some(items)) = (name.is_empty(), p.get(2).and_then(Param::as_list)) {
-                        self.layer_targets.push((name.to_string(), items.iter().filter_map(Param::as_ref_id).collect()));
+                    if let Some(items) = p.get(2).and_then(Param::as_list) {
+                        layer_targets.push((id, name, items));
                     }
                 }
                 _ => {}
             }
         }
-        self.solid_items = solid_items;
-        self.shown_exactly = tessellated::shown_exactly(ex, &faced, item_reps.keys().copied()).into_iter().collect();
-        self.unreadable.extend(self.shown_exactly.keys().map(|item| (*item, None)));
-        // An INVISIBILITY record names styled items, representations or layers; a representation
-        // hides every item it lists, including the representations it is linked to, and a layer
-        // (PRESENTATION_LAYER_ASSIGNMENT) every item assigned to it.
-        let mut invisible = HashSet::new();
-        for target in std::mem::take(&mut self.invisible_targets) {
-            let mut queue = vec![self.styled_items.get(&target).copied().unwrap_or(target)];
-            let mut seen = HashSet::new();
-            while let Some(target) = queue.pop() {
-                if !seen.insert(target) {
-                    continue;
-                }
-                if let Some(layer) = self.ex.get(target).filter(|e| e.name() == "PRESENTATION_LAYER_ASSIGNMENT") {
-                    let assigned = layer.params().get(2).and_then(Param::as_list).unwrap_or(&[]);
-                    queue.extend(assigned.iter().filter_map(Param::as_ref_id).map(|i| self.styled_items.get(&i).copied().unwrap_or(i)));
-                    continue;
-                }
-                if let Some((items, _)) = self.reps.get(&target) {
-                    invisible.extend(items.iter().copied());
-                    if let Some(links) = self.rep_links.get(&target) {
-                        queue.extend(links.iter().copied());
-                    }
-                } else {
-                    invisible.insert(target);
-                }
+        // Resolve the direct rules separately. In particular a body hidden both
+        // ways must stay hidden when its membership of the hidden layer ends.
+        let mut hidden = std::mem::take(&mut self.invisible_targets);
+        let mut budget = MAX_VISITS;
+        for (id, name, items) in layer_targets {
+            let layer = Arc::new(solidcraft_kernel_api::import::StepLayer { id, name: name.into(), hidden: hidden.remove(&id) });
+            let members = self.presentation_items(items.iter().filter_map(Param::as_ref_id), &mut budget)?;
+            for item in members {
+                Arc::make_mut(&mut self.presentation.entry(item).or_default().layers).push(layer.clone());
             }
         }
-        self.invisible = invisible;
-        // A layer assigns an item, the item a styled item styles, or every item of a
-        // representation and of the representations linked to it; an item on two layers is on
-        // the first.
-        for (name, targets) in std::mem::take(&mut self.layer_targets) {
-            let mut queue: Vec<u64> = targets.iter().map(|t| self.styled_items.get(t).copied().unwrap_or(*t)).collect();
-            let mut seen = HashSet::new();
-            while let Some(target) = queue.pop() {
-                if !seen.insert(target) {
-                    continue;
-                }
-                if let Some((items, _)) = self.reps.get(&target) {
-                    for item in items {
-                        self.layers.entry(*item).or_insert_with(|| name.clone());
-                    }
-                    if let Some(links) = self.rep_links.get(&target) {
-                        queue.extend(links.iter().copied());
-                    }
-                } else {
-                    self.layers.entry(target).or_insert_with(|| name.clone());
-                }
-            }
+        for item in self.presentation_items(hidden, &mut budget)? {
+            self.presentation.entry(item).or_default().direct_hidden = true;
         }
         // A property's value is the text of its representation's descriptive item; its product
         // is the definition its `PRODUCT_DEFINITION_SHAPE` (or `SHAPE_ASPECT`) names.
@@ -835,6 +790,33 @@ impl Reader {
                 self.once = once;
             }
         }
+        Ok(())
+    }
+
+    /// The same item can be reached directly, through a style and through linked
+    /// representations. Count it once per assignment and bound the expanded graph.
+    fn presentation_items(&self, targets: impl IntoIterator<Item = u64>, budget: &mut usize) -> Result<HashSet<u64>> {
+        let mut queue: Vec<_> = targets.into_iter().map(|t| self.styled_items.get(&t).copied().unwrap_or(t)).collect();
+        let mut seen = HashSet::new();
+        let mut members = HashSet::new();
+        while let Some(target) = queue.pop() {
+            if !seen.insert(target) {
+                continue;
+            }
+            if let Some((items, _)) = self.reps.get(&target) {
+                members.extend(items.iter().copied());
+                if let Some(links) = self.rep_links.get(&target) {
+                    queue.extend(links.iter().copied());
+                }
+            } else {
+                members.insert(target);
+            }
+            if members.len() > *budget {
+                return Err(KernelError::Invalid(format!("STEP presentation exceeds {MAX_VISITS} resolved memberships")));
+            }
+        }
+        *budget -= members.len();
+        Ok(members)
     }
 
     /// SURFACE_STYLE_TRANSPARENT under a style list, on `side` (0 = opaque, 1 = invisible).
@@ -1526,6 +1508,7 @@ impl Reader {
                         }
                     }
                     self.instances.push((item, m));
+                    let presentation = self.presentation.get(&item).cloned().unwrap_or_default();
                     self.bodies.push(ImportedBody {
                         name,
                         common_face_name,
@@ -1538,8 +1521,9 @@ impl Reader {
                         source_item: item,
                         face_origin,
                         refused: part.refused.clone(),
-                        hidden: self.invisible.contains(&item),
-                        layer: self.layers.get(&item).cloned(),
+                        hidden: presentation.hidden(),
+                        layer: presentation.folder().map(str::to_owned),
+                        presentation,
                         material,
                     });
                 }
@@ -2667,7 +2651,7 @@ impl LiveReading {
         let mut rd = Reader::new(ex.clone(), workers);
         rd.closed_surface_models = closed_surface_models;
         rd.watch = watch.clone();
-        solidcraft_profile::scope("import", "step.index", || rd.index());
+        solidcraft_profile::scope("import", "step.index", || rd.index())?;
         // The figures the file states for its parts are about whole parts: a read of one body
         // occurrence does not check them.
         if body_index.is_none() {

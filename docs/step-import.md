@@ -7,6 +7,34 @@ SolidCraft reads STEP (ISO 10303-21; AP203, AP214 and AP242 geometry) with its o
 - **Drag and drop** a STEP file on the window: inserted when the design has features, opened otherwise.
 - **Packed files**: `.stpZ`, `.stepZ`, `.step.gz` and `.stp.gz` open, insert and drop the same way. `crates/io/src/step_package.rs` unpacks them in memory before either reader sees them, so the import is the one the unpacked file gives. The first bytes say whether a file is a ZIP archive, GZip or plain text, not its name. A ZIP archive holds exactly one STEP file (a `.step`, `.stp` or `.p21` name, or contents that start as a STEP file does; other files beside it are ignored); none, several, an encrypted entry or an unsafe path is refused, as is a file that unpacks to more than the limit for STEP files (512 MB unless raised), counted while it unpacks. A packed file is never linked: `file.insert_step` brings it in as a copy. `.stpA` and `.stpxZ` are refused, with a message that says what they are; a plain `.stpx` is read ([STEP XML](#step-xml)).
 
+## Body layers and visibility
+
+On STEP import, the first named presentation layer of a body supplies its Browser
+folder. A body can belong to several layers, including layers with the same name.
+The design keeps those assignments by import and STEP entity number. An invisible
+layer hides its members. A separate instruction can also hide a body directly.
+
+Use `file.step_layers` with the definition body's name to inspect its assignments.
+Use the returned layer ID to remove one membership, or change the direct rule in
+a separate call. An edit applies to all placements of that definition.
+
+```json
+{"command": "file.step_layers", "params": {"body": "Bracket"}}
+{"command": "file.step_layers", "params": {"body": "Bracket", "remove_layer": 81}}
+{"command": "file.step_layers", "params": {"body": "Bracket", "direct_hidden": false}}
+```
+
+The reply gives the import feature, each layer's ID, name and hidden state,
+`direct_hidden` and the resulting `hidden` state. Removing the last hidden layer
+reveals a body only if the direct rule is clear. The Browser eye and isolation
+remain display controls. Editing a folder does not change imported STEP rules.
+
+Saving the design keeps the edited rules. Both flat and assembly STEP exports
+write them for the bodies included in the export. New STEP entity numbers are local
+to that export. Bodies without stored rules, including those in older designs,
+still use the current Browser folder. This covers body assignments, not face
+groups, classifications or overrides for individual placements.
+
 ## Inspect one body from a script
 
 With SolidCraft's STEP reader, pass `body_index` to `file.insert_step` or `doc.open`.

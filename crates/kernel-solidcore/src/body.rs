@@ -365,6 +365,7 @@ pub struct Body {
     pub(crate) paint: Option<std::sync::Arc<Paint>>,
     /// The physical material a STEP export states for the body ([`Body::with_material`]).
     pub(crate) material: Option<std::sync::Arc<PhysicalMaterial>>,
+    pub(crate) step_presentation: Option<std::sync::Arc<solidcraft_kernel_api::import::ScopedPresentation>>,
     /// Lines the user split faces along (Split Face), as polylines: export keeps the faces on
     /// either side apart where it would otherwise join pieces of one surface.
     pub(crate) splits: Option<std::sync::Arc<Vec<Vec<Vec3>>>>,
@@ -1217,6 +1218,7 @@ impl Body {
             import_note: None,
             paint: None,
             material: None,
+            step_presentation: None,
             splits: None,
             face_sources: None,
             regularization_protected: false,
@@ -3514,6 +3516,18 @@ impl Body {
         self.color
     }
 
+    /// The independent STEP assignments on the copy painted for export.
+    pub fn step_presentation(&self) -> Option<&solidcraft_kernel_api::import::ScopedPresentation> {
+        self.step_presentation.as_deref()
+    }
+
+    /// Set only on export copies. An empty set of layers still overrides the folder.
+    #[must_use]
+    pub fn with_step_presentation(mut self, rules: Option<solidcraft_kernel_api::import::ScopedPresentation>) -> Self {
+        self.step_presentation = rules.map(std::sync::Arc::new);
+        self
+    }
+
     /// The physical material a STEP export states for the body, if it is to state one.
     pub fn material(&self) -> Option<&PhysicalMaterial> {
         self.material.as_deref()
@@ -3641,6 +3655,7 @@ impl Body {
             import_note: self.import_note.clone(),
             paint: self.paint.clone(),
             material: self.material.clone(),
+            step_presentation: self.step_presentation.clone(),
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,
@@ -3692,6 +3707,7 @@ impl Body {
             import_note: self.import_note.clone(),
             paint: self.paint.clone(),
             material: self.material.clone(),
+            step_presentation: self.step_presentation.clone(),
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,

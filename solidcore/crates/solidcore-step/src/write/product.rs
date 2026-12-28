@@ -58,6 +58,28 @@ pub struct Colour {
     pub name: String,
 }
 
+/// A layer of a body, identified within its source file. Equal labels need not
+/// denote the same assignment, even within a single file.
+#[derive(Clone, Copy)]
+pub struct Layer<'a> {
+    /// Assignment entity number in the source.
+    pub id: u64,
+    /// Layer name, including an empty name.
+    pub name: &'a str,
+    /// Whether an invisibility rule names this layer.
+    pub hidden: bool,
+}
+
+/// Explicit presentation rules. When supplied these replace the single folder layer.
+pub struct Presentation<'a> {
+    /// Identity of the import that owns the layer numbers.
+    pub source: u64,
+    /// All the body's assignments.
+    pub layers: Vec<Layer<'a>>,
+    /// A separate instruction hides the body, even if none of its layers is hidden.
+    pub direct_hidden: bool,
+}
+
 /// A named body to export (coordinates in its part's frame, mm): its record, its colour if it has
 /// one, and the faces with colours of their own (the record's face index and its colour).
 pub struct ExportBody<'a> {
@@ -297,7 +319,7 @@ pub fn products_with_face_names(
     header: &Header,
     face_name: impl Fn(usize, usize, usize) -> String,
 ) -> Result<Exported> {
-    products_naming(products, &[], root, header, face_name, |_, _, _| false)
+    products_with_presentation(products, &[], root, header, face_name, |_, _, _| false, |_, _| None)
 }
 
 /// [`products_with_face_ids`] with the curves of each product, `curves[i]` in the frame of
@@ -308,20 +330,25 @@ pub fn products_with_face_names(
 ///
 /// As [`products`], and [`ExportError::Curves`] for a curve the writer refuses.
 pub fn products_with_curves(products: &[ExportProduct], curves: &[Vec<CurveSet>], root: usize, header: &Header) -> Result<Exported> {
-    products_naming(products, curves, root, header, |_, _, _| String::new(), |_, _, _| false)
+    products_with_presentation(products, curves, root, header, |_, _, _| String::new(), |_, _, _| false, |_, _| None)
 }
 
 /// [`products_with_face_names`], writing as an EDGE_CURVE each edge `keep_edge` picks (by product,
 /// body and record edge index) because something added to the file refers to it: a whole sphere's
 /// seam is otherwise left out ([`topology`]). `curves` are the products' curves, as
 /// [`products_with_curves`] takes them.
-fn products_naming(
+/// The presentation callback receives the product and body indices.
+///
+/// # Errors
+/// As [`products_with_curves`]. Conflicting definitions of one layer are refused.
+pub fn products_with_presentation<'a>(
     products: &[ExportProduct],
     curves: &[Vec<CurveSet>],
     root: usize,
     header: &Header,
     face_name: impl Fn(usize, usize, usize) -> String,
     keep_edge: impl Fn(usize, usize, usize) -> bool,
+    presentation: impl Fn(usize, usize) -> Option<Presentation<'a>>,
 ) -> Result<Exported> {
     if products.is_empty() || root >= products.len() {
         return Err(ExportError::Nothing);
@@ -426,6 +453,9 @@ fn products_naming(
     let mut shape_rep = vec![0u64; products.len()];
     let mut product_ids = Vec::new();
     let mut styled = Vec::new();
+    let mut invisible = Vec::new();
+    // Stable source order, independent of body order and of the presentation names.
+    let mut assigned = std::collections::BTreeMap::<(u64, u64), (Layer<'_>, Vec<u64>)>::new();
     // Layers by name, in the order they are first met, with the items assigned to each.
     let mut layers: Vec<(&str, Vec<u64>)> = Vec::new();
     // The density unit, written with the first material.
@@ -480,16 +510,43 @@ fn products_naming(
                 return Err(ExportError::NotFinite { name: b.name.clone() });
             }
             let items: Vec<u64> = written.solids.iter().copied().chain(written.sheets).chain(written.closed_sheets).collect();
-            if let Some(c) = &b.color {
-                for item in &items {
-                    styled.push(style(&mut w, *item, c));
+            let rules = presentation(pi, bi);
+            let direct = rules.as_ref().is_some_and(|p| p.direct_hidden);
+            for &item in &items {
+                let style_id = if let Some(c) = &b.color {
+                    style(&mut w, item, c)
+                } else if direct {
+                    // INVISIBILITY can name a styled item, not the bare solid.
+                    let null = Param::Typed("NULL_STYLE".into(), vec![Param::Enum("NULL".into())]);
+                    let psa = w.add("PRESENTATION_STYLE_ASSIGNMENT", &[Param::List(vec![null])]);
+                    w.add_distinct("STYLED_ITEM", &[s(""), refs(&[psa]), r(item)])
+                } else {
+                    continue;
+                };
+                styled.push(style_id);
+                if direct {
+                    invisible.push(style_id);
                 }
             }
-            let layer = b.layer.trim();
-            if !layer.is_empty() && !items.is_empty() {
-                match layers.iter_mut().find(|(name, _)| *name == layer) {
-                    Some((_, assigned)) => assigned.extend(&items),
-                    None => layers.push((layer, items.clone())),
+            if let Some(p) = rules {
+                for layer in p.layers {
+                    let key = (p.source, layer.id);
+                    let (current, members) = assigned.entry(key).or_insert_with(|| (layer, Vec::new()));
+                    if current.name != layer.name || current.hidden != layer.hidden {
+                        return Err(ExportError::Body {
+                            name: b.name.clone(),
+                            reason: format!("conflicting name or visibility of STEP layer #{} in source {}", key.1, key.0),
+                        });
+                    }
+                    members.extend_from_slice(&items);
+                }
+            } else {
+                let layer = b.layer.trim();
+                if !layer.is_empty() && !items.is_empty() {
+                    match layers.iter_mut().find(|(name, _)| *name == layer) {
+                        Some((_, members)) => members.extend(&items),
+                        None => layers.push((layer, items.clone())),
+                    }
                 }
             }
             // Faces with colours of their own.
@@ -590,6 +647,19 @@ fn products_naming(
     }
     if !styled.is_empty() {
         w.add_distinct("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION", &[s(""), refs(&styled), r(ctx)]);
+    }
+    for (layer, mut members) in assigned.into_values() {
+        if !members.is_empty() {
+            members.sort_unstable();
+            members.dedup();
+            let id = w.add_distinct("PRESENTATION_LAYER_ASSIGNMENT", &[s(layer.name), s(""), refs(&members)]);
+            if layer.hidden {
+                invisible.push(id);
+            }
+        }
+    }
+    if !invisible.is_empty() {
+        w.add_distinct("INVISIBILITY", &[refs(&invisible)]);
     }
     for (name, assigned) in &layers {
         w.add_distinct("PRESENTATION_LAYER_ASSIGNMENT", &[s(name), s(""), refs(assigned)]);
@@ -820,10 +890,33 @@ pub fn bodies_with_curves(
     face_name: impl Fn(usize, usize) -> String,
     keep_edge: impl Fn(usize, usize) -> bool,
 ) -> Result<Exported> {
+    bodies_with_presentation(bodies, curves, header, face_name, keep_edge, |_| None)
+}
+
+/// [`bodies_with_curves`] with explicit presentation rules by body index.
+///
+/// # Errors
+/// As [`products_with_presentation`].
+pub fn bodies_with_presentation<'a>(
+    bodies: Vec<ExportBody<'_>>,
+    curves: Vec<CurveSet>,
+    header: &Header,
+    face_name: impl Fn(usize, usize) -> String,
+    keep_edge: impl Fn(usize, usize) -> bool,
+    presentation: impl Fn(usize) -> Option<Presentation<'a>>,
+) -> Result<Exported> {
     let name =
         if header.file_name.is_empty() { "Part".to_string() } else { strip_suffix(strip_suffix(&header.file_name, ".step"), ".stp").to_string() };
     let p = ExportProduct { part_number: header.part_number.clone(), revision: header.revision.clone(), name, bodies, children: Vec::new() };
-    products_naming(&[p], &[curves], 0, header, |_, body, face| face_name(body, face), |_, body, edge| keep_edge(body, edge))
+    products_with_presentation(
+        &[p],
+        &[curves],
+        0,
+        header,
+        |_, body, face| face_name(body, face),
+        |_, body, edge| keep_edge(body, edge),
+        |_, body| presentation(body),
+    )
 }
 
 /// `name` without every trailing `suffix`, compared without regard to ASCII case.

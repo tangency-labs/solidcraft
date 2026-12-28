@@ -89,6 +89,7 @@ impl Document {
     fn drop_body_records(&mut self, gone: &BTreeSet<String>) {
         self.materials.retain(|name, _| !gone.contains(name));
         self.file_materials.retain(|name, _| !gone.contains(name));
+        self.step_presentations.retain(|name, _| !gone.contains(name));
         self.appearances.bodies.retain(|name, _| !gone.contains(name));
         self.identification.bodies.retain(|name, _| !gone.contains(name));
         self.appearances.faces.retain(|face| !gone.contains(&face.body));

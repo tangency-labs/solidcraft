@@ -278,6 +278,48 @@ pub struct StepImport<B, C> {
     pub authorization: String,
 }
 
+/// A single STEP assignment. Its entity number is unique within one import, even
+/// when two assignments have the same display name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepLayer {
+    pub id: u64,
+    pub name: String,
+    pub hidden: bool,
+}
+
+/// A body's imported presentation, scoped by the import that owns its entity numbers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedPresentation {
+    pub source: u64,
+    pub rules: StepPresentation,
+}
+
+/// The rules applying to a body, before projecting them onto a folder and an eye.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepPresentation {
+    /// Shared across placements. A membership edit detaches only this body's list.
+    pub layers: Arc<Vec<Arc<StepLayer>>>,
+    /// Hidden by a style, an item or a representation independently of its layers.
+    pub direct_hidden: bool,
+}
+
+impl StepPresentation {
+    pub fn hidden(&self) -> bool {
+        self.direct_hidden || self.layers.iter().any(|l| l.hidden)
+    }
+
+    /// Remove one assignment by identity, keeping every other assignment and rule.
+    pub fn remove_layer(&mut self, id: u64) -> bool {
+        let Some(index) = self.layers.iter().position(|l| l.id == id) else { return false };
+        Arc::make_mut(&mut self.layers).remove(index);
+        true
+    }
+
+    pub fn folder(&self) -> Option<&str> {
+        self.layers.iter().map(|l| l.name.as_str()).find(|name| !name.is_empty())
+    }
+}
+
 /// A body read from a STEP file. `B` is the kernel's body.
 #[derive(Clone, Debug)]
 pub struct ImportedBody<B> {
@@ -313,6 +355,8 @@ pub struct ImportedBody<B> {
     /// The presentation layer the file puts the body on (`PRESENTATION_LAYER_ASSIGNMENT`), by
     /// its name; `None` when it is on none.
     pub layer: Option<String>,
+    /// All STEP layer assignments, including those outside the first folder.
+    pub presentation: StepPresentation,
     /// The physical material the file states for the body: on its solid's shape aspect, else on
     /// its part. `None` when it states none.
     pub material: Option<FileMaterial>,

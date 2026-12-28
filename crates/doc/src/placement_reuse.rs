@@ -1379,6 +1379,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         materials,
         // Display only: which file colour shows over a material's look.
         file_materials: _,
+        step_presentations: _,
         print_faces,
         // Read only by Use Rebuilt Body: no feature's geometry depends on it.
         kept_faces: _,
