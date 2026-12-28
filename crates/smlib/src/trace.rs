@@ -349,9 +349,14 @@ mod tests {
             assert_eq!(r.unwrap_err(), crate::Error::Argument, "{} points, {:?} indices", points.len(), known.map(<[usize]>::len));
             assert!(run.take().is_empty());
         }
-        // One index with more points than the limit is one edge.
-        run.within(|| block.fillet_two_distances(&points, 1e-3, Some(&indices[..1]), [2.0, 2.0], false)).unwrap();
-        assert_eq!(run.take().len(), 1);
+        // One index with more points than the limit is one edge. The block was made outside the run,
+        // so its record comes in first, once ([`call`]), and then the round, with its one edge.
+        let round = run.within(|| block.fillet_two_distances(&points, 1e-3, Some(&indices[..1]), [2.0, 2.0], false)).unwrap();
+        let events = run.take();
+        let [Event::Import { id, .. }, Event::Call { op, inputs, params, outputs, .. }] = events.as_slice() else { panic!("{events:?}") };
+        assert_eq!((*id, *op, inputs), (block.id, "fillet_two_distances", &vec![block.id]));
+        assert_eq!(params["edges"], json!({"kind": "edge", "picked": [{"index": 0, "at": []}]}));
+        assert_eq!(outputs, &Ok(vec![round.id]));
     }
 
     #[test]

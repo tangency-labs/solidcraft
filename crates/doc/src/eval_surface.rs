@@ -4765,17 +4765,27 @@ mod tests {
         // Confirm `seam_ends_set_apart` would actually split this sewn body if reached.
         assert!(kernel::seam_ends_set_apart(&sewn).unwrap().is_some());
         let traced = Traced::unnamed(sewn);
-        let called_apart = std::cell::Cell::new(false);
-        let refuse_whole = |body: &kernel::Body, _seams: &[Vec<Vec3>], whole: bool| {
-            if whole {
-                Err(DocError::Invalid("reference swaps sides".into()))
-            } else {
-                called_apart.set(true);
-                Ok(body.clone())
-            }
+        // The blend is given the whole sewn body first, and then, with the seam's ends set apart,
+        // the rest of it. It refuses both.
+        let blended = |refusal: &dyn Fn() -> DocError, refuse: Option<SeamCheck<'_>>| {
+            let calls = std::cell::Cell::new(0);
+            let blend = |_: &kernel::Body, _: &[Vec<Vec3>]| {
+                calls.set(calls.get() + 1);
+                Err(refusal())
+            };
+            let err = round_the_seam(&traced, &SeamBlend { blend: &blend, refuse }).unwrap_err();
+            (err, calls.get())
         };
-        let err = round_the_seam(&traced, &refuse_whole).unwrap_err();
-        assert!(!called_apart.get(), "with_seam_ends_apart must not run on DocError::Invalid");
+        let swaps = || DocError::Invalid("reference swaps sides".into());
+        let (err, calls) = blended(&swaps, None);
+        assert_eq!(calls, 1, "with_seam_ends_apart must not run on DocError::Invalid");
+        assert!(matches!(err, DocError::Invalid(ref why) if why == "reference swaps sides"), "{err:?}");
+        // One that does not fit is tried with the ends apart, and fails there too.
+        let (err, calls) = blended(&|| too_large("too large"), None);
+        assert_eq!(calls, 2, "{err:?}");
+        // What the feature's own check refuses is not blended at all.
+        let (err, calls) = blended(&|| too_large("too large"), Some(&|_, _| Err(swaps())));
+        assert_eq!(calls, 0, "{err:?}");
         assert!(matches!(err, DocError::Invalid(ref why) if why == "reference swaps sides"), "{err:?}");
     }
 }
