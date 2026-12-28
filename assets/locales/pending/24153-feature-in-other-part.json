@@ -4,24 +4,49 @@
     "ui.other_part_component": "What you picked is in {part}, but this feature goes into {active}.",
     "ui.other_part_design": "What you picked is in {part}, but this feature goes into the design itself."
   },
+  "ar": {
+    "ui.other_part_activate": "تنشيط {part}",
+    "ui.other_part_component": "ما حدّدته موجود في {part}، لكن هذه الميزة ستُضاف إلى {active}.",
+    "ui.other_part_design": "ما حدّدته موجود في {part}، لكن هذه الميزة ستُضاف إلى التصميم نفسه."
+  },
   "de": {
     "ui.other_part_activate": "{part} aktivieren",
     "ui.other_part_component": "Ihre Auswahl liegt in {part}, dieses Merkmal kommt aber in {active}.",
     "ui.other_part_design": "Ihre Auswahl liegt in {part}, dieses Merkmal kommt aber in die Konstruktion selbst."
   },
-  "nl": {
-    "ui.other_part_activate": "{part} activeren",
-    "ui.other_part_component": "Wat u hebt gekozen zit in {part}, maar dit kenmerk komt in {active}.",
-    "ui.other_part_design": "Wat u hebt gekozen zit in {part}, maar dit kenmerk komt in het ontwerp zelf."
+  "es": {
+    "ui.other_part_activate": "Activar {part}",
+    "ui.other_part_component": "Lo seleccionado está en {part}, pero esta operación irá a {active}.",
+    "ui.other_part_design": "Lo seleccionado está en {part}, pero esta operación irá al propio diseño."
   },
   "fr": {
     "ui.other_part_activate": "Activer {part}",
     "ui.other_part_component": "Votre sélection est dans {part}, mais cette fonction ira dans {active}.",
     "ui.other_part_design": "Votre sélection est dans {part}, mais cette fonction ira dans la conception elle-même."
   },
-  "es": {
-    "ui.other_part_activate": "Activar {part}",
-    "ui.other_part_component": "Lo seleccionado está en {part}, pero esta operación irá a {active}.",
-    "ui.other_part_design": "Lo seleccionado está en {part}, pero esta operación irá al propio diseño."
+  "he": {
+    "ui.other_part_activate": "הפעלת {part}",
+    "ui.other_part_component": "מה שבחרת נמצא ב־{part}, אבל הפיצ'ר הזה ייכנס אל {active}.",
+    "ui.other_part_design": "מה שבחרת נמצא ב־{part}, אבל הפיצ'ר הזה ייכנס אל התכן עצמו."
+  },
+  "ja": {
+    "ui.other_part_activate": "{part} をアクティブ化",
+    "ui.other_part_component": "選択したものは {part} にありますが、このフィーチャは {active} に追加されます。",
+    "ui.other_part_design": "選択したものは {part} にありますが、このフィーチャはデザイン自体に追加されます。"
+  },
+  "nl": {
+    "ui.other_part_activate": "{part} activeren",
+    "ui.other_part_component": "Wat u hebt gekozen zit in {part}, maar dit kenmerk komt in {active}.",
+    "ui.other_part_design": "Wat u hebt gekozen zit in {part}, maar dit kenmerk komt in het ontwerp zelf."
+  },
+  "vi": {
+    "ui.other_part_activate": "Kích hoạt {part}",
+    "ui.other_part_component": "Những gì bạn chọn nằm trong {part}, nhưng tính năng này sẽ được thêm vào {active}.",
+    "ui.other_part_design": "Những gì bạn chọn nằm trong {part}, nhưng tính năng này sẽ được thêm vào chính thiết kế."
+  },
+  "zh": {
+    "ui.other_part_activate": "激活 {part}",
+    "ui.other_part_component": "所选对象位于 {part} 中，但此特征将添加到 {active}。",
+    "ui.other_part_design": "所选对象位于 {part} 中，但此特征将添加到设计本身。"
   }
 }

@@ -8492,3 +8492,56 @@ fn a_feature_says_nothing_about_components_where_it_goes_where_its_picks_are() {
     // the design's own body with a part active: there is no component to name, only the design
     assert!(!said(&mut h, "solid.fillet", json!([own])));
 }
+
+/// The note of #24153 also reads a finished sketch's points, as Hole takes them, and a profile. It
+/// goes when Operation is New Component, whose feature is in the component it makes.
+#[test]
+fn the_part_note_reads_sketch_picks_and_leaves_new_component_alone() {
+    let (mut h, component, path) = part_beside_the_designs_own_body();
+    h.app.run("component.activate", json!({"component":component,"occurrence":path[0],"path":path})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[2,2],"p1":[8,8]})).unwrap();
+    h.app.run("sketch.point", json!({"point":[15,10],"id":"p"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    let note = |h: &Harness| super::other_part::picked_component(&h.app.session, h.app.dialog.as_ref().unwrap());
+
+    h.app.start("solid.hole");
+    let d = h.app.dialog.as_mut().unwrap();
+    set_hole_placement(d, true);
+    d.pick(&h.app.session, Sel::SketchPoint { id: format!("{sketch}:p") });
+    assert_eq!(note(&h), Some(component), "the hole's point is in the part's sketch");
+    crate::dialogs::cancel(&mut h.app);
+
+    h.app.run("select.set", json!({"items":[Sel::Profile { sketch, index: 0 }]})).unwrap();
+    h.app.start("solid.extrude");
+    assert_eq!(note(&h), Some(component));
+    let Kind::Extrude { operation, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("Extrude") };
+    *operation = crate::dialogs_new_component::NEW_COMPONENT;
+    assert_eq!(note(&h), None, "the extrude goes into the component it makes");
+}
+
+/// The note's button says why it did nothing when the part can't be made active just now.
+#[test]
+fn the_part_note_s_button_says_why_it_was_refused() {
+    let (mut h, _, _) = part_beside_the_designs_own_body();
+    let edge = edge_pick(&h, "Block", Vec3::new(110.0, 0.0, 20.0));
+    h.app.run("select.set", json!({"items":[edge]})).unwrap();
+    h.step(&json!({"start":"solid.chamfer"})).unwrap();
+    h.frames(3);
+    let [x, y] = h.at(&json!({"handle": "dialog:other_part_activate"})).unwrap();
+    let at = egui::pos2(x as f32, y as f32);
+    let (_running, done) = std::sync::mpsc::channel();
+    h.app.saving = Some(crate::save_job::Saving::single("file.save", done, Default::default()));
+    // `Harness::step` would wait for the save to end first
+    for pressed in [true, false] {
+        h.frame_with(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+        ]);
+    }
+    h.frame();
+    assert_eq!(h.app.session.active_component, 0);
+    assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("file operation")), "{:?}", h.app.status);
+}

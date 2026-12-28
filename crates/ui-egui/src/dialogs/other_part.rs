@@ -28,10 +28,14 @@ const PART_FEATURES: &[&str] = &[
 ];
 
 /// The component everything picked in `d` is in, where a new feature of `d` would go into another
-/// one. `None` while editing (the feature stays where it is), with picks in several components or
-/// none, and for a component that can't be made active: one that a link keeps.
-fn picked_component(s: &Session, d: &Dialog) -> Option<u64> {
+/// one. `None` while editing (the feature stays where it is), with New Component (it makes its
+/// own), with picks in several components or none, and for a component that can't be made active:
+/// one that a link keeps.
+pub(super) fn picked_component(s: &Session, d: &Dialog) -> Option<u64> {
     if d.editing.is_some() || s.active_sketch.is_some() || !d.command().is_some_and(|c| PART_FEATURES.contains(&c)) {
+        return None;
+    }
+    if crate::dialogs_new_component::chosen(d) {
         return None;
     }
     let mut picked = None;
@@ -56,7 +60,15 @@ fn component_of(s: &Session, item: &Sel) -> Option<u64> {
                 world.body(body).map(|b| s.doc.model_body_component(b))
             })
         }
-        Sel::Profile { sketch: id, .. } | Sel::Feature { id } => s.doc.feature(*id).map(|f| f.component),
+        Sel::Profile { sketch: id, .. }
+        | Sel::Feature { id }
+        | Sel::ExternalSketchPoint { sketch: id, .. }
+        | Sel::PlacedSketchPoint { sketch: id, .. } => s.doc.feature(*id).map(|f| f.component),
+        // a finished sketch's point, as Hole takes it: `<sketch id>:<point id>`
+        Sel::SketchPoint { id } => {
+            let sketch = id.split_once(':')?.0.parse().ok()?;
+            s.doc.feature(sketch).map(|f| f.component)
+        }
         _ => None,
     }
 }
@@ -80,16 +92,21 @@ pub(super) fn rows(app: &mut SolveApp, d: &Dialog, ui: &mut egui::Ui) {
         ],
     );
     if activate {
-        // the placement the first body picked is in: the one the user is looking at
-        let bodies = d.inputs.iter().flat_map(|input| &input.items).filter_map(|item| match item {
-            Sel::Body { name: body } | Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => Some(body),
+        // the placement the first pick that has one is in: the one the user is looking at
+        let path = d.inputs.iter().flat_map(|input| &input.items).find_map(|item| match item {
+            Sel::Body { name: body } | Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
+                body_placement_path(&app.session, body)
+            }
+            Sel::PlacedSketchPoint { path, .. } if !path.is_empty() => Some(path.clone()),
             _ => None,
         });
-        let path = bodies.into_iter().find_map(|body| body_placement_path(&app.session, body));
         let params = match path {
             Some(path) => json!({"component": component, "occurrence": path.last(), "path": path}),
             None => json!({"component": component}),
         };
-        let _ = app.run("component.activate", params);
+        // refused while a file is being saved, say
+        if let Err(why) = app.run("component.activate", params) {
+            app.set_status(why, true);
+        }
     }
 }
