@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use solidcore_record::brep::{Brep, Loop};
+use solidcore_record::brep::Brep;
 
 use super::parallel::{Part, placed, record_part, workers};
 use super::{ImportIssue, ImportReport, ImportedBody, IssueKind, LeftOut, M4, StepImport, StepMetadata, StepNode};
@@ -90,7 +90,11 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
         report.issues.iter().filter(|i| i.kind == IssueKind::ImportedAsSurfaces).filter_map(|i| Some((i.item?, i.detail.clone()))).collect();
     // Pass 1: build every distinct original body (`copy_of.is_none()`) in parallel.
     let native = records.native;
-    let build_part = |r: &RecordBody| if native { native_part_of(r) } else { part_of(r) };
+    // What a record's item cap rises with: the length of the whole record set (every body, the
+    // warnings and the tree) as SolidCraft writes it again. Measured here, never a size a file
+    // states. It is not the length of the text read, which can be shorter.
+    let bytes = u64::try_from(records_digest(records)?.bytes).unwrap_or(u64::MAX);
+    let build_part = |r: &RecordBody| if native { native_part_of(r, bytes) } else { part_of(r, bytes) };
     let original_jobs: Vec<(usize, &RecordBody)> = records.bodies.iter().enumerate().filter(|(_, r)| r.copy_of.is_none()).collect();
     let built_originals: Vec<std::result::Result<Part, String>> = if original_jobs.len() > 1 && workers > 1 {
         let made = crate::par::map_on_threads(&original_jobs, workers.min(original_jobs.len()), |(_, r)| {
@@ -525,35 +529,22 @@ pub fn records_noted(mut records: ImportRecords, imp: &StepImport, notes: Vec<St
     Ok((records, noted))
 }
 
-/// `records` with the tolerance of each edge raised to the gap its record really has between the
-/// edge and a face it bounds, where that is more than its tolerance and at most `most` mm. For a
-/// body an earlier version built and saved with such a gap (#39228): the reader
-/// ([`checked_record_brep`]) takes a gap the record states, and refuses one it does not. `None`
-/// where nothing is to be raised, and where something else is wrong with the records or a gap is
-/// larger.
+/// `records` with the tolerance of each edge raised to a proved bound of the gap its record
+/// really has between the edge and a face it bounds, where that is more than its tolerance and at
+/// most `most` mm, and the edge's vertices raised with it
+/// ([`solidcore_ops::curve_gap::state_pcurve_gaps`]). For a body an earlier version built and saved
+/// with such a gap (#39228): the reader ([`checked_record_brep`]) takes a gap the record states,
+/// and refuses one it does not. `None` where nothing is to be raised, and where something else is
+/// wrong with the records, a gap has no proved bound or a larger one, or a vertex would reach its
+/// limit.
 #[must_use]
 pub fn records_stating_their_gaps(records: &ImportRecords, most: f64) -> Option<SharedRecords> {
-    use solidcore_ops::record_check::{Mismatch, Problem, Record, agreement};
     let mut stated = records.clone();
-    let mut raised = false;
+    let mut raised = 0usize;
     for brep in stated.bodies.iter_mut().filter_map(|b| b.brep.as_mut()) {
-        // An edge is looked at in three places in each of its uses.
-        let uses: usize = brep.faces.iter().flat_map(|f| &f.loops).map(|l| if let Loop::Edges { edges } = l { edges.len() } else { 0 }).sum();
-        let mut left = uses.saturating_mul(3);
-        while let Err(Mismatch { record, problem }) = agreement(brep) {
-            let (Record::Use { face, r#loop, position }, Problem::Off { gap, .. }) = (record, problem) else { return None };
-            if !(gap <= most) || left == 0 {
-                return None;
-            }
-            left -= 1;
-            let Some(Loop::Edges { edges }) = brep.faces.get(face as usize)?.loops.get(r#loop as usize) else { return None };
-            let edge = edges.get(position as usize)?.edge as usize;
-            // A hundredth more, for what lies between the places looked at.
-            brep.edges.get_mut(edge)?.tolerance = 1.01 * gap;
-            raised = true;
-        }
+        raised = raised.saturating_add(solidcore_ops::curve_gap::state_pcurve_gaps(brep, most).ok()??);
     }
-    raised.then(|| SharedRecords::new(stated))
+    (raised > 0).then(|| SharedRecords::new(stated))
 }
 
 /// Zero-allocation streaming sink that computes the `DefaultHasher` key, exact byte length and
@@ -700,24 +691,27 @@ fn unit(x: f32) -> f32 {
 }
 
 /// Validate a record body from a file before turning it into a [`Part`]: structural checks and
-/// geometric agreement run identically whether or not `native` is set.
-fn checked_record_brep(r: &RecordBody) -> std::result::Result<&Brep, String> {
+/// geometric agreement run identically whether or not `native` is set. `bytes` is the length of
+/// the whole record set `r` is one of, as SolidCraft writes it again: it raises the item cap as a
+/// STEP file's length does ([`solidcore_ops::record_check::validate_file`]), so a large body
+/// SolidCraft wrote can read back, up to that cap's ceiling.
+fn checked_record_brep(r: &RecordBody, bytes: u64) -> std::result::Result<&Brep, String> {
     let brep = r.brep.as_ref().ok_or("no record")?;
     if r.face_origin.len() != brep.faces.len() {
         return Err(format!("{} face origins for {} faces", r.face_origin.len(), brep.faces.len()));
     }
-    solidcore_ops::record_check::validate(brep).map_err(|e| format!("the record is invalid: {e}"))?;
+    solidcore_ops::record_check::validate_file(brep, bytes).map_err(|e| format!("the record is invalid: {e}"))?;
     solidcore_ops::record_check::agreement(brep).map_err(|e| format!("the record's geometry disagrees: {e}"))?;
     Ok(brep)
 }
 
 /// A native SolidCraft record restored directly without an SMLib round-trip, keeping exact face
 /// numbering. Records from a file are still hostile input and pass structural and geometric checks.
-fn native_part_of(r: &RecordBody) -> std::result::Result<Part, String> {
+fn native_part_of(r: &RecordBody, bytes: u64) -> std::result::Result<Part, String> {
     if let (None, Some(mesh)) = (&r.brep, &r.mesh) {
         return mesh_part(mesh);
     }
-    let brep = checked_record_brep(r)?;
+    let brep = checked_record_brep(r, bytes)?;
     // The stored list only. Inferring blend faces from this thread's rigor would be cached under
     // the records' digest and later served to a thread with the other rigor.
     let unchecked: Vec<usize> = r.unchecked_faces.iter().copied().filter(|f| *f < brep.faces.len()).collect();
@@ -733,11 +727,11 @@ fn native_part_of(r: &RecordBody) -> std::result::Result<Part, String> {
 }
 
 /// The body SMLib makes of one record, checked first: a record from a file is hostile input.
-fn part_of(r: &RecordBody) -> std::result::Result<Part, String> {
+fn part_of(r: &RecordBody, bytes: u64) -> std::result::Result<Part, String> {
     if let (None, Some(mesh)) = (&r.brep, &r.mesh) {
         return mesh_part(mesh);
     }
-    let brep = checked_record_brep(r)?;
+    let brep = checked_record_brep(r, bytes)?;
     // A sheet is what its record is, whatever the file says: no bounded region but the
     // infinite one's.
     let sheet = r.sheet || brep.regions.len() <= 1;
