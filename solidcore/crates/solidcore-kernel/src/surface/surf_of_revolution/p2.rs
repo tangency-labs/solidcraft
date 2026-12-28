@@ -1000,6 +1000,13 @@ impl SurfOfRevolution {
     /// non-degenerate sweep circle of the surface. The offset surface has the STEP
     /// domain of this one with the offset generator's STEP interval.
     ///
+    /// Not upstream (#42739): where the offset generator crosses the axis twice or more and
+    /// no stretch between the crossings, or two or more, lie on the generatrix's side, nothing
+    /// is cut and the whole offset is returned, with the stretches past the axis (a negative
+    /// radius) in it. [`Self::offset_past_axis`] gives those stretches; a caller that builds a
+    /// face on this surface refuses a face whose own stretch of the generator reaches one (the
+    /// offset executive's face offset and solidcore-ops' in-memory face offset do).
+    ///
     /// Right only for a generator in the frame's x-z plane ([`Self::planar_generator`]): the
     /// surface's normal lies in the plane through the axis and the point.
     /// [`Surface::create_offset_surface`](crate::surface::surface::Surface::create_offset_surface)

@@ -2910,17 +2910,17 @@ fn revolved_side(b: &Body) -> (Order, usize) {
 }
 
 /// The refusal of an offset whose wall is thicker than the face curves, naming `largest`.
-fn assert_wall_folds(what: &str, made: solidcore_ops::Result<()>, largest: f64) {
-    let Err(solidcore_ops::Error::WallFolds {
-        largest: Some(named),
-        ..
-    }) = made
-    else {
-        panic!("{what}: the offset passes through the axis: {made:?}");
+fn assert_wall_folds(what: &str, made: &solidcore_ops::Result<()>, largest: f64) {
+    let named = match made {
+        Err(solidcore_ops::Error::WallFolds {
+            largest: Some(named),
+            ..
+        }) => Some(*named),
+        _ => None,
     };
     assert!(
-        rel(named, largest) < 1e-6,
-        "{what}: {named} against {largest}"
+        named.is_some_and(|named| rel(named, largest) < 1e-6),
+        "{what}: the offset passes through the axis, or names another wall: {made:?} against {largest}"
     );
 }
 
@@ -2941,8 +2941,8 @@ fn assert_built(what: &str, b: &Body, want: f64, within: f64) {
 /// the axis). Built where the offset stays this side of the axis: the hourglass sheet thickened
 /// away from the axis, and the body with a neck of 0.5 offset, shelled and its sheet thickened
 /// towards it. The volumes by quadrature of the exact integrands, the midpoint rule on 400 000
-/// steps of t: pi int max(q_x, 0)^2 dz along the offset q = c + 0.1 n for the moved wall (q_x
-/// past the axis counts nothing), and 2 pi int x dA over the strip c + s n, s in [0, 0.1], for a
+/// steps of t: `pi int max(q_x, 0)^2 dz` along the offset `q = c + 0.1 n` for the moved wall
+/// (`q_x` past the axis counts nothing), and 2 pi int x dA over the strip c + s n, s in [0, 0.1], for a
 /// thickened sheet (20 000 steps of t).
 #[test]
 fn issue_42739_offset_through_the_axis_between_two_crossings_is_refused() {
@@ -2951,21 +2951,21 @@ fn issue_42739_offset_through_the_axis_between_two_crossings_is_refused() {
     let b = hourglass_solid(neck);
     let (o, f) = revolved_side(&b);
     let offset = solidcore_ops::offset::offset_faces(&b, &o, &[f], -0.1);
-    assert_wall_folds("offset", offset, neck);
+    assert_wall_folds("offset", &offset, neck);
     let b = hourglass_solid(neck);
     let (_, o) = b.to_record().unwrap();
     assert_wall_folds(
         "shell",
-        solidcore_ops::offset::shell(&b, &o, &[], -0.1),
+        &solidcore_ops::offset::shell(&b, &o, &[], -0.1),
         neck,
     );
     let b = hourglass_solid(neck);
     let (_, o) = b.to_record().unwrap();
     let top = face_at(&b, &o, [0.5, 0.0, 4.0]);
     let open = solidcore_ops::offset::shell(&b, &o, &[top], -0.1);
-    assert_wall_folds("shell, top open", open, neck);
+    assert_wall_folds("shell, top open", &open, neck);
     let thicken = solidcore_ops::offset::thicken(&hourglass_sheet(neck), -0.1, false);
-    assert_wall_folds("thicken", thicken, neck);
+    assert_wall_folds("thicken", &thicken, neck);
     let s = hourglass_sheet(neck);
     solidcore_ops::offset::thicken(&s, 0.1, false).unwrap();
     assert_built("hourglass thickened away", &s, 1.170134870, 1e-5);
@@ -2993,7 +2993,7 @@ fn issue_42739_offset_through_the_axis_between_two_crossings_is_refused() {
 /// refused, naming that radius. A spindle, the cubic Bézier x = (0, 1, 1, 0), z = (0, 1, 3, 4),
 /// whose offset crosses the axis twice with one stretch on the generator's side (cut there),
 /// shells. Volumes by quadrature of the exact integrands: the cut body pi int x^2 dz less the
-/// cavity pi int q_x^2 dq_z along the offset wall q = c + 0.1 n up to the plane moved in (the
+/// cavity `pi int q_x^2 dq_z` along the offset wall `q = c + 0.1 n` up to the plane moved in (the
 /// trapezoid rule on 2 000 000 steps of t); 2 pi int x dA over the strip c + s n, s in [0, 0.1],
 /// t in [z0 / 4, 1] (the midpoint rule on 200 000 steps of t, two-point Gauss in s, exact
 /// there); the spindle shelled: the body less the cavity of its points 0.1 or more from its wall
@@ -3035,7 +3035,7 @@ fn issue_42739_a_face_clear_of_the_stretch_past_the_axis_is_offset() {
     }
     for (z0, largest) in [(2.59, 0.094037931), (2.0, neck)] {
         let thicken = solidcore_ops::offset::thicken(&trimmed(z0), -0.1, false);
-        assert_wall_folds(&format!("sheet z > {z0} thickened"), thicken, largest);
+        assert_wall_folds(&format!("sheet z > {z0} thickened"), &thicken, largest);
     }
     let spindle = solidcore_ops::sweep::Curve::Nurbs {
         degree: 3,
