@@ -41017,7 +41017,7 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::BodyTransfer { bodies, from, to, transform } => {
-            crate::body_transfer::evaluate(doc, st, &crate::plain(bodies), *from, *to, *transform)
+            crate::body_transfer::evaluate(doc, st, f.id, &crate::plain(bodies), *from, *to, *transform, warning)
         }
         FeatureKind::SheetBase { .. }
         | FeatureKind::SheetContour { .. }

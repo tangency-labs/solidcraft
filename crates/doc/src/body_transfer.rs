@@ -1,6 +1,6 @@
 //! Recorded ownership changes are evaluated at their timeline position.
 use crate::{DocError, Document, Mat, ModelBody, ModelState, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A profile and references from its component are read through the recorded transfer frame
 /// when that component receives the profile's body. Reading live placements would move the
@@ -80,14 +80,47 @@ pub fn validate_body_transfer(doc: &Document, bodies: &[String], from: u64, to: 
     Ok(())
 }
 
+/// The components that are left without a body because a suppressed feature makes it: where the
+/// transfers before the marker last moved such a body. Lists count these as switched off
+/// ([`crate::bom::suppressing_components`]), as they do a part whose own feature is suppressed.
+pub(crate) fn switched_off_destinations(doc: &Document) -> impl Iterator<Item = u64> {
+    let mut unmade: BTreeSet<&str> = BTreeSet::new();
+    let mut at: BTreeMap<&str, u64> = BTreeMap::new();
+    for f in doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)) {
+        if f.suppressed {
+            unmade.extend(f.body_names.iter().map(|n| n.trim()));
+        } else if let crate::FeatureKind::BodyTransfer { bodies, to, .. } = &f.kind {
+            at.extend(bodies.iter().map(AsRef::<str>::as_ref).filter(|name| unmade.contains(name)).map(|name| (name, *to)));
+        }
+    }
+    at.into_values()
+}
+
 /// Moves the bodies in `st`, which the evaluator discards when this fails (so it is changed in
-/// place rather than copied: a copy of every body for each moved one was most of the cost).
-pub(crate) fn evaluate(doc: &Document, st: &mut ModelState, bodies: &[String], from: u64, to: u64, transform: Mat) -> Result<()> {
+/// place rather than copied: a copy of every body for each moved one was most of the cost). A body
+/// whose maker before `feature` is suppressed is left out with a warning, as Combine leaves out
+/// such a tool (#13474).
+pub(crate) fn evaluate(
+    doc: &Document,
+    st: &mut ModelState,
+    feature: u64,
+    bodies: &[String],
+    from: u64,
+    to: u64,
+    transform: Mat,
+    warning: &mut Option<String>,
+) -> Result<()> {
     validate_body_transfer(doc, bodies, from, to, &transform)?;
     let mut moved = Vec::with_capacity(bodies.len());
     for name in bodies {
-        let (slot, old) =
-            st.bodies.iter().enumerate().find(|(_, b)| b.name == *name).ok_or_else(|| DocError::Unknown(format!("transferred body `{name}`")))?;
+        let Some((slot, old)) = st.bodies.iter().enumerate().find(|(_, b)| b.name == *name) else {
+            let mut before = doc.features.iter().take_while(|g| g.id != feature);
+            if before.any(|g| g.suppressed && g.body_names.iter().any(|n| n.trim() == name)) {
+                crate::eval::append_warning(warning, format!("`{name}` is left out: the feature that makes it is suppressed"));
+                continue;
+            }
+            return Err(DocError::Unknown(format!("transferred body `{name}`")));
+        };
         if doc.model_body_component(old) != from {
             return Err(DocError::Invalid(format!("body `{name}` no longer belongs to transfer source component {from}")));
         }
