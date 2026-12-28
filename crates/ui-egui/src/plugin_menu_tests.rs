@@ -39,6 +39,20 @@ fn harness_after_plugin_scan() -> Harness {
     h
 }
 
+/// The frames drawn in a second at rest, once plugins have heard of the design's last change. They
+/// hear it on a worker a tenth of a second of frame time after it, and the window draws every 50 ms
+/// until the worker answers: counted meanwhile, the frames say how busy the machine is (#42219).
+/// Each frame here waits for the answer, so it takes the same frames on any machine.
+fn frames_at_rest_after_plugin_events(h: &mut Harness) -> usize {
+    let heard = (0..30).any(|_| {
+        h.frame();
+        crate::plugin_events::drain(&mut h.app).unwrap();
+        crate::plugin_events::idle(&h.app)
+    });
+    assert!(heard, "plugins hear of a design at rest within 30 frames (0.5 s of frame time)");
+    h.frames_at_rest(1.0, 0.016)
+}
+
 fn gear_schema() -> Value {
     json!({"type":"object","required":["module","teeth"],"properties":{
         "module":{"type":"number","title":"Module","description":"Tooth size","unit":"mm","exclusiveMinimum":0,"maximum":50,"default":2},
@@ -3733,7 +3747,7 @@ fn a_docked_plugin_dialog_widens_for_its_longest_choice_beside_a_long_label() {
         }
         let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
         assert!(settled.0.left() >= window.left() && settled.0.right() <= window.right(), "{size:?} {label:?}: within the window: {settled:?}");
-        (settled.0.width(), settled.1, h.frames_at_rest(1.0, 0.016))
+        (settled.0.width(), settled.1, frames_at_rest_after_plugin_events(&mut h))
     };
     for size in [[1600.0, 1000.0], [1280.0, 720.0], [640.0, 480.0], [420.0, 700.0]] {
         let (card, full, rest) = drawn(size, None, place);
@@ -3798,7 +3812,7 @@ fn a_docked_plugin_dialog_stays_still_with_long_labels_and_at_fractional_scales(
                     "{name} at scale {scale} frame {step}: shifted sideways from {settled:?} to {now:?}"
                 );
             }
-            let rest = h.frames_at_rest(1.0, 0.016);
+            let rest = frames_at_rest_after_plugin_events(&mut h);
             assert!(rest <= 2, "{name} at scale {scale}: kept redrawing at rest ({rest} frames)");
         }
     }
@@ -3836,7 +3850,13 @@ fn a_docked_plugin_dialog_stays_still_with_long_labels_and_at_fractional_scales(
     h.frames(4);
     let narrow = h.ctx.memory(|m| m.area_rect(window)).unwrap();
     assert!(narrow.width() < wide.width() - 20.0, "hiding long dropdown narrows card: {wide:?} -> {narrow:?}");
-    assert!(h.frames_at_rest(1.0, 0.016) <= 2, "narrowed card settles at rest");
+    let rest = frames_at_rest_after_plugin_events(&mut h);
+    assert!(rest <= 2, "narrowed card settles at rest ({rest} frames, asked by {:?})", h.ctx.repaint_causes());
+    let after = h.ctx.memory(|m| m.area_rect(window)).unwrap();
+    assert!(
+        (after.left() - narrow.left()).abs() < 0.01 && (after.width() - narrow.width()).abs() < 0.01,
+        "narrowed card stays where it is: {narrow:?} -> {after:?}"
+    );
 }
 
 /// While Redefine Sketch Plane's card holds the docked place, a plugin dialog floats beside it
@@ -6028,7 +6048,7 @@ mod native {
     fn the_first_plugin_preview_fits_once_and_reopening_fits_again() {
         let root = view_package("preview-fit");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         let fit = h.app.plugin_menu.listed[0].entries.iter().position(|e| e.name == "fit").unwrap();
@@ -6082,7 +6102,7 @@ mod native {
     fn the_first_plugin_preview_applies_home_and_a_preview_without_a_view_command_leaves_the_camera() {
         let root = view_package("preview-home");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         let home = h.app.plugin_menu.listed[0].entries.iter().position(|e| e.name == "home").unwrap();
@@ -6108,7 +6128,7 @@ mod native {
     fn a_sketch_only_first_plugin_preview_fits_once_and_a_later_solid_keeps_the_camera() {
         let root = view_package("preview-sketch-fit");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         let sketch = h.app.plugin_menu.listed[0].entries.iter().position(|e| e.name == "sketch").unwrap();
@@ -6145,7 +6165,7 @@ mod native {
     fn an_unchanged_visible_sketch_is_included_in_the_first_plugin_preview_fit() {
         let root = view_package("preview-unchanged-sketch-fit");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0":[100,20],"p1":[120,30]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
@@ -6186,7 +6206,7 @@ mod native {
     fn a_sketch_a_plugin_consumes_does_not_widen_its_first_preview_fit() {
         let root = view_package("preview-consumed-sketch-fit");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         let entry = h.app.plugin_menu.listed[0].entries.iter().position(|e| e.name == "consumed").unwrap();
@@ -6229,7 +6249,7 @@ mod native {
     fn an_empty_first_plugin_preview_applies_home_once_and_a_later_solid_keeps_the_camera() {
         let root = view_package("preview-empty-home");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         let zero = h.app.plugin_menu.listed[0].entries.iter().position(|e| e.name == "zero").unwrap();
@@ -6257,7 +6277,7 @@ mod native {
     fn a_view_command_from_a_plugin_moves_the_camera_and_an_edit_without_one_leaves_it() {
         let root = view_package("camera");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         assert_eq!(h.app.plugin_menu.listed.len(), 1);
         let index = |name: &str| h.app.plugin_menu.listed[0].entries.iter().position(|entry| entry.name == name).expect(name);
@@ -7027,7 +7047,7 @@ fn a_plugin_dialog_at_rest_stops_redrawing_on_the_frame_clock() {
         h.app.preview.busy
     });
     assert!(busy.count() < 30, "the preview settles within 30 frames (0.5 s of frame time)");
-    let rest = h.frames_at_rest(1.0, 0.016);
+    let rest = frames_at_rest_after_plugin_events(&mut h);
     assert!(rest <= 2, "{rest} frames drawn in a second at rest");
 }
 
