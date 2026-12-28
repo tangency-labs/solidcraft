@@ -1100,11 +1100,15 @@ pub fn wrap_curves(
         .iter()
         .map(|(c, span)| Ok((solidcore_convert::curve(c).map_err(invalid)?, *span)))
         .collect::<Result<Vec<_>>>()?;
+    let (on, normal) = place.outward;
     let made = run("develop::wrap_curves", |k| {
         let anchor = kwrap::FlatAnchor::new(
             &surface,
             solidcore::Vec3::from_array(place.at),
-            solidcore::Vec3::from_array(place.normal),
+            (
+                solidcore::Vec3::from_array(on),
+                solidcore::Vec3::from_array(normal),
+            ),
             Vec2::from_array(place.from),
             place.angle,
             place.flip,

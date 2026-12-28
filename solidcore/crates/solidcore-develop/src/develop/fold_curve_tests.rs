@@ -37,7 +37,8 @@ fn cone(radius_at_origin: f64, half_angle: f64) -> Surface {
 /// The flat's origin on the wall at the angle `u`, height 0, read from outside.
 fn outside(surface: &Surface, radius: f64, u: f64) -> FlatAnchor {
     let out = Vec3::new(det::cos(u), det::sin(u), 0.0);
-    FlatAnchor::new(surface, out * radius, out, Vec2::ZERO, 0.0, false).unwrap()
+    let at = out * radius;
+    FlatAnchor::new(surface, at, (at, out), Vec2::ZERO, 0.0, false).unwrap()
 }
 
 fn on_cylinder() -> FlatAnchor {
@@ -439,7 +440,8 @@ fn it_reads_right_from_the_faces_side() {
     let near = Vec3::new(20.0, 0.0, 0.0);
     let place = |surface: &Surface, normal: f64, angle: f64, flip: bool, p: [f64; 2]| {
         let normal = Vec3::new(normal, 0.0, 0.0);
-        let anchor = FlatAnchor::new(surface, near, normal, Vec2::ZERO, angle, flip).unwrap();
+        let anchor =
+            FlatAnchor::new(surface, near, (near, normal), Vec2::ZERO, angle, flip).unwrap();
         close(anchor.at(), [20.0, 0.0, 0.0], 1e-12);
         let made = folded(&anchor, &line([0.0, 0.0], p), [0.0, 1.0], TARGET).unwrap();
         ends(&made)[1]
@@ -479,14 +481,36 @@ fn it_reads_right_from_the_faces_side() {
     }
 }
 
+/// The face's side is read at any of its points: here across the axis from the anchor.
+#[test]
+fn the_side_is_read_where_it_is_given() {
+    let surface = cylinder(20.0);
+    let near = Vec3::new(20.0, 0.0, 0.0);
+    let across = Vec3::new(-20.0, 0.0, 9.0);
+    for (normal, way) in [(-1.0, 1.0), (1.0, -1.0)] {
+        let outward = (across, Vec3::new(normal, 0.0, 0.0));
+        let anchor = FlatAnchor::new(&surface, near, outward, Vec2::ZERO, 0.0, false).unwrap();
+        let made = folded(&anchor, &line([0.0, 0.0], [5.0, 3.0]), [0.0, 1.0], TARGET).unwrap();
+        let (s, c) = det::sin_cos(way * 0.25);
+        close(ends(&made)[1], [20.0 * c, 20.0 * s, 3.0], 1e-9);
+    }
+}
+
 /// The flat's point `from` lies on the anchor, which is the point of the wall nearest the one given.
 #[test]
 fn the_flats_point_lies_on_the_anchor() {
     let near = Vec3::new(0.0, 23.0, 4.0);
     let out = Vec3::new(0.0, 1.0, 0.0);
     for surface in [cylinder(20.0), cone(20.0, FRAC_PI_6)] {
-        let anchor =
-            FlatAnchor::new(&surface, near, out, Vec2::new(100.0, -7.0), 0.7, false).unwrap();
+        let anchor = FlatAnchor::new(
+            &surface,
+            near,
+            (near, out),
+            Vec2::new(100.0, -7.0),
+            0.7,
+            false,
+        )
+        .unwrap();
         let l = line([100.0, -7.0], [103.0, -5.0]);
         let made = folded(&anchor, &l, [0.0, 1.0], TARGET).unwrap();
         close(ends(&made)[0], anchor.at().to_array(), 1e-12);
@@ -547,7 +571,15 @@ fn behind_the_tip_is_refused() {
     // The ray turns with the flat.
     let out = Vec3::new(1.0, 0.0, 0.0);
     let surface = cone(20.0, FRAC_PI_6);
-    let turned = FlatAnchor::new(&surface, out * 20.0, out, Vec2::ZERO, PI, false).unwrap();
+    let turned = FlatAnchor::new(
+        &surface,
+        out * 20.0,
+        (out * 20.0, out),
+        Vec2::ZERO,
+        PI,
+        false,
+    )
+    .unwrap();
     assert_eq!(
         refusal(&turned, &line([-10.0, 50.0], [10.0, 50.0]), span),
         cut
@@ -668,7 +700,15 @@ fn far_from_the_origin() {
         radius: 20.0,
     };
     let out = Vec3::new(1.0, 0.0, 0.0);
-    let anchor = FlatAnchor::new(&surface, far + out * 20.0, out, Vec2::ZERO, 0.0, false).unwrap();
+    let anchor = FlatAnchor::new(
+        &surface,
+        far + out * 20.0,
+        (far + out * 20.0, out),
+        Vec2::ZERO,
+        0.0,
+        false,
+    )
+    .unwrap();
     let near = round_cylinder(20.0);
     let c = circle([0.0, 0.0], 9.0);
     let made = folded(&anchor, &c, [0.0, TAU], TARGET).unwrap();
@@ -718,7 +758,8 @@ fn bad_input_is_refused() {
     }
     let out = Vec3::new(1.0, 0.0, 0.0);
     let new = |surface: &Surface, near: Vec3, normal: Vec3| {
-        let e = FlatAnchor::new(surface, near, normal, Vec2::ZERO, 0.0, false).unwrap_err();
+        let e = FlatAnchor::new(surface, near, (out * 20.0, normal), Vec2::ZERO, 0.0, false)
+            .unwrap_err();
         *e.develop_failure().unwrap()
     };
     let plane = Surface::Plane {

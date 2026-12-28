@@ -231,23 +231,24 @@ impl FlatAnchor {
     /// The flat with its point `from` on the point of `surface` (a cylinder or a cone) nearest
     /// `near`, its x axis turned by `angle` (radians) from the parallel there.
     ///
-    /// It reads the right way round from the side the face's `normal` at the anchor points to,
-    /// or with `flip` from the other side. At no angle its y axis runs along the ruling, toward +Z
+    /// `outward` is a point of the face and the face's outward direction there: the flat reads the
+    /// right way round from that side, or with `flip` from the other. At no angle its y axis runs along the ruling, toward +Z
     /// where the axis has a part along Z, else toward +Y, else toward +X.
     ///
     /// # Errors
     /// `NotExactClass` for any other surface and the refusals of [`Chart::of`]; `NotFinite`;
-    /// `NoUnitDirection` for a point on the axis, or a `normal` along the surface; `AtApex` for a
+    /// `NoUnitDirection` for a point on the axis, or an outward direction along the surface; `AtApex` for a
     /// cone's tip or a point that is nearest to it.
     pub fn new(
         surface: &Surface,
         near: Point3,
-        normal: Vec3,
+        (on, normal): (Point3, Vec3),
         from: Point2,
         angle: f64,
         flip: bool,
     ) -> Result<FlatAnchor> {
         let finite = near.is_finite()
+            && on.is_finite()
             && normal.is_finite()
             && from.x.is_finite()
             && from.y.is_finite()
@@ -263,14 +264,19 @@ impl FlatAnchor {
         let x = Vec3::from_array(frame.x_axis);
         let y = Vec3::from_array(frame.y_axis);
         let z = x.cross(y);
-        let w = near - o;
-        let (wx, wy, height) = (w.dot(x), w.dot(y), w.dot(z));
-        let radial = det::hypot(wx, wy);
-        if !(radial > ROUNDING * (near.length() + o.length())) {
-            return Err(fail(DevelopFailure::NoUnitDirection));
-        }
-        let u0 = det::atan2(wy, wx);
-        let out = (x * wx + y * wy) * (1.0 / radial);
+        // The angle round the axis, the height along it, the distance from it and the way out.
+        let polar = |p: Point3| {
+            let w = p - o;
+            let (wx, wy) = (w.dot(x), w.dot(y));
+            let radial = det::hypot(wx, wy);
+            if !(radial > ROUNDING * (p.length() + o.length())) {
+                return Err(fail(DevelopFailure::NoUnitDirection));
+            }
+            let out = (x * wx + y * wy) * (1.0 / radial);
+            Ok((det::atan2(wy, wx), w.dot(z), radial, out))
+        };
+        let (u0, height, radial, _) = polar(near)?;
+        let (_, _, _, out) = polar(on)?;
         let (round, natural) = match *surface {
             Surface::Cone {
                 radius_at_origin: r0,

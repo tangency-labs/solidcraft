@@ -905,7 +905,7 @@ fn wrapped_on_20(
 ) -> solidcore_ops::Result<solidcore_ops::develop::Wrapped> {
     let place = cad_geom::flat_place::FlatPlace {
         at: [20.0, 0.0, 5.0],
-        normal: [normal, 0.0, 0.0],
+        outward: ([20.0, 0.0, 5.0], [normal, 0.0, 0.0]),
         from: [3.0, -2.0],
         angle: 0.0,
         flip: false,

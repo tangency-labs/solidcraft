@@ -6,8 +6,9 @@
 pub struct FlatPlace {
     /// A point on the face, or near it: the flat's point lies on the surface's point nearest it.
     pub at: [f64; 3],
-    /// The face's outward direction there: the flat reads the right way round from that side.
-    pub normal: [f64; 3],
+    /// A point of the face, and the face's outward direction there: the flat reads the right way
+    /// round from that side.
+    pub outward: ([f64; 3], [f64; 3]),
     /// The flat's point that lies there.
     pub from: [f64; 2],
     /// The turn of the flat's x axis from the surface's parallel through the point, in radians,
