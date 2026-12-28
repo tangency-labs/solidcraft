@@ -202,13 +202,7 @@ pub trait Backend {
     fn disconnect(&mut self) {}
     /// Take a temporary internal checkpoint without evicting user-created milestone checkpoints.
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
-        let mut take = |params: Value| self.call("engine.execute", json!({"command": "edit.checkpoint", "params": params}));
-        let taken = match take(json!({"internal": true, "held": true})) {
-            // An older app that checks parameters strictly does not know the key and took none.
-            Err(e) if e.contains("`held`") => take(json!({"internal": true})),
-            taken => taken,
-        };
-        taken.ok().and_then(|v| v["checkpoint"].as_u64())
+        held_checkpoint_by(|request| self.call("engine.execute", request))
     }
     /// Snapshot the current camera/view before a temporary render so automatic feedback or
     /// `capture_views` does not alter the user's viewport camera.
@@ -577,4 +571,15 @@ impl Backend for Headless {
         }
         self.session.camera = serde_json::from_value(saved["camera"].clone()).ok().flatten();
     }
+}
+
+/// [`Backend::take_internal_checkpoint`] asked through `execute`, which sends `engine.execute`.
+pub(crate) fn held_checkpoint_by(mut execute: impl FnMut(Value) -> Result<Value, String>) -> Option<u64> {
+    let mut take = |params: Value| execute(json!({"command": "edit.checkpoint", "params": params}));
+    let taken = match take(json!({"internal": true, "held": true})) {
+        // An older app that checks parameters strictly does not know the key and took none.
+        Err(e) if e.contains("`held`") => take(json!({"internal": true})),
+        taken => taken,
+    };
+    taken.ok().and_then(|v| v["checkpoint"].as_u64())
 }

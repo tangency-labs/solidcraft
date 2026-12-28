@@ -10851,13 +10851,16 @@ fn bridged_checkpoints_belong_to_the_design_they_name() {
     // The tab shown, and the designs each restore reached.
     let shown = Arc::new(Mutex::new("shown".to_string()));
     let restored = Arc::new(Mutex::new(Vec::<(Value, Value)>::new()));
-    let (app, log) = (shown.clone(), restored.clone());
+    // The design each checkpoint was taken in.
+    let taken = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (app, log, took) = (shown.clone(), restored.clone(), taken.clone());
     let next = Mutex::new(0u64);
     let (addr, _) = scripted_app(move |req| {
         let target = req["params"]["document"].as_str().map_or_else(|| app.lock().unwrap().clone(), str::to_owned);
         match (req["method"].as_str(), req["params"]["command"].as_str()) {
             (Some("document.revision"), _) => json!({"ok": true, "result": {"document_id": target, "revision": 1}}),
             (Some("engine.execute"), Some("edit.checkpoint")) => {
+                took.lock().unwrap().push(target.clone());
                 let mut next = next.lock().unwrap();
                 *next += 1;
                 json!({"ok": true, "result": {"checkpoint": *next}})
@@ -10878,6 +10881,11 @@ fn bridged_checkpoints_belong_to_the_design_they_name() {
     tool(&mut s, "restore_checkpoint", json!({"document": "a", "name": "base"}));
     tool(&mut s, "restore_checkpoint", json!({"document": "b", "name": "base"}));
     assert_eq!(*restored.lock().unwrap(), vec![(json!("a"), json!(1)), (json!("b"), json!(2))]);
+
+    // The temporary checkpoint a section view goes back to is that design's too.
+    taken.lock().unwrap().clear();
+    raw_tool(&mut s, "cross_section", json!({"document": "b"}));
+    assert_eq!(*taken.lock().unwrap(), vec!["b".to_string()]);
 }
 
 /// A window with two saved designs, A (`tabs[0]`) and B, each with a box made since. The second

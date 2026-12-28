@@ -1515,8 +1515,12 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.disconnect();
     }
 
+    /// In the design this call names, whose checkpoint ids and revision the restore goes by.
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
-        self.inner.take_internal_checkpoint()
+        if self.inner.in_process() {
+            return self.inner.take_internal_checkpoint();
+        }
+        crate::backend::held_checkpoint_by(|request| self.call("engine.execute", request))
     }
 
     fn save_camera(&mut self) -> Option<Value> {
