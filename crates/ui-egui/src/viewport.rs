@@ -892,6 +892,10 @@ impl ViewportState {
     pub fn pixels_per_point(&self) -> f32 {
         if self.physical_scale > 0.0 { self.physical_scale } else { 1.0 }
     }
+    /// The highlight last built is built again when the view moves (its key hashes the view).
+    pub(crate) fn highlight_follows_view(&self) -> bool {
+        self.hl_follows_view
+    }
     #[cfg(test)]
     pub(crate) fn set_pixels_per_point(&mut self, scale: f32) {
         self.physical_scale = scale;
@@ -7002,20 +7006,27 @@ pub(crate) fn line_in_view(vp: &Mat4, o: Vec3, d: Vec3) -> Option<(f64, f64)> {
     (t0.is_finite() && t1.is_finite() && t0 <= t1).then_some((t0, t1))
 }
 
+/// The view [`axis_dashes`] cuts an axis to: `vp`'s grown by a twentieth of it each way, as a line
+/// is drawn a few pixels wide, so one just past the view's edge still shows its side in it.
+fn axis_clip_view(vp: &Mat4) -> Mat4 {
+    let k = 1.0 / 1.1;
+    Mat4([[k, 0.0, 0.0, 0.0], [0.0, k, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]).mul(vp)
+}
+
 /// The most dashes [`axis_dashes`] draws on one axis. Only a line running nearly along the view
 /// direction has more in view, and then its dashes shrink on screen from the end nearest the eye
 /// on: once this many don't fit across the view, those past them are each well under a pixel.
 const AXIS_DASHES_MOST: f64 = 4_000.0;
 
 /// The dashes of the line from `a` to `b`, each `dash` long with a gap of 0.6 of that, of only
-/// its part in the view `vp` (none when it misses the view; without a view, the whole line). The
+/// its part in the view `vp` and a margin (none when it misses them; without a view, the whole line). The
 /// pattern is counted from `a`, so a dash keeps its place on the line while the view moves. A
 /// close view of a long axis so draws as many dashes as fit in the view, not as fit on the line.
 /// Past [`AXIS_DASHES_MOST`] dashes from the end nearest the eye, the rest of the part in view
 /// is one line, as its dashes would look.
 pub(crate) fn axis_dashes(vp: Option<&Mat4>, a: Vec3, b: Vec3, dash: f64) -> Vec<(Vec3, Vec3)> {
     let (t0, t1) = match vp {
-        Some(vp) => match line_in_view(vp, a, b - a) {
+        Some(vp) => match line_in_view(&axis_clip_view(vp), a, b - a) {
             Some((t0, t1)) => (t0.max(0.0), t1.min(1.0)),
             None => return Vec::new(),
         },
@@ -11704,7 +11715,13 @@ fn refresh_highlight(app: &mut SolveApp, model_key: u64, proj: Proj) {
     }
     let (hl, follows_view) = build_highlight_with_projection(app, &routes, || proj);
     drop(routes);
-    app.viewport.hl_follows_view = follows_view;
+    // The key hashes the view only while the highlight follows it: keep the key of what was built.
+    let key = if follows_view == app.viewport.hl_follows_view {
+        key
+    } else {
+        app.viewport.hl_follows_view = follows_view;
+        highlight_key_with_projection_and_scene(app, model_key, &shown_route_lines(app), || proj)
+    };
     // Rebuilding one of these blocks builds it again.
     if let Ok(mut lit) = app.viewport.hl_blocks.lock() {
         *lit = lit_blocks(&hl);
@@ -30916,8 +30933,10 @@ mod tests {
             assert!(near(w[0].1.dist(w[1].0), 0.6 * dash), "a gap {} long, not {}", w[0].1.dist(w[1].0), 0.6 * dash);
         }
         let screen = |p: Vec3| proj.to_screen(p).unwrap();
+        // `axis_dashes` cuts to the view grown by a twentieth each way.
+        let grown = rect.expand2(rect.size() * 0.05 + egui::vec2(1.0, 1.0));
         for (a, b) in dashes {
-            assert!(rect.expand(1.0).contains(screen(*a)) && rect.expand(1.0).contains(screen(*b)), "{a:?}..{b:?} is in the view");
+            assert!(grown.contains(screen(*a)) && grown.contains(screen(*b)), "{a:?}..{b:?} is in the view");
         }
         let px_per_mm = f64::from(rect.height()) / (2.0 * h.app.cam.half_height());
         let at_edge = |p| !rect.shrink((1.6 * dash * px_per_mm) as f32 + 2.0).contains(p);
@@ -30999,7 +31018,8 @@ mod tests {
     }
 
     /// The highlight is built again when the view moves while it draws a dashed axis (its dashes
-    /// are cut to the view), and not while it draws none.
+    /// are cut to the view), and not while it draws none. When an axis comes or goes, the key kept
+    /// is the one the next frame makes, so that frame doesn't build it once more.
     #[test]
     fn the_highlight_follows_the_view_only_while_it_dashes_an_axis() {
         let mut h = metre_edge_axis(5.0);
@@ -31007,12 +31027,14 @@ mod tests {
         let refresh = |app: &mut SolveApp| refresh_highlight(app, scene_key(app), display_proj(app));
         refresh(&mut h.app);
         assert!(h.app.viewport.hl_follows_view);
+        assert_eq!(h.app.viewport.hl_key, highlight_key(&h.app), "the axis came: the next frame keeps the highlight");
         let key = highlight_key(&h.app);
         h.app.cam.target.x += 1.3;
         assert_ne!(highlight_key(&h.app), key, "a pan cuts the axis anew");
         h.app.session.visibility.hidden_origin.push("Edge".into());
         refresh(&mut h.app);
         assert!(!h.app.viewport.hl_follows_view, "no axis drawn");
+        assert_eq!(h.app.viewport.hl_key, highlight_key(&h.app), "the axis went: the next frame keeps the highlight");
         let key = highlight_key(&h.app);
         h.app.cam.target.x += 1.3;
         assert_eq!(highlight_key(&h.app), key, "with the axis hidden a pan keeps the highlight");
@@ -31059,6 +31081,16 @@ mod tests {
         assert_eq!(axis_dashes(None, a, b, 1.0).len(), 7, "the whole line without a view: dashes at 0, 1.6, … 9.6");
     }
 
+    /// An axis just past the view's edge is still drawn, as the side of its width that reaches
+    /// into the view shows; one well off the view is not.
+    #[test]
+    fn an_axis_just_past_the_view_s_edge_still_shows_its_width() {
+        // A flat view whose clip space is the world: x and y within ±1 are in it.
+        let dashed = |x: f64| axis_dashes(Some(&Mat4::IDENTITY), Vec3::new(x, -0.8, 0.5), Vec3::new(x, 0.8, 0.5), 0.1);
+        assert!(!dashed(1.0005).is_empty(), "its centre 0.2 px past the edge of an 800 px view, the line's width shows");
+        assert!(dashed(1.5).is_empty(), "a quarter of the view away it is not drawn");
+    }
+
     /// Looking along a long axis in perspective from close by puts far more dashes in view than
     /// [`AXIS_DASHES_MOST`]: the axis still reaches from the near plane to as far as the view
     /// shows it, dashed from the end nearest the eye and one line past the most dashes, whichever
@@ -31072,7 +31104,7 @@ mod tests {
         let far = near - back * 10_000.0;
         let dash = origin_size(cam.half_height()) * 0.08;
         for (a, b) in [(far, near), (near, far)] {
-            let (t0, t1) = line_in_view(&vp, a, b - a).unwrap();
+            let (t0, t1) = line_in_view(&axis_clip_view(&vp), a, b - a).unwrap();
             let (p0, p1) = (a.lerp(b, t0.max(0.0)), a.lerp(b, t1.min(1.0)));
             assert!(p0.dist(p1) / (1.6 * dash) > 10.0 * AXIS_DASHES_MOST, "the view shows far more dashes than the most");
             let pieces = axis_dashes(Some(&vp), a, b, dash);
