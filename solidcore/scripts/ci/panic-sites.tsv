@@ -1016,6 +1016,9 @@ crates/solidcore-kernel/src/surface/cone/p3.rs	append_boundary_intersections	Vec
 crates/solidcore-kernel/src/surface/cone/p3.rs	append_boundary_intersections	Vec::remove	3	proven	remove(j)	a Vec checked above to curves_3d's length; each removal takes one from all five
 crates/solidcore-kernel/src/surface/cone/p3.rs	append_boundary_intersections	Vec::remove	4	proven	remove(j)	a Vec checked above to curves_3d's length; each removal takes one from all five
 crates/solidcore-kernel/src/surface/cone/p3.rs	append_boundary_intersections	Vec::remove	5	proven	remove(j)	a Vec checked above to curves_3d's length; each removal takes one from all five
+crates/solidcore-kernel/src/surface/extend.rs	Local::ruled_leg	step_by	1	proven	step_by(q)	q == 0 returned at the top of the function
+crates/solidcore-kernel/src/surface/extend.rs	Local::ruled_leg	step_by	2	proven	step_by(q)	q == 0 returned at the top of the function
+crates/solidcore-kernel/src/surface/extend.rs	Local::ruled_leg	windows	1	proven	windows(q + 1)	q + 1 >= 1, q at most MAX_DEGREE / 2
 crates/solidcore-kernel/src/surface/extend/ball.rs	certify_circle	int-div	1	proven	n / 2	constant non-zero divisor
 crates/solidcore-kernel/src/surface/extend/ball.rs	certify_circle	int-div	2	proven	n / 2	constant non-zero divisor
 crates/solidcore-kernel/src/surface/implicit.rs	lies_on_canal	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max

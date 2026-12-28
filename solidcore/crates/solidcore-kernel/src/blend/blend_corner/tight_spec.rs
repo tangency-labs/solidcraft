@@ -1243,11 +1243,9 @@ type Net = Vec<Vec<(Point3, f64)>>;
 fn unit_net(s: &BSplineSurface) -> Option<Net> {
     let form = s.gw_nurb()?;
     let one_span = |knots: &[f64], degree: usize| {
-        let (low, high) = knots.split_at(knots.len() / 2);
-        low.len() == degree + 1
-            && high.len() == degree + 1
-            && low.iter().all(|&t| t == 0.0)
-            && high.iter().all(|&t| t == 1.0)
+        knots.len() == 2 * (degree + 1)
+            && knots.iter().take(degree + 1).all(|&t| t == 0.0)
+            && knots.iter().skip(degree + 1).all(|&t| t == 1.0)
     };
     if !one_span(form.u_knots(), form.p()) || !one_span(form.v_knots(), form.q()) {
         return None;

@@ -2217,7 +2217,7 @@ impl Local {
         let h = self.end()? - self.before_end(0)?;
         #[allow(clippy::cast_precision_loss)]
         let speed = self.p as f64 / h;
-        let mut ends = Vec::with_capacity(self.rows.len());
+        let mut ends = Vec::new();
         for row in &self.rows {
             let mut back = row.iter().rev();
             let (Some(&pn), Some(&pn1)) = (back.next(), back.next()) else {
@@ -2241,7 +2241,7 @@ impl Local {
             let least = piece.iter().fold(f64::INFINITY, |m, (x, _)| m.min(x[3]));
             for axis in 0..3 {
                 // the product's coefficients, each with the size of its terms
-                let mut rest = Vec::with_capacity(2 * q + 1);
+                let mut rest = Vec::new();
                 for k in 0..=2 * q {
                     let (mut sum, mut size) = (0.0_f64, 0.0_f64);
                     for i in k.saturating_sub(q)..=k.min(q) {
@@ -2304,7 +2304,7 @@ impl Local {
         #[allow(clippy::cast_precision_loss)]
         let pf = self.p as f64;
         let mut err = 0.0_f64;
-        let mut ext = Vec::with_capacity(self.rows.len());
+        let mut ext = Vec::new();
         for (row, d) in self.rows.iter().zip(&leg.rows) {
             let pn = *row.last().ok_or_else(op_err)?;
             for (x, d) in pn.iter().zip(d) {
