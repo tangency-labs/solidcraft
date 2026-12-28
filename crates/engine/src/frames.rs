@@ -214,8 +214,11 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // turns a bare direction (including X, Y or Z by name, #21098) as `PrimitiveAxis` does.
         "solid.coil" => &[("base", Make), ("center", Make), ("axis", Axis)],
         // A fillet by faces picks faces; a variable or spline fillet's `start` lies near an end of
-        // its edges, in their frame; a corner setback's `vertex` is a corner of the body.
-        "solid.fillet" => &[("edges", Picks), ("faces", Picks), ("between_faces", Picks), ("start", Plane), ("setbacks", Picks), ("body", Body)],
+        // its edges, in their frame, and `near` near the round between two faces; a corner
+        // setback's `vertex` is a corner of the body.
+        "solid.fillet" => {
+            &[("edges", Picks), ("faces", Picks), ("between_faces", Picks), ("near", Plane), ("start", Plane), ("setbacks", Picks), ("body", Body)]
+        }
         "solid.chamfer" => &[("edges", Picks), ("body", Body)],
         "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
         // Press-in hardware drills its mounting hole as a hole does (`features::hole_with`).
@@ -2514,6 +2517,31 @@ fn map_local_with_input(
         {
             refuse("pick both faces on one solid in the same placement or give `body`");
             return None;
+        }
+    }
+    // Faces given by name alone pick no place, so `near` goes with the body the names are on: where
+    // the active component is placed for one of its own, else where that body's one placement is.
+    // The command refuses names of no one face itself.
+    if id == "solid.fillet"
+        && body.is_none()
+        && obj.get("near").is_some_and(|near| !near.is_null())
+        && let Some([Value::String(name), Value::String(_)]) = obj.get("between_faces").and_then(Value::as_array).map(Vec::as_slice)
+    {
+        let live = s.model.state();
+        let state = input.unwrap_or(&live);
+        if let Some(owner) = solidcraft_doc::naming::locate_one(state, None, name).ok().and_then(|hit| state.bodies.get(hit.body)) {
+            m.first = if s.doc.model_body_component(owner) == s.active_component {
+                Some(m.f.active)
+            } else {
+                let name = owner.definition_name();
+                let mut placements = m.f.bodies(s).iter().filter(|(_, own, _)| own == name).map(|(.., frame)| *frame);
+                let placed = placements.next();
+                if placements.next().is_some() {
+                    refuse(format!("`{name}` is placed more than once: name the placement `near` is on with `body`"));
+                    return None;
+                }
+                placed
+            };
         }
     }
     if id == "solid.vertex_chamfer"

@@ -1148,6 +1148,31 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Rounds between two sides of `body` that share no edge, such as the walls of two bosses on
+    /// a plate: a ball of `radius` rolls where it touches both sides, and the space between it
+    /// and the two sides is filled. `side_a` and `side_b` are ids in `body`'s topology
+    /// ([`HeldBody::topology`]), each one face or several that run on smoothly into each other,
+    /// no face in both. `near` is a point near the wanted round (two bosses have one in front and
+    /// one behind); without it, every round that bounds the same filled gap is made. Held by this
+    /// kernel, with its history over `[body]`: each round a new face ([`Change::Generated`])
+    /// whose origins are the faces of the two sides it runs along ([`FaceOrigin::Face`], at least
+    /// one of each side), which names it. An error is the answer the user reads (the least radius
+    /// that still fills the gap, say): solidcore has no such round, so nothing runs in its place.
+    /// `None`: this kernel does not make such rounds.
+    ///
+    /// [`Change::Generated`]: solidcore_record::brep::history::Change::Generated
+    /// [`FaceOrigin::Face`]: solidcore_record::brep::history::FaceOrigin::Face
+    fn fillet_between_faces(
+        &self,
+        _body: &dyn HeldBody,
+        _side_a: &[u64],
+        _side_b: &[u64],
+        _radius: f64,
+        _near: Option<crate::Vec3>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// The corners of `body` at the vertices nearest `vertices` cut off, the cut meeting the
     /// vertex's three edges at `distances` along them; held by this kernel, with its history over
     /// `[body]`. `None`: the router runs solidcore's.

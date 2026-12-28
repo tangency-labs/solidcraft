@@ -143,6 +143,10 @@ pub use unrouted::{
     stitch_split, stop_at_bodies, thicken_opposite_sides, thicken_tapered, touch_on_plane, trim_sheet_keep, untrim, wall_to_next,
 };
 
+/// The words of [`fillet_between_faces`]'s refusal in a build with no kernel that makes the round:
+/// a caller finds the refusal by them.
+pub const NO_ROUND_BETWEEN_FACES: &str = "not supported yet: this build cannot round between two faces that share no edge";
+
 pub mod affine;
 #[cfg(feature = "solidcore")]
 pub mod assemble;
@@ -151,9 +155,9 @@ pub mod axes;
 mod blends;
 #[cfg(feature = "solidcore")]
 pub use blends::{
-    chamfer_vertices, fillet_chord, fillet_chord_removing, fillet_g2, fillet_g2_corners, fillet_g2_corners_removing,
-    fillet_g2_with_g2_corners_removing, fillet_hold_line, fillet_radii, fillet_tapered, fillet_two_distances, fillet_variable,
-    fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain,
+    asks_fillet_between_faces, chamfer_vertices, fillet_between_faces, fillet_chord, fillet_chord_removing, fillet_g2, fillet_g2_corners,
+    fillet_g2_corners_removing, fillet_g2_with_g2_corners_removing, fillet_hold_line, fillet_radii, fillet_tapered, fillet_two_distances,
+    fillet_variable, fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain,
 };
 #[cfg(feature = "solidcore")]
 mod closest;

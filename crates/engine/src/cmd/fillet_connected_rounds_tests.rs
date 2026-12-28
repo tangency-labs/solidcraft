@@ -164,6 +164,476 @@ fn between_faces_refuses_invalid_pairs_without_changing_the_design() {
     }
 }
 
+/// A stand-in for a kernel that rounds between two faces that share no edge. It makes no real
+/// round: only a flat web `radius` wide and as high as the bosses of [`two_bosses`], held in ids
+/// of its own, so what the fillet does with a kernel's answer can be followed. The real shape is
+/// the real kernel's to make and to test.
+#[derive(Debug, Default)]
+struct WebKernel {
+    /// What it answers instead of a web.
+    refuses: Option<&'static str>,
+    /// Each call's faces of the one side and of the other (indices in the body's own order),
+    /// radius and point.
+    asked: std::sync::Mutex<Vec<WebAsk>>,
+}
+
+type WebAsk = (Vec<usize>, Vec<usize>, f64, Option<Vec3>);
+
+/// How far the stand-in's face and edge ids are from the record's indices, so a caller that
+/// passes indices where ids belong is found out.
+const WEB_SHIFT: u64 = 1000;
+
+/// A body the stand-in holds: solidcore's body behind it is only its way to answer.
+#[derive(Debug)]
+struct WebBody {
+    body: solidcraft_kernel::Body,
+    /// Where each face came from over the operation's one operand, in that operand's ids.
+    faces: Option<Vec<solidcraft_kernel::history::FaceProv>>,
+}
+
+impl solidcraft_kernel::api::HeldBody for WebBody {
+    fn backend(&self) -> solidcraft_kernel::api::BackendId {
+        solidcraft_kernel::api::BackendId("webs")
+    }
+    fn export(&self) -> std::result::Result<solidcraft_kernel::api::Exported, solidcraft_kernel::api::BackendError> {
+        Ok(solidcraft_kernel::api::Exported { record: self.body.record().clone(), history: None })
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn counts(&self) -> Option<(usize, usize)> {
+        Some((self.body.face_count(), self.body.edge_count()))
+    }
+    fn topology(&self) -> Option<std::result::Result<solidcraft_kernel::api::HeldTopology, solidcraft_kernel::api::BackendError>> {
+        use solidcraft_kernel::api::{HeldLoop, HeldShell};
+        let mut t = solidcraft_kernel::api::topology::of_record(self.body.record());
+        for shell in t.regions.iter_mut().flat_map(|r| &mut r.shells) {
+            if let HeldShell::Faces { faces, .. } = shell {
+                faces.iter_mut().for_each(|(f, _)| *f += WEB_SHIFT);
+            }
+        }
+        for face in &mut t.faces {
+            face.id += WEB_SHIFT;
+            for l in &mut face.loops {
+                if let HeldLoop::Edges(edges) = l {
+                    edges.iter_mut().for_each(|(e, _)| *e += WEB_SHIFT);
+                }
+            }
+        }
+        t.edges.iter_mut().for_each(|e| e.id += WEB_SHIFT);
+        Some(Ok(t))
+    }
+    fn tessellate(
+        &self,
+        chord: f64,
+        angle: Option<f64>,
+    ) -> Option<std::result::Result<solidcraft_kernel::api::HeldMesh, solidcraft_kernel::api::BackendError>> {
+        let m = match self.body.mesh(&solidcraft_kernel::MeshTolerance { chord, angle }) {
+            Ok(m) => m,
+            Err(e) => return Some(Err(solidcraft_kernel::api::BackendError::Invalid(e.to_string()))),
+        };
+        let point = |v: Vec3| [v.x, v.y, v.z];
+        let id = |face: u32| u64::from(face) + WEB_SHIFT;
+        Some(Ok(solidcraft_kernel::api::HeldMesh {
+            positions: m.positions.iter().copied().map(point).collect(),
+            normals: m.normals.iter().copied().map(point).collect(),
+            triangles: m.triangles.clone(),
+            tri_face: m.tri_face.iter().copied().map(id).collect(),
+            edges: m.edges.iter().map(|e| e.iter().copied().map(point).collect()).collect(),
+            edge_faces: m.edge_faces.iter().map(|fs| fs.iter().copied().map(id).collect()).collect(),
+            edge_ids: (WEB_SHIFT..).take(m.edges.len()).collect(),
+            seams: m.seams.clone(),
+            smooth: m.smooth_edges.clone(),
+            sharp: m.sharp_edges.clone(),
+        }))
+    }
+    fn history(&self) -> Option<std::result::Result<solidcraft_kernel::api::HeldHistory, solidcraft_kernel::api::BackendError>> {
+        let faces = self.faces.as_ref()?.iter().cloned().zip(WEB_SHIFT..).map(|(prov, id)| (id, prov)).collect();
+        Some(Ok(solidcraft_kernel::api::HeldHistory { operands: 1, faces, edges: Vec::new() }))
+    }
+}
+
+impl solidcraft_kernel::api::HeldKernel for WebKernel {
+    fn backend(&self) -> solidcraft_kernel::api::BackendId {
+        solidcraft_kernel::api::BackendId("webs")
+    }
+
+    fn import(
+        &self,
+        exported: &solidcraft_kernel::api::Exported,
+    ) -> Option<std::result::Result<solidcraft_kernel::api::Imported, solidcraft_kernel::api::BackendError>> {
+        let body = match solidcraft_kernel::Body::from_record(exported.record.clone()) {
+            Ok(body) => body,
+            Err(e) => return Some(Err(solidcraft_kernel::api::BackendError::Invalid(e.to_string()))),
+        };
+        let ids = |n: usize| (WEB_SHIFT..).take(n).collect::<Vec<u64>>();
+        let (faces, edges) = (ids(body.face_count()), ids(body.edge_count()));
+        Some(Ok(solidcraft_kernel::api::Imported { body: std::sync::Arc::new(WebBody { body, faces: None }), faces, edges }))
+    }
+
+    fn fillet_between_faces(
+        &self,
+        body: &dyn solidcraft_kernel::api::HeldBody,
+        side_a: &[u64],
+        side_b: &[u64],
+        radius: f64,
+        near: Option<Vec3>,
+    ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel::api::HeldBody>, solidcraft_kernel::api::BackendError>> {
+        use solidcraft_kernel::api::BackendError;
+        use solidcraft_kernel::history::{Change, FaceOrigin, FaceProv};
+        let index = |ids: &[u64]| ids.iter().map(|id| usize::try_from(id - WEB_SHIFT).unwrap()).collect::<Vec<_>>();
+        let (a, b) = (index(side_a), index(side_b));
+        self.asked.lock().unwrap().push((a.clone(), b.clone(), radius, near));
+        if let Some(why) = self.refuses {
+            return Some(Err(BackendError::Invalid(why.into())));
+        }
+        let own = &body.as_any().downcast_ref::<WebBody>().expect("its own body").body;
+        let made = (|| {
+            let web = solidcraft_kernel::box_solid(Vec3::new(0., -radius / 2., 0.), Vec3::new(40., radius / 2., 30.))?;
+            solidcraft_kernel::union_all(&[own, &web])
+        })();
+        let made = match made {
+            Ok(made) => made,
+            Err(e) => return Some(Err(BackendError::Invalid(e.to_string()))),
+        };
+        // The faces the web brought are the "rounds": new faces that came from the two sides. A
+        // face of the body stays what the union says it is.
+        let shift = usize::try_from(WEB_SHIFT).unwrap();
+        let sides = || a.iter().chain(&b).map(|&face| FaceOrigin::Face { operand: 0, face: face + shift }).collect::<Vec<_>>();
+        let faces = made.history().expect("a union gives its history").faces.iter().map(|prov| {
+            let of_body = |o: &FaceOrigin| match *o {
+                FaceOrigin::Face { operand: 0, face } => Some(FaceOrigin::Face { operand: 0, face: face + shift }),
+                _ => None,
+            };
+            let origins: Vec<FaceOrigin> = prov.origins.iter().filter_map(of_body).collect();
+            if origins.is_empty() { FaceProv { origins: sides(), change: Change::Generated } } else { FaceProv { origins, change: prov.change } }
+        });
+        let faces = Some(faces.collect());
+        Some(Ok(std::sync::Arc::new(WebBody { body: made, faces })))
+    }
+}
+
+/// Runs `f` with `kernel` asked first, as a build with such a kernel would.
+fn on_kernel<R>(kernel: &std::sync::Arc<WebKernel>, f: impl FnOnce() -> R) -> R {
+    solidcraft_kernel::api::asked::with(kernel.clone(), f)
+}
+
+/// Two bosses 30 mm across and 30 mm high, their axes 40 mm apart, on a 100 x 60 x 10 mm plate:
+/// the walls `F2:side` and `F3:side` share no edge.
+fn two_bosses() -> Session {
+    let mut s = Session::default();
+    add_two_bosses(&mut s);
+    s
+}
+
+/// [`two_bosses`], in the active component of `s`.
+fn add_two_bosses(s: &mut Session) {
+    run(s, "solid.box", json!({"corner":[-30,-30,-10],"length":100,"width":60,"height":10,"body_name":"Block"}));
+    run(s, "solid.cylinder", json!({"radius":15,"height":30,"operation":"join","targets":["Block"]}));
+    run(s, "solid.cylinder", json!({"base":[40,0,0],"radius":15,"height":30,"operation":"join","targets":["Block"]}));
+}
+
+/// The volume of [`two_bosses`] with a flat web `width` wide between the axes: the plate, the two
+/// bosses, and 30 mm of the strip 40 mm long less what of it lies in the bosses. Half a boss's
+/// part of the strip is the circle's integral of `sqrt(r² - y²)` over the width. `second` is the
+/// second boss's radius.
+fn webbed(width: f64, second: f64) -> f64 {
+    let half = width / 2.;
+    let bosses = [15., second].map(|r: f64| {
+        let in_strip = half * (r * r - half * half).sqrt() + r * r * (half / r).det_asin();
+        std::f64::consts::PI * r * r - in_strip
+    });
+    100. * 60. * 10. + 30. * (40. * width + bosses.iter().sum::<f64>())
+}
+
+/// Whether the design's last feature failed, and why.
+fn last_error(s: &Session) -> Option<String> {
+    let id = s.doc.features.last().unwrap().id;
+    s.model.result(id).unwrap().error.as_ref().map(ToString::to_string)
+}
+
+/// #36419. Two faces that share no edge are saved themselves, with the point, and go to the
+/// kernel with the radius; its body is the feature's, through edit, undo, redo, save and open.
+#[test]
+fn between_faces_apart_hands_both_faces_the_radius_and_the_point_to_the_kernel() {
+    let kernel = std::sync::Arc::new(WebKernel::default());
+    on_kernel(&kernel, || {
+        let mut s = two_bosses();
+        let walls = {
+            let state = s.model.state();
+            let names = solidcraft_doc::naming::face_names(state.body("Block").unwrap());
+            ["F2:side", "F3:side"].map(|wall| names.iter().position(|n| n == wall).unwrap_or_else(|| panic!("{wall} missing from {names:?}")))
+        };
+        let near = Vec3::new(20., -15., 15.);
+        run(&mut s, "solid.fillet", json!({"between_faces":["F2:side","F3:side"],"radius":10,"near":[20,-15,15],"name":"Round"}));
+        assert_eq!(kernel.asked.lock().unwrap().last(), Some(&(vec![walls[0]], vec![walls[1]], 10., Some(near))));
+        let check = |s: &mut Session, radius: f64, second: f64| {
+            assert_eq!(last_error(s), None);
+            assert!((volume(s) - webbed(radius, second)).abs() < 1e-6);
+            let f = s.doc.features.last().unwrap();
+            let FeatureKind::Fillet { style, edges, faces, .. } = &f.kind else { panic!() };
+            assert_eq!(*style, solidcraft_doc::FilletStyle::AcrossGap { near: Some(solidcraft_doc::Position(near)) });
+            assert!(edges.is_empty() && faces.len() == 2);
+            assert_eq!(f.face_names, ["F2:side", "F3:side"]);
+            // The bosses keep their names and the new faces are the fillet's, told apart.
+            let state = s.model.state();
+            let names = solidcraft_doc::naming::face_names(state.body("Block").unwrap());
+            let rounds: Vec<&String> = names.iter().filter(|n| n.starts_with(&format!("F{}:blend(F2:side|F3:side)", f.id))).collect();
+            assert!(rounds.len() >= 2, "{names:?}");
+            assert_eq!(rounds.iter().collect::<std::collections::BTreeSet<_>>().len(), rounds.len(), "{names:?}");
+            for wall in ["F2:side", "F3:side"] {
+                assert!(names.iter().any(|n| n.starts_with(wall)), "{wall} missing from {names:?}");
+            }
+        };
+        check(&mut s, 10., 15.);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.features.len(), 3);
+        assert!((volume(&mut s) - webbed(0., 15.)).abs() < 1e-6);
+        run(&mut s, "edit.redo", json!({}));
+        check(&mut s, 10., 15.);
+        run(&mut s, "timeline.edit", json!({"feature":"Round","set":{"radius":"12 mm"}}));
+        check(&mut s, 12., 15.);
+        // A wider boss moves its wall: the fillet follows it.
+        run(&mut s, "timeline.edit", json!({"feature":3,"set":{"radius":"16 mm"}}));
+        check(&mut s, 12., 16.);
+        let bytes = crate::io::write_design_container(&s.doc).unwrap();
+        let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+        check(&mut reopened, 12., 16.);
+        // Without a point both sides are asked for.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "solid.fillet", json!({"between_faces":[[0,-15,15],[40,-15,15]],"radius":"10 mm"}));
+        assert_eq!(kernel.asked.lock().unwrap().last(), Some(&(vec![walls[0]], vec![walls[1]], 10., None)));
+        let FeatureKind::Fillet { style, .. } = &s.doc.features.last().unwrap().kind else { panic!() };
+        assert_eq!(*style, solidcraft_doc::FilletStyle::AcrossGap { near: None });
+    });
+}
+
+/// Without a kernel for it the command says so and makes nothing, and a design saved with such a
+/// fillet still opens: the fillet has the error, the rest stands.
+#[test]
+fn between_faces_apart_without_a_kernel_says_so_and_keeps_the_design() {
+    let mut s = two_bosses();
+    let (before, undo) = (s.doc.to_json(), s.undo.len());
+    let params = json!({"between_faces":["F2:side","F3:side"],"radius":10});
+    let err = s.execute("solid.fillet", &params).unwrap_err().to_string();
+    assert!(err.contains(solidcraft_kernel::NO_ROUND_BETWEEN_FACES), "{err}");
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.undo.len(), undo);
+    assert!((volume(&mut s) - webbed(0., 15.)).abs() < 1e-6);
+
+    let kernel = std::sync::Arc::new(WebKernel::default());
+    let bytes = on_kernel(&kernel, || {
+        let mut s = two_bosses();
+        run(&mut s, "solid.fillet", params);
+        crate::io::write_design_container(&s.doc).unwrap()
+    });
+    let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+    let error = last_error(&reopened).expect("the fillet fails");
+    assert!(error.contains(solidcraft_kernel::NO_ROUND_BETWEEN_FACES), "{error}");
+    assert_eq!(reopened.doc.features.len(), 4);
+    assert!((volume(&mut reopened) - webbed(0., 15.)).abs() < 1e-6);
+    // Nothing of the saved fillet is lost: with the kernel it is made again.
+    let again = crate::io::write_design_container(&reopened.doc).unwrap();
+    on_kernel(&kernel, || {
+        let mut s = Session::new(crate::io::read_design(&again).unwrap());
+        assert_eq!(last_error(&s), None);
+        assert!((volume(&mut s) - webbed(10., 15.)).abs() < 1e-6);
+    });
+}
+
+/// The kernel's reason, such as the least radius that fills the gap, reaches the user as it is.
+#[test]
+fn between_faces_apart_gives_the_kernels_own_refusal() {
+    let why = "a radius of 5.8 mm does not reach both walls: the smallest radius is above 5.833 mm";
+    let kernel = std::sync::Arc::new(WebKernel { refuses: Some(why), ..WebKernel::default() });
+    on_kernel(&kernel, || {
+        let mut s = two_bosses();
+        let before = s.doc.to_json();
+        let err = s.execute("solid.fillet", &json!({"between_faces":["F2:side","F3:side"],"radius":5.8})).unwrap_err().to_string();
+        assert!(err.contains(why), "{err}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(kernel.asked.lock().unwrap().len(), 1);
+    });
+}
+
+/// Shared edges and a straight chamfer stay solidcore's own, and what names no round at all is
+/// refused before a kernel is asked, whatever it is.
+#[test]
+fn between_faces_asks_the_kernel_only_for_a_round_across_a_gap() {
+    let kernel = std::sync::Arc::new(WebKernel::default());
+    on_kernel(&kernel, || {
+        let mut s = two_bosses();
+        let before = s.doc.to_json();
+        for (args, reason) in [
+            // The plate's opposite walls: parallel, and facing away from each other.
+            (json!({"between_faces":["F1:-x","F1:+x"],"radius":2}), "face away from each other"),
+            (json!({"between_faces":["F2:side","F2:side"],"radius":2}), "different faces"),
+            (json!({"between_faces":["F2:side","F3:side"],"radius":0}), "positive"),
+            (json!({"between_faces":["F2:side","F3:side"],"radius":-4}), "positive"),
+            (json!({"between_faces":["F2:side","F3:side"],"radius":"no_such_size"}), ""),
+            (json!({"between_faces":["F2:side","F3:side"],"radius":10,"near":[1,2]}), "near"),
+            (json!({"between_faces":["F2:side","F3:side"],"radius":10,"near":"front"}), "near"),
+            (json!({"between_faces":["F2:side","F3:side"],"radius":10,"near":{"point":[1,2,3]}}), "near"),
+            (json!({"between_faces":["F2:side","F3:side"],"radius":10,"type":"variable","radius2":12,"start":[0,-15,30]}), "constant radius"),
+            (json!({"between_faces":["F2:side","F3:side"],"radius":10,"type":"curvature"}), "constant radius"),
+            (json!({"between_faces":["F2:side","F3:side"],"radius":10,"fit":"reduce"}), "exact fit"),
+            (json!({"between_faces":["F1:+z","F1:-y"],"radius":2,"near":[0,-30,0]}), "near"),
+            (json!({"edges":[[0,-30,0]],"radius":2,"near":[0,-30,0]}), "between_faces"),
+        ] {
+            let err = s.execute("solid.fillet", &args).unwrap_err().to_string();
+            assert!(err.contains(reason), "{args}: {err}");
+            assert_eq!(s.doc.to_json(), before, "{args}");
+        }
+        run(&mut s, "solid.fillet", json!({"between_faces":["F1:+z","F1:-y"],"radius":2}));
+        run(&mut s, "solid.chamfer", json!({"edges":[[70,0,-10]],"distance":1}));
+        run(&mut s, "solid.fillet", json!({"between_faces":["F1:-z","F1:+x"],"radius":2}));
+        let FeatureKind::Fillet { style, .. } = &s.doc.features.last().unwrap().kind else { panic!() };
+        assert_eq!(*style, solidcraft_doc::FilletStyle::AcrossChamfer);
+        assert!(kernel.asked.lock().unwrap().is_empty(), "{:?}", kernel.asked);
+    });
+}
+
+/// Faces given by name pick no place, so the point near the round goes with the body they are on,
+/// wherever its component stands: as with picked faces, and as with the body named. Of two
+/// placements neither is taken for the other.
+#[test]
+fn between_faces_apart_reads_the_point_on_the_body_of_the_named_faces() {
+    let kernel = std::sync::Arc::new(WebKernel::default());
+    on_kernel(&kernel, || {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+        add_two_bosses(&mut s);
+        run(&mut s, "component.activate", json!({"component":"root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence":part["occurrence"],"translate":[0,100,0]}));
+        run(&mut s, "component.capture_position", json!({}));
+        let walls: Vec<String> =
+            solidcraft_doc::naming::face_names(s.model.state().body("Block").unwrap()).iter().filter(|n| n.ends_with(":side")).cloned().collect();
+        assert_eq!(walls.len(), 2, "{walls:?}");
+        let near = Vec3::new(20., -15., 15.);
+        for args in [
+            json!({"between_faces":walls}),
+            json!({"between_faces":walls,"body":"Block"}),
+            json!({"between_faces":[walls[0],[40,85,15]]}),
+            json!({"between_faces":[[0,85,15],[40,85,15]]}),
+        ] {
+            let mut p = args.clone();
+            p["radius"] = json!(10);
+            p["near"] = json!([20, 85, 15]);
+            run(&mut s, "solid.fillet", p);
+            assert_eq!(last_error(&s), None, "{args}");
+            assert_eq!(kernel.asked.lock().unwrap().last().unwrap().3, Some(near), "{args}");
+            let FeatureKind::Fillet { style, .. } = &s.doc.features.last().unwrap().kind else { panic!() };
+            assert_eq!(*style, solidcraft_doc::FilletStyle::AcrossGap { near: Some(solidcraft_doc::Position(near)) }, "{args}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        run(&mut s, "occurrence.copy", json!({"component":part["component"],"translate":[0,300,0]}));
+        let before = s.doc.to_json();
+        let named = json!({"between_faces":walls,"radius":10,"near":[20,85,15]});
+        let err = s.execute("solid.fillet", &named).unwrap_err().to_string();
+        assert!(err.contains("`body`"), "{err}");
+        assert_eq!(s.doc.to_json(), before);
+        // Without a point the placements are alike, and the body named says which one is meant.
+        let far = json!({"between_faces":walls,"radius":10,"near":[20,385,15],"body":"Block (Part:2)"});
+        for (args, near) in [(json!({"between_faces":walls,"radius":10}), None), (far, Some(near))] {
+            run(&mut s, "solid.fillet", args);
+            assert_eq!(kernel.asked.lock().unwrap().last().unwrap().3, near);
+            run(&mut s, "edit.undo", json!({}));
+        }
+        // In the component itself its active placement is the one.
+        let copy = s.doc.occurrences.iter().map(|o| o.id).find(|id| json!(id) != part["occurrence"]).unwrap();
+        for (occurrence, y) in [(part["occurrence"].clone(), 85), (json!(copy), 385)] {
+            run(&mut s, "component.activate", json!({"component":part["component"],"occurrence":occurrence}));
+            run(&mut s, "solid.fillet", json!({"between_faces":walls,"radius":10,"near":[20,y,15]}));
+            assert_eq!(kernel.asked.lock().unwrap().last().unwrap().3, Some(near), "{occurrence}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    });
+}
+
+/// Two walls that lean a little are not the two sides of a plate: whether a round fits is the
+/// kernel's to say, whichever wall is given first.
+#[test]
+fn between_faces_apart_leaves_walls_that_lean_to_the_kernel() {
+    let why = "no ball of 2 mm reaches both walls";
+    let kernel = std::sync::Arc::new(WebKernel { refuses: Some(why), ..WebKernel::default() });
+    on_kernel(&kernel, || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY"}));
+        // The wall at x = 40 leans by 0.002 over 20: a ten-thousandth of a radian.
+        run(&mut s, "sketch.line", json!({"points":[[0,0],[40,0],[40.002,20],[0,20],[0,0]],"infer":false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance":10,"body_name":"Block"}));
+        for faces in [json!([[0, 10, 5], [40.001, 10, 5]]), json!([[40.001, 10, 5], [0, 10, 5]])] {
+            let err = s.execute("solid.fillet", &json!({"between_faces":faces,"radius":2})).unwrap_err().to_string();
+            assert!(err.contains(why), "{faces}: {err}");
+        }
+        assert_eq!(kernel.asked.lock().unwrap().len(), 2);
+    });
+}
+
+/// A ring 20 high from radius 30 to 45, turned by `command` (a solid or a closed surface body),
+/// with a groove around it from z = 6 to z = 14: the groove's two walls share no edge.
+fn grooved_ring(command: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XZ"}));
+    run(&mut s, "sketch.line", json!({"points":[[30,0],[45,0],[45,-6],[36,-6],[36,-14],[45,-14],[45,-20],[30,-20],[30,0]],"infer":false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, command, json!({"axis":"y","body_name":"Block"}));
+    s
+}
+
+/// A surface body whose shells all close is no solid, though its edges all bound two faces: the
+/// command makes no round across a gap of it, and a saved one fails when its body became such a
+/// surface.
+#[test]
+fn between_faces_apart_needs_a_solid_not_a_closed_surface() {
+    let kernel = std::sync::Arc::new(WebKernel::default());
+    on_kernel(&kernel, || {
+        let walls = json!({"between_faces":[[42,0,6],[42,0,14]],"radius":10,"body":"Block"});
+        let mut sheet = grooved_ring("surface.revolve");
+        assert!(sheet.model.state().body("Block").is_some_and(|b| b.is_closed_sheet()));
+        let before = sheet.doc.to_json();
+        let err = sheet.execute("solid.fillet", &walls).unwrap_err().to_string();
+        assert!(err.contains("one solid"), "{err}");
+        assert_eq!(sheet.doc.to_json(), before);
+        assert!(kernel.asked.lock().unwrap().is_empty());
+
+        // Stitched it is a solid and takes the round; without the stitch the saved round fails.
+        let mut solid = grooved_ring("surface.revolve");
+        run(&mut solid, "surface.stitch", json!({"bodies":["Block"]}));
+        assert!(solid.model.state().body("Block").is_some_and(|b| !b.is_surface()));
+        let stitch = solid.doc.features.last().unwrap().id;
+        run(&mut solid, "solid.fillet", walls);
+        assert_eq!(last_error(&solid), None);
+        assert_eq!(kernel.asked.lock().unwrap().len(), 1);
+        run(&mut solid, "timeline.suppress", json!({"feature":stitch,"suppressed":true}));
+        assert!(solid.model.state().body("Block").is_some_and(|b| b.is_closed_sheet()));
+        let error = last_error(&solid).expect("the fillet fails");
+        assert!(error.contains("one solid"), "{error}");
+        assert_eq!(kernel.asked.lock().unwrap().len(), 1);
+        // Two faces of the closed surface that share an edge are rounded along it, as before.
+        run(&mut sheet, "solid.fillet", json!({"between_faces":[[42,0,14],[36,0,10]],"radius":1,"body":"Block"}));
+        assert_eq!(last_error(&sheet), None);
+    });
+}
+
+/// A saved fillet between faces that share no edge repeats nothing: a pattern of it is refused.
+#[test]
+fn between_faces_apart_is_not_patterned() {
+    let kernel = std::sync::Arc::new(WebKernel::default());
+    on_kernel(&kernel, || {
+        let mut s = two_bosses();
+        run(&mut s, "solid.fillet", json!({"between_faces":["F2:side","F3:side"],"radius":10,"name":"Round"}));
+        let before = s.doc.to_json();
+        let err =
+            s.execute("solid.pattern.rectangular", &json!({"features":["Round"],"count1":2,"spacing1":5,"dir1":[1,0,0]})).unwrap_err().to_string();
+        assert!(err.contains("between faces that share no edge"), "{err}");
+        assert_eq!(s.doc.to_json(), before);
+    });
+}
+
 /// #38226: a block cut by four slanted planes through one point, and two neighbouring edges rounded
 /// there. The two edges are pieces of one curve that bends at the point. Rounding put the end of a
 /// piece on one side of the bend or the other, by the size of the sketches the planes were cut

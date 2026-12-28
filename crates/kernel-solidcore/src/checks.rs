@@ -120,6 +120,30 @@ pub fn fillet_radii(edges: &[(Vec3, f64)]) -> Result<()> {
     Ok(())
 }
 
+/// A round of `radius` between the faces `side_a` and the faces `side_b` of a body of `count`
+/// faces that share no edge, near `near`: refused unless each side has a face, no face is on both
+/// or given twice, and the numbers are finite. Solidcore builds no such round, so a kernel that
+/// does is asked only with inputs that make sense.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn fillet_between_faces(count: usize, side_a: &[usize], side_b: &[usize], radius: f64, near: Option<Vec3>) -> Result<()> {
+    if !blend_size_ok(radius) {
+        return Err(blend_size_refusal(radius, "fillet size", "fillet size must be positive"));
+    }
+    if side_a.is_empty() || side_b.is_empty() {
+        return Err(KernelError::Invalid("pick a face on each side of the round".into()));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if side_a.iter().chain(side_b).any(|face| *face >= count || !seen.insert(*face)) {
+        return Err(KernelError::Invalid("the two sides of the round must be different faces of one body".into()));
+    }
+    if near.is_some_and(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid("the point near the round must be finite".into()));
+    }
+    Ok(())
+}
+
 /// A chamfer of the corners at `vertices`: refused unless its inputs are ones solidcore takes.
 ///
 /// # Errors

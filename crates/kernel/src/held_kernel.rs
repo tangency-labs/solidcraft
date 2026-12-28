@@ -191,6 +191,34 @@ pub(crate) fn ask<T>(
     asked(what, ask, true)
 }
 
+/// [`ask`] for an operation solidcore has no form of: nothing runs in the kernel's place, so its
+/// refusal is the answer, in its own words. `None` when no kernel is asked, or it does not take
+/// the operation (counted, not as a fallback: solidcore answers nothing).
+#[cfg(feature = "solidcore")]
+pub(crate) fn only<T>(
+    what: &str,
+    ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, solidcraft_kernel_api::BackendError>>,
+) -> Option<crate::Result<T>> {
+    use solidcraft_kernel_api::asked::{Outcome, counted, counted_with};
+    let kernel = solidcraft_kernel_api::asked::active_for(what)?;
+    let name = kernel.backend().0;
+    match crate::guard(what, || bypassed(|| ask(&*kernel)).transpose().map_err(crate::KernelError::from)) {
+        Ok(Some(made)) => {
+            counted(what, name, Outcome::Made);
+            Some(Ok(made))
+        }
+        Ok(None) => {
+            counted_with(what, name, Outcome::Declined, Some("does not take it"));
+            None
+        }
+        Err(e) => {
+            log::warn!("{what}: the kernel {name} failed ({e}); solidcore has no such operation");
+            counted_with(what, name, Outcome::Failed, Some(&format!("failed ({e})")));
+            Some(Err(e))
+        }
+    }
+}
+
 /// [`ask`] for an operation whose fallback is the designed path rather than a stand-in for the
 /// kernel's own work (a feature built from solidcore's form of the body, as the bodies assembled
 /// face by face are): a kernel that does not take it, fails or panics is counted and logged as
@@ -314,6 +342,28 @@ pub(crate) fn holds<'a>(body: &'a crate::Body, what: &str) -> Option<crate::Resu
     }
 }
 
+/// [`holds`] for an operation solidcore has no form of ([`only`]): nothing runs in the kernel's
+/// place, so a body it does not hold is counted as that and never as a fallback, and why an import
+/// failed is the answer. `None` when no kernel is asked, or it imports nothing.
+#[cfg(feature = "solidcore")]
+pub(crate) fn holds_only<'a>(body: &'a crate::Body, what: &str) -> Option<crate::Result<Operand<'a>>> {
+    use solidcraft_kernel_api::asked::{Outcome, counted_with};
+    let kernel = solidcraft_kernel_api::asked::active_for(what)?;
+    let name = kernel.backend().0;
+    let not_held = |why: &str| counted_with(what, name, Outcome::NotHeld, Some(&format!("does not hold its operand (it is {why})")));
+    match operand(body, &*kernel, what) {
+        Ok(Some(operand)) => Some(Ok(operand)),
+        Ok(None) => {
+            not_held(&whose(body));
+            None
+        }
+        Err(e) => {
+            not_held(&format!("{}, and importing it failed: {e}", whose(body)));
+            Some(Err(crate::KernelError::Failed(format!("the kernel {name} could not import the body: {e}"))))
+        }
+    }
+}
+
 /// `body` as `kernel` holds it for operation `what`: its own body, or imported from its record
 /// (`adopt::import`) the first time an operation sends it there, counted
 /// ([`solidcraft_kernel_api::asked::Outcome::Imported`]) and timed. `Ok(None)` when it is not its
@@ -332,7 +382,7 @@ pub(crate) fn operand<'a>(body: &'a crate::Body, kernel: &dyn HeldKernel, what: 
             counted(what, name, Outcome::Imported);
             import_took(what, name, started.elapsed());
         }
-        Err(e) if fresh => log::warn!("{what}: the kernel {name} did not import {} body ({e}); solidcore runs it", whose(body)),
+        Err(e) if fresh => log::warn!("{what}: the kernel {name} did not import {} body ({e})", whose(body)),
         _ => {}
     }
     Ok(made?.map(Operand::Imported))
