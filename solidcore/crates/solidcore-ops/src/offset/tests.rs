@@ -27297,7 +27297,8 @@ fn a_flat_moved_out_past_a_hole_all_but_along_a_pocket_s_wall_comes_to_an_end() 
 /// where its end wall is seen over the hole alone or its floor is drilled in two: those moves are
 /// refused, or right. So are those of a pocket's wall that ends at the floor of a closed groove
 /// under the hole, also of one with a step in it, or with a slot beside its roof or a roof over a
-/// part of it only: over the groove it goes on.
+/// part of it only: over the groove it goes on. A roof further along the hole says nothing of a
+/// step's floor, nor a bridge over a groove of the plate's sides at the groove's ends.
 ///
 /// The expected volume is that of the same plate drawn at the new height.
 #[test]
@@ -27446,17 +27447,21 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
     };
     let undercut_groove = |plate: Body| undercut(plate, 1.7);
     let undercut_step = |plate: Body| undercut(plate, 60.0);
+    // what an outline of points (x, z) sweeps from y `far` back over `long`
+    let prism = |outline: &[[f64; 2]], far: f64, long: f64| {
+        let at = |&[x, z]: &[f64; 2]| [x, far, z];
+        let ends = outline.iter().zip(outline.iter().cycle().skip(1));
+        let line = |(p, q)| crate::sweep::Curve::Line {
+            start: at(p),
+            end: at(q),
+        };
+        let lines: Vec<_> = ends.map(line).collect();
+        let corner = crate::sweep::DraftCorner::default();
+        crate::sweep::extrude(&lines, [0.0, -1.0, 0.0], long, 0.0, corner, true).unwrap()
+    };
     // the same wall, and a groove through the plate whose roof comes down to its floor
     let wedge_groove = |plate: Body| {
-        let corners = [[9.4, 21.0, 8.0], [13.0, 21.0, 8.0], [9.4, 21.0, 9.7]];
-        let line = |i: usize, j: usize| crate::sweep::Curve::Line {
-            start: corners[i],
-            end: corners[j],
-        };
-        let outline = [line(0, 1), line(1, 2), line(2, 0)];
-        let corner = crate::sweep::DraftCorner::default();
-        let way = [0.0, -1.0, 0.0];
-        let wedge = crate::sweep::extrude(&outline, way, 22.0, 0.0, corner, true).unwrap();
+        let wedge = prism(&[[9.4, 8.0], [13.0, 8.0], [9.4, 9.7]], 21.0, 22.0);
         cut(drilled_pocket(plate), wedge)
     };
     // the same wall, and a groove that comes up beside its roof, or on both sides of it
@@ -27465,13 +27470,39 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
         let b = cut(b, make_box([9.4, 3.0, 8.0], [3.6, 14.0, 1.7]).unwrap());
         cut(b, make_box([12.5, 3.0, 8.0], [0.5, 14.0, 60.0]).unwrap())
     };
-    let bridged_groove = |plate: Body| {
-        let b = drilled_pocket(plate);
+    let bridge = |b: Body| {
         let b = cut(b, make_box([8.0, -1.0, 8.0], [5.0, 22.0, 1.7]).unwrap());
         let b = cut(b, make_box([8.0, -1.0, 8.0], [5.0, 9.0, 60.0]).unwrap());
         cut(b, make_box([8.0, 12.0, 8.0], [5.0, 9.0, 60.0]).unwrap())
     };
-    let cases: [(&str, Cuts<'_>, f64, f64); 18] = [
+    let bridged_groove = |plate: Body| bridge(drilled_pocket(plate));
+    // the same, where a groove's leaning sides come up behind upright ones beside the bridge
+    let bridged_valley = |plate: Body| {
+        let (low, wide) = ([[9.0, 8.0], [12.0, 8.0]], [[17.0, 13.0], [4.0, 13.0]]);
+        let under = [[13.0, 9.0], [13.0, 9.7], [8.0, 9.7], [8.0, 9.0]];
+        let b = cut(
+            drilled_pocket(plate),
+            prism(&[&low[..], &under[..]].concat(), 21.0, 22.0),
+        );
+        let open = [low, wide].concat();
+        let b = cut(cut(b, prism(&open, 6.0, 7.0)), prism(&open, 21.0, 7.0));
+        let b = cut(b, make_box([8.0, 6.0, 9.0], [5.0, 2.0, 60.0]).unwrap());
+        cut(b, make_box([8.0, 12.0, 9.0], [5.0, 2.0, 60.0]).unwrap())
+    };
+    // no pocket, and the groove under a bridge goes through the plate's sides
+    let bridge_alone = |plate: Body| {
+        let b = cut(plate, y_cylinder(9.5, 9.8, 1.0));
+        bridge(cut(b, x_cylinder(-5.0, 4.2, 9.64, 0.8, 9.0)))
+    };
+    // the same wall ends at a step's floor, and further along the hole is a closed groove
+    let step_before_groove = |plate: Body| {
+        let pocket = make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap();
+        let b = cut(cut(plate, pocket), y_cylinder(9.5, 9.8, 1.0));
+        let b = cut(b, x_cylinder(-5.0, 4.2, 9.64, 0.8, 9.0));
+        let b = cut(b, make_box([9.4, 4.8, 8.0], [1.2, 10.4, 60.0]).unwrap());
+        cut(b, make_box([9.4, 16.0, 8.0], [3.6, 3.0, 1.7]).unwrap())
+    };
+    let cases: [(&str, Cuts<'_>, f64, f64); 21] = [
         ("a step", &step, 30.0, 2.3646),
         ("a keyed groove", &groove, 30.0, 1.1885),
         ("a pocket", &pocket, 30.0, 0.9502),
@@ -27529,7 +27560,15 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
             30.0,
             0.75,
         ),
+        (
+            "a wall that a groove with leaning sides under a bridge ends",
+            &bridged_valley,
+            30.0,
+            0.75,
+        ),
         ("a step with an undercut", &undercut_step, 30.0, 0.75),
+        ("a bridge over a groove", &bridge_alone, 30.0, 0.5),
+        ("a step before a groove", &step_before_groove, 30.0, 0.75),
     ];
     let mut wrong = Vec::new();
     for (name, cuts, length, d) in cases {

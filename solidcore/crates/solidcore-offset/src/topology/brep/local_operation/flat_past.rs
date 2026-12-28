@@ -2008,49 +2008,66 @@ fn ends_at(b: &Brep, wall: FaceId, e: EdgeId, deck: &Deck) -> Result<bool> {
     Ok(false)
 }
 
-/// Whether a roof may close over the `floor`: whether the `deck` ends, higher up, at a face that
-/// looks down. How that face and the floor hang together is not asked: a slot beside the roof, or a
-/// hole through the floor, parts them, and the void over the floor is the same one.
-fn is_closed_over(
-    k: &Kernel,
-    b: &mut Brep,
-    m: &Moved<'_>,
-    deck: &Deck,
-    floor: FaceId,
-) -> Result<bool> {
-    let Some((on_floor, _)) = outward(k, b, floor)? else {
-        return Ok(false);
-    };
-    for &g in &deck.faces {
-        for e in face4::edges(b, g, None, false, None)? {
-            for f in edge::faces(b, e, None)? {
-                if !deck.faces.contains(&f) && roofs(k, b, m, e, f, on_floor)? {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    Ok(false)
+/// A face that looks down and that a deck ends at: the roof of a groove under a hole.
+struct Roof {
+    /// The middle of the edge between the two.
+    at: Point3,
+    /// The way from one end of that edge to the other, with no rise, and how far it goes to both
+    /// sides of `at`; `None` for an edge that has no such way.
+    along: Option<(Vec3, [f64; 2])>,
 }
 
-/// Whether the face `f` looks down at the middle of its edge `e`, over the height of `floor`. A
-/// round hole is no roof: it comes down to the lowest line of its cylinder.
-fn roofs(
-    k: &Kernel,
-    b: &mut Brep,
-    m: &Moved<'_>,
-    e: EdgeId,
-    f: FaceId,
-    floor: Point3,
-) -> Result<bool> {
-    let Some(curve) = edge::curve(b, e)? else {
-        return Ok(false);
-    };
-    let along = edge::interval(b, e)?;
-    let at = curve.evaluate_point(k, 0.5 * along.min() + 0.5 * along.max())?;
-    let looks_down =
-        pull_side::normal_at(k, b, f, at)?.is_some_and(|normal| normal.dot(m.n) < -1e-9);
-    if !looks_down || (at - floor).dot(m.n) <= m.tol {
+impl Roof {
+    /// The roofs that the `deck` ends at. A round hole is none: it comes down to the lowest line of
+    /// its cylinder.
+    fn of(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec<Self>> {
+        let mut roofs = Vec::new();
+        for &g in &deck.faces {
+            for e in face4::edges(b, g, None, false, None)? {
+                let Some(curve) = edge::curve(b, e)? else {
+                    continue;
+                };
+                let on = edge::interval(b, e)?;
+                let [at, start, end] = [0.5 * on.min() + 0.5 * on.max(), on.min(), on.max()]
+                    .map(|t| curve.evaluate_point(k, t));
+                let (at, way) = (at?, end? - start?);
+                let mut closes = false;
+                for f in edge::faces(b, e, None)? {
+                    closes = closes || !deck.faces.contains(&f) && looks_down(k, b, m, at, f)?;
+                }
+                if !closes {
+                    continue;
+                }
+                let along = match (way - m.n * way.dot(m.n)).unitize() {
+                    Ok(along) if way.length() > m.tol => {
+                        heights(k, b, e, at, along)?.map(|[from, to, ..]| (along, [from, to]))
+                    }
+                    _ => None,
+                };
+                roofs.push(Self { at, along });
+            }
+        }
+        Ok(roofs)
+    }
+
+    /// Whether the edge `e`, at which a wall ends on its way up, is lower than this roof and beside
+    /// it, or next to it along the hole (the hole has taken all of the roof over `e` itself): there
+    /// the wall goes on over the roof. A roof further along the hole says nothing of it.
+    fn is_over(&self, k: &Kernel, b: &Brep, m: &Moved<'_>, e: EdgeId) -> Result<bool> {
+        if heights(k, b, e, self.at, m.n)?.is_none_or(|[low, ..]| low >= -m.tol) {
+            return Ok(false);
+        }
+        let Some((way, [from, to])) = self.along else {
+            return Ok(true);
+        };
+        Ok(heights(k, b, e, self.at, way)?
+            .is_none_or(|[low, high, ..]| high.min(to) - low.max(from) >= -m.tol))
+    }
+}
+
+/// Whether the face `f` looks down at the point `at` of it, and is no round hole.
+fn looks_down(k: &Kernel, b: &mut Brep, m: &Moved<'_>, at: Point3, f: FaceId) -> Result<bool> {
+    if pull_side::normal_at(k, b, f, at)?.is_none_or(|normal| normal.dot(m.n) >= -1e-9) {
         return Ok(false);
     }
     if let Some((Bound::Round { at, radius, .. }, false)) = filled(k, b, f)? {
@@ -2066,23 +2083,46 @@ fn roofs(
 
 /// The walls that end at the `deck` on the way up, or at a face that leans over them on the way
 /// there. At a floor beside the deck a wall has ended in the open, and so has one round the corner
-/// from a side that leans back.
-///
-/// From face to face, and past one beside the moved faces, which the cells know, only to what lies
-/// next behind it: the floor of a groove that is open above on both sides of a bridge.
+/// from a side that leans back; but not under a [`Roof`] that the deck ends at. That one tells of
+/// the walls below it wherever they end, for the way to them may lead past the moved faces: along a
+/// groove that is open above on both sides of a bridge.
 fn hidden_by(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec<Hidden>> {
     let mut hidden: Vec<Hidden> = Vec::new();
+    let roofs = Roof::of(k, b, m, deck)?;
     let (mut seen, mut next) = (deck.faces.clone(), deck.faces.clone());
     while let Some(g) = next.pop() {
+        for e in face4::edges(b, g, None, false, None)? {
+            for h in edge::faces(b, e, None)? {
+                let other = !seen.contains(&h) && !m.picked.contains(&h) && !m.beside.contains(&h);
+                if other && outward(k, b, h)?.is_some() {
+                    seen.push(h);
+                    next.push(h);
+                }
+            }
+        }
+    }
+    let near = seen.len();
+    if !roofs.is_empty() {
+        let all = bp1::faces(b, None)?.into_iter();
+        let far: Vec<FaceId> = all
+            .filter(|g| !seen.contains(g) && !m.picked.contains(g))
+            .collect();
+        seen.extend(far);
+    }
+    for (at, &g) in seen.iter().enumerate() {
         let up = outward(k, b, g)?.map(|(_, n)| n.dot(m.n));
         let between = !deck.faces.contains(&g);
         let roof = between && up.is_some_and(|up| up < -1e-9);
-        // (at a floor a wall below it has ended, and there is the void over it, but not at the floor
-        // of a groove: over that one the wall goes on)
-        let floor =
-            between && up.is_some_and(|up| up >= 1.0 - 1e-9) && !is_closed_over(k, b, m, deck, g)?;
+        let floor = between && up.is_some_and(|up| up >= 1.0 - 1e-9);
         let leans_back = between && up.is_some_and(|up| up > 1e-9);
         for e in face4::edges(b, g, None, false, None)? {
+            let mut goes_on = false;
+            for over in &roofs {
+                goes_on = goes_on || leans_back && over.is_over(k, b, m, e)?;
+            }
+            if at >= near && !goes_on {
+                continue;
+            }
             for h in edge::faces(b, e, None)? {
                 if h == g || m.picked.contains(&h) {
                     continue;
@@ -2091,10 +2131,6 @@ fn hidden_by(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec
                     continue;
                 };
                 let beside = m.beside.contains(&h);
-                if !seen.contains(&h) && (!beside || between && !m.beside.contains(&g)) {
-                    seen.push(h);
-                    next.push(h);
-                }
                 let on = face_ops::surface(b, h)?.and_then(AnalyticSupport::of);
                 let flat = matches!(on, Some(AnalyticSupport::Plane { .. }))
                     && n.dot(m.n).abs() >= 1.0 - 1e-9;
@@ -2108,7 +2144,8 @@ fn hidden_by(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec
                 };
                 // (at a side that leans back only a wall round the corner has: a chamfer along the
                 // deck is cut off the edge of the wall that goes on behind the deck)
-                let ended = floor || leans_back && convex(k, b, e)? && ends_at(b, h, e, deck)?;
+                let ended = !goes_on
+                    && (floor || leans_back && convex(k, b, e)? && ends_at(b, h, e, deck)?);
                 if flat || own || ended || edge_inward(k, b, e, h)?.dot(m.n) >= -1e-9 {
                     continue;
                 }
