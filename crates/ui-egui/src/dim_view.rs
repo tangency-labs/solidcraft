@@ -536,16 +536,126 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         AXIS.with(|axis| *axis.borrow_mut() = None);
         PICKED_AT.with(|picked| picked.borrow_mut().clear());
         let on_text = draft.entities.iter().any(|entity| is_text_entity(app, draft.sketch, entity));
-        app.run("sketch.dimension", params)?;
+        let added = app.run("sketch.dimension", params)?;
         if on_text {
             app.set_status(tr!("sketch.dimension_added_driven_text"), false);
         } else {
             app.set_status(tr!("sketch.dimension_added_driven"), false);
+            if let Some(id) = added["created"]["dimensions"].get(0).and_then(|id| id.as_str()) {
+                app.notice_frame.driving = DrivingOffer::for_placement(app, id.to_owned());
+            }
         }
         return Ok(());
     }
     open_draft(param, expr, draft);
     Ok(())
+}
+
+/// The new reference can take over from one dimension, while this placement notice
+/// and the sketch that produced it are still current.
+pub(crate) struct DrivingOffer {
+    status: u64,
+    session: u64,
+    revision: u64,
+    sketch: u64,
+    new: String,
+    old: String,
+    pub(crate) name: String,
+}
+
+impl DrivingOffer {
+    fn for_placement(app: &SolveApp, new: String) -> Option<Self> {
+        use solidcraft_engine::{
+            doc::{ParamUser, expr},
+            sketch::{CONSISTENT, determined_by},
+        };
+
+        let session = &app.session;
+        let sketch = crate::sketch_view::active_sketch(app)?;
+        let state = crate::open_meshing::session_world(session);
+        let mut sk = state.sketch(sketch)?.sketch.clone();
+        // The solver omits reference dimensions. Include just this one to ask which
+        // equations already hold it, without changing the design.
+        let index = sk.constraints.iter().position(|c| c.id == new && c.driven)?;
+        let placed = sk.constraints.get_mut(index)?;
+        placed.driven = false;
+        let measure = placed.kind.name();
+        let value = placed.kind.value()?;
+        let mut drivers = determined_by(&sk, index).into_iter().filter_map(|i| sk.constraints.get(i)).filter(|c| !c.driven && c.kind.is_dimension());
+        let old = drivers.next()?;
+        let difference = (old.kind.value()? - value).abs();
+        if drivers.next().is_some() || old.kind.name() != measure || !difference.is_finite() || difference > CONSISTENT {
+            return None;
+        }
+        // Turning a value into a measurement must not discard a formula or break
+        // another use of its parameter, including a configuration that sets it.
+        let name = old.param.as_ref()?;
+        let param = session.doc.param(name)?;
+        if !param.model
+            || !param.comment.is_empty()
+            || !expr::is_literal(&param.expr)
+            || session
+                .doc
+                .param_users(name)
+                .iter()
+                .any(|user| !matches!(user, ParamUser::Dimension { feature, constraint, .. } if *feature == sketch && constraint == &old.id))
+        {
+            return None;
+        }
+        let offer = Self {
+            status: app.notice_frame.status_revision,
+            session: session.uid,
+            revision: session.revision,
+            sketch,
+            new,
+            old: old.id.clone(),
+            name: name.clone(),
+        };
+        // Another constraint or a closed group may still hold the dimension.
+        let mut scratch = session.scratch();
+        for params in offer.toggles() {
+            scratch.execute("sketch.toggle_driven", &params).ok()?;
+        }
+        Some(offer)
+    }
+
+    fn toggles(&self) -> [serde_json::Value; 2] {
+        [json!({"constraint": self.old, "driven": true, "name": self.name}), json!({"constraint": self.new, "driven": false})]
+    }
+
+    pub(crate) fn current(app: &SolveApp) -> Option<&Self> {
+        app.notice_frame.driving.as_ref().filter(|o| {
+            app.status.is_some()
+                && app.notice_frame.status_revision == o.status
+                && app.session.uid == o.session
+                && app.session.revision == o.revision
+                && crate::sketch_view::active_sketch(app) == Some(o.sketch)
+                && app.session.history_part().is_none()
+                && app.tool.as_ref().map_or_else(|| !editing(), |tool| tool_reaches_existing(app, tool))
+        })
+    }
+
+    pub(crate) fn accept(app: &mut SolveApp) -> Result<(), String> {
+        let Some(offer) = Self::current(app) else { return Ok(()) };
+        let toggles = offer.toggles();
+        let new = offer.new.clone();
+        let sketch = offer.sketch;
+        app.status = None;
+        let start = crate::undo_merge::GestureStart::of(&app.session.undo);
+        let checkpoint = app.run("edit.checkpoint", json!({"internal":true}))?["checkpoint"].clone();
+        for params in toggles {
+            if let Err(error) = app.run("sketch.toggle_driven", params) {
+                app.run("edit.restore_checkpoint", json!({"checkpoint":checkpoint}))?;
+                return Err(error);
+            }
+        }
+        app.run("edit.restore_checkpoint", json!({"checkpoint":checkpoint, "forget":true}))?;
+        start.fold(&mut app.session.undo);
+        if let Some(param) = app.session.doc.sketch(sketch).ok().and_then(|sk| sk.constraints.iter().find(|c| c.id == new)?.param.as_deref()) {
+            edit_param(app, param);
+        }
+        Ok(())
+    }
 }
 
 fn open_draft(param: String, expr: String, draft: DimensionDraft) {

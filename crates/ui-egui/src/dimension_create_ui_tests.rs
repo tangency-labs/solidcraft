@@ -2381,6 +2381,86 @@ fn an_over_constraining_dimension_is_placed_as_a_driven_one() {
     assert_eq!(h.app.session.doc.to_json(), original);
 }
 
+/// The parallel relation carries the angle across to the second line. The distance
+/// between the lines is a separate dimension and must keep driving.
+#[test]
+fn a_new_angle_can_drive_both_parallel_lines() {
+    let mut h = line([20., 20.]);
+    h.app.preferences.dimension_input = crate::prefs::DimensionInput::Window;
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"type":"angle","value":"45 deg","text_at":[14,4]})).unwrap();
+    // A horizontal shift of 3√2 gives the 45° lines a perpendicular gap of 3 mm.
+    let dx = 3. * std::f64::consts::SQRT_2;
+    h.app.run("sketch.line", json!({"points":[[5. + dx,5],[20. + dx,20]],"infer":false})).unwrap();
+    h.app.run("sketch.constraint.parallel", json!({"a":"l1","b":"l2"})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l1","l2"],"type":"distance","value":"3 mm","text_at":[15,23]})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    for p in [[9. + dx, 9., 0.], [3., 0., 0.], [25., 6., 0.]] {
+        h.step(&json!({"move":{"world":p}})).unwrap();
+        h.step(&json!({"click":{"world":p}})).unwrap();
+    }
+    let placed = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    let modules = h.call("ui.describe", json!({}))["result"]["modules"].as_array().unwrap().clone();
+    let module = modules.iter().find(|m| m["role"] == "notices").unwrap();
+    let switch = module["root"]["kind"]["feed"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|n| n["kind"]["notice"]["actions"].as_array().unwrap())
+        .find(|a| a["id"].as_str().unwrap().ends_with("/make_driving"))
+        .expect("offer to switch from d1");
+    let activate = |h: &mut Harness| {
+        h.call_queued("ui.intent", json!({"node":switch["id"],"instance":module["instance"],"act":"activate","phase":"commit"}))
+            .0["result"]["results"][0]["outcome"].clone()
+    };
+    assert_eq!(activate(&mut h), "handled");
+    assert!(crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    type_value(&mut h, "30 deg");
+    h.step(&json!({"key":"Enter"})).unwrap();
+
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let solved = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert!(solved.report.ok());
+    let dims: Vec<_> = solved.sketch.constraints.iter().filter(|c| c.kind.is_dimension()).collect();
+    let [old, gap, new] = dims.as_slice() else { panic!("{dims:?}") };
+    assert!(old.driven && old.driven_param.as_deref() == Some("d1"));
+    assert!(!gap.driven && (gap.kind.value().unwrap() - 3.).abs() < 1e-6);
+    assert!(!new.driven && new.param.is_some());
+    for angle in [old, new] {
+        assert!((angle.kind.value().unwrap().to_degrees() - 30.).abs() < 1e-6, "{angle:?}");
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), placed);
+    // The same notice cannot act again, even after undo restores the sketch.
+    assert_eq!(activate(&mut h), "unroutable");
+    assert_eq!(h.app.session.doc.to_json(), placed);
+}
+
+#[test]
+fn a_duplicate_dimension_cannot_replace_a_formula_or_a_shared_parameter() {
+    for shared in [false, true] {
+        let mut h = line([20., 0.]);
+        let value = if shared { "20 mm" } else { "2 * 10 mm" };
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":value})).unwrap();
+        if shared {
+            h.app.run("sketch.line", json!({"points":[[0,-10],[20,-10]],"infer":false})).unwrap();
+            h.app.run("sketch.dimension", json!({"entities":["l2"],"value":"d1"})).unwrap();
+        }
+        h.settle();
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        h.step(&json!({"click":{"world":[10,0,0]}})).unwrap();
+        h.step(&json!({"move":{"world":[10,6,0]}})).unwrap();
+        h.settle();
+        h.step(&json!({"click":{"world":[10,6,0]}})).unwrap();
+        assert!(h.app.status.as_ref().unwrap().0.contains("driven"));
+        assert!(crate::dim_view::DrivingOffer::current(&h.app).is_none());
+    }
+}
+
 /// A dimension placed while a constraint fixed what it measures is driven; once that constraint
 /// is deleted, a double-click opens its value, and the value makes it driving, in one undo step
 /// (#10018). While the constraint holds it stays read-only, and a value refused leaves it driven.
