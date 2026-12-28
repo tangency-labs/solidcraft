@@ -1686,6 +1686,8 @@ struct SourceProperties {
     folder: Vec<String>,
     /// The design leaves this body out of the mass (`body.mass`), so the link does too (#37781).
     massless: bool,
+    /// The mass the design gives this body with `body.mass` (kg).
+    mass: Option<f64>,
 }
 
 struct LruNode<K, V> {
@@ -3812,7 +3814,8 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             };
             let folder = part.doc.model_body_group_path(source);
             let massless = !part.doc.adds_mass(key);
-            SourceProperties { material, definition, contact, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, massless }
+            let mass = part.doc.body_mass(key);
+            SourceProperties { material, definition, contact, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, massless, mass }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -4343,6 +4346,23 @@ pub(super) fn keep_mass_set_here(s: &mut Session, bodies: &[String]) {
     }
 }
 
+/// Gives the linked body `name` what its source body says of its mass (left out, or a given mass),
+/// unless `body.mass` set it in this design, and records in `next` what the source says. Whether the
+/// body changed.
+fn inherit_mass(s: &mut Session, name: &str, source: &SourceProperties, next: &mut LinkedBodyProperties) -> bool {
+    let solidcraft_doc::MassChoice { left_out: left_out_here, given: given_here } = s.doc.mass_choice(name);
+    // An earlier version kept no record of a choice made here: a body that differs from what the
+    // link last took was set by hand, whatever the source says now.
+    next.mass_set_here |= left_out_here != next.massless.unwrap_or(false) || given_here != next.given_mass.and_then(|mass| mass.kg);
+    next.massless = Some(source.massless);
+    next.given_mass = Some(solidcraft_doc::LinkedMass { kg: source.mass });
+    if next.mass_set_here || (left_out_here == source.massless && given_here == source.mass) {
+        return false;
+    }
+    s.doc_mut().set_mass_choice(name, solidcraft_doc::MassChoice { left_out: source.massless, given: source.mass });
+    true
+}
+
 /// Every body the link feature `feature` made, a later feature's removals included, each with the
 /// slot of the linked body it came from. (Those still in the model when the feature has no result.)
 fn made_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
@@ -4554,9 +4574,9 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
 /// to merge, and prunes only the copies the links hold, which are referenced by being held).
 /// It is set once this link has ended the same way.
 ///
-/// Without `take_mass` the bodies left out of the mass stay as they are, and a link without a record
-/// of them stays so, for Update Links to read: opening a design ([`settle_old_links`]) has no undo
-/// step, so it must not change what the design weighs.
+/// Without `take_mass` the bodies keep the mass they have, and a link with no record of it stays
+/// so, for Update Links to read: opening a design ([`settle_old_links`]) has no undo step, so it
+/// must not change what the design weighs.
 fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourceProperties], take_mass: bool, settled: &mut bool) -> Result<bool> {
     if !s.doc.links.contains_key(&component) {
         return Ok(false);
@@ -4591,6 +4611,7 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         changed = true;
     }
     let mut appearance_changes: Vec<(String, Option<solidcraft_doc::appearance::Look>)> = Vec::new();
+    let mut mass_changes: Vec<(&str, solidcraft_doc::MassChoice)> = Vec::new();
     for (name, slot) in &body_slots {
         let slot = *slot;
         let Some(source) = sources.get(slot) else { continue };
@@ -4644,23 +4665,11 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         let (faces, face_changed) = inherit_faces(s, name, source, old);
         next.faces = Some(faces);
         changed |= face_changed;
-        // Left out of the mass as the source body is, unless `body.mass` set it here. An earlier
-        // version kept no record of that: a body it left out was left out by hand, whatever the
-        // source says now.
         if take_mass {
-            let left_out_here = !s.doc.adds_mass(name);
-            let took = old.and_then(|old| old.massless).unwrap_or(false);
-            next.mass_set_here |= left_out_here != took;
-            if !next.mass_set_here && left_out_here != source.massless {
-                changed = true;
-                let doc = s.doc_mut();
-                if source.massless {
-                    doc.massless_bodies.insert(name.clone());
-                } else {
-                    doc.massless_bodies.remove(name);
-                }
+            let previous = s.doc.mass_choice(name);
+            if inherit_mass(s, name, source, &mut next) {
+                mass_changes.push((name.as_str(), previous));
             }
-            next.massless = Some(source.massless);
         }
         if let Some(snapshot) = inherited.get_mut(slot) {
             *snapshot = next;
@@ -4669,12 +4678,17 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
     // A body a later feature removed is not visited above: without this record, a link of an
     // earlier version would have its design evaluated at every update.
     for left in inherited.iter_mut().filter(|p| take_mass && p.faces.is_some()) {
-        left.massless = left.massless.or(Some(false));
+        left.massless.get_or_insert(false);
+        left.given_mass.get_or_insert_default();
     }
     if !appearance_changes.is_empty() {
         let refs: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
             appearance_changes.iter().map(|(n, old)| (n.as_str(), old.clone())).collect();
         s.doc_mut().propagate_copy_appearances(&refs);
+    }
+    if !mass_changes.is_empty() {
+        changed = true;
+        s.doc_mut().propagate_copy_masses(&mass_changes);
     }
     changed |= inherit_body_groups(s, component, &body_slots, sources, &link.inherited, &mut inherited)?;
     if s.doc.links.get(&component).is_some_and(|l| l.inherited != inherited)
@@ -8049,6 +8063,7 @@ fn remove_stale_body_properties(doc: &mut Document, feature: u64, removed: &[Str
     doc.appearances.faces.retain(|face| !stale.contains(face.body.as_str()));
     doc.collision_shapes.retain(|name, _| !stale.contains(name.as_str()));
     doc.massless_bodies.retain(|name| !stale.contains(name.as_str()));
+    doc.body_masses.retain(|name, _| !stale.contains(name.as_str()));
     doc.print_faces.retain(|name, _| !stale.contains(name.as_str()));
     doc.plastic.assigned.retain(|name, _| !stale.contains(name.as_str()));
     for g in doc.browser_groups.iter_mut().filter(|g| g.folder == "bodies") {
@@ -8451,10 +8466,10 @@ fn linked_body_entries(s: &Session, feature_id: u64) -> Vec<(String, String)> {
         }
     };
     let source_names: Vec<String> = match &f.kind {
-        FeatureKind::Import { step, records, .. } => {
+        FeatureKind::Import { step, records, components, .. } => {
             let imp = match records {
                 Some(r) => solidcraft_kernel::records_import_shared(r).ok(),
-                None if !step.is_empty() => solidcraft_kernel::step_import_selection_shared_mode(step, None, f.closed_surface_models).ok(),
+                None if !step.is_empty() => solidcraft_kernel::step_import_of_design(step, None, None, f.closed_surface_models, components).ok(),
                 None => None,
             };
             imp.map(|imp| imp.bodies.iter().map(|b| b.name.clone()).collect()).unwrap_or_default()
@@ -13837,6 +13852,8 @@ mod tests {
 
     #[test]
     fn unchanged_read_separates_step_naming_policies_and_flat_modes() {
+        // The reads below rest on this test's READS cache entries, which other tests clear (#37675).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-link-read-policy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -14582,6 +14599,7 @@ mod tests {
                     method: Default::default(),
                     repair: false,
                     keep_mesh: false,
+                    named_by_inputs: false,
                     parts_apart: false,
                 },
                 None,

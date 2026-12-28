@@ -49,6 +49,7 @@ use solidcore::primitive::primitive_creation::SweepOptions;
 use solidcore::prism::profile as kp;
 use solidcore::surface::surface::p4::NoObject;
 use solidcore::surface::surface::Surface;
+pub use solidcore::sweep::api_brep::EdgeMatching;
 use solidcore::sweep::api_brep::{
     create_curve_sweep_with_placements, create_rotational_sweep, CheckedLinearSweepProfile,
     CornerRefusal as KRefusal, OffsetCornerType, TaperExtrude,
@@ -68,6 +69,7 @@ use solidcore::sweep::segments::{
     sweep_round_closed_segments, turn_placements,
 };
 use solidcore::sweep::skin_ends::{SkinEnd, SkinStarts};
+use solidcore::sweep::skin_flat_walls::refuse_crossed_sections;
 use solidcore::sweep::skin_round_walls::{arc_round_wall, walls_as_cylinders, RoundWall};
 /// What becomes of a loft whose wall runs through itself, and the words such a loft is refused
 /// with.
@@ -1077,6 +1079,35 @@ pub fn extrude(
     {
         return Err(Error::Argument);
     }
+    let build =
+        |matching| extrude_matching(profile, direction, distance, draft, corner, cap, matching);
+    if draft == 0.0 || !cap || corner == DraftCorner::Round {
+        return build(EdgeMatching::Wide);
+    }
+    narrowest_cap_kept(build, |made| match made {
+        Ok(body) => body
+            .check(crate::CheckLevel::All)
+            .is_ok_and(|c| c.is_valid()),
+        Err(e) => matches!(
+            e,
+            Error::Argument
+                | Error::DraftCornerRefused { .. }
+                | Error::Cancelled
+                | Error::Unported(_)
+        ),
+    })
+}
+
+/// [`extrude`] with a draft's walls matched one way ([`EdgeMatching`]).
+fn extrude_matching(
+    profile: &[Curve],
+    direction: [f64; 3],
+    distance: f64,
+    draft: f64,
+    corner: DraftCorner,
+    cap: bool,
+    matching: EdgeMatching,
+) -> Result<Body> {
     making("extrude", |k| {
         let made = parsed!(parse(k, profile));
         let drafted = (draft != 0.0).then(|| Draft {
@@ -1088,7 +1119,7 @@ pub fn extrude(
             },
         });
         let expect = if cap { Expect::SOLID } else { Expect::FACES };
-        match kextrude::extrude(
+        match kextrude::extrude_matching(
             k,
             &made.curves,
             v3(direction),
@@ -1096,6 +1127,7 @@ pub fn extrude(
             drafted,
             cap,
             &DRAFT,
+            matching,
         ) {
             Ok(TaperExtrude::Solid(r)) => finish_closed(k, r, expect),
             Ok(TaperExtrude::Refused(r)) => Ok(Err(refused(r))),
@@ -1105,6 +1137,41 @@ pub fn extrude(
             Err(e) => Ok(Err(status(e))),
         }
     })
+}
+
+/// A drafted solid whose far cap may be about as narrow as the tolerance (#32256), made by
+/// `build` with its walls' edges matched one way or the other. Matched as any faces' are
+/// ([`EdgeMatching::Wide`]), the sides of such a cap are taken for one another: mostly the cap
+/// then closes to an edge or a point within the tolerance, and that solid is the result. Where
+/// it does not stand, it is built once more with the edges matched within the tolerance itself
+/// ([`EdgeMatching::Exact`]), which keeps the cap. Where that does not stand either, or its cap
+/// is a point to everything that reads the solid later ([`has_point_face`]), the first outcome is
+/// the result.
+///
+/// `stands` says whether an outcome is final: a solid valid in the form the caller keeps, or an
+/// error the other matching cannot mend (a refused corner, a cancellation).
+pub fn narrowest_cap_kept<E>(
+    build: impl Fn(EdgeMatching) -> std::result::Result<Body, E>,
+    stands: impl Fn(&std::result::Result<Body, E>) -> bool,
+) -> std::result::Result<Body, E> {
+    let wide = build(EdgeMatching::Wide);
+    if stands(&wide) {
+        return wide;
+    }
+    let exact = build(EdgeMatching::Exact);
+    let whole = exact
+        .as_ref()
+        .is_ok_and(|body| has_point_face(body).is_ok_and(|found| !found));
+    if whole && stands(&exact) {
+        exact
+    } else {
+        wide
+    }
+}
+
+/// [`kextrude::has_point_face`] of `body`.
+fn has_point_face(body: &Body) -> Result<bool> {
+    read_body("point faces", body, kextrude::has_point_face)
 }
 
 /// A refused draft corner: [`Error::DraftCornerRefused`], always, with the corner's point when
@@ -2847,7 +2914,8 @@ fn checked_remade(k: &mut Kernel, made: Out<Brep>) -> solidcore::Result<Out<Brep
 /// common line, loft to a wedge). `None` for any other loft, or where the kernel does not prove
 /// a section closed, a quadrilateral side's fourth corner on the plane of the other three (the
 /// kernel's [`path::point_off_plane_of`] at 1e-9 of its size), every side collapsed, or where
-/// the planar faces do not build or stitch: the skin takes it.
+/// the planar faces do not build or stitch: the skin takes it. A side whose two lines cross
+/// each other is refused as the skin refuses it (solidcraft#41818).
 fn planar_sides(
     k: &mut Kernel,
     counts: &[usize],
@@ -2947,8 +3015,12 @@ fn planar_sides(
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     let region = b.infinite_region();
     let tol = 1e-6;
+    let mut walls: Vec<FaceId> = Vec::new();
     let built = build_faces(&mut b, |b, fenv| -> Out<()> {
-        let mut face = |b: &mut Brep, fenv: &mut FaceBuildEnv<'_, '_>, pts: &[Point3]| -> Out<()> {
+        let mut face = |b: &mut Brep,
+                        fenv: &mut FaceBuildEnv<'_, '_>,
+                        pts: &[Point3]|
+         -> Out<Option<FaceId>> {
             let mut edges = Vec::new();
             for (i, &p) in pts.iter().enumerate() {
                 let q = pts.get(i + 1).or_else(|| pts.first()).copied().unwrap_or(p);
@@ -2959,14 +3031,13 @@ fn planar_sides(
             called(create_planar_face_with_3d_curves(
                 k, b, region, &edges, tol, fenv,
             ))
-            .map(|_| ())
         };
         if cap {
             face(b, fenv, &bottom)?;
             face(b, fenv, &top)?;
         }
         for pts in &sides {
-            face(b, fenv, pts)?;
+            walls.extend(face(b, fenv, pts)?);
         }
         Ok(())
     });
@@ -2977,6 +3048,13 @@ fn planar_sides(
         return Ok(None);
     }
     b.refresh_cached_topology();
+    // a flat side whose two lines cross is two triangles that touch there, one of them inside out
+    let lines: Vec<Option<&KCurve>> = curves.iter().map(Some).collect();
+    for face in walls {
+        if let Err(e) = refuse_crossed_sections(k, &b, face, &lines) {
+            return Ok(Some(Err(leave_refused(&e).unwrap_or_else(|| status(e)))));
+        }
+    }
     finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES }).map(Some)
 }
 
