@@ -3176,6 +3176,69 @@ fn rounds_overflowing_a_shallow_concave_crease_build() {
     all_fixes();
 }
 
+/// A pipe of radius 10 up the z axis from `bottom` to 100, with a branch of radius 8 and length 50
+/// from its axis at the height `z`, toward +x and `lean` degrees up from level.
+fn branched_pipe(bottom: f64, z: f64, lean: f64) -> Body {
+    let pipe = make_cylinder([0.0, 0.0, bottom], 10.0, 100.0 - bottom).unwrap();
+    let branch = make_cylinder([0.0; 3], 8.0, 50.0).unwrap();
+    let (s, c) = (det::sin(lean.to_radians()), det::cos(lean.to_radians()));
+    branch
+        .transform(&[
+            [-s, 0.0, c, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [c, 0.0, s, 0.0],
+            [0.0, 0.0, z, 1.0],
+        ])
+        .unwrap();
+    solidcore_ops::boolean::boolean(pipe, branch, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// A round at a branch's foot that runs past the pipe's end (#42128): it is the round of a longer
+/// pipe cut off level with that end, so the material it adds is that of the longer pipe's above
+/// z = 0. The rail on the pipe runs past the pipe's wall there, the wall was not taken for one the
+/// round rolls on, and the search for crossings between the two followed their touch line from
+/// each of its start points (195 on the part of the issue): five times the longer pipe's work, or
+/// a refusal ("lies on the body's boundary away from its creases") where the branch leans. Now
+/// it is less than twice that work, counted in the calls that ask whether to stop.
+#[test]
+fn a_branch_s_foot_round_past_the_pipe_s_end_is_the_longer_pipe_s_cut_level() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    all_fixes();
+    for (z, lean, r) in [(15.0, 0.0, 9.0), (12.0, 0.0, 6.0), (20.0, -28.0, 4.0)] {
+        let what = format!("z {z}, lean {lean}, r {r}");
+        let foot = [6.0, 8.0, z + 6.0 * det::tan(f64::to_radians(lean))];
+        let rounded = |bottom: f64| {
+            let b = branched_pipe(bottom, z, lean);
+            let edge = nearest_edge(&b, foot);
+            let count = CancelToken::after_polls(u64::MAX);
+            cancel::within(&count, || {
+                solidcore_ops::session::certifying(false, || {
+                    blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+                })
+            })
+            .unwrap_or_else(|e| panic!("{what}, from {bottom}: {e:?}"));
+            (b, count.polls().unwrap())
+        };
+        let above = |b: Body| {
+            let top = make_box([-100.0, -100.0, 0.0], [200.0, 200.0, 200.0]).unwrap();
+            let cut = solidcore_ops::boolean::boolean(b, top, solidcore_ops::BooleanOp::Intersect);
+            volume(&cut.unwrap().unwrap())
+        };
+        let (long, work) = rounded(-80.0);
+        let want = above(long) - above(branched_pipe(-80.0, z, lean));
+        let (short, polls) = rounded(0.0);
+        assert!(short.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let added = volume(&short) - volume(&branched_pipe(0.0, z, lean));
+        assert!((added - want).abs() < 1e-5, "{what}: {added}, not {want}");
+        assert!(
+            polls < 3 * work,
+            "{what}: {polls} polls, {work} on the longer pipe"
+        );
+    }
+}
+
 /// Asserts that the faces of [`shallow_corner_plate`]`(kink, convex)` rounded r 1 that are not
 /// planes are two cylinders, one per round, read from their definitions: radius 1, semi-angle
 /// 0, the axis parallel to the round's edge and its origin on the line through the points 1 in

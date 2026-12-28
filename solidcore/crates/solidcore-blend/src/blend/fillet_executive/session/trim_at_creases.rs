@@ -644,6 +644,49 @@ fn meets_across_at_rail(
     Ok(a.cross(b).length() > tangency_tol)
 }
 
+/// Whether the round `s` of `sheet` (its boundary edges `edges`) rolls along the cylinder or cone
+/// that target face `f` lies on, with a rail that may run past the face's end: a boundary edge of
+/// `s` lies on that wall continued, within `tol`, and the two touch there, their normals at the
+/// edge's middle within `tangency_tol` (radians), at every such edge. Each section of the round is
+/// then an arc of a ball that touches the wall at one point, on the rail, so the round has no
+/// crossing with the wall. `false` for a wall of another kind.
+fn rolls_along_wall_past_its_end(
+    k: &Kernel,
+    sheet: &Brep,
+    s: FaceId,
+    edges: &[EdgeId],
+    target: &Brep,
+    f: FaceId,
+    tangency_tol: f64,
+    tol: f64,
+) -> Result<bool> {
+    let Some(wall @ ContinuedWall::Cone { .. }) = ContinuedWall::of(k, target, f)? else {
+        return Ok(false);
+    };
+    let surface =
+        face::p2::surface(sheet, s)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+    let domain = face::p2::uv_domain(sheet, s)?;
+    let mut touches = false;
+    for &e in edges {
+        if !edge::is_lamina(sheet, e)? || !edge_on_continued_wall(k, sheet, e, &wall, tol)? {
+            continue;
+        }
+        let curve = edge_curve(k, sheet, e)?;
+        let p = curve.evaluate_point(k, edge::interval(sheet, e)?.evaluate(0.5))?;
+        let dropped =
+            surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
+        let Some(normal) = wall.outward_normal(p).filter(|_| dropped.success) else {
+            return Ok(false);
+        };
+        let round = surface.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left)?;
+        if round.cross(normal).length() > tangency_tol {
+            return Ok(false);
+        }
+        touches = true;
+    }
+    Ok(touches)
+}
+
 /// Whether the crease piece `crease` never enters sheet face `s`: the face's classification of it
 /// ([`face::p2::classify_free_curve_on_face`]) runs over its whole interval, every run along an
 /// edge of the face or off the face. A run along an edge is classified so through its two ends
@@ -3841,6 +3884,29 @@ impl FilletSession<'_> {
                     && !is_obstacle
                     && (bx.are_disjoint(&sheet_box, on_tol)
                         || (held.contains(&f) && !held_across.contains(&f)))
+                {
+                    continue;
+                }
+                // Not the fork's (#42128): a round whose rail runs past the end of the round wall
+                // it rolls on still only touches that wall, so it has no crease there. The rail
+                // is not on the face's own surface, which ends with the wall, so the face is not
+                // among the `held` ones; the search for creases then follows the touch line again
+                // from each of its start points, hundreds of times, to drop it each time.
+                if !continues
+                    && !is_obstacle
+                    && round_of.contains_key(&s)
+                    && rolled_on.contains(&f)
+                    && !supports.contains(&f)
+                    && rolls_along_wall_past_its_end(
+                        k,
+                        &sheet,
+                        s,
+                        &sheet_edges,
+                        self.objects.target,
+                        f,
+                        face_tangency,
+                        tol,
+                    )?
                 {
                     continue;
                 }
