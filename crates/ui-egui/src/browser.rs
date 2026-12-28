@@ -4949,11 +4949,24 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     }
 }
 
-/// Whether a saved section is on show: the section has its planes, and they cut (or come back
-/// with the hidden Analysis folder).
+/// The eye is on only if every plane saved as visible cuts now or returns with
+/// the Analysis folder. A removed plane is absent from both live lists.
 pub fn saved_section_shown(app: &SolveApp, name: &str) -> bool {
-    let planes = crate::dialogs::saved_section_planes(app, name);
-    !planes.is_empty() && planes.iter().all(|c| section_plane_shown(app, c.id))
+    let s = &app.session;
+    let Some(saved) = s.doc.saved_sections.iter().find(|x| x.name == name) else { return false };
+    let mut visible = saved.planes.iter().filter(|p| !p.hidden).peekable();
+    visible.peek().is_some()
+        && visible.all(|p| {
+            s.section.iter().chain(&s.section_hidden).any(|c| {
+                // A slot can be reused. Attached planes follow their source even when
+                // the view moves a part away from its position in the design.
+                let matches = match s.section_sources.get(&c.id) {
+                    Some(&source) => p.attachment.is_some() && source == (saved.id, p.id) && s.section_slices.get(&c.id).copied() == p.slice,
+                    None => p.attachment.is_none() && crate::dialogs::same_plane(app, c, p),
+                };
+                matches && section_plane_shown(app, c.id)
+            })
+        })
 }
 
 /// Show a saved section beside the planes on show, or take its planes out of the section.
