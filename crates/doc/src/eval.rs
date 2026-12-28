@@ -1842,6 +1842,36 @@ fn without_unusable_fit(why: &str, limit: f64) -> String {
     }
 }
 
+/// `cut`, the shell to both sides that `outer` less `cavity` gave. Where SMLib's check refuses it
+/// for a trim bent too sharply (`Bad CurveCusp`), it is cut again with each step checked, which
+/// heals such a trim as a shell inward is healed (#35649). Any other refusal is left to the check
+/// at the feature's end, which says it. A preview is not taken for the feature: it is unchecked,
+/// so it can't tell that the cut has to be healed.
+///
+/// Pinned by `hex_top_both_1` of
+/// `every_hard_loft_shell_this_pr_builds_keeps_building_with_its_volume`: without it that wall is refused.
+fn cut_healed_of_cusps(cut: Body, outer: &Body, cavity: &Body) -> Result<Body> {
+    match EVAL_VALIDATION.get() {
+        kernel::Validation::EachFeature => {}
+        kernel::Validation::Off => {
+            kernel::not_recordable();
+            return Ok(cut);
+        }
+        kernel::Validation::EachStep => return Ok(cut),
+    }
+    match check_feature_body(&cut) {
+        Err(e) if e.to_string().contains("Bad CurveCusp") => {
+            match kernel::validating(kernel::Validation::EachStep, || kernel::boolean(outer, cavity, BoolOp::Cut)).0 {
+                Ok(Some(healed)) => Ok(healed),
+                Err(stop) if kernel::watch::cancelled() || crate::progress::cancelled() => Err(stop.into()),
+                _ => Ok(cut),
+            }
+        }
+        Err(stop) if kernel::watch::cancelled() || crate::progress::cancelled() => Err(stop.into()),
+        _ => Ok(cut),
+    }
+}
+
 /// The round of `edges` at the radii it was saved with ([`crate::SavedRadii`]), checked as each
 /// size the search for a fitting radius tries is ([`kernel::fillet_max_each`]). `None` where they
 /// no longer build: the fillet is then reduced as a new one is, so keeping them refuses nothing.
@@ -41639,6 +41669,7 @@ fn eval_feature_kind(
                                         .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?
                                 }
                             };
+                            let cut = if inn > 0.0 { cut_healed_of_cusps(cut, &outer.body, &cavity.body)? } else { cut };
                             if let (Some(walls), Some(most)) = (&apart, most)
                                 && (kernel::measure(&cut)?.volume > most || !walls.stand_in(&mb.body, &cut, out, inn)?)
                             {

@@ -267,7 +267,7 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     Ok((body, history))
 }
 
-/// (#34749) The shell's result rebuilt by the certified cusp heal STEP import uses
+/// (#34749) The result of a shell, or of a cut (#35649), rebuilt by the certified cusp heal STEP import uses
 /// ([`crate::tolerance_heal::heal_curve_cusps`]), where SMLib's check refused it for a curve bent
 /// too sharply (its tests #13 and #14). The heal rebuilds a trim or edge curve only within its
 /// edge's own tolerance, raises no tolerance, and keeps the body only when SMLib's check then
@@ -282,7 +282,7 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
 /// Pinned by `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall` (5 mm): without it
 /// that wall is refused by test #13.
 pub(crate) fn cusps_healed(name: &str, body: &Body, detail: &str) -> Result<Option<Body>> {
-    if name != "shell" || !detail.contains("Bad CurveCusp") {
+    if !matches!(name, "shell" | "cut") || !detail.contains("Bad CurveCusp") {
         return Ok(None);
     }
     match crate::tolerance_heal::heal_curve_cusps(body) {

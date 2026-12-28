@@ -2372,6 +2372,13 @@ impl Body {
         Ok(self)
     }
 
+    /// This body with the history of `other`, which numbers its faces, edges and vertices the same.
+    pub(crate) fn with_history_of(mut self, other: &Self) -> Self {
+        self.history.clone_from(&other.history);
+        self.rounds = None;
+        self
+    }
+
     /// This body with `history` if it describes the body made from operands with these face
     /// and edge counts, else with none: an operation whose history could not be recorded still
     /// gives its result.

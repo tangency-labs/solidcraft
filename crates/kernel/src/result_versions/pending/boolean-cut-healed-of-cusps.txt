@@ -1,0 +1,1 @@
+boolean: a cut refused only for a trim that bends too sharply is healed of it and checked again, as a shell already is, so a shell to both sides whose walls are cut from each other builds (#21312)

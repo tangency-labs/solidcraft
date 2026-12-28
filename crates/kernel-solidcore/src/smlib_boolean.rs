@@ -614,8 +614,13 @@ mod smlib {
             _ => None,
         };
         let body = with_history(body, history, a, b);
-        if let Some((sa, sb)) = check_operands {
-            checked_decoded(&body, &[&sa, &sb], &[a, b], (op == BoolOp::Cut).then_some((a, b)))?;
+        if let Some((sa, sb)) = check_operands
+            && let Err(refused) = checked_decoded(&body, &[&sa, &sb], &[a, b], (op == BoolOp::Cut).then_some((a, b)))
+        {
+            // A shell to both sides is the grown body less its cavity, so the cut can meet the trim
+            // bent too sharply that the shell's own result is healed of (#35649).
+            let healed = if op == BoolOp::Cut { crate::offset_backend::cusps_healed("cut", &body, &refused.to_string())? } else { None };
+            return healed.map(|made| Some(made.with_history_of(&body))).ok_or(refused);
         }
         if step == Step::Defer && op == BoolOp::Cut {
             return Ok(Some(body.left_cut_unchecked("SMLib boolean", &[a, b], a.solid_id())));
