@@ -5,20 +5,29 @@
 # crates have it at `main` (a hand-port of solidcore's cad-geom into crates/math is the port's,
 # not main's). Each baseline move rewrites this file: set the three commits, run
 # `cargo xtask app-geometry --print-moves`, and give each site its reason. Sorted.
-base b97cd00482
-previous 5ccdd963a6
-main a892a8b7ea
-crates/engine/src/cmd/clearance.rs:clearance_at_rigor c38 the body of `clearance`, split off to run at the design's rigor (decision 193): the same lines
-crates/kernel/src/bridge.rs:SurfaceEval::kept_side c38 main's kernel-solidcore matchsurf.rs kept_side: which side of a knot a face keeps; the spline itself is read by scx
-crates/kernel/src/bridge.rs:parameter_step c38 main's step in u, v along a tangent, used by kept_side
-crates/kernel/src/point_path.rs:sketch_record_ellipse c38 main's #40200 (kernel-api brep_values.rs): a sketch ellipse as scx's own curve; only the plane's normal is worked out here
-crates/kernel/src/surface_ruled.rs:turns_back c38 main's #41874: a ruled strip that turns back is refused; reads scx's enclosures (PF10915)
-crates/math/src/affine.rs:normal_matrix c38 main's cad-geom affine.rs: scx's base crates have none (PF10918)
-crates/math/src/polyline.rs:smooth_runs c38 main's cad-geom polyline.rs: scx's base crates have none (PF10918)
-crates/math/src/rigid.rs:Rigid3::seen_apart c38 main's cad-geom rigid.rs: scx's base crates have none (PF10918)
-crates/math/src/sketch.rs:along_segment c38 main's cad-geom sketch.rs: scx's base crates have none (PF10918)
-crates/math/src/spread.rs:Spread::of_inertia c38 main's cad-geom spread.rs (#40765): how a solid's material lies, the eigenvalues from scx (PF10918)
-crates/math/src/spread.rs:Spread::seen_from c38 main's cad-geom spread.rs (#40765): how a solid's material lies, the eigenvalues from scx (PF10918)
-crates/math/src/spread.rs:Spread::size c38 main's cad-geom spread.rs (#40765): how a solid's material lies, the eigenvalues from scx (PF10918)
-crates/math/src/spread.rs:root c38 main's cad-geom spread.rs (#40765): how a solid's material lies, the eigenvalues from scx (PF10918)
-crates/math/src/spread.rs:row c38 main's cad-geom spread.rs (#40765): how a solid's material lies, the eigenvalues from scx (PF10918)
+base 384d436c29
+previous b97cd00482
+main 97225bb2a3
+crates/kernel/src/area_samples.rs:Sampled::lengths c39 main's Body::area_samples (solidcore-kernel api_queries.rs): the midpoint rule over scx's own trims and jets; scx has none by name
+crates/kernel/src/area_samples.rs:Sampled::points c39 main's Body::area_samples (solidcore-kernel api_queries.rs): the midpoint rule over scx's own trims and jets; scx has none by name
+crates/kernel/src/edge_rests.rs:Ball::centre c39 the refusal of #42682 on scx bodies: scx leaves such a round behind without a word (PF11200); goes when scx moves or refuses it
+crates/kernel/src/edge_rests.rs:Ball::of c39 the refusal of #42682 on scx bodies: scx leaves such a round behind without a word (PF11200); goes when scx moves or refuses it
+crates/kernel/src/edge_rests.rs:Ball::place c39 the refusal of #42682 on scx bodies: scx leaves such a round behind without a word (PF11200); goes when scx moves or refuses it
+crates/kernel/src/edge_rests.rs:Ball::sits_on c39 the refusal of #42682 on scx bodies: scx leaves such a round behind without a word (PF11200); goes when scx moves or refuses it
+crates/kernel/src/edge_rests.rs:lie_on c39 the refusal of #42682 on scx bodies: scx leaves such a round behind without a word (PF11200); goes when scx moves or refuses it
+crates/kernel/src/edge_rests.rs:moved_back c39 the refusal of #42682 on scx bodies: scx leaves such a round behind without a word (PF11200); goes when scx moves or refuses it
+crates/kernel/src/edge_rests.rs:rest_of c39 the refusal of #42682 on scx bodies: scx leaves such a round behind without a word (PF11200); goes when scx moves or refuses it
+crates/kernel/src/thicken_taper.rs:flat_sheet_plane c39 main's kernel-solidcore thicken_taper.rs (#36280): the flat sheet's plane (PF11209)
+crates/math/src/arc_start.rs:ArcStart::toward c39 main's cad-geom arc_start.rs (#41399): which way a drawn arc starts; scx has none by name (PF11209)
+crates/math/src/axis_geom.rs:projected_turn c39 main's cad-geom axis_geom.rs: the turn between two directions about an axis; scx has none by name (PF11209)
+crates/math/src/conic_segment.rs:mapped c39 main's cad-geom conic_segment.rs (#42332): a conic segment's moments; scx has none by name (PF11206)
+crates/math/src/conic_segment.rs:triangle c39 main's cad-geom conic_segment.rs (#42332): a conic segment's moments; scx has none by name (PF11206)
+crates/math/src/loop_corner.rs:past_rounds c39 main's cad-geom loop_corner.rs; scx has none by name (PF11209)
+crates/math/src/rigid.rs:Rigid3::axis_placement c39 main's cad-geom rigid.rs (STEP axis placements); scx has none by name (PF11209)
+crates/math/src/rigid.rs:Rigid3::matrix c39 main's cad-geom rigid.rs (STEP axis placements); scx has none by name (PF11209)
+crates/math/src/thickness_ramp.rs:ThicknessRamp::at c39 main's cad-geom thickness_ramp.rs (#36280); scx has none by name (PF11209)
+crates/math/src/thickness_ramp.rs:ThicknessRamp::new c39 main's cad-geom thickness_ramp.rs (#36280); scx has none by name (PF11209)
+crates/math/src/thickness_ramp.rs:ThicknessRamp::skin_plane c39 main's cad-geom thickness_ramp.rs (#36280); scx has none by name (PF11209)
+crates/math/src/thickness_ramp.rs:ThicknessRamp::slope c39 main's cad-geom thickness_ramp.rs (#36280); scx has none by name (PF11209)
+crates/viewport/src/edge_sides.rs:EdgeSides::hidden_from c39 main's cad-geom edge_sides.rs: which triangles beside a drawn edge face the viewer; display only
+crates/viewport/src/edge_sides.rs:edge_sides c39 main's cad-geom edge_sides.rs: which triangles beside a drawn edge face the viewer; display only
