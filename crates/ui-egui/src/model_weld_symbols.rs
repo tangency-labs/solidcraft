@@ -162,7 +162,7 @@ pub(crate) fn convention(record: &WeldRecord) -> weld::Convention {
 /// the model: only the sizes are written again then, nothing else worked out.
 pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let welds = unsized_worked(app);
-    let plugs = app.session.weld_plug_sizes();
+    let plugs = app.session.weld_plug_sizes(&crate::open_meshing::still_world(app));
     if plugs.is_empty() {
         return welds;
     }
@@ -436,7 +436,12 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     // the weld the open panel edits shows the panel's symbol as it stands, not the saved one
     // (W3: Both redrew the panel's symbol, and this one only after Done)
     let live = match app.dialog.as_ref().map(|d| &d.kind) {
-        Some(crate::dialogs::Kind::Weld(state)) => state.editing.zip(crate::weld_panel::symbol::shown(&state.panel).ok()).map(|(id, symbol)| {
+        Some(crate::dialogs::Kind::Weld(state)) => state.editing.zip(crate::weld_panel::symbol::record(&state.panel).ok()).map(|(id, symbol)| {
+            // the panel's hole diameter only while it is the saved weld's, at whose hole the arrow
+            // stands: a plug picked on another hole has none here until Done
+            let saved = app.session.weld_plug_sizes(&crate::open_meshing::still_world(app)).get(&id).copied();
+            let size = state.panel.plug_size.filter(|d| saved.is_some_and(|s| (s - d).abs() < 1e-6));
+            let symbol = symbol.with_plug_size(crate::weld_panel::symbol::convention(&state.panel), size);
             // a colour still being typed shows the saved one
             let look = crate::weld_panel::symbol::look(&state.panel).unwrap_or_else(|_| state.panel.symbol_look.clone());
             (id, symbol, crate::weld_panel::symbol::convention(&state.panel), look)

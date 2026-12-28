@@ -2395,7 +2395,8 @@ fn an_aws_plug_welds_symbol_is_sized_by_its_hole_and_follows_it() {
         assert!(saved.as_ref().is_some_and(|s| s.arrow_side.as_ref().is_some_and(|side| side.size.is_none())), "{saved:?}");
         assert_eq!(caption(&h), sizes[0], "{standard}");
         h.app.run("parameters.change", json!({"name": "hole_d", "expression": "14 mm"})).unwrap();
-        // the view builds the bead again on the changed plate
+        // never the size of the hole as it was, also before the view builds the bead again
+        assert!(!caption(&h).contains("12"), "{standard}: {}", caption(&h));
         crate::open_meshing::shown_world(&h.app);
         assert_eq!(caption(&h), sizes[1], "{standard}, the hole made larger");
         assert_eq!(h.app.session.doc.welds[0].symbol, saved, "the saved symbol is as it was");

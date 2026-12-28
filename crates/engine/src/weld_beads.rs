@@ -314,6 +314,12 @@ fn untouched(built: &Built, now: &Arc<ModelState>) -> bool {
     changed.iter().all(|c| clear(&c.body, region))
 }
 
+/// Whether the parts `built`'s weld is picked on are on `now` as its beads were built on them.
+fn on_same_parts(built: &Built, now: &Arc<ModelState>) -> bool {
+    let same = |name: &str| built.model.body(name).zip(now.body(name)).is_some_and(|(a, b)| a.body.same_shape(&b.body));
+    Arc::ptr_eq(&built.model, now) || built.settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).all(same)
+}
+
 /// The bodies that changed from `before` to `now` (moved, edited, added, removed): each as it is
 /// now, or as it was where it is gone.
 fn changed<'a>(before: &'a ModelState, now: &'a ModelState) -> Vec<&'a ModelBody> {
@@ -985,24 +991,34 @@ impl Session {
         (!held.early.contains(&id)).then(|| built.notices.clone())
     }
 
-    /// The hole diameter each plug weld's symbol shows under AWS A2.4, by weld id
-    /// ([`solidcraft_doc::weld_build::plug_size`]), as its beads were last built in this session:
-    /// read from what their builder told, so the symbol says the hole the bead in the view fills,
-    /// and nothing is measured here. A weld that does not build now, is not built yet, is
-    /// suppressed or is bodies now has none.
-    pub fn weld_plug_sizes(&self) -> BTreeMap<u64, f64> {
-        if self.doc.welds.is_empty() {
-            return BTreeMap::new();
+    /// The hole diameter each AWS A2.4 plug weld's symbol shows on `world`, by weld id
+    /// ([`solidcraft_doc::weld_build::plug_size`]), as its beads were last built: read from what
+    /// their builder told, so the symbol says the hole the bead in the view fills, and nothing is
+    /// measured here. A weld that does not build now, is suppressed or is bodies now has none, nor
+    /// one whose picked parts are others than its beads were built on (changed since, or built for a
+    /// scratch copy of this session, which shares the beads) until its beads are built again.
+    pub fn weld_plug_sizes(&self, world: &Arc<ModelState>) -> BTreeMap<u64, f64> {
+        let mut sizes = BTreeMap::new();
+        let aws = |w: &&solidcraft_doc::weld::WeldRecord| w.settings.symbol_standard == "aws_a2_4_2020" && !w.suppressed;
+        if !self.doc.welds.iter().any(|w| aws(&w)) {
+            return sizes;
         }
-        let converted = self.converted_welds();
-        let Ok(held) = self.weld_beads.lock() else { return BTreeMap::new() };
-        let size = |weld: &solidcraft_doc::weld::WeldRecord| {
-            let built = held.built.get(&weld.id).filter(|b| b.beads.is_ok() && b.failed.is_none())?;
-            let size = solidcraft_doc::weld_build::plug_size(&built.notices)?;
+        let Ok(held) = self.weld_beads.lock() else { return sizes };
+        for weld in self.doc.welds.iter().filter(aws) {
+            let Some(built) = held.built.get(&weld.id).filter(|b| b.beads.is_ok() && b.failed.is_none()) else { continue };
+            let Some(size) = solidcraft_doc::weld_build::plug_size(&built.notices) else { continue };
             let same = built.settings == weld.settings || shape_of(&built.settings) == shape_of(&weld.settings);
-            (same && !weld.suppressed && !converted.contains(&weld.id) && !held.early.contains(&weld.id)).then_some((weld.id, size))
-        };
-        self.doc.welds.iter().filter_map(size).collect()
+            if same && !held.early.contains(&weld.id) && on_same_parts(built, world) {
+                sizes.insert(weld.id, size);
+            }
+        }
+        drop(held);
+        if !sizes.is_empty() {
+            for id in self.converted_welds() {
+                sizes.remove(&id);
+            }
+        }
+        sizes
     }
 
     /// What weld `id`'s builder told of it, where this session holds beads that built from its
