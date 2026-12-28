@@ -102,6 +102,12 @@ pub fn separate_parts(
                     invalid("facets smaller than a millionth of the whole mesh lie between separate parts, and could belong to either: convert it without the parts far from it")
                 })?;
         }
+        // An open surface of its own that joining folded: a mesh that is not all closed stays whole.
+        let of_no_shell = near.folded.iter().zip(&folded_of);
+        let of_no_shell = of_no_shell.filter_map(|(facet, shell)| shell.is_none().then_some(facet));
+        if is_open(positions, of_no_shell) {
+            return Ok(Vec::new());
+        }
         // The folded facets after the ones that are left, as `folded_of` counts them.
         let mut facets = near.written;
         facets.extend(near.folded);
@@ -372,6 +378,24 @@ fn owners<P: Ord>(
     settle(&mut owner, &facets, exact)?;
     settle(&mut owner, &facets, |f| f.map(|i| at(i).map(&place)))?;
     Some(owner.into_iter().skip(left.len()).collect())
+}
+
+/// Whether `facets` leave a side open: over the corners as written, some side is run the one way more
+/// often than the other. A facet that has two of its corners in one place runs its sides both ways.
+fn is_open<'a>(positions: &[Vec3], facets: impl Iterator<Item = &'a [u32; 3]>) -> bool {
+    let at = |i: u32| positions.get(i as usize).copied().map(written_at);
+    let mut runs = BTreeMap::new();
+    for facet in facets {
+        let [a, b, c] = facet.map(at);
+        for (a, b) in [(a, b), (b, c), (c, a)] {
+            if a < b {
+                *runs.entry((a, b)).or_insert(0_i64) += 1;
+            } else if b < a {
+                *runs.entry((b, a)).or_insert(0_i64) -= 1;
+            }
+        }
+    }
+    runs.values().any(|&over| over != 0)
 }
 
 /// Gives every piece of `facets` without an `owner` the one shell it meets, facets that have a key of

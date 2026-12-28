@@ -630,6 +630,34 @@ fn a_hollow_in_no_part_or_across_its_wall_is_refused() {
     );
 }
 
+/// A small facet on its own between two parts far apart, which joining folds away, is no part's: the
+/// mesh is not all closed and stays whole, as with a larger one (#38132 review). A flat piece with
+/// both its sides written bounds nothing and changes nothing.
+#[test]
+fn a_loose_facet_that_joining_folds_away_leaves_the_mesh_whole() {
+    let far = [1_000_000., 0., 0.];
+    let two = boxes(&[
+        ([0., 0., 0.], [10., 10., 10.], false),
+        (far, [1_000_010., 10., 10.], false),
+    ]);
+    let with = |size: f64, both_sides: bool| {
+        let mut mesh = two.clone();
+        let n = mesh.positions.len() as u32;
+        for (x, y) in [(0., 0.), (size, 0.), (0., size)] {
+            mesh.positions.push(Vec3::new(100. + x, y, 0.));
+        }
+        mesh.triangles.push([n, n + 1, n + 2]);
+        if both_sides {
+            mesh.triangles.push([n, n + 2, n + 1]);
+        }
+        parts_of(&mesh).map(|parts| parts.len()).ok()
+    };
+    assert_eq!(parts_of(&two).map(|parts| parts.len()).ok(), Some(2));
+    assert_eq!(with(0.1, false), Some(0), "a small one");
+    assert_eq!(with(2., false), Some(0), "a larger one");
+    assert_eq!(with(0.1, true), Some(2), "both sides of it");
+}
+
 /// A hollow that runs through its part's wall along the wall's own edges is refused also where the
 /// corners there are written a billionth of a millimetre apart, and close the part only once joined
 /// (#38132 review): what facet is across an edge is read off the joined corners.

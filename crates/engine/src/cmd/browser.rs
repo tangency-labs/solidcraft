@@ -4205,6 +4205,10 @@ fn apply_body_renames(
     // along: all of these renames are one step (#38132 review).
     waiting.retain(|name| !renamed_copies.iter().any(|(old, _)| old == name));
     super::features::drop_looks(d, &waiting);
+    // Nor does the body go where that part was moved to: its own place comes along below.
+    for name in &waiting {
+        d.body_offsets.remove(name);
+    }
     let moved: Vec<(String, String)> = pairs.iter().chain(&renamed_copies).cloned().collect();
     d.rename_body_keys_batch(&moved);
     if !d.canvases.is_empty() {

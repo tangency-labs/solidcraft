@@ -1996,6 +1996,66 @@ fn a_part_added_under_the_name_of_another_takes_the_first_ones_material() {
     assert_eq!(["C", "A", "B"].map(of), [Some("Steel"), Some("Aluminum"), Some("Steel")]);
 }
 
+/// #38132 review: an added part that gets the converted mesh's own name takes the first one's material,
+/// not the mesh's that is still kept under the name.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_added_under_the_meshs_name_takes_the_first_ones_material() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"faceted"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A"]}}));
+    run(&mut s, "material.assign", json!({"bodies":["A"],"material":"Aluminum"}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"method":"reconstruct","body_names":["A","Mesh"]}}));
+    assert_no_errors(&s);
+    let of = |part: &str| s.doc.materials.get(part).map(String::as_str);
+    assert_eq!(["A", "Mesh"].map(of), [Some("Aluminum"), Some("Aluminum")], "{:?}", body_names(&s));
+}
+
+/// #38132 review: a name asked for twice while the conversion is suppressed stays the first part's, with
+/// its material; two names exchanged still take theirs along.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_name_given_twice_while_suppressed_keeps_the_first_parts_material() {
+    for (names, want) in
+        [(["A", "B", "B"], [Some("Steel"), Some("Aluminum"), None]), (["A", "C", "B"], [Some("Steel"), Some("Aluminum"), Some("Brass")])]
+    {
+        let mut s = mesh_of_blocks(3);
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        let id = s.doc.features.last().unwrap().id;
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B","C"]}}));
+        for (part, material) in [("A", "Steel"), ("B", "Aluminum"), ("C", "Brass")] {
+            run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+        }
+        run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names": names}}));
+        for (name, want) in names.iter().zip(want).filter(|(_, want)| want.is_some()) {
+            assert_eq!(s.doc.materials.get(*name).map(String::as_str), want, "{names:?}: {name}");
+        }
+    }
+}
+
+/// #38132 review: a body that takes the name of a part whose conversion is suppressed stays where it is:
+/// the place that part was moved to is not the body's.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_body_named_as_a_moved_part_while_suppressed_stays_where_it_is() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Block"}));
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    let away = solidcraft_doc::rigid(Vec3::new(0.0, 30.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    s.doc_mut().body_offsets.insert("Mesh (2)".into(), away);
+    s.refresh();
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    let place = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().mesh().bounds();
+    let before = place(&s, "Block");
+    run(&mut s, "body.rename", json!({"body":"Block","name":"Mesh (2)"}));
+    assert!(!s.doc.body_offsets.contains_key("Mesh (2)"), "the part's place is left to the body");
+    assert_eq!(format!("{:?}", place(&s, "Mesh (2)")), format!("{before:?}"));
+}
+
 /// #38132 review: a suppressed conversion beside its kept mesh is given a name for its second part
 /// that the first one's default takes. Built again, the part gets another name, and its material
 /// with it; nothing stays under the name it asked for.

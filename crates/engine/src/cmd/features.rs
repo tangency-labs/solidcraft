@@ -8748,8 +8748,9 @@ pub(super) fn carry_looks_to_new_parts(s: &mut Session, id: u64, before: &[Strin
     if renamed {
         carry_exchanged_looks(s, before, &parts, Some(&mesh));
         // A part added under the name another one had is new all the same: what is kept there went
-        // along with that other one (#38132 review).
-        let reused: Vec<String> = parts.iter().skip(before.len()).filter(|part| before.contains(part)).cloned().collect();
+        // along with that other one. So is one that gets the name of the converted mesh: what is kept
+        // there is the mesh's (#38132 review).
+        let reused: Vec<String> = parts.iter().skip(before.len()).filter(|part| before.contains(part) || **part == mesh).cloned().collect();
         if !reused.is_empty() {
             drop_looks(s.doc_mut(), &reused);
         }
@@ -8809,12 +8810,19 @@ pub(super) fn drop_looks(doc: &mut solidcraft_doc::Document, names: &[String]) {
 ///
 /// The name of the converted `mesh`, given for one that is not there now, counts as one of them: what
 /// is kept under it is the mesh's, or an earlier part's, and not that of the part that gets the name
-/// back (#38132 review).
+/// back (#38132 review). A name given twice is the first one's: the other part gets another one once it
+/// is built.
 fn carry_exchanged_looks(s: &mut Session, before: &[String], after: &[String], mesh: Option<&str>) {
     let (material_set, look_set) = looks_set_by_row(&s.doc);
     let held = |name: &String| before.contains(name) || mesh == Some(name.as_str());
-    let moved: Vec<(&String, &String)> =
-        before.iter().zip(after).filter(|(old, new)| old != new && !old.is_empty() && !new.is_empty() && held(new)).collect();
+    let first = |i: usize, name: &String| after.iter().position(|other| other == name) == Some(i);
+    let moved: Vec<(&String, &String)> = before
+        .iter()
+        .zip(after)
+        .enumerate()
+        .filter(|(i, (old, new))| old != new && !old.is_empty() && !new.is_empty() && held(new) && first(*i, new))
+        .map(|(_, pair)| pair)
+        .collect();
     let looks: Vec<_> = moved
         .iter()
         .map(|(old, _)| {
