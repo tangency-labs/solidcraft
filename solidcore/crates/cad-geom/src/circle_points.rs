@@ -594,7 +594,7 @@ mod tests {
         assert_eq!(read(Vec3::X, half, &plane), None);
         assert_eq!(read(Vec3::new(1.0, 0.0, 5e-7), half, &plane), None);
         assert!(read(Vec3::new(1.0, 0.0, 2e-6), half, &plane).is_some());
-        assert_eq!(read(axis, std::f64::consts::TAU, &plane), None);
+        assert_eq!(read(axis, TAU, &plane), None);
         assert_eq!(read(axis, 1e-10, &plane), None);
     }
 
