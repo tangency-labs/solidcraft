@@ -258,7 +258,7 @@ pub use profiles::profile_by_curves;
 pub use profiles::split_profile_by_curves;
 pub use profiles::text_counters;
 pub use profiles::without_text_counters;
-pub use profiles::{DrawnTwicePick, pick_drawn_twice};
+pub use profiles::{DrawnTwicePick, crumb_area, pick_drawn_twice};
 pub use profiles::{ENDPOINT_JOIN_TOL, TANGENT_ANGLE_TOL};
 pub use profiles::{drawn_sketch, enclosed_gaps, every_enclosed_gap};
 pub use profiles::{merge_regions, with_slivers_between};

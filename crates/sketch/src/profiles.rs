@@ -4415,6 +4415,12 @@ pub fn profile_by_curves(profiles: &[Profile], ids: &[String]) -> Result<usize, 
     }
 }
 
+/// The most that a hairline gap ([`APART`] wide) along the whole of `outline` holds, mm²: a region
+/// no larger is a crumb, and two regions that differ by no more are the same but for one.
+pub fn crumb_area(outline: &Loop2) -> f64 {
+    outline.segs.iter().map(Seg2::length).sum::<f64>() * APART
+}
+
 /// What a saved list of curves stands for where an outline is drawn twice, a hair apart, and
 /// the search now takes one of the two drawings.
 #[derive(Clone, Debug, PartialEq, Eq)]

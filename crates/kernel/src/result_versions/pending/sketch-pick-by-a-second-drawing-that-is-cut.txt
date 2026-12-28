@@ -1,0 +1,1 @@
+sketch: a pick that names a curve drawn twice keeps the pieces of its area when another curve cuts it, also beside another picked area (#42752)
