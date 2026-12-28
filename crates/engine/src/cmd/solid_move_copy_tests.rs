@@ -826,43 +826,69 @@ fn filleted_spline_extrusion_moved_far_from_origin_still_measures() {
 
 /// A move of a part in a component turned 90 degrees about Z, welded to a block in the root, takes
 /// the block along, both by the world vector given (#24180): the move is split by frame once, not
-/// mapped into the part's frame first and then split again.
+/// mapped into the part's frame first and then split again. One body named without a list, which
+/// `bodies` also takes, moves the same way, welded or not.
 #[test]
 fn a_part_in_a_turned_component_welded_to_a_root_part_moves_with_it_by_the_world_vector() {
-    let mut s = Session::default();
-    let (_, occurrence) = part_with_cube(&mut s);
-    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"}));
-    cube20_at(&mut s, "Block", [0, 0, -20]);
-    let peg = s.occurrence_bodies(&[occurrence], true).unwrap()[0].clone();
-    let pick = |body: &str| solidcraft_doc::weld::WeldPick {
-        point: None,
-        edge: None,
-        face: Some([0.0, 0.0, 0.0]),
-        body: Some(body.into()),
-        index: Some(0),
-        name: None,
-        from_edges: None,
-        source: None,
-    };
-    let mut settings = solidcraft_doc::weld::WeldSettings::default();
-    settings.picks.insert("line".into(), vec![pick(&peg), pick("Block")]);
-    s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
-        id: 900,
-        number: 1,
-        label: None,
-        settings,
-        symbol: None,
-        symbol_place: None,
-        suppressed: false,
-        symbol_deleted: false,
-    });
-    let min = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().mesh().bounds().min;
-    let (peg_was, block_was) = (min(&s, &peg), min(&s, "Block"));
-    let reply = run(&mut s, "solid.move", json!({"bodies": [peg.clone()], "translate": [10, 0, 0]}));
-    assert!(reply["note"].as_str().is_some_and(|n| n.contains("`Block`")), "{reply}");
-    let ten = Vec3::new(10.0, 0.0, 0.0);
-    assert!(min(&s, &peg).dist(peg_was + ten) < 1e-6, "the part: {:?} from {peg_was:?}", min(&s, &peg));
-    assert!(min(&s, "Block").dist(block_was + ten) < 1e-6, "the welded block: {:?} from {block_was:?}", min(&s, "Block"));
+    for (welded, listed) in [(true, true), (true, false), (false, false)] {
+        let mut s = Session::default();
+        let (_, occurrence) = part_with_cube(&mut s);
+        run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"}));
+        cube20_at(&mut s, "Block", [0, 0, -20]);
+        let peg = s.occurrence_bodies(&[occurrence], true).unwrap()[0].clone();
+        let pick = |body: &str| solidcraft_doc::weld::WeldPick {
+            point: None,
+            edge: None,
+            face: Some([0.0, 0.0, 0.0]),
+            body: Some(body.into()),
+            index: Some(0),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let mut settings = solidcraft_doc::weld::WeldSettings::default();
+        settings.picks.insert("line".into(), vec![pick(&peg), pick("Block")]);
+        if welded {
+            s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
+                id: 900,
+                number: 1,
+                label: None,
+                settings,
+                symbol: None,
+                symbol_place: None,
+                suppressed: false,
+                symbol_deleted: false,
+            });
+        }
+        let bodies = if listed { json!([peg.clone()]) } else { json!(peg.clone()) };
+        let min = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().mesh().bounds().min;
+        let (peg_was, block_was) = (min(&s, &peg), min(&s, "Block"));
+        let reply = run(&mut s, "solid.move", json!({"bodies": bodies, "translate": [10, 0, 0]}));
+        let case = format!("welded {welded}, listed {listed}");
+        assert_eq!(reply["note"].as_str().is_some_and(|n| n.contains("`Block`")), welded, "{case}: {reply}");
+        let ten = Vec3::new(10.0, 0.0, 0.0);
+        assert!(min(&s, &peg).dist(peg_was + ten) < 1e-6, "{case}, the part: {:?} from {peg_was:?}", min(&s, &peg));
+        let block = if welded { block_was + ten } else { block_was };
+        assert!(min(&s, "Block").dist(block) < 1e-6, "{case}, the block: {:?} from {block_was:?}", min(&s, "Block"));
+    }
+}
+
+/// A copy of a part in a turned component goes by the world vector given, also with the part
+/// named without a list.
+#[test]
+fn a_copy_of_a_part_in_a_turned_component_named_without_a_list_goes_by_the_world_vector() {
+    for listed in [true, false] {
+        let mut s = Session::default();
+        let (_, occurrence) = part_with_cube(&mut s);
+        run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"}));
+        let peg = s.occurrence_bodies(&[occurrence], true).unwrap()[0].clone();
+        let bodies = if listed { json!([peg.clone()]) } else { json!(peg.clone()) };
+        let min = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().mesh().bounds().min;
+        let was = min(&s, &peg);
+        let reply = run(&mut s, "solid.move", json!({"bodies": bodies, "translate": [100, 0, 0], "copy": true}));
+        let copy = created(&reply);
+        assert!(min(&s, &copy).dist(was + Vec3::new(100.0, 0.0, 0.0)) < 1e-6, "listed {listed}: {:?} from {was:?}", min(&s, &copy));
+    }
 }
 
 /// The x extent of a body's exact box.

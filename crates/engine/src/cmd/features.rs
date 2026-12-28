@@ -5579,15 +5579,18 @@ pub(crate) fn with_welded(s: &Session, p: &Value, done: &str) -> Option<(Value, 
     if s.doc.welds.is_empty() || p.get("copy").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    let bodies: Vec<String> = p.get("bodies")?.as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    let given = crate::params::name_entries(p.get("bodies"));
+    let bodies: Vec<String> = given.iter().filter_map(Value::as_str).map(str::to_owned).collect();
     let world = s.world_state().ok()?;
     let welded: Vec<(String, u64)> = s.doc.welded_to(&bodies).into_iter().filter(|(b, _)| world.body(b).is_some()).collect();
     if welded.is_empty() {
         return None;
     }
-    let mut p = p.clone();
-    let list = p.get_mut("bodies")?.as_array_mut()?;
+    // The entries stay as given, so the command still refuses one that is no name.
+    let mut list = given.to_vec();
     list.extend(welded.iter().map(|(b, _)| Value::from(b.as_str())));
+    let mut p = p.clone();
+    p.as_object_mut()?.insert("bodies".into(), Value::Array(list));
     let weld = |id: u64| s.doc.welds.iter().find(|w| w.id == id).map(|w| w.name()).unwrap_or_default();
     let named: Vec<String> = welded.iter().map(|(b, id)| format!("`{b}` ({})", weld(*id))).collect();
     Some((p, format!("welded parts {done} with them, as one: {}", named.join(", "))))
