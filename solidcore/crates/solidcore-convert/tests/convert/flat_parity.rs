@@ -398,6 +398,21 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
                 "surfaces/cov-patch-open-box-rim-and-stitch-closes-it.json:b3",
             ],
         ),
+        // a cylinder that solidcore wrote as a cone of no angle, before #13815: it comes back as
+        // the cylinder it is, on the cone's frame (these four faces are the only such cones here)
+        (
+            set(&[
+                ".faces[*].surface.half_angle",
+                ".faces[*].surface.kind: cone -> cylinder",
+                ".faces[*].surface.radius",
+                ".faces[*].surface.radius_at_origin",
+            ]),
+            &[
+                "fillets/11991-chamfer-cylinder-edge-ending-on-a-round-tangent-line.json:b1",
+                "fillets/11991-round-cylinder-edge-ending-on-a-round-tangent-line.json:b1",
+                "fillets/3650-round-plate-edge-past-a-foot-round-onto-a-curved-rib-r2.json:b1",
+            ],
+        ),
         // a plane through three points: the kernel's plane holds no record of which kind it
         // came from, and the flat export never writes this kind
         (

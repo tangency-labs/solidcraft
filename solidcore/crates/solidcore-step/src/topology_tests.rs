@@ -1101,7 +1101,7 @@ fn edge_off(b: &Brep, p: V, q: V, on: impl Fn(V) -> f64) -> (f64, f64) {
         .iter()
         .find(|e| (close(at(e.vertices[0]), p) && close(at(e.vertices[1]), q)) || (close(at(e.vertices[0]), q) && close(at(e.vertices[1]), p)))
         .expect("the edge");
-    let eval = CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).unwrap();
+    let eval = CurveEval::new(e.nurbs.as_deref().unwrap_or(&e.curve)).unwrap();
     let [t0, t1] = e.interval;
     let worst = (0..=64).map(|i| eval.point(t0 + (t1 - t0) * f64::from(i) / 64.0).unwrap()).map(|p| on([p.x, p.y, p.z])).fold(0.0, f64::max);
     (worst, e.tolerance)
@@ -1212,7 +1212,7 @@ fn a_half_rim_with_no_curve_between_opposite_vertices_is_the_half_its_loops_leav
         // either variant, and require a midpoint on each side of the diameter.
         let mut sides = Vec::new();
         for edge in top_edges {
-            let eval = CurveEval::new(edge.nurbs.as_ref().unwrap_or(&edge.curve)).unwrap();
+            let eval = CurveEval::new(edge.nurbs.as_deref().unwrap_or(&edge.curve)).unwrap();
             let [lo, hi] = edge.interval;
             sides.push(eval.point(0.5 * (lo + hi)).unwrap().y);
             let slope = (big - small) / h;
@@ -2818,7 +2818,7 @@ fn a_long_wound_rational_edge_with_coarse_accuracy_is_split_for_its_pcurve_fit()
     for l in &s.brep.faces[0].loops {
         let Loop::Edges { edges } = l else { panic!("edge loop") };
         for u in edges {
-            let points = match &u.pcurve {
+            let points = match &*u.pcurve {
                 Curve2::Spline { points, .. } => points.len(),
                 Curve2::RationalSpline { homogeneous, .. } => homogeneous.len(),
             };
@@ -3368,7 +3368,7 @@ fn writing_a_cone_as_its_form_keeps_the_nurbs_surface() {
 /// is from `pole` there, at its farthest round the axis.
 fn spike_form_end(s: &Solid, pole: V) -> (f64, bool, f64) {
     let face = s.brep.faces.iter().find(|f| f.nurbs.is_some()).unwrap();
-    let Some(form @ BSurface::RationalSpline { v_knots, .. }) = &face.nurbs else { panic!("{:?}", face.nurbs) };
+    let Some(form @ BSurface::RationalSpline { v_knots, .. }) = face.nurbs.as_deref() else { panic!("{:?}", face.nurbs) };
     let eval = SurfaceEval::new(form).unwrap();
     let [[u0, u1], [v0, v1]] = face.domain;
     let first = eval.point([u0, v0]).unwrap().dist(v3(pole)) < eval.point([u0, v1]).unwrap().dist(v3(pole));
@@ -8009,7 +8009,7 @@ fn a_rim_arc_that_ends_within_the_tolerance_past_a_quarter_line_has_a_form_of_on
     assert_eq!(counts(b), [2, 1, 4, 6, 4]);
     let mut arcs = 0;
     for e in &b.edges {
-        let (BCurve::Circle { .. }, Some(BCurve::RationalSpline { knots, .. })) = (&e.curve, &e.nurbs) else { continue };
+        let (BCurve::Circle { .. }, Some(BCurve::RationalSpline { knots, .. })) = (&e.curve, e.nurbs.as_deref()) else { continue };
         arcs += 1;
         let (first, last) = (knots[0], knots[knots.len() - 1]);
         assert_eq!([first, last], e.interval, "the form is the arc");
@@ -9804,7 +9804,7 @@ fn patch_lines(b: &Brep) -> (Vec<(usize, f64)>, usize) {
     assert_eq!(edges.len(), 4);
     let (mut sides, mut against) = (Vec::new(), 0);
     for u in edges {
-        let Curve2::Spline { knots, points } = &u.pcurve else { panic!("{:?}", u.pcurve) };
+        let Curve2::Spline { knots, points } = &*u.pcurve else { panic!("{:?}", u.pcurve) };
         let e = &b.edges[u.edge as usize];
         let uv = |v: u32| [b.vertices[v as usize].point[0] / 10.0, b.vertices[v as usize].point[1] / 10.0];
         // Between its edge's ends: exactly where the proof gave the line, or (where the tolerance
@@ -12648,7 +12648,7 @@ fn shelled_revolve_with_sphere_cut_step_round_trip_pcurves_stay_within_edge_tole
                 .iter()
                 .map(|e| b::Edge {
                     curve: e.curve.clone(),
-                    nurbs: e.nurbs.cloned(),
+                    nurbs: e.nurbs.cloned().map(Into::into),
                     interval: e.interval,
                     vertices: e.vertices,
                     tolerance: e.tolerance,
@@ -12674,7 +12674,7 @@ fn shelled_revolve_with_sphere_cut_step_round_trip_pcurves_stay_within_edge_tole
                             }
                         }
                     };
-                    uses.push(OrientedEdge { edge: u.edge, forward: u.forward, pcurve });
+                    uses.push(OrientedEdge { edge: u.edge, forward: u.forward, pcurve: pcurve.into() });
                 }
                 loops.push(Loop::Edges { edges: uses });
             }
@@ -12684,7 +12684,7 @@ fn shelled_revolve_with_sphere_cut_step_round_trip_pcurves_stay_within_edge_tole
                 tolerance: face.tolerance,
                 regions: vec![Region { shells: vec![0], void: false }],
                 shells: vec![Shell::Faces { faces: vec![OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
-                faces: vec![b::Face { surface: face.surface.clone(), nurbs: face.nurbs.cloned(), domain: face.domain, loops }],
+                faces: vec![b::Face { surface: face.surface.clone(), nurbs: face.nurbs.cloned().map(Into::into), domain: face.domain, loops }],
                 edges,
                 vertices,
             };
@@ -12712,7 +12712,7 @@ fn shelled_revolve_with_sphere_cut_step_round_trip_pcurves_stay_within_edge_tole
                 for u in l {
                     let e = edge_of(u.edge);
                     let found = made_uses.iter().find(|m| m.edge as usize == e && m.forward == (u.forward != reversed)).unwrap();
-                    pcs.push(found.pcurve.clone());
+                    pcs.push((*found.pcurve).clone());
                 }
                 result.push(pcs);
             }
@@ -12752,11 +12752,11 @@ fn shelled_revolve_with_sphere_cut_step_round_trip_pcurves_stay_within_edge_tole
     let back = &imported.solids[0].brep;
 
     for (ei, e) in back.edges.iter().enumerate() {
-        let curve = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).unwrap();
+        let curve = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_deref().unwrap_or(&e.curve)).unwrap();
         let [t0, t1] = e.interval;
         for u in &e.uses {
             let f = &back.faces[u.face as usize];
-            let surf = SurfaceEval::new(f.nurbs.as_ref().unwrap_or(&f.surface)).unwrap();
+            let surf = SurfaceEval::new(f.nurbs.as_deref().unwrap_or(&f.surface)).unwrap();
             let Loop::Edges { edges } = &f.loops[u.r#loop as usize] else { continue };
             let used = &edges[u.position as usize];
             let mut smax = 0.0_f64;
@@ -13380,10 +13380,10 @@ fn moved_back(ctrl: &[[f64; 2]], weight: f64, back: f64, tolerance: f64) -> (usi
     b.faces[0].domain = [[0.0, 3.0], [0.0, 1.0]];
     b.edges.iter_mut().for_each(|e| e.tolerance = 1e-3);
     let Loop::Edges { edges } = &mut b.faces[0].loops[0] else { panic!("vertex loop") };
-    let u = edges.iter_mut().find(|u| matches!(&u.pcurve, Curve2::Spline { points, .. } if points.iter().all(|p| p[0] == 1.0))).unwrap();
-    let Curve2::Spline { points, .. } = &mut u.pcurve else { panic!("{:?}", u.pcurve) };
+    let u = edges.iter_mut().find(|u| matches!(&*u.pcurve, Curve2::Spline { points, .. } if points.iter().all(|p| p[0] == 1.0))).unwrap();
+    let Curve2::Spline { points, .. } = &mut *u.pcurve else { panic!("{:?}", u.pcurve) };
     points.iter_mut().for_each(|p| p[0] = 1.0 - back);
-    let (edge, before) = (u.edge as usize, u.pcurve.clone());
+    let (edge, before) = (u.edge as usize, (*u.pcurve).clone());
     b.edges[edge].tolerance = tolerance;
     let kept = crate::assembly::keep_smooth_pieces(&mut b, 0.0).unwrap();
     (kept, b, edge, before)
@@ -13456,7 +13456,7 @@ fn a_spline_face_is_kept_to_its_piece_only_where_each_edge_past_the_crease_is_wi
             assert_eq!([u_knots[0], u_knots[u_knots.len() - 1]], [1.0, 2.0]);
             let Loop::Edges { edges } = &b.faces[0].loops[0] else { panic!("vertex loop") };
             for u in edges {
-                let Curve2::Spline { points, .. } = &u.pcurve else { panic!("{:?}", u.pcurve) };
+                let Curve2::Spline { points, .. } = &*u.pcurve else { panic!("{:?}", u.pcurve) };
                 assert!(points.iter().all(|p| (1.0..=2.0).contains(&p[0])), "{points:?}");
             }
             let move_bound = move_onto_one(&whole, &before);
