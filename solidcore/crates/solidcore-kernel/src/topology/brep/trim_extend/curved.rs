@@ -153,6 +153,8 @@ struct Trim {
     /// The places in `outer` of the curves made for it (the moved edge, the lengthened
     /// neighbours, the carried and added pieces): where the trim has grown.
     fresh: Vec<usize>,
+    /// The curves of `outer` that carry the moved edge on past its own ends.
+    run_on: Vec<usize>,
 }
 
 impl Trim {
@@ -358,6 +360,7 @@ fn trim_on_surface(
         .dot(normal_at(k, &own, &whole, middle)?)
         < 0.0;
 
+    let run_on = trim.run_on;
     let mut curves = trim.outer;
     let mut counts = vec![curves.len()];
     for l in loops.into_iter().skip(1) {
@@ -376,11 +379,17 @@ fn trim_on_surface(
         domain,
         counts,
         curves,
+        run_on,
         tol,
     };
     let mut nb = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     nb.set_tolerance(tol);
-    let Built { face, edges, added } = build_into(k, &mut nb, g)?;
+    let Built {
+        face,
+        edges,
+        added,
+        run_on,
+    } = build_into(k, &mut nb, g)?;
     // built facing the surface's normal (`build_into`): turned over (its surface's u and v
     // swapped) where that is not the way the old face faced
     if old_same == flip {
@@ -398,6 +407,7 @@ fn trim_on_surface(
         face,
         edges,
         added,
+        run_on,
     })
 }
 
@@ -955,6 +965,7 @@ fn trimmed(
     piece.trim(k, &mut span, TrimMode::Silent)?;
 
     let mut fresh: Vec<usize> = Vec::new();
+    let mut run_on: Vec<usize> = Vec::new();
     let mut new_outer: Vec<NewCurve> = Vec::new();
     // the edges from the one after the picked one round to the one before it, kept
     let last = round.len().saturating_sub(1);
@@ -966,10 +977,12 @@ fn trimmed(
         });
     }
     let mut push = |c: NewCurve, new: bool| {
+        let at = new_outer.len();
         if new {
-            fresh.push(new_outer.len());
+            fresh.push(at);
         }
         new_outer.push(c);
+        at
     };
     // the edge before, carried to the first corner
     if is_straight(&before.curve, tol)? && is_straight(&c0.carried, tol)? {
@@ -996,14 +1009,14 @@ fn trimmed(
     }
     // the moved edge carried back from its start to the first corner, run toward it
     if let Some(added) = c0.added {
-        push(
+        run_on.push(push(
             NewCurve {
                 from: None,
                 curve: added,
                 orientation: OrientType::Opposite,
             },
             true,
-        );
+        ));
     }
     push(
         NewCurve {
@@ -1014,14 +1027,14 @@ fn trimmed(
         true,
     );
     if let Some(added) = c1.added {
-        push(
+        run_on.push(push(
             NewCurve {
                 from: None,
                 curve: added,
                 orientation: OrientType::Same,
             },
             true,
-        );
+        ));
     }
     // the edge after, carried back from the last corner
     if is_straight(&after.curve, tol)? && is_straight(&c1.carried, tol)? {
@@ -1049,6 +1062,7 @@ fn trimmed(
     Ok(Trim {
         outer: new_outer,
         fresh,
+        run_on,
     })
 }
 
@@ -1249,6 +1263,7 @@ mod tests {
                     OrientType::Same,
                 ),
             ],
+            run_on: Vec::new(),
             tol: TOL,
         };
         let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
@@ -1424,6 +1439,8 @@ mod tests {
                     "{how:?}: no corner at {at:?}"
                 );
             }
+            // those two are the moved top's own, not a neighbour's
+            assert_eq!(out.run_on, out.added, "{how:?}");
             // each point of the moved top on the cylinder and 5 from the old top, unrolled
             let moved = out
                 .edges
@@ -1605,6 +1622,7 @@ mod tests {
                     orientation,
                 })
                 .collect(),
+            run_on: Vec::new(),
             tol: TOL,
         };
         let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
