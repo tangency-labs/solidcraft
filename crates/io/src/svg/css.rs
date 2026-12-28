@@ -9,14 +9,13 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 
 use super::{attr, attrs, reference_char};
-use crate::{IoError, Result};
-
 /// The properties read from a sheet.
 const PROPERTIES: [&str; 3] = ["display", "visibility", "font-size"];
-/// The most selectors kept. Only those that set a property in [`PROPERTIES`] count.
+/// The most selectors kept, later ones not being read. Only those that set a property in
+/// [`PROPERTIES`] count.
 const MAX_RULES: usize = 4096;
 /// The most selectors tried against elements in one reading, so that many rules on one class and
-/// many elements of that class cannot take for ever.
+/// many elements of that class cannot take for ever; past it the sheet is not applied.
 const MAX_MATCHES: usize = 20_000_000;
 /// The most classes one selector may ask for, and the longest value kept: longer ones are no
 /// drawing's, and both are read again for every element.
@@ -38,14 +37,16 @@ pub(super) struct Sheet {
     /// Rules by one thing their selector asks for: `#id`, `.class` or an element name.
     by_key: HashMap<String, Vec<usize>>,
     matches: usize,
+    /// Whether a limit was met, so that part of the sheet was not read.
+    pub(super) cut: bool,
 }
 
 impl Sheet {
     /// The rules of every `<style>` element of `text`, which may stand after what they style.
-    pub(super) fn read(text: &str) -> Result<Sheet> {
+    pub(super) fn read(text: &str) -> Sheet {
         let mut sheet = Sheet::default();
         if !text.contains("style") {
-            return Ok(sheet);
+            return sheet;
         }
         let mut rd = Reader::from_reader(text.as_bytes());
         let mut buf = Vec::new();
@@ -63,7 +64,7 @@ impl Sheet {
                 }
                 Event::End(e) if e.local_name().as_ref() == b"style" => {
                     if let Some(css) = open.take() {
-                        sheet.add(&css)?;
+                        sheet.add(&css);
                     }
                 }
                 Event::Text(t) => open.iter_mut().for_each(|s| s.push_str(&String::from_utf8_lossy(t.as_ref()))),
@@ -74,10 +75,10 @@ impl Sheet {
             }
             buf.clear();
         }
-        Ok(sheet)
+        sheet
     }
 
-    fn add(&mut self, css: &str) -> Result<()> {
+    fn add(&mut self, css: &str) {
         let css = without_comments_and_strings(css);
         let mut rest = css.as_str();
         while let Some(open) = rest.find(['{', ';']) {
@@ -111,7 +112,8 @@ impl Sheet {
             for selector in head.split(',') {
                 let Some(mut rule) = selector_of(selector.trim()) else { continue };
                 if self.rules.len() >= MAX_RULES {
-                    return Err(IoError::Invalid("the drawing's style sheet has too many rules".into()));
+                    self.cut = true;
+                    return;
                 }
                 rule.declarations.clone_from(&declarations);
                 let key = match (&rule.id, rule.classes.first(), &rule.element) {
@@ -123,15 +125,14 @@ impl Sheet {
                 self.rules.push(rule);
             }
         }
-        Ok(())
     }
 
     /// Put what the sheets say of element `name` into its attributes `a`, as its `style`: a sheet
     /// wins over a presentation attribute, and the element's own `style` wins over a sheet unless
     /// the sheet says `!important`.
-    pub(super) fn apply(&mut self, name: &str, a: &mut Vec<(String, String)>) -> Result<()> {
-        if self.rules.is_empty() {
-            return Ok(());
+    pub(super) fn apply(&mut self, name: &str, a: &mut Vec<(String, String)>) {
+        if self.rules.is_empty() || self.matches > MAX_MATCHES {
+            return;
         }
         let id = attr(a, "id");
         let classes: HashSet<&str> = attr(a, "class").unwrap_or("").split_ascii_whitespace().collect();
@@ -143,7 +144,8 @@ impl Sheet {
             let Some(at) = self.by_key.get(&key) else { continue };
             self.matches = self.matches.saturating_add(at.len());
             if self.matches > MAX_MATCHES {
-                return Err(IoError::Invalid("the drawing is too complex".into()));
+                self.cut = true;
+                return;
             }
             for &order in at {
                 let Some(rule) = self.rules.get(order) else { continue };
@@ -176,7 +178,7 @@ impl Sheet {
             taken.push(*property);
         }
         if add.is_empty() {
-            return Ok(());
+            return;
         }
         a.retain(|(k, _)| !taken.contains(&k.as_str()));
         match a.iter_mut().find(|(k, _)| k == "style") {
@@ -189,7 +191,6 @@ impl Sheet {
             }
             None => a.push(("style".into(), add)),
         }
-        Ok(())
     }
 }
 

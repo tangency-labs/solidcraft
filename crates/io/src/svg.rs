@@ -319,6 +319,8 @@ pub struct SvgLeftOut {
     /// `<switch>` elements with no child whose conditions hold (none in English), where the first
     /// child that draws something was used.
     pub switch_fallbacks: usize,
+    /// The file's `<style>` sheets have more rules, or ask for more matching, than is read.
+    pub style_sheet_cut: bool,
 }
 
 impl SvgLeftOut {
@@ -336,6 +338,9 @@ impl SvgLeftOut {
         }
         if self.switch_fallbacks > 0 {
             out.push(format!("{} <switch> element(s) have no version in English, so the first one in each was used", self.switch_fallbacks));
+        }
+        if self.style_sheet_cut {
+            out.push("part of the file's style sheet was not read, so some of what it hides or sizes may come in as if it had none".into());
         }
         out
     }
@@ -1254,7 +1259,7 @@ impl SvgReader<'_> {
             let mut a = attrs(&e);
             let parent = stack.last().copied().or(root).unwrap_or(base);
             let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
-            self.sheet.apply(&name, &mut a)?;
+            self.sheet.apply(&name, &mut a);
             // A `symbol` or `svg` a reference points at is drawn in the box the reference gives it,
             // not where it is defined (#15538).
             let referenced = first && target.is_some() && matches!(name.as_str(), "symbol" | "svg");
@@ -1543,13 +1548,14 @@ fn read_svg_out(text: &str, dpi: f64, keep_empty_fields: bool) -> Result<Out> {
         ids: HashMap::new(),
         indexed: false,
         unheld: None,
-        sheet: css::Sheet::read(text)?,
+        sheet: css::Sheet::read(text),
         out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new(), keep_empty_fields, unread_runs: 0, left_out: SvgLeftOut::default() },
         chain: Vec::new(),
         work: 0,
         use_bytes: 0,
     };
     reader.read_span(0..text.len(), Tf::ID, 0, None)?;
+    reader.out.left_out.style_sheet_cut = reader.sheet.cut;
     Ok(reader.out)
 }
 
@@ -2036,8 +2042,6 @@ mod tests {
         }
     }
 
-    /// #9641: a file with nothing to import says why (an embedded picture, shapes from another
-    /// file, not an SVG at all), and SVG files saved as UTF-16 or with a byte-order mark read.
     /// A `<style>` sheet hides elements and sizes text by class, id or element name, as a
     /// presentation attribute or the element's own `style` would.
     #[test]
@@ -2092,6 +2096,27 @@ mod tests {
         assert!(heights.len() == 2 && (heights[1] / heights[0] - 8.0).abs() < 1e-9, "{heights:?}");
     }
 
+    /// A sheet with more rules than are kept is read up to the limit: the drawing still comes in,
+    /// with a warning.
+    #[test]
+    fn a_style_sheet_past_its_limit_is_read_that_far_and_warned_of() {
+        let svg = |fillers: usize| {
+            let fillers = ".f{display:none}".repeat(fillers);
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg"><style>.first{{display:none}}{fillers}.last{{display:none}}</style>
+                <path class="first" d="M0 0h1"/><path class="last" d="M0 1h1"/><path d="M0 2h1"/></svg>"#
+            )
+        };
+        let whole = read_svg_drawing(&svg(4094)).unwrap();
+        assert_eq!(whole.geometry.len(), 1);
+        assert!(whole.left_out.warnings().is_empty(), "{:?}", whole.left_out);
+        let cut = read_svg_drawing(&svg(4095)).unwrap();
+        assert_eq!(cut.geometry.len(), 2);
+        assert!(cut.left_out.warnings().iter().any(|w| w.contains("style sheet")), "{:?}", cut.left_out);
+    }
+
+    /// #9641: a file with nothing to import says why (an embedded picture, shapes from another
+    /// file, not an SVG at all), and SVG files saved as UTF-16 or with a byte-order mark read.
     #[test]
     fn a_drawing_with_nothing_to_import_says_why() {
         let picture = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="64" height="64">
