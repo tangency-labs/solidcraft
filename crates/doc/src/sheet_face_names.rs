@@ -695,6 +695,42 @@ impl SurfaceSheet {
         Some(SheetPart::Rim { panel: key, edge })
     }
 
+    /// The rim of the panel with key `panel` on edge `edge` of the body it was converted from
+    /// (between `faces`), by where it lies to the bend that makes the panel, as [`rim_edges`] tells
+    /// a bent panel's rims apart: what builds up to 0.51.2 named it by. None on a panel no bend
+    /// makes, and where the edge gives several rims that lie otherwise.
+    pub(crate) fn converted_rim_by_bend(&self, panel: &str, edge: usize, faces: [usize; 2]) -> Option<RimEdge> {
+        let i = self.sheet.panels.iter().position(|p| p.name == panel)?;
+        let (an, (lo, hi)) = bend_making(&self.sheet, i).or_else(|| contour_bend(&self.sheet, &self.recipes, i))?;
+        let origins = self.panel_origins(i);
+        let segs = &self.sheet.panels.get(i)?.region.outer.segs;
+        let lines: Vec<(usize, (Vec2, Vec2))> = segs
+            .iter()
+            .enumerate()
+            .filter_map(|(k, s)| match *s {
+                Seg2::Line { a, b } if a.dist(b) > 1e-9 => Some((k, (a, b))),
+                _ => None,
+            })
+            .collect();
+        let outline: Vec<(Vec2, Vec2)> = lines.iter().map(|(_, line)| *line).collect();
+        let small = self.sheet.thickness * 1e-3;
+        let along = |p: Vec2| (p - an.origin).dot(an.dir);
+        let mut found = None;
+        for (k, (a, b)) in lines {
+            let Some([source]) = origins.outer.get(k).and_then(|s| s.as_deref()) else { continue };
+            if source.edge != edge || source.faces != faces {
+                continue;
+            }
+            let Some(rim) = edge_of_bend(&self.sheet, &outline, an, (lo, hi), a, b) else { continue };
+            // An edge past both ends of the bend is a rim at each.
+            let both = along(a).min(along(b)) < lo - small && along(a).max(along(b)) > hi + small;
+            if (both && matches!(rim, RimEdge::Past { .. })) || found.replace(rim.clone()).is_some_and(|other| other != rim) {
+                return None;
+            }
+        }
+        found
+    }
+
     /// Keeps what names the walls of a hole the cut `feature` makes in the panel with key `panel`
     /// (see [`HoleRecord`]): `hole` is its loop in the panel's chart, cut along the profiles `drawn`
     /// of the cut's sketch `ss` (in the sketch's coordinates, which `chart` maps into the panel's

@@ -33,7 +33,7 @@ use cad_values::Vec3;
 use solidcraft_kernel::history::{FaceOrigin, FaceProv, History};
 
 use crate::ModelBody;
-use crate::lineage::{Lineage, Operand};
+use crate::lineage::{EarlierName, GrownFace, Lineage, Operand};
 use crate::naming::NamingOrigin;
 
 /// The names of a body's faces, with what finding them again needs.
@@ -66,7 +66,8 @@ pub(crate) struct FaceInfo {
     pub verified: bool,
     /// The name a Split Face piece had before Split Face named its pieces (told apart by the
     /// faces around it, see [`split_pieces`]): a reference a design saved then holds finds this very
-    /// face by it.
+    /// face by it. Or the name builds up to 0.51.2 gave it, where a rim of a converted sheet is in
+    /// it (see [`keep_rim_names`]).
     pub former: Option<String>,
     /// The name builds before gave this face where another face has it now, so the face can't
     /// keep it as [`FaceInfo::former`]. An edge name holding it can still say which edge was
@@ -231,11 +232,13 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     let edges = edge_roles(&named);
     let adjacent = adjacency(h);
     let legacy = lineage.pieces.as_ref().and_then(|_| former_pieces(&named, &adjacent, by_place(&o.feature, &centres)));
+    let rims = rim_names(&named, &adjacent, by_place(&o.feature, &centres), lineage, fid, &centres);
     // Every face's name as builds before gave it, where they named some of these from geometry.
     let then = (!unnamed_before.is_empty()).then(|| {
         // Geometry lent them the names the faces before had then, not those they have now.
         let geometric = crate::naming::geometric_names_from(b, o, named.len(), &names_before);
-        let mut then: Vec<Named> = named.iter().map(|n| Named { name: n.former.clone().unwrap_or_else(|| n.name.clone()), ..n.clone() }).collect();
+        let former = |n: &Named| n.former.clone().filter(|f| !names_rim_by_bend(f));
+        let mut then: Vec<Named> = named.iter().map(|n| Named { name: former(n).unwrap_or_else(|| n.name.clone()), ..n.clone() }).collect();
         for &fi in unnamed_before {
             let (Some(slot), Some(name)) = (then.get_mut(fi), geometric.get(fi)) else { continue };
             *slot = Named { name: crate::naming::strip_piece(name).to_string(), ..Named::default() };
@@ -254,6 +257,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
         Some(then) => keep_earlier_names(names, &then, unnamed_before),
         None => names,
     };
+    let names = keep_rim_names(names, rims);
     Some(part_shared_former_names(names, &adjacent, by_place(&o.feature, &centres)))
 }
 
@@ -262,9 +266,60 @@ fn names_before(body: &ModelBody) -> Arc<Vec<String>> {
     let names = crate::naming::names(body);
     let then = names.faces.iter().enumerate().map(|(i, now)| {
         let info = names.info.get(i);
-        info.and_then(|x| x.edge_former.as_ref().or(x.former.as_ref())).unwrap_or(now).clone()
+        info.and_then(|x| x.edge_former.as_ref().or(x.former.as_ref())).filter(|then| !names_rim_by_bend(then)).unwrap_or(now).clone()
     });
     Arc::new(then.collect())
+}
+
+/// The roles of a bent panel's rims by where each lies to its bend (see `RimEdge::role`), as they
+/// stand in a name: builds up to 0.51.2 named a converted sheet's rims so.
+const RIMS_BY_BEND: [&str; 5] = [":far:", ":end0:", ":end1:", ":past0:", ":past1:"];
+
+/// Whether a rim named by where it lies to its bend is in `name`.
+fn names_rim_by_bend(name: &str) -> bool {
+    RIMS_BY_BEND.iter().any(|role| name.contains(role))
+}
+
+/// The name builds up to 0.51.2 gave each face, where a rim of a converted sheet had another name
+/// then (see `lineage::EarlierName`): `None` where no face's name had one in it. The pieces of a
+/// face were told apart by the names their neighbours had then.
+fn rim_names(
+    named: &[Named],
+    adjacent: &[(usize, usize)],
+    by_place: Option<&dyn Fn() -> Vec<Vec3>>,
+    lineage: &Lineage,
+    fid: u64,
+    centres: &dyn Fn() -> Vec<Vec3>,
+) -> Option<Vec<String>> {
+    let rim = |n: &Named| n.former.clone().filter(|f| names_rim_by_bend(f));
+    if named.iter().all(|n| rim(n).is_none()) {
+        return None;
+    }
+    let then: Vec<Named> = named.iter().map(|n| Named { name: rim(n).unwrap_or_else(|| n.name.clone()), former: None, ..n.clone() }).collect();
+    let parents: Vec<(String, bool)> = then.iter().map(|n| (n.name.clone(), n.verified)).collect();
+    let names = fold_cap_pieces(qualify_at(then, adjacent, by_place), &parents, &lineage.cap_pieces);
+    let names = match lineage.pieces.as_deref() {
+        Some(pieces) => split_pieces(names, &parents, None, pieces, fid, centres),
+        None => names,
+    };
+    Some(names.faces.as_ref().clone())
+}
+
+/// `names` with the names builds up to 0.51.2 gave the faces (`then`, see [`rim_names`]) kept as
+/// their [`FaceInfo::former`] names, where a rim of a converted sheet is in them: a flange, a
+/// fillet or a sketch on such a rim saved then finds it (#42684). Any other former name a face has
+/// stays, and a name another face has now stays that face's own.
+fn keep_rim_names(mut names: Names, then: Option<Vec<String>>) -> Names {
+    let Some(then) = then else { return names };
+    let taken: BTreeSet<&str> =
+        names.faces.iter().chain(names.info.iter().flat_map(|i| i.synonyms.iter().chain(&i.aliases))).map(String::as_str).collect();
+    for ((now, info), then) in names.faces.iter().zip(&mut names.info).zip(&then) {
+        let kept = info.former.as_deref().is_some_and(|f| !names_rim_by_bend(f));
+        if !kept {
+            info.former = (now != then && names_rim_by_bend(then) && !taken.contains(then.as_str())).then(|| then.clone());
+        }
+    }
+    names
 }
 
 /// The faces of `lineage`'s body that builds before named from geometry (see
@@ -362,6 +417,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     let edges = edge_roles(&named);
     let adjacent = adjacency(h);
     let legacy = lineage.pieces.as_ref().and_then(|_| former_pieces(&named, &adjacent, by_place(&o.feature, &centres)));
+    let rims = rim_names(&named, &adjacent, by_place(&o.feature, &centres), lineage, fid, &centres);
     let names = qualify_at(named, &adjacent, by_place(&o.feature, &centres));
     if needed_centres.get() {
         return None;
@@ -372,7 +428,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
         Some(pieces) => split_pieces(names, &parents, legacy.as_deref(), pieces, fid, &centres),
         None => names,
     };
-    let names = part_shared_former_names(names, &adjacent, by_place(&o.feature, &centres));
+    let names = part_shared_former_names(keep_rim_names(names, rims), &adjacent, by_place(&o.feature, &centres));
     (!needed_centres.get()).then_some(names)
 }
 
@@ -871,13 +927,49 @@ impl<'a> OperandNames<'a> {
                     (None, None) => (format!("F{feature}:{}", grown.role), true),
                 };
                 let edge = after(grown.edge.as_slice()).flatten().map(|rim| (rim.name, rim.verified));
-                Some(Named { name, verified, ordinal: grown.ordinal, edge, ..Named::default() })
+                let former = self.earlier_name(grown, feature).filter(|then| *then != name);
+                Some(Named { name, verified, ordinal: grown.ordinal, edge, former, ..Named::default() })
             }
         }
     }
 
+    /// The name builds up to 0.51.2 gave the face `grown` feature `feature` made, where a rim of a
+    /// converted sheet was in it (see `lineage::EarlierName`).
+    fn earlier_name(&self, grown: &GrownFace, feature: u64) -> Option<String> {
+        let then = |k: usize| self.names.info.get(k)?.former.as_deref().filter(|f| names_rim_by_bend(f));
+        // The rims among `rims` that had the role `role`, as one name: the rim's, or that of the
+        // rim they are pieces of.
+        let rim = |rims: &[usize], role: &str| -> Option<String> {
+            let had = |name: &&str| {
+                let rest = crate::persistent_name::split_feature(name).and_then(|(_, made)| made.strip_prefix(role));
+                rest.is_some_and(|rest| rest.starts_with(':'))
+            };
+            let names: Vec<&str> = rims.iter().filter_map(|k| then(*k)).filter(had).collect();
+            let first = *names.first()?;
+            if let [one] = names.as_slice() {
+                return Some((*one).to_string());
+            }
+            let stem = crate::naming::strip_piece(first);
+            names.iter().all(|n| crate::naming::strip_piece(n) == stem).then(|| stem.to_string())
+        };
+        match grown.earlier.as_ref() {
+            Some(EarlierName::Converted { role, on }) => {
+                let [on] = on.as_slice() else { return None };
+                Some(format!("F{feature}:{role}:{}", self.names.faces.get(*on)?))
+            }
+            Some(EarlierName::Rim { role, rims }) => rim(rims, role),
+            Some(EarlierName::OnRim { role, rims }) => Some(format!("F{feature}:{}:{}", grown.role, rim(rims, role)?)),
+            // After one face that had such a name.
+            None => match (grown.on.as_slice(), grown.across.as_slice()) {
+                ([on], []) => Some(format!("F{feature}:{}:{}", grown.role, then(*on)?)),
+                _ => None,
+            },
+        }
+    }
+
     /// Edge name `edge` of this operand as builds before wrote it, where a face it separates has
-    /// a former name by index (see [`keep_earlier_names`]).
+    /// a former name by index (see [`keep_earlier_names`]) or by a converted sheet's rim (see
+    /// [`keep_rim_names`]).
     fn former_edge(&self, edge: &str) -> Option<String> {
         let bare = crate::piece_names::strip_edge_number(edge);
         let number = edge.get(bare.len()..)?;
@@ -886,7 +978,7 @@ impl<'a> OperandNames<'a> {
             .into_iter()
             .map(|side| {
                 let former = self.names.faces.iter().position(|n| n == side).and_then(|i| self.names.info.get(i)?.former.as_deref());
-                match former.filter(|f| named_by_index(crate::naming::strip_piece(f))) {
+                match former.filter(|f| named_by_index(crate::naming::strip_piece(f)) || names_rim_by_bend(f)) {
                     Some(former) => {
                         changed = true;
                         former
@@ -1161,6 +1253,16 @@ fn merged(names: Vec<Named>, fid: u64) -> Option<Named> {
     // The former name of the face whose name it takes, when only one face has it (see `FaceInfo::former`).
     let (former, edge_former, parted) = match names.as_slice() {
         [one] => (one.former.clone(), one.edge_former.clone(), one.parted.clone()),
+        // Faces of which some had a name with a converted sheet's rim in it are merged by those
+        // names alike.
+        _ if names.iter().any(|n| n.former.as_deref().is_some_and(names_rim_by_bend)) => {
+            let then = |n: &Named| {
+                let rim = n.former.clone().filter(|f| names_rim_by_bend(f));
+                Named { name: rim.unwrap_or_else(|| n.name.clone()), verified: n.verified, ..Named::default() }
+            };
+            let then = merged(names.iter().map(then).collect(), fid).map(|n| n.name);
+            (then.filter(|then| *then != name && names_rim_by_bend(then)), None, BTreeSet::new())
+        }
         _ => (None, None, BTreeSet::new()),
     };
     let edge = match names.as_slice() {
