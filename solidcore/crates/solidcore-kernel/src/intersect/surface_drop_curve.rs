@@ -113,7 +113,7 @@ use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, Solution
 use crate::geom::tol::is_zero;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::intersect::surface_drop_lib::p3::DropSolveContext;
+use crate::intersect::surface_drop_lib::p3::{DropSolveContext, TraceOptions};
 use crate::intersect::surface_tracer::{
     flush_curve, trace_curve_base, NextPoint, SurfaceTrace, SurfaceTracer, TraceOutput, TracePoint,
     TracePointId, TracePointType,
@@ -415,94 +415,12 @@ fn create_iso_parametric_curve(
     }
 }
 
-/// What `DropIsoCurve` found.
-#[derive(Debug, Clone)]
-struct IsoDrop {
-    /// `rbSuccessfulIsoDrop`.
-    success: bool,
-    /// `rdMaxDropToSurf`.
-    max_dist: f64,
-    /// `rpIsoUVCurve`.
-    iso_curve: Option<Curve>,
-    /// `pdMaxApproxDev`.
-    deviation: f64,
-}
-
-/// `DropIsoCurve(ctx, domain, curve, interval, start_uv, tol, ..)`.
-fn drop_iso_curve(
-    k: &Kernel,
-    surface: &Surface,
-    uv_domain: &Extent2d,
-    curve: &Curve,
-    interval: &Extent1d,
-    start_uv: Point2,
-    approx_tol: f64,
-) -> Result<IsoDrop> {
-    let r = surface.drop_iso_curve(k, uv_domain, curve, interval, start_uv, approx_tol)?;
-    Ok(IsoDrop {
-        success: r.successful,
-        max_dist: r.max_drop_to_surf,
-        iso_curve: r.iso_uv_curve.map(Curve::from),
-        deviation: r.max_approx_dev,
-    })
-}
-
 /// A shorter-lived copy of the face solve context, for one drop.
 fn reborrow<'b, O: SolutionObject>(c: &'b mut DropSolveContext<'_, O>) -> DropSolveContext<'b, O> {
     DropSolveContext {
         solver: &mut *c.solver,
         handle: c.handle,
     }
-}
-
-/// `DropCurve(ctx, domain, curve, interval, tol, maxDist, maxDev, uvCurves,
-/// bKeepAllDropCurves, NULL, bCreatingUVTrimCurve)` (virtual): the plane override;
-/// other kinds run `SmSurface::DropCurve`. Returns the largest drop distance, the
-/// deviation and the UV curves. With the caller's face solve `context` the drop runs
-/// under it; without one, as for [`surface_global_point_solve`] (`DoTrace` runs with
-/// the surface cache's point testing off), the start point drop's `GlobalPointSolve`
-/// keeps its fast-drop solutions unclassified (no face test).
-#[allow(clippy::too_many_arguments)] // upstream's argument list
-fn surface_drop_curve<O: SolutionObject>(
-    k: &Kernel,
-    surface: &Surface,
-    uv_domain: &Extent2d,
-    curve: &Curve,
-    interval: &Extent1d,
-    approx_tol: f64,
-    keep_all: bool,
-    creating_uv_trim_curve: bool,
-    context: Option<DropSolveContext<'_, O>>,
-) -> Result<(f64, f64, Vec<Curve>)> {
-    // `smsurf_GetSurfaceCache` inside the drop hands back the face's cache of a
-    // face-owned surface: the caller's solve context builds it
-    let r = match context {
-        Some(context) => surface.drop_curve_with_context::<O>(
-            k,
-            uv_domain,
-            curve,
-            interval,
-            approx_tol,
-            keep_all,
-            None,
-            creating_uv_trim_curve,
-            context,
-        )?,
-        // (without one, the start drop keeps its fast-drop solutions unclassified:
-        // `DoTrace` leaves the cache's point testing off)
-        None => surface.drop_curve_face_tested::<O>(
-            k,
-            uv_domain,
-            curve,
-            interval,
-            approx_tol,
-            keep_all,
-            None,
-            creating_uv_trim_curve,
-            None,
-        )?,
-    };
-    Ok((r.max_drop_to_surf, r.max_approx_dev, r.uv_curves))
 }
 
 /// `IsClosed(domain, param)` (default arguments); a failure answers `false`.
@@ -596,6 +514,12 @@ pub fn add_break(breaks: &mut Vec<f64>, new_break: f64) {
 
     // insert new value
     breaks.insert(insertion, new_break);
+}
+
+/// Whether two start points of a trace are one, as [`SurfaceTracer::add_start_point`] takes
+/// them.
+fn same_start(a: Point2, b: Point2) -> bool {
+    a.distance_squared(b) < EFF_ZERO
 }
 
 /// `sm_IsGrazingIntersection`: whether the tangents of `curve1` at `param1` and
@@ -709,6 +633,46 @@ fn nearest_start_feet(
     Ok(feet)
 }
 
+/// The points of the surface at `point`, a point of a curve that lies on the surface to `tol`,
+/// given the `feet` of the surface's normals through it. A normal through a ring's tube meets
+/// the tube twice, and the solve for normals ([`SolverOperation::Normalize`]) can give the far
+/// side alone, which is no point of the curve: read as one, it took the curve's start across a
+/// seam the curve doesn't cross, and the curve was traced a second time. So where every foot is
+/// farther from `point` than `tol`, these are the surface's points at it instead, or `feet`
+/// where there are none. No feet stay none: the curve runs out of the domain there.
+///
+/// # Errors
+///
+/// Those of the evaluations and of the point solve.
+fn feet_on_surface(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    point: Point3,
+    tol: f64,
+    feet: Vec<Point2>,
+) -> Result<Vec<Point2>> {
+    if feet.is_empty() {
+        return Ok(feet);
+    }
+    for &foot in &feet {
+        if surface.evaluate_point(k, foot)?.distance(point) <= tol {
+            return Ok(feet);
+        }
+    }
+    let at = surface_global_point_solve(
+        k,
+        surface,
+        uv_domain,
+        SolverOperation::Intersect,
+        point,
+        tol,
+        Some(tol),
+        SolutionRequested::All,
+    )?;
+    Ok(if at.is_empty() { feet } else { at })
+}
+
 // ---- the drop curve -----------------------------------------------------------------------
 
 /// The surface drop-curve tracer (`SmSurfaceDropCurve`).
@@ -729,6 +693,8 @@ pub struct SurfaceDropCurve<'s> {
     /// `m_bCurveIsOnSurface`: the curve lies on the surface (tighter drop
     /// tolerances), else only near it.
     pub curve_is_on_surface: bool,
+    /// Only a boundary intersection must fit both residuals in one distance.
+    pub(super) combined_error: bool,
     /// `m_pCurveKnotVector`: the curve's unique knots (`None`: not made yet).
     pub curve_knot_vector: Option<Vec<f64>>,
     /// `m_pCurveBreaks`: the sorted curve break parameters (`None`: not made yet).
@@ -757,6 +723,7 @@ impl<'s> SurfaceDropCurve<'s> {
             working_uv_domain: Extent2d::new(),
             max_distance_to_surface: 0.0,
             curve_is_on_surface: false,
+            combined_error: false,
             curve_knot_vector: None,
             curve_breaks: None,
         })
@@ -1067,7 +1034,7 @@ impl<'s> SurfaceDropCurve<'s> {
         out.max_drop_dists.clear();
         out.deviations.clear();
 
-        let dropped = self.base.surface.drop_curve_splitting_seams(
+        let dropped = self.base.surface.drop_trace_interval(
             k,
             &self.base.uv_domain,
             self.curve,
@@ -1075,6 +1042,11 @@ impl<'s> SurfaceDropCurve<'s> {
             self.base.approx_tol_3d,
             true,
             context,
+            TraceOptions {
+                split_at_seams: true,
+                combined_error: self.combined_error,
+                before: false,
+            },
         )?;
 
         for c in dropped.uv_curves {
@@ -1591,6 +1563,9 @@ impl<'s> SurfaceDropCurve<'s> {
 
             // process all StartPoint drop points - treat multiple drop points on a seam as two curves
             let mut uv_last = Vec2::ZERO;
+            // (not upstream: where this interval's iso curves start, each on the side of the
+            // seam the curve runs into)
+            let mut iso_starts: Vec<Point2> = Vec::new();
             let mut jj = 0usize;
             while jj < solutions.len() {
                 let mut uv = index2(&solutions, jj)?;
@@ -1633,7 +1608,7 @@ impl<'s> SurfaceDropCurve<'s> {
 
                 // see if working curve interval drops to Surface isoParameterCurve with the same parameterization
                 uv = surface.snap_to_knots(k, uv, EFF_ZERO_SQRT / 100.0)?;
-                let drop = match drop_iso_curve(k, surface, &uv_domain, curve, &ivl, uv, approx_tol)
+                let drop = match surface.drop_iso_curve(k, &uv_domain, curve, &ivl, uv, approx_tol)
                 {
                     Ok(d) => d,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -1644,10 +1619,10 @@ impl<'s> SurfaceDropCurve<'s> {
                 };
 
                 // when interval drops to Surface isoParameterCurve
-                if drop.success {
-                    let mut iso_curve = drop.iso_curve;
-                    let mut max_dist = drop.max_dist;
-                    let mut deviation = drop.deviation;
+                if drop.fits(self.combined_error, approx_tol) {
+                    let mut iso_curve = drop.iso_uv_curve.map(Curve::from);
+                    let mut max_dist = drop.max_drop_to_surf;
+                    let mut deviation = drop.max_approx_dev;
                     let mut kk = ii + 1;
 
                     // extend isoLine through as many breakPoints as possible
@@ -1658,12 +1633,12 @@ impl<'s> SurfaceDropCurve<'s> {
 
                         // see if extended interval drops to Surface isoParameterCurve
                         let drop2 =
-                            drop_iso_curve(k, surface, &uv_domain, curve, &ivl2, uv, approx_tol)?;
+                            surface.drop_iso_curve(k, &uv_domain, curve, &ivl2, uv, approx_tol)?;
                         // if it does replace old line with new and continue
-                        if drop2.success {
-                            iso_curve = drop2.iso_curve;
-                            max_dist = drop2.max_dist;
-                            deviation = drop2.deviation;
+                        if drop2.fits(self.combined_error, approx_tol) {
+                            iso_curve = drop2.iso_uv_curve.map(Curve::from);
+                            max_dist = drop2.max_drop_to_surf;
+                            deviation = drop2.max_approx_dev;
 
                             // gwc:change need to increase breakPoint counter
                             ii += 1;
@@ -1735,6 +1710,12 @@ impl<'s> SurfaceDropCurve<'s> {
                         }
                     }
 
+                    // (not upstream: nor may its image across the seam, taken first, stay a
+                    // start point: it was moved to this side below, so it would trace this
+                    // curve a second time)
+                    self.drop_start_points_at(ivl.min(), uv)?;
+                    iso_starts.push(uv);
+
                     // add IsoLine drop Curve to output
                     out.uv_curves.push(iso_curve);
                     out.max_drop_dists.push(max_dist);
@@ -1752,7 +1733,7 @@ impl<'s> SurfaceDropCurve<'s> {
 
                 // drop point nearby interval startPoint to Surface
                 let mut near_start = curve.evaluate_point(k, ivl.evaluate(0.001))?;
-                let near_start_solutions = surface_global_point_solve(
+                let mut near_start_solutions = surface_global_point_solve(
                     k,
                     surface,
                     &uv_domain,
@@ -1762,6 +1743,17 @@ impl<'s> SurfaceDropCurve<'s> {
                     max_drop_dist,
                     SolutionRequested::All,
                 )?;
+                // (not upstream: the feet say which side of the seam the curve runs into)
+                if at_seam && self.curve_is_on_surface {
+                    near_start_solutions = feet_on_surface(
+                        k,
+                        surface,
+                        &uv_domain,
+                        near_start,
+                        approx_tol,
+                        near_start_solutions,
+                    )?;
+                }
 
                 // when NearStartPoint dropped to surface
                 // build domain surfaceDomain containing StartPoint and NearStartPoint drop points
@@ -1882,6 +1874,12 @@ impl<'s> SurfaceDropCurve<'s> {
                     continue;
                 }
 
+                // (not upstream: a start moved across the seam onto an iso curve's own)
+                if iso_starts.iter().any(|&s| same_start(s, uv)) {
+                    jj += 1;
+                    continue;
+                }
+
                 // make intervalStartPoint a TracePoint
                 let mut tsp = TracePoint::zeroed();
                 tsp.curve_parameter = ivl.min();
@@ -1896,6 +1894,19 @@ impl<'s> SurfaceDropCurve<'s> {
             ii += 1;
         }
         self.curve_breaks = Some(breaks);
+        Ok(())
+    }
+
+    /// Not upstream: takes back the start points at curve parameter `t` that are at `uv`.
+    fn drop_start_points_at(&mut self, t: f64, uv: Point2) -> Result<()> {
+        let mut kept = Vec::new();
+        for &id in &self.base.start_points {
+            let p = self.base.point(id)?;
+            if p.curve_parameter.total_cmp(&t).is_ne() || !same_start(p.curve_uv[0], uv) {
+                kept.push(id);
+            }
+        }
+        self.base.start_points = kept;
         Ok(())
     }
 
@@ -1970,7 +1981,8 @@ impl<'s> SurfaceDropCurve<'s> {
     /// # Errors
     ///
     /// `SM_ERR_NULL_POINTER` without breaks; `InvalidInput` for an unknown `start`;
-    /// those of the domain intersection and the flush.
+    /// those of the domain intersection and the flush. A refused boundary
+    /// proof returns its error without queuing this start for a later trace.
     pub fn trace_curve_2(
         &mut self,
         k: &Kernel,
@@ -1991,6 +2003,7 @@ impl<'s> SurfaceDropCurve<'s> {
         cache: Option<&SurfaceCache<O>>,
         mut context: Option<DropSolveContext<'_, O>>,
     ) -> Result<()> {
+        let pending = self.base.curve_points.len();
         self.base.curve_points.push(start);
         // set by `boundary_start_points`, which the caller has not run (its state)
         let breaks = self
@@ -2042,19 +2055,36 @@ impl<'s> SurfaceDropCurve<'s> {
             self.working_interval = Extent1d::from_min_max(min_t, max_t);
 
             // Drop Curve WorkingInterval to Surface WorkingUVDomain to AppoxTol
-            let dropped = match surface_drop_curve(
+            let dropped = match surface.drop_trace_interval(
                 k,
-                surface,
                 &self.working_uv_domain,
                 self.curve,
                 &self.working_interval,
                 self.base.approx_tol_3d,
                 !self.curve_is_on_surface, // Maybe reject off-surface curves.
-                true,
                 context.as_mut().map(reborrow),
+                TraceOptions {
+                    split_at_seams: false,
+                    combined_error: self.combined_error,
+                    before: false,
+                },
             ) {
-                Ok(d) => Some(d),
+                Ok(d) => Some((d.max_drop_to_surf, d.max_approx_dev, d.uv_curves)),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                // A polygon or a domain that is not finite applies to the
+                // entire interval. The base tracer stops at the first
+                // boundary and could report just that prefix as success.
+                Err(e)
+                    if super::surface_drop_lib::boundary_moves::refused_projection(&e)
+                        && !super::surface_drop_lib::boundary_moves::unproved_move(&e) =>
+                {
+                    // The base trace consumes this list on fallback. A refused
+                    // interval must not supply a point for the next one.
+                    self.base.curve_points.truncate(pending);
+                    return Err(e);
+                }
+                // (also where no trace of the interval could be proved inside the domain, not
+                // even with the fix-ups from before that proof, `TraceOptions::before`)
                 Err(_) => None,
             };
 
@@ -2099,6 +2129,12 @@ impl<'s> SurfaceDropCurve<'s> {
                 // off m_vStartPoints, and this base `TraceCurve` walks the start list too
                 // (end test, AddStartPoint). The port's id `Vec`s do not model that
                 // aliasing; the harness reports such a start list as -3 on both sides.
+                // Direct drops publish their UV curves but leave their starts
+                // on the list. Interpolate only this interval, starting at its
+                // actual parameter: an empty list would reset it to zero.
+                self.base.curve_points = vec![start];
+                // Its curve is not proved inside the domain: a prefix ending on the boundary,
+                // the part of a curve that leaves the face, can pass it by a rounding.
                 match trace_curve_base(self, k, start, &out.curves_3d) {
                     Ok(()) => flush_curve(k, &mut self.base, out, Some(self.curve))?,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -2631,6 +2667,81 @@ mod tests {
         assert!(t.trace_curve_2(&k, id, &mut out).is_err());
     }
 
+    /// The ring about the z axis whose tube, of radius `minor`, has its middle at height `up`.
+    fn tube_at(k: &Kernel, up: f64, major: f64, minor: f64) -> Surface {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::torus::{Torus, TorusOptions};
+        let at = Axis2Placement::new(Point3::new(0.0, 0.0, up), Vec3::X, Vec3::Y);
+        let options = TorusOptions::default();
+        Surface::from(Torus::create_canonical(k, &at, major, minor, options, None).unwrap())
+    }
+
+    /// The circles where two rings about one axis cross start on both rings' seams, and each
+    /// drops onto each ring as one curve. In both pairs one came back twice, the whole of it
+    /// each time (#29892).
+    #[test]
+    fn a_circle_starting_on_a_rings_seam_drops_onto_it_once() {
+        let k = &Kernel::default();
+        let pairs = [
+            [
+                tube_at(k, 3.8222124001257, 12.925275635104203, 1.995125063129894),
+                tube_at(k, 0.0, 9.483048363214102, 3.6819495864366463),
+            ],
+            [
+                tube_at(k, 7.23176787323647, 14.262890007683964, 2.889236390318566),
+                tube_at(k, 5.0, 14.603931141397418, 2.837692772493311),
+            ],
+        ];
+        for (row, [a, b]) in pairs.iter().enumerate() {
+            let da = a.natural_uv_domain_with_nurb(k).unwrap();
+            let db = b.natural_uv_domain_with_nurb(k).unwrap();
+            let met = a
+                .global_surface_intersect(k, &da, b, &db, [true; 2], Some(1e-6), None)
+                .unwrap();
+            assert_eq!(met.curves_3d.len(), 2, "pair {row}");
+            for circle in &met.curves_3d {
+                let whole = circle.natural_interval();
+                for (ring, domain) in [(a, &da), (b, &db)] {
+                    let dropped = ring
+                        .drop_and_trim_curve::<NoObject>(
+                            k, domain, circle, &whole, 1e-6, true, true, None,
+                        )
+                        .unwrap();
+                    let spans: Vec<_> = dropped
+                        .uv_curves
+                        .iter()
+                        .map(Curve::natural_interval)
+                        .collect();
+                    assert_eq!(spans, vec![whole], "pair {row}");
+                }
+            }
+        }
+    }
+
+    /// The far side of a ring's tube is no point of a curve on the ring: for a point of the ring
+    /// it gives way to the point itself. A foot at the point stays, and so does the far side
+    /// where the ring isn't at the point.
+    #[test]
+    fn the_far_side_of_a_tube_is_no_foot_of_a_point_on_it() {
+        let k = &Kernel::default();
+        let ring = tube_at(k, 0.0, 10.0, 3.0);
+        let domain = ring.natural_uv_domain_with_nurb(k).unwrap();
+        let (near, far) = (Point2::new(0.3, 0.2), Point2::new(0.3, 0.7));
+        let point = ring.evaluate_point(k, near).unwrap();
+        let across = ring.evaluate_point(k, far).unwrap();
+        assert!((point.distance(across) - 6.0).abs() < 1e-9);
+        let feet = |at: Point3, feet: Vec<Point2>| {
+            feet_on_surface(k, &ring, &domain, at, 1e-6, feet).unwrap()
+        };
+        let found = feet(point, vec![far]);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].distance(near) < 1e-9, "{found:?}");
+        assert_eq!(feet(point, vec![near, far]), vec![near, far]);
+        let middle = (point + across) * 0.5;
+        assert_eq!(feet(middle, vec![far]), vec![far]);
+        assert_eq!(feet(point, Vec::new()), Vec::new());
+    }
+
     /// A line along a cone's seam drops to both of the seam's UV lines, `u` min and `u`
     /// max: two UV curves of one 3D piece, from which an edge use's side is chosen (the
     /// offset of a cone's seam edge use keeps its original's side).
@@ -2696,6 +2807,199 @@ mod tests {
         t.interior_curves(&Kernel::default(), &mut out).unwrap();
         assert_eq!(out.uv_curves.len(), 1);
         assert_eq!(out.max_drop_dists.len(), 1);
+    }
+
+    #[test]
+    fn drop_and_trim_clears_the_previous_record_on_trace_failure() {
+        use crate::intersect::surface_drop_lib::{p1::DropFailRecord, p2::REFUSE_AFTER_PIECE};
+        use crate::surface::surface::p2::{DropCurveFail, DropOutcome};
+        let k = &Kernel::default();
+        let s = arch();
+        let dom = Extent2d::from_bounds(0., 0., 1., 1.);
+        let c = segment(Vec3::new(0.5, 0.25, 0.5), Vec3::new(0.75, 0.75, 0.375));
+
+        let mut fail = DropCurveFail::<NoObject>::default();
+        let cause = IntersectFailure::MoveNotProved { budget: 0. };
+        // The direct call records the refused interval. The whole-curve
+        // wrapper must not leave those diagnostics attached to a new trace.
+        REFUSE_AFTER_PIECE.set(Some((0, cause)));
+        let direct = s.drop_curve_base(
+            k,
+            &dom,
+            &c,
+            &c.natural_interval(),
+            1e-6,
+            true,
+            Some(DropFailRecord {
+                fail: &mut fail,
+                surface: None,
+                curve: None,
+            }),
+        );
+        assert!(REFUSE_AFTER_PIECE.take().is_none());
+        assert_eq!(direct.err().unwrap().intersect_failure(), Some(&cause));
+        assert!(matches!(fail.outcome, DropOutcome::Stopped(_)));
+        assert!(fail.knots.len() >= 2 && !fail.ctrl_poly.is_empty());
+
+        // (a refusal of the entire interval: one not proved is left to the base tracer)
+        let cause = IntersectFailure::NotFinite;
+        REFUSE_AFTER_PIECE.set(Some((0, cause)));
+        let result = s.drop_and_trim_curve(
+            k,
+            &dom,
+            &c,
+            &c.natural_interval(),
+            1e-6,
+            true,
+            true,
+            Some(DropFailRecord {
+                fail: &mut fail,
+                surface: None,
+                curve: None,
+            }),
+        );
+        assert!(REFUSE_AFTER_PIECE.take().is_none(), "no nested drop");
+        assert_eq!(result.unwrap_err().intersect_failure(), Some(&cause));
+        assert_eq!(fail.outcome, DropOutcome::Unset);
+        assert!(fail.ctrl_poly.is_empty() && fail.knots.is_empty());
+    }
+
+    #[test]
+    fn fallback_starts_at_its_own_break() {
+        use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
+        let k = &Kernel::default();
+        let s = arch();
+        let dom = Extent2d::from_bounds(0., 0., 1., 1.);
+        let c = segment(Vec3::new(0.25, 0.25, 0.375), Vec3::new(0.75, 0.75, 0.375));
+        for refuse_middle in [true, false] {
+            let mut t = SurfaceDropCurve::new(k, &s, &dom, &c, &c.natural_interval()).unwrap();
+            t.curve_breaks = Some(vec![0.25, 0.5, 1.0]);
+            t.curve_knot_vector = Some(vec![0.0, 1.0]);
+            let [first, middle, last] = [0.0, 0.25, 0.5].map(|param| {
+                let mut p = TracePoint::zeroed();
+                p.curve_parameter = param;
+                let uv = 0.25 + 0.5 * param;
+                t.compute_point_values_with_prev(k, Vec2::new(uv, uv), &mut p, None)
+                    .unwrap();
+                t.base.new_point(p)
+            });
+            let mut out = TraceOutput::default();
+            t.trace_curve_2(k, first, &mut out).unwrap();
+            assert_eq!(out.uv_curves.len(), 1);
+            if refuse_middle {
+                REFUSE_AFTER_PIECE.set(Some((0, IntersectFailure::NotFinite)));
+                let err = t.trace_curve_2(k, middle, &mut out).unwrap_err();
+                assert_eq!(err.intersect_failure(), Some(&IntersectFailure::NotFinite));
+                assert!(REFUSE_AFTER_PIECE.take().is_none());
+            }
+            // An ordinary miss uses the base tracer. Its interpolation must
+            // begin at the last break, even if a previous drop succeeded.
+            REFUSE_AFTER_PIECE.set(Some((0, IntersectFailure::NotSetUp)));
+            t.trace_curve_2(k, last, &mut out).unwrap();
+            assert!(REFUSE_AFTER_PIECE.take().is_none());
+            assert_eq!(out.uv_curves.len(), 2);
+            let uv = &out.uv_curves[1];
+            let span = uv.natural_interval();
+            assert_eq!((span.min(), span.max()), (0.5, 1.0));
+            assert_eq!(
+                uv.evaluate_point(k, span.min()).unwrap(),
+                Vec3::new(0.5, 0.5, 0.0)
+            );
+            assert!(t.base.curve_points.is_empty());
+        }
+    }
+
+    /// A refused interval leaves the points earlier drops queued as they were, not its own start
+    /// in their place.
+    #[test]
+    fn a_refused_interval_leaves_the_queued_points() {
+        use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
+        let k = &Kernel::default();
+        let s = arch();
+        let dom = Extent2d::from_bounds(0., 0., 1., 1.);
+        let c = segment(Vec3::new(0.25, 0.25, 0.375), Vec3::new(0.75, 0.75, 0.375));
+        let mut t = SurfaceDropCurve::new(k, &s, &dom, &c, &c.natural_interval()).unwrap();
+        // (no knot vector: the base tracer fails before it makes a curve)
+        t.curve_breaks = Some(vec![0.5, 1.0]);
+        let [first, second] = [0.0, 0.5].map(|param| {
+            let mut p = TracePoint::zeroed();
+            p.curve_parameter = param;
+            let uv = 0.25 + 0.5 * param;
+            t.compute_point_values_with_prev(k, Vec2::new(uv, uv), &mut p, None)
+                .unwrap();
+            t.base.new_point(p)
+        });
+        let mut out = TraceOutput::default();
+        t.trace_curve_2(k, first, &mut out).unwrap();
+        assert_eq!(t.base.curve_points, [first]);
+        let cause = IntersectFailure::NotFinite;
+        REFUSE_AFTER_PIECE.set(Some((0, cause)));
+        let err = t.trace_curve_2(k, second, &mut out).unwrap_err();
+        assert!(REFUSE_AFTER_PIECE.take().is_none());
+        assert_eq!(err.intersect_failure(), Some(&cause));
+        assert_eq!(out.uv_curves.len(), 1);
+        assert_eq!(t.base.curve_points, [first]);
+    }
+
+    /// An interval no trace of which is proved inside the domain is left to the base tracer.
+    #[test]
+    fn an_unproved_interval_is_left_to_the_base_tracer() {
+        use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
+        let k = &Kernel::default();
+        let s = arch();
+        let dom = Extent2d::from_bounds(0., 0., 1., 1.);
+        let c = segment(Vec3::new(0.25, 0.25, 0.375), Vec3::new(0.75, 0.75, 0.375));
+        let mut t = SurfaceDropCurve::new(k, &s, &dom, &c, &c.natural_interval()).unwrap();
+        t.curve_breaks = Some(vec![1.0]);
+        t.curve_knot_vector = Some(vec![0.0, 1.0]);
+        let mut p = TracePoint::zeroed();
+        t.compute_point_values_with_prev(k, Vec2::new(0.25, 0.25), &mut p, None)
+            .unwrap();
+        let id = t.base.new_point(p);
+        let mut out = TraceOutput::default();
+        let cause = IntersectFailure::MoveNotProved { budget: 0. };
+        REFUSE_AFTER_PIECE.set(Some((0, cause)));
+        t.trace_curve_2(k, id, &mut out).unwrap();
+        assert!(REFUSE_AFTER_PIECE.take().is_none());
+        assert_eq!(out.uv_curves.len(), 1);
+        let ivl = out.uv_curves[0].natural_interval();
+        assert_eq!((ivl.min(), ivl.max()), (0.0, 1.0));
+    }
+
+    #[test]
+    fn trace_preserves_a_failed_boundary_proof() {
+        use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
+        let k = &Kernel::default();
+        let s = arch();
+        let dom = Extent2d::from_bounds(0., 0., 1., 1.);
+        let c = segment(Vec3::new(0.5, 0.25, 0.5), Vec3::new(0.75, 0.75, 0.375));
+        let mut t = SurfaceDropCurve::new(k, &s, &dom, &c, &c.natural_interval()).unwrap();
+        t.curve_breaks = Some(vec![c.natural_interval().max()]);
+        let mut p = TracePoint::zeroed();
+        p.curve_parameter = c.natural_interval().min();
+        t.compute_point_values_with_prev(k, Vec2::new(0.5, 0.25), &mut p, None)
+            .unwrap();
+        let id = t.base.new_point(p);
+        let mut out = TraceOutput::default();
+        REFUSE_AFTER_PIECE.set(Some((0, IntersectFailure::NotFinite)));
+        let result = t.trace_curve_2(k, id, &mut out);
+        assert!(
+            REFUSE_AFTER_PIECE.take().is_none(),
+            "the drop must reach its final flush"
+        );
+        assert_eq!(
+            result.unwrap_err().intersect_failure(),
+            Some(&IntersectFailure::NotFinite)
+        );
+        assert!(out.curves_3d.is_empty() && out.uv_curves.is_empty());
+        assert!(
+            t.base.curve_points.is_empty(),
+            "a refused drop leaked {:?}",
+            t.base.curve_points
+        );
+        t.trace_curve_2(k, id, &mut out).unwrap();
+        assert_eq!(out.uv_curves.len(), 1);
+        assert_eq!(t.base.curve_points, [id]);
     }
 
     /// The arch `(u, v, 2u(1 - u))` over `[0, 1]^2`, a B-spline: quadratic in `u`,
