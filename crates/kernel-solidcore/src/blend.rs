@@ -1124,8 +1124,8 @@ fn concave_loop_round(
 type PartRound<'a> = (FilletTurn, &'a dyn Fn(&[Vec3]) -> Result<Body>);
 
 /// A round asked of a boss's foot: its edges, the bits of its radius, and what the thread's
-/// settings make of it. Kept with the body where its sides did not join
-/// ([`crate::validation::Known`]): a refused fillet is run up to four times, and the join would give
+/// settings make of it. Kept with the body where its sides were not made or did
+/// not join ([`crate::validation::Known`]): a refused fillet is run up to four times, and would give
 /// up as late each time.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FootRound {
@@ -1167,10 +1167,9 @@ fn carried_on_loop(
     });
     if let Some((part, groups, foot)) = groups {
         let asked = Traced::asked(body);
-        let rounded = std::cell::Cell::new(0);
         let round = |group: &[usize]| {
             let (picks, at): (Vec<Vec3>, Vec<usize>) = picks.iter().zip(&at).filter(|(_, e)| group.contains(e)).map(|(p, &e)| (*p, e)).unzip();
-            asked.blended(&picks, &at, |_| part(&picks)).inspect(|_| rounded.set(rounded.get() + 1))
+            asked.blended(&picks, &at, |_| part(&picks))
         };
         let made = solidcore_ops::blend_by_part(&steps, &asked, &groups, round);
         if cancelled() {
@@ -1180,9 +1179,9 @@ fn carried_on_loop(
         if let Ok(Some(b)) = made {
             return Ok(Some(over_body_alone(b.body, b.from, body, &picked)));
         }
-        if rounded.get() == groups.len()
-            && let Ok(mut known) = body.known.lock()
-        {
+        // Also where one part's round was refused, by the fast run in a second and by each certified
+        // one after it in five or more.
+        if let Ok(mut known) = body.known.lock() {
             known.unjoined.push((foot, steps.stopped.get()));
         }
     }
