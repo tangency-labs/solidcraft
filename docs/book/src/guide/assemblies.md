@@ -37,7 +37,8 @@ beside it): it stays where it is while the others move.
 
 **2. Join them.** On the **ASSEMBLE** tab, click **Joint**. Click the end of Leaf B's barrel, then
 the same end of Leaf A's: Leaf B moves so the two circles meet. Choose **Revolute** for a hinge. If
-the part lands the wrong way round, tick **Flip**. Click **OK**.
+the part lands the wrong way round, tick **Flip**. Click **Done**. To join several pairs in a row,
+click **Apply** instead: the joint is made, and the window stays open for the next pair.
 
 <video src="../media/assemblies/joint.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Creating a revolute joint between the barrel ends of Leaf B and Leaf A, flipping Leaf B so it lies beside Leaf A, then OK"></video>
 
@@ -235,6 +236,11 @@ In the Joint and Joint Origin dialogs, picking a straight edge puts the origin a
 with the motion axis along that edge. A revolute joint turns about the picked edge; a slider
 moves along it. Round edges use their circle's centre and normal. Existing saved joint origins
 keep their axes.
+
+When a part is in the way, right-click it in the 3D view while the Joint window is open and choose
+**Show/Hide** or **Isolate**. Right-click beside the parts and choose **Show All** to bring
+everything back. The window stays open and keeps its picks. With **Right-click confirms dialog
+inputs** on in Preferences, a right-click goes to the window instead.
 
 The Browser lists named joint origins under **Joints**, even before you create a joint.
 Click the eye beside an origin to hide its marker. The folder eye hides all the markers

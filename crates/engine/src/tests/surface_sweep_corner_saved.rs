@@ -23,7 +23,8 @@ fn opened(name: &str) -> Session {
 /// short of it: 19. Round the arc it runs on a circle of radius 3 about (0, 16), which stands
 /// 4 sin 45° behind the plane halving the corner: it comes past that plane
 /// a = asin(4 sin 45° / 3) - π/4 = 0.44556 round the arc, and goes back behind it at
-/// b = π - π/4 - asin(4 sin 45° / 3) = 1.12524, far from the corner. 0.75.0 cut it away from there on too: 19 + 3 (b - a) = 21.039.
+/// b = π - π/4 - asin(4 sin 45° / 3) = 1.12524, far from the corner. 0.75.0 cut it away from
+/// there on too: 19 + 3 (b - a) = 21.039.
 /// Opened, it is shown as saved and said to come out differently; Undo shows the rebuild, which
 /// keeps the wall round the rest of the arc: 19 + 3 (π - a).
 #[test]

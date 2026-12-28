@@ -2117,6 +2117,11 @@ pub enum RoomReason {
     /// The round's end misses the edge it should end on: a contact line runs past where its
     /// face meets the face the round ends on (an opening cut beside the round's end).
     EndOverflowsSideEdge,
+    /// A chamfer of two sizes ends past the face its first size runs along (solidcraft#41301).
+    PastFirstFace,
+    /// A chamfer of two sizes ends past the other face, the one its first size does not run along
+    /// (solidcraft#41301).
+    PastSecondFace,
     /// A round over both floor edges of a groove would fill a hole in the floor, or in a side
     /// below its contact line.
     HoleInBand,
@@ -2180,6 +2185,12 @@ impl RoomReason {
             }
             RoomReason::EndOverflowsSideEdge => {
                 "the round runs past the edge where it should end, into an opening beside its end"
+            }
+            RoomReason::PastFirstFace => {
+                "it reaches past the end of the face its first distance runs along"
+            }
+            RoomReason::PastSecondFace => {
+                "it reaches past the end of the other face, the one its first distance does not run along"
             }
             RoomReason::HoleInBand => {
                 "the round would remove the hole inside its band, which it cannot keep yet: round it smaller, or make the hole after the round"
