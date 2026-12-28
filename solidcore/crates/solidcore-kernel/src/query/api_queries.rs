@@ -1362,6 +1362,10 @@ pub struct MembersClosest {
     pub on_probe: Point3,
     /// The point of the faces (as they are trimmed) and edges (over their intervals).
     pub on_members: Point3,
+    /// How much nearer than `distance` a curve probe and edges could still be: 0 where that is
+    /// proved to 1e-6, infinite where nothing is known. Always 0 for a point probe and where faces
+    /// are measured, whose solves are not proved.
+    pub unproved: f64,
 }
 
 /// The closest points of `probe` and the faces `faces` (as they are trimmed, their edges and
@@ -1416,7 +1420,15 @@ pub fn closest_to_members(
             0,
         ),
     };
-    first_members_closest(k, &objects, &solutions, member, probe)
+    let mut closest = first_members_closest(k, &objects, &solutions, member, probe)?;
+    if faces.is_empty() {
+        let bound = solutions.least_unproved().unwrap_or(closest.distance);
+        let below = closest.distance - bound.max(0.0);
+        if below > crate::curve::curve::closest_pair::PROVED_WITHIN {
+            closest.unproved = if bound < 0.0 { f64::INFINITY } else { below };
+        }
+    }
+    Ok(closest)
 }
 
 /// [`closest_to_members`] of each of `points` and `faces` (not upstream): the faces' shape and the
@@ -1530,6 +1542,7 @@ fn first_members_closest<O: SolutionObject>(
         distance: solution.start.solution_value,
         on_probe,
         on_members,
+        unproved: 0.0,
     })
 }
 
@@ -1730,6 +1743,7 @@ pub fn closest_between_faces(
         distance,
         on_probe,
         on_members,
+        unproved: 0.0,
     })
 }
 

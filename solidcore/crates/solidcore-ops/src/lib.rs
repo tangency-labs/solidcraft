@@ -269,6 +269,7 @@ pub use blend::Hole;
 pub use blend::HoleEdge;
 pub use blend::Lids;
 pub use blend::OverHoles;
+pub use blend::PastTurn;
 pub use blend::Raised;
 pub use blend::RimBound;
 pub use blend::Room;

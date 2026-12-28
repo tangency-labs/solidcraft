@@ -1,0 +1,1 @@
+blend: a round or chamfer that runs into a leaning wall whose own edge was rounded before is built at every size that fits, where sizes that ended partway along the earlier round, or just before the end of the part, were refused as too large
