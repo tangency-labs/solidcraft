@@ -1173,7 +1173,7 @@ fn fallen_lump(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Option<Vec<usi
     // By the edges' curves, not their ends: a circle edge has one vertex.
     let mut span = Aabb3::EMPTY;
     for e in lump.iter().flat_map(|&f| crate::offset::face_edges(rec, f)).filter_map(|e| rec.edges.get(e as usize)) {
-        crate::body::curve_hull(e.nurbs.as_ref().unwrap_or(&e.curve), e.interval, &mut span);
+        crate::body::curve_hull(e.nurbs.as_deref().unwrap_or(&e.curve), e.interval, &mut span);
     }
     if span.diagonal() > 0.5 * body.size() {
         return None;
@@ -2454,8 +2454,15 @@ fn heal_features(body: &Body, rec: &Brep, del: &BTreeSet<usize>, gap: &Gap) -> R
     };
     if let Some(removed) = round_junction_faces(rec, del, &adjacent) {
         let supports = removed.iter().flat_map(|&face| adjacent(face)).filter(|f| !removed.contains(f)).collect();
-        if let Some(healed) = heal_from_extensions(body, &removed, &supports, Closing::OneLoop)? {
-            return Ok(Some(healed));
+        match heal_from_extensions(body, &removed, &supports, Closing::OneLoop) {
+            Ok(Some(healed)) => return Ok(Some(healed)),
+            // A whole inside corner picked, its rounds and their ball (#41735): only flat faces
+            // are left round the gap, and the planes close it at their one sharp corner.
+            Err(KernelError::Failed(why)) if removed == *del && !stopped() && neighbours.iter().all(plane) => {
+                log::debug!("delete_faces: extending the walls of a rounded corner failed: {why}");
+            }
+            Err(e) => return Err(e),
+            Ok(None) => {}
         }
     }
     if neighbours.len() == 2 && neighbours.iter().any(|f| matches!(surf_of(rec, *f), Some(Surf::Sphere { .. }))) && neighbours.iter().any(plane) {
@@ -2782,7 +2789,7 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, rebound: &BTreeSet<usize>, 
         let [va, vb] = edge.vertices;
         let (a, b) = (asm.point(va).ok_or_else(|| fail("vertex"))?, asm.point(vb).ok_or_else(|| fail("vertex"))?);
         let [t0, t1] = edge.interval;
-        let mid = solidcore_ops::eval_curve::ExactCurve::read(edge.nurbs.as_ref().unwrap_or(&edge.curve))
+        let mid = solidcore_ops::eval_curve::ExactCurve::read(edge.nurbs.as_deref().unwrap_or(&edge.curve))
             .ok()
             .and_then(|ev| ev.point(0.5 * (t0 + t1)))
             .ok_or_else(|| fail("a kept circle that cannot be evaluated"))?;
@@ -2864,7 +2871,7 @@ fn form_on_new_boundary(asm: &mut Assembly, rec: &Brep, fi: usize, face: &mut AF
                 solidcraft_kernel_services::brep::form::edge(&edge.curve, edge.interval, [&frame], q * 10.0)
         {
             edge.curve = label;
-            edge.nurbs = Some(nurbs);
+            edge.nurbs = Some(nurbs.into());
             edge.interval = interval;
         }
     }
@@ -2875,7 +2882,7 @@ fn form_on_new_boundary(asm: &mut Assembly, rec: &Brep, fi: usize, face: &mut AF
             l.iter()
                 .map(|u| {
                     let e = asm.edges.get(u.edge as usize)?;
-                    let iv = solidcore_ops::label::curve_interval(&e.curve, e.nurbs.as_ref(), e.interval).unwrap_or(e.interval);
+                    let iv = solidcore_ops::label::curve_interval(&e.curve, e.nurbs.as_deref(), e.interval).unwrap_or(e.interval);
                     Some((&e.curve, iv, u.forward))
                 })
                 .collect::<Option<Vec<_>>>()
@@ -2900,11 +2907,11 @@ fn form_on_new_boundary(asm: &mut Assembly, rec: &Brep, fi: usize, face: &mut AF
     // the old face's outward normal at a point of its boundary.
     let outward = {
         let old = asm.faces.get(fi).and_then(Option::as_ref).ok_or_else(no_form)?;
-        let old_on = solidcraft_kernel_services::brep::eval::SurfaceEval::new(old.nurbs.as_ref().unwrap_or(&old.surface)).map_err(|_| no_form())?;
+        let old_on = solidcraft_kernel_services::brep::eval::SurfaceEval::new(old.nurbs.as_deref().unwrap_or(&old.surface)).map_err(|_| no_form())?;
         // where every edge is new, a point of the old boundary, which the new face holds too
         let kept = |f: &AFace| f.loops.iter().flatten().filter_map(|u| asm.edges.get(u.edge as usize)).find(|e| e.source.is_some());
         let e = kept(face).or_else(|| fine.and_then(|_| kept(old))).ok_or_else(no_form)?;
-        let ev = solidcraft_kernel_services::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).map_err(|_| no_form())?;
+        let ev = solidcraft_kernel_services::brep::eval::CurveEval::new(e.nurbs.as_deref().unwrap_or(&e.curve)).map_err(|_| no_form())?;
         let p = ev.point(0.5 * (e.interval[0] + e.interval[1])).ok_or_else(no_form)?;
         let partials = |s: &solidcraft_kernel_services::brep::eval::SurfaceEval| {
             let uv = s.project(p, None, size * 1e-6)?;
@@ -2920,13 +2927,13 @@ fn form_on_new_boundary(asm: &mut Assembly, rec: &Brep, fi: usize, face: &mut AF
         // every point of the pcurve proved within the tolerance the edge stores (the one a
         // checker reads it at), never a looser one
         let within = fine.filter(|_| e.source.is_none()).map_or(e.tolerance, |fine| e.tolerance.min(fine));
-        let form = e.nurbs.as_ref().unwrap_or(&e.curve);
+        let form = e.nurbs.as_deref().unwrap_or(&e.curve);
         let pcurve = solidcore_ops::cone_gap::proved_pcurve(&nurbs, domain, form, e.interval, within)
             .map_err(|e| fail(format!("face {fi} ({}): {e}", surface_kind(rec, fi))))?
             .ok_or_else(|| fail(format!("face {fi} ({}): an edge on it has no pcurve proved on it", surface_kind(rec, fi))))?;
-        u.given = Some(pcurve);
+        u.given = Some(pcurve.into());
     }
-    face.nurbs = Some(nurbs);
+    face.nurbs = Some(nurbs.into());
     face.domain = Some(domain);
     Ok(())
 }
@@ -3039,7 +3046,7 @@ fn mover_closing(
 /// from `a` to `b`, from five samples of the edge (on its NURBS form when it has one).
 fn round_stretch(asm: &Assembly, w: &Wrap, edge: u32, a: Vec3, b: Vec3, tol: f64) -> Option<(Vec3, Vec3)> {
     let e = asm.edges.get(edge as usize)?;
-    let ev = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+    let ev = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_deref().unwrap_or(&e.curve)).ok()?;
     let [t0, t1] = e.interval;
     let pts: Vec<[f64; 3]> = (0..=4).map(|i| ev.point(t0 + (t1 - t0) * f64::from(i) / 4.0).map(arr)).collect::<Option<_>>()?;
     let (c, out) = w.round_side(&pts, arr(a), arr(b), tol)?;
@@ -3050,7 +3057,7 @@ fn round_stretch(asm: &Assembly, w: &Wrap, edge: u32, a: Vec3, b: Vec3, tol: f64
 /// `b`, from five samples of the edge, as [`round_stretch`] for a cylinder.
 fn cone_stretch(asm: &Assembly, k: &Cone, edge: u32, a: Vec3, b: Vec3, tol: f64) -> Option<(Vec3, Vec3)> {
     let e = asm.edges.get(edge as usize)?;
-    let ev = solidcraft_kernel_services::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+    let ev = solidcraft_kernel_services::brep::eval::CurveEval::new(e.nurbs.as_deref().unwrap_or(&e.curve)).ok()?;
     let [t0, t1] = e.interval;
     let pts: Vec<Vec3> = (0..=4).map(|i| ev.point(t0 + (t1 - t0) * f64::from(i) / 4.0)).collect::<Option<_>>()?;
     k.round_side(&pts, a, b, tol)
@@ -3807,6 +3814,83 @@ mod tests {
         // The corner gains an octant of three intersecting cylinders less the ball octant.
         let gained = radius.det_powi(3) * (2.0 - 2.0_f64.sqrt() - std::f64::consts::PI / 6.0);
         assert!((healed.volume_at(1e-8).unwrap() - input.volume_at(1e-8).unwrap() - gained).abs() < 1e-4);
+    }
+
+    /// Rounds the edges at `corner` of `part` by `radius` and deletes what the fillet made there, the
+    /// three rounds and the face between them: the part as it was.
+    fn a_rounded_corner_comes_off(part: &crate::Body, corner: &[Vec3; 3], radius: f64, what: &str) {
+        use crate::history::FaceOrigin;
+        let rounded = fillet(part, corner, radius).unwrap();
+        let history = rounded.history().unwrap();
+        let copied = |f: usize| history.faces[f].origins.iter().any(|o| matches!(o, FaceOrigin::Face { .. }));
+        let made: Vec<usize> = (0..rounded.face_count()).filter(|&f| !copied(f)).collect();
+        assert_eq!(made.len(), 4, "{what}: three rounds and the face between them");
+        let sharp = delete_faces(&rounded, &made).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(sharp.face_count(), part.face_count(), "{what}");
+        let (got, want) = (sharp.volume_at(1e-8).unwrap(), part.volume_at(1e-8).unwrap());
+        assert!((got - want).abs() < 1e-6 * want, "{what}: {got} for {want}");
+    }
+
+    /// The three rounds of one inside corner with the ball between them (#41735): only flat faces
+    /// are left round the gap. In a tray open on two sides, a pocket closed all round, and a pocket
+    /// whose walls meet at 45 degrees. The volumes before the rounds are worked out by hand.
+    #[test]
+    fn the_rounds_of_one_inside_corner_come_off_with_their_ball() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 60.0, 40.0)).unwrap();
+        let cut = |x: f64, slant: f64| {
+            let ring = [Vec2::new(4.0, 4.0), Vec2::new(x, 4.0), Vec2::new(x + slant, x), Vec2::new(4.0 + slant, x)];
+            let region = Region2 { outer: Loop2::polygon(&ring), holes: Vec::new() };
+            let plane = Plane { origin: Vec3::new(0.0, 0.0, 4.0), ..Plane::XY };
+            let tool = crate::extrude(&plane, &[region], 0.0, 40.0).unwrap().remove(0);
+            boolean(&block, &tool, BoolOp::Cut).unwrap().unwrap()
+        };
+        let floor = Vec3::new(4.0, 4.0, 4.0);
+        let square = [floor + Vec3::Z * 16.0, floor + Vec3::X * 20.0, floor + Vec3::Y * 20.0];
+        // up the 45 degree wall, 28 mm along each way
+        let slanted = [floor + Vec3::Z * 16.0, floor + Vec3::X * 14.0, floor + Vec3::new(14.0, 14.0, 0.0)];
+        let cases = [
+            ("a tray", cut(64.0, 0.0), square, 144_000.0 - 56.0 * 56.0 * 36.0),
+            ("a pocket", cut(54.0, 0.0), square, 144_000.0 - 50.0 * 50.0 * 36.0),
+            ("a slanted pocket", cut(32.0, 28.0), slanted, 144_000.0 - 28.0 * 28.0 * 36.0),
+        ];
+        for (what, part, corner, by_hand) in cases {
+            assert!((part.volume_at(1e-8).unwrap() - by_hand).abs() < 1e-6 * by_hand, "{what}");
+            for radius in [1.0, 3.0] {
+                a_rounded_corner_comes_off(&part, &corner, radius, &format!("{what}, {radius} mm"));
+            }
+        }
+    }
+
+    /// The same between two walls that cross on a plate with an arched top (#41744): the upright
+    /// sharp edge ends where it crosses the arch, and the arch's own edge at the plate's side runs on
+    /// round its circle to the sharp corner there.
+    #[test]
+    fn the_rounds_of_a_corner_on_an_arched_top_come_off() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        // the arch through (0, 4), (45, 4 + rise) and (90, 4)
+        let rise = 5.128_247_301_f64;
+        let radius = (45.0 * 45.0 + rise * rise) / (2.0 * rise);
+        let centre = Vec2::new(45.0, 4.0 + rise - radius);
+        let start = (4.0 - centre.y).det_atan2(45.0);
+        let outline = vec![
+            Seg2::Line { a: Vec2::new(0.0, 4.0), b: Vec2::ZERO },
+            Seg2::Line { a: Vec2::ZERO, b: Vec2::new(90.0, 0.0) },
+            Seg2::Line { a: Vec2::new(90.0, 0.0), b: Vec2::new(90.0, 4.0) },
+            Seg2::Arc { center: centre, radius, start, sweep: std::f64::consts::PI - 2.0 * start },
+        ];
+        let plane = Plane { origin: Vec3::new(0.0, 90.0, 0.0), x: Vec3::X, y: Vec3::Z };
+        let region = Region2 { outer: Loop2 { segs: outline }, holes: Vec::new() };
+        let mut part = crate::extrude(&plane, &[region], 0.0, 90.0).unwrap().remove(0);
+        for (from, to) in [([0.0, 43.0], [90.0, 47.0]), ([43.0, 0.0], [47.0, 90.0])] {
+            let wall = box_solid(Vec3::new(from[0], from[1], 1.0), Vec3::new(to[0], to[1], 30.0)).unwrap();
+            part = boolean(&part, &wall, BoolOp::Union).unwrap().unwrap();
+        }
+        let top = |x: f64| centre.y + (radius * radius - (x - 45.0) * (x - 45.0)).sqrt();
+        let corner = [Vec3::new(43.0, 43.0, 20.0), Vec3::new(20.0, 43.0, top(20.0)), Vec3::new(43.0, 20.0, top(43.0))];
+        for size in [1.0, 3.0, 8.0] {
+            a_rounded_corner_comes_off(&part, &corner, size, &format!("{size} mm"));
+        }
     }
 
     #[test]
@@ -6164,7 +6248,7 @@ mod tests {
             assert!(!top.is_empty());
             for e in top {
                 let [t0, t1] = e.interval;
-                let ev = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).unwrap();
+                let ev = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_deref().unwrap_or(&e.curve)).unwrap();
                 let mid = ev.point(0.5 * (t0 + t1)).unwrap();
                 assert!(mid.x < d - 1e-6, "{r}: {mid:?}");
             }

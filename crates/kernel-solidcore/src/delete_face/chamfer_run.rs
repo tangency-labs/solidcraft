@@ -277,13 +277,13 @@ fn circles_on_quarters(asm: &mut Assembly, face: &AFace, axis: [f64; 3], q: f64,
         };
         let Curve::Circle { frame, radius } = &edge.curve else { continue };
         let radius = *radius;
-        let Some(ends) = solidcore_ops::label::curve_interval(&edge.curve, edge.nurbs.as_ref(), edge.interval) else { continue };
+        let Some(ends) = solidcore_ops::label::curve_interval(&edge.curve, edge.nurbs.as_deref(), edge.interval) else { continue };
         let Some((x_axis, y_axis)) = solidcore_ops::cylinder_circle::square_axes(frame.x_axis, frame.y_axis, axis) else { continue };
         let square = Curve::Circle { frame: Frame { origin: frame.origin, x_axis, y_axis }, radius };
         let (label, ends) = form::on_frame(&square, ends, &on, q * 10.0).unwrap_or((square, ends));
         let ends = ends.map(|t| solidcore_ops::cylinder_circle::angle_to_quarter(t, radius, q));
         if let Some((form, interval)) = form::curve(&label, ends) {
-            (edge.curve, edge.nurbs, edge.interval) = (label, Some(form), interval);
+            (edge.curve, edge.nurbs, edge.interval) = (label, Some(form.into()), interval);
             changed.insert(u.edge);
         }
     }
@@ -443,7 +443,7 @@ pub(super) fn heal(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Result<Opt
                     let (Some(x), Some(y)) = (foot(&asm, gone, va), foot(&asm, gone, vb)) else { return Ok(None) };
                     let Some(across) = Side::of(rec, *across) else { return Ok(None) };
                     let edge = asm.edges.get(u.edge as usize).ok_or_else(|| fail("edge"))?;
-                    let mid = solidcore_ops::eval_curve::ExactCurve::read(edge.nurbs.as_ref().unwrap_or(&edge.curve))
+                    let mid = solidcore_ops::eval_curve::ExactCurve::read(edge.nurbs.as_deref().unwrap_or(&edge.curve))
                         .ok()
                         .and_then(|c| c.point(0.5 * (edge.interval[0] + edge.interval[1])));
                     // A corner that stays beside a strip that does: that strip's plane cuts this face.

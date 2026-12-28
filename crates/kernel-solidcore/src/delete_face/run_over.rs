@@ -18,7 +18,7 @@ fn beneath(asm: &Assembly, rec: &Brep, d: usize, tol: f64) -> Option<(usize, u32
     let [outline] = &asm.faces.get(d)?.as_ref()?.loops[..] else { return None };
     let on = |w: &Wrap, u: &AUse| {
         let Some(e) = asm.edges.get(u.edge as usize) else { return false };
-        let Ok(curve) = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)) else { return false };
+        let Ok(curve) = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_deref().unwrap_or(&e.curve)) else { return false };
         let [from, to] = e.interval;
         (0..=ASKED).all(|i| curve.point(from + (to - from) * i as f64 / ASKED as f64).is_some_and(|p| w.on_wall(arr(p), tol.max(e.tolerance))))
     };

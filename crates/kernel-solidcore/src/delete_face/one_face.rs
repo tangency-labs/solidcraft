@@ -363,7 +363,7 @@ fn heal_strip_with(body: &Body, rec: &Brep, del: &BTreeSet<usize>, cut: bool) ->
             }
             let Some(across) = wall.side else { return Ok(None) };
             let mid = wall.uses.first().and_then(|u| edges.asm.edges.get(u.edge as usize)).and_then(|e| {
-                let curve = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+                let curve = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_deref().unwrap_or(&e.curve)).ok()?;
                 curve.point(0.5 * (e.interval[0] + e.interval[1]))
             });
             Ok(meeting(edges.shared, edges.asm, (side, across), from, to, mid, tol)?.map(|u| vec![u]))
@@ -460,7 +460,7 @@ fn is_straight(asm: &Assembly, u: &AUse, tol: f64) -> bool {
     if matches!(e.curve, Curve::Line { .. }) {
         return true;
     }
-    let Ok(curve) = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)) else { return false };
+    let Ok(curve) = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_deref().unwrap_or(&e.curve)) else { return false };
     let [from, to] = e.interval;
     let points: Option<Vec<Vec3>> = (0..=8).map(|i| curve.point(from + (to - from) * f64::from(i) / 8.0)).collect();
     let Some([a, inner @ .., b]) = points.as_deref() else { return false };
