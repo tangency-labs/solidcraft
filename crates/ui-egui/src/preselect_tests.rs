@@ -2470,7 +2470,7 @@ fn path_pattern_window_shows_no_step_for_even_spacing() {
     let id = h.app.session.doc.find_feature("Copies").unwrap().id;
     h.app.edit_feature(id);
     h.frames(4);
-    assert!(h.app.dialog.as_ref().unwrap().primary().is_none(), "no step field");
+    assert!(h.app.dialog.as_mut().unwrap().primary().is_none(), "no step field");
     assert!(h.step(&json!({"widget":"Straight"})).is_err(), "nothing to measure");
     h.step(&json!({"widget":"OK"})).unwrap();
     h.frames(3);
@@ -2549,7 +2549,7 @@ fn path_pattern_window_spreads_the_copies_evenly() {
     };
     let none = serde_json::Value::Null;
     assert_eq!(choose(&mut h, "Even"), (none.clone(), none.clone(), json!(true), json!("along_path")));
-    assert!(h.app.dialog.as_ref().unwrap().primary().is_none(), "no step field");
+    assert!(h.app.dialog.as_mut().unwrap().primary().is_none(), "no step field");
     assert_eq!(choose(&mut h, "Extent"), (none.clone(), json!("20 mm"), none.clone(), json!("straight")));
     assert_eq!(choose(&mut h, "Even"), (none.clone(), none.clone(), json!(true), json!("along_path")));
     assert_eq!(choose(&mut h, "Spacing"), (json!("pitch"), none.clone(), none.clone(), json!("straight")));
