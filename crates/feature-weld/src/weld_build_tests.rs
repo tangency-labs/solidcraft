@@ -1412,6 +1412,74 @@ fn both_sides_on_an_edge_to_edge_corner_never_builds_one_bead_twice() {
     assert!(!one_side || weld.notices.iter().any(|n| matches!(n, WeldNotice::OtherSideNotBuilt { .. })), "{:?}", weld.notices);
 }
 
+/// Plates 10 thick prepared from both faces, a V on one side and a V 3 deep on the other. With the
+/// plates' top faces named in `area` the other side is read from those faces too and lies wholly in
+/// the arrow side's bead: that one alone is built, and the weld says so. With the groove's faces
+/// alone each side is built in its own groove and nothing is said.
+#[test]
+fn an_other_side_read_from_the_arrow_side_s_faces_is_told_not_dropped() {
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], 0.0, a[1]], end: [b[0], 0.0, b[1]] };
+    // the edge 1 from the middle at z 5, 5 from it at the top and the bottom; 100 long
+    let plate = |side: f64| -> Body {
+        let corners = [[60.0, 0.0], [5.0, 0.0], [1.0, 5.0], [5.0, 10.0], [60.0, 10.0]].map(|[x, z]| [side * x, z]);
+        let outline: Vec<Curve> = (0..5).map(|i| l(corners[i], corners[(i + 1) % 5])).collect();
+        profiles::extrude_curves(&outline, [0.0, 1.0, 0.0], 100.0, true).unwrap()
+    };
+    let (left, right) = (plate(-1.0), plate(1.0));
+    let parts = [("left", &left), ("right", &right)];
+    let pick = |name: &str, body: &Body, n: [f64; 3], p: [f64; 3]| face(name, face_at(body, n, p), p);
+    // the upper bevel's normal, square to its run of 4 across and 5 up
+    let k = 41.0_f64.sqrt();
+    let groove =
+        vec![pick("left", &left, [5.0 / k, 0.0, 4.0 / k], [-3.0, 50.0, 7.5]), pick("right", &right, [-5.0 / k, 0.0, 4.0 / k], [3.0, 50.0, 7.5])];
+    let area = vec![pick("left", &left, UP, [-30.0, 50.0, 10.0]), pick("right", &right, UP, [30.0, 50.0, 10.0])];
+    let weld = |picks: Vec<(&str, Vec<WeldPick>)>| {
+        let s = saved("butt", &[("h", 1.0)], picks, |s| {
+            // (TIG: one bead a side, not laid in passes)
+            (s.groove, s.face, s.both_sides, s.process) = ("v".into(), "flat".into(), true, Some("141".into()));
+            let size = [("s".to_owned(), 3.0)].into_iter().collect();
+            s.other_side = Some(WeldOtherSide { penetration: "partial".into(), size, ..WeldOtherSide::of(s) });
+        });
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+        // each bead's volume, bottom and top
+        let beads: Vec<[f64; 3]> = got
+            .bodies
+            .iter()
+            .map(|b| {
+                let bounds = b.exact_bounds().unwrap();
+                [b.volume_at(1e-9).unwrap(), bounds.min.z, bounds.max.z]
+            })
+            .collect();
+        let why = got.notices.iter().find_map(|n| if let WeldNotice::OtherSideNotBuilt { why } = n { Some(why.clone()) } else { None });
+        (beads, why)
+    };
+    // the V: 2 wide at its root, 10 at the top, 5 deep; 3 deep it is 10 - 2 * 4 * 3 / 5 = 5.2 wide
+    // at its root
+    let (deep, shallow) = ((2.0 + 10.0) / 2.0 * 5.0 * 100.0, (5.2 + 10.0) / 2.0 * 3.0 * 100.0);
+    let near = |got: &[[f64; 3]], want: &[[f64; 3]]| {
+        got.len() == want.len() && got.iter().flatten().zip(want.iter().flatten()).all(|(g, w)| (g - w).abs() <= 1e-6 * w.max(1.0))
+    };
+    let (beads, why) = weld(vec![("groove", groove.clone()), ("area", area)]);
+    assert!(near(&beads, &[[deep, 5.0, 10.0]]), "{beads:?}");
+    assert_eq!(why.as_deref(), Some(super::FAR_SIDE_IS_FILLED));
+    let (beads, why) = weld(vec![("groove", groove)]);
+    assert!(near(&beads, &[[deep, 5.0, 10.0], [shallow, 0.0, 3.0]]), "{beads:?}");
+    assert_eq!(why, None);
+}
+
+/// An other side's bead that lies wholly in the arrow side's leaves nothing once it is cut back:
+/// the weld says so, and keeps what the other side's builder told.
+#[test]
+fn an_other_side_cut_to_nothing_is_told() {
+    let bead = |to: [f64; 3]| BuiltWeld { bodies: vec![block([0.0; 3], to)], notices: Vec::new() };
+    let mut built = bead([10.0, 5.0, 5.0]);
+    let spot = WeldNotice::SpotJoinsNothing { count: 1 };
+    let far = BuiltWeld { notices: vec![spot.clone()], ..bead([10.0, 5.0, 3.0]) };
+    super::other_side_added(&mut built, Ok(far), true);
+    assert_eq!(built.bodies.len(), 1);
+    assert_eq!(built.notices, [WeldNotice::OtherSideNotBuilt { why: super::FAR_SIDE_IS_FILLED.to_owned() }, spot]);
+}
+
 /// The volume of `bead` inside `part`.
 fn inside_of(bead: &Body, part: &Body) -> f64 {
     match solidcraft_kernel::boolean(bead, part, BoolOp::Intersect) {
@@ -2337,8 +2405,7 @@ fn a_fillet_along_sides_and_their_rounded_corner_is_one_joined_bead() {
 
 /// pg2 group 5c: a straight fillet with tapered ends is laid in passes: laid out in its middle's
 /// section and each pass cut to the bead, so the passes end as the bead does and add up to it.
-/// Legs 12, GMAW in PB (AWS D1.1:2025 Table 5.3): 1, 2. With rounded ends the kernel's boolean
-/// cannot cut the passes to the bead (pg2-5c probe 1): drawn whole, with the notice.
+/// Legs 12, GMAW in PB (AWS D1.1:2025 Table 5.3): 1, 2.
 #[test]
 fn a_fillet_with_tapered_or_rounded_ends_is_laid_in_passes_cut_to_its_ends() {
     let volume = |b: &[Body]| b.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
@@ -2356,11 +2423,6 @@ fn a_fillet_with_tapered_or_rounded_ends_is_laid_in_passes_cut_to_its_ends() {
         let whole = build(Some("141"));
         assert_eq!(whole.bodies.len(), 1, "{ends}");
         let laid = build(Some("135"));
-        if ends == "rounded" {
-            assert_eq!(laid.bodies.len(), 1, "{ends}");
-            assert!(laid.notices.contains(&WeldNotice::PassesNotShown), "{ends}: {:?}", laid.notices);
-            continue;
-        }
         assert!(!laid.notices.contains(&WeldNotice::PassesNotShown), "{ends}: {:?}", laid.notices);
         assert_eq!(laid.bodies.len(), 3, "{ends}: {:?}", laid.notices);
         let (got, want) = (volume(&laid.bodies), volume(&whole.bodies));

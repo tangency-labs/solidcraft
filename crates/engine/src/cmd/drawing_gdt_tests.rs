@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
@@ -2482,12 +2483,16 @@ fn tolerance_on(s: &mut Session, plane: u64, controls: Value, characteristic: &s
     run(s, "annotation.frame.add", frame)["id"].as_u64().unwrap()
 }
 
-/// `annotation.zone` with `params`, which leaves the design and its undo steps as they were.
-fn zone(s: &mut Session, params: Value) -> Value {
+/// `command` with `params`, which leaves the design and its undo steps as they were.
+fn read_only(s: &mut Session, command: &str, params: Value) -> Value {
     let before = (serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len());
-    let reply = run(s, "annotation.zone", params);
-    assert_eq!((serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len()), before, "the zone is only read");
+    let reply = run(s, command, params);
+    assert_eq!((serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len()), before, "{command} only reads");
     reply
+}
+
+fn zone(s: &mut Session, params: Value) -> Value {
+    read_only(s, "annotation.zone", params)
 }
 
 /// The zone's middle plane goes through `point` with the normal `normal`.
@@ -2507,6 +2512,19 @@ fn assert_no_zone(zone: &Value, status: &str, why: &str) {
     assert!(zone["why"].as_str().is_some_and(|w| w.contains(why)), "{zone}");
     for key in ["shape", "width_mm", "middle", "angle_deg", "covers", "held", "free"] {
         assert!(zone.get(key).is_none(), "{key} is a guess: {zone}");
+    }
+}
+
+/// Without a zone there is no verdict on points either: `annotation.zone.check` (#36630) gives the
+/// status and the reason that `annotation.zone` gives for the same `params`.
+fn assert_no_zone_and_no_verdict(s: &mut Session, mut params: Value, status: &str, why: &str) {
+    let zone = zone(s, params.clone());
+    assert_no_zone(&zone, status, why);
+    params["points"] = json!([[5, 5, 30], [25, 5, 30], [25, 35, 30], [5, 35, 30]]);
+    let checked = read_only(s, "annotation.zone.check", params);
+    assert_eq!((&checked["verdict"], &checked["reason"], &checked["why"]), (&json!("undecided"), &zone["status"], &zone["why"]), "{checked}");
+    for key in ["held", "free", "width_mm", "middle", "coverage"] {
+        assert!(checked.get(key).is_none(), "{key} is a guess: {checked}");
     }
 }
 
@@ -2673,6 +2691,83 @@ fn a_tolerance_zone_whose_face_or_datum_is_lost_gives_the_reason_and_no_zone() {
     assert_eq!(reply["datums"], json!(["A"]), "the letter the frame still names");
 }
 
+/// A name that finds one face, but not by its exact history, may have found another face, so it gives
+/// no zone. A slot splits the box's top; a step then takes the piece right of it, and the piece on
+/// the left is the only one still called the top. A strip's face is named from geometry once
+/// Surface Extend has rebuilt the strip.
+#[test]
+fn a_tolerance_zone_is_not_described_on_a_face_that_may_be_another() {
+    let mut s = model_fixture();
+    let cut = |x: u32, length: u32, name: &str| json!({"corner": [x, -1, 20], "length": length, "width": 42, "height": 11, "operation": "cut", "name": name});
+    run(&mut s, "solid.box", cut(30, 10, "Slot"));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [60.0, 20.0, 30.0]); // A, the piece on the right
+    let [left, right] = [15, 60].map(|x| tolerance_on(&mut s, plane, json!({"face": [x, 20, 30]}), "flatness", 0.1, &[]));
+    let front = tolerance_on(&mut s, plane, json!({"face": [5, 0, 5]}), "perpendicularity", 0.1, &["A"]);
+    // The pieces run from 0 to 30 and from 40 to 80 along X.
+    assert_middle(&zone(&mut s, json!({"frame": left})), [15.0, 20.0, 30.0], [0.0, 0.0, 1.0]);
+    assert_middle(&zone(&mut s, json!({"frame": right})), [60.0, 20.0, 30.0], [0.0, 0.0, 1.0]);
+    assert_eq!(zone(&mut s, json!({"frame": front}))["status"], "ok");
+
+    run(&mut s, "solid.box", cut(35, 46, "Step"));
+    assert_no_zone_and_no_verdict(&mut s, json!({"frame": right}), "unmeasurable", "the frame's face");
+    assert_no_zone_and_no_verdict(&mut s, json!({"frame": front}), "unmeasurable", "datum A");
+    assert_middle(&zone(&mut s, json!({"frame": left})), [15.0, 20.0, 30.0], [0.0, 0.0, 1.0]);
+
+    // A strip from z 0 to z 20 on a line along X, then 5 longer.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}))["created"]["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Line", "curves": [line], "distance": 20, "body_name": "Strip"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [5, 0, 10]}), "flatness", 0.1, &[]);
+    assert_eq!(zone(&mut s, json!({"frame": id}))["status"], "ok");
+    run(&mut s, "surface.extend", json!({"body": "Strip", "edges": [[5, 0, 20]], "distance": "5 mm"}));
+    assert_eq!(run(&mut s, "annotation.frame.inspect", json!({"frame": id}))["status"], "ok", "its name still finds one face");
+    assert_no_zone_and_no_verdict(&mut s, json!({"frame": id}), "unmeasurable", "exact history");
+}
+
+/// A face of another component's body, picked without a placement of it, is one that
+/// `annotation.check` lists as `other_component`, and gives no zone, whether a placement is asked for
+/// or not. In a placement of that part it can be a datum.
+#[test]
+fn a_tolerance_zone_is_not_described_with_another_components_face() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Base"}));
+    let (base, stands) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Base"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let made = run(&mut s, "component.create", json!({"name": "Plate"}));
+    let (plate, placed) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Plate", "name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": base, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let datum = datum_on(&mut s, plane, [120.0, 10.0, 0.0]); // A, the plate's bottom
+    let on_datum = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), "parallelism", 0.1, &["A"]);
+    let on_face = tolerance_on(&mut s, plane, json!({"face": [120, 10, 10]}), "flatness", 0.1, &[]);
+
+    let checked = run(&mut s, "annotation.check", json!({}));
+    let found: Vec<_> = checked["findings"].as_array().unwrap().iter().map(|f| (f["kind"].clone(), f["object"]["id"].clone())).collect();
+    assert_eq!(found, [(json!("other_component"), json!(datum)), (json!("other_component"), json!(on_face))], "{checked}");
+    let why = format!("body `Plate` belongs to component {plate}, and the frame to component {base}");
+    for (id, what) in [(on_datum, "datum A"), (on_face, "the frame's face")] {
+        for params in [json!({"frame": id}), json!({"frame": id, "occurrence": [stands]})] {
+            assert_no_zone_and_no_verdict(&mut s, params, "invalid", &format!("{what}: {why}"));
+        }
+    }
+
+    // The same bottom, picked in the plate's placement.
+    let in_place = json!({"face": {"point": [120, 10, 0], "path": [placed]}});
+    run(&mut s, "annotation.datum.edit", json!({"datum": datum, "set": {"controls": in_place}}));
+    let reply = zone(&mut s, json!({"frame": on_datum}));
+    assert_middle(&reply, [40.0, 20.0, 30.0], [0.0, 0.0, 1.0]);
+    assert_no_zone_and_no_verdict(&mut s, json!({"frame": on_datum, "occurrence": [stands]}), "not_yet", "belongs to component");
+    // A face whose body is gone is lost, not another component's.
+    run(&mut s, "timeline.delete", json!({"feature": "Block"}));
+    assert_no_zone_and_no_verdict(&mut s, json!({"frame": on_face}), "lost", "the frame's face");
+}
+
 #[test]
 fn a_tolerance_that_gives_no_zone_says_whether_it_is_wrong_or_not_described_yet() {
     let mut s = model_fixture();
@@ -2723,6 +2818,436 @@ fn a_tolerance_that_gives_no_zone_says_whether_it_is_wrong_or_not_described_yet(
     assert!(refused(&mut s, "annotation.zone", json!({"frame": id, "sheet": 1})).contains("sheet"));
 }
 
+/// `annotation.zone.check` (#36630) of `points` against the frame `id`.
+fn check_points(s: &mut Session, id: u64, points: &[[f64; 3]]) -> Value {
+    read_only(s, "annotation.zone.check", json!({"frame": id, "points": points}))
+}
+
+/// `n` by `n` points at the shares `(s, t)` of a face's sides, from 0 to 1.
+fn grid(n: usize, at: impl Fn(f64, f64) -> [f64; 3]) -> Vec<[f64; 3]> {
+    let share = |i: usize| i as f64 / (n - 1) as f64;
+    (0..n * n).map(|i| at(share(i % n), share(i / n))).collect()
+}
+
+/// The verdict, and the width of the narrowest zone to a billionth of a mm.
+fn assert_width(checked: &Value, verdict: &str, width: f64) {
+    assert_eq!(checked["verdict"], verdict, "{checked}");
+    let got = checked["width_mm"].as_f64().unwrap();
+    assert!((got - width).abs() < 1e-9, "{got}, not {width}: {checked}");
+    assert!(checked.get("width_at_least_mm").is_none(), "the search is done: {checked}");
+    assert_eq!(checked.get("reason").is_some(), verdict == "undecided", "{checked}");
+}
+
+/// No verdict, for `reason`, with `why` in its words, and no width that means nothing.
+fn assert_undecided(checked: &Value, reason: &str, why: &str) {
+    assert_eq!((checked["verdict"].as_str(), checked["reason"].as_str()), (Some("undecided"), Some(reason)), "{checked}");
+    assert!(checked["why"].as_str().is_some_and(|w| w.contains(why)), "{checked}");
+    for key in ["width_mm", "middle"] {
+        assert!(checked.get(key).is_none(), "{key} is a guess: {checked}");
+    }
+    assert_eq!(checked["worst"], json!([]), "{checked}");
+}
+
+/// The box's top, 80 by 40 at z 30, twisted: 0.08 s t up at the shares s and t of its sides. Its
+/// corners are at 0, 0, 0 and 0.08. Level with A, the bottom, they need 0.08. Free to lean by 0.04
+/// along each side, the zone leaves 0.08 (s - 1/2)(t - 1/2) of the twist, ±0.02 at the most, times
+/// 1/√(1 + (0.04/80)² + (0.04/40)²) for the lean.
+#[test]
+fn measured_points_fit_when_the_narrowest_zone_the_datums_allow_is_within_the_tolerance() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40.0, 20.0, 0.0]); // A, the bottom
+    let top = json!({"face": [40, 20, 30]});
+    let twisted = |s: f64, t: f64| [80.0 * s, 40.0 * t, 30.0 + 0.08 * s * t];
+    let (all, corners) = (grid(5, twisted), grid(2, twisted));
+    let leaning = 0.04 / 1.000_001_25_f64.sqrt();
+
+    // The limit itself is within the tolerance.
+    let level = tolerance_on(&mut s, plane, top.clone(), "parallelism", 0.08, &["A"]);
+    let checked = check_points(&mut s, level, &all);
+    assert_width(&checked, "fits", 0.08);
+    assert_eq!((&checked["datums"], &checked["held"], &checked["free"]), (&json!(["A"]), &json!(["direction"]), &json!(["position"])));
+    assert_eq!((&checked["tolerance_mm"], &checked["points"]), (&json!(0.08), &json!(25)));
+    assert_eq!(checked["coverage"], json!({"parts": 9, "measured": 9, "empty": []}));
+    let middle: Vec<f64> = serde_json::from_value(checked["middle"]["point"].clone()).unwrap();
+    assert!((middle[0] - 40.0).abs() + (middle[1] - 20.0).abs() + (middle[2] - 30.04).abs() < 1e-9, "{checked}");
+    assert_eq!(checked["middle"]["normal"], json!([0.0, 0.0, 1.0]));
+    // Point 24, the far corner, is as far above the middle as the nine at s = 0 or t = 0 are below.
+    let worst = checked["worst"].as_array().unwrap();
+    assert_eq!(worst.len(), 10);
+    for point in worst {
+        let expected = if point["index"] == 24 { 0.04 } else { -0.04 };
+        assert!((point["deviation_mm"].as_f64().unwrap() - expected).abs() < 1e-9, "{checked}");
+    }
+    assert!(worst.iter().any(|p| p["index"] == 24 && p["point"] == json!([80.0, 40.0, 30.08])), "{checked}");
+    let tighter = tolerance_on(&mut s, plane, top.clone(), "parallelism", 0.079, &["A"]);
+    assert_width(&check_points(&mut s, tighter, &all), "does_not_fit", 0.08);
+
+    let flat = tolerance_on(&mut s, plane, top.clone(), "flatness", 0.04, &[]);
+    let checked = check_points(&mut s, flat, &all);
+    assert_width(&checked, "fits", leaning);
+    assert_eq!((&checked["held"], &checked["free"]), (&json!([]), &json!(["direction", "position"])));
+    let tighter = tolerance_on(&mut s, plane, top.clone(), "flatness", 0.039, &[]);
+    assert_width(&check_points(&mut s, tighter, &all), "does_not_fit", leaning);
+
+    // The four corners alone need the same, but say nothing about the five other parts, whether
+    // they are within the tolerance or not.
+    for (id, width) in [(level, 0.08), (flat, leaning), (tighter, leaning)] {
+        let checked = check_points(&mut s, id, &corners);
+        assert_width(&checked, "undecided", width);
+        assert_eq!(checked["reason"], "missing_sector");
+        assert_eq!((&checked["coverage"]["parts"], &checked["coverage"]["measured"]), (&json!(9), &json!(4)));
+        let empty: Vec<[f64; 3]> = serde_json::from_value(checked["coverage"]["empty"].clone()).unwrap();
+        assert_eq!(empty.len(), 5);
+        // Measured there too, nothing is missing.
+        let places = corners.iter().copied().chain(empty.iter().map(|p| twisted(p[0] / 80.0, p[1] / 40.0))).collect::<Vec<_>>();
+        assert_eq!(check_points(&mut s, id, &places)["coverage"]["measured"], json!(9));
+    }
+
+    // Points up to u off can make the width wrong by 2 u: 0.04 is 0.032 to 0.048 with 0.004, and
+    // 0.028 to 0.052 with 0.006.
+    let (wide, narrow) = (tolerance_on(&mut s, plane, top.clone(), "flatness", 0.05, &[]), tolerance_on(&mut s, plane, top, "flatness", 0.03, &[]));
+    for (id, uncertainty, verdict) in
+        [(wide, 0.004, "fits"), (wide, 0.006, "undecided"), (narrow, 0.004, "does_not_fit"), (narrow, 0.006, "undecided")]
+    {
+        let checked = read_only(&mut s, "annotation.zone.check", json!({"frame": id, "points": all, "point_uncertainty_mm": uncertainty}));
+        assert_width(&checked, verdict, leaning);
+        assert_eq!(checked["point_uncertainty_mm"], json!(uncertainty));
+        if verdict == "undecided" {
+            assert_eq!(checked["reason"], "uncertainty", "{checked}");
+        }
+    }
+}
+
+/// The front, 80 by 30 with the hole in it, leans by 0.06 up its height and is turned by 0.1 along
+/// its length. A alone, the bottom, leaves the turn free, and what is left of the lean is seen from
+/// above between two lines that rise 0.1 in 80. With B, the left side, neither is free.
+#[test]
+fn measured_points_are_checked_with_what_the_datums_hold_and_no_more() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40.0, 20.0, 0.0]); // A, the bottom
+    datum_on(&mut s, plane, [0.0, 20.0, 15.0]); // B, the left side
+    let front = json!({"face": [5, 0, 5]});
+    let points = grid(6, |s, t| [80.0 * s, 0.1 * s + 0.06 * t, 30.0 * t]);
+    let turning = 0.06 * 80.0 / (80.0_f64 * 80.0 + 0.1 * 0.1).sqrt();
+    for (characteristic, datums, width) in
+        [("flatness", &[][..], 0.0), ("perpendicularity", &["A"][..], turning), ("perpendicularity", &["A", "B"][..], 0.16)]
+    {
+        let id = tolerance_on(&mut s, plane, front.clone(), characteristic, 0.1, datums);
+        let checked = check_points(&mut s, id, &points);
+        assert_width(&checked, if width > 0.1 { "does_not_fit" } else { "fits" }, width);
+        // The hole is inside the middle part, which the face still reaches around it.
+        assert_eq!(checked["coverage"]["parts"], json!(9));
+        let around: Vec<[f64; 3]> = points.iter().copied().filter(|p| (p[0] - 40.0).abs() > 10.0 || (p[2] - 15.0).abs() > 4.0).collect();
+        let checked = check_points(&mut s, id, &around);
+        assert_eq!((checked["reason"].as_str(), &checked["coverage"]["measured"]), (Some("missing_sector"), &json!(8)), "{checked}");
+        let empty: [f64; 3] = serde_json::from_value(checked["coverage"]["empty"][0].clone()).unwrap();
+        assert!((empty[0] - 40.0).det_hypot(empty[2] - 15.0) > 6.0 && empty[1].abs() < 1e-9, "a place on the face, not in the hole: {checked}");
+        // A point in the hole's middle is 6 from the face.
+        let in_hole: Vec<[f64; 3]> = points.iter().copied().chain([[40.0, 0.0, 15.0]]).collect();
+        assert_undecided(&check_points(&mut s, id, &in_hole), "off_the_face", "farther than 1 mm from the face: 1 of 37 points, point 36");
+    }
+
+    // A chamfer from (70, y, 30) to (80, y, 10), 0.05 out at its top and 0.05 in at its foot: flat,
+    // and at the wrong angle to A, which no turn about A's normal takes out.
+    run(&mut s, "solid.chamfer", json!({"edges": [[80, 20, 30]], "distance": 10, "distance2": 20}));
+    let fifth = 5.0_f64.sqrt().recip();
+    let slope = grid(6, |s, t| {
+        let out = 0.05 - 0.1 * s;
+        [70.0 + 10.0 * s + 2.0 * fifth * out, 40.0 * t, 30.0 - 20.0 * s + fifth * out]
+    });
+    for (characteristic, datums, width) in [("flatness", &[][..], 0.0), ("angularity", &["A"][..], 0.1), ("angularity", &["A", "B"][..], 0.1)] {
+        let id = tolerance_on(&mut s, plane, json!({"face": [75, 20, 20]}), characteristic, 0.08, datums);
+        let checked = check_points(&mut s, id, &slope);
+        assert_width(&checked, if width > 0.0 { "does_not_fit" } else { "fits" }, width);
+    }
+}
+
+/// The same part and points in two placements: a copy turned a third about (1, 1, 1), which takes
+/// (x, y, z) to (z, x, y), and moved.
+#[test]
+fn measured_points_are_checked_on_the_placement_they_were_measured_on() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Plate"}));
+    let (plate, first) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": plate, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [20.0, 10.0, 0.0]); // A, the bottom
+    let side = json!({"face": [40, 10, 5]});
+    let square = tolerance_on(&mut s, plane, side.clone(), "perpendicularity", 0.05, &["A"]);
+    let flat = tolerance_on(&mut s, plane, side, "flatness", 0.02, &[]);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": plate}))["occurrence"].as_u64().unwrap();
+    let to = json!({"position": [100, 200, 30], "axis": [1, 1, 1], "angle": "120 deg"});
+    run(&mut s, "occurrence.move", json!({"occurrence": copy, "to": to, "capture": true}));
+
+    // The right side, x = 40, a little rough, leaning and turned.
+    let here = grid(7, |s, t| [40.0 + 0.03 * s + 0.02 * t + 0.01 * (7.0 * s * t).fract(), 20.0 * s, 10.0 * t]);
+    let there: Vec<[f64; 3]> = here.iter().map(|p| [p[2] + 100.0, p[0] + 200.0, p[1] + 30.0]).collect();
+    for id in [square, flat] {
+        let mut on = |occurrence: u64, points: &[[f64; 3]]| {
+            read_only(&mut s, "annotation.zone.check", json!({"frame": id, "occurrence": [occurrence], "points": points}))
+        };
+        let (at_first, at_copy) = (on(first, &here), on(copy, &there));
+        assert!(at_first["width_mm"].as_f64().unwrap() > 0.005, "{at_first}");
+        assert_width(&at_copy, at_first["verdict"].as_str().unwrap(), at_first["width_mm"].as_f64().unwrap());
+        assert_eq!(at_copy["coverage"]["measured"], json!(9));
+        // Each set is nowhere near the other placement's face.
+        assert_undecided(&on(first, &there), "off_the_face", "49 of 49");
+        assert_undecided(&on(copy, &here), "off_the_face", "49 of 49");
+        assert_eq!(check_points(&mut s, id, &here), at_first, "the frame's own placement when none is asked for");
+    }
+}
+
+/// The end of a tube, a rim 0.5 wide and 100 across. It runs through all the parts of its box but
+/// the middle one: the four at its sides, up to 19.5° each way, and the four at the corners.
+#[test]
+fn a_thin_rim_needs_measured_points_all_the_way_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 10, "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 49.5, "height": 12, "base": [0, 0, -1], "operation": "cut", "targets": ["Tube"]}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [49.75, 0, 10]}), "flatness", 0.05, &[]);
+    let round: Vec<[f64; 3]> = (0..24)
+        .map(|i| f64::from(i) * 15.0_f64.to_radians())
+        .map(|turn| [49.75 * turn.det_cos(), 49.75 * turn.det_sin(), 10.0 + 0.01 * (2.0 * turn).det_cos()])
+        .collect();
+    let checked = check_points(&mut s, id, &round);
+    assert_width(&checked, "fits", 0.02);
+    assert_eq!(checked["coverage"], json!({"parts": 8, "measured": 8, "empty": []}));
+    // Without 30° to 60°, the one corner has none.
+    let gap: Vec<[f64; 3]> = round.iter().enumerate().filter(|(i, _)| !(2..=4).contains(i)).map(|(_, p)| *p).collect();
+    let checked = check_points(&mut s, id, &gap);
+    assert_eq!((checked["reason"].as_str(), &checked["coverage"]["measured"]), (Some("missing_sector"), &json!(7)), "{checked}");
+    let [x, y, z]: [f64; 3] = serde_json::from_value(checked["coverage"]["empty"][0].clone()).unwrap();
+    assert!(
+        (49.6..49.9).contains(&x.det_hypot(y)) && x > 17.0 && y > 17.0 && (z - 10.0).abs() < 1e-9,
+        "on the rim there, clear of its edges: {checked}"
+    );
+}
+
+/// A 90 by 90 plate cut open in the middle, with a peg 3 by 3 left in one corner of its middle part,
+/// 30 to 60 each way. That part's own middle is nearer to the edge of the part above it, at y 60.
+#[test]
+fn a_face_that_only_pokes_into_a_part_needs_a_measured_point_there() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 90, "width": 90, "height": 10, "body_name": "Plate"}));
+    for (corner, length, width) in [([25, 25, -1], 40, 32), ([25, 56, -1], 32, 4)] {
+        run(&mut s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": 12, "operation": "cut"}));
+    }
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [10, 10, 10]}), "flatness", 0.05, &[]);
+    let opened = |c: f64| (25.0..60.0).contains(&c);
+    let mut points: Vec<[f64; 3]> = grid(6, |s, t| [90.0 * s, 90.0 * t, 10.0]).into_iter().filter(|p| !(opened(p[0]) && opened(p[1]))).collect();
+    let checked = check_points(&mut s, id, &points);
+    assert_width(&checked, "undecided", 0.0);
+    assert_eq!((&checked["points"], &checked["reason"]), (&json!(32), &json!("missing_sector")));
+    assert_eq!((&checked["coverage"]["parts"], &checked["coverage"]["measured"]), (&json!(9), &json!(8)));
+    let place: [f64; 3] = serde_json::from_value(checked["coverage"]["empty"][0].clone()).unwrap();
+    assert!(place[..2].iter().all(|c| (57.0..60.0).contains(c)), "on the peg: {checked}");
+    points.push(place);
+    assert_width(&check_points(&mut s, id, &points), "fits", 0.0);
+}
+
+/// A 90 by 90 plate whose middle part is cut out but for a tongue in one corner, 1 by 1 or 1 by
+/// 0.5: smaller than the gaps between the places tried there.
+#[test]
+fn a_part_of_the_face_is_empty_only_where_the_face_is_shown_not_to_reach() {
+    for (tongue, parts) in [([1.0, 1.0], 9), ([1.0, 0.5], 9), ([0.0, 0.0], 8)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 90, "width": 90, "height": 10, "body_name": "Plate"}));
+        let [x, y] = tongue;
+        for (corner, length, width) in [([30.0, 30.0 + y, -1.0], 30.0, 30.0 - y), ([30.0 + x, 30.0, -1.0], 30.0 - x, 10.0)] {
+            run(&mut s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": 12, "operation": "cut"}));
+        }
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        let id = tolerance_on(&mut s, plane, json!({"face": [10, 10, 10]}), "flatness", 0.05, &[]);
+        let cut = |c: f64| (30.0..60.0).contains(&c);
+        let mut points: Vec<[f64; 3]> = grid(6, |s, t| [90.0 * s, 90.0 * t, 10.0]).into_iter().filter(|p| !(cut(p[0]) && cut(p[1]))).collect();
+        let checked = check_points(&mut s, id, &points);
+        assert_eq!((&checked["coverage"]["parts"], &checked["coverage"]["measured"]), (&json!(parts), &json!(8)), "{checked}");
+        if parts == 8 {
+            assert_width(&checked, "fits", 0.0);
+            continue;
+        }
+        assert_width(&checked, "undecided", 0.0);
+        assert_eq!(checked["reason"], "missing_sector");
+        let place: [f64; 3] = serde_json::from_value(checked["coverage"]["empty"][0].clone()).unwrap();
+        let on = |c: f64, size: f64| (30.0..=30.0 + size + 1e-9).contains(&c);
+        assert!(on(place[0], x) && on(place[1], y) && (place[2] - 10.0).abs() < 1e-9, "on the tongue: {checked}");
+        // 0.1 up there, it isn't flat to 0.05: that is what the part's missing point hid.
+        points.push([place[0], place[1], 10.1]);
+        let checked = check_points(&mut s, id, &points);
+        assert_eq!((checked["verdict"].as_str(), &checked["coverage"]["measured"]), (Some("does_not_fit"), &json!(9)), "{checked}");
+    }
+}
+
+/// The limit is the tolerance itself, however small it is: a width half as much again is over it,
+/// and what rounding adds counts for no more than the numbers it is of.
+#[test]
+fn a_small_tolerance_is_compared_as_closely_as_a_large_one() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40.0, 20.0, 0.0]); // A, the bottom
+    let top = json!({"face": [40, 20, 30]});
+    // The bottom is at z 0, where a coordinate has digits to spare; the top is at 30, where it has
+    // about 4e-15 between two.
+    datum_on(&mut s, plane, [40.0, 20.0, 30.0]); // B, the top
+    let bottom = json!({"face": [40, 20, 0]});
+    for tolerance in [1e-9, 1e-6, 0.05] {
+        let level = tolerance_on(&mut s, plane, bottom.clone(), "parallelism", tolerance, &["B"]);
+        for (share, verdict) in [(1.0, "fits"), (1.5, "does_not_fit"), (1.001, "does_not_fit"), (0.999, "fits")] {
+            let points = grid(5, |s, t| [80.0 * s, 40.0 * t, if s == t { share * tolerance } else { 0.0 }]);
+            let checked = check_points(&mut s, level, &points);
+            assert_eq!(checked["verdict"], verdict, "{share} of {tolerance}: {checked}");
+        }
+    }
+    let flat = tolerance_on(&mut s, plane, top.clone(), "flatness", 0.05, &[]);
+    let level = tolerance_on(&mut s, plane, top.clone(), "parallelism", 0.05, &["A"]);
+    for (id, over) in [(flat, 1.000_001), (level, 1.000_001)] {
+        for (share, verdict) in [(1.0, "fits"), (over, "does_not_fit")] {
+            // Up and down in turn, so leaning takes nothing out.
+            let points = grid(5, |s, t| [80.0 * s, 40.0 * t, 30.0 + if (s * 4.0 + t * 4.0) % 2.0 == 0.0 { share * 0.05 } else { 0.0 }]);
+            assert_width(&check_points(&mut s, id, &points), verdict, share * 0.05);
+        }
+    }
+
+    // On a plate 100 m long, a zone that may lean can't be told to 1e-9: the coordinates have about
+    // 1e-11 between two. Held level, only the heights count, and they have digits to spare.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 1e5, "width": 4e4, "height": 30, "body_name": "Plate"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [4e4, 2e4, 30.0]); // A, the top
+    let bottom = json!({"face": [4e4, 2e4, 0]});
+    let points = grid(5, |s, t| [1e5 * s, 4e4 * t, if (s * 4.0 + t * 4.0) % 2.0 == 0.0 { 1.5e-9 } else { 0.0 }]);
+    let level = tolerance_on(&mut s, plane, bottom.clone(), "parallelism", 1e-9, &["A"]);
+    assert_width(&check_points(&mut s, level, &points), "does_not_fit", 1.5e-9);
+    let flat = tolerance_on(&mut s, plane, bottom, "flatness", 1e-9, &[]);
+    let checked = check_points(&mut s, flat, &points);
+    assert_width(&checked, "undecided", 1.5e-9);
+    assert_eq!(checked["reason"], "not_settled");
+    assert!(checked["why"].as_str().is_some_and(|w| w.contains("too few digits")), "{checked}");
+}
+
+/// The far side leans by 0.005 in 80 and the right side by 0.004 in 30, both under a hundredth of a
+/// degree: parallel and square to A as a drawing has it. The zone is at exactly 0° or 90° to A, the
+/// same for both commands. A flatness or an angularity goes by the face itself.
+#[test]
+fn a_tolerance_zone_faces_the_same_way_described_as_checked() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [80, 0], [80.004, 30.005], [0, 30]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 40, "body_name": "Block"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40.0, 0.0, 20.0]); // A, the side at y 0
+    // The two opposite and beside it, from corner to corner.
+    let far = |s: f64, t: f64| [80.004 * s, 30.0 + 0.005 * s, 40.0 * t];
+    let side = |s: f64, t: f64| [80.0 + 0.004 * s, 30.005 * s, 40.0 * t];
+    let (long, high) = (0.005_f64.det_hypot(80.004), 0.004_f64.det_hypot(30.005));
+    let cases: [(&dyn Fn(f64, f64) -> [f64; 3], &str, &[&str], [f64; 3], f64); 4] = [
+        (&far, "parallelism", &["A"], [0.0, 1.0, 0.0], 0.005),
+        (&far, "flatness", &[], [-0.005 / long, 80.004 / long, 0.0], 0.0),
+        (&side, "perpendicularity", &["A"], [1.0, 0.0, 0.0], 0.004),
+        (&side, "angularity", &["A"], [30.005 / high, -0.004 / high, 0.0], 0.0),
+    ];
+    for (face, characteristic, letters, normal, width) in cases {
+        let id = tolerance_on(&mut s, plane, json!({"face": face(0.5, 0.5)}), characteristic, 0.05, letters);
+        let described = zone(&mut s, json!({"frame": id}));
+        let checked = check_points(&mut s, id, &grid(4, face));
+        for (reply, what) in [(&described, "described"), (&checked, "checked")] {
+            for (i, want) in normal.into_iter().enumerate() {
+                let got = reply["middle"]["normal"][i].as_f64().unwrap();
+                assert!((got - want).abs() < 1e-9, "{characteristic} {what}: {got}, not {want}: {reply}");
+            }
+        }
+        assert_width(&checked, "fits", width);
+    }
+}
+
+/// The schema a caller reads takes the points the command takes, as lists and as objects.
+#[test]
+fn the_schema_of_measured_points_says_which_coordinates_are_taken() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), "flatness", 0.05, &[]);
+    let schema = crate::schema::input_schema_for::<crate::schema::annotation_zone_check::ZoneCheckParams>();
+    let points = &schema.as_value()["properties"]["points"];
+    assert_eq!(points["maxItems"], json!(100_000), "{points}");
+    let [point, within] = points["items"]["allOf"].as_array().unwrap().as_slice() else { panic!("{points}") };
+    assert_eq!(*point, json!({"$ref": "#/$defs/Point3"}), "{points}");
+    let of = |key: &str| &within["properties"][key];
+    for coordinate in [&within["items"], of("x"), of("y"), of("z")] {
+        assert_eq!(*coordinate, json!({"minimum": -1e6, "maximum": 1e6}), "{points}");
+    }
+    for (x, taken) in [(1e6, true), (-1e6, true), (1_000_001.0, false), (-2e6, false), (5e8, false)] {
+        for point in [json!([x, 0, 0]), json!([0, 0, x]), json!({"x": x, "y": 0, "z": 0}), json!({"x": 0, "y": x, "z": 0})] {
+            let params = json!({"frame": id, "points": [point]});
+            assert_eq!(s.execute("annotation.zone.check", &params).is_ok(), taken, "{point}");
+        }
+    }
+}
+
+#[test]
+fn measured_points_that_decide_nothing_say_why() {
+    let mut s = model_fixture();
+    run(&mut s, "solid.box", json!({"corner": [60, -1, 20], "length": 21, "width": 42, "height": 11, "operation": "cut", "name": "Notch"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40.0, 20.0, 0.0]); // A, the bottom
+    datum_on(&mut s, plane, [60.0, 20.0, 25.0]); // B, the notch's wall
+    // The top is 60 by 40 beside the notch.
+    let top = json!({"face": [30, 20, 30]});
+    let flat = tolerance_on(&mut s, plane, top.clone(), "flatness", 0.05, &[]);
+    let level = tolerance_on(&mut s, plane, top.clone(), "parallelism", 0.05, &["A"]);
+    let square = tolerance_on(&mut s, plane, top.clone(), "perpendicularity", 0.05, &["B"]);
+    let profile = tolerance_on(&mut s, plane, top, "surface_profile", 0.05, &["A"]);
+    let good = grid(5, |s, t| [60.0 * s, 40.0 * t, 30.0]);
+    for id in [flat, level, square] {
+        assert_width(&check_points(&mut s, id, &good), "fits", 0.0);
+        for few in 0..4 {
+            assert_undecided(&check_points(&mut s, id, &good[..few]), "too_few_points", "at least 4 points");
+        }
+        // In inches, and one point 1.5 up. The limit is 1 mm, more than ten times the tolerance.
+        let inches: Vec<[f64; 3]> = good.iter().map(|p| p.map(|c| c / 25.4)).collect();
+        assert_undecided(&check_points(&mut s, id, &inches), "off_the_face", "25 of 25 points");
+        let mut one_up = good.clone();
+        one_up[7][2] += 1.5;
+        assert_undecided(&check_points(&mut s, id, &one_up), "off_the_face", "point 7 the farthest at 1.5 mm");
+    }
+    // Points on a line fix no plane, and a strip 0.01 wide with points 0.5 up and down is narrowest
+    // on its side.
+    let line: Vec<[f64; 3]> = (0..9).map(|i| [6.0 * f64::from(i), 20.0, 30.0]).collect();
+    assert_undecided(&check_points(&mut s, flat, &line), "too_few_points", "on one line");
+    let strip: Vec<[f64; 3]> = (0..9).map(|i| [6.0 * f64::from(i), 20.0 + 0.01 * f64::from(i % 2), 30.0 + 0.5 * f64::from(i % 3 - 1)]).collect();
+    assert_undecided(&check_points(&mut s, flat, &strip), "not_along_the_face", "too narrow a strip");
+
+    // No zone to check against: the reason `annotation.zone` gives.
+    assert_undecided(&check_points(&mut s, profile, &good), "not_yet", "of this type");
+    run(&mut s, "timeline.suppress", json!({"feature": "Notch", "suppressed": true}));
+    assert_undecided(&check_points(&mut s, square, &good), "suppressed", "datum B");
+    run(&mut s, "timeline.delete", json!({"feature": "Notch"}));
+    assert_undecided(&check_points(&mut s, square, &good), "lost", "datum B");
+
+    for (params, why) in [
+        (json!({"frame": 99999, "points": good}), "no feature control frame"),
+        (json!({"frame": flat}), "points"),
+        (json!({"frame": flat, "points": [[1, 2]]}), "point 0"),
+        (json!({"frame": flat, "points": [[1, 2, 3], [1, 2, 2e6]]}), "point 1"),
+        (json!({"frame": flat, "points": good, "point_uncertainty_mm": -0.1}), "from 0 to 1000"),
+        (json!({"frame": flat, "points": good, "occurrence": [99999]}), "not in the design"),
+        (json!({"frame": flat, "points": good, "tolerance": 1}), "tolerance"),
+    ] {
+        let refusal = refused(&mut s, "annotation.zone.check", params);
+        assert!(refusal.contains(why), "{refusal}");
+    }
+    // Stopped, it gives no answer at all.
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let stopped = stop.within(|| s.execute("annotation.zone.check", &json!({"frame": flat, "points": good})));
+    assert!(matches!(stopped, Err(crate::EngineError::Cancelled(_))), "{stopped:?}");
+}
+
 #[test]
 fn a_sketch_dimension_carries_a_tolerance_typed_once() {
     let mut s = Session::default();
@@ -2744,6 +3269,641 @@ fn a_sketch_dimension_carries_a_tolerance_typed_once() {
     let exact = run(&mut s, "sketch.dimension_tolerance", json!({"dimension": c.id, "tolerance": null, "role": "exact"}));
     assert_eq!((exact["role"].as_str(), exact["tolerance"].is_null()), (Some("exact"), true));
     assert!(refused(&mut s, "sketch.dimension_tolerance", json!({"dimension": "nope", "tolerance": null})).contains("no dimension"));
+}
+
+/// #39134's plate, 80 x 50 x 12 from the sketch `Plate` on XY with a ⌀20 bore at (40, 25). In the
+/// sketch the bottom is 80 ±0.1, the bore ⌀20 H7 and 40 exact from the left side, and the right side
+/// 50 with no tolerance. The session and the ids of those four.
+fn toleranced_plate() -> (Session, [String; 4]) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    let outline = json!({"points": [[0, 0], [80, 0], [80, 50], [0, 50]], "closed": true, "infer": false, "ids": ["bottom", "right", "top", "left"]});
+    run(&mut s, "sketch.line", outline);
+    let bore = run(&mut s, "sketch.circle.center", json!({"center": [40, 25], "radius": 10}))["created"].clone();
+    run(&mut s, "sketch.dimension", json!({"entities": ["bottom"], "value": 80, "tolerance": {"plus": 0.1, "minus": 0.1}}));
+    run(&mut s, "sketch.dimension", json!({"entities": [bore["curves"][0]], "type": "diameter", "value": 20, "tolerance": {"fit": "H7"}}));
+    run(&mut s, "sketch.dimension", json!({"entities": [bore["points"][0], "left"], "value": 40}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["right"], "value": 50}));
+    let ids: [String; 4] = sketch_dimensions(&s, "Plate").try_into().unwrap();
+    run(&mut s, "sketch.dimension_tolerance", json!({"dimension": ids[2], "role": "exact"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 12, "body_name": "Plate", "name": "Slab"}));
+    (s, ids)
+}
+
+/// The ids of the dimensions of the sketch named `sketch`, in its order.
+fn sketch_dimensions(s: &Session, sketch: &str) -> Vec<String> {
+    let of = |f: &solidcraft_doc::Feature| match &f.kind {
+        solidcraft_doc::FeatureKind::Sketch { sketch: drawn, .. } if f.name == sketch => Some(drawn.constraints.clone()),
+        _ => None,
+    };
+    let constraints = s.doc.features.iter().find_map(of).unwrap();
+    constraints.iter().filter(|c| c.kind.is_dimension()).map(|c| c.id.clone()).collect()
+}
+
+/// The PMI list: each item's id, text (with the diameter sign ⌀, whichever of it and U+00D8 the
+/// program writes), status and why it needs attention, and the faces it names.
+fn pmi_listed(s: &mut Session) -> Vec<(String, String, String, String, Vec<String>)> {
+    let reply = run(s, "annotation.list", json!({}));
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let read = |item: &Value| {
+        let why = item["attention"].as_array().into_iter().flatten().map(text).collect::<Vec<_>>().join(" ");
+        let faces = item["references"].as_array().unwrap().iter().map(|r| text(&r["name"])).collect();
+        (text(&item["id"]), text(&item["text"]).replace('\u{d8}', "⌀"), text(&item["status"]), why, faces)
+    };
+    reply["items"].as_array().unwrap().iter().map(read).collect()
+}
+
+/// `file.export_step` with PMI: its reply's `pmi`, and what each dimension in the file is on, by its
+/// name: `CYLINDRICAL_SURFACE 10` for a face of radius 10, `PLANE 0,0,0` for one through that point,
+/// `AXIS1_PLACEMENT 40,25,0` for an axis.
+fn pmi_written(s: &mut Session, params: Value) -> (Value, Vec<(String, Vec<String>)>, String) {
+    use solidcraft_kernel::api::record::step::p21;
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-sketch-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Part.step");
+    let mut p = json!({"path": path.to_string_lossy(), "pmi": true});
+    p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+    let reply = run(s, "file.export_step", p)["pmi"].clone();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let file = p21::parse(&text).unwrap();
+    let get = |id: Option<u64>| file.get(id.unwrap()).unwrap();
+    let at = |placement: u64| {
+        let point = get(get(Some(placement)).params()[1].as_ref_id());
+        point.params()[1].as_list().unwrap().iter().map(|x| format!("{}", x.as_f64().unwrap().round() + 0.0)).collect::<Vec<_>>().join(",")
+    };
+    let on = |aspect: Option<u64>| -> Vec<String> {
+        let usages = file.entities.iter().filter(|(_, e)| e.name() == "GEOMETRIC_ITEM_SPECIFIC_USAGE" && e.params()[2].as_ref_id() == aspect);
+        let item = |id: u64| {
+            let item = get(Some(id));
+            if item.name() != "ADVANCED_FACE" {
+                return format!("{} {}", item.name(), at(id));
+            }
+            let surface = get(item.params()[2].as_ref_id());
+            match surface.name() {
+                "CYLINDRICAL_SURFACE" => format!("CYLINDRICAL_SURFACE {}", surface.params()[2].as_f64().unwrap()),
+                name => format!("{name} {}", at(surface.params()[1].as_ref_id().unwrap())),
+            }
+        };
+        usages.map(|(_, u)| item(u.params()[4].as_ref_id().unwrap())).collect()
+    };
+    let mut written = Vec::new();
+    for e in file.entities.values() {
+        match e.name() {
+            "DIMENSIONAL_SIZE" => written.push((e.params()[1].as_str().unwrap().to_owned(), on(e.params()[0].as_ref_id()))),
+            "DIMENSIONAL_LOCATION" | "ANGULAR_LOCATION" => {
+                let ends = [on(e.params()[2].as_ref_id()), on(e.params()[3].as_ref_id())].concat();
+                written.push((e.params()[0].as_str().unwrap().to_owned(), ends));
+            }
+            _ => {}
+        }
+    }
+    (reply, written, text)
+}
+
+/// #39134: a sketch dimension with a tolerance, or an exact one, was in no PMI list and left out of a
+/// STEP file without a word. It is listed and written on the faces its sketch made: ⌀20 H7 on the
+/// bore's wall, 80 ±0.1 between the two sides at the bottom line's ends, and 40 exact from the bore's
+/// axis to the left side. One with neither is in none. H7 changed to H8 in the sketch changes both,
+/// undo brings H7 back, and a bore of 25 keeps it.
+#[test]
+fn a_sketch_dimensions_tolerance_is_in_the_pmi_list_and_in_step_on_the_parts_faces() {
+    let (mut s, [width, bore, across, _]) = toleranced_plate();
+    let extrude = s.doc.features.iter().find(|f| f.name == "Slab").unwrap().id;
+    let face = |curve: &str| format!("F{extrude}:side:{curve}");
+    let listed = pmi_listed(&mut s);
+    let circle = listed[1].4[0].clone();
+    let ok = |id: &String, text: &str, faces: Vec<String>| (id.clone(), text.to_owned(), "ok".to_owned(), String::new(), faces);
+    let mut sides = listed.clone();
+    sides.iter_mut().for_each(|item| item.4.sort());
+    assert_eq!(
+        sides,
+        [
+            ok(&width, "80 ±0.1", vec![face("left"), face("right")]),
+            ok(&bore, "⌀20 H7", vec![circle.clone()]),
+            ok(&across, "40", {
+                let mut both = vec![circle.clone(), face("left")];
+                both.sort();
+                both
+            }),
+        ]
+    );
+    assert!(circle.starts_with(&face("")), "{circle}");
+    let first = run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"][0].clone();
+    let sketch = s.doc.features.iter().find(|f| f.name == "Plate").unwrap().id;
+    assert_eq!((first["sketch"].as_u64(), first.get("plane"), first["component"].as_u64()), (Some(sketch), None, Some(0)), "{first}");
+    assert_eq!(run(&mut s, "annotation.list", json!({"kind": "frame"}))["items"], json!([]));
+    assert_eq!(run(&mut s, "annotation.list", json!({"component": 1}))["items"], json!([]));
+    assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+
+    let (reply, written, text) = pmi_written(&mut s, json!({}));
+    assert_eq!((reply["dimensions"].as_u64(), reply.get("not_written")), (Some(3), None), "{reply}");
+    let on = |name: &str| written.iter().filter(|(n, _)| n == name).map(|(_, on)| on.clone()).collect::<Vec<_>>();
+    assert_eq!(on("diameter"), [["CYLINDRICAL_SURFACE 10"]], "{text}");
+    let lengths = on("linear distance");
+    let x = |item: &String| item.split_once(' ').unwrap().1.split(',').next().unwrap().to_owned();
+    let mut ends: Vec<String> = lengths[0].iter().map(x).collect();
+    ends.sort();
+    assert!(lengths[0].iter().all(|item| item.starts_with("PLANE ")) && ends == ["0", "80"], "{lengths:?}");
+    assert!(lengths[1].iter().any(|item| item.starts_with("AXIS1_PLACEMENT 40,25,")), "{lengths:?}");
+    assert!(lengths[1].iter().any(|item| item.starts_with("PLANE ") && x(item) == "0"), "{lengths:?}");
+    assert!(text.contains("LIMITS_AND_FITS('H','hole','7','')") && text.contains("LENGTH_MEASURE(-0.1)"), "{text}");
+    assert_eq!(text.matches("DESCRIPTIVE_REPRESENTATION_ITEM('dimensional note','theoretical')").count(), 1, "{text}");
+
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": "Plate", "dimension": bore, "tolerance": {"fit": "H8"}}));
+    assert_eq!(pmi_listed(&mut s)[1].1, "⌀20 H8");
+    assert!(pmi_written(&mut s, json!({})).2.contains("LIMITS_AND_FITS('H','hole','8','')"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(pmi_listed(&mut s), listed);
+    let param = run(&mut s, "annotation.list", json!({}))["items"][1]["record"]["param"].clone();
+    run(&mut s, "parameters.change", json!({"name": param, "expression": "25"}));
+    assert_eq!(pmi_listed(&mut s)[1].1, "⌀25 H7");
+    assert_eq!(pmi_written(&mut s, json!({})).1.iter().find(|(n, _)| n == "diameter").unwrap().1, ["CYLINDRICAL_SURFACE 12.5"]);
+}
+
+/// A later cut that takes the bore's wall away loses its ⌀20 H7, which moves to no other round face:
+/// the list and the check say so with what to do, the file names it, and the two others stay. A
+/// suppressed extrude is no loss, and the dimensions come back with it.
+#[test]
+fn a_sketch_dimension_whose_faces_are_gone_is_reported_and_moves_to_no_other_face() {
+    let (mut s, [width, bore, across, _]) = toleranced_plate();
+    let states = |s: &mut Session| pmi_listed(s).into_iter().map(|(id, _, status, ..)| (id, status)).collect::<Vec<_>>();
+    let all = |status: &str| [&width, &bore, &across].map(|id| (id.clone(), status.to_owned())).to_vec();
+    run(&mut s, "timeline.suppress", json!({"feature": "Slab"}));
+    assert_eq!(states(&mut s), all("suppressed"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(states(&mut s), all("ok"));
+
+    let wider = json!({"radius": 11, "height": 14, "base": [40, 25, -1], "operation": "cut", "targets": ["Plate"]});
+    run(&mut s, "solid.cylinder", wider);
+    let mut want = all("lost");
+    want[0].1 = "ok".into();
+    assert_eq!(states(&mut s), want);
+    let checked = run(&mut s, "annotation.check", json!({}));
+    let findings = checked["findings"].as_array().unwrap();
+    assert_eq!(findings.iter().map(|f| f["object"]["id"].as_str().unwrap()).collect::<Vec<_>>(), [&bore, &across], "{checked}");
+    for f in findings {
+        assert_eq!((f["kind"].as_str(), f["object"]["kind"].as_str(), f.get("plane")), (Some("lost"), Some("dimension"), None), "{f}");
+        assert!(f["why"].as_str().unwrap().contains("sketch `Plate`") && f["fix"].as_str().unwrap().contains("sketch.dimension_tolerance"), "{f}");
+    }
+    let (reply, written, _) = pmi_written(&mut s, json!({}));
+    assert_eq!((reply["dimensions"].as_u64(), written.len()), (Some(1), 1), "{reply}");
+    let left_out: Vec<&str> = reply["not_written"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(left_out.len(), 2, "{reply}");
+    assert!(left_out[0].starts_with(&format!("dimension {bore} of sketch Plate: ")) && left_out[0].contains("is on the part now"), "{reply}");
+}
+
+/// What a sketch dimension can't be put on for certain is listed with why, never on the nearest face:
+/// a sketch no feature uses, a tapered wall, an end on construction geometry, two bodies that fit
+/// alike, and a kind that isn't put on faces yet. A pattern's copies of the bore aren't the bore's wall.
+#[test]
+fn a_sketch_dimension_that_cant_be_placed_says_why_in_the_list_and_the_step_report() {
+    let circle = |s: &mut Session, name: &str, at: [f64; 2]| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+        let c = run(s, "sketch.circle.center", json!({"center": at, "radius": 10}))["created"]["curves"][0].clone();
+        run(s, "sketch.dimension", json!({"entities": [c], "type": "diameter", "value": 20, "tolerance": {"fit": "h6"}}));
+    };
+    let why = |s: &mut Session| {
+        let item = pmi_listed(s).remove(0);
+        let (reply, written, _) = pmi_written(s, json!({}));
+        assert!(written.is_empty() && reply["not_written"].as_array().unwrap().len() == 1, "{reply}");
+        assert_eq!(run(s, "annotation.check", json!({}))["findings"][0]["kind"], json!(item.2));
+        assert!(item.4.is_empty(), "on no face: {item:?}");
+        (item.2, item.3)
+    };
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0]}));
+    circle(&mut s, "Unused", [0.0, 0.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    let (status, said) = why(&mut s);
+    assert!(status == "unmeasurable" && said.contains("no feature is made from its sketch"), "{status}: {said}");
+    run(&mut s, "solid.extrude", json!({"sketch": "Unused", "distance": 12, "taper": 5}));
+    let (status, said) = why(&mut s);
+    assert!(status == "unmeasurable" && said.contains("not a cylinder"), "{status}: {said}");
+
+    // The same circle makes the wall of two bodies: neither is chosen.
+    let mut s = Session::default();
+    circle(&mut s, "Pin", [0.0, 0.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Pin", "distance": 12, "operation": "new"}));
+    assert_eq!(pmi_listed(&mut s)[0].2, "ok");
+    run(&mut s, "solid.extrude", json!({"sketch": "Pin", "distance": -12, "operation": "new"}));
+    assert_eq!(why(&mut s).0, "ambiguous");
+
+    // From the plate's corner to a construction point, which no face is at.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    let plate = run(&mut s, "sketch.line", json!({"points": [[0, 0], [80, 0], [80, 50], [0, 50]], "closed": true}))["created"].clone();
+    let point = run(&mut s, "sketch.point", json!({"point": [30, 20]}))["created"]["points"][0].clone();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"entities": [plate["points"][0], point], "type": "horizontal", "value": 30, "tolerance": {"plus": 0.1, "minus": 0.1}}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 12}));
+    let (status, said) = why(&mut s);
+    assert!(status == "unmeasurable" && said.contains("on no face"), "{status}: {said}");
+
+    let (mut s, [_, bore, ..]) = toleranced_plate();
+    let one = pmi_listed(&mut s)[1].4.clone();
+    run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": "YZ"}));
+    let after = pmi_listed(&mut s);
+    assert_eq!((&after[1].0, &after[1].2, &after[1].4), (&bore, &"ok".to_owned(), &one), "the mirrored bore isn't the sketch's");
+}
+
+/// An angle between two sketch lines is written between the flat faces they made, in radians.
+#[test]
+fn an_angle_of_a_sketch_is_written_between_the_faces_its_lines_made() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wedge"}));
+    let points = json!([[0, 0], [60, 0], [60, 60.0 * 30f64.to_radians().det_tan()]]);
+    let lines = run(&mut s, "sketch.line", json!({"points": points, "closed": true}))["created"]["curves"].clone();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"entities": [lines[0], lines[2]], "type": "angle", "value": 30, "tolerance": {"plus": 0.5, "minus": 0.5}}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "distance": 10}));
+    let listed = pmi_listed(&mut s);
+    assert_eq!((listed[0].1.as_str(), listed[0].2.as_str(), listed[0].4.len()), ("30° ±0.5", "ok", 2), "{listed:?}");
+    let (reply, written, text) = pmi_written(&mut s, json!({}));
+    assert_eq!((reply["dimensions"].as_u64(), written.len()), (Some(1), 1), "{reply}");
+    assert!(written[0].0 == "angular location" && written[0].1.iter().all(|on| on.starts_with("PLANE ")), "{written:?}");
+    assert!(text.contains("PLANE_ANGLE_MEASURE(0.5235987755982"), "{text}");
+}
+
+/// The measure called `name` in a STEP file's PMI, the only one: `upper limit`, `nominal value`.
+fn written_measure(text: &str, name: &str) -> f64 {
+    let lines: Vec<&str> = text.lines().filter(|line| line.contains(&format!("'{name}'"))).collect();
+    let [line] = lines.as_slice() else { panic!("{name}: {lines:?}") };
+    line.split_once("_MEASURE(").unwrap().1.split(')').next().unwrap().parse().unwrap()
+}
+
+/// A sketch angle of -30° (30° the other way) is 30° in the file, which has no sign for the way an
+/// angle runs. What was above -30° is below 30°: +1/-2 becomes +2/-1, and the limits -29 and -32
+/// become 32 and 29, 2 above and 1 below. A positive one keeps its tolerance as it is.
+#[test]
+fn a_negative_sketch_angles_tolerance_is_mirrored_with_its_sign_in_step() {
+    for (value, tolerance, [upper, lower]) in [
+        ("30 deg", json!({"plus": 1, "minus": 2}), [1.0, -2.0]),
+        ("-30 deg", json!({"plus": 1, "minus": 2}), [2.0, -1.0]),
+        ("-30 deg", json!({"upper": -29, "lower": -32}), [2.0, -1.0]),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wedge"}));
+        let outline = json!({"points": [[0, 0], [60, 0], [60, 34.64101615137754]], "closed": true, "infer": false, "ids": ["base", "rise", "slope"]});
+        run(&mut s, "sketch.line", outline);
+        run(&mut s, "sketch.dimension", json!({"entities": ["base", "slope"], "type": "angle", "value": value, "tolerance": tolerance}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "distance": 10}));
+        let (reply, _, text) = pmi_written(&mut s, json!({}));
+        assert_eq!((reply["dimensions"].as_u64(), reply.get("not_written")), (Some(1), None), "{value} {tolerance}: {reply}");
+        for (name, want) in [("nominal value", 30.0), ("upper limit", upper), ("lower limit", lower)] {
+            let got = written_measure(&text, name).to_degrees();
+            assert!((got - want).abs() < 1e-6, "{value} {tolerance}: {name} {got}, not {want}");
+        }
+    }
+}
+
+/// A length of 0 (a bore in line with a step's wall) can't be a STEP dimension, whose length is above
+/// 0: it is listed in `not_written`, and the file is written with the bore's own size. The rounding a
+/// solve can leave of it is 0 too.
+#[test]
+fn a_sketch_length_of_zero_is_left_out_of_step_and_the_rest_is_written() {
+    for offset in ["0 mm", "0.000000000001 mm"] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "Offset", "expression": "0 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Step"}));
+        let points = json!([[0, 0], [80, 0], [80, 50], [40, 50], [40, 30], [0, 30]]);
+        let ids = json!(["bottom", "right", "top", "step", "ledge", "left"]);
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false, "ids": ids}));
+        run(&mut s, "sketch.circle.center", json!({"center": [40, 12], "radius": 5, "id": "bore"}));
+        let across =
+            json!({"entities": ["bore.center", "step.start"], "type": "horizontal", "value": "Offset", "tolerance": {"plus": 0.1, "minus": 0.1}});
+        run(&mut s, "sketch.dimension", across);
+        run(&mut s, "sketch.dimension", json!({"entities": ["bore"], "type": "diameter", "value": 10, "tolerance": {"fit": "H7"}}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "parameters.change", json!({"name": "Offset", "expression": offset}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Step", "distance": 12}));
+        let listed = pmi_listed(&mut s);
+        assert_eq!((listed[0].2.as_str(), listed[0].4.len(), listed[1].2.as_str()), ("ok", 2, "ok"), "{listed:?}");
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        assert_eq!(written, [("diameter".to_owned(), vec!["CYLINDRICAL_SURFACE 5".to_owned()])], "{reply}");
+        let left_out = reply["not_written"].as_array().unwrap();
+        assert!(left_out.len() == 1 && left_out[0].as_str().unwrap().contains("its length is 0"), "{reply}");
+    }
+}
+
+/// 100 m from the origin a wall 0.05 beside the dimensioned one is still another wall: from the
+/// lower wall at 100000 to the right side it is on those two faces, not on the upper wall at
+/// 100000.05 as well.
+#[test]
+fn a_sketch_dimension_far_from_the_origin_takes_no_wall_a_little_beside_its_own() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Far"}));
+    let points = json!([[100000, 0], [100080, 0], [100080, 50], [100000.05, 50], [100000.05, 25], [100000, 25]]);
+    let ids = json!(["bottom", "right", "top", "upper", "ledge", "lower"]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false, "ids": ids}));
+    let width = json!({"entities": ["lower.start", "right.start"], "type": "horizontal", "value": 80, "tolerance": {"plus": 0.02, "minus": 0.02}});
+    run(&mut s, "sketch.dimension", width);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Far", "distance": 12, "name": "Slab"}));
+    let extrude = s.doc.features.iter().find(|f| f.name == "Slab").unwrap().id;
+    let (_, _, status, why, mut faces) = pmi_listed(&mut s).remove(0);
+    faces.sort();
+    assert_eq!((status.as_str(), faces), ("ok", vec![format!("F{extrude}:side:lower"), format!("F{extrude}:side:right")]), "{why}");
+}
+
+/// A plate 80 x 50 x 12 whose bottom side is drawn in two collinear lines, `first` as far as (30, 0)
+/// and `second` from there on, with 50 ±0.1 between `entities` of its sketch.
+fn plate_with_a_side_in_two_lines(entities: [&str; 2]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    let points = json!([[0, 0], [30, 0], [80, 0], [80, 50], [0, 50]]);
+    let ids = json!(["first", "second", "right", "top", "left"]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false, "ids": ids}));
+    run(&mut s, "sketch.dimension", json!({"entities": entities, "value": 50, "tolerance": {"plus": 0.1, "minus": 0.1}}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 12, "body_name": "Plate"}));
+    s
+}
+
+/// A side drawn in two collinear lines is one face, named after the first of them. The distance from
+/// the top's corner to either line is on that one face, in the list and in STEP, where the second
+/// line's was lost. So is the distance from the point the two lines share to the top: both lines made
+/// the face, and it is named once.
+#[test]
+fn a_sketch_dimension_to_either_of_two_collinear_lines_is_on_the_one_face_they_made() {
+    let mut on = Vec::new();
+    for entities in [["top.start", "first"], ["top.start", "second"], ["first.end", "top"]] {
+        let mut s = plate_with_a_side_in_two_lines(entities);
+        let (_, _, status, why, mut faces) = pmi_listed(&mut s).remove(0);
+        faces.sort();
+        assert_eq!((status.as_str(), faces.len()), ("ok", 2), "{entities:?}: {why}");
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        assert_eq!((reply["dimensions"].as_u64(), reply.get("not_written"), written.len()), (Some(1), None, 1), "{entities:?}: {reply}");
+        // The bottom side is the plane y = 0, the top y = 50.
+        let mut ends: Vec<&str> = written[0].1.iter().map(|item| item.split(',').nth(1).unwrap()).collect();
+        ends.sort();
+        assert!(written[0].1.iter().all(|item| item.starts_with("PLANE ")) && ends == ["0", "50"], "{entities:?}: {written:?}");
+        on.push(faces);
+    }
+    assert!(on.iter().all(|faces| *faces == on[0]), "one and the same two faces: {on:?}");
+}
+
+/// The bottom side of such a plate pushed out by 10 is the cap of the push, which also answers to the
+/// names of the side it moved. Neither line made that cap, so a distance to either is lost, not on it.
+#[test]
+fn a_sketch_dimension_to_a_side_that_was_pushed_is_not_on_the_cap_the_push_left() {
+    for line in ["first", "second"] {
+        let mut s = plate_with_a_side_in_two_lines(["top.start", line]);
+        assert_eq!(pmi_listed(&mut s)[0].2, "ok", "{line}");
+        run(&mut s, "solid.press_pull", json!({"face": [40, 0, 6], "face_body": "Plate", "distance": 10}));
+        let (_, _, status, why, faces) = pmi_listed(&mut s).remove(0);
+        assert!(status == "lost" && why.contains(&format!("`{line}`")) && faces.is_empty(), "{line}: {status}: {why}");
+    }
+}
+
+/// Curves of two sketches can have the same ids: the sketch of a sweep's path has a rectangle with the
+/// ids and the x of the profile's sides, but the sweep's walls are the profile's alone. A loft's side
+/// is made by a curve of each section, whichever it is named after.
+#[test]
+fn a_sketch_dimension_is_on_the_faces_of_its_own_sketchs_curves_only() {
+    let rectangle = |s: &mut Session, y: [f64; 2], ids: [&str; 4]| {
+        let points = json!([[0, y[0]], [80, y[0]], [80, y[1]], [0, y[1]]]);
+        run(s, "sketch.line", json!({"points": points, "closed": true, "infer": false, "ids": ids}));
+        run(s, "sketch.dimension", json!({"entities": [ids[0]], "type": "length", "value": 80, "tolerance": {"plus": 0.1, "minus": 0.1}}));
+    };
+    let on = |s: &mut Session| pmi_listed(s).into_iter().map(|(_, _, status, why, faces)| (status, why, faces.len())).collect::<Vec<_>>();
+    let sides = ["bottom", "right", "top", "left"];
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    rectangle(&mut s, [0.0, 50.0], sides);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, 30]], "infer": false, "ids": ["way"]}));
+    rectangle(&mut s, [-20.0, -5.0], sides);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.sweep", json!({"sketch": "Profile", "path_sketch": "Path", "path": ["way"], "operation": "new"}));
+    let listed = on(&mut s);
+    assert_eq!((listed.len(), listed[0].0.as_str(), listed[0].2), (2, "ok", 2), "{listed:?}");
+    assert!(listed[1].0 == "unmeasurable" && listed[1].1.contains("a sweep's path") && listed[1].2 == 0, "{listed:?}");
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lower"}));
+    rectangle(&mut s, [0.0, 50.0], sides);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Upper"}));
+    rectangle(&mut s, [0.0, 50.0], ["front", "east", "back", "west"]);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Lower"}, {"sketch": "Upper"}], "operation": "new"}));
+    let listed = on(&mut s);
+    assert!(listed.len() == 2 && listed.iter().all(|(status, _, faces)| status == "ok" && *faces == 2), "{listed:?}");
+}
+
+/// A sketch dimension isn't put on the faces of a body a Move or an Align took away from its sketch
+/// yet, and says that and which features moved it, not that the bore is no cylinder. Moved along the
+/// bore's axis alone the faces are still where the sketch has them.
+#[test]
+fn a_sketch_dimension_of_a_body_moved_away_says_which_features_moved_it() {
+    let states = |s: &mut Session| pmi_listed(s).into_iter().map(|(_, _, status, why, _)| (status, why)).collect::<Vec<_>>();
+    let (mut s, _) = toleranced_plate();
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [0, 0, 5], "name": "Lift"}));
+    assert_eq!(states(&mut s), vec![("ok".to_owned(), String::new()); 3]);
+    for (command, params) in [
+        ("solid.move", json!({"bodies": ["Plate"], "translate": [5, 0, 0], "name": "Shift"})),
+        ("solid.align", json!({"bodies": ["Plate"], "from": [0, 0, 0], "to": [5, 0, 0], "name": "Shift"})),
+    ] {
+        run(&mut s, command, params);
+        for (status, why) in states(&mut s) {
+            let said = why.contains("moved away from sketch `Plate` by `Lift`, `Shift`");
+            assert!(status == "unmeasurable" && said, "{command}: {status}: {why}");
+        }
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        assert!(written.is_empty() && reply["not_written"].as_array().unwrap().len() == 3, "{command}: {reply}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(states(&mut s)[0].0, "ok", "{command} undone");
+    }
+}
+
+/// A construction point only helps to place other things: a length to one that lies on the right side
+/// isn't on that side's face. The centre of the bore is its axis, a construction point or not.
+#[test]
+fn a_sketch_dimension_to_a_construction_point_is_on_no_face_but_a_bores_centre_is_its_axis() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    let outline = json!({"points": [[0, 0], [80, 0], [80, 50], [0, 50]], "closed": true, "infer": false, "ids": ["bottom", "right", "top", "left"]});
+    run(&mut s, "sketch.line", outline);
+    run(&mut s, "sketch.point", json!({"point": [80, 20], "id": "mark", "connect": false}));
+    run(&mut s, "sketch.point", json!({"point": [40, 25], "id": "middle", "connect": false}));
+    run(&mut s, "sketch.construction", json!({"points": ["mark", "middle"], "value": true}));
+    run(&mut s, "sketch.circle.center", json!({"center": "middle", "radius": 10}));
+    for (to, value) in [("mark", 80), ("middle", 40)] {
+        let across = json!({"entities": ["bottom.start", to], "type": "horizontal", "value": value, "tolerance": {"plus": 0.1, "minus": 0.1}});
+        run(&mut s, "sketch.dimension", across);
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 12}));
+    let listed = pmi_listed(&mut s);
+    assert!(listed[0].2 == "unmeasurable" && listed[0].3.contains("on no face"), "{listed:?}");
+    assert_eq!((listed[1].2.as_str(), listed[1].4.len()), ("ok", 2), "{listed:?}");
+}
+
+/// A suppressed feature that never had the bore doesn't make a bore a later cut took away look
+/// suppressed: the plate and the pin beside it are extruded from one sketch, each from its own
+/// profile, and the pin is suppressed. The plate's own extrude suppressed does.
+#[test]
+fn a_suppressed_feature_of_another_profile_doesnt_hide_a_lost_sketch_dimension() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Both"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [80, 0], [80, 50], [0, 50]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 25], "radius": 10, "id": "bore"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [120, 25], "radius": 5}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["bore"], "type": "diameter", "value": 20, "tolerance": {"fit": "H7"}}));
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, at) in [("Slab", [5, 5]), ("Pin", [120, 25])] {
+        let profile = json!({"sketch": "Both", "profiles": [{"point": at}], "distance": 12, "operation": "new", "body_name": name, "name": name});
+        run(&mut s, "solid.extrude", profile);
+    }
+    let status = |s: &mut Session| pmi_listed(s).remove(0).2;
+    run(&mut s, "timeline.suppress", json!({"feature": "Slab"}));
+    assert_eq!(status(&mut s), "suppressed");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Pin"}));
+    assert_eq!(status(&mut s), "ok");
+    run(&mut s, "solid.cylinder", json!({"radius": 11, "height": 14, "base": [40, 25, -1], "operation": "cut", "targets": ["Slab"]}));
+    assert_eq!(status(&mut s), "lost");
+}
+
+/// A sheet of three walls, 10 between the outer two, whose left wall is extended 5: the sheet is
+/// built again without its faces' history, so their names are worked out from geometry, and the
+/// dimension is on no face for certain. Before, it is on the two.
+#[test]
+fn a_sketch_dimension_isnt_put_on_faces_named_from_geometry() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Channel"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 0], [10, 0], [10, 20]], "infer": false, "ids": ["left", "base", "right"]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["base"], "type": "length", "value": 10, "tolerance": {"plus": 0.1, "minus": 0.1}}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Channel", "curves": ["left", "base", "right"], "distance": 10, "body_name": "Channel"}));
+    let before = pmi_listed(&mut s).remove(0);
+    assert_eq!((before.2.as_str(), before.4.len()), ("ok", 2), "{before:?}");
+    run(&mut s, "surface.extend", json!({"body": "Channel", "edges": [[0, 20, 5]], "distance": "5 mm"}));
+    let after = pmi_listed(&mut s).remove(0);
+    assert!(after.2 == "unmeasurable" && after.3.contains("worked out from geometry") && after.4.is_empty(), "{after:?}");
+}
+
+/// The design of `s` opened again from its file, where every curve of the sketch named `sketch` is
+/// fixed as drawn and the parameter `param` of one of its dimensions is `value`, which the fixed
+/// curves don't allow. A command refuses such a value; a saved design can hold it.
+fn opened_unsolved(s: &Session, sketch: &str, param: &str, value: &str) -> Session {
+    let mut doc = (*s.doc).clone();
+    let id = doc.features.iter().find(|f| f.name == sketch).unwrap().id;
+    for curve in &mut doc.sketch_mut(id).unwrap().curves {
+        curve.fixed = true;
+    }
+    doc.change_param(param, value, None, None).unwrap();
+    let opened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+    assert!(!opened.model.state().sketch(id).unwrap().report.ok(), "{param} = {value} is not solved");
+    opened
+}
+
+/// A sketch that can't be solved keeps the geometry it had, and the part is made from that: 90 ±0.1
+/// on a side fixed at 80 isn't the part's, nor is ⌀25 H7 on a bore of 20, nor 40° between sides at
+/// 30°. The list, the check and the export say so and write no such size. The dimensions that still
+/// hold are written, a driven one with what it measures, and so is each again at the size drawn.
+#[test]
+fn a_sketch_dimension_its_sketch_isnt_solved_to_is_reported_and_not_written() {
+    let mut plate = Session::default();
+    run(&mut plate, "sketch.create", json!({"plane": "XY", "name": "Drawn"}));
+    let outline = json!({"points": [[0, 0], [80, 0], [80, 50], [0, 50]], "closed": true, "infer": false, "ids": ["bottom", "right", "top", "left"]});
+    run(&mut plate, "sketch.line", outline);
+    run(&mut plate, "sketch.circle.center", json!({"center": [40, 25], "radius": 10, "id": "bore"}));
+    run(&mut plate, "sketch.dimension", json!({"entities": ["bottom"], "value": 80, "tolerance": {"plus": 0.1, "minus": 0.1}}));
+    run(&mut plate, "sketch.dimension", json!({"entities": ["bore"], "type": "diameter", "value": 20, "tolerance": {"fit": "H7"}}));
+    run(&mut plate, "sketch.dimension", json!({"entities": ["left"], "driven": true, "tolerance": {"plus": 0.2, "minus": 0.2}}));
+    let mut wedge = Session::default();
+    run(&mut wedge, "sketch.create", json!({"plane": "XY", "name": "Drawn"}));
+    let outline = json!({"points": [[0, 0], [60, 0], [60, 34.64101615137754]], "closed": true, "infer": false, "ids": ["base", "rise", "slope"]});
+    run(&mut wedge, "sketch.line", outline);
+    let slope = json!({"entities": ["base", "slope"], "type": "angle", "value": 30, "tolerance": {"plus": 0.5, "minus": 0.5}});
+    run(&mut wedge, "sketch.dimension", slope);
+    for s in [&mut plate, &mut wedge] {
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Drawn", "distance": 12}));
+    }
+    let states = |s: &mut Session| pmi_listed(s).into_iter().map(|(id, _, status, ..)| (id, status)).collect::<Vec<_>>();
+    for (drawn, which, unsolved, solved) in [(&plate, 0, "90 mm", "80 mm"), (&plate, 1, "25 mm", "20 mm"), (&wedge, 0, "40 deg", "30 deg")] {
+        let ids = sketch_dimensions(drawn, "Drawn");
+        let id = &ids[which];
+        let sketch = drawn.doc.features.iter().find(|f| f.name == "Drawn").unwrap().id;
+        let param = drawn.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == *id).unwrap().param.clone().unwrap();
+        let mut s = opened_unsolved(drawn, "Drawn", &param, unsolved);
+        let listed = pmi_listed(&mut s);
+        for (item, of) in listed.iter().zip(&ids) {
+            assert_eq!((&item.0, item.2.as_str()), (of, if of == id { "failed" } else { "ok" }), "{unsolved}: {listed:?}");
+        }
+        let (why, faces) = (&listed[which].3, &listed[which].4);
+        assert!(why.contains("sketch `Drawn` isn't solved to this dimension") && why.contains(id.as_str()) && faces.is_empty(), "{unsolved}: {why}");
+        let checked = run(&mut s, "annotation.check", json!({}));
+        let findings = checked["findings"].as_array().unwrap();
+        assert!(findings.len() == 1 && findings[0]["kind"] == "failed" && findings[0]["object"]["id"] == json!(id), "{unsolved}: {checked}");
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        assert_eq!((listed.len(), written.len()), (ids.len(), ids.len() - 1), "{unsolved}: {reply}");
+        let left_out = reply["not_written"].as_array().unwrap();
+        assert_eq!(left_out.len(), 1, "{unsolved}: {reply}");
+        let line = left_out[0].as_str().unwrap();
+        assert!(line.starts_with(&format!("dimension {id} of sketch Drawn: ")) && line.contains("isn't solved to this dimension"), "{line}");
+
+        run(&mut s, "parameters.change", json!({"name": param, "expression": solved}));
+        assert_eq!(states(&mut s), ids.iter().map(|id| (id.clone(), "ok".to_owned())).collect::<Vec<_>>(), "{solved}");
+        assert_eq!(pmi_written(&mut s, json!({})).1.len(), ids.len(), "{solved}");
+    }
+}
+
+/// Flat faces are compared with the dimension as far as the part reaches, not only where the sketch
+/// has their lines. Drafted by 0.00005°, the walls of a part 1000 tall each run 1000 tan 0.00005° =
+/// 0.00087 off, and a side drawn 0.0005 off square over 1000 runs that far: an 80 ±0.001 between
+/// them is on no face. Straight walls that tall take it, 100 m from the origin and turned by 30° too.
+#[test]
+fn a_sketch_dimension_is_on_no_wall_that_leans_a_little_over_a_long_part() {
+    let turned = |x: f64, y: f64| {
+        let (sin, cos) = 30f64.to_radians().det_sin_cos();
+        [100_000.0 + x * cos - y * sin, 50_000.0 + x * sin + y * cos]
+    };
+    let plate = [[0.0, 0.0], [80.0, 0.0], [80.0, 50.0], [0.0, 50.0]];
+    let far = [turned(0.0, 0.0), turned(80.0, 0.0), turned(80.0, 50.0), turned(0.0, 50.0)];
+    let skewed = [[0.0, 0.0], [80.0, 0.0], [80.0005, 1000.0], [0.0, 1000.0]];
+    for (what, corners, taper, fits) in [
+        ("straight", plate, None, true),
+        ("far and turned", far, None, true),
+        ("drafted", plate, Some("0.00005 deg"), false),
+        ("a side off square", skewed, None, false),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Tall"}));
+        run(&mut s, "sketch.line", json!({"points": corners, "closed": true, "infer": false, "ids": ["bottom", "right", "top", "left"]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["bottom"], "value": 80, "tolerance": {"plus": 0.001, "minus": 0.001}}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut extrude = json!({"sketch": "Tall", "distance": 1000});
+        if let Some(taper) = taper {
+            extrude["taper"] = json!(taper);
+        }
+        run(&mut s, "solid.extrude", extrude);
+        let (_, _, status, why, faces) = pmi_listed(&mut s).remove(0);
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        if fits {
+            assert_eq!((status.as_str(), faces.len(), written.len()), ("ok", 2, 1), "{what}: {why} {reply}");
+        } else {
+            assert!(status == "unmeasurable" && why.contains("not flat and square to it") && faces.is_empty(), "{what}: {status}: {why}");
+            assert!(written.is_empty() && reply["not_written"].as_array().unwrap().len() == 1, "{what}: {reply}");
+        }
+    }
 }
 
 #[test]
@@ -2951,6 +4111,332 @@ fn step_insert_with_pmi_brings_the_datums_and_frames_an_export_wrote_back_in() {
     assert_eq!((rewrote["pmi"]["datums"].as_u64(), rewrote["pmi"]["tolerances"].as_u64()), (Some(4), Some(3)), "{rewrote}");
     assert!(rewrote["pmi"].get("not_written").is_none(), "{rewrote}");
     assert!(refused(&mut t, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true"));
+}
+
+/// The items `annotation.list` gives of component `component`, of kind `kind`.
+fn listed_on(s: &mut Session, component: &Value, kind: &str) -> Vec<Value> {
+    run(s, "annotation.list", json!({"component": component, "kind": kind}))["items"].as_array().unwrap().clone()
+}
+
+/// The point a datum or frame's leader ends at on its face.
+fn leader_end(item: &Value) -> [f64; 3] {
+    serde_json::from_value(item["record"]["controls"]["face"]["at"].clone()).unwrap()
+}
+
+fn assert_near<const N: usize>(got: [f64; N], want: [f64; N], what: &Value) {
+    assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{got:?}, not {want:?}: {what}");
+}
+
+/// What `annotation.check` finds beside `no_datum_axis`. The sample's runout F4 names datum A, a flat
+/// face, so it has that finding wherever it comes in.
+fn findings_but_no_axis(s: &mut Session) -> Vec<Value> {
+    let found = run(s, "annotation.check", json!({}))["findings"].as_array().unwrap().clone();
+    found.into_iter().filter(|f| f["kind"] != "no_datum_axis").collect()
+}
+
+/// #38933: the PMI of a STEP file is on the component its import makes, so where it is is no
+/// finding, and the same file inserted again has datums A and B of its own that its own frames
+/// name. Before the fix all of it was on component 0 (8 `other_component` findings for the two),
+/// the second file had no datums, and its two frames named the first part's A.
+#[test]
+fn each_inserted_step_file_has_its_own_datums_on_its_own_component() {
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
+    let mut s = Session::default();
+    let first = run(&mut s, "file.insert_step", json!({"path": sample, "pmi": true, "name": "First"}));
+    let moved = run(&mut s, "file.insert_step", json!({"path": sample, "pmi": true, "name": "Second", "translate": [60, 0, 0]}));
+    let turned = run(&mut s, "file.insert_step", json!({"path": sample, "pmi": true, "name": "Third", "up": "y", "translate": [0, 0, 80]}));
+    assert_eq!(findings_but_no_axis(&mut s), Vec::<Value>::new());
+    assert_eq!(run(&mut s, "annotation.list", json!({"component": 0}))["items"], json!([]));
+    let of_first = [listed_on(&mut s, &first["component"], "datum"), listed_on(&mut s, &first["component"], "frame")].concat();
+    for reply in [&first, &moved, &turned] {
+        // The sample's A and B, its flatness, perpendicularity and runout; its position is on a size.
+        assert_eq!((reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{reply}");
+        assert_eq!(reply["pmi"]["not_read"].as_array().map(Vec::len), Some(1), "only the position is listed: {reply}");
+        assert!(reply["pmi"].get("planes").is_none(), "one component, one plane: {reply}");
+        let datums = listed_on(&mut s, &reply["component"], "datum");
+        let frames = listed_on(&mut s, &reply["component"], "frame");
+        assert_eq!(datums.iter().filter_map(|d| d["text"].as_str()).collect::<Vec<_>>(), ["A", "B"], "{datums:?}");
+        // A is named by the perpendicularity and the runout, the last two of the file's frames.
+        assert_eq!(datums[0]["frames"], json!([frames[1]["id"], frames[2]["id"]]), "{datums:?}");
+        let all = [datums, frames].concat();
+        assert_eq!(all.len(), of_first.len());
+        for (item, same) in all.iter().zip(&of_first) {
+            assert_eq!(item["plane"], reply["pmi"]["plane"]);
+            assert_eq!(item["references"][0]["body"], reply["bodies"][0], "{item}");
+            // On its plane, which is the component's, each box is where the first file's is. Its
+            // leader ends on its own part: 60 mm along X, or turned (Y becomes Z, Z becomes -Y)
+            // and raised 80 mm.
+            assert_eq!(item["record"]["at"], same["record"]["at"], "{item}");
+            let [x, y, z] = leader_end(same);
+            let want = match reply["component_name"].as_str() {
+                Some("First") => [x, y, z],
+                Some("Second") => [x + 60.0, y, z],
+                _ => [x, -z, y + 80.0],
+            };
+            assert_near(leader_end(item), want, item);
+        }
+    }
+    // Each insert and its annotations are one undo step.
+    for left in [2, 1, 0] {
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((s.doc.annotations.planes.len(), s.doc.components.len()), (left, left));
+    }
+}
+
+/// A file that doesn't tie its datum features to its `DATUM`s, or whose tolerances name another
+/// `DATUM` of the same letter that no feature is tied to, says which is which by their letters
+/// alone: its tolerances still name the datums of their own part, for each insert of the file.
+#[test]
+fn a_step_files_datums_without_a_relationship_go_by_their_letters() {
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
+    let text = std::fs::read_to_string(sample).unwrap();
+    let untied: String = text.split_inclusive('\n').filter(|l| !l.contains("=SHAPE_ASPECT_RELATIONSHIP(")).collect();
+    // The tolerances name a second A, #9216, in place of the feature's #216.
+    let own = "#216=DATUM('A','',#17,.F.,'A');";
+    assert!(text.contains(own) && !text.contains("#9216"));
+    let second = text.replace(".F.,#216,", ".F.,#9216,").replace(own, &format!("{own}\n#9216=DATUM('A','',#17,.F.,'A');"));
+    let path = std::env::temp_dir().join(format!("solidcraft-pmi-letters-{}.step", std::process::id()));
+    let mut s = Session::default();
+    let replies = [&untied, &untied, &second, &second].map(|text| {
+        std::fs::write(&path, text).unwrap();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true}))
+    });
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(findings_but_no_axis(&mut s), Vec::<Value>::new());
+    for reply in &replies {
+        assert_eq!((reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{reply}");
+        let (datums, frames) = (listed_on(&mut s, &reply["component"], "datum"), listed_on(&mut s, &reply["component"], "frame"));
+        assert_eq!(datums[0]["frames"], json!([frames[1]["id"], frames[2]["id"]]), "{datums:?}");
+    }
+}
+
+/// The sample block with a second `DATUM` A, #9216, that its tolerances F2, F3 and F4 name in place
+/// of the sample's own #216, and with `records`.
+fn sample_with_a_second_datum_a(records: &[&str]) -> String {
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
+    let text = std::fs::read_to_string(sample).unwrap();
+    let own = "#216=DATUM('A','',#17,.F.,'A');";
+    assert!(text.contains(own) && !text.contains("#921"));
+    let second = format!("{own}\n#9216=DATUM('A','',#17,.F.,'A');\n{}", records.join("\n"));
+    text.replace(".F.,#216,", ".F.,#9216,").replace(own, &second)
+}
+
+/// `text` inserted with its PMI as component `Block` of a new design, whose annotations have no
+/// findings ([`findings_but_no_axis`]); and the reply's `pmi`.
+fn pmi_of(text: &str, file: &str) -> (Session, Value) {
+    let path = std::env::temp_dir().join(format!("solidcraft-pmi-{file}-{}.step", std::process::id()));
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::default();
+    let reply = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true, "name": "Block"}));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(findings_but_no_axis(&mut s), Vec::<Value>::new());
+    (s, reply["pmi"].clone())
+}
+
+/// A tolerance whose datum's feature can't be read is listed, not put on another datum that has the
+/// same letter on its component, and so is the datum. The feature #9214 of the second A names no
+/// face, as a plain or a complex instance and tied to its datum either way round, or is a datum
+/// target or a plain shape aspect; the sample's own A comes in. Without the fix F2 and F4 named that one.
+#[test]
+fn a_tolerance_whose_datum_was_not_read_does_not_take_another_of_its_letter() {
+    let plain = "#9214=DATUM_FEATURE('A','',#17,.T.);";
+    let complex = "#9214=(COMPOSITE_GROUP_SHAPE_ASPECT()COMPOSITE_SHAPE_ASPECT()DATUM_FEATURE()SHAPE_ASPECT('A','',#17,.T.));";
+    let target = "#9214=PLACED_DATUM_TARGET_FEATURE('','',#17,.T.,'1');";
+    let aspect = "#9214=SHAPE_ASPECT('','',#17,.T.);";
+    let tied = "#9217=SHAPE_ASPECT_RELATIONSHIP('','',#9214,#9216);";
+    let other_way = "#9217=SHAPE_ASPECT_RELATIONSHIP('','',#9216,#9214);";
+    let no_face = "datum A: #9214 names no face, edge or vertex";
+    let a_target = "datum target A1 (#9214): datum targets are not brought in yet";
+    let not_a_feature = "datum A: #9214, a SHAPE_ASPECT, is not read as its feature";
+    for (feature, tie, why) in [
+        (plain, tied, no_face),
+        (plain, other_way, no_face),
+        (complex, tied, no_face),
+        (target, tied, a_target),
+        (target, other_way, a_target),
+        (aspect, tied, not_a_feature),
+    ] {
+        let (_, pmi) = pmi_of(&sample_with_a_second_datum_a(&[feature, tie]), "unread-datum");
+        // Datums A and B and the flatness F1, which names no datum.
+        assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (Some(2), Some(1)), "{feature}: {pmi}");
+        let not_read = [
+            why,
+            "tolerance `F2`: its datum A did not come in",
+            "tolerance `F3`: its datum A did not come in",
+            "tolerance `F4`: its datum A did not come in",
+        ];
+        assert_eq!(pmi["not_read"], json!(not_read), "{feature}");
+    }
+}
+
+/// A file may write datum A twice on one face, as two datum features or as two `DATUM`s of one: it
+/// is one datum, and tolerances that name either name it. The same letter on another face is
+/// another datum, which is left out with the tolerances that name it.
+#[test]
+fn a_datum_a_step_file_writes_twice_on_one_face_is_one_datum() {
+    let feature = "#9214=DATUM_FEATURE('A','',#17,.T.);";
+    let tied = "#9217=SHAPE_ASPECT_RELATIONSHIP('','',#9214,#9216);";
+    // The sample's own A is on face #208, and #201 is the face of its F2.
+    let twice = sample_with_a_second_datum_a(&[feature, "#9215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#9214,#211,#208);", tied]);
+    let elsewhere = sample_with_a_second_datum_a(&[feature, "#9215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#9214,#211,#201);", tied]);
+    let two_of_one = sample_with_a_second_datum_a(&["#9217=SHAPE_ASPECT_RELATIONSHIP('','',#214,#9216);"]);
+    // One A, tied to its feature the other way round.
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
+    let text = std::fs::read_to_string(sample).unwrap();
+    let other_way = text.replace("'',#214,#216)", "'',#216,#214)");
+    assert_ne!(other_way, text);
+    let already = "datum A: component `Block` has a datum A already";
+    let missing = ["F2", "F3", "F4"].map(|name| format!("tolerance `{name}`: its datum A did not come in"));
+    for (text, listed_datum) in [(&twice, true), (&two_of_one, true), (&other_way, false)] {
+        let (mut s, pmi) = pmi_of(text, "datum-twice");
+        // As the sample itself: A and B, and F1, F2 and F4; F3 is on a size.
+        assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (Some(2), Some(3)), "{pmi}");
+        let not_read = pmi["not_read"].as_array().unwrap();
+        assert_eq!((not_read.len(), not_read.contains(&json!(already))), (1 + usize::from(listed_datum), listed_datum), "{pmi}");
+        let items = run(&mut s, "annotation.list", json!({}))["items"].as_array().unwrap().clone();
+        let of_kind = |kind: &str| items.iter().filter(|i| i["kind"] == kind).collect::<Vec<_>>();
+        let (datums, frames) = (of_kind("datum"), of_kind("frame"));
+        assert_eq!(datums[0]["frames"], json!([frames[1]["id"], frames[2]["id"]]), "{datums:?}");
+    }
+    let (_, pmi) = pmi_of(&elsewhere, "datum-elsewhere");
+    assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (Some(2), Some(1)), "{pmi}");
+    let not_read = pmi["not_read"].as_array().unwrap();
+    assert!(not_read.len() == 4 && not_read.contains(&json!(already)) && missing.iter().all(|m| not_read.contains(&json!(m))), "{pmi}");
+}
+
+/// `text`, a STEP assembly of a part `Base` and a part `Lid`, with semantic PMI on both, which the
+/// flat export can't write: Base has datums A and B and Lid a datum A, and four perpendicularity
+/// tolerances name one each: `on base` Base's A, `on lid` Lid's A, and on Lid `lid to base A` and
+/// `lid to base B` Base's A and B.
+fn with_pmi_on_two_parts(text: &str) -> String {
+    struct Part {
+        shape: u64,
+        rep: u64,
+        faces: Vec<u64>,
+    }
+    let id = |line: &str| line[1..line.find('=').unwrap()].parse::<u64>().unwrap();
+    let part = |name: &str| {
+        let own = format!("=PRODUCT('','{name}',");
+        let lines: Vec<&str> = text
+            .lines()
+            .skip_while(|l| !l.contains(&own))
+            .enumerate()
+            .take_while(|(i, l)| *i == 0 || !l.contains("=PRODUCT("))
+            .map(|(_, l)| l)
+            .collect();
+        let first = |entity: &str| id(lines.iter().find(|l| l.contains(entity)).unwrap());
+        Part {
+            shape: first("=PRODUCT_DEFINITION_SHAPE("),
+            rep: first("=ADVANCED_BREP_SHAPE_REPRESENTATION("),
+            faces: lines.iter().filter(|l| l.contains("=ADVANCED_FACE(")).map(|l| id(l)).collect(),
+        }
+    };
+    let (base, lid) = (part("Base"), part("Lid"));
+    assert_eq!((base.faces.len(), lid.faces.len()), (6, 6));
+    let mm = id(text.lines().find(|l| l.contains("LENGTH_UNIT()")).unwrap());
+    let end = text.rfind("ENDSEC;").unwrap();
+    fn add(out: &mut Vec<String>, entity: String) -> u64 {
+        let id = 90_000 + out.len() as u64;
+        out.push(format!("#{id}={entity};\n"));
+        id
+    }
+    // A shape aspect or datum feature of `part` on its face `face`.
+    fn aspect(out: &mut Vec<String>, entity: &str, part: &Part, face: usize) -> u64 {
+        let id = add(out, format!("{entity},'',#{},.T.)", part.shape));
+        add(out, format!("GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{id},#{},#{})", part.rep, part.faces[face]));
+        id
+    }
+    fn datum(out: &mut Vec<String>, letters: &str, part: &Part, face: usize) -> u64 {
+        let feature = aspect(out, &format!("DATUM_FEATURE('{letters}'"), part, face);
+        let id = add(out, format!("DATUM('{letters}','',#{},.F.,'{letters}')", part.shape));
+        add(out, format!("SHAPE_ASPECT_RELATIONSHIP('','',#{feature},#{id})"));
+        id
+    }
+    let out = &mut Vec::new();
+    let (base_a, lid_a, base_b) = (datum(out, "A", &base, 0), datum(out, "A", &lid, 0), datum(out, "B", &base, 1));
+    let length = add(out, format!("LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.1),#{mm})"));
+    for (name, part, face, datum) in
+        [("on base", &base, 2, base_a), ("on lid", &lid, 2, lid_a), ("lid to base A", &lid, 3, base_a), ("lid to base B", &lid, 2, base_b)]
+    {
+        let on = aspect(out, "SHAPE_ASPECT(''", part, face);
+        let compartment = add(out, format!("DATUM_REFERENCE_COMPARTMENT('','',#{},.F.,#{datum},$)", part.shape));
+        let system = add(out, format!("DATUM_SYSTEM('','',#{},.F.,(#{compartment}))", part.shape));
+        add(out, format!("PERPENDICULARITY_TOLERANCE('{name}','',#{length},#{on},(#{system}))"));
+    }
+    format!("{}{}{}", &text[..end], out.concat(), &text[end..])
+}
+
+/// #38933: a STEP assembly's datums and tolerances are each on the component of their body, and a
+/// tolerance that names another part's datum is listed, also when its own part has a datum of the
+/// same letter. Lid is placed twice, so it is one component and its annotations are read once.
+/// Before the fix all was on component 0, Lid's datum A was left out and `on lid` named Base's A;
+/// inserted again, nothing was read at all (`body Base is not in the model`).
+#[test]
+fn a_step_assemblys_pmi_is_on_the_component_of_each_body() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-assembly-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Case.step");
+    // Lid's 20 × 30 × 5 box stands on Base's 40 × 30 × 10 one, 10 mm up, and once more above it.
+    let mut a = Session::default();
+    for (part, length, height) in [("Base", 40, 10), ("Lid", 20, 5)] {
+        run(&mut a, "component.create", json!({"name": part}));
+        run(&mut a, "component.activate", json!({"component": part}));
+        run(&mut a, "solid.box", json!({"length": length, "width": 30, "height": height, "body_name": part}));
+        run(&mut a, "component.activate", json!({"component": 0}));
+    }
+    run(&mut a, "occurrence.move", json!({"occurrence": "Lid:1", "translate": [0, 0, 10]}));
+    run(&mut a, "occurrence.copy", json!({"component": "Lid", "translate": [0, 0, 30]}));
+    run(&mut a, "file.export_step", json!({"path": path.to_string_lossy()}));
+    let text = with_pmi_on_two_parts(&std::fs::read_to_string(&path).unwrap());
+    std::fs::write(&path, text).unwrap();
+
+    let mut s = Session::default();
+    let replies = [(); 2].map(|()| run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true})));
+    assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+    for reply in &replies {
+        let pmi = &reply["pmi"];
+        assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (Some(3), Some(2)), "{reply}");
+        let component = |s: &Session, body: &Value| s.doc.body_component(body.as_str().unwrap(), reply["feature"].as_u64().unwrap());
+        let (base, lid) = (component(&s, &reply["bodies"][0]), component(&s, &reply["bodies"][1]));
+        let name = |id: u64| s.doc.components.iter().find(|c| c.id == id).unwrap().name.clone();
+        let (base_name, lid_name) = (name(base), name(lid));
+        assert!(base != lid && base_name.starts_with("Base") && lid_name.starts_with("Lid"), "{base_name}, {lid_name}");
+        let across = ["A", "B"].map(|letter| {
+            format!(
+                "tolerance `lid to base {letter}`: its datum {letter} is on component `{base_name}` and it is on component `{lid_name}`: a tolerance names datums of its own component"
+            )
+        });
+        assert_eq!(pmi["not_read"], json!(across), "{reply}");
+        assert_eq!(pmi["planes"].as_array().map(Vec::len), Some(2), "{reply}");
+        assert_eq!(pmi["plane"], pmi["planes"][0]);
+        // Lid's plane is in Lid's frame, 10 mm up: its boxes are that much lower on it.
+        for (component, body, letters, up) in [(base, 0_usize, vec!["A", "B"], 0.0), (lid, 1, vec!["A"], 10.0)] {
+            let (datums, frames) = (listed_on(&mut s, &json!(component), "datum"), listed_on(&mut s, &json!(component), "frame"));
+            assert_eq!(datums.iter().filter_map(|d| d["text"].as_str()).collect::<Vec<_>>(), letters, "{datums:?}");
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(datums[0]["frames"], json!([frames[0]["id"]]), "{datums:?}");
+            assert!(datums.iter().chain(&frames).all(|i| i["references"][0]["body"] == reply["bodies"][body]), "{datums:?} {frames:?}");
+            // The first box is 12 mm right of and above its leader's end on the front view.
+            let [x, _, z] = leader_end(&datums[0]);
+            assert!((up - 1e-9..=10.0 + up / 2.0 + 1e-9).contains(&z), "on its own part's height: {datums:?}");
+            let at: [f64; 2] = serde_json::from_value(datums[0]["record"]["at"].clone()).unwrap();
+            assert_near(at, [x + 12.0, z - up + 12.0], &datums[0]);
+        }
+    }
+    // Flattened, every body is on one component, which has one datum A: Base's, the file's first.
+    // Lid's is listed, and so is `on lid`, which must not name Base's; the two on Base's datums come in.
+    let flat = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true, "flatten": true, "name": "Flat"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((flat["pmi"]["datums"].as_u64(), flat["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{flat}");
+    let not_read = flat["pmi"]["not_read"].as_array().unwrap();
+    for line in ["datum A: component `Flat` has a datum A already", "tolerance `on lid`: its datum A did not come in"] {
+        assert!(not_read.contains(&json!(line)), "{line}: {not_read:?}");
+    }
+    assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+    for _ in 0..3 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(s.doc.annotations.planes.is_empty() && s.doc.components.is_empty());
 }
 
 /// RFC 0025 S3: a datum and a frame on model edges are written on those edges: datum A's
