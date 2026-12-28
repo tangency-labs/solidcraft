@@ -13670,3 +13670,45 @@ fn a_gap_to_a_slanted_sheet_with_a_sharp_corner_is_off_the_face() {
     let volume = f(&bar["volume_mm3"]);
     assert!((volume - 2025.0 * (200.0 - 10.0 * std::f64::consts::SQRT_2)).abs() < 1.0, "volume {volume}");
 }
+
+/// #42755: members an edit gives another name, or none, keep their material by the line each is on,
+/// those of one group alone too.
+#[test]
+fn members_renamed_in_their_feature_keep_their_own_material() {
+    use std::collections::BTreeMap;
+    let materials =
+        |s: &Session| -> BTreeMap<String, String> { s.model.state().bodies.iter().map(|b| (b.name.clone(), s.doc.body_material(&b.name))).collect() };
+    let want = |rows: &[(&str, &str)]| -> BTreeMap<String, String> { rows.iter().map(|(n, m)| (n.to_string(), m.to_string())).collect() };
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let (rails, posts) = rails_and_posts(&s);
+    let lines = |more: Value| {
+        let mut p = json!({"sketch": "Frame", "profile": tube(), "lines": [&rails[0], &posts[0]]});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        p
+    };
+    let fid = run(&mut s, "frame.member", lines(json!({"body_name": "Rail"})))["feature"].clone();
+    run(&mut s, "material.assign", json!({"bodies": ["Rail"], "material": "Steel"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Rail (2)"], "material": "Brass"}));
+    for (params, names) in [
+        (lines(json!({"body_name": "Beam", "corner": "mitre"})), ["Beam", "Beam (2)"]),
+        (lines(json!({})), ["Rect Tube 40x40x3", "Rect Tube 40x40x3 (2)"]),
+    ] {
+        run(&mut s, "timeline.redefine", json!({"feature": fid, "command": "frame.member", "params": params}));
+        assert_eq!(materials(&s), want(&[(names[0], "Steel"), (names[1], "Brass")]));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(materials(&s), want(&[("Rail", "Steel"), ("Rail (2)", "Brass")]));
+    }
+
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let (rails, posts) = rails_and_posts(&s);
+    let mut p = grouped(&rails, &posts);
+    let fid = run(&mut s, "frame.member", p.clone())["feature"].clone();
+    for (body, material) in [("Rail", "Steel"), ("Rail (2)", "Brass"), ("Post", "Aluminum")] {
+        run(&mut s, "material.assign", json!({"bodies": [body], "material": material}));
+    }
+    p["groups"][0]["body_name"] = json!("Beam");
+    run(&mut s, "timeline.redefine", json!({"feature": fid, "command": "frame.member", "params": p}));
+    assert_eq!(materials(&s), want(&[("Beam", "Steel"), ("Beam (2)", "Brass"), ("Post", "Aluminum"), ("Post (2)", "Default")]));
+}

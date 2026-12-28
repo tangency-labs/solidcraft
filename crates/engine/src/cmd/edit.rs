@@ -6047,32 +6047,48 @@ fn asked_body_names(params: &Value) -> Vec<String> {
     first.into_iter().chain(string_list_or_default(params, "body_names")).map(|n| n.trim().to_string()).collect()
 }
 
-/// A feature that makes one body and is redefined with a new name for it renames that body as
-/// `body.rename` does first, so what names it (a sketch on its face, a later cut's target, its
-/// material) follows it (#31602), and so do the selection and whether it is hidden (#42755). A
-/// rename `body.rename` refuses is left to the redefinition as before.
-fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value) -> Result<()> {
-    let Some(name) = asked_body_names(params).into_iter().next().filter(|n| !n.is_empty()) else {
-        return Ok(());
+/// The bodies a feature makes in `s`, by name, in the order it makes them; not the material a cut keeps.
+fn made_bodies_of(s: &Session, id: u64) -> Vec<String> {
+    let built = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped);
+    built.map(|r| r.state.bodies.iter().filter(|b| b.feature == id && !b.kept_removed).map(|b| b.name.clone()).collect()).unwrap_or_default()
+}
+
+/// Bodies a feature is redefined with new names for are renamed first, as `body.rename` does it, so
+/// what names one (a sketch on its face, a later cut's target, its material) follows it (#31602), and
+/// so do the selection and whether it is hidden (#42755). A rename `body.rename` refuses is left to
+/// the redefinition as before. Several bodies, a frame's members and a pattern's copies take the
+/// names the edit gives them on a copy of the design rolled back to the feature. Returns the bodies
+/// left out, as the edit doesn't tell which of its bodies is which.
+fn rename_the_bodies_first(s: &mut Session, p: &Value) -> Result<Vec<String>> {
+    let cmd = "timeline.redefine";
+    // What is wrong with the edit is the redefinition's to say.
+    let (Ok(id), Some(params)) = (feature_id(s, p.get("feature"), cmd), p.get("params").filter(|v| v.is_object())) else {
+        return Ok(Vec::new());
     };
-    let name = name.as_str();
-    let Some(f) = s.doc.feature(id).cloned() else {
-        return Ok(());
+    let Some(f) = s.doc.feature(id).filter(|f| !f.keep_removed).cloned() else { return Ok(Vec::new()) };
+    let asked = asked_body_names(params);
+    let made = made_bodies_of(s, id);
+    let several = made.len() > 1 || matches!(f.kind, FeatureKind::Pattern { .. });
+    let renames = match (&f.kind, params.as_object()) {
+        (FeatureKind::FrameMember { names, .. }, Some(params)) => {
+            params.get("names").is_some_and(|given| *given != json!(names))
+                || super::browser::member_pins(s, id)
+                    .is_some_and(|pins| pins.keys().any(|line| member_group_name(&f.kind, line) != given_group_name(params, line)))
+        }
+        _ if several => Feature::requests(&asked) != f.requested_body_names,
+        _ => true,
     };
-    if f.keep_removed || matches!(f.kind, FeatureKind::Pattern { .. } | FeatureKind::FrameMember { .. }) {
-        return Ok(());
+    if made.is_empty() || !renames || asked.iter().all(String::is_empty) && !matches!(f.kind, FeatureKind::FrameMember { .. }) {
+        return Ok(Vec::new());
     }
     // Behind a body kept as it was saved, the body shown is renamed, not the one it hides.
-    if super::kept_body::name_kept_instead(s, cmd, id, &[name])? {
-        return Ok(());
+    if super::kept_body::name_kept_instead(s, cmd, id, &asked.iter().map(String::as_str).collect::<Vec<_>>())? {
+        return Ok(Vec::new());
     }
-    let made: Vec<String> = s
-        .model
-        .result(id)
-        .filter(|r| r.error.is_none() && !r.skipped)
-        .map(|r| r.state.bodies.iter().filter(|b| b.feature == id && !b.kept_removed).map(|b| b.name.clone()).collect())
-        .unwrap_or_default();
-    if let [body] = made.as_slice()
+    if several || matches!(f.kind, FeatureKind::FrameMember { .. }) {
+        return Ok(rename_as_the_edit_does(s, p, id, &made));
+    }
+    if let ([body], Some(name)) = (made.as_slice(), asked.first().filter(|n| !n.is_empty()))
         && body != name
     {
         // A refused rename may have changed some names already: the document goes back as it was.
@@ -6083,11 +6099,67 @@ fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value
             // What was set on a copy stays where the model shows the copy the design names.
             s.refresh_from(&before, false);
         } else {
-            let renamed = BTreeMap::from([(body.clone(), name.to_string())]);
+            let renamed = BTreeMap::from([(body.clone(), name.clone())]);
             s.follow_body_renames_batch(&before, &s.model.state(), &renamed);
         }
     }
-    Ok(())
+    Ok(Vec::new())
+}
+
+/// Rename the bodies `made` of feature `id` to the names edit `p` gives them, all at once, so two of
+/// them can trade names. Returns the ones [`rename_the_bodies_first`] leaves out.
+fn rename_as_the_edit_does(s: &mut Session, p: &Value, id: u64, made: &[String]) -> Vec<String> {
+    let mut edited = s.scratch();
+    super::browser::set_marker(&mut edited, s.doc.feature_index(id).map(|at| at + 1));
+    // The redefinition itself says why it is refused.
+    if redefine_feature(&mut edited, p).is_err() {
+        return Vec::new();
+    }
+    let found = same_bodies(s, &edited, id).unwrap_or_default();
+    let now = made_bodies_of(&edited, id);
+    let unknown = now.iter().any(|n| !found.iter().any(|(_, new)| new == n));
+    let mut left: Vec<String> = made.iter().filter(|n| unknown && !found.iter().any(|(old, _)| old == *n)).cloned().collect();
+    let state = s.model.state();
+    let removed =
+        |name: &str| s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == name)));
+    let mut pairs: Vec<(String, usize, String)> = found.into_iter().filter(|(old, new)| old != new).map(|(old, new)| (old, 0, new)).collect();
+    // A name is free when no body has it, or one that takes another name here.
+    while let Some(at) = pairs.iter().position(|(_, _, new)| removed(new) || state.body(new).is_some() && !pairs.iter().any(|(old, ..)| old == new)) {
+        left.push(pairs.remove(at).0);
+    }
+    super::browser::rename_import_bodies_batch(s, "timeline.redefine", id, &pairs, &mut Vec::new());
+    left
+}
+
+/// Which body of feature `id` in `s` is which in `edited`, by name. A frame's members are the same
+/// along the same line. The bodies of profiles are the same in order while the profiles are, and else
+/// where each is one profile's, picked by the same curves. Others are the same in order when the edit
+/// changed names alone.
+fn same_bodies(s: &Session, edited: &Session, id: u64) -> Option<Vec<(String, String)>> {
+    let (was, now) = (&s.doc.feature(id)?.kind, &edited.doc.feature(id)?.kind);
+    if let (FeatureKind::FrameMember { path_sketch: before, .. }, FeatureKind::FrameMember { path_sketch: after, .. }) = (was, now) {
+        let names = super::browser::member_pins(edited, id).filter(|_| before == after)?;
+        return Some(super::browser::member_pins(s, id)?.into_iter().filter_map(|(line, name)| Some((name, names.get(&line)?.clone()))).collect());
+    }
+    let (old, new) = (made_bodies_of(s, id), made_bodies_of(edited, id));
+    let (before, after) = (was.profile_sels(), now.profile_sels());
+    if old.len() == new.len() && (was == now || !before.is_empty() && before == after) {
+        return Some(old.into_iter().zip(new).collect());
+    }
+    let ([(sketch, before)], [(same, after)]) = (before.as_slice(), after.as_slice()) else { return None };
+    let (before, after) = (each_pick(before)?, each_pick(after)?);
+    (sketch == same && before.len() == old.len() && after.len() == new.len()).then(|| {
+        let now = |pick: &std::collections::BTreeSet<&str>| new.get(after.iter().position(|p| p == pick)?).cloned();
+        old.into_iter().zip(&before).filter_map(|(name, pick)| Some((name, now(pick)?))).collect()
+    })
+}
+
+/// The curves around each profile of a pick by curves; `None` for another pick, and when two have the same.
+fn each_pick(sel: &solidcraft_doc::ProfileSel) -> Option<Vec<std::collections::BTreeSet<&str>>> {
+    let solidcraft_doc::ProfileSel::Curves { loops, .. } = sel else { return None };
+    let picks: Vec<std::collections::BTreeSet<&str>> = loops.iter().map(|curves| curves.iter().map(String::as_str).collect()).collect();
+    let different = picks.iter().collect::<std::collections::BTreeSet<_>>().len() == picks.len();
+    different.then_some(picks)
 }
 
 /// The copies of a pattern of components edited by the placements picked (#34928), listing by
@@ -6149,11 +6221,17 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // The selection follows a renamed body, and goes back when the edit is refused: the session
     // puts back the rest.
     let selection = s.selection.clone();
-    let done = redefine_feature(s, p);
-    if done.is_err() {
-        s.selection = selection;
+    let done = rename_the_bodies_first(s, p).and_then(|left| Ok((left, redefine_feature(s, p)?)));
+    let (left, mut reply) = done.inspect_err(|_| s.selection = selection)?;
+    if !left.is_empty() {
+        let names = left.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+        let left = format!(
+            "the edit doesn't tell which of its bodies {names} became, so what was set on them (material, colour) and what names them stay with those names"
+        );
+        let note = reply.get("note").and_then(Value::as_str).map_or_else(|| left.clone(), |note| format!("{note}. {left}"));
+        reply["note"] = json!(note);
     }
-    done
+    Ok(reply)
 }
 
 /// [`redefine`]'s work.
@@ -6218,7 +6296,6 @@ fn redefine_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut params = p.get("params").cloned().unwrap_or_else(|| json!({}));
     let kept_vectors = params.as_object_mut().and_then(|o| o.remove(crate::frames::KEPT_VECTORS));
-    rename_the_one_body_first(s, cmd, id, &params)?;
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
     // What the edit does to the component an extrude belongs to (New Component).

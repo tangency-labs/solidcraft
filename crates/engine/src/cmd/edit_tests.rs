@@ -8290,7 +8290,8 @@ fn a_body_renamed_in_its_feature_stays_as_it_was_shown() {
         refused["distance"] = json!("no_such_parameter");
         let edit = json!({"feature": "F", "command": "solid.extrude", "params": refused});
         assert!(s.execute("timeline.redefine", &edit).is_err());
-        assert_eq!((&s.selection, &s.visibility.hidden_bodies), (&selected, &vec!["Foot".to_string()]), "{names}");
+        assert_eq!(s.selection, selected, "{names}");
+        assert_eq!(s.visibility.hidden_bodies, ["Foot"], "{names}");
 
         let undo = s.undo.len();
         edit_feet(&mut s, &[0], names.clone());
@@ -8315,4 +8316,87 @@ fn a_mirrored_body_renamed_in_its_feature_keeps_its_material() {
     run(&mut s, "material.assign", json!({"bodies": ["Twin"], "material": "Brass"}));
     run(&mut s, "timeline.redefine", json!({"feature": "M", "command": "solid.mirror", "params": mirror("Other foot")}));
     assert_eq!(made_of(&s), rows(&[("Foot", 40, "Default"), ("Other foot", -60, "Brass")]));
+}
+
+/// #42755: every body of a feature its edit renames keeps what is its own: by order while the
+/// profiles stay, else by its profile. Two can trade names, and it is one undo step.
+#[test]
+fn bodies_renamed_in_their_feature_keep_their_own_material() {
+    let foot = |more: Value| {
+        let mut s = feet(&[0, 40], json!({"body_name": "Foot"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Foot (2)"], "material": "Brass"}));
+        if let Some(name) = more.as_str() {
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new", "body_name": name}));
+        }
+        s
+    };
+    let before = rows(&[("Foot", 0, "Steel"), ("Foot (2)", 40, "Brass")]);
+    let pad = json!({"body_name": "Pad", "distance": 12});
+    let edits: [(&[i64], &Value, &[(&str, i64, &str)]); 5] = [
+        (&[0, 40], &pad, &[("Pad", 0, "Steel"), ("Pad (2)", 40, "Brass")]),
+        (&[0, 40], &json!({"body_names": ["Foot (2)", "Foot"]}), &[("Foot (2)", 0, "Steel"), ("Foot", 40, "Brass")]),
+        (&[40, 0], &pad, &[("Pad", 40, "Brass"), ("Pad (2)", 0, "Steel")]),
+        (&[80, 0, 40], &pad, &[("Pad", 80, "Default"), ("Pad (2)", 0, "Steel"), ("Pad (3)", 40, "Brass")]),
+        (&[40], &pad, &[("Pad", 40, "Brass")]),
+    ];
+    for (picks, names, want) in edits {
+        let mut s = foot(Value::Null);
+        run(&mut s, "browser.visibility", json!({"items": ["Foot (2)"], "visible": false}));
+        let undo = s.undo.len();
+        let reply = edit_feet(&mut s, picks, names.clone());
+        assert_eq!(made_of(&s), rows(want), "{picks:?} {names}");
+        assert!(reply.get("note").is_none(), "{reply}");
+        let hidden = want.iter().find(|(_, _, material)| *material == "Brass").unwrap().0;
+        assert_eq!(s.visibility.hidden_bodies, [hidden], "{picks:?} {names}");
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(made_of(&s), before, "{picks:?} {names}");
+        assert_eq!(s.visibility.hidden_bodies, ["Foot (2)"], "{picks:?} {names}");
+    }
+    // A name a later feature's body has is numbered, and the material goes along.
+    let mut s = foot(json!("Pad"));
+    edit_feet(&mut s, &[0, 40], json!({"body_name": "Pad"}));
+    assert_eq!(made_of(&s), rows(&[("Pad (2)", 0, "Steel"), ("Pad (2) (2)", 40, "Brass"), ("Pad", 200, "Default")]));
+}
+
+/// #42755: where an edit doesn't tell which body is which, none takes another's material, and the
+/// reply names the bodies left out.
+#[test]
+fn bodies_an_edit_can_t_tell_apart_are_named_in_its_reply() {
+    let mut s = feet(&[0, 40], json!({"body_name": "Foot"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Others"}));
+    for x in [100, 140] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 20, 20]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let others = s.doc.find_feature("Others").unwrap().id;
+    let f = s.doc.find_feature("F").unwrap().id;
+    run(&mut s, "timeline.reorder", json!({"feature": others, "before": f}));
+    run(&mut s, "material.assign", json!({"bodies": ["Foot", "Foot (2)"], "material": "Steel"}));
+    let more = json!({"sketch": "Others", "body_name": "Pad", "profiles": [{"point": [110, 10]}, {"point": [150, 10]}]});
+    let reply = edit_feet(&mut s, &[], more);
+    assert_eq!(made_of(&s), rows(&[("Pad", 100, "Default"), ("Pad (2)", 140, "Default")]));
+    let note = reply["note"].as_str().unwrap();
+    assert!(note.contains("`Foot`, `Foot (2)`"), "{note}");
+}
+
+/// #42755: a pattern's renamed copies keep the material set on them.
+#[test]
+fn copies_renamed_in_their_pattern_keep_their_own_material() {
+    for (names, want) in [
+        (json!({"body_name": "New"}), [("Foot", 0, "Default"), ("New", 30, "Steel"), ("Foot (2)", 60, "Brass")]),
+        (json!({"body_names": ["One", "Two"]}), [("Foot", 0, "Default"), ("One", 30, "Steel"), ("Two", 60, "Brass")]),
+    ] {
+        let mut s = feet(&[0], json!({"body_name": "Foot"}));
+        let mut params = json!({"bodies": ["Foot"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30, "name": "P", "body_name": "Copy"});
+        run(&mut s, "solid.pattern.rectangular", params.clone());
+        run(&mut s, "material.assign", json!({"bodies": ["Copy"], "material": "Steel"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Foot (2)"], "material": "Brass"}));
+        let given = params.as_object_mut().unwrap();
+        given.retain(|key, _| key != "name" && key != "body_name");
+        given.extend(names.as_object().unwrap().clone());
+        run(&mut s, "timeline.redefine", json!({"feature": "P", "command": "solid.pattern.rectangular", "params": params}));
+        assert_eq!(made_of(&s), rows(&want), "{names}");
+    }
 }

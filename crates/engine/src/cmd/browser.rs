@@ -4214,7 +4214,8 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
 /// on an import feature `fid`: validates each `(old, _slot, target)` via [`validate_body_rename`]
 /// (a taken `target` gives a numbered name), records per-body warnings, applies all accepted
 /// renames in a single pass via [`apply_feature_body_renames`], records body-rename history, and
-/// refreshes once. Returns `true` when at least one body was renamed.
+/// refreshes once. Returns `true` when at least one body was renamed. `timeline.redefine` renames
+/// the bodies of the feature it edits with it, too.
 pub(super) fn rename_import_bodies_batch(
     s: &mut Session,
     cmd: &str,
