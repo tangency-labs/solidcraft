@@ -30051,10 +30051,11 @@ fn turned_arc(a: f64, b: f64, z0: f64, z1: f64) -> f64 {
 /// them: the hollow was 4 high, with no word, since the opening counted as an outside of the wall
 /// and lies nearer to that floor than 8. Such a shell is refused, or right.
 ///
-/// So is one of radius 32, 30 high, its top edge rounded 22 over a side 8 high, shelled by 16: right,
-/// its hollow is the circle of radius 10 over the floor's wall, 14 high. The false floor at 8 + 16
-/// lies within the wall of the round's rim, 11.7 from it, but the place just past the wall does not:
-/// at height 16 it is 17.2 from the rim.
+/// So is a cone that widens upwards, r = 14 + 7 z / 24, its top edge at z = 20 rounded 12.5: the
+/// round's arc is about r = 19 / 6, z = 7.5 and meets the cone at z = 4. Shelled by 10, right, its
+/// hollow is the circle of radius 19 / 6 over the floor's wall, 10 high. The false floor at 4 + 10
+/// lies within the wall of the round's rim, 6.8 from it on the axis, but the first place past the
+/// wall does not: at height 10.02 it is 10.47 from the rim.
 ///
 /// A plate with a thin pin under it, its open top nearer to the pin's foot than the wall is
 /// thick on the way to it, still builds with the pin solid.
@@ -30062,16 +30063,25 @@ fn turned_arc(a: f64, b: f64, z0: f64, z1: f64) -> f64 {
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_shell_leaves_no_straight_side_solid_under_an_opening_near_by() {
     all_fixes();
-    for (r, height, round, wall) in [(30.0, 15.0, 12.0, 8.0), (32.0, 30.0, 22.0, 16.0)] {
-        let b = make_cylinder([0.0; 3], r, height).unwrap();
+    let tank = make_cylinder([0.0; 3], 30.0, 15.0).unwrap();
+    let whole = 2700.0 * PI + turned_arc(18.0, 12.0, 0.0, 12.0);
+    let (foot, top) = (14.0, 14.0 + 35.0 / 6.0);
+    let wide = crate::make_cone([0.0; 3], foot, top, 20.0).unwrap();
+    let joint = 14.0 + 7.0 / 6.0;
+    let below = PI * 4.0 / 3.0 * (foot * foot + foot * joint + joint * joint);
+    let wide_whole = below + turned_arc(19.0 / 6.0, 12.5, -3.5, 12.5);
+    for (b, r, height, round, wall, whole) in [
+        (tank, 30.0, 15.0, 12.0, 8.0, whole),
+        (wide, top, 20.0, 12.5, 10.0, wide_whole),
+    ] {
         let rim = edge_at(&b, [0.0, r, height]);
         blend(&b, Blend::Round, &[rim], &[round], &[], Corners::Filled).unwrap();
-        let whole = PI * r * r * (height - round) + turned_arc(r - round, round, 0.0, round);
         assert!(rel(volume(&b), whole) < 1e-9, "{} {whole}", volume(&b));
         let o = order(&b);
-        let open = through(&b, &o, [3.0, 4.0, height]);
+        let open = through(&b, &o, [1.0, 2.0, height]);
         if shell(&b, &o, &[open], -wall).is_ok() {
-            let want = whole - PI * (r - round) * (r - round) * (height - wall);
+            let mouth: f64 = if height < 20.0 { 18.0 } else { 19.0 / 6.0 };
+            let want = whole - PI * mouth * mouth * (height - wall);
             assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
         }
     }
