@@ -186,6 +186,13 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
     if settings.sharp_mitre && !matches!(kind, "fillet" | "edge") {
         return Some("`sharp_mitre`: corners are turned by fillet and edge welds".into());
     }
+    None
+}
+
+/// The other side `settings` ask for that the builder would drop, in words ([`not_built`]). Asked
+/// once a seam's clicks gave it its path.
+fn other_side_dropped(settings: &WeldSettings) -> Option<String> {
+    let kind = settings.weld_type.as_str();
     // a seam guided by a sketch is one weld that joins its sheets, with no other side to weld
     let own = settings.other_side.is_some();
     if settings.path.is_some() && kind == "seam" && own {
@@ -362,6 +369,9 @@ fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings, repla
     if !has_place(settings) {
         return Err(bad(cmd, NO_PLACE));
     }
+    if let Some(why) = not_built(settings) {
+        return Err(bad(cmd, why));
+    }
     // A weld placed on the model must build: one whose bead cannot is refused, never saved. (The
     // weld tool may place one it is still working out: its beads are then built in the
     // background, and the user told if they cannot be.)
@@ -371,8 +381,7 @@ fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings, repla
     solidcraft_doc::weld_path::chain_edge_picks(settings, &state);
     // a seam clicked at the ends of a guide sketch's curves follows them (SE16)
     solidcraft_doc::weld_path::seam_clicks_on_sketch(settings, &state);
-    // (asked with the path a seam's clicks gave it)
-    if let Some(why) = not_built(settings) {
+    if let Some(why) = other_side_dropped(settings) {
         return Err(bad(cmd, why));
     }
     // an edited weld whose look alone changed keeps its beads and all else as saved: nothing is
