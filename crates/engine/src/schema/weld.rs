@@ -685,16 +685,18 @@ mod tests {
         assert_eq!(s.execute("weld.status", &json!({"id":id})).unwrap()["welds"][0]["notices"].as_array().map(Vec::len), Some(notices.len()));
     }
     /// #24180 W60: a fillet with legs of 4 along a web 400 long (its bead x from 4 to 8, z from 8
-    /// to 12) runs into a rib standing on the base at x from 6 to 10, y from -2 to 2: they share
-    /// 4 × 2 = 8 mm³ around x 7, y 0, z 9, under the share of the bead that is cut out of it, and
-    /// the note names the rib. The rib moved clear, or only touching the bead's toe, nothing is
-    /// told; moved back, the note is back; suppressed, it is gone.
+    /// to 12) runs into a rib standing on the base at x from 7.65, y from -2 to 2: they share
+    /// 0.35² / 2 × 4 = 0.245 mm³ around x 7.825, y 0, z 8.175. That is under a hundredth of the
+    /// 4 mm of bead beside the rib (4² / 2 × 4 = 32 mm³), so it is not cut out of the bead, and the
+    /// note names the rib. The rib moved clear, or only touching the bead's toe, nothing is told;
+    /// moved back, the note is back. At x from 6 they share 8 mm³, a quarter of that stretch: the
+    /// bead stops at the rib, and nothing is told. Suppressed, the note is gone.
     #[test]
     fn weld_status_names_a_part_the_bead_runs_into() {
         let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
         s.execute("solid.box", &json!({"length":60,"width":400,"height":8,"corner":[-30,-200,0],"operation":"new","body_name":"Base"})).unwrap();
         s.execute("solid.box", &json!({"length":8,"width":400,"height":32,"corner":[-4,-200,8],"operation":"new","body_name":"Web"})).unwrap();
-        s.execute("solid.box", &json!({"length":4,"width":4,"height":6,"corner":[6,-2,8],"operation":"new","body_name":"Rib"})).unwrap();
+        s.execute("solid.box", &json!({"length":4,"width":4,"height":6,"corner":[7.65,-2,8],"operation":"new","body_name":"Rib"})).unwrap();
         let rib = s.doc.features.last().unwrap().id;
         let state = s.model.state();
         let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
@@ -717,15 +719,16 @@ mod tests {
             let [note] = notes.as_slice() else { panic!("{notes:?}") };
             assert_eq!((&note["code"], &note["words"]["part"]), (&json!("clash"), &json!("Rib")), "{note}");
             let near = |key: &str, want: f64| note["values"][key].as_f64().is_some_and(|v| (v - want).abs() < 1e-3);
-            assert!(near("volume", 8.0) && near("x", 7.0) && near("y", 0.0) && near("z", 9.0), "{note}");
+            assert!(near("volume", 0.245) && near("x", 7.825) && near("y", 0.0) && near("z", 8.175), "{note}");
         };
         clashes(&mut s);
-        // clear of the bead, then with its foot's edge on the bead's toe
-        for corner in [[20, -2, 8], [8, -2, 8]] {
+        // clear of the bead, then with its foot's edge on the bead's toe,
+        // and well into the bead, which is cut there
+        for corner in [[20, -2, 8], [8, -2, 8], [6, -2, 8]] {
             s.execute("timeline.edit", &json!({"feature":rib,"set":{"corner":corner}})).unwrap();
             assert!(notes(&mut s).is_empty(), "the rib at {corner:?}");
         }
-        s.execute("timeline.edit", &json!({"feature":rib,"set":{"corner":[6,-2,8]}})).unwrap();
+        s.execute("timeline.edit", &json!({"feature":rib,"set":{"corner":[7.65,-2,8]}})).unwrap();
         clashes(&mut s);
         s.execute("timeline.suppress", &json!({"feature":rib,"suppressed":true})).unwrap();
         assert!(notes(&mut s).is_empty(), "the rib suppressed");
@@ -738,7 +741,7 @@ mod tests {
         s.execute("solid.box", &json!({"length":60,"width":400,"height":8,"corner":[-30,-200,0],"operation":"new","body_name":"Base"})).unwrap();
         s.execute("solid.box", &json!({"length":8,"width":400,"height":32,"corner":[-4,-200,8],"operation":"new","body_name":"Web"})).unwrap();
         // where the bead of the parts moved 100 along x runs, and far from it before
-        s.execute("solid.box", &json!({"length":4,"width":4,"height":6,"corner":[106,-2,8],"operation":"new","body_name":"Rib"})).unwrap();
+        s.execute("solid.box", &json!({"length":4,"width":4,"height":6,"corner":[107.65,-2,8],"operation":"new","body_name":"Rib"})).unwrap();
         let state = s.model.state();
         let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
         let side = web.face_hits_by_ray([20.0, 15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
@@ -757,7 +760,7 @@ mod tests {
             solidcraft_doc::weld_build::WeldNotice::Clash { part, at, .. } if part == "Rib" => Some(*at),
             _ => None,
         });
-        assert!(at.is_some_and(|[x, y, z]| (x - 107.0).abs() < 1e-3 && y.abs() < 1e-3 && (z - 9.0).abs() < 1e-3), "{told:?}");
+        assert!(at.is_some_and(|[x, y, z]| (x - 107.825).abs() < 1e-3 && y.abs() < 1e-3 && (z - 8.175).abs() < 1e-3), "{told:?}");
     }
     /// #24180 W19: a built weld's notices the panel words come back as notes, a code and its
     /// numbers: a slot through the base under the web's foot (y from -5 to 5) splits the fillet
