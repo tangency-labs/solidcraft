@@ -5513,3 +5513,139 @@ fn directional_move_accepts_an_ellipse_midpoint_but_not_its_edge_as_an_axis() {
     d.inputs[1].items = vec![Sel::Edge { body: "Post".into(), index: post.edge_count(), point: mid }];
     assert_eq!(travel_results(&h.app, &d).unwrap_err(), "move.along_from");
 }
+
+/// A 40 x 30 x 20 box moved 12 along Y and turned 90 degrees about Z, then moved on from its pivot,
+/// which shows at (20, 27, 10). Another box starts at X=60, and the axis `Travel` runs along (2, 1, 0).
+fn from_the_pivot() -> (crate::scenario::Harness, Dialog) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":15,"height":10,"corner":[60,0,0]})).unwrap();
+    h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,0]},"b":{"point":[2,1,0]},"name":"Travel"})).unwrap();
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![body("Body1")];
+    if let Kind::Move { y, rz, .. } = &mut d.kind {
+        *y = "12 mm".into();
+        *rz = "90 deg".into();
+    }
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:action:move_from_pivot"}})).unwrap();
+    let d = h.app.dialog.take().unwrap();
+    near(sel_point(&h.app, &d, items(&d, 1).first()).unwrap(), Vec3::new(20.0, 27.0, 10.0));
+    (h, d)
+}
+
+#[test]
+fn a_direction_chosen_after_starting_from_the_pivot_keeps_the_move_made_so_far() {
+    let (mut h, mut d) = from_the_pivot();
+    let centre = Vec3::new(20.0, 15.0, 10.0);
+    let lands = |h: &crate::scenario::Harness, d: &Dialog, at: Vec3| {
+        let cmds = crate::dialogs::apply_commands(&h.app, d).unwrap();
+        assert_eq!(cmds.len(), 1);
+        let m = transform(&h.app, &cmds[0].1).unwrap();
+        assert!((apply_point(&m, centre) - at).len() < 1e-6, "{:?}, expected {at:?}", apply_point(&m, centre));
+        near(apply_vector(&m, Vec3::X), Vec3::Y);
+    };
+    let corner = || Sel::Vertex { body: "Body2".into(), point: Vec3::new(70.0, 0.0, 0.0) };
+    // Along X only the corner's X counts.
+    set_travel(&mut d, 1);
+    d.inputs[2].items = vec![corner()];
+    lands(&h, &d, Vec3::new(70.0, 27.0, 10.0));
+
+    // A picked direction goes between From and To. Until it is there, the preview is the move so far.
+    set_travel(&mut d, PICK_DIRECTION);
+    assert_eq!((d.inputs.len(), d.active), (4, 2));
+    assert!(crate::dialogs::apply_commands(&h.app, &d).is_err());
+    let shown = crate::dialogs::preview_commands(&h.app, &d).unwrap();
+    near(apply_point(&transform(&h.app, &shown[0].1).unwrap(), centre), Vec3::new(20.0, 27.0, 10.0));
+    d.inputs[3].items.clear();
+    d.pick(&h.app.session, Sel::Axis { name: "Travel".into(), feature: None });
+    assert_eq!(d.active, 3);
+    d.pick(&h.app.session, corner());
+    // (50, -27, -10) along (2, 1, 0) is 73 / 5 of it.
+    lands(&h, &d, Vec3::new(49.2, 41.6, 10.0));
+    d.inputs[3].items = vec![Sel::Vertex { body: "Gone".into(), point: Vec3::ZERO }];
+    assert!(crate::dialogs::apply_commands(&h.app, &d).is_err());
+    // 20 back to the plane X=0, 40 on to the face X=60, half as far along Y.
+    d.inputs[3].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+    lands(&h, &d, Vec3::new(0.0, 17.0, 10.0));
+    let face = crate::dialogs::face_sel(&h.app.session, Vec3::new(60.0, 7.0, 5.0)).unwrap();
+    d.inputs[3].toggle(vec![face]);
+    assert_eq!(items(&d, 3).len(), 1, "the pivot goes to one place");
+    lands(&h, &d, Vec3::new(60.0, 47.0, 10.0));
+    assert_shown_where_ok_puts_it(&mut h.app, &d);
+
+    // Free again, it goes all the way to the point.
+    let mut free = d.clone();
+    set_travel(&mut free, 0);
+    free.inputs[2].items = vec![corner()];
+    lands(&h, &free, Vec3::new(70.0, 0.0, 0.0));
+    let mut other = d.clone();
+    other.inputs[0].items = vec![body("Body2")];
+    assert!(crate::dialogs::apply_commands(&h.app, &other).is_err(), "the pivot was the first selection's");
+
+    h.app.dialog = Some(d);
+    press_ok(&mut h);
+    let bounds = h.app.session.world_state().unwrap().body("Body1").unwrap().body.exact_bounds().unwrap();
+    assert!((bounds.center() - Vec3::new(60.0, 47.0, 10.0)).len() < 1e-6);
+}
+
+#[test]
+fn starting_from_the_pivot_after_a_direction_was_chosen_moves_freely() {
+    let mut h = translated_box();
+    let mut d = h.app.dialog.take().unwrap();
+    switch_type(&h.app, &mut d, POINT_TO_POINT);
+    d.inputs[1].items = vec![Sel::Vertex { body: String::new(), point: Vec3::ZERO }];
+    set_travel(&mut d, PICK_DIRECTION);
+    d.inputs[2].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    d.inputs[3].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(3.0, 4.0, 5.0) }];
+    switch_type(&h.app, &mut d, FREE);
+    h.app.dialog = Some(d);
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:action:move_from_pivot"}})).unwrap();
+    let mut d = h.app.dialog.take().unwrap();
+    assert_eq!((travel_mode(&d), d.inputs.len(), d.active), (0, 3, 2));
+    // The box's centre (10, 15, 5) after 10 along X and 4 along Y.
+    near(sel_point(&h.app, &d, items(&d, 1).first()).unwrap(), Vec3::new(20.0, 19.0, 5.0));
+    let target = Vec3::new(1.0, 2.0, 3.0);
+    d.inputs[2].items = vec![Sel::Vertex { body: String::new(), point: target }];
+    let cmds = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    near(apply_point(&transform(&h.app, &cmds[0].1).unwrap(), Vec3::new(10.0, 15.0, 5.0)), target);
+}
+
+/// Apply leaves the window open for the next move, which starts from a picked point again and keeps
+/// the direction that is shown.
+#[test]
+fn apply_after_starting_from_the_pivot_keeps_the_direction_for_the_next_move() {
+    for mode in [1, PICK_DIRECTION] {
+        let (mut h, mut d) = from_the_pivot();
+        set_travel(&mut d, mode);
+        let axis = Sel::Axis { name: "X".into(), feature: None };
+        let to = to_index(&d);
+        if mode == PICK_DIRECTION {
+            d.inputs[2].items = vec![axis.clone()];
+        }
+        d.inputs[to].items = vec![Sel::Vertex { body: "Body2".into(), point: Vec3::new(70.0, 0.0, 0.0) }];
+        h.app.dialog = Some(d);
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+        h.settle();
+        let mut d = h.app.dialog.take().unwrap();
+        assert_eq!((travel_mode(&d), d.inputs.len()), (mode, to + 1));
+        assert!(d.inputs.iter().all(|input| input.items.is_empty()));
+        let at = |x, y| Sel::Vertex { body: String::new(), point: Vec3::new(x, y, 0.0) };
+        d.inputs[0].items = vec![body("Body2")];
+        d.inputs[1].items = vec![at(60.0, 0.0)];
+        if mode == PICK_DIRECTION {
+            d.inputs[2].items = vec![axis];
+        }
+        // Several places again, a copy at each.
+        d.inputs[to].toggle(vec![at(80.0, 5.0)]);
+        d.inputs[to].toggle(vec![at(100.0, -5.0)]);
+        let cmds = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+        let moved: Vec<_> = cmds.iter().map(|(_, p)| apply_point(&transform(&h.app, p).unwrap(), Vec3::ZERO)).collect();
+        assert_eq!(moved.len(), 2, "direction {mode}");
+        near(moved[0], Vec3::X * 20.0);
+        near(moved[1], Vec3::X * 40.0);
+    }
+}
