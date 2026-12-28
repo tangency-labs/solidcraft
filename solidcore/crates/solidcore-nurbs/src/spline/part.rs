@@ -813,7 +813,9 @@ impl CurveSpans {
     }
 
     /// The place nearest `q` of the part of the curve between two parameters, given either way
-    /// round: its parameter and how far it is. On a closed curve the greater of the two may lie in
+    /// round: its parameter, which is the number nearest to it, and how far the curve is from `q`
+    /// there. Where a span is so narrow that the curve goes a long way from one number to the next,
+    /// that is farther than the place itself. On a closed curve the greater of the two may lie in
     /// the next turn, a domain farther on; the place's parameter is in the first one.
     ///
     /// # Errors
@@ -880,7 +882,8 @@ impl CurveSpans {
         found
     }
 
-    /// The places of `spans` nearest `q` by [`CurveSpans::places`], with their distances.
+    /// The places of `spans` nearest `q` by [`CurveSpans::places`]: the number nearest to each, and
+    /// how far the curve is there.
     fn nearest(
         &self,
         q: Vec3,
@@ -998,13 +1001,16 @@ impl CurveSpans {
             }
         }
         let parameter = |n: Near| {
-            let ([a, b], _) = spans.get(n.span)?;
+            let ([a, b], c) = spans.get(n.span)?;
             let u = if n.share >= 1.0 {
                 *b
             } else {
-                a + (b - a) * n.share
+                (a + (b - a) * n.share).min(*b)
             };
-            Some((u, n.off))
+            // Of a part of one point, that point.
+            let share = if b > a { (u - a) / (b - a) } else { 0.0 };
+            let seen: Vec<HPoint> = c.iter().map(|h| seen_from(*h, q)).collect();
+            Some((u, bezier_point(&seen, share).project()?.len()))
         };
         Ok(places.into_iter().filter_map(parameter).collect())
     }
@@ -1659,6 +1665,34 @@ mod tests {
                     "{q:?}: {d}, not {least}"
                 );
             }
+        }
+    }
+
+    /// A line of degree 1 that goes from (−1, 0) to (1, 0) between knots one or three numbers apart. With
+    /// one step it is at (−1, 0) or at (1, 0): from (−1/2, 0) the first is nearest, 1/2 away, and from
+    /// (1/2, 0) the second. With three it is at −1, −1/3, 1/3 and 1 on the way: the place at (0, 0)
+    /// lies half way between two of these, so either is the nearest number, 1/3 away.
+    #[test]
+    fn the_distance_is_the_one_at_the_parameter_found() {
+        let step = 0.5 * f64::EPSILON;
+        for (steps, x, want) in [(1.0, -0.5, 0.5), (1.0, 0.5, 0.5), (3.0, 0.0, 1.0 / 3.0)] {
+            let k = [0.0, 0.0, 0.5, 0.5 + steps * step, 1.0, 1.0];
+            let c = [
+                h(-10.0, 10.0, 1.0),
+                h(-1.0, 0.0, 1.0),
+                h(1.0, 0.0, 1.0),
+                h(10.0, 10.0, 1.0),
+            ];
+            let Ok(curve) = CurveSpans::of(1, &k, &c) else {
+                panic!("clamped")
+            };
+            let q = Vec3::new(x, 0.0, 0.0);
+            let Ok((u, d)) = curve.nearest_of_part(q, 0.0, 1.0) else {
+                panic!("a place")
+            };
+            assert!((d - want).abs() < 1e-12, "{steps} from {x}: {d} at {u}");
+            let there = at(1, &k, &c, u).dist(q);
+            assert!((there - d).abs() < 1e-12, "{steps} from {x}: {d}, {there}");
         }
     }
 
