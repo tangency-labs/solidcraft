@@ -514,6 +514,36 @@ fn a_cone_with_a_notch_in_its_open_rim_is_shelled() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A cone that widens towards its open rim, with a notch in the rim: no moved floor runs out
+/// through its side, and which arc the notch's edges take must not change that it is shelled.
+#[test]
+fn a_notch_in_the_open_rim_of_a_cone_that_widens_is_shelled() {
+    all_fixes();
+    let (low, high, height) = (14.052_f64, 25.612, 25.754);
+    let lean = (high - low) / height;
+    let cone = |r: f64, z: f64, wall: f64| {
+        let in_by = wall * (1.0_f64 + lean * lean).sqrt();
+        solidcore_ops::make_cone(
+            [0.0, 0.0, z],
+            r + lean * z - in_by,
+            high - in_by,
+            height - z,
+        )
+        .unwrap()
+    };
+    let mut wrong = Vec::new();
+    for wall in [4.5, 5.3, 6.0, 6.49] {
+        wrong.extend(notches_shell_to(
+            cone(low, 0.0, 0.0),
+            cone(low, wall, wall),
+            &[([20.929178, 1.2917, 13.248], 3.698)],
+            [-19.1282, -6.8625, height],
+            wall,
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The same event at two notches of one cone, on one floor and on two, at a slanted side, and at
 /// a ball's; and beside a bore that reaches past the notch's floor.
 #[test]

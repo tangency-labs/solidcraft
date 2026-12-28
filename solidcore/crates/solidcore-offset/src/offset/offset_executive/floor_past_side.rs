@@ -30,6 +30,10 @@
 //! Both parts lie in the body, so no wall is thinner in either than in the body's own inset.
 //! Notches with floors on several planes are each taken so.
 //!
+//! **When it runs.** Only for a shell that was refused without it
+//! ([`crate::kernel::FloorsPastSides`]): many bodies with the event build as they are, and keep
+//! their shell.
+//!
 //! **Where it declines** (`None`: the ordinary offset of the whole body runs, and says why a
 //! shell is refused). No event is proved; an open face is not flat or passes through P; the
 //! deeper notch could meet something: each face that reaches below P is to be clear of it, as a
@@ -480,6 +484,10 @@ pub(super) fn cavity(
     let Some((notches, openings)) = decided else {
         return Ok(None);
     };
+    if !k.floors_past_sides.taken() {
+        k.floors_past_sides.note();
+        return Ok(None);
+    }
     let made = match united(k, source, &notches, &openings, options) {
         Ok(Some(made)) => made,
         Ok(None) => return Ok(None),

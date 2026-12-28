@@ -8205,10 +8205,11 @@ impl OffsetGeometryCreation {
                         && !open_edge_ends_apart(brep, base_edge, 10.0 * tol)?);
                 // (not upstream, solidcraft#18803) nor is the arc nearer in its middle the edge's
                 // where it leaves the one end and reaches the other against the edge: a notch
-                // moved far out through a cone has the arc over the opening nearer
-                let other_arc = other_arc
-                    && distance(out_mid, base_mid) < distance(in_mid, base_mid)
-                    && !Self::runs_the_other_arc(
+                // moved far out through a cone has the arc over the opening nearer. Only for a
+                // shell that was refused with that arc ([`crate::kernel::FloorsPastSides`])
+                let nearer = other_arc && distance(out_mid, base_mid) < distance(in_mid, base_mid);
+                let against = nearer
+                    && match Self::runs_the_other_arc(
                         k,
                         brep,
                         base_edgeuse,
@@ -8216,7 +8217,14 @@ impl OffsetGeometryCreation {
                         &Extent1d::from_raw(out_param, out_param),
                         ends,
                         true,
-                    )?;
+                    ) {
+                        Err(e) if !e.is_cancelled() && !k.floors_past_sides.taken() => false,
+                        r => r?,
+                    };
+                if against && !k.floors_past_sides.taken() {
+                    k.floors_past_sides.note();
+                }
+                let other_arc = nearer && !(against && k.floors_past_sides.taken());
                 let curve = curve_of(brep, curve_3d)?;
                 if other_arc {
                     let seam = curve.evaluate_point(k, nat_ivl.min())?;

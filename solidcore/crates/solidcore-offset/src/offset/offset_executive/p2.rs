@@ -6369,6 +6369,10 @@ pub struct SimpleShell {
 /// ball's zone was taken as only touching it is made again with that face cut
 /// ([`crate::kernel::ZoneCrossings`]), and kept on the same two terms.
 ///
+/// (not upstream, solidcraft#18803) An inward shell refused where a notch's moved floor runs out
+/// through the body's moved side is made once more with that notch taken as such
+/// ([`crate::kernel::FloorsPastSides`]), and kept on the same two terms.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -6381,6 +6385,27 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.floors_past_sides.set_taken(false);
+    let first = shell_rounding_parted_edges(kernel, original, options, faces);
+    let met = kernel.floors_past_sides.set_taken(false);
+    let refused = match first {
+        Err(e) if met && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.floors_past_sides.set_taken(true);
+    let again = shell_cutting_again(kernel, original, options, faces);
+    kernel.floors_past_sides.set_taken(false);
+    whole_or_refused(kernel, original, options, faces, again, refused)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with a notch whose moved floor runs out through
+/// a side taken as the kernel says: with parted edges left open, then closed with a round.
+fn shell_rounding_parted_edges(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     kernel.parted_edges.set_rounded(false);
     let first = shell_cutting_zone_ends(kernel, original, options, faces);
     let met = kernel.parted_edges.set_rounded(false);

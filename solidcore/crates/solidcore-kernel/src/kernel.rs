@@ -1513,6 +1513,36 @@ impl ZoneCrossings {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#18803): whether an inset takes a notch whose moved floor
+/// runs out through the body's moved side as such, and whether it met one, or an arc such a notch
+/// turns round, that it left as it was. Only a shell asks for it: one that was refused with such
+/// a notch is made again with it taken, so a shell that builds without that keeps its body.
+#[derive(Debug, Default)]
+pub struct FloorsPastSides {
+    taken: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl FloorsPastSides {
+    /// Whether such notches are taken as such.
+    #[must_use]
+    pub fn taken(&self) -> bool {
+        self.taken.get()
+    }
+
+    /// Notes that one was left as it was.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Takes them from here on, or not. Whether one was left as it was since this was last
+    /// called.
+    pub fn set_taken(&self, taken: bool) -> bool {
+        self.taken.set(taken);
+        self.met.replace(false)
+    }
+}
+
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
 /// grew with the square of the body's size, so a test can check how that work grows: the same
 /// on every machine, where a ratio of times is not (the SolidCraft fork's `SmWorkCounters`,
@@ -4116,6 +4146,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#35983): how a shell's inset takes the faces through
     /// the end of a ball's zone that are not tangent to the ball.
     pub zone_crossings: ZoneCrossings,
+    /// Not upstream (tangency-labs/solidcraft#18803): whether an inset takes a notch whose moved
+    /// floor runs out through a side as such ([`FloorsPastSides`]).
+    pub floors_past_sides: FloorsPastSides,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -4348,6 +4381,7 @@ impl Kernel {
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
+            floors_past_sides: FloorsPastSides::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -4498,6 +4532,7 @@ impl Kernel {
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
+            floors_past_sides: FloorsPastSides::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
