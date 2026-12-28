@@ -163,7 +163,8 @@ fn read(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Through> {
     if s.weld_type != "fillet" || s.stretch.is_some() {
         return None;
     }
-    let joints = fillet_joints(&picked(s, "line", parts).ok()?, parts).0;
+    let line = picked(s, "line", parts).ok()?;
+    let joints = fillet_joints(&line, parts).0;
     if !(s.all_around || s.both_sides || s.side == "other" || joints.len() > 1) {
         return None;
     }
@@ -412,10 +413,87 @@ fn walls_round(s: &WeldSettings, parts: &[(&str, &Body)], at: &Corner) -> Option
     }
     let floor = face_pick(parts[plate].0, face, vadd(at.root, vscale(at.out, OFF_JOINT)));
     sides.insert(usize::from(at.first), floor);
+    Some((along(s, sides), bare))
+}
+
+/// The fillet `s` along the joints `line` names, all of them picked, on the arrow side.
+fn along(s: &WeldSettings, line: Vec<WeldPick>) -> WeldSettings {
     let mut asked = WeldSettings { all_around: false, both_sides: false, side: "arrow".to_owned(), ..s.clone() };
     if row_of(s, 0.0, false).is_none() {
         (asked.ends, asked.last_end) = ("square".into(), None);
     }
-    asked.picks.insert("line".to_owned(), sides);
-    Some((asked, bare))
+    asked.picks.insert("line".to_owned(), line);
+    asked
+}
+
+/// The fillet `s` at `at`, `line` its picks, along the ends of all walls of the part with the face of `at` that
+/// stand round the other part: a folded lid slid over a box ends in a face for each skirt, all in one plane
+/// (B1-18). Also how many of them are left out, further off than a fillet bridges. `None` where they do not
+/// stand on three sides of it.
+fn skirts(s: &WeldSettings, parts: &[(&str, &Body)], at: &Corner, line: &[Picked]) -> Option<(WeldSettings, usize)> {
+    let (inner, (lid, end)) = (parts[at.side.0].1, at.face);
+    let body = parts[lid].1;
+    let flat = |face: usize| body.face_plane_normal(face).ok().flatten().map(|n| n.value);
+    let edges = body.edge_faces_and_points();
+    let mut found: Vec<(usize, usize, P3, usize, P3)> = Vec::new();
+    for (e, (fs, pts)) in edges.iter().enumerate() {
+        let (&[f, g], &[a, b]) = (&fs[..], &pts[..]) else { continue };
+        let mid = vscale(vadd(arr(a), arr(b)), 0.5);
+        if dot(vsub(mid, at.root), at.m).abs() > TOUCH || distance_within(inner, mid, DEFAULT_REACH_MM) > DEFAULT_REACH_MM {
+            continue;
+        }
+        let ends = |f: u32| f as usize != end && flat(f as usize).is_some_and(|n| dot(n, at.m) > 1.0 - 1e-9);
+        let (face, side) = match (ends(f), ends(g)) {
+            (true, false) => (f as usize, g as usize),
+            (false, true) => (g as usize, f as usize),
+            _ => continue,
+        };
+        // (the wall's side that looks at the part, not its outside nor its own ends)
+        let Some((_, wall)) = nearest_face_of(inner, mid) else { continue };
+        let out = on_face(inner, wall, mid, DEFAULT_REACH_MM).and_then(|(_, n)| vunit(vsub(n, vscale(at.m, dot(n, at.m)))));
+        if let Some(out) = out
+            && flat(side).is_some_and(|n| dot(n, out) < -0.9)
+            && !found.iter().any(|other| other.0 == face)
+        {
+            found.push((face, e, mid, wall, out));
+        }
+    }
+    let mut ways = vec![at.out];
+    for (.., out) in &found {
+        if !ways.iter().any(|way| dot(*way, *out) > 0.9) {
+            ways.push(*out);
+        }
+    }
+    if ways.len() < 3 {
+        return None;
+    }
+    // (one wall too far off would have the builder refuse them all)
+    let thickness = [at.side.0, lid].into_iter().filter_map(|i| plate_thickness(parts[i].1)).reduce(f64::min);
+    let widest = max_gap(s, thickness)?.mm + GAP_SLACK;
+    let stood = found.len();
+    found.retain(|&(_, _, mid, ..)| distance(inner, mid) <= widest);
+    let apart = stood - found.len();
+    let picked_edges = line.iter().all(|p| p.edge);
+    let mut picks = s.picks.get("line").cloned().unwrap_or_default();
+    for (face, e, mid, wall, out) in found {
+        if picked_edges {
+            picks.push(WeldPick { edge: Some(mid), face: None, ..face_pick(parts[lid].0, e, mid) });
+            continue;
+        }
+        let on_wall = vadd(mid, vscale(at.m, OFF_JOINT));
+        let (_, side) = nearest_face_of(inner, on_wall).filter(|(_, side)| *side == wall)?;
+        let pair = [face_pick(parts[at.side.0].0, side, on_wall), face_pick(parts[lid].0, face, vadd(mid, vscale(out, TOUCH)))];
+        let [first, second] = pair;
+        picks.extend(if at.first { [first, second] } else { [second, first] });
+    }
+    Some((along(s, picks), apart))
+}
+
+fn room(at: &Corner, around: &Body) -> Option<Body> {
+    let deep = depth(around, at)?;
+    let under = |by: f64| vsub(at.root, vscale(at.m, by));
+    // (a point of the part that goes in, a little in from its side and down from the face)
+    let inside = vsub(under(PAST.min(0.5 * deep)), vscale(at.out, PAST));
+    // (looked for as far as the part around reaches)
+    open_room(around, at.m, under(deep), deep, inside, f64::INFINITY).ok().flatten()
 }

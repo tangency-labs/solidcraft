@@ -630,7 +630,10 @@ fn bead(
     // each leg on a whole face all along the joint: the base's from C, the rising face's from where
     // it starts above the gap (legs no longer than the gap never reach the rising face)
     let in_frame = |v: [f64; 3]| Vec2::new(affine::distance_along(o, x, v), affine::distance_along(o, y, v));
-    let start = own.max(0.0) / rise;
+    // (measured square to the joint on the other face: where the gap grows along the joint, the rising face starts
+    // further up there than square to its own edge, W670)
+    let start = own.max(0.0) * affine::distance_along(o, n, up) / (rise * rise);
+    let sole = sole_rise(web, joint, m, up);
     let web_from = Vec2::new(on_web.x * start / z2, on_web.y * start / z2);
     let into = |v: [f64; 3]| in_frame(affine::parallelogram_point(o, v, o, -1.0, 0.0));
     // where a face ends across a joint's end (a mitred tube on a rounded tube's flat, a leaning
@@ -652,7 +655,7 @@ fn bead(
     let follow = follow.and_then(|follow| follow.bead(None));
     for (part, body, from, before, toe, leg, inward, above, trims) in [
         (0, base, Vec2::new(0.0, 0.0), 0.0, past(on_base, z1), z1 + run, into(n), None, base_ends.as_slice()),
-        (1, web, web_from, start, past(on_web, z2), z2 - start + run, into(m), Some(web_from.y), web_ends.as_slice()),
+        (1, web, web_from, start, past(on_web, z2), z2 - start + run, into(m), Some((web_from.y, sole)), web_ends.as_slice()),
     ] {
         if part == 0 && follow.is_some() {
             continue;
@@ -871,7 +874,8 @@ fn face_ends(body: &Body, face: usize, n: [f64; 3], c: [[f64; 3]; 2], toe: [f64;
 /// on a face whose way into the part is `inward`) all along the joint: a thin slab just under the
 /// leg, cut by the part, leaves nothing, so a notch or a hole under the leg is caught (as
 /// `weld_groove`'s `whole_under`). A part standing on the other face (`above`: that face's height
-/// in the frame under the leg's start) holds no material below it, so near the root of an obtuse
+/// in the frame under the leg's start, and how steeply the part's own foot rises from there into the
+/// part, [`sole_rise`]) holds no material below it, so near the root of an obtuse
 /// corner (a mitred tube's end, the material a thin wedge) the slab starts further up the leg,
 /// where it is `gap` above that plane. The slab is cut back to the faces' ends `trims` (each
 /// keeping its positive side) as the weld is. `None` where it is whole; else how far up the leg
@@ -887,7 +891,7 @@ fn whole_under(
     [from, toe]: [Vec2; 2],
     leg: f64,
     inward: Vec2,
-    above: Option<f64>,
+    above: Option<(f64, f64)>,
     trims: &[Plane],
     zone: f64,
 ) -> Result<Option<(f64, [f64; 2])>> {
@@ -902,9 +906,12 @@ fn whole_under(
     let short = (gap + MARK_HEIGHT).min(length / 4.0).max(gap);
     let at = |s: f64, depth: f64| from + step * s + inward * depth;
     let (a, b) = (gap / leg, 1.0 - gap / leg);
-    // where the slab's start may stand at `depth`: `gap` above the other face's plane
+    // where the slab's start may stand at `depth`: `gap` above the other face's plane and the foot
     let start = |depth: f64| match above {
-        Some(floor) if dy > 0.0 => a.max((floor + gap - from.y - inward.y * depth) / dy),
+        Some((floor, sole)) if step.y > 0.0 => {
+            let over_foot = (gap + sole * (depth + gap)) / leg;
+            a.max(cad_geom::section_points::share_to_level(floor + gap, from, step, inward, depth)).max(over_foot)
+        }
         _ => a,
     };
     let (near, deep) = (start(gap), start(MARK_HEIGHT));
@@ -935,6 +942,23 @@ fn whole_under(
         Err(_) => [0.0, length],
     };
     Ok(Some((nearest.max(0.0), cut)))
+}
+
+/// How far up the rising face (outward normal `m`, `up` the way up it) the foot of `web` at `joint` rises for each mm into
+/// the part: a post sawn askew, a bevelled edge. 0 for a foot square to that face or falling away behind it, and where it
+/// is not flat.
+fn sole_rise(web: &Body, joint: &FoundJoint, m: [f64; 3], up: [f64; 3]) -> f64 {
+    let (part, edge) = joint.edge;
+    let rising = joint.faces[1];
+    if part != rising.part {
+        return 0.0;
+    }
+    let edges = web.edge_faces_and_points();
+    let foot = edges.get(edge).and_then(|(faces, _)| faces.iter().map(|&f| f as usize).find(|&f| f != rising.face));
+    let Some(normal) = foot.and_then(|f| web.face_plane_normal(f).ok().flatten()) else { return 0.0 };
+    let o = [0.0; 3];
+    let (into, down) = (-affine::distance_along(o, normal.value, m), -affine::distance_along(o, normal.value, up));
+    if into > 0.0 && down > 0.0 { into / down } else { 0.0 }
 }
 
 /// The unit direction up the rising face, square to `along`: in the plane of the face (normal

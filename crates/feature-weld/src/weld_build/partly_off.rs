@@ -129,7 +129,7 @@ fn carried_on(foot: &Foot, parts: &[(&str, &Body)], reach: f64) -> Option<Body> 
     let on: Vec<Vec3> = feet.iter().map(|&f| body.point_inside_face(f as usize)).collect::<std::result::Result<_, _>>().ok()?;
     let longer = solidcraft_kernel::offset_faces(body, &on, reach).ok()?;
     let cut = solidcraft_kernel::boolean(&longer, parts[foot.floor].1, BoolOp::Cut).ok().flatten()?;
-    let wall = body.point_inside_face(*foot.walls.first()?).ok()?;
+    let wall = Vec3::from(inner_point(body, *foot.walls.first()?)?);
     let lumps = cut.lumps().ok().filter(|lumps| !lumps.is_empty()).unwrap_or_else(|| vec![cut]);
     lumps.into_iter().find(|lump| lump.face_within(wall, TOUCH).ok().flatten().is_some())
 }
@@ -138,8 +138,9 @@ fn carried_on(foot: &Foot, parts: &[(&str, &Body)], reach: f64) -> Option<Body> 
 /// ones at the foot's own height, and those they run on into.
 fn roots(foot: &Foot, parts: &[(&str, &Body)], reached: &Body, walls: &[usize], reach: f64) -> Option<Vec<Root>> {
     let (body, floor) = (parts[foot.part].1, parts[foot.floor].1);
-    let base = arr(body.point_inside_face(foot.face).ok()?);
-    let walls: Vec<usize> = walls.iter().filter_map(|&w| reached.face_within(body.point_inside_face(w).ok()?, TOUCH).ok().flatten()).collect();
+    // (a wall with no point would have no bead, untold: none of them then)
+    let on: Vec<[f64; 3]> = walls.iter().map(|&w| inner_point(body, w)).collect::<Option<_>>()?;
+    let walls: Vec<usize> = on.into_iter().filter_map(|q| reached.face_within(q.into(), TOUCH).ok().flatten()).collect();
     let mut open: Vec<Root> = Vec::new();
     for (edge, (fs, pts)) in reached.edge_faces_and_points().iter().enumerate() {
         let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else { continue };

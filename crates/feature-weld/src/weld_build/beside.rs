@@ -229,7 +229,7 @@ fn on_one_face(one: &Body, across: [[f64; 3]; 2]) -> bool {
 
 /// `s` with its picks on the parts `from` moved onto `one`, those parts made one, called by the first one's
 /// name; `None` where one of them does not lie on it.
-fn onto(s: &WeldSettings, from: &[(&str, &Body)], one: &Body) -> Option<WeldSettings> {
+pub(super) fn onto(s: &WeldSettings, from: &[(&str, &Body)], one: &Body) -> Option<WeldSettings> {
     let mut asked = s.clone();
     for group in asked.picks.values_mut() {
         let mut faces: Vec<usize> = Vec::new();

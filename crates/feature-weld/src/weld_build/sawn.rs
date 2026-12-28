@@ -38,9 +38,11 @@ const NOT_CLOSED: WeldBuildRefusal =
 pub(super) struct Sawn {
     /// The bar and the part it stands against.
     parts: [usize; 2],
-    /// A point in the bar's flat end, and the way out of it.
+    /// A point in the plane of the bar's flat end, and the way out of it.
     foot: P3,
     n: P3,
+    /// A point inside that end; without one the bar cannot be carried on, and the user is told ([`NOT_CLOSED`]).
+    inside: Option<P3>,
     /// The bar's skin the bead runs round, and a tube's other one.
     wall: Bar,
     behind: Option<Bar>,
@@ -131,7 +133,7 @@ fn standing([a, b]: [usize; 2], end: u32, n: P3, clicked: Option<Bar>, edges: &[
     walls.sort_by(|x, y| y.2.total_cmp(&x.2));
     let wall = clicked.or_else(|| walls.first().copied())?;
     let behind = walls.iter().copied().find(|w| (w.2 - wall.2).abs() > TOUCH);
-    let foot = arr(bar.point_inside_face(end as usize).ok()?);
+    let foot = *rim.first()?;
     let on = (0..other.face_count()).filter_map(|g| skin(other, g)).find(|on| {
         // the end's plane lies along the round face, a gap at most off its near side
         dot(on.1, n).abs() <= IN_LINE && (-TOUCH..=DEFAULT_REACH_MM).contains(&(dot(vsub(on.0, foot), n) - on.2))
@@ -158,7 +160,8 @@ fn standing([a, b]: [usize; 2], end: u32, n: P3, clicked: Option<Bar>, edges: &[
     let top = vadd(vadd(centre, vscale(axis, 0.5 * (along[0] + along[1]))), vscale(n, -radius));
     let face = other.face_within(top.into(), TOUCH).ok().flatten()?;
     let (_, out) = on_face(other, face, top, TOUCH)?;
-    (dot(out, n) < 0.0).then_some(Sawn { parts: [a, b], foot, n, wall, behind, on, gap: [deep - radius, most], along })
+    let inside = inner_point(bar, end as usize);
+    (dot(out, n) < 0.0).then_some(Sawn { parts: [a, b], foot, n, inside, wall, behind, on, gap: [deep - radius, most], along })
 }
 
 impl Sawn {

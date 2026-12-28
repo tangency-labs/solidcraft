@@ -173,7 +173,7 @@ pub(super) fn ends_on_one(pick: &FilletPick, parts: &[(&str, &Body)], size: Fill
 /// The rounding that face `face` (its place in `body` and its normal) runs on into square to the joint
 /// through `root` along `along`, all along it from `from` to `to`: how far up `way` it starts, its radius
 /// and its turn.
-fn rounding(body: &Body, (face, n): (usize, P3), [root, along]: [P3; 2], way: P3, [from, to]: [f64; 2]) -> Option<[f64; 3]> {
+pub(super) fn rounding(body: &Body, (face, n): (usize, P3), [root, along]: [P3; 2], way: P3, [from, to]: [f64; 2]) -> Option<[f64; 3]> {
     let edges = body.edge_faces_and_points();
     let place = |p: Vec3| {
         let w = vsub(arr(p), root);

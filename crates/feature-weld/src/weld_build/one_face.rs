@@ -71,7 +71,7 @@ fn names_its_joint(p: &Picked, at: [f64; 3], parts: &[(&str, &Body)]) -> bool {
 
 /// The joint face `p` itself makes with another part, the one nearest `at`: its two faces, `p` first.
 pub(super) fn own(p: &Picked, at: [f64; 3], parts: &[(&str, &Body)]) -> Option<[Picked; 2]> {
-    nearest(p.part, &BTreeSet::from([p.index]), at, parts, |_, _| true)
+    nearest(p.part, &BTreeSet::from([p.index]), at, parts, |_, _| true).or_else(|| super::one_foot::under(p, at, parts))
 }
 
 /// The joint nearest `at` that a face beside `p` makes where its part stands on another: a face `p` runs
@@ -173,7 +173,7 @@ fn nearest(
 }
 
 /// The point of the run `path` nearest `at`, clear of the run's ends (where other faces meet it).
-fn along([a, b]: [[f64; 3]; 2], at: [f64; 3]) -> [f64; 3] {
+pub(super) fn along([a, b]: [[f64; 3]; 2], at: [f64; 3]) -> [f64; 3] {
     let run = vsub(b, a);
     let length = dot(run, run).sqrt();
     if length <= TOUCH {

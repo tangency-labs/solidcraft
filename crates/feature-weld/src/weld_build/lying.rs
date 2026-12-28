@@ -259,7 +259,9 @@ pub(super) fn halved(region: &Region2, toes: [Vec2; 2], faces: [FilletFace; 2], 
         FilletFace::Concave { depth } => cad_geom::circle_points::arc_round(b, a, a.lerp(b, 0.5), depth).map(|arc| arc.reversed()),
     };
     let halves = [half(p, middle, faces[0])?, half(middle, q, faces[1])?];
-    let clear = |v: Vec2| v.y >= -SAME && v.dist(centre) >= radius - SAME;
+    // (a toe round the flat face's rounded edge lies under that face, B19-20)
+    let low = toes[0].y.min(toes[1].y).min(0.0);
+    let clear = |v: Vec2| v.y >= low - SAME && v.dist(centre) >= radius - SAME;
     if !halves.iter().flat_map(|seg| seg.polyline(1e-3)).all(clear) {
         return None;
     }

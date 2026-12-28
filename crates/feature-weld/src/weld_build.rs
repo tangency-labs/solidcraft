@@ -68,6 +68,8 @@ mod edge_break;
 mod face_fit;
 mod fitted;
 mod float_fill;
+mod floor_slits;
+mod folded;
 mod foot;
 mod foot_picks;
 mod gapped;
@@ -83,6 +85,7 @@ mod one_face;
 mod one_foot;
 mod open_corner;
 mod open_foot;
+mod over_corner;
 mod over_round;
 mod partly_off;
 mod pieces;
@@ -99,11 +102,16 @@ mod size_side;
 mod sized;
 mod slits;
 mod steps;
+mod sunk;
+mod surfaces;
 mod through;
 mod tight_bends;
 mod walls;
 mod whole_faces;
 
+mod through_foot;
+mod toe_openings;
+pub use toe_openings::in_words;
 mod toe_runs;
 
 #[cfg(test)]
@@ -1120,7 +1128,7 @@ pub enum WeldBuildRefusal {
     /// The parts are farther apart than the weld may bridge ([`crate::weld_joints::max_gap`]):
     /// no bead across open space.
     // (not `source`: thiserror takes a field so named for the error's cause)
-    #[error("the parts are {gap:.1} mm apart; {what} allows at most {max:.1} mm ({standard})")]
+    #[error("the parts are {} mm apart; {what} allows at most {} mm ({standard})", told_apart(.gap, .max), told_apart(.max, .gap))]
     TooFarApart { gap: f64, max: f64, what: &'static str, standard: &'static str },
     /// A fillet no joint of which takes its size, nor any smaller size tried: the largest leg the
     /// kernel found to fit (item 26: in the kernel's words this was "not supported yet").
@@ -2944,6 +2952,10 @@ fn build_parts(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&W
     if let Some(built) = carried::over_gap(s, parts, task, curved) {
         return built;
     }
+    // or a little inside the other part: as if it stood on that one's face (W129)
+    if let Some(built) = sunk::around(s, parts, curved) {
+        return Ok(built);
+    }
     let built = build_touching(s, parts, task, curved);
     // refused, or stopped short, round a foot that stands off the rounded edge beside its face (B17-7)
     let short = |n: &WeldNotice| {
@@ -2962,6 +2974,22 @@ fn build_parts(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&W
 
 /// [`build_parts`] of parts as they stand, no joint closed for the builder ([`carried`]).
 fn build_touching(s: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, curved: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    let behind = round_joint::from_behind(s, parts);
+    let s = behind.as_ref().unwrap_or(s);
+    // all around a foot with a corner on a narrow slit in its floor: with the slit filled there (B1-17)
+    if let Some(slits) = floor_slits::under_corners(s, parts) {
+        let laid = slits.filled(s, parts).and_then(|(asked, under, floor)| {
+            let now: Vec<(&str, &Body)> = parts.iter().enumerate().map(|(i, &(name, body))| (name, if i == under { &floor } else { body })).collect();
+            let _asking = Asking::start(&now);
+            build_touching(&asked, &now, None, curved).ok().map(|(built, _)| built)
+        });
+        // (no closed ring on it all the same, its corners left open: the foot's own bead, over the slits)
+        let closed = laid.as_ref().is_some_and(|built| rings(&built.bodies));
+        let own = if closed { None } else { foot::over_slits(s, parts, slits.wide) };
+        if let Some(built) = own.or(laid) {
+            return Ok((built, None));
+        }
+    }
     // all around walls that close a box without joining: round that box (B32-1)
     if let Some(built) = walls::around(s, parts, curved) {
         return built;
@@ -4297,6 +4325,7 @@ fn fillet_of_sides(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, clos
     // (the other side alone of a foot with no inside: its sides one by one, as below)
     let feet = feet.filter(|f| !f.open || s.both_sides || s.side != "other" || has_inside(&f.picks, parts));
     let (open, flush) = feet.as_ref().map_or((false, 0), |f| (f.open, f.flush));
+    let short = feet.as_ref().map(|f| f.short.clone()).unwrap_or_default();
     let mut around = feet.map(|f| f.picks);
     // why the bead all around did not build, told with the sides drawn in its place
     let mut around_why = None;
@@ -4351,6 +4380,8 @@ fn fillet_of_sides(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, clos
             }
             b => b,
         });
+        // (a bar with a round side, whose corners come out open at some sizes: B19-19)
+        let built = built.map(|b| through_foot::bar_closed(s, parts, around.as_deref(), b));
         // (where the joint all around does not build: a bead on each side, as below)
         let failed = if open { matches!(built, Some(Err(_))) } else { !inside && !built.as_ref().is_some_and(Result::is_ok) };
         let falls_through = around.is_some() && failed;
@@ -4559,7 +4590,8 @@ fn fillet_of_sides(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, clos
         }
         let mut why = Vec::new();
         if flush > 0 {
-            why.push(format!("{flush} side(s) stand flush with the other part's edge or over its rounded edge, with no corner for a fillet"));
+            built.notices.push(WeldNotice::AroundSidesFlush { sides: flush });
+            sides_told = true;
         }
         if misfit > 0 {
             why.push(format!("on {misfit} side(s) a bead this size does not lie on both faces (a face too short or curved)"));
@@ -4588,11 +4620,12 @@ fn fillet_of_sides(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, clos
             key.sort_unstable();
             if !seen.contains(&key) {
                 seen.push(key);
-                built.bodies.extend(bar_ends(&pick, parts, size, fillet_face(s)));
+                built.bodies.extend(bar_ends(&pick, parts, size, fillet_face(s), None));
             }
         }
         // no loop round the foot and no bar's ends: the user told why the ends have no bead
-        if around.is_none() && !ends_laid && built.bodies.len() == before {
+        // (one bead lies along no two sides: why the others have none is told on its own)
+        if around.is_none() && before > 1 && !ends_laid && !sides_told && built.bodies.len() == before {
             built.notices.push(WeldNotice::AroundEndsFlush);
         }
     }
@@ -4753,8 +4786,9 @@ fn free_sector(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[
 /// all around: in the corner between the bar's flat end and the face, square to the axis, as
 /// wide as the beads along its sides reach out (the bar's width and the leg on the face either way), so the three
 /// meet. Only at an end that is a flat face square to the axis, with the face running on under
-/// the bead; none for any other joint.
-fn bar_ends(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Vec<Body> {
+/// the bead; none for any other joint. `sides`: the toes, on the face and on the bar, of the beads along a
+/// bar that lies on a flat side of its own (a half-round one, [`through_foot::bar_closed`]).
+fn bar_ends(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace, sides: Option<[Vec2; 2]>) -> Vec<Body> {
     let Some((pair, on)) = joint_faces(pick, parts) else { return Vec::new() };
     let surface = |i: usize| face_surface(parts[on[i].0].1, on[i].1);
     let (flat, origin, axis, radius) = match (surface(0), surface(1)) {
@@ -4767,7 +4801,7 @@ fn bar_ends(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: 
     let (o, a) = ([origin.x, origin.y, origin.z], [axis.vec().x, axis.vec().y, axis.vec().z]);
     let height = dot(vsub(o, pair[flat]), n);
     // the bar lies along the face, touching it
-    if dot(a, n).abs() >= 1e-6 || radius <= 1e-6 || (height - radius).abs() > TOUCH {
+    if dot(a, n).abs() >= 1e-6 || radius <= 1e-6 || (sides.is_none() && (height - radius).abs() > TOUCH) {
         return Vec::new();
     }
     let foot = vsub(o, vscale(n, height));
@@ -4799,7 +4833,7 @@ fn bar_ends(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: 
         let root = vadd(foot, vscale(a, t));
         let x = vscale(a, way);
         // the end: a flat face square to the axis, up from the face under the leg on it
-        let up = vadd(root, vscale(n, on_end.min(radius)));
+        let up = vadd(root, vscale(n, on_end.min(radius).min(radius + height)));
         let end_is_flat = bar
             .face_within(up.into(), TOUCH)
             .ok()
@@ -4807,7 +4841,7 @@ fn bar_ends(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: 
             .is_some_and(|f| bar.face_plane_normal(f).ok().flatten().is_some_and(|m| dot(m.value, x) > 1.0 - 1e-6));
         let on_plate = |q: [f64; 3]| plate.face_within(q.into(), TOUCH).ok().flatten().is_some();
         // as wide as the side beads reach out: the bar's width and the leg on the face each side
-        let wide = radius + on_flat;
+        let wide = sides.map_or(radius + on_flat, |[toe, _]| toe.x.abs());
         let reaches = [vscale(x, on_flat * 0.98), vadd(vscale(x, on_flat * 0.98), vscale(cross(n, a), wide))];
         if !end_is_flat || !reaches.iter().all(|&d| on_plate(vadd(root, d))) {
             continue;
@@ -4821,15 +4855,18 @@ fn bar_ends(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: 
         // beyond the end disc): from the toes on the face (±wide) to the toes up the bar's side
         // (shortcut: straight sides, exact for a flat face; a convex or concave face leaves the
         // hips a little low or proud, fit its arc here if that shows)
-        let top = on_end.min(2.0 * radius);
-        let half = (radius * radius - (top - radius).det_powi(2)).max(0.0).sqrt();
+        let of_rod = || {
+            let top = on_end.min(2.0 * radius);
+            (top, (radius * radius - (top - radius).det_powi(2)).max(0.0).sqrt())
+        };
+        let (top, half) = sides.map_or_else(of_rod, |[_, toe]| (toe.y, toe.x.abs()));
         if top <= 1e-6 {
             continue;
         }
         // the line from toe to toe each side, run on a little below the face and above the end
         // leg's toe (no face or edge in common with the bead)
         let side_at = |v: f64| (wide - (wide - half) * v / top).max(1e-3);
-        let (low, high) = (-0.1 * top, 1.1 * top);
+        let (low, high) = (-0.1 * top, 1.1 * top.max(on_end));
         let outline = Loop2::polygon(&[
             Vec2::new(-side_at(low), low),
             Vec2::new(side_at(low), low),
@@ -5444,6 +5481,10 @@ fn far_side(pair: [[f64; 3]; 2], parts: &[(&str, &Body)]) -> Option<[[f64; 3]; 2
     if let Some(far) = bar_other_side(pair, on, parts) {
         return Some(far);
     }
+    // a tube or a half-round bar lying on its foot: across that foot (B19-16)
+    if let Some(far) = through_foot::behind(pair, on, parts) {
+        return Some(far);
+    }
     // (through a solid round bar the line comes out on the joint's own two faces again)
     let another = |far: &[[f64; 3]; 2]| (0..2).any(|i| face_at(parts, far[i]).is_none_or(|(part, face, _)| (part, face) != (on[i].0, on[i].1)));
     let square = (0..2).find_map(|wall| {
@@ -5627,6 +5668,14 @@ fn bar_other_side(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts:
         return None;
     }
     let across = vunit(cross(n, a))?;
+    let bar = (Vec3::from(o), Vec3::from(a), radius);
+    // the flat face right beside the bar, on the side of `q`, level with either click
+    let beside = |q: [f64; 3]| {
+        pair.iter().find_map(|&level| {
+            let [_, past] = cad_geom::about_line::beside_bar(Vec3::from(level), bar, (Vec3::from(q), Vec3::from(n)), 2.0 * MARK_HEIGHT)?;
+            Some(on_face(parts[on[flat].0].1, on[flat].1, arr(past), 0.05)?.0)
+        })
+    };
     let mut far = pair;
     for i in [0, 1] {
         let mirrored = vsub(pair[i], vscale(across, 2.0 * dot(vsub(pair[i], o), across)));
@@ -5634,7 +5683,12 @@ fn bar_other_side(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts:
         let body = parts[part].1;
         // (a round face may be made of several pieces: the one the mirrored point lies on)
         let piece = body.face_within(mirrored.into(), 0.05).ok().flatten().unwrap_or(face);
-        far[i] = on_face(body, piece, mirrored, 0.05)?.0;
+        far[i] = match on_face(body, piece, mirrored, 0.05) {
+            Some((at, _)) => at,
+            // (one click on a plate for several bars lies further out than the plate goes behind some of them, W919)
+            None if i == flat => beside(mirrored)?,
+            None => return None,
+        };
     }
     Some(far)
 }
@@ -5829,7 +5883,12 @@ fn foot_sides(pick: &FilletPick, parts: &[(&str, &Body)], reach: f64) -> Option<
         }
         // (not the walls of an opening through the part: the bead stops there)
         taken.retain(|&k| !open_foot::crosses(body, &lines, k));
-        return Some(taken.iter().map(|&k| side_joint(parts, part, edges[k].1, edges[k].3, m)).collect());
+        // (a side that starts at a rounded corner lying on the floor has a joint too, B19-U4)
+        let joint = |k: usize| {
+            let (_, side, _, mid, _) = &edges[k];
+            open_foot::joint_at(parts, part, &edges[k], m).or_else(|| through_foot::rounded(parts, part, *side, *mid, m))
+        };
+        return Some(taken.iter().map(|&k| joint(k)).collect());
     }
     None
 }
@@ -6132,6 +6191,8 @@ struct AroundFeet {
     picks: Vec<FilletPick>,
     open: bool,
     flush: usize,
+    /// Of the flush sides, those with no room at a corner alone ([`open_foot::Round`]).
+    short: Vec<FilletPick>,
 }
 
 /// Whether fillet `s` goes all around a bent sheet standing on a flat face (more flat walls than
@@ -6169,16 +6230,18 @@ fn around_feet(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<AroundFeet> 
     let mut seen = Vec::new();
     let mut out = Vec::new();
     let mut round = false;
-    let (mut open, mut flush) = (false, 0);
+    let (mut open, mut flush, mut short) = (false, 0, Vec::new());
     let reach = fillet_leg(s).unwrap_or(0.0);
     for pick in &picks {
         let foot = open_foot::round(pick, parts, reach);
         round |= foot.is_some();
-        let (joints, bare) = foot.unwrap_or_else(|| (vec![*pick], None));
+        let foot = foot.unwrap_or_else(|| open_foot::Round { picks: vec![*pick], bare: None, short: Vec::new() });
+        let (joints, bare) = (foot.picks, foot.bare);
         open |= bare.is_some();
         // (once a foot, however many of its sides are picked)
         if joints.iter().any(|joint| !seen.contains(&key(joint))) {
             flush += bare.unwrap_or(0);
+            short.extend(foot.short);
         }
         for joint in joints {
             let k = key(&joint);
@@ -6199,7 +6262,7 @@ fn around_feet(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<AroundFeet> 
         }
     }
     if let Some(first) = picks.first() {
-        out.iter_mut().for_each(|joint| in_order_of(first, joint, parts));
+        out.iter_mut().chain(&mut short).for_each(|joint| in_order_of(first, joint, parts));
     }
     round.then_some(AroundFeet { picks: out, open, flush, short })
 }
@@ -6330,7 +6393,9 @@ fn fillet_side(
     Ok((built, start))
 }
 
-/// [`fillet_side`], a size cut to what fits told as its share only.
+/// [`fillet_side`], a size cut to what fits told as its share only, and the joints with no room for any size, left out,
+/// counted in `no_room`.
+#[allow(clippy::too_many_arguments)]
 fn fillet_side_built(
     s: &WeldSettings,
     parts: &[(&str, &Body)],
@@ -6868,7 +6933,7 @@ fn fillet_side_built(
     if far && let Some(mut across) = picks.iter().map(|p| far_pick(p, parts)).collect::<Option<Vec<FilletPick>>>() {
         // all around: the whole loop behind the wall, a box section's rounded inside corners too
         // (pg2: only the walls opposite the outside's sides were welded, the corners left open)
-        if wrapped && let Some(inside) = across.first().and_then(|p| open_foot::round(p, parts, fillet_leg(s).unwrap_or(0.0))).map(|f| f.0) {
+        if wrapped && let Some(inside) = across.first().and_then(|p| open_foot::round(p, parts, fillet_leg(s).unwrap_or(0.0))).map(|f| f.picks) {
             // bends too tight for the bead to wrap: mitred ([`mitred_folds`]), with one arc only
             if second_face.is_none()
                 && let Some(bead) = mitred_folds(&inside, parts, size, face)
@@ -8953,36 +9018,29 @@ fn curved_gap_side(
 /// bead lies outside the foot's walls, the root under it left open (Q224 a), and past the
 /// standard's silent band both legs grow by the gap, the user told, as between flat faces
 /// ([`crate::weld_fillet_apart`]). `None` where neither part has a flat foot over the other at
-/// the picks, or the kernel does not carry it on.
+/// the picks, or the kernel does not carry it on. On several feet: the one clicked ([`one_foot::over_curved`]).
 fn across_curved_gap(s: &WeldSettings, parts: &[(&str, &Body)], pair: [usize; 2], line: &[Picked]) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
     let _span = solidcraft_profile::span("weld", "across_curved_gap");
-    let limit = crate::weld_joints::max_gap(s, pair.iter().filter_map(|&i| plate_thickness(parts[i].1)).reduce(f64::min))?;
-    let (standing, foot, other, gap) = [(pair[0], pair[1]), (pair[1], pair[0])].into_iter().find_map(|(a, b)| {
-        let body = parts[a].1;
-        let edges = body.edge_faces_and_points();
-        // the picks' flat faces, and those beside a picked wall
-        let mut faces: Vec<usize> = Vec::new();
-        for p in line.iter().filter(|p| p.part == a) {
-            let beside = |(fs, _): &(Vec<u32>, Vec<Vec3>)| if fs.contains(&(p.index as u32)) { fs.clone() } else { Vec::new() };
-            let own: Vec<u32> = if p.edge { edges.get(p.index)?.0.clone() } else { edges.iter().flat_map(beside).collect() };
-            faces.extend((!p.edge).then_some(p.index).into_iter().chain(own.into_iter().map(|f| f as usize)));
-        }
-        faces.sort_unstable();
-        faces.dedup();
-        // the foot: the flat face whose rim comes nearest the other part, looking at it
-        let feet = faces.into_iter().filter_map(|f| {
-            let n = body.face_plane_normal(f).ok().flatten()?.value;
-            let rim: Vec<Vec3> = edges.iter().filter(|(fs, _)| fs.contains(&(f as u32))).flat_map(|(_, pts)| pts.iter().copied()).collect();
-            let (at, gap) = rim.iter().zip(distances(parts[b].1, &rim)).min_by(|x, y| x.1.total_cmp(&y.1))?;
-            let ahead = nearest_point(parts[b].1, arr(*at)).and_then(|(_, to)| vunit(vsub(to, arr(*at)))).is_some_and(|d| dot(d, n) > 0.5);
-            (ahead && gap > GAP_SLACK && gap <= limit.mm + GAP_SLACK).then_some((a, f, b, gap))
-        });
-        feet.min_by(|x, y| x.3.total_cmp(&y.3))
-    })?;
+    let thick = pair.iter().filter_map(|&i| plate_thickness(parts[i].1)).reduce(f64::min);
+    let limit = crate::weld_joints::max_gap(s, thick)?;
+    let lay = |order, foot, line: &[Picked]| over_curved_gap(s, parts, order, foot, (limit, thick), line);
+    one_foot::over_curved(s, parts, pair, line, limit, lay)
+}
+
+/// [`across_curved_gap`] on one foot: the flat face `foot` of part `standing`, `gap` off part `other`; `thick` the thinner
+/// part's thickness where known.
+fn over_curved_gap(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    [standing, other]: [usize; 2],
+    (foot, gap): (usize, f64),
+    (limit, thick): (crate::weld_joints::GapLimit, Option<f64>),
+    line: &[Picked],
+) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
     // the foot carried on as far as a fillet may bridge, less what then lies in the other part
     let body = parts[standing].1;
     let down = body.face_plane_normal(foot).ok().flatten()?.value;
-    let on = body.point_inside_face(foot).ok()?;
+    let on = crate::weld_plug::inner_point(body, foot).map(Vec3::from)?;
     let reached = solidcraft_kernel::offset_faces(body, &[on], limit.mm + 1.0).ok()?;
     let reached = solidcraft_kernel::boolean(&reached, parts[other].1, BoolOp::Cut).ok().flatten()?;
     let carried: Vec<(&str, &Body)> = parts.iter().enumerate().map(|(i, &(name, b))| (name, if i == standing { &reached } else { b })).collect();
@@ -9049,7 +9107,7 @@ fn across_curved_gap(s: &WeldSettings, parts: &[(&str, &Body)], pair: [usize; 2]
         .collect();
     asked.picks.insert("line".to_owned(), picks);
     let mut told = None;
-    let sizes = Sizes { t: 2.0 * gap, reach: fillet_leg(s), ..Sizes::default() };
+    let sizes = Sizes { t: thick.unwrap_or(f64::INFINITY), a: fillet_throat(s), ..Sizes::default() };
     if let Some(band) = s.tolerance(Joint::Fillet, Deviation::Gap, sizes, level(s))
         && gap > band.silent + GAP_SLACK
         && let Some(leg) = fillet_leg(s)
@@ -9908,7 +9966,22 @@ fn lying_run(
             }
             (Vec2::new(root_x + out * side * on_flat, 0.0), root_angle + side * turn)
         };
-        let toe_round = on_circle(toe_angle);
+        let toe_round = up_wall.map_or(on_circle(toe_angle), |(_, line, reach)| line.at(reach));
+        // the flat face ends on a rounded corner short of the toe: the leg goes on round it (B19-20)
+        let over = if gauge {
+            let dips = [Some(face), second].into_iter().flatten().map(|f| if let FilletFace::Concave { depth } = f { depth } else { 0.0 });
+            let ways = [origin, along, vscale(across, side)];
+            let at = dot(vsub(pair[round], origin), along);
+            over_corner::Over::of(body(flat), (on[flat].1, n), ways, at, (side, radius, on_flat), (toe_round, dips.fold(0.0, f64::max)))
+        } else {
+            None
+        };
+        // shortcut: no blended toes there (the run-out would graze the corner)
+        if over.is_some() && run_out.is_some() {
+            return None;
+        }
+        let toe_held = over.as_ref().map_or(Vec2::new(toe_flat.x - out * side * on_flat * 0.02, 0.0), |over| over.held);
+        let toe_flat = over.as_ref().map_or(toe_flat, |over| over.toe);
         // round a bar the face from toe to toe clears the bar
         if out > 0.0 && (toe_flat.x - toe_round.x) * toe_round.x + (toe_flat.y - toe_round.y) * (toe_round.y - height) < 0.0 {
             return None;
@@ -9964,13 +10037,6 @@ fn lying_run(
         let feet = |t: f64| {
             touches(flat, place(Vec2::new(root_x + out * side * 0.02, 0.0), t))
                 && touches(round, place(on_circle(root_angle + side * 0.02 / radius), t))
-                && touches(flat, place(Vec2::new(toe_flat.x - out * side * on_flat * 0.02, 0.0), t))
-                && touches(round, place(on_circle(toe_angle + 0.02 * sweep), t))
-                // the run-outs too: on along the face past its toe, on round the cylinder past its toe
-                && run_out.is_none_or(|run| {
-                    touches(flat, place(Vec2::new(toe_flat.x + out * side * run * 0.98, 0.0), t))
-                        && touches(round, place(on_circle(toe_angle - sweep.signum() * run * 0.98 / radius), t))
-                })
         };
         let on_flat_out = |run: f64| Vec2::new(toe_flat.x + out * side * run * 0.98, 0.0);
         let on_round_out = |run: f64| {
@@ -10001,8 +10067,12 @@ fn lying_run(
         let holds = |t: f64| feet(t) && touches(round, place(round_toe, t)) && run_out.is_none_or(|run| touches(round, place(on_round_out(run), t)));
         // (a bend ending in round reliefs, SM16 B13: the toe up the bend leaves it)
         let (from, to) = (pulled_in(from, 1.0, middle, holds)?, pulled_in(to, -1.0, middle, holds)?);
-        let wall_flat = vec![Seg2::Line { a: toe_flat, b: start_flat }];
-        let wall_round = vec![Seg2::Arc { center: Vec2::new(0.0, height), radius, start: toe_angle, sweep }];
+        let wall_flat = match &over {
+            Some(over) => over.wall(start_flat)?,
+            None => vec![Seg2::Line { a: toe_flat, b: start_flat }],
+        };
+        let round_on = || vec![Seg2::Arc { center: centre, radius, start: toe_angle, sweep }];
+        let wall_round = up_wall.map_or_else(round_on, |(_, line, reach)| line.back(reach, start_angle));
         let one_arc = if second.is_some() { FilletFace::Flat } else { face };
         let mut region = faced_section(start_flat, [toe_flat, toe_round], [wall_flat, wall_round], one_arc, run_out)?;
         if let Some(second) = second
@@ -11525,6 +11595,13 @@ pub(crate) fn within_gap(s: &WeldSettings, pair: [&Body; 2], what: &'static str)
         return Err(WeldBuildRefusal::TooFarApart { gap, max: limit.mm, what, standard: limit.source });
     }
     Ok(())
+}
+
+/// `length` in words beside `other`, a gap and its limit: to a tenth, or to a hundredth where a tenth tells them alike ("the
+/// parts are 5.0 mm apart; a fillet weld allows at most 5.0 mm", W670).
+fn told_apart(length: &f64, other: &f64) -> String {
+    let tenth = format!("{length:.1}");
+    if tenth == format!("{other:.1}") { format!("{length:.2}") } else { tenth }
 }
 
 /// How far apart parts `a` and `b` are: the least exact distance of either's edge points from

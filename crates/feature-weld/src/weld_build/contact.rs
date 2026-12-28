@@ -508,6 +508,8 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
                             && !crate::weld_contact::inside_contact(body, next, |p| {
                                 touches.iter().enumerate().any(|(i, t)| i != part && t.near(p, TOUCH).is_some())
                             })
+                            // nor the wall of an opening in a round side: the bead stops there (B35-10)
+                            && !super::open_foot::opens_round_side(body, next)
                         {
                             seeds.push(contact);
                             pending.push(next);

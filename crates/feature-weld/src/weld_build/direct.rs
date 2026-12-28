@@ -39,9 +39,14 @@ pub(super) fn straight_runs(bodies: [&Body; 2], root: [f64; 3], along: [f64; 3],
 /// order) both lie beside; one from an angle to itself a turn on where nothing opens it. And the slits
 /// ([`is_slit`]) the arcs run on over.
 pub(super) fn ring_runs(bodies: [&Body; 2], ring: &Ring) -> Option<(Vec<[f64; 2]>, Vec<[f64; 2]>)> {
+    ring_runs_off(bodies, ring, 0.0)
+}
+
+/// [`ring_runs`] of a round part whose foot stands `gap` off the flat one.
+pub(super) fn ring_runs_off(bodies: [&Body; 2], ring: &Ring, gap: f64) -> Option<(Vec<[f64; 2]>, Vec<[f64; 2]>)> {
     let Ring { n, centre, radius, out, y, .. } = *ring;
     let flat = Track::OnFlat { centre, n, y, radius: radius + out * BESIDE };
-    let wall = Track::OnWall { centre, n, y, radius, up: BESIDE };
+    let wall = Track::OnWall { centre, n, y, radius, up: gap + BESIDE };
     let runs = stretches([(bodies[0], flat), (bodies[1], wall)], None, LEAST / radius)?;
     Some(bridged(runs, |open| bodies.iter().any(|body| is_slit(body, ring, open))))
 }

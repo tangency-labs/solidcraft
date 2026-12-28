@@ -377,51 +377,38 @@ impl End {
         square_end(bead, self.inside(), self.away)
     }
 
-    /// The corner between the side's bead and the heel's: the side's bead carried on past the heel's
-    /// toe, and of that what lies under the heel's face as it runs on out over the corner. In pieces.
-    fn corner(&self, bead: &Body, heel: &Body) -> Option<Vec<Body>> {
-        let toe = levels_along_direction(heel, self.p.into(), self.away.into()).ok()?[1];
-        let long = offset_faces(bead, &[self.inside().into()], toe + self.leg).ok()?;
-        let past = half_space(&long, &Plane::from_normal(self.p.into(), self.away)?, true).ok()?.0?;
-        // the heel's face: the one that looks up and off the bend
-        let (face, q, n) = (0..heel.face_count()).find_map(|f| {
-            let q = arr(heel.point_inside_face(f).ok()?);
-            let (_, n) = on_face(heel, f, q, 1e-3)?;
-            (dot(n, self.m) > 0.05 && dot(n, self.away) > 0.05).then_some((f, q, n))
-        })?;
-        // its two toes, and the plane through them
-        let edges = heel.edge_faces_and_points();
-        let toes: Vec<P3> = edges
-            .iter()
-            .filter(|(fs, _)| fs.contains(&(face as u32)))
-            .filter_map(|(_, points)| {
-                let (a, b) = (arr(*points.first()?), arr(*points.last()?));
-                (dot(vunit(vsub(b, a))?, self.out).abs() > 0.999).then_some(a)
-            })
-            .collect();
-        let [one, two] = toes[..] else { return None };
-        let across = vunit(cross(self.out, vsub(two, one)))?;
-        let up = if dot(across, n) < 0.0 { vscale(across, -1.0) } else { across };
-        let bulge = dot(vsub(q, one), up);
-        if bulge < -1e-6 {
-            // (concave: along the face itself, which bends up again only past its toes)
-            let near_root = vadd(self.inside(), vscale(self.away, 0.1 * self.leg));
-            let mut kept = split_body(&past, &SplitTool::Face { body: heel, face }).ok()?;
-            kept.retain(|piece| matches!(piece.classify_point(near_root.into()), Ok(PointClass::Inside)));
-            return (!kept.is_empty()).then_some(kept);
+    /// The section `bead` ends in at its flat `face` here: its toes, along `way` and up, and how far its face bows,
+    /// read a hair `into` the bead.
+    fn section(&self, bead: &Body, face: usize, way: P3, into: P3) -> Option<EndSection> {
+        let edges = bead.edge_faces_and_points();
+        let own = edges.iter().filter(|(faces, _)| faces.contains(&(face as u32)));
+        let corners = own.flat_map(|(_, points)| points.first().into_iter().chain(points.last()));
+        let places: Vec<Vec2> = corners.map(|&q| vsub(arr(q), self.p)).map(|q| Vec2::new(dot(q, way), dot(q, self.m))).collect();
+        let toe = places.iter().copied().filter(|q| q.y.abs() <= TOUCH).max_by(|a, b| a.x.total_cmp(&b.x))?;
+        let top = places.iter().copied().max_by(|a, b| a.y.total_cmp(&b.y))?;
+        let flat = EndSection { toe, top, bow: 0.0 };
+        let (over, back, wide) = flat.over()?;
+        let turned = |v: Vec2| vadd(vscale(way, v.x), vscale(self.m, v.y));
+        let from = vadd(vadd(self.p, turned(over)), vscale(into, TOUCH));
+        let hits = bead.face_hits_by_ray(from, turned(back)).ok()?;
+        let first = hits.iter().map(|hit| hit.distance).filter(|d| *d > 1e-6).min_by(f64::total_cmp)?;
+        Some(EndSection { bow: wide - first, ..flat })
+    }
+
+    /// The corner between the side's bead and the heel's, outside the sheet's end: the side's section turned round
+    /// the bend's end into the heel's ([`BendEnd`]), up the sheet's end face as far as the two reach. `None` where a
+    /// bead has no square end here, and where the kernel does not loft it.
+    fn corner(&self, bead: &Body, heel_bead: &Body, heel: &Heel) -> Option<Body> {
+        let under = vadd(vadd(self.p, vscale(heel.away, heel.radius)), vscale(self.m, 0.1 * self.leg));
+        let ends = [self.face_of(bead)?, square_end(heel_bead, under, self.out)?];
+        let flat = self.section(bead, ends[0], self.out, vscale(self.away, -1.0))?;
+        // (up a side that leans the corner is another)
+        if flat.top.x.abs() > TOUCH {
+            return None;
         }
-        let mut pieces = vec![half_space(&past, &Plane::from_normal(one.into(), vscale(up, -1.0))?, true).ok()?.0?];
-        if bulge > 1e-6 {
-            // (convex: what its bow holds over that plane, from the heel's bead carried on out)
-            let end = (0..heel.face_count()).find_map(|f| {
-                let n = heel.face_plane_normal(f).ok().flatten()?.value;
-                let q = heel.point_inside_face(f).ok()?;
-                (dot(n, self.out) > 0.999 && dot(vsub(arr(q), self.p), self.out).abs() < 1e-3).then_some(q)
-            })?;
-            let on = offset_faces(heel, &[end], toe).ok()?;
-            pieces.push(boolean(&past, &on, BoolOp::Intersect).ok()??);
-        }
-        Some(pieces)
+        let round = self.section(heel_bead, ends[1], self.away, vscale(self.out, -1.0))?;
+        let turn = BendEnd { radii: [heel.radius, heel.inside], flat, round };
+        lofted(|t| turn.at(t), self.p, [self.out, self.away, self.m])
     }
 }
 
