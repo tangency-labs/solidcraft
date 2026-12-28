@@ -49,7 +49,7 @@ pub(super) fn for_entry(
     consent: Option<&DialogFolders>,
 ) -> Result<Vec<FileGrant>> {
     let runtime = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
-    let declared = runtime.entries.iter().find(|e| e.name == entry).ok_or_else(|| error("unknown entry"))?;
+    let declared = declared_entry(runtime, entry)?;
     let fields = craft_plugin::directory_read_fields(&declared.input_schema)?;
     if fields.is_empty() {
         return Ok(Vec::new());
@@ -71,7 +71,7 @@ pub(super) fn for_entry(
         let folder = directory(Path::new(path))?;
         let chosen = consent.is_some_and(|c| c.folders.iter().any(|g| g.name == name && g.read && !g.write && g.folder == folder));
         if !chosen {
-            grant_covers(&approved, &folder, false)?;
+            grant_covers_or(&approved, &folder, false, || messages::say("plugin_error.folder_option_read_approval", &[("option", &name)]))?;
         }
         folders.push(FileGrant { name, folder, read: true, write: false });
     }

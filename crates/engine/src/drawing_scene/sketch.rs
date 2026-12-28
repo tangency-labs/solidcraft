@@ -7,13 +7,14 @@
 
 use std::collections::BTreeSet;
 
-use solidcore_record::Vec2;
+use cad_values::{Seg2, Vec2};
 use solidcraft_doc::drawing::SolvedSheetSketch;
 use solidcraft_doc::ids;
-use solidcraft_geom::EPS;
 use solidcraft_geom::drawing_view::ViewFrame;
+use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::paper::{Group, Item, MAX_LINE_MM, MAX_RECORDS, ObjectKind, Scene};
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::{EPS, Similarity2};
 use solidcraft_sketch::{Curve, CurveKind, MAX_CONSTRAINTS, MAX_COORD, MAX_CURVES, MAX_POINTS, MAX_SPLINE_POINTS, Sketch};
 
 use crate::Result;
@@ -21,10 +22,14 @@ use crate::params::bad;
 
 /// Printable curves in authored order, in physical paper millimetres. Construction geometry
 /// (including infinite construction lines) is excluded independently of editor visibility.
-/// Centerline styling is not representable by a paper stroke yet, and is explicitly refused.
-/// The caller supplies the paper line width; no drawing or model display scale is applied. A view's
-/// sketch comes out in its view plane's own coordinates, and [`through`] puts it on paper.
+/// The caller supplies the ordinary stroke width. Without a sheet, centerlines use the default
+/// ISO line group. A view's sketch comes out in its plane's coordinates, and [`through`] puts it on paper.
 pub fn paper_group(solved: &SolvedSheetSketch, width_mm: f64) -> Result<Group> {
+    styled_group(solved, width_mm, LineGroup::DEFAULT, true)
+}
+
+/// The sheet or view supplies the same centerline style as its manual center marks.
+pub(super) fn styled_group(solved: &SolvedSheetSketch, width_mm: f64, group_style: LineGroup, iso: bool) -> Result<Group> {
     if !width_mm.is_finite() || width_mm <= 0.0 || width_mm > MAX_LINE_MM {
         return Err(error(solved, None, "paper line width must be finite, above zero and at most 10 mm"));
     }
@@ -61,7 +66,14 @@ pub fn paper_group(solved: &SolvedSheetSketch, width_mm: f64) -> Result<Group> {
             CurveKind::Spline { periodic, .. } => periodic || same_ends(),
             CurveKind::Arc { .. } | CurveKind::Conic { .. } => same_ends(),
         };
-        let item = Item::Stroke { path, closed, width_mm, pattern: None };
+        let item = if curve.centerline {
+            let [line @ Seg2::Line { .. }] = path.as_slice() else {
+                return Err(error(solved, Some(&curve.id), "a centerline must have one straight segment"));
+            };
+            super::marks::stroke(*line, group_style, iso)
+        } else {
+            Item::Stroke { path, closed, width_mm, pattern: None }
+        };
         // Validate each curve separately so range, degeneracy and continuity errors name its
         // local identity. Moving its checked items out avoids cloning its exact geometry.
         let mut alone = Scene::new(Vec2::new(1.0, 1.0), vec![Group { object: solved.id, kind: ObjectKind::Sketch, items: vec![item] }]);
@@ -78,16 +90,28 @@ pub fn paper_group(solved: &SolvedSheetSketch, width_mm: f64) -> Result<Group> {
 
 /// A view's sketch strokes ([`paper_group`]'s, in the view plane's own coordinates) on paper through
 /// the view's `frame`: its scale and where it puts the plane, centred on the view as the view's lines
-/// are. Widths are paper widths already, so they stay. [`paper_group`] makes strokes only: any other
-/// kind of item is refused, so none reaches paper in the plane's coordinates.
-pub fn through(group: &Group, frame: &ViewFrame) -> std::result::Result<Group, String> {
+/// are. A view turned `rotation` degrees on its sheet (#13044) draws through its turned basis, so the
+/// strokes are turned with it first: a sketch keeps to the model it was drawn over. Widths are paper
+/// widths already, so they stay. [`paper_group`] makes strokes only: any other kind of item is
+/// refused, so none reaches paper in the plane's coordinates.
+pub fn through(group: &Group, frame: &ViewFrame, rotation: f64) -> std::result::Result<Group, String> {
+    let map = frame.paper_map();
+    let turned = Similarity2::new(map.scale(), map.angle() + rotation.to_radians(), map.apply(Vec2::ZERO))
+        .ok_or_else(|| "a view's turn is a finite number of degrees".to_string())?;
     let item = |item: &Item| match item {
-        Item::Stroke { path, closed, width_mm, pattern } => Ok(Item::Stroke {
-            path: path.iter().map(|seg| frame.seg_to_paper(seg)).collect(),
-            closed: *closed,
-            width_mm: *width_mm,
-            pattern: pattern.clone(),
-        }),
+        Item::Stroke { path, closed, width_mm, pattern } => {
+            let path: Vec<_> = path.iter().map(|seg| seg.similar(&turned)).collect();
+            // The one patterned sketch stroke is a centerline. Keep its long dash centered
+            // on the projected length, without scaling the physical dash or gap lengths.
+            let pattern = match (pattern, path.as_slice()) {
+                (Some(dashes), [Seg2::Line { a, b }]) => {
+                    let length = solidcraft_feature_drawing::ops::paper_gaps::straight_length([a.x, a.y], [b.x, b.y]);
+                    Some(crate::drawing_view::centred_dashes(dashes.lengths_mm.clone(), length))
+                }
+                _ => pattern.clone(),
+            };
+            Ok(Item::Stroke { path, closed: *closed, width_mm: *width_mm, pattern })
+        }
         Item::Fill { .. } | Item::Text(_) | Item::Picture(_) => Err("not supported yet: a fill, text or picture in a view's sketch".to_string()),
     };
     let items = group.items.iter().map(item).collect::<std::result::Result<_, _>>()?;
@@ -147,7 +171,7 @@ fn check(solved: &SolvedSheetSketch) -> Result<Vec<(usize, usize)>> {
     if !sk.links.is_empty()
         || !sk.patterns.is_empty()
         || !sk.offsets.is_empty()
-        || !sk.freeform_offsets.is_empty()
+        || sk.has_freeform_offsets()
         || !sk.wires.is_empty()
         || !sk.equations.is_empty()
     {
@@ -181,8 +205,8 @@ fn check(solved: &SolvedSheetSketch) -> Result<Vec<(usize, usize)>> {
         if curve.link.is_some() {
             return Err(error(solved, Some(&curve.id), "not supported yet: linked sheet sketch curve"));
         }
-        if curve.centerline {
-            return Err(error(solved, Some(&curve.id), "not supported yet: paper centerline styling"));
+        if curve.centerline && (curve.construction || curve.infinite || !matches!(curve.kind, CurveKind::Line { .. })) {
+            return Err(error(solved, Some(&curve.id), "a sheet sketch centerline must be a finite, non-construction line"));
         }
         if curve.infinite && !(curve.construction && matches!(curve.kind, CurveKind::Line { .. })) {
             return Err(error(solved, Some(&curve.id), "only a construction line can be infinite"));

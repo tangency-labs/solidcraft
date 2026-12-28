@@ -1,0 +1,34 @@
+{
+  "en": {
+    "properties.placements": "Placements",
+    "properties.placements_count": "{count} placements"
+  },
+  "ar": {
+    "properties.placements": "المواضع",
+    "properties.placements_count": "{count} مواضع"
+  },
+  "de": {
+    "properties.placements": "Platzierungen",
+    "properties.placements_count": "{count} Platzierungen"
+  },
+  "he": {
+    "properties.placements": "מיקומים",
+    "properties.placements_count": "{count} מיקומים"
+  },
+  "ja": {
+    "properties.placements": "配置",
+    "properties.placements_count": "{count} 個の配置"
+  },
+  "ko": {
+    "properties.placements": "배치",
+    "properties.placements_count": "배치 {count}개"
+  },
+  "vi": {
+    "properties.placements": "Các vị trí đặt",
+    "properties.placements_count": "{count} vị trí đặt"
+  },
+  "zh": {
+    "properties.placements": "放置",
+    "properties.placements_count": "{count} 个放置"
+  }
+}

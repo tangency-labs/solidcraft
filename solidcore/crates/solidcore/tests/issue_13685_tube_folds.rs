@@ -188,3 +188,85 @@ fn the_ridges_decision_cost() {
         eprintln!("TUBECOST ridge d {d} {r:?} {:?}", start.elapsed());
     }
 }
+
+/// A sphere of radius 5 drilled by a radius-3 cylinder has rim circles at z = +/-4.
+/// Their curvature is 1/3, so a radius-1 tube is regular in every normal direction,
+/// independently of whether the sphere's pcurve normal can be certified.
+#[test]
+fn napkin_ring_rim_tubes_are_regular() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::primitive::api_primitives::{create_cylinder, create_sphere};
+    use solidcore::query::tangent_edge::{tube_regularity, TubeRegularity};
+    use solidcore::topology::edgeuse::p1::primary_edgeuse;
+
+    let mut k = Kernel::default();
+    let ball = create_sphere(&mut k, Vec3::ZERO, 5.0).unwrap();
+    let drill = create_cylinder(&mut k, Vec3::new(0.0, 0.0, -6.0), 3.0, 12.0).unwrap();
+    let mut part = boolean_difference(&mut k, ball, drill).unwrap();
+    let mut rims = 0;
+    for edge in part.edge_list().to_vec() {
+        let bx = edge_bounding_box(&k, &part, edge, true).unwrap();
+        if (bx.max().z - bx.min().z).abs() > 1e-6 || (bx.max().z.abs() - 4.0).abs() > 1e-6 {
+            continue;
+        }
+        rims += 1;
+        let eu = primary_edgeuse(&part, edge).unwrap().unwrap();
+        for outward in [false, true] {
+            assert_eq!(
+                tube_regularity(&k, &mut part, eu, 1.0, outward).unwrap(),
+                TubeRegularity::Regular
+            );
+        }
+    }
+    assert!(rims >= 2, "both rim circles must be checked");
+    let mut grown = outset(&mut k, &mut part, 1.0).unwrap();
+    assert!(sound(&mut grown));
+}
+
+/// A hole's rim between a plane square to its axis and the hole's cylinder is a circle on two
+/// surfaces turned about that axis: its tube's fold is decided by the closed form, not the
+/// certificate's interval bound, which proved only about 1.33 of a radius-2 rim's 2. The arc
+/// of the outset's normals runs from the top's +Z to the wall's, at the axis:
+/// `d_max = RHO_HOLE = 2`; an inset's runs away from the axis and never folds.
+#[test]
+fn a_round_holes_rim_folds_exactly_at_its_radius() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    use solidcore::query::tangent_edge::{tube_regularity, TubeRegularity};
+    use solidcore::topology::edgeuse::p1::primary_edgeuse;
+    const RHO_HOLE: f64 = 2.0;
+    let mut k = Kernel::default();
+    let plate = create_box(&mut k, Vec3::new(-10.0, -10.0, 0.0), 20.0, 20.0, 4.0).unwrap();
+    let drill = create_cylinder(&mut k, Vec3::new(0.0, 0.0, -1.0), RHO_HOLE, 6.0).unwrap();
+    let mut part = boolean_difference(&mut k, plate, drill).unwrap();
+    let mut rims = 0;
+    for edge in part.edge_list().to_vec() {
+        let bx = edge_bounding_box(&k, &part, edge, true).unwrap();
+        if (bx.max().z - bx.min().z).abs() > 1e-6 || (bx.max().x - RHO_HOLE).abs() > 1e-6 {
+            continue;
+        }
+        rims += 1;
+        let eu = primary_edgeuse(&part, edge).unwrap().unwrap();
+        for d in [1.5, 1.9, 1.95] {
+            let r = tube_regularity(&k, &mut part, eu, d, true).unwrap();
+            assert_eq!(r, TubeRegularity::Regular, "d {d}");
+        }
+        for d in [2.05, 2.5] {
+            let TubeRegularity::Folds {
+                largest: Some(largest),
+            } = tube_regularity(&k, &mut part, eu, d, true).unwrap()
+            else {
+                panic!("d {d}: not a fold");
+            };
+            assert!(
+                largest < RHO_HOLE && RHO_HOLE - largest < 1e-3,
+                "d {d}: largest {largest}"
+            );
+        }
+        assert_eq!(
+            tube_regularity(&k, &mut part, eu, 2.5, false).unwrap(),
+            TubeRegularity::Regular
+        );
+    }
+    assert_eq!(rims, 2, "both rim circles must be checked");
+}

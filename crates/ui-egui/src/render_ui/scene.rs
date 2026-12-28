@@ -33,7 +33,7 @@ pub(crate) fn decoration(app: &SolveApp, names: &[String]) -> Decoration {
     let count = bodies.iter().map(|b| app.session.doc.face_colors(b).len()).fold(0usize, usize::saturating_add);
     Decoration {
         swatch: Some(if mixed { Tokens::get().text_dim } else { look_color(app, body, look.as_ref()) }),
-        name: if mixed { app.tr("render.tree_mixed").into() } else { look_name(app, look.as_ref()) },
+        name: if mixed { tr!(app, "render.tree_mixed").into() } else { look_name(app, look.as_ref()) },
         count: if count == 0 {
             String::new()
         } else {
@@ -58,7 +58,7 @@ pub(crate) fn same_look(app: &SolveApp, names: &[String]) -> bool {
 }
 
 fn look_name(app: &SolveApp, look: Option<&Look>) -> String {
-    look.map_or_else(|| app.tr("render.tree_default").into(), |look| look.name.clone())
+    look.map_or_else(|| tr!(app, "render.tree_default").into(), |look| look.name.clone())
 }
 fn look_color(app: &SolveApp, body: &ModelBody, look: Option<&Look>) -> Color32 {
     let color = look.map(|l| l.color).or_else(|| app.session.doc.body_color(body).map(|c| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)));
@@ -68,9 +68,9 @@ fn look_color(app: &SolveApp, body: &ModelBody, look: Option<&Look>) -> Color32 
 fn section(app: &mut SolveApp, rows: &mut Rows<'_>, key: &str) -> bool {
     let id = format!("render:tree:{key}");
     let open = browser::is_open(app, &id, true);
-    let label = app.tr(&format!("render.tree_{key}")).to_string();
-    let add_label = app.tr(if key == "lights" { "render.tree_add_light" } else { "render.tree_add_shot" }).to_string();
-    let pending = app.tr("render.method_limit_raster").to_string();
+    let label = app.tr_by_id(&format!("render.tree_{key}")).to_string();
+    let add_label = (if key == "lights" { tr!(app, "render.tree_add_light") } else { tr!(app, "render.tree_add_shot") }).to_string();
+    let pending = tr!(app, "render.method_limit_raster").to_string();
     let actions = [ui_kit::TreeAction {
         icon: "plus",
         hover_only: false,
@@ -80,7 +80,7 @@ fn section(app: &mut SolveApp, rows: &mut Rows<'_>, key: &str) -> bool {
     }];
     let row = node_row(
         rows,
-        Spec { key: &id, ..Default::default() },
+        Spec { key: &id, item: key == "lights", class: browser::class::RENDER, ..Default::default() },
         Row {
             label: &label,
             name: true,
@@ -146,47 +146,41 @@ pub(crate) fn environment(app: &SolveApp) -> (String, String) {
     if view.method == ImageMethod::GpuRaytrace && view.studio.environment == studio::Environment::None && view.studio.lighting_enabled {
         // An explicit constant, including black, is not the implicit studio.
         // It owns RGB radiance, not the legacy draft rotation/intensity pair.
-        return (app.tr("render.tree_constant").to_string(), String::new());
+        return (tr!(app, "render.tree_constant").to_string(), String::new());
     }
-    let fixed = || (app.tr("render.tree_fixed_studio").to_string(), view.draft.environment_rotation, view.draft.environment_intensity);
+    let fixed = || (tr!(app, "render.tree_fixed_studio").to_string(), view.draft.environment_rotation, view.draft.environment_intensity);
     let source = |input: &hdr::Input| match input {
-        hdr::Input::EmbeddedResource { resource } => format!("{} {resource}", app.tr("render.tree_hdr")),
+        hdr::Input::EmbeddedResource { resource } => format!("{} {resource}", tr!(app, "render.tree_hdr")),
         hdr::Input::FileCaptured { path, .. } | hdr::Input::FilePending { path } => {
-            std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| app.tr("render.tree_hdr").into())
+            std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| tr!(app, "render.tree_hdr").into())
         }
-        hdr::Input::Empty => app.tr("render.tree_no_environment").into(),
+        hdr::Input::Empty => tr!(app, "render.tree_no_environment").into(),
     };
     let (name, rotation, intensity) = match view.method {
         ImageMethod::CpuRaytrace => match view.cpu.environment {
             cpu::Environment::Hdr => (source(&view.cpu.hdr), view.cpu.rotation_rad, view.cpu.intensity),
-            cpu::Environment::Sky => (app.tr("render.studio_sky").into(), view.cpu.rotation_rad, view.cpu.intensity),
-            cpu::Environment::Constant => (app.tr("render.tree_constant").into(), 0.0, view.cpu.intensity),
+            cpu::Environment::Sky => (tr!(app, "render.studio_sky").into(), view.cpu.rotation_rad, view.cpu.intensity),
+            cpu::Environment::Constant => (tr!(app, "render.tree_constant").into(), 0.0, view.cpu.intensity),
             cpu::Environment::None => fixed(),
         },
         ImageMethod::GpuRaytrace => match view.studio.environment {
             studio::Environment::Hdr => (source(&view.studio.hdr), view.studio.rotation_rad, view.studio.intensity),
-            studio::Environment::Sky => (app.tr("render.tree_sky").into(), view.studio.rotation_rad, view.studio.intensity),
+            studio::Environment::Sky => (tr!(app, "render.tree_sky").into(), view.studio.rotation_rad, view.studio.intensity),
             studio::Environment::None => fixed(),
         },
         ImageMethod::Raster => fixed(),
     };
-    (
-        name,
-        solidcraft_ui_text::format(
-            "render.tree_environment_values",
-            &[("rotation", &format!("{:.0}", rotation.to_degrees())), ("intensity", &format!("{intensity:.2}"))],
-        ),
-    )
+    (name, tr!("render.tree_environment_values", rotation = &format!("{:.0}", rotation.to_degrees()), intensity = &format!("{intensity:.2}")))
 }
 
 pub(crate) fn sections(app: &mut SolveApp, rows: &mut Rows<'_>) {
     setups::refresh_dirty(app);
     let (source, _detail) = environment(app);
     let open = browser::is_open(app, "render:tree:environment", true);
-    let environment_label = app.tr("render.tree_environment").to_string();
+    let environment_label = tr!(app, "render.tree_environment").to_string();
     let row = node_row(
         rows,
-        Spec { key: "render_environment", ..Default::default() },
+        Spec { key: "render_environment", item: true, class: browser::class::RENDER, ..Default::default() },
         Row {
             label: &environment_label,
             name: true,
@@ -214,12 +208,12 @@ pub(crate) fn sections(app: &mut SolveApp, rows: &mut Rows<'_>) {
             let visible = app.render_workspace.view.lights.visibility.visible(id);
             let solo = app.render_workspace.view.lights.visibility.solo.as_deref() == Some(id);
             let solo_target = format!("render:tree:light:{index}:solo");
-            let solo_label = app.tr("render.tree_solo").to_string();
+            let solo_label = tr!(app, "render.tree_solo").to_string();
             let actions = [ui_kit::TreeAction { icon: "lookat", hover_only: true, label: &solo_label, reason: None, target: &solo_target }];
             let light_key = format!("render_light:{id}");
             let row = node_row(
                 rows,
-                Spec { key: &light_key, ..Default::default() },
+                Spec { key: &light_key, item: true, class: browser::class::RENDER, ..Default::default() },
                 Row {
                     depth: 1,
                     label: &label,
@@ -259,7 +253,7 @@ pub(crate) fn sections(app: &mut SolveApp, rows: &mut Rows<'_>) {
             let shot_key = format!("render_shot:{name}");
             let row = node_row(
                 rows,
-                Spec { key: &shot_key, ..Default::default() },
+                Spec { key: &shot_key, item: true, class: browser::class::RENDER, ..Default::default() },
                 Row {
                     depth: 1,
                     label: &name,
@@ -267,7 +261,7 @@ pub(crate) fn sections(app: &mut SolveApp, rows: &mut Rows<'_>) {
                     icon: "camera",
                     selected: app.render_workspace.view.selection == RenderSelection::Shot(name.clone()),
                     radio: Some(active),
-                    radio_hint: app.tr("render.tree_switch"),
+                    radio_hint: tr!(app, "render.tree_switch"),
                     modified: active && app.render_workspace.view.dirty,
                     ..Default::default()
                 },
@@ -277,27 +271,29 @@ pub(crate) fn sections(app: &mut SolveApp, rows: &mut Rows<'_>) {
             }
             if row.clicked || row.radio {
                 select(app, "shot", Some(&name));
-                super::switch_shot(app, name.clone());
+                // An arrow key only selects the shot: switching to it restores its camera and may
+                // ask about the current shot's changes, which a click or the radio does.
+                if !row.keyed {
+                    super::switch_shot(app, name.clone());
+                }
             }
             if let Some(response) = row.resp {
-                ui_kit::Menu::context(&response, |ui| {
-                    for (command, key) in [
-                        ("render.settings.apply", "render.tree_switch"),
-                        ("render.shot.rename", "render.shot_rename"),
-                        ("render.shot.duplicate", "render.shot_duplicate"),
-                        ("render.shot.remove", "render.shot_remove"),
-                    ] {
-                        let item = Item::action(command, app.tr(key), "");
-                        if crate::ui_kit::menu::list_row(ui, &item).is_some() {
-                            if command == "render.settings.apply" {
-                                super::switch_shot(app, name.clone());
-                            } else {
-                                inspector::shot_row_action(app, name.clone(), command);
-                            }
-                            ui.close();
-                        }
+                let items: Vec<_> = [
+                    ("render.settings.apply", "render.tree_switch"),
+                    ("render.shot.rename", "render.shot_rename"),
+                    ("render.shot.duplicate", "render.shot_duplicate"),
+                    ("render.shot.remove", "render.shot_remove"),
+                ]
+                .into_iter()
+                .map(|(command, key)| Item::action(command, app.tr_by_id(key), ""))
+                .collect();
+                if let Some(picked) = ui_kit::Menu::context_items(&response, &items) {
+                    if picked.id == "render.settings.apply" {
+                        super::switch_shot(app, name.clone());
+                    } else {
+                        inspector::shot_row_action(app, name.clone(), &picked.id);
                     }
-                });
+                }
             }
         }
     }
@@ -308,9 +304,9 @@ pub(crate) fn output(app: &mut SolveApp, rows: &mut Rows<'_>) {
     let subtitle = format!("{size} · {format}");
     let row = node_row(
         rows,
-        Spec { key: "render_output", ..Default::default() },
+        Spec { key: "render_output", item: true, class: browser::class::RENDER, ..Default::default() },
         Row {
-            label: app.tr("render.tree_output"),
+            label: tr!(app, "render.tree_output"),
             icon: "render_image",
             name: true,
             subtitle: &subtitle,
@@ -333,10 +329,10 @@ pub(crate) fn output(app: &mut SolveApp, rows: &mut Rows<'_>) {
         let child_key = format!("render_output_child:{kind}");
         let row = node_row(
             rows,
-            Spec { key: &child_key, ..Default::default() },
+            Spec { key: &child_key, item: true, class: browser::class::RENDER, ..Default::default() },
             Row {
                 depth: 1,
-                label: app.tr(key),
+                label: app.tr_by_id(key),
                 name: true,
                 subtitle: &subtitle,
                 selected: app.render_workspace.view.selection == selection,
@@ -376,7 +372,7 @@ pub(crate) fn groups(app: &SolveApp) -> Vec<LookGroup> {
 pub(crate) fn wear_subtitle(app: &SolveApp) -> String {
     let count = app.render_workspace.view.studio.aging.len();
     if count == 0 {
-        app.tr("render.wear_no_layers").into()
+        tr!(app, "render.wear_no_layers").into()
     } else {
         solidcraft_ui_text::format(if count == 1 { "render.wear_layer_one" } else { "render.wear_layer_count" }, &[("count", &count.to_string())])
     }
@@ -386,10 +382,10 @@ fn wear(app: &mut SolveApp, rows: &mut Rows<'_>) {
     let subtitle = wear_subtitle(app);
     let row = node_row(
         rows,
-        Spec { key: "render_wear", ..Default::default() },
+        Spec { key: "render_wear", item: true, class: browser::class::RENDER, ..Default::default() },
         Row {
             depth: 1,
-            label: app.tr("render.wear_title"),
+            label: tr!(app, "render.wear_title"),
             name: true,
             icon: "appearance",
             subtitle: &subtitle,
@@ -430,7 +426,7 @@ pub(crate) fn objects(app: &mut SolveApp, rows: &mut Rows<'_>, hover_bodies: &mu
         );
         let row = node_row(
             rows,
-            Spec { key: &key, ..Default::default() },
+            Spec { key: &key, item: true, class: browser::class::RENDER, ..Default::default() },
             Row {
                 depth: 1,
                 label: &label,
@@ -465,15 +461,12 @@ pub(crate) fn objects(app: &mut SolveApp, rows: &mut Rows<'_>, hover_bodies: &mu
             let _ = app.run("select.same_look", params.clone());
         }
         if let Some(response) = row.resp {
-            ui_kit::Menu::context(&response, |ui| {
-                let item = context_menu::cmd(app, "select.same_look", "Select Same Look");
-                if crate::ui_kit::menu::list_row(ui, &item).is_some()
-                    && let Some(params) = &source
-                {
-                    let _ = app.run("select.same_look", params.clone());
-                    ui.close();
-                }
-            });
+            let item = context_menu::cmd(app, "select.same_look", "Select Same Look");
+            if ui_kit::Menu::context_items(&response, &[item]).is_some()
+                && let Some(params) = &source
+            {
+                let _ = app.run("select.same_look", params.clone());
+            }
         }
         if open {
             for name in group.objects {
@@ -489,7 +482,7 @@ pub(crate) fn objects(app: &mut SolveApp, rows: &mut Rows<'_>, hover_bodies: &mu
                 let object_key = format!("{key}/{name}");
                 let row = node_row(
                     rows,
-                    Spec { key: &object_key, ..Default::default() },
+                    Spec { key: &object_key, item: true, class: browser::class::RENDER, ..Default::default() },
                     Row {
                         depth: 2,
                         label: &name,
@@ -506,7 +499,7 @@ pub(crate) fn objects(app: &mut SolveApp, rows: &mut Rows<'_>, hover_bodies: &mu
                 if row.clicked {
                     let _ = app.run(
                         "select.set",
-                        json!({"items":[Sel::Body {name:name.clone()}],"add":rows.ui().input(|i|i.modifiers.command || i.modifiers.ctrl)}),
+                        json!({"items":[Sel::Body {name:name.clone()}],"add":!row.keyed && rows.ui().input(|i|i.modifiers.command || i.modifiers.ctrl)}),
                     );
                 }
                 if row.eye {

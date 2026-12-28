@@ -89,10 +89,10 @@ fn clicked_catalog(pbr: Option<solidcraft_engine::doc::pbr_appearance::PbrParame
         "library:entry:0",
         "library:apply",
         "library:export",
-        "dialog:button::Open library...",
+        "dialog:button::Open library…",
         "dialog:button::Load library",
         "dialog:button::Apply library appearance",
-        "dialog:button::Export design library...",
+        "dialog:button::Export design library…",
     ] {
         assert!(crate::scenario::handle_at(handle).is_some(), "missing {handle}");
     }
@@ -118,7 +118,7 @@ fn clicked_catalog(pbr: Option<solidcraft_engine::doc::pbr_appearance::PbrParame
 
     assert_eq!(h.app.session.undo.len(), undo + 1);
     let revision = h.app.session.revision;
-    h.step(&json!({"widget":"Export design library..."}))?;
+    h.step(&json!({"widget":"Export design library…"}))?;
     let exported = h.dir.join("my-library.solidcraft-library.json");
     let catalog = Catalog::read(&exported.to_string_lossy())?;
     assert_eq!(catalog.entries.len(), 1);
@@ -294,6 +294,13 @@ fn catalog_clicked_material_import_renames_conflicts_and_closing_never_assigns_b
         h.step(&json!({"click":{"handle":"library:material-name"}})).unwrap();
         h.step(&json!({"key":"A","cmd":true})).unwrap();
         h.step(&json!({"text":"Copied substrate"})).unwrap();
+        h.step(&json!({"click":{"handle":"library:search"}})).unwrap();
+        h.step(&json!({"text":"substrate"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.step(&json!({"key":"Escape"})).unwrap();
+        let Some(Kind::Appearance(state)) = h.app.dialog.as_ref().map(|dialog| &dialog.kind) else { panic!("search keys closed the tool") };
+        assert!(state.local.selected.is_some(), "filtering retained the matching material");
+        assert_eq!(state.local.material_name, "Copied substrate");
         h.step(&json!({"click":{"handle":"library:material-import"}})).unwrap();
         let mut expected = original;
         expected.name = "Copied substrate".into();

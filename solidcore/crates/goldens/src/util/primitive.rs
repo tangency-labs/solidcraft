@@ -29,6 +29,7 @@ fn sample(out: &mut Vec<f64>, value: Result<Vec3>) -> Result<()> {
 /// domains/tolerances and surface samples, in native owning-list order. The reference
 /// shims' primitive record layout.
 pub fn append(k: &Kernel, brep: &Brep, out: &mut Vec<f64>) -> Result<()> {
+    crate::soundness::measure_copy(brep);
     #[cfg(test)]
     crate::certify::written(brep);
     for id in p1::vertices(brep, None)? {

@@ -1,0 +1,73 @@
+[
+  {
+    "call": {
+      "command": "sketch.dimension_text",
+      "params": {
+        "at": [
+          "$V",
+          0
+        ],
+        "dimension": "d1"
+      }
+    },
+    "field": ".at",
+    "note": "text position not readable; units forms accepted, effect unseen",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 3.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.dimension_text): invalid parameters for `sketch.dimension_text`: `at` must be a point [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "1 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.dimension",
+        "params": {
+          "entities": [
+            "l1"
+          ],
+          "type": "length",
+          "value": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

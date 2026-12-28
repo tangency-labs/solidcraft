@@ -328,7 +328,7 @@ pub(crate) fn check_json_budget(text: &str) -> Result<()> {
         render: Render,
     }
     let Design { render: Render { texture_resources: () } } =
-        serde_json::from_str(text).map_err(|e| invalid(format!("texture resource admission: {e}")))?;
+        serde_json::from_str(text).map_err(|e| crate::render_resources::unreadable_or(e, "texture resource admission"))?;
     Ok(())
 }
 fn budgets<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<(), D::Error> {
@@ -417,7 +417,7 @@ mod tests {
     use crate::render_surface::{EmbeddedSurfaceKind, EmbeddedSurfaceSource, RenderBodyTarget, SavedSurface, SurfaceSource};
     use serde_json::json;
     fn image() -> Vec<u8> {
-        include_bytes!("../../../assets/render/starter/materials/exports/SURF-027/base_color.png").to_vec()
+        crate::SURF_027_BASE_COLOR.to_vec()
     }
     fn provenance() -> TextureProvenance {
         TextureProvenance { author: "SolidCraft contributors".into(), source: "original test asset".into(), license: "MIT OR Apache-2.0".into() }

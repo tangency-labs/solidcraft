@@ -8,7 +8,7 @@
 //! corner x and y run along the two edges, away from the corner into the face, in the order that
 //! makes the frame right-handed.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 
 use super::{EdgeAxis, Snap, component_bodies, frame};
@@ -52,7 +52,7 @@ fn face_of(b: &ModelBody, i: usize, name: Option<&str>, pick: Vec3) -> Result<(u
     let beside: Vec<usize> = if b.body.is_mesh() {
         Vec::new()
     } else {
-        b.body.record().edges.get(i).map(|e| e.uses.iter().map(|u| u.face as usize).collect()).unwrap_or_default()
+        b.body.topology().edge_uses(i).map(|uses| uses.map(|u| u.face as usize).collect()).unwrap_or_default()
     };
     let infos = b.joint_faces()?;
     let planar = |f: usize| infos.iter().find(|x| x.index == f).and_then(|x| x.plane_normal.map(|n| (x.index, n, x.centroid, x.area)));
@@ -115,11 +115,19 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
     let Snap::Edge { pick, edge, face, corner, axis } = snap else { return Err(DocError::Invalid("not an edge origin".into())) };
     let bad = || DocError::Invalid("joint origin: degenerate frame".into());
     let gone = |what: &str| DocError::Invalid(format!("joint origin: {what} no longer exists (edit the joint to pick again)"));
-    let found = component_bodies(doc, st, comp).into_iter().find_map(|b| {
-        let (m, inv) = placement(doc, b);
-        let local = apply_point(&inv, *pick);
-        edge_index(b, edge.as_deref(), local).map(|i| (b, i, local, m))
-    });
+    // The bodies of one import share their edge names: the edge is the one nearest the pick, not
+    // the first body's.
+    let found = component_bodies(doc, st, comp)
+        .into_iter()
+        .filter_map(|b| {
+            let (m, inv) = placement(doc, b);
+            let local = apply_point(&inv, *pick);
+            let i = edge_index(b, edge.as_deref(), local)?;
+            let away = b.mesh().edges.get(i)?.windows(2).map(|w| local.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
+            Some((away, (b, i, local, m)))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, found)| found);
     let (b, i, pick, placed) = found.ok_or_else(|| match edge {
         Some(n) => gone(&format!("the edge `{n}`")),
         None => DocError::Invalid("joint origin: no edge there".into()),

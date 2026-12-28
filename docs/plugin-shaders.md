@@ -314,9 +314,42 @@ across the icons and buttons, with its width and speed as settings.
 behind it: the 3D view and the panels under it, sharp and blurred. The app draws no look of its own
 there, and with none chosen the panels draw as before. See [plugin panels](plugin-panels.md).
 
+## Screens
+
+`"kind": "screen"` (`shaders@0.2`, with `screen@0.1`) draws the picture of a plugin's live screen
+on a face of the model: from each frame the plugin's runtime draws (a CRT look on a game), or alone
+for a screen with no runtime (an animated pattern). The screen names it with `"shader"`; see
+[live screens](plugins.md#a-screens-shader) for the manifest. The source defines one function:
+
+```wgsl
+fn screen(px: ScScreen) -> vec4<f32> {
+    let rows = px.frame_size.y;
+    let band = 0.75 + 0.25 * cos(px.uv.y * rows * 6.2831853);
+    return vec4<f32>(sc_frame(px.uv).rgb * band, 1.0);
+}
+```
+
+| Name | What it is |
+|---|---|
+| `px.uv` | 0 to 1 across the picture, from its top left. |
+| `px.position` | In the picture's pixels from its top left. |
+| `px.frame_size` | The frame's size in pixels; 1 x 1 for a screen drawn alone. |
+| `sc_frame(uv)` | The frame at `uv`, linear colour, filtered between its pixels; transparent black outside it. |
+| `sc_frame_texel(p)` | The frame's pixel `p` (`vec2<i32>`, 0, 0 top left) as it is; transparent black outside it. |
+| `sc.size` | The picture's size in pixels: the frame's times the screen's `scale`. |
+| `sc.time` | Seconds the screen has run (paused time doesn't count). |
+| `sc.settings` | The shader's settings, as for a background. |
+
+The colour returned is linear, straight alpha, and is shown as it is. The theme's colours, the
+camera and `sc.scale` mean nothing to a screen (black, white, zero and 1). Textures, settings and
+the loop budget work as for a background; a screen shader has no state grid and no chosen pictures.
+The picture is drawn on the graphics card when the frame changes, when a setting changes, and
+(`"animated": true`) at the screen's rate; it is read back for the face and for ray-traced renders.
+[`plugin-examples/plasma`](plugin-examples/plasma) is a screen drawn by its shader alone.
+
 ## Versions
 
-`shaders@0.2` adds tints, settings, chosen pictures and state grids; `shaders@0.1` plugins install and draw as before.
+`shaders@0.2` adds tints, panels, screens, settings, chosen pictures and state grids; `shaders@0.1` plugins install and draw as before.
 `shaders@0.1` is version 0.1 of the capability. While it is 0.x, a later minor version may change
 it, and SolidCraft then asks you to update the plugin rather than drawing it wrongly. The amendment
 in RFC 0015 lists what is planned next (glass panel materials).

@@ -127,7 +127,8 @@ fn definitions(b: &Brep) -> Vec<ProceduralBlend> {
                 BlendRef::Exact { .. } => panic!("a chamfer on a cylinder is certified"),
                 BlendRef::Corner { .. }
                 | BlendRef::Draft { .. }
-                | BlendRef::SectionBlend { .. } => None,
+                | BlendRef::SectionBlend { .. }
+                | BlendRef::FootBlend { .. } => None,
             },
         )
         .collect()
@@ -213,8 +214,22 @@ fn chamfered_rounded_cube(d: f64) -> (Kernel, Brep, solidcore::Result<()>) {
 /// The closed form: the rounded cube less the chamfer, by the coarea formula
 /// `int_0^d (d - s) (80 + 2 pi (5 - s)) ds` (the bottom face's inward offset by s has
 /// perimeter 80 + 2 pi (5 - s), the chamfer's height there is d - s).
+///
+/// Past the rounds' radius (#12127) each corner is the cone from the arc on the round, at
+/// height d, straight to the sharp corner P of the bottom face's offset by d, G1 to the two
+/// flank planes along its seams: the runs' prisms (80 d^2 / 2) less the wedge the seam
+/// `U_i -> P` leaves at each of their 8 ends ((d - 5) d^2 / 6 each), plus each cone's
+/// (2 d / 3) times its plan area 5 (d - 5) + 25 pi / 4. That is
+/// `40 d^2 + (2 / 3) 25 pi d - (4 / 3) d (d - 5) (d - 10)`, which at d = 5 is the coarea
+/// formula's (the derivation is solidcore-ops' `tests/blend.rs`
+/// `a_chamfer_chain_past_its_corner_rounds_comes_to_a_sharp_inner_corner`).
 fn chamfered_rounded_cube_volume(d: f64) -> f64 {
-    (900.0 - (4.0 - PI) * 25.0) * 30.0 - (40.0 * d * d + PI * d * d * (5.0 - d / 3.0))
+    let taken = if d <= 5.0 {
+        40.0 * d * d + PI * d * d * (5.0 - d / 3.0)
+    } else {
+        40.0 * d * d + 2.0 / 3.0 * 25.0 * PI * d - 4.0 / 3.0 * d * (d - 5.0) * (d - 10.0)
+    };
+    (900.0 - (4.0 - PI) * 25.0) * 30.0 - taken
 }
 
 /// The chamfer built: one valid manifold solid of the closed-form volume, 18 faces (the
@@ -306,17 +321,23 @@ fn issue_2546_chamfers_within_the_resolution_of_the_rounds_are_refused_naming_th
     assert_builds(limit - 1e-7);
 }
 
-/// #2546 (WR-739): past the rounds' radius the cones' apexes are above the bottom face and
-/// the corner arcs' radius 5 - d is negative: each rail runs on the far side of its round's
-/// axis, the section through the axis. That is no chamfer of the corner, whether the part
-/// resolves the arc or not (just past 5, within the resolution; at 5.1, beyond it, where a
-/// body of more volume than at 5 was built). Refused, naming 5, the largest size on the
-/// edge's side of the axis, which builds. The chamfer's regularity (`BallIsRegular`,
-/// WR-696) finds it first: the R5 rounds curve tighter than its offset of d, which does not
-/// fit them (`BallDoesNotFit`), naming the same 5.
+/// #2546 (WR-739), #12127: past the rounds' radius the arc's own chamfer, its section turned
+/// about the round's axis, would have its rail on the bottom face on the far side of the
+/// axis: no chamfer of the corner, and refused as such (`BallDoesNotFit`, naming 5). The
+/// chain's chamfer is not that: its rail on the bottom face is the walls' offset by d, which
+/// comes to a sharp corner, and each corner is the cone from the arc at height d to that
+/// corner, the chord surface of the rounds' tight corner (#17346). Past the fit margin, at
+/// 5.1 and at 7, it builds one valid solid of the closed-form volume, 18 faces. Within the
+/// fit margin past 5 it is refused as before.
 #[test]
-fn issue_2546_chamfers_past_the_rounds_radius_are_refused_naming_it() {
-    for d in [5.0001, 5.0002, 5.1] {
+fn issue_2546_chamfers_past_the_rounds_radius_build_with_sharp_inner_corners() {
+    for d in [5.1, 7.0] {
+        assert_builds(d);
+    }
+    // within the fit margin past 5 (a thousand of the arc's edge tolerance, 4e-5 on the rounded
+    // cube: 0.04; the flanks' piece past their end sections, as long as d - 5 here, is not
+    // resolved) it is the arc's own chamfer, refused as before, naming 5
+    for d in [5.0001, 5.0002, 5.01] {
         let (_, _, r) = chamfered_rounded_cube(d);
         let err = r.unwrap_err();
         let SolidError::FilletRefused { reason, fit, .. } = err else {
@@ -326,6 +347,36 @@ fn issue_2546_chamfers_past_the_rounds_radius_are_refused_naming_it() {
         assert_eq!(fit.kind, FitKind::Radius, "d {d}");
         assert!((fit.size - 5.0).abs() < 1e-12, "d {d}: {}", fit.size);
     }
+}
+
+/// #12127: where the fit margin ends. The chamfer bridge's bound `setback > 0` is open (at 0
+/// the corner is the arc's own cone), so it is honoured less the fit margin, a thousand of the
+/// corner arcs' edge tolerance, as every open bound of the blend is. At a right turn the
+/// setback is `d - 5`: 5 plus 0.95 of the margin is refused naming 5 (the largest size up to
+/// it that builds), 5 plus 1.05 of it builds at the closed form.
+#[test]
+fn issue_12127_the_chamfer_bridge_starts_at_the_fit_margin_past_the_rounds() {
+    let mut k = Kernel::default();
+    let mut cube = create_box(&mut k, Point3::new(-15.0, -15.0, 0.0), 30.0, 30.0, 30.0).unwrap();
+    let corners = edges_where(&k, &cube, |m| (m.z - 15.0).abs() < 1e-6);
+    fillet_edges(&mut k, &mut cube, &corners, 5.0, 1, 1, 1.0).unwrap();
+    // the bottom corner arcs: their midpoints are off both straight lines' spans
+    let arcs = edges_where(&k, &cube, |m| {
+        m.z.abs() < 1e-6 && m.x.abs() > 10.0 && m.y.abs() > 10.0
+    });
+    assert_eq!(arcs.len(), 4);
+    let margin = arcs
+        .iter()
+        .map(|&e| 1000.0 * edge::tolerance(&cube, e).unwrap())
+        .fold(0.0_f64, f64::max);
+    assert!(margin > 0.0 && margin < 0.1, "{margin}");
+    let (_, _, r) = chamfered_rounded_cube(5.0 + 0.95 * margin);
+    let SolidError::FilletRefused { reason, fit, .. } = r.unwrap_err() else {
+        panic!("not a refusal");
+    };
+    assert_eq!(reason, Some(NoRoomReason::BallDoesNotFit));
+    assert!((fit.size - 5.0).abs() < 1e-12, "{}", fit.size);
+    assert_builds(5.0 + 1.05 * margin);
 }
 
 /// A chamfer whose setbacks hold at every station is a record kind no construction builds
@@ -422,7 +473,16 @@ fn a_chamfer_of_setbacks_is_a_record_kind_refused_when_read() {
         chamfer_record_of_db(6, [1.5, 1.0, 0.0]).is_err(),
         "a chord's second size"
     );
-    assert!(chamfer_record_of_db(7, [1.0, 2.0, 0.0]).is_err());
+    // code 7, two setbacks in the local wedge (T-7073), is a record of those offsets, as 3's;
+    // the next code is unknown
+    assert_eq!(
+        chamfer_record_of_db(7, [1.0, 2.0, 1.5]).unwrap(),
+        ChamferRecord {
+            size: ChamferSizeRecord::Distances([1.0, 2.0]),
+            ..offsets
+        }
+    );
+    assert!(chamfer_record_of_db(8, [1.0, 2.0, 0.0]).is_err());
     assert!(
         chamfer_record_of_db(4, [1.0, 0.0, 0.0]).is_err(),
         "a setback of 0"
@@ -489,4 +549,69 @@ fn a_chamfer_of_setbacks_is_a_record_kind_refused_when_read() {
         angled.validate().is_err(),
         "setbacks by a distance and an angle"
     );
+}
+
+// ---- a chamfer on an arc into an earlier chamfer that ends where the arc does -------------
+
+use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
+use solidcore::kernel::UpstreamFixes;
+use solidcore::query::api_queries::edge_closest_point;
+
+/// The nearest edge of `b` to `q`, within 0.1.
+fn edge_near(k: &Kernel, b: &Brep, q: Point3) -> EdgeId {
+    b.edges()
+        .ids()
+        .filter_map(|e| {
+            edge_closest_point(k, b, e, q)
+                .ok()
+                .map(|c| (e, c.closest.distance))
+        })
+        .filter(|&(_, d)| d <= 0.1)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("an edge near the point")
+        .0
+}
+
+/// A D 12 high: the box x 0..3, y 0..10 joined to the half disc r 5 about (3, 5), so each
+/// straight side runs 3 and then tangent into the arc at x = 3. Its flat end's top edge is
+/// chamfered 3, so the chamfer's top edges on y = 0 and y = 10 end exactly where the
+/// straight sides meet the arc. There the arc's top edge, chamfered 0.75 next, ends at a
+/// vertex of four edges: the arc, the tangent seam down the side, the first chamfer's top
+/// edge and its edge on the side wall. The blend corner took the top face (its own rail's
+/// face) as the end face there, found the rail's end off the part, and the chamfer failed
+/// ("failure to calculate intersection of fillet surface with side face"). The arc's
+/// chamfer now runs on past x = 3, straight along x in its own plane, until it meets the
+/// first chamfer's face: it meets that face along one edge, with no step at x = 3. The
+/// closed form: the D, `360 + 150 pi`, less the first chamfer, `3 * 3 / 2 * 10`, less the
+/// second, its triangle of legs 0.75 revolved half way round about its centroid at radius
+/// 4.75 (Pappus), `0.75^2 / 2 * 4.75 * pi`, less at each end the tetrahedron its run on
+/// takes from the corner, (3, 0.75, 12), (3, 0, 11.25), (2.25, 0, 11.25) and the corner
+/// (3, 0, 12): `0.75^3 / 6`.
+#[test]
+fn a_chamfer_on_an_arc_runs_into_a_chamfer_ending_at_its_tangent_point() {
+    let mut k = Kernel {
+        fixes: UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 3.0, 10.0, 12.0).unwrap();
+    let disc = create_cylinder(&mut k, Point3::new(3.0, 5.0, 0.0), 5.0, 12.0).unwrap();
+    let back = create_box(&mut k, Point3::new(-3.0, -1.0, -1.0), 6.0, 12.0, 14.0).unwrap();
+    let half = boolean_difference(&mut k, disc, back).unwrap();
+    let mut b = boolean_union(&mut k, block, half).unwrap();
+    let flat_end = edge_near(&k, &b, Point3::new(0.0, 5.0, 12.0));
+    fillet_edges(&mut k, &mut b, &[flat_end], 3.0, 0, 1, 0.0).unwrap();
+    // the arc's top edge, in as many pieces as the half disc's seam leaves it
+    let h = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut arc = vec![
+        edge_near(&k, &b, Point3::new(3.0 + h, 5.0 - h, 12.0)),
+        edge_near(&k, &b, Point3::new(3.0 + h, 5.0 + h, 12.0)),
+    ];
+    arc.dedup();
+    fillet_edges(&mut k, &mut b, &arc, 0.75, 0, 1, 0.0).unwrap();
+    let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+    assert!(check.lines().is_empty(), "check_brep: {:?}", check.lines());
+    let run_on = 0.75 * 0.75 * 0.75 / 6.0;
+    let want = 360.0 + 150.0 * PI - 45.0 - 0.75 * 0.75 / 2.0 * 4.75 * PI - 2.0 * run_on;
+    let got = volume(&k, &mut b);
+    assert!((got - want).abs() < 1e-4, "volume {got}, want {want}");
 }

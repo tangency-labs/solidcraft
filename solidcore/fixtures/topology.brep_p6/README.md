@@ -61,4 +61,4 @@ The 89 cases cover:
 The comparison covers every call's status and outputs, the context mark counters
 and locks, and the whole post-operation graph. The graph walk is the
 `topology.brep_p10` one; its export carries no `SmTopology` flags and no edge
-marks, see `plan/findings.md`.
+marks.

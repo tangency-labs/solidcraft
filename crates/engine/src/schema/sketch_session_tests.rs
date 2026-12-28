@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     ChainParams, ChainResult, ConstructionParams, ConstructionResult, CreateParams, CreateResult, DeleteParams, DeleteResult, DimensionTextParams,
@@ -259,7 +260,10 @@ fn the_types_read_each_key_as_the_handler_does() {
     // sketch.dimension_text: `at` is read only without `reset: true`.
     assert!(messages("sketch.dimension_text", json!({"dimension": "d1", "reset": true, "at": "anywhere"})).is_empty());
     assert!(messages("sketch.dimension_text", json!({"dimension": "d1", "reset": true})).is_empty());
-    assert_eq!(messages("sketch.dimension_text", json!({"dimension": "d1", "reset": false, "at": 1})), ["`at` must be a point [x, y]"]);
+    assert_eq!(
+        messages("sketch.dimension_text", json!({"dimension": "d1", "reset": false, "at": 1})),
+        ["`at` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
     assert_eq!(messages("sketch.dimension_text", json!({"dimension": "d1", "reset": "yes"})), ["`reset` must be true or false"]);
     assert!(messages("sketch.dimension_text", json!({"dimension": "d1", "at": {"x": 1, "y": 2}})).is_empty());
 
@@ -278,9 +282,18 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert!(messages("sketch.move_points", json!({"moves": [{"point": "origin", "to": [0, 0], "bogus": 1}]})).is_empty());
     assert_eq!(messages("sketch.move_points", json!({"moves": []})), ["`moves` must be a list of {point | near, to}"]);
     assert_eq!(messages("sketch.move_points", json!({"moves": "origin"})), ["`moves` must be a list of {point | near, to}"]);
-    assert_eq!(messages("sketch.move_points", json!({"moves": [{"point": "origin"}]})), ["moves[0]: `to` must be a point [x, y]"]);
-    assert_eq!(messages("sketch.move_points", json!({"moves": [{"to": [1], "point": "origin"}]})), ["moves[0]: `to` must be a point [x, y]"]);
-    assert_eq!(messages("sketch.move_points", json!({"moves": [{"to": [1, 2], "near": null}]})), ["moves[0]: `near` must be a point [x, y]"]);
+    assert_eq!(
+        messages("sketch.move_points", json!({"moves": [{"point": "origin"}]})),
+        ["moves[0]: `to` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
+    assert_eq!(
+        messages("sketch.move_points", json!({"moves": [{"to": [1], "point": "origin"}]})),
+        ["moves[0]: `to` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
+    assert_eq!(
+        messages("sketch.move_points", json!({"moves": [{"to": [1, 2], "near": null}]})),
+        ["moves[0]: `near` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
     assert_eq!(messages("sketch.move_points", json!({"moves": [{"to": [1, 2], "point": 5}]})), ["`point` must be a point reference"]);
     assert_eq!(
         messages("sketch.move_points", json!({"moves": [{"to": [1, 2], "point": "origin"}, {"to": [1, 2], "point": 5}]})),
@@ -1068,4 +1081,72 @@ fn edit_start_model_and_sheet_receivers_are_explicit_even_after_drawing_focus_ch
     assert_eq!(Some(event.sketch), solidcraft_doc::ids::decode(made["sketch"].as_str().unwrap()));
     assert!(s.active_sheet_sketch.is_none());
     assert_eq!(s.open_drawing, owner);
+}
+
+/// `sketch.solve` on a sheet sketch (drawn on a drawing sheet) gives every field the model sketch's
+/// reply has, so its reply matches the output schema.
+#[test]
+fn a_sheet_sketch_solve_reply_matches_the_output_schema() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    let drawing = run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.sketch.create", json!({"owner": drawing["sheets"][0]["id"]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [20, 10]]}));
+    let r = run(&mut s, "sketch.solve", json!({}));
+    assert!(r["planar_dof"] == r["dof"] && r["wires_solve"].is_null(), "{r}");
+    matches(output_schema_for::<SolveResult>(), "sketch.solve", &r);
+}
+
+/// Where point `id` of sketch `sketch` is, as (x, y), if the sketch has it.
+fn point_at(s: &Session, sketch: u64, id: &str) -> Option<(f64, f64)> {
+    let sk = s.doc.sketch(sketch).ok()?;
+    sk.point_index(id).and_then(|i| sk.point(i)).map(|p| (p.x, p.y))
+}
+
+/// A drawing command that names a sketch draws in it with no sketch open. No sketch opens, and
+/// one undo step takes each command back. A command that names no sketch is refused as before
+/// (#25959).
+#[test]
+fn a_named_sketch_is_drawn_in_with_no_sketch_open() {
+    let mut s = Session::default();
+    let p = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.active_sketch, None);
+    let refused = s.execute("sketch.point", &json!({"point": [10, 10], "connect": false})).unwrap_err().to_string();
+    assert!(refused.contains("no sketch is being edited"), "{refused}");
+
+    let point = run(&mut s, "sketch.point", json!({"sketch": "P", "point": [10, 10], "connect": false}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.line", json!({"sketch": "P", "points": [[0, 30], [20, 30]]}));
+    run(&mut s, "sketch.move_point", json!({"sketch": p, "point": point, "to": [12, 14]}));
+    let (x, y) = point_at(&s, p, &point).unwrap();
+    assert!((x - 12.0).abs() < 1e-9 && (y - 14.0).abs() < 1e-9, "({x}, {y})");
+    assert_eq!(s.doc.sketch(p).unwrap().curves.len(), 2);
+    assert_eq!(s.active_sketch, None);
+
+    run(&mut s, "sketch.delete", json!({"sketch": "P", "entities": [point]}));
+    assert!(point_at(&s, p, &point).is_none());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(point_at(&s, p, &point).is_some());
+    assert_eq!(s.active_sketch, None);
+}
+
+/// A drawing command that names another sketch leaves the sketch a person has open as it was:
+/// still open, unchanged and not finished (#25959).
+#[test]
+fn a_named_sketch_leaves_the_open_sketch_open() {
+    let mut s = Session::default();
+    let p = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let q = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Q"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]]}));
+    while s.take_sketch_finish_event().is_some() {}
+    let (p_points, q_points) = (s.doc.sketch(p).unwrap().points.len(), s.doc.sketch(q).unwrap().points.len());
+
+    run(&mut s, "sketch.point", json!({"sketch": "P", "point": [10, 10], "connect": false}));
+    assert_eq!(s.active_sketch, Some(q));
+    assert_eq!(s.doc.sketch(p).unwrap().points.len(), p_points + 1);
+    assert_eq!(s.doc.sketch(q).unwrap().points.len(), q_points);
+    assert!(s.take_sketch_finish_event().is_none());
 }

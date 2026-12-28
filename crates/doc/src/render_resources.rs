@@ -26,6 +26,9 @@ fn invalid(message: impl Into<String>) -> DocError {
 pub struct ContainerParts {
     pub hdr: BTreeMap<HdrId, Vec<u8>>,
     pub textures: BTreeMap<HdrId, Vec<u8>>,
+    /// When set, point cloud complexes are validated after the container hydrates `points_blob`
+    /// and `complex_blob` instead of against the empty inline `points` placeholder.
+    pub defer_point_cloud_complex: bool,
 }
 
 thread_local! {
@@ -55,6 +58,11 @@ pub(crate) fn container_part(id: &HdrId, texture: bool) -> Option<Vec<u8>> {
         let held = held.borrow();
         if texture { held.textures.get(id).cloned() } else { held.hdr.get(id).cloned() }
     })
+}
+
+/// Whether the active container read defers point-cloud complex checks until blobs are hydrated.
+pub(crate) fn defer_point_cloud_complex() -> bool {
+    CONTAINER_PARTS.with(|held| held.borrow().defer_point_cloud_complex)
 }
 
 /// Exact SHA-256 of encoded source bytes. A small value keeps numerical GPU intent Copy.
@@ -356,6 +364,12 @@ fn base64_length(value: &str, maximum: usize) -> Result<usize> {
     Ok(length)
 }
 
+/// A text that is not JSON at all (empty, cut short, or not a design) is said to be that. Only
+/// what the budgets themselves refuse is reported as an admission failure.
+pub(crate) fn unreadable_or(e: serde_json::Error, admission: &str) -> DocError {
+    if e.is_syntax() || e.is_eof() { invalid(format!("not a SolidCraft design: {e}")) } else { invalid(format!("{admission}: {e}")) }
+}
+
 /// Admission before the migration reader builds a JSON Value. It must not collapse
 /// duplicate resource keys or allocate a large payload tree before enforcing HDR quotas.
 pub(crate) fn check_json_budget(text: &str) -> Result<()> {
@@ -369,7 +383,15 @@ pub(crate) fn check_json_budget(text: &str) -> Result<()> {
         #[serde(default)]
         render: Render,
     }
-    let Design { render: Render { resources: () } } = serde_json::from_str(text).map_err(|e| invalid(format!("HDR resource admission: {e}")))?;
+    let Design { render: Render { resources: () } } = serde_json::from_str(text).map_err(|e| {
+        // A text cut short can fail the typed read on an earlier value (`{"render":null`: null is no
+        // render) before the parser reaches the missing end: that is still no JSON at all, not a
+        // refusal of the resource budgets.
+        match serde_json::from_str::<serde::de::IgnoredAny>(text) {
+            Err(syntax) if e.is_data() => unreadable_or(syntax, "HDR resource admission"),
+            _ => unreadable_or(e, "HDR resource admission"),
+        }
+    })?;
     Ok(())
 }
 

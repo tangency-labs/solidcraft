@@ -1,0 +1,150 @@
+[
+  {
+    "call": {
+      "command": "solid.shell",
+      "params": {
+        "faces": [
+          [
+            "$V",
+            12,
+            25.4
+          ]
+        ],
+        "thickness": "0.1 in"
+      }
+    },
+    "field": ".faces<FaceRefs>[]<FaceRef>",
+    "note": "a pick on the top face; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.shell): invalid parameters for `solid.shell`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.shell",
+      "params": {
+        "faces": [
+          {
+            "point": [
+              "$V",
+              12,
+              25.4
+            ]
+          }
+        ],
+        "thickness": "0.1 in"
+      }
+    },
+    "field": ".faces<FaceRefs>[]<FaceRef>.point",
+    "note": "a pick on the top face; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.shell): invalid parameters for `solid.shell`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.shell",
+      "params": {
+        "direction": "outside",
+        "faces": [
+          [
+            25.4,
+            25.4,
+            25.4
+          ]
+        ],
+        "thickness": "$V"
+      }
+    },
+    "field": ".thickness",
+    "note": "direction outside: the walls grow outward, so the box x size is 2 in + 2 * thickness",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 63.5,
+        "text": 63.5,
+        "unit": 63.5
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

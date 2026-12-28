@@ -1,0 +1,73 @@
+﻿family_id,series,designation,class,side,major_max_mm,major_min_mm,pitch_max_mm,pitch_min_mm,minor_max_mm,minor_min_mm,note
+pipe_g,parallel,G 1/16,,internal,,7.723,7.249,7.142,6.843,6.561,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 1/16,A,external,7.723,7.509,7.142,7.035,6.561,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1/16,B,external,7.723,7.509,7.142,6.928,6.561,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1/8,,internal,,9.728,9.254,9.147,8.848,8.566,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 1/8,A,external,9.728,9.514,9.147,9.04,8.566,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1/8,B,external,9.728,9.514,9.147,8.933,8.566,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1/4,,internal,,13.157,12.426,12.301,11.89,11.445,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 1/4,A,external,13.157,12.907,12.301,12.176,11.445,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1/4,B,external,13.157,12.907,12.301,12.051,11.445,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 3/8,,internal,,16.662,15.931,15.806,15.395,14.95,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 3/8,A,external,16.662,16.412,15.806,15.681,14.95,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 3/8,B,external,16.662,16.412,15.806,15.556,14.95,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1/2,,internal,,20.955,19.935,19.793,19.172,18.631,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 1/2,A,external,20.955,20.671,19.793,19.651,18.631,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1/2,B,external,20.955,20.671,19.793,19.509,18.631,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 5/8,,internal,,22.911,21.891,21.749,21.128,20.587,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 5/8,A,external,22.911,22.627,21.749,21.607,20.587,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 5/8,B,external,22.911,22.627,21.749,21.465,20.587,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 3/4,,internal,,26.441,25.421,25.279,24.658,24.117,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 3/4,A,external,26.441,26.157,25.279,25.137,24.117,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 3/4,B,external,26.441,26.157,25.279,24.995,24.117,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 7/8,,internal,,30.201,29.181,29.039,28.418,27.877,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 7/8,A,external,30.201,29.917,29.039,28.897,27.877,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 7/8,B,external,30.201,29.917,29.039,28.755,27.877,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1,,internal,,33.249,31.95,31.77,30.931,30.291,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 1,A,external,33.249,32.889,31.77,31.59,30.291,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1,B,external,33.249,32.889,31.77,31.41,30.291,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1 1/8,,internal,,37.897,36.598,36.418,35.579,34.939,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 1 1/8,A,external,37.897,37.537,36.418,36.238,34.939,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1 1/8,B,external,37.897,37.537,36.418,36.058,34.939,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1 1/4,,internal,,41.91,40.611,40.431,39.592,38.952,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 1 1/4,A,external,41.91,41.55,40.431,40.251,38.952,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1 1/4,B,external,41.91,41.55,40.431,40.071,38.952,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1 1/2,,internal,,47.803,46.504,46.324,45.485,44.845,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 1 1/2,A,external,47.803,47.443,46.324,46.144,44.845,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1 1/2,B,external,47.803,47.443,46.324,45.964,44.845,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1 3/4,,internal,,53.746,52.447,52.267,51.428,50.788,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 1 3/4,A,external,53.746,53.386,52.267,52.087,50.788,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 1 3/4,B,external,53.746,53.386,52.267,51.907,50.788,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 2,,internal,,59.614,58.315,58.135,57.296,56.656,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 2,A,external,59.614,59.254,58.135,57.955,56.656,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 2,B,external,59.614,59.254,58.135,57.775,56.656,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 2 1/4,,internal,,65.71,64.448,64.231,63.392,62.752,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 2 1/4,A,external,65.71,65.276,64.231,64.014,62.752,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 2 1/4,B,external,65.71,65.276,64.231,63.797,62.752,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 2 1/2,,internal,,75.184,73.922,73.705,72.866,72.226,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 2 1/2,A,external,75.184,74.75,73.705,73.488,72.226,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 2 1/2,B,external,75.184,74.75,73.705,73.271,72.226,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 2 3/4,,internal,,81.534,80.272,80.055,79.216,78.576,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 2 3/4,A,external,81.534,81.1,80.055,79.838,78.576,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 2 3/4,B,external,81.534,81.1,80.055,79.621,78.576,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 3,,internal,,87.884,86.622,86.405,85.566,84.926,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 3,A,external,87.884,87.45,86.405,86.188,84.926,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 3,B,external,87.884,87.45,86.405,85.971,84.926,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 3 1/2,,internal,,100.33,99.068,98.851,98.012,97.372,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 3 1/2,A,external,100.33,99.896,98.851,98.634,97.372,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 3 1/2,B,external,100.33,99.896,98.851,98.417,97.372,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 4,,internal,,113.03,111.768,111.551,110.712,110.072,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 4,A,external,113.03,112.596,111.551,111.334,110.072,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 4,B,external,113.03,112.596,111.551,111.117,110.072,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 4 1/2,,internal,,125.73,124.468,124.251,123.412,122.772,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 4 1/2,A,external,125.73,125.296,124.251,124.034,122.772,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 4 1/2,B,external,125.73,125.296,124.251,123.817,122.772,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 5,,internal,,138.43,137.168,136.951,136.112,135.472,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 5,A,external,138.43,137.996,136.951,136.734,135.472,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 5,B,external,138.43,137.996,136.951,136.517,135.472,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 5 1/2,,internal,,151.13,149.868,149.651,148.812,148.172,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 5 1/2,A,external,151.13,150.696,149.651,149.434,148.172,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 5 1/2,B,external,151.13,150.696,149.651,149.217,148.172,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 6,,internal,,163.83,162.568,162.351,161.512,160.872,the internal thread has one class; its major diameter has no upper limit in the table
+pipe_g,parallel,G 6,A,external,163.83,163.396,162.351,162.134,160.872,,the minor diameter of the external thread has no lower limit in the table
+pipe_g,parallel,G 6,B,external,163.83,163.396,162.351,161.917,160.872,,the minor diameter of the external thread has no lower limit in the table

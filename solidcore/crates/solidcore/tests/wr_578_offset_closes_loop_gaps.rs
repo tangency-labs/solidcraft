@@ -22,6 +22,7 @@
     clippy::panic,
     clippy::indexing_slicing
 )] // test helpers
+use solidcore::math::det;
 
 #[path = "support/offset_fixture.rs"]
 mod offset_fixture;
@@ -49,7 +50,7 @@ const SHELL_1494: f64 = 8864.598272772;
 fn box_and_cylinder(k: &mut Kernel, seam_deg: f64) -> Brep {
     let body = create_box(k, Point3::new(0.0, 0.0, 0.0), 47.5, 45.0, 30.0).unwrap();
     let mut cylinder = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 7.5, 30.0).unwrap();
-    let (s, c) = seam_deg.to_radians().sin_cos();
+    let (s, c) = det::sin_cos(seam_deg.to_radians());
     // local z (the axis) along +x: x = (0, c, s), y = (0, -s, c), z = x cross y = +x
     let placement = Axis2Placement::new(
         Point3::new(47.5, 0.0, 10.0),
@@ -277,7 +278,7 @@ fn wr_578_issue_1528_plate_shells_on_a_clean_operand() {
     let (k, fixed) = shell_1528();
     let mut fixed = fixed.unwrap();
     assert_eq!(fixed.face_list().len(), 16, "the default shell's faces");
-    let (old, new) = (10400.212852557255, 10400.212432293585);
+    let (old, new) = (10400.212852557255, 10400.212373846494);
     volume_leak::assert_moved_by_the_old_leak(&k, &mut fixed, old, new, 1e-6);
     assert_eq!(fixed.edge_list().len(), 36, "the default shell's edges");
     assert!(report(
@@ -287,7 +288,9 @@ fn wr_578_issue_1528_plate_shells_on_a_clean_operand() {
         // since #2890 (precise properties integrate from the trims' base): +4.8e-4 from the
         // closed form 10400.212373846494 (issue_1950's), within the volume's accuracy
         // (1e-6); it was 10400.21299138017, +6.2e-4. Since `brep_volume` closes tolerant
-        // edges' gaps (#16735), +5.6e-9 from it (MEASURED); it was 10400.212852557255
+        // edges' gaps (#16735), +5.6e-9 from it; it was 10400.212852557255. Since the offset
+        // of a surface of revolution is its base's circles turned (#28775), the closed form
+        // itself (MEASURED); it was 10400.212432293585
         Some(new),
         1e-9
     ));

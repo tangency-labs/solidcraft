@@ -43,9 +43,14 @@
 
 use solidcore::boolean::api_brep::boolean_intersection;
 use solidcore::curve::curve::{Curve, CurveKind};
+use solidcore::curve::ellipse::Ellipse;
 use solidcore::geom::attribute::AttributeStore;
+use solidcore::geom::axis2_placement::Axis2Placement;
+use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::vector2d::Point2;
+use solidcore::intersect::adv_surface_intersector::NoSurfaceHandle;
 use solidcore::intersect::surface_intersector::sphere_span::{sphere_span_image, SpanImage};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use solidcore::nurbs::knots::Side;
@@ -132,7 +137,7 @@ fn piece_off_circle(b: [Vec3; 4], circle: &Circle) -> f64 {
         .fold(0.0, f64::max)
         + margin;
     let h_max = h.iter().map(|v| v.abs()).fold(0.0, f64::max) + 1e-12 * scale.sqrt();
-    (h_max * h_max + (q_max / circle.radius).powi(2)).sqrt()
+    (h_max * h_max + det::powi(q_max / circle.radius, 2)).sqrt()
 }
 
 /// What a trim is certified against: the circle an analytic circle edge or a circle's
@@ -277,8 +282,9 @@ fn arcs_off_circle(segments: &[([Vec3; 3], [f64; 3])], circle: &Circle) -> f64 {
         let h_max = h.iter().map(|a| a.abs()).fold(0.0, f64::max) + 1e-12 * scale.sqrt();
         let w_min = w.iter().copied().fold(f64::INFINITY, f64::min);
         assert!(w_min > 0.0, "a weight that is not positive");
-        let d =
-            ((h_max / w_min).powi(2) + (q_max / (w_min * w_min * circle.radius)).powi(2)).sqrt();
+        let d = (det::powi(h_max / w_min, 2)
+            + det::powi(q_max / (w_min * w_min * circle.radius), 2))
+        .sqrt();
         worst = worst.max(d);
     }
     worst
@@ -488,6 +494,75 @@ fn the_trims_of_a_circle_near_a_spheres_poles_are_certified_on_the_circle() {
         );
         let (worst, pieces) = certified_trim(&k, sphere, trim, &reference, tol);
         eprintln!("regression circle: {pieces} pieces, certified within {worst:e}");
+    }
+}
+
+/// #29854: a quarter circle in the plane `h` from a sphere's axis, from the equator to `h`
+/// beside the pole, dropped on the sphere both ways round. Every piece of its trim lies on it.
+/// The point `h` from the pole was read as the pole by its derivatives, out to 1.5e-4 on a
+/// radius of 100, and given the longitude of the circle's tangent: 1.4 `h` off the circle.
+/// (On a radius of 10000 the trim that ends `h` = 3e-5 or 1e-4 beside the pole bends more sharply
+/// than a trim may, so the drop there keeps the tangent's longitude: the box cuts of `boolean_api`
+/// hold those.)
+#[test]
+fn a_circle_ending_beside_a_spheres_pole_is_dropped_to_its_end() {
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let planes = [
+        (Vec3::new(0.0, -1.0, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+        (Vec3::new(0.0, -1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)),
+        (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+        (Vec3::new(half, half, 0.0), Vec3::new(-half, half, 0.0)),
+    ];
+    let distances: [(f64, &[f64]); 3] = [
+        (10.0, &[0.0, 3e-5, 1e-4, 0.2]),
+        (100.0, &[0.0, 3e-5, 1e-4, 0.2]),
+        (10_000.0, &[0.0, 0.2]),
+    ];
+    for (r, beside) in distances {
+        for &h in beside {
+            // (the bound of a meridian ending on the pole is loose there)
+            let tol = if h > 0.0 { 1e-5 } else { 2e-5 };
+            for (side, (normal, x)) in planes.into_iter().enumerate() {
+                let mut k = Kernel::default();
+                let ball = api::create_sphere(&mut k, Point3::ZERO, r).unwrap();
+                let f = ball.faces().ids().next().unwrap();
+                let sphere = face::p2::surface(&ball, f).unwrap().unwrap().clone();
+                let radius = ((r - h) * (r + h)).sqrt();
+                let frame = Axis2Placement::new(normal * h, x, Vec3::Z);
+                let quarter = Extent1d::from_min_max(0.0, 90.0);
+                let arc =
+                    Ellipse::create_canonical_circle(&k, &frame, radius, Some(&quarter), None);
+                let mut arc = Curve::from(arc.unwrap());
+                let mut span = arc.natural_interval();
+                for back in [false, true] {
+                    if back {
+                        span = arc.reverse_parameterization(&k, &span).unwrap();
+                    }
+                    let case = format!("R {r}, h {h}, side {side}, backwards {back}");
+                    let domain = sphere.natural_uv_domain_with_nurb(&k).unwrap();
+                    let out = sphere
+                        .drop_curve::<NoSurfaceHandle>(
+                            &k, &domain, &arc, &span, 1e-5, false, None, true,
+                        )
+                        .unwrap_or_else(|e| panic!("{case}: {e}"));
+                    // (a meridian on the seam has a trim on each side of it)
+                    let sides = if h == 0.0 && side == 0 { 2 } else { 1 };
+                    assert_eq!(out.uv_curves.len(), sides, "{case}");
+                    let circle = Reference::Circle(
+                        Circle {
+                            centre: Point3::ZERO + normal * h,
+                            normal,
+                            radius,
+                        },
+                        0.0,
+                    );
+                    for trim in &out.uv_curves {
+                        let (worst, pieces) = certified_trim(&k, &sphere, trim, &circle, tol);
+                        eprintln!("{case}: {pieces} pieces, certified within {worst:e}");
+                    }
+                }
+            }
+        }
     }
 }
 

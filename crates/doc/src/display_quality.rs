@@ -3,6 +3,7 @@
 //! plan ([`crate::ModelBody::display_plan`]) the viewport draws. The reference mesh the model
 //! reads (picks, holes, measuring) and exports keep their own tolerances.
 
+use cad_geom::det::DetMath;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// A display quality level.
@@ -101,7 +102,7 @@ impl DisplayQuality {
     /// Facet angle (radians) `k` steps past this level: an arc's sag goes with the square of its
     /// angle, so the angle shrinks by √2 per step, keeping pace with the chord.
     pub fn refined_angle(self, k: u8) -> f64 {
-        self.angle() / std::f64::consts::SQRT_2.powi(i32::from(k.min(MAX_REFINE)))
+        self.angle() / std::f64::consts::SQRT_2.det_powi(i32::from(k.min(MAX_REFINE)))
     }
 }
 
@@ -144,6 +145,7 @@ pub fn set_current(q: DisplayQuality) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_kernel::api::DisplayPlan as _;
 
     #[test]
     fn normal_is_the_application_tolerance_and_levels_get_finer() {
@@ -165,7 +167,7 @@ mod tests {
     /// ([`solidcraft_kernel::Body::keeping_plans`]). A tolerance a bit off would plan it again.
     #[test]
     fn normal_and_the_reference_mesh_take_the_kernels_display_tolerance() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         for size in [0.2, 1.0, 37.5, 1200.0] {
             let n = DisplayQuality::Normal;
             let normal = solidcraft_kernel::MeshTolerance { chord: n.chord(size), angle: Some(n.angle()) };
@@ -181,7 +183,7 @@ mod tests {
     /// closer to the surface, and the reference mesh the model reads never changes.
     #[test]
     fn each_level_has_its_own_plan_and_the_reference_mesh_stays() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 20.0, 50.0).unwrap();
         let mb = crate::ModelBody::new("Body1".into(), body, 1);
         let reference = mb.mesh();

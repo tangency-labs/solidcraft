@@ -6,13 +6,16 @@
 //! `foreshortened` says a measured line isn't parallel to the view's plane, so the two differ. The
 //! view's scale and place on the sheet never change a measurement.
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 
-use solidcore_record::{Plane, Vec2, Vec3};
+use super::dimension::SetKind;
+use super::line_maths::LineCoords;
 use solidcraft_geom::EPS;
 use solidcraft_geom::drawing_view::{Invalid, PARALLEL};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::{MAX_NUMBER, validate_plane};
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 type Result<T> = std::result::Result<T, Invalid>;
 
@@ -83,9 +86,38 @@ pub fn linear(basis: &Plane, a: Vec3, b: Vec3, direction: LinearDirection, readi
             shown.dot(along).abs()
         }
     };
-    require(value > EPS, "the dimension would read 0: the points line up across the direction it measures")?;
+    require(value > EPS, reads_zero(direction, shown))?;
     Ok(Measured { value, foreshortened: out_of_plane(basis, d) })
 }
+
+/// Why a linear dimension measuring `direction` between points `shown` apart on the view reads 0
+/// (#34609): the direction it measured along, and what to measure instead. The app shows these in
+/// the interface language: each is the English text of a `diagnostic.drawing_dimension_reads_zero_*`
+/// message, so a change here changes that message too.
+pub fn reads_zero(direction: LinearDirection, shown: Vec2) -> &'static str {
+    if shown.len() <= EPS {
+        return READS_ZERO_END_ON;
+    }
+    match direction {
+        LinearDirection::Horizontal => READS_ZERO_HORIZONTAL,
+        LinearDirection::Vertical => READS_ZERO_VERTICAL,
+        LinearDirection::Aligned => READS_ZERO_END_ON,
+        LinearDirection::Along(_) => READS_ZERO_ALONG,
+    }
+}
+
+/// A horizontal dimension between points one above the other on the view.
+pub const READS_ZERO_HORIZONTAL: &str =
+    "a horizontal dimension here would read 0: the points are one above the other in this view. Use a vertical or aligned dimension instead";
+/// A vertical dimension between points side by side on the view.
+pub const READS_ZERO_VERTICAL: &str =
+    "a vertical dimension here would read 0: the points are side by side in this view. Use a horizontal or aligned dimension instead";
+/// A dimension along a given direction between points in line square to it on the view.
+pub const READS_ZERO_ALONG: &str =
+    "a dimension along this direction would read 0: the points line up square to it in this view. Use an aligned dimension instead";
+/// Any dimension between points the view shows as one point: one is behind the other.
+pub const READS_ZERO_END_ON: &str =
+    "the dimension would read 0: one point is behind the other in this view. Pick points that are apart in this view, or measure in another view";
 
 /// What a chain of linear dimensions reads: one member from each point to the next, and the
 /// overall from the first to the last, which the members add up to.
@@ -130,13 +162,20 @@ pub struct FromOrigin {
 }
 
 /// The distances from `origin` to each of `targets` (model points) on the view through `basis`,
-/// along one line as the view shows it, as a baseline or an ordinate set reads them. Projected, as
-/// a chain reads. The line is `direction` as [`linear`] takes it: aligned runs from the origin to
-/// the last target, and the others run toward the target farthest from the origin along them, so
-/// the targets' order doesn't change what the set reads. Targets come in any order and two may
-/// read the same; one before the origin along the line is refused, one in line with it reads 0,
-/// and a set whose targets are all in line with its origin is refused.
-pub fn from_origin(basis: &Plane, origin: Vec3, targets: &[Vec3], direction: LinearDirection) -> Result<FromOrigin> {
+/// along one line as the view shows it, as a `set` of that kind reads them. Projected, as a chain
+/// reads. Targets come in any order and two may read the same; one in line with the origin reads 0,
+/// and a set whose targets are all in line with its origin is refused. The line is `direction` as
+/// [`linear`] takes it, aligned running from the origin to the last target:
+/// - a baseline set's other lines run toward the target farthest from the origin along them, so the
+///   targets' order doesn't change what it reads, and a target before the origin is refused: its
+///   members are lengths;
+/// - an ordinate set's horizontal line runs right and its vertical line up ([`LineCoords::turned`]);
+///   an aligned line, or one along a direction, runs from the origin toward the last target (toward
+///   the farthest when the last is in line with the origin), so a saved set of either reads what it
+///   read. A target before the origin reads negative (#15539), one in line with it 0, never -0.
+///
+/// The farthest is the target farthest from the origin either way, its value that distance.
+pub fn from_origin(basis: &Plane, origin: Vec3, targets: &[Vec3], direction: LinearDirection, set: SetKind) -> Result<FromOrigin> {
     let Some(last) = targets.last() else { return Err(Invalid("a set has no targets")) };
     validate_plane(basis).map_err(|_| Invalid("a view's basis is finite and orthonormal"))?;
     let points = std::iter::once(&origin).chain(targets);
@@ -146,12 +185,16 @@ pub fn from_origin(basis: &Plane, origin: Vec3, targets: &[Vec3], direction: Lin
         Vec2::new(d.dot(basis.x), d.dot(basis.y))
     };
     let axis = axis(direction, shown(*last))?;
-    let line = match direction {
-        LinearDirection::Aligned => axis,
-        _ => {
-            let far = targets.iter().map(|t| shown(*t).dot(axis)).fold(0.0, |a: f64, b| if b.abs() > a.abs() { b } else { a });
+    let line = match (set, direction) {
+        (SetKind::Ordinate, LinearDirection::Horizontal | LinearDirection::Vertical) => LineCoords::turned(axis).unit,
+        (_, LinearDirection::Aligned) => axis,
+        (set, _) => {
+            let along: Vec<f64> = targets.iter().map(|t| shown(*t).dot(axis)).collect();
+            let far = along.iter().copied().fold(0.0, |a: f64, b| if b.abs() > a.abs() { b } else { a });
             require(far.abs() > EPS, "a set's targets all lie in line with its origin along the line")?;
-            if far < 0.0 { -axis } else { axis }
+            // An ordinate set along a direction keeps its last target on the positive side.
+            let toward = along.last().copied().filter(|to_last| set == SetKind::Ordinate && to_last.abs() > EPS).unwrap_or(far);
+            if toward < 0.0 { -axis } else { axis }
         }
     };
     let members = targets
@@ -159,11 +202,21 @@ pub fn from_origin(basis: &Plane, origin: Vec3, targets: &[Vec3], direction: Lin
         .map(|target| {
             let d = *target - origin;
             let value = shown(*target).dot(line);
-            require(value >= -EPS, "a target lies before its origin along the line")?;
-            Ok(Measured { value: value.max(0.0), foreshortened: out_of_plane(basis, d) })
+            let value = match set {
+                SetKind::Baseline => {
+                    require(value >= -EPS, "a target lies before its origin along the line")?;
+                    value.max(0.0)
+                }
+                // In line within noise is the origin's own place: 0, and never -0.
+                SetKind::Ordinate if value.abs() <= EPS => 0.0,
+                SetKind::Ordinate => value,
+            };
+            Ok(Measured { value, foreshortened: out_of_plane(basis, d) })
         })
         .collect::<Result<Vec<_>>>()?;
-    let farthest = members.iter().copied().reduce(|a, b| if b.value > a.value { b } else { a }).ok_or(Invalid("a set has no targets"))?;
+    let farthest = members.iter().map(|m| Measured { value: m.value.abs(), ..*m }).reduce(|a, b| if b.value > a.value { b } else { a });
+    let farthest = farthest.ok_or(Invalid("a set has no targets"))?;
+    require(farthest.value > 0.0, "a set's targets all lie in line with its origin along the line")?;
     Ok(FromOrigin { members, farthest })
 }
 
@@ -221,7 +274,38 @@ impl Sphere {
     /// wide as its diameter: its contour, the great circle square to the view's normal, so its size
     /// reads true.
     pub fn contour_point(&self, basis: &Plane, angle: f64) -> Vec3 {
-        self.center + (basis.x * angle.cos() + basis.y * angle.sin()) * self.radius
+        self.center + (basis.x * angle.det_cos() + basis.y * angle.det_sin()) * self.radius
+    }
+}
+
+/// A torus as a measurement takes it (model): the centre of its ring, its axis, the ring's radius
+/// (`major`) and the tube's (`minor`). The round of a round part's edge is a piece of one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Torus {
+    pub center: Vec3,
+    pub axis: Vec3,
+    pub major: f64,
+    pub minor: f64,
+}
+
+impl Torus {
+    /// The centres of the two circles the tube shows on a view through `basis` that is square to
+    /// the torus's axis: where the view's plane through the axis cuts the ring, the first on the
+    /// side `normal × axis` points to. Each is a circle of the tube's radius lying flat on the view,
+    /// so the radius reads true there. A view that leans to the axis shows the tube as no circle.
+    pub fn tube_centres(&self, basis: &Plane) -> Result<[Vec3; 2]> {
+        use cad_geom::torus_view::NoTubeCircle;
+        validate_plane(basis).map_err(|_| Invalid("a view's basis is finite and orthonormal"))?;
+        cad_geom::torus_view::tube_centres(self.center, self.axis, self.major, basis.normal(), 1e-6).map_err(|why| match why {
+            NoTubeCircle::Leans => Invalid("the rounded edge shows its radius only on a view square to its axis (a side view of the round part)"),
+            NoTubeCircle::NoDirection => Invalid("the rounded edge's axis has no direction"),
+        })
+    }
+
+    /// The point `angle` round the tube's circle about `centre` ([`Torus::tube_centres`]) on the
+    /// view through `basis`, from the view's horizontal and counter-clockwise as the view shows it.
+    pub fn tube_point(&self, centre: Vec3, basis: &Plane, angle: f64) -> Vec3 {
+        cad_geom::torus_view::circle_point(centre, basis.x, basis.y, self.minor, angle)
     }
 }
 
@@ -251,13 +335,13 @@ impl Cone {
         let along = basis.normal().dot(axis);
         let across = basis.normal() - axis * along;
         let u = across.normalized().ok_or_else(|| end_on.clone())?;
-        let (sin, cos) = self.half_angle.sin_cos();
+        let (sin, cos) = self.half_angle.det_sin_cos();
         let at = along * sin / (across.len() * cos);
         if at.abs() >= 1.0 - EPS {
             return Err(end_on);
         }
-        let (v, off) = (axis.cross(u), at.acos());
-        let side = |phi: f64| axis * cos + (u * phi.cos() + v * phi.sin()) * sin;
+        let (v, off) = (axis.cross(u), at.det_acos());
+        let side = |phi: f64| axis * cos + (u * phi.det_cos() + v * phi.det_sin()) * sin;
         Ok(([side(off), side(-off)], out_of_plane(basis, axis)))
     }
 }
@@ -272,12 +356,21 @@ pub enum SilhouetteSide {
     Far,
 }
 
+/// The way across the view that names near and far for a cylinder whose silhouettes run `across`
+/// (its [`silhouette_side`]) from its axis through `from`, beside another whose axis passes through
+/// `to`: toward the other's axis. When the axes are one line on the view, as a turned part's steps
+/// are, there is no way toward the other, so `across` itself names them: a near and a far
+/// silhouette then lie on one side of the axis, two near or two far on opposite sides.
+pub fn toward_axis(across: Vec3, from: Vec3, to: Vec3) -> Vec3 {
+    cad_geom::vec_geom::toward(across, from, to)
+}
+
 /// The distance between silhouette `a_side` of cylinder `a` and silhouette `b_side` of cylinder
 /// `b` as the view through `basis` shows them, along `direction` as [`linear`] takes it (aligned:
-/// square to the silhouettes). The silhouettes must be parallel on the view, and the axes apart
-/// there, or near and far would mean nothing. Also the ways from each axis to its silhouette, for
-/// where the dimension is drawn. Foreshortened when the axes aren't parallel in the model or the
-/// silhouettes lie at different depths.
+/// square to the silhouettes). The silhouettes must be parallel on the view; near and far are named
+/// by [`toward_axis`], so on one axis they read the step between the radii, or across it their sum.
+/// Also the ways from each axis to its silhouette, for where the dimension is drawn. Foreshortened
+/// when the axes aren't parallel in the model or the silhouettes lie at different depths.
 pub fn between_silhouettes(
     basis: &Plane,
     a: &Cylinder,
@@ -290,10 +383,7 @@ pub fn between_silhouettes(
     require(round(a) && round(b), "a cylinder has a point on its axis within 1e12 mm of the origin, and a radius over 0")?;
     let (wa, wb) = (silhouette_side(basis, a.axis)?, silhouette_side(basis, b.axis)?);
     require(wa.cross(wb).len() <= PARALLEL, "the cylinders' silhouettes aren't parallel in this view")?;
-    // How far b's axis is from a's on the view, square to them.
-    let gap = (b.origin - a.origin).dot(wa);
-    require(gap.abs() > EPS, "the cylinders' axes are one line in this view: give each one's diameter instead")?;
-    let toward = wa * gap.signum();
+    let toward = toward_axis(wa, a.origin, b.origin);
     let way = |side, toward: Vec3| if side == SilhouetteSide::Near { toward } else { -toward };
     let (a_way, b_way) = (way(a_side, toward), way(b_side, -toward));
     let (pa, pb) = (a.origin + a_way * a.radius, b.origin + b_way * b.radius);
@@ -393,7 +483,7 @@ fn on_view(basis: &Plane, d: Vec3) -> Result<Vec3> {
 fn between(u: Vec3, v: Vec3) -> Result<f64> {
     let sine = u.cross(v).len();
     require(sine > PARALLEL * u.len() * v.len(), "the lines are parallel: there is no angle between them")?;
-    Ok(sine.atan2(u.dot(v)))
+    Ok(sine.det_atan2(u.dot(v)))
 }
 
 /// Whether `d` leaves the view's plane: the sine of its angle to the plane is over [`PARALLEL`].

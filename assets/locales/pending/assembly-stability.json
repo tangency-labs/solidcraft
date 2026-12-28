@@ -1,0 +1,9 @@
+{
+  "ar": { "cmd.assembly_stability": "الثبات" },
+  "de": { "cmd.assembly_stability": "Standsicherheit" },
+  "en": { "cmd.assembly_stability": "Stability" },
+  "he": { "cmd.assembly_stability": "יציבות" },
+  "ja": { "cmd.assembly_stability": "安定性" },
+  "vi": { "cmd.assembly_stability": "Độ ổn định" },
+  "zh": { "cmd.assembly_stability": "稳定性" }
+}

@@ -1,0 +1,30 @@
+{
+  "ar": {
+    "ui.frame_member.add_path_group": "إضافة مجموعة مسار",
+    "ui.frame_member.path_group": "مجموعة المسار"
+  },
+  "de": {
+    "ui.frame_member.add_path_group": "Pfadgruppe hinzufügen",
+    "ui.frame_member.path_group": "Pfadgruppe"
+  },
+  "en": {
+    "ui.frame_member.add_path_group": "Add path group",
+    "ui.frame_member.path_group": "Path group"
+  },
+  "he": {
+    "ui.frame_member.add_path_group": "הוספת קבוצת נתיב",
+    "ui.frame_member.path_group": "קבוצת נתיב"
+  },
+  "ja": {
+    "ui.frame_member.add_path_group": "パスグループを追加",
+    "ui.frame_member.path_group": "パスグループ"
+  },
+  "vi": {
+    "ui.frame_member.add_path_group": "Thêm nhóm đường dẫn",
+    "ui.frame_member.path_group": "Nhóm đường dẫn"
+  },
+  "zh": {
+    "ui.frame_member.add_path_group": "添加路径组",
+    "ui.frame_member.path_group": "路径组"
+  }
+}

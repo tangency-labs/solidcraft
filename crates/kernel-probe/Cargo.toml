@@ -1,0 +1,14 @@
+[package]
+name = "solidcraft-kernel-probe"
+description = "A tiny kernel of its own behind the kernel interface, built against solidcraft-kernel-api alone: proof that an adapter outside the tree can hold bodies the router reads without their records"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# The kernel interface only: `cargo xtask layers` fails on any other dependency (PROBE_CRATES).
+solidcraft-kernel-api = { workspace = true }

@@ -366,8 +366,69 @@ fn beads_leave_the_part_s_proof_standing() {
         body: 0,
         edge: edge(&part),
         legs: [3.0, 3.0],
-        along: None,
+        faces: None,
     };
     assert_eq!(beads(&[&part], &[joint], 0.0).unwrap().len(), 1);
     assert_eq!(second_cut(part), bare, "the beads dropped the part's proof");
+}
+
+/// solidcore#3714: attaching provenance (and replacing existing tags) leaves a body's proof and
+/// primitive template intact, so the next proved boolean does not re-prove the tagged operand.
+#[test]
+fn attach_keeps_the_proof_and_primitive_template() {
+    use solidcore_ops::provenance::{Carrier, Provenance, FIRST_ID};
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Tag(u32);
+    impl Provenance for Tag {
+        const ID: u64 = FIRST_ID + 101;
+        fn split(&self, c: Option<&Self>) -> Option<Self> {
+            Some(c.cloned().unwrap_or_else(|| self.clone()))
+        }
+        fn merge(&self, r: Option<&Self>) -> Option<Self> {
+            Some(r.cloned().unwrap_or_else(|| self.clone()))
+        }
+        fn coincident(&self, o: Option<&Self>) -> Option<Self> {
+            Some(o.cloned().unwrap_or_else(|| self.clone()))
+        }
+    }
+
+    all_fixes();
+
+    // 1. Proved boolean result: attaching and replacing tags keeps its Outward proof.
+    let untouched = cut(plate(), drill(1));
+    let bare_cut = second_cut(untouched);
+
+    let tagged = cut(plate(), drill(1));
+    let (_, order) = tagged.to_record().unwrap();
+    let initial: Vec<_> = (0..order.faces.len())
+        .map(|i| (Carrier::Face(i), Tag(i as u32)))
+        .collect();
+    tagged.attach(&order, initial).unwrap();
+    let replaced: Vec<_> = (0..order.faces.len())
+        .map(|i| (Carrier::Face(i), Tag(100 + i as u32)))
+        .collect();
+    tagged.attach(&order, replaced).unwrap();
+    assert_eq!(
+        second_cut(tagged),
+        bare_cut,
+        "attach dropped the proved body's proof"
+    );
+
+    // 2. Primitive body: attaching tags keeps its Template certificate too.
+    let (_, bare_prim_calls) = session::profiled(|| cut(plate(), drill(1)));
+    let bare_prim = decisions(&bare_prim_calls);
+
+    let tagged_plate = plate();
+    let (_, plate_order) = tagged_plate.to_record().unwrap();
+    let plate_tags: Vec<_> = (0..plate_order.faces.len())
+        .map(|i| (Carrier::Face(i), Tag(200 + i as u32)))
+        .collect();
+    tagged_plate.attach(&plate_order, plate_tags).unwrap();
+    let (_, tagged_prim_calls) = session::profiled(|| cut(tagged_plate, drill(1)));
+    assert_eq!(
+        decisions(&tagged_prim_calls),
+        bare_prim,
+        "attach dropped the primitive body's template"
+    );
 }

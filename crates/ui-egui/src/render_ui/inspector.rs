@@ -49,10 +49,8 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, selection: &RenderSelection) {
         });
         crate::scenario::publish_rect("render:appearance-footer", band.response.rect);
     } else if *selection == RenderSelection::Output {
-        let labels = [
-            app.tr("cmd.render_start").to_owned(),
-            solidcraft_ui_text::format("render.batch_all_shots", &[("count", &app.session.doc.render.setups.len().to_string())]),
-        ];
+        let labels =
+            [tr!(app, "cmd.render_start").to_owned(), tr!("render.batch_all_shots", count = &app.session.doc.render.setups.len().to_string())];
         let stacked = ui_kit::icon_label_width(ui, &labels[0], Some("play"), true)
             + ui.spacing().item_spacing.x
             + ui_kit::icon_label_width(ui, &labels[1], Some("play"), false)
@@ -72,7 +70,7 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, selection: &RenderSelection) {
         .show(ui, |ui| {
             let before = setups::draft(app).ok();
             let rollback = app.render_workspace.view.clone();
-            let response = ui.scope(|ui| match selection {
+            let draw = |ui: &mut egui::Ui| match selection {
                 RenderSelection::Nothing => inspector::scene_controls(app, ui),
                 RenderSelection::Object(_) => {
                     selection_appearance::controls(app, ui);
@@ -86,7 +84,13 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, selection: &RenderSelection) {
                 RenderSelection::Sampling => inspector::sampling_editor(app, ui),
                 RenderSelection::Effects => super::effects::output_controls(app, ui),
                 RenderSelection::Check => inspector::check_editor(app, ui),
-            });
+            };
+            // The frame supplies the editor's one child scope. Nesting it would change saved section IDs.
+            let response = if matches!(selection, RenderSelection::Nothing) {
+                egui::Frame::NONE.inner_margin(ui_kit::Panel::environment_inset()).show(ui, draw)
+            } else {
+                ui.scope(draw)
+            };
             if matches!(selection, RenderSelection::Output | RenderSelection::Sampling | RenderSelection::Effects | RenderSelection::Wear)
                 && let Some(before) = before
                 && let Err(error) = setups::persist_editor(app, &before)
@@ -144,7 +148,7 @@ fn kind(selection: &RenderSelection) -> &'static str {
 
 fn title(app: &SolveApp, selection: &RenderSelection) -> (String, &'static str) {
     let (key, icon) = match selection {
-        RenderSelection::Nothing => ("render.page_scene", "render_scene"),
+        RenderSelection::Nothing => ("render.page_settings", "render_scene"),
         RenderSelection::Object(items) => {
             let name = items
                 .last()
@@ -153,7 +157,7 @@ fn title(app: &SolveApp, selection: &RenderSelection) -> (String, &'static str) 
                     solidcraft_engine::Sel::Occurrence { path } => app.session.occurrence_placement(path).ok().map(|p| p.name),
                     _ => None,
                 })
-                .unwrap_or_else(|| app.tr("render.page_appearance").to_owned());
+                .unwrap_or_else(|| tr!(app, "render.page_appearance").to_owned());
             return (name, "body");
         }
         RenderSelection::Shot(name) => return (name.clone(), "camera"),
@@ -162,7 +166,7 @@ fn title(app: &SolveApp, selection: &RenderSelection) -> (String, &'static str) 
                 .ok()
                 .and_then(|rows| rows.into_iter().find(|row| &row.id == id))
                 .map(|row| light::name(app, &row))
-                .unwrap_or_else(|| app.tr("render.tree_lights").to_owned());
+                .unwrap_or_else(|| tr!(app, "render.tree_lights").to_owned());
             return (name, "render_scene");
         }
         RenderSelection::Wear => ("render.wear_title", "appearance"),
@@ -173,5 +177,5 @@ fn title(app: &SolveApp, selection: &RenderSelection) -> (String, &'static str) 
         RenderSelection::Effects => ("render.page_effects", "camera"),
         RenderSelection::Check => ("render.children.check", "inspect"),
     };
-    (app.tr(key).to_owned(), icon)
+    (app.tr_by_id(key).to_owned(), icon)
 }

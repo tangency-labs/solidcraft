@@ -16,6 +16,7 @@
 //! Either says "assembly" when the file brought more than one body or a component tree. The
 //! context menu's "Turn Up Axis" fixes it any time.
 
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -94,7 +95,7 @@ fn remember(app: &mut SolveApp, answer: Answer) {
 }
 
 /// How long the note stays up when nobody is pointing at it, in seconds.
-pub const NOTE_SECONDS: f64 = 10.0;
+pub use crate::ui_kit::present::notices::STAND_UP_SECONDS as NOTE_SECONDS;
 
 // Which way a just-opened file seems to stand (`upright`). A part rests on its flat faces: the
 // planar area facing down Z (a Z-up file's base) is weighed against the larger of the planar
@@ -127,7 +128,7 @@ pub enum Upright {
 /// The flat area of `mesh` facing down Z, facing down Y and facing up Y, looking at no more than
 /// `budget` triangles.
 pub fn flat_areas(mesh: &solidcraft_engine::geom::Mesh, budget: usize) -> [f64; 3] {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     struct Face {
         first: Vec3,
         area: f64,
@@ -138,7 +139,7 @@ pub fn flat_areas(mesh: &solidcraft_engine::geom::Mesh, budget: usize) -> [f64; 
         return [0.0; 3];
     }
     let stride = count.div_ceil(budget).max(1);
-    let planar = PLANAR_DEGREES.to_radians().cos();
+    let planar = PLANAR_DEGREES.to_radians().det_cos();
     let mut faces: std::collections::HashMap<u32, Face> = std::collections::HashMap::new();
     for (i, tri) in mesh.triangles.iter().enumerate().step_by(stride) {
         let corner = |k: usize| tri.get(k).and_then(|&v| mesh.positions.get(v as usize)).copied();
@@ -156,7 +157,7 @@ pub fn flat_areas(mesh: &solidcraft_engine::geom::Mesh, budget: usize) -> [f64; 
         face.area += len * 0.5;
         face.flat &= face.first.dot(unit) >= planar;
     }
-    let facing = FACING_DEGREES.to_radians().cos();
+    let facing = FACING_DEGREES.to_radians().det_cos();
     let mut areas = [0.0; 3];
     for face in faces.values().filter(|f| f.flat && f.area.is_finite()) {
         let n = face.first;
@@ -287,7 +288,7 @@ pub fn offer(app: &mut SolveApp, path: &str, before: &[String], result: Option<&
     if cfg!(not(target_arch = "wasm32")) && crate::open_meshing::active(app) {
         app.stand_up_later = Some(Later {
             asked,
-            revision: app.session.revision,
+            revision: app.session.authoring_revision(),
             #[cfg(not(target_arch = "wasm32"))]
             worker: None,
         });
@@ -335,7 +336,8 @@ impl Asked {
 /// An offer waiting for its estimate, made on a thread of its own (see [`offer`]).
 pub(crate) struct Later {
     asked: Asked,
-    /// The design's revision when it was asked: a design changed meanwhile drops the offer.
+    /// The design's authoring revision when it was asked: a design changed meanwhile drops the
+    /// offer, one whose tab was only left and shown again does not.
     revision: u64,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<crate::starting::Worker<Upright>>,
@@ -347,7 +349,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(test)]
     let meshing = crate::open_meshing::active(app);
     let Some(later) = app.stand_up_later.as_mut() else { return };
-    if later.revision != app.session.revision {
+    if later.revision != app.session.authoring_revision() {
         app.stand_up_later = None;
         return;
     }
@@ -435,7 +437,20 @@ pub fn leave(app: &mut SolveApp) {
     clear_offer(app);
 }
 
-fn clear_offer(app: &mut SolveApp) {
+/// "Don't ask again", in the dialog or the note: keeps the file as it opened, ends the offers that
+/// wait in the other tabs and turns the offer off. Preferences › Design turns it back on, for files
+/// opened after that.
+fn never(app: &mut SolveApp) {
+    leave(app);
+    for slot in app.docs.background_mut() {
+        slot.stand_up = Parked::default();
+    }
+    app.preferences.offer_stand_up = false;
+}
+
+/// Drops the offer, made or still waiting for its estimate: it was answered, or the design it was
+/// for was closed or replaced in its tab.
+pub(crate) fn clear_offer(app: &mut SolveApp) {
     app.stand_up_digest = None;
     app.stand_up = None;
     app.stand_up_reason = false;
@@ -443,6 +458,58 @@ fn clear_offer(app: &mut SolveApp) {
     app.stand_up_assembly = false;
     app.stand_up_note = false;
     app.stand_up_note_since = None;
+    app.stand_up_later = None;
+}
+
+/// A design's offer, made or still waiting for its estimate, parked with the design in its tab
+/// slot while another design is shown (#6990). It names bodies and a placement by names and
+/// numbers every design reuses, so another design must never show it or be turned by it.
+#[derive(Default)]
+pub(crate) struct Parked {
+    session: Option<u64>,
+    bodies: Option<Vec<String>>,
+    occurrence: Option<u64>,
+    digest: Option<String>,
+    reason: bool,
+    assembly: bool,
+    note: bool,
+    note_since: Option<f64>,
+    later: Option<Later>,
+}
+
+/// The offer of the design shown until now, leaving none. The note has its whole time again when
+/// its design is next shown, but not after a swap that only draws a view window (`presenting`):
+/// that happens at every frame.
+pub(crate) fn take_offer(app: &mut SolveApp, presenting: bool) -> Parked {
+    let parked = Parked {
+        session: Some(app.session.uid),
+        bodies: app.stand_up.take(),
+        occurrence: app.stand_up_occurrence,
+        digest: app.stand_up_digest.take(),
+        reason: app.stand_up_reason,
+        assembly: app.stand_up_assembly,
+        note: app.stand_up_note,
+        note_since: app.stand_up_note_since.filter(|_| presenting),
+        later: app.stand_up_later.take(),
+    };
+    clear_offer(app);
+    parked
+}
+
+/// Puts back the offer parked with the design now shown. One parked with another session (the
+/// slot's design was replaced meanwhile) is dropped, as is any while offers are turned off.
+pub(crate) fn restore_offer(app: &mut SolveApp, parked: Parked) {
+    if parked.session != Some(app.session.uid) || !app.preferences.offer_stand_up {
+        return;
+    }
+    app.stand_up = parked.bodies;
+    app.stand_up_occurrence = parked.occurrence;
+    app.stand_up_digest = parked.digest;
+    app.stand_up_reason = parked.reason;
+    app.stand_up_assembly = parked.assembly;
+    app.stand_up_note = parked.note;
+    app.stand_up_note_since = parked.note_since;
+    app.stand_up_later = parked.later;
 }
 
 /// The offer is waiting as the note (drawn by the shared toast). No side effects.
@@ -450,22 +517,27 @@ pub(crate) fn note_pending(app: &SolveApp) -> bool {
     app.stand_up_note && app.stand_up.is_some()
 }
 
-/// The note due this frame, as its text, for the shared toast (`viewport::transient_messages`) to
-/// draw with the buttons `note_labels`. Its clock starts the first frame it is drawn; after
+pub(crate) fn note_message(app: &SolveApp) -> Option<&'static str> {
+    note_pending(app).then_some(if app.stand_up_assembly {
+        "Did this assembly open the wrong way up?"
+    } else {
+        "Did this part open the wrong way up?"
+    })
+}
+
+/// The note's clock starts the first frame it is drawn. After
 /// `NOTE_SECONDS` without the pointer on it (`note_keep`) it goes, leaving the file as it opened.
-pub(crate) fn note_due(app: &mut SolveApp, ctx: &egui::Context) -> Option<String> {
+pub(crate) fn note_due(app: &mut SolveApp, ctx: &egui::Context) -> Option<&'static str> {
     if !note_pending(app) {
         return None;
     }
     let now = ctx.input(|i| i.time);
     let since = *app.stand_up_note_since.get_or_insert(now);
-    let shown = now - since;
-    if !shown.is_finite() || shown >= NOTE_SECONDS {
+    if crate::ui_kit::present::notices::expired(since, now, NOTE_SECONDS) {
         leave(app);
         return None;
     }
-    let text = if app.stand_up_assembly { "Did this assembly open the wrong way up?" } else { "Did this part open the wrong way up?" };
-    Some(solidcraft_ui_text::tr_label(text).to_string())
+    note_message(app)
 }
 
 /// The handles of the note's buttons, in order: the quarter turn, then turning the offer off. They
@@ -478,9 +550,7 @@ pub const NOTE_HANDLES: [&str; 2] = ["stand_up:stand", "stand_up:never"];
 pub const NOTE_CLOSE_HANDLES: [&str; 2] = ["toast:stand_up:close", "stand_up:dismiss"];
 
 /// The note's button labels, in the order of `NOTE_HANDLES`.
-pub(crate) fn note_labels() -> [String; 2] {
-    [solidcraft_ui_text::tr_label("Stand it up").to_string(), solidcraft_ui_text::tr_label("Don't ask again").to_string()]
-}
+pub(crate) const NOTE_LABELS: [&str; 2] = ["Stand it up", "Don't ask again"];
 
 /// The share of the note's time left now, 1 to 0, for the countdown ring around its close (×).
 /// Pointing at it (`note_keep`) starts its time again, so the ring is full while it is pointed at.
@@ -491,8 +561,8 @@ pub(crate) fn note_left(app: &SolveApp, ctx: &egui::Context) -> f32 {
 
 /// The note was drawn at `rect`: a pointer on it keeps it from going.
 pub(crate) fn note_keep(app: &mut SolveApp, ctx: &egui::Context, rect: egui::Rect) {
-    if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| rect.contains(pos)) {
-        app.stand_up_note_since = Some(ctx.input(|i| i.time));
+    if let Some(now) = crate::ui_kit::present::notices::hover_time(ctx, rect) {
+        app.stand_up_note_since = Some(now);
     }
 }
 
@@ -504,11 +574,7 @@ pub(crate) fn note_act(app: &mut SolveApp, index: usize) {
                 app.set_status(e, true);
             }
         }
-        // As the dialog's Don't ask again: Preferences › Design turns the offer back on.
-        1 => {
-            leave(app);
-            app.preferences.offer_stand_up = false;
-        }
+        1 => never(app),
         _ => leave(app),
     }
 }
@@ -521,6 +587,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let title = if app.stand_up_assembly { "Stand this assembly up?" } else { "Stand this part up?" };
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_stand_up"), "move", solidcraft_ui_text::tr_label(title))
         .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 140.0))
+        .leave_keys_to_view()
         .actions("Stand it up", "Leave it", Some("Don't ask again"))
         .show(ctx, true, |ui| {
             ui_kit::text(
@@ -554,10 +621,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
         ui_kit::Action::Cancel => leave(app),
-        ui_kit::Action::Apply => {
-            leave(app);
-            app.preferences.offer_stand_up = false;
-        }
+        ui_kit::Action::Apply => never(app),
         ui_kit::Action::None if closed => leave(app),
         ui_kit::Action::None => {}
     }

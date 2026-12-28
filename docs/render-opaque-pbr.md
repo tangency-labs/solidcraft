@@ -38,7 +38,11 @@ still refuse; an inert label never enables refraction.
 `material.create/edit` accept the same optional `pbr` block alongside a default
 appearance/color. A named PBR default also requires opacity exactly one, even
 when the command omits `pbr`; invalid combinations refuse before creating or
-editing the material. A density-only edit retains the entire existing look. Visual
+editing the material. A density-only edit retains the entire existing look.
+`material.edit` with `opacity` or `pbr` but no `appearance` or `color` changes the
+material's current look; a PBR look made translucent needs `pbr: null` too, and a
+material without a look needs a `color` (the colour its bodies show depends on the
+theme, so none is assumed). Visual
 response changes do not modify density, geometry, placement or engineering axes.
 No grade-specific optical or mechanical values are inferred from a name or color.
 
@@ -57,10 +61,12 @@ In-design swatches retain and reuse the response.
 ## Inspect, replace and inherit a look
 
 `appearance.chain` is a read-only command. Supply exactly one target: a body,
-a face index from `model.faces` with its body, or a component name/ID:
+a face from `model.faces` (its index or its name) with its body, or a component
+name/ID:
 
 ```json
 {"command":"appearance.chain","params":{"target":{"body":"Specimen","face":0}}}
+{"command":"appearance.chain","params":{"target":{"body":"Specimen","face":"F2:top"}}}
 {"command":"appearance.chain","params":{"target":{"component":"Housing"}}}
 ```
 
@@ -138,7 +144,7 @@ material properties. Oak is a uniform preview without grain; PLA has no printed
 layers; satin metals use an isotropic response. A physical material's density and
 engineering axes remain independent of these visual choices.
 
-The source values live in `assets/appearances/opaque_finishes.rs`. Assigning a
+The source values live in `crates/doc/embedded/assets/appearances/opaque_finishes.rs`. Assigning a
 preset saves its values inside the existing look, so a later library update does
 not change a saved assignment. This addition does not change the design format.
 

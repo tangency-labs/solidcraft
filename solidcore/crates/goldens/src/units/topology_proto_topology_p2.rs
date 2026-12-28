@@ -15,7 +15,7 @@
 //! upstream ends the record with `-2`: the port reports those as
 //! [`SolidError::InvalidInput`], which the interpreter turns into the `-2`. The two
 //! conservative guards of the reference shim (a duplicated entry in the list a resolve deletes from, zero-length intervals
-//! where a reparameterisation can follow, plan/upstream-issues.md HANG-12) are mirrored
+//! where a reparameterisation can follow, HANG-12) are mirrored
 //! here explicitly, as is its `Imprint` guard for a merge into a bare region, face or
 //! edge stand-in, whose `GetBrep` is `NULL` ([`imprint_reaches_missing_brep`]).
 //!
@@ -50,6 +50,7 @@ use super::topology_proto_topology_p1::{
 use crate::case::{CaseContext, CaseSource};
 use crate::runner::default_cases;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// Generated cases per run, whatever `--seeds` says (it can only raise this).
 pub const MIN_GENERATED: usize = 1500;
@@ -341,8 +342,7 @@ pub(super) fn run_op(
             let vds = r
                 .mgr
                 .proto_vertex(v)
-                .map(|x| x.vertex_definitions().to_vec())
-                .unwrap_or_default();
+                .map_or_default(|x| x.vertex_definitions().to_vec());
             if has_dup(&vds) {
                 *skip = true;
                 return Ok(());
@@ -446,8 +446,7 @@ pub(super) fn run_op(
                 let others = r
                     .mgr
                     .proto_edge(o)
-                    .map(|x| x.edge_definitions().to_vec())
-                    .unwrap_or_default();
+                    .map_or_default(|x| x.edge_definitions().to_vec());
                 let no = others.len();
                 if no >= 1 && (ne > 0 || no >= 2) {
                     if ne > 0 && (zero_len(&ivl) || !pe_tangent_ok(&r.k, r, e)?) {
@@ -475,8 +474,7 @@ pub(super) fn run_op(
             let eds = r
                 .mgr
                 .proto_edge(e)
-                .map(|x| x.edge_definitions().to_vec())
-                .unwrap_or_default();
+                .map_or_default(|x| x.edge_definitions().to_vec());
             if has_dup(&eds) {
                 *skip = true;
                 return Ok(());
@@ -488,8 +486,7 @@ pub(super) fn run_op(
             let kept: Vec<H> = r
                 .mgr
                 .proto_edge(e)
-                .map(|x| x.edge_definitions().to_vec())
-                .unwrap_or_default()
+                .map_or_default(|x| x.edge_definitions().to_vec())
                 .iter()
                 .filter_map(|&d| r.mgr.edge_def(d))
                 .flat_map(|d| [d.xsect_curve_3d(), d.xsect_uv_curve(1), d.xsect_uv_curve(2)])
@@ -1168,7 +1165,7 @@ fn real_face_script(rng: &mut Rng) -> Script {
         0 => 1.0,
         1 => 1e3,
         2 => 1e-3,
-        _ => 10f64.powf(rng.uniform(-2.0, 2.0)),
+        _ => det::powf(10f64, rng.uniform(-2.0, 2.0)),
     };
     // P(u, v) = (u s, v s, u v z s): planar or twisted
     let z = if rng.chance(0.3) { rng.uniform(-0.5, 0.5) } else { 0.0 };

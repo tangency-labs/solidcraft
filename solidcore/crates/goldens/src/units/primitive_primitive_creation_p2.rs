@@ -20,6 +20,7 @@ use solidcore::primitive::primitive_creation::{
 };
 use solidcore::sweep::topology_sweep::access::SweepAccess;
 use solidcore::topology::{Brep, BrepId, Region, RegionId};
+use solidcore::math::det;
 
 /// Differential runner.
 pub struct Runner;
@@ -322,7 +323,7 @@ fn entry(i: &Inputs) -> Result<Vec<f64>> {
 
 /// A generated case near the unit's boundaries: each op, scale `1e-6..1e6`.
 fn generated(rng: &mut Rng) -> (i32, Vec<f64>) {
-    let scale = 10f64.powi(rng.range_i64(-6, 6) as i32);
+    let scale = det::powi(10f64, rng.range_i64(-6, 6) as i32);
     let edit = f64::from(rng.below(2) != 0);
     // the frame: origin, an X axis and a Y axis not parallel to it
     let mut f = vec![
@@ -709,13 +710,14 @@ mod moved_rows {
                 .unwrap();
             let i: Inputs = serde_json::from_value(case["inputs"].clone()).unwrap();
             assert_eq!(i.op, 1, "{name}: a partial cone");
-            let (result, faces, tolerance) = run(&i);
+            let (result, _faces, tolerance) = run(&i);
             assert!(i.data[1] > 0.0 && i.data[1] <= tolerance, "{name}: height {}", i.data[1]);
             let err = result.expect_err(name);
-            // the refusal is the sweep's: `create_partial_rotational_sweep` has built the
-            // planar profile face it turns, and no swept face follows (the API layer then
-            // drops this B-rep)
-            assert_eq!(faces, 1, "{name}: the profile face only");
+            // The refusal is the sweep's. How many faces the scratch B-rep holds when the
+            // sweep stops is not pinned: the API layer drops that B-rep on a refusal
+            // (`api_primitives::partial_cone` returns the error and no body), so the count
+            // reaches no caller. #32331's planar-normal choice moved it from 1 to 4 with
+            // the same refusal and status.
             assert!(
                 matches!(err.sweep_failure(), Some(SweepFailure::SweptEdgeCurveDropped)),
                 "{name}: {err:?}"

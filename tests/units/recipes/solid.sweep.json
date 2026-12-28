@@ -1,0 +1,242 @@
+[
+  {
+    "call": {
+      "command": "solid.sweep",
+      "params": {
+        "face": [
+          0,
+          "$V",
+          0
+        ],
+        "path": [
+          "l1"
+        ],
+        "path_sketch": "Path"
+      }
+    },
+    "field": ".face",
+    "note": "a pick on the box's x = 0 face; reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 50.8,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.sweep): invalid parameters for `solid.sweep`: `face` must be a point [x, y, z] on the face"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "B",
+          "corner": [
+            "-1 in",
+            "-1 in",
+            "-1 in"
+          ],
+          "height": "2 in",
+          "length": "1 in",
+          "width": "2 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Path",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "4 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.sweep",
+      "params": {
+        "path_body": "Block",
+        "path_edges": [
+          [
+            50.8,
+            0,
+            "$V"
+          ]
+        ],
+        "sketch": "Prof"
+      }
+    },
+    "field": ".path_edges<PathEdgePoints>[]",
+    "note": "a pick on the block's bottom front edge; reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 57.15,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.sweep): invalid parameters for `solid.sweep`: each `path_edges` entry must be a point [x,y,z]"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Block",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "2 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Prof",
+          "plane": "YZ"
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "radius": "0.25 in"
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.sweep",
+      "params": {
+        "path": [
+          "l1"
+        ],
+        "path_sketch": "Path",
+        "profiles": [
+          {
+            "point": [
+              "$V",
+              0
+            ]
+          }
+        ],
+        "sketch": "Prof"
+      }
+    },
+    "field": ".profiles<Profiles>[].point",
+    "note": "a point inside the profile (sketch coordinates); the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 50.8,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.sweep): invalid parameters for `solid.sweep`: profile point must be [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Prof",
+          "plane": "YZ"
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Path",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "4 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  }
+]

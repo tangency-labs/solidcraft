@@ -1,0 +1,155 @@
+[
+  {
+    "call": {
+      "command": "sketch.intersection_curve",
+      "params": {
+        "a": {
+          "face": [
+            0,
+            50.8,
+            "$V"
+          ]
+        },
+        "b": {
+          "face": [
+            0,
+            50.8,
+            50.8
+          ]
+        }
+      }
+    },
+    "field": ".a<IntersectionSideA>.face",
+    "note": "tried face/face, body/face with boxes on XY, XZ and YZ sketch planes (also 3D sketch): always 'projects to nothing'; body/body works, so the face forms were not exercised",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.intersection_curve): invalid parameters for `sketch.intersection_curve`: cannot project {\"face\":[0,50.8,\"0.25 in\"]}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            "-2 in",
+            "1 in",
+            "2 in"
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "offset": "2 in",
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.intersection_curve",
+      "params": {
+        "a": {
+          "face": [
+            0,
+            50.8,
+            25.4
+          ]
+        },
+        "b": {
+          "face": [
+            "$V",
+            50.8,
+            50.8
+          ]
+        }
+      }
+    },
+    "field": ".b<IntersectionSideB>.face",
+    "note": "face/face of two boxes: the number form meets now that an edge the imprint places inside a face counts (solidcore#3563; before, always 'projects to nothing'); the text and unit forms are not projected",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.intersection_curve): invalid parameters for `sketch.intersection_curve`: cannot project {\"face\":[\"0.25 in\",50.8,50.8]}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            "-2 in",
+            "1 in",
+            "2 in"
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "offset": "2 in",
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

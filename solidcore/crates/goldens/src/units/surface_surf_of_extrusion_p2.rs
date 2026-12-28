@@ -1636,6 +1636,7 @@ mod tests {
     use solidcore::geom::extent2d::Extent2d;
     use solidcore::math::EFF_ZERO_SQRT;
     use std::collections::BTreeMap;
+    use solidcore::math::det;
 
     /// The generator segment's start, its direction, the sweep vector and the plane of
     /// `gen1053`, from its inputs.
@@ -1714,9 +1715,16 @@ mod tests {
     /// `|P(min) P(mid)| + |P(mid) P(max)|` over its domain (`first_surface_tolerance`);
     /// they are asked for at that tolerance here, since the default is now sized from
     /// both surfaces and far finer.
+    ///
+    /// `gen0581` has more than a touch since #36577: its start point's trace ends where a side
+    /// of each surface cross, 1.2 mm on, which is longer than the tolerance asked for (1.0).
+    /// The surfaces are 0.19 apart at its ends and under 1e-2 apart a quarter of the way, so
+    /// they do meet along it. It is certified as that crossing: at 65 points both UV curves lie
+    /// in the domains and the surfaces there within the tolerance of the curve and each other.
     #[test]
     fn wr51_restored_touching_points_are_certified_contacts() {
         use solidcore::intersect::surface_intersector::SurfaceIntersector;
+        use solidcore::surface::surface::p2::TsectCurveType;
         let names = [
             "global_extrusion_skew",
             "global_bspline",
@@ -1774,6 +1782,30 @@ mod tests {
             let r = this
                 .global_surface_intersect(&k, &d, &other, &od, [true, true], Some(tol), *ang)
                 .unwrap();
+            if name == "gen0581" {
+                assert_eq!(r.curve_types, [TsectCurveType::Crossing], "{name}");
+                let c3 = &r.curves_3d[0];
+                let ivl = c3.natural_interval();
+                let end = |t: f64| c3.evaluate_point(&k, t).unwrap();
+                assert!(end(ivl.min()).distance(end(ivl.max())) > tol, "{name}: a touch");
+                let mut nearest = f64::MAX;
+                for i in 0..=64 {
+                    let t = ivl.evaluate(f64::from(i) / 64.0);
+                    let on = |s: &Surface, d: &Extent2d, c: &Option<solidcore::curve::curve::Curve>| {
+                        let uv = c.as_ref().unwrap().evaluate_point(&k, t).unwrap();
+                        let uv = Point2::new(uv.x, uv.y);
+                        assert!(d.contains_point(uv, 1e-9), "{name} at {t}: {uv:?} outside {d:?}");
+                        s.evaluate_point(&k, uv).unwrap()
+                    };
+                    let q1 = on(&this, &d, &r.surface1_uv_curves[0]);
+                    let q2 = on(&other, &od, &r.surface2_uv_curves[0]);
+                    let apart = q1.distance(q2);
+                    assert!(apart < tol && end(t).distance(q1) < tol, "{name} at {t}: {apart:e}");
+                    nearest = nearest.min(apart);
+                }
+                assert!(nearest < 1e-2, "{name}: the surfaces stay {nearest:e} apart");
+                continue;
+            }
             crate::units::intersect_surface_intersector_p5::certify_restored_touching_point(
                 &k,
                 [&this, &other],
@@ -1806,7 +1838,7 @@ mod tests {
             let BuildIn::Canonical { vec } = &surf.build else {
                 panic!("expected the canonical sweep vector");
             };
-            let (sin, cos) = d[usize::from(end)].to_radians().sin_cos();
+            let (sin, cos) = det::sin_cos(d[usize::from(end)].to_radians());
             v3(*c) + v3(*x) * (*r * cos) + v3(*y) * (*r * sin) + v3(*vec) * height
         }
 
@@ -2803,11 +2835,16 @@ mod tests {
 
     /// tangency-labs/solidcraft#17720: the rows whose curve count the default from both
     /// surfaces moved, replayed through the tube certificate: each curve is one
-    /// component, except in these known rows (tangency-labs/solidcraft#18488):
-    /// - `gen0197`, `gen0401`, `gen0467`, `gen0510`: the intersector splits one component
-    ///   at a knot line of a degree-1 profile, and the pieces meet end to end on it;
-    /// - `gen0188`, `gen1119`: curves 1 and 2 end inside both domains, with an arc of their
-    ///   component in no curve between them (main leaves the same arc uncovered).
+    /// component. `gen0197`, `gen0401`, `gen0467`, `gen0510` and `gen0188` cross a
+    /// degree-1 knot line, of the profile or of the other surface, where the intersection
+    /// turns a corner: it stays one curve across it (tangency-labs/solidcraft#18488).
+    /// `gen0353`'s count did not move, but it crosses such lines too: its six curves were
+    /// four components, and are four curves.
+    ///
+    /// `gen1119` had the same gap until #22991: the extrusion's drops along that arc
+    /// settled 3e-3 to 2.3e-2 off it, where a foot within 4e-5 lies on another part of the
+    /// profile. Its curve 1 now runs the whole arc, from the extrusion's `u = 0` edge back
+    /// to it, and is certified as its own component.
     #[test]
     fn moved_count_rows_are_certified_components() {
         let each = |n: usize| -> Vec<Vec<usize>> { (0..n).map(|i| vec![i]).collect() };
@@ -2822,14 +2859,15 @@ mod tests {
             ("gen0874", each(3), vec![]),
             ("gen1055", each(1), vec![]),
             ("gen1107", each(2), vec![]),
+            ("gen1119", each(2), vec![]),
             ("gen1140", each(2), vec![]),
             ("global_cylinder_class", each(2), vec![]),
-            ("gen0197", vec![vec![0, 1]], vec![]),
-            ("gen0401", vec![vec![0, 2, 1]], vec![]),
-            ("gen0467", vec![vec![0, 1]], vec![]),
-            ("gen0510", vec![vec![0, 1]], vec![]),
-            ("gen0188", each(1), vec![1, 2]),
-            ("gen1119", each(1), vec![1, 2]),
+            ("gen0197", each(1), vec![]),
+            ("gen0401", each(1), vec![]),
+            ("gen0467", each(1), vec![]),
+            ("gen0510", each(1), vec![]),
+            ("gen0188", each(2), vec![]),
+            ("gen0353", each(4), vec![]),
         ];
         for (name, chains, open) in rows {
             let k = Kernel::default();

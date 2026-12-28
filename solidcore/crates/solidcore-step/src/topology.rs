@@ -31,7 +31,8 @@
 //! deviations still carry their own allowances; the source's tolerance remains the record's.
 //!
 //! Pcurves are the closed forms the 3D edges have on our surfaces ([`pcurve::exact_pcurves`]); a
-//! use with none gets its pcurve from the kernel ([`read_solids_with`], SMLib's own trims), except
+//! use with none gets its pcurve from the kernel ([`read_solids_with`], SMLib's own trims; with no
+//! maker given, only for an intersection curve on a cylinder, cone, sphere or torus), except
 //! on a face that winds round its axis more than a turn, whose pcurves are its edges' own angle
 //! and height, followed round the axis (`crate::assembly`'s `wound`). The file's own PCURVE
 //! entities are not used.
@@ -42,6 +43,7 @@
 use crate::vec::Vec3Geom as _;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
+use std::sync::OnceLock;
 
 pub use crate::assembly::Solid;
 use crate::assembly::{
@@ -49,14 +51,15 @@ use crate::assembly::{
     spline_surface, transposed, unsupported, v3,
 };
 use crate::kernel::{CurveEval, SurfaceEval};
-use solidcore_ops::pcurve::Trims;
+use solidcore_ops::pcurve::{KernelTrims, TrimFace, Trims};
 use solidcore_record::Vec3;
-use solidcore_record::brep::{self, Brep, Curve as BCurve, Frame, Natural, Surface as BSurface, Vertex};
+use solidcore_record::brep::{self, Brep, Curve as BCurve, Curve2, Frame, Natural, Surface as BSurface, Vertex};
 
-use crate::geom::{BSplineCurve, BSplineSurface, Curve, P3, Placement, Transform, dot, scale, sub};
+use crate::geom::{BSplineCurve, BSplineSurface, Curve, P3, Placement, Transform, cross, dot, norm, scale, sub};
 use crate::p21::{Entity, Exchange, Param};
 use crate::read::{R, Reader};
 use crate::units;
+use solidcore::math::{EFF_ZERO, det};
 
 pub(crate) mod swept;
 
@@ -76,6 +79,12 @@ pub const MAX_BOUNDS: usize = 10_000;
 pub const MAX_FILE_FACES: usize = 5_000_000;
 /// Most solid items read from one file.
 pub const MAX_SOLIDS: usize = 100_000;
+/// Most threads a file's solids are read on.
+#[cfg(not(target_arch = "wasm32"))]
+const MOST_READERS: usize = 16;
+/// Their stack: no less than a main thread's, which reads a file of one solid.
+#[cfg(not(target_arch = "wasm32"))]
+const READER_STACK: usize = 16 << 20;
 /// Deepest nesting of ORIENTED_EDGE in ORIENTED_EDGE, ORIENTED_FACE in ORIENTED_FACE.
 const MAX_NESTING: usize = 4;
 /// Samples along a curve when projecting a vertex onto it.
@@ -112,7 +121,7 @@ fn flag(p: Option<&Param>, what: &str) -> R<bool> {
 }
 
 /// Items and context of a representation entity (plain or complex).
-fn representation(e: &Entity) -> Option<(Vec<u64>, Option<u64>)> {
+pub(crate) fn representation(e: &Entity) -> Option<(Vec<u64>, Option<u64>)> {
     let p = if e.is_complex() {
         e.record("REPRESENTATION")
             .or_else(|| e.records.iter().find(|r| r.name.ends_with("REPRESENTATION") && r.params.len() >= 3).map(|r| r.params.as_slice()))?
@@ -251,17 +260,60 @@ impl Index {
 
 /// Read every solid of the file. A solid that cannot be read is listed in
 /// [`Solids::failures`] with its reason; the others are still read. A face's use with no
-/// closed-form pcurve refuses its solid: [`read_solids_with`] has a kernel make those.
+/// closed-form pcurve is made by [`KernelTrims`] where its edge is an intersection curve (a
+/// spline) on a cylinder, cone, sphere or torus; any other refuses its solid:
+/// [`read_solids_with`] has a kernel make those.
 pub fn read_solids(ex: &Exchange) -> Solids {
-    read_solids_in(ex, None)
+    read_solids_in(ex, Some(&IntersectionTrims), readers(), MAX_FILE_FACES)
 }
 
-/// [`read_solids`], with `trims` making the pcurves of uses that have no closed form.
+/// The [`Trims`] of a read with none given: [`KernelTrims`], for the intersection curves a
+/// boolean leaves on analytic curved faces.
+struct IntersectionTrims;
+
+impl Trims for IntersectionTrims {
+    fn trims(&self, face: &TrimFace<'_>) -> Result<Vec<Vec<Curve2>>, String> {
+        KernelTrims.trims(face)
+    }
+
+    fn takes(&self, surface: &BSurface, curve: &BCurve) -> bool {
+        matches!(surface, BSurface::Cylinder { .. } | BSurface::Cone { .. } | BSurface::Sphere { .. } | BSurface::Torus { .. })
+            && matches!(curve, BCurve::Spline { .. } | BCurve::RationalSpline { .. } | BCurve::SurfaceIntersection { .. })
+    }
+}
+
+/// [`read_solids`], with `trims` making the pcurves of uses that have no closed form. [`KernelTrims`]
+/// makes any of them, those on spline surfaces included, which [`read_solids`] refuses.
 pub fn read_solids_with(ex: &Exchange, trims: &dyn Trims) -> Solids {
-    read_solids_in(ex, Some(trims))
+    read_solids_in(ex, Some(trims), readers(), MAX_FILE_FACES)
 }
 
-fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
+/// The threads a file's solids are read on: one where the calling thread's cancel token counts
+/// its polls, which several threads would count in another order.
+fn readers() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if solidcore_ops::cancel::current().is_some_and(|t| t.counts_polls()) {
+            return 1;
+        }
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(MOST_READERS))
+    }
+}
+
+// Raw EDGE_CURVE endpoints are independent of the reader's units. Index
+// them once, lazily, for all bodies in an exchange. Exact coincidence is
+// still checked in each builder's own geometry context.
+type EdgePartners = OnceLock<HashMap<u64, HashSet<u64>>>;
+
+/// Every solid in the file's order, read on up to `threads` threads with at most `budget` faces
+/// in all. A solid read on another thread is the one this thread would read: it depends on the
+/// exchange, its units and `trims` alone.
+fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>, threads: usize, mut budget: usize) -> Solids {
+    let edge_partners = EdgePartners::new();
     let mut solids: Vec<u64> = ex.entities.iter().filter(|(_, e)| SOLID_ITEMS.contains(&e.name())).map(|(id, _)| *id).collect();
     solids.sort_unstable();
     let mut index = Index::new(ex);
@@ -281,7 +333,7 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
         }
     }
     let mut out = Solids::default();
-    let mut budget = MAX_FILE_FACES;
+    let mut ahead = read_ahead(ex, &items, &index, trims, &edge_partners, threads, budget);
     let mut readers: HashMap<u64, (Reader<'_>, units::Context)> = HashMap::new();
     for (n, item) in items.into_iter().enumerate() {
         if n >= MAX_SOLIDS {
@@ -295,7 +347,15 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
             (Reader::new(ex, c.units), c)
         });
         let context = *context;
-        match read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false) {
+        let read = match ahead.remove(&item) {
+            // (it had faces enough of its own: it is the same where what is left holds them)
+            Some((read, faces)) if faces <= budget => {
+                budget -= faces;
+                read
+            }
+            _ => read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false, &edge_partners, None),
+        };
+        match read {
             Ok(mut s) => {
                 s.product = index.product.get(&item).cloned();
                 if s.name.is_empty()
@@ -311,18 +371,139 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
     out
 }
 
+/// [`solidcore_ops::vertex_meet::points_meet`] for two vertices joined into one, its margin over
+/// their distance stopped at [`MAX_TOLERANCE`], as a vertex's over its gap is
+/// ([`crate::assembly::vertex_cover`]).
+fn joined_tolerance(a: [f64; 3], a_tol: f64, b: [f64; 3], b_tol: f64) -> Option<f64> {
+    let apart = Vec3::from(a).dist(Vec3::from(b));
+    solidcore_ops::vertex_meet::points_meet(a, a_tol, b, b_tol).map(|t| t.min(MAX_TOLERANCE.max(apart)))
+}
+
+/// The solids of `items` read on up to `threads` threads, each with the faces it took, the items
+/// of most faces first so that a large one does not run alone at the end. Only the first items
+/// whose faces `budget` holds together are read, each with its own faces as its budget, so no
+/// more is made than the caller would make of them itself (shells the items share count each
+/// time). An item is missing past those, where it took more faces than it lists, and where its read was
+/// cancelled or panicked, and all are with one thread or one item: the caller reads those itself.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_ahead(
+    ex: &Exchange,
+    items: &[u64],
+    index: &Index,
+    trims: Option<&dyn Trims>,
+    edge_partners: &EdgePartners,
+    threads: usize,
+    budget: usize,
+) -> HashMap<u64, (R<Solid>, usize)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if threads < 2 {
+        return HashMap::new();
+    }
+    let faces = |item: u64| -> usize {
+        let shells = item_shells(ex, item).map(|(shells, _)| shells).unwrap_or_default();
+        shells.iter().filter_map(|&s| Some(shell_faces(ex, s).ok()?.0.len())).fold(0, usize::saturating_add)
+    };
+    let mut left = budget;
+    let mut order: Vec<(usize, u64)> = Vec::new();
+    for &item in items.iter().take(MAX_SOLIDS) {
+        let faces = faces(item);
+        let Some(rest) = left.checked_sub(faces) else { break };
+        left = rest;
+        order.push((faces, item));
+    }
+    let threads = threads.min(order.len());
+    if threads < 2 {
+        return HashMap::new();
+    }
+    order.sort_by(|a, b| b.cmp(a));
+    // (a new thread starts with the defaults: each reads under the caller's token, fuel and
+    // "Certify geometry", which the pcurves the kernel makes go by)
+    let (token, fuel, certify) = (solidcore_ops::cancel::current(), solidcore_ops::fuel::current(), solidcore_ops::session::certifies());
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut made = Vec::new();
+        let mut read = || {
+            let mut readers: HashMap<u64, (Reader<'_>, units::Context)> = HashMap::new();
+            while !solidcore_ops::cancel::is_cancelled() {
+                let Some(&(faces, item)) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                let ctx = index.context.get(&item).copied();
+                let (reader, context) = readers.entry(ctx.unwrap_or(0)).or_insert_with(|| {
+                    let c = ctx.map(|c| units::context(ex, c)).unwrap_or_default();
+                    (Reader::new(ex, c.units), c)
+                });
+                // (one more than it lists, so that only a count that fell short leaves none)
+                let given = faces.saturating_add(1);
+                let (context, mut left) = (*context, given);
+                let solid = read_with(ex, reader, item, context, &mut left, trims, &HashSet::new(), false, edge_partners, None);
+                // (a cancelled kernel call may have ended as another failure)
+                if left > 0 && !solidcore_ops::cancel::is_cancelled() {
+                    made.push((item, (solid, given.saturating_sub(left))));
+                }
+            }
+        };
+        // (the solids are beside each other already: their gap proofs do not share pieces of
+        // tens of microseconds over the kept pool as well)
+        solidcore::among_workers(|| {
+            solidcore_ops::session::certifying(certify, || {
+                solidcore_ops::fuel::within(fuel, || match &token {
+                    Some(t) => solidcore_ops::cancel::within(t, read),
+                    None => read(),
+                });
+            });
+        });
+        made
+    };
+    std::thread::scope(|scope| {
+        let started: Vec<_> = (0..threads)
+            .filter_map(|_| std::thread::Builder::new().name("step-solids".to_owned()).stack_size(READER_STACK).spawn_scoped(scope, work).ok())
+            .collect();
+        started.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
+    })
+}
+
+/// One thread reads every solid.
+#[cfg(target_arch = "wasm32")]
+fn read_ahead(_: &Exchange, _: &[u64], _: &Index, _: Option<&dyn Trims>, _: &EdgePartners, _: usize, _: usize) -> HashMap<u64, (R<Solid>, usize)> {
+    HashMap::new()
+}
+
 /// Read one solid item in the given context.
 pub fn read_solid(ex: &Exchange, item: u64, context: units::Context) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false)
+    read_with(ex, &mut reader, item, context, &mut budget, Some(&IntersectionTrims), &HashSet::new(), false, &EdgePartners::new(), None)
 }
 
 /// [`read_solid`], with `trims` making the pcurves of uses that have no closed form.
 pub fn read_solid_with(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), false)
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), false, &EdgePartners::new(), None)
+}
+
+/// [`read_solid_with`], a solid read again at its features' tolerance read together with the
+/// read at the stated one, on the caller's `beside` ([`Beside`]): the same solid, in the time
+/// of the longer read rather than of both.
+pub fn read_solid_with_beside(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims, beside: &dyn Beside) -> R<Solid> {
+    let mut reader = Reader::new(ex, context.units);
+    let mut budget = MAX_FILE_FACES;
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), false, &EdgePartners::new(), Some(beside))
+}
+
+/// Work the caller of a read runs together with the read's own: this crate starts no threads
+/// (solidcore AGENTS.md §4c), so a read that has a second one to make ([`read_solid_with_beside`])
+/// hands it to its caller, which runs it on a thread it may start, under its own stop.
+pub trait Beside: Sync {
+    /// Runs `here` on the calling thread and `there` together with it, returning once both are
+    /// done (where `there` cannot be run together, after `here`).
+    fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send));
+
+    /// Runs `work` for each of `0..count`, together where it can, returning once all are done.
+    fn each(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
+        for i in 0..count {
+            work(i);
+        }
+    }
 }
 
 /// [`read_solid_with`] with the faces `left_out` (file face entities: the ADVANCED_FACE or
@@ -332,7 +513,7 @@ pub fn read_solid_with(ex: &Exchange, item: u64, context: units::Context, trims:
 pub fn read_solid_without(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims, left_out: &HashSet<u64>) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), left_out, false)
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), left_out, false, &EdgePartners::new(), None)
 }
 
 /// [`read_solid_with`] as a surface model of open shells (`sheet`) with every face: what a solid
@@ -341,7 +522,7 @@ pub fn read_solid_without(ex: &Exchange, item: u64, context: units::Context, tri
 pub fn read_solid_as_sheets(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), true)
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), true, &EdgePartners::new(), None)
 }
 
 /// The file face a refusal of the reader names first (its "face #id"), if it names one.
@@ -367,31 +548,88 @@ pub fn tolerance(context: &units::Context) -> f64 {
 const FEATURE_MARGIN: f64 = 0.25;
 
 /// The tolerance a solid read at `stated` should have been read at instead, when it has
-/// features the stated one cannot tell apart: [`FEATURE_MARGIN`] of the shortest distance
-/// between the two vertices of an edge. `None` when `stated` already resolves every edge.
+/// features the stated one cannot tell apart: [`FEATURE_MARGIN`] of its smallest feature
+/// ([`smallest_feature`]). `None` when `stated` already resolves every one.
 ///
 /// A file's uncertainty is one number for everything in it, and exporters write a round one
 /// (Fusion: 0.01 mm) beside geometry far finer (edges of 0.2 to 10 um in the same file). Taken
 /// as the solid's tolerance, such edges read as zero-length edges, coincident edges and loops
 /// that turn the wrong way, and the kernel refuses every operation on the solid.
+///
+/// An edge needs twice the stated tolerance, not once: each of its two vertices carries it,
+/// and on a shorter edge their tolerance balls overlap. A union that merges one of them with a
+/// vertex of the other operand then reaches the other one and refuses (#3212: a 0.01 mm round,
+/// edges of 0.0141 mm, in a file stating 0.01 mm). A strip between two circles is held to the
+/// same rule by its width at its widest ([`narrowest_strip`]): under twice the stated tolerance
+/// there, each of its two sides lies within the other's tolerance tube from end to end.
 fn feature_tolerance(brep: &Brep, stated: f64) -> Option<f64> {
-    let shortest = shortest_edge(brep);
-    // An edge as long as the stated tolerance or longer is one that tolerance tells apart.
-    if shortest >= stated {
+    let (smallest, _) = smallest_feature(brep);
+    resolving_tolerance(smallest, stated)
+}
+
+/// The tolerance that resolves a feature `smallest` mm across, when `stated` does not.
+fn resolving_tolerance(smallest: f64, stated: f64) -> Option<f64> {
+    // An edge of twice the stated tolerance or longer keeps its vertices' balls apart, and a strip
+    // that wide at its widest keeps its sides' tubes apart there; the slack keeps a feature of
+    // exactly twice it there when its size rounds just below.
+    if smallest >= 2.0 * stated * (1.0 - 1e-9) {
         return None;
     }
-    let fine = (FEATURE_MARGIN * shortest).max(MIN_TOLERANCE);
+    let fine = (FEATURE_MARGIN * smallest).max(MIN_TOLERANCE);
     (fine < stated).then_some(fine)
 }
 
-/// Whether a solid read at a finer tolerance than its file states still tells its shortest
-/// edge apart: no edge's own tolerance may reach that edge's length. An edge that lies off its
+/// What a refusal of a face whose loop has no area in its own parameters says
+/// (`solidcore_ops::record_check::Problem::Empty`).
+const NO_AREA: &str = "loop encloses no (u, v) area";
+
+/// The most finer reads of a solid refused for a face of no area, each at the tolerance of the
+/// face the refusal before names; a refusal names one face, so a smaller one shows only then.
+const MAX_FINER_FACE_READS: usize = 4;
+
+/// The shortest distance between the two vertices of an edge of the file's face `face`, in mm;
+/// `None` when no edge has two vertices apart.
+fn shortest_face_edge(ex: &Exchange, reader: &Reader<'_>, face: u64) -> Option<f64> {
+    let point = |vertex: &Param| {
+        let vertex = ex.get(vertex.as_ref_id()?)?;
+        reader.point(vertex.params().get(1)?.as_ref_id()?).ok()
+    };
+    face_edge_loops(ex, ex.get(face)?)
+        .into_iter()
+        .flatten()
+        .filter_map(|edge| {
+            let edge = ex.get(edge).filter(|e| e.name() == "EDGE_CURVE")?;
+            let d = v3(point(edge.params().get(1)?)?).dist(v3(point(edge.params().get(2)?)?));
+            (d > 0.0).then_some(d)
+        })
+        .min_by(f64::total_cmp)
+}
+
+/// A solid's smallest feature, and what it is for its notes: its shortest edge
+/// ([`shortest_edge`]) or its narrowest strip ([`narrowest_strip`]), whichever is smaller.
+fn smallest_feature(brep: &Brep) -> (f64, &'static str) {
+    let (shortest, narrowest) = (shortest_edge(brep), narrowest_strip(brep));
+    if narrowest < shortest { (narrowest, "faces as narrow as") } else { (shortest, "edges as short as") }
+}
+
+/// Whether a solid read at a finer tolerance than its file states still tells its smallest
+/// feature apart: no edge's own tolerance may reach that feature's size. An edge that lies off its
 /// faces' surfaces carries its gap as its tolerance, whatever the solid was read at; a gap as
-/// long as the shortest edge makes the finer read no finer where it matters, and its tolerances
+/// large as the smallest feature makes the finer read no finer where it matters, and its tolerances
 /// mixed four orders of magnitude apart (1.6e-6 mm beside 2.6e-4 mm on one face of an Inventor
 /// plate) leave the next boolean on that face with coincident edges (issue #18848).
-fn fine_read_holds(fine: &Brep, shortest: f64) -> bool {
-    fine.edges.iter().all(|e| e.tolerance < shortest)
+fn fine_read_holds(fine: &Brep, smallest: f64) -> bool {
+    fine.edges.iter().all(|e| e.tolerance < smallest)
+}
+
+/// Whether a solid read as its file states takes in every edge's gap: no edge there is held
+/// wider than the stated tolerance. Only then does going back to the stated read make its
+/// tolerances one again; an edge whose gap is wider than the stated tolerance keeps that gap in
+/// both reads, and the stated read only loses the edges shorter than it (issue #6591: gaps up to
+/// 1.473e-2 mm in a file stating 0.01 mm, beside an edge of 2.671e-3 mm that the stated read
+/// leaves with a loop SMLib's check calls wrongly oriented).
+fn stated_read_takes_in_every_gap(stated_read: &Brep, stated: f64) -> bool {
+    stated_read.edges.iter().all(|e| e.tolerance <= stated)
 }
 
 /// The shortest distance between the two vertices of an edge, infinite when there is none.
@@ -411,6 +649,89 @@ fn shortest_edge(brep: &Brep) -> f64 {
     shortest
 }
 
+/// The narrowest strip any face has between two circle edges, measured at its widest: the
+/// smallest bound below over every pair of uses in a row of one loop, each on a circle, that leave
+/// the vertex between them within 90 degrees of each other, so that the loop turns back there and
+/// the two arcs run side by side (#25974: a plane face of a Fusion part between two coplanar
+/// circles of radius 17.65 mm whose centres are 1.07 um apart). Infinite when no loop has such a
+/// pair: two circles whose arcs lie in different loops (an annulus) or are joined by other edges
+/// are not measured. Two circles are nowhere further apart than
+/// `|c1 - c2| + |r1 - r2| + r * |n1 - n2|` (centres, radii, unit normals, `r` the larger radius,
+/// `n2` turned to the side of `n1`): a point of one circle at angle t lies that far at most from
+/// the other's point at t, its frame turned by the least rotation taking `n1` to `n2`, which
+/// moves no unit vector further than `|n1 - n2|`. For coplanar circles the bound is their exact
+/// distance, reached on the line through both centres. One circle written twice is no strip.
+fn narrowest_strip(brep: &Brep) -> f64 {
+    let circle = |u: &brep::OrientedEdge| match brep.edges.get(u.edge as usize) {
+        Some(e @ brep::Edge { curve: BCurve::Circle { frame, radius }, .. }) if e.vertices[0] != e.vertices[1] => Some((e, frame, *radius)),
+        _ => None,
+    };
+    let mut narrowest = f64::INFINITY;
+    for f in &brep.faces {
+        for l in &f.loops {
+            let brep::Loop::Edges { edges: uses } = l else { continue };
+            // Each use with the one after it, the last with the first.
+            for (a, b) in uses.iter().zip(uses.iter().cycle().skip(1)) {
+                let (Some((ea, fa, ra)), Some((eb, fb, rb))) = (circle(a), circle(b)) else { continue };
+                // The vertex between them: where `a` ends and `b` starts.
+                let at = if b.forward { eb.vertices[0] } else { eb.vertices[1] };
+                let Some(v) = brep.vertices.get(at as usize) else { continue };
+                if at != (if a.forward { ea.vertices[1] } else { ea.vertices[0] }) {
+                    continue;
+                }
+                // The way an arc leaves that vertex: a circle's parameter runs counter-clockwise
+                // about its normal, and an edge starts at its interval's min.
+                let leaving = |e: &brep::Edge, frame: &Frame| {
+                    let tangent = cross(cross(frame.x_axis, frame.y_axis), sub(v.point, frame.origin));
+                    if e.vertices[0] == at { tangent } else { scale(tangent, -1.0) }
+                };
+                if dot(leaving(ea, fa), leaving(eb, fb)) <= 0.0 {
+                    continue;
+                }
+                let (na, nb) = (cross(fa.x_axis, fa.y_axis), cross(fb.x_axis, fb.y_axis));
+                let turn = norm(sub(na, nb)).min(norm(sub(na, scale(nb, -1.0))));
+                let apart = norm(sub(fa.origin, fb.origin)) + (ra - rb).abs() + ra.max(rb) * turn;
+                if apart > 0.0 && apart < narrowest {
+                    narrowest = apart;
+                }
+            }
+        }
+    }
+    narrowest
+}
+
+/// Whether `brep` already has an edge whose true 3D curve lies off one of its adjacent faces'
+/// surfaces by at least `shortest` (independent of pcurve fitting tolerance), returning
+/// `(widest_edge_tolerance, intrinsic_gap)` when proven.
+fn unfixable_edge_gap(brep: &Brep, shortest: f64) -> Option<(f64, f64)> {
+    const SAMPLES: usize = 8;
+    let (widest_idx, widest) =
+        brep.edges.iter().enumerate().map(|(i, e)| (i, e.tolerance)).fold((0usize, 0.0f64), |best, cur| if cur.1 > best.1 { cur } else { best });
+    if !(widest >= shortest) {
+        return None;
+    }
+    let edge = brep.edges.get(widest_idx)?;
+    let curve = edge.nurbs.as_deref().unwrap_or(&edge.curve);
+    let ce = CurveEval::new(curve).ok()?;
+    let [t0, t1] = edge.interval;
+    let mut max_gap = 0.0f64;
+    for u in &edge.uses {
+        let Some(face) = brep.faces.get(u.face as usize) else { continue };
+        let Ok(se) = SurfaceEval::new(face.parameters()) else { continue };
+        for k in 0..=SAMPLES {
+            let t = if k == SAMPLES { t1 } else { t0 + (t1 - t0) * (k as f64 / SAMPLES as f64) };
+            let Some(p) = ce.point(t) else { continue };
+            let Some(q) = se.project(p, None, f64::INFINITY) else { continue };
+            let Some(s) = se.point(q) else { continue };
+            max_gap = max_gap.max(s.dist(p));
+            if max_gap >= shortest {
+                return Some((widest, max_gap));
+            }
+        }
+    }
+    None
+}
+
 fn read_with<'a>(
     ex: &'a Exchange,
     reader: &mut Reader<'a>,
@@ -420,44 +741,211 @@ fn read_with<'a>(
     trims: Option<&dyn Trims>,
     left_out: &HashSet<u64>,
     sheets: bool,
+    edge_partners: &EdgePartners,
+    beside: Option<&dyn Beside>,
 ) -> R<Solid> {
     let stated = tolerance(&context);
     let before = *budget;
-    let first = read_at(ex, reader, item, stated, budget, trims, left_out, sheets)?;
+    let (first, ahead) = first_and_fine_ahead(ex, reader, item, stated, budget, trims, left_out, sheets, edge_partners, beside);
+    let first = match first {
+        Ok(solid) => solid,
+        Err(why) => {
+            // The stated read makes no record to measure the part's features on, so the face it
+            // refuses is measured in the file.
+            let after = *budget;
+            let mut refusal = why.clone();
+            let mut tried = stated;
+            for _ in 0..MAX_FINER_FACE_READS {
+                if solidcore_ops::cancel::is_cancelled() || !refusal.contains(NO_AREA) {
+                    break;
+                }
+                let Some(size) = named_face(&refusal).and_then(|face| shortest_face_edge(ex, reader, face)) else { break };
+                let Some(fine) = resolving_tolerance(size, stated).filter(|fine| *fine < tried) else { break };
+                *budget = before;
+                match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners) {
+                    Ok(mut solid) => {
+                        let mut read = fine;
+                        // Its other features set the tolerance as they do after any read.
+                        if let Some(finer) = feature_tolerance(&solid.brep, fine) {
+                            let (smallest, _) = smallest_feature(&solid.brep);
+                            let spent = *budget;
+                            *budget = before;
+                            match read_at(ex, reader, item, finer, stated, budget, trims, left_out, sheets, edge_partners) {
+                                Ok(again) if fine_read_holds(&again.brep, smallest) => (solid, read) = (again, finer),
+                                Err(why) if solidcore_ops::cancel::is_cancelled() => return Err(why),
+                                _ => *budget = spent,
+                            }
+                        }
+                        solid.notes.push(format!(
+                            "the file states a tolerance of {stated} mm, but at it a face with edges as short as {size:.3e} mm encloses no area: read at {read:.3e} mm"
+                        ));
+                        return Ok(solid);
+                    }
+                    Err(next) => refusal = next,
+                }
+                tried = fine;
+            }
+            *budget = after;
+            if solidcore_ops::cancel::is_cancelled() {
+                return Err("STEP import cancelled".into());
+            }
+            return Err(why);
+        }
+    };
     let Some(fine) = feature_tolerance(&first.brep, stated) else { return Ok(first) };
+    let (smallest, what) = smallest_feature(&first.brep);
+    // If an edge's true 3D curve already lies off one of its adjacent faces' surfaces by at least
+    // `smallest` (measured directly via 3D surface projection, independent of pcurve fitting
+    // error), no finer pcurve tolerance can reduce its gap below `smallest`, so `fine_read_holds`
+    // is guaranteed to fail. That decides for the stated read only where it takes in every gap.
+    if stated_read_takes_in_every_gap(&first.brep, stated)
+        && let Some((widest, intrinsic_gap)) = unfixable_edge_gap(&first.brep, smallest)
+    {
+        let mut solid = first;
+        solid.notes.push(format!(
+            "the file states a tolerance of {stated} mm, but the part has {what} {smallest:.3e} mm; skipping the finer read at {fine:.3e} mm because an edge lies {intrinsic_gap:.3e} mm off its face (stated-read edge tolerance {widest:.3e} mm, at least its smallest feature), so it is read as stated"
+        ));
+        return Ok(solid);
+    }
     // Read again at the tolerance its own features set; the faces count against the budget once.
     let after = *budget;
     *budget = before;
-    let shortest = shortest_edge(&first.brep);
-    match read_at(ex, reader, item, fine, budget, trims, left_out, sheets) {
+    // The read worked out ahead is this very read where it was made at this tolerance and came
+    // out whole; else it is made here.
+    let second = match ahead {
+        Some((at, Ok(solid), left)) if at.to_bits() == fine.to_bits() => {
+            *budget = left;
+            Ok(solid)
+        }
+        _ => read_at_joined(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners, None, beside),
+    };
+    match second {
         // Its edges' own gaps undo the finer read: as the file states it, with a note why.
-        Ok(solid) if !fine_read_holds(&solid.brep, shortest) => {
+        Ok(solid) if !fine_read_holds(&solid.brep, smallest) && stated_read_takes_in_every_gap(&first.brep, stated) => {
             *budget = after;
             let widest = solid.brep.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
             let mut solid = first;
             solid.notes.push(format!(
-                "the file states a tolerance of {stated} mm, but the part has edges as short as {shortest:.3e} mm; read at {fine:.3e} mm, edges off their faces keep gaps up to {widest:.3e} mm, at least its shortest edge, so it is read as stated"
+                "the file states a tolerance of {stated} mm, but the part has {what} {smallest:.3e} mm; read at {fine:.3e} mm, edges off their faces keep gaps up to {widest:.3e} mm, at least its smallest feature, so it is read as stated"
             ));
             Ok(solid)
         }
         Ok(mut solid) => {
-            solid.notes.push(format!(
-                "the file states a tolerance of {stated} mm, but the part has edges as short as {:.3e} mm: read at {fine:.3e} mm",
-                fine / FEATURE_MARGIN
-            ));
+            solid.notes.push(format!("the file states a tolerance of {stated} mm, but the part has {what} {smallest:.3e} mm: read at {fine:.3e} mm"));
             Ok(solid)
         }
+        Err(why) if solidcore_ops::cancel::is_cancelled() => Err(why),
         // What cannot be read finer stays as the file states it, and says why.
         Err(why) => {
             *budget = after;
             let mut solid = first;
             solid.notes.push(format!(
-                "the file states a tolerance of {stated} mm, but the part has edges as short as {:.3e} mm: reading it at {fine:.3e} mm failed ({why}), so it is read as stated",
-                fine / FEATURE_MARGIN
+                "the file states a tolerance of {stated} mm, but the part has {what} {smallest:.3e} mm: reading it at {fine:.3e} mm failed ({why}), so it is read as stated"
             ));
             Ok(solid)
         }
     }
+}
+
+/// The read at the stated tolerance (`read_at`), and together with it, on the caller's
+/// [`Beside`], the read at the finer tolerance the solid's shortest edge sets
+/// (`feature_tolerance`), started as soon as the stated read has joined its vertices and so
+/// knows that edge: `(tolerance, read, budget left)`, from `budget` as it was before the stated
+/// read. [`read_with`] takes it only where the finer tolerance it then works out from the stated
+/// read is that very one (a strip narrower than the shortest edge, or anything the read after
+/// the joins changes, sets another) and the read came out whole; else it reads again as before.
+/// A read is a function of its inputs (a reader's memo of curves and surfaces and the file's edge
+/// partners hold what any reader reads), so the one taken is the one it would have made. `None`
+/// where there is no such read: none needed, or no `beside`.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn first_and_fine_ahead<'a>(
+    ex: &'a Exchange,
+    reader: &mut Reader<'a>,
+    item: u64,
+    stated: f64,
+    budget: &mut usize,
+    trims: Option<&dyn Trims>,
+    left_out: &HashSet<u64>,
+    sheets: bool,
+    edge_partners: &EdgePartners,
+    beside: Option<&dyn Beside>,
+) -> (R<Solid>, Option<(f64, R<Solid>, usize)>) {
+    let (Some(beside), Some(shared)) = (beside, trims) else {
+        return (read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners), None);
+    };
+    let before = *budget;
+    let units = reader.units();
+    let token = solidcore_ops::cancel::current();
+    let (tx, rx) = std::sync::mpsc::channel::<f64>();
+    let (mut tx, mut rx) = (Some(tx), Some(rx));
+    let (mut first, mut ahead) = (None, None);
+    let mut here = || {
+        // (the sender goes with the stated read: a read that fails before its joins sends
+        // nothing, and the read beside it then stops waiting)
+        let sender = tx.take();
+        let joined = |shortest: f64| {
+            if let Some(sender) = &sender {
+                let _ = sender.send(shortest);
+            }
+        };
+        first = Some(read_at_joined(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners, Some(&joined), Some(beside)));
+    };
+    let mut there = || {
+        let Some(shortest) = rx.take().and_then(|rx| rx.recv().ok()) else { return };
+        let Some(fine) = fine_for(shortest, stated) else { return };
+        let read = || {
+            let mut reader = Reader::new(ex, units);
+            let mut left = before;
+            let partners = EdgePartners::new();
+            let read = read_at_joined(ex, &mut reader, item, fine, stated, &mut left, Some(shared), left_out, sheets, &partners, None, Some(beside));
+            (fine, read, left)
+        };
+        ahead = Some(match &token {
+            Some(token) => solidcore_ops::cancel::within(token, read),
+            None => read(),
+        });
+    };
+    beside.join(&mut here, &mut there);
+    (first.unwrap_or_else(|| Err("the stated read did not run".into())), ahead)
+}
+
+/// [`feature_tolerance`] for a solid whose smallest feature is its shortest edge, `shortest`.
+fn fine_for(shortest: f64, stated: f64) -> Option<f64> {
+    if shortest >= 2.0 * stated * (1.0 - 1e-9) {
+        return None;
+    }
+    let fine = (FEATURE_MARGIN * shortest).max(MIN_TOLERANCE);
+    (fine < stated).then_some(fine)
+}
+
+/// The notes with the faces left out for one reason named together: a part with many narrow
+/// faces says so once, not once for each, so the import's other warnings stay in sight.
+fn one_note_per_reason(notes: Vec<String>) -> Vec<String> {
+    /// Faces named by their number; the rest are counted.
+    const NAMED: usize = 10;
+    let mut out: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    for note in notes {
+        let face = note.strip_prefix("face #").and_then(|rest| rest.split_once(" not imported: ")).map(|(id, why)| (id.to_owned(), why.to_owned()));
+        let Some((id, why)) = face else {
+            out.push((None, vec![note]));
+            continue;
+        };
+        match out.iter_mut().find(|(reason, _)| reason.as_deref() == Some(why.as_str())) {
+            Some((_, ids)) => ids.push(id),
+            None => out.push((Some(why), vec![id])),
+        }
+    }
+    out.into_iter()
+        .map(|(why, ids)| match why {
+            None => ids.concat(),
+            Some(why) if ids.len() == 1 => format!("face #{} not imported: {why}", ids.concat()),
+            Some(why) => {
+                let named = ids.iter().take(NAMED).map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
+                let more = if ids.len() > NAMED { format!(" and {} more", ids.len() - NAMED) } else { String::new() };
+                format!("{} faces not imported: {why} (faces {named}{more})", ids.len())
+            }
+        })
+        .collect()
 }
 
 fn read_at<'a>(
@@ -465,24 +953,82 @@ fn read_at<'a>(
     reader: &mut Reader<'a>,
     item: u64,
     tol: f64,
+    stated: f64,
     budget: &mut usize,
     trims: Option<&dyn Trims>,
     left_out: &HashSet<u64>,
     sheets: bool,
+    edge_partners: &EdgePartners,
+) -> R<Solid> {
+    read_at_joined(ex, reader, item, tol, stated, budget, trims, left_out, sheets, edge_partners, None, None)
+}
+
+/// [`read_at`], telling `joined` the solid's shortest edge (as [`shortest_edge`] measures it)
+/// once its vertices are joined.
+#[allow(clippy::too_many_arguments)]
+fn read_at_joined<'a>(
+    ex: &'a Exchange,
+    reader: &mut Reader<'a>,
+    item: u64,
+    tol: f64,
+    stated: f64,
+    budget: &mut usize,
+    trims: Option<&dyn Trims>,
+    left_out: &HashSet<u64>,
+    sheets: bool,
+    edge_partners: &EdgePartners,
+    joined: Option<&dyn Fn(f64)>,
+    beside: Option<&dyn Beside>,
 ) -> R<Solid> {
     let e = entity(ex, item)?;
     let name = e.params().first().and_then(Param::as_str).unwrap_or("").to_string();
-    let mut b = Builder::new(ex, reader, tol, budget, trims);
+    let mut b = Builder::new(ex, reader, tol, budget, trims, edge_partners);
+    b.asm.stated = stated.max(tol);
+    b.asm.beside = beside;
     // The file's faces, edges, vertices and their geometry read into the builder.
     let (ids, kind) = item_shells(ex, item)?;
-    let mut shells = Vec::with_capacity(ids.len());
     let mut skipped = false;
+    let mut shells = Vec::new();
+    let mut expected = Vec::new();
     for s in ids {
         let (faces, any) = b.shell(s, left_out)?;
         skipped |= any;
         shells.push(faces);
+        if let Ok((listed, _)) = shell_faces(ex, s) {
+            expected.extend(listed.into_iter().map(|f| (f, b.face_entity(f, 0))));
+        }
     }
-    b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind })
+    // Check provenance after all cleanup, including faces deliberately left out by a
+    // recovery read. A successful build must never hide a missing source face.
+    let solid = b
+        .finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind }, joined)
+        .map(|mut solid| {
+            let imported: HashSet<u64> = solid.face_origin.iter().copied().collect();
+            for (listed, resolved) in expected {
+                let (source, reason) = match resolved {
+                    Ok(source) if imported.contains(&source) => continue,
+                    Ok(source) => {
+                        let reason = if left_out.contains(&listed) || left_out.contains(&source) {
+                            "excluded while recovering the remaining faces"
+                        } else {
+                            "not retained by shell assembly"
+                        };
+                        (source, reason.to_string())
+                    }
+                    Err(error) => (listed, format!("could not resolve listed face: {error}")),
+                };
+                let prefix = format!("face #{source} not imported:");
+                if !solid.notes.iter().any(|note| note.starts_with(&prefix)) {
+                    solid.notes.push(format!("{prefix} {reason}"));
+                }
+            }
+            solid.notes = one_note_per_reason(std::mem::take(&mut solid.notes));
+            solid
+        });
+    if solidcore_ops::cancel::is_cancelled() {
+        return Err("STEP import cancelled".into());
+    }
+    solid
 }
 
 /// A face of a solid read on its own ([`read_faces_with`]).
@@ -494,6 +1040,9 @@ pub struct FaceRead {
     /// The face as a one-face surface body, facing as its shell uses it; else why it could not
     /// be read (naming the face).
     pub record: R<Brep>,
+    /// The face's edges whose splines were carried on to their vertices, each its EDGE_CURVE and
+    /// the gap closed (mm), for [`carried_note`].
+    pub carried: Vec<(u64, f64)>,
 }
 
 /// Each face of a solid item read on its own, as a one-face surface body: what can still be
@@ -505,18 +1054,21 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
     let mut out = Vec::new();
+    let edge_partners = EdgePartners::new();
     for s in shells {
         let (faces, flip) = shell_faces(ex, s)?;
         for f in faces {
             if out.len() >= MAX_FACES {
                 return Err(format!("more than {MAX_FACES} faces"));
             }
-            let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims));
-            let read = b.face(f, 0).and_then(|(face, forward)| b.finish(item, String::new(), vec![vec![(face, forward != flip)]], Kind::Model));
+            let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners);
+            let made = b.face(f, 0);
+            let carried = b.asm.carried.clone();
+            let read = made.and_then(|(face, forward)| b.finish_alone(item, (face, forward != flip)));
             let named = |m: String| if m.starts_with(&format!("face #{f}")) { m } else { format!("face #{f}: {m}") };
             out.push(match read {
-                Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep) },
-                Err(m) => FaceRead { face: f, record: Err(named(m)) },
+                Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep), carried },
+                Err(m) => FaceRead { face: f, record: Err(named(m)), carried: Vec::new() },
             });
         }
     }
@@ -552,6 +1104,11 @@ pub fn items(ex: &Exchange, item: u64) -> Vec<u64> {
     closed.into_iter().chain(if open.len() == 1 { vec![item] } else { open }).collect()
 }
 
+/// Whether SolidCraft wrote the file, by its FILE_NAME preprocessor version.
+fn own_file(ex: &Exchange) -> bool {
+    ex.preprocessor.trim() == crate::write::product::PREPROCESSOR
+}
+
 /// The shells of a solid item (the outer shell first, then its voids), and what kind it is.
 fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
     let e = entity(ex, item)?;
@@ -574,8 +1131,14 @@ fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
                 return Err(format!("a surface model with {} shells", ids.len()));
             }
             // Its closed shells, where it has open ones too, are items of their own ([`items`]).
+            // A model of closed shells only, in a file SolidCraft wrote, is a closed surface so
+            // our own export round-trips; in another system's file it stays the solid it encloses.
             let (closed, open) = model_shells(ex, &ids);
-            Ok((if closed.is_empty() || open.is_empty() { ids } else { open }, Kind::Model))
+            match (closed.is_empty(), open.is_empty()) {
+                (false, true) if own_file(ex) => Ok((ids, Kind::Surface)),
+                (_, true) | (true, _) => Ok((ids, Kind::Model)),
+                (false, false) => Ok((open, Kind::Model)),
+            }
         }
         // A closed shell of a surface model that has open shells too ([`items`]), or a shell or
         // face no solid or model lists ([`roots`]): a model of that one shell, or of the one face.
@@ -635,13 +1198,24 @@ struct Builder<'b, 'a> {
     vertex_members: HashMap<u32, Vec<u64>>,
     /// Each vertex's VERTEX_POINT.
     vertex_step: HashMap<u32, u64>,
-    /// The other ends of the file's EDGE_CURVEs at each VERTEX_POINT (an edge's own two ends
-    /// are never joined), read at the first join.
-    edge_partners: Option<HashMap<u64, Vec<u64>>>,
+    /// The file's raw EDGE_CURVE partners, shared by all builders of this read.
+    edge_partners: &'b EdgePartners,
+    #[cfg(test)]
+    edge_partner_probes: usize,
+    /// The faces that use each EDGE_CURVE the file gives no curve, read at the first such edge
+    /// ([`Builder::faces_using`]).
+    curveless_edge_faces: Option<HashMap<u64, Vec<u64>>>,
 }
 
 impl<'b, 'a> Builder<'b, 'a> {
-    fn new(ex: &'a Exchange, reader: &'b mut Reader<'a>, tol: f64, budget: &'b mut usize, trims: Option<&'b dyn Trims>) -> Self {
+    fn new(
+        ex: &'a Exchange,
+        reader: &'b mut Reader<'a>,
+        tol: f64,
+        budget: &'b mut usize,
+        trims: Option<&'b dyn Trims>,
+        edge_partners: &'b EdgePartners,
+    ) -> Self {
         Builder {
             ex,
             reader,
@@ -654,7 +1228,10 @@ impl<'b, 'a> Builder<'b, 'a> {
             vertex_parent: Vec::new(),
             vertex_members: HashMap::new(),
             vertex_step: HashMap::new(),
-            edge_partners: None,
+            edge_partners,
+            #[cfg(test)]
+            edge_partner_probes: 0,
+            curveless_edge_faces: None,
         }
     }
 
@@ -694,14 +1271,24 @@ impl<'b, 'a> Builder<'b, 'a> {
             ve = vs;
         }
         let same_sense = flag(p.get(4), "edge same_sense")?;
-        let curve = self.edge_geometry(rid(p.get(3), "edge geometry")?, 0)?;
         let (ps, pe) = (self.asm.point(vs)?, self.asm.point(ve)?);
         let closed = vs == ve;
         // A full turn when the edge has one vertex, or two at one point. Two vertices apart bound
         // the arc between them, however short: a 20.4 um arc between vertices a 20.5 um uncertainty
         // does not tell apart is that arc, not a turn around its face.
         let full = closed || ps == pe;
-        let mut mapped = map_edge(&curve, ps, pe, same_sense, closed, full, self.asm.tol).map_err(|m| format!("edge #{id}: {m}"))?;
+        let (mut mapped, from_spline) = if matches!(p.get(3), Some(Param::Null)) {
+            // Some exporters leave an edge between two faces without its curve (`$`): it is
+            // where the two faces' surfaces meet.
+            if full {
+                return Err(format!("edge #{id}: an edge with no curve that closes on one vertex"));
+            }
+            (self.curve_from_faces(id, vs, ve)?, false)
+        } else {
+            let curve = self.edge_geometry(rid(p.get(3), "edge geometry")?, 0)?;
+            let mapped = map_edge(&curve, ps, pe, same_sense, closed, full, self.asm.tol).map_err(|m| format!("edge #{id}: {m}"))?;
+            (mapped, matches!(curve, Curve::BSpline(_)))
+        };
         // A control polygon that turns back on itself within the tolerance is a wiggle of the
         // file's, taken out before anything is measured on the curve.
         if let Some((unfolded, moved)) = unfolded_curve(&mapped.curve, self.asm.tol) {
@@ -712,6 +1299,17 @@ impl<'b, 'a> Builder<'b, 'a> {
             self.asm.sense_mismatches += 1;
         }
         let vertices = if mapped.with_step { [vs, ve] } else { [ve, vs] };
+        // A spline that stops short of a vertex the file puts straight ahead of it is carried on.
+        if !closed && ps != pe {
+            let [a, z] = vertices;
+            let ends = [v3(self.asm.point(a)?), v3(self.asm.point(z)?)];
+            let stated = self.asm.stated.max(self.asm.tol);
+            if let Some(longer) = carried_to_vertices(&mapped.curve, mapped.interval, ends, stated) {
+                mapped.curve = longer.curve;
+                mapped.interval = longer.interval;
+                self.asm.carried.push((id, longer.gap));
+            }
+        }
         // The gaps as the record will be read: its curve at its interval's ends.
         let eval = CurveEval::new(&mapped.curve).map_err(|m| format!("edge #{id}: {m}"))?;
         let mut gaps = [0.0; 2];
@@ -722,22 +1320,210 @@ impl<'b, 'a> Builder<'b, 'a> {
         let (mut curve, mut interval) = (mapped.curve, mapped.interval);
         // Topology first: a straight edge whose vertices lie off its LINE (a direction or a
         // magnitude written wrong) is the segment between its vertices, which the faces it
-        // bounds share; any other curve is the edge's shape, and a vertex far off it is refused.
+        // bounds share. So is a B-spline whose control points all lie on one line within the
+        // tolerance: that is a LINE written as a spline. Any other curve is the edge's shape:
+        // the vertex's tolerance covers the gap, and one no tolerance covers is refused
+        // (`raise_vertex`).
         let far = gaps.iter().any(|g| !(VERTEX_GAP_MARGIN * g <= MAX_TOLERANCE));
-        if far && matches!(curve, BCurve::Line { .. }) && !closed && ps != pe {
-            let [a, z] = vertices;
-            curve = BCurve::Line { start: self.asm.point(a)?, end: self.asm.point(z)? };
-            interval = [0.0, 1.0];
-            gaps = [0.0; 2];
-            self.asm.lines_between_vertices += 1;
+        if far && !closed && ps != pe {
+            let line = matches!(curve, BCurve::Line { .. });
+            if line || straight_spline(&curve, self.asm.tol) {
+                let [a, z] = vertices;
+                curve = BCurve::Line { start: self.asm.point(a)?, end: self.asm.point(z)? };
+                interval = [0.0, 1.0];
+                gaps = [0.0; 2];
+                if line && !from_spline {
+                    self.asm.lines_between_vertices += 1;
+                } else {
+                    self.asm.straight_splines_between_vertices += 1;
+                }
+            }
         }
         for (v, gap) in vertices.into_iter().zip(gaps) {
             self.asm.raise_vertex(v, gap, id)?;
         }
         let i = index(self.asm.edges.len())?;
-        self.asm.edges.push(EdgeB { curve, interval, vertices, tolerance: self.asm.tol, pcurve_tolerance: self.asm.pcurve_tolerance(), form: None });
+        self.asm.edges.push(EdgeB {
+            curve,
+            interval,
+            vertices,
+            tolerance: self.asm.tol,
+            pcurve_tolerance: self.asm.pcurve_tolerance(),
+            form: None,
+            origin: Some(id),
+        });
         self.edge_ids.insert(id, (i, mapped.with_step));
         Ok((i, mapped.with_step))
+    }
+
+    /// The curve of EDGE_CURVE `id`, which the file gives none (`$`), from vertex `vs` to `ve`:
+    /// the intersection of the surfaces of the two faces whose loops use it. A two-edge loop
+    /// can establish the missing arc of a closed conic. Other intersections are traced by the
+    /// kernel from one vertex to the other ([`crate::kernel::intersection_between`], at the solid's
+    /// tolerance; the vertices may lie off the surfaces by their own tolerance and by the
+    /// file's). Refused, with the cause, where other than two faces use the edge, where a face
+    /// has no surface, and where the two surfaces do not meet along the way within the tolerance.
+    fn curve_from_faces(&mut self, id: u64, vs: u32, ve: u32) -> R<Mapped> {
+        let faces = self.faces_using(id);
+        let [fa, fb] = faces.as_slice() else {
+            return Err(match faces.len() {
+                0 => format!("edge #{id}: an edge with no curve that no face uses"),
+                1 => format!("edge #{id}: an edge with no curve that only one face uses, so no curve can be found from its faces"),
+                n => format!("edge #{id}: an edge with no curve that {n} faces use"),
+            });
+        };
+        let (ps, pe) = (self.asm.point(vs)?, self.asm.point(ve)?);
+        let extent = swept::Extent { points: vec![v3(ps), v3(pe)], ..Default::default() };
+        let mut surfaces = Vec::new();
+        for &f in [fa, fb] {
+            let e = entity(self.ex, f)?;
+            if !matches!(e.name(), "ADVANCED_FACE" | "FACE_SURFACE") {
+                return Err(format!("edge #{id}: an edge with no curve on face #{f}, which has no surface to find it from"));
+            }
+            let s = self.reader.surface(rid(e.params().get(2), "face geometry")?).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
+            let (surface, _) =
+                swept::map_surface(&s, &extent, self.asm.tol, self.asm.cone_simplification).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
+            surfaces.push(surface);
+        }
+        let [sa, sb] = surfaces.as_slice() else {
+            return Err(format!("edge #{id}: its faces' surfaces"));
+        };
+        let tol = self.asm.tol;
+        let reach = self.asm.stated.max(tol).max(self.vertex_tolerance(vs)?).max(self.vertex_tolerance(ve)?);
+        let across = |why| format!("edge #{id}: an edge with no curve whose faces do not meet along it (faces #{fa} and #{fb}: {why})");
+        let (curve, interval) = match self.conic_left_by_loops(id, [*fa, *fb], [sa, sb], [ps, pe], reach) {
+            Ok(Some(arc)) => arc,
+            // Not proved: the kernel trace decides, as before.
+            Ok(None) | Err(_) => {
+                crate::kernel::intersection_between(sa, sb, v3(ps), v3(pe), tol, reach).map_err(|m| format!("edge #{id}: {m}"))?.map_err(across)?
+            }
+        };
+        let eval = CurveEval::new(&curve).map_err(|m| format!("edge #{id}: {m}"))?;
+        let start = eval.point(interval[0]).ok_or_else(|| format!("edge #{id}: no point at {}", interval[0]))?;
+        // The recovered curve runs from the edge's start or from its end.
+        let with_step = start.dist(v3(ps)) <= start.dist(v3(pe));
+        self.asm.curves_rebuilt += 1;
+        Ok(Mapped { curve, interval, with_step, sense_mismatch: false })
+    }
+
+    /// A plane section of a cone, cylinder or sphere with a two-edge loop can identify the
+    /// missing arc from the other edge's conic. Once the support is proved on both faces, that
+    /// edge occupies its interval exactly. Its complement on the same turn shares only the
+    /// endpoints. No trace order or sample on the conic chooses between them.
+    fn conic_left_by_loops(
+        &mut self,
+        id: u64,
+        faces: [u64; 2],
+        surfaces: [&BSurface; 2],
+        points: [P3; 2],
+        reach: f64,
+    ) -> R<Option<(BCurve, [f64; 2])>> {
+        let plane = |s: &BSurface| matches!(s, BSurface::Plane { .. } | BSurface::PlaneThrough { .. });
+        let round = |s: &BSurface| matches!(s, BSurface::Cone { .. } | BSurface::Cylinder { .. } | BSurface::Sphere { .. });
+        let [a, b] = surfaces;
+        if !(plane(a) && round(b) || plane(b) && round(a)) {
+            return Ok(None);
+        }
+        let ends = |p: &[Param]| -> Option<[u64; 2]> { Some([p.get(1)?.as_ref_id()?, p.get(2)?.as_ref_id()?]) };
+        let vertices = ends(entity(self.ex, id)?.params()).ok_or("missing edge vertices")?;
+        let mut peers: Vec<_> = faces
+            .into_iter()
+            .filter_map(|face| self.ex.get(face))
+            .flat_map(|face| face_edge_loops(self.ex, face))
+            .filter_map(|lp| match lp.as_slice() {
+                [a, b] if *a == id && *b != id => Some(*b),
+                [a, b] if *b == id && *a != id => Some(*a),
+                _ => None,
+            })
+            .collect();
+        peers.sort_unstable();
+        peers.dedup();
+        let unresolved = |id| format!("coverage of the closed intersection by loop edge #{id} could not be proved");
+        let mut selected: Option<(BCurve, [f64; 2])> = None;
+        for peer in peers {
+            let e = entity(self.ex, peer)?;
+            let Some(order) = ends(e.params()) else {
+                continue;
+            };
+            let order_is_forward = order == vertices;
+            let [first, last] = order;
+            if !order_is_forward && [last, first] != vertices {
+                continue;
+            }
+            let Some(curve_id) = e.params().get(3).and_then(Param::as_ref_id) else {
+                return Err(unresolved(peer));
+            };
+            let why = |cause| format!("{}: {cause}", unresolved(peer));
+            let curve = self.edge_geometry(curve_id, 0).map_err(why)?;
+            if !matches!(curve, Curve::Circle { .. } | Curve::Ellipse { .. } | Curve::BSpline(_)) {
+                continue;
+            }
+            let [p, q] = points;
+            let (p, q) = if order_is_forward { (p, q) } else { (q, p) };
+            let same_sense = flag(e.params().get(4), "edge same_sense").map_err(why)?;
+            let mapped = map_edge(&curve, p, q, same_sense, false, false, self.asm.tol).map_err(why)?;
+            if !matches!(mapped.curve, BCurve::Circle { .. } | BCurve::Ellipse { .. }) {
+                continue;
+            }
+            let [lo, hi] = mapped.interval;
+            let end = lo + TAU;
+            if !(lo < hi && hi < end) {
+                return Err(unresolved(peer));
+            }
+            let eval = CurveEval::new(&mapped.curve).map_err(why)?;
+            let ends = if mapped.with_step { [p, q] } else { [q, p] };
+            if !mapped.interval.into_iter().zip(ends).all(|(t, p)| eval.point(t).is_some_and(|q| q.dist(v3(p)) <= reach))
+                || !crate::kernel::closed_conic_on_surfaces(&mapped.curve, [lo, end], surfaces, points.map(v3), reach).map_err(why)?
+            {
+                return Err(unresolved(peer));
+            }
+            let free = [hi, end];
+            if let Some((curve, interval)) = &selected {
+                if !matches!(crate::kernel::curves_within(&mapped.curve, free, curve, *interval, self.asm.tol).map_err(why)?, Some(true)) {
+                    return Err(unresolved(peer));
+                }
+            } else {
+                selected = Some((mapped.curve, free));
+            }
+        }
+        Ok(selected)
+    }
+
+    /// Vertex `v`'s tolerance as read so far.
+    fn vertex_tolerance(&self, v: u32) -> R<f64> {
+        Ok(self.asm.vertices.get(v as usize).ok_or("vertex reference")?.tolerance)
+    }
+
+    /// The ADVANCED_FACEs and FACE_SURFACEs whose loops use EDGE_CURVE `id` (through their
+    /// bounds, EDGE_LOOPs and ORIENTED_EDGEs), each once, in id order. The file's faces are
+    /// indexed at the first call, for the edges the file gives no curve.
+    fn faces_using(&mut self, id: u64) -> Vec<u64> {
+        if self.curveless_edge_faces.is_none() {
+            let ex = self.ex;
+            let curveless: HashSet<u64> = ex
+                .entities
+                .iter()
+                .filter(|(_, e)| e.name() == "EDGE_CURVE" && matches!(e.params().get(3), Some(Param::Null)))
+                .map(|(id, _)| *id)
+                .collect();
+            let mut index: HashMap<u64, Vec<u64>> = HashMap::new();
+            for (&face, e) in &ex.entities {
+                if !matches!(e.name(), "ADVANCED_FACE" | "FACE_SURFACE") {
+                    continue;
+                }
+                for edge in face_edge_loops(ex, e).into_iter().flatten() {
+                    if curveless.contains(&edge) {
+                        index.entry(edge).or_default().push(face);
+                    }
+                }
+            }
+            for faces in index.values_mut() {
+                faces.sort_unstable();
+                faces.dedup();
+            }
+            self.curveless_edge_faces = Some(index);
+        }
+        self.curveless_edge_faces.as_ref().and_then(|m| m.get(&id)).cloned().unwrap_or_default()
     }
 
     /// An edge's curve: SURFACE_CURVE and its subtypes by their 3D curve, TRIMMED_CURVE by its
@@ -819,6 +1605,37 @@ impl<'b, 'a> Builder<'b, 'a> {
         self.vertex_members.get(&root).map_or(1, Vec::len)
     }
 
+    /// The two VERTEX_POINTs of the EDGE_CURVE that oriented edge `id` uses (through ORIENTED_EDGEs
+    /// nested to [`MAX_NESTING`]), where that edge lies on a LINE and its two vertices are
+    /// different records written at one point ([`Builder::at_one_point`]): an edge of no length.
+    /// `None` for any other edge.
+    fn line_of_no_length(&self, id: u64) -> Option<(u64, u64)> {
+        let mut e = entity(self.ex, id).ok()?;
+        for _ in 0..=MAX_NESTING {
+            if e.name() != "ORIENTED_EDGE" {
+                break;
+            }
+            e = entity(self.ex, rid(e.params().get(3), "oriented edge element").ok()?).ok()?;
+        }
+        if e.name() != "EDGE_CURVE" {
+            return None;
+        }
+        let p = e.params();
+        let (a, z) = (rid(p.get(1), "edge start").ok()?, rid(p.get(2), "edge end").ok()?);
+        let mut curve = entity(self.ex, rid(p.get(3), "edge curve").ok()?).ok()?;
+        // Wrapped as `edge_geometry` unwraps it: a surface curve by its 3D curve, a trimmed one by
+        // its basis.
+        for _ in 0..=MAX_NESTING {
+            if curve.is_complex()
+                || !matches!(curve.name(), "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "BOUNDED_SURFACE_CURVE" | "TRIMMED_CURVE")
+            {
+                break;
+            }
+            curve = entity(self.ex, rid(curve.params().get(1), "wrapped curve").ok()?).ok()?;
+        }
+        (a != z && !curve.is_complex() && curve.name() == "LINE" && self.at_one_point(a, z)).then_some((a, z))
+    }
+
     /// Whether VERTEX_POINTs `a` and `z` of the file are written at one point (their
     /// CARTESIAN_POINTs' coordinates equal). An EDGE_CURVE between two such vertices is a closed
     /// edge written with two vertices: [`Builder::edge`] reads it as the edge with one.
@@ -831,9 +1648,10 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// set to one of `other`'s (both roots). An EDGE_CURVE whose two ends are at one point
     /// ([`Builder::at_one_point`]) does not count: its ends are one vertex, not apart.
     fn edge_between(&mut self, small: u32, other: u32) -> bool {
-        if self.edge_partners.is_none() {
+        let index = self.edge_partners;
+        let partners = index.get_or_init(|| {
             let ex = self.ex;
-            let mut partners: HashMap<u64, Vec<u64>> = HashMap::new();
+            let mut partners: HashMap<u64, HashSet<u64>> = HashMap::new();
             for e in ex.entities.values() {
                 if e.name() != "EDGE_CURVE" {
                     continue;
@@ -841,23 +1659,48 @@ impl<'b, 'a> Builder<'b, 'a> {
                 let p = e.params();
                 if let (Some(a), Some(z)) = (p.get(1).and_then(Param::as_ref_id), p.get(2).and_then(Param::as_ref_id))
                     && a != z
-                    && !self.at_one_point(a, z)
                 {
-                    partners.entry(a).or_default().push(z);
-                    partners.entry(z).or_default().push(a);
+                    partners.entry(a).or_default().insert(z);
+                    partners.entry(z).or_default().insert(a);
                 }
             }
-            self.edge_partners = Some(partners);
-        }
-        let mut ends = Vec::new();
+            partners
+        });
+        // Intersect the raw partners with the other joined set, walking
+        // whichever is smaller. A STEP vertex shared by many bodies can
+        // have many foreign partners, but a local corner still needs only
+        // its own member count in membership probes. For large joined sets
+        // with low-degree vertices, retain the cheaper partner walk.
+        let mut other_ids = None;
         for id in self.member_ids(small) {
-            for p in self.edge_partners.as_ref().and_then(|m| m.get(&id)).into_iter().flatten() {
-                if let Some(&v) = self.vertex_ids.get(p) {
-                    ends.push(v);
+            let Some(neighbours) = partners.get(&id) else { continue };
+            if neighbours.len() <= self.members(other) {
+                for p in neighbours {
+                    #[cfg(test)]
+                    {
+                        self.edge_partner_probes += 1;
+                    }
+                    if let Some(&v) = self.vertex_ids.get(p)
+                        && self.find(v) == other
+                        && !self.at_one_point(id, *p)
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                let members = other_ids.get_or_insert_with(|| self.member_ids(other));
+                for p in members {
+                    #[cfg(test)]
+                    {
+                        self.edge_partner_probes += 1;
+                    }
+                    if neighbours.contains(p) && !self.at_one_point(id, *p) {
+                        return true;
+                    }
                 }
             }
         }
-        ends.into_iter().any(|v| self.find(v) == other)
+        false
     }
 
     /// Whether vertices `a` and `b` are one: the same vertex, or two whose points coincide
@@ -875,7 +1718,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         let (keep, drop) = if self.members(a) >= self.members(b) { (a, b) } else { (b, a) };
         let (k, d) =
             (self.asm.vertices.get(keep as usize).ok_or("vertex reference")?, self.asm.vertices.get(drop as usize).ok_or("vertex reference")?);
-        let Some(tolerance) = solidcore_ops::vertex_meet::points_meet(k.point, k.tolerance, d.point, d.tolerance) else {
+        let Some(tolerance) = joined_tolerance(k.point, k.tolerance, d.point, d.tolerance) else {
             return Ok(false);
         };
         if self.edge_between(drop, keep) {
@@ -910,7 +1753,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 continue;
             }
             let (x, y) = (self.asm.vertices.get(r as usize).ok_or("vertex reference")?, self.asm.vertices.get(i).ok_or("vertex reference")?);
-            let tolerance = solidcore_ops::vertex_meet::points_meet(x.point, x.tolerance, y.point, y.tolerance).ok_or("joined vertices apart")?;
+            let tolerance = joined_tolerance(x.point, x.tolerance, y.point, y.tolerance).ok_or("joined vertices apart")?;
             if let Some(x) = self.asm.vertices.get_mut(r as usize) {
                 x.tolerance = tolerance;
             }
@@ -937,9 +1780,38 @@ impl<'b, 'a> Builder<'b, 'a> {
 
     /// The finished record ([`Assembly::finish`]), its edges and vertex loops first put on the
     /// roots of their vertices' joined sets ([`Builder::join_vertices`]).
-    fn finish(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
+    fn finish(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind, joined: Option<&dyn Fn(f64)>) -> R<Solid> {
         self.join_vertices()?;
+        if let Some(joined) = joined {
+            let mut shortest = f64::INFINITY;
+            for e in &self.asm.edges {
+                let [a, b] = e.vertices;
+                if a == b {
+                    continue;
+                }
+                let (Some(p), Some(q)) = (self.asm.vertices.get(a as usize), self.asm.vertices.get(b as usize)) else { continue };
+                let d = v3(p.point).dist(v3(q.point));
+                if d > 0.0 && d < shortest {
+                    shortest = d;
+                }
+            }
+            joined(shortest);
+        }
+        self.asm.source_bytes = self.ex.source_bytes as u64;
+        if kind == Kind::Voids
+            && let Some(facets) = self.asm.exterior_void_facets(&shells)
+        {
+            return self.asm.finish_exterior_facets(item, name, facets);
+        }
         self.asm.finish(item, name, shells, kind)
+    }
+
+    /// [`Self::finish`] for one face read on its own: refused where its spline surface, closed as
+    /// far as it meets itself, is ([`Assembly::finish`]).
+    fn finish_alone(mut self, item: u64, face: (u32, bool)) -> R<Solid> {
+        self.join_vertices()?;
+        self.asm.source_bytes = self.ex.source_bytes as u64;
+        self.asm.finish_as_closed(item, String::new(), vec![vec![face]], Kind::Model)
     }
 
     /// A use's start and end vertices, each its joined set's root ([`Builder::meet`]).
@@ -972,7 +1844,19 @@ impl<'b, 'a> Builder<'b, 'a> {
                 }
                 let mut uses = Vec::with_capacity(ids.len());
                 for oe in ids {
+                    // An edge on a LINE between two vertices at one point has no length: the
+                    // loop runs on without it, its two vertices joined, and so does every other
+                    // loop that has it (#31758). Read as an edge it is refused ([`map_line`]).
+                    if let Some((a, z)) = self.line_of_no_length(oe) {
+                        let (va, vz) = (self.vertex(a)?, self.vertex(z)?);
+                        if self.meet(va, vz)? {
+                            continue;
+                        }
+                    }
                     uses.push(self.oriented_edge(oe, 0)?);
+                }
+                if uses.is_empty() {
+                    return Err(format!("edge loop #{lp_id} has only edges of no length"));
                 }
                 // Connected and closed, as the loop is written.
                 let mut last = None;
@@ -1048,6 +1932,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 tolerance: self.asm.tol,
                 pcurve_tolerance: self.asm.pcurve_tolerance(),
                 form: None,
+                origin: None,
             });
             self.poly_edges.insert(key, e);
             uses.push((e, forward));
@@ -1114,15 +1999,27 @@ impl<'b, 'a> Builder<'b, 'a> {
             let s = self.reader.surface(rid(p.get(2), "face geometry")?).map_err(|m| format!("face #{id}: {m}"))?;
             (s, flag(p.get(3), "face same_sense")?)
         };
-        if !loops.iter().any(|l| matches!(l, Bound::Edges(_))) {
-            loops = self.whole_sphere(&step_surface, &loops).map_err(|m| format!("face #{id}: {m}"))?;
-        }
+        let has_edge_loop = loops.iter().any(|l| matches!(l, Bound::Edges(_)));
+        let repaired = if has_edge_loop {
+            None
+        } else {
+            let (bounds, repaired) = self.whole_surface(&step_surface, &loops).map_err(|m| format!("face #{id}: {m}"))?;
+            loops = bounds;
+            repaired
+        };
         let extent = self.asm.extent(&loops)?;
-        let (surface, reversed) = swept::map_surface(&step_surface, &extent, self.asm.tol).map_err(|m| format!("face #{id}: {m}"))?;
+        let (surface, reversed) = if let Some(surface) = repaired {
+            (surface, false)
+        } else if let Some(ball) = swept::turned_ball(&step_surface, &extent, self.asm.tol) {
+            ball
+        } else {
+            swept::map_surface(&step_surface, &extent, self.asm.tol, self.asm.cone_simplification).map_err(|m| format!("face #{id}: {m}"))?
+        };
         // Loops relative to the record's natural normal: the face's normal is STEP's surface
         // normal when same_sense, and the record's is STEP's unless `reversed`.
         let sense = same_sense != reversed;
-        if !sense {
+        // Manufactured seams already follow the natural normal, including on a cavity face.
+        if has_edge_loop && !sense {
             for l in &mut loops {
                 if let Bound::Edges(uses) = l {
                     reverse(uses);
@@ -1133,15 +2030,26 @@ impl<'b, 'a> Builder<'b, 'a> {
         Ok((i, sense))
     }
 
-    /// A sphere face bounded by vertex loops alone, each at one of its poles (ISO 10303-42: a face
-    /// of a closed surface bounded by vertices is all of the surface): the whole sphere, its loop
-    /// a meridian from the south pole to the north and back, which [`Assembly::complete_slits`]
-    /// keeps as its seam. Any other face without an edge loop is refused.
-    fn whole_sphere(&mut self, surface: &crate::geom::Surface, loops: &[Bound]) -> R<Vec<Bound>> {
-        let crate::geom::Surface::Sphere { position, radius } = surface else { return Err(unsupported("a face without an edge loop")) };
+    /// An untrimmed ring torus needs both periodic seams. A sphere can also have vertex
+    /// bounds at its poles, and so can a spline closed on itself with a pole at each side
+    /// ([`Assembly::whole_spline`]). Other surfaces need an edge loop to determine their extent.
+    fn whole_surface(&mut self, surface: &crate::geom::Surface, loops: &[Bound]) -> R<(Vec<Bound>, Option<BSurface>)> {
+        if loops.is_empty()
+            && let crate::geom::Surface::Torus { position, major_radius, minor_radius } = surface
+            && major_radius > minor_radius
+            && *minor_radius > 0.0
+        {
+            return Ok((vec![self.asm.torus_seams(&frame(position), *major_radius, *minor_radius, 0.0, 0.0)?], None));
+        }
         // Each pole vertex as its joined set's root ([`Builder::meet`]).
         let loops: Vec<Bound> = loops.iter().map(|l| if let &Bound::Vertex(v) = l { Bound::Vertex(self.find(v)) } else { l.clone() }).collect();
-        self.asm.whole_sphere(position.origin, position.axis, position.ref_direction, *radius, &loops)
+        match surface {
+            crate::geom::Surface::Sphere { position, radius } => {
+                Ok((self.asm.whole_sphere(position.origin, position.axis, position.ref_direction, *radius, &loops)?, None))
+            }
+            crate::geom::Surface::BSpline(b) => self.asm.whole_spline(&map_bspline_surface(b)?, &loops),
+            _ => Err(unsupported("a face without an edge loop")),
+        }
     }
 
     /// The plane a plain FACE's loops lie in (ISO 10303-42: a FACE with no face geometry is
@@ -1376,14 +2284,53 @@ fn map_bspline_surface(b: &BSplineSurface) -> R<BSurface> {
 
 /// A spline surface whose first and last control lines along one parameter are the same to
 /// within `tol` (mm) but not exactly (a file that closes a surface on itself to its own
-/// uncertainty, not to the last digit), with those two lines made one, their mean: the surface
-/// moves by at most half the gap, and it closes on itself, so a face on it reads as on any
+/// uncertainty, not to the last digit), with those two lines made one. The
+/// outward-rounded displacement bound includes the control points and weights. A face on
+/// the repaired surface reads as on any
 /// closed surface (a seam where its loops wind round it, its pcurves on one side of where the
-/// surface starts). Only where the knots are clamped at both ends of that parameter (elsewhere
-/// the end lines are not the surface's ends), and only where the surface moves by at most `tol`,
-/// weights included. A surface no wider than a few `tol` across that parameter, one meeting
-/// itself both ways, or one the kernel already takes as closed is left as it is (`None`).
+/// surface starts). A ring meets itself along both, and each is closed so (#38635). Only where
+/// the knots are clamped at both ends of that parameter (elsewhere the end lines are not the
+/// surface's ends), and only where the surface moves by at most `tol` in all, weights included.
+/// Along a parameter the surface is no wider than a few `tol` across it is left as it is; `None`
+/// where that leaves nothing to close. Ends no farther apart than rounding ([`EFF_ZERO`]) are one
+/// for every reader of the surface. Between that and a billionth of its size only some take it as
+/// closed (`SurfaceEval` does, the kernel's trims do not, and a trim across the seam came out
+/// running back round the ring), so those are made one as well.
 pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
+    let u = close_spline_in(s, tol, 0, None, EFF_ZERO);
+    let v = close_spline_in(s, tol, 1, None, EFF_ZERO);
+    match (u, v) {
+        (Some((first, by_u)), Some(_)) => {
+            // The four corners change twice. Bound the second repair on the
+            // actual intermediate surface and charge both to one tolerance.
+            let (both, by_v) = close_spline_in(&first, tol, 1, None, EFF_ZERO)?;
+            (solidcore_nurbs::next_up(by_u + by_v) <= tol).then_some(both)
+        }
+        (Some((one, _)), None) | (None, Some((one, _))) => Some(one),
+        _ => None,
+    }
+}
+
+/// The single-direction repair for a surface the evaluator does not already wrap.
+pub(crate) fn closed_one_way(s: &BSurface, tol: f64) -> Option<BSurface> {
+    let (d, repaired) = match (close_spline_in(s, tol, 0, None, 0.), close_spline_in(s, tol, 1, None, 0.)) {
+        (Some((one, _)), None) => (0, one),
+        (None, Some((one, _))) => (1, one),
+        _ => return None,
+    };
+    SurfaceEval::new(s).ok()?.domain().period.get(d)?.is_none().then_some(repaired)
+}
+
+/// A known seam may also use the weight-ratio check when its repair exceeds file tolerance.
+pub(crate) fn close_spline_within(s: &BSurface, tol: f64, seam: (usize, bool)) -> Option<(BSurface, f64)> {
+    close_spline_in(s, tol, seam.0, Some(seam.1), 0.)
+}
+
+/// Return the repaired patch and a conservative bound on its displacement in millimetres.
+fn close_spline_in(s: &BSurface, tol: f64, d: usize, known: Option<bool>, apart: f64) -> Option<(BSurface, f64)> {
+    use solidcore_nurbs::next_up;
+    use solidcore_nurbs::plan::uv::{seam_displacement_upper, seam_norm_upper, seam_point_bounds};
+
     let (u_knots, v_knots, rows, rational): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>, bool) = match s {
         BSurface::Spline { u_knots, v_knots, points } => {
             (u_knots, v_knots, points.iter().map(|r| r.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect(), false)
@@ -1401,79 +2348,228 @@ pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
     };
     let counts = [rows.len(), rows.first().map_or(0, Vec::len)];
     let ends_clamped = [clamped(u_knots, counts[0]), clamped(v_knots, counts[1])];
-    // The control net's size: no point of the surface lies farther than it from a control point.
+    // The diagonal encloses the net's diameter. Use a local origin so a far-away placement
+    // does not inflate the rounding of the box widths.
+    let origin = point(rows.iter().flatten().next()?)?;
+    let origin = [origin.x, origin.y, origin.z];
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for p in rows.iter().flatten().filter_map(point) {
-        for (k, x) in [p.x, p.y, p.z].into_iter().enumerate() {
-            if let (Some(l), Some(h)) = (lo.get_mut(k), hi.get_mut(k)) {
-                (*l, *h) = (l.min(x), h.max(x));
-            }
+    for &p in rows.iter().flatten() {
+        for ((l, h), [a, b]) in lo.iter_mut().zip(&mut hi).zip(seam_point_bounds(p, origin)?) {
+            *l = l.min(a);
+            *h = h.max(b);
         }
     }
-    let size = v3(hi).dist(v3(lo));
+    let size = seam_norm_upper(hi.into_iter().zip(lo).map(|(high, low)| next_up(high - low)));
     let least_weight = rows.iter().flatten().map(|h| h[3]).fold(f64::INFINITY, f64::min);
-    // Each direction's two end lines and a line across the middle, as lists of control points.
-    let columns = transposed(&rows);
-    let lines = |d: usize| -> Option<(&Vec<[f64; 4]>, &Vec<[f64; 4]>, &Vec<[f64; 4]>)> {
-        let set = if d == 0 { &rows } else { &columns };
-        Some((set.first()?, set.get(set.len() / 2)?, set.last()?))
+    let columns;
+    let net = if d == 0 {
+        &rows
+    } else {
+        columns = transposed(&rows);
+        &columns
     };
-    let meets = |d: usize| -> Option<bool> {
-        let (a, mid, b) = lines(d)?;
-        if a.len() != b.len() || a.is_empty() || !ends_clamped.get(d).copied().unwrap_or(false) {
-            return Some(false);
-        }
-        let (mut gap, mut width, mut weights) = (0.0_f64, 0.0_f64, 0.0_f64);
-        for ((x, y), m) in a.iter().zip(b).zip(mid) {
-            let (p, q, r) = (point(x)?, point(y)?, point(m)?);
-            gap = gap.max(p.dist(q));
-            width = width.max(p.dist(r));
-            weights = weights.max((x[3] - y[3]).abs());
-        }
-        // The mean moves each control point by half the gap, so the surface by no more (its
-        // points are convex combinations of them); halving a weight difference δ moves it by at
-        // most δ / 2 × the net's size / its least weight. Together within the tolerance.
-        let by_weights = 0.5 * weights * size / least_weight;
-        Some(gap > 0.0 && gap <= tol && width > 10.0 * tol && 0.5 * gap + by_weights <= tol)
-    };
-    let d = match (meets(0)?, meets(1)?) {
-        (true, false) => 0,
-        (false, true) => 1,
-        _ => return None,
-    };
-    // Already closed as the kernel takes it (its ends the same to rounding).
-    if SurfaceEval::new(s).ok()?.domain().period.get(d).copied().flatten().is_some() {
+    let (a, mid, b) = (net.first()?, net.get(net.len() / 2)?, net.last()?);
+    let compatible = known == Some(true);
+    let mean = |x: &[f64; 4], y: &[f64; 4]| [0.5 * (x[0] + y[0]), 0.5 * (x[1] + y[1]), 0.5 * (x[2] + y[2]), 0.5 * (x[3] + y[3])];
+    if a.len() != b.len() || a.is_empty() || !ends_clamped.get(d).copied().unwrap_or(false) {
         return None;
     }
-    let mean = |x: &[f64; 4], y: &[f64; 4]| [0.5 * (x[0] + y[0]), 0.5 * (x[1] + y[1]), 0.5 * (x[2] + y[2]), 0.5 * (x[3] + y[3])];
-    let mut rows = rows;
-    if d == 0 {
-        let (Some(a), Some(b)) = (rows.first().cloned(), rows.last().cloned()) else { return None };
-        let m: Vec<[f64; 4]> = a.iter().zip(&b).map(|(x, y)| mean(x, y)).collect();
-        if let Some(r) = rows.first_mut() {
-            r.clone_from(&m);
+    // For a known seam, average at a common homogeneous scale, then put each row
+    // back at its own scale. A row's scale matters to the surface away from the seam.
+    // On a pole-to-pole seam with compatible weights, use the interior controls
+    // for the scale. A rounding error in a pole weight must not rescale the
+    // entire meridian. A line with no interior controls cannot span a whole face.
+    let weight_scale = |line: &[[f64; 4]]| line.iter().map(|h| h[3]).fold(0.0_f64, f64::max);
+    let pole_seam = compatible && a.len() > 2;
+    let scale = if pole_seam {
+        weight_scale(b.get(1..b.len() - 1)?) / weight_scale(a.get(1..a.len() - 1)?)
+    } else if known.is_some() {
+        weight_scale(b) / weight_scale(a)
+    } else {
+        1.0
+    };
+    if !(scale > 0.0 && scale.is_finite()) {
+        return None;
+    }
+    // A product of two rational curves has proportional weight rows.
+    // Preserve a matching meridian at its original homogeneous scale when
+    // the two scales agree to the reader's weight tolerance. A distinct
+    // scale belongs to the surface and must survive closing the seam.
+    let interior = || net.iter().skip(1).take(net.len().saturating_sub(2));
+    let proportional = |line: &[[f64; 4]], other: &[[f64; 4]]| {
+        let (w, v) = (weight_scale(line), weight_scale(other));
+        line.iter().zip(other).all(|(p, q)| {
+            let (x, y) = (p[3] / w, q[3] / v);
+            x > 0.0 && y > 0.0 && (x - y).abs() <= 4.0 * f64::EPSILON * x.max(y)
+        })
+    };
+    let matches_profile = |line: &[[f64; 4]]| interior().all(|other| proportional(line, other));
+    // A translated meridian also moves its poles. Compare both with the
+    // collapsed sides so reversing the parameter keeps the same meridian.
+    let pole_gap = |line: &[[f64; 4]]| -> Option<f64> {
+        let mut gap = 0.0_f64;
+        for other in interior() {
+            gap = gap.max(point(line.first()?)?.dist(point(other.first()?)?)).max(point(line.last()?)?.dist(point(other.last()?)?));
         }
-        if let Some(r) = rows.last_mut() {
-            *r = m;
+        Some(gap)
+    };
+    // Disjoint weight errors can spoil both profiles. Only combine controls
+    // at coincident positions, using a shared weight to set the scale.
+    let combined = || {
+        let k = a.iter().zip(b).position(|(x, y)| x[3] == y[3])?;
+        let factor = a.get(k)?[3] / mid.get(k)?[3];
+        let mut line = Vec::new();
+        for ((x, y), m) in a.iter().zip(b).zip(mid) {
+            let (p, q) = (point(x)?, point(y)?);
+            if p.dist(q) > 4.0 * f64::EPSILON * p.len().max(q.len()) {
+                return None;
+            }
+            let target = m[3] * factor;
+            line.push(if (y[3] - target).abs() < (x[3] - target).abs() { *y } else { *x });
+        }
+        matches_profile(&line).then_some(line)
+    };
+    let displacement = |moved: f64, weights: f64| next_up(moved + if weights == 0.0 { 0.0 } else { next_up(weights * size) });
+    // One line for both ends, with the weights of `scaled`. Where the ends lie apart, a surface
+    // smooth across its seam has the seam's control in line with the two beside it: that end is
+    // kept if it is so and the other is not, else both move half way.
+    let joined = |scaled: &[[f64; 4]]| -> Option<Vec<[f64; 4]>> {
+        let (after, before) = (net.get(1)?, net.get(net.len().checked_sub(2)?)?);
+        let line = a.iter().zip(b).zip(scaled).zip(after.iter().zip(before)).map(|(((x, y), own), (u, v))| {
+            let (p, q, w) = (point(x)?, point(y)?, own[3]);
+            let gap = p.dist(q);
+            if gap <= 4.0 * f64::EPSILON * p.len().max(q.len()) {
+                return Some(*own);
+            }
+            let (u, along) = (point(u)?, point(v)? - point(u)?);
+            let in_line = |p: Vec3| (p - u).cross(along).len() <= 0.1 * gap * along.len();
+            let to = match (in_line(p), in_line(q)) {
+                (true, false) => p,
+                (false, true) => q,
+                _ => (p + q) * 0.5,
+            };
+            Some([to.x * w, to.y * w, to.z * w, w])
+        });
+        line.collect()
+    };
+    // A straight seam has no interior control to anchor its weight scale.
+    // Keep the weights of the end whose ratio matches a strict majority of the
+    // interior rows, so one noisy interior row cannot veto the clean end.
+    // If both ends are noisy, require a common interior ratio and a unique
+    // pair of interior weights bracketed by the two ends, or none bracketed:
+    // then that ratio at the ends' mean scale.
+    let straight = || {
+        let supported = |line: &[[f64; 4]]| interior().filter(|row| proportional(line, row)).count() > interior().len() / 2;
+        let line = match (supported(a), supported(b)) {
+            (true, false) => joined(a)?,
+            (false, true) => joined(b)?,
+            (false, false) if matches_profile(mid) => {
+                let mut candidates =
+                    interior().filter(|row| a.iter().zip(b).zip(*row).all(|((x, y), w)| x[3].min(y[3]) <= w[3] && w[3] <= x[3].max(y[3])));
+                let first = candidates.next();
+                if first.is_some_and(|profile| candidates.any(|row| row.iter().zip(profile).any(|(p, q)| p[3] != q[3]))) {
+                    return None;
+                }
+                let factor = match first {
+                    Some(_) => 1.0,
+                    None => a.iter().zip(b).zip(mid).map(|((x, y), m)| 0.5 * (x[3] + y[3]) / m[3]).sum::<f64>() / a.len() as f64,
+                };
+                let mut line = Vec::new();
+                for ((x, y), w) in a.iter().zip(b).zip(first.unwrap_or(mid)) {
+                    let (p, w) = (point(&mean(x, y))?, w[3] * factor);
+                    line.push([p.x * w, p.y * w, p.z * w, w]);
+                }
+                line
+            }
+            _ => return None,
+        };
+        let (mut moved, mut weights) = (0.0_f64, 0.0_f64);
+        for (old, new) in a.iter().zip(&line).chain(b.iter().zip(&line)) {
+            let p = point(old)?;
+            moved = moved.max(seam_displacement_upper(*old, *new, [p.x, p.y, p.z])?);
+            weights = weights.max(next_up(next_up((old[3] - new[3]).abs()) / new[3]));
+        }
+        (displacement(moved, weights) <= tol).then_some(line)
+    };
+    // Even a small common factor is evidence of a distinct row scale.
+    let copy = if a.len() == 2 && !proportional(a, b) {
+        straight()
+    } else if pole_seam && (scale == 1. || ((scale - 1.).abs() <= 1e-9 && !proportional(a, b))) {
+        match (matches_profile(a), matches_profile(b)) {
+            (true, true) if pole_gap(b)? < pole_gap(a)? => Some(b.clone()),
+            (true, _) => Some(a.clone()),
+            (false, true) => Some(b.clone()),
+            (false, false) => combined(),
         }
     } else {
-        for r in &mut rows {
-            let (Some(x), Some(y)) = (r.first().copied(), r.last().copied()) else { return None };
-            let m = mean(&x, &y);
-            if let Some(p) = r.first_mut() {
-                *p = m;
+        None
+    };
+    let (mut gap, mut moved, mut width, mut weights) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let mut positions_differ = false;
+    let mut first = Vec::new();
+    let mut last = Vec::new();
+    for (i, ((x, y), m)) in a.iter().zip(b).zip(mid).enumerate() {
+        let (p, q, r) = (point(x)?, point(y)?, point(m)?);
+        let pole = pole_seam && (i == 0 || i + 1 == a.len());
+        let (left, right) = match &copy {
+            Some(line) => (*line.get(i)?, *line.get(i)?),
+            None => {
+                let left = if pole { *x } else { mean(x, &y.map(|v| v / scale)) };
+                (left, left.map(|v| v * scale))
             }
-            if let Some(p) = r.last_mut() {
-                *p = m;
+        };
+        if !left.iter().chain(&right).all(|v| v.is_finite()) {
+            return None;
+        }
+        // Outward rounding can give a positive bound even for identical
+        // Cartesian controls. It limits a repair, never requests one.
+        positions_differ |= p.dist(q) > apart;
+        // Unit weights need no projection. Keep the inclusive comparison
+        // for Cartesian gaps exactly equal to the file uncertainty.
+        gap = gap.max(if x[3] == 1. && y[3] == 1. { p.dist(q) } else { seam_displacement_upper(*x, *y, [p.x, p.y, p.z])? });
+        moved = moved.max(seam_displacement_upper(*x, left, [p.x, p.y, p.z])?).max(seam_displacement_upper(*y, right, [q.x, q.y, q.z])?);
+        width = width.max(p.dist(r));
+        for (old, new) in [(x[3], left[3]), (y[3], right[3])] {
+            let change = (old - new).abs();
+            if change > 0.0 {
+                // Bound each changed weight against its own denominator:
+                // sum N_i |dw_i| / sum N_i w'_i <= max_i |dw_i| / w'_i.
+                let denominator = if copy.is_some() { new } else { least_weight.min(new) };
+                weights = weights.max(next_up(next_up(change) / denominator));
             }
+        }
+        first.push(left);
+        last.push(right);
+    }
+    // Keeping the old points, changing the weights shifts their convex blend by at
+    // most the relative weight change times the net's diameter. Then moving the
+    // points contributes at most the largest point displacement. The stored minimum
+    // is exact, while the weight differences and the arithmetic round outward here.
+    let movement = displacement(moved, weights);
+    // Even at identical Cartesian controls, nonproportional weights change
+    // the boundary curve. An explicit seam edge needs the two curves to agree.
+    let weights_differ = weights > 0.0 && (known.is_some() || !proportional(a, b));
+    let bounded = (positions_differ || weights_differ) && width > 10.0 * tol && movement <= tol;
+    if !(gap <= tol && movement.is_finite() && (bounded || compatible)) {
+        return None;
+    }
+    let mut rows = rows;
+    if d == 0 {
+        *rows.first_mut()? = first;
+        *rows.last_mut()? = last;
+    } else {
+        for ((row, a), b) in rows.iter_mut().zip(first).zip(last) {
+            *row.first_mut()? = a;
+            *row.last_mut()? = b;
         }
     }
     let (u_knots, v_knots) = (u_knots.clone(), v_knots.clone());
-    Some(if rational {
+    let surface = if rational {
         BSurface::RationalSpline { u_knots, v_knots, homogeneous: rows }
     } else {
         BSurface::Spline { u_knots, v_knots, points: rows.iter().map(|r| r.iter().map(|h| [h[0], h[1], h[2]]).collect()).collect() }
-    })
+    };
+    Some((surface, movement))
 }
 
 /// The angle (degrees) past which the kernel's check takes a control polygon's step as turning
@@ -1483,6 +2579,43 @@ const TURNS_BACK_DEGREES: f64 = 170.0;
 /// A step no longer than this times its two points' magnitudes is within their rounding, as the
 /// kernel's check bounds it: `2u + gamma_3`, `u` half the machine epsilon, `gamma_3 = 3u / (1 - 3u)`.
 const ROUNDING: f64 = f64::EPSILON + 3.0 * (0.5 * f64::EPSILON) / (1.0 - 3.0 * (0.5 * f64::EPSILON));
+
+/// Whether `step` (with cached length `step_len`) turns back more than `cos_back` against the
+/// preceding non-rounding step `prev`.
+fn turns_back(prev: Vec3, step: Vec3, step_len: f64, cos_back: f64) -> bool {
+    let origin = Vec3::new(0.0, 0.0, 0.0);
+    (prev.x * step.x + prev.y * step.y + prev.z * step.z) < cos_back * prev.dist(origin) * step_len
+}
+
+/// Index pair `(from, k)` of the first step `k..=k + 1` with `k >= min_k` that turns back
+/// against the preceding non-rounding step ending at `from`, plus `(prev_len, step_len,
+/// has_prior_step)` describing whether a non-rounding step preceded that segment.
+fn step_turns_back_from(line: &[[f64; 4]], min_k: usize) -> Option<(usize, usize, f64, f64, bool)> {
+    let point = |h: &[f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+    let cos_back = det::cos(TURNS_BACK_DEGREES.to_radians());
+    let origin = Vec3::new(0.0, 0.0, 0.0);
+    let last = line.len().saturating_sub(1);
+    let mut before: Option<(Vec3, usize)> = None;
+    let mut prior_steps = 0usize;
+    for k in 0..last {
+        let (Some(a), Some(b)) = (line.get(k).map(point), line.get(k + 1).map(point)) else {
+            break;
+        };
+        let step = Vec3::new(b.x - a.x, b.y - a.y, b.z - a.z);
+        let length = step.dist(origin);
+        if length <= ROUNDING * (a.dist(origin) + b.dist(origin)) {
+            continue;
+        }
+        if k >= min_k
+            && let Some((d, from)) = before.filter(|(d, _)| turns_back(*d, step, length, cos_back))
+        {
+            return Some((from, k, d.dist(origin), length, prior_steps > 1));
+        }
+        before = Some((step, k + 1));
+        prior_steps += 1;
+    }
+    None
+}
 
 /// A line of homogeneous control points with its steps that turn back on themselves by no more
 /// than `tol` (mm) taken out, `original` being the line as the file wrote it. A step turns back
@@ -1516,7 +2649,7 @@ fn unfold_line(line: &mut [[f64; 4]], original: &[[f64; 4]], tol: f64) {
     }
     let point = |h: &[f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
     let within = |i: usize, p: Vec3| original.get(i).map(point).is_some_and(|o| o.dist(p) <= tol);
-    let cos_back = TURNS_BACK_DEGREES.to_radians().cos();
+    let cos_back = det::cos(TURNS_BACK_DEGREES.to_radians());
     let origin = Vec3::new(0.0, 0.0, 0.0);
     let last = line.len().saturating_sub(1);
     // The last step that had a direction, and the point it ended at.
@@ -1533,7 +2666,7 @@ fn unfold_line(line: &mut [[f64; 4]], original: &[[f64; 4]], tol: f64) {
         if length <= ROUNDING * (a.dist(origin) + b.dist(origin)) {
             continue;
         }
-        let back = before.filter(|(d, _)| (d.x * step.x + d.y * step.y + d.z * step.z) < cos_back * d.dist(origin) * length);
+        let back = before.filter(|(d, _)| turns_back(*d, step, length, cos_back));
         // Back on the step before it, and shorter than that step: a wiggle on the way, not the
         // polygon running back (a curve that turns round, or one written back and forth).
         let turn = back.filter(|(d, _)| length <= tol && length < d.dist(origin));
@@ -1571,6 +2704,127 @@ fn unfold_line(line: &mut [[f64; 4]], original: &[[f64; 4]], tol: f64) {
         }
         running_out &= back.is_none();
         before = Some((step, k + 1));
+    }
+
+    // Any remaining local spike or zigzag within `tol` (such as an equal-length out-and-back or
+    // multi-point oscillation whose returning step exceeds the prior step) is straightened along
+    // the shortest bracket `[lo, hi]` whose chord keeps every moved point within `tol` of
+    // `original` while keeping both endpoints of the bracket fixed.
+    const MAX_BRACKET_WIDTH: usize = 32;
+    const MAX_BRACKET_CHECKS: usize = 512;
+    let mut patch: Vec<[f64; 4]> = Vec::new();
+    let mut checks = 0usize;
+    let mut min_k = 0;
+    while checks < MAX_BRACKET_CHECKS
+        && let Some((from, k, prev_len, step_len, has_prior)) = step_turns_back_from(line, min_k)
+    {
+        // Preserve the first-step run-out policy when the very first non-zero step runs out of
+        // the start point and the next step turns back past it by no more than that run.
+        if !has_prior && step_len > prev_len {
+            min_k = k + 1;
+            continue;
+        }
+        let mut solved = false;
+        let lo_init = from.saturating_sub(1);
+        let hi_init = k + 1;
+        let min_w = hi_init - lo_init;
+        let max_w = last.min(MAX_BRACKET_WIDTH);
+        for w in min_w..=max_w {
+            let lo_min = (k + 1).saturating_sub(w);
+            let lo_max = lo_init.min(last.saturating_sub(w));
+            for lo in (lo_min..=lo_max).rev() {
+                if checks >= MAX_BRACKET_CHECKS {
+                    break;
+                }
+                checks += 1;
+                let hi = lo + w;
+                let (Some(p_lo), Some(p_hi)) = (line.get(lo).map(point), line.get(hi).map(point)) else {
+                    continue;
+                };
+                let span_round = w as f64 * 4.0 * ROUNDING * (p_lo.dist(origin) + p_hi.dist(origin));
+                let collapsed = p_lo.dist(p_hi) <= span_round;
+                patch.clear();
+                let mut ok = true;
+                for i in (lo + 1)..hi {
+                    let q = if collapsed {
+                        p_lo
+                    } else {
+                        let t = (i - lo) as f64 / w as f64;
+                        Vec3::new(p_lo.x + t * (p_hi.x - p_lo.x), p_lo.y + t * (p_hi.y - p_lo.y), p_lo.z + t * (p_hi.z - p_lo.z))
+                    };
+                    if !within(i, q) {
+                        ok = false;
+                        break;
+                    }
+                    let Some(w_h) = line.get(i).map(|h| h[3]) else {
+                        ok = false;
+                        break;
+                    };
+                    let hx = q.x * w_h;
+                    let hy = q.y * w_h;
+                    let hz = q.z * w_h;
+                    if !(hx.is_finite() && hy.is_finite() && hz.is_finite()) {
+                        ok = false;
+                        break;
+                    }
+                    patch.push([hx, hy, hz, w_h]);
+                }
+                if !ok {
+                    continue;
+                }
+                let pt_at =
+                    |idx: usize| -> Option<Vec3> { if idx > lo && idx < hi { patch.get(idx - lo - 1).map(point) } else { line.get(idx).map(point) } };
+                // Find the last non-rounding step ending at or before `lo` without rescanning the full line.
+                let mut prev_dir: Option<Vec3> = None;
+                for idx in (0..lo).rev() {
+                    let (Some(a), Some(b)) = (line.get(idx).map(point), line.get(idx + 1).map(point)) else {
+                        break;
+                    };
+                    let step = Vec3::new(b.x - a.x, b.y - a.y, b.z - a.z);
+                    let length = step.dist(origin);
+                    if length > ROUNDING * (a.dist(origin) + b.dist(origin)) {
+                        prev_dir = Some(step);
+                        break;
+                    }
+                }
+                let mut clears_bracket = true;
+                let end_k = hi.min(last.saturating_sub(1));
+                for idx in lo..=end_k {
+                    let (Some(a), Some(b)) = (pt_at(idx), pt_at(idx + 1)) else {
+                        clears_bracket = false;
+                        break;
+                    };
+                    let step = Vec3::new(b.x - a.x, b.y - a.y, b.z - a.z);
+                    let length = step.dist(origin);
+                    if length <= ROUNDING * (a.dist(origin) + b.dist(origin)) {
+                        continue;
+                    }
+                    if idx >= min_k
+                        && let Some(d) = prev_dir
+                        && turns_back(d, step, length, cos_back)
+                    {
+                        clears_bracket = false;
+                        break;
+                    }
+                    prev_dir = Some(step);
+                }
+                if clears_bracket {
+                    if let Some(dst) = line.get_mut((lo + 1)..hi) {
+                        for (d, s) in dst.iter_mut().zip(&patch) {
+                            *d = *s;
+                        }
+                    }
+                    solved = true;
+                    break;
+                }
+            }
+            if solved || checks >= MAX_BRACKET_CHECKS {
+                break;
+            }
+        }
+        if !solved {
+            min_k = k + 1;
+        }
     }
 }
 
@@ -1622,6 +2876,36 @@ pub(crate) fn unfolded_surface(s: &BSurface, tol: f64) -> Option<(BSurface, usiz
         },
         moved,
     ))
+}
+
+/// Whether `c` is a B-spline (plain, or rational with positive weights) whose control points
+/// all lie within `tol` (mm) of the line through its first and last, which lie more than `tol`
+/// apart. Every point of such a curve is a convex combination of its control points, so the
+/// curve lies within `tol` of that line: it is a straight line written as a spline.
+pub(crate) fn straight_spline(c: &BCurve, tol: f64) -> bool {
+    let points: Vec<Vec3> = match c {
+        BCurve::Spline { points, .. } => points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect(),
+        BCurve::RationalSpline { homogeneous, .. } => {
+            if !homogeneous.iter().all(|h| h[3] > 0.0) {
+                return false;
+            }
+            homogeneous.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect()
+        }
+        _ => return false,
+    };
+    let (Some(&a), Some(&z)) = (points.first(), points.last()) else { return false };
+    if !points.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+        return false;
+    }
+    let span = Vec3::new(z.x - a.x, z.y - a.y, z.z - a.z);
+    let length = span.len();
+    if !(length > tol) {
+        return false;
+    }
+    points.iter().all(|p| {
+        let off = Vec3::new(p.x - a.x, p.y - a.y, p.z - a.z).cross(span).len() / length;
+        off <= tol
+    })
 }
 
 /// A spline curve whose control polygon turns back on itself by no more than `tol`, with those
@@ -1772,7 +3056,7 @@ pub(crate) fn poles_within(s: &BSurface, tol: f64, vertices: &[Vec3]) -> Option<
 /// A CURVE_REPLICA's curve: the parent (under its SURFACE_CURVE and TRIMMED_CURVE wrappers)
 /// moved by `t`, as the same kind of curve, with the parent's parameter. A mirroring operator
 /// would turn a conic over, so it is not supported.
-fn replicate(parent: &Curve, t: &Transform, depth: usize) -> R<Curve> {
+pub(crate) fn replicate(parent: &Curve, t: &Transform, depth: usize) -> R<Curve> {
     if depth > MAX_NESTING {
         return Err("curve replicas nested too deeply".into());
     }
@@ -1805,6 +3089,38 @@ fn replicate(parent: &Curve, t: &Transform, depth: usize) -> R<Curve> {
     })
 }
 
+/// The entities the EDGE_LOOPs of face entity `face` (an ADVANCED_FACE or FACE_SURFACE) use,
+/// through nested ORIENTED_EDGEs and SEAM_EDGEs to the EDGE_CURVE, in loop order.
+fn face_edge_loops(ex: &Exchange, face: &Entity) -> Vec<Vec<u64>> {
+    let mut out = Vec::new();
+    let bounds = face.params().get(1).and_then(Param::as_list).unwrap_or_default();
+    for bound in bounds.iter().filter_map(Param::as_ref_id) {
+        let Some(lp) = ex.get(bound).and_then(|b| b.params().get(1)).and_then(Param::as_ref_id).and_then(|l| ex.get(l)) else {
+            continue;
+        };
+        if lp.name() != "EDGE_LOOP" {
+            continue;
+        }
+        let uses = lp.params().get(1).and_then(Param::as_list).unwrap_or_default();
+        let mut edges = Vec::new();
+        for u in uses.iter().filter_map(Param::as_ref_id) {
+            let mut edge = u;
+            for _ in 0..=MAX_NESTING {
+                match ex.get(edge) {
+                    Some(o) if matches!(o.name(), "ORIENTED_EDGE" | "SEAM_EDGE") => match o.params().get(3).and_then(Param::as_ref_id) {
+                        Some(inner) => edge = inner,
+                        None => break,
+                    },
+                    _ => break,
+                }
+            }
+            edges.push(edge);
+        }
+        out.push(edges);
+    }
+    out
+}
+
 /// An edge on its schema curve.
 #[derive(Debug)]
 struct Mapped {
@@ -1817,7 +3133,7 @@ struct Mapped {
 }
 
 fn angle_of(a: f64, b: f64) -> f64 {
-    let t = b.atan2(a);
+    let t = det::atan2(b, a);
     if t < 0.0 { t + TAU } else { t }
 }
 
@@ -1836,14 +3152,14 @@ fn ellipse_angle(x: f64, y: f64, [r0, r1]: [f64; 2]) -> f64 {
         return scaled;
     }
     // Half the squared distance from the point at `t`, and its first and second derivatives.
-    let dist = |t: f64| 0.5 * ((r0 * t.cos() - x).powi(2) + (r1 * t.sin() - y).powi(2));
-    let slope = |t: f64| (r1 * r1 - r0 * r0) * t.sin() * t.cos() + r0 * x * t.sin() - r1 * y * t.cos();
-    let bend = |t: f64| (r1 * r1 - r0 * r0) * (2.0 * t).cos() + r0 * x * t.cos() + r1 * y * t.sin();
+    let dist = |t: f64| 0.5 * (det::powi(r0 * det::cos(t) - x, 2) + det::powi(r1 * det::sin(t) - y, 2));
+    let slope = |t: f64| (r1 * r1 - r0 * r0) * det::sin(t) * det::cos(t) + r0 * x * det::sin(t) - r1 * y * det::cos(t);
+    let bend = |t: f64| (r1 * r1 - r0 * r0) * det::cos(2.0 * t) + r0 * x * det::cos(t) + r1 * y * det::sin(t);
     // A point on the ellipse to rounding: its angle on the circle is the nearest point's.
     if (2.0 * dist(scaled)).sqrt() <= 1e-12 * r0.max(r1) {
         return scaled;
     }
-    let (c, s) = ((x / r0).clamp(-1.0, 1.0).acos(), (y / r1).clamp(-1.0, 1.0).asin());
+    let (c, s) = (det::acos((x / r0).clamp(-1.0, 1.0)), det::asin((y / r1).clamp(-1.0, 1.0)));
     let starts = [scaled, if y < 0.0 { -c } else { c }, s, std::f64::consts::PI - s];
     let Some(mut t) = starts.into_iter().min_by(|a, b| dist(*a).total_cmp(&dist(*b))) else { return scaled };
     let mut d = dist(t);
@@ -1868,7 +3184,7 @@ fn ellipse_angle(x: f64, y: f64, [r0, r1]: [f64; 2]) -> f64 {
             break;
         }
     }
-    angle_of(t.cos(), t.sin())
+    angle_of(det::cos(t), det::sin(t))
 }
 
 /// `x` reduced to [0, 2π).
@@ -1877,27 +3193,30 @@ fn turn(x: f64) -> f64 {
     if r >= TAU { 0.0 } else { r }
 }
 
+/// Place the vertices on the support line and retain the segment between their projections.
+fn map_line(origin: P3, direction: P3, magnitude: f64, ps: P3, pe: P3, same_sense: bool, closed: bool) -> R<Mapped> {
+    if closed {
+        return Err("a closed edge on a line".into());
+    }
+    let m = magnitude;
+    let param = |p: P3| dot(sub(p, origin), direction) / m;
+    let (ts, te) = (param(ps), param(pe));
+    if !((te - ts).abs() * m > 1e-12 * (1.0 + ts.abs().max(te.abs()) * m)) {
+        return Err("a degenerate edge on a line".into());
+    }
+    let with_step = ts < te;
+    let (lo, hi) = if with_step { (ts, te) } else { (te, ts) };
+    let start = crate::geom::add(origin, scale(direction, lo * m));
+    let end = crate::geom::add(start, scale(direction, m));
+    Ok(Mapped { curve: BCurve::Line { start, end }, interval: [0.0, hi - lo], with_step, sense_mismatch: with_step != same_sense })
+}
+
 /// The edge from `ps` to `pe` on `curve`: its schema curve and interval (min → max) and which
 /// way it runs. `closed`: the same vertex at both ends; `full`: the ends are one point (a full
 /// turn on a periodic curve).
 fn map_edge(curve: &Curve, ps: P3, pe: P3, same_sense: bool, closed: bool, full: bool, tol: f64) -> R<Mapped> {
     match curve {
-        Curve::Line { origin, direction, magnitude } => {
-            if closed {
-                return Err("a closed edge on a line".into());
-            }
-            let m = *magnitude;
-            let param = |p: P3| dot(sub(p, *origin), *direction) / m;
-            let (ts, te) = (param(ps), param(pe));
-            if !((te - ts).abs() * m > 1e-12 * (1.0 + ts.abs().max(te.abs()) * m)) {
-                return Err("a degenerate edge on a line".into());
-            }
-            let with_step = ts < te;
-            let (lo, hi) = if with_step { (ts, te) } else { (te, ts) };
-            let start = crate::geom::add(*origin, scale(*direction, lo * m));
-            let end = crate::geom::add(start, scale(*direction, m));
-            Ok(Mapped { curve: BCurve::Line { start, end }, interval: [0.0, hi - lo], with_step, sense_mismatch: with_step != same_sense })
-        }
+        Curve::Line { origin, direction, magnitude } => map_line(*origin, *direction, *magnitude, ps, pe, same_sense, closed),
         Curve::Circle { position, radius } => {
             conic(BCurve::Circle { frame: frame(position), radius: *radius }, position, [*radius; 2], ps, pe, same_sense, full)
         }
@@ -1916,7 +3235,9 @@ fn map_edge(curve: &Curve, ps: P3, pe: P3, same_sense: bool, closed: bool, full:
             if points.windows(2).any(|w| w.first() == w.get(1)) {
                 return Err("a polyline with a repeated point".into());
             }
-            if !(2..=MAX_SPLINE_POINTS * 16).contains(&points.len()) {
+            // The ceiling a polyline had when a spline held 4096 points. The spline cap does not raise it.
+            const MAX_POLYLINE_POINTS: usize = 65_536;
+            if !(2..=MAX_POLYLINE_POINTS).contains(&points.len()) {
                 return Err(unsupported(format!("a polyline of {} points", points.len())));
             }
             open_or_closed(BCurve::Polyline { points: points.clone() }, ps, pe, same_sense, closed, tol)
@@ -1990,6 +3311,101 @@ pub(crate) fn record_edge(curve: BCurve, ps: P3, pe: P3, closed: bool, full: boo
     Ok((mapped.curve, mapped.interval, mapped.with_step))
 }
 
+/// A spline is carried on to a vertex only across a gap over this many times the file's
+/// tolerance. A smaller gap is the file's ordinary looseness, which the vertex's tolerance holds.
+const CARRIED_GAP_OVER_TOLERANCE: f64 = 10.0;
+
+/// The most of an edge's length, vertex to vertex, its spline is carried on across. A curve that
+/// misses more of its edge than this says too little about the shape of what is missing.
+const CARRIED_SHARE_OF_EDGE: f64 = 1.0 / 32.0;
+
+/// A spline carried on to its vertices ([`carried_to_vertices`]), and the widest gap it closed.
+struct Carried {
+    curve: BCurve,
+    interval: [f64; 2],
+    gap: f64,
+}
+
+/// `curve` over `interval` carried on to the vertex points `ends` (in the curve's order) it stops
+/// short of: from an end of its knot range, a straight piece tangent to it, run at the speed the
+/// curve ends with. Only where the vertex lies ahead on that tangent within the `stated`
+/// tolerance, so the piece stays as near the faces as the file's own data does, and the gap is
+/// over [`CARRIED_GAP_OVER_TOLERANCE`] times that tolerance, under [`CARRIED_SHARE_OF_EDGE`] of
+/// the edge and one a vertex's tolerance could hold. `None` when neither end asks for it.
+fn carried_to_vertices(curve: &BCurve, interval: [f64; 2], ends: [Vec3; 2], stated: f64) -> Option<Carried> {
+    let Natural::Range(a, b) = curve.natural() else { return None };
+    let eval = CurveEval::new(curve).ok()?;
+    let [first, last] = ends;
+    let longest = CARRIED_SHARE_OF_EDGE * first.dist(last);
+    // How far in parameter the straight piece to `vertex` runs past the knot at `t`, and the gap.
+    let reach = |t: f64, knot: f64, vertex: Vec3, outward: f64| -> Option<(f64, f64, Vec3)> {
+        if (t - knot).abs() > 1e-9 * (b - a) {
+            return None;
+        }
+        let (end, d) = eval.derivs(knot)?;
+        let gap = end.dist(vertex);
+        if !(gap > CARRIED_GAP_OVER_TOLERANCE * stated && gap <= longest && VERTEX_GAP_MARGIN * gap <= MAX_TOLERANCE) {
+            return None;
+        }
+        let speed = d.len();
+        if !(speed > 0.0 && speed.is_finite()) {
+            return None;
+        }
+        let ahead = d * (outward / speed);
+        let to = vertex - end;
+        let along = to.dot(ahead);
+        if !(along > 0.0 && (to - ahead * along).len() <= stated) {
+            return None;
+        }
+        let span = gap / speed;
+        span.is_finite().then_some((span, gap, vertex))
+    };
+    let [t0, t1] = interval;
+    let head = reach(t0, a, first, -1.0);
+    let tail = reach(t1, b, last, 1.0);
+    if head.is_none() && tail.is_none() {
+        return None;
+    }
+    let (knots, points, rational) = match curve {
+        BCurve::Spline { knots, points } => (knots, points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect::<Vec<_>>(), false),
+        BCurve::RationalSpline { knots, homogeneous } => (knots, homogeneous.clone(), true),
+        BCurve::Line { .. } | BCurve::Circle { .. } | BCurve::Ellipse { .. } | BCurve::Polyline { .. } | BCurve::SurfaceIntersection { .. } => {
+            return None;
+        }
+    };
+    let piece = |end: Option<(f64, f64, Vec3)>| end.map(|(span, _, vertex)| (vertex, span));
+    let (knots, points) = solidcore_nurbs::carry::carried_straight(knots, &points, piece(head), piece(tail))?;
+    if points.len() > MAX_SPLINE_POINTS {
+        return None;
+    }
+    let mut interval = interval;
+    let mut widest = 0.0f64;
+    if let Some((span, gap, _)) = tail {
+        interval = [interval[0], b + span];
+        widest = widest.max(gap);
+    }
+    if let Some((span, gap, _)) = head {
+        interval = [a - span, interval[1]];
+        widest = widest.max(gap);
+    }
+    let curve = if rational {
+        BCurve::RationalSpline { knots, homogeneous: points }
+    } else {
+        BCurve::Spline { knots, points: points.into_iter().map(|p| [p[0], p[1], p[2]]).collect() }
+    };
+    Some(Carried { curve, interval, gap: widest })
+}
+
+/// The note that splines were carried on to their vertices: `carried` holds each one's
+/// EDGE_CURVE and the gap it closed (mm), an edge read for several faces counted once. `None`
+/// where there is none.
+pub fn carried_note(carried: &[(u64, f64)]) -> Option<String> {
+    let edges: HashSet<u64> = carried.iter().map(|c| c.0).collect();
+    let widest = carried.iter().fold(0.0f64, |w, c| w.max(c.1));
+    (!edges.is_empty())
+        .then(|| format!("{} B-spline edges that stop short of a vertex carried on straight to it (up to {widest:.3e} mm)", edges.len()))
+}
+
 /// The STEP placement of a record frame: its axis x × y.
 fn placement(f: &Frame) -> Placement {
     let (x, y) = (f.x_axis, f.y_axis);
@@ -2054,8 +3470,13 @@ fn circle_edge(b: &crate::geom::BSplineCurve, ps: P3, pe: P3, same_sense: bool, 
 }
 
 /// A spline or polyline: the vertices' parameters by projection. On an open curve the edge runs
-/// the way its vertices go; on a closed one (its ends coincide) the edge's sense decides, and a
+/// the way its vertices go; on a closed one (its ends coincide), and for an edge with one vertex
+/// at both ends, the edge's sense decides, and a
 /// vertex at the seam takes whichever end the sense needs.
+/// The most pieces the kernel may cut a piece of a closed curve beside its seam into to settle
+/// its length ([`open_or_closed`]).
+const SEAM_PIECE_PIECES: usize = 64;
+
 fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool, tol: f64) -> R<Mapped> {
     let eval = CurveEval::new(&curve).map_err(|e| e.to_string())?;
     let Natural::Range(a, b) = curve.natural() else { return Err("a periodic spline".into()) };
@@ -2070,15 +3491,16 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
         _ => Vec::new(),
     };
     if closed {
+        // One vertex at both ends: only the edge's sense says which way round it runs.
         if !curve_closed {
             let interval = loop_on_open_curve(&eval, a, b, &knots, ps, tol)?;
-            return Ok(Mapped { curve, interval, with_step: true, sense_mismatch: false });
+            return Ok(Mapped { curve, interval, with_step: same_sense, sense_mismatch: false });
         }
         // The whole curve, from its one vertex round to it again. A vertex at the curve's seam
         // (within the tolerance of its ends) keeps the curve as it is; a vertex elsewhere on it
         // (a loop whose vertex the file puts half way round) starts the curve there, exactly, so
         // the edge's ends are its vertex.
-        let t = project(&eval, a, b, &knots, v3(ps)).ok_or("no parameter for the edge's vertex")?;
+        let t = project(&eval, a, b, &knots, v3(ps), curve_closed).ok_or("no parameter for the edge's vertex")?;
         let eps = 1e-9 * (b - a);
         // A vertex at a knot (where the file's curve joins its pieces) starts the curve at that
         // knot, not a rounding beside it: a span a rounding long beside a knot run makes a run
@@ -2093,16 +3515,24 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
             .min_by(|x, y| (x - t).abs().total_cmp(&(y - t).abs()))
             .unwrap_or(t);
         if t - a <= eps || b - t <= eps || v3(ps).dist(pa).min(v3(ps).dist(pb)) <= tol {
-            return Ok(Mapped { curve, interval: [a, b], with_step: true, sense_mismatch: false });
+            return Ok(Mapped { curve, interval: [a, b], with_step: same_sense, sense_mismatch: false });
         }
         let curve = crate::kernel::restart_curve(&ends_joined(curve), t)?;
-        return Ok(Mapped { curve, interval: [t, t + (b - a)], with_step: true, sense_mismatch: false });
+        return Ok(Mapped { curve, interval: [t, t + (b - a)], with_step: same_sense, sense_mismatch: false });
     }
-    let ts = project(&eval, a, b, &knots, v3(ps)).ok_or("no parameter for the edge's start")?;
-    let te = project(&eval, a, b, &knots, v3(pe)).ok_or("no parameter for the edge's end")?;
+    let ts = project(&eval, a, b, &knots, v3(ps), curve_closed).ok_or("no parameter for the edge's start")?;
+    let te = project(&eval, a, b, &knots, v3(pe), curve_closed).ok_or("no parameter for the edge's end")?;
     let eps = 1e-9 * (b - a);
     if !curve_closed {
         if !((te - ts).abs() > eps) {
+            // Projection onto a bounded spline may snap two separated vertices to one end.
+            // A straight spline has the same support line as a LINE, whose projection is unbounded.
+            let chord = pb - pa;
+            let length = chord.len();
+            if length.is_finite() && length > tol && straight_spline(&curve, tol) {
+                let direction = chord * (1.0 / length);
+                return map_line([pa.x, pa.y, pa.z], [direction.x, direction.y, direction.z], length, ps, pe, same_sense, false);
+            }
             return Err("a degenerate edge on a spline".into());
         }
         let with_step = ts < te;
@@ -2115,18 +3545,44 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
     let (vf, vt) = if same_sense { (ps, pe) } else { (pe, ps) };
     let near_seam = |v: P3| v3(v).dist(pa).min(v3(v).dist(pb)) <= tol;
     if !(from + eps < to) {
+        // The edge runs from `from` up to the seam and on from the seam to `to`.
         let (start_at_end, end_at_start) = (b - from <= eps, to - a <= eps);
         let (start_near, end_near) = (start_at_end || near_seam(vf), end_at_start || near_seam(vt));
-        // Both ends at the seam yet not its two ends exactly: an edge a few µm long across the
-        // seam, which no interval of the curve is (taking both ends to the seam would make it
-        // the whole curve).
-        if start_near && end_near && !(start_at_end && end_at_start) {
-            return Err(unsupported("a short edge across a closed spline's seam"));
-        }
-        if start_near {
+        // Two vertices at the seam cut the curve into the few µm between them and the rest of
+        // it, and the edge is the one of the two it runs through, the shorter or the longer.
+        // The rest (a rim written from a vertex a hair before the seam round to another a hair
+        // before that one, the few µm between them an edge of their own) is the whole curve,
+        // both its vertices at the seam. The few µm across the seam are not: taking both their
+        // ends to the seam would make them the whole curve too, so an end of theirs stays where
+        // it is unless its parameter is the seam's, and the curve is started anew at the edge's
+        // start below.
+        // Which of the two it is, is read from the lengths of its two pieces, from `from` to the
+        // seam and from the seam to `to`, not from how much of the parameter range it takes: a
+        // knot span of any length may lie on the last µm of the curve. A point of a piece is no
+        // farther from the seam than the piece is long, so two pieces each proved at most twice
+        // the tolerance long are the few µm at the seam, and a piece proved longer leaves it.
+        // The lengths are the kernel's enclosures, never samples; one it does not settle is
+        // refused.
+        let short = if start_near && end_near {
+            let mut all = true;
+            for [lo, hi] in [[from, b], [a, to]] {
+                if hi - lo <= eps {
+                    continue;
+                }
+                match crate::kernel::curve_length_at_most(&curve, [lo, hi], 2.0 * tol, SEAM_PIECE_PIECES)? {
+                    Some(true) => {}
+                    Some(false) => all = false,
+                    None => return Err(unsupported("an edge between two vertices at a closed spline's seam, its length not settled")),
+                }
+            }
+            all
+        } else {
+            false
+        };
+        if start_at_end || (start_near && !short) {
             from = a;
         }
-        if end_near {
+        if end_at_start || (end_near && !short) {
             to = b;
         }
     }
@@ -2222,7 +3678,7 @@ fn loop_on_open_curve(eval: &CurveEval, a: f64, b: f64, knots: &[f64], p: P3, to
         let found: Vec<f64> = bounds
             .chunks(2)
             .filter_map(|r| match r {
-                [lo, hi] if lo < hi => project(eval, *lo, *hi, knots, p).filter(|t| at(*t) <= near),
+                [lo, hi] if lo < hi => project(eval, *lo, *hi, knots, p, false).filter(|t| at(*t) <= near),
                 _ => None,
             })
             .collect();
@@ -2246,9 +3702,13 @@ fn loop_on_open_curve(eval: &CurveEval, a: f64, b: f64, knots: &[f64], p: P3, to
     }
 }
 
-/// The parameter in [a, b] of the curve's point nearest `p`: the nearest of samples along each
-/// knot span, refined by golden-section search between its neighbours.
-pub(crate) fn project(c: &CurveEval, a: f64, b: f64, knots: &[f64], p: Vec3) -> Option<f64> {
+/// The parameter in [a, b] of the curve's point nearest `p`: samples along each knot span, every
+/// sampled local minimum refined by golden-section search between its neighbours, and the nearest
+/// kept. On a curve that closes there (`closed`: its points at `a` and `b` are one, its seam) the
+/// seam is the first sample and the last, and its neighbours are those beside both: a point a hair
+/// before the seam is as near the first sample as the last, and refined beside the first alone it
+/// came out at the curve's start, as far from `p` as the seam is.
+pub(crate) fn project(c: &CurveEval, a: f64, b: f64, knots: &[f64], p: Vec3, closed: bool) -> Option<f64> {
     let mut breaks: Vec<f64> = knots.iter().copied().filter(|k| *k > a && *k < b).collect();
     breaks.dedup();
     let spans = breaks.len() + 1;
@@ -2269,34 +3729,54 @@ pub(crate) fn project(c: &CurveEval, a: f64, b: f64, knots: &[f64], p: Vec3) -> 
         ts.push(last);
     }
     let dist = |t: f64| c.point(t).map_or(f64::INFINITY, |q| q.dist(p));
-    let (best, _) = ts.iter().enumerate().map(|(i, t)| (i, dist(*t))).min_by(|x, y| x.1.total_cmp(&y.1))?;
-    let mut x0 = *ts.get(best.saturating_sub(1))?;
-    let mut x1 = *ts.get((best + 1).min(ts.len() - 1))?;
+    let d: Vec<f64> = ts.iter().map(|t| dist(*t)).collect();
+    let (best, _) = d.iter().enumerate().min_by(|x, y| x.1.total_cmp(y.1))?;
+    let last = ts.len() - 1;
     let g = 0.5 * (5f64.sqrt() - 1.0);
-    let (mut c1, mut c2) = (x1 - g * (x1 - x0), x0 + g * (x1 - x0));
-    let (mut f1, mut f2) = (dist(c1), dist(c2));
-    for _ in 0..200 {
-        if x1 - x0 <= 1e-15 * (1.0 + x0.abs().max(x1.abs())) {
-            break;
+    // The nearest parameter between the neighbours of sample `i`.
+    let refined = |i: usize| -> Option<f64> {
+        let mut x0 = *ts.get(i.saturating_sub(1))?;
+        let mut x1 = *ts.get((i + 1).min(last))?;
+        let (mut c1, mut c2) = (x1 - g * (x1 - x0), x0 + g * (x1 - x0));
+        let (mut f1, mut f2) = (dist(c1), dist(c2));
+        for _ in 0..200 {
+            if x1 - x0 <= 1e-15 * (1.0 + x0.abs().max(x1.abs())) {
+                break;
+            }
+            if f1 < f2 {
+                x1 = c2;
+                c2 = c1;
+                f2 = f1;
+                c1 = x1 - g * (x1 - x0);
+                f1 = dist(c1);
+            } else {
+                x0 = c1;
+                c1 = c2;
+                f1 = f2;
+                c2 = x0 + g * (x1 - x0);
+                f2 = dist(c2);
+            }
         }
-        if f1 < f2 {
-            x1 = c2;
-            c2 = c1;
-            f2 = f1;
-            c1 = x1 - g * (x1 - x0);
-            f1 = dist(c1);
-        } else {
-            x0 = c1;
-            c1 = c2;
-            f1 = f2;
-            c2 = x0 + g * (x1 - x0);
-            f2 = dist(c2);
+        Some(0.5 * (x0 + x1))
+    };
+    let mut t = refined(best)?;
+    // The seam of a closed curve: beside its other end too, and the nearer of the two.
+    if closed && (best == 0 || best == last) {
+        let other = refined(if best == 0 { last } else { 0 })?;
+        if dist(other) < dist(t) {
+            t = other;
         }
     }
-    let t = 0.5 * (x0 + x1);
+    // A thread's helix winds tighter than its samples: the nearest sample can be on the next turn.
+    let dip = |i: usize| {
+        let at = |j: Option<usize>| j.and_then(|j| d.get(j)).copied().unwrap_or(f64::INFINITY);
+        let here = at(Some(i));
+        here < at(i.checked_sub(1)) && here <= at(Some(i + 1))
+    };
+    let dips = (0..ts.len()).filter(|&i| i != best && dip(i)).filter_map(refined);
     // Keep the best sampled parameter: an exact point on an interior knot must
     // not be replaced by a less accurate refinement beside that knot.
-    let t = [a, b, *ts.get(best)?, t].into_iter().min_by(|x, y| dist(*x).total_cmp(&dist(*y)))?;
+    let (t, _) = [a, b, *ts.get(best)?, t].into_iter().chain(dips).map(|t| (t, dist(t))).min_by(|x, y| x.1.total_cmp(&y.1))?;
     // Prefer the domain's ends when they are just as near (a vertex at the seam).
     let near_end = |e: f64| (dist(e) - dist(t)).abs() <= 1e-12 * (1.0 + p.len());
     Some(

@@ -1,0 +1,56 @@
+{
+  "en": {
+    "document.assistant_busy_title": "Assistant is working on this tab",
+    "document.assistant_busy_detail": "Closing \"{name}\" will stop the current task.",
+    "document.assistant_busy_keep_open": "Keep open",
+    "document.assistant_busy_stop_and_close": "Stop and close"
+  },
+  "fr": {
+    "document.assistant_busy_title": "L'assistant travaille sur cet onglet",
+    "document.assistant_busy_detail": "Fermer « {name} » arrêtera la tâche en cours.",
+    "document.assistant_busy_keep_open": "Garder ouvert",
+    "document.assistant_busy_stop_and_close": "Arrêter et fermer"
+  },
+  "ar": {
+    "document.assistant_busy_title": "المساعد يعمل على هذا التبويب",
+    "document.assistant_busy_detail": "إغلاق \"{name}\" سيوقف المهمة الحالية.",
+    "document.assistant_busy_keep_open": "الإبقاء مفتوحًا",
+    "document.assistant_busy_stop_and_close": "إيقاف وإغلاق"
+  },
+  "de": {
+    "document.assistant_busy_title": "Der Assistent arbeitet an diesem Tab",
+    "document.assistant_busy_detail": "Durch das Schließen von „{name}“ wird die aktuelle Aufgabe gestoppt.",
+    "document.assistant_busy_keep_open": "Geöffnet lassen",
+    "document.assistant_busy_stop_and_close": "Stoppen und schließen"
+  },
+  "he": {
+    "document.assistant_busy_title": "העוזר עובד על לשונית זו",
+    "document.assistant_busy_detail": "סגירת \"{name}\" תעצור את המשימה הנוכחית.",
+    "document.assistant_busy_keep_open": "להשאיר פתוח",
+    "document.assistant_busy_stop_and_close": "עצור וסגור"
+  },
+  "ja": {
+    "document.assistant_busy_title": "アシスタントがこのタブで作業中です",
+    "document.assistant_busy_detail": "「{name}」を閉じると、現在のタスクが停止します。",
+    "document.assistant_busy_keep_open": "開いたままにする",
+    "document.assistant_busy_stop_and_close": "停止して閉じる"
+  },
+  "ko": {
+    "document.assistant_busy_title": "어시스턴트가 이 탭에서 작업 중입니다",
+    "document.assistant_busy_detail": "\"{name}\"을(를) 닫으면 현재 작업이 중지됩니다.",
+    "document.assistant_busy_keep_open": "열어 두기",
+    "document.assistant_busy_stop_and_close": "중지하고 닫기"
+  },
+  "vi": {
+    "document.assistant_busy_title": "Trợ lý đang làm việc trên tab này",
+    "document.assistant_busy_detail": "Đóng \"{name}\" sẽ dừng tác vụ hiện tại.",
+    "document.assistant_busy_keep_open": "Giữ mở",
+    "document.assistant_busy_stop_and_close": "Dừng và đóng"
+  },
+  "zh": {
+    "document.assistant_busy_title": "助手正在此标签页中工作",
+    "document.assistant_busy_detail": "关闭“{name}”将停止当前任务。",
+    "document.assistant_busy_keep_open": "保持打开",
+    "document.assistant_busy_stop_and_close": "停止并关闭"
+  }
+}

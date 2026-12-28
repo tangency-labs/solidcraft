@@ -1,0 +1,26 @@
+{
+  "en": {
+    "pattern.alignment": "Alignment"
+  },
+  "ar": {
+    "pattern.alignment": "المحاذاة"
+  },
+  "he": {
+    "pattern.alignment": "יישור"
+  },
+  "ja": {
+    "pattern.alignment": "配置"
+  },
+  "vi": {
+    "pattern.alignment": "Căn chỉnh"
+  },
+  "zh": {
+    "pattern.alignment": "对齐"
+  },
+  "de": {
+    "pattern.alignment": "Ausrichtung"
+  },
+  "ko": {
+    "pattern.alignment": "정렬"
+  }
+}

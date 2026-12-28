@@ -364,6 +364,7 @@ pub(crate) fn view_frame(
         ao_radius: 0.0,
         ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
         occlusion: false,
+        coarse_lod_px: None,
         edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
         sky: [0.0; 4],
         ssaa: 1.0,
@@ -701,7 +702,7 @@ fn zoomed_view_frame_cost() {
 #[test]
 #[ignore = "manual highlight measurement"]
 fn many_selected_bodies_hover_cost() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut h = match std::env::var_os("SOLIDCRAFT_SCALE_DESIGN") {
         Some(path) => {
             let mut h = Harness::new();
@@ -834,6 +835,55 @@ fn sketch_scene_cost_while_the_camera_moves() {
             );
         }
     }
+}
+
+/// Orbiting over many finished, shown sketches (#22709): the window thread's frame while the camera
+/// turns, how many sketch scenes those frames built, and the frame once the view rests.
+/// `SOLIDCRAFT_SCALE_SKETCHES` sketches (default 300) of 4 × 4 blobs each. Run with
+/// `--ignored --nocapture`.
+#[test]
+#[ignore = "manual sketch scene measurement"]
+fn orbit_over_many_finished_sketches() {
+    let n: usize = std::env::var("SOLIDCRAFT_SCALE_SKETCHES").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+    let mut h = Harness::new();
+    let logo = blob_logo(4);
+    for i in 0..n {
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.insert_svg", json!({"text": logo, "at": [(i % 20) as f64 * 16.0, (i / 20) as f64 * 16.0]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    // The sketch scene is built only for a GPU target; this one draws nothing.
+    h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+        format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+        depth: None,
+        samples: 1,
+        tess: true,
+        oit: false,
+        edges: false,
+    });
+    h.frames(3);
+    h.app.fit_view();
+    h.frames(30);
+    let median = |mut t: Vec<f64>| {
+        t.sort_by(f64::total_cmp);
+        (t[t.len() / 2], t[0], t[t.len() - 1])
+    };
+    let one_scene = ms(|| drop(crate::viewport::build_sketch_scene(&h.app, &crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap()))));
+    let built = h.app.viewport.sketch_scenes_built;
+    let mut moving = Vec::new();
+    for i in 0..30 {
+        h.app.cam.yaw += 0.02;
+        h.app.cam.pitch = 0.9 + 0.01 * f64::from(i % 5);
+        moving.push(ms(|| h.frame()));
+    }
+    let built_moving = h.app.viewport.sketch_scenes_built - built;
+    let (m, mmin, mmax) = median(moving);
+    // The harness clock moves 1/60 s a frame: 30 frames are half a second at rest.
+    let rest = ms(|| h.frames(30));
+    println!(
+        "MANYSKETCHES sketches={n} one_scene_ms={one_scene:.2} orbit_frame_ms={m:.2} ({mmin:.2}-{mmax:.2}) scenes_built_in_30_orbit_frames={built_moving} rest_30_frames_ms={rest:.2} scenes_built_after_rest={}",
+        h.app.viewport.sketch_scenes_built - built - built_moving
+    );
 }
 
 /// Orbiting a large design with the right button, as a person turns the view: per frame, the
@@ -1018,6 +1068,111 @@ fn product_preview_rebuild_cost() {
     }
 }
 
+/// The memory this process holds, in MB (Linux; 0 elsewhere).
+fn resident_mb() -> f64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = status.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|l| l.split_whitespace().next()?.parse::<f64>().ok());
+    kb.unwrap_or(0.0) / 1024.0
+}
+
+/// An assembly of one detailed component (~8,400 triangles) placed `placed` times, with none of
+/// its placed copies meshed, as opening a design leaves it.
+fn placed_wheels(placed: usize) -> Harness {
+    let mut h = Harness::new();
+    h.app.run("solid.torus", json!({"major": 40, "minor": 6, "center": [0, 0, 0], "body_name": "Wheel"})).unwrap();
+    h.app.run("component.from_bodies", json!({"bodies": ["Wheel"]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let across = (placed as f64).sqrt().ceil().max(1.0) as usize;
+    h.app
+        .run(
+            "solid.pattern.rectangular",
+            json!({"components": ["Wheel"], "dir1": [1, 0, 0], "count1": across, "spacing1": 100, "dir2": [0, 1, 0], "count2": placed.div_ceil(across), "spacing2": 100}),
+        )
+        .unwrap();
+    h.app.run("solid.box", json!({"length": 4, "width": 3, "height": 5, "corner": [0, 0, 500], "body_name": "Stock"})).unwrap();
+    h
+}
+
+/// What a command's preview costs on an assembly: the one a worker makes of a body added, first
+/// and (the median of nine) as a value of it changes, then Extrude's own of a picked face, made
+/// on the window's thread at each pick; with the memory each leaves held. Run with
+/// `--ignored --nocapture`.
+#[test]
+#[ignore = "manual preview measurement"]
+fn assembly_preview_cost() {
+    for placed in [400usize, 1600] {
+        let h = placed_wheels(placed);
+        let bodies = h.app.session.world_state().unwrap().bodies.len();
+        let colors = crate::preview::colors(&h.app);
+        let preview = |length: usize| {
+            let commands = vec![("solid.box".to_string(), json!({"length": length, "width": 5, "height": 5, "corner": [0, 0, 300]}))];
+            ms(|| drop(crate::preview::compute(&h.app.session, &commands, colors).unwrap()))
+        };
+        let held = resident_mb();
+        let first = preview(1);
+        let first_mb = resident_mb() - held;
+        let mut again: Vec<f64> = (2..11).map(preview).collect();
+        again.sort_by(f64::total_cmp);
+        let again = again[again.len() / 2];
+
+        let mut h = placed_wheels(placed);
+        let world = h.app.session.world_state().unwrap();
+        let faces = world.body("Stock").unwrap().body.faces(0.001).unwrap();
+        let top = faces.into_iter().find(|f| f.plane_normal.is_some_and(|n| n.z > 0.99)).unwrap();
+        h.app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Stock".into(), index: top.index, point: top.centroid }];
+        h.app.start("solid.extrude");
+        if let crate::dialogs::Kind::Extrude { distance, operation, auto_op, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            *distance = "2".into();
+            *operation = 0;
+            *auto_op = false;
+        }
+        let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let pick = || {
+            ms(|| {
+                let built = crate::extrude_preview::StraightPreview::default().compute(&h.app, &commands, colors);
+                assert!(matches!(built, Some(Ok(_))), "Extrude previews the face itself");
+            })
+        };
+        let held = resident_mb();
+        let extrude = pick();
+        let extrude_mb = resident_mb() - held;
+        let extrude_again = pick();
+        println!(
+            "PREVIEW bodies={bodies} first_ms={first:.1} first_mb={first_mb:.0} again_ms={again:.1} extrude_ms={extrude:.1} extrude_mb={extrude_mb:.0} extrude_again_ms={extrude_again:.1}"
+        );
+    }
+}
+
+/// What the joints' marks cost the frame drawn after a click on an assembly: the first one, and
+/// the median of nine. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "manual joint mark measurement"]
+fn joint_marks_cost() {
+    let mut h = placed_wheels(1600);
+    for (name, x) in [("Frame", 200), ("Arm", 230)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [x, 0, 300]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    }
+    h.app.run("joint.as_built", json!({"type": "rigid", "a": "Frame:1", "b": "Arm:1"})).unwrap();
+    let names: Vec<String> = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let marks = |h: &Harness| {
+        let proj = crate::viewport::projection(&h.app, rect);
+        ms(|| drop(crate::dialogs_assembly::joint_glyph_plan(&h.app, &proj)))
+    };
+    let held = resident_mb();
+    let first = marks(&h);
+    let first_mb = resident_mb() - held;
+    let mut clicks = Vec::new();
+    for name in names.iter().take(9) {
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": name}]})).unwrap();
+        clicks.push(marks(&h));
+    }
+    clicks.sort_by(f64::total_cmp);
+    println!("JOINTMARKS bodies={} first_ms={first:.1} first_mb={first_mb:.0} click_ms={:.2}", names.len(), clicks[clicks.len() / 2]);
+}
+
 #[test]
 fn pop_out_interface_scales_only_its_own_viewport_and_pointer() {
     let ctx = egui::Context::default();
@@ -1044,4 +1199,297 @@ fn pop_out_interface_scales_only_its_own_viewport_and_pointer() {
         assert_eq!(ui.input(|i| i.pointer.hover_pos()), Some(pointer));
     })
     .drop_without_applying_deltas();
+}
+
+/// What the open viewport menu costs per frame for many selected bodies of an assembly (the
+/// placement of each selected body is looked up for Isolate and Enable), with and without an
+/// uncaptured move. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "manual menu measurement"]
+fn viewport_menu_items_cost_by_selected_bodies() {
+    for moved in [false, true] {
+        let mut h = assembly(300, 500);
+        if moved {
+            let first = h.app.session.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().clone();
+            if first.grounded {
+                h.app.run("occurrence.ground", json!({"occurrence": first.id, "grounded": false})).unwrap();
+            }
+            h.app.run("occurrence.move", json!({"occurrence": first.id, "translate": [7, 0, 0], "capture": false})).unwrap();
+            assert!(!h.app.session.pending_moves.is_empty());
+        }
+        let st = h.app.session.world_state().unwrap();
+        let placed: Vec<String> = st.bodies.iter().filter(|b| h.app.session.doc.model_body_component(b) != 0).map(|b| b.name.clone()).collect();
+        drop(st);
+        for n in [1, 20, 50, 200] {
+            let n = n.min(placed.len());
+            h.app.session.selection = placed.iter().take(n).map(|name| solidcraft_engine::Sel::Body { name: name.clone() }).collect();
+            drop(crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport));
+            let mut times: Vec<f64> =
+                (0..5).map(|_| ms(|| drop(crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport)))).collect();
+            times.sort_by(f64::total_cmp);
+            println!("MENUITEMS uncaptured_move={moved} selected={n} items_median_ms={:.2} items_max_ms={:.2}", times[2], times[4]);
+        }
+    }
+}
+
+/// #34268: the highlight scene of a design with a large imported mesh body (a closed ball of
+/// some 356,000 triangles, as the report's 356,098; the count is printed as `mesh_triangles`)
+/// beside a few solids, timed for each way the mesh or a solid is hovered or picked, in each of
+/// the view's drawing modes. The report saw frames held for 17 s in `highlight scene` without
+/// knowing what was hovered or selected: the case that takes seconds here is the one to fix. The
+/// ball is a sphere the app meshes itself, saved as STL at a 1 µm chord and inserted back, so the
+/// test computes no geometry. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "manual highlight measurement"]
+fn large_mesh_body_highlight_cost() {
+    use crate::viewport::Hit;
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    // A sphere's triangles at a chord c are about 3.6 r / c: r = 100 mm at the finest chord
+    // export takes (0.001 mm) gives the report's count.
+    const R: i64 = 100;
+    let mut h = Harness::new();
+    let path = h.dir.join("ball.stl");
+    h.app.run("solid.sphere", json!({"radius": R})).unwrap();
+    h.app.run("file.export", json!({"path": path.to_string_lossy(), "chord": 0.001})).unwrap();
+    h.app.run("file.new", json!({})).unwrap();
+    h.app.run("file.insert_mesh", json!({"path": path.to_string_lossy()})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    for k in 0..3 {
+        h.app
+            .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [R + 20 + 20 * k, 0, 0], "body_name": format!("Block{k}")}))
+            .unwrap();
+    }
+    h.app.fit_view();
+    h.frames(3);
+    let st = h.app.session.world_state().unwrap();
+    st.warm_meshes(|| true);
+    for b in &st.bodies {
+        let _ = b.display_plan();
+    }
+    let mesh_body = st.bodies.iter().find(|b| b.body.is_mesh()).unwrap();
+    let (ball, mesh) = (mesh_body.name.clone(), mesh_body.mesh());
+    let (triangles, edges, pickable) = (mesh.triangles.len(), mesh.edges.len(), (0..mesh.edges.len()).filter(|&e| mesh.edge_pickable(e)).count());
+    let ball_edge = mesh.edges.first().map(|e| solidcraft_engine::pick_pieces::polyline_mid(e)).unwrap_or(Vec3::ZERO);
+    let solid = st.bodies.iter().find(|b| !b.body.is_mesh()).map(|b| (b.name.clone(), b.body.face_count())).unwrap();
+    drop(st);
+    println!("MESHHL mesh_triangles={triangles} mesh_edges={edges} pickable_edges={pickable}");
+    let on_ball = Vec3::new(0.0, -(R as f64), 0.0);
+    let cases: Vec<(&str, Option<Hit>, Vec<String>, Vec<Sel>, bool)> = vec![
+        ("nothing", None, vec![], vec![], false),
+        ("hover_mesh_face", Some(Hit::Face { body: ball.clone(), index: 0, point: on_ball }), vec![], vec![], false),
+        ("hover_mesh_row", None, vec![ball.clone()], vec![], false),
+        ("select_mesh_face", None, vec![], vec![Sel::Face { body: ball.clone(), index: 0, point: on_ball }], false),
+        ("select_mesh_body", None, vec![], vec![Sel::Body { name: ball.clone() }], false),
+        (
+            "select_mesh_hover_solid",
+            Some(Hit::Face { body: solid.0.clone(), index: 0, point: Vec3::ZERO }),
+            vec![],
+            vec![Sel::Body { name: ball.clone() }],
+            false,
+        ),
+        ("hover_solid_row", None, vec![solid.0.clone()], vec![], false),
+        ("measure_hover_mesh_edge", Some(Hit::Edge { body: ball.clone(), index: 0, mid: ball_edge, point: ball_edge }), vec![], vec![], true),
+        ("measure_mesh_edge_picked", None, vec![], vec![Sel::Edge { body: ball.clone(), index: 0, point: ball_edge }], true),
+    ];
+    let modes: [(&str, Option<bool>); 3] = [("headless", None), ("gpu_plans", Some(true)), ("gpu_blocks", Some(false))];
+    for (mode, tess) in modes {
+        h.app.viewport.gpu = tess.map(|tess| crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess,
+            oit: false,
+            edges: false,
+        });
+        drop(crate::viewport::build_scene(&h.app));
+        let mut line = format!("MESHHL mode={mode}");
+        for (name, hover, rows, selection, measure) in &cases {
+            if *measure {
+                h.app.start("inspect.measure");
+            }
+            h.app.viewport.hover = hover.clone();
+            h.app.viewport.hover_bodies = rows.clone();
+            h.app.session.selection = selection.clone();
+            let first = ms(|| drop(crate::viewport::build_highlight(&h.app)));
+            // Off and back on, as the pointer leaves and comes back (no cached block in between).
+            h.app.viewport.hover = None;
+            h.app.viewport.hover_bodies.clear();
+            h.app.session.selection.clear();
+            drop(crate::viewport::build_highlight(&h.app));
+            h.app.viewport.hover = hover.clone();
+            h.app.viewport.hover_bodies = rows.clone();
+            h.app.session.selection = selection.clone();
+            let again = ms(|| drop(crate::viewport::build_highlight(&h.app)));
+            line.push_str(&format!(" {name}_ms={first:.1}/{again:.1}"));
+            h.app.viewport.hover = None;
+            h.app.viewport.hover_bodies.clear();
+            h.app.session.selection.clear();
+            if *measure {
+                h.app.dialog = None;
+            }
+        }
+        println!("{line}");
+    }
+}
+
+/// #34268: a selection of every edge and face of a body is drawn from one measure of the body's
+/// mesh (where a picked edge's stored point must lie) and one read of its seam links, where each
+/// pick read them again (a minute a frame for the 107,000 edges of a converted mesh), and every
+/// pick, grouped in that one pass, lights what it lights alone.
+#[test]
+fn a_selection_of_every_edge_and_face_reads_the_body_once() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 20})).unwrap();
+    h.frames(2);
+    let st = h.app.session.world_state().unwrap();
+    let b = &st.bodies[0];
+    let (name, m) = (b.name.clone(), b.mesh());
+    let edges: Vec<Sel> = (0..m.edges.len())
+        .filter(|&e| m.edge_pickable(e))
+        .map(|e| Sel::Edge { body: name.clone(), index: e, point: solidcraft_engine::pick_pieces::polyline_mid(&m.edges[e]) })
+        .collect();
+    let faces: Vec<Sel> = (0..b.body.face_count()).map(|f| Sel::Face { body: name.clone(), index: f, point: Vec3::ZERO }).collect();
+    drop(st);
+    assert!(edges.len() >= 2 && faces.len() >= 3, "a cylinder's edges and faces: {} and {}", edges.len(), faces.len());
+    let mut grouping = solidcraft_engine::pick_pieces::Grouping::default();
+    for item in edges.iter().chain(&faces) {
+        assert_eq!(
+            crate::viewport::displayed_selection_in(&h.app, item, &mut grouping),
+            crate::viewport::displayed_selection(&h.app, item),
+            "{item:?}"
+        );
+    }
+    h.app.session.selection = edges.iter().chain(&faces).cloned().collect();
+    crate::viewport::EDGE_TOLERANCES.with(|c| c.set(0));
+    drop(crate::viewport::build_highlight(&h.app));
+    assert_eq!(crate::viewport::EDGE_TOLERANCES.with(std::cell::Cell::get), 1, "the body measured once for all its picked edges");
+}
+
+/// #34268, the macOS reports: a mesh whose faces and edges are each picked on their own (face
+/// indices up to some 15,000, edge indices up to some 24,000) held the window 39–43 s in each
+/// `highlight scene` frame. That is a faceted solid: an STL inserted and converted (Convert Mesh,
+/// one planar face per facet, an edge between each two). Built here from a ball saved as STL at the
+/// chord 3.6 r / n for each n of `SOLIDCRAFT_FACETS` (a comma list, default 2000, 7500 and 15000:
+/// about 15,000, 41,500 and 71,400 faces; the counts made are printed), and timed for each way its
+/// faces and edges are hovered, picked, or lit by a tool or a Browser row: a case growing faster
+/// than the faces is the one to fix. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "manual highlight measurement"]
+fn faceted_mesh_highlight_cost() {
+    use crate::viewport::Hit;
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let sizes = std::env::var("SOLIDCRAFT_FACETS").unwrap_or_else(|_| "2000,7500,15000".into());
+    for facets in sizes.split(',').filter_map(|n| n.trim().parse::<f64>().ok()) {
+        const R: f64 = 100.0;
+        let mut h = Harness::new();
+        let path = h.dir.join("facets.stl");
+        h.app.run("solid.sphere", json!({"radius": R})).unwrap();
+        h.app.run("file.export", json!({"path": path.to_string_lossy(), "chord": 3.6 * R / facets})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("file.insert_mesh", json!({"path": path.to_string_lossy()})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let mesh_name = h.app.session.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+        let converted = ms(|| drop(h.app.run("mesh.convert", json!({"body": mesh_name})).unwrap()));
+        let _ = std::fs::remove_file(&path);
+        let convert_id = h.app.session.doc.features.last().map(|f| f.id).unwrap();
+        h.app.fit_view();
+        h.frames(3);
+        let st = h.app.session.world_state().unwrap();
+        st.warm_meshes(|| true);
+        for b in &st.bodies {
+            let _ = b.display_plan();
+        }
+        let b = st.bodies.iter().find(|b| !b.body.is_mesh()).unwrap();
+        let (ball, m) = (b.name.clone(), b.mesh());
+        let faces = b.body.face_count();
+        let pickable: Vec<usize> = (0..m.edges.len()).filter(|&e| m.edge_pickable(e)).collect();
+        let seams = m.seams.iter().filter(|s| **s).count();
+        let edge_sel = |e: usize| Sel::Edge { body: ball.clone(), index: e, point: solidcraft_engine::pick_pieces::polyline_mid(&m.edges[e]) };
+        let face_sel = |f: usize| Sel::Face { body: ball.clone(), index: f, point: Vec3::ZERO };
+        let e0 = pickable[0];
+        let mid = solidcraft_engine::pick_pieces::polyline_mid(&m.edges[e0]);
+        let hover_face = Some(Hit::Face { body: ball.clone(), index: faces / 2, point: Vec3::ZERO });
+        let hover_edge = Some(Hit::Edge { body: ball.clone(), index: e0, mid, point: mid });
+        let all_faces: Vec<Sel> = (0..faces).map(face_sel).collect();
+        let all_edges: Vec<Sel> = pickable.iter().map(|&e| edge_sel(e)).collect();
+        let some_edges: Vec<Sel> = pickable.iter().take(2_000).map(|&e| edge_sel(e)).collect();
+        println!(
+            "FACETHL facets_asked={facets} triangles={} faces={faces} edges={} pickable_edges={} seams={seams} convert_ms={converted:.0}",
+            m.triangles.len(),
+            m.edges.len(),
+            pickable.len()
+        );
+        drop(st);
+        // (case, hover, Browser rows lit, timeline row lit, selection, setup: 0 none, 1 Measure,
+        // 2 Fillet with lit edges, 3 the Features pick mode)
+        type Case = (&'static str, Option<Hit>, Vec<String>, Option<u64>, Vec<Sel>, u8);
+        let cases: Vec<Case> = vec![
+            ("hover_face", hover_face.clone(), vec![], None, vec![], 0),
+            ("hover_edge", hover_edge.clone(), vec![], None, vec![], 0),
+            ("select_face", None, vec![], None, vec![face_sel(1)], 0),
+            ("select_all_faces", None, vec![], None, all_faces.clone(), 0),
+            ("hover_face_all_faces_selected", hover_face.clone(), vec![], None, all_faces.clone(), 0),
+            ("select_body", None, vec![], None, vec![Sel::Body { name: ball.clone() }], 0),
+            ("hover_body_row", None, vec![ball.clone()], None, vec![], 0),
+            ("select_2000_edges", None, vec![], None, some_edges.clone(), 0),
+            ("select_all_edges", None, vec![], None, all_edges.clone(), 0),
+            ("hover_edge_all_edges_selected", hover_edge.clone(), vec![], None, all_edges.clone(), 0),
+            ("timeline_row_convert", None, vec![], Some(convert_id), vec![], 0),
+            ("measure_hover_edge", hover_edge.clone(), vec![], None, vec![], 1),
+            ("measure_hover_face", hover_face.clone(), vec![], None, vec![], 1),
+            ("fillet_lit_hover_face", hover_face.clone(), vec![], None, vec![], 2),
+            ("fillet_lit_hover_edge", hover_edge.clone(), vec![], None, vec![], 2),
+            ("features_mode_hover_face", hover_face.clone(), vec![], None, vec![], 3),
+        ];
+        let modes: [(&str, Option<bool>); 2] = [("headless", None), ("gpu_plans", Some(true))];
+        for (mode, tess) in modes {
+            h.app.viewport.gpu = tess.map(|tess| crate::gpu::GpuTarget {
+                format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                depth: None,
+                samples: 1,
+                tess,
+                oit: false,
+                edges: false,
+            });
+            drop(crate::viewport::build_scene(&h.app));
+            for (name, hover, rows, row, selection, setup) in &cases {
+                match setup {
+                    1 => h.app.start("inspect.measure"),
+                    2 => {
+                        h.app.preferences.hover_edge_lit = true;
+                        h.app.start("solid.fillet");
+                    }
+                    3 => h.app.ui.pick_mode = solidcraft_engine::PickMode::Features,
+                    _ => {}
+                }
+                let set = |h: &mut Harness, on: bool| {
+                    h.app.viewport.hover = if on { hover.clone() } else { None };
+                    h.app.viewport.hover_bodies = if on { rows.clone() } else { vec![] };
+                    h.app.viewport.hover_feature = if on { *row } else { None };
+                    h.app.session.selection = if on { selection.clone() } else { vec![] };
+                };
+                set(&mut h, true);
+                let key = ms(|| {
+                    let _ = crate::viewport::highlight_key(&h.app);
+                });
+                let first = ms(|| drop(crate::viewport::build_highlight(&h.app)));
+                set(&mut h, false);
+                drop(crate::viewport::build_highlight(&h.app));
+                set(&mut h, true);
+                let again = ms(|| drop(crate::viewport::build_highlight(&h.app)));
+                println!(
+                    "FACETHL faces={faces} mode={mode} case={name} key_ms={key:.1} first_ms={first:.1} again_ms={again:.1} selected={}",
+                    selection.len()
+                );
+                set(&mut h, false);
+                h.app.dialog = None;
+                h.app.preferences.hover_edge_lit = false;
+                h.app.ui.pick_mode = solidcraft_engine::PickMode::Faces;
+            }
+        }
+    }
 }

@@ -5,8 +5,8 @@
 //! the loop removal of `MakeEdgeInFaceWithVU` and the shell and region clean-ups
 //! drop; the port used to take them off the B-rep's lists only, so `faces().len()` and
 //! arena walks counted 12 faces and 17 edges for the 8 faces and 15 edges of the #1528
-//! operand (findings `plan/findings/topology.brep_p3--deleted-records-stay-in-arenas.md`,
-//! `plan/findings/topology.brep--deleted-records-leave-their-arenas-follow-up.md`).
+//! operand (findings finding `topology.brep_p3--deleted-records-stay-in-arenas`,
+//! finding `topology.brep--deleted-records-leave-their-arenas-follow-up`).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

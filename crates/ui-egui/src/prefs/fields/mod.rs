@@ -23,6 +23,8 @@ mod navigation;
 #[macro_use]
 mod mouse3d;
 #[macro_use]
+mod pen;
+#[macro_use]
 mod shortcuts;
 #[macro_use]
 mod assistant;
@@ -34,13 +36,13 @@ mod unpaged;
 /// The whole table: the given legacy block, then every page's fields, into `preference_settings!`.
 macro_rules! all_preferences {
     ($($legacy:tt)*) => {
-        general_preferences! { appearance_preferences, layout_preferences, graphics_preferences, design_preferences, security_preferences, sketch_preferences, tools_preferences, navigation_preferences, mouse3d_preferences, shortcuts_preferences, assistant_preferences, plugins_preferences, unpaged_preferences, preference_settings ; $($legacy)* }
+        general_preferences! { appearance_preferences, layout_preferences, graphics_preferences, design_preferences, security_preferences, sketch_preferences, tools_preferences, navigation_preferences, mouse3d_preferences, pen_preferences, shortcuts_preferences, assistant_preferences, plugins_preferences, unpaged_preferences, preference_settings ; $($legacy)* }
     };
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FIELD_PAGES, Prefs};
+    use super::super::{Prefs, field_pages};
 
     /// The stored text has exactly one key per field, whichever page file holds it, and reads
     /// back to the same preferences.
@@ -49,9 +51,10 @@ mod tests {
         let prefs = Prefs::default();
         let saved = serde_json::to_value(&prefs).unwrap();
         let keys: std::collections::BTreeSet<&str> = saved.as_object().unwrap().keys().map(String::as_str).collect();
-        let fields: std::collections::BTreeSet<&str> = FIELD_PAGES.iter().map(|(field, _)| *field).collect();
+        let pages = field_pages();
+        let fields: std::collections::BTreeSet<&str> = pages.iter().map(|(field, _)| *field).collect();
         assert_eq!(keys, fields);
-        assert_eq!(fields.len(), FIELD_PAGES.len(), "a field is in two page files");
+        assert_eq!(fields.len(), pages.len(), "a field is in two page files");
         let back: Prefs = serde_json::from_str(&saved.to_string()).unwrap();
         assert_eq!(back, prefs);
     }
@@ -71,6 +74,7 @@ mod tests {
             ("tools.rs", include_str!("tools.rs")),
             ("navigation.rs", include_str!("navigation.rs")),
             ("mouse3d.rs", include_str!("mouse3d.rs")),
+            ("pen.rs", include_str!("pen.rs")),
             ("shortcuts.rs", include_str!("shortcuts.rs")),
             ("assistant.rs", include_str!("assistant.rs")),
             ("plugins.rs", include_str!("plugins.rs")),

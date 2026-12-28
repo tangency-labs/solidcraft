@@ -1,0 +1,74 @@
+{
+  "en": {
+    "ui.agent_chat_tools_count_one": "{count} command",
+    "ui.agent_chat_tools_count_other": "{count} commands",
+    "ui.agent_chat_tools_failed_one": "{count} failed",
+    "ui.agent_chat_tools_failed_other": "{count} failed",
+    "ui.agent_chat_tools_hide": "Hide commands",
+    "ui.agent_chat_tools_show": "Show commands"
+  },
+  "fr": {
+    "ui.agent_chat_tools_count_one": "{count} commande",
+    "ui.agent_chat_tools_count_other": "{count} commandes",
+    "ui.agent_chat_tools_failed_one": "{count} échec",
+    "ui.agent_chat_tools_failed_other": "{count} échecs",
+    "ui.agent_chat_tools_hide": "Masquer les commandes",
+    "ui.agent_chat_tools_show": "Afficher les commandes"
+  },
+  "ar": {
+    "ui.agent_chat_tools_count_one": "أمر {count}",
+    "ui.agent_chat_tools_count_other": "{count} أوامر",
+    "ui.agent_chat_tools_failed_one": "{count} فشل",
+    "ui.agent_chat_tools_failed_other": "{count} فشل",
+    "ui.agent_chat_tools_hide": "إخفاء الأوامر",
+    "ui.agent_chat_tools_show": "إظهار الأوامر"
+  },
+  "de": {
+    "ui.agent_chat_tools_count_one": "{count} Befehl",
+    "ui.agent_chat_tools_count_other": "{count} Befehle",
+    "ui.agent_chat_tools_failed_one": "{count} fehlgeschlagen",
+    "ui.agent_chat_tools_failed_other": "{count} fehlgeschlagen",
+    "ui.agent_chat_tools_hide": "Befehle ausblenden",
+    "ui.agent_chat_tools_show": "Befehle anzeigen"
+  },
+  "he": {
+    "ui.agent_chat_tools_count_one": "פקודה {count}",
+    "ui.agent_chat_tools_count_other": "{count} פקודות",
+    "ui.agent_chat_tools_failed_one": "{count} נכשל",
+    "ui.agent_chat_tools_failed_other": "{count} נכשלו",
+    "ui.agent_chat_tools_hide": "הסתרת הפקודות",
+    "ui.agent_chat_tools_show": "הצגת הפקודות"
+  },
+  "ja": {
+    "ui.agent_chat_tools_count_one": "{count} 件のコマンド",
+    "ui.agent_chat_tools_count_other": "{count} 件のコマンド",
+    "ui.agent_chat_tools_failed_one": "{count} 件失敗",
+    "ui.agent_chat_tools_failed_other": "{count} 件失敗",
+    "ui.agent_chat_tools_hide": "コマンドを非表示",
+    "ui.agent_chat_tools_show": "コマンドを表示"
+  },
+  "ko": {
+    "ui.agent_chat_tools_count_one": "명령 {count}개",
+    "ui.agent_chat_tools_count_other": "명령 {count}개",
+    "ui.agent_chat_tools_failed_one": "{count}개 실패",
+    "ui.agent_chat_tools_failed_other": "{count}개 실패",
+    "ui.agent_chat_tools_hide": "명령 숨기기",
+    "ui.agent_chat_tools_show": "명령 표시"
+  },
+  "vi": {
+    "ui.agent_chat_tools_count_one": "{count} lệnh",
+    "ui.agent_chat_tools_count_other": "{count} lệnh",
+    "ui.agent_chat_tools_failed_one": "{count} thất bại",
+    "ui.agent_chat_tools_failed_other": "{count} thất bại",
+    "ui.agent_chat_tools_hide": "Ẩn các lệnh",
+    "ui.agent_chat_tools_show": "Hiện các lệnh"
+  },
+  "zh": {
+    "ui.agent_chat_tools_count_one": "{count} 条命令",
+    "ui.agent_chat_tools_count_other": "{count} 条命令",
+    "ui.agent_chat_tools_failed_one": "{count} 个失败",
+    "ui.agent_chat_tools_failed_other": "{count} 个失败",
+    "ui.agent_chat_tools_hide": "隐藏命令",
+    "ui.agent_chat_tools_show": "显示命令"
+  }
+}

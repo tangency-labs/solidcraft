@@ -105,7 +105,7 @@ fn put_curves(o: &mut Vec<f64>, curves: &[BSplineCurve]) -> Result<(), HarnessEr
 }
 
 fn put_record(o: &mut Vec<f64>, f: &DropCurveFail<NoObject>) -> Result<(), HarnessError> {
-    o.push(code(f.fail_status));
+    o.push(code(f.outcome.status()));
     o.push(f.from_call as f64);
     o.push(f64::from(f.create_path_type as u8));
     o.push(if f.has_context { 1.0 } else { 0.0 });
@@ -621,8 +621,7 @@ fn fixtures() -> Vec<(String, Inputs)> {
             ),
         ),
         // (a plane whose natural domain has no width or height is not compared: the
-        // shared plane encoder of `intersect.surface_drop_lib_p2` rejects it, UB-68 in
-        // `plan/upstream-issues.md`)
+        // shared plane encoder of `intersect.surface_drop_lib_p2` rejects it, UB-68)
         // the apex of a cone (a surface pole) with a point curve there: the pole line
         // (a degenerate curve on a pole)
         (

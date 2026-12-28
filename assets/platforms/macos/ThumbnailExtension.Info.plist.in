@@ -35,7 +35,7 @@
     <key>NSExtensionAttributes</key>
     <dict>
       <key>QLSupportedContentTypes</key>
-      <array><string>io.tangencylabs.solidcraft.design</string></array>
+      <array><string>io.tangencylabs.solidcraft.design</string><string>io.tangencylabs.solidcraft.part</string><string>io.tangencylabs.solidcraft.assembly</string></array>
       <!-- Finder icons only from this size up: below it the generic design icon reads better. -->
       <key>QLThumbnailMinimumDimension</key>
       <integer>32</integer>

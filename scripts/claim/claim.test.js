@@ -114,6 +114,27 @@ test('claim by the current claimant is a quiet thumbs up', async () => {
   assert.deepEqual(names(calls), ['react']);
 });
 
+test('claim by a claimant the bot could not assign is a quiet thumbs up, by a stranger is not', async () => {
+  const timeline = [labeled(ago(5 * H)), said('Claimed by @alice. Please open a draft PR referencing #7 within 72 h; the claim lapses otherwise.')];
+  let w = fake({ timeline });
+  await claim.handleComment({ github: w.github, context: ctx('/claim', { labels: ['in progress'] }), now: NOW });
+  assert.deepEqual(names(w.calls), ['react']);
+  assert.equal(find(w.calls, 'react')[1].content, '+1');
+  w = fake({ timeline });
+  await claim.handleComment({ github: w.github, context: ctx('/claim', { user: 'mallory', labels: ['in progress'] }), now: NOW });
+  assert.equal(find(w.calls, 'react')[1].content, 'eyes');
+  assert.match(find(w.calls, 'comment')[1].body, /^Someone has claimed this already\./);
+  assert.equal(find(w.calls, 'addAssignees'), undefined);
+});
+
+test('a lapsed claim by a claimant the bot could not assign is claimed again as before', async () => {
+  const timeline = [labeled(ago(100 * H)), said('Claimed by @alice. Please open a draft PR referencing #7 within 72 h; the claim lapses otherwise.')];
+  const { github, calls } = fake({ timeline });
+  await claim.handleComment({ github, context: ctx('/claim', { labels: ['in progress'] }), now: NOW });
+  assert.deepEqual(find(calls, 'addAssignees')[1].assignees, ['alice']);
+  assert.match(find(calls, 'comment')[1].body, /^Claimed by @alice\./);
+});
+
 test('claim on an issue claimed by someone else names them and when it lapses', async () => {
   const { github, calls } = fake({ timeline: [labeled(ago(10 * H))] });
   await claim.handleComment({ github, context: ctx('/claim', { assignees: ['bob'], labels: ['in progress'] }), now: NOW });
@@ -300,6 +321,79 @@ test('referencedIssues reads the title and closing keywords, capped', () => {
   assert.deepEqual(claim.referencedIssues(undefined, null), []);
 });
 
+test('referencedIssues reads same-repo issue URLs and owner/repo#N closing keywords', () => {
+  assert.deepEqual(
+    claim.referencedIssues(
+      'Chamfer: flip per edge',
+      'Fixes https://github.com/bherbruck/solidcraft/issues/28323\n' +
+        'Closes: http://github.com/BHerbruck/SolidCraft/issues/28324/\n' +
+        'Resolves https://github.com/bherbruck/solidcraft/issues/28325#issuecomment-1.\n' +
+        'Fixed bherbruck/solidcraft#28326',
+      repo,
+    ),
+    [28323, 28324, 28325, 28326],
+  );
+  assert.deepEqual(
+    claim.referencedIssues(
+      'Ignores other repos, PR URLs, and non-closing mentions',
+      'Fixes https://github.com/other/solidcraft/issues/7\n' +
+        'Fixes other/solidcraft#8\n' +
+        'Fixes https://github.com/bherbruck/solidcraft/pull/9\n' +
+        'Fixes https://github.com/bherbruck/solidcraft/issues/10/timeline\n' +
+        'See https://github.com/bherbruck/solidcraft/issues/11\n' +
+        'See bherbruck/solidcraft#12',
+      repo,
+    ),
+    [],
+  );
+  assert.deepEqual(
+    claim.referencedIssues(
+      'Omitted repo ignores repo-qualified references',
+      'Fixes https://github.com/bherbruck/solidcraft/issues/7 and closes bherbruck/solidcraft#8',
+    ),
+    [],
+  );
+});
+
+test('sweep keeps a claim past 72 h when the linked PR uses a full issue URL or owner/repo#N', async () => {
+  for (const body of [
+    'Fixes https://github.com/bherbruck/solidcraft/issues/7',
+    'Closes bherbruck/solidcraft#7',
+  ]) {
+    const w = fake({
+      issues: [issue(7)],
+      timeline: [labeled(ago(80 * H)), pr(9, 'bob', 'open', { title: 'Chamfer: flip per edge', body })],
+      pushed: ago(2 * H),
+    });
+    assert.deepEqual(await claim.sweep({ github: w.github, context: { repo }, now: NOW }), []);
+    assert.equal(w.calls.length, 0);
+  }
+});
+
+test('a PR with a full issue URL claims the issue and reserves it against later PRs', async () => {
+  const urlBody = 'Fixes https://github.com/bherbruck/solidcraft/issues/7';
+  let w = fake({ byNumber: { 7: openIssue(7) } });
+  assert.deepEqual(await claim.handlePull({ github: w.github, context: pullCtx(50, 'Chamfer: flip per edge', urlBody) }), [7]);
+  assert.deepEqual(find(w.calls, 'addAssignees')[1].assignees, ['alice']);
+
+  w = fake({
+    byNumber: { 7: openIssue(7) },
+    timeline: [pr(42, 'bob', 'open', { title: 'Earlier fix', body: urlBody })],
+  });
+  assert.deepEqual(await claim.handlePull({ github: w.github, context: pullCtx(50, 'Thing (#7)') }), []);
+  assert.match(find(w.calls, 'comment')[1].body, /#42 claimed #7 first/);
+
+  w = fake({ byNumber: { 7: openIssue(7) } });
+  assert.deepEqual(
+    await claim.handlePull({
+      github: w.github,
+      context: pullCtx(50, 'Foreign URL', 'Fixes https://github.com/someone/other/issues/7'),
+    }),
+    [],
+  );
+  assert.equal(w.calls.length, 0);
+});
+
 const openIssue = (number, assignees = [], labels = []) => ({
   number,
   state: 'open',
@@ -377,6 +471,36 @@ test('the claimant\'s own PR just makes sure the label is there', async () => {
   const { github, calls } = fake({ byNumber: { 7: openIssue(7, ['alice']) } });
   assert.deepEqual(await claim.handlePull({ github, context: pullCtx(50, 'Thing (#7)') }), []);
   assert.deepEqual(names(calls), ['addLabels']);
+});
+
+test('a PR by a claimant the bot could not assign posts nothing, by a stranger is still turned away', async () => {
+  const world = {
+    byNumber: { 7: openIssue(7, [], ['in progress']) },
+    timeline: [labeled(ago(5 * H)), said('Claimed by @alice through #40. The claim lapses after 14 days without pushes.')],
+  };
+  let w = fake(world);
+  assert.deepEqual(await claim.handlePull({ github: w.github, context: pullCtx(50, 'Thing (#7)') }), []);
+  assert.equal(w.calls.length, 0);
+  w = fake(world);
+  assert.deepEqual(await claim.handlePull({ github: w.github, context: pullCtx(51, 'Thing (#7)', '', 'mallory') }), []);
+  assert.deepEqual(names(w.calls), ['comment']);
+  assert.equal(find(w.calls, 'comment')[1].issue_number, 51);
+  assert.match(find(w.calls, 'comment')[1].body, /#7 is already claimed by someone else/);
+});
+
+test('a PR by an earlier claimant is turned away once the claim was released or someone is assigned', async () => {
+  const claimed = said('Claimed by @alice through #40. The claim lapses after 14 days without pushes.');
+  // Released, then labelled again without a new claim reply naming alice.
+  let w = fake({
+    byNumber: { 7: openIssue(7, [], ['in progress']) },
+    timeline: [labeled(ago(50 * H)), claimed, { event: 'unlabeled', label: { name: 'in progress' } }, labeled(ago(H))],
+  });
+  assert.deepEqual(await claim.handlePull({ github: w.github, context: pullCtx(50, 'Thing (#7)') }), []);
+  assert.match(find(w.calls, 'comment')[1].body, /#7 is already claimed by someone else/);
+  // An assignee holds the issue, whatever the older reply says.
+  w = fake({ byNumber: { 7: openIssue(7, ['bob'], ['in progress']) }, timeline: [labeled(ago(50 * H)), claimed] });
+  assert.deepEqual(await claim.handlePull({ github: w.github, context: pullCtx(50, 'Thing (#7)') }), []);
+  assert.match(find(w.calls, 'comment')[1].body, /#7 is already claimed by @bob/);
 });
 
 test('PRs from bots, references to PRs, closed and missing issues are ignored', async () => {

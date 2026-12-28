@@ -29,6 +29,7 @@
     clippy::panic,
     clippy::indexing_slicing
 )] // test helpers
+use solidcore::math::det;
 
 #[path = "support/solidcraft_fixes.rs"]
 mod solidcraft_fixes;
@@ -143,14 +144,22 @@ fn outline() -> Vec<Piece> {
 /// A block's outline whose corner is one B-spline of two arcs: radius 2 about (8, 8) for its
 /// first 45 degrees, then radius 2.5, tangent there, to the back wall (y = 10 + h).
 fn two_radius_outline() -> Vec<Piece> {
+    two_radius_outline_out(0.0)
+}
+
+/// [`two_radius_outline`] offset outwards by `out` on its corner's side: the right wall at
+/// x = 10 + `out`, the corner's arcs of radius 2 + `out` and 2.5 + `out` about the same
+/// centres (still tangent at 45 degrees), the back wall `out` further back.
+fn two_radius_outline_out(out: f64) -> Vec<Piece> {
     let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
     let d = std::f64::consts::FRAC_1_SQRT_2;
     let q = std::f64::consts::FRAC_PI_4;
-    let at45 = p(8.0 + 2.0 * d, 8.0 + 2.0 * d);
+    let (r1, r2) = (2.0 + out, 2.5 + out);
+    let at45 = p(8.0 + r1 * d, 8.0 + r1 * d);
     let c2 = p(8.0 - 0.5 * d, 8.0 - 0.5 * d);
-    let end = p(c2.x, c2.y + 2.5);
-    let a = arc(p(8.0, 8.0), 2.0, 0.0, q, p(10.0, 8.0), at45);
-    let b = arc(c2, 2.5, q, 2.0 * q, at45, end);
+    let end = p(c2.x, c2.y + r2);
+    let a = arc(p(8.0, 8.0), r1, 0.0, q, p(8.0 + r1, 8.0), at45);
+    let b = arc(c2, r2, q, 2.0 * q, at45, end);
     let mut points = a.points.clone();
     points.extend_from_slice(&b.points[1..]);
     let mut weights = a.weights.clone().unwrap();
@@ -163,12 +172,77 @@ fn two_radius_outline() -> Vec<Piece> {
         mults: vec![3, 2, 3],
     };
     vec![
-        line(p(0.0, 0.0), p(10.0, 0.0)),
-        line(p(10.0, 0.0), p(10.0, 8.0)),
+        line(p(0.0, 0.0), p(8.0 + r1, 0.0)),
+        line(p(8.0 + r1, 0.0), p(8.0 + r1, 8.0)),
         corner,
         line(end, p(0.0, end.y)),
         line(p(0.0, end.y), p(0.0, 0.0)),
     ]
+}
+
+/// The block of [`two_radius_outline`] at its top (z = 0) whose right wall, corner and back
+/// wall lean out by `lean` per unit of depth: its outline at height z is
+/// [`two_radius_outline_out`]`(-lean z)`. Each row of a wall is that outline's piece, so the
+/// corner is two cones' pieces (their rows the arcs scaled about their centres), tangent
+/// along the line through the 45-degree point.
+fn leaning_two_radius_block(k: &mut Kernel, lean: f64) -> Brep {
+    let at = |z: f64| {
+        let mut pieces = two_radius_outline_out(-lean * z);
+        for p in &mut pieces {
+            for q in &mut p.points {
+                q.z = z;
+            }
+        }
+        pieces
+    };
+    swept_block(k, &ROWS.map(|g| at(-6.0 + 6.0 * g)))
+}
+
+/// The block swept through `rows`, one closed outline at each of [`ROWS`] (the same pieces,
+/// each arc of the same turn, so of the same weights, in each): each wall cubic over three
+/// spans through its piece's rows, the first and last outlines its planar caps.
+fn swept_block(k: &mut Kernel, rows: &[Vec<Piece>; 6]) -> Brep {
+    let mut b =
+        solidcore::topology::brep::p3::new_brep(k, tol::USE_DEFAULT, tol::USE_DEFAULT).unwrap();
+    for (i, first) in rows[0].iter().enumerate() {
+        let mut pts = Vec::new();
+        let mut weights = Vec::new();
+        for c in 0..first.points.len() {
+            for row in rows {
+                pts.push(row[i].points[c]);
+                weights.push(first.weights.as_ref().map_or(1.0, |w| w[c]));
+            }
+        }
+        let surface = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: first.degree,
+                v_degree: 3,
+                control_points: &pts,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &first.mults,
+                v_multiplicities: &[4, 1, 1, 4],
+                u_knots: &first.knots,
+                v_knots: &[0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: first.weights.as_ref().map(|_| weights.as_slice()),
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        create_face_from_surface(k, &mut b, &surface).unwrap();
+    }
+    for cap in [&rows[0], &rows[5]] {
+        let cap: Vec<Curve> = cap.iter().map(|p| curve_of(p, |q| q)).collect();
+        with_face_env(k, &mut b, |k, b, fenv| {
+            let tol = b.tolerance();
+            let region = b.infinite_region();
+            create_planar_faces_with_3d_curves(k, b, region, &cap, tol, fenv).unwrap();
+        });
+    }
+    stitch_and_orient(k, &mut b, &StitchAndOrientOptions::default()).unwrap();
+    b.refresh_cached_topology();
+    assert!(is_manifold_solid(&b).unwrap());
+    b
 }
 
 /// The block with its B-spline round wall.
@@ -327,8 +401,8 @@ fn a_ball_narrower_than_the_bspline_round_rolls_as_on_the_cylinder() {
     let r = reference(&mut kr);
     let (want, _) = round_top_at(&mut kr, r, 1.5).unwrap();
     let torus = |p: Point3| {
-        let rho = ((p.x - 8.0).powi(2) + (p.y - 8.0).powi(2)).sqrt();
-        (((rho - 0.5).powi(2) + (p.z + 1.5).powi(2)).sqrt() - 1.5).abs()
+        let rho = (det::powi(p.x - 8.0, 2) + det::powi(p.y - 8.0, 2)).sqrt();
+        ((det::powi(rho - 0.5, 2) + det::powi(p.z + 1.5, 2)).sqrt() - 1.5).abs()
     };
     let mut slack = 0.0_f64;
     let ids: Vec<FaceId> = b.faces().ids().collect();
@@ -390,6 +464,244 @@ fn a_ball_as_wide_as_the_bspline_along_part_of_the_edge_is_refused_with_its_fit(
         }
         other => panic!("expected OffsetCollapses, got {:?}", other.map(|(v, _)| v)),
     }
+}
+
+/// #23594: the ball touches a face where the face is wider than the ball, though the face is
+/// narrower than the ball at the edge itself. The two-radius block's right wall, corner and
+/// back wall lean out 0.5 per unit of depth, so the corner is two cones' pieces: across the
+/// top edge its larger radius of curvature toward the ball is the arc's radius over the cosine
+/// of the lean, 2 / cos = 2.236 for 45 degrees, then 2.5 / cos = 2.795, crossing the ball's
+/// 2.5. The ball R2.5 touches the corner 2.5 (1 - sin) = 1.382 below the top (sin = 0.447,
+/// the lean's), where the arcs' radii are 2.691 and 3.191 and those radii of curvature 3.009
+/// and 3.568: wider than the ball, so no offset collapses where the ball rolls. It was refused
+/// as wide as the ball along part of the edge (`OffsetCollapses`, naming 2.236), judged at the
+/// edge, not at the contact. It builds as the round R2 does, which no station refuses (2 is
+/// under 2.236): Level 2 clean, a manifold solid. Each round has the same topology. The 5 top
+/// edges become 5 rounds (12 faces; the walls are B-splines, so each round is a procedural
+/// blend), each edge two rails and an edge between two rounds at each of the 5 top vertices
+/// (25 edges, 15 vertices). The two sharp corners where a leaning wall meets an upright one
+/// (the front's right end, the back's left end) add one vertex and one edge each: the upright
+/// wall's rail meets the corner's vertical edge r below the top, the leaning wall's only
+/// r (1 - sin) below it, so the piece of that edge between them is a new edge. 27 edges, 17
+/// vertices; V - E + F = 2. Each round is its ball's: off every point of it, the ball's
+/// centre is r below the top and r from the wall it rolls on (to 1e-6).
+#[test]
+fn a_ball_wider_than_the_bspline_at_the_edge_only_rolls_where_it_touches() {
+    let mut k = kernel();
+    let block = leaning_two_radius_block(&mut k, 0.5);
+    assert_eq!(counts(&block), (7, 15, 10, 0));
+    // the walls (the caps are planes)
+    let walls: Vec<Surface> = block
+        .faces()
+        .ids()
+        .map(|f| block.face(f).unwrap().surface.clone().unwrap())
+        .filter(|s| matches!(s.kind(), SurfaceKind::BSpline(_)))
+        .collect();
+    assert_eq!(walls.len(), 5);
+    let mut built = Vec::new();
+    for r in [2.0, 2.5] {
+        let b = leaning_two_radius_block(&mut k, 0.5);
+        let (removed, mut b) = round_top_at(&mut k, b, r).unwrap_or_else(|e| panic!("R{r}: {e:?}"));
+        assert!(removed > 0.0, "R{r} removed {removed}");
+        let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+            .unwrap()
+            .lines();
+        assert!(lines.is_empty(), "R{r}: {lines:?}");
+        assert!(is_manifold_solid(&b).unwrap(), "R{r}");
+        // the ball's centre r below the top and r from the wall it rolls on
+        let kr = &k;
+        let mut faces: Vec<Distance<'_>> = vec![Box::new(|c: Point3| Some(-c.z))];
+        for w in &walls {
+            faces.push(Box::new(move |c: Point3| gap_inside(kr, w, c)));
+        }
+        let (worst, judged) = round_off_its_faces(&k, &b, r, &faces);
+        eprintln!("R{r}: worst {worst:e} over {judged} points");
+        assert!(judged > 2000, "R{r} judged {judged}");
+        assert!(worst <= 1e-6, "R{r} worst {worst:e}");
+        built.push((counts(&b), removed));
+    }
+    let [(at_2, removed_2), (at_2_5, removed_2_5)] = built[..] else {
+        panic!("{built:?}");
+    };
+    assert_eq!([at_2, at_2_5], [(12, 27, 17, 5); 2]);
+    // the larger ball takes more away: R2.5 is not built as R2
+    assert!(removed_2_5 > removed_2, "{built:?}");
+}
+
+/// #23594's wave, reduced: a crest that bends tighter than the ball at the edge and wider
+/// where the ball touches it. In [`wave_block`] an upright wall at x = 8 cos 0.2 = 7.841
+/// cuts a crest, an ellipse of semi-axes 8 along x and B(y) down, 0.2 radians below its tip;
+/// the edge between them, at (7.841, y, -B sin 0.2), is rounded R1. The ellipse's radius of
+/// curvature at angle t is (64 sin² t + B² cos² t)^(3/2) / (8 B): at the edge 1.488 at the
+/// ends (B = 2.9) and 0.829 in the middle (B = 1.415), the reporter's 0.828876, so it crosses
+/// the ball's 1 along the edge. The ball R1, its centre 1 off the wall (x = 6.841), touches
+/// the crest 0.457 radians below its tip in the middle, where the crest's radius is 4.66
+/// (2.32 at the ends): wider than the ball wherever it rolls, the wall's contact 0.598 above
+/// the edge. It was refused as wide as the ball along part of the edge (`OffsetCollapses`,
+/// naming 0.829 less the fit margin, as the reporter's design named 0.818876): judged at the
+/// edge, not at the contact. It builds: Level 2 clean, a manifold solid, one round (7 faces,
+/// 15 edges, 10 vertices before; the edge becomes the round, its two rails and its ends on
+/// the two caps: 8, 18, 12). It is the ball's: off every point of it, the ball's centre is 1
+/// from the wall and 1 from the crest (to 1e-6).
+#[test]
+fn a_ball_wider_than_a_wave_s_crest_at_the_edge_rounds_where_it_touches() {
+    let mut k = kernel();
+    let mut b = wave_block(&mut k);
+    assert_eq!(counts(&b), (7, 15, 10, 0));
+    let wall_x = WAVE_A * det::cos(WAVE_TIP);
+    let edge: Vec<EdgeId> = b
+        .edges()
+        .ids()
+        .filter(|&e| {
+            ends(&b, e)
+                .iter()
+                .all(|p| (p.x - wall_x).abs() < 1e-9 && p.z < 0.0)
+        })
+        .collect();
+    assert_eq!(edge.len(), 1);
+    // the wall and the crest: the walls through both of the edge's ends
+    let [p, q] = ends(&b, edge[0]);
+    let faces: Vec<Surface> = b
+        .faces()
+        .ids()
+        .map(|f| b.face(f).unwrap().surface.clone().unwrap())
+        .filter(|s| matches!(s.kind(), SurfaceKind::BSpline(_)))
+        .filter(|s| gap(&k, s, p).max(gap(&k, s, q)) < 1e-7)
+        .collect();
+    assert_eq!(faces.len(), 2);
+    fillet_edges(&mut k, &mut b, &edge, 1.0, 1, 1, 1.0).unwrap_or_else(|e| panic!("{e:?}"));
+    b.refresh_cached_topology();
+    let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "{lines:?}");
+    assert!(is_manifold_solid(&b).unwrap());
+    assert_eq!(counts(&b), (8, 18, 12, 1));
+    let kr = &k;
+    let walls: Vec<Distance<'_>> = faces
+        .iter()
+        .map(|s| -> Distance<'_> { Box::new(move |c: Point3| gap_inside(kr, s, c)) })
+        .collect();
+    let (worst, judged) = round_off_its_faces(&k, &b, 1.0, &walls);
+    eprintln!("worst {worst:e} over {judged} points");
+    assert!(judged > 500, "judged {judged}");
+    assert!(worst <= 1e-6, "worst {worst:e}");
+}
+
+/// The wave's crest: an ellipse of semi-axes [`WAVE_A`] along x and B(y) down, cut by the
+/// wall [`WAVE_TIP`] radians past its tip.
+const WAVE_A: f64 = 8.0;
+const WAVE_TIP: f64 = 0.2;
+
+/// The block of #23594's wave, reduced, 10 long in y: its outline at y (in x, z) the crest's
+/// quarter ellipse from its bottom (0, -B) to the wall's foot (8 cos 0.2, -B sin 0.2), the
+/// wall up to z = 2, the top back to x = -2, the back down to -B and the bottom to the crest.
+/// B is 2.9 at the ends and 1.316 on the middle two rows (cubic in y: 1.415 at y = 5).
+fn wave_block(k: &mut Kernel) -> Brep {
+    let (s, c) = det::sin_cos(WAVE_TIP);
+    let at = |y: f64, b: f64| {
+        let p = |x: f64, z: f64| Point3::new(x, y, z);
+        let mut crest = arc(
+            Point3::ZERO,
+            1.0,
+            -std::f64::consts::FRAC_PI_2,
+            -WAVE_TIP,
+            Point3::new(0.0, -1.0, 0.0),
+            Point3::new(c, -s, 0.0),
+        );
+        for q in &mut crest.points {
+            *q = p(WAVE_A * q.x, b * q.y);
+        }
+        let foot = p(WAVE_A * c, -b * s);
+        vec![
+            crest,
+            line(foot, p(foot.x, 2.0)),
+            line(p(foot.x, 2.0), p(-2.0, 2.0)),
+            line(p(-2.0, 2.0), p(-2.0, -b)),
+            line(p(-2.0, -b), p(0.0, -b)),
+        ]
+    };
+    let b = [2.9, 2.9, 1.316, 1.316, 2.9, 2.9];
+    let rows: [Vec<Piece>; 6] = std::array::from_fn(|j| at(10.0 * ROWS[j], b[j]));
+    swept_block(k, &rows)
+}
+
+/// How far a part's rounds are from rounds of radius `r`, and the number of points judged.
+/// Over a 101 x 9 grid of each round by its definition (v from a tenth to nine tenths
+/// across), a point x with unit normal n has its ball's centre c at x + r n or x - r n (the
+/// side nearer). Each of `faces` reads c's distance to one face the part's rounds roll on
+/// (`None`: c's foot is off that face). A round rolls on the two faces that are r from the
+/// most of its centres; a point is judged where its feet are on both, and its error is the
+/// larger of those two distances off r.
+fn round_off_its_faces(k: &Kernel, b: &Brep, r: f64, faces: &[Distance<'_>]) -> (f64, usize) {
+    let mut worst = 0.0_f64;
+    let mut judged = 0;
+    for f in b.faces().ids() {
+        let s = b.face(f).unwrap().surface.as_ref().unwrap();
+        if s.procedural_blend().is_none() {
+            continue;
+        }
+        let d = s.natural_uv_domain_with_nurb(k).unwrap();
+        // each point's two centres, each with its distance to each face
+        let mut points: Vec<[Vec<Option<f64>>; 2]> = Vec::new();
+        for i in 0..=100 {
+            for j in 1..=9 {
+                let uv = Point2::new(
+                    d.min().x + (d.max().x - d.min().x) * f64::from(i) / 100.0,
+                    d.min().y + (d.max().y - d.min().y) * f64::from(j) / 10.0,
+                );
+                let x = s.evaluate_point(k, uv).unwrap();
+                let n = s.evaluate_normal(k, uv, Side::Left, Side::Left).unwrap();
+                points.push([1.0, -1.0].map(|sign| {
+                    let c = x + n * (r * sign);
+                    faces.iter().map(|g| g(c)).collect()
+                }));
+            }
+        }
+        // a point's error on the faces `pair`, if its feet are on both
+        let error = |p: &[Vec<Option<f64>>; 2], (one, two): (usize, usize)| {
+            p.iter()
+                .filter_map(|g| Some((g[one]? - r).abs().max((g[two]? - r).abs())))
+                .min_by(f64::total_cmp)
+        };
+        let pairs =
+            (0..faces.len()).flat_map(|one| (one + 1..faces.len()).map(move |two| (one, two)));
+        let fits = |pair| {
+            points
+                .iter()
+                .filter(|p| error(p, pair).is_some_and(|e| e <= 1e-3))
+                .count()
+        };
+        let pair = pairs.max_by_key(|&pair| fits(pair)).unwrap();
+        for p in &points {
+            if let Some(e) = error(p, pair) {
+                worst = worst.max(e);
+                judged += 1;
+            }
+        }
+    }
+    (worst, judged)
+}
+
+/// A point's distance to a face, `None` where its foot is off the face.
+type Distance<'a> = Box<dyn Fn(Point3) -> Option<f64> + 'a>;
+
+/// A part's faces, edges and vertices, and its faces that are rounds by their definition.
+fn counts(b: &Brep) -> (usize, usize, usize, usize) {
+    let rounds = b
+        .faces()
+        .ids()
+        .filter(|&f| {
+            let s = b.face(f).unwrap().surface.as_ref().unwrap();
+            s.procedural_blend().is_some()
+        })
+        .count();
+    (
+        b.faces().ids().count(),
+        b.edges().ids().count(),
+        b.vertices().ids().count(),
+        rounds,
+    )
 }
 
 /// The centre of the ball of radius `r` that `s` lies on, if it does: over a 5 x 5 grid
@@ -732,7 +1044,7 @@ const HEIGHT: f64 = 15.0;
 const TWIST: f64 = 30.0;
 
 fn rotate(p: Point3, a: f64) -> Point3 {
-    let (s, c) = a.sin_cos();
+    let (s, c) = det::sin_cos(a);
     Point3::new(c * p.x - s * p.y, s * p.x + c * p.y, p.z)
 }
 
@@ -763,8 +1075,8 @@ fn profile(n: usize) -> Vec<Piece> {
         pieces.push(line(c, d));
         // the outer arc from this slot's right wall to the next slot's left wall (clockwise)
         let next = slots[(k + n - 1) % n][0];
-        let ad = d.y.atan2(d.x);
-        let an = next.y.atan2(next.x);
+        let ad = det::atan2(d.y, d.x);
+        let an = det::atan2(next.y, next.x);
         let mut an = an;
         while an > ad {
             an -= std::f64::consts::TAU;
@@ -924,8 +1236,8 @@ fn arc(c: Point3, r: f64, a0: f64, a1: f64, start: Point3, end: Point3) -> Piece
         .ceil()
         .max(1.0) as usize;
     let d = (a1 - a0) / n as f64;
-    let w = (0.5 * d).cos();
-    let at = |a: f64, rr: f64| Point3::new(c.x + rr * a.cos(), c.y + rr * a.sin(), 0.0);
+    let w = det::cos(0.5 * d);
+    let at = |a: f64, rr: f64| Point3::new(c.x + rr * det::cos(a), c.y + rr * det::sin(a), 0.0);
     let mut points = vec![start];
     let mut weights = vec![1.0];
     let mut knots = vec![0.0];

@@ -6,20 +6,23 @@
 //! copied geometry (to the origin, to projected edges, to other curves) are left behind, as are
 //! fixes, so the pasted geometry can be moved straight away. External `Equal` constraints are
 //! dropped when pasting into another sketch or design, or if the referenced curve no longer
-//! exists.
+//! exists. An offset copied with all its sources is pasted as an offset of their copies, with its
+//! own dimension (#31484); one copied in part is pasted as plain geometry.
 
-use std::collections::BTreeMap;
+use cad_geom::det::DetMath;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec2;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_doc::Document;
 use solidcraft_geom::Aabb2;
-use solidcraft_sketch::{ConstraintKind, CurveKind, LinkKind, LinkSource, Sketch};
+use solidcraft_sketch::{Analysis, ConstraintKind, CopiedOffsets, CurveKind, LinkKind, LinkSource, Sketch};
 
 use super::sketch::edit;
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, string_list, vec2};
+use crate::params::{bad, move2, string_list, vec2};
 use crate::schema::sketch_clipboard::{Copied, CopyParams, CutParams, PasteParams, Pasted, ReplaceParams, Replaced};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Sel, Session};
@@ -35,20 +38,21 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&COPY_CONTRACT)
         .output(output_schema_for::<Copied>)
-        .params("entities?: [curve or point ids] (default: the selected sketch geometry); the constraints and dimensions among them (and `Equal` constraints to other curves in the same sketch) come along"),
+        .params(concat!("entities?: [curve or point ids] (default: the selected sketch geometry); the constraints and dimensions among them (and `Equal` constraints to other curves in the same sketch) come along", sketch_target_doc!())),
     CommandSpec::new("sketch.cut", "Cut Sketch Entities", crate::checked!("sketch.cut", cut)).icon("cut")
         .enabled(in_sketch)
         .contract(&CUT_CONTRACT)
         .output(output_schema_for::<Copied>)
-        .params("entities?: [curve or point ids] (default: the selected sketch geometry): copies them as sketch.copy does, then deletes them (one undo step)"),
+        .params(concat!("entities?: [curve or point ids] (default: the selected sketch geometry): copies them as sketch.copy does, then deletes them (one undo step)", sketch_target_doc!())),
     CommandSpec::new("sketch.paste", "Paste Sketch Entities", crate::checked!("sketch.paste", paste))
         .icon("paste")
         .enabled(in_sketch)
         .contract(&PASTE_CONTRACT)
         .output(output_schema_for::<Pasted>)
-        .params(
-        "at?: [x, y] (sketch point the copy's centre goes to) | translate?: [x, y]; without either, offset from the original in its own sketch and at the same coordinates in another; sketch?: target (default: the active sketch)",
-    ),
+        .params(concat!(
+        "at?: [x, y] (sketch point the copy's centre goes to) | translate?: [x, y]; without either, offset from the original in its own sketch and at the same coordinates in another",
+        sketch_target_doc!(),
+    )),
     CommandSpec::new("sketch.replace", "Replace Sketch", crate::checked!("sketch.replace", replace))
         .icon("sketch")
         .contract(&REPLACE_CONTRACT)
@@ -68,6 +72,8 @@ pub struct ClipCurve {
     pub centerline: bool,
     pub reversed: bool,
     pub infinite: bool,
+    pub spline_handle_of: Option<String>,
+    pub spline_control_polygon_of: Option<String>,
 }
 
 /// A constraint or dimension of the clipboard, over clipboard points and curves. A dimension
@@ -78,6 +84,10 @@ pub struct ClipConstraint {
     pub param: Option<(String, String)>,
     pub driven: bool,
     pub text: Option<Vec2>,
+    /// Its tolerance, role and count (RFC 0025), pasted with it.
+    pub tolerance: Option<solidcraft_sketch::DimensionTolerance>,
+    pub role: solidcraft_sketch::DimensionRole,
+    pub count: Option<u32>,
 }
 
 /// An `Equal` constraint between a clipboard curve and an uncopied curve left behind in
@@ -91,6 +101,25 @@ pub struct ClipExternalEqual {
     pub external_id: String,
     /// `true` when the external curve was `a` in `Equal { a, b }`, `false` when it was `b`.
     pub external_first: bool,
+}
+
+/// A group whose members were all copied: a paste makes a new group of their copies.
+#[derive(Clone, Debug)]
+pub struct ClipGroup {
+    /// Its non-text members, as indices into [`SketchClip::curves`].
+    pub curves: Vec<usize>,
+    /// Its text members, as indices into [`SketchClip::texts`].
+    pub texts: Vec<usize>,
+    /// Its axis, when that was copied too.
+    pub axis: Option<usize>,
+    /// Its axis origin and angle when the axis curve itself was not copied.
+    pub pose: Option<(Vec2, f64)>,
+    pub scale: solidcraft_sketch::GroupScale,
+    pub name: Option<String>,
+    /// The constraints it holds, as indices into [`SketchClip::constraints`].
+    pub held: Vec<usize>,
+    /// Whether it shows the constraints it holds while closed.
+    pub show_held: bool,
 }
 
 /// Sketch geometry copied with `sketch.copy`, in the sketch coordinates it was copied from.
@@ -108,9 +137,15 @@ pub struct SketchClip {
     pub curves: Vec<ClipCurve>,
     pub constraints: Vec<ClipConstraint>,
     pub external_equals: Vec<ClipExternalEqual>,
+    /// The offsets copied with all their sources, over the copied curves' ids in their sketch.
+    pub offsets: CopiedOffsets,
     /// Text sources (their outlines are made again on paste). A path, when kept, is the index of
     /// a clipboard curve.
     pub texts: Vec<(LinkSource, Option<usize>)>,
+    /// Construction flags in each text source's outline order.
+    pub text_construction: Vec<Vec<bool>>,
+    /// The groups copied whole.
+    pub groups: Vec<ClipGroup>,
     /// Lone points (not used by a copied curve), as indices into `points`.
     pub lone: Vec<usize>,
     /// Centre of the copied geometry's bounding box: what `at` places.
@@ -187,10 +222,53 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(cmd, "select the sketch curves or points to copy"));
     }
-    let sk = sketch_store::read(&s.doc, id)?;
-    let (clip, out) = clip_of(&s.doc, sk, id, &ids, false, cmd)?;
+    let sk = shown(s, id)?;
+    let source = rebuilt_projection(s, id, &sk, &ids).unwrap_or(&sk);
+    let (clip, out) = clip_of(&s.doc, source, id, &ids, false, cmd)?;
     s.sketch_clipboard = Some(clip);
     reply(cmd, out)
+}
+
+/// A projection rebuilt during evaluation may show new points and curves before any edit
+/// writes them to the sketch. If the selection needs one, copy the whole selection from that
+/// evaluation so the curves and their point indices all refer to the same sketch.
+fn rebuilt_projection<'a>(s: &'a Session, id: u64, sk: &Sketch, ids: &[String]) -> Option<&'a Sketch> {
+    if !sk.links.iter().any(|link| link.kind == LinkKind::Project) {
+        return None;
+    }
+    let result = s.model.result(id).filter(|r| !r.stale && !r.skipped && r.error.is_none())?;
+    let live = &result.state.sketch(id)?.sketch;
+    let needs_live = ids.iter().any(|name| {
+        if sk.curve_index(name).is_some() || sk.resolve_point(name).is_some() {
+            return false;
+        }
+        let link = live
+            .curve_index(name)
+            .and_then(|i| live.curves.get(i))
+            .and_then(|c| c.link.as_deref())
+            .or_else(|| live.point_by_ref(name).and_then(|p| p.link.as_deref()));
+        link.and_then(|key| sk.link(key)).is_some_and(|link| link.kind == LinkKind::Project)
+    });
+    needs_live.then_some(live)
+}
+
+/// Sketch `id` with the curves it shows. A changed distance can give a rounded outline's offset
+/// corner arcs or take them away, and the stored sketch keeps the curves it had until the next
+/// sketch edit.
+fn shown(s: &Session, id: u64) -> Result<Cow<'_, Sketch>> {
+    let stored = sketch_store::read(&s.doc, id)?;
+    if stored.offsets.iter().all(|o| o.topology.is_none()) {
+        return Ok(Cow::Borrowed(stored));
+    }
+    let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
+    let (vals, _) = s.doc.param_values_with(live_driven.as_ref());
+    let mut sk = stored.clone();
+    let solved = s
+        .doc
+        .solve_sketch_with_analysis(&vals, &mut sk, &stored.driving_values(), None, Analysis::StatusOnly)
+        .is_ok_and(|report| report.keeps_orientation());
+    let same_curves = sk.curves.iter().map(|c| &c.id).eq(stored.curves.iter().map(|c| &c.id));
+    Ok(if solved && !same_curves { Cow::Owned(sk) } else { Cow::Borrowed(stored) })
 }
 
 fn external_equal(cmap: &BTreeMap<usize, usize>, sk: &Sketch, a: usize, b: usize) -> Option<ClipExternalEqual> {
@@ -227,6 +305,15 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             return Err(bad(cmd, format!("unknown sketch entity `{e}`")));
         }
     }
+    // A spline and its guides are one editable entity. A guide copied alone is
+    // ordinary construction geometry; a copied spline brings every guide.
+    let parents: BTreeSet<String> =
+        cs.iter().filter_map(|i| sk.curves.get(*i)).filter(|c| matches!(c.kind, CurveKind::Spline { .. })).map(|c| c.id.clone()).collect();
+    for (i, c) in sk.curves.iter().enumerate() {
+        if c.spline_guide_owner().is_some_and(|owner| parents.contains(owner)) && !cs.contains(&i) {
+            cs.push(i);
+        }
+    }
     let mut clip = SketchClip { sketch: id, source_sketch: (!whole).then_some(id), ..Default::default() };
     // Points: those of the copied curves, then the lone ones, each once.
     let mut pmap: BTreeMap<usize, usize> = BTreeMap::new();
@@ -258,6 +345,8 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             centerline: cu.centerline,
             reversed: cu.reversed,
             infinite: cu.infinite,
+            spline_handle_of: cu.spline_handle_of.clone().filter(|owner| parents.contains(owner)),
+            spline_control_polygon_of: cu.spline_control_polygon_of.clone().filter(|owner| parents.contains(owner)),
         });
     }
     for &q in &ps {
@@ -267,15 +356,95 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             clip.lone.push(n);
         }
     }
+    // Replace takes an offset as the geometry it made.
+    if !whole {
+        let copied: BTreeSet<&str> = clip.curves.iter().map(|c| c.id.as_str()).collect();
+        clip.offsets = sk.offsets_among(&copied);
+    }
+    // A group copied whole is copied as a group; one copied in part comes as plain geometry.
+    let mut whole_groups = Vec::new();
+    for b in &sk.groups {
+        let mut group_curves = Vec::new();
+        let mut group_texts = Vec::new();
+        let mut complete = !b.curves.is_empty();
+        for c in &b.curves {
+            let Some(i) = sk.curve_index(c) else {
+                complete = false;
+                break;
+            };
+            if let Some(t) = text_of(sk, i) {
+                if let Some(ti) = texts.iter().position(|x| x == t) {
+                    if !group_texts.contains(&ti) {
+                        group_texts.push(ti);
+                    }
+                } else {
+                    complete = false;
+                    break;
+                }
+            } else if let Some(&ci) = cmap.get(&i) {
+                group_curves.push(ci);
+            } else {
+                complete = false;
+                break;
+            }
+        }
+        if complete && (!group_curves.is_empty() || !group_texts.is_empty()) {
+            let axis = sk.curve_index(&b.axis).and_then(|i| cmap.get(&i).copied());
+            let pose = axis.is_none().then(|| sk.group_axis_pose(&b.axis)).flatten();
+            whole_groups.push((
+                b,
+                ClipGroup {
+                    curves: group_curves,
+                    texts: group_texts,
+                    axis,
+                    pose,
+                    scale: b.scale,
+                    name: b.name.clone(),
+                    held: Vec::new(),
+                    show_held: b.show_held,
+                },
+            ));
+        }
+    }
+    // What each group copied whole holds, an open group's as it will when it closes.
+    let holds: BTreeMap<&str, Vec<String>> = whole_groups.iter().map(|(b, _)| (b.id.as_str(), sk.would_hold(b))).collect();
+    // Where each copied constraint went in the clipboard, by its id.
+    let mut copied: BTreeMap<&str, usize> = BTreeMap::new();
     for c in &sk.constraints {
-        // Pattern or offset relations stay with the original, and so do the fixes of a part copy.
-        if matches!(c.kind, ConstraintKind::PatternPoint { .. } | ConstraintKind::PatternRadius { .. } | ConstraintKind::OffsetDistance { .. })
-            || (!whole && matches!(c.kind, ConstraintKind::Fix { .. }))
-        {
+        // Pattern relations stay with the original, and so do the dimension of an offset that
+        // isn't copied and the fixes of a part copy.
+        let stays = match &c.kind {
+            ConstraintKind::PatternPoint { .. } | ConstraintKind::PatternRadius { .. } | ConstraintKind::PatternSpacing { .. } => true,
+            ConstraintKind::OffsetDistance { output, .. } => !clip.offsets.owns_output(output),
+            ConstraintKind::Fix { .. } => !whole,
+            _ => false,
+        };
+        if stays {
             continue;
         }
-        let mut kind = c.kind.clone();
+        // A held constraint comes as it would drive once released; one of a group copied in part
+        // comes only where it holds, as Ungroup keeps it.
+        let mut kind = match sk.held_kind_now(&c.id) {
+            Some(kind) => {
+                let in_whole = whole_groups.iter().any(|(b, _)| holds.get(b.id.as_str()).is_some_and(|h| h.contains(&c.id)));
+                if !in_whole && solidcraft_sketch::kind_residual(sk, &kind) > solidcraft_sketch::CONSISTENT {
+                    continue;
+                }
+                kind
+            }
+            None => c.kind.clone(),
+        };
         if !kind.remap(&|q| pmap.get(&q).copied(), &|k| cmap.get(&k).copied()) {
+            // Text is regenerated on paste, so its outline IDs have no clipboard mapping.
+            // In particular, Cut must fail before deleting a group that would lose a dimension.
+            if !texts.is_empty() && holds.values().any(|held| held.contains(&c.id)) {
+                let (points, curves) = c.kind.indices();
+                if points.iter().any(|&i| sk.points.get(i).and_then(|p| p.link.as_ref()).is_some_and(|id| texts.contains(id)))
+                    || curves.iter().any(|&i| sk.is_text_curve(i))
+                {
+                    return Err(bad(cmd, format!("cannot copy a group holding constraint `{}` on a text outline", c.id)));
+                }
+            }
             if !whole
                 && let ConstraintKind::Equal { a, b } = c.kind
                 && let Some(eq) = external_equal(&cmap, sk, a, b)
@@ -288,7 +457,20 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             Some(x) => (x.expr.clone(), x.unit.clone()),
             None => (format!("{}", kind.value().unwrap_or_default()), if kind.is_angle() { "rad".into() } else { "mm".into() }),
         });
-        clip.constraints.push(ClipConstraint { kind, param, driven: c.driven, text: c.text });
+        copied.insert(c.id.as_str(), clip.constraints.len());
+        clip.constraints.push(ClipConstraint {
+            kind,
+            param,
+            driven: c.driven,
+            text: c.text,
+            tolerance: c.tolerance.clone(),
+            role: c.role,
+            count: c.count,
+        });
+    }
+    for (b, mut group) in whole_groups {
+        group.held = holds.get(b.id.as_str()).into_iter().flatten().filter_map(|h| copied.get(h.as_str()).copied()).collect();
+        clip.groups.push(group);
     }
     for t in &texts {
         let Some(mut src) = sk.link(t).map(|l| l.source.clone()) else { continue };
@@ -298,6 +480,7 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
         if path.is_none() {
             style.path = None;
         }
+        clip.text_construction.push(sk.link_curves(t).into_iter().filter_map(|i| sk.curves.get(i).map(|c| c.construction)).collect());
         clip.texts.push((src, path));
     }
     // Bounds of everything copied, as drawn.
@@ -343,9 +526,19 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("sketch.cut", "params must be an object"));
     }
     let entities = chosen(s, p, "sketch.cut")?;
+    // Said by Cut's own name: its scissors are taken for Trim's (#38965), and the copy this is
+    // built on would answer as `sketch.copy`.
+    if entities.is_empty() {
+        return Err(crate::EngineError::Other("Cut: select sketch curves or points first. To shorten a curve at a crossing, use Trim".into()));
+    }
     let mut q = if p.is_null() { json!({}) } else { p.clone() };
     q["entities"] = json!(entities);
     let out = copy(s, &q)?;
+    // The entities are of the sketch as shown, so delete them from that one.
+    let id = sketch_store::target(s, p, "sketch.cut")?;
+    if let Cow::Owned(sk) = shown(s, id)? {
+        sketch_store::write(s.doc_mut(), id, sk)?;
+    }
     let delete = super::find_command("sketch.delete").ok_or_else(|| bad("sketch.cut", "sketch.delete is missing"))?;
     let mut d = json!({ "entities": entities });
     if let Some(sk) = p.get("sketch") {
@@ -364,7 +557,7 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
 /// or 5 times a power of ten (at least 1 mm).
 fn paste_step(extent: f64) -> f64 {
     let want = (extent * 0.1).max(1.0);
-    let mag = 10f64.powf(want.log10().floor());
+    let mag = 10f64.det_powf(want.det_log10().floor());
     [1.0, 2.0, 5.0, 10.0].iter().map(|k| k * mag).find(|x| *x >= want - 1e-9).unwrap_or(want)
 }
 
@@ -380,7 +573,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let t = if let Some(v) = p.get("at") {
         vec2(v).ok_or_else(|| bad(cmd, "`at` must be [x, y]"))? - clip.center
     } else if let Some(v) = p.get("translate") {
-        vec2(v).ok_or_else(|| bad(cmd, "`translate` must be [x, y]"))?
+        move2(v).ok_or_else(|| bad(cmd, "`translate` must be [x, y]"))?
     } else if target == clip.sketch {
         let d = paste_step(clip.extent) * f64::from(clip.pastes.saturating_add(1));
         Vec2::new(d, -d)
@@ -412,14 +605,29 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The feature id of the sketch `key` (an id or a name, as [`sketch_store::target`] reads them)
-/// in `doc`.
-fn sketch_in(doc: &Document, key: &Value, cmd: &str) -> Result<u64> {
+/// in `doc`. A name is found as [`super::features::find_sketch`] finds one: `component`'s own sketch
+/// first, and a name several sketches share is refused with their ids.
+fn sketch_in(doc: &Document, key: &Value, component: Option<u64>, cmd: &str) -> Result<u64> {
+    let is_sketch = |f: &solidcraft_doc::Feature| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. });
     let (name, found) = match key {
         Value::Number(n) => {
             let id = n.as_u64().ok_or_else(|| bad(cmd, "`from` must be a sketch id or name"))?;
             (id.to_string(), doc.feature(id))
         }
-        Value::String(x) => (x.clone(), doc.find_feature(x)),
+        Value::String(x) => {
+            let by_id = x.parse::<u64>().ok().and_then(|id| doc.feature(id)).filter(|f| is_sketch(f));
+            let named = || {
+                doc.find_one_feature_in(x, component, is_sketch).map_err(|ids| {
+                    let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                    bad(cmd, format!("several sketches are called `{x}` (ids {ids}): give the sketch's id"))
+                })
+            };
+            let found = match by_id {
+                Some(f) => Some(f),
+                None => named()?,
+            };
+            (x.clone(), found.or_else(|| doc.find_feature(x)))
+        }
         _ => return Err(bad(cmd, "`from` must be a sketch id or name")),
     };
     let f = found.ok_or_else(|| bad(cmd, format!("no sketch `{name}`")))?;
@@ -463,11 +671,11 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         Some(path) => {
             let (other, _) =
                 solidcraft_io::read_design_file(path, None::<fn(solidcraft_io::DesignPreview)>).map_err(|e| bad(cmd, format!("{path}: {e}")))?;
-            let source = sketch_in(&other, from, cmd)?;
+            let source = sketch_in(&other, from, Some(0), cmd)?;
             whole_clip(&other, source, cmd)?.for_another_design()
         }
         None => {
-            let source = sketch_in(&s.doc, from, cmd)?;
+            let source = sketch_in(&s.doc, from, Some(s.active_component), cmd)?;
             if source == target {
                 return Err(bad(cmd, "a sketch can't be replaced by itself"));
             }
@@ -485,6 +693,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         fresh.curves.clear();
         fresh.constraints.clear();
         fresh.patterns.clear();
+        fresh.groups.clear();
         fresh.links.clear();
         fresh.offsets.clear();
         fresh.freeform_offsets.clear();
@@ -526,13 +735,19 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
     }
     let mut pts = Vec::with_capacity(clip.points.len());
     let origin = sk.points.iter().position(|q| q.id == ORIGIN);
+    // The points and curves go in through a batch (#28130): it lists the sketch's ids once, so
+    // each new id is one lookup in that list instead of a search of the whole sketch, and it
+    // gives the same ids and makes the same checks as `add_point` and `add_curve`.
+    #[cfg(test)]
+    paste_perf_tests::count_id_search(sk);
+    let mut batch = sk.batch();
     for (i, q) in clip.points.iter().enumerate() {
         match origin.filter(|_| clip.origin == Some(i)) {
             Some(o) => pts.push(o),
             None => {
                 let wanted = clip.point_ids.get(i).filter(|_| keep_ids).map(String::as_str).filter(|x| !x.is_empty());
-                let n = match sk.add_point(*q + t, wanted) {
-                    Err(solidcraft_sketch::SketchError::Duplicate(_)) => sk.add_point(*q + t, None)?,
+                let n = match batch.add_point(*q + t, wanted) {
+                    Err(solidcraft_sketch::SketchError::Duplicate(_)) => batch.add_point(*q + t, None)?,
                     other => other?,
                 };
                 pts.push(n);
@@ -544,39 +759,31 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         let mut kind = c.kind.clone();
         kind.map_points(&|q| pts.get(q).copied().unwrap_or(usize::MAX));
         let wanted = Some(c.id.as_str()).filter(|x| keep_ids && !x.is_empty());
-        let i = match sk.add_curve(kind.clone(), wanted) {
-            Err(solidcraft_sketch::SketchError::Duplicate(_)) => sk.add_curve(kind, None)?,
+        let i = match batch.add_curve(kind.clone(), wanted) {
+            Err(solidcraft_sketch::SketchError::Duplicate(_)) => batch.add_curve(kind, None)?,
             other => other?,
         };
-        if let Some(cu) = sk.curves.get_mut(i) {
-            cu.construction = c.construction;
-            cu.centerline = c.centerline;
-            cu.reversed = c.reversed;
-            cu.infinite = c.infinite;
-        }
         made.push(i);
     }
-    let mut cons = Vec::new();
-    for c in &clip.constraints {
-        let mut kind = c.kind.clone();
-        if !kind.remap(&|q| pts.get(q).copied(), &|k| made.get(k).copied()) {
-            continue;
-        }
-        // Each pasted dimension gets its own parameter, with the same expression.
-        let param = c.param.as_ref().map(|(e, u)| doc.new_model_param(e, u));
-        let id = sk.add_constraint(kind, param)?;
-        if let Some(nc) = sk.constraints.last_mut() {
-            nc.driven = c.driven;
-            nc.text = c.text;
-        }
-        cons.push(id);
-    }
-    if same_sketch {
-        for eq in &clip.external_equals {
-            let Some(&copied_idx) = made.get(eq.copied) else { continue };
-            let Some(ext_idx) = sk.curve_index(&eq.external_id) else { continue };
-            let (a, b) = if eq.external_first { (ext_idx, copied_idx) } else { (copied_idx, ext_idx) };
-            cons.push(sk.add_constraint(ConstraintKind::Equal { a, b }, None)?);
+    // Each curve's flags, and its owners resolved after all curves exist (paste may have
+    // assigned new ids). No insert reads the flags (it checks the points, the shape, the room
+    // and the id), so setting them once every curve is in leaves the sketch as setting each one
+    // straight after its insert did; an insert that fails fails the whole edit, which works on
+    // a copy of the sketch.
+    for (c, &i) in clip.curves.iter().zip(&made) {
+        let owner = |id: &Option<String>| {
+            let at = clip.curves.iter().position(|c| Some(&c.id) == id.as_ref())?;
+            sk.curves.get(*made.get(at)?).map(|c| c.id.clone())
+        };
+        let tangent = owner(&c.spline_handle_of);
+        let polygon = owner(&c.spline_control_polygon_of);
+        if let Some(curve) = sk.curves.get_mut(i) {
+            curve.construction = c.construction;
+            curve.centerline = c.centerline;
+            curve.reversed = c.reversed;
+            curve.infinite = c.infinite;
+            curve.spline_handle_of = tangent;
+            curve.spline_control_polygon_of = polygon;
         }
     }
     let mut ids = BTreeMap::new();
@@ -590,23 +797,100 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             ids.insert(old.clone(), q.id.clone());
         }
     }
+    // Before the constraints: an offset's dimension is refused without the offset.
+    sk.add_copied_offsets(&clip.offsets, &mut ids)?;
+    let mut cons = Vec::new();
+    // Each clipboard constraint's id in the sketch, once pasted.
+    let mut pasted: Vec<Option<String>> = Vec::with_capacity(clip.constraints.len());
+    for c in &clip.constraints {
+        let mut kind = c.kind.clone();
+        if !kind.remap(&|q| pts.get(q).copied(), &|k| made.get(k).copied()) {
+            pasted.push(None);
+            continue;
+        }
+        // An offset's dimension names its curve by id.
+        if let ConstraintKind::OffsetDistance { output, .. } = &mut kind
+            && let Some(copy) = ids.get(output)
+        {
+            output.clone_from(copy);
+        }
+        // Each pasted dimension gets its own parameter, with the same expression.
+        let param = c.param.as_ref().map(|(e, u)| doc.new_model_param(e, u)).transpose()?;
+        let id = sk.add_constraint(kind, param)?;
+        if let Some(nc) = sk.constraints.last_mut() {
+            nc.driven = c.driven;
+            nc.text = c.text;
+            nc.tolerance.clone_from(&c.tolerance);
+            nc.role = c.role;
+            nc.count = c.count;
+        }
+        pasted.push(Some(id.clone()));
+        cons.push(id);
+    }
+    if same_sketch {
+        for eq in &clip.external_equals {
+            let Some(&copied_idx) = made.get(eq.copied) else { continue };
+            let Some(ext_idx) = sk.curve_index(&eq.external_id) else { continue };
+            let (a, b) = if eq.external_first { (ext_idx, copied_idx) } else { (copied_idx, ext_idx) };
+            cons.push(sk.add_constraint(ConstraintKind::Equal { a, b }, None)?);
+        }
+    }
     let mut curve_ids: Vec<String> = made.iter().filter_map(|i| sk.curves.get(*i).map(|c| c.id.clone())).collect();
-    for (src, path) in &clip.texts {
+    let mut pasted_texts: Vec<Vec<String>> = Vec::with_capacity(clip.texts.len());
+    for (text_index, (src, path)) in clip.texts.iter().enumerate() {
         let mut src = src.clone();
-        let LinkSource::Text { at, style, exprs, .. } = &mut src else { continue };
+        let LinkSource::Text { at, style, exprs, .. } = &mut src else {
+            pasted_texts.push(Vec::new());
+            continue;
+        };
         style.path = path.and_then(|k| made.get(k)).and_then(|i| sk.curves.get(*i)).map(|c| c.id.clone());
         *at += t;
         // The copy sits where it was pasted: its place no longer follows the original's expressions.
         exprs.x = None;
         exprs.y = None;
-        let geom = sk.text_source_geometry(&src)?;
+        let frame = clip.groups.iter().find(|b| b.texts.contains(&text_index)).and_then(|b| {
+            b.axis
+                .and_then(|k| made.get(k))
+                .and_then(|i| sk.curves.get(*i))
+                .and_then(|c| sk.group_axis_pose(&c.id))
+                .or_else(|| b.pose.map(|(origin, angle)| (origin + t, angle)))
+        });
+        let geom = sk.text_source_geometry_in_frame(&src, frame)?;
         let link = sk.add_link(LinkKind::Text, src, &geom)?;
-        curve_ids.extend(sk.link_curves(&link).into_iter().filter_map(|i| sk.curves.get(i).map(|c| c.id.clone())));
+        if let Some(flags) = clip.text_construction.get(text_index) {
+            for (index, construction) in sk.link_curves(&link).into_iter().zip(flags) {
+                if let Some(curve) = sk.curves.get_mut(index) {
+                    curve.construction = *construction;
+                }
+            }
+        }
+        let ids_for_text: Vec<String> = sk.link_curves(&link).into_iter().filter_map(|i| sk.curves.get(i).map(|c| c.id.clone())).collect();
+        curve_ids.extend(ids_for_text.iter().cloned());
+        pasted_texts.push(ids_for_text);
+    }
+    for b in &clip.groups {
+        let id_of = |k: &usize| made.get(*k).and_then(|i| sk.curves.get(*i)).map(|c| c.id.clone());
+        let mut members: Vec<String> = b.curves.iter().filter_map(id_of).collect();
+        for &ti in &b.texts {
+            if let Some(tids) = pasted_texts.get(ti) {
+                members.extend(tids.iter().cloned());
+            }
+        }
+        let group = match (b.axis.as_ref().and_then(id_of), b.pose) {
+            (Some(axis), _) => sk.make_group_on(&members, &axis, b.scale, b.name.clone())?,
+            (None, Some((origin, angle))) => sk.make_group_at(&members, b.scale, origin + t, angle, b.name.clone())?,
+            (None, None) => sk.make_group(&members, b.scale, None, b.name.clone())?,
+        };
+        let held: Vec<String> = b.held.iter().filter_map(|k| pasted.get(*k).cloned().flatten()).collect();
+        sk.set_group_held(&group.group, &held);
+        if b.show_held {
+            sk.set_group_show_held(&group.group, true)?;
+        }
     }
     let lone: Vec<String> = clip.lone.iter().filter_map(|n| pts.get(*n)).filter_map(|i| sk.points.get(*i).map(|q| q.id.clone())).collect();
     Ok((curve_ids, lone, cons, ids))
 }
 
 #[cfg(test)]
-#[path = "sketch_clipboard_tests.rs"]
-mod tests;
+#[path = "sketch_clipboard_paste_perf_tests.rs"]
+mod paste_perf_tests;

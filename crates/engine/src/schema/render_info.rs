@@ -129,7 +129,3 @@ pub struct EffectsDescription {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "render_info_tests.rs"]
-mod tests;

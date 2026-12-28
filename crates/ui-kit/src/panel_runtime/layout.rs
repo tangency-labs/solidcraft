@@ -286,6 +286,10 @@ pub(super) const DOCKED_GRAB_WIDTH: f32 = 8.0;
 /// A floating card's handles reach this far out of its border, and inward as far
 /// as the content inset on that axis, so content and scrollbars keep their presses.
 pub const FLOATING_GRAB_REACH: f32 = 4.0;
+/// A floating card's corner handles reach this far along both edges from the
+/// corner, so a diagonal resize does not take pixel aim. Header controls and the
+/// edges' own handles keep the rest.
+pub const FLOATING_CORNER_GRAB: f32 = 14.0;
 
 impl Default for HostMetrics {
     fn default() -> Self {
@@ -595,6 +599,8 @@ pub struct HostGeometryPolicy {
     pub(super) hidden_header_actions: BTreeMap<InstanceId, BTreeSet<ControlId>>,
     /// Actions that sit at the header's right end, beside the menu, also in a one-row header.
     pub(super) trailing_header_actions: BTreeMap<InstanceId, BTreeSet<ControlId>>,
+    /// Panels whose actions sit centred in the row below the header, when they have one.
+    pub(super) centred_action_rows: BTreeSet<InstanceId>,
     pub(super) header_title_widths: BTreeMap<InstanceId, f32>,
     /// Panels whose content takes the title's place in the header, with the narrowest width
     /// that content takes (`ContentSlot::Title`).
@@ -605,6 +611,11 @@ pub struct HostGeometryPolicy {
     pub scroll: Point,
     pub measure: Option<std::sync::Arc<dyn HostContentMetrics>>,
     pub identity_reservations: HostIdentityReservations,
+    /// The view's axis navigator where it sits with no panel in the way. Side
+    /// columns start below it, and a float only covers it when let go on it.
+    pub keep_clear: Option<LogicalRect>,
+    /// The navigator's own place inside `keep_clear`: only a float let go on it covers it.
+    pub navigator: Option<LogicalRect>,
 }
 
 impl PartialEq for HostGeometryPolicy {
@@ -616,6 +627,7 @@ impl PartialEq for HostGeometryPolicy {
             && self.effective_surfaces == other.effective_surfaces
             && self.hidden_header_actions == other.hidden_header_actions
             && self.trailing_header_actions == other.trailing_header_actions
+            && self.centred_action_rows == other.centred_action_rows
             && self.header_title_widths == other.header_title_widths
             && self.header_content == other.header_content
             && self.tab_title_widths == other.tab_title_widths
@@ -623,6 +635,8 @@ impl PartialEq for HostGeometryPolicy {
             && self.content == other.content
             && self.content_revision == other.content_revision
             && self.scroll == other.scroll
+            && self.keep_clear == other.keep_clear
+            && self.navigator == other.navigator
             && match (&self.measure, &other.measure) {
                 (None, None) => true,
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) && a.revision() == b.revision(),
@@ -641,6 +655,7 @@ impl Default for HostGeometryPolicy {
             effective_surfaces: BTreeMap::new(),
             hidden_header_actions: BTreeMap::new(),
             trailing_header_actions: BTreeMap::new(),
+            centred_action_rows: BTreeSet::new(),
             header_title_widths: BTreeMap::new(),
             header_content: BTreeMap::new(),
             tab_title_widths: BTreeMap::new(),
@@ -649,6 +664,8 @@ impl Default for HostGeometryPolicy {
             scroll: Point { x: 0.0, y: 0.0 },
             measure: None,
             identity_reservations: HostIdentityReservations::default(),
+            keep_clear: None,
+            navigator: None,
         }
     }
 }
@@ -1018,6 +1035,8 @@ fn allocation_environment(
             .collect(),
         content: policy.content.clone(),
         content_revision: policy.content_revision,
+        keep_clear: policy.keep_clear,
+        navigator: policy.navigator,
     };
     env.validate()?;
     if policy.measure.as_ref().is_some_and(|provider| provider.revision() != env.content_revision) {
@@ -1256,6 +1275,18 @@ fn grip_width(metrics: HostMetrics) -> f32 {
     metrics.control_extent.min(t.space_10 + t.space_8)
 }
 
+/// The end margin and button size of `count` actions in a row `width` wide. Centred actions leave
+/// the same space at both ends; the others keep the header's `edge_margin` at their end.
+fn action_row(width: f32, edge_margin: f32, extent: f32, count: usize, centred: bool) -> (f32, f32) {
+    let count = count.max(1) as f32;
+    if centred {
+        let extent = extent.min(width / count);
+        return (((width - extent * count) / 2.0).max(0.0), extent);
+    }
+    let margin = edge_margin.min(width / 2.0);
+    (margin, extent.min((width - margin) / count))
+}
+
 /// Splits a heading into the grip at its start and the rest, mirrored in RTL.
 fn split_grip(heading: LogicalRect, metrics: HostMetrics, direction: Direction) -> (Option<LogicalRect>, Option<LogicalRect>) {
     let grip = grip_width(metrics).min(heading.size.width);
@@ -1300,6 +1331,11 @@ fn append_section(
     // A one-row header with actions at its right end keeps the collapse button's place empty, so
     // they line up with those of a taller header that takes its place (the 1D and 2D History).
     let hold_collapse = !collapsible && visible_actions.clone().any(|action| trailing(&action));
+    // The last trailing action (the timeline's chevron) takes that held place, furthest right like every panel's collapse button.
+    let slot_id =
+        if hold_collapse && !side_strip { visible_actions.clone().rfind(|action| trailing(action)).map(|action| action.id.clone()) } else { None };
+    let action_count = action_count - usize::from(slot_id.is_some());
+    let not_slot = |action: &&HeaderActionSpec| slot_id.as_ref() != Some(&action.id);
     let primary_count = 1 + usize::from(collapsible || hold_collapse) + usize::from(spec.features.hot_closable);
     let control_count = action_count + primary_count;
     let split = !side_strip
@@ -1332,9 +1368,7 @@ fn append_section(
     };
     let close = spec.features.hot_closable.then(|| take(&mut cursor, header, primary_extent));
     let collapse = collapsible.then(|| take(&mut cursor, header, primary_extent));
-    if hold_collapse {
-        take(&mut cursor, header, primary_extent);
-    }
+    let held = hold_collapse.then(|| take(&mut cursor, header, primary_extent));
     let menu = take(&mut cursor, header, primary_extent);
     let mut actions = Vec::new();
     let mut strip_bottom = bottom(header);
@@ -1365,7 +1399,7 @@ fn append_section(
             actions.push((action.id.clone(), rect(x, header.origin.y + (header.size.height - extent) / 2.0, extent, extent)));
             leading += if out.direction == Direction::Ltr { extent } else { -extent };
         }
-        for action in visible_actions.clone().filter(|action| trailing(action)).collect::<Vec<_>>().into_iter().rev() {
+        for action in visible_actions.clone().filter(|action| trailing(action) && not_slot(action)).collect::<Vec<_>>().into_iter().rev() {
             actions.push((action.id.clone(), take(&mut cursor, header, extent)));
         }
         let content = if out.direction == Direction::Ltr {
@@ -1376,17 +1410,17 @@ fn append_section(
         (title, content)
     } else {
         if let Some(row) = action_bar {
-            let margin = edge_margin.min(row.size.width / 2.0);
-            let extent = metrics.control_extent.min(row.size.height).min((row.size.width - margin) / action_count as f32);
+            let centred = policy.centred_action_rows.contains(instance);
+            let (margin, extent) = action_row(row.size.width, edge_margin, metrics.control_extent.min(row.size.height), action_count, centred);
             let mut action_cursor = if out.direction == Direction::Ltr { right(row) - margin } else { row.origin.x + margin };
-            for action in visible_actions.rev() {
+            for action in visible_actions.filter(not_slot).rev() {
                 actions.push((action.id.clone(), take(&mut action_cursor, row, extent)));
             }
         } else if !split {
             let remaining = if out.direction == Direction::Ltr { cursor - header.origin.x } else { right(header) - cursor };
             let extent = extent.min(header.size.height).min(remaining / action_count.max(1) as f32);
             if extent > 0.0 {
-                for action in visible_actions.rev() {
+                for action in visible_actions.filter(not_slot).rev() {
                     actions.push((action.id.clone(), take(&mut cursor, header, extent)));
                 }
             }
@@ -1402,6 +1436,9 @@ fn append_section(
             None,
         )
     };
+    if let (Some(id), Some(slot)) = (slot_id.clone(), held) {
+        actions.push((id, slot));
+    }
     // A group replaces the single title with one grip and text-only tabs in
     // that same slot. Collapsing never removes access to individual tabs.
     // A lone panel may put its own content there instead (a search field), folded or not.
@@ -1724,15 +1761,17 @@ fn floating_resize_handles(outer: LogicalRect, header: LogicalRect, reach: f32) 
     let along_w = (outer.size.width - 2.0 * in_x).max(0.0);
     let along_h = (b - in_y - side_top).max(0.0);
     let (wide, high) = (reach + in_x, reach + in_y);
+    let corner = FLOATING_CORNER_GRAB.min(outer.size.width / 3.0).min(outer.size.height / 3.0).max(wide.max(high));
+    let span = reach + corner;
     [
         (HostResizeEdge::Left, rect(x - reach, side_top, wide, along_h)),
         (HostResizeEdge::Right, rect(r - in_x, side_top, wide, along_h)),
         (HostResizeEdge::Top, rect(x + in_x, y - reach, along_w, 2.0 * reach)),
         (HostResizeEdge::Bottom, rect(x + in_x, b - in_y, along_w, high)),
-        (HostResizeEdge::TopLeft, rect(x - reach, y - reach, wide, 2.0 * reach)),
-        (HostResizeEdge::TopRight, rect(r - in_x, y - reach, wide, 2.0 * reach)),
-        (HostResizeEdge::BottomLeft, rect(x - reach, b - in_y, wide, high)),
-        (HostResizeEdge::BottomRight, rect(r - in_x, b - in_y, wide, high)),
+        (HostResizeEdge::TopLeft, rect(x - reach, y - reach, span, span)),
+        (HostResizeEdge::TopRight, rect(r - corner, y - reach, span, span)),
+        (HostResizeEdge::BottomLeft, rect(x - reach, b - corner, span, span)),
+        (HostResizeEdge::BottomRight, rect(r - corner, b - corner, span, span)),
     ]
 }
 
@@ -1776,5 +1815,28 @@ pub(super) fn release_grab(controls: &[HostControl], target: &HostPointerTarget,
         if let Some(index) = regions.iter().position(|rect| *rect == control.bounds) {
             regions.remove(index);
         }
+    }
+}
+
+#[cfg(test)]
+mod action_row_tests {
+    use super::action_row;
+
+    #[test]
+    fn centred_actions_leave_equal_space_at_both_ends() {
+        for width in [120.0_f32, 248.0, 400.0] {
+            for count in [4, 5] {
+                let (margin, extent) = action_row(width, 6.0, 28.0, count, true);
+                let start = width - margin - extent * count as f32;
+                assert!((start - margin).abs() < 0.01, "{width} {count}: {start} before, {margin} after");
+                assert!(margin >= 0.0 && extent > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn other_actions_keep_the_header_margin_at_their_end() {
+        assert_eq!(action_row(248.0, 6.0, 28.0, 5, false), (6.0, 28.0));
+        assert_eq!(action_row(106.0, 6.0, 28.0, 5, false), (6.0, 20.0));
     }
 }

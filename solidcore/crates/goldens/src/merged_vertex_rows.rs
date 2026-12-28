@@ -23,6 +23,11 @@
 //!    and weighted sum), so no other entry moved and the `old` values are main's. Three
 //!    rows ([`NOT_REBUILT`]) are not rebuilt: other values of theirs differ from main's too.
 //!
+//! 2. Pole rows ([`POLE_ROWS`]): since tangency-labs/solidcraft#30436 a vertex merged on a
+//!    surface pole stays on the pole, and its tolerance is the neighbourhood around the
+//!    pole, `max(zv, zs + gap)`, not the end cover of rows 1
+//!    (`pole_rows_keep_the_vertex_on_its_pole`).
+//!
 //! The `topology.face_p1` `MoveSeam` rows this change once moved no longer split a seam
 //! (tangency-labs/solidcraft#21381) and do not move.
 
@@ -44,7 +49,7 @@ type ToleranceRow = (&'static str, &'static str, &'static [(f64, f64)]);
 
 /// The vertex tolerance moves: (unit, case, [(old, new)]), each `new` the value the row
 /// now records, `old` main's.
-const TOLERANCE_ROWS: [ToleranceRow; 8] = [
+const TOLERANCE_ROWS: [ToleranceRow; 6] = [
     (
         "boolean.topology_intersector_p3",
         "gen0012",
@@ -63,24 +68,11 @@ const TOLERANCE_ROWS: [ToleranceRow; 8] = [
     ),
     (
         "boolean.topology_intersector_p3",
-        "gen0115",
-        &[
-            (2.523574537176181, 5.047129074352894),
-            (3.5143882263587067, 7.028756452717949),
-        ],
-    ),
-    (
-        "boolean.topology_intersector_p3",
         "gen0165",
         &[
             (5.000055, 10.000090000000071),
             (5.000055, 10.00009000000009),
         ],
-    ),
-    (
-        "boolean.topology_intersector_p3",
-        "gen0187",
-        &[(5.0009999999999994, 10.00000000000054)],
     ),
     (
         "boolean.topology_intersector_p3",
@@ -101,6 +93,24 @@ const TOLERANCE_ROWS: [ToleranceRow; 8] = [
         &[(0.6090170443749475, 1.0180340887499457)],
     ),
 ];
+
+/// The rows whose merged vertices lie on a surface pole (tangency-labs/solidcraft#31075):
+/// (unit, case, [`old`]), each `old` main's midpoint-merged tolerance.
+const POLE_ROWS: [(&str, &str, &[f64]); 2] = [
+    (
+        "boolean.topology_intersector_p3",
+        "gen0115",
+        &[2.523574537176181, 3.5143882263587067],
+    ),
+    (
+        "boolean.topology_intersector_p3",
+        "gen0187",
+        &[5.0009999999999994],
+    ),
+];
+
+/// The zone tolerances `boolean.topology_intersector_p3`'s generator gives a case (its `tol`).
+const GENERATED_TOLS: [f64; 5] = [1e-7, 1e-6, 1e-5, 1e-4, 1e-3];
 
 /// The `boolean.topology_intersector_p3` rows whose other values also differ from main's
 /// row (main's was run on main's code, before the old-main replay was retired): their moved
@@ -189,11 +199,11 @@ fn assert_rebuilds_base(
             *x = edit(key, i, *x);
         }
     }
-    let now = crate::golden::encode(case, out);
+    let now = crate::golden_format1::encode(case, out);
     let base = base_row(unit, case);
     assert_ne!(now, base, "{unit} {case}: the row did not move");
     assert_eq!(
-        crate::golden::encode(case, &old),
+        crate::golden_format1::encode(case, &old),
         base,
         "{unit} {case}: the row with the moved values put back is not main's"
     );
@@ -205,7 +215,8 @@ fn assert_rebuilds_base(
 /// sized vertex lay past half its tolerance.
 #[test]
 fn issue_21340_merged_vertices_cover_their_edge_ends() {
-    for (unit, case, _) in TOLERANCE_ROWS {
+    let rows = TOLERANCE_ROWS.iter().map(|(u, c, _)| (*u, *c));
+    for (unit, case) in rows.chain(POLE_ROWS.iter().map(|(u, c, _)| (*u, *c))) {
         let (_, bodies) = run(unit, case);
         assert!(!bodies.is_empty(), "{case}: no body observed");
         for body in &bodies {
@@ -274,6 +285,53 @@ fn moved_vertex_tolerances_are_twice_the_certified_farthest_end() {
         }
         assert_rebuilds_base(unit, case, &out, |_, _, x| {
             moves
+                .iter()
+                .find(|(_, new)| new.to_bits() == x.to_bits())
+                .map_or(x, |&(old, _)| old)
+        });
+    }
+}
+
+/// Rows 2 (tangency-labs/solidcraft#30436, #31075): a merged vertex on a surface pole stays on
+/// the pole. Main's `merge_vertex_neighborhood` put the vertex between the two points, `gap`
+/// apart, the vertex's with zone tolerance `zv` and the source point's with `zs`, so main's
+/// tolerance is `old = (zs + gap + zv) / 2`. On the pole the centre stays at the vertex, and
+/// the ball that holds the source point's neighbourhood has radius `zs + gap = 2·old − zv`
+/// (`intersect::point_class`'s pole branch). `zv` is one of the generator's tolerances
+/// ([`GENERATED_TOLS`]), so each such vertex holds `2·old − zv` for one of them to 16 ulps, its
+/// edge ends lie on it (within their certified error), and the row with each such tolerance
+/// put back to `old` is main's row.
+#[test]
+fn pole_rows_keep_the_vertex_on_its_pole() {
+    let near = |x: f64, y: f64| (x - y).abs() <= 16.0 * f64::EPSILON * y;
+    for (unit, case, olds) in POLE_ROWS {
+        let (out, bodies) = run(unit, case);
+        assert!(!bodies.is_empty(), "{case}: no body observed");
+        let mut moved: Vec<(f64, f64)> = Vec::new();
+        for &old in olds {
+            let mut seen = 0;
+            for body in &bodies {
+                for &(v, tol, d, bound) in &body.ends {
+                    if !GENERATED_TOLS.iter().any(|zv| near(tol, 2.0 * old - zv)) {
+                        continue;
+                    }
+                    seen += 1;
+                    assert!(
+                        d <= bound.unwrap_or(0.0),
+                        "{case} v{v}: an end {d} off the pole vertex"
+                    );
+                    if !moved.iter().any(|m| m.1.to_bits() == tol.to_bits()) {
+                        moved.push((old, tol));
+                    }
+                }
+            }
+            assert!(
+                seen > 0,
+                "{case}: no pole vertex with tolerance 2·{old} − zv"
+            );
+        }
+        assert_rebuilds_base(unit, case, &out, |_, _, x| {
+            moved
                 .iter()
                 .find(|(_, new)| new.to_bits() == x.to_bits())
                 .map_or(x, |&(old, _)| old)

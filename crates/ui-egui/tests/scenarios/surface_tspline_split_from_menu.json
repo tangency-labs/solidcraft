@@ -1,0 +1,20 @@
+[
+  {"note": "T-spline Surface (#446): in the cage editor a right-click on a square picks it and opens the cage's menu; Split in Four splits it (Split Lengthwise and Split Crosswise sit beside it), and Enter finishes with the split kept. The corner square [0, 1]² becomes four, the first of them [0, 0.5]² with its middle at (0.25, 0.25)."},
+  {"call": "engine.execute", "params": {"command": "surface.tspline", "params": {"size": [120, 120], "spans": [4, 4], "centred": false, "name": "Sheet"}}},
+  {"call": "ui.view", "params": {"view": "iso"}},
+  {"frames": 10},
+  {"call": "ui.editFeature", "params": {"feature": "Sheet"}},
+  {"frames": 5},
+  {"expect": {"query": {"command": "surface.tspline.net", "params": {"feature": "Sheet"}, "path": ["squares", 0, "at"], "value": [0.5, 0.5]}}},
+  {"click": {"handle": "tspline:square:0"}, "button": "right"},
+  {"frames": 5},
+  {"expect": {"shown_handles": ["menu:ui.tsplineSplit", "menu:ui.tsplineSplitLengthwise", "menu:ui.tsplineSplitCrosswise"]}},
+  {"click": {"handle": "menu:ui.tsplineSplit"}},
+  {"frames": 5},
+  {"expect": {"dialog": "TsplineEdit", "errors": 0}},
+  {"expect": {"query": {"command": "surface.tspline.net", "params": {"feature": "Sheet"}, "path": ["squares", 0, "at"], "value": [0.25, 0.25]}}},
+  {"key": "Enter"},
+  {"frames": 5},
+  {"expect": {"dialog": null, "errors": 0}},
+  {"expect": {"query": {"command": "surface.tspline.net", "params": {"feature": "Sheet"}, "path": ["squares", 0, "at"], "value": [0.25, 0.25]}}}
+]

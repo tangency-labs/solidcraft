@@ -10,18 +10,20 @@
 //! face of its body was made for (`face_names`). The `sheet:` face names designs saved before
 //! keep ([`sheet_face_name`]) are read here too; no sheet names a face so now.
 
+use cad_geom::det::DetMath;
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 
+use crate::display_units::DecimalMarker;
 use crate::expr::{self, Kind, Value};
 use crate::{DocError, Document, Result};
 
 #[path = "sheet_face_names.rs"]
 mod face_names;
 pub use crate::sheet_surface_convert::bend_edge_names;
-pub(crate) use face_names::{FaceNamer, FaceRole, carried, carried_from, ranked};
+pub(crate) use face_names::{FOLD_ROLE, FaceNamer, FaceRole, carried, carried_from, carried_joined, fold_cap_roles, ranked};
 
 /// The most work one sheet's flat may take (see [`FlatWork`]).
 const MAX_FLAT_WORK: usize = 500_000_000;
@@ -51,15 +53,32 @@ fn flat_budget_error() -> DocError {
 /// The work left to a sheet's flat: each planar boolean its flat is cut and joined by charges what
 /// it may cost, and a flat that would take more than [`MAX_FLAT_WORK`] returns an error rather than
 /// running on. A limit on work, never on the geometry.
-pub(crate) struct FlatWork(usize);
+pub(crate) struct FlatWork {
+    geometry: usize,
+    history: usize,
+}
 
 impl FlatWork {
     pub(crate) fn new() -> Self {
-        Self(MAX_FLAT_WORK)
+        Self { geometry: MAX_FLAT_WORK, history: MAX_FLAT_WORK }
     }
     pub(crate) fn charge(&mut self, work: usize) -> Result<()> {
-        self.0 = self.0.checked_sub(work).ok_or_else(flat_budget_error)?;
+        self.geometry = self.geometry.checked_sub(work).ok_or_else(flat_budget_error)?;
         Ok(())
+    }
+
+    /// Independent optional observer work: exhausting history never refuses valid geometry.
+    pub(crate) fn charge_history(&mut self, bytes_and_work: Option<usize>) -> bool {
+        match bytes_and_work.and_then(|cost| self.history.checked_sub(cost)) {
+            Some(left) => {
+                self.history = left;
+                true
+            }
+            None => {
+                self.history = 0;
+                false
+            }
+        }
     }
 }
 
@@ -106,12 +125,29 @@ pub struct SheetRule {
     /// computed from it. Saved only when it is set (#18304).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub material: String,
+    /// Where the rule's bends get their K-factor: `k_factor` (the rule's `k_factor`), or
+    /// `deduction` or `allowance` (worked out from `unfold_value`, the 90° bend deduction or
+    /// allowance a press brake chart gives for this thickness and bend radius). A choice, not an
+    /// expression; saved only when it isn't `k_factor`.
+    #[serde(default = "rule_unfold_method", skip_serializing_if = "is_k_factor_unfold")]
+    pub unfold_method: String,
+    /// The 90° bend deduction or allowance (a length expression), read only when `unfold_method`
+    /// is `deduction` or `allowance`. Saved only when it isn't empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unfold_value: String,
+    /// The unit a bare number beside a parameter or `Thickness` is read in (#9015): the design's
+    /// unit when the rule's expressions were typed, so switching the design's units or pasting
+    /// into another design keeps what the rule makes. Saved only when it isn't mm. A rule saved
+    /// before has none and reads such a number in mm, as it was built.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub units: String,
 }
 
 impl SheetRule {
     /// The expressions, by field name (as commands name them), with the kind each evaluates to.
-    /// (`corner_relief_shape` is a choice, not an expression.)
-    pub fn fields(&self) -> [(&'static str, &String, Kind); 8] {
+    /// (`corner_relief_shape`, `angle_display` and `unfold_method` are choices, not expressions.)
+    /// `unfold_value` may be empty: only a `deduction` or `allowance` rule reads it.
+    pub fn fields(&self) -> [(&'static str, &String, Kind); 9] {
         [
             ("thickness", &self.thickness, Kind::Length),
             ("k_factor", &self.k_factor, Kind::Unitless),
@@ -121,11 +157,12 @@ impl SheetRule {
             ("corner_relief", &self.corner_relief, Kind::Length),
             ("hem_gap", &self.hem_gap, Kind::Length),
             ("gap", &self.gap, Kind::Length),
+            ("unfold_value", &self.unfold_value, Kind::Length),
         ]
     }
 
     /// The expressions to change, by field name, in the order of [`SheetRule::fields`].
-    pub fn fields_mut(&mut self) -> [(&'static str, &mut String); 8] {
+    pub fn fields_mut(&mut self) -> [(&'static str, &mut String); 9] {
         [
             ("thickness", &mut self.thickness),
             ("k_factor", &mut self.k_factor),
@@ -135,6 +172,7 @@ impl SheetRule {
             ("corner_relief", &mut self.corner_relief),
             ("hem_gap", &mut self.hem_gap),
             ("gap", &mut self.gap),
+            ("unfold_value", &mut self.unfold_value),
         ]
     }
 }
@@ -193,12 +231,24 @@ fn rule_angle_display() -> String {
 fn is_bend_display(s: &str) -> bool {
     AngleDisplay::parse(s) == Some(AngleDisplay::Bend)
 }
+fn rule_unfold_method() -> String {
+    UnfoldMethod::KFactor.name().into()
+}
+/// A rule that unfolds from its K-factor leaves the setting out of the design, which then saves
+/// as it did before the setting existed.
+fn is_k_factor_unfold(s: &str) -> bool {
+    UnfoldMethod::parse(s) == Some(UnfoldMethod::KFactor)
+}
+
+/// The built-in steel rule's name. A feature may name it (`sheet.flange`'s `rule`) in a design
+/// that does not hold it.
+pub const STEEL_RULE_NAME: &str = "Steel (mm)";
 
 impl SheetRule {
     /// Default: Steel (mm), 2.5 mm, K 0.44, bend radius = Thickness.
     pub fn steel() -> SheetRule {
         SheetRule {
-            name: "Steel (mm)".into(),
+            name: STEEL_RULE_NAME.into(),
             thickness: "2.5 mm".into(),
             k_factor: "0.44".into(),
             bend_radius: "Thickness".into(),
@@ -211,6 +261,9 @@ impl SheetRule {
             gap: rule_gap(),
             angle_display: rule_angle_display(),
             material: String::new(),
+            unfold_method: rule_unfold_method(),
+            unfold_value: String::new(),
+            units: String::new(),
         }
     }
 
@@ -316,6 +369,76 @@ impl BendReliefShape {
     }
 }
 
+/// The narrowest bend relief that is cut: a narrower one would leave hairline edges.
+pub const MIN_BEND_RELIEF: f64 = 0.01;
+
+/// The shape of the relief a segment of an edge flange asks for at the junction after it
+/// (`sheet.flange`'s `segments[].relief.shape`). It is not a [`ReliefShape`]: a corner relief has
+/// no `straight` or `obround`, and a junction has no `round`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JunctionShape {
+    /// No relief: the two bends butt, and only stretches that bend to opposite sides are parted.
+    #[default]
+    Notch,
+    /// A notch with straight sides running along the junction and a straight inner end square to
+    /// them.
+    Straight,
+    /// The same rectangle as [`JunctionShape::Straight`]: the junction's frame makes both so.
+    Rectangular,
+    /// A notch with straight sides closed by a half round of half its width, open at the far edge.
+    Obround,
+    /// Nothing cut out: the junction's own zero-width slit, started `depth` deeper into the parent
+    /// panel and made whichever sides the two stretches bend to.
+    Tear,
+}
+
+impl JunctionShape {
+    /// The names a junction relief takes, in the order its refusals list them.
+    pub const NAMES: &[&str] = &["straight", "rectangular", "obround", "tear", "notch"];
+
+    /// The shape named `s` (any case, spaces round it); none for a name a junction does not take.
+    pub fn parse(s: &str) -> Option<JunctionShape> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "notch" => Some(JunctionShape::Notch),
+            "straight" => Some(JunctionShape::Straight),
+            "rectangular" => Some(JunctionShape::Rectangular),
+            "obround" => Some(JunctionShape::Obround),
+            "tear" => Some(JunctionShape::Tear),
+            _ => None,
+        }
+    }
+
+    /// Its name, as `parse` reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            JunctionShape::Notch => "notch",
+            JunctionShape::Straight => "straight",
+            JunctionShape::Rectangular => "rectangular",
+            JunctionShape::Obround => "obround",
+            JunctionShape::Tear => "tear",
+        }
+    }
+
+    /// Whether the relief takes material out of the flat (a notch of some width).
+    pub fn cuts_material(self) -> bool {
+        matches!(self, JunctionShape::Straight | JunctionShape::Rectangular | JunctionShape::Obround)
+    }
+}
+
+/// The bend relief a segment asks for at the junction after it, as the build takes it: `width`
+/// across the junction, centred on it, `depth` before the deeper of the two bend lines out to the
+/// nearer far edge (`sheet.flange`'s `segments[].relief`, with the rule's values where the
+/// segment gave none).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JunctionRelief {
+    /// Its shape.
+    pub shape: JunctionShape,
+    /// How far across the junction the notch is (mm).
+    pub width: f64,
+    /// How far past the deeper bend line the notch reaches into the parent panel (mm).
+    pub depth: f64,
+}
+
 /// How a rule's bend angles read in the DXF bend notes (a rule's `angle_display`). The bend
 /// table gives both angles, and a flange's `angle` is always the bend angle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,6 +481,69 @@ impl AngleDisplay {
     }
 }
 
+/// Where a rule's bends get their K-factor (a rule's `unfold_method`). Every bend still unfolds
+/// from one K-factor: a deduction or allowance rule only works that K out from its 90° value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnfoldMethod {
+    /// The rule's `k_factor`.
+    #[default]
+    KFactor,
+    /// The 90° bend deduction: how much shorter the flat blank is than the two flange lengths
+    /// measured to the outside of the bend (the outer sharp).
+    Deduction,
+    /// The 90° bend allowance: the flat length of the bend itself, along the neutral axis.
+    Allowance,
+}
+
+impl UnfoldMethod {
+    /// Reads `k_factor`, `deduction` or `allowance`, ignoring case and blanks around it, and the
+    /// longer spellings `k-factor`, `k factor`, `kfactor`, `bend_deduction` and `bend_allowance`.
+    pub fn parse(s: &str) -> Option<UnfoldMethod> {
+        match s.trim().to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
+            "k_factor" | "kfactor" => Some(UnfoldMethod::KFactor),
+            "deduction" | "bend_deduction" => Some(UnfoldMethod::Deduction),
+            "allowance" | "bend_allowance" => Some(UnfoldMethod::Allowance),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            UnfoldMethod::KFactor => "k_factor",
+            UnfoldMethod::Deduction => "deduction",
+            UnfoldMethod::Allowance => "allowance",
+        }
+    }
+
+    /// The K-factor a 90° bend deduction or allowance `value` gives for a sheet `thickness` thick
+    /// bent at inner radius `radius` (all mm). `None` for [`UnfoldMethod::KFactor`], which has no
+    /// such value.
+    ///
+    /// At 90° the bend allowance is BA = π/2 · (R + K·T), and the outside setback (from the outer
+    /// sharp to where the bend starts) is (R + T)·tan 45° = R + T, so the bend deduction is
+    /// BD = 2·(R + T) − BA. Hence K = (2·BA/π − R) / T.
+    pub fn k_factor(self, value: f64, thickness: f64, radius: f64) -> Option<f64> {
+        let allowance = match self {
+            UnfoldMethod::KFactor => return None,
+            UnfoldMethod::Allowance => value,
+            UnfoldMethod::Deduction => 2.0 * (radius + thickness) - value,
+        };
+        Some((allowance / std::f64::consts::FRAC_PI_2 - radius) / thickness)
+    }
+
+    /// The 90° bend deduction or allowance (mm) that gives `k_factor` for a sheet `thickness`
+    /// thick bent at inner radius `radius`: the inverse of [`UnfoldMethod::k_factor`]. `None` for
+    /// [`UnfoldMethod::KFactor`].
+    pub fn value(self, k_factor: f64, thickness: f64, radius: f64) -> Option<f64> {
+        let allowance = std::f64::consts::FRAC_PI_2 * (radius + k_factor * thickness);
+        match self {
+            UnfoldMethod::KFactor => None,
+            UnfoldMethod::Allowance => Some(allowance),
+            UnfoldMethod::Deduction => Some(2.0 * (radius + thickness) - allowance),
+        }
+    }
+}
+
 /// A rule's values (mm, unit-less K).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct RuleValues {
@@ -378,16 +564,39 @@ pub struct RuleValues {
 const MAX_SHEET_THICKNESS: f64 = 1e4;
 
 /// The smallest gap closed corners are given: closer than this the flanges' ends would touch.
-const MIN_CORNER_GAP: f64 = 0.01;
+pub(crate) const MIN_CORNER_GAP: f64 = 0.01;
 
 impl Document {
-    /// A rule by name, the active one, or the default steel rule.
+    /// A rule by name, the active one, or the default steel rule. The built-in steel rule's name
+    /// is that rule even where the design has rules of its own, unless one of them has its name.
     pub fn sheet_rule(&self, name: Option<&str>) -> SheetRule {
         let want = name.or(self.sheet.active.as_deref());
-        want.and_then(|n| self.sheet.rules.iter().find(|r| r.name == n))
-            .or_else(|| self.sheet.rules.first())
-            .cloned()
-            .unwrap_or_else(SheetRule::steel)
+        if let Some(rule) = want.and_then(|n| self.sheet.rules.iter().find(|r| r.name == n)) {
+            return rule.clone();
+        }
+        if want == Some(STEEL_RULE_NAME) {
+            return SheetRule::steel();
+        }
+        self.sheet.rules.first().cloned().unwrap_or_else(SheetRule::steel)
+    }
+
+    /// The names of the sheet metal features whose rule `sheet_rule` finds is `name`: those that
+    /// name it, and those that name none while it is the rule they fall back to.
+    pub fn sheet_rule_users(&self, name: &str) -> Vec<String> {
+        self.features
+            .iter()
+            .filter_map(|f| {
+                let rule = match &f.kind {
+                    crate::FeatureKind::SheetBase { rule, .. }
+                    | crate::FeatureKind::SheetContour { rule, .. }
+                    | crate::FeatureKind::SheetConvert { rule, .. }
+                    | crate::FeatureKind::SheetSurfaceConvert { rule, .. }
+                    | crate::FeatureKind::SheetRecognize { rule, .. } => rule,
+                    _ => return None,
+                };
+                (self.sheet_rule(rule.as_deref()).name == name).then(|| f.name.clone())
+            })
+            .collect()
     }
 
     /// Evaluate a rule: `Thickness` in its expressions is the rule's thickness, even where the
@@ -402,19 +611,59 @@ impl Document {
         let look = |n: &str| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")));
         let t = match thickness {
             Some(t) => t,
-            None => expr::eval_with(&r.thickness, &look)?.to_kind(Kind::Length)?,
+            None => Document::rule_expr(&r.units, &r.thickness, &look, Kind::Length)?,
         };
         if !(t > 0.0 && t < MAX_SHEET_THICKNESS) {
             return Err(DocError::Invalid("the sheet thickness must be more than 0 and less than 10000 mm".into()));
         }
         let with_t = |e: &str, k: Kind| -> Result<f64> {
             let f = |n: &str| if n == "Thickness" { Ok(Value::length(t)) } else { look(n) };
-            expr::eval_with(e, &f)?.to_kind(k)
+            Document::rule_expr(&r.units, e, &f, k)
+        };
+        let method = UnfoldMethod::parse(&r.unfold_method)
+            .ok_or_else(|| DocError::Invalid(format!("unknown unfold method `{}` (k_factor, deduction or allowance)", r.unfold_method)))?;
+        let bend_radius = with_t(&r.bend_radius, Kind::Length)?;
+        // Before the K-factor: a deduction or allowance rule reads the radius to work it out.
+        if !(bend_radius >= 0.0) {
+            return Err(DocError::Invalid("the bend radius must not be negative".into()));
+        }
+        let k_factor = match method {
+            UnfoldMethod::KFactor => with_t(&r.k_factor, Kind::Unitless)?,
+            UnfoldMethod::Deduction | UnfoldMethod::Allowance => {
+                let what = if method == UnfoldMethod::Deduction { "deduction" } else { "allowance" };
+                if r.unfold_value.trim().is_empty() {
+                    return Err(DocError::Invalid(format!("a rule that unfolds by bend {what} needs its 90° bend {what} (`unfold_value`)")));
+                }
+                let value = with_t(&r.unfold_value, Kind::Length)?;
+                let k = method.k_factor(value, t, bend_radius).unwrap_or(f64::NAN);
+                // Said in the chart's terms: which K the value gave, and the range it must be in.
+                if !(0.0..=1.0).contains(&k) {
+                    let (lo, hi) = match method {
+                        UnfoldMethod::Deduction => (
+                            2.0 * (bend_radius + t) - std::f64::consts::FRAC_PI_2 * (bend_radius + t),
+                            2.0 * (bend_radius + t) - std::f64::consts::FRAC_PI_2 * bend_radius,
+                        ),
+                        _ => (std::f64::consts::FRAC_PI_2 * bend_radius, std::f64::consts::FRAC_PI_2 * (bend_radius + t)),
+                    };
+                    // Lengths in the design's unit, rounded as a chart reads (4 decimals): an inch
+                    // design reads inches, and float noise such as 1.5875000000000001 never shows.
+                    let len = |mm: f64| crate::display_units::format_length(mm, &self.units, 4);
+                    return Err(DocError::Invalid(format!(
+                        "the 90° bend {what} {} gives a K-factor of {k:.4}, outside 0 to 1: for {} thick at bend radius {} it must be from {} to {}",
+                        len(value),
+                        len(t),
+                        len(bend_radius),
+                        len(lo),
+                        len(hi)
+                    )));
+                }
+                k
+            }
         };
         let v = RuleValues {
             thickness: t,
-            k_factor: with_t(&r.k_factor, Kind::Unitless)?,
-            bend_radius: with_t(&r.bend_radius, Kind::Length)?,
+            k_factor,
+            bend_radius,
             relief_width: with_t(&r.relief_width, Kind::Length)?,
             relief_depth: with_t(&r.relief_depth, Kind::Length)?,
             corner_relief: with_t(&r.corner_relief, Kind::Length)?,
@@ -431,9 +680,6 @@ impl Document {
         // Each value named on its own (#9625). A radius of 0 is refused (see [`KNIFE_EDGE`]).
         if !(0.0..=1.0).contains(&v.k_factor) {
             return Err(DocError::Invalid("the K-factor must be between 0 and 1".into()));
-        }
-        if !(v.bend_radius >= 0.0) {
-            return Err(DocError::Invalid("the bend radius must not be negative".into()));
         }
         if v.bend_radius == 0.0 {
             return Err(DocError::Invalid(KNIFE_EDGE.into()));
@@ -502,9 +748,9 @@ impl HeightFrom {
     /// `radius` and `thickness`: the smallest height that fits (a flange with no leg).
     pub fn before_leg(self, angle: f64, radius: f64, thickness: f64) -> f64 {
         match self {
-            Self::Outer => (radius + thickness) * (angle / 2.0).tan(),
-            Self::Inner => radius * (angle / 2.0).tan(),
-            Self::Tangent if angle <= std::f64::consts::FRAC_PI_2 => (radius + thickness) * (angle / 2.0).tan(),
+            Self::Outer => (radius + thickness) * (angle / 2.0).det_tan(),
+            Self::Inner => radius * (angle / 2.0).det_tan(),
+            Self::Tangent if angle <= std::f64::consts::FRAC_PI_2 => (radius + thickness) * (angle / 2.0).det_tan(),
             Self::Tangent => radius + thickness,
         }
     }
@@ -551,13 +797,18 @@ pub struct SheetPerforation {
     pub margin: f64,
     pub square: bool,
     /// The grid runs from the flat's right edge instead of its left: the field of a mirrored
-    /// copy, whose holes are the mirror image of its source's.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// copy, whose holes are the mirror image of its source's. A field saved without it runs
+    /// from the left: that is how every field is written while this is false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_right: bool,
     /// The field's outline in the flat: holes only inside these regions, margin clear of their
     /// edges, on a grid that starts from their bounding box. None: the whole flat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline: Option<Vec<Region2>>,
+    /// The holes are cut into the solid too (`cut: model`), each that lies on a flat panel clear of
+    /// every bend's zone; the others stay in the flat pattern and the measured mass only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model: bool,
 }
 
 /// The mounting hole of press-in hardware (a self-clinching nut, stud or standoff) in the flat
@@ -601,6 +852,8 @@ pub struct BendInfo {
     pub radius: f64,
     pub up: bool,
     pub allowance: f64,
+    /// The bend's own K-factor, where it unfolds by another than the sheet's (#32315).
+    pub k_factor: Option<f64>,
     pub length: f64,
     /// Center line in flat coordinates, from `start` to `end`. A bend row runs along the bend with
     /// the material of the panel the bend was made on (the joint's `a` panel) on the left of its
@@ -614,14 +867,111 @@ impl BendInfo {
     pub fn included_angle_deg(&self) -> f64 {
         AngleDisplay::Included.of(self.angle_deg)
     }
+
+    /// The bend's note, `B1 UP 90° R2.5`: its number, direction, angle as `display` reads it and
+    /// inner radius, times `scale` (a drawing's units per mm) with at most `digits` decimals. The
+    /// one text a flat pattern's DXF and the folded sheet's bend notes both show.
+    pub fn note(&self, display: AngleDisplay, scale: f64, digits: usize) -> String {
+        self.note_in(display, scale, digits, &BendWords::default())
+    }
+
+    /// [`BendInfo::note`] in a drawing's words and with its decimal mark: `B1 NACH OBEN 90° R2,5`.
+    pub fn note_in(&self, display: AngleDisplay, scale: f64, digits: usize, words: &BendWords) -> String {
+        let angle = compact_number(display.of(self.angle_deg), 3);
+        let radius = radius_text(self.radius * scale, digits);
+        let way = if self.up { &words.up } else { &words.down };
+        format!("B{} {way} {}° R{}", self.index, words.marker.written(&angle), words.marker.written(&radius))
+    }
 }
+
+/// The words a bend's note is written with, and its decimal mark: English and a point unless a
+/// drawing gives its own (#22084).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BendWords {
+    pub up: String,
+    pub down: String,
+    pub marker: DecimalMarker,
+}
+
+impl Default for BendWords {
+    fn default() -> Self {
+        BendWords { up: "UP".into(), down: "DOWN".into(), marker: DecimalMarker::Point }
+    }
+}
+
+/// A bend radius as a note shows it: at most `digits` decimals, but never `0` for a radius above
+/// zero: one that would round away (0.4 mm in a metre design) keeps two significant figures.
+fn radius_text(radius: f64, digits: usize) -> String {
+    let text = compact_number(radius, digits);
+    if text != "0" || !radius.is_finite() || radius <= 0.0 {
+        return text;
+    }
+    // 0.0004 shows its first figure at the fourth decimal; a second needs the fifth.
+    let mut decimals = digits;
+    while decimals < 20 && compact_number(radius, decimals) == "0" {
+        decimals += 1;
+    }
+    compact_number(radius, (decimals + 1).min(20))
+}
+
+/// A number as a note shows it: at most `digits` decimals, none when they are zeros (`90`, `2.5`).
+pub fn compact_number(v: f64, digits: usize) -> String {
+    let t = format!("{v:.digits$}");
+    let t = t.trim_end_matches('0').trim_end_matches('.');
+    if t.is_empty() || t == "-0" { "0".into() } else { t.into() }
+}
+
+/// A bend of the flat ([`BendInfo`]) where the folded sheet has it: the point in the middle of
+/// its line on the sheet's surface round the bend, and the bend's axis. Read from the sheet's
+/// own fold, so a note placed there stays on the bend as the sheet changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoldedBend {
+    pub info: BendInfo,
+    /// The middle of the bend's line, on the sheet's surface round the bend (design coordinates).
+    pub at: Vec3,
+    /// A point of the bend's axis and its unit direction.
+    pub axis: (Vec3, Vec3),
+}
+
+#[cfg(test)]
+thread_local!(
+    /// The curves [`loop_lies_on`] has held a point against on this thread.
+    static TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }
+);
 
 /// Whether every segment of `lp` lies on one of `curves` (its ends and its middle, within
 /// 0.0001 mm): the loop is made of those curves, or of parts of them.
 pub fn loop_lies_on(lp: &Loop2, curves: &[Seg2]) -> bool {
     const TOL: f64 = 1e-4;
-    let near = |p: Vec2| curves.iter().any(|c| c.point_at(c.closest_param(p)).dist(p) <= TOL);
+    let near = |p: Vec2| {
+        curves.iter().any(|c| {
+            #[cfg(test)]
+            TRIED.with(|t| t.set(t.get() + 1));
+            c.point_at(c.closest_param(p)).dist(p) <= TOL
+        })
+    };
     !lp.segs.is_empty() && lp.segs.iter().all(|g| near(g.start()) && near(g.mid()) && near(g.end()))
+}
+
+/// The regions of `regions` that are letters of the text `curves` (their outer loop lies on them,
+/// [`loop_lies_on`]), the first `max` of them. Each region is held only against the curves whose
+/// boxes meet its own, as [`Letters::is_letter`] holds a loop only against the letters whose box
+/// holds it: a cut of many holes beside a long text tests each hole against the few curves near
+/// it, not against every curve of the text.
+pub fn letters_among(regions: &[Region2], curves: &[Seg2], max: usize) -> Vec<Region2> {
+    // A curve's box is its own, to round-off: grown well past that and the loop's own
+    // tolerance, no curve a point of the region lies on is left out.
+    let boxes: Vec<Aabb2> = curves.iter().map(|c| c.bounds().inflated(0.01)).collect();
+    regions
+        .iter()
+        .filter(|r| {
+            let b = r.outer.polyline(1e-3).bounds();
+            let near: Vec<Seg2> = curves.iter().zip(&boxes).filter(|(_, cb)| cb.meets(&b)).map(|(c, _)| *c).collect();
+            loop_lies_on(&r.outer, &near)
+        })
+        .take(max)
+        .cloned()
+        .collect()
 }
 
 /// Tells which loops of a sheet's flat pattern are letters: the text it carries (a sheet's
@@ -664,6 +1014,22 @@ impl Letters {
 /// `sheet:<body>:<panel>:<top|bottom>`. No sheet names a face so now (a sheet made from surfaces
 /// reports what each face of its body was made for, and the model names the face, #7990), so such
 /// a name finds no face: a sketch attached by one has lost its face.
+/// Why `body` is refused by a sheet metal command or feature: it is no sheet metal body, and a
+/// plain solid of even thickness (modelled or imported) becomes one with Recognize Sheet Metal
+/// (#29495), so the refusal says so instead of reading as a fault of the command.
+pub fn not_sheet_metal(body: &str) -> String {
+    format!("`{body}` is not a sheet metal body; a solid of even thickness becomes one with Recognize Sheet Metal (sheet.recognize)")
+}
+
+/// Why Refold is refused with no unfolded sheet to fold back: it only folds back a sheet that
+/// Unfold laid flat, and this design has none, so the refusal says what Refold is for and what
+/// bends an edge instead (#34334) — someone who wants to bend an edge can take Refold for the
+/// bending tool, the more so where the command's translated title reads as "bend again".
+pub fn no_unfolded_sheet() -> String {
+    "Refold folds back a sheet that Unfold laid flat, and this design has none: to bend an edge, start a sheet with Flange, then add an edge flange"
+        .into()
+}
+
 pub fn sheet_face_name(body: &str, face: &str) -> String {
     format!("sheet:{body}:{face}")
 }
@@ -681,6 +1047,30 @@ pub fn plane_sheet_face(plane: &crate::PlaneRef) -> Option<&str> {
     }
 }
 
+/// Recover an obsolete sheet attachment only when its saved geometry identifies exactly one
+/// current, history-verified face. Panel numbers are not face indices and must never be used
+/// as such. Keeping the saved axes also keeps sketch coordinates unchanged.
+pub(crate) fn recover_face_plane(st: &crate::ModelState, name: &str, picked: &Plane, at: Vec3) -> Option<Plane> {
+    let (body, _) = split_sheet_face_name(name)?;
+    if !at.is_finite() || !st.surface_sheets.iter().any(|sheet| sheet.body == body) {
+        return None;
+    }
+    let mut bodies = st.bodies.iter().filter(|b| b.name == body);
+    let (Some(body), None) = (bodies.next(), bodies.next()) else { return None };
+    if body.body.is_mesh() {
+        return None;
+    }
+    let names = crate::naming::names(body);
+    let tolerance = (body.body.size() * 1e-9).max(1e-7);
+    let mut candidates = (0..body.body.face_count()).filter(|&index| {
+        names.info.get(index).is_some_and(|info| info.verified)
+            && body.body.planar_face(index).is_some_and(|face| picked.matches_oriented_face(face.origin, face.normal(), 1.0 - 1e-9, tolerance))
+            && body.body.point_lies_on_face(index, at, tolerance).ok().flatten().is_some()
+    });
+    let (Some(_), None) = (candidates.next(), candidates.next()) else { return None };
+    Plane::new(picked.origin, picked.x, picked.y)
+}
+
 /// The body and the `<panel>:<side>` of a [`sheet_face_name`].
 pub fn split_sheet_face_name(name: &str) -> Option<(&str, &str)> {
     let rest = name.strip_prefix("sheet:")?;
@@ -694,13 +1084,27 @@ pub fn split_sheet_face_name(name: &str) -> Option<(&str, &str)> {
 /// from surfaces (#6748), the model's name for the edge of its body at a free edge of the sheet
 /// (`<face A>|<face B>`, #7990), as every feature's edges are named.
 pub fn sheet_edge_names(st: &crate::ModelState, pts: &[Vec3]) -> Vec<String> {
+    sheet_edge_names_in(st, pts, |_| true)
+}
+
+/// Persistent names of the free edges at `pts` of the one sheet a feature on them works on: the
+/// `body` named, else the sheet the first of them is found on (see [`crate::eval::edge_sheet`]).
+/// Empty where that is none, or not one.
+pub fn sheet_edge_names_for(doc: &crate::Document, st: &crate::ModelState, body: &Option<crate::BodyName>, owner: u64, pts: &[Vec3]) -> Vec<String> {
+    let found = pts.first().and_then(|p| crate::eval::edge_sheet(doc, st, body, *p, owner)).and_then(|i| st.surface_sheets.get(i));
+    sheet_edge_names_in(st, pts, |s| found.is_some_and(|sheet| sheet.body == s.body))
+}
+
+fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&crate::SurfaceSheet) -> bool) -> Vec<String> {
     pts.iter()
         .map(|p| {
             st.surface_sheets
                 .iter()
-                .filter(|s| !s.unfolded)
+                .filter(|s| !s.unfolded && allowed(s))
                 .find_map(|s| {
-                    s.free_edge_at(*p).ok().flatten()?;
+                    // A free edge of the outline, or one a cut across a joint left inside a
+                    // panel, which the flange takes into the outline (#25042).
+                    (matches!(s.free_edge_at(*p), Ok(Some(_))) || s.clone().take_cuts_into_panel_at(*p).is_some()).then_some(())?;
                     let b = st.body(&s.body)?;
                     crate::naming::edge_names_at(b, std::slice::from_ref(p)).into_iter().next().filter(|n| !n.is_empty())
                 })
@@ -869,6 +1273,43 @@ mod tests {
         assert!(!loop_lies_on(&notch, &curves));
     }
 
+    /// A text cut of a hundred letters of twenty conic pieces each (2,000 text curves) beside a
+    /// thousand round holes: each region is held against the curves near it, not against every
+    /// curve of the text. Held against all of them, each hole fails only after every curve and each
+    /// letter's point waits for its own curve: eight million closest points, seconds.
+    #[test]
+    fn letters_are_told_apart_from_holes_by_the_curves_near_them() {
+        let (mut regions, mut text) = (Vec::new(), Vec::new());
+        for i in 0..100 {
+            let c = Vec2::new(10.0 * f64::from(i % 50), 10.0 * f64::from(i / 50));
+            let at = |k: u32| {
+                let a = std::f64::consts::TAU * f64::from(k % 20) / 20.0;
+                c + Vec2::new(a.det_cos(), a.det_sin()) * 3.0
+            };
+            let segs: Vec<Seg2> = (0..20)
+                .map(|k| {
+                    let (a, b) = (at(k), at(k + 1));
+                    Seg2::Conic { a, apex: (a + b) * 0.5 + ((a + b) * 0.5 - c) * 0.05, b, w: 0.5 }
+                })
+                .collect();
+            text.extend(segs.iter().copied());
+            regions.push(Region2 { outer: Loop2 { segs }, holes: vec![] });
+        }
+        let holes: Vec<Region2> =
+            (0..1000).map(|k| Region2 { outer: Loop2::circle(Vec2::new(-100.0 - 10.0 * f64::from(k), 0.0), 2.0), holes: vec![] }).collect();
+        regions.splice(0..0, holes);
+        TRIED.with(|t| t.set(0));
+        let letters = letters_among(&regions, &text, 1000);
+        let tried = TRIED.with(std::cell::Cell::get);
+        // Every letter, and no hole.
+        assert_eq!(letters.len(), 100);
+        assert!(letters.iter().zip(&regions[1000..]).all(|(a, b)| a == b));
+        // Each point of a letter is held against its own and its neighbours' pieces, a hole against none.
+        assert!(tried < 1_000_000, "{tried} curves tried");
+        // The most asked for is kept to.
+        assert_eq!(letters_among(&regions, &text, 10).len(), 10);
+    }
+
     #[test]
     fn a_sheet_knows_the_letters_it_carries() {
         // A recorded text region with a counter: its outline and its counter are letters, the same
@@ -963,8 +1404,119 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_rule_unfolds_by_k_factor_bend_deduction_or_bend_allowance() {
+        // A rule saved before the setting existed unfolds from its K-factor, and saves as it did.
+        let old: SheetRule = serde_json::from_str(r#"{"name":"Old","thickness":"2 mm","k_factor":"0.44","bend_radius":"2 mm"}"#).unwrap();
+        assert_eq!((old.unfold_method.as_str(), old.unfold_value.as_str()), ("k_factor", ""));
+        assert_eq!(SheetRule::steel().unfold_method, "k_factor");
+        let saved = serde_json::to_value(&old).unwrap();
+        assert!(saved.get("unfold_method").is_none() && saved.get("unfold_value").is_none(), "{saved}");
+        let (doc, vals) = (Document::default(), std::collections::BTreeMap::new());
+        let k = |rule: &SheetRule| doc.rule_values(&vals, rule).map(|v| v.k_factor);
+        assert_eq!(k(&old).unwrap(), 0.44);
+        // Hand-worked for T 2, R 2, K 0.44: BA90 = π/2·(R + K·T) = π/2·2.88 = 4.523893421169302,
+        // and BD90 = 2·(R + T) − BA90 = 8 − BA90 = 3.4761065788306977. Each gives back K 0.44.
+        let by = |method: &str, value: &str| SheetRule { unfold_method: method.into(), unfold_value: value.into(), ..old.clone() };
+        for (method, value) in
+            [("allowance", "4.523893421169302 mm"), ("deduction", "3.4761065788306977 mm"), (" Bend_Deduction ", "3.4761065788306977")]
+        {
+            let got = k(&by(method, value)).unwrap();
+            assert!((got - 0.44).abs() < 1e-12, "{method} {value}: K {got}");
+        }
+        // A chart's round value: BD90 3.5 mm makes BA90 4.5 mm, K = (4.5/(π/2) − 2)/2.
+        let chart = by("deduction", "Thickness * 1.75");
+        assert!((k(&chart).unwrap() - 0.432394487827058).abs() < 1e-12);
+        // A deduction rule ignores its K-factor expression, which may even no longer evaluate.
+        assert!((k(&SheetRule { k_factor: "Missing".into(), ..chart.clone() }).unwrap() - 0.432394487827058).abs() < 1e-12);
+        // The setting and value are saved, and read back the same.
+        let saved = serde_json::to_value(&chart).unwrap();
+        assert_eq!((saved["unfold_method"].as_str(), saved["unfold_value"].as_str()), (Some("deduction"), Some("Thickness * 1.75")));
+        assert_eq!(serde_json::from_value::<SheetRule>(saved).unwrap(), chart);
+        for method in [UnfoldMethod::KFactor, UnfoldMethod::Deduction, UnfoldMethod::Allowance] {
+            assert_eq!(UnfoldMethod::parse(method.name()), Some(method));
+        }
+        assert_eq!(UnfoldMethod::KFactor.k_factor(1.0, 2.0, 2.0), None);
+        // `value` is the inverse: K 0.44 gives back the chart values above, and those give K 0.44.
+        assert_eq!(UnfoldMethod::KFactor.value(0.44, 2.0, 2.0), None);
+        for (method, want) in [(UnfoldMethod::Allowance, 4.523893421169302), (UnfoldMethod::Deduction, 3.4761065788306977)] {
+            let value = method.value(0.44, 2.0, 2.0).unwrap();
+            assert!((value - want).abs() < 1e-12, "{method:?}: {value}");
+            assert!((method.k_factor(value, 2.0, 2.0).unwrap() - 0.44).abs() < 1e-12, "{method:?}");
+        }
+        // A value whose K falls outside 0…1 is refused, naming the range the chart value must be in:
+        // BA90 from π/2·R = 3.1416 to π/2·(R + T) = 6.2832 mm, BD90 from 8 − 6.2832 to 8 − 3.1416.
+        // Lengths read in the design's unit with 4 decimals, as the shared display formatter gives them.
+        let err = k(&by("allowance", "10 mm")).unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "the 90° bend allowance 10.0000 mm gives a K-factor of 2.1831, outside 0 to 1: for 2.0000 mm thick at bend radius 2.0000 mm"
+            ) && err.contains("it must be from 3.1416 mm to 6.2832 mm"),
+            "{err}"
+        );
+        let err = k(&by("deduction", "1 mm")).unwrap_err().to_string();
+        assert!(err.contains("the 90° bend deduction 1.0000 mm gives a K-factor of") && err.contains("from 1.7168 mm to 4.8584 mm"), "{err}");
+        // An inch design reads inches: 1/16 in sheet and radius (1.5875 mm, no float noise shown), BA90
+        // 0.5 in gives K 4.0930, and BA90 must be from π/2·R = 0.0982 in to π/2·(R + T) = 0.1963 in.
+        let inch = Document { units: "in".into(), ..Document::default() };
+        let sixteenth = SheetRule { thickness: "0.0625 in".into(), bend_radius: "Thickness".into(), ..by("allowance", "0.5 in") };
+        let err = inch.rule_values(&vals, &sixteenth).unwrap_err().to_string();
+        assert!(
+            err.contains("the 90° bend allowance 0.5000 in gives a K-factor of 4.0930, outside 0 to 1: for 0.0625 in thick at bend radius 0.0625 in")
+                && err.contains("it must be from 0.0982 in to 0.1963 in"),
+            "{err}"
+        );
+        // Without a value, or with a method no one knows, the rule says what is missing.
+        let err = k(&by("deduction", " ")).unwrap_err().to_string();
+        assert!(err.contains("needs its 90° bend deduction (`unfold_value`)"), "{err}");
+        for text in ["neutral", "y_factor", ""] {
+            let err = k(&by(text, "3 mm")).unwrap_err().to_string();
+            assert!(err.contains(&format!("unknown unfold method `{text}` (k_factor, deduction or allowance)")), "{err}");
+        }
+        // Hostile values never panic: they are refused or give a K in range.
+        for value in ["0 mm", "-5 mm", "1e308 mm", "1e-308 mm", "(1/0) * 1 mm"] {
+            for method in ["deduction", "allowance"] {
+                if let Ok(got) = k(&by(method, value)) {
+                    assert!((0.0..=1.0).contains(&got), "{method} {value}: {got}");
+                }
+            }
+        }
+    }
+
     /// The included angle is what a bend leaves between its sides: 180° less the bend angle, so a
     /// 90° bend reads the same both ways. The bend's other numbers do not enter.
+    #[test]
+    fn a_bend_note_never_rounds_a_real_radius_to_zero() {
+        let bend = |radius: f64| BendInfo {
+            index: 1,
+            angle_deg: 90.0,
+            radius,
+            up: true,
+            allowance: 0.0,
+            k_factor: None,
+            length: 100.0,
+            start: Vec2::ZERO,
+            end: Vec2::new(100.0, 0.0),
+        };
+        // 0.4 mm in a metre design, 0.004 mm in inches, and radii the decimals already show.
+        for (radius, scale, digits, text) in [
+            (0.4, 0.001, 3, "B1 UP 90° R0.0004"),
+            (0.1, 1.0 / 25.4, 4, "B1 UP 90° R0.0039"),
+            (2.5, 1.0, 3, "B1 UP 90° R2.5"),
+            (1.0, 1.0 / 25.4, 4, "B1 UP 90° R0.0394"),
+            (0.0, 0.001, 3, "B1 UP 90° R0"),
+        ] {
+            assert_eq!(bend(radius).note(AngleDisplay::Bend, scale, digits), text, "radius {radius} scale {scale}");
+        }
+        // The same in a German drawing's words (#22084): each radius has the drawing's decimal mark, a small one's too.
+        let german = BendWords { up: "NACH OBEN".into(), down: "NACH UNTEN".into(), marker: DecimalMarker::Comma };
+        for (radius, scale, digits, text) in
+            [(2.5, 1.0, 3, "B1 NACH OBEN 90° R2,5"), (1.0, 1.0 / 25.4, 4, "B1 NACH OBEN 90° R0,0394"), (0.4, 0.001, 3, "B1 NACH OBEN 90° R0,0004")]
+        {
+            assert_eq!(bend(radius).note_in(AngleDisplay::Bend, scale, digits, &german), text, "radius {radius} scale {scale}");
+        }
+    }
+
     #[test]
     fn the_included_angle_is_180_less_the_bend_angle() {
         // 180 − 58 = 122, 180 − 90 = 90, 180 − 120 = 60.
@@ -975,6 +1527,7 @@ mod tests {
                 radius: 2.5,
                 up: true,
                 allowance: 0.0,
+                k_factor: None,
                 length: 100.0,
                 start: Vec2::ZERO,
                 end: Vec2::new(100.0, 0.0),
@@ -1096,6 +1649,7 @@ mod tests {
                 square,
                 from_right,
                 outline: with_outline.then(|| outline.clone()),
+                model: false,
             };
             let got = perforation_grid(std::slice::from_ref(&panel), &avoid, &perf);
             let want = ref_perforation_grid(std::slice::from_ref(&panel), &avoid, &perf);

@@ -1,0 +1,62 @@
+{
+  "en": {
+    "ui.assistant_overview_busy": "{count} Assistants working",
+    "ui.assistant_overview_title": "Assistants",
+    "ui.assistant_tab_done": "Finished",
+    "ui.assistant_tab_error": "Stopped with an error",
+    "ui.assistant_tab_needs_auth": "Sign-in needed",
+    "ui.assistant_tab_tip": "Assistant: {status}",
+    "ui.assistant_tab_waiting": "{count} approvals waiting",
+    "ui.assistant_tab_working": "Working…"
+  },
+  "ar": {
+    "ui.assistant_overview_busy": "{count} مساعدين يعملون",
+    "ui.assistant_overview_title": "المساعدون",
+    "ui.assistant_tab_done": "انتهى",
+    "ui.assistant_tab_error": "توقف بسبب خطأ",
+    "ui.assistant_tab_needs_auth": "يلزم تسجيل الدخول",
+    "ui.assistant_tab_tip": "المساعد: {status}",
+    "ui.assistant_tab_waiting": "{count} موافقات بالانتظار",
+    "ui.assistant_tab_working": "جارٍ العمل…"
+  },
+  "he": {
+    "ui.assistant_overview_busy": "{count} עוזרים עובדים",
+    "ui.assistant_overview_title": "עוזרים",
+    "ui.assistant_tab_done": "הסתיים",
+    "ui.assistant_tab_error": "נעצר עקב שגיאה",
+    "ui.assistant_tab_needs_auth": "נדרשת התחברות",
+    "ui.assistant_tab_tip": "עוזר: {status}",
+    "ui.assistant_tab_waiting": "{count} אישורים ממתינים",
+    "ui.assistant_tab_working": "עובד…"
+  },
+  "ja": {
+    "ui.assistant_overview_busy": "{count} 件のアシスタントが作業中",
+    "ui.assistant_overview_title": "アシスタント",
+    "ui.assistant_tab_done": "完了",
+    "ui.assistant_tab_error": "エラーで停止",
+    "ui.assistant_tab_needs_auth": "サインインが必要",
+    "ui.assistant_tab_tip": "アシスタント: {status}",
+    "ui.assistant_tab_waiting": "{count} 件の承認待ち",
+    "ui.assistant_tab_working": "作業中…"
+  },
+  "vi": {
+    "ui.assistant_overview_busy": "{count} Trợ lý đang làm việc",
+    "ui.assistant_overview_title": "Trợ lý",
+    "ui.assistant_tab_done": "Đã hoàn tất",
+    "ui.assistant_tab_error": "Đã dừng do lỗi",
+    "ui.assistant_tab_needs_auth": "Cần đăng nhập",
+    "ui.assistant_tab_tip": "Trợ lý: {status}",
+    "ui.assistant_tab_waiting": "{count} yêu cầu chờ phê duyệt",
+    "ui.assistant_tab_working": "Đang làm việc…"
+  },
+  "zh": {
+    "ui.assistant_overview_busy": "{count} 个助手正在工作",
+    "ui.assistant_overview_title": "助手",
+    "ui.assistant_tab_done": "已完成",
+    "ui.assistant_tab_error": "因错误而停止",
+    "ui.assistant_tab_needs_auth": "需要登录",
+    "ui.assistant_tab_tip": "助手: {status}",
+    "ui.assistant_tab_waiting": "{count} 个待批准请求",
+    "ui.assistant_tab_working": "工作中…"
+  }
+}

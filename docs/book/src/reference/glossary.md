@@ -38,11 +38,19 @@ later pull requests, one topic at a time, each pointing at its entry here.
 A view of the timeline that draws each feature in the row of the component it changes, with one
 column for each step.
 
-- **In SolidCraft:** the 2D Timeline button in the History's header (`timeline_2d`) and the options
+- **In SolidCraft:** the chevron in the bottom History's header (`timeline_2d`) and the options
   behind its settings button (`timeline_2d_*`); its two parts are the *modeling track* and the *assembly track*.
 - **Don't use:** 2D history, matrix timeline.
 - **Elsewhere:** multi-track timeline.
 - **For translators:** not a 2D sketch. Keep "2D" as written.
+
+### 3D Brush
+
+A tool for drawing and erasing freehand strokes in the 3D view.
+
+- **In SolidCraft:** `sketch.brush_3d` starts the tool or adds a stroke by command.
+  `sketch.erase_ink` erases strokes by command.
+- **For translators:** a sketching tool for ideas and annotations.
 
 ### abbe number
 
@@ -73,7 +81,7 @@ first and last point are apart, and a line then closes the profile.
 How a body, face or component looks on screen and in renders.
 
 An appearance sets colour and surface finish only. It has no effect on mass or strength. Compare
-*material*.
+*material*, *display opacity* and *identification colour*.
 
 - **In SolidCraft:** `appearance.assign`, `appearance.library`, `appearance.list`; the
   `appearances` design-file key.
@@ -90,6 +98,18 @@ The part of the 2D Timeline that lists a design's joints in order, with a row fo
 - **Elsewhere:** joint track.
 - **For translators:** not an assembly, which is a design with several components.
 
+### automatic centre marks
+
+Centre marks, centre lines and bolt circles a drawing view works out from the model each time it
+is drawn, when they are on for that view. Its kinds (holes, other round edges, axes seen from the
+side, bolt circles, lines through the rows and columns of hole grids) and sizes (a radius range,
+the least arc angle) are its own, else its parent view's, else the drawing's. A mark hidden on a view stays hidden when the rule is applied again.
+
+- **In SolidCraft:** `drawing.auto_center_mark.set`, `drawing.auto_center_mark.defaults`,
+  `drawing.auto_center_mark.hide`, a view's `centre_marks` and the drawing's `auto_centres`.
+- **Elsewhere:** automated centerlines.
+- **For translators:** not manual centre marks, which are placed one by one.
+
 ### base feature
 
 A timeline feature that holds bodies as fixed B-rep, with no steps that rebuild them.
@@ -103,6 +123,45 @@ Press Pull, Delete Face and Move Face.
 - **Don't use:** dumb solid, frozen feature.
 - **Elsewhere:** base feature, dumb solid, imported body.
 - **For translators:** not a base flange of sheet metal, and not a base sketch.
+
+### bend allowance
+
+The flat length a bend takes in a sheet's flat pattern, measured along the bend's neutral axis.
+
+For bend angle θ, inner radius R, thickness T and K-factor K, it is θ · (R + K·T). A press brake
+chart often gives it for a 90° bend. Compare *bend deduction*.
+
+- **In SolidCraft:** `allowance_mm` in `sheet.export_bend_table`; the `allowance` value of a sheet
+  metal rule's `unfold_method` (Sheet Metal Rules › Unfold › Bend Allowance), with the 90° value
+  in `unfold_value`.
+- **Elsewhere:** BA.
+- **For translators:** a length added for the bend, not a permission or a tolerance.
+
+### bend deduction
+
+How much shorter a sheet's flat blank is than its flange lengths measured to the outside of the
+bend.
+
+At 90° it is 2·(R + T) less the bend allowance, for inner radius R and thickness T. A press brake
+chart often gives it for a 90° bend. Compare *bend allowance*.
+
+- **In SolidCraft:** the `deduction` value of a sheet metal rule's `unfold_method` (Sheet Metal
+  Rules › Unfold › Bend Deduction), with the 90° value in `unfold_value`.
+- **Elsewhere:** BD.
+- **For translators:** a length taken off the flat blank, not a tax or a logical deduction.
+
+### bend offset
+
+The distance an edge flange's bend is moved out past where its bend position starts it.
+
+The panel the flange stands on grows by the strip between, and so does the flat. A negative bend
+offset moves the bend in.
+
+- **In SolidCraft:** the Flange dialog's Bend Offset; `sheet.flange`'s `offset` and the edge
+  flange feature's `offset` key.
+- **Don't use:** flange offset, bend shift.
+- **Elsewhere:** offset (of a flange position).
+- **For translators:** not an offset plane, not the Combine offset, and not a sketch offset.
 
 ### bill of materials
 
@@ -186,9 +245,12 @@ Variation of refractive index with wavelength that can separate colours along re
 A patterned line that shows a feature's centre or axis in a drawing view.
 
 The initial command joins two named model points and extends beyond each end by a distance in
-paper millimetres. This selection and extent interface is proposed in issue #9419.
+paper millimetres. This selection and extent interface is proposed in issue #9419. A centre line
+can also run between two straight edges: midway between them when they are parallel, otherwise
+halving the angle between them, over the length both edges share.
 
-- **In SolidCraft:** `drawing.center_line.add`, `drawing.center_line.inspect`, and the drawing's
+- **In SolidCraft:** `drawing.center_line.add`, `drawing.center_line.between`,
+  `drawing.center_line.inspect`, and the drawing's
   `centre_lines` records.
 - **Don't use:** construction line (for this drawing annotation).
 - **Elsewhere:** centerline, centreline.
@@ -199,13 +261,44 @@ paper millimetres. This selection and extent interface is proposed in issue #941
 Two crossing patterned lines that show the centre of a circular feature in a drawing view.
 
 A manual mark follows a named model edge. Its extension beyond the circle is measured in paper
-millimetres, so changing the view scale does not change that extension.
+millimetres, so changing the view scale does not change that extension. Its lines run along the
+sheet's axes, or along a straight edge it is aligned to, turning with that edge.
 
-- **In SolidCraft:** `drawing.center_mark.add`, `drawing.center_mark.inspect`, and the drawing's
-  `centre_marks` records.
+- **In SolidCraft:** `drawing.center_mark.add`, `drawing.center_mark.inspect`,
+  `drawing.center_mark.align`, and the drawing's `centre_marks` records.
 - **Don't use:** crosshair (for this saved drawing annotation).
 - **Elsewhere:** center mark, centermark.
 - **For translators:** a mark printed on the drawing, not the mouse pointer.
+
+### centre style
+
+How a drawing draws its centre marks and centre lines, as lengths on paper: how far automatic marks
+and lines run past their circle or ends (where the Center Mark and Center Line tools start too), and
+the gap between a centre mark's small cross and its arms, with the small cross's size, and the break
+each side of a dimension that a centre mark or line crosses. It also says what breaks them: a
+dimension's lines and text (the default) or its text only, and whether every other annotation that
+carries text breaks them too (`break_at_text`: notes, balloons, GD&T, view labels, detail and section
+letters, symbols' text and revision tags). A drawing without a style of its own draws the default.
+
+- **In SolidCraft:** `drawing.center_style.set`, and the drawing's `centre_style`.
+- **Elsewhere:** center mark style, centerline style.
+
+### circular symmetry
+
+A Form's repetition of equal sectors around an axis, so that an edit to one sector is copied
+turned to all the others.
+
+Each control's partner is the control one sector further around; a control on the axis is its own
+partner and moves only along the axis.
+
+- **In SolidCraft:** `form.prototype.make_circular` (`axis` or `line`, `sectors`, `keep`,
+  `sector_point`, `tolerance`) sets it up; `form.prototype.inspect` reports `symmetry_axis`; a
+  Form's saved `symmetry` carries `circular`.
+- **Don't use:** rotational pattern, circular pattern (Circular Pattern copies features),
+  radial mirror.
+- **Elsewhere:** radial symmetry, rotational symmetry.
+- **For translators:** not Circular Pattern, which makes copies; this keeps one Form's sectors
+  alike.
 
 ### component
 
@@ -217,7 +310,8 @@ of it.
 
 - **In SolidCraft:** `component.create`, `component.activate`, and the other `component.*`
   commands; the `components` design-file key.
-- **Don't use:** part, assembly, sub-assembly (for the component itself).
+- **Don't use:** part, assembly, sub-assembly (for the component itself; see *subassembly* and
+  *linked subassembly* for a component that holds components).
 - **Elsewhere:** component, part, sub-assembly.
 - **For translators:** not an occurrence.
 
@@ -298,6 +392,18 @@ A sketch entity that is not a point: a line, an arc, a circle, an ellipse, a spl
 - **Elsewhere:** curve, sketch curve, segment.
 - **For translators:** not an edge of a body.
 
+### datum identifier
+
+A letter designation that names a reference used in a geometrical tolerance specification.
+
+- **In SolidCraft:** `solidcraft_geom::gdt::DatumIdentifier` is a boxed label;
+  `DatumReference::identifier` names a reference in a frame. On a drawing, the **Datum Feature**
+  tool and `drawing.gdt.datum.add` attach one to what a view shows, with its filled triangle
+  (`solidcraft_doc::drawing::gdt::DatumFeature`); a frame's datum letters are those of the
+  drawing's datum features.
+- **Don't use:** construction plane (for the designation).
+- **For translators:** the letters identify the reference; they are not the reference geometry.
+
 ### design
 
 The model that is open in SolidCraft: its timeline, components, bodies, sketches, parameters and
@@ -332,6 +438,36 @@ A dimension can drive the sketch, or be driven by it and only show the value.
 - **Don't use:** measurement (for a dimension), size.
 - **Elsewhere:** dimension, dimensional constraint, driving dimension.
 - **For translators:** not a drawing dimension and not a measured value.
+
+### display opacity
+
+How opaque a body or component is drawn in the modelling view, in percent of what its appearance
+says. It changes no appearance, and renders and exports do not use it. Compare *appearance*, whose
+own opacity is part of how the body looks everywhere.
+
+- **In SolidCraft:** **Opacity** in the menus of bodies and components; `browser.opacity`.
+- **Don't use:** transparency (the opposite scale), visibility (that is Show/Hide).
+- **Elsewhere:** opacity.
+- **For translators:** in the menus the word is only *Opacity*.
+
+### dogbone
+
+A round relief, of a router bit's diameter, cut into an inside corner so that a square part seats
+where the bit would leave a round.
+
+A dogbone runs the length of the corner edge. Its normal style is centred on the corner's
+bisector with its circle through the sharp corner; minimal stops a gap short of the corner.
+T-bone: the relief is centred on one wall's line, the longer or the shorter one. At a square
+corner it bites that wall only; at a sharper corner it also bites the other wall.
+
+- **In SolidCraft:** the `solid.dogbone` command; its `diameter`, `style` (`normal`, `minimal`,
+  `t_bone`), `gap`, `side` (`longer`, `shorter`), `max_angle` and `along` parameters; the
+  `dogbone` feature type in a design file.
+- **Don't use:** relief cut, corner relief (sheet metal's word for the cut where two flanges meet),
+  overcut.
+- **Elsewhere:** dog-bone fillet, T-bone, mortise relief.
+- **For translators:** not a fillet or a round (those add material or round an edge off); the
+  relief removes material beyond the corner.
 
 ### end cap
 
@@ -373,18 +509,113 @@ construction plane.
 - **For translators:** French uses *fonction* for a timeline feature, so "AI features" had to
   become *fonctionnalités IA*. Translate "feature" only in the timeline sense.
 
+### feature control frame
+
+A compartmented indication of a geometrical characteristic, tolerance and any datum references.
+
+- **In SolidCraft:** `solidcraft_geom::gdt::Frame` stores the selected standard and edition,
+  characteristic, tolerance zone, supported modifiers and ordered datum references. It supplies
+  validated text and local geometry below the UI. On a drawing, the **Feature Control Frame** tool
+  and `drawing.gdt.frame.add` place one on a view, controlling an edge, a face's outline or a size
+  dimension (`solidcraft_doc::drawing::gdt::FeatureFrame`). A position or concentricity frame picked
+  by a rim or the wall of a whole round hole or boss controls that hole's or boss's axis, as it
+  would on its size dimension.
+- **Elsewhere:** feature control frame; geometrical tolerance indicator in ISO terminology.
+- **For translators:** not a dimension's size tolerance or a border around a drawing sheet.
+
+### finger joint
+
+A connection made by alternating rectangular projections on two parts.
+
+- **In SolidCraft:** `solid.finger_joint`; the `FingerJointFeature` timeline feature and its
+  `bodies`, `count`, `clearance`, `inverted` and `edge_offset` parameters.
+- **Don't use:** dovetail joint.
+- **Elsewhere:** box joint, finger joint.
+- **For translators:** a woodworking connection, not an anatomical joint.
+
+### flexible occurrence
+
+An occurrence of a linked subassembly that has the joints of the linked design, so that its components move.
+
+Each occurrence of a linked subassembly is flexible or rigid on its own. A flexible occurrence
+has its own *pose*.
+
+- **In SolidCraft:** `flexible` on `component.insert_design`, `component.relink` and
+  `component.link_mode` (with `occurrence`); **Make Flexible** in the occurrence's menu; the
+  `flexible` key of a link's `tree` in the design file.
+- **Don't use:** adaptive, unlocked.
+- **Elsewhere:** flexible sub-assembly.
+- **For translators:** the occurrence is flexible, not the bodies in it.
 ### folder
 
-One of the browser's fixed sections of a component: Bodies, Sketches, Construction, Joints.
+One of the browser's fixed sections of a component: Bodies, Sketches, Construction, Joints; or a
+named container of features and joints that someone makes in the History.
 
-A folder is part of every component and can't be renamed or removed. A container that someone
-makes is a *group*.
+A fixed folder is part of every component and can't be renamed or removed. A History folder is made
+with New Folder, holds features next to each other in the History, and has no effect on the geometry.
+A container that someone makes for bodies, sketches or other browser items is a *group*.
 
 - **In SolidCraft:** the `folder` parameter of `browser.group`, `browser.order` and
-  `browser.visibility` (`bodies`, `sketches`, `construction`).
-- **Don't use:** folder for a group.
-- **Elsewhere:** folder, node.
+  `browser.visibility` (`bodies`, `sketches`, `construction`); History folders: `timeline.group` (New
+  Folder), `timeline.ungroup`, `timeline.rename_group`, `timeline.move_to_group` (Move to Folder), the
+  `timeline_groups` design-file key.
+- **Don't use:** feature folder, feature group; folder for a group of browser items.
+- **Elsewhere:** folder, group, node.
 - **For translators:** not a group and not a folder on disk.
+
+### Form Extrude
+
+A command that starts a Form from one closed, flat profile by moving the profile along the normal
+of its plane.
+
+The Form's cage follows the profile until it is sculpted, as a Form Pipe follows its path. Compare
+Extrude, which makes an exact solid from a profile; a Form Extrude makes a cage to sculpt.
+
+- **In SolidCraft:** `form.extrude` with `distance`, `symmetric`, `segments`, `layers`,
+  `corner_angle` and `caps`; a Form's saved `pipe` record carries `generator: {extrude: …}` beside
+  its source.
+- **Don't use:** Form sweep, cage extrude (for this command).
+- **Elsewhere:** extrude in a freeform or subdivision workspace.
+- **For translators:** not Extrude, and not the drag that extrudes faces or edges of a Form's cage.
+
+### frozen point
+
+A Form control point that edits of the Form's shape leave where it is.
+
+Freeze marks points, Unfreeze releases them. A drag, a soft selection or a projection holds them;
+an edit that would move or remove one is refused. Moving or scaling the whole Form takes them
+along, and so does a support that Match or a Form Surface follows.
+
+- **In SolidCraft:** `form.prototype.freeze` with `vertices`, `edges`, `faces`, `all` and
+  `freeze`; **Freeze**, **Unfreeze** and **Unfreeze all** in the Forms panel;
+  `form.prototype.inspect` and a Form's saved definition report the points as `frozen`.
+- **Don't use:** locked point, pinned point, fixed point (a Form Surface's rim is fixed by its
+  support).
+- **Elsewhere:** freeze, pin.
+- **For translators:** not a frozen (suppressed) feature or a frozen view; the point stays editable
+  by Unfreeze.
+
+### full round
+
+A fillet that replaces a whole end face with a round tangent to the original end and both sides.
+On a bar with parallel sides, the radius is half the distance between the sides.
+
+In SolidCraft, choose **Full round** in Fillet or use `solid.fillet` with `type: full_round`.
+The three face picks are a side, the end to round and the opposite side, in that order.
+
+### fullness
+
+How far a surface swells beyond the plain one: 0 is the plain surface, more is fuller, less is
+flatter.
+
+On a patch or a boundary surface it moves the middle and leaves the picked edges where they are.
+
+- **In SolidCraft:** the **Fullness** row of Patch and Boundary Surface; the `crown` parameter of
+  `surface.patch` and `surface.boundary`, from -0.9 to 3, and of `surface.loft`, one for each end.
+- **Don't use:** crown (in the window), tension, tangent weight.
+- **Elsewhere:** bulge, crown, tangent length, tangent magnitude.
+- **For translators:** how full or rounded the shape is, not how much of something is filled in, and
+  not a volume.
 
 ### gather radius
 
@@ -394,18 +625,58 @@ Radius of the surface neighbourhood used to estimate illumination from nearby ph
 
 ### group
 
-A named container that someone makes, in the browser or in the timeline, to keep items together.
+A named container that someone makes in the browser to keep items together. The container of
+features in the History is a *folder*, though its commands and parameters say `group`.
 
 A group changes only how items are listed. It has no effect on the geometry or the order in which
 features are computed.
 
-- **In SolidCraft:** `browser.group`, `browser.ungroup`, `browser.rename_group`; `timeline.group`,
-  `timeline.ungroup`, `timeline.rename_group`, `timeline.move_to_group`; the `group` parameter key;
-  the `groups` parameter of `timeline.delete` and `timeline.suppress` (a group with all its features);
-  the `browser_groups` and `timeline_groups` design-file keys.
-- **Don't use:** feature folder, folder (for a group).
+- **In SolidCraft:** `browser.group`, `browser.ungroup`, `browser.rename_group`; the `browser_groups`
+  design-file key. For a History folder: the `group` parameter key and the `groups` parameter of
+  `timeline.delete` and `timeline.suppress` (a folder with all its features).
+- **Don't use:** folder (for a group of browser items).
 - **Elsewhere:** folder, group.
-- **For translators:** not a rigid group (a joint) and not a fixed browser *folder*.
+- **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
+  *sketch group*.
+
+### identification colour
+
+A colour that distinguishes a feature, body or component in the modelling view.
+
+The design saves the colour separately from the *appearance* and *material*. Renders and
+exports ignore it.
+
+- **In SolidCraft:** **Identification Color** (`appearance.identification_color`) assigns the colour.
+  **Component Colors** (`inspect.colored_components`) shows or hides it in the view.
+
+### interleaved grooves
+
+The count of separate helical grooves a thread has wound side by side at an even spacing, each turn
+of the thread then advancing that many pitches.
+
+- **In SolidCraft:** the Thread dialog's Interleaved Grooves row; `solid.thread`'s `starts`
+  parameter and the thread's `starts` design-file key.
+- **Don't use:** starts (as a label: it reads as where the thread starts).
+- **Elsewhere:** number of starts, multi-start thread, multiple-start thread, number of leads.
+- **For translators:** a count of grooves wound together; not the turns of one groove along the
+  thread, and not the end the thread starts from.
+
+### Interpolate
+
+A Form edit that moves control points until the Form's surface passes through the places where
+the points were.
+
+A Form's surface lies inside its cage and misses its control points. Interpolate solves for the
+cage whose surface passes through them, and tells the largest deviation that remains.
+
+- **In SolidCraft:** `form.prototype.interpolate` with `vertices`; the `interpolate` of its reply
+  and of a `form.prototype.tool.preview` reply (`points`, `held`, `moved`, `largest_move`,
+  `before`, `deviation`); **Interpolate** in the Forms panel's alignment section.
+- **Don't use:** fit (Finish fits CAD surfaces to a Form), snap, pull (Pull moves points onto a
+  body), surface points (a choice of which points an edit moves).
+- **Elsewhere:** interpolating subdivision, limit-point fitting, pass through points, cage fitting.
+- **For translators:** the mathematical term, as in "the curve interpolates its points": the
+  surface passes through them. Not a blend between two shapes or two values.
 
 ### item number
 
@@ -422,6 +693,30 @@ a new row takes the next number at its level. A row listed under another reads a
 - **Don't use:** position, balloon number, find number; index.
 - **Elsewhere:** item number, item, find number, balloon number.
 - **For translators:** a label, not a quantity or a count; not a part number.
+
+### key parameter
+
+A named value marked with a star for frequent changes.
+
+- **In SolidCraft:** `parameters.favorite`; the Key parameters band and its compact fields and sliders.
+- **Don't use:** favourites as the name of a separate, duplicated list.
+- **For translators:** a frequently changed input, not a keyboard key or a database key.
+
+### keyboard profile
+
+A built-in set of another CAD tool's keys, mapped onto SolidCraft's own commands.
+
+A keyboard profile sits under the user's own keys: a key the user changes always wins, and stays
+when another keyboard profile is chosen. Each one is a file that maps keys to existing commands,
+and it never adds a command. It is an app setting, not part of a design, and a settings profile
+carries the chosen one.
+
+- **In SolidCraft:** Preferences › Shortcuts › Keyboard profile; the `keyboard_profile`
+  preference; the files in `crates/ui-egui/keyboard-profiles/`.
+- **Don't use:** keymap, key scheme, preset (for the set of keys).
+- **Elsewhere:** keyboard profile, keyboard scheme, keymap.
+- **For translators:** a set of keyboard shortcuts, not a settings profile, a sketch profile or a
+  frame profile (see *Words with more than one meaning*, "Profile").
 
 ### lay
 
@@ -449,7 +744,8 @@ Each edit gives the entry a new revision. A library folder holds one file per en
 name is only a label.
 
 - **In SolidCraft:** `solidcraft_io::library::Listed` and the catalog's `Entry` (`id`, `revision`,
-  `provenance`, `definition`); the `materials/` and `appearances/` folders of a library folder.
+  `provenance`, `definition`); the `materials/` and `appearances/` folders of a library folder, where a
+  material can also be a card file (`id`, `look`, `card`).
 - **Don't use:** item, record, preset (a starter appearance's own word).
 - **Elsewhere:** library material, library appearance, asset.
 - **For translators:** one thing kept in a library; not a line of a list or a table.
@@ -466,6 +762,106 @@ its provenance, not its place.
 - **Don't use:** source (that is where the data came from), location, path.
 - **Elsewhere:** library location, library path.
 - **For translators:** a place on a disk or a drive; not a place in a design.
+
+### library receipt
+
+What a design's copy of a *library entry* keeps about where it came from: the library, the entry,
+the entry's revision then, and a hash of the values copied.
+
+The design owns the copy; the receipt only lets SolidCraft say whether the library has a newer
+revision or the copy was changed in the design, and update the copy. A copy from a library file
+(`library.apply`) has no receipt.
+
+- **In SolidCraft:** `solidcraft_doc::library_origin::LibraryOrigin`, the `origin` key of a design
+  material and of a look; `library.entry.status`, `library.entry.update`.
+- **Don't use:** link (a design's link to another file is something else), reference, source.
+- **Elsewhere:** library link, catalog origin.
+- **For translators:** a note of where a copy came from; not a shop receipt or a payment.
+
+### line group
+
+The set of line widths a drawing's lines are drawn in, named by the width of its wide line.
+
+A visible edge is a wide line; a hidden edge, a centre line and a thin line are narrow lines, half
+as wide (ISO 128). A drawing has one, and a sheet or a view may choose another.
+
+- **In SolidCraft:** `line_group` of `drawing.create`, `drawing.set`, `drawing.sheet.add`,
+  `drawing.sheet.set` and `drawing.view.edit`, one of `0.25`, `0.35`, `0.5`, `0.7`, `1`, `1.4` or
+  `2`; the Drawing Settings window's Line group row.
+- **Don't use:** line weight, pen, line thickness.
+- **Elsewhere:** line group, line width group.
+- **For translators:** a set of widths named by one number; not a group of lines on the sheet.
+
+### Linked design
+
+A way of working where parts, assemblies and drawings are files of their own that link each other:
+a part file (`.scprt`), an assembly file (`.scasm`) that links part files, and a drawing file
+(`.scdwg`) that draws a part or an assembly file. It mixes freely with a *Unified design*.
+
+- **In SolidCraft:** the file types in Save As and in the file managers; the extension is only a
+  label and a starting template. A `.scprt` and a `.scasm` hold the same design file as a `.sc`,
+  and renaming between them loses nothing. `drawing.save_file` and `drawing.open_file` keep a
+  drawing in a `.scdwg` file. `component.save_part` and `component.split_all` move a Unified
+  design's components to part files; `file.package` makes one Unified design again.
+- **Don't use:** distributed design, split files, hybrid design.
+- **Elsewhere:** part and assembly files.
+- **For translators:** "linked" as a component link is linked: the files point to each other.
+
+### linked subassembly
+
+A linked component whose link keeps the components of the linked design as components inside it.
+
+Each occurrence of a linked subassembly is a *rigid occurrence* or a *flexible occurrence*.
+
+- **In SolidCraft:** `structure` on `component.insert_design`, `component.relink` and
+  `component.link_mode`; `subcomponents` in their replies; **Keep Its Components** in a linked
+  component's menu; the `tree` key of a link in the design file.
+- **Don't use:** nested assembly, child assembly, linked assembly.
+- **Elsewhere:** sub-assembly, nested assembly.
+- **For translators:** see *subassembly*; this entry is the linked kind.
+
+### Make circular
+
+A Form edit that pairs the control points through the cage layout, from one sector to the next
+around an axis, and makes every sector a turned copy of the kept one, then keeps the Form's
+*circular symmetry* about that axis.
+
+- **In SolidCraft:** `form.prototype.make_circular` with `axis` or `line`, `sectors`, `keep`,
+  `sector_point` and `tolerance`; `form.prototype.inspect` reports the axis as `symmetry_axis`;
+  a Form's saved `symmetry` carries `circular`.
+- **Don't use:** Circular Pattern (it copies bodies or features), revolve, radial mirror.
+- **Elsewhere:** radial symmetry, circular symmetry.
+- **For translators:** not Circular Pattern, which makes copies; this changes one Form so that
+  its sectors match.
+
+### manipulator
+
+The on-screen arrows and rings for moving and rotating selected geometry.
+
+- **In SolidCraft:** the **3D manipulator** option in **Move/Copy Sketch Entities**
+  (`sketch.move`) uses world axes.
+- **For translators:** a control for geometry.
+
+### manipulator anchor
+
+The point where the move arrows start and the rotation rings meet. **Move anchor**
+changes this point without changing the selected geometry or its preview.
+
+- **In SolidCraft:** `spatial.center` is the rotation centre in world coordinates
+  before applying the translation.
+- **For translators:** a control location. It does not add a sketch constraint.
+### Make symmetric
+
+A Form edit that pairs the control points through the cage layout and mirrors one side onto the
+other about a plane, then keeps the Form symmetric about that plane.
+
+- **In SolidCraft:** `form.prototype.make_symmetric` with `axis` or `plane`, `keep` and
+  `tolerance`; `form.prototype.inspect` reports the plane as `symmetry_plane`; a Form's saved
+  `symmetry` carries `normal` for a tilted plane.
+- **Don't use:** mirror (Mirror copies bodies or features), symmetrize.
+- **Elsewhere:** symmetrize, make symmetric.
+- **For translators:** not Mirror, which makes a mirrored copy; this changes one Form so that its
+  two halves match.
 
 ### master spline
 
@@ -489,6 +885,24 @@ A material sets mass, centre of gravity and strength values. How the body looks 
 - **Don't use:** material for a render or visual material.
 - **Elsewhere:** material, physical material.
 - **For translators:** not an appearance.
+
+### material card
+
+A record of a *material*'s engineering values, each with its source and the conditions it was
+measured under.
+
+A card is checked when it is read and never changes the density used for mass. Schema 2 adds a
+*value basis*, a direction and a test method to each value, and more kinds of value. Schema 3
+adds the design values of wrought metal: grain directions across the rolling direction,
+compressive yield and bearing strength, compression and shear modulus, and the product form and thickness
+range a value holds for. Schema 4 adds the diameter, cross-section area and temperature ranges and the
+place in a casting a value holds for, and reduction of area.
+
+- **In SolidCraft:** `solidcraft_doc::physical_material::MaterialCard`; the `physical_card` key of
+  `material.create`, `material.edit` and `user_materials`; `material.properties.validate`.
+- **Don't use:** datasheet (that is a supplier's document), material data sheet.
+- **Elsewhere:** material card, material record, engineering data.
+- **For translators:** a record of values; not a playing card or a card in the user interface.
 
 ### material library
 
@@ -516,6 +930,19 @@ component.
 - **Elsewhere:** feature track.
 - **For translators:** not the Model workspace or its toolbar tab.
 
+### model note
+
+A short text pinned to a point of the model, drawn in the view as a callout that always faces
+the screen. It is for the people working on the design (a reminder, a review comment) and is saved
+with it; it is not printed on a drawing.
+
+- **In SolidCraft:** Inspect › Add Note, and Add Note Here in the view's right-click menu;
+  `note.add`, `note.update`, `note.delete` and `note.list`; a design's `notes`.
+- **Don't use:** annotation (the wider kind of thing that includes dimensions and symbols);
+  drawing note (see note).
+- **Elsewhere:** comment, markup, sticky note.
+- **For translators:** a remark to a colleague on the model, not text printed on a drawing.
+
 ### moment of inertia
 
 How a body's mass resists turning about an axis: the mass times the square of its distance from
@@ -523,7 +950,8 @@ that axis, summed over the body.
 
 SolidCraft reports the whole inertia tensor about the centre of mass in world axes, with its
 *principal moments* and *principal axes*: the three axes with no products of inertia between
-them. The *first moments* are the mass times the centre of mass.
+them. The *first moments* are the mass times the centre of mass. About one axis it is a single
+number, and the *radius of gyration* is how far from that axis the whole mass would sit for it.
 
 - **In SolidCraft:** `inertia_g_mm2`, `principal_moments_g_mm2`, `principal_axes`,
   `first_moment_g_mm` and `about` in `component.properties` and `occurrence.properties`; the
@@ -570,6 +998,19 @@ overlap are all multi-trims; `frame.multi_trim` sets how one corner of a frame i
 - **Don't use:** cope (one kind of cut it makes), trim on its own.
 - **Elsewhere:** member trim, coping, end fitting.
 - **For translators:** not a sketch's trim of a curve and not a surface trim.
+
+### named selection
+
+A selection kept in the design under a name, so its items can be selected again in one click and
+then hidden, coloured or moved together. It can hold components, bodies, faces, edges and features
+from anywhere in the design. It does not change how the Browser lists them, as a group does.
+
+- **In SolidCraft:** `named_selection.save`, `named_selection.apply`, `named_selection.update`,
+  `named_selection.rename`, `named_selection.delete`, `named_selection.list`; the Named Selections
+  folder in the Browser; the `named_selections` design-file key.
+- **Don't use:** group (that only changes how items are listed), set on its own.
+- **Elsewhere:** saved selection, selection set.
+- **For translators:** a saved choice of items, not the act of selecting.
 
 ### note
 
@@ -620,6 +1061,28 @@ agent's command. A new one goes on top; one that ends fades out.
 - **For translators:** an operation is work under way, not a feature's *operation* (join, cut,
   intersect).
 
+### Overhang Analysis
+
+A view that highlights the parts of downward-facing surfaces that are steeper than a chosen
+angle from vertical before 3D printing.
+
+- **In SolidCraft:** Inspect › Check › Overhang; `inspect.overhang` takes the build direction as
+  `direction` and the angle limit as `angle`. The build plate is at the lowest point along
+  the build direction. Contact with that plate is excluded.
+- **For translators:** the tilt of a surface relative to the direction in which the printed part
+  grows. A vertical wall is at 0° and a horizontal underside is at 90°.
+
+### parameter namespace
+
+A user parameter group whose name becomes a dot-separated prefix of its members' expression names.
+
+An ordinary parameter group only organizes rows in the Parameters table without changing how expressions refer to them; a parameter namespace opts in so its members are named by full dot path (for example `servo.width` or `servo.mounting.hole`), and child groups inherit the setting.
+
+- **In SolidCraft:** `parameters.group.create` (`namespace: true`), `parameters.group.rename`, `parameters.group.delete`, `parameters.group.assign`; the `user_parameter_groups` design-file key; **Use group name in expressions** in the Parameters dialog.
+- **Don't use:** parameter prefix group, dot folder, scoped parameter folder.
+- **Elsewhere:** parameter namespace, hierarchical parameters, scoped parameters.
+- **For translators:** a parameter group whose name is part of each member's formula identifier, distinct from an ordinary parameter group that only folds rows visually.
+
 ### part number
 
 A design property that holds the identifier an organisation gives a design.
@@ -660,6 +1123,19 @@ The first instance is the original.
 - **Elsewhere:** instance, element, occurrence.
 - **For translators:** not an occurrence of a component.
 
+### Perpendicular Arc
+
+An arc of the Line tool's chain that starts at a right angle to the line before it.
+
+With **Arc start follows the pointer** on and **Draw** set to **Arc**, the pointer leaving the
+chain's last point to one side starts one, and leaving it straight ahead starts a *Tangent Arc*.
+
+- **In SolidCraft:** `direction` (`left`, `right`) in `sketch.arc.tangent`,
+  `sketch.line.segment_kind` ("Switch Line and Arc"), the `line_arc_by_direction` setting.
+- **Don't use:** normal arc, square arc (in the interface).
+- **Elsewhere:** line/arc toggle, polyline arc segment.
+- **For translators:** "perpendicular" is said of how the arc starts, not of the whole arc.
+
 ### personal sheet metal rule
 
 A sheet metal rule kept in the user's preferences instead of a design, ready to add to any design.
@@ -673,6 +1149,34 @@ design, which then keeps a copy of its own. It is an app setting, not part of a 
 - **Elsewhere:** rule library, sheet metal style library.
 - **For translators:** "personal" as in the user's own, not private or confidential.
 
+### pitch circle diameter (PCD)
+
+The diameter of a drawing's pitch circle: the circle through the centres of three or more holes,
+drawn as a centre line.
+
+A pitch circle dimension names its circle, not the holes, so it follows the holes as the model
+moves them, and is lost while the circle is deleted. Its text starts as the drawing's text for new
+ones, `{value} PCD` unless the drawing sets its own, and is the dimension's own to edit after that.
+
+- **In SolidCraft:** `drawing.dimension.add` with `kind: {pitch: {circle}}`; the drawing's
+  `pitch_text`, set by `drawing.center_style.set`.
+- **Don't use:** bolt circle diameter, BCD (for the dimension itself).
+- **Elsewhere:** bolt circle, pitch circle diameter, PCD.
+- **For translators:** "pitch" as the spacing of holes round a circle, not a thread's pitch or a
+  view's tilt.
+
+### pose (of a flexible occurrence)
+
+The arrangement of the components inside one flexible occurrence of a linked subassembly.
+
+Two flexible occurrences of one linked subassembly can have different poses. A rigid occurrence
+shows the *saved pose*: the arrangement that the linked design was saved with.
+
+- **In SolidCraft:** the `assembly.poses` key of the design file.
+- **Don't use:** position, configuration, state.
+- **Elsewhere:** position, positional representation.
+- **For translators:** not the position of the occurrence itself.
+
 ### press-in hardware
 
 A nut, stud or standoff that is pressed into a punched hole in sheet metal and holds there without welding or a loose nut.
@@ -680,7 +1184,6 @@ A nut, stud or standoff that is pressed into a punched hole in sheet metal and h
 - **In SolidCraft:** `sheet.hardware` cuts its mounting hole and records it in a Hole's `hardware` (`kind`: `nut`, `flush_nut`, `stud`, `standoff`; `thread`; `length`; `part`); sizes in `docs/hardware-catalogue.md`.
 - **Don't use:** insert, and a maker's product names.
 - **For translators:** a fastener fixed in the sheet itself, not a loose screw or a standard part inserted as a component (`parts.fastener`).
-
 ### print face
 
 The flat face of a body that lies on the print bed when the body is sent to a slicer.
@@ -693,6 +1196,20 @@ at Z = 0, with the centre of mass over the origin; the design itself does not mo
 - **Don't use:** bottom face, base face (both say where a face is now, not where it is printed).
 - **Elsewhere:** place on face, lay flat, bed face.
 - **For translators:** the face the part stands on while it prints, not the printer's bed.
+
+### Pull
+
+A Form edit that moves points of a Form onto a body, or to a set distance from it, and tells
+whether the Form between the points keeps that distance.
+
+- **In SolidCraft:** `form.prototype.pull` with `body`, `faces`, `vertices`, `points`, `offset`,
+  `direction`, `max_distance` and `clearance`; the `pull` of its reply and of a
+  `form.prototype.tool.preview` reply, whose `clearance` gives the `verdict`.
+- **Don't use:** snap, wrap, project (Flatten and Straighten project points onto a plane or a
+  line).
+- **Elsewhere:** pull, conform, shrink wrap, snap to surface.
+- **For translators:** not Press Pull, which moves faces of a body; this moves the points of one
+  Form onto another body.
 
 ### quantity
 
@@ -710,19 +1227,33 @@ design's parameters.
 
 ### reference edge
 
-A straight edge of a flat face that a Single hole's centre or a cylinder's base centre keeps a
-set distance from, measured in that face's plane.
+A straight edge of a flat face that a Single hole's centre, or a cylinder's or cone's base
+centre, keeps a set distance from, measured in that face's plane.
 
-Up to two reference edges place one hole or cylinder. Each distance is a parameter, and the
-feature follows its edges when the part changes.
+Up to two reference edges place one hole, cylinder or cone. Each distance is a parameter, and
+the feature follows its edges when the part changes.
 
-- **In SolidCraft:** the `references` parameter of `solid.hole` and `solid.cylinder` (each
-  `{edge, distance}`); the windows' Reference 1, Reference 2 and Distance 1, Distance 2 rows; the
-  "Reference distance" input (`ui.reference_1`, `ui.reference_2`, `ui.reference_distance`).
+- **In SolidCraft:** the `references` parameter of `solid.hole`, `solid.cylinder` and
+  `solid.cone` (each `{edge, distance}`); the windows' Reference 1, Reference 2 and Distance 1,
+  Distance 2 rows; the "Reference distance" input (`ui.reference_1`, `ui.reference_2`,
+  `ui.reference_distance`).
 - **Don't use:** datum edge, anchor edge.
 - **Elsewhere:** reference edge, edge offset, distance from edge.
 - **For translators:** an edge of a body, not a construction axis or a reference plane; the
   distance is a length, not a reference value for light or material.
+
+### removed section
+
+The cut face of a cutting line drawn alone, at a place of its own on the drawing sheet.
+
+It keeps the letter of its cutting line and may have a scale of its own. Nothing of the part behind
+the cut is drawn.
+
+- **In SolidCraft:** `drawing.view.section` with `cut_only: "removed"`; the Section View panel's Removed;
+  the drawing's `cut_only_sections` file key.
+- **Don't use:** detached section, moved section.
+- **Elsewhere:** removed section, removed cross-section.
+- **For translators:** "removed" is moved out of the view, not deleted.
 
 ### restore state
 
@@ -734,6 +1265,49 @@ dependents that were suppressed separately there in the same session.
 - **Don't use:** restore, undo suppression.
 - **Elsewhere:** keep suppression state.
 - **For translators:** not Undo and not opening a saved version of a design.
+
+### revision tag
+
+A small triangle on a drawing sheet, placed at or near a change, that shows the revision the change
+belongs to.
+
+A tag is bound to one row of the drawing's revision table and shows that row's revision, unless
+text is typed over it. It sits on the sheet in paper millimetres. A tag whose row is deleted keeps
+showing the text it showed: the row's revision, or the text typed over it.
+
+- **In SolidCraft:** Revision Tag on the Review tab (`drawing.revision.tag.add.planned`),
+  `drawing.revision.tag.add`, `drawing.revision.tag.edit`, `drawing.revision.tag.delete`, and the
+  drawing's `revisions.tags` records.
+- **Don't use:** revision symbol, revision flag, delta (for this drawing annotation).
+- **Elsewhere:** revision triangle, revision balloon.
+- **For translators:** not a version of the design and not a label in the Browser.
+
+### revolved section
+
+The cut face of a cutting line drawn alone, turned about that line into the view it cuts.
+
+It has a thin outline and no letter, and stays at its cutting line as the view moves and the part
+changes. Nothing of the part behind the cut is drawn.
+
+- **In SolidCraft:** `drawing.view.section` with `cut_only: "revolved"`; the Section View panel's Revolved;
+  the drawing's `cut_only_sections` file key.
+- **Don't use:** rotated section, turned section.
+- **Elsewhere:** revolved section, rotated cross-section.
+- **For translators:** not a section of a Revolve feature, and not a view turned on its sheet.
+
+### rigid occurrence
+
+An occurrence of a linked subassembly that moves as one body and shows the saved pose.
+
+A new occurrence is rigid. The joints of the linked design are not joints of the design that
+uses a rigid occurrence. See *flexible occurrence*.
+
+- **In SolidCraft:** `flexible: false` on `component.link_mode` (with `occurrence`); **Make
+  Rigid** in the occurrence's menu.
+- **Don't use:** fixed (`joint.list` gives the occurrences that are held still as `fixed`),
+  locked.
+- **Elsewhere:** rigid sub-assembly.
+- **For translators:** see *Words with more than one meaning*, "rigid".
 
 ### rollback marker
 
@@ -753,7 +1327,8 @@ are kept, not deleted.
 A plane of a Section Analysis; the view hides what lies beyond any section plane.
 
 One section plane hides its normal's side, and the view keeps what every plane keeps: two square
-to each other keep a quarter, three an eighth. A section has at most six.
+to each other keep a quarter, three an eighth. A section has at most six. A saved plane can stay
+fixed in the world or follow a reference on a specific part or occurrence.
 
 - **In SolidCraft:** `inspect.section` (`plane`, `add`, `replace`, `remove`, `hide`, `show`, `folder`, `clear`); the
   `section_plane` of a `view.pick` hit on a cut face; the viewport menu's Section View, Edit Section View
@@ -762,6 +1337,33 @@ to each other keep a quarter, three an eighth. A section has at most six.
 - **Elsewhere:** section plane, cutting plane, clipping plane.
 - **For translators:** a view-only cut that changes no geometry, not a Split Body or a Plane
   feature.
+
+### section stack
+
+A row of parallel planes through a mesh body, each with a sketch of the curves fitted to the
+mesh's section there, and optionally the slabs extruded between them.
+
+The planes run along one plane's normal at a set spacing; a plane that misses the mesh gets no
+sketch. The sketches and slabs are ordinary features in one timeline folder.
+
+- **In SolidCraft:** `mesh.section_stack` (`body`, `plane`, `from`, `to`, `spacing`,
+  `max_sections`, `extrude`, `name`); the Section Stack button under SURFACE › Convert.
+- **Don't use:** slice stack, X-ray (for the command), section sketch.
+- **Elsewhere:** mesh slicing, cross-section stack.
+- **For translators:** "section" is a cut through a mesh body that makes sketch geometry, not
+  a section plane of Section Analysis, which only changes the view; "slabs" are the solid layers
+  extruded between the planes.
+
+### sector
+
+One of the equal turns of a Form with circular symmetry: the part between one partner and the
+next around the axis.
+
+- **In SolidCraft:** `form.prototype.make_circular` `sectors` (2 to 64), keep `sector` with
+  `sector_point`; the symmetry row's **Circular** choice shows the sector count.
+- **Don't use:** segment (a Form's spans), slice, wedge.
+- **Elsewhere:** circular sector, repeat.
+- **For translators:** a geometric sector of a turn, not a business sector.
 
 ### settings profile
 
@@ -815,6 +1417,69 @@ A point or a curve in a sketch.
 - **Elsewhere:** sketch entity, sketch geometry, sketch element.
 - **For translators:** "entity" names both points and curves.
 
+### sketch group
+
+A set of sketch curves that keeps its shape while the set as a whole moves and turns.
+
+A sketch group has its own construction line, its axis, whose start is the group's origin. With
+scale *free*, one length dimension also sets its size and its proportions stay. The constraints
+wholly inside a group are held: kept, but not solved, while the group is closed. *Edit Group
+Contents* and *Ungroup* let those that still hold drive again. A group is picked whole; *Edit Group
+Contents* opens it to change its curves in place, and *Close Group* keeps the new shape in the same
+group.
+
+- **In SolidCraft:** `sketch.group.make` ("Make Group"), `sketch.group.properties` ("Group
+  Properties"), `sketch.group.open` ("Edit Group Contents"), `sketch.group.close` ("Close Group"),
+  `sketch.group.ungroup` ("Ungroup"); the sketch's `groups` design-file key, and each group's
+  `axis`, `scale`, `held` and `open`.
+- **Don't use:** block, rigid set.
+- **Elsewhere:** block, sketch block, group.
+- **For translators:** "group", as for the Browser and timeline *group*, but of sketch
+  curves; not a body, a component or a Rigid Group joint. A sketch group is not a shared
+  definition with instances: copies are independent.
+
+### small icons
+
+Toolbar commands shown as unlabelled icon cells, up to three rows high, beside a panel's large
+buttons.
+
+- **In SolidCraft:** Preferences › Layout › Ribbon › Small icons (`ribbon_small_icons`) adds
+  them to the Sketch tab's panels; a command's Show Small and Show Large menu items and the Small
+  column of Customize Toolbar choose them per command, kept as `small` in the toolbar settings
+  (`DESIGN/<tab>/<command>`). The constraint gallery of the Constrain panel is shown this way by
+  default.
+- **Don't use:** compact (that is the docked workspace layout), gallery (except for the constraint
+  gallery), grid on its own.
+- **Elsewhere:** small buttons, small icons.
+- **For translators:** not the Toolbar › Icons only setting, which hides the labels of the large
+  buttons, not Menus › Large icons (`ribbon_icon_grid`), which lays out a panel's drop-down,
+  and not the interface scale.
+
+### Smooth, Even out
+
+Two Form edits that step points toward the average of their neighbours along the cage edges:
+Smooth takes the whole step, Even out only the part of it that lies along the cage.
+
+- **In SolidCraft:** `form.prototype.smooth` with `mode` (`smooth`, `even_out`), `strength`,
+  `iterations`, `weights` and `points`.
+- **Don't use:** relax; fair (Fair Surface smooths a CAD surface).
+- **Elsewhere:** relax, Laplacian smoothing; tangential smoothing, slide (Even out).
+- **For translators:** Smooth is the action here, not the soft selection falloff of the same
+  name; Even out spreads the points evenly and is not "flatten".
+
+### snap (while drawing)
+
+The place near the cursor that a drawing tool puts the next point on: a sketch point, the crossing
+of two curves, the midpoint of a line, or the nearest place on a curve.
+
+The tool takes one by itself. Next Snap and Previous Snap choose another, which is then *held*: the
+point stays on it while the cursor moves.
+
+- **In SolidCraft:** `sketch.snap`, `sketch.snap.next`, `sketch.snap.previous`.
+- **Don't use:** magnet, osnap.
+- **Elsewhere:** object snap, inference, quick snap.
+- **For translators:** not a snap fit, which is a plastic part's catch.
+
 ### standard part
 
 A ready-made component, such as a screw, nut, washer, pin or bearing, that SolidCraft builds from
@@ -840,6 +1505,38 @@ flange slope.
 - **Elsewhere:** standard section, section size, section designation.
 - **For translators:** a steel section's size by name, not a dimension and not a standard part.
 
+### star point
+
+A point of a Form where more or fewer than four patches meet, or more than three on its open
+boundary.
+
+- **In SolidCraft:** Check Form CAD (`form.prototype.validate`) sorts the fitted patches' seams by
+  whether they run beside or end at one (`beside_star_point`, `ending_at_star_point`); Check Form
+  Cage (`form.prototype.cage_check`) lists them (`star_points`, with each one's `valence`). On a
+  T-spline Surface, an inner cage point where 3, or 5 and more, charts meet: `surface.tspline`
+  with `sides` makes one, `surface.tspline.net` lists them (`stars`), and the cage editor's Split
+  Round Star Point and Merge Round Star Point act on the rings round one.
+- **Don't use:** pole, singular point.
+- **Elsewhere:** extraordinary vertex, irregular vertex.
+- **For translators:** not a star shape or a rating star.
+
+### stroke
+
+A freehand curve in a sketch with its own color and diameter.
+
+- **In SolidCraft:** **Edit Stroke**, the `strokes` command input, and the saved `ink_color` and `ink_diameter` fields.
+
+### subassembly
+
+A component that holds components.
+
+The bill of materials counts the parts of a subassembly through it. A *linked subassembly* is
+a subassembly whose components come from a linked design.
+
+- **In SolidCraft:** `assembly.bom` (`levels: "top"` lists a subassembly as one row).
+- **Don't use:** sub-assembly, nested assembly.
+- **Elsewhere:** sub-assembly.
+- **For translators:** one word, without a hyphen.
 ### surface texture indication
 
 A drawing requirement for the small-scale shape of a manufactured surface, expressed by
@@ -850,6 +1547,32 @@ parameters and a production-process symbol.
 - **Don't use:** appearance, render material.
 - **For translators:** describes manufactured geometry and acceptance requirements.
 
+### T-point
+
+A point of a refined Form that lies on the side of a face, where an edge of a finer neighboring
+face ends.
+
+- **In SolidCraft:** Check Form Cage (`form.prototype.cage_check`) lists them (`t_points`).
+- **Don't use:** hanging node (for the Form's point).
+- **Elsewhere:** T-junction, T-vertex, hanging vertex.
+- **For translators:** the letter T, for the shape the edges make there; not a T-spline.
+
+### tab and slot
+
+A joint between two flat plates that meet at a right angle, made of tongues on one plate's edge
+(tabs) that pass through matching openings in the other plate's face (slots), with a clearance on
+each side of every tab.
+
+The tab plate gets the tabs, the slot plate gets the slots; a plate joint is one place where a tab
+plate's end meets a slot plate's face, and one feature can make several.
+
+- **In SolidCraft:** the `solid.tab_slot` command ("Tab and Slot") and its `tab_slot` feature
+  type; its `tab_plates`, `slot_plates`, `count`, `spacing`, `tab_width`, `end_distance`,
+  `clearance` (on each side) and `protrusion` parameters and design-file keys.
+- **Don't use:** slot and tab, tabbed joint, finger joint (a corner joint), mortise and tenon.
+- **Elsewhere:** tab and slot, slot and tab joint, tab-and-slot construction.
+- **For translators:** a tab is a tongue of a plate, not a tab of the window or the ribbon; see
+  *Words with more than one meaning*, "Tab" and "Clearance".
 ### thin-film interference
 
 Interference between coherent optical waves reflected at the interfaces of a thin layer.
@@ -866,6 +1589,33 @@ The ordered list of a design's features, which SolidCraft computes from first to
 - **Elsewhere:** timeline, history, feature tree.
 - **For translators:** not the undo history.
 
+### tip (of a loft)
+
+How a loft closes at a sketch point that ends it: in a point, its walls straight from the
+profile, or in a dome that reaches the sketch point tangent to the plane through it parallel to
+the profile's sketch plane.
+
+- **In SolidCraft:** the `tip` key of a point section of `solid.loft` (`{sketch, point, tip}`)
+  and of the design file: `pointed` (the default, and a loft saved without the key) or
+  `tangent`; the Loft dialog's Tip row, shown when a sketch point is among the profiles.
+- **Don't use:** end condition (that is how a loft leaves a profile or a face), cap, apex (for
+  the choice; the apex is the sketch point itself).
+- **Elsewhere:** point end condition, sharp or tangent point, domed end.
+- **For translators:** the end of the solid, not a hint or a piece of advice; "Tangent" is the
+  geometric relation, as in a tangent constraint.
+
+### triangle edges (of a mesh body)
+
+The sides of a mesh body's triangles, drawn as faint lines on that body to show how it is
+triangulated.
+
+- **In SolidCraft:** `body.triangle_edges {body | bodies, show}`, the mesh body menu's Show
+  Triangle Edges and Hide Triangle Edges, and the design file's `triangle_edge_bodies` (by body
+  name). Off unless set on the body.
+- **Don't use:** wireframe (that is a visual style for every body), mesh lines, facet lines.
+- **Elsewhere:** facet edges, mesh edges, show mesh.
+- **For translators:** not the body's edge lines (its outlines), and not a solid's edges.
+
 ### turn (of two rounds)
 
 How two rounds of a fillet continue where they turn round a sharp corner edge between them, such
@@ -874,15 +1624,39 @@ edge as a torus, where the rolling ball can pass the edge and the rounds are one
 straight edge square to them.
 
 - **In SolidCraft:** the `turn` parameter of `solid.fillet` and its design-file key: `auto` (the
-  default for a new fillet, "Auto": swept where the swept turn is built, mitred
-  elsewhere), `mitre` (a fillet saved without the key, as older designs are) or `swept`; the
-  Fillet dialog's Turns row. A fillet at per-edge radii (`radii`) is the exception: it is
-  mitred when it names no turn, since a swept turn takes one radius, so a caller that wants
-  Auto there says `turn: auto`.
+  default for a new fillet, "Auto": mitred, swept only where the mitre is not built), `mitre` (a
+  fillet saved without the key, as older designs are) or `swept` ("Swept": swept where the
+  swept turn is built, mitred elsewhere; what `auto` was before, and what older designs' `auto`
+  fillets open as); the Fillet dialog's Turns row. A fillet at per-edge radii (`radii`) is
+  mitred when it names no turn or `auto`, since a swept turn takes one radius.
 - **Don't use:** corner (that is what fills a corner where three rounded edges meet, `corner`).
 - **Elsewhere:** mitred corner, swept corner, corner sweep.
 - **For translators:** "Mitre" and "Swept" name the two shapes, not a direction of travel;
   "Auto" names the choice between them, made at each corner.
+
+### Unified design
+
+A way of working where one `.sc` file holds everything: its parts, its assemblies and its drawings.
+The default. It mixes freely with a *Linked design*: a `.sc` may link part and assembly files too.
+
+- **In SolidCraft:** a `.sc` design; its drawings are in its own file (`drawings/` in the container).
+- **Don't use:** hybrid design, single-file mode.
+- **Elsewhere:** multi-body part file.
+- **For translators:** one file holds all of the design.
+
+### value basis
+
+What kind of number a value on a *material card* is: a least, greatest, typical, stated or
+statistical value.
+
+A value with no basis is reported as unspecified; nothing is assumed. The A and B bases are the
+statistical lower bounds that 99% and 90% of a population meet with 95% confidence.
+
+- **In SolidCraft:** the `basis` key of a card property (`minimum`, `typical`, `nominal`,
+  `characteristic`, `a_basis`, `b_basis`, `maximum`); the report's `unspecified_basis` list.
+- **Don't use:** value type, quality (both mean other things).
+- **Elsewhere:** basis, design allowable basis, value type.
+- **For translators:** the basis of a number; not a base plane or a base feature.
 
 ### view angles
 
@@ -970,19 +1744,30 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | Profile | a closed region of a sketch that a feature uses | profile | `solid.extrude`, `solid.revolve` |
 | | the cross-section a frame member follows | frame profile | `frame.profile.*` |
 | | a named set of preferences | *settings profile* | `settings.profile.*`, Preferences › General |
+| Grid | the grid drawn in the viewport and sketches | grid | "Grid follows the view" (`grid_follows_view`) |
+| | icon cells beside a panel's large buttons | *small icons* | Preferences › Layout › Ribbon |
+| | another CAD tool's keys on SolidCraft's commands | *keyboard profile* | `keyboard_profile`, Preferences › Shortcuts |
 | Gap | the space a hem leaves | hem gap | the Hem dialog's Gap row |
+| | the clearance between two flanges at a sheet corner | *corner gap* | the Gap row in a Flange corner card or the Corner Join dialog |
 | | an open end in the sketch continuity legend | open end | the sketch continuity legend |
 | | the space left between welded frame members | *weld gap* | the Frame Member dialog's Gap rows, `gap` |
+| Allowance | the flat length a bend takes in a flat pattern | *bend allowance* | Sheet Metal Rules › Unfold › Bend Allowance |
+| | how much wider (or narrower) a hole is drilled than its standard size, so a printed part fits | allowance (hole) | the Hole dialog's Allowance row, `ui.hole_allowance`, `solid.hole`'s `allowance` |
 | Clearance | the Clearance command | clearance check | `inspect.clearance` |
-| | a minimum distance field | clearance | the Interference and plastic rules dialogs |
+| | a minimum distance field | clearance | the Interference and plastic rules dialogs; `solid.finger_joint` |
 | | a hole sized for a bolt to pass through | clearance (hole) | the Hole dialog's Hole Tap Type, `ui.hole_clearance` |
 | | the room a Combine cut leaves round its tools | offset (Combine) | the Combine dialog's Offset, `ui.combine_offset` |
+| | the room between a tab and its slot, on each side | clearance (joint) | the Tab and Slot dialog's Clearance row, `ui.tab_slot.clearance` |
+| | the radial room a modelled thread's profile is moved by, so printed parts fit | clearance (thread) | the Thread dialog's Clearance row, `ui.thread_clearance` |
+| Finish | end a mode or a sketch | finish | the green check mark of Assemble and Annotate mode, `Finish` |
+| | how a surface is treated: brushed, powder coated | surface finish | Design Properties, the bill of materials, `ui.design_properties.finish` |
 | Fit | fit the view to the model | fit (view) | the view's Fit action, `ui.fit` |
 | | how much room a clearance hole leaves around the bolt | clearance fit | the Hole dialog's Fit, `ui.clearance_fit` |
 | Flat | a hole's flat bottom | flat bottom | the Hole dialog's tip |
 | | a hem that lies flat on the sheet | flat hem | the Hem dialog's type |
 | Tab | flat material a sheet metal Tab adds to a panel | tab (sheet metal) | `sheet.tab`, `cmd.sheet_tab` |
 | | a page of the ribbon or of a document strip | tab (ribbon, document) | the ribbon tabs, the document tabs |
+| | a tongue on a plate's edge that goes through a slot | tab (joint) | `solid.tab_slot`, `ui.tab_slot.*` |
 | Round | a round relief or corner shape | round (shape) | relief shapes, plastic rests, ruled surface corners |
 | | a fillet | *fillet* | `solid.fillet` |
 | Normal | a sketch entity that isn't a construction entity | normal (line type) | the sketch palette's line type |
@@ -991,7 +1776,7 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | | a component with a row of its own in a bill of materials | normal (bill of materials type) | `bom_type` |
 | Quantity | the number of pattern instances | count | the pattern dialogs' Quantity rows, `ui.quantity` |
 | | what the motion plot shows: value, velocity or acceleration | plotted quantity | the motion study's Quantity row, `motion.plot_quantity` |
-| Reference | an edge a hole or cylinder keeps its distance from | *reference edge* | `references` of `solid.hole` and `solid.cylinder`, `ui.reference_1` |
+| Reference | an edge a hole, cylinder or cone keeps its distance from | *reference edge* | `references` of `solid.hole`, `solid.cylinder` and `solid.cone`, `ui.reference_1` |
 | | the measured values a material is checked against | reference (material) | `material.editor.reference` |
 | | the distance a light's intensity is given for | reference distance (light) | `render.cpu_light_reference` |
 
@@ -999,11 +1784,26 @@ Some translations show the clash today: Japanese and Chinese show a hole's flat 
 word for "unfold" or "plane", Chinese shows "Round" as "fillet", and Chinese and Russian show the
 Normal line type as "normal vector".
 
+## Weld graphic
+
+A saved record of a weld's manufacturing settings and optional manual symbol.
+It is separate from timeline features and bodies; creating it does not add a
+solid bead or change mass properties.
+
 ## Mounting plate
 
 A separate, constant-thickness plate attached to a structural member's planar face,
 used as a base plate or bolted end plate. A bolt pattern describes the through holes
 in the plate; creating one does not drill or join the supporting member.
+
+**rigid** is used for four things:
+
+- a *rigid joint*, which holds two occurrences together;
+- a *rigid group*, the Rigid Group command, which joins several occurrences with rigid joints;
+- an imported assembly, whose components are held together by rigid joints until Unlock
+  Contents;
+- a *rigid occurrence* of a linked subassembly, which has no joints at all and moves as one
+  body because the linked design places its components.
 
 ## Two commands, one label
 

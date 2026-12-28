@@ -3,6 +3,7 @@
 //!
 //! Curved operands are built on solidcore itself.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::mpsc;
@@ -331,6 +332,42 @@ fn a_failed_closest_point_counts_as_off_the_piece() {
     })
     .unwrap();
     assert!(super::history::moved(&body, &order, &adjacency, &[(0, &at)], tol), "off the piece");
+}
+
+/// `moved_at` (#11615): a point the tag took on an edge still whole is checked against where the
+/// edge runs now at the same fraction of its parameter, and spared the closest-point solve when
+/// it lies within `tol` there, since the edge's nearest point is then no farther. Every edge of
+/// box A, tagged where it lies: still where it lay, with no solve (the samples) and with three a
+/// edge (`moved`, as before). The same points moved 1 mm off: moved both ways, and the samples
+/// spare nothing, so a point off its edge always reaches the solve.
+#[test]
+fn an_edge_still_where_it_lay_needs_no_closest_point_solve() {
+    let body = A.core();
+    let order = body.own_order();
+    let adjacency = body.adjacency(&order).unwrap();
+    let tol = body.tolerance().unwrap();
+    let samples = body.edge_samples(&order, &super::history::SAMPLES).unwrap();
+    let lies = |e: usize, i: usize| samples.get(e).and_then(|s| s.get(i)).copied();
+    let solves = |f: &dyn Fn() -> bool| {
+        super::history::SOLVES.set(0);
+        (f(), super::history::SOLVES.get())
+    };
+    assert_eq!(samples.len(), 12);
+    for (e, at) in samples.iter().enumerate() {
+        assert_eq!(at.len(), 5, "edge {e}");
+        let pieces = [(e, at.as_slice())];
+        let with = solves(&|| super::history::moved_at(&body, &order, &adjacency, &pieces, tol, &lies));
+        let without = solves(&|| super::history::moved(&body, &order, &adjacency, &pieces, tol));
+        assert_eq!((with, without), ((false, 0), (false, 3)), "edge {e}");
+        // Only the interior samples move off the edge: the ends still span it, so `moved_at`
+        // reaches the samples, finds the first one away from where the edge lay, and solves for
+        // it, as the old path does (#31281 review).
+        let off: Vec<[f64; 3]> = at.iter().enumerate().map(|(i, p)| if i >= 2 { [p[0] + 1.0, p[1] + 1.0, p[2] + 1.0] } else { *p }).collect();
+        let pieces = [(e, off.as_slice())];
+        let with = solves(&|| super::history::moved_at(&body, &order, &adjacency, &pieces, tol, &lies));
+        let without = solves(&|| super::history::moved(&body, &order, &adjacency, &pieces, tol));
+        assert_eq!((with, without), ((true, 1), (true, 1)), "edge {e} moved off its curve");
+    }
 }
 
 /// Rig case booleans/2928, reduced (fork c2e3d9d): a ring, r 3..5 about (0, 10), z 0..2, unioned
@@ -677,4 +714,66 @@ fn a_boolean_failure_from_another_operation_keeps_its_status() {
     assert!(matches!(status(geom(GeomFailure::Failed("the matrix is singular"))), Error::Status(1001)));
     assert!(matches!(status(geom(GeomFailure::CoincidentPoints)), Error::Status(0)));
     assert!(matches!(status(geom(GeomFailure::ToleranceTooSmall { tolerance: 0.0 })), Error::Status(1007)));
+}
+
+/// Two 9 mm-diameter circular tubes meeting end-to-end across a shared cut plane at z = 0
+/// (both coaxial and with a 1 deg axis tilt) join cleanly through `boolean_tagged_owned`
+/// (shared and owned operands) and `union_all_tagged`, keeping both operand origins.
+#[test]
+fn tagged_owned_and_union_all_join_coincident_cut_tubes() {
+    use std::collections::BTreeSet;
+
+    let radius = 4.5;
+    for tilt_deg in [0.0_f64, 1.0_f64] {
+        let make_pair = || {
+            let tube_a = if tilt_deg == 0.0 {
+                make_cylinder([0.0, 0.0, -20.0], radius, 20.0).unwrap()
+            } else {
+                let raw = make_cylinder([0.0, 0.0, -25.0], radius, 30.0).unwrap();
+                let (s, c) = tilt_deg.to_radians().det_sin_cos();
+                let tilted =
+                    super::transform::transform(&raw, &[[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
+                let cut_halfspace = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+                boolean(&tilted, &cut_halfspace, BooleanOp::Subtract).unwrap().unwrap()
+            };
+            let tube_b = make_cylinder([0.0, 0.0, 0.0], radius, 20.0).unwrap();
+            (tube_a, tube_b)
+        };
+
+        let (a0, b0) = make_pair();
+        let expected_vol = volume(&a0, 1e-6).unwrap() + volume(&b0, 1e-6).unwrap();
+
+        let shared = super::boolean::boolean_tagged_owned(Ok(&a0), Ok(&b0), BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("tilt {tilt_deg} deg shared: {e:?}"))
+            .unwrap();
+        assert_eq!(solid_count(&shared).unwrap(), 1, "tilt {tilt_deg} deg shared");
+        assert!(
+            (volume(&shared, 1e-6).unwrap() - expected_vol).abs() <= 1e-5 * expected_vol,
+            "tilt {tilt_deg} deg shared: {} vs {expected_vol}",
+            volume(&shared, 1e-6).unwrap()
+        );
+        let sh = super::history::read(&shared).unwrap();
+        let s_origins: BTreeSet<usize> = sh.faces.iter().flat_map(|f| f.origins.iter().map(|o| o.0)).collect();
+        assert_eq!(s_origins, BTreeSet::from([0, 1]), "tilt {tilt_deg} deg shared");
+
+        let (a1, b1) = make_pair();
+        let owned = super::boolean::boolean_tagged_owned(Err(a1), Err(b1), BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("tilt {tilt_deg} deg owned: {e:?}"))
+            .unwrap();
+        assert_eq!(solid_count(&owned).unwrap(), 1, "tilt {tilt_deg} deg owned");
+        assert!(
+            (volume(&owned, 1e-6).unwrap() - expected_vol).abs() <= 1e-5 * expected_vol,
+            "tilt {tilt_deg} deg owned: {} vs {expected_vol}",
+            volume(&owned, 1e-6).unwrap()
+        );
+
+        let (a2, b2) = make_pair();
+        let all = super::boolean::union_all_tagged(&[&a2, &b2]).unwrap_or_else(|e| panic!("tilt {tilt_deg} deg union_all_tagged: {e:?}"));
+        assert_eq!(solid_count(&all).unwrap(), 1, "tilt {tilt_deg} deg union_all_tagged");
+        assert!(
+            (volume(&all, 1e-6).unwrap() - expected_vol).abs() <= 1e-5 * expected_vol,
+            "tilt {tilt_deg} deg union_all_tagged: {} vs {expected_vol}",
+            volume(&all, 1e-6).unwrap()
+        );
+    }
 }

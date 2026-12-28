@@ -1,13 +1,14 @@
 //! Bounded roots on exact curve pieces against an infinite line or complete circle.
 //! Rational pieces are intersected in homogeneous coordinates, without sampled chords.
-use solidcore_record::{Seg2, Vec2};
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 use solidcraft_sketch::{Shape, intersections};
 
 use crate::{Result, params::bad};
 
 /// A round support squares the piece in homogeneous form.
-const MAX_COEFFICIENTS: usize = 2 * solidcore_record::MAX_BEZIER_DEGREE + 1;
+const MAX_COEFFICIENTS: usize = 2 * solidcraft_kernel::api::record::MAX_BEZIER_DEGREE + 1;
 
 fn choose(n: usize, k: usize) -> f64 {
     (0..k.min(n - k)).fold(1.0, |value, i| value * (n - i) as f64 / (i + 1) as f64)
@@ -43,6 +44,11 @@ fn roots(c: &[f64], budget: &mut usize, cmd: &str) -> Result<Vec<f64>> {
     }
     let eps = scale * 2e-13;
     if c.len() == 1 {
+        return Ok(Vec::new());
+    }
+    // Each value on 0..1 is a weighted mean of the coefficients: all well clear of zero on one
+    // side, it has no root there, tangent or not, and spends no work looking (#34203).
+    if c.iter().all(|v| *v > 2.0 * eps) || c.iter().all(|v| *v < -2.0 * eps) {
         return Ok(Vec::new());
     }
     let d: Vec<f64> = c.windows(2).map(|w| (w[1] - w[0]) * (c.len() - 1) as f64).collect();
@@ -124,7 +130,7 @@ pub(in crate::cmd) fn hits_for(cmd: &str, support: &Shape, seg: &Seg2, budget: &
     let (points, weights): (Vec<Vec2>, Vec<f64>) = match *seg {
         Seg2::Cubic { p0, p1, p2, p3 } => (vec![p0, p1, p2, p3], vec![1.0; 4]),
         Seg2::Conic { a, apex, b, w } if w.is_finite() && w > 0.0 => (vec![a, apex, b], vec![1.0, w, 1.0]),
-        Seg2::Bezier { n, p } if (1..=solidcore_record::MAX_BEZIER_DEGREE).contains(&usize::from(n)) => {
+        Seg2::Bezier { n, p } if (1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE).contains(&usize::from(n)) => {
             (p[..=usize::from(n)].to_vec(), vec![1.0; usize::from(n) + 1])
         }
         _ => return Err(bad(cmd, "invalid exact curve piece")),
@@ -148,7 +154,7 @@ pub(in crate::cmd) fn hits_for(cmd: &str, support: &Shape, seg: &Seg2, budget: &
         }
         Shape::Round { r, .. } => {
             let (xx, yy, dd) = (product(&x, &x), product(&y, &y), product(&weights, &weights));
-            xx.iter().zip(&yy).zip(&dd).map(|((x, y), d)| x + y - (r / scale).powi(2) * d).collect()
+            xx.iter().zip(&yy).zip(&dd).map(|((x, y), d)| x + y - (r / scale).det_powi(2) * d).collect()
         }
     };
     if c.iter().all(|v| v.abs() < 1e-28) {
@@ -210,7 +216,7 @@ mod tests {
             elevated.push(y[n - 1]);
             y = elevated;
         }
-        let mut points = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+        let mut points = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
         for (i, p) in points.iter_mut().take(8).enumerate() {
             *p = Vec2::new(10.0 + i as f64 * 20.0 / 7.0, y[i]);
         }
@@ -229,6 +235,18 @@ mod tests {
         let found = hits(&circle, &target, &mut 10000).unwrap();
         assert_eq!(found.len(), 1, "degree fourteen tangent {found:?}");
         assert!(found[0].dist(Vec2::new(20.0, 0.0)) < 1e-7);
+    }
+
+    /// #34203: a zigzag span wholly below the line y = 100 has no root and spends no work, though
+    /// its height turns twice; one that crosses still needs the work.
+    #[test]
+    fn a_piece_clear_of_the_line_spends_no_work() {
+        let target = Seg2::Cubic { p0: Vec2::new(0.0, -10.0), p1: Vec2::new(3.0, 30.0), p2: Vec2::new(7.0, -30.0), p3: Vec2::new(10.0, 10.0) };
+        let above = Shape::Line { a: Vec2::new(1000.0, 100.0), b: Vec2::new(1002.0, 100.0) };
+        assert_eq!(hits(&above, &target, &mut 0).unwrap(), Vec::new());
+        let across = Shape::Line { a: Vec2::new(1000.0, 0.0), b: Vec2::new(1002.0, 0.0) };
+        assert!(hits(&across, &target, &mut 0).is_err());
+        assert_eq!(hits(&across, &target, &mut 10000).unwrap().len(), 3);
     }
 
     #[test]

@@ -30,6 +30,7 @@ use solidcore::blend::fillet_section::section::GN_DEFAULT_THUMBWEIGHT;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::{KernelOptions, UpstreamFixes};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::Point3;
 use solidcore::primitive::api_primitives::create_box;
 use solidcore::query::api_queries::edge_closest_point;
@@ -697,7 +698,7 @@ fn tilted_pipe_rounded(k: &mut Kernel, xsect: u32, continuity: u32, thumbweight:
     let phi = 4.0_f64.to_radians();
     let place = Axis2Placement::new(
         Point3::new(0.0, 20.0, 16.0),
-        Vec3::new(-phi.sin(), 0.0, -phi.cos()),
+        Vec3::new(-det::sin(phi), 0.0, -det::cos(phi)),
         Vec3::new(0.0, 1.0, 0.0),
     );
     solidcore::topology::brep::p5::transform(k, &mut pipe, &place, None, false).unwrap();
@@ -889,12 +890,20 @@ fn a_round_on_a_reopened_round_lies_on_it() {
             // The 3 solves above the 13 measured before the section's curve ended on the crossing
             // (#2907) are that evaluator drift (#3159). The ceiling becomes a derived count once
             // #3159 is decided.
+            //
+            // The share: the net answers at least 99% of this face's evaluations (with the
+            // scope off it answers none: all 146 711 were S's). It is a share of what the
+            // session asks, not a count of the session's questions: the cut check's material
+            // test, which classifies a section's middle by its ray alone where the ray finds the
+            // material, no longer solves those middles against the boundary, and the net
+            // evaluations fell from the 150 948 recorded above to 61 768, S's own 65 unchanged. The
+            // definition's own work is held by the counts above, whatever the session asks.
             assert!(pb.bound() < 1e-8, "the bound {:e}", pb.bound());
             assert!(
                 counts.evaluations <= 65
                     && counts.solves <= 16
                     && counts.most_newton_steps <= 1
-                    && counts.evaluations * 1000 <= counts.net_evaluations,
+                    && counts.evaluations * 100 <= counts.net_evaluations,
                 "{counts:?}"
             );
         }

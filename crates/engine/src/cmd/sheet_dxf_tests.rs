@@ -2,11 +2,13 @@
 //! a laser-cutting shop can use it as it is: layers by role, bend notes, letters cut or etched,
 //! one file per sheet body.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
-use serde_json::{Value, json};
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_io::{DxfEntityWeight, DxfShape, DxfTextRecordKind};
 
 use crate::Session;
@@ -166,7 +168,7 @@ fn encoded_text(e: &Entity) -> String {
 }
 
 /// All loops of the flat pattern (outlines, cut-outs, islands).
-fn loops(s: &Session) -> Vec<solidcore_record::Loop2> {
+fn loops(s: &Session) -> Vec<cad_values::Loop2> {
     let regions = s.model.state().surface_sheets[0].shown().regions;
     regions.iter().flat_map(|r| std::iter::once(r.outer.clone()).chain(r.holes.clone())).collect()
 }
@@ -174,9 +176,9 @@ fn loops(s: &Session) -> Vec<solidcore_record::Loop2> {
 /// The cuts a sheet's flat makes along split edges' junctions (`SurfaceSheet::slits`), as the flat
 /// shows them: each as a loop out along the cut and back, as the flat model spliced them into its
 /// outline.
-fn junction_cuts(s: &Session) -> Vec<solidcore_record::Region2> {
+fn junction_cuts(s: &Session) -> Vec<cad_values::Region2> {
     let slits = s.model.state().surface_sheets.first().map(|sk| sk.shown().slits).unwrap_or_default();
-    slits.iter().map(|&[a, b]| solidcore_record::Region2 { outer: solidcore_record::Loop2::polygon(&[a, b]), holes: Vec::new() }).collect()
+    slits.iter().map(|&[a, b]| cad_values::Region2 { outer: cad_values::Loop2::polygon(&[a, b]), holes: Vec::new() }).collect()
 }
 
 /// The profiles of the DXF read into a new sketch: their areas, largest first.
@@ -317,7 +319,7 @@ fn arcs_option_writes_only_lines_and_tangent_arcs_within_a_thousandth() {
     // Distance to the ellipse ((x − 40)/15)² + ((y − 30)/8)² = 1, to first order |f| / |∇f|.
     let off = |p: Vec2| {
         let (x, y) = (p.x - 40.0, p.y - 30.0);
-        let f = (x / 15.0).powi(2) + (y / 8.0).powi(2) - 1.0;
+        let f = (x / 15.0).det_powi(2) + (y / 8.0).det_powi(2) - 1.0;
         f.abs() / Vec2::new(2.0 * x / 225.0, 2.0 * y / 64.0).len()
     };
     // (The joint of a biarc's two arcs lies within the tolerance of the curve, not on it.)
@@ -403,7 +405,7 @@ fn the_flat_pattern_is_on_layers_by_role_and_inner_contours_come_first() {
     // OUTLINE: the tray's outer contour alone, one entity for each of its segments (lines and arcs).
     let regions = s.model.state().surface_sheets[0].shown().regions;
     let plate =
-        regions.iter().max_by(|a, b| a.area().total_cmp(&b.area())).map(|r| r.outer.clone()).unwrap_or(solidcore_record::Loop2 { segs: Vec::new() });
+        regions.iter().max_by(|a, b| a.area().total_cmp(&b.area())).map(|r| r.outer.clone()).unwrap_or(cad_values::Loop2 { segs: Vec::new() });
     assert_eq!(
         on("OUTLINE").len(),
         solidcraft_io::path_shapes(solidcraft_io::DxfPath::Closed(&plate), solidcraft_io::DxfPathStyle::Exact).unwrap().len(),
@@ -818,7 +820,11 @@ fn bad_export_options_are_refused_not_ignored() {
 fn the_file_of_a_body_is_named_after_it_and_no_two_share_a_name() {
     // (Windows writes the separator it adds as `\`.)
     let names = |path: &str, bodies: &[&str]| -> Vec<String> {
-        super::body_paths(path, &bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>()).into_iter().map(|p| p.replace('\\', "/")).collect()
+        super::body_paths(path, &bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.replace('\\', "/"))
+            .collect()
     };
     assert_eq!(names("out/panel.dxf", &["Lid", "Side Wall"]), ["out/panel-Lid.dxf", "out/panel-Side Wall.dxf"]);
     // The extension is the path's, and .dxf when it has none.
@@ -828,6 +834,88 @@ fn the_file_of_a_body_is_named_after_it_and_no_two_share_a_name() {
     assert_eq!(names("p.dxf", &["a/b:c", "  ", "wall."]), ["p-a_b_c.dxf", "p-body.dxf", "p-wall.dxf"]);
     // Two bodies that would share a file (in any case) get a number.
     assert_eq!(names("p.dxf", &["Lid", "lid", "LID", "Lid_2"]), ["p-Lid.dxf", "p-lid_2.dxf", "p-LID_3.dxf", "p-Lid_2_2.dxf"]);
+}
+
+/// Two bodies whose names are one name on a disk that ignores case and Unicode form (macOS,
+/// Windows) must not be given one file: the second export would replace the first. A body name
+/// longer than a file name may be is cut, not left to fail the write after earlier bodies' files
+/// were made.
+#[test]
+fn per_body_file_names_are_distinct_on_a_disk_that_folds_unicode_and_fit_a_file_name() {
+    let names = |bodies: &[&str]| -> Vec<String> {
+        super::body_paths("p.dxf", &bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+            .collect()
+    };
+    // `É` as one character, then as `E` with a combining accent: one file name on macOS.
+    let files = names(&["\u{c9}tag\u{e8}re", "E\u{301}tage\u{300}re", "\u{e9}TAG\u{c8}RE"]);
+    let keys: std::collections::HashSet<String> = files.iter().map(|f| solidcraft_io::vfs::name_key(f)).collect();
+    assert_eq!(keys.len(), 3, "{files:?}");
+    assert_eq!(files[0], "p-\u{c9}tag\u{e8}re.dxf", "the first keeps its name");
+    // A 300-byte body name gives a file name a disk accepts, and two such names stay apart.
+    let long = "b".repeat(300);
+    let files = names(&[&long, &long.to_uppercase()]);
+    assert!(files.iter().all(|f| f.len() <= 255), "{:?}", files.iter().map(String::len).collect::<Vec<_>>());
+    assert_ne!(files[0].to_lowercase(), files[1].to_lowercase());
+    let wide = "\u{5757}".repeat(100);
+    assert!(names(&[&wide])[0].len() <= 255);
+    // A name whose whole file name fits is kept, however long the body's part is.
+    let fits = "b".repeat(249);
+    assert_eq!(names(&[&fits]), [format!("p-{fits}.dxf")]);
+    // The path's own name and the number count too: a 200-byte stem leaves 50 bytes.
+    let of = |stem: usize, bodies: &[&str]| {
+        super::body_paths(&format!("{}.dxf", "s".repeat(stem)), &bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>())
+    };
+    let body = "b".repeat(101);
+    let files = of(200, &["A", &body, &body]).unwrap_or_default();
+    assert_eq!(files.iter().map(String::len).collect::<Vec<_>>(), [206, 255, 255], "{files:?}");
+    assert_ne!(files[1], files[2]);
+    // A path name with no room left for a body's name is refused.
+    assert!(of(249, &["A"]).is_some());
+    assert!(of(250, &["A"]).is_none());
+    assert!(of(249, &["A", "a"]).is_none(), "no room for `_2`");
+}
+
+/// The refusal comes before the first file is written.
+#[test]
+fn a_path_too_long_for_the_bodies_names_writes_no_file() {
+    let mut s = lid_and_wall();
+    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-dxf-long-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_default();
+    // 250 bytes of stem and `-.dxf` leave no byte for a body's name.
+    let path = dir.join(format!("{}.dxf", "s".repeat(250))).to_string_lossy().to_string();
+    let refused = s.execute("sheet.export_dxf", &json!({"per_body": true, "path": path})).map(|_| ()).map_err(|e| e.to_string());
+    assert!(refused.as_ref().is_err_and(|e| e.contains("too long")), "{refused:?}");
+    assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(99), 0);
+    // With room for part of each name, every file is written, not the first one only.
+    let path = dir.join(format!("{}.dxf", "s".repeat(245))).to_string_lossy().to_string();
+    let r = s.execute("sheet.export_dxf", &json!({"per_body": true, "path": path})).map_err(|e| e.to_string());
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A per-body export that stops part way says which files it had written by then, so nobody
+/// takes the first body's new file for the whole set (the OBJ, URDF, MJCF and SDF exports say it too).
+#[test]
+fn a_per_body_export_that_fails_part_way_names_the_files_already_written() {
+    let mut s = lid_and_wall();
+    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-dxf-partial-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_default();
+    // A folder where the second body's file goes: that write fails after the first has landed.
+    std::fs::create_dir_all(dir.join("panel-Side Wall.dxf")).unwrap_or_default();
+    let path = dir.join("panel.dxf").to_string_lossy().to_string();
+    let refused = s.execute("sheet.export_dxf", &json!({"per_body": true, "path": path})).map(|_| ()).map_err(|e| e.to_string());
+    let first = dir.join("panel-Lid.dxf").to_string_lossy().to_string();
+    assert!(std::path::Path::new(&first).is_file(), "the first file was written");
+    let message = refused.err().unwrap_or_default();
+    assert!(message.contains("Side Wall"), "names the file that failed: {message}");
+    assert!(message.contains(&format!("written before it: {first}")), "names the file already written: {message}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #4314: a cutter that cuts every line gets a file without the bend lines, or with everything
@@ -1077,7 +1165,7 @@ fn segments_on_opposite_sides_cut_the_blank_at_the_junction() {
     let mut s = plate_in(sheet_of_2mm(), &[]);
     run(&mut s, "sheet.flange", flange([false, true], ["20 mm", "20 mm"]));
     let (from, to) = (Vec2::new(50.0, 3.0), Vec2::new(50.0, 3.0 - (PI + 17.0)));
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let outline_of = |s: &mut Session| -> Vec<(Vec2, Vec2)> {
@@ -1154,7 +1242,7 @@ fn a_notch_through_a_junctions_far_edge_still_parts_the_blank() {
     // The bend line, and where the material left ends outward of it: the notch's edge.
     let bend = Vec2::new(50.0, 3.0);
     let left = Vec2::new(50.0, -10.0);
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1207,7 +1295,7 @@ fn a_round_notch_over_a_junctions_far_edge_ends_the_cut_on_the_arc() {
     run(&mut s, "solid.extrude", json!({"sketch":"Notch","through_all":true,"operation":"cut","direction":"symmetric"}));
     let bend = Vec2::new(50.0, 3.0);
     let on_arc = Vec2::new(50.0, far + 5.0);
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1281,7 +1369,7 @@ fn every_surviving_bridge_of_a_junction_is_cut() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch":"Notch","through_all":true,"operation":"cut","direction":"symmetric"}));
     let bridges = [(Vec2::new(50.0, 3.0), Vec2::new(50.0, -8.0)), (Vec2::new(50.0, -10.0), Vec2::new(50.0, -15.0))];
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1342,7 +1430,7 @@ fn a_junction_cut_stops_at_its_own_tip_on_a_c_shaped_blank() {
     run(&mut s, "solid.extrude", json!({"sketch":"Notch","through_all":true,"operation":"cut","direction":"symmetric"}));
     let bend = Vec2::new(50.0, 3.0);
     let left = Vec2::new(50.0, -10.0);
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1352,7 +1440,7 @@ fn a_junction_cut_stops_at_its_own_tip_on_a_c_shaped_blank() {
         regions.iter().map(|r| r.outer.segs.len()).collect::<Vec<_>>()
     );
     // Nothing slits the foot: no cut crosses y −30…−40 at x = 50.
-    let foot_cut = |lp: &solidcore_record::Loop2| {
+    let foot_cut = |lp: &cad_values::Loop2| {
         lp.segs.iter().any(|s| match *s {
             Seg2::Line { a, b } => (a.x - 50.0).abs() < 1e-6 && (b.x - 50.0).abs() < 1e-6 && a.y > -30.5 && a.y < -29.5 && b.y > -40.5 && b.y < -39.5,
             _ => false,
@@ -1414,11 +1502,11 @@ fn opposite_side_stretches_of_different_angles_cut_from_the_inner_bend_line() {
     // nearer far edge; starting at the farther-out bend line, y = 1.242640687, left the strip
     // y 1.242640687…3 joined.
     let inner = Vec2::new(50.0, 3.0);
-    let farther_out = Vec2::new(50.0, 3.0 * (PI / 8.0).tan());
+    let farther_out = Vec2::new(50.0, 3.0 * (PI / 8.0).det_tan());
     let nearer_far = Vec2::new(50.0, 3.0 - (PI + 17.0));
     let offset = inner.y - farther_out.y;
     assert!(offset > 1.0, "the test's bend lines are only {offset} mm apart, too close to show the strip: {farther_out:?}");
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1458,10 +1546,13 @@ fn opposite_side_stretches_of_different_angles_cut_from_the_inner_bend_line() {
 // Outputs first recorded from upstream main at c0fb2cbce93b1e040bcbc73a917e5b5c262889e4, then
 // re-recorded on #9245 (the flat derived from the part's surfaces), on x86_64 Windows with main's
 // #16617 and #16825 merged in. The exact-curve outputs are byte for byte those of #9245 before the
-// merge, so the shared converter and the owned layer file keep its output; the arc-fitted ones
-// follow the platform's math library (see UBUNTU_MATH_OUTPUTS). Fixtures and semantic assertions
-// are unchanged. Re-recorded again for main's DXF number rule (#5321): lengths on a 1e-9 grid,
-// other values at twelve decimals; 45 files changed, the JSON, text and Unicode cases did not.
+// merge, so the shared converter and the owned layer file keep its output. Fixtures and semantic
+// assertions are unchanged. Re-recorded again for main's DXF number rule (#5321): lengths on a
+// 1e-9 grid, other values at twelve decimals; 45 files changed, the JSON, text and Unicode cases
+// did not. The 14 arc-fitted outputs followed the platform's math library (Windows' here, a second
+// table held Ubuntu glibc 2.39's) until det's transcendental functions gave the same bits on every
+// platform (#13866, #28481): they are re-recorded from that run, one set for every platform, and
+// the per-platform table is gone. The other 40 are unchanged.
 // These byte pins are fixed expectations, never regenerated by the test.
 #[cfg(not(target_arch = "wasm32"))]
 mod byte_regressions {
@@ -1470,37 +1561,38 @@ mod byte_regressions {
 
     type ExpectedOutput = (&'static str, usize, &'static str);
 
-    const EXPECTED_OUTPUTS: [ExpectedOutput; 53] = [
+    const EXPECTED_OUTPUTS: [ExpectedOutput; 54] = [
         ("circle-cutout-shapes.json", 48, "c634654c54b427c376b74eb30facd6c6d4cfa41ad4ae5dd51d3b31afc76ed458"),
         ("circle-two-halves-exact.dxf", 5964, "40a43a719bac03a9cbbbdc2db260ee17b182364704285b7a397e4428e3bd59df"),
         ("circle-two-halves-arcs.dxf", 5964, "40a43a719bac03a9cbbbdc2db260ee17b182364704285b7a397e4428e3bd59df"),
         ("round-ended-slot-exact.dxf", 6339, "5401b80f7510c84bc693d7652a13c422d75495d3411c79afafe34fb911b0d794"),
         ("round-ended-slot-arcs.dxf", 6339, "5401b80f7510c84bc693d7652a13c422d75495d3411c79afafe34fb911b0d794"),
         ("ellipse-exact.dxf", 6052, "067f2525d46c82b8780ea2adcaa5aaea81ea8b818c71bc59e1653e943161715d"),
-        ("ellipse-arcs.dxf", 16674, "840afe486860bf12e3fe922e77e61886433b18064ccb53fffbab9bba48e9d7f7"),
+        ("ellipse-arcs.dxf", 16674, "1c3509927d2e27a62bc46aafed34223b30a6a0dbf988e53675124f8d1419bfc0"),
         ("cubic-spline-exact.dxf", 6929, "23cb6844af9f0e3f3291ed81b73ef723f81655bfdbaf414ea1046156f583bd9e"),
-        ("cubic-spline-arcs.dxf", 13552, "5811b66a77a1bfd421ed71db738baed456d13839838a084d6450a52b966d4ecf"),
+        ("cubic-spline-arcs.dxf", 13550, "a354c3995dca3ae22b6592b7b3b73cd5585464d64de5c802ccdb301cadceb296"),
+        ("cubic-spline-certified-arcs.dxf", 13550, "a354c3995dca3ae22b6592b7b3b73cd5585464d64de5c802ccdb301cadceb296"),
         ("degree-nine-exact.dxf", 6803, "70a55a086e2a7d4feb198174155cbd889cb6aad693a1a0b4af7cd2fba28c5f7a"),
-        ("degree-nine-arcs.dxf", 14320, "f2c93d198e789b6c21120dc02ff332510ff1e03884cedd44352a7489b4871296"),
+        ("degree-nine-arcs.dxf", 14320, "24a0f26a8b9470b610a03fa2b4e4b39f33a0adfc497fbc98c1b16852a41b492c"),
         ("text-outlines-exact.dxf", 13638, "41723dc58a73570726bdbcb260f45f9937d47cc6b1ab6023421755b8d298952a"),
-        ("text-outlines-arcs.dxf", 25311, "505175f5297a6d43a5def8f5399647a419262362538b5631779c04d135d62105"),
-        ("tray-default.dxf", 25299, "f85c3373d0930e8097c4123be4a9d767b9b4ba1d672c3d591849727474327fa1"),
-        ("tray-exact-cut-bends-true-roles.dxf", 26208, "68d383ada43f98c31a92847f3f9b3b32b83a31b0585d02029d112d95aa54163c"),
-        ("tray-exact-cut-bends-true-single.dxf", 25027, "9acb9220246b5caf35cc7b9d0b2e23b3ff6837961884748a6efa2a3fe412232a"),
-        ("tray-exact-cut-bends-false-roles.dxf", 25690, "5ca0ca25c2bf31bdd9b7df22f7ba7f407e8064ae41e9ad3e33b79aa6bb6b10bf"),
-        ("tray-exact-cut-bends-false-single.dxf", 24535, "6aab380c007bfae85d9da2d05c3a001cfe63adda17df5827f127835e20cc4664"),
-        ("tray-exact-etch-bends-true-roles.dxf", 26208, "cb5b159282810c31d2c2dc458e2b070011af73ff14f7184afa1e55db9fcff785"),
-        ("tray-exact-etch-bends-true-single.dxf", 25027, "9acb9220246b5caf35cc7b9d0b2e23b3ff6837961884748a6efa2a3fe412232a"),
-        ("tray-exact-etch-bends-false-roles.dxf", 25690, "e28f584e54d8d758caa58961eea5a915d3026b7f0265b1073d6809cedcf5b120"),
-        ("tray-exact-etch-bends-false-single.dxf", 24535, "6aab380c007bfae85d9da2d05c3a001cfe63adda17df5827f127835e20cc4664"),
-        ("tray-arcs-cut-bends-true-roles.dxf", 42626, "82c3eb0931a213b0e76d86bf7c5e5d1b36f1641f6b11e5ab045c3bf4d6892bad"),
-        ("tray-arcs-cut-bends-true-single.dxf", 41076, "248b29fe4f5fde255fe746609289f617ec9b53ff9cfd489a3b2e217be3d79e70"),
-        ("tray-arcs-cut-bends-false-roles.dxf", 42104, "fb036b96f843dad73bfbf31ed7e29555ce7ac53e953b4f856b9fcaf35a432d9b"),
-        ("tray-arcs-cut-bends-false-single.dxf", 40580, "5bfb406e95429d82b69fcd445340b6d8cf58d241d6571fb9c3df3c9bccdebd5b"),
-        ("tray-arcs-etch-bends-true-roles.dxf", 42626, "a5264746d1b89fd12c439f84545aa58e9b3e64c0876ea4ca45f2cd37d3aa2b6f"),
-        ("tray-arcs-etch-bends-true-single.dxf", 41076, "248b29fe4f5fde255fe746609289f617ec9b53ff9cfd489a3b2e217be3d79e70"),
-        ("tray-arcs-etch-bends-false-roles.dxf", 42104, "593cd9d43b801c2b99d01bc00498af5481424c3c7809bd9d542a9e04eebc16f0"),
-        ("tray-arcs-etch-bends-false-single.dxf", 40580, "5bfb406e95429d82b69fcd445340b6d8cf58d241d6571fb9c3df3c9bccdebd5b"),
+        ("text-outlines-arcs.dxf", 25311, "d07fca0255ac5edfba8231e334324e088359d2c791a456c3867db913d636781b"),
+        ("tray-default.dxf", 25299, "20ffc66c741bd7a20a6109ffeaa316e64c0752e4aa1d66fee42897d9173acf67"),
+        ("tray-exact-cut-bends-true-roles.dxf", 26208, "21e69f838d19ff08f96a9cb79ccc351a8b2ed52a81c7062bc6b4bdcf5d5a0250"),
+        ("tray-exact-cut-bends-true-single.dxf", 25027, "88baef3b702457b8829da93cea52a09dcebcf286faf48dcc19498579beb2ca9b"),
+        ("tray-exact-cut-bends-false-roles.dxf", 25690, "62fd581d1627cc5e299d0cdacde5e249b87aefc5f3d0b54e513af41003f45807"),
+        ("tray-exact-cut-bends-false-single.dxf", 24535, "8ea0502d6366eee9513c4f9ff700069e911b1c2bc90cdccde0c1c3101a058275"),
+        ("tray-exact-etch-bends-true-roles.dxf", 26208, "4c96679f61e1b803bcd1c2a6b807474dfe623bac3337a11b36aee1e7e92ef393"),
+        ("tray-exact-etch-bends-true-single.dxf", 25027, "88baef3b702457b8829da93cea52a09dcebcf286faf48dcc19498579beb2ca9b"),
+        ("tray-exact-etch-bends-false-roles.dxf", 25690, "c213b81f8cc746e4bc7deb50c7aba4e631de03d9ea2b8d5541ad4d2963f6e192"),
+        ("tray-exact-etch-bends-false-single.dxf", 24535, "8ea0502d6366eee9513c4f9ff700069e911b1c2bc90cdccde0c1c3101a058275"),
+        ("tray-arcs-cut-bends-true-roles.dxf", 42626, "bb84bba36c9ec7317c8a0cc40ca69a35206cb35768090c3f08ac974aab997aec"),
+        ("tray-arcs-cut-bends-true-single.dxf", 41076, "e75c7d46d3acdf457e8ed5348b06b3c1559df5654438ce21b4747a31502e494b"),
+        ("tray-arcs-cut-bends-false-roles.dxf", 42104, "232a2491cca6e383e0d847628a345dc450047851c4ab14e89e100356b33f2a11"),
+        ("tray-arcs-cut-bends-false-single.dxf", 40580, "b3e390aaa3203d3dea9ef0d460b8e4e191d17eca65af9de3f1a65af3ba68bc71"),
+        ("tray-arcs-etch-bends-true-roles.dxf", 42626, "516d488b761ce35f36cb1b471fb0a62c3d591d4bd3b20356a791aeeaafa39b80"),
+        ("tray-arcs-etch-bends-true-single.dxf", 41076, "e75c7d46d3acdf457e8ed5348b06b3c1559df5654438ce21b4747a31502e494b"),
+        ("tray-arcs-etch-bends-false-roles.dxf", 42104, "803655f658cb93ea37c5cd6e9d947a13b3dc86147a95676bc7f2ffc08139fe01"),
+        ("tray-arcs-etch-bends-false-single.dxf", 40580, "b3e390aaa3203d3dea9ef0d460b8e4e191d17eca65af9de3f1a65af3ba68bc71"),
         ("rule-bend-down-exact-bends-true-roles.dxf", 6391, "ee6762b7787eda81ac0b7abd6eaf3e431fd01b94df59d37aa71a9f115e0189ed"),
         ("rule-bend-down-exact-bends-false-single.dxf", 5594, "214a4e1b608e0cc9ec3d086205f62abe8b6e0ef40bbf63ea364b6cfafe69c86c"),
         ("rule-bend-down-arcs-bends-true-roles.dxf", 6391, "ee6762b7787eda81ac0b7abd6eaf3e431fd01b94df59d37aa71a9f115e0189ed"),
@@ -1510,7 +1602,7 @@ mod byte_regressions {
         ("rule-included-down-arcs-bends-true-roles.dxf", 6392, "39633cd4bc64acd74b780555a34bc82f69e18a488e6f235af83b18997afc80a8"),
         ("rule-included-down-arcs-bends-false-single.dxf", 5595, "a140e086be2f71ab5f444ac1d6391ca07dc7b95bb2daadd95cb82d9690047410"),
         ("pocket-and-engraved-text-exact.dxf", 22682, "38fc4126615bd9d16e36879e02a817403e7ad0224e271d8cb3fb6d75c05366d0"),
-        ("pocket-and-engraved-text-arcs.dxf", 39082, "39681b0c88211c04aff5ca864e7a5410523c77e18d77f3722778a884f881a321"),
+        ("pocket-and-engraved-text-arcs.dxf", 39081, "7f8384155fbae2d2f68727bb4047b859cc2ca07c3fdc948ff2161c332063b3cf"),
         ("perforation-exact.dxf", 9347, "2c5e585c5c7f61078304c1c1f7ba28395b28192b4c0131e90402967e9878ca7e"),
         ("perforation-arcs.dxf", 9347, "2c5e585c5c7f61078304c1c1f7ba28395b28192b4c0131e90402967e9878ca7e"),
         ("per-body-0-exact.dxf", 5867, "2cf53293bc9c3a146de20cc97ed04e2b3100bdca27dc08828727ff9e8bda0a67"),
@@ -1526,35 +1618,15 @@ mod byte_regressions {
         ("unicode-far-after-cap.txt", 163, "87709acb08a4e729b4480182419ad843ab2c7887fc73dd23bc86a3e86f35beaa"),
     ];
 
-    // The arc-fitted outputs whose last decimals differ on Ubuntu 24.04's glibc 2.39, the math
-    // library of CI's Native Linux tests: captured there in the ci profile (tangency-labs/solidcraft Actions run
-    // 44139450763, after #5321's nine-decimal numbers). The other 40 are the same
-    // on both. Keep exact (length, SHA-256) pairs: no numeric normalization or loose tolerance.
-    const UBUNTU_MATH_OUTPUTS: [ExpectedOutput; 13] = [
-        ("cubic-spline-arcs.dxf", 13550, "a8a828d9825d454b05b07a31f2aacbd83a93174acde634ff694131b8595c6398"),
-        ("degree-nine-arcs.dxf", 14320, "d084dab80a8da5d22f3b61dbe6e5fab94677e14da5eec4bde927a1fd27d31625"),
-        ("ellipse-arcs.dxf", 16674, "2042450483bee76a36d2e5b37e3a54511b97efab479a1fce8a0e8b9c220d0331"),
-        ("pocket-and-engraved-text-arcs.dxf", 39080, "0732cbc0dc9533c5eb27833ed78ed5db18cf0299d599a8c7cba062017913e41d"),
-        ("text-outlines-arcs.dxf", 25311, "300f58b5681ffe089b1f900f548da740b9aa16ba2f10f21a5e4b3a5c0bb8a7fb"),
-        ("tray-arcs-cut-bends-false-roles.dxf", 42104, "9c16c793111306b3ff290c1df312e74b0ccd984ff27a64f73c3152d32717ff88"),
-        ("tray-arcs-cut-bends-false-single.dxf", 40580, "82967c0891b4530b7d5baf7b7348eb1ef93a404d3e69324083b4609fce144bb3"),
-        ("tray-arcs-cut-bends-true-roles.dxf", 42626, "f650a184c9795df766c4c917a6617f4000eee6a7f6f779c67604b86c97ca706a"),
-        ("tray-arcs-cut-bends-true-single.dxf", 41076, "eee0e2d5a25faf63942bfa408257aad8c65f894bed6f65bb98cf4b96e13a7906"),
-        ("tray-arcs-etch-bends-false-roles.dxf", 42104, "7808677679865a0191f4a51a0591e640cc2d4b153633c9a0bcaa418490d856e6"),
-        ("tray-arcs-etch-bends-false-single.dxf", 40580, "82967c0891b4530b7d5baf7b7348eb1ef93a404d3e69324083b4609fce144bb3"),
-        ("tray-arcs-etch-bends-true-roles.dxf", 42626, "85f4af3fdf6d6818af84a466850642a2158de48ce5678e7629b4072607650eed"),
-        ("tray-arcs-etch-bends-true-single.dxf", 41076, "eee0e2d5a25faf63942bfa408257aad8c65f894bed6f65bb98cf4b96e13a7906"),
-    ];
-
     struct BytePins {
-        expected: &'static [ExpectedOutput; 53],
+        expected: &'static [ExpectedOutput; 54],
         next: usize,
         // Every changed case, so one run on a new platform reports its whole set.
         changed: Vec<String>,
     }
 
     impl BytePins {
-        fn new(expected: &'static [ExpectedOutput; 53]) -> Self {
+        fn new(expected: &'static [ExpectedOutput; 54]) -> Self {
             Self { expected, next: 0, changed: Vec::new() }
         }
 
@@ -1564,10 +1636,7 @@ mod byte_regressions {
                 self.expected.get(self.next).unwrap_or_else(|| panic!("unexpected extra original-output case: {name}"));
             assert_eq!(name, expected_name, "original-output case {} changed order or name", self.next + 1);
             let actual_sha256 = format!("{:x}", Sha256::digest(bytes));
-            let primary_matches = bytes.len() == expected_len && actual_sha256 == expected_sha256;
-            let platform_matches =
-                UBUNTU_MATH_OUTPUTS.iter().any(|&(case, len, digest)| case == name && bytes.len() == len && actual_sha256 == digest);
-            if !(primary_matches || platform_matches) {
+            if !(bytes.len() == expected_len && actual_sha256 == expected_sha256) {
                 self.changed.push(format!("(\"{name}\", {}, \"{actual_sha256}\"),", bytes.len()));
             }
             self.next += 1;
@@ -1628,6 +1697,50 @@ mod byte_regressions {
     }
 
     #[test]
+    #[ignore = "bench for #25225: arc-fitted DXF export and the flat pattern, sampled against proved fits"]
+    fn bench_arc_fit_sampled_against_proved() {
+        let median = |mut ms: Vec<f64>| {
+            ms.sort_by(f64::total_cmp);
+            ms[ms.len() / 2]
+        };
+        let mut spline = plate_with(&[
+            ("sketch.spline.fit_point", json!({"points": [[20, 15], [40, 45], [65, 40], [85, 20]]})),
+            ("sketch.line", json!({"points": [[85, 20], [20, 15]]})),
+        ]);
+        let mut text = plate_with(&[("sketch.text", json!({"text": "AB", "at": [30, 20], "height": 12}))]);
+        let mut nine = g4_plate();
+        for (what, s) in [("cubic spline", &mut spline), ("degree nine", &mut nine), ("text AB", &mut text)] {
+            for (op, flat) in [("DXF export (arcs)", false), ("flat pattern summary", true)] {
+                let mut line = format!("BENCH {what}, {op}:");
+                // The design's own "Certify geometry", as the application follows it; the two
+                // alternate in every round so the machine's load falls on both alike.
+                let mut once = |on: bool| {
+                    run(s, "document.certify_geometry", json!({"on": on}));
+                    let t = std::time::Instant::now();
+                    solidcraft_kernel::rigor::following_designs(|| {
+                        if flat {
+                            run(s, "sheet.flat_pattern", json!({"summary": true}));
+                        } else {
+                            export(s, json!({"curves": "arcs"}));
+                        }
+                    });
+                    t.elapsed().as_secs_f64() * 1e3
+                };
+                once(false);
+                once(true);
+                let (mut off, mut on) = (Vec::new(), Vec::new());
+                for _ in 0..31 {
+                    off.push(once(false));
+                    on.push(once(true));
+                }
+                let (off, on) = (median(off), median(on));
+                line.push_str(&format!(" sampled {off:.3} ms proved {on:.3} ms ({:+.1} %)", (on / off - 1.0) * 100.0));
+                println!("{line}");
+            }
+        }
+    }
+
+    #[test]
     fn flat_export_preserves_original_bytes() {
         let mut capture = BytePins::new(&EXPECTED_OUTPUTS);
 
@@ -1655,7 +1768,11 @@ mod byte_regressions {
             ("sketch.line", json!({"points": [[85, 20], [20, 15]]})),
         ]);
         assert!(count(&entities(&export(&mut spline, json!({}))), "SPLINE") > 0);
-        modes(&mut capture, "cubic-spline", &mut spline);
+        // As the application exports it with "Certify geometry" off (a new design): the sampled
+        // fit, main's bytes. Certified (the test thread's rigor), the proved fit: the same pieces,
+        // so the same bytes.
+        solidcraft_kernel::rigor::following_designs(|| modes(&mut capture, "cubic-spline", &mut spline));
+        capture.dxf("cubic-spline-certified-arcs", &export(&mut spline, json!({"curves": "arcs"})));
         modes(&mut capture, "degree-nine", &mut g4_plate());
 
         let mut text = plate_with(&[("sketch.text", json!({"text": "AB", "at": [30, 20], "height": 12}))]);
@@ -1791,7 +1908,7 @@ mod byte_regressions {
 /// The generic recognizer and its tests are not relaxed by these flat-pattern rules.
 mod caller_circle_compatibility {
     use super::*;
-    use solidcore_record::Loop2;
+    use cad_values::Loop2;
     use solidcraft_io::{DxfPathStyle, DxfShape};
 
     fn halves(center: Vec2, radius: f64, second_center: Vec2, second_radius: f64) -> Loop2 {
@@ -1830,6 +1947,23 @@ mod caller_circle_compatibility {
             assert!(shapes.iter().all(|s| matches!(s, DxfShape::Arc { .. })), "{style:?}: {shapes:?}");
         }
     }
+    #[test]
+    fn summary_outline_uses_lines_and_arcs_for_a_free_form_contour() {
+        let lp = Loop2 {
+            segs: vec![
+                Seg2::Conic { a: Vec2::new(15.0, 0.0), apex: Vec2::new(15.0, 8.0), b: Vec2::new(0.0, 8.0), w: std::f64::consts::FRAC_1_SQRT_2 },
+                Seg2::Line { a: Vec2::new(0.0, 8.0), b: Vec2::new(0.0, 0.0) },
+                Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(15.0, 0.0) },
+            ],
+        };
+        let summary = serde_json::to_value(super::super::summary_outline_shape(&lp).unwrap()).unwrap();
+        let segments = summary["segments"].as_array().unwrap();
+        assert!(segments.iter().all(|s| s.get("line").is_some() || s.get("arc").is_some()), "{summary}");
+        assert!(segments.iter().any(|s| s.get("arc").is_some()), "{summary}");
+        let full = serde_json::to_value(super::super::loop_shape(&lp)).unwrap();
+        assert!(full["segments"][0].get("polyline").is_some());
+    }
+
     #[test]
     fn trimmed_cap_support_witness_is_one_flat_circle_but_not_a_generic_circle() {
         // Captured source supports from the existing original regression, not new expected output.
@@ -1922,7 +2056,7 @@ mod caller_circle_compatibility {
 // support-identity and per-piece representation checks.
 #[test]
 fn legacy_caller_circle_keeps_an_admitted_sub_writer_precision_arc() {
-    use solidcore_record::Loop2;
+    use cad_values::Loop2;
     use solidcraft_io::{DxfPath, DxfPathStyle, DxfShape, path_shapes};
 
     let center = Vec2::ZERO;
@@ -2040,4 +2174,626 @@ fn a_sheet_with_press_in_hardware_exports_only_the_sheet_and_its_holes() {
     let (with_step, plain_step) = (step(&mut with, "with"), step(&mut without, "plain"));
     assert!(!with_step.is_empty());
     assert_eq!(with_step, plain_step);
+}
+
+// FR-13: the relief a segment asks for at the junction after it (`segments[].relief`). The sheet's
+// surfaces are the definition: the relief is a cut of the sheet across the junction (a notch) or
+// the junction's own slit (a tear), and the flat pattern, the bend table, the folded body and the
+// DXF are all derived from it. Every test below is a closed form: the 2 mm rule of `sheet_of_2mm`
+// (R 1, K 0.5, relief 2 wide and 1 deep) on the 100 x 60 plate bends 90 degrees with a setback of
+// R + T = 3 mm and an allowance of pi, so a 20 mm flange has a leg of 17 mm and the flat has its
+// bend lines at y = 3 and its far edge at y = 3 - (pi + 17), seen as the flat pattern is read.
+
+/// The lines of the flat's outlines, as the flat pattern draws them.
+fn flat_lines(s: &Session) -> Vec<(Vec2, Vec2)> {
+    s.model.state().surface_sheets[0]
+        .shown()
+        .regions
+        .iter()
+        .flat_map(|r| std::iter::once(&r.outer).chain(&r.holes))
+        .flat_map(|l| l.segs.iter())
+        .filter_map(|s| match *s {
+            Seg2::Line { a, b } => Some((a, b)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `lines` hold the segment `a`-`b`, drawn either way round the material.
+fn drawn(lines: &[(Vec2, Vec2)], a: Vec2, b: Vec2) -> bool {
+    let near = |p: Vec2, q: Vec2| p.dist(q) < 1e-6;
+    lines.iter().any(|&(p, q)| (near(p, a) && near(q, b)) || (near(p, b) && near(q, a)))
+}
+
+/// The flat's area, in the flat pattern's regions.
+fn flat_area(s: &Session) -> f64 {
+    s.model.state().surface_sheets[0].shown().regions.iter().map(|r| r.area()).sum()
+}
+
+/// The lines the DXF writes on the outline layer.
+fn outline_lines(s: &mut Session) -> Vec<(Vec2, Vec2)> {
+    entities(&export(s, json!({}))).iter().filter(|e| e.0 == "LINE" && layer_of(e) == "OUTLINE").map(|e| (first_point(e), second_point(e))).collect()
+}
+
+/// The slits of the flat, each as a segment (the junction cuts with no width).
+fn slits(s: &Session) -> Vec<(Vec2, Vec2)> {
+    s.model.state().surface_sheets[0].shown().slits.iter().map(|&[a, b]| (a, b)).collect()
+}
+
+/// Two 20 mm stretches of one edge of the plate that bend to opposite sides, the first asking for
+/// `relief` at the junction at x = 50.
+fn relieved_pair(relief: Value) -> Session {
+    let mut s = plate_in(sheet_of_2mm(), &[]);
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type":"edge","edges":[{"point":[50,0,2],"segments":[
+            {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","flip":false,"relief":relief},
+            {"from":0.5,"to":1,"angle":"90 deg","height":"20 mm","flip":true}]}],
+            "height":"20 mm","angle":"90 deg"}),
+    );
+    s
+}
+
+/// A segment's relief notches the junction after it, in the flat pattern and in the DXF: the notch
+/// is centred on the junction, the relief width across, from the relief depth before the inner bend
+/// line out to the nearer far edge. The zero-width junction cut is gone: the notch parts the two
+/// stretches and a cutter can follow it.
+///
+/// Closed forms. The notch is x 49 to 51 and y 4 to `far` = 3 - (pi + 17): it takes 1 mm of the
+/// plate, the bend's pi and the 17 mm leg, 2 x (pi + 18) in all. The flat is the plate less its
+/// setback strip plus two 20 mm flanges of 100 mm, 6000 - 300 + 100 (pi + 17), less the notch:
+/// 7364 + 98 pi = 7671.8760800518 mm2. Each bend loses half the width at that end: 50 - 1 = 49 mm.
+/// The folded part weighs the flat's area times the 2 mm thickness, 15343.7521601036 mm3.
+#[test]
+fn a_segment_junction_relief_notches_the_flat_pattern_and_the_dxf() {
+    let mut s = relieved_pair(json!({"shape":"rectangular"}));
+    let far = 3.0 - (PI + 17.0);
+    let (ld, rd) = (Vec2::new(49.0, 4.0), Vec2::new(51.0, 4.0));
+    let (lf, rf) = (Vec2::new(49.0, far), Vec2::new(51.0, far));
+    let lines = flat_lines(&s);
+    // The notch's three lines: its far end is the far edge, so it has none there.
+    for (a, b) in [(ld, rd), (lf, ld), (rf, rd)] {
+        assert!(drawn(&lines, a, b), "the flat pattern has no notch line {a:?} to {b:?}: {lines:?}");
+    }
+    // The zero-width junction cut at x = 50 is gone: the notch parts the material instead.
+    assert!(slits(&s).is_empty(), "the blank still carries the junction slit: {:?}", slits(&s));
+    assert!(!drawn(&lines, Vec2::new(50.0, 3.0), Vec2::new(50.0, far)), "a line runs down the notch's middle");
+    let area = flat_area(&s);
+    assert!((area - (7364.0 + 98.0 * PI)).abs() < 1e-6, "flat area {area}");
+    // Both bends end at the notch's sides: they lose half its width at that end.
+    let bends = s.model.state().surface_sheets[0].bend_infos();
+    assert_eq!(bends.len(), 2, "{bends:?}");
+    for b in &bends {
+        assert!((b.length - 49.0).abs() < 1e-6, "bend length {} of {bends:?}", b.length);
+        assert!((b.allowance - PI).abs() < 1e-9 && (b.angle_deg - 90.0).abs() < 1e-9 && (b.radius - 1.0).abs() < 1e-9, "{b:?}");
+    }
+    // The DXF writes the same three lines on OUTLINE, and no junction cut.
+    let outline = outline_lines(&mut s);
+    for (a, b) in [(ld, rd), (lf, ld), (rf, rd)] {
+        assert!(drawn(&outline, a, b), "the DXF has no notch line {a:?} to {b:?}: {outline:?}");
+    }
+    assert!(!drawn(&outline, Vec2::new(50.0, 3.0), Vec2::new(50.0, far)), "the DXF still has the junction cut: {outline:?}");
+    // The folded part loses the same material: its volume is the flat area times the thickness.
+    let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    assert!((volume - 2.0 * (7364.0 + 98.0 * PI)).abs() < 1e-6, "volume {volume}");
+    // `straight` is the same rectangle.
+    let straight = relieved_pair(json!({"shape":"straight"}));
+    assert!((flat_area(&straight) - area).abs() < 1e-9, "straight and rectangular cut the same footprint");
+}
+
+/// Two stretches of different angles (a 90 degree 20 mm and a 45 degree 15 mm) that both bend up:
+/// with no relief nothing is cut at their junction, and each bend is clamped by the other's
+/// material. A relief clears both bend lines: its deep end is the deeper bend line less the depth,
+/// its outer end the nearer far edge, and the 90 degree stretch keeps a tongue below the 45 degree
+/// stretch's far edge.
+///
+/// Closed forms: the 45 degree stretch's setback is (R + T) tan(22.5 deg) = 3 tan(pi/8) =
+/// 1.2426406871192852, its allowance is pi/4 x 2 = pi/2 (a quarter of the neutral circle's half
+/// turn, radius R + K T = 2) and its leg is 15 less the setback, so its far edge lies at
+/// setback - (pi/2 + leg) = -14.085514952556325. The 90 degree bend line (y = 3) is the deeper one.
+#[test]
+fn a_two_setback_junction_relief_clears_both_bend_lines() {
+    let mut s = plate_in(sheet_of_2mm(), &[]);
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type":"edge","edges":[{"point":[50,0,2],"segments":[
+            {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","relief":{"shape":"straight"}},
+            {"from":0.5,"to":1,"angle":"45 deg","height":"15 mm"}]}],
+            "height":"20 mm","angle":"90 deg"}),
+    );
+    let setback = 3.0 * (PI / 8.0).det_tan();
+    let step = setback - (PI / 2.0 + (15.0 - setback));
+    assert!((step - -14.085514952556325).abs() < 1e-9, "the far edge of the 45 degree stretch is at {step}");
+    let (ld, rd) = (Vec2::new(49.0, 4.0), Vec2::new(51.0, 4.0));
+    let (lf, rf) = (Vec2::new(49.0, step), Vec2::new(51.0, step));
+    let lines = flat_lines(&s);
+    for (a, b) in [(ld, rd), (lf, ld), (rf, rd)] {
+        assert!(drawn(&lines, a, b), "no notch line {a:?} to {b:?}: {lines:?}");
+    }
+    // The notch opens at the 45 degree stretch's far edge, the nearer one: no line across the whole
+    // of it, only across the 90 degree stretch's half.
+    assert!(!drawn(&lines, lf, rf), "the notch's end at the far edge is drawn across both stretches: {lines:?}");
+    let (tongue_tip, tongue_side) = (Vec2::new(50.0, 3.0 - (PI + 17.0)), Vec2::new(50.0, step));
+    assert!(drawn(&lines, tongue_tip, tongue_side), "the tongue below the 45 degree far edge is missing: {lines:?}");
+    assert!(drawn(&lines, Vec2::new(50.0, step), Vec2::new(49.0, step)), "the tongue's side is missing: {lines:?}");
+}
+
+/// A `tear` relief is the junction's own cut, deepened into the parent panel: the slit starts the
+/// relief depth before the inner bend line instead of on it, and it still parts the two stretches.
+/// It takes nothing out: the flat is 5700 + 100 (pi + 17) = 7400 + 100 pi mm2, as without it.
+#[test]
+fn a_tear_junction_relief_deepens_the_junction_cut() {
+    let s = relieved_pair(json!({"shape":"tear"}));
+    let far = 3.0 - (PI + 17.0);
+    assert!(drawn(&slits(&s), Vec2::new(50.0, 4.0), Vec2::new(50.0, far)), "the tear does not run from 1 mm into the plate: {:?}", slits(&s));
+    assert_eq!(slits(&s).len(), 1);
+    let area = flat_area(&s);
+    assert!((area - (7400.0 + 100.0 * PI)).abs() < 1e-6, "flat area {area}");
+    // The DXF writes it, out along the cut and back, on the outline.
+    let mut s = s;
+    let outline = outline_lines(&mut s);
+    assert!(drawn(&outline, Vec2::new(50.0, 4.0), Vec2::new(50.0, far)), "the DXF has no tear: {outline:?}");
+    // Unfolding builds the part with the slit in it.
+    run(&mut s, "sheet.unfold", json!({}));
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "unfold: {errors:?}");
+}
+
+/// An `obround` relief ends in a half round of half its width, centred on the inner bend line at
+/// the rule's defaults (width 2, depth 1): the flat pattern and the DXF carry one arc there, of
+/// radius 1 about (50, 3), on the outline.
+#[test]
+fn an_obround_junction_relief_ends_in_an_arc() {
+    let mut s = relieved_pair(json!({"shape":"obround","depth":"1 mm"}));
+    let arcs: Vec<(Vec2, f64)> = s.model.state().surface_sheets[0]
+        .shown()
+        .regions
+        .iter()
+        .flat_map(|r| r.outer.segs.iter())
+        .filter_map(|s| match *s {
+            Seg2::Arc { center, radius, .. } => Some((center, radius)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(arcs.len(), 1, "{arcs:?}");
+    assert!(arcs[0].0.dist(Vec2::new(50.0, 3.0)) < 1e-6 && (arcs[0].1 - 1.0).abs() < 1e-6, "arc {arcs:?}");
+    // The notch's area is 2 x (pi + 17) + (pi / 2) of the half round... : the straight part from the
+    // arc's centre (y = 3) to the far edge is 2 x (pi + 17), and the half round pi r^2 / 2 = pi / 2.
+    let area = flat_area(&s);
+    assert!((area - (7714.159265358979 - 2.0 * (PI + 17.0) - PI / 2.0)).abs() < 1e-6, "flat area {area}");
+    // The DXF: one arc on OUTLINE, about the same point.
+    let es = entities(&export(&mut s, json!({})));
+    let arcs: Vec<(Vec2, f64)> = es
+        .iter()
+        .filter(|e| e.0 == "ARC" && layer_of(e) == "OUTLINE")
+        .map(|e| match &e.1 {
+            DxfShape::Arc { c, r, .. } => (*c, *r),
+            other => panic!("expected arc: {other:?}"),
+        })
+        .collect();
+    assert_eq!(arcs.len(), 1, "{arcs:?}");
+    assert!(arcs[0].0.dist(Vec2::new(50.0, 3.0)) < 1e-6 && (arcs[0].1 - 1.0).abs() < 1e-6, "{arcs:?}");
+}
+
+/// A saved design's segment relief survives a save and a reload, and a design saved without one
+/// rebuilds exactly as it did before the field existed: its JSON carries no `relief` key, reads
+/// back byte for byte and builds the same flat.
+#[test]
+fn a_segment_relief_survives_a_save_and_a_design_without_one_rebuilds_identical() {
+    let mut s = plate_in(sheet_of_2mm(), &[]);
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type":"edge","edges":[{"point":[50,0,2],"segments":[
+            {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm"},
+            {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm"}]}],
+            "height":"20 mm","angle":"90 deg"}),
+    );
+    let plain = s.doc.to_json();
+    assert!(!plain.contains("\"relief\""), "a design without a relief writes one: {plain}");
+    let reloaded = solidcraft_doc::Document::from_json(&plain).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(reloaded.to_json(), plain, "a design without a relief does not round-trip byte for byte");
+    let mut reopened = Session::new(reloaded);
+    let loops_of = |s: &mut Session| -> Vec<Vec<(u64, u64)>> {
+        s.model.state().surface_sheets[0]
+            .shown()
+            .regions
+            .iter()
+            .map(|r| r.outer.ccw().polyline(1e-3).iter().map(|p| (p.x.to_bits(), p.y.to_bits())).collect())
+            .collect()
+    };
+    assert_eq!(loops_of(&mut reopened), loops_of(&mut s), "the reopened plain design builds a different flat pattern");
+    // With one: the key is saved, and the design reads back and builds the same part. The notch is
+    // 3 wide and 0.5 deep, so it takes 3 x (0.5 + pi + 12) from the 15 mm stretch's nearer far edge.
+    let mut with = plate_in(sheet_of_2mm(), &[]);
+    run(
+        &mut with,
+        "sheet.flange",
+        json!({"type":"edge","edges":[{"point":[50,0,2],"segments":[
+            {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","relief":{"shape":"straight","width":"3 mm","depth":"0.5 mm"}},
+            {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm"}]}],
+            "height":"20 mm","angle":"90 deg"}),
+    );
+    let saved = with.doc.to_json();
+    assert!(saved.contains("\"relief\""), "the relief is not saved: {saved}");
+    let built = flat_area(&with);
+    // 5700 + 50 (pi + 17) + 50 (pi + 12) - 3 (0.5 + pi + 12)
+    let want = 5700.0 + 50.0 * (PI + 17.0) + 50.0 * (PI + 12.0) - 3.0 * (0.5 + PI + 12.0);
+    assert!((built - want).abs() < 1e-6, "flat area {built}, closed form {want}");
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}")));
+    assert!((flat_area(&again) - built).abs() < 1e-9, "reopened {} vs {built}", flat_area(&again));
+    assert_eq!(again.doc.to_json(), saved, "the saved relief reads back as it was");
+    let _ = &mut again;
+}
+
+/// A junction relief on stretches that sit on a flange's edge cuts the panel the junction's bends
+/// stand on, the parent flange's panel, not the plate: the deep-end strip comes out of the flange
+/// in the flat pattern and the folded body alike.
+///
+/// Closed forms: the flange runs from its bend line at y = 3 through the bend's pi and its 17 mm
+/// leg to y = 3 - (pi + 17); the stretches' bends stand 3 mm in from that far edge, their bend
+/// line at y = -(pi + 11), so the notch's deep end (1 mm) is at y = -(pi + 10). The 15 mm stretch
+/// is the nearer: its far edge is its bend's pi and 12 mm leg past that line. The notch is 2 mm
+/// wide and 1 + pi + 12 long, 2 (13 + pi) of area.
+#[test]
+fn a_junction_relief_on_a_flange_owned_edge_cuts_the_parent_panel() {
+    let build = |relief: Option<Value>| {
+        let mut s = plate_in(sheet_of_2mm(), &[]);
+        run(&mut s, "sheet.flange", json!({"type":"edge","edges":[{"point":[50,0,2]}],"height":"20 mm","angle":"90 deg"}));
+        let mut notched = json!({"from":0,"to":0.5,"angle":"90 deg","height":"20 mm"});
+        if let Some(r) = relief {
+            notched["relief"] = r;
+        }
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type":"edge","edges":[{"point":[50.0, 2.0, 20.0],"segments":[
+                notched,
+                {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm"}]}],
+                "height":"20 mm","angle":"90 deg"}),
+        );
+        s
+    };
+    let plain = build(None);
+    let mut with = build(Some(json!({"shape":"straight"})));
+    let tangent = 3.0 - (PI + 17.0) + 3.0;
+    let (deep, far) = (tangent + 1.0, tangent - (PI + 12.0));
+    let removed = 2.0 * (1.0 + PI + 12.0);
+    let (before, after) = (flat_area(&plain), flat_area(&with));
+    assert!((before - after - removed).abs() < 1e-6, "the notch takes {} mm2 of the flat, not {removed}", before - after);
+    let lines = flat_lines(&with);
+    for (a, b) in
+        [(Vec2::new(49.0, deep), Vec2::new(51.0, deep)), (Vec2::new(49.0, far), Vec2::new(49.0, deep)), (Vec2::new(51.0, far), Vec2::new(51.0, deep))]
+    {
+        assert!(drawn(&lines, a, b), "the flat pattern has no notch line {a:?} to {b:?}: deep end at y {deep}, far edge at y {far}: {lines:?}");
+    }
+    let outline = outline_lines(&mut with);
+    for (a, b) in [(Vec2::new(49.0, deep), Vec2::new(51.0, deep)), (Vec2::new(49.0, far), Vec2::new(49.0, deep))] {
+        assert!(drawn(&outline, a, b), "the DXF has no notch line {a:?} to {b:?}: {outline:?}");
+    }
+    // The folded body weighs the flat: its volume is the flat area times 2 mm.
+    let volume = run(&mut with, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    assert!((volume - after * 2.0).abs() < 1e-6, "volume {volume} vs flat area {after} x 2 mm");
+}
+
+/// A `tear` on a junction of two stretches that bend the same way parts the blank there: the slit
+/// runs from the relief depth before the inner bend line out to the nearer far edge, from y = 4 to
+/// y = 3 - (pi + 12) for 20 mm and 15 mm stretches. Without a tear same-side stretches stay joined,
+/// and the tear cuts nothing: the flat is 5700 + 50 (pi + 17) + 50 (pi + 12) as without it.
+#[test]
+fn a_tear_on_a_same_side_junction_cuts_the_slit() {
+    let build = |tear: bool| {
+        let mut s = plate_in(sheet_of_2mm(), &[]);
+        let mut first = json!({"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","flip":false});
+        if tear {
+            first["relief"] = json!({"shape":"tear"});
+        }
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type":"edge","edges":[{"point":[50,0,2],"segments":[
+                first,
+                {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm","flip":false}]}],
+                "height":"20 mm","angle":"90 deg"}),
+        );
+        s
+    };
+    let (plain, mut with) = (build(false), build(true));
+    assert!(slits(&plain).is_empty(), "a same-side junction stays joined: {:?}", slits(&plain));
+    let (from, to) = (Vec2::new(50.0, 4.0), Vec2::new(50.0, 3.0 - (PI + 12.0)));
+    assert_eq!(slits(&with).len(), 1, "{:?}", slits(&with));
+    assert!(drawn(&slits(&with), from, to), "a same-side tear is not cut from {from:?} to {to:?}: {:?}", slits(&with));
+    let want = 5700.0 + 50.0 * (PI + 17.0) + 50.0 * (PI + 12.0);
+    assert!((flat_area(&with) - want).abs() < 1e-6 && (flat_area(&plain) - want).abs() < 1e-6, "{} / {}", flat_area(&with), flat_area(&plain));
+    run(&mut with, "sheet.unfold", json!({}));
+    let errors: Vec<String> = with.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "unfold: {errors:?}");
+}
+
+/// Undo of a flange that carries a junction relief takes the relief and its geometry with it: the
+/// flat pattern is the plate again (6000 mm2), with no notch and no junction.
+#[test]
+fn undoing_a_flange_takes_its_junction_relief_with_it() {
+    let mut s = plate_in(sheet_of_2mm(), &[]);
+    let plain = flat_area(&s);
+    assert!((plain - 6000.0).abs() < 1e-9, "{plain}");
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type":"edge","edges":[{"point":[50,0,2],"segments":[
+            {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","relief":{"shape":"rectangular"}},
+            {"from":0.5,"to":1,"angle":"90 deg","height":"20 mm","flip":true}]}],
+            "height":"20 mm","angle":"90 deg"}),
+    );
+    let notch = |s: &Session| drawn(&flat_lines(s), Vec2::new(49.0, 4.0), Vec2::new(51.0, 4.0));
+    assert!((flat_area(&s) - (7364.0 + 98.0 * PI)).abs() < 1e-6, "the relief is not cut: {}", flat_area(&s));
+    assert!(notch(&s), "the notch's deep end is missing");
+    run(&mut s, "edit.undo", json!({}));
+    let sheet = &s.model.state().surface_sheets[0];
+    assert!(sheet.sheet.cuts.is_empty() && sheet.junctions.is_empty(), "undo leaves the relief behind: {} cuts", sheet.sheet.cuts.len());
+    assert!(!notch(&s), "the notch is still in the flat pattern");
+    assert!((flat_area(&s) - plain).abs() < 1e-9, "the flat pattern is {} after the undo, the plate was {plain}", flat_area(&s));
+}
+
+/// A relief deeper than the material inboard of the junction refuses, naming the segment: past the
+/// parent panel's inner end the notch would run into the parent's own bend zone, which is no panel,
+/// so the deep end could not be cut where it was asked. The flange's leg is 17 mm and the stretches'
+/// bend line sits 3 mm inside its far edge, so 14 mm of it lies inboard of the junction.
+#[test]
+fn a_junction_relief_deeper_than_the_parent_panel_refuses_naming_the_segment() {
+    let mut s = plate_in(sheet_of_2mm(), &[]);
+    run(&mut s, "sheet.flange", json!({"type":"edge","edges":[{"point":[50,0,2]}],"height":"20 mm","angle":"90 deg"}));
+    let before = s.doc.to_json();
+    let error = s
+        .execute(
+            "sheet.flange",
+            &json!({"type":"edge","edges":[{"point":[50.0, 2.0, 20.0],"segments":[
+                {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","relief":{"shape":"straight","depth":"15 mm"}},
+                {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm"}]}],
+                "height":"20 mm","angle":"90 deg"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("edges[0].segments[0].relief: a depth of 15.000 mm is deeper than the material inboard of the junction (14.000 mm)"),
+        "{error}"
+    );
+    assert_eq!(s.doc.to_json(), before, "the refused feature changed the design");
+}
+
+/// What `sheet.flange` refuses with when `tear` is asked on `edge` of the plate, after `earlier`
+/// features have been made. The refusal names the segment and says the blank would part.
+fn refused_tear(s: &mut Session, params: Value) {
+    let before = s.doc.to_json();
+    let error = s.execute("sheet.flange", &params).unwrap_err().to_string();
+    assert!(error.contains("edges[0].segments[0].relief"), "{error}");
+    assert!(error.contains("it would part the blank"), "{error}");
+    assert_eq!(s.doc.to_json(), before, "the refused feature changed the design");
+}
+
+/// A tear whose depth reaches the blank's own edge inboard of the junction runs from boundary to
+/// boundary, so the blank would come apart: it refuses, naming the segment. The plate is 60 mm
+/// deep and the bend line 3 mm in, so 57 mm of plate lies inboard and a 57 mm tear ends on that
+/// edge exactly.
+#[test]
+fn a_tear_reaching_the_edge_inboard_of_the_junction_refuses_naming_the_segment() {
+    let mut s = plate_in(sheet_of_2mm(), &[]);
+    refused_tear(
+        &mut s,
+        json!({"type":"edge","edges":[{"point":[50.0, 0.0, 2.0],"segments":[
+            {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","relief":{"shape":"tear","depth":"57 mm"}},
+            {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm"}]}],
+            "height":"20 mm","angle":"90 deg"}),
+    );
+}
+
+/// A tear that reaches a bend zone inboard of the junction is cut: the material runs on through
+/// that bend, so the blank is not parted. A flange on the far edge of the 60 mm plate trims it to
+/// 54 mm inboard of the junction, so a 54 mm tear reaches that bend line exactly (y = 57) and the
+/// slit runs from there out to the nearer far edge, y = 3 - (pi + 12).
+#[test]
+fn a_tear_reaching_a_bend_zone_inboard_of_the_junction_is_cut() {
+    let build = |tear: bool| {
+        let mut s = plate_in(sheet_of_2mm(), &[]);
+        run(&mut s, "sheet.flange", json!({"type":"edge","edges":[{"point":[50,60,2]}],"height":"20 mm","angle":"90 deg"}));
+        let mut first = json!({"from":0,"to":0.5,"angle":"90 deg","height":"20 mm"});
+        first["relief"] = if tear { json!({"shape":"tear","depth":"54 mm"}) } else { json!({"shape":"notch"}) };
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type":"edge","edges":[{"point":[50.0, 0.0, 2.0],"segments":[
+                first,
+                {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm"}]}],
+                "height":"20 mm","angle":"90 deg"}),
+        );
+        s
+    };
+    let (with, plain) = (build(true), build(false));
+    assert_eq!(with.model.state().surface_sheets[0].shown().regions.len(), 1, "the tear parted the blank at a bend zone");
+    let (from, to) = (Vec2::new(50.0, 57.0), Vec2::new(50.0, 3.0 - (PI + 12.0)));
+    assert!(drawn(&slits(&with), from, to), "no slit from {from:?} to {to:?}: {:?}", slits(&with));
+    assert!((flat_area(&with) - flat_area(&plain)).abs() < 1e-9, "the tear changed the flat area");
+}
+
+/// A tear on a stretch that hangs off a flange reaches that flange panel's inner end, where the
+/// material runs on through the parent's own bend zone, so the tear is cut and the blank stays one
+/// piece. The panel holds 14 mm inboard of the junction (its 17 mm leg less the 3 mm setback) and
+/// the tear is exactly that deep: the slit runs from y = 3 - pi (the leg's inner end) out to the
+/// nearer far edge, y = -(pi + 11) - (pi + 12).
+#[test]
+fn a_tear_reaching_a_flange_panels_edge_is_cut() {
+    let build = |tear: bool| {
+        let mut s = plate_in(sheet_of_2mm(), &[]);
+        run(&mut s, "sheet.flange", json!({"type":"edge","edges":[{"point":[50,0,2]}],"height":"20 mm","angle":"90 deg"}));
+        let mut first = json!({"from":0,"to":0.5,"angle":"90 deg","height":"20 mm"});
+        first["relief"] = if tear { json!({"shape":"tear","depth":"14 mm"}) } else { json!({"shape":"notch"}) };
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type":"edge","edges":[{"point":[50.0, 2.0, 20.0],"segments":[
+                first,
+                {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm"}]}],
+                "height":"20 mm","angle":"90 deg"}),
+        );
+        s
+    };
+    let (with, plain) = (build(true), build(false));
+    assert_eq!(with.model.state().surface_sheets[0].shown().regions.len(), 1, "the tear parted the blank at the parent panel's edge");
+    assert!((flat_area(&with) - flat_area(&plain)).abs() < 1e-9, "the tear changed the flat area");
+    let (from, to) = (Vec2::new(50.0, 3.0 - PI), Vec2::new(50.0, -(PI + 11.0) - (PI + 12.0)));
+    assert!(drawn(&slits(&with), from, to), "no slit from {from:?} to {to:?}: {:?}", slits(&with));
+}
+
+/// A hole whose boundary passes through the point a tear reaches does not make the tear safe: the
+/// deep end still lies on the blank's outer edge, where the slit already ends, so the blank parts
+/// and the tear refuses. The circle is centred on the plate's far edge, so it passes through
+/// (50, 60), where a 57 mm tear ends.
+#[test]
+fn a_tear_reaching_a_hole_that_touches_the_edge_refuses_naming_the_segment() {
+    let mut s = plate_in(sheet_of_2mm(), &[("sketch.circle.center", json!({"center":[45,60],"radius":5}))]);
+    refused_tear(
+        &mut s,
+        json!({"type":"edge","edges":[{"point":[50.0, 0.0, 2.0],"segments":[
+            {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","relief":{"shape":"tear","depth":"57 mm"}},
+            {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm"}]}],
+            "height":"20 mm","angle":"90 deg"}),
+    );
+}
+
+/// Two tears from opposing edges, neither deep enough to part anything alone, whose slits overlap
+/// in the middle (27 to 33 of the plate's 60) together cut the blank in two: the second refuses.
+#[test]
+fn two_tears_from_opposing_edges_that_overlap_refuse_the_second() {
+    let mut s = plate_in(sheet_of_2mm(), &[]);
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type":"edge","edges":[{"point":[50.0, 0.0, 2.0],"segments":[
+            {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","relief":{"shape":"tear","width":"2 mm","depth":"30 mm"}},
+            {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm"}]}],
+            "height":"20 mm","angle":"90 deg"}),
+    );
+    refused_tear(
+        &mut s,
+        json!({"type":"edge","edges":[{"point":[50.0, 60.0, 2.0],"segments":[
+            {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","flip":true,"relief":{"shape":"tear","width":"2 mm","depth":"30 mm"}},
+            {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm","flip":true}]}],
+            "height":"20 mm","angle":"90 deg"}),
+    );
+}
+
+/// A 54 mm tear whose slit tip stops at y = 57, then an unrelieved opposite-side junction on the
+/// far edge whose own cut starts at y = 57: together they run the whole width and part the blank,
+/// so the second feature refuses though it asked for no relief.
+#[test]
+fn a_tear_meeting_an_unrelieved_junction_from_the_other_side_refuses() {
+    let mut s = plate_in(sheet_of_2mm(), &[]);
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type":"edge","edges":[{"point":[50.0, 0.0, 2.0],"segments":[
+            {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","relief":{"shape":"tear","width":"2 mm","depth":"54 mm"}},
+            {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm"}]}],
+            "height":"20 mm","angle":"90 deg"}),
+    );
+    let before = s.doc.to_json();
+    let error = s
+        .execute(
+            "sheet.flange",
+            &json!({"type":"edge","edges":[{"point":[50.0, 60.0, 2.0],"segments":[
+                {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","flip":false},
+                {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm","flip":true}]}],
+                "height":"20 mm","angle":"90 deg"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("part the blank"), "{error}");
+    assert_eq!(s.doc.to_json(), before, "the refused feature changed the design");
+}
+
+#[test]
+fn a_notch_cannot_hide_a_tear_parting_the_blank() {
+    let mut s = plate_in(sheet_of_2mm(), &[]);
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type":"edge","edges":[{"point":[50.0, 0.0, 2.0],"segments":[
+            {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","relief":{"shape":"tear","width":"2 mm","depth":"54 mm"}},
+            {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm"}]}],
+            "height":"20 mm","angle":"90 deg"}),
+    );
+    let before = s.doc.to_json();
+    let error = s
+        .execute(
+            "sheet.flange",
+            &json!({"type":"edge","edges":[{"point":[50.0, 60.0, 2.0],"segments":[
+                {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","flip":false,"relief":{"shape":"notch"}},
+                {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm","flip":true}]}],
+                "height":"20 mm","angle":"90 deg"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("part the blank"), "{error}");
+    assert_eq!(s.doc.to_json(), before, "the refused feature changed the design");
+}
+
+/// A mirrored copy of a relieved sheet carries the relief: the copy's flat is the source's mirrored
+/// in the plane, so the notch is the same size and its tear (here) the same slit, turned over.
+#[test]
+fn a_mirrored_sheet_copy_keeps_its_junction_relief() {
+    let mut s = relieved_pair(json!({"shape":"tear"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Body1"], "plane": "YZ"}));
+    let sheets = s.model.state().surface_sheets.len();
+    assert_eq!(sheets, 2, "the copy is a sheet metal body");
+    let source = slits(&s);
+    let copy: Vec<(Vec2, Vec2)> = s.model.state().surface_sheets[1].shown().slits.iter().map(|&[a, b]| (a, b)).collect();
+    assert_eq!(source.len(), 1);
+    assert_eq!(copy.len(), 1, "the copy lost the tear: {copy:?}");
+    let len = |(a, b): (Vec2, Vec2)| a.dist(b);
+    assert!((len(source[0]) - len(copy[0])).abs() < 1e-9, "{source:?} vs {copy:?}");
+    assert!((len(copy[0]) - (1.0 + PI + 17.0)).abs() < 1e-9, "the tear is 1 mm deeper than the bend line: {copy:?}");
+}
+
+/// A split edge with a relief at its junction still closes its outer corner against another
+/// edge's flange in the same feature: the relief is a cut at the junction, it does not reshape the
+/// stretch's panel, so the corner at (100, 0) is the corner the same design has with no relief.
+///
+/// Closed forms. Both stretches of y = 0 bend up, 20 mm and 15 mm high (so they are two bends), and
+/// the notch is x 49 to 51 from 1 mm past the bend line (y = 4) out to the nearer far edge, the
+/// 15 mm stretch's at y = 3 - (pi + 12): 2 x (pi + 13) less flat. Every outline
+/// line at x > 60, the closed corner included, is the same with and without the relief.
+#[test]
+fn a_relieved_split_edge_still_closes_its_outer_corner() {
+    let design = |relief: Value| {
+        let mut s = plate_in(sheet_of_2mm(), &[]);
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type":"edge","edges":[
+                {"point":[50,0,2],"segments":[
+                    {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","flip":false,"relief":relief},
+                    {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm","flip":false}]},
+                {"point":[100,30,2]}],
+                "height":"20 mm","angle":"90 deg"}),
+        );
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        s
+    };
+    let plain = design(Value::Null);
+    let relieved = design(json!({"shape":"rectangular"}));
+    let took = flat_area(&plain) - flat_area(&relieved);
+    assert!((took - 2.0 * (PI + 13.0)).abs() < 1e-6, "the relief took {took}");
+    let east = |s: &Session| {
+        let mut l: Vec<(Vec2, Vec2)> = flat_lines(s).into_iter().filter(|(a, b)| a.x > 60.0 && b.x > 60.0).collect();
+        l.sort_by(|p, q| (p.0.x, p.0.y, p.1.x, p.1.y).partial_cmp(&(q.0.x, q.0.y, q.1.x, q.1.y)).unwrap_or(std::cmp::Ordering::Equal));
+        l
+    };
+    let (a, b) = (east(&plain), east(&relieved));
+    assert!(!a.is_empty());
+    assert_eq!(a.len(), b.len(), "{a:?} vs {b:?}");
+    for (p, q) in a.iter().zip(&b) {
+        assert!(p.0.dist(q.0) < 1e-9 && p.1.dist(q.1) < 1e-9, "the corner moved: {p:?} vs {q:?}");
+    }
 }

@@ -3,10 +3,11 @@
 //! [`plan`] then decides what happens at each point (spec A4-A6): the corner, the ends cut to fit, the overrides.
 //! Pure geometry on straight members: points and directions only.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 
 use crate::frame_corners::{CORNER_TOL, CornerType, EQUAL_LENGTH, Override, away};
@@ -144,45 +145,47 @@ fn graph(segments: &[(String, Vec3, Vec3)], ms: &[usize], points: &mut Points) -
     let nodes: Vec<(usize, usize)> = ends.iter().map(|&(_, a, b)| (points.node(a), points.node(b))).collect();
     let mut middles: Vec<Vec<(f64, usize)>> = vec![Vec::new(); ends.len()];
     // A point is on a line's middle when within CORNER_TOL of it and not of its ends (as find_corners tests it).
-    let on_middle = |p: Vec3, a: Vec3, b: Vec3| p.dist_to_segment(a, b) <= CORNER_TOL && p.dist(a) > CORNER_TOL && p.dist(b) > CORNER_TOL;
+    let on_middle =
+        |p: Vec3, a: Vec3, b: Vec3| crate::frame_corners::dist_to_seg(p, a, b) <= CORNER_TOL && p.dist(a) > CORNER_TOL && p.dist(b) > CORNER_TOL;
     let tol = Vec3::new(CORNER_TOL, CORNER_TOL, CORNER_TOL);
     let apart = |(a, b): (Vec3, Vec3), (c, d): (Vec3, Vec3)| {
         let (lo, hi, lo2, hi2) = (a.min(b) - tol, a.max(b) + tol, c.min(d), c.max(d));
         hi2.x < lo.x || hi2.y < lo.y || hi2.z < lo.z || lo2.x > hi.x || lo2.y > hi.y || lo2.z > hi.z
     };
-    // ponytail: every pair of members, O(n²) under MAX_MEMBERS (~0.5M cheap tests); sweep by bounding box if it shows.
-    for (i, &(_, a1, b1)) in ends.iter().enumerate() {
-        for (j, &(_, a2, b2)) in ends.iter().enumerate().skip(i + 1) {
-            if apart((a1, b1), (a2, b2)) {
-                continue;
-            }
-            let (Some(&(na1, nb1)), Some(&(na2, nb2))) = (nodes.get(i), nodes.get(j)) else { continue };
-            let (Some(d1), Some(d2)) = ((b1 - a1).normalized(), (b2 - a2).normalized()) else { continue };
-            // One's end on the other's middle.
-            for (p, n, on, (a, b, d)) in
-                [(a2, na2, i, (a1, b1, d1)), (b2, nb2, i, (a1, b1, d1)), (a1, na1, j, (a2, b2, d2)), (b1, nb1, j, (a2, b2, d2))]
+    // Only the pairs whose boxes may touch are looked at, in (i, j) order so the points are found in the same order
+    // as when every pair was.
+    for (i, j) in candidate_pairs(&ends) {
+        let (Some(&(_, a1, b1)), Some(&(_, a2, b2))) = (ends.get(i), ends.get(j)) else { continue };
+        #[cfg(test)]
+        crate::frame_corners::probe::bump(&crate::frame_corners::probe::PAIRS);
+        if apart((a1, b1), (a2, b2)) {
+            continue;
+        }
+        let (Some(&(na1, nb1)), Some(&(na2, nb2))) = (nodes.get(i), nodes.get(j)) else { continue };
+        let (Some(d1), Some(d2)) = ((b1 - a1).normalized(), (b2 - a2).normalized()) else { continue };
+        // One's end on the other's middle.
+        for (p, n, on, (a, b, d)) in [(a2, na2, i, (a1, b1, d1)), (b2, nb2, i, (a1, b1, d1)), (a1, na1, j, (a2, b2, d2)), (b1, nb1, j, (a2, b2, d2))]
+        {
+            if on_middle(p, a, b)
+                && let Some(mid) = middles.get_mut(on)
             {
-                if on_middle(p, a, b)
-                    && let Some(mid) = middles.get_mut(on)
-                {
-                    mid.push(((p - a).dot(d), n));
-                }
+                mid.push(((p - a).dot(d), n));
             }
-            // Two middles crossing: where the two lines come closest.
-            if d1.cross(d2).len() <= PARALLEL {
-                continue;
-            }
-            let (r, c) = (a1 - a2, d1.dot(d2));
-            let (e, f) = (d1.dot(r), d2.dot(r));
-            let (s, t) = ((c * f - e) / (1.0 - c * c), (f - c * e) / (1.0 - c * c));
-            let (p1, p2) = (a1 + d1 * s, a2 + d2 * t);
-            let p = (p1 + p2) * 0.5;
-            if p.is_finite() && p1.dist(p2) <= CORNER_TOL && on_middle(p, a1, b1) && on_middle(p, a2, b2) {
-                let n = points.node(p);
-                for (on, t) in [(i, s), (j, t)] {
-                    if let Some(mid) = middles.get_mut(on) {
-                        mid.push((t, n));
-                    }
+        }
+        // Two middles crossing: where the two lines come closest.
+        if d1.cross(d2).len() <= PARALLEL {
+            continue;
+        }
+        let (r, c) = (a1 - a2, d1.dot(d2));
+        let (e, f) = (d1.dot(r), d2.dot(r));
+        let (s, t) = ((c * f - e) / (1.0 - c * c), (f - c * e) / (1.0 - c * c));
+        let (p1, p2) = (a1 + d1 * s, a2 + d2 * t);
+        let p = (p1 + p2) * 0.5;
+        if p.is_finite() && p1.dist(p2) <= CORNER_TOL && on_middle(p, a1, b1) && on_middle(p, a2, b2) {
+            let n = points.node(p);
+            for (on, t) in [(i, s), (j, t)] {
+                if let Some(mid) = middles.get_mut(on) {
+                    mid.push((t, n));
                 }
             }
         }
@@ -199,6 +202,37 @@ fn graph(segments: &[(String, Vec3, Vec3)], ms: &[usize], points: &mut Points) -
             Some(Line { member, nodes, dir: (b - a).normalized()?, length: a.dist(b) })
         })
         .collect()
+}
+
+/// The pairs of lines `(i, j)`, `i < j`, in that order, whose boxes (grown by CORNER_TOL) may touch: found by sweeping
+/// the boxes along x. Every pair that touches is in it, and some that do not; the caller tests them exactly. A line
+/// with a coordinate not finite or very large is paired with every other.
+fn candidate_pairs(ends: &[(usize, Vec3, Vec3)]) -> Vec<(usize, usize)> {
+    let slack = 2.0 * CORNER_TOL;
+    let small = |p: Vec3| [p.x, p.y, p.z].iter().all(|c| c.abs() <= 1e6);
+    let (mut boxes, mut wild) = (Vec::new(), Vec::new());
+    for (k, &(_, a, b)) in ends.iter().enumerate() {
+        if small(a) && small(b) {
+            boxes.push((a.min(b), a.max(b), k));
+        } else {
+            wild.push(k);
+        }
+    }
+    boxes.sort_by(|p, q| p.0.x.total_cmp(&q.0.x).then(p.2.cmp(&q.2)));
+    let mut pairs = Vec::new();
+    for (at, (lo, hi, i)) in boxes.iter().enumerate() {
+        for (lo2, hi2, j) in boxes.iter().skip(at + 1).take_while(|b| b.0.x <= hi.x + slack) {
+            if hi2.y >= lo.y - slack && lo2.y <= hi.y + slack && hi2.z >= lo.z - slack && lo2.z <= hi.z + slack && hi2.x >= lo.x - slack {
+                pairs.push(((*i).min(*j), (*i).max(*j)));
+            }
+        }
+    }
+    for &w in &wild {
+        pairs.extend((0..ends.len()).filter(|&k| k != w).map(|k| (k.min(w), k.max(w))));
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
 }
 
 /// node → the lines through it or ending at it.
@@ -245,8 +279,9 @@ fn connected(lines: Vec<Line>) -> Vec<Vec<Line>> {
 fn group_order(g: &Group, key: &impl Fn(usize) -> (usize, usize), at: &[Vec3]) -> Vec<(usize, bool, bool)> {
     let length = |k: usize| g.lines.get(k).map_or(0.0, |l| l.length);
     // Ties: nearer the sketch's X axis, to 0.01°, then drawn first.
-    let tie =
-        |k: usize| g.lines.get(k).map(|l| ((l.dir.dot(g.y).abs().atan2(l.dir.dot(g.x).abs()).to_degrees() * 100.0).round() as i64, key(l.member)));
+    let tie = |k: usize| {
+        g.lines.get(k).map(|l| ((l.dir.dot(g.y).abs().det_atan2(l.dir.dot(g.x).abs()).to_degrees() * 100.0).round() as i64, key(l.member)))
+    };
     let all: Vec<usize> = (0..g.lines.len()).collect();
     let (walked, bridges) = outline(&g.lines, g.x, g.y, at);
     let order = if walked.iter().all(Option::is_none) {
@@ -322,8 +357,8 @@ fn outline(lines: &[Line], x: Vec3, y: Vec3, at: &[Vec3]) -> (Vec<Option<bool>>,
     let mut half = Vec::with_capacity(2 * pieces.len());
     for &(k, a, b) in &pieces {
         let d = lines.get(k).map_or(Vec3::ZERO, |l| l.dir);
-        half.push((k, a, b, d.dot(y).atan2(d.dot(x))));
-        half.push((k, b, a, (-d).dot(y).atan2((-d).dot(x))));
+        half.push((k, a, b, d.dot(y).det_atan2(d.dot(x))));
+        half.push((k, b, a, (-d).dot(y).det_atan2((-d).dot(x))));
     }
     let mut leave: HashMap<usize, Vec<usize>> = HashMap::new();
     for (h, &(_, from, _, _)) in half.iter().enumerate() {
@@ -399,7 +434,7 @@ fn others<'a>(
 /// square with, in hundredths of a degree; an end in mid-air is square.
 fn squareness(g: &Group, at: &HashMap<usize, Vec<usize>>, k: usize, among: Option<&[bool]>) -> i64 {
     let Some(line) = g.lines.get(k) else { return 0 };
-    let off = |o: &Line| 90.0 - line.dir.dot(o.dir).abs().min(1.0).acos().to_degrees();
+    let off = |o: &Line| 90.0 - line.dir.dot(o.dir).abs().min(1.0).det_acos().to_degrees();
     let worst = [line.nodes.first(), line.nodes.last()]
         .into_iter()
         .filter_map(|end| others(g, at, k, end, among).map(off).min_by(f64::total_cmp))
@@ -441,6 +476,8 @@ pub struct AutoCorner {
     pub overridden: bool,
     /// Its override's weld gap (mm); none: the frame's.
     pub gap: Option<f64>,
+    /// Whether its butt is coped, as its override says; none: the frame's Coped.
+    pub coped: Option<bool>,
 }
 
 /// A member's end cut to fit the tubes already at its point.
@@ -452,6 +489,8 @@ pub struct Fit {
     pub against: Vec<usize>,
     /// The weld gap (mm) of the override of its point or crossing; none: the frame's.
     pub gap: Option<f64>,
+    /// Whether it fits the real shape of the tubes it meets, as its corner's override says; none: the frame's Coped.
+    pub coped: Option<bool>,
 }
 
 /// A corner between two members in no group plane, chained and mitred unless an override says otherwise.
@@ -468,6 +507,8 @@ pub struct ChainCorner {
     pub overridden: bool,
     /// Its override's weld gap (mm); none: the frame's.
     pub gap: Option<f64>,
+    /// Whether its butt is coped, as its override says; none: the frame's Coped.
+    pub coped: Option<bool>,
 }
 
 /// A stretch of one line between two of its cuts (or its ends): a member of its own (stage 3).
@@ -693,14 +734,14 @@ pub(crate) fn planned(
     let at = |k: usize| pos(parent(k));
     let key = |m: usize| (drawn.get(m).copied().unwrap_or(m), m);
     let (mut corners, mut fits, mut chained) = (Vec::new(), Vec::new(), Vec::new());
-    // End e fits against these pieces (not itself), in laying order, standing off by `gap`; against nothing it is left
-    // alone.
-    let fit = |e: &End, against: Vec<usize>, gap: Option<f64>, fits: &mut Vec<Fit>| {
+    // End e fits against these pieces (not itself), in laying order, standing off by `gap` and coped as `coped` says;
+    // against nothing it is left alone.
+    let fit = |e: &End, against: Vec<usize>, (gap, coped): (Option<f64>, Option<bool>), fits: &mut Vec<Fit>| {
         let mut against: Vec<usize> = against.into_iter().filter(|&k| k != e.1).collect();
         against.sort_by_key(|&k| at(k));
         against.dedup();
         if !against.is_empty() {
-            fits.push(Fit { member: e.1, at_start: e.2, against, gap });
+            fits.push(Fit { member: e.1, at_start: e.2, against, gap, coped });
         }
     };
     for (n, mut here) in ends {
@@ -719,7 +760,7 @@ pub(crate) fn planned(
             let x = laid.get(a.0).and_then(|r| xs.get(r.group)).copied().unwrap_or(Vec3::X);
             let tie = |k: usize| {
                 let m = parent(k);
-                let off = segments.get(m).and_then(|(_, p, q)| (*q - *p).normalized()).map(|d| d.dot(x).abs().min(1.0).acos().to_degrees());
+                let off = segments.get(m).and_then(|(_, p, q)| (*q - *p).normalized()).map(|d| d.dot(x).abs().min(1.0).det_acos().to_degrees());
                 ((off.unwrap_or(90.0) * 100.0).round() as i64, key(m))
             };
             let a_long = longest_first(vec![a.1, b.1], |k| length(parent(k)), tie).first() == Some(&a.1);
@@ -728,7 +769,7 @@ pub(crate) fn planned(
             let (long, short) = if a_long != swap { ((a.1, a.2), (b.1, b.2)) } else { ((b.1, b.2), (a.1, a.2)) };
             // A piece runs the way its line does.
             let angle_deg = match (away(segments, (parent(long.0), long.1)), away(segments, (parent(short.0), short.1))) {
-                (Some(l), Some(s)) => (-l).dot(s).clamp(-1.0, 1.0).acos().to_degrees(),
+                (Some(l), Some(s)) => (-l).dot(s).clamp(-1.0, 1.0).det_acos().to_degrees(),
                 _ => 0.0,
             };
             let joint = match table(angle_deg) {
@@ -737,7 +778,18 @@ pub(crate) fn planned(
             };
             let point = points.at.get(n).copied().unwrap_or(Vec3::ZERO);
             let (kind, flip) = o.map_or((CornerType::Auto, false), |o| (o.corner, o.flip));
-            corners.push(AutoCorner { point, long, short, angle_deg, joint, kind, flip, overridden: o.is_some(), gap: o.map(|o| o.gap) });
+            corners.push(AutoCorner {
+                point,
+                long,
+                short,
+                angle_deg,
+                joint,
+                kind,
+                flip,
+                overridden: o.is_some(),
+                gap: o.map(|o| o.gap),
+                coped: o.and_then(|o| o.coped),
+            });
         } else if group_whole.is_empty() {
             done = group.len(); // one end alone
         }
@@ -746,11 +798,13 @@ pub(crate) fn planned(
         let pair: Vec<usize> = group.iter().take(done).map(|e| e.1).filter(|_| o.is_some_and(|o| o.members.len() > 2)).collect();
         // The ends fitted here stand off by the gap of the override of this point, or of the crossing here.
         let gap = o.map(|o| o.gap).or_else(|| crossing_gaps.get(&n).copied());
+        // They are coped as that override says, where its type has a Coped (a butt, or Auto): on a mitre it has none.
+        let finish = (gap, o.filter(|o| o.corner.flips()).and_then(|o| o.coped));
         for e in group.iter().skip(done) {
             fit(
                 e,
                 group_whole.iter().copied().chain(pair.iter().copied()).chain(group.iter().filter(|o| o.0 < e.0).map(|o| o.1)).collect(),
-                gap,
+                finish,
                 &mut fits,
             );
         }
@@ -762,11 +816,19 @@ pub(crate) fn planned(
             let o = matching(&ids).and_then(|o| overrides.get(o));
             let (kind, flip) = o.map_or((CornerType::Mitre, false), |o| (o.corner, o.flip));
             let kind = if kind == CornerType::Auto { CornerType::Mitre } else { kind };
-            chained.push(ChainCorner { a: (a.1, a.2), b: (b.1, b.2), kind, flip, overridden: o.is_some(), gap: o.map(|o| o.gap) });
+            chained.push(ChainCorner {
+                a: (a.1, a.2),
+                b: (b.1, b.2),
+                kind,
+                flip,
+                overridden: o.is_some(),
+                gap: o.map(|o| o.gap),
+                coped: o.and_then(|o| o.coped),
+            });
         }
         for (j, e) in rest.iter().enumerate().skip(done) {
             let earlier = rest.iter().take(j).map(|e| e.1);
-            fit(e, whole.iter().copied().chain(group.iter().map(|e| e.1)).chain(earlier).collect(), gap, &mut fits);
+            fit(e, whole.iter().copied().chain(group.iter().map(|e| e.1)).chain(earlier).collect(), finish, &mut fits);
         }
     }
     fits.sort_by_key(|f| (at(f.member), f.member));

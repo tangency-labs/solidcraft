@@ -1,0 +1,11 @@
+{
+  "en": { "ui.weld.size.edge_width": "Empty: the cap spans the whole stack." },
+  "ar": { "ui.weld.size.edge_width": "فارغ: يغطي الغطاء عرض الحزمة كله." },
+  "de": { "ui.weld.size.edge_width": "Leer: die Decklage überspannt den ganzen Stapel." },
+  "he": { "ui.weld.size.edge_width": "ריק: הכיסוי מכסה את כל רוחב הערימה." },
+  "ja": { "ui.weld.size.edge_width": "空欄：キャップは積層全体にわたります。" },
+  "ko": { "ui.weld.size.edge_width": "비워 두면: 캡이 적층 전체를 덮습니다." },
+  "nl": { "ui.weld.size.edge_width": "Leeg: de kap overspant de hele stapel." },
+  "vi": { "ui.weld.size.edge_width": "Để trống: lớp phủ trùm cả chồng tấm." },
+  "zh": { "ui.weld.size.edge_width": "留空：盖面覆盖整个叠层。" }
+}

@@ -10,9 +10,10 @@ use solidcraft_geom::revision::{self, RevisionRow, Tag};
 use super::image::{self, ImageFile, SheetImage};
 use super::table::{Kind, SheetTable};
 use super::view::{View, ViewKind};
+use super::words;
 use super::{
-    Anchor, Balloon, Dimension, Drawing, FillPaint, Note, Owner, PatternSnapshot, RECORD_FIELDS, RevisionRecord, Sheet, SheetSketch, SketchFill,
-    Source, Symbol, damaged, ids,
+    Anchor, Balloon, Dimension, Drawing, FillPaint, Note, Owner, PatternSnapshot, PlacedSymbol, RECORD_FIELDS, RevisionRecord, Sheet, SheetSketch,
+    SketchFill, Source, Symbol, damaged, ids,
 };
 use crate::blob::{self, Blob};
 use crate::format::{CheckNumbers as _, DRAWING, Newer};
@@ -34,6 +35,8 @@ pub struct NewerDrawing {
     protected: BTreeSet<u64>,
     pub(super) reserved: BTreeSet<u64>,
     parts: BTreeMap<String, Blob>,
+    /// What [`words`] set aside for records this build can't read.
+    words: BTreeMap<String, Value>,
 }
 
 /// The parsed value is used for validation and references. The original text travels with it.
@@ -44,8 +47,11 @@ struct Retained {
 }
 
 impl PartialEq for Retained {
+    /// The same record when it holds the same value. Its text, kept only when it reads as that value
+    /// ([`Retained::new`]), decides how it is written: a record an upgrade rewrote keeps none until
+    /// it is saved, then reads back with the saved text, and is still the same record.
     fn eq(&self, other: &Self) -> bool {
-        self.value == other.value && self.raw.as_deref().map(RawValue::get) == other.raw.as_deref().map(RawValue::get)
+        self.value == other.value
     }
 }
 
@@ -128,7 +134,16 @@ impl NewerDrawing {
             protected: BTreeSet::new(),
             reserved: BTreeSet::new(),
             parts: BTreeMap::new(),
+            words: BTreeMap::new(),
         }
+    }
+
+    pub(super) fn has_unread_profile(&self) -> bool {
+        self.has_unread("drafting_profile")
+    }
+
+    fn has_unread(&self, key: &str) -> bool {
+        self.fields.iter().any(|(field, _)| field == key)
     }
 
     /// What to tell the user.
@@ -151,10 +166,30 @@ impl NewerDrawing {
             }
         }
 
+        // Keep a future drawing-wide setting whole, including fields this version cannot interpret.
+        for &(key, what) in WHOLE_SETTINGS {
+            if let Some(setting) = top.get(key)
+                && !setting.is_null()
+                && !readable_setting(key, setting)
+                && let Some(setting) = top.remove(key)
+            {
+                self.not_understood.push(what.into());
+                self.fields.push((key.into(), Retained::new(setting, raw.get(key).copied())));
+            }
+        }
+
         // Accept the older inline image representation too. Keep all image records in the form
         // used by the writer before deciding which files, placements or logos can be read.
         if !top.contains_key(image::FILES) && top.get("images").is_some_and(Value::is_array) {
             image::set_aside(value);
+        }
+
+        // A later build's way of keeping its words apart: the words read in English, and it goes back.
+        if !words::readable(value)
+            && let Some(kept) = value.as_object_mut().and_then(|top| top.remove(words::FIELD))
+        {
+            self.not_understood.push("built-in words".into());
+            self.fields.push((words::FIELD.into(), Retained::new(kept, raw.get(words::FIELD).copied())));
         }
         super::sketch::check_raw_bounds(value).map_err(damaged)?;
         super::fill::check_raw(value).map_err(damaged)?;
@@ -170,13 +205,7 @@ impl NewerDrawing {
         })?;
         plan.read(value, "dimensions", "dimension", super::dimension::MAX_DIMENSIONS, |d: Dimension| [Some(d.view), None])?;
         plan.read(value, "balloons", "balloon", super::balloon::MAX_BALLOONS, |b: Balloon| [Some(b.view), b.parts_list])?;
-        plan.read(value, "notes", "note", super::note::MAX_NOTES, |note: Note| {
-            let owner = match note.anchor {
-                Anchor::Sheet(sheet) => Some(sheet),
-                anchor => anchor.view(),
-            };
-            [owner, None]
-        })?;
+        plan.read(value, "notes", "note", super::note::MAX_NOTES, |note: Note| [owner(&note.anchor), None])?;
         plan.read(value, "tables", "table", super::table::MAX_TABLES, |table: SheetTable| {
             let source = match table.kind {
                 Kind::PartsList(list) => Some(list.of.source),
@@ -197,6 +226,27 @@ impl NewerDrawing {
         })?;
         plan.read(value, "patterns", "pattern", super::MAX_PATTERN_SNAPSHOTS, |_: PatternSnapshot| [None, None])?;
         plan.read(value, "symbols", "symbol", super::symbol::MAX_SYMBOLS, |_: Symbol| [None, None])?;
+        plan.read(value, "placed_symbols", "placed symbol", super::symbol::MAX_PLACEMENTS, |placed: PlacedSymbol| {
+            [owner(&placed.anchor), Some(placed.symbol)]
+        })?;
+        plan.read(value, "feature_frames", "feature control frame", super::gdt::MAX_FEATURE_FRAMES, |f: super::gdt::FeatureFrame| {
+            [Some(f.view), f.controls.dimension()]
+        })?;
+        plan.read(value, "datum_features", "datum feature", super::gdt::MAX_DATUM_FEATURES, |d: super::gdt::DatumFeature| {
+            [Some(d.view), d.controls.dimension()]
+        })?;
+        plan.read(value, "weld_annotations", "weld annotation", super::weld::MAX_WELD_ANNOTATIONS, |w: super::weld::WeldAnnotation| {
+            [Some(w.view), None]
+        })?;
+        plan.read(value, "centre_marks", "centre mark", super::centre_mark::MAX_CENTRE_MARKS, |m: super::centre_mark::CentreMark| {
+            [Some(m.view), None]
+        })?;
+        plan.read(value, "centre_lines", "centre line", super::centre_line::MAX_CENTRE_LINES, |l: super::centre_line::CentreLine| {
+            [Some(l.view), None]
+        })?;
+        plan.read(value, "centre_circles", "pitch circle", super::centre_circle::MAX_CENTRE_CIRCLES, |c: super::centre_circle::CentreCircle| {
+            [Some(c.view), None]
+        })?;
         plan.read(value, image::FILES, "image", image::MAX_IMAGES, |_: ImageFile| [None, None])?;
         plan.read(value, image::PLACED, "placed image", image::MAX_SHEET_IMAGES, |image: SheetImage| [Some(image.sheet), Some(image.image)])?;
         plan.read(value, image::LOGOS, "title block logo", super::MAX_SHEETS * solidcraft_geom::title_block::MAX_CELLS, |logo: image::LogoCell| {
@@ -210,6 +260,7 @@ impl NewerDrawing {
         plan.follow_dependencies();
         plan.keep_unused_images(value);
         plan.take(value, &raw, self);
+        self.words = words::without_record(value);
 
         if let Some(revisions) = value.get("revisions")
             && RevisionRecord::deserialize(revisions).map_or(true, |record| record.per_sheet)
@@ -265,6 +316,12 @@ impl NewerDrawing {
         if self.fields.iter().any(|(field, _)| field == "revisions") && !super::no_revisions(&drawing.revisions) {
             return Err(DocError::Invalid("the revision record was saved by a newer SolidCraft. Update SolidCraft to edit it".into()));
         }
+        let set = [drawing.drafting_profile.is_some(), drawing.centre_style.is_some(), drawing.auto_centres.is_some()];
+        for (&(key, what), set) in WHOLE_SETTINGS.iter().zip(set) {
+            if set && self.has_unread(key) {
+                return Err(DocError::Invalid(format!("the {what} was saved by a newer SolidCraft; update SolidCraft to edit it")));
+            }
+        }
         for (&path, list) in &self.elements {
             let count = editable_count(drawing, path) + list.held.len();
             if count > list.limit {
@@ -306,6 +363,10 @@ impl NewerDrawing {
     }
 
     pub(super) fn saved_record(&self, mut value: Value) -> Result<SavedValue<'_>> {
+        if let Some(top) = value.as_object_mut().filter(|_| !self.words.is_empty()) {
+            let words = top.entry(words::FIELD).or_insert_with(|| Value::Object(Default::default()));
+            words.as_object_mut().into_iter().for_each(|words| words.extend(self.words.clone()));
+        }
         let mut revisions = value.get_mut("revisions").map(Value::take).unwrap_or_else(|| serde_json::json!({"rows": []}));
         let mut saved_revisions = BTreeMap::new();
         let mut restored = BTreeMap::new();
@@ -332,6 +393,20 @@ impl NewerDrawing {
             blob::keep_part(name, part);
         }
         Ok(SavedValue::Object(restored))
+    }
+}
+
+/// The drawing-wide settings a newer build may extend, in `check_edits`' order: one this version
+/// can't read is kept whole, and an edit here must not replace it.
+const WHOLE_SETTINGS: &[(&str, &str)] =
+    &[("drafting_profile", "drafting profile"), ("centre_style", "centre style"), ("auto_centres", "automatic centre marks rule")];
+
+fn readable_setting(key: &str, setting: &Value) -> bool {
+    match key {
+        "drafting_profile" => crate::drafting_profile::DraftingProfile::from_record(setting.clone()).is_ok(),
+        "centre_style" => super::centre_mark::CentreStyle::deserialize(setting).is_ok(),
+        "auto_centres" => super::auto_marks::AutoCentres::deserialize(setting).is_ok(),
+        _ => true,
     }
 }
 
@@ -363,6 +438,10 @@ fn editable_count(d: &Drawing, path: &str) -> usize {
         "fills" => d.fills.len(),
         "patterns" => d.patterns.len(),
         "symbols" => d.symbols.len(),
+        "placed_symbols" => d.placed_symbols.len(),
+        "feature_frames" => d.feature_frames.len(),
+        "datum_features" => d.datum_features.len(),
+        "weld_annotations" => d.weld_annotations.len(),
         image::FILES => d.images.len(),
         image::PLACED => d.sheet_images.len(),
         image::LOGOS => d.logos().count(),
@@ -370,6 +449,14 @@ fn editable_count(d: &Drawing, path: &str) -> usize {
         "/revisions/issued" => d.revisions.issued().len(),
         "/revisions/tags" => d.revisions.tags().len(),
         _ => 0,
+    }
+}
+
+/// The sheet or the view a note, or anything anchored as one, sits on.
+fn owner(anchor: &Anchor) -> Option<u64> {
+    match anchor {
+        Anchor::Sheet(sheet) => Some(*sheet),
+        anchor => anchor.view(),
     }
 }
 

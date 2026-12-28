@@ -54,6 +54,13 @@ pub(crate) struct State {
     /// the watcher's first look, is never taken as the settled state.
     #[cfg(not(target_arch = "wasm32"))]
     scanned_signature: Arc<AtomicU64>,
+    /// The scan workers started, for [`wait_for_discovery`] to join.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    workers: Vec<std::thread::JoinHandle<()>>,
+    /// Holds a scan's worker between sending its result and asking for a frame, as a busy
+    /// machine can.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    wake_after: std::time::Duration,
 }
 
 /// What the watcher and the scan read: the plugins' directory and the packages inspected from
@@ -178,6 +185,7 @@ fn discovered(app: &mut SolveApp, inventory: Inventory) {
         }
         app.plugin_slots.items = inventory.plugins.iter().flat_map(declared).take(8192).collect();
     }
+    crate::plugin_workspaces::discovered(app, &inventory.plugins);
     let root = inventory.root.clone();
     // The Plugins menu and the Model tab's ribbon list what this scan found, once, here: no frame
     // reads the plugin folders itself (#21594).
@@ -229,18 +237,26 @@ fn start_scan(app: &mut SolveApp, root: Option<PathBuf>) {
     let ctx = app.plugin_slots.ctx.clone();
     let scanned = app.plugin_slots.scanned_signature.clone();
     let (tx, rx) = std::sync::mpsc::channel();
+    #[cfg(test)]
+    let wake_after = app.plugin_slots.wake_after;
     let spawned = std::thread::Builder::new().name("plugin-discovery".into()).spawn(move || {
         // Before the read: a change made during it differs from this, so the watcher asks again.
         let watched = Watched { root: root.clone(), inspected: inspected.values().map(PathBuf::from).collect() };
         scanned.store(signature(&watched), Ordering::Relaxed);
         let (plugins, skipped) = plugins::inventory(root.as_deref(), inspected.values());
         let _ = tx.send(Inventory { root, plugins, skipped });
+        #[cfg(test)]
+        std::thread::sleep(wake_after);
         if let Some(ctx) = ctx {
             ctx.request_repaint();
         }
     });
     match spawned {
-        Ok(_) => app.plugin_slots.discovery = Some(rx),
+        Ok(_worker) => {
+            app.plugin_slots.discovery = Some(rx);
+            #[cfg(test)]
+            app.plugin_slots.workers.push(_worker);
+        }
         // No thread (very unlikely): retry on a later frame rather than leave the menu empty.
         Err(_) => app.plugin_slots.scanned = None,
     }
@@ -358,6 +374,11 @@ pub(crate) fn items(app: &SolveApp, slot: Slot) -> Vec<Item> {
         .collect()
 }
 
+/// The plugins found by the latest background discovery scan, if one has completed.
+pub(crate) fn discovered_plugins(app: &SolveApp) -> &[plugins::Plugin] {
+    app.plugin_slots.inventory.as_ref().map_or(&[], |inventory| inventory.plugins.as_slice())
+}
+
 /// The File menu's Export rows for the installed, enabled plugins' export slots (RFC 0015 §4):
 /// each slot's `plugin_id.entry` and its row label, "Export <label> (.ext)…", where the label is
 /// the slot's own or the plugin's name. From the discovered inventory: no file is read here.
@@ -368,7 +389,11 @@ pub(crate) fn export_slots(app: &SolveApp) -> Vec<(String, String)> {
         for entry in plugin.entries.iter().filter(|e| e.kind == solidcraft_engine::plugin::EntryKind::Exporter) {
             let label = if entry.label.is_empty() { plugin.name.as_str() } else { entry.label.as_str() };
             let extensions = entry.extensions.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", ");
-            let label = solidcraft_ui_text::format("plugin_export.menu", &[("format", label), ("extensions", &extensions)]);
+            let label = if entry.output == solidcraft_engine::plugin::ExportOutput::Files {
+                tr!("plugin_export.files_menu", format = label)
+            } else {
+                tr!("plugin_export.menu", format = label, extensions = &extensions)
+            };
             rows.push((format!("{}.{}", plugin.id, entry.name), label));
         }
     }
@@ -390,22 +415,6 @@ pub(crate) fn begin(app: &mut SolveApp, command: &str) {
     if let Some((p, e)) = entry {
         crate::plugin_menu::open_entry(app, p, e);
     }
-}
-
-pub(crate) fn menu_rows(app: &mut SolveApp, ui: &mut egui::Ui, name: &'static str) -> bool {
-    let entries = items(app, Slot::Menu(name));
-    if entries.is_empty() {
-        return false;
-    }
-    ui.separator();
-    for item in entries {
-        let row = ui_kit::Item::action(&item.command, &item.label, &item.icon);
-        if ui_kit::menu::list_row(ui, &row).is_some() {
-            begin(app, &item.command);
-            return true;
-        }
-    }
-    false
 }
 
 pub(crate) struct RibbonGroup {
@@ -464,11 +473,7 @@ impl RibbonGroup {
             enabled: true,
             open: self.open,
             running: None,
-            more: self
-                .entries
-                .iter()
-                .map(|e| ribbon::MoreRow { id: &e.command, label: &e.label, icon: &e.icon, shortcut: "", enabled: true, checked: None, hint: None })
-                .collect(),
+            more: self.entries.iter().map(|entry| ui_kit::Item::action(&entry.command, &entry.label, &entry.icon)).collect(),
         }
     }
     pub(crate) fn toggle(&self, ctx: &egui::Context, toggle: bool) {
@@ -486,47 +491,35 @@ impl RibbonGroup {
         if ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open"))) != Some(self.popup) {
             return None;
         }
-        let mut chosen = None;
-        let out = ui_kit::Container::new(ctx, ui_kit::Surface::Popup)
-            .area(self.popup)
-            .fixed_pos(drawn.label.left_bottom())
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui_kit::Menu::show_frame(ui, ui_kit::Menu::frame(), |ui| {
-                    ui_kit::Menu::heading(ui, &self.name);
-                    for item in &self.entries {
-                        if ui_kit::menu::list_row(ui, &ui_kit::Item::action(&item.command, &item.label, &item.icon)).is_some() {
-                            chosen = Some(item.command.clone());
-                        }
-                    }
-                });
-            });
-        if let Some(command) = chosen {
-            begin(app, &command);
-            ctx.data_mut(|d| d.remove::<egui::Id>(egui::Id::unique("sc_panel_open")));
-        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape))
-            || (ctx.input(|i| i.pointer.any_pressed()) && !out.response.contains_pointer() && !drawn.label_response.contains_pointer())
-        {
-            ctx.data_mut(|d| d.remove::<egui::Id>(egui::Id::unique("sc_panel_open")));
+        let mut items = vec![ui_kit::Item::heading(&self.name)];
+        items.extend(self.entries.iter().map(|entry| ui_kit::Item::action(&entry.command, &entry.label, &entry.icon)));
+        let output = ui_kit::Menu::popup(ctx, self.popup, ui_kit::MenuAnchor::Rect(drawn.label), &items, drawn.label_response.clicked());
+        if let Some(item) = output.picked {
+            begin(app, &item.id);
         }
-        Some((self.popup, out.response.rect))
+        if output.close {
+            ctx.data_mut(|data| data.remove::<egui::Id>(egui::Id::unique("sc_panel_open")));
+        }
+        output.rect.map(|rect| (self.popup, rect))
     }
 }
 
 /// The finish group remains last; the app still addresses its original built-in group indices.
-pub(crate) fn restore_group_indices(out: &mut crate::ribbon::Out, builtin: usize, plugins: usize, exit: bool) {
+pub(crate) fn original_group_index(group: usize, builtin: usize, plugins: usize, exit: bool) -> usize {
     if !exit || builtin == 0 || plugins == 0 {
-        return;
+        return group;
     }
-    let original = |group: usize| {
-        if group == builtin + plugins - 1 {
-            builtin - 1
-        } else if group >= builtin - 1 {
-            group + 1
-        } else {
-            group
-        }
-    };
+    if group == builtin.saturating_add(plugins).saturating_sub(1) {
+        builtin - 1
+    } else if group >= builtin - 1 {
+        group.saturating_add(1)
+    } else {
+        group
+    }
+}
+
+pub(crate) fn restore_group_indices(out: &mut crate::ribbon::Out, builtin: usize, plugins: usize, exit: bool) {
+    let original = |group| original_group_index(group, builtin, plugins, exit);
     for button in &mut out.buttons {
         button.group = original(button.group);
     }
@@ -543,10 +536,18 @@ pub(crate) fn restore_group_indices(out: &mut crate::ribbon::Out, builtin: usize
     }
 }
 
+/// Waits for the scans' workers to end, and takes the running scan's result: a worker asks for a
+/// frame after it sends the result, and that request must not come later, into frames a test
+/// counts. A frame may have taken the result already, before the request.
 #[cfg(test)]
 pub(crate) fn wait_for_discovery(app: &mut SolveApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    for worker in app.plugin_slots.workers.drain(..) {
+        worker.join().unwrap();
+    }
     if let Some(rx) = app.plugin_slots.discovery.take() {
         discovered(app, rx.recv().unwrap());
+        assert!(rx.recv().is_err(), "a scan sends one result");
     }
 }
 
@@ -555,11 +556,46 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A scan's worker asks for a frame after it sends its result, and a frame may take the result
+    /// in between. Waiting for the scan still waits for that request (#42219).
     #[test]
-    fn plugin_unknown_menus_and_ribbons_have_no_second_placement_beside_the_model_plugins_group() {
+    fn waiting_for_a_scan_covers_the_frame_its_worker_asks_for_late() {
+        let mut h = crate::scenario::Harness::new();
+        wait_for_discovery(&mut h.app);
+        h.frames(4);
+        h.app.plugin_slots.wake_after = std::time::Duration::from_millis(300);
+        invalidate(&mut h.app);
+        h.frame();
+        while h.app.plugin_slots.discovery.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            h.frame();
+        }
+        wait_for_discovery(&mut h.app);
+        h.frames(4);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert_eq!(h.frames_at_rest(1.0, 0.016), 1, "no frame is asked for after the wait");
+    }
+
+    /// A test's harness reads plugins from a folder of its own, empty until the test fills it:
+    /// a plugin the developer has installed must not join a test's menu, ribbon or panels.
+    #[test]
+    fn a_new_harness_lists_plugins_from_its_own_empty_folder_not_the_users() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.app.session.plugin_state.plugins_dir().unwrap();
+        assert!(dir.starts_with(&h.dir), "{} is outside the harness's folder {}", dir.display(), h.dir.display());
+        refresh(&mut h.app);
+        wait_for_discovery(&mut h.app);
+        crate::plugin_menu::ensure_listed(&mut h.app);
+        assert!(h.app.plugin_menu.listed.is_empty(), "{:?}", h.app.plugin_menu.listed.iter().map(|p| &p.id).collect::<Vec<_>>());
+        assert!(h.app.plugin_slots.items.is_empty());
+    }
+
+    #[test]
+    fn export_menu_names_folder_and_zip_targets_for_a_files_slot() {
+        let mut h = crate::scenario::Harness::new();
         let plugin = plugins::Plugin {
-            id: "helper".into(),
-            name: "Helper".into(),
+            id: "cabinet".into(),
+            name: "Cabinet".into(),
             version: "1".into(),
             description: String::new(),
             path: String::new(),
@@ -571,6 +607,55 @@ mod tests {
             swatches: Default::default(),
             updates: None,
             themes: Vec::new(),
+            screen: None,
+            screen_shader: None,
+            screen_frames: false,
+            entries: serde_json::from_value(json!([
+                {"name":"sheets","kind":"exporter","extensions":["dxf"],"output":"files","label":"Cut sheets"},
+                {"name":"list","kind":"exporter","extensions":["csv"]}
+            ]))
+            .unwrap(),
+            shaders: Vec::new(),
+            tints: Vec::new(),
+            panels: Vec::new(),
+            shader_settings: Default::default(),
+            pictures: Vec::new(),
+            declarations: Default::default(),
+            panel_entries: Default::default(),
+        };
+        h.app.plugin_slots.inventory = Some(Inventory { root: None, plugins: vec![plugin], skipped: vec![] });
+        let rows = export_slots(&h.app);
+        assert_eq!(
+            rows,
+            vec![
+                ("cabinet.sheets".to_string(), "Export Cut sheets (folder or .zip)…".to_string()),
+                ("cabinet.list".to_string(), "Export Cabinet (.csv)…".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn plugin_unknown_menus_and_ribbons_have_no_second_placement_beside_the_model_plugins_group() {
+        solidcraft_engine_app::install();
+        let plugin = plugins::Plugin {
+            id: "helper".into(),
+            name: "Helper".into(),
+            version: "1".into(),
+            description: String::new(),
+            path: String::new(),
+            approval: String::new(),
+            disabled: false,
+            groups: Default::default(),
+            ribbon_groups: Vec::new(),
+            panel_entries: Default::default(),
+            images: Default::default(),
+            declarations: Default::default(),
+            swatches: Default::default(),
+            updates: None,
+            themes: Vec::new(),
+            screen: None,
+            screen_shader: None,
+            screen_frames: false,
             entries: serde_json::from_value(json!([
                 {"name":"report","effect":"read","slots":[
                     {"kind":"menu","name":"Manufacturing"}, {"kind":"menu","name":"Plugins"},

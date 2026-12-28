@@ -49,7 +49,7 @@ impl ContentOwner {
     pub fn validate(&self) -> PanelResult<()> {
         match self {
             Self::Application => Ok(()),
-            Self::Workspace(id) => valid_id(&id.0),
+            Self::Workspace(id) => valid_workspace_id(&id.0),
             Self::Document(id) => valid_id(&id.0),
             Self::Window(id) => valid_id(&id.0),
         }
@@ -67,7 +67,7 @@ pub struct RuntimeEnvironment {
 }
 impl RuntimeEnvironment {
     pub fn validate(&self) -> PanelResult<()> {
-        valid_id(&self.workspace.0)?;
+        valid_workspace_id(&self.workspace.0)?;
         valid_id(&self.window.0)?;
         valid_id(&self.viewport.0)?;
         if let Some(doc) = &self.document {
@@ -1337,6 +1337,33 @@ impl PanelRuntime {
         if self.destroyed_owners.len() >= MAX_RETAINED_OWNERS && !self.destroyed_owners.contains(owner) {
             return Err(error(Rule::CollectionLimit, "destroyed owner cap"));
         }
+        self.drop_owner_controllers(owner, local)?;
+        self.destroyed_owners.insert(owner.clone());
+        Ok(())
+    }
+
+    /// A design closed, or another took its place in its tab: the content controllers of every
+    /// design not in `open` go, as with [`Self::destroy_owner`], so the retained document owners
+    /// count the open designs only. No tombstone is kept: a design that comes back gets fresh
+    /// controllers. Without this every design opened in a session kept its owner, and from the
+    /// 32nd on a design had no panels (#25366). An owner that can't be released is left, the
+    /// others still go, and the first reason is returned.
+    pub fn release_closed_documents(&mut self, open: &BTreeSet<DocumentId>, local: &mut dyn PanelLocalServices) -> PanelResult<()> {
+        self.require_live()?;
+        let closed: BTreeSet<ContentOwner> = self
+            .controllers
+            .keys()
+            .filter(|key| matches!(&key.owner, ContentOwner::Document(document) if !open.contains(document)))
+            .map(|key| key.owner.clone())
+            .collect();
+        let mut result = Ok(());
+        for owner in &closed {
+            result = result.and(self.drop_owner_controllers(owner, local));
+        }
+        result
+    }
+
+    fn drop_owner_controllers(&mut self, owner: &ContentOwner, local: &mut dyn PanelLocalServices) -> PanelResult<()> {
         for (key, retained) in &self.controllers {
             if key.owner == *owner {
                 retained.controller.prepare_lifecycle(&LifecycleEvent::DestroyOwner)?;
@@ -1350,7 +1377,6 @@ impl PanelRuntime {
             retained.controller.lifecycle(&LifecycleEvent::DestroyOwner);
             false
         });
-        self.destroyed_owners.insert(owner.clone());
         Ok(())
     }
 

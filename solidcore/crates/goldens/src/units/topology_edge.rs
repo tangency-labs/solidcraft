@@ -211,8 +211,7 @@ fn target(ty: i64, index: i64) -> Option<EntityRef> {
 // ---- generation -------------------------------------------------------------------------
 
 /// The upstream `.smb` files used (all B-spline geometry).
-/// (`SmallBox.smp` and `Platform.smp` crash upstream's `SmBrep::ReadFromFile`; see
-/// `plan/findings.md`.)
+/// (`SmallBox.smp` and `Platform.smp` crash upstream's `SmBrep::ReadFromFile`.)
 const FILES: [&str; 15] = [
     "Mouse.smb",
     "Endcap.smb",
@@ -554,8 +553,7 @@ fn resolve(op: &OpIn, c: [usize; 10], b: &Brep) -> Option<OpIn> {
     let own = |e: i64, s: i64| -> i64 {
         let list = b
             .edge(EdgeId::from_index(e as u32))
-            .map(|r| r.edgeuses.clone())
-            .unwrap_or_default();
+            .map_or_default(|r| r.edgeuses.clone());
         let i = sel(s, list.len());
         if i < 0 {
             -1

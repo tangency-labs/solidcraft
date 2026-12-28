@@ -741,6 +741,7 @@ fn validate_envelope_metadata_for_read(envelope: &LayoutEnvelope, migrated_v1: b
             instance.memory.weight,
         )?;
         validate_extent_priority(instance.memory.preferred_extent, instance.memory.extent_priority)?;
+        validate_preferred_extent(instance.default_extent)?;
         if instance.memory.section_index > MAX_SECTIONS || instance.memory.tab_index >= MAX_TABS {
             return Err(error(Rule::CollectionLimit, "quarantine placement cap"));
         }
@@ -1720,7 +1721,7 @@ pub fn decode_retained_record(bytes: &[u8], registry: &PanelRegistry) -> PanelRe
 /// Read a retained record in its workspace without consuming a reappearance
 /// obligation or materializing absent order/projection metadata.
 pub fn decode_retained(bytes: &[u8], registry: &PanelRegistry, workspace: &WorkspaceId) -> PanelResult<LayoutEnvelope> {
-    valid_id(&workspace.0)?;
+    valid_workspace_id(&workspace.0)?;
     let envelope = decode_retained_record(bytes, registry)?;
     if envelope.layout.workspace != *workspace {
         return Err(error(Rule::Schema, "panel envelope workspace mismatch"));
@@ -1733,10 +1734,12 @@ pub fn decode_retained(bytes: &[u8], registry: &PanelRegistry, workspace: &Works
 /// lossless quarantine. Metadata expansion can fail at the existing caps; the
 /// original record remains available for retry and no live state is published.
 pub fn project_retained_record(bytes: &[u8], registry: &PanelRegistry, workspace: &WorkspaceId) -> PanelResult<LayoutEnvelope> {
-    let envelope = decode_retained(bytes, registry, workspace)?;
+    let mut envelope = decode_retained(bytes, registry, workspace)?;
     if envelope.layout.instances.iter().any(|instance| registry.get(&instance.kind).is_err()) {
         decode_inner(bytes, registry, workspace, false)
     } else {
+        // An older build may have saved a size that now lies in a gap between the admitted ones.
+        normalize_column_widths(&mut envelope.layout, registry)?;
         Ok(envelope)
     }
 }
@@ -2001,7 +2004,7 @@ fn validate_wire_structure(layout: &Layout) -> PanelResult<()> {
     if layout.version != LAYOUT_VERSION {
         return Err(error(Rule::Version, "unsupported layout version"));
     }
-    valid_id(&layout.workspace.0)?;
+    valid_workspace_id(&layout.workspace.0)?;
     if layout.instances.len() > MAX_INSTANCES || layout.sections.len() > MAX_SECTIONS || layout.columns.len() > MAX_SECTIONS {
         return Err(error(Rule::CollectionLimit, "layout collection limit"));
     }
@@ -2034,6 +2037,7 @@ fn validate_wire_structure(layout: &Layout) -> PanelResult<()> {
             instance.memory.weight,
         )?;
         validate_extent_priority(instance.memory.preferred_extent, instance.memory.extent_priority)?;
+        validate_preferred_extent(instance.default_extent)?;
         if instance.memory.tab_index >= MAX_TABS || instance.memory.section_index > MAX_SECTIONS {
             return Err(error(Rule::Bounds, "invalid placement memory"));
         }

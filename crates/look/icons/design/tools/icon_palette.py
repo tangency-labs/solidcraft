@@ -287,3 +287,10 @@ def review_css(palette, live=False):
             for accent in palette.get('accents', {}):
                 rules.append(selector + ' .card[data-accent="' + accent + '"]{--icon-accent:' + primary(accent) + '}')
     return '\n'.join(rules)
+
+
+def palette_path(design):
+    """Palette for an isolated fixture, or the repository colour owner."""
+    from pathlib import Path
+    local = Path(design) / "palette.toml"
+    return str(local if local.is_file() else Path(__file__).resolve().parents[4] / "color/inputs/palette.toml")

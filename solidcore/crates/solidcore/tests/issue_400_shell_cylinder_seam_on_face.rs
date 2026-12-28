@@ -1,7 +1,7 @@
 //! tangency-labs/solidcore#400 (regression): a box joined with a cylinder whose seam lies on
 //! a box face shells into a body that fails SMLib's check (test #61, bad edge; rig case
 //! shell/1494). Not fixed in the fork; the Rust port shells it into a manifold solid of
-//! the closed form's volume (plan/findings/offset.offset_executive_p2--issue-400-865-shell-probes.md).
+//! the closed form's volume (finding `offset.offset_executive_p2--issue-400-865-shell-probes`).
 //!
 //! The rig's part is not public, so this is a reconstruction: a 40 x 40 x 20 box and an
 //! r10 cylinder about (30, 20) from z = -10 to 30, which touches the box face x = 40

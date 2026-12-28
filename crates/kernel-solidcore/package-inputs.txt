@@ -1,0 +1,4 @@
+tests/step-conformance/cylinder_seam.step
+tests/step-conformance/plate_100_holes.step
+tests/step-conformance/washer.step
+tests/step-regressions/block_edge_off_its_face.step

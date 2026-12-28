@@ -1,7 +1,7 @@
 use super::*;
 
 fn app() -> SolveApp {
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"length":40,"width":30,"height":20})).unwrap();
     let mut app = SolveApp::new(session, crate::Services::default());
     app.home.open = false;
@@ -24,6 +24,98 @@ fn frame_events(app: &mut SolveApp, ctx: &egui::Context, events: Vec<egui::Event
             show(app, ui)
         });
     output.textures_delta.clear();
+}
+
+#[test]
+fn body_rename_reuses_the_published_model_scene() {
+    let ctx = crate::fonts::test_context();
+    let mut app = app();
+    app.run("component.create", json!({"name": "Support"})).unwrap();
+    app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0]})).unwrap();
+    frame(&mut app, &ctx);
+    let builds = app.viewport.scenes_built;
+    assert!(builds > 0);
+    let slots = app.viewport.palette.lock().unwrap().slots("Body1").unwrap();
+    let mesh = app.session.world_state().unwrap().body("Body1").unwrap().mesh();
+
+    for (command, params, name) in
+        [("body.rename", json!({"body": "Body1", "name": "Panel"}), "Panel"), ("edit.undo", json!({}), "Body1"), ("edit.redo", json!({}), "Panel")]
+    {
+        app.run(command, params).unwrap();
+        frame(&mut app, &ctx);
+        assert_eq!(app.viewport.scenes_built, builds, "{command} rebuilt the model scene");
+        assert_eq!(app.viewport.palette.lock().unwrap().slots(name), Some(slots));
+        assert!(app.viewport.body_lines.lock().unwrap().contains_key(name));
+        assert!(std::sync::Arc::ptr_eq(&app.session.world_state().unwrap().body(name).unwrap().mesh(), &mesh));
+    }
+}
+
+#[test]
+fn rename_keeps_instance_rows_in_each_view() {
+    let mut session = solidcraft_engine_app::session();
+    let component = session.execute("component.create", &json!({"name": "Support"})).unwrap()["component"].as_u64().unwrap();
+    session.execute("solid.cylinder", &json!({"radius": 10, "height": 20, "body_name": "Sleeve"})).unwrap();
+    session.execute("component.activate", &json!({"component": 0})).unwrap();
+    session.execute("occurrence.copy", &json!({"component": component, "translate": [40, 0, 0]})).unwrap();
+    let mut app = SolveApp::new(session, crate::Services::default());
+    app.home.open = false;
+    app.set_origin_shown(false);
+    app.viewport.suspend_refinement = true;
+    app.viewport.gpu =
+        Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
+    let ctx = crate::fonts::test_context();
+    let mut views = [ViewScenes::default(), ViewScenes::default()];
+    let mut original_rows = Vec::new();
+    for view in &mut views {
+        view.swap(&mut app.viewport);
+        frame(&mut app, &ctx);
+        let rows = app.viewport.last_scene.lock().unwrap().as_ref().unwrap().instance_rows.clone();
+        assert_eq!(rows.len(), 2);
+        original_rows.push(rows);
+        view.swap(&mut app.viewport);
+    }
+    let builds = app.viewport.scenes_built;
+    app.run("body.rename", json!({"body": "Sleeve", "name": "Bushing"})).unwrap();
+    for (view, old_rows) in views.iter_mut().zip(original_rows) {
+        view.swap(&mut app.viewport);
+        frame(&mut app, &ctx);
+        let rows = app.viewport.last_scene.lock().unwrap().as_ref().unwrap().instance_rows.clone();
+        assert_eq!(rows.len(), old_rows.len());
+        for (old, row) in old_rows.iter() {
+            let new = format!("Bushing{}", old.strip_prefix("Sleeve").unwrap());
+            assert_eq!(rows.get(&new), Some(row));
+            assert!(!rows.contains_key(old));
+        }
+        assert_eq!(app.viewport.scenes_built, builds);
+        view.swap(&mut app.viewport);
+    }
+}
+
+#[test]
+fn rename_into_a_hidden_group_rebuilds_the_scene() {
+    use solidcraft_engine::doc::{BrowserEntry, BrowserGroup};
+
+    let ctx = crate::fonts::test_context();
+    let mut app = app();
+    // The group kept a body name after that body was removed from the design.
+    std::sync::Arc::make_mut(&mut app.session.doc).browser_groups.push(BrowserGroup {
+        id: solidcraft_engine::doc::ids::ObjectId::numbered(42),
+        name: "Hidden".into(),
+        folder: "bodies".into(),
+        items: vec![BrowserEntry::item("Panel")],
+        ..Default::default()
+    });
+    app.session.visibility.hidden_folders.push("c0/g42".into());
+    frame(&mut app, &ctx);
+    assert!(app.viewport.body_lines.lock().unwrap().contains_key("Body1"));
+    let before = app.viewport.scenes_built;
+
+    app.run("body.rename", json!({"body": "Body1", "name": "Panel"})).unwrap();
+    assert!(app.session.body_name_change().is_some());
+    assert!(!app.session.body_visible("Panel"));
+    frame(&mut app, &ctx);
+    assert_eq!(app.viewport.scenes_built, before + 1);
+    assert!(app.viewport.body_lines.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -174,7 +266,7 @@ fn face_feedback_reuses_geometry_but_retains_fresh_pick_points() {
 /// new hover used to dominate the frame; cached membership must still follow real edits.
 #[test]
 fn active_assembly_membership_is_reused_and_follows_edits_and_activation() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     let a = s.execute("component.create", &json!({"name":"A"})).unwrap()["component"].as_u64().unwrap();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
     s.execute("component.create", &json!({"name":"Child"})).unwrap();
@@ -225,7 +317,7 @@ fn opening_does_not_draw_bodies_before_their_meshes_are_shown() {
 /// never by copying the whole world first.
 #[test]
 fn opening_shows_the_bodies_meshed_so_far_in_order_adding_to_the_picture_before() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     for k in 0..5 {
         s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[20 * k, 0, 0],"operation":"new"})).unwrap();
     }
@@ -262,7 +354,7 @@ fn opening_shows_the_bodies_meshed_so_far_in_order_adding_to_the_picture_before(
 /// minute.
 #[test]
 fn opening_makes_the_plan_mesh_of_a_part_placed_many_times_once_for_its_copies() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     let part = s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap()["component"].clone();
     s.execute("solid.cylinder", &json!({"base":[0,0,0],"radius":5,"height":20})).unwrap();
     s.execute("component.activate", &json!({"component":0})).unwrap();
@@ -285,7 +377,7 @@ fn opening_makes_the_plan_mesh_of_a_part_placed_many_times_once_for_its_copies()
 /// thread: counted over the bodies shown so far, it was the part's only copy.
 #[test]
 fn a_copy_shown_before_its_parts_other_copies_is_still_drawn_as_an_instance() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     let part = s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap()["component"].clone();
     s.execute("solid.cylinder", &json!({"base":[0,0,0],"radius":5,"height":20})).unwrap();
     s.execute("component.activate", &json!({"component":0})).unwrap();
@@ -307,7 +399,7 @@ fn a_copy_shown_before_its_parts_other_copies_is_still_drawn_as_an_instance() {
 /// moved every point of its part's mesh (a second for a hundred copies of a large assembly).
 #[test]
 fn opening_works_out_each_placed_copys_box_off_the_window_thread() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     let part = s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap()["component"].clone();
     s.execute("solid.cylinder", &json!({"base":[0,0,0],"radius":5,"height":20})).unwrap();
     s.execute("component.activate", &json!({"component":0})).unwrap();
@@ -328,7 +420,7 @@ fn opening_works_out_each_placed_copys_box_off_the_window_thread() {
 }
 
 fn wireframe_cylinder() -> SolveApp {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
     s.execute("sketch.circle.center", &json!({"center":[0,0],"radius":10})).unwrap();
     s.execute("sketch.finish", &json!({})).unwrap();
@@ -524,7 +616,7 @@ fn orbit_skips_origin_occlusion_raycasts_and_recomputes_when_rested() {
 
 #[test]
 fn origin_hidden_by_body_culls_bodies_behind_origin_and_keeps_front_occluders() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     // With yaw = 0, pitch = 0, Camera::back() is -Y, so the eye sits at (0, -80, 0) looking along +Y.
     // Place a body strictly behind the origin along the view ray (y in [30, 40]).
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [-5, 30, -5], "operation": "new"})).unwrap();
@@ -617,4 +709,136 @@ fn feature_names_cache_reuses_arc_across_frames_and_invalidates_on_edit() {
     app.session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "operation": "new"})).unwrap();
     let after_edit = FeatureNames::cached(&app);
     assert!(!std::sync::Arc::ptr_eq(&first, &after_edit), "editing the document invalidates cached FeatureNames");
+}
+
+/// Each ellipse of the ground shadow by its points (its middle first), from the left.
+fn shadow_ellipses(app: &SolveApp) -> Vec<Vec<[f32; 3]>> {
+    let bytes = shadow_geometry(app, &crate::open_meshing::shown_world(app)).bytes;
+    let coordinate = |v: &[u8], i: usize| f32::from_le_bytes(v[4 * i..4 * i + 4].try_into().unwrap());
+    let points: Vec<[f32; 3]> =
+        bytes.as_chunks::<{ crate::gpu::TRI_SIZE }>().0.iter().map(|v| [coordinate(v, 0), coordinate(v, 1), coordinate(v, 2)]).collect();
+    let mut ellipses: Vec<_> = points.chunks(48 * 5 * 3).map(<[_]>::to_vec).collect();
+    ellipses.sort_by(|a, b| a[0][0].total_cmp(&b[0][0]));
+    ellipses
+}
+
+fn same_shadow(a: &[Vec<[f32; 3]>], b: &[Vec<[f32; 3]>]) -> bool {
+    a.len() == b.len() && a.iter().flatten().flatten().zip(b.iter().flatten().flatten()).all(|(a, b)| (a - b).abs() < 1e-3)
+}
+
+/// Two blocks 80 mm apart with Ellipse shadows, and Move/Copy open on the first.
+fn moving_a_block(gpu: bool) -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    if gpu {
+        h.app.viewport.gpu = app().viewport.gpu;
+    }
+    h.app.ui.ground_shadow = true;
+    h.app.preferences.ground_shadow_style = crate::prefs::GroundShadowStyle::Ellipse;
+    for x in [0, 100] {
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0], "operation": "new"})).unwrap();
+    }
+    h.app.start("solid.move");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    h.frames(3);
+    h
+}
+
+fn type_move(h: &mut crate::scenario::Harness, value: &str) {
+    let Some(crate::dialogs::Kind::Move { x, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("Move/Copy is open") };
+    *x = value.into();
+    h.settle();
+}
+
+/// #40987: while Move/Copy shows a body moved, its shadow lies under it there and not where it
+/// was, exactly as OK leaves it; a copy has one at both places, the other body keeps its own, and
+/// Cancel puts the shadow back. Drawn moved on the GPU or built where it lands alike.
+#[test]
+fn the_ground_shadow_follows_a_move_preview() {
+    for (gpu, copy) in [false, true].into_iter().flat_map(|gpu| [false, true].map(|copy| (gpu, copy))) {
+        let mut h = moving_a_block(gpu);
+        let before = shadow_ellipses(&h.app);
+        assert_eq!(before.len(), 2);
+        if copy {
+            h.app.dialog.as_mut().unwrap().extra.insert("copy".into(), json!(true));
+        }
+        for x in ["40 mm", "50 mm"] {
+            type_move(&mut h, x);
+            assert_eq!(h.app.preview.moving_layer().is_some(), gpu);
+            let shown = shadow_ellipses(&h.app);
+            let middles: Vec<f32> = shown.iter().map(|e| e[0][0].round()).collect();
+            let moved = if x == "40 mm" { 50.0 } else { 60.0 };
+            assert_eq!(middles, if copy { vec![10.0, moved, 110.0] } else { vec![moved, 110.0] }, "gpu {gpu}, {x}");
+            if gpu {
+                let bytes = shadow_geometry(&h.app, &crate::open_meshing::shown_world(&h.app)).bytes;
+                let slot = h.app.viewport.sketch_slot.lock().unwrap();
+                assert_eq!(slot.as_ref().map(|scene| &scene.shadow), Some(&*bytes), "the scene handed to the renderer has it: {x}");
+            }
+        }
+        let shown = shadow_ellipses(&h.app);
+        h.app.cam.yaw += 0.5;
+        h.frames(1);
+        let state = crate::open_meshing::shown_world(&h.app);
+        let kept = shadow_geometry(&h.app, &state).bytes;
+        h.app.cam.yaw += 0.5;
+        h.frames(1);
+        assert!(std::sync::Arc::ptr_eq(&kept, &shadow_geometry(&h.app, &state).bytes), "turning the view keeps the shadow");
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none() && !h.app.preview.active);
+        assert!(same_shadow(&shown, &shadow_ellipses(&h.app)), "OK leaves the shadow the preview showed: gpu {gpu}, copy {copy}");
+
+        let mut h = moving_a_block(gpu);
+        type_move(&mut h, "50 mm");
+        assert!(!same_shadow(&before, &shadow_ellipses(&h.app)));
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        h.settle();
+        assert!(same_shadow(&before, &shadow_ellipses(&h.app)), "Cancel puts the shadow back");
+    }
+}
+
+/// A preview made from the evaluated design has its shadow under the bodies as it shows them too:
+/// a body a cut splits off, and one it takes away.
+#[test]
+fn the_ground_shadow_follows_a_preview_of_the_evaluated_design() {
+    let mut h = moving_a_block(false);
+    h.app.dialog = None;
+    h.settle();
+    let commands = [("solid.remove".to_string(), json!({"bodies": ["Body2"]}))];
+    let colors = crate::preview::Colors::from_tokens(&Tokens::get());
+    let built = crate::preview::compute_whole(&h.app.session, &commands, colors, &[]).unwrap();
+    assert_eq!((built.replaced, built.casts), (vec!["Body2".to_string()], Some(Vec::new())), "a deleted body casts nothing");
+    let commands = [("solid.box".to_string(), json!({"length": 5, "width": 20, "height": 10, "corner": [10, 0, 0], "operation": "cut"}))];
+    let built = crate::preview::compute_whole(&h.app.session, &commands, colors, &[]).unwrap();
+    assert!(built.replaced.contains(&"Body1".to_string()));
+    let casts = built.casts.unwrap();
+    let width: f64 = casts.iter().map(|b| b.size().x).sum();
+    assert!((width - 15.0).abs() < 1e-6, "the pieces left, without the slot: {casts:?}");
+}
+
+/// A joint's dialog shows the part where the joint puts it, and the shadow lies there too, as OK
+/// leaves it.
+#[test]
+fn the_ground_shadow_follows_a_joint_preview() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.ui.ground_shadow = true;
+    h.app.preferences.ground_shadow_style = crate::prefs::GroundShadowStyle::Ellipse;
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 60)], |id, p| h.app.run(id, p).unwrap());
+    h.settle();
+    let middles = |app: &SolveApp| shadow_ellipses(app).iter().map(|e| e[0][0].round()).collect::<Vec<f32>>();
+    assert_eq!(middles(&h.app), [10.0, 70.0]);
+    h.app.start("joint.create");
+    let mut d = h.app.dialog.take().unwrap();
+    for p in [Vec3::new(10.0, 10.0, 10.0), Vec3::new(70.0, 10.0, 0.0)] {
+        d.pick(&h.app.session, crate::dialogs::face_sel(&h.app.session, p).unwrap());
+    }
+    d.preview_enabled = true;
+    h.app.dialog = Some(d);
+    h.settle();
+    assert!(h.app.preview.active, "a joint preview is shown");
+    assert_eq!(middles(&h.app), [10.0], "B stands on A, and nothing is left where it was");
+    let shown = shadow_ellipses(&h.app);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none() && !h.app.preview.active);
+    assert!(same_shadow(&shown, &shadow_ellipses(&h.app)), "OK leaves the shadow the preview showed");
 }

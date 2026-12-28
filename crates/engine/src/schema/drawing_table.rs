@@ -63,6 +63,11 @@ pub struct ListSet {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub show_purchased_contents: Option<Value>,
+    /// A row for each kind of press-in hardware in the parts listed, with how many (default true on a new list; a list saved
+    /// without it has none).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub press_in_hardware: Option<Value>,
     /// How it shows a mass: `{unit: g | kg | lb, decimals: 0 to 6}` (default kg to 2).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub mass: Option<Value>,
@@ -116,6 +121,20 @@ pub struct AddParams {
     pub set: TableSet,
 }
 
+/// What `drawing.revision_table` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct RevisionTableParams {
+    /// The sheet, by id or name.
+    #[serde(deserialize_with = "super::drawing_sheet::sheet_ref")]
+    pub sheet: String,
+    /// The texts of a first revision, added with the table when the drawing has no revision yet
+    /// (its revision the drawing's first number unless given).
+    #[serde(default)]
+    pub first: Option<super::drawing_revision::RowSet>,
+}
+
 /// What `drawing.table.edit` takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -140,7 +159,8 @@ pub struct TableResult {
     pub sheet: String,
     /// The record, as the drawing saves it.
     pub record: Value,
-    /// Its view's item numbers couldn't be saved, so they can still move, and why.
+    /// Its view's item numbers couldn't be saved, so they can still move, and why; an override just
+    /// given that names no row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -218,6 +238,45 @@ pub struct InspectResult {
     pub warnings: Vec<InspectWarning>,
 }
 
-#[cfg(test)]
-#[path = "drawing_table_tests.rs"]
-mod tests;
+/// What `drawing.parts_list.renumber` takes: the list, and the renumber as `assembly.bom.renumber`
+/// takes it, but in item-number order unless `order` says otherwise.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct RenumberParams {
+    /// The parts list. Default: `sheet`'s only one, else the drawing's only one.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub table: Option<TableIdParam>,
+    /// The sheet, by id or name, whose only parts list is meant.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<String>,
+    /// The first number, 1 to 999999 (default 1).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32")]
+    pub start: Option<Value>,
+    /// The step between numbers, 1 to 999999 (default 1).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32")]
+    pub step: Option<Value>,
+    /// `item` (the order the list shows, closing the gaps; the default) or `list` (by part number).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub order: Option<Value>,
+}
+
+/// What `drawing.parts_list.renumber` returns: the list's view as `assembly.bom` lists it, renumbered.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RenumberResult {
+    /// The parts list renumbered.
+    pub table: String,
+    /// The component it lists, by id (0: the design).
+    pub component: u64,
+    /// `flat`, `top` or `all`.
+    pub levels: String,
+    /// Whether the view's item numbers are saved.
+    pub numbered: bool,
+    /// The rows in item-number order; in all levels each is followed by the rows under it.
+    #[schemars(with = "Vec<super::bom::BomRow>")]
+    pub rows: Vec<Value>,
+    pub total_occurrences: u64,
+}

@@ -1,6 +1,6 @@
 # Building and running
 
-Use Rust and Cargo 1.95 or newer, as declared in the workspace manifest. Check
+Use Rust and Cargo 1.98 or newer, as declared in the workspace manifest. Check
 which tools your shell will run with `rustc --version` and `cargo --version`.
 If Cargo reports that resolver `3` is invalid, it is too old to read the
 workspace manifest. When using rustup on Linux or macOS, check that
@@ -30,6 +30,10 @@ Windows builds: `cargo xwin build --release --target x86_64-pc-windows-msvc -p s
 
 In the browser: `cd apps/solidcraft-web && trunk build --release --public-url ./` (WebGPU, or
 WebGL2 with `?webgl`; `?sample` opens the sample part).
+
+The release web build uses Cargo's `web-release` profile (root `Cargo.toml`), which builds most
+crates for size so that the WebAssembly file is smaller to download. The geometry, sketch solver
+and drawing crates stay built for speed.
 
 To build the documentation, put `mdbook` on `PATH` and run `cargo xtask book`
 from the repository root. This command generates the command reference and

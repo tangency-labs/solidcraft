@@ -40,22 +40,35 @@ fn a_failed_feature_lookup_leaves_ring_removal_unmatched() {
 fn an_unmatched_ring_does_not_export_the_input_for_history() {
     use solidcore::curve::line::Line;
     use solidcore::geom::extent1d::Extent1d;
-    use solidcore::topology::brep::p5::create_wire_edge_from_curve;
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use solidcore::topology::brep::p2::ArenaNotifyState;
+    use solidcore::topology::brep::p3::make_wire_edge_vertex;
     use solidcore::{Kernel, Vec3};
 
     let body = make_box([0.0; 3], [1.0; 3]).unwrap();
     let (_, order) = body.to_record().unwrap();
     let mut brep = body.into_inner();
-    // The box faces keep their indices. The separate wire is valid in the kernel,
-    // but the record exporter cannot represent it.
-    let line = Line::create_canonical(Vec3::new(4.0, 4.0, 4.0), Vec3::new(1.0, 0.0, 0.0));
-    create_wire_edge_from_curve(
+    // The box faces keep their indices. A wire edge from a box corner lies in the box's own
+    // shell: valid in the kernel, but the record cannot carry a wire edge embedded in a face
+    // shell (a separate wire shell it can).
+    let corner = brep.vertex_list()[0];
+    let start = brep.vertex(corner).unwrap().point;
+    let away = start - Vec3::new(0.5, 0.5, 0.5);
+    let line = Line::create_canonical(start, away);
+    let mut state = ArenaNotifyState::new(&brep);
+    make_wire_edge_vertex(
         &mut Kernel::default(),
         &mut brep,
+        &mut state.env(None),
+        None,
+        corner,
         line.into(),
-        Extent1d::from_min_max(0.0, 1.0),
+        &Extent1d::from_min_max(0.0, 1.0),
+        OrientType::Same,
+        start + away,
     )
     .unwrap();
+    brep.refresh_cached_topology();
     let body = Body::new(brep);
     assert!(body.to_record().is_err());
     assert!(crate::trim::remove_ring_groove(&body, &order, &[0])
@@ -173,6 +186,515 @@ fn every_primitive_is_valid_at_every_level() {
             assert!(r.is_valid(), "{name}, {level:?}: {r}");
             assert_eq!(r.text, "");
         }
+    }
+}
+
+/// The check of some faces and edges of a valid body passes at every level, named through the
+/// body's record order; a face or edge past the record's is an argument error.
+#[test]
+fn a_local_check_passes_where_the_body_does() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let all_faces: Vec<usize> = (0..order.faces.len()).collect();
+    let all_edges: Vec<usize> = (0..order.edges.len()).collect();
+    for level in [CheckLevel::Basic, CheckLevel::Geometry, CheckLevel::All] {
+        for (faces, edges) in [
+            (vec![0], vec![]),
+            (vec![1, 2], vec![0, 3]),
+            (all_faces.clone(), all_edges.clone()),
+        ] {
+            let r = b.check_local(&order, &faces, &edges, level).unwrap();
+            assert!(r.is_valid(), "{faces:?} {edges:?}, {level:?}: {r}");
+            assert_eq!(r.text, "");
+        }
+    }
+    let past = |faces: &[usize], edges: &[usize]| {
+        matches!(
+            b.check_local(&order, faces, edges, CheckLevel::All),
+            Err(Error::Argument)
+        )
+    };
+    assert!(past(&[order.faces.len()], &[]));
+    assert!(past(&[], &[order.edges.len()]));
+}
+
+/// A box's faces are planes whose u and v directions are square everywhere: none has a flat
+/// corner. A face past the record's is an argument error. (A surface with flat corners is
+/// SolidCraft's boundary surface over a loop of tangent arcs, tested where it is built.)
+/// The shared check's gap measure: a box's record from the kernel holds its curves on its
+/// vertices and its pcurves on its curves to rounding, and a vertex moved off its corner by 1e-4
+/// is measured at that distance, past the tolerance the agreement check refuses it at.
+#[test]
+fn the_largest_gap_of_a_record_is_measured_past_its_tolerance() {
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let (mut record, _) = b.to_record().unwrap();
+    let gap = crate::record_check::largest_gap(&record).unwrap().unwrap();
+    assert!(gap.gap < 1e-9, "a box's record agrees to rounding: {gap:?}");
+    assert!(gap.gap <= gap.tolerance);
+    crate::record_check::agreement(&record).unwrap();
+    let v = record.vertices.first_mut().unwrap();
+    v.point[0] += 1e-4;
+    let tolerance = v.tolerance;
+    assert!(
+        tolerance < 1e-4,
+        "the vertex's tolerance is under the move: {tolerance}"
+    );
+    assert!(crate::record_check::agreement(&record).is_err());
+    let gap = crate::record_check::largest_gap(&record).unwrap().unwrap();
+    assert!(
+        (gap.gap - 1e-4).abs() < 1e-9,
+        "the moved vertex is the largest gap: {gap:?}"
+    );
+    assert!(
+        matches!(gap.record, crate::record_check::Record::Edge(_)),
+        "{gap:?}"
+    );
+}
+
+/// A 10 x 20 x 30 box's record whose first face's first use has its pcurve moved off its edge by
+/// `bulge` s (1 - s)^2 mm, `s` running from 0 to 1 along the edge: the face is a plane and the edge
+/// a line, so the use's pcurve is a straight line in (u, v), and it is written again as the cubic
+/// whose control points are that line's points at thirds (the same curve at the same parameters),
+/// the second moved by `bulge` / 3 along u, whose axis is 1 mm long. A cubic's second control
+/// point carries the weight 3 s (1 - s)^2, and the plane is affine in (u, v), so the use's pcurve
+/// lifts onto its face that far from its edge at each parameter. The record, the edge and its
+/// tolerance.
+fn box_with_a_pcurve_off_its_edge(bulge: f64) -> (solidcore_record::brep::Brep, usize, f64) {
+    use solidcore_record::brep::{Curve, Curve2, Loop, Surface};
+    let (mut record, _) = make_box([0.0; 3], [10.0, 20.0, 30.0])
+        .unwrap()
+        .to_record()
+        .unwrap();
+    let Surface::Plane { u_axis, .. } = record.faces[0].surface else {
+        panic!("a box's face is a plane: {:?}", record.faces[0].surface)
+    };
+    let length = u_axis.iter().map(|x| x * x).sum::<f64>();
+    assert_eq!(length, 1.0, "a box's plane has a unit u axis: {u_axis:?}");
+    let Loop::Edges { edges } = &mut record.faces[0].loops[0] else {
+        panic!("a box's face has an edge loop")
+    };
+    let used = &mut edges[0];
+    let edge = used.edge as usize;
+    assert!(matches!(record.edges[edge].curve, Curve::Line { .. }));
+    let [t0, t1] = record.edges[edge].interval;
+    let Curve2::Spline { knots, points } = &*used.pcurve else {
+        panic!("a box's pcurve is a spline: {:?}", used.pcurve)
+    };
+    assert_eq!(
+        knots,
+        &[t0, t0, t1, t1],
+        "a straight pcurve on its edge's interval"
+    );
+    let (a, b) = (points[0], points[1]);
+    let at = |s: f64| [a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])];
+    let moved = at(1.0 / 3.0);
+    used.pcurve = Curve2::Spline {
+        knots: vec![t0, t0, t0, t0, t1, t1, t1, t1],
+        points: vec![a, [moved[0] + bulge / 3.0, moved[1]], at(2.0 / 3.0), b],
+    }
+    .into();
+    let tolerance = record.edges[edge].tolerance;
+    (record, edge, tolerance)
+}
+
+/// A record whose pcurve lies off its edge states the gap as the edge's tolerance, a proved bound
+/// of it over the whole edge, though the gap is largest where the record check does not look
+/// (#40487). The pcurve of [`box_with_a_pcurve_off_its_edge`] lifts `c` s (1 - s)^2 off its edge:
+/// 0 at both ends and c / 8 at the middle, the three places the check looks at, but c 4 / 27 at
+/// s = 1 / 3, where the derivative (1 - s)(1 - 3 s) is 0. The old raise to a hundredth over the
+/// largest sample, 1.01 c / 8, left the edge 15 % short of its gap. The bound covers the gap and is
+/// within the hundredth the old raise added over what it found. With at most 1.1 c / 8 asked,
+/// which holds the middle but not the gap, nothing is raised.
+#[test]
+fn a_gap_between_the_places_the_record_check_looks_at_is_stated_as_its_edge_s_tolerance() {
+    use crate::curve_gap::state_pcurve_gaps;
+    use crate::record_check::{agreement, Problem, Record};
+    let c = 8e-3;
+    let (record, edge, before) = box_with_a_pcurve_off_its_edge(c);
+    let (middle, peak) = (c / 8.0, 4.0 * c / 27.0);
+    assert!(
+        before < middle,
+        "the box's edge holds less than the middle's gap: {before}"
+    );
+    let off = agreement(&record).unwrap_err();
+    assert_eq!(
+        off.record,
+        Record::Use {
+            face: 0,
+            r#loop: 0,
+            position: 0
+        }
+    );
+    let Problem::Off { gap, .. } = off.problem else {
+        panic!("{off}")
+    };
+    assert!(
+        (gap - middle).abs() < 1e-12,
+        "the check sees the middle: {gap}"
+    );
+
+    let mut stated = record.clone();
+    assert_eq!(state_pcurve_gaps(&mut stated, 0.01), Ok(Some(1)));
+    let tolerance = stated.edges[edge].tolerance;
+    assert!(
+        (peak..1.01 * peak).contains(&tolerance),
+        "the edge holds its gap {peak}: {tolerance}"
+    );
+    agreement(&stated).unwrap();
+    // Only the edge and its vertices are raised.
+    let mut back = stated.clone();
+    back.edges[edge].tolerance = before;
+    for v in record.edges[edge].vertices {
+        back.vertices[v as usize].tolerance = record.vertices[v as usize].tolerance;
+    }
+    assert_eq!(back, record);
+
+    let mut short = record.clone();
+    assert_eq!(state_pcurve_gaps(&mut short, 1.1 * middle), Ok(None));
+    assert_eq!(
+        short, record,
+        "a record that cannot state its gap is left as it was"
+    );
+}
+
+/// The vertices of an edge raised to state its gap hold at least its new tolerance (#40487),
+/// within their limit: a thousand times the least tolerance the record states, at which the
+/// kernel's check takes a vertex only where it proves its ball clear. The edge of
+/// [`box_with_a_pcurve_off_its_edge`] lifts c 4 / 27 = 1.19e-3 mm off its edge at most, with
+/// c = 8e-3: the box's own tolerances leave its vertices room for it, a body tolerance of 2e-6 mm
+/// (a limit of 2e-3 mm) does too, and one of 1e-6 mm (1e-3 mm) does not, so the record is left
+/// as it was.
+#[test]
+fn the_vertices_of_an_edge_raised_to_state_its_gap_hold_its_tolerance() {
+    use crate::curve_gap::state_pcurve_gaps;
+    let (record, edge, _) = box_with_a_pcurve_off_its_edge(8e-3);
+    let ends = record.edges[edge].vertices;
+    let mut stated = record.clone();
+    assert_eq!(state_pcurve_gaps(&mut stated, 0.01), Ok(Some(1)));
+    let tolerance = stated.edges[edge].tolerance;
+    for v in ends {
+        let (was, now) = (
+            record.vertices[v as usize].tolerance,
+            stated.vertices[v as usize].tolerance,
+        );
+        assert!(was < tolerance, "vertex {v} held {was}");
+        assert_eq!(now, tolerance, "vertex {v}");
+    }
+
+    for (body, raised) in [(2e-6, true), (1e-6, false)] {
+        let mut small = record.clone();
+        small.tolerance = body;
+        let before = small.clone();
+        let answer = state_pcurve_gaps(&mut small, 0.01);
+        if raised {
+            assert_eq!(answer, Ok(Some(1)), "body tolerance {body}");
+            for v in ends {
+                assert_eq!(small.vertices[v as usize].tolerance, tolerance);
+            }
+        } else {
+            assert_eq!(answer, Ok(None), "body tolerance {body}");
+            assert_eq!(small, before, "body tolerance {body}: left as it was");
+        }
+    }
+}
+
+/// Two sheets that share a vertex and no edge meet there alone (#42380); a box, one sheet and two
+/// sheets clear of one another have no such place. The sheets are a box's bottom and top, with a
+/// corner of the one then put on a corner of the other.
+#[test]
+fn parts_that_share_a_vertex_and_no_edge_meet_there() {
+    use crate::record_check::parts_meeting_at_a_vertex;
+
+    all_fixes();
+    let (record, _) = make_box([0.0; 3], [20.0, 20.0, 10.0])
+        .unwrap()
+        .to_record()
+        .unwrap();
+    let corners = |f: usize| -> Vec<u32> {
+        let uses = |e: &&solidcore_record::brep::Edge| e.uses.iter().any(|u| u.face as usize == f);
+        record
+            .edges
+            .iter()
+            .filter(uses)
+            .flat_map(|e| e.vertices)
+            .collect()
+    };
+    let level = |z: f64| {
+        let flat = |f: &usize| {
+            let mut at = corners(*f)
+                .into_iter()
+                .map(|v| record.vertices[v as usize].point[2]);
+            at.all(|h| (h - z).abs() < 1e-9)
+        };
+        (0..record.faces.len()).find(flat).unwrap()
+    };
+    let (bottom, top) = (level(0.0), level(10.0));
+    let only = |faces: &[usize]| {
+        let mut r = record.clone();
+        for e in &mut r.edges {
+            e.uses.retain(|u| faces.contains(&(u.face as usize)));
+        }
+        r
+    };
+    assert_eq!(parts_meeting_at_a_vertex(&record), None);
+    assert_eq!(parts_meeting_at_a_vertex(&only(&[top])), None);
+    let mut two = only(&[bottom, top]);
+    assert_eq!(parts_meeting_at_a_vertex(&two), None);
+    let (from, to) = (corners(bottom)[0], corners(top)[0]);
+    for v in two.edges.iter_mut().flat_map(|e| &mut e.vertices) {
+        if *v == from {
+            *v = to;
+        }
+    }
+    assert_eq!(parts_meeting_at_a_vertex(&two), Some(to));
+}
+
+/// Patches along every free edge of a flat sheet only double it (#39294). Patches along some of
+/// its edges do not, nor does the patch that is an open box's missing top, nor one that joins two
+/// sheets in two planes; joined in one plane, both are doubled. The sheets are a box's faces with
+/// the other faces' uses of their edges taken away.
+#[test]
+fn patches_double_a_sheet_only_where_they_close_all_of_it_in_one_plane() {
+    use crate::record_check::sheet_doubled_by;
+    use solidcore_record::brep::Brep as Record;
+    use std::slice::from_ref;
+
+    all_fixes();
+    let (lo, hi) = ([0.0; 3], [20.0, 20.0, 10.0]);
+    let (record, _) = make_box(lo, hi).unwrap().to_record().unwrap();
+    let edges_of = |f: usize| -> Vec<usize> {
+        let used = |e: &usize| record.edges[*e].uses.iter().any(|u| u.face as usize == f);
+        (0..record.edges.len()).filter(used).collect()
+    };
+    let height = |e: usize| {
+        let ends = record.edges[e].vertices;
+        ends.map(|v| record.vertices[v as usize].point[2])
+    };
+    let level = |z: f64| {
+        (0..record.faces.len())
+            .find(|&f| {
+                let mut ends = edges_of(f).into_iter().flat_map(height);
+                ends.all(|h| (h - z).abs() < 1e-9)
+            })
+            .unwrap()
+    };
+    let (bottom, top) = (level(0.0), level(10.0));
+    let only = |faces: &[usize]| {
+        let mut r = record.clone();
+        for e in &mut r.edges {
+            e.uses.retain(|u| faces.contains(&(u.face as usize)));
+        }
+        r
+    };
+    let doubled = |r: &Record, patches: &[Vec<usize>]| sheet_doubled_by(r, patches, lo, hi);
+
+    let (sheet, rim) = (only(&[top]), edges_of(top));
+    assert_eq!(rim.len(), 4);
+    let whole = doubled(&sheet, from_ref(&rim)).unwrap();
+    assert_eq!(whole, Some(vec![top]));
+    let halves = [rim[..2].to_vec(), rim[2..].to_vec()];
+    assert_eq!(doubled(&sheet, &halves).unwrap(), Some(vec![top]));
+    assert_eq!(doubled(&sheet, &halves[..1]).unwrap(), None);
+    assert_eq!(doubled(&sheet, &[]).unwrap(), None);
+
+    let walls: Vec<usize> = (0..record.faces.len()).filter(|&f| f != top).collect();
+    assert_eq!(doubled(&only(&walls), from_ref(&rim)).unwrap(), None);
+
+    let mut two = only(&[bottom, top]);
+    let rims = [edges_of(bottom), rim];
+    let lowest = bottom.min(top);
+    assert_eq!(doubled(&two, &rims).unwrap(), Some(vec![lowest]));
+    let across = rims.concat();
+    assert_eq!(across.len(), 8);
+    assert_eq!(doubled(&two, from_ref(&across)).unwrap(), None);
+    two.faces[bottom].surface = two.faces[top].surface.clone();
+    let both = Some(vec![lowest, bottom.max(top)]);
+    assert_eq!(doubled(&two, from_ref(&across)).unwrap(), both);
+
+    let past = vec![record.edges.len()];
+    assert!(matches!(
+        doubled(&sheet, from_ref(&past)),
+        Err(Error::Argument)
+    ));
+}
+
+#[test]
+fn a_box_has_no_flat_corners() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let order = b.to_record().unwrap().1;
+    for f in 0..order.faces.len() {
+        assert_eq!(
+            b.face_flat_corners(&order, f).unwrap(),
+            Vec::<[f64; 3]>::new(),
+            "face {f}"
+        );
+    }
+    assert!(matches!(
+        b.face_flat_corners(&order, order.faces.len()),
+        Err(Error::Argument)
+    ));
+}
+
+/// A box's faces are rectangles: no loop crosses itself, and an index past the record's faces is
+/// an argument error. (A bow-tie loop is SolidCraft's Delete Face heal that grows a wall past a
+/// round, tested where the heal is built, T-3331.)
+#[test]
+fn a_box_has_no_crossing_loop() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let all: Vec<usize> = (0..order.faces.len()).collect();
+    assert_eq!(
+        b.faces_with_crossing_loop(&order, &all).unwrap(),
+        Vec::<usize>::new()
+    );
+    assert!(matches!(
+        b.faces_with_crossing_loop(&order, &[order.faces.len()]),
+        Err(Error::Argument)
+    ));
+}
+
+/// The local check runs the tolerance pass on the edges it is given. A box edge whose curve is
+/// moved 0.01 off its two faces (its tolerance is 5e-6) fails it there, with the pass's own
+/// reports (`SmBrep` list 2 about the edge's uses): its vertex/edge gaps (tests 0 and 2) and its
+/// edge/face gap (test 4). The whole check refuses the body too. The local check of an edge with
+/// no vertex or face of the moved one still passes.
+#[test]
+fn a_local_check_tests_the_gaps_of_the_edges_it_is_given() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::vector3d::{Point3, Vec3};
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let moved = crate::order::edge(&order, 0).unwrap();
+    // an edge with no vertex and no face of the moved one
+    let apart = with_body("move an edge", &b, |k, br| {
+        // the identity frame at (0.01, 0.01, 0.01): a move, as a placement holds it
+        let shift = Axis2Placement::from_stored(
+            Point3::new(0.01, 0.01, 0.01),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        br.edge_mut(moved)?
+            .curve
+            .as_mut()
+            .expect("a box edge has its curve")
+            .transform(k, &shift, None)?;
+        let ends = |br: &Brep, e| solidcore::topology::edge::vertices(br, e, None);
+        let faces = |br: &Brep, e| solidcore::topology::edge::faces(br, e, None);
+        let (mv, mf) = (ends(br, moved)?, faces(br, moved)?);
+        for i in 1..order.edges.len() {
+            let e = crate::order::edge(&order, i).expect("a record edge");
+            if ends(br, e)?.iter().all(|v| !mv.contains(v))
+                && faces(br, e)?.iter().all(|f| !mf.contains(f))
+            {
+                return Ok(i);
+            }
+        }
+        panic!("a box has an edge apart from each of its edges");
+    })
+    .unwrap();
+    assert!(!b.check(CheckLevel::Basic).unwrap().is_valid());
+    let local = b.check_local(&order, &[], &[0], CheckLevel::Basic).unwrap();
+    assert!(!local.is_valid(), "{local}");
+    let pass = |test: u32| {
+        local.text.lines().any(|l| {
+            l.starts_with(&format!("SmBrep::Test #{test} ")) && l.contains("[owner SmEdgeuse]")
+        })
+    };
+    assert!(pass(4), "the edge/face gap: {local}");
+    assert!(pass(0) && pass(2), "the vertex/edge gaps: {local}");
+    let r = b
+        .check_local(&order, &[], &[apart], CheckLevel::Basic)
+        .unwrap();
+    assert!(r.is_valid(), "edge {apart}: {r}");
+}
+
+/// The lines of a local check of a moved edge whose owner is an edge use end with the edge's
+/// `[edge N]`, N the index the body gives that edge.
+#[test]
+fn a_local_check_names_the_edge_of_an_edge_use_owner() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::vector3d::{Point3, Vec3};
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let moved = crate::order::edge(&order, 0).unwrap();
+    with_body("move an edge", &b, |k, br| {
+        let shift = Axis2Placement::from_stored(
+            Point3::new(0.01, 0.01, 0.01),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        br.edge_mut(moved)?
+            .curve
+            .as_mut()
+            .expect("a box edge has its curve")
+            .transform(k, &shift, None)?;
+        Ok(())
+    })
+    .unwrap();
+    let local = b.check_local(&order, &[], &[0], CheckLevel::Basic).unwrap();
+    let tag = format!("[edge {}]", moved.index());
+    let lines: Vec<&str> = local
+        .text
+        .lines()
+        .filter(|l| l.starts_with("SmBrep::Test #4 ") && l.contains("[owner SmEdgeuse]"))
+        .collect();
+    assert!(!lines.is_empty(), "{local}");
+    for l in lines {
+        assert!(l.ends_with(&tag), "{l}");
+    }
+}
+
+/// The check of a body it takes ([`Body::check_scoped_taken`]), run on that body with no copy of
+/// it, reports what [`Body::check`] of the same body reports, on a valid body and on one that
+/// fails, its lines naming the same edges.
+#[test]
+fn a_taken_check_reports_what_the_check_on_a_copy_reports() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::vector3d::{Point3, Vec3};
+    all_fixes();
+    let valid = make_box([0.0; 3], [10.0; 3]).unwrap();
+    for level in [CheckLevel::Basic, CheckLevel::Geometry, CheckLevel::All] {
+        let taken = valid
+            .copy()
+            .unwrap()
+            .check_scoped_taken(level, crate::check::ValidityScope::Body)
+            .unwrap();
+        assert!(taken.is_valid(), "{level:?}: {taken}");
+    }
+    let b = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let moved = crate::order::edge(&order, 0).unwrap();
+    with_body("move an edge", &b, |k, br| {
+        let shift = Axis2Placement::from_stored(
+            Point3::new(0.01, 0.01, 0.01),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        br.edge_mut(moved)?
+            .curve
+            .as_mut()
+            .expect("a box edge has its curve")
+            .transform(k, &shift, None)?;
+        Ok(())
+    })
+    .unwrap();
+    for level in [CheckLevel::Basic, CheckLevel::Geometry, CheckLevel::All] {
+        // two copies of the body, numbered alike: one checked as `check` checks (on a copy of
+        // it), the other taken
+        let copied = b.copy().unwrap().check(level).unwrap();
+        let taken = b
+            .copy()
+            .unwrap()
+            .check_scoped_taken(level, crate::check::ValidityScope::Body)
+            .unwrap();
+        assert!(!copied.is_valid(), "{level:?}: {copied}");
+        assert_eq!(taken, copied, "{level:?}");
+        assert!(taken.text.contains("[edge "), "{level:?}: {taken}");
     }
 }
 
@@ -942,6 +1464,7 @@ fn scramble(br: &mut Brep) {
 /// ([`Error::Empty`]), a solid's result that is no solid ([`Error::NotSolidBecause`]), and a kernel
 /// error after the body was edited. Each edit first changes what the body carries.
 #[test]
+#[allow(deprecated)] // the refusal is a bare status
 fn a_refused_edit_leaves_the_body_as_it_was() {
     all_fixes();
     let b = kept_body();
@@ -1179,7 +1702,8 @@ fn periodic_seam_completion_splits_real_boundaries_and_keeps_their_shell() {
                     intervals[i][1],
                 ],
                 points: pc[i].to_vec(),
-            },
+            }
+            .into(),
         })
         .collect();
     let source = Record {
@@ -1234,11 +1758,11 @@ fn periodic_seam_completion_splits_real_boundaries_and_keeps_their_shell() {
     // The inserted curve-on-surface must be stored as its exact iso B-spline,
     // retaining its own edge parameter rather than the surface's [0, h].
     assert!(matches!(
-        seam.nurbs.as_ref().unwrap_or(&seam.curve),
+        seam.nurbs.as_deref().unwrap_or(&seam.curve),
         Curve::Spline { .. } | Curve::RationalSpline { .. }
     ));
     if let Curve::Spline { knots, .. } | Curve::RationalSpline { knots, .. } =
-        seam.nurbs.as_ref().unwrap_or(&seam.curve)
+        seam.nurbs.as_deref().unwrap_or(&seam.curve)
     {
         // This clamped ruling's form must retain the seam parameter, not height.
         assert_eq!(knots.first(), Some(&seam.interval[0]));
@@ -1366,7 +1890,7 @@ fn periodic_seam_completion_replaces_a_seam_that_overshoots_the_cut() {
         .map(|(u, pcurve)| OrientedEdge {
             edge: u.0 as u32,
             forward: u.1,
-            pcurve,
+            pcurve: pcurve.into(),
         })
         .collect();
     let source = Record {
@@ -1546,7 +2070,7 @@ fn fitted_pcurve_sheet_completes(reversed: bool) {
         .map(|(i, pcurve)| OrientedEdge {
             edge: i as u32,
             forward: directions[i],
-            pcurve,
+            pcurve: pcurve.into(),
         })
         .collect();
     let source = Record {
@@ -1606,7 +2130,7 @@ fn fitted_pcurve_sheet_completes(reversed: bool) {
         for l in &face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges {
-                let points: Vec<[f64; 2]> = match &u.pcurve {
+                let points: Vec<[f64; 2]> = match &*u.pcurve {
                     Curve2::Spline { points, .. } => points.clone(),
                     Curve2::RationalSpline { homogeneous, .. } => homogeneous
                         .iter()
@@ -1741,7 +2265,8 @@ fn periodic_seam_completion_keeps_every_trim_over_its_edge_interval() {
             pcurve: Curve2::Spline {
                 knots: vec![t0, t0, t1, t1],
                 points: vec![[q as f64 + 0.5, v], [q as f64 + 1.5, v]],
-            },
+            }
+            .into(),
         }
     };
     // The bottom rim runs along u, the top rim against it, the wall on the left of both.
@@ -1796,6 +2321,18 @@ fn periodic_seam_completion_keeps_every_trim_over_its_edge_interval() {
     crate::record_check::validate(&completed).unwrap();
     crate::record_check::agreement(&completed).unwrap();
     assert!(crate::pcurve::import_check_failure(&completed).is_none());
+    // The completed record is the kernel's own, so it is not held to the item cap for input:
+    // the budget is the file's, set where the file is read. A record past that cap may still
+    // disagree with its geometry, but its size is not the reason it is refused.
+    let mut large = completed.clone();
+    large.edges[0].curve = Curve::Polyline {
+        points: (0..solidcore_record::brep::MAX_ITEMS)
+            .map(|i| [i as f64 * 1e-6, 0., 0.])
+            .collect(),
+    };
+    assert_eq!(large.validate().map_err(|e| e.0), Err("item budget"));
+    let why = crate::pcurve::import_check_failure(&large).unwrap_or_default();
+    assert!(!why.contains("the completed record is invalid"), "{why}");
     // A completion that leaves a trim over only the first half of its edge's interval, as
     // rebuilding a split edge's trim by sampling did for a real model, is refused by the
     // record's validity check, so the import keeps the record it had.
@@ -1804,7 +2341,7 @@ fn periodic_seam_completion_keeps_every_trim_over_its_edge_interval() {
         panic!("the wall's first loop is an edge loop");
     };
     let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) =
-        &mut edges[0].pcurve;
+        &mut *edges[0].pcurve;
     let (first, last) = (knots[0], knots[knots.len() - 1]);
     for t in knots.iter_mut().filter(|t| **t == last) {
         *t = 0.5 * (first + last);
@@ -1825,7 +2362,7 @@ fn periodic_seam_completion_keeps_every_trim_over_its_edge_interval() {
     };
     let edge_interval = completed.edges[edges[0].edge as usize].interval;
     let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) =
-        &mut edges[0].pcurve;
+        &mut *edges[0].pcurve;
     for t in knots.iter_mut().filter(|t| **t == edge_interval[0]) {
         *t += 5.5e-17;
     }
@@ -1894,4 +2431,126 @@ fn pcurves_of_malformed_records_are_refused_as_invalid() {
     assert!(matches!(one(&collapsed, [0., 1.]), Err(Error::Invalid(_))));
     // And a well-formed one still gets its pcurve.
     assert!(one(&line, [0., 1.]).is_ok());
+}
+
+/// The public reducer must carry the new Core orientation refusal through Ops,
+/// rather than flattening its typed cause into an unexplained `SM_ERR` status.
+#[test]
+#[allow(deprecated)] // the other mass failures keep their bare status
+fn mesh_reduction_preserves_the_uncertified_orientation_reason() {
+    use solidcore::error::mass::MassFailure;
+    let positions = [[0., 0., 0.], [2., 0., 0.], [0., 2., 0.], [0.5, 0.5, 0.]];
+    // Four nondegenerate coplanar facets form a zero-volume tetrahedral incidence;
+    // the fifth record repeats the first, so this is only the new duplicate path.
+    let indices = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3, 0, 2, 1];
+    let error = crate::reduce_mesh(&positions, &indices, None, 4).unwrap_err();
+    assert_eq!(
+        error,
+        Error::Refused {
+            operation: "mesh.reduce",
+            reason: MassFailure::MESH_VOLUME_SIGN_UNCERTAIN_REASON,
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "mesh.reduce: {}",
+            MassFailure::MESH_VOLUME_SIGN_UNCERTAIN_REASON
+        )
+    );
+    // Existing mass failures still retain their old status-only policy.
+    let other = solidcore::error::Failure::new("mass::op", MassFailure::Integrand).into_error();
+    assert_eq!(
+        crate::error::status(other),
+        Error::Status(solidcore::error::SM_ERR)
+    );
+}
+
+/// Periodic seam completion on a solid with an internal void (3 regions, 2 shells): shifting a
+/// periodic cylindrical wall's trims by one full period triggers a real seam completion through
+/// `to_kernel_enclosing_first` + `to_record`, and the completed record keeps its void region
+/// and outer-first shell order intact.
+#[test]
+fn periodic_seams_complete_on_a_voided_solid() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    use solidcore::topology::brep::enclosing::containment_tests;
+    use solidcore_convert::brep::{to_kernel, to_record};
+    use solidcore_record::brep::{Curve2, Loop, Surface};
+
+    let mut k = solidcore::Kernel::default();
+    let outer = create_cylinder(&mut k, Point3::ZERO, 10.0, 20.0).unwrap();
+    let inner = create_box(&mut k, Point3::new(-2.0, -2.0, 6.0), 4.0, 4.0, 8.0).unwrap();
+    let mut b = boolean_difference(&mut k, outer, inner).unwrap();
+    let (mut record, _) = to_record(&mut k, &mut b).unwrap();
+    assert_eq!(record.regions.len(), 3);
+    assert_eq!(record.shells.len(), 2);
+
+    // Shift every UV trim of the cylindrical wall by one period (+period in u) without moving
+    // `face.domain` past its natural domain, so `complete_periodic_seams_noted` must translate
+    // them back into the base period.
+    let mut shifted = false;
+    for face in &mut record.faces {
+        if !matches!(face.surface, Surface::Cylinder { .. }) {
+            continue;
+        }
+        let surface = solidcore_convert::surface(face.parameters()).unwrap();
+        let period = solidcore::eval::SurfaceEval::new(&surface)
+            .unwrap()
+            .domain()
+            .period[0]
+            .expect("cylinder u-period");
+        for l in &mut face.loops {
+            let Loop::Edges { edges } = l else { continue };
+            for u in edges {
+                match &mut *u.pcurve {
+                    Curve2::Spline { points, .. } => {
+                        for p in points {
+                            p[0] += period;
+                        }
+                    }
+                    Curve2::RationalSpline { homogeneous, .. } => {
+                        for p in homogeneous {
+                            p[0] += period * p[2];
+                        }
+                    }
+                }
+            }
+        }
+        shifted = true;
+    }
+    assert!(shifted, "expected at least one cylindrical face");
+
+    let before_ctrl = containment_tests();
+    let _ = to_kernel(&mut k, &record, true).unwrap();
+    assert!(
+        containment_tests() > before_ctrl,
+        "ordinary to_kernel should run containment tests on a voided solid"
+    );
+
+    let before_seam = containment_tests();
+    let (completed, skipped) = crate::pcurve::complete_periodic_seams_noted(&record).unwrap();
+    assert_eq!(
+        containment_tests() - before_seam,
+        0,
+        "complete_periodic_seams_noted must skip containment tests"
+    );
+    assert!(skipped.is_none(), "unexpected skip: {skipped:?}");
+    let (completed, _origins) = completed.expect("shifted periodic trims should complete");
+    assert_eq!(completed.regions.len(), 3);
+    assert_eq!(completed.shells.len(), 2);
+    let material = completed
+        .regions
+        .iter()
+        .find(|r| r.shells.len() == 2 && !r.void)
+        .expect("material region with 2 shells");
+    let void = completed
+        .regions
+        .iter()
+        .find(|r| r.void)
+        .expect("void region");
+    assert_eq!(void.shells, vec![material.shells[1]]);
+    crate::record_check::validate(&completed).unwrap();
+    crate::record_check::agreement(&completed).unwrap();
 }

@@ -78,6 +78,53 @@ fn a_span_inside_one_of_the_same_name_counts_once_in_the_total() {
 }
 
 #[test]
+fn resetting_during_a_span_keeps_only_the_new_recording() {
+    let _s = serial();
+    reset();
+    set_enabled(true);
+    let old = span("test", "same_name");
+    reset();
+    {
+        let _new = span("test", "same_name");
+        record("test", "new_child", Duration::ZERO);
+    }
+    drop(old);
+    set_enabled(false);
+
+    let r = report();
+    assert_eq!(r.events, 2, "{r:?}");
+    let same = row(&r, "same_name");
+    assert_eq!(same.count, 1);
+    assert_eq!(same.total, same.self_time);
+    assert_eq!(row(&r, "new_child").count, 1);
+}
+
+#[test]
+fn resetting_drops_spans_that_were_open_on_another_thread() {
+    let _s = serial();
+    reset();
+    set_enabled(true);
+    let (opened, ready) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let old = span("test", "before_reset");
+        opened.send(()).unwrap();
+        resumed.recv().unwrap();
+        drop(span("test", "after_reset"));
+        drop(old);
+    });
+    ready.recv().unwrap();
+    reset();
+    resume.send(()).unwrap();
+    worker.join().unwrap();
+    set_enabled(false);
+    let r = report();
+    assert_eq!(r.events, 1, "{r:?}");
+    assert_eq!(r.rows.len(), 1, "{r:?}");
+    assert_eq!(row(&r, "after_reset").count, 1);
+}
+
+#[test]
 fn a_mark_reports_only_what_came_after_it() {
     let _s = serial();
     reset();

@@ -1,6 +1,6 @@
 //! Explicit cyclic C2 fit splines. Missing periodic markers retain natural interpolation.
 use crate::{MAX_SPLINE_POINTS, Sketch, SketchError};
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 #[cfg(test)]
 use solidcraft_geom::prelude::*;
 
@@ -19,7 +19,7 @@ pub(crate) fn validate_periodic_points(points: &[Vec2]) -> Result<()> {
 /// A closed control spline's rule: a degree from 3 to the kernel's Bézier limit, and at least
 /// `degree + 1` control points (see [`crate::nurbs::closed_control_beziers`]).
 pub fn validate_closed_control(points: usize, degree: u8) -> Result<()> {
-    let max = solidcore_record::MAX_BEZIER_DEGREE;
+    let max = cad_values::MAX_BEZIER_DEGREE;
     if !(3..=max).contains(&usize::from(degree)) {
         return Err(SketchError::Invalid(format!("a closed control spline has degree 3 to {max}")));
     }
@@ -66,6 +66,7 @@ impl Sketch {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     #[test]
     fn periodic_c2_unequal_chords_and_legacy_natural_are_distinct() {
         let p = [Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(3.0, 2.0), Vec2::new(-1.0, 1.0), Vec2::new(0.0, 0.0)];
@@ -196,7 +197,7 @@ mod tests {
 
     #[test]
     fn closed_control_spline_is_c2_across_its_closing_point() {
-        use solidcore_record::Seg2;
+        use cad_values::Seg2;
         let cv = closed_control_points();
         let (sk, curve) = closed_control_curve(&cv, 3);
         let segs = sk.exact_segs(curve).expect("a closed control spline has exact Bézier pieces");
@@ -216,7 +217,7 @@ mod tests {
 
     #[test]
     fn closed_control_spline_traces_the_closed_cubic_b_spline_of_its_control_points() {
-        use solidcore_record::Seg2;
+        use cad_values::Seg2;
         let cv = closed_control_points();
         let (sk, curve) = closed_control_curve(&cv, 3);
         // Piece k is the span the wrap starts at: piece 0 runs over control points 0..=3, which
@@ -226,7 +227,7 @@ mod tests {
             let Seg2::Cubic { p0, p1, p2, p3 } = *s else { panic!("a cubic closed spline gives cubic pieces") };
             for step in 0..=20 {
                 let t = step as f64 / 20.0;
-                let exact = p0 * (1.0 - t).powi(3) + p1 * (3.0 * t * (1.0 - t).powi(2)) + p2 * (3.0 * t * t * (1.0 - t)) + p3 * t.powi(3);
+                let exact = p0 * (1.0 - t).det_powi(3) + p1 * (3.0 * t * (1.0 - t).det_powi(2)) + p2 * (3.0 * t * t * (1.0 - t)) + p3 * t.det_powi(3);
                 assert!((exact - cyclic_cubic(&cv, (k + 1) % cv.len(), t)).len() < 1e-9, "piece {k} at t = {t}");
             }
         }

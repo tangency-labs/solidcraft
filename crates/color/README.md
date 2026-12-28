@@ -24,3 +24,4 @@ files, the colour field, 3MF files and appearance replies.
 | `hex::format(rgb)`, `hex::format_alpha(rgb, a)` | Bytes to `#rrggbb` or `#rrggbbaa`, lower case |
 | `AnalysisColors` | The surface analysis palette (draft, accessibility, curvature, hatch), straight sRGB 0..1 as the shader takes it; the theme fills it and the renderer reads it |
 | `AnalysisColors::DEFAULT` | The light theme's colours with no colour vision mode, as headless pictures use |
+| `SheetLines` | A drawing sheet's colour for each kind of line (hidden, centre, annotation line, annotation text), as sRGB bytes: `LIGHT` on white paper (screen and exports), `DARK` on the dark sheet; the theme fills its paper line tokens from it and the paper writers read `LIGHT` |

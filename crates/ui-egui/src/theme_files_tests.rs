@@ -131,7 +131,7 @@ fn reserved_options_are_app_owned_and_ordered_with_their_children() {
     );
     assert_eq!(
         ordered_options(&file).iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
-        ["opacity", "blur", "tab_colours", "tab_fade_ms", "custom_first", "custom_child"]
+        ["accent", "opacity", "blur", "tab_colours", "tab_fade_ms", "custom_first", "custom_child"]
     );
     let child = from_value(&option_theme(
         json!([
@@ -142,7 +142,7 @@ fn reserved_options_are_app_owned_and_ordered_with_their_children() {
         json!([]),
     ))
     .unwrap();
-    assert_eq!(ordered_options(&child).iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["tab_colours", "child", "other"]);
+    assert_eq!(ordered_options(&child).iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["accent", "tab_colours", "child", "other"]);
 }
 
 #[test]
@@ -190,14 +190,16 @@ fn original_shipped_themes_keep_the_original_resolver_output_and_serialization()
         assert!(theme.tabs.is_empty(), "{}", theme.id);
         let gruvbox = matches!(theme.id.as_str(), "gruvbox-dark" | "gruvbox-light");
         assert!(!theme.needs_newer());
-        assert_eq!(!theme.options.is_empty(), gruvbox);
+        assert_eq!(theme.options.iter().any(|o| o.id != "accent"), gruvbox);
         assert_eq!(!theme.overlays.is_empty(), gruvbox);
         assert_eq!(resolve(theme), resolve_base(theme), "{}", theme.id);
         assert_eq!(resolve_with(theme, &BTreeMap::from([("opacity".into(), OptionValue::Num(40.0))])), resolve_base(theme), "{}", theme.id);
         let stored = serde_json::to_value(theme).unwrap();
-        assert!(stored.get("requires").is_none(), "{}", theme.id);
+        let uses_accent = theme.accent_off || theme.options.iter().any(|o| matches!(o.kind, crate::theme_files::OptionKind::Accent(_)));
+        assert_eq!(stored.get("requires").is_none(), !uses_accent, "{}", theme.id);
         for key in ["options", "overlays"] {
-            assert_eq!(stored.get(key).is_some(), gruvbox, "{}: {key}", theme.id);
+            let expected = gruvbox || (key == "options" && uses_accent && !theme.options.is_empty());
+            assert_eq!(stored.get(key).is_some(), expected, "{}: {key}", theme.id);
         }
     }
 }
@@ -210,7 +212,7 @@ fn shipped_theme_defaults_and_definition_roundtrips_preserve_all_tables() {
         assert!(!theme.needs_newer(), "{}", theme.id);
         let (defaults, notices) = effective_values(theme, &BTreeMap::new());
         assert!(notices.is_empty(), "{}", theme.id);
-        assert_eq!(defaults.len(), theme.options.len(), "{}: every declaration is valid", theme.id);
+        assert_eq!(defaults.len(), ordered_options(theme).len(), "{}: every declaration is valid", theme.id);
         assert_eq!(resolve_with(theme, &defaults), resolve(theme), "{}", theme.id);
         let stored = serde_json::to_value(theme).unwrap();
         assert_eq!(stored.get("requires").is_none(), theme.requires == 1, "{}", theme.id);
@@ -412,7 +414,7 @@ fn onyx_defaults_offer_broad_subtle_blur_and_independent_material_choices() {
     let file = find("onyx", &[]).unwrap();
     assert_eq!(file.base, Base::Dark);
     assert!(!file.needs_newer());
-    assert_eq!(file.options.len(), 8, "seven controls plus the Fade child");
+    assert_eq!(file.options.len(), 7, "six controls plus the Fade child");
     assert_eq!(builtin().last().map(|theme| theme.id.as_str()), Some("onyx"), "existing picker order is retained");
     let (values, notices) = effective_values(file, &BTreeMap::new());
     assert!(notices.is_empty());
@@ -423,12 +425,11 @@ fn onyx_defaults_offer_broad_subtle_blur_and_independent_material_choices() {
     assert_eq!(values["contrast"], OptionValue::Choice("soft".into()));
     assert_eq!(values["brightness"], OptionValue::Num(100.0));
     assert!(file.options.iter().all(|option| option.id != "edge_finish"));
-    assert_eq!(export_file(file)["requires"], 2);
-    assert_eq!(values["accent"], OptionValue::Choice("slate".into()));
-    assert_eq!(values["foreground_colours"], OptionValue::Choice("vibrant".into()));
+    assert_eq!(export_file(file)["requires"], 3);
+    assert_eq!(values["accent"], OptionValue::Num(0.0));
     assert_eq!(
         ordered_options(file).iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
-        ["opacity", "blur", "tab_colours", "tab_fade_ms", "accent", "contrast", "brightness", "foreground_colours"]
+        ["accent", "opacity", "blur", "tab_colours", "tab_fade_ms", "contrast", "brightness"]
     );
     let opacity = file.options.iter().find(|o| o.id == "opacity").unwrap();
     let OptionKind::Range { min, max, .. } = &opacity.kind else { panic!("opacity must be a range") };
@@ -470,7 +471,14 @@ fn onyx_options_compose_and_keep_small_text_readable() {
                 for tabs in [false, true] {
                     let values = BTreeMap::from([
                         ("contrast".into(), OptionValue::Choice(contrast.into())),
-                        ("accent".into(), OptionValue::Choice(accent.into())),
+                        (
+                            "accent".into(),
+                            OptionValue::Num(match accent {
+                                "silver" => 4.0,
+                                "sage" => 5.0,
+                                _ => 3.0,
+                            }),
+                        ),
                         ("opacity".into(), OptionValue::Num(opacity)),
                         ("tab_colours".into(), OptionValue::Bool(tabs)),
                     ]);
@@ -491,7 +499,11 @@ fn onyx_options_compose_and_keep_small_text_readable() {
                     assert_eq!((base.axis_x, base.axis_y, base.axis_z), (ordinary.axis_x, ordinary.axis_y, ordinary.axis_z));
                     assert_eq!(
                         export_icon_palette(resolve_icon_palette(file, &values))["solid"][2],
-                        "#4da7ff",
+                        match accent {
+                            "silver" => "#b7bdc2",
+                            "sage" => "#aabcae",
+                            _ => "#4da7ff",
+                        },
                         "foreground glyphs retain the default Vibrant palette"
                     );
                     if contrast == "defined" {
@@ -579,7 +591,8 @@ fn surface_brightness_is_explicit_continuous_and_precedes_opacity_protection() {
     assert!(dark.viewport_top.r() < middle.viewport_top.r() && middle.viewport_top.r() < bright.viewport_top.r());
     assert!(dark.panel.r() < middle.panel.r() && middle.panel.r() < bright.panel.r());
     assert_eq!((dark.panel.a(), bright.panel.a()), (middle.panel.a(), middle.panel.a()));
-    assert_eq!((dark.text, dark.axis_x, dark.selected_bg), (bright.text, bright.axis_x, bright.selected_bg));
+    // The selected tint is the accent mixed into the surface, so it follows the surface's brightness.
+    assert_eq!((dark.text, dark.axis_x), (bright.text, bright.axis_x));
     for brightness in [60.0, 120.0] {
         let translucent = resolve_for_tab(file, &values(brightness, 60.0), Some("SHEET METAL"));
         for background in [Color32::BLACK, Color32::WHITE] {
@@ -674,6 +687,109 @@ fn built_in_themes_read_and_differ_from_their_base() {
         assert_ne!(resolve(t), base, "{}", t.id);
         if t.id.starts_with("gruvbox-") || is_two_colour(&t.id) {
             assert_eq!(t.base.is_dark(), t.id.contains("dark"), "{}", t.id);
+        }
+    }
+}
+
+/// #30991: the text of an error message reads on its tinted box, and without a box on the dialog
+/// body and in the larger cell editor, in Dark, Light and every built-in theme file, for every
+/// colour vision setting. A red that already reads stays as authored.
+#[test]
+fn error_text_reads_on_its_box_in_every_theme() {
+    crate::test_support::host_data();
+    let own = [false, true].into_iter().flat_map(|dark| {
+        solidcraft_theme::ColorVision::ALL.into_iter().map(move |vision| (format!("dark={dark} {vision:?}"), Tokens::themed(dark, vision)))
+    });
+    let files = builtin().iter().map(|t| (t.id.clone(), resolve(t)));
+    let mut lifted = Vec::new();
+    for (name, t) in own.chain(files) {
+        let body = t.dialog_body.to_opaque();
+        let popup = t.control_fill.to_opaque();
+        for (place, ground, ink) in
+            [("dialog body", body, t.error_report_ink()), ("larger cell editor", popup, t.error_report_ink_over(t.control_fill))]
+        {
+            let ratio = |ink| solidcraft_theme::contrast_ratio(ink, ground);
+            assert!(ratio(ink) >= 4.5, "{name}: error report on the {place} is {:.2}", ratio(ink));
+            if ratio(t.form_error) >= 4.5 {
+                assert_eq!(ink, t.form_error, "{name}: a readable report on the {place} keeps its red");
+            }
+        }
+        let ground = solidcraft_theme::composite(t.form_error_fill, body);
+        let ratio = |ink| solidcraft_theme::contrast_ratio(ink, ground);
+        assert!(ratio(t.error_ink()) >= 4.5, "{name}: {:?} on {ground:?} is {:.2}", t.error_ink(), ratio(t.error_ink()));
+        if ratio(t.form_error) >= 4.5 {
+            assert_eq!(t.error_ink(), t.form_error, "{name}: a readable red is kept");
+        } else {
+            lifted.push(name);
+        }
+    }
+    for low in ["dark=true Off", "nord", "solarized-dark"] {
+        assert!(lifted.iter().any(|name| name == low), "{low} was hard to read before: {lifted:?}");
+    }
+}
+
+/// #30991: an imported theme's `control_fill` may be translucent. The larger cell editor is painted
+/// as that fill looks on the dialog body, and its error text is chosen for that colour.
+///
+/// #44444466 (68 at alpha 102 of 255, so 0.4) over Light's white body is 0.4 * 68 + 0.6 * 255 = 180
+/// in each channel, of luminance 0.4564. The red #600000, of luminance 0.2126 * 0.1170 = 0.0249,
+/// reads there at 0.5064 / 0.0749 = 6.76:1, so the note keeps it. The text lies on the error fill:
+/// - Light's own is opaque (252, 239, 237), of luminance 0.8854: 0.9354 / 0.0749 = 12.49:1;
+/// - red at alpha 51, a fifth, gives (0.2 * 255 + 0.8 * 180, 0.8 * 180, 0.8 * 180), which is
+///   (195, 144, 144), of luminance 0.2126 * 0.5457 + 0.7874 * 0.2789 = 0.3356:
+///   0.3856 / 0.0749 = 5.15:1.
+///
+/// Taken as opaque, #444444 has luminance 0.0578, where the red is only at 0.1078 / 0.0749 = 1.44:1.
+#[test]
+fn a_translucent_control_fill_keeps_the_larger_cell_editors_error_text_readable() {
+    use crate::ui_kit;
+    use solidcraft_theme::{composite, contrast_ratio};
+    fn fills(shape: &egui::Shape, out: &mut Vec<Color32>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| fills(shape, out)),
+            egui::Shape::Rect(rect) => out.push(rect.fill),
+            _ => {}
+        }
+    }
+    crate::test_support::host_data();
+    let (red, ground) = (Color32::from_rgb(0x60, 0, 0), Color32::from_gray(180));
+    for (error_fill, contrast) in [("#fcefed", 12.49), ("#ff000033", 5.15)] {
+        let colors = json!({"control_fill":"#44444466","form_error":"#600000","form_error_fill":error_fill});
+        let t = resolve(&from_value(&json!({"format":FORMAT,"name":"Clear fields","base":"light","colors":colors})).unwrap());
+        assert_eq!(composite(t.control_fill, t.dialog_body), ground);
+        let _tokens = solidcraft_theme::scoped_panel_tokens(t);
+        let ctx = egui::Context::default();
+        solidcraft_look::install(&ctx);
+        // The popup is measured fully shown, not while it fades in.
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let id = egui::Id::unique("clear_cell_editor");
+        let mut value = "a long expression that wraps over the neighbouring cells".to_owned();
+        ctx.memory_mut(|m| m.request_focus(id));
+        let mut shapes = Vec::new();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui_kit::scope(ui, |ui| {
+                    ui.set_width(100.0);
+                    ui_kit::wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("Error note", true));
+                });
+            });
+            out.textures_delta.clear();
+            shapes = std::mem::take(&mut out.shapes);
+        }
+        let mut painted = Vec::new();
+        shapes.iter().for_each(|s| fills(&s.shape, &mut painted));
+        assert!(painted.contains(&ground), "{error_fill}: the editor is painted on {ground:?}: {painted:?}");
+        for (text, ground, contrast) in [(value.as_str(), composite(t.form_error_fill, ground), contrast), ("Error note", ground, 6.76)] {
+            let inks: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(shown) if shown.galley.job.text == text => Some(shown.galley.job.sections[0].format.color),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(inks, [red], "{error_fill}: {text}");
+            let ratio = contrast_ratio(red, ground);
+            assert!((ratio - contrast).abs() < 0.01, "{error_fill}: {text} is at {ratio:.2}");
         }
     }
 }

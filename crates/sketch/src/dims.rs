@@ -9,8 +9,10 @@
 //!
 //! [`Constraint::text`]: crate::Constraint::text
 
-use solidcore_record::Vec2;
+use cad_geom::det::DetMath;
+use cad_values::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::{Aabb2, ArcMap};
 
 use crate::model::{ConstraintKind, CurveKind, MAX_COORD, Sketch, TwoCircles};
 use crate::union_find::{find, union};
@@ -102,6 +104,66 @@ fn line_ends(sk: &Sketch, l: usize) -> Option<(Vec2, Vec2)> {
     }
 }
 
+/// Whether a click at `at` on circle or arc `c` lies on its far side from `other`, a line or
+/// another circle or arc: clearly in the half of the circle that faces away from it (#26202). A
+/// dimension between them then goes to the far edge of `c`. False for any other pair, when the
+/// side cannot be told (`other` passes through the centre of `c`, or the centres coincide) and
+/// when one circle lies inside the other. The maths is `cad_geom::sketch`'s.
+pub fn picked_far_side(sk: &Sketch, c: usize, other: usize, at: Vec2) -> bool {
+    let round = |i: usize| matches!(sk.curves.get(i).map(|x| &x.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
+    if c == other || !round(c) {
+        return false;
+    }
+    let (Some(centre), Some(radius)) = (sk.center(c), sk.radius(c)) else { return false };
+    if let Some((a, b)) = line_ends(sk, other) {
+        cad_geom::sketch::far_half_from_line(centre, radius, a, b, at)
+    } else if round(other) {
+        match (sk.center(other), sk.radius(other)) {
+            (Some(o), Some(r)) => cad_geom::sketch::far_half_from_circle(centre, radius, o, r, at),
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// [`picked_far_side`] for a dimension that measures along `axis`. Along x or y between two
+/// circles or arcs, the edge measured is the leftmost or rightmost point (the lowest or the
+/// highest), so the click picks it by which side of the centre it lies on along the axis: the
+/// side away from the other circle is the far edge. Where that side cannot be told, and for
+/// an aligned dimension or any other pair, it is [`picked_far_side`].
+pub fn picked_far_side_along(sk: &Sketch, c: usize, other: usize, at: Vec2, axis: LinearAxis) -> bool {
+    let round = |i: usize| matches!(sk.curves.get(i).map(|x| &x.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
+    let along = match (axis.dir(), sk.center(c), sk.center(other)) {
+        (Some(dir), Some(centre), Some(o)) if c != other && round(c) && round(other) => cad_geom::sketch::far_side_along(centre, o, at, dir),
+        _ => None,
+    };
+    along.unwrap_or_else(|| picked_far_side(sk, c, other, at))
+}
+
+/// Whether a click at `at` on circle or arc `c` picks its far edge for a dimension from point
+/// `p` that measures along `axis`: aligned, the half that faces away from the point; along x or
+/// y, the side of the centre away from it. False for any other curve. The maths is
+/// `cad_geom::sketch`'s.
+pub fn picked_far_edge_from_point(sk: &Sketch, c: usize, p: usize, at: Vec2, axis: LinearAxis) -> bool {
+    if !matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. })) {
+        return false;
+    }
+    let (Some(centre), Some(radius), Some(point)) = (sk.center(c), sk.radius(c), sk.point(p)) else { return false };
+    cad_geom::sketch::far_edge_from_point(centre, radius, point, at, axis.dir())
+}
+
+/// A dimension from a point to the near edge of a circle or arc, told again which side of that
+/// edge its point lies on now: a reference dimension follows its point across the edge, and one
+/// that starts to drive must hold the point where it is. Any other dimension stays as it is.
+pub fn settle_point_side(sk: &Sketch, kind: &mut ConstraintKind) {
+    if let ConstraintKind::PointCircleDistance { p, c, inside, far: false, axis, .. } = kind
+        && let (Some(centre), Some(r), Some(point)) = (sk.center(*c), sk.radius(*c), sk.point(*p))
+    {
+        *inside = cad_geom::sketch::apart_along(centre, point, axis.dir()).0 < r;
+    }
+}
+
 /// The frame of a dimension constraint (None for geometric constraints).
 pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
     use ConstraintKind::*;
@@ -109,6 +171,10 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
     Some(match *k {
         OffsetDistance { ref output, .. } => {
             let (p0, p1) = sk.offset_dimension_points(output)?;
+            DimFrame::Linear { p0, p1, dir: unit(p1 - p0, Vec2::X) }
+        }
+        PatternSpacing { ref pattern, second, .. } => {
+            let (p0, p1) = sk.pattern_spacing_points(pattern, second)?;
             DimFrame::Linear { p0, p1, dir: unit(p1 - p0, Vec2::X) }
         }
         Distance { p, q, .. } => {
@@ -131,9 +197,7 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             }
         }
         ArcSweep { c, .. } => match sk.segs(c).first()? {
-            solidcore_record::Seg2::Arc { center, start, sweep, .. } => {
-                DimFrame::Angular { vertex: *center, d0: Vec2::from_angle(*start), sweep: *sweep }
-            }
+            cad_values::Seg2::Arc { center, start, sweep, .. } => DimFrame::Angular { vertex: *center, d0: Vec2::from_angle(*start), sweep: *sweep },
             _ => return None,
         },
         SlotOverallLength { a, b, .. } => {
@@ -149,34 +213,41 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             let p0 = if matches!(k, LinearDiameter { .. }) { foot * 2.0 - q } else { foot };
             DimFrame::Linear { p0, p1: q, dir: unit(q - foot, d.perp()) }
         }
-        LineCircleDistance { l, c, .. } => {
+        LineCircleDistance { l, c, far, .. } => {
             // From the line to the circle's edge point nearest it (beyond it when the line cuts
-            // the circle), along the line's normal.
+            // the circle), or with `far` the one farthest from it, along the line's normal.
             let (a, b) = line_ends(sk, l)?;
             let (centre, r) = (sk.center(c)?, sk.radius(c)?);
             let d = unit(b - a, Vec2::X);
             let normal = unit(centre - (a + d * (centre - a).dot(d)), d.perp());
-            let p1 = centre - normal * r;
+            let p1 = if far { centre + normal * r } else { centre - normal * r };
             let p0 = a + d * (p1 - a).dot(d);
             DimFrame::Linear { p0, p1, dir: unit(p1 - p0, normal) }
         }
-        PointCircleDistance { p, c, .. } => {
-            // From the circle's edge, where the radius through the point crosses it, to the point.
+        PointCircleDistance { p, c, far, axis, .. } => {
+            // From the circle's edge, where the radius through the point crosses it, to the
+            // point; with `far` from the edge across the centre. Along x or y, from the circle's
+            // extreme point on that side.
             let q = sk.point(p)?;
             let (centre, r) = (sk.center(c)?, sk.radius(c)?);
-            let u = unit(q - centre, Vec2::X);
-            let edge = centre + u * r;
-            DimFrame::Linear { p0: edge, p1: q, dir: unit(q - edge, u) }
+            let (edge, u) = cad_geom::sketch::circle_edge_from_point(centre, r, q, far, axis.dir());
+            DimFrame::Linear { p0: edge, p1: q, dir: axis.dir().unwrap_or_else(|| unit(q - edge, u)) }
         }
-        CircleCircleDistance { a, b, circles, .. } => {
+        CircleCircleDistance { a, b, circles, axis, .. } => {
             // Along the line through the centres, between the edge points that face each other:
-            // for nested circles, where the inner one comes nearest the outer one.
+            // for nested circles, where the inner one comes nearest the outer one. A far edge is
+            // the edge point that faces away from the other circle. Along x or y, the same edge
+            // points of the circles' reach along it: their leftmost and rightmost points, or
+            // their lowest and highest.
             let ((ca, ra), (cb, rb)) = ((sk.center(a)?, sk.radius(a)?), (sk.center(b)?, sk.radius(b)?));
-            let u = unit(cb - ca, Vec2::X);
+            let u = cad_geom::sketch::apart_along(ca, cb, axis.dir()).1;
             let (p0, p1) = match circles {
                 TwoCircles::Nested if ra >= rb => (cb + u * rb, ca + u * ra),
                 TwoCircles::Nested => (ca - u * ra, cb - u * rb),
                 TwoCircles::Apart | TwoCircles::Crossing => (ca + u * ra, cb - u * rb),
+                TwoCircles::Overall => (ca - u * ra, cb + u * rb),
+                TwoCircles::FarA => (ca - u * ra, cb - u * rb),
+                TwoCircles::FarB => (ca + u * ra, cb + u * rb),
             };
             DimFrame::Linear { p0, p1, dir: u }
         }
@@ -188,7 +259,7 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             let (radius, arc) = match sk.curves.get(c)?.kind {
                 CurveKind::Ellipse { r, .. } => (r, None),
                 CurveKind::Arc { .. } => match sk.segs(c).first()? {
-                    solidcore_record::Seg2::Arc { radius, start, sweep, .. } => (*radius, Some((*start, *sweep))),
+                    cad_values::Seg2::Arc { radius, start, sweep, .. } => (*radius, Some((*start, *sweep))),
                     _ => return None,
                 },
                 _ => (sk.radius(c)?, None),
@@ -196,7 +267,7 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             DimFrame::Radial { center: sk.center(c)?, radius, diameter: matches!(k, Diameter { .. }), arc }
         }
         ArcLength { c, .. } => match sk.segs(c).first()? {
-            solidcore_record::Seg2::Arc { center, radius, start, sweep } => {
+            cad_values::Seg2::Arc { center, radius, start, sweep } => {
                 DimFrame::ArcLength { center: *center, radius: *radius, start: *start, sweep: *sweep }
             }
             _ => return None,
@@ -216,7 +287,7 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             let score = |s: f64| (ma - vertex).dot(da * s) + (mb - vertex).dot(db * s);
             let s = if score(1.0) >= score(-1.0) { 1.0 } else { -1.0 };
             let (d0, d1) = (da * s, db * s);
-            DimFrame::Angular { vertex, d0, sweep: d0.cross(d1).atan2(d0.dot(d1)).rem_euclid(std::f64::consts::TAU) }
+            DimFrame::Angular { vertex, d0, sweep: d0.cross(d1).det_atan2(d0.dot(d1)).rem_euclid(std::f64::consts::TAU) }
         }
         _ => return None,
     })
@@ -241,15 +312,41 @@ pub fn in_sector(d0: Vec2, sweep: f64, t: Vec2) -> bool {
     t.len() > 1e-12 && t.is_finite() && (t.angle() - d0.angle()).rem_euclid(std::f64::consts::TAU) <= sweep
 }
 
-/// Which way a dimension between two points measures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Which way a dimension between two points, or to the edge of a circle or arc from a point or
+/// from another one, measures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LinearAxis {
     /// The distance between them.
+    #[default]
     Aligned,
     /// Along x.
     Horizontal,
     /// Along y.
     Vertical,
+}
+
+impl LinearAxis {
+    /// Saved only when it is not aligned.
+    pub fn is_aligned(&self) -> bool {
+        *self == LinearAxis::Aligned
+    }
+    /// The axis it measures along: none for the distance between them.
+    pub fn dir(self) -> Option<Vec2> {
+        match self {
+            LinearAxis::Aligned => None,
+            LinearAxis::Horizontal => Some(Vec2::X),
+            LinearAxis::Vertical => Some(Vec2::Y),
+        }
+    }
+    /// The axis it measures along once what it measures has turned a quarter turn.
+    pub fn quarter_turned(self) -> LinearAxis {
+        match self {
+            LinearAxis::Aligned => LinearAxis::Aligned,
+            LinearAxis::Horizontal => LinearAxis::Vertical,
+            LinearAxis::Vertical => LinearAxis::Horizontal,
+        }
+    }
 }
 
 /// Which way a dimension between `a` and `b` (two points or a line's ends) measures with its text
@@ -263,13 +360,33 @@ pub enum LinearAxis {
 pub fn linear_axis(a: Vec2, b: Vec2, text_at: Vec2) -> LinearAxis {
     let d = b - a;
     let len = d.len();
-    let along = (text_at - a).dot(d) / len;
-    let margin = len / 10.0;
-    if d.x.abs() <= 1e-9 * len || d.y.abs() <= 1e-9 * len || !along.is_finite() || (-margin..=len + margin).contains(&along) {
+    if d.x.abs() <= 1e-9 * len || d.y.abs() <= 1e-9 * len {
         return LinearAxis::Aligned;
     }
-    let pull = text_at - if along < 0.0 { a } else { b };
+    let Some(end) = cad_geom::sketch::end_passed(a, b, text_at) else { return LinearAxis::Aligned };
+    let pull = text_at - end;
     if pull.y.abs() >= pull.x.abs() { LinearAxis::Horizontal } else { LinearAxis::Vertical }
+}
+
+/// Which way a dimension between two circles or arcs, or from a point to one, measures with its
+/// text placed at `text_at`: [`linear_axis`]'s rule for the two ends of their reach along the
+/// line through their centres (a point is its own centre), which takes in both centres and the
+/// edge points the aligned dimension `aligned` measures. Across from that reach it is the
+/// aligned distance; pulled past an end, up or down from it the horizontal one, sideways the
+/// vertical one.
+pub fn circles_axis(sk: &Sketch, aligned: &ConstraintKind, text_at: Vec2) -> LinearAxis {
+    let (a, b) = match *aligned {
+        ConstraintKind::CircleCircleDistance { a, b, .. } => (sk.center(a), sk.center(b)),
+        ConstraintKind::PointCircleDistance { p, c, .. } => (sk.center(c), sk.point(p)),
+        _ => return LinearAxis::Aligned,
+    };
+    let (Some(ca), Some(cb), Some(DimFrame::Linear { p0, p1, dir })) = (a, b, dim_frame(sk, aligned)) else {
+        return LinearAxis::Aligned;
+    };
+    match cad_geom::sketch::extent_along(&[ca, cb, p0, p1], dir) {
+        Some((back, front)) => linear_axis(back, front, text_at),
+        None => LinearAxis::Aligned,
+    }
 }
 
 /// The stored text position for text centred at `at`.
@@ -282,6 +399,15 @@ pub fn encode_text(f: &DimFrame, at: Vec2) -> Vec2 {
         DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } => at - center,
         DimFrame::Angular { vertex, .. } => at - vertex,
         DimFrame::HalfAxis { center, .. } => at - center,
+    }
+}
+
+/// The text centre a stored text position `stored` stands for: the inverse of [`encode_text`].
+pub fn decode_text(f: &DimFrame, stored: Vec2) -> Vec2 {
+    match *f {
+        DimFrame::Linear { p0, p1, dir } => cad_geom::label_place::from_frame((p0 + p1) * 0.5, dir, stored),
+        DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center + stored,
+        DimFrame::Angular { vertex, .. } => vertex + stored,
     }
 }
 
@@ -393,6 +519,10 @@ pub fn dim_reach(sk: &Sketch, k: &ConstraintKind) -> [Option<(Vec2, Vec2)>; 2] {
         LinearDiameter { p, l, .. } => (p, l, false),
         LineCircleDistance { l, .. } => return [line_ends(sk, l), None],
         Angle { a, b, .. } => return [line_ends(sk, a), line_ends(sk, b)],
+        LineAngle { l, value } => {
+            let seg = line_ends(sk, l);
+            return if value < 0.0 { [seg, None] } else { [None, seg] };
+        }
         _ => return [None, None],
     };
     let Some((a, b)) = line_ends(sk, l) else { return [None, None] };
@@ -409,6 +539,62 @@ pub fn dim_reach(sk: &Sketch, k: &ConstraintKind) -> [Option<(Vec2, Vec2)>; 2] {
     [to_line.then_some((a, b)), parallel]
 }
 
+/// Where an extension line from what it measures at `p` out to `q` starts: `gap` along it, or at `q`
+/// when that is nearer. At `p` when they meet. A drawing's ordinate leaders start by this rule too.
+pub fn extension_start(p: Vec2, q: Vec2, gap: f64) -> Vec2 {
+    let v = q - p;
+    v.normalized().map_or(p, |u| p + u * gap.min(v.len()))
+}
+
+/// How close to a gap clear of its view's lines an ordinate leader's start counts as clear: rounding.
+const CLEAR_MM: f64 = 1e-6;
+/// The fewest millimetres a leader's start moves on along it in each step of [`clear_start`]'s search,
+/// and the most steps: a leader across a whole sheet in its smallest steps.
+const CLEAR_STEP_MM: f64 = 1e-4;
+const CLEAR_STEPS: usize = 100_000;
+
+/// Where a leader from `p` running along `u` (a unit direction), `across` of it signed along `u`
+/// to where it ends or turns, starts, `gap` being the drawing's extension-line gap: as an extension
+/// line does, a gap along it ([`extension_start`]), and on past any of `lines` it runs along, until it is a gap clear of them all, so it is never drawn
+/// over an object line and leaves a visible gap from the outline (ASME Y14.5). A leader can cross a
+/// line further out. Where it ends when it is never clear before then; a gap along `u` when it ends
+/// before its point.
+pub fn clear_start(p: Vec2, u: Vec2, across: f64, lines: &[Seg2], gap: f64) -> Vec2 {
+    if across.is_nan() || across <= 0.0 {
+        return p + u * gap;
+    }
+    let (to, length) = (p + u * across, across);
+    let first = extension_start(p, to, gap);
+    let corridor: Aabb2 = [p, to].into_iter().collect::<Aabb2>().inflated(gap);
+    let near: Vec<&Seg2> = lines.iter().filter(|seg| seg.bounds().meets(&corridor)).collect();
+    if near.is_empty() {
+        return first;
+    }
+    // A straight line it runs along, from the leader's point: past its far end.
+    let along = |seg: &&Seg2| cad_geom::in_line::along_line(p, u, seg).map(|(a, b)| a.max(b));
+    let mut t = near.iter().filter_map(along).fold(p.dist(first), f64::max);
+    // Then on until it is a gap clear of every line: no nearer start can be, as a point moved by `d`
+    // along the leader comes at most `d` nearer a line.
+    for _ in 0..CLEAR_STEPS {
+        if t >= length {
+            return to;
+        }
+        let clear = near.iter().map(|seg| seg.distance_to(p + u * t)).fold(f64::INFINITY, f64::min);
+        if !clear.is_finite() || clear >= gap - CLEAR_MM {
+            break;
+        }
+        t += (gap - clear).max(CLEAR_STEP_MM);
+    }
+    p + u * t.min(length)
+}
+
+/// `seg` turned back by the turn whose sine and cosine are `sin` and `cos`: a drawing view's piece of
+/// line on paper, on the view's own axes.
+pub fn turned_back(seg: &Seg2, sin: f64, cos: f64) -> Seg2 {
+    let back = |p: Vec2| Vec2::new(cos * p.x + sin * p.y, -sin * p.x + cos * p.y);
+    seg.mapped(back, ArcMap::turn(-sin.det_atan2(cos), false))
+}
+
 /// The point of segment `s` nearest `q`.
 fn nearest_on(s: (Vec2, Vec2), q: Vec2) -> Vec2 {
     let d = s.1 - s.0;
@@ -419,17 +605,19 @@ fn nearest_on(s: (Vec2, Vec2), q: Vec2) -> Vec2 {
     s.0 + d * ((q - s.0).dot(d) / l2).clamp(0.0, 1.0)
 }
 
-/// How far the ray from `vertex` along `u` reaches the segment `s`: the distance to the point
-/// of `s` on the ray's line, negative when that point lies behind the vertex. Zero when the
-/// segment does not lie on the ray's line, as when the two lines are parallel and have no
-/// vertex to meet at.
-fn ray_reach(vertex: Vec2, u: Vec2, s: (Vec2, Vec2)) -> f64 {
-    let d = nearest_on(s, vertex) - vertex;
+/// Signed distance along the unit ray `(vertex, u)` to the point of segment `s` nearest to
+/// `vertex + u * r`, or `None` when `s` does not lie on the ray's line (as when two lines are
+/// parallel and have no vertex to meet at) or the projection is not finite.
+///
+/// The segment is shifted relative to `vertex` before projecting so a vertex far from the origin
+/// does not lose precision in `vertex + u * r` and falsely trigger an extension line.
+fn ray_reach(vertex: Vec2, u: Vec2, r: f64, s: (Vec2, Vec2)) -> Option<f64> {
+    let d = nearest_on((s.0 - vertex, s.1 - vertex), u * r);
     let along = d.dot(u);
-    if (d - u * along).len() > 1e-6 * (1.0 + along.abs()) {
-        return 0.0;
+    if !along.is_finite() || (d - u * along).len() > 1e-6 * (1.0 + along.abs()) {
+        return None;
     }
-    along
+    Some(along)
 }
 
 /// How far a line from the centre of an upright text box of half size `half` runs along the
@@ -521,9 +709,8 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
             let q1 = p1 + n * (h - (p1 - m).dot(n));
             for ((p, q), r) in [(p0, q0), (p1, q1)].into_iter().zip(reach) {
                 let p = r.map_or(p, |r| nearest_on(r, q));
-                let v = q - p;
-                if let Some(u) = v.normalized() {
-                    out.lines.push(vec![p + u * gap.min(v.len()), q + u * over]);
+                if let Some(u) = (q - p).normalized() {
+                    out.lines.push(vec![extension_start(p, q, gap), q + u * over]);
                 }
             }
             out.extensions = out.lines.len();
@@ -625,15 +812,25 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
             let t = place(default_text_offset(&DimFrame::Angular { vertex, d0, sweep }, px, half));
             let r = t.len().max(arrow);
             out.text = vertex + t;
-            // Extension rays from the vertex out past the arc, reaching the lines they measure
-            // (#15610): two lines that do not meet have their vertex where their extensions
-            // cross, far from them, and the rays are what keeps the dimension attached.
+            // Extension rays from the closest measured geometry line out past the arc (#15610):
+            // each gap sits at the nearest geometry endpoint rather than at the intersection
+            // vertex, and no extension line is drawn when the arc lands directly on the segment.
+            // Without a collinear segment, fall back to a ray starting near the vertex.
             for (a, seg) in [a0, a0 + sweep].into_iter().zip(reach) {
                 let u = Vec2::from_angle(a);
-                let along = seg.map_or(0.0, |s| ray_reach(vertex, u, s));
-                let from = if along < 0.0 { along } else { (r * 0.15).min(gap * 3.0) };
-                let to = if along > r + over { along } else { r + over };
-                out.lines.push(vec![vertex + u * from, vertex + u * to]);
+                if let Some(along) = seg.and_then(|s| ray_reach(vertex, u, r, s)) {
+                    let dist = r - along;
+                    if dist > 1e-9 {
+                        let from = along + gap.min(dist);
+                        out.lines.push(vec![vertex + u * from, vertex + u * (r + over)]);
+                    } else if dist < -1e-9 {
+                        let from = along - gap.min(-dist);
+                        out.lines.push(vec![vertex + u * from, vertex + u * (r - over).max(0.0)]);
+                    }
+                } else {
+                    let from = (r * 0.15).min(gap * 3.0);
+                    out.lines.push(vec![vertex + u * from, vertex + u * (r + over)]);
+                }
             }
             out.extensions = out.lines.len();
             let arc_len = r * sweep;
@@ -860,32 +1057,86 @@ mod tests {
     #[test]
     fn an_angle_dimension_reaches_the_lines_it_measures() {
         // #15610: two lines joined by an arc do not meet, so the angle's vertex is where their
-        // extensions cross, far from the geometry; its rays have to reach the lines it measures.
+        // extensions cross, far from the geometry; its extension lines start a gap from the
+        // closest geometry ends and run past the arc rather than leaving the gap at the vertex.
         let mut sk = Sketch::new();
         let a = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), None, None, None).unwrap_or(0);
         let b = sk.add_line(Vec2::new(0.0, 10.0), Vec2::new(100.0, 20.0), None, None, None).unwrap_or(0);
         let k = ConstraintKind::Angle { a, b, value: 0.1, flip: false };
         let f = dim_frame(&sk, &k).unwrap_or(DimFrame::Radial { center: Vec2::ZERO, radius: 1.0, diameter: false, arc: None });
-        let DimFrame::Angular { vertex, .. } = f else { panic!("an angle is drawn as an angle: {f:?}") };
+        let DimFrame::Angular { vertex, d0, sweep } = f else { panic!("an angle is drawn as an angle: {f:?}") };
         assert!(vertex.dist(Vec2::new(-100.0, 0.0)) < 1e-6, "the vertex is where the extensions cross: {vertex:?}");
         let reach = dim_reach(&sk, &k);
         assert!(reach[0].is_some() && reach[1].is_some(), "{reach:?}");
-        let ray_ends = |lay: &DimLayout| -> Vec<Vec2> { lay.lines.iter().filter(|l| l.len() == 2).map(|l| l[l.len() - 1]).collect() };
-        let lay = dim_layout_reaching(&f, None, 0.1, Vec2::new(2.0, 1.0), reach);
-        let ends = ray_ends(&lay);
-        assert!(ends.iter().any(|p| p.dist(Vec2::new(0.0, 0.0)) < 1e-6), "the first ray reaches the lower line: {ends:?}");
-        assert!(ends.iter().any(|p| p.dist(Vec2::new(0.0, 10.0)) < 1e-6), "the second ray reaches the upper line: {ends:?}");
-        // Without the lines the rays stop at the arc, short of the lines.
-        let plain = ray_ends(&dim_layout(&f, None, 0.1, Vec2::new(2.0, 1.0)));
-        assert!(plain.iter().all(|p| p.dist(vertex) < 20.0), "{plain:?}");
-        // Two lines that meet keep their rays at the arc: there is nothing to reach.
+        let px = 0.1;
+        let (gap, over) = (3.0 * px, 4.0 * px);
+        let lay = dim_layout_reaching(&f, None, px, Vec2::new(2.0, 1.0), reach);
+        assert_eq!(lay.extensions, 2, "{lay:?}");
+        let u0 = d0;
+        let u1 = Vec2::from_angle(d0.angle() + sweep);
+        let r = 48.0 * px;
+        assert!(
+            close(lay.lines[0][0], Vec2::new(0.0, 0.0) - u0 * gap) && close(lay.lines[0][1], vertex + u0 * (r - over)),
+            "first extension gaps at lower line end and overshoots arc: {:?}",
+            lay.lines[0]
+        );
+        assert!(
+            close(lay.lines[1][0], Vec2::new(0.0, 10.0) - u1 * gap) && close(lay.lines[1][1], vertex + u1 * (r - over)),
+            "second extension gaps at upper line end and overshoots arc: {:?}",
+            lay.lines[1]
+        );
+        // Without the lines the rays fall back to the vertex.
+        let plain = dim_layout(&f, None, px, Vec2::new(2.0, 1.0));
+        assert!(plain.lines.iter().take(plain.extensions).all(|l| l[1].dist(vertex) < 20.0), "{plain:?}");
+
+        // Two lines that meet at the vertex: an arc sitting on both lines needs no extension lines;
+        // an arc placed beyond their far ends starts a gap past those ends, not at the vertex.
         let mut sk = Sketch::new();
         let a = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), None, None, None).unwrap_or(0);
         let b = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(0.0, 10.0), Some(1), None, None).unwrap_or(0);
         let k = ConstraintKind::Angle { a, b, value: std::f64::consts::FRAC_PI_2, flip: false };
         let f = dim_frame(&sk, &k).unwrap_or(DimFrame::Radial { center: Vec2::ZERO, radius: 1.0, diameter: false, arc: None });
-        let ends = ray_ends(&dim_layout_reaching(&f, None, 0.1, Vec2::new(2.0, 1.0), dim_reach(&sk, &k)));
-        assert!(ends.iter().all(|p| p.dist(Vec2::ZERO) < 20.0), "{ends:?}");
+        let reach = dim_reach(&sk, &k);
+        let on_lines = dim_layout_reaching(&f, None, px, Vec2::new(2.0, 1.0), reach);
+        assert_eq!(on_lines.extensions, 0, "no extension lines when arc lands on both segments: {on_lines:?}");
+        let outside = dim_layout_reaching(&f, Some(Vec2::from_angle(std::f64::consts::FRAC_PI_4) * 15.0), px, Vec2::new(2.0, 1.0), reach);
+        assert_eq!(outside.extensions, 2, "{outside:?}");
+        assert!(
+            close(outside.lines[0][0], Vec2::new(10.0 + gap, 0.0)) && close(outside.lines[0][1], Vec2::new(15.0 + over, 0.0)),
+            "{:?}",
+            outside.lines[0]
+        );
+        assert!(
+            close(outside.lines[1][0], Vec2::new(0.0, 10.0 + gap)) && close(outside.lines[1][1], Vec2::new(0.0, 15.0 + over)),
+            "{:?}",
+            outside.lines[1]
+        );
+
+        // A line behind the vertex: the extension line starts a gap past its nearest end and crosses
+        // the vertex to the arc.
+        let behind = DimFrame::Angular { vertex: Vec2::ZERO, d0: Vec2::X, sweep: std::f64::consts::FRAC_PI_2 };
+        let reach_behind = [Some((Vec2::new(-50.0, 0.0), Vec2::new(-10.0, 0.0))), Some((Vec2::new(0.0, 10.0), Vec2::new(0.0, 50.0)))];
+        let lay_behind = dim_layout_reaching(&behind, Some(Vec2::from_angle(std::f64::consts::FRAC_PI_4) * 20.0), px, Vec2::ZERO, reach_behind);
+        assert_eq!(lay_behind.extensions, 1, "only the ray behind the vertex needs an extension: {lay_behind:?}");
+        assert!(
+            close(lay_behind.lines[0][0], Vec2::new(-10.0 + gap, 0.0)) && close(lay_behind.lines[0][1], Vec2::new(20.0 + over, 0.0)),
+            "{:?}",
+            lay_behind.lines[0]
+        );
+
+        // Far from the origin, projecting relative to the vertex preserves precision so an arc
+        // landing directly on the segment still omits the extension line.
+        let far_v = Vec2::new(1e8, 0.0);
+        let far_frame = DimFrame::Angular { vertex: far_v, d0: Vec2::X, sweep: std::f64::consts::FRAC_PI_2 };
+        let far_reach = [Some((far_v, far_v + Vec2::new(10.0, 0.0))), Some((far_v, far_v + Vec2::new(0.0, 10.0)))];
+        let far_lay = dim_layout_reaching(&far_frame, None, px, Vec2::ZERO, far_reach);
+        assert_eq!(far_lay.extensions, 0, "no spurious extension far from origin: {far_lay:?}");
+
+        // LineAngle supplies its line segment on the matching ray and None on the horizontal reference.
+        let pos = dim_reach(&sk, &ConstraintKind::LineAngle { l: b, value: std::f64::consts::FRAC_PI_2 });
+        assert!(pos[0].is_none() && pos[1].is_some(), "{pos:?}");
+        let neg = dim_reach(&sk, &ConstraintKind::LineAngle { l: b, value: -std::f64::consts::FRAC_PI_2 });
+        assert!(neg[0].is_some() && neg[1].is_none(), "{neg:?}");
     }
 
     #[test]

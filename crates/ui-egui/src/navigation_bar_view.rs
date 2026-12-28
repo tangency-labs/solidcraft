@@ -1,85 +1,33 @@
 //! Measured single-row navigation bar. Commands own all view changes.
-use crate::nav_bar::{self, Bar, BarLabels, ContextItem, Menu, MenuEntry, MenuRow, NavAction, SlotView};
+use crate::SolveApp;
+pub(crate) use crate::modules::view_navigation::canvas_caps;
+use crate::modules::view_navigation::{
+    ISOLATE, LINE_WIDTH, SELECTION_MODE, SHEET_ZOOM, isolating, live_preferences, own_pick, projection_locked, shows, slot_icon,
+};
+use crate::nav_bar::{self, Bar, BarLabels, ContextItem, NavAction, SlotView};
 use crate::navigation::NavCaps;
-use crate::navigation_bar::{self, MenuDisplay, NavigationBar, Slot};
+use crate::navigation_bar::{self, MenuDisplay, Slot};
+use crate::ui_intent::{Act, Described, Intent, Node, NodeKind, Phase, ValueData, ValueNode};
 use crate::ui_kit::nav_bar_layout::{BarLayout, measure};
+use crate::ui_kit::present::view_navigation as presenter;
 use crate::ui_kit::{self, NavigationEdge, NavigationKind};
-use crate::{SolveApp, viewport::NavMode};
 use egui::{Rect, vec2};
-use serde_json::json;
 use solidcraft_theme::Tokens;
-
-/// What the current canvas lets the camera do: a flat sheet page or a finished render cannot
-/// orbit or pick, the Render workspace has its own caps, and the model has the full set.
-pub(crate) fn canvas_caps(app: &SolveApp) -> NavCaps {
-    if crate::dialogs_sheet::flat_active(app) || crate::render_workspace::result_active(app) || crate::drawing_workspace::active(app) {
-        NavCaps { orbit: false, pick: false }
-    } else if crate::render_workspace::active(app) {
-        NavCaps::RENDER
-    } else {
-        NavCaps::MODEL
-    }
-}
-
-const SHEET_ZOOM: &str = "sheet_zoom";
-const SELECTION_MODE: &str = "selection_mode";
-const ISOLATE: &str = "isolate";
-
-/// An Isolate is in effect, so the Isolate slot is on and a click brings the rest back (#8120).
-fn isolating(app: &SolveApp) -> bool {
-    app.session.visibility.before_isolate.is_some()
-}
-
-/// Something is selected that Isolate keeps: a placement, or a body or one of its faces, edges
-/// or vertices.
-fn can_isolate(app: &SolveApp) -> bool {
-    use solidcraft_engine::Sel;
-    // Select All's whole-body scope counts too.
-    app.session.all_bodies_selected()
-        || app.session.selection.iter().any(|item| match item {
-            Sel::Occurrence { .. } | Sel::Body { .. } => true,
-            Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => !body.is_empty(),
-            _ => false,
-        })
-}
-
-/// The page picks by a rule of its own, not the selection mode: an open sketch picks its own
-/// geometry, and Render picks through its own filter.
-fn own_pick(app: &SolveApp) -> bool {
-    app.session.active_sketch.is_some() || crate::render_workspace::active(app)
-}
-
-/// Whether the bar shows `slot` on a page with `caps`: the selection mode only where a click
-/// picks by it (not where the page picks by a rule of its own, `own_pick`).
-pub(crate) fn shows(slot: &Slot, caps: NavCaps, own_pick: bool) -> bool {
-    caps.shows(slot) && !(own_pick && slot.id == SELECTION_MODE)
-}
-
-fn live_preferences(app: &SolveApp) -> std::borrow::Cow<'_, NavigationBar> {
-    let prefs = &app.preferences.navigation_bar;
-    if !crate::drawing_workspace::active(app)
-        || crate::drawing_sheet_page::active_sheet(app).is_none()
-        || prefs.slots.iter().any(|id| id == SHEET_ZOOM)
-    {
-        return std::borrow::Cow::Borrowed(prefs);
-    }
-    let mut prefs = prefs.clone();
-    let position = prefs.slots.iter().position(|id| id == "fit").unwrap_or(prefs.slots.len());
-    prefs.slots.insert(position.min(navigation_bar::MAX_SLOTS - 1), SHEET_ZOOM.into());
-    std::borrow::Cow::Owned(prefs)
-}
 
 pub(crate) fn measured(app: &SolveApp, ctx: &egui::Context, content: Rect) -> BarLayout {
     let t = Tokens::get();
     let prefs = live_preferences(app);
     let zoom = format!("{} %", crate::drawing_sheet_page::zoom_percent(app, ctx));
     let label_width = |slot: &Slot| {
+        if slot.id == LINE_WIDTH {
+            return 0.0;
+        }
         let label = if slot.id == SHEET_ZOOM { &zoom } else { slot_text(app, slot) };
         ctx.fonts_mut(|fonts| fonts.layout_no_wrap(label.to_owned(), crate::ui_kit::type_face::medium(ui_kit::NAV_TEXT), t.form_ink).size().x)
     };
     let (caps, own_pick) = (canvas_caps(app), own_pick(app));
     let has_sheet = crate::drawing_workspace::active(app) && crate::drawing_sheet_page::active_sheet(app).is_some();
-    let shown = |slot: &Slot| shows(slot, caps, own_pick) && (slot.id != SHEET_ZOOM || has_sheet);
+    let shown = |slot: &Slot| shows(slot, caps, own_pick) && (!sheet_only(slot) || has_sheet);
     let mut bar = measure(content, &prefs, shown, label_width);
     let Some(_) = app.universal_panel_frame() else {
         return bar;
@@ -145,105 +93,39 @@ pub(crate) fn measured(app: &SolveApp, ctx: &egui::Context, content: Rect) -> Ba
     bar
 }
 
-fn selected(app: &SolveApp, id: &str) -> bool {
-    match id {
-        "orbit" => app.viewport.nav == Some(NavMode::Orbit),
-        "pan" => app.viewport.nav == Some(NavMode::Pan),
-        "zoom" => app.viewport.nav == Some(NavMode::Zoom),
-        "spin" => app.viewport.spin,
-        "projection" => app.perspective_view(),
-        "grid" => app.ui.show_grid,
-        "ground_shadow" => app.ui.ground_shadow,
-        "ambient_occlusion" => app.preferences.ambient_occlusion,
-        // On while an Isolate is in effect, in the strong fill (`Catalogue::strong`).
-        ISOLATE => isolating(app),
-        _ => false,
-    }
-}
-
-/// A sketch is always drawn orthographic, so the projection controls stay inert until it ends (#2144).
-fn projection_locked(app: &SolveApp) -> bool {
-    crate::sketch_view::active_sketch(app).is_some()
-}
-
-/// #6143 will replace this single compatibility path with a registered command.
-fn toggle_projection(app: &mut SolveApp) {
-    if !projection_locked(app) {
-        set_projection(app, !app.perspective_view());
-    }
-}
-
-fn set_projection(app: &mut SolveApp, perspective: bool) {
-    if !projection_locked(app) {
-        app.ui.auto_ortho_faces = false;
-        app.ui.perspective = perspective;
-        crate::render_workspace::apply_camera_projection(app);
-    }
-}
-
-/// The Isolate slot's right-click rows: how the view shows what an Isolate hid, the current one
-/// marked (`view.isolate_others`).
-fn isolate_show_rows(app: &SolveApp) -> Vec<(String, String, bool)> {
-    let mut rows: Vec<(String, String, bool)> = crate::viewport::ISOLATE_SHOWS
-        .iter()
-        .map(|(show, id, label)| ((*id).to_owned(), app.tr(label).to_owned(), app.preferences.isolate_others == *show))
-        .collect();
-    // Whether clicks select the parts drawn, only while they are drawn.
-    if app.preferences.isolate_others != solidcraft_engine::schema::view_navigation::IsolateShow::Hidden {
-        let pick = app.preferences.isolate_others_pick;
-        rows.push(("pick:select".into(), app.tr("ui.isolate_pick_select_row").to_owned(), pick));
-        rows.push(("pick:through".into(), app.tr("ui.isolate_pick_through_row").to_owned(), !pick));
-    }
-    rows
-}
-
-fn activate(app: &mut SolveApp, slot: &Slot) {
-    match slot.id {
-        "look_at" => crate::viewport::look_at_selection(app),
-        "projection" => toggle_projection(app),
-        // The keys' commands: Unisolate while isolating, else Isolate on the selection.
-        ISOLATE => {
-            let command = if isolating(app) { "browser.unisolate" } else { "browser.isolate" };
-            if let Err(error) = app.run(command, json!({})) {
-                app.set_status(error, true);
-            }
-        }
-        _ => {
-            if let Some(command) = slot.command {
-                let params = match slot.kind {
-                    NavigationKind::Tool if command == "view.tool" => json!({"tool": if selected(app, slot.id) { "none" } else { slot.id }}),
-                    _ if slot.id == "ambient_occlusion" => json!({"enabled": !app.preferences.ambient_occlusion}),
-                    _ => json!({}),
-                };
-                let _ = app.run(command, params);
-            }
-        }
-    }
-}
-
 /// The slot's hover text: a hidden slot's reason, the setting a menu holds, the sketch's lock, or its name.
 fn tip(app: &SolveApp, slot: &Slot, hidden: Option<&str>, key: bool) -> String {
     if let Some(hidden) = hidden {
-        app.tr(hidden).to_owned()
+        app.tr_by_id(hidden).to_owned()
     } else if let Some(value) = current_value(app, slot) {
-        solidcraft_ui_text::format("navbar.value_tip", &[("name", app.tr(slot.label)), ("value", value)])
+        tr!("navbar.value_tip", name = app.tr_by_id(slot.label), value = value)
     } else if slot.id == ISOLATE && isolating(app) {
-        app.tr("navbar.unisolate").to_owned()
+        tr!(app, "navbar.unisolate").to_owned()
     } else if slot.id == "projection" && projection_locked(app) {
-        app.tr("nav.perspective.sketch").to_owned()
+        tr!(app, "nav.perspective.sketch").to_owned()
+    } else if slot.id == LINE_WIDTH {
+        if crate::drawing_sheet_page::line_width_is_ideal(app) {
+            tr!(app, "navbar.line_width.to_paper").to_owned()
+        } else {
+            tr!(app, "navbar.line_width.to_ideal").to_owned()
+        }
     } else if slot.id == "zoom" && key {
-        app.tr("navbar.zoom_hold_tip").to_owned()
+        tr!(app, "navbar.zoom_hold_tip").to_owned()
     } else {
-        app.tr(slot.label).to_owned()
+        app.tr_by_id(slot.label).to_owned()
     }
 }
 
 /// Slot `slot`, at `index` of the stored list, as the bar component draws it.
-fn slot_view(app: &SolveApp, bar: &BarLayout, slot: &'static Slot, index: usize, rect: Rect, editing: Option<(NavCaps, bool)>) -> SlotView<'static> {
-    // The editor's Render preview picks through Render's own filter, as Render does.
-    let hidden = editing
-        .filter(|(caps, render)| !shows(slot, *caps, *render))
-        .map(|(_, render)| if render { "navbar.custom.hidden_render" } else { "navbar.custom.hidden_design" });
+fn preview_slot(app: &SolveApp, bar: &BarLayout, slot: &'static Slot, index: usize, rect: Rect, editing: (NavCaps, bool)) -> SlotView<'static> {
+    // The editor's Render preview picks through Render's own filter, as Render does;
+    // a slot the bar shows only on a drawing sheet is dimmed in both previews.
+    let (caps, render) = editing;
+    let hidden = (!shows(slot, caps, render) || sheet_only(slot)).then_some(if render {
+        "navbar.custom.hidden_render"
+    } else {
+        "navbar.custom.hidden_design"
+    });
     let key = slot.command.and_then(|id| crate::keymap::display_for(app, id));
     let value = slot.kind == NavigationKind::Menu && app.preferences.navigation_bar.menu_display(slot.id) == MenuDisplay::IconAndValue;
     SlotView {
@@ -251,40 +133,41 @@ fn slot_view(app: &SolveApp, bar: &BarLayout, slot: &'static Slot, index: usize,
         id: slot.id,
         kind: slot.kind,
         // While isolating, the icon of what a click does: all four circles filled.
-        icon: if slot.id == ISOLATE && isolating(app) { "unisolate" } else { slot.current_icon(crate::navigation_slots::value(&app.ui, slot)) },
+        icon: slot_icon(app, slot),
         text: slot_text(app, slot).to_owned(),
-        name: app.tr(slot.label).to_owned(),
+        name: app.tr_by_id(slot.label).to_owned(),
         tip: tip(app, slot, hidden, key.is_some()),
         key,
-        selected: editing.is_none() && selected(app, slot.id),
-        enabled: editing.is_some()
-            || !(slot.id == "projection" && projection_locked(app)) && !(slot.id == ISOLATE && !isolating(app) && !can_isolate(app)),
+        selected: false,
+        enabled: true,
         hidden: hidden.is_some(),
         // A strong slot is its icon alone, labels or not (`Catalogue::strong`).
-        show_text: if slot.kind == NavigationKind::Menu { bar.values && value } else { bar.labels && !navigation_bar::strong(slot.id) },
+        show_text: if slot.id == LINE_WIDTH {
+            false
+        } else if slot.kind == NavigationKind::Menu {
+            bar.values && value
+        } else {
+            bar.labels && !navigation_bar::strong(slot.id)
+        },
         rect,
         // The View menu's slot, by the name older scenarios use.
         alias: (slot.id == "display").then_some("nav:view"),
-        dot: slot.id == SELECTION_MODE && editing.is_none() && crate::selection_mode::filters_off(app) > 0,
-        context: if slot.id == ISOLATE && editing.is_none() { isolate_show_rows(app) } else { Vec::new() },
+        dot: false,
+        context: Vec::new(),
     }
 }
 
 /// The measured row's slots, each with its index in the stored list (a slot the list no longer
 /// holds is left out).
-fn slot_views(app: &SolveApp, bar: &BarLayout, editing: Option<(NavCaps, bool)>) -> Vec<SlotView<'static>> {
+fn preview_slots(app: &SolveApp, bar: &BarLayout, editing: (NavCaps, bool)) -> Vec<SlotView<'static>> {
     let mut cursor = 0;
     let mut views = Vec::new();
     for (slot, rect) in &bar.slots {
-        if slot.id == SHEET_ZOOM && editing.is_none() && !app.preferences.navigation_bar.slots.iter().any(|id| id == SHEET_ZOOM) {
-            views.push(slot_view(app, bar, slot, usize::MAX, *rect, editing));
-            continue;
-        }
         let Some((index, _)) = app.preferences.navigation_bar.slots.iter().enumerate().skip(cursor).find(|(_, id)| id.as_str() == slot.id) else {
             continue;
         };
         cursor = index + 1;
-        views.push(slot_view(app, bar, slot, index, *rect, editing));
+        views.push(preview_slot(app, bar, slot, index, *rect, editing));
     }
     views
 }
@@ -298,117 +181,166 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     if !measured.rect.is_positive() {
         return;
     }
-    let active = ui.rect_contains_pointer(crate::viewport::axis_rect(app, rect))
+    crate::canvas::note_nav_bar(ui.ctx(), measured.rect);
+    let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
+    let active = (!dragging && ui.rect_contains_pointer(crate::viewport::axis_rect(app, rect)))
         || app.viewport.axis_drag.is_some()
         || app.viewport.primary_nav.is_some()
         || app.viewport.orbit_from.is_some()
         || (app.viewport.mouse.is_some() && ui.input(|i| i.pointer.middle_down()))
         || app.viewport.modifier_nav.is_some()
         || app.viewport.spin;
+    let Some(module) = app.navigation_placement(ui.ctx()) else { return };
+    let root = &module.root;
+    let requested = app.take_navigation_menu();
     let prefs = &app.preferences.navigation_bar;
-    let mut bar = Bar {
+    let (slots, overflow) = live_views(app, root, &measured);
+    let bar = Bar {
         rect: measured.rect,
         size: prefs.size,
         edge: prefs.edge,
         idle: prefs.idle,
         active,
-        slots: slot_views(app, &measured, None),
-        overflow: measured
-            .overflow
-            .iter()
-            .filter_map(|slot| {
-                Some(slot_view(
-                    app,
-                    &measured,
-                    slot,
-                    prefs.slots.iter().position(|id| id == slot.id).or((slot.id == SHEET_ZOOM).then_some(usize::MAX))?,
-                    Rect::NOTHING,
-                    None,
-                ))
-            })
-            .collect(),
+        slots,
+        overflow,
         more: measured.more,
         labels: BarLabels {
-            more: app.tr("navbar.more").to_owned(),
-            customise: app.tr("navbar.custom.customise").to_owned(),
-            hide: app.tr("navbar.custom.hide").to_owned(),
-            reset: app.tr("navbar.custom.reset").to_owned(),
-            remove: app.tr("navbar.custom.remove_bar").to_owned(),
+            more: tr!(app, "navbar.more").to_owned(),
+            customise: tr!(app, "navbar.custom.customise").to_owned(),
+            hide: tr!(app, "navbar.custom.hide").to_owned(),
+            reset: tr!(app, "navbar.custom.reset").to_owned(),
+            remove: tr!(app, "navbar.custom.remove_bar").to_owned(),
         },
     };
-    let zoom = crate::drawing_sheet_page::zoom_percent(app, ui.ctx());
-    for slot in bar.slots.iter_mut().chain(&mut bar.overflow).filter(|slot| slot.id == SHEET_ZOOM) {
-        slot.text = format!("{zoom} %");
-        slot.name = format!("{} ({zoom} %)", slot.name);
+    let mut opened = None;
+    let action = nav_bar::show_requested(
+        ui,
+        &bar,
+        requested.as_deref(),
+        |id| if id == SELECTION_MODE { selection_menu(app) } else { presenter::child(root, id).map(presenter::menu).unwrap_or_default() },
+        |id| opened = Some(id.to_owned()),
+    );
+    if let Some(target) = opened.as_deref().and_then(|id| presenter::child(root, id)) {
+        post(app, ui.ctx(), &module, target, Act::Activate);
+        app.navigation_menu_opened(presenter::key(target));
     }
-    let action = nav_bar::show(ui, &bar, |id| menu(app, id, zoom));
     if let Some(action) = action {
-        run(app, ui.ctx(), action);
-        // Rows of a menu that stays open show the new state on the next frame, without new input.
+        dispatch(app, ui.ctx(), &module, action);
         ui.ctx().request_repaint();
     }
 }
 
-/// Run what the bar returned.
-fn run(app: &mut SolveApp, ctx: &egui::Context, action: NavAction) {
-    match action {
-        NavAction::Slot(id) => {
-            if let Some(slot) = navigation_bar::find(&id) {
-                activate(app, slot);
-            }
-        }
-        NavAction::Context(ContextItem::Customise) => {
-            let _ = crate::prefs::control(app, &json!({"open":"Interface/Navigation bar"}));
-        }
-        NavAction::Context(ContextItem::Hide) => {
-            let _ = app.run("view.navigation_bar", json!({"visible":false}));
-        }
-        NavAction::Context(ContextItem::Reset) => {
-            app.preferences.navigation_bar = NavigationBar::default();
-            let _ = app.run("view.navigation_bar", json!({"visible":true}));
-        }
-        NavAction::Context(ContextItem::Remove(index)) => {
-            let _ = app.preferences.navigation_bar.remove(index);
-        }
-        NavAction::Item { menu, item } if menu == "visual_style" => {
-            let _ = app.run("view.visual_style", json!({"style":item}));
-        }
-        NavAction::Item { menu, item } if menu == SELECTION_MODE => match item.as_str() {
-            "filters_reset" => crate::selection_mode::reset_filters(app),
-            "shape:0" | "shape:1" => app.ui.lasso_select = item == "shape:1",
-            _ => match item.strip_prefix("filter:") {
-                Some(filter) => crate::selection_mode::toggle_filter(app, filter),
-                None => {
-                    let _ = app.run("select.mode", json!({"mode":item}));
+fn live_views<'a>(app: &SolveApp, root: &'a Node, measured: &BarLayout) -> (Vec<SlotView<'a>>, Vec<SlotView<'a>>) {
+    let prefs = &app.preferences.navigation_bar;
+    // Only separators can repeat. The row contains the first separators, followed by those in More.
+    let mut separators = prefs.slots.iter().enumerate().filter(|(_, key)| key.as_str() == "separator").map(|(i, _)| i);
+    let mut placed = |slot: &'static Slot, rect| {
+        let index = if slot.id == "separator" { separators.next() } else { prefs.slots.iter().position(|key| key == slot.id) };
+        live_slot(app, root, measured, slot, index.unwrap_or(usize::MAX), rect)
+    };
+    let slots = measured.slots.iter().filter_map(|(slot, rect)| placed(slot, *rect)).collect();
+    let overflow = measured.overflow.iter().filter_map(|slot| placed(slot, Rect::NOTHING)).collect();
+
+    (slots, overflow)
+}
+
+fn slot_key(prefs: &crate::navigation_bar::NavigationBar, id: &str, index: usize) -> String {
+    if id == "separator" {
+        let ordinal = prefs.slots.iter().take(index.saturating_add(1)).filter(|key| key.as_str() == id).count();
+        format!("separator:{ordinal}")
+    } else {
+        id.to_owned()
+    }
+}
+
+fn live_slot<'a>(app: &SolveApp, root: &'a Node, bar: &BarLayout, slot: &'static Slot, index: usize, rect: Rect) -> Option<SlotView<'a>> {
+    let prefs = &app.preferences.navigation_bar;
+    let node = presenter::child(root, &slot_key(prefs, slot.id, index))?;
+    let is_menu = slot.kind == NavigationKind::Menu;
+    let mut view = SlotView {
+        id: slot.id,
+        kind: slot.kind,
+        index,
+        rect,
+        alias: (slot.id == "display").then_some("nav:view"),
+        icon: "",
+        name: String::new(),
+        text: String::new(),
+        tip: String::new(),
+        selected: false,
+        enabled: true,
+        hidden: false,
+        key: if is_menu { slot.command.and_then(|id| crate::keymap::display_for(app, id)) } else { None },
+        show_text: if slot.id == LINE_WIDTH {
+            false
+        } else if is_menu {
+            bar.values && prefs.menu_display(slot.id) == MenuDisplay::IconAndValue
+        } else {
+            bar.labels && !navigation_bar::strong(slot.id)
+        },
+        dot: slot.id == SELECTION_MODE && crate::selection_mode::filters_off(app) > 0,
+        context: Vec::new(),
+    };
+    presenter::slot(&mut view, node);
+    if slot.id == ISOLATE
+        && let Some(menu) = presenter::child(root, "context").and_then(|context| presenter::child(context, ISOLATE))
+    {
+        view.context = presenter::entries(menu);
+    }
+    if slot.id == "separator" {
+        view.name = app.tr_by_id(slot.label).to_owned();
+        view.tip.clone_from(&view.name);
+    }
+    Some(view)
+}
+
+fn post(app: &mut SolveApp, ctx: &egui::Context, module: &Described, node: &Node, act: Act) {
+    app.dispatch_placed_intent(ctx, module, Intent { node: node.id.clone(), instance: module.instance.clone(), act, phase: Phase::Commit }, None);
+}
+
+fn dispatch(app: &mut SolveApp, ctx: &egui::Context, module: &Described, action: NavAction) {
+    let root = &module.root;
+    let context = presenter::child(root, "context");
+    let mut act = Act::Activate;
+    let target = match action {
+        NavAction::Slot(id) => presenter::child(root, &id),
+        NavAction::Context(item) => {
+            let key = match item {
+                ContextItem::Customise => "customise".into(),
+                ContextItem::Hide => "hide".into(),
+                ContextItem::Reset => "reset".into(),
+                ContextItem::Remove(index) => {
+                    let prefs = &app.preferences.navigation_bar;
+                    let Some(id) = prefs.slots.get(index) else { return };
+                    format!("remove:{}", slot_key(prefs, id, index))
                 }
-            },
-        },
-        // The Isolate slot's right-click rows: how the view shows what an Isolate hid.
-        NavAction::Item { menu, item } if menu == ISOLATE => {
-            let params = match item.strip_prefix("pick:") {
-                Some(pick) => json!({ "pick": pick == "select" }),
-                None => json!({ "show": item }),
             };
-            if let Err(error) = app.run("view.isolate_others", params) {
-                app.set_status(error, true);
-            }
+            context.and_then(|c| presenter::child(c, &key))
         }
-        NavAction::Item { menu, item } if menu == SHEET_ZOOM => match item.as_str() {
-            "actual" => crate::drawing_sheet_page::actual_size(app, ctx),
-            "fit" => crate::drawing_sheet_page::fit(app),
-            _ => {}
-        },
-        NavAction::Item { item, .. } => display_pick(app, &item),
+        // A selection-menu row belongs to the selection filter module.
+        NavAction::Activate(activation) => {
+            activation.post(&app.ui_runtime.post());
+            return;
+        }
+        NavAction::Item { menu, item } => {
+            let menu = if menu == ISOLATE { context.and_then(|c| presenter::child(c, ISOLATE)) } else { presenter::child(root, &menu) };
+            menu.and_then(|node| presenter::choice(node, &item))
+        }
         NavAction::Percent { menu, tenths } => {
-            if menu == SHEET_ZOOM {
-                crate::drawing_sheet_page::set_zoom(app, ctx, f64::from(tenths) / 1000.0);
-            }
+            act = Act::Set(ValueData::Number(f64::from(tenths) / 10.0));
+            presenter::child(root, &menu).and_then(|node| presenter::child(node, "percent"))
         }
+    };
+    if let Some(node) = target {
+        if let NodeKind::Value(ValueNode { value: ValueData::Bool(on), .. }) = &node.kind {
+            act = Act::Set(ValueData::Bool(!on));
+        }
+        post(app, ctx, module, node, act);
     }
 }
 
 pub(crate) fn current_style(app: &SolveApp) -> &str {
-    app.tr(match app.ui.visual_style {
+    app.tr_by_id(match app.ui.visual_style {
         1 => "navbar.style.shaded",
         2 => "navbar.style.wireframe",
         3 => "navbar.style.shaded_with_hidden_edges",
@@ -420,15 +352,30 @@ pub(crate) fn current_style(app: &SolveApp) -> &str {
 fn current_value<'a>(app: &'a SolveApp, slot: &Slot) -> Option<&'a str> {
     match slot.id {
         "visual_style" => Some(current_style(app)),
-        "selection_mode" => Some(app.tr(crate::selection_mode::label_id(app.ui.pick_mode))),
+        "selection_mode" => Some(app.tr_by_id(crate::selection_mode::label_id(app.ui.pick_mode))),
+        crate::navigation_slots::DRAG_SCOPE => Some(app.tr_by_id(crate::drag_scope::label_id(app.ui.drag_scope))),
+        SHEET_ZOOM => Some("100 %"),
         _ => None,
     }
 }
 
+/// Whether the bar shows `slot` only on a drawing sheet.
+fn sheet_only(slot: &Slot) -> bool {
+    slot.id == SHEET_ZOOM || slot.id == LINE_WIDTH
+}
+
+/// Whether `slot` is a value menu whose Preferences inspector offers "Icon and value" / "Icon only".
+pub(crate) fn has_value_display(slot: &Slot) -> bool {
+    !slot.value_icons.is_empty() || slot.id == SHEET_ZOOM
+}
+
 pub(crate) fn slot_text<'a>(app: &'a SolveApp, slot: &Slot) -> &'a str {
+    if slot.id == LINE_WIDTH {
+        return app.tr_by_id(if crate::drawing_sheet_page::line_width_is_ideal(app) { "navbar.line_width.ideal" } else { "navbar.line_width.paper" });
+    }
     match current_value(app, slot) {
         Some(value) if app.preferences.navigation_bar.menu_display(slot.id) == MenuDisplay::IconAndValue => value,
-        _ => app.tr(slot.label),
+        _ => app.tr_by_id(slot.label),
     }
 }
 
@@ -440,7 +387,14 @@ pub(crate) fn paint_row(
     open: &str,
     editing: Option<(Option<usize>, NavCaps, bool)>,
 ) -> Vec<(usize, &'static Slot, egui::Response)> {
-    let mut views = slot_views(app, bar, editing.map(|(_, caps, render)| (caps, render)));
+    let snapshot;
+    let mut views = if let Some((_, caps, render)) = editing {
+        preview_slots(app, bar, (caps, render))
+    } else {
+        let Some(module) = app.ui_runtime.placement(app, "navigation", None) else { return Vec::new() };
+        snapshot = module;
+        live_views(app, &snapshot.root, bar).0
+    };
     for view in &mut views {
         view.selected |= editing.is_none() && open == view.id;
     }
@@ -450,229 +404,18 @@ pub(crate) fn paint_row(
     views.iter().zip(responses).filter_map(|(view, response)| Some((view.index, navigation_bar::find(view.id)?, response))).collect()
 }
 
-/// The rows of the menu slot `id` opens (none for an unknown one, which closes it).
-fn menu(app: &SolveApp, id: &str, zoom: f32) -> Menu {
-    match id {
-        SHEET_ZOOM => Menu {
-            entries: vec![
-                MenuEntry::Percent { value: (zoom * 10.0).round() as u32, label: app.tr("ui.sheet_page.zoom").into(), target: "sheet:zoom".into() },
-                MenuEntry::Row(MenuRow::new("actual", app.tr("ui.sheet_page.actual_size"), "zoom", "sheet:actual_size")),
-                MenuEntry::Row(MenuRow::new("fit", app.tr("ui.sheet_page.fit"), "fit", "sheet:fit")),
-            ],
-            close_on_pick: true,
-        },
-        SELECTION_MODE => selection_menu(app),
-        "visual_style" => style_menu(app),
-        "display" => display_menu(app),
-        _ => Menu::default(),
-    }
-}
-
-/// "What a click picks": the five modes that pick from the model, then sketch geometry. A pick
-/// runs `select.mode` and closes the menu.
-fn selection_menu(app: &SolveApp) -> Menu {
-    use solidcraft_engine::PickMode;
-    let mut entries = vec![MenuEntry::Heading(app.tr("navbar.selection.heading").to_owned())];
-    for (mode, icon) in crate::navigation_slots::selection_mode_icons() {
-        if mode == PickMode::Sketch {
-            entries.push(MenuEntry::Separator);
-        }
-        let id = crate::selection_mode::id(mode);
-        let mut row = MenuRow::new(&id, app.tr(crate::selection_mode::label_id(mode)), icon, format!("nav:selection:{id}"));
-        row.selected = app.ui.pick_mode == mode;
-        entries.push(MenuEntry::Row(row));
-    }
-    entries.extend([MenuEntry::Separator, MenuEntry::Row(pick_filters_row(app))]);
-    Menu { entries, close_on_pick: true }
-}
-
-/// The detailed pick, one row deep: which kinds of object a click can take, and the drag shape.
-/// Its flyout stays open, as several filters are often changed in one visit.
-fn pick_filters_row(app: &SolveApp) -> MenuRow {
-    let off = crate::selection_mode::filters_off(app);
-    let filter = |id: &str, label: &str, indent: bool| {
-        let mut row = MenuRow::new(format!("filter:{id}"), label, "", format!("nav:filter:{id}"));
-        row.check = Some(!app.ui.pick_off.iter().any(|x| x == id));
-        row.indent = indent;
-        MenuEntry::Row(row)
-    };
-    let mut entries = vec![MenuEntry::Heading(app.tr("navbar.filters_solid").to_owned())];
-    entries.extend(crate::selection_mode::SOLID_FILTERS.iter().map(|(id, label)| filter(id, solidcraft_ui_text::tr_label(label), false)));
-    entries.extend([MenuEntry::Separator, MenuEntry::Heading(app.tr("navbar.filters_sketch").to_owned())]);
-    entries.extend(crate::selection_mode::SKETCH_FILTERS.iter().map(|(id, key, indent)| filter(id, app.tr(key), *indent)));
-    entries.extend([
-        MenuEntry::Separator,
-        MenuEntry::Heading(app.tr("navbar.filters_shape").to_owned()),
-        MenuEntry::Segments {
-            id: "shape".into(),
-            options: vec![app.tr("navbar.shape_rectangle").to_owned(), app.tr("navbar.shape_lasso").to_owned()],
-            selected: usize::from(app.ui.lasso_select),
-            targets: vec!["nav:shape:rectangle".into(), "nav:shape:lasso".into()],
-        },
-        MenuEntry::Separator,
-        MenuEntry::Row(MenuRow::new("filters_reset", app.tr("navbar.filters_reset"), "reset", "nav:filter:reset")),
-    ]);
-    let mut row = MenuRow::new("pick_filters", app.tr("navbar.pick_filters"), "filter", "nav:selection:pick_filters");
-    row.detail = (off > 0).then(|| solidcraft_ui_text::format("navbar.filters_off", &[("count", &off.to_string())]));
-    row.submenu = entries;
-    row.keep_open = true;
-    row
-}
-
-/// Visual style: the four styles, then Translucent (later); a pick closes the menu.
-fn style_menu(app: &SolveApp) -> Menu {
-    let mut entries: Vec<MenuEntry> = crate::navigation_slots::VISUAL_STYLES
-        .iter()
-        .enumerate()
-        .map(|(index, (style, _))| {
-            let mut row = MenuRow::new(
-                *style,
-                app.tr(&format!("navbar.style.{style}")),
-                crate::navigation_slots::visual_style_icon(index as u8),
-                format!("nav:style:{style}"),
-            );
-            row.selected = app.ui.visual_style == index as u8;
-            MenuEntry::Row(row)
-        })
-        .collect();
-    entries.push(MenuEntry::Separator);
-    let mut later = MenuRow::new("translucent", app.tr("navbar.translucent"), "style_translucent", "");
-    later.enabled = false;
-    later.detail = Some(app.tr("navbar.later").to_owned());
-    entries.push(MenuEntry::Row(later));
-    Menu { entries, close_on_pick: true }
-}
-
-/// The View menu: graphics preset, what the view shows, projection, cursor and the assistant.
-fn display_menu(app: &SolveApp) -> Menu {
-    let row = |id: &str, label: &str, icon: &str, target: &str, selected: bool| {
-        let mut row = MenuRow::new(id, label, icon, target);
-        row.selected = selected;
-        row
-    };
-    let mut entries = vec![MenuEntry::Heading(app.tr("navbar.graphics").to_owned())];
-    let current = crate::prefs::graphics_preset(&app.preferences);
-    let mut preset = MenuRow::new("preset", app.tr("navbar.preset"), "", "view:graphics_preset");
-    preset.detail = Some(app.tr(&format!("ui.graphics_{current}")).to_owned());
-    preset.submenu = [("performance", "ui.graphics_performance"), ("quality", "ui.graphics_quality")]
-        .into_iter()
-        .map(|(id, label)| MenuEntry::Row(row(id, app.tr(label), "", &format!("view:graphics_preset:{id}"), current == id)))
-        .collect();
-    entries.extend([MenuEntry::Row(preset), MenuEntry::Separator, MenuEntry::Heading(app.tr("navbar.show").to_owned())]);
-    for id in ["grid", "ground_shadow", "ambient_occlusion"] {
-        let Some(slot) = navigation_bar::find(id) else { continue };
-        entries.push(MenuEntry::Row(row(
-            slot.id,
-            app.tr(slot.label),
-            slot.current_icon(crate::navigation_slots::value(&app.ui, slot)),
-            &format!("view:{id}"),
-            selected(app, slot.id),
-        )));
-    }
-    let mode = crate::prefs::ground_shadow_mode(app);
-    let key = match mode {
-        "off" => "ui.ground_shadow_off",
-        "projected" => "ui.ground_shadow_projected",
-        _ => "ui.ground_shadow_ellipse",
-    };
-    let mut style = MenuRow::new("ground_shadow_style", app.tr("ui.ground_shadow_style"), "", "view:ground_shadow_style");
-    style.detail = Some(app.tr(key).to_owned());
-    style.submenu = [("off", "ui.ground_shadow_off"), ("ellipse", "ui.ground_shadow_ellipse"), ("projected", "ui.ground_shadow_projected")]
-        .into_iter()
-        .map(|(value, label)| MenuEntry::Row(row(value, app.tr(label), "", &format!("view:ground_shadow:{value}"), mode == value)))
-        .collect();
-    entries.push(MenuEntry::Row(style));
-    let mut axes = row(
-        "origin_axes_across_view",
-        app.tr("prefs.origin_axes_across_view"),
-        "origin",
-        "view:origin_axes_across_view",
-        app.preferences.origin_axes_across_view,
-    );
-    axes.tip = Some(app.tr("prefs.origin_axes_across_view_help").to_owned());
-    entries.push(MenuEntry::Row(axes));
-    // The scale bar in the view's bottom left corner (#375).
-    let mut scale_bar = row("scale_bar", app.tr("view.scale_bar"), "measure", "view:scale_bar_toggle", app.preferences.scale_bar);
-    scale_bar.tip = Some(app.tr("view.scale_bar_help").to_owned());
-    entries.push(MenuEntry::Row(scale_bar));
-    // The Browser tree panel closes from its own host menu, which left no way back (#16058).
-    let mut browser = row("browser_tree", app.tr("cmd.view_browser"), "list", "view:browser_tree", crate::browser::panel_open(app));
-    browser.tip = Some(app.tr("help.view.browser").to_owned());
-    entries.push(MenuEntry::Row(browser));
-    entries.extend([MenuEntry::Separator, MenuEntry::Heading(app.tr("navbar.projection_heading").to_owned())]);
-    for (perspective, key) in [(false, "navbar.orthographic"), (true, "navbar.perspective")] {
-        let mut item = row(
-            key,
-            app.tr(key),
-            "perspective",
-            if perspective { "view:projection" } else { "view:orthographic" },
-            !app.ui.auto_ortho_faces && app.ui.perspective == perspective,
-        );
-        item.enabled = !projection_locked(app);
-        item.tip = projection_locked(app).then(|| app.tr("nav.perspective.sketch").to_owned());
-        entries.push(MenuEntry::Row(item));
-    }
-    entries.push(MenuEntry::Separator);
-    for (id, label, on) in [
-        ("auto_ortho_faces", "Perspective while orbiting, ortho on faces", app.ui.auto_ortho_faces),
-        ("tool_cursor", "Show tool at cursor", app.ui.tool_cursor),
-    ] {
-        entries.push(MenuEntry::Row(row(id, solidcraft_ui_text::tr_label(label), "select", &format!("view:{id}"), on)));
-    }
-    // The View angles readout under the orientation gizmo (#6032).
-    let mut angles = row("view_angles", app.tr("ui.view_angles"), "select", "view:view_angles", app.preferences.show_view_angles);
-    angles.tip = Some(app.tr("ui.view_angles_help").to_owned());
-    entries.extend([MenuEntry::Row(angles), MenuEntry::Separator, MenuEntry::Heading(app.tr("navbar.assistant").to_owned())]);
-    entries.push(MenuEntry::Row(row("agent_cursor", app.tr("navbar.agent_cursor"), "select", "view:agent_cursor", app.ui.agent_cursor.show)));
-    if crate::agent_chat::shown(app) {
-        entries.push(MenuEntry::Row(row("agent_chat", app.tr("navbar.agent_chat"), "agent_chat", "view:agent_chat", app.agent_chat.open)));
-    }
-    Menu { entries, close_on_pick: false }
-}
-
-/// A View menu pick.
-fn display_pick(app: &mut SolveApp, item: &str) {
-    match item {
-        "performance" | "quality" => {
-            let _ = app.run("view.graphics_preset", json!({"preset":item}));
-        }
-        "off" | "ellipse" | "projected" => {
-            let _ = app.run("view.ground_shadow", json!({"mode":item}));
-        }
-        "navbar.orthographic" | "navbar.perspective" => {
-            set_projection(app, item == "navbar.perspective");
-        }
-        "auto_ortho_faces" => app.ui.auto_ortho_faces = !app.ui.auto_ortho_faces,
-        "tool_cursor" => app.ui.tool_cursor = !app.ui.tool_cursor,
-        "view_angles" => {
-            let _ = app.run("view.angle_readout", json!({"enabled": !app.preferences.show_view_angles}));
-        }
-        "origin_axes_across_view" => {
-            let _ = app.run("view.origin_axes_across_view", json!({"enabled": !app.preferences.origin_axes_across_view}));
-        }
-        "scale_bar" => {
-            let _ = app.run("view.scale_bar", json!({"enabled": !app.preferences.scale_bar}));
-        }
-        "browser_tree" => {
-            let _ = app.run("view.browser", json!({}));
-        }
-        "agent_cursor" => app.ui.agent_cursor.show = !app.ui.agent_cursor.show,
-        "agent_chat" => {
-            app.agent_chat.open = !app.agent_chat.open;
-        }
-        id => {
-            if let Some(slot) = navigation_bar::find(id) {
-                activate(app, slot);
-            }
-        }
-    }
+/// "What a click picks": the selection filter module's modes, then its pick filters.
+fn selection_menu(app: &SolveApp) -> nav_bar::Menu {
+    nav_bar::Menu { entries: app.selection_filter_rows(ui_kit::present::selection_filter::Placement::Navigation), close_on_pick: true }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::view_navigation::{ViewNavigation, set_projection};
     use crate::navigation_bar::*;
     use crate::navigation_slots::CATALOGUE;
+    use crate::ui_intent::Module;
     use serde_json::json;
 
     #[test]
@@ -714,10 +457,43 @@ mod tests {
         let bar = measure(content, &app.preferences.navigation_bar, |slot| NavCaps::MODEL.shows(slot), |_| 0.0);
         for render in [false, true] {
             let caps = if render { NavCaps::RENDER } else { NavCaps::MODEL };
-            let view = slot_views(&app, &bar, Some((caps, render))).into_iter().find(|view| view.id == "selection_mode").unwrap();
+            let view = preview_slots(&app, &bar, (caps, render)).into_iter().find(|view| view.id == "selection_mode").unwrap();
             assert_eq!(view.hidden, render);
-            assert_eq!(view.tip, if render { app.tr("navbar.custom.hidden_render") } else { "Selection mode · Faces & edges" }, "{render}");
+            assert_eq!(view.tip, if render { tr!(app, "navbar.custom.hidden_render") } else { "Selection mode · Faces & edges" }, "{render}");
         }
+    }
+
+    /// `sheet_zoom` only appears on a drawing sheet, so both Design and Render previews dim it
+    /// with the matching hover reason, show the compact `"100 %"` value instead of its full
+    /// catalogue label, and respect `IconOnly` when chosen in the inspector.
+    #[test]
+    fn the_editors_preview_dims_sheet_zoom_and_uses_compact_percent_value() {
+        crate::navigation_slots::install();
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.preferences.navigation_bar.slots.extend([SHEET_ZOOM.into(), LINE_WIDTH.into()]);
+        let slot = find(SHEET_ZOOM).unwrap();
+        assert!(has_value_display(slot));
+        assert!(!has_value_display(find("display").unwrap()));
+        assert_eq!(slot_text(&app, slot), "100 %");
+
+        let content = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 200.0));
+        let bar = measure(content, &app.preferences.navigation_bar, |slot| NavCaps::MODEL.shows(slot), |_| 0.0);
+        for render in [false, true] {
+            let caps = if render { NavCaps::RENDER } else { NavCaps::MODEL };
+            let view = preview_slots(&app, &bar, (caps, render)).into_iter().find(|view| view.id == SHEET_ZOOM).unwrap();
+            assert!(view.hidden, "sheet_zoom is hidden in Design and Render previews (render={render})");
+            assert_eq!(view.tip, if render { tr!(app, "navbar.custom.hidden_render") } else { tr!(app, "navbar.custom.hidden_design") }, "{render}");
+            assert_eq!(view.text, "100 %");
+            assert!(view.show_text, "value menu shows its compact value by default");
+            let line_width = preview_slots(&app, &bar, (caps, render)).into_iter().find(|view| view.id == LINE_WIDTH).unwrap();
+            assert!(line_width.hidden, "the line-width switch is shown only on a sheet too (render={render})");
+            assert_eq!(line_width.tip, view.tip, "{render}");
+        }
+
+        app.preferences.navigation_bar.slot_options.insert(SHEET_ZOOM.into(), SlotOptions { shows: MenuDisplay::IconOnly });
+        let bar_icon = measure(content, &app.preferences.navigation_bar, |slot| NavCaps::MODEL.shows(slot), |_| 0.0);
+        let view_icon = preview_slots(&app, &bar_icon, (NavCaps::MODEL, false)).into_iter().find(|view| view.id == SHEET_ZOOM).unwrap();
+        assert!(!view_icon.show_text, "IconOnly hides the value text in the preview");
     }
 
     #[test]
@@ -736,6 +512,54 @@ mod tests {
         assert_eq!(app.session.active_sketch, sketch);
         app.viewport.compass_view = Some(owner);
         assert!(projection_locked(&app), "the owning card retains sketch projection");
+    }
+
+    /// Display -> Show -> Grid reflects and toggles only the sketching view's open sketch grid,
+    /// leaving the viewport's Grid switch and other views untouched (#28838).
+    #[test]
+    fn display_menu_grid_toggles_only_the_sketching_views_sketch_grid() {
+        crate::navigation_slots::install();
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.ui.show_grid = false;
+        app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let owner = app.session.sketching_view.unwrap();
+        let other = app.docs.views.open(solidcraft_views::ViewKind::Model, None, false);
+        app.docs.views.activate(owner);
+        let module = ViewNavigation::new().unwrap();
+        let grid = |app: &SolveApp| {
+            let root = module.describe(app);
+            presenter::child(presenter::child(&root, "display").unwrap(), "grid").unwrap().clone()
+        };
+        let grid_checked = |app: &SolveApp| match grid(app).kind {
+            crate::ui_intent::NodeKind::Action(a) => a.checked,
+            _ => None,
+        };
+        let toggle_grid = |app: &mut SolveApp| {
+            let mut module = ViewNavigation::new().unwrap();
+            let intent = Intent { node: grid(app).id, instance: module.instance(), act: Act::Activate, phase: Phase::Commit };
+            module.handle(app, intent);
+        };
+
+        app.viewport.compass_view = Some(owner);
+        assert_eq!(grid_checked(&app), Some(true), "an open sketch shows its grid even when the 3D grid switch is off");
+        toggle_grid(&mut app);
+        assert!(crate::viewport::active_view(&app).hide_grid);
+        assert_eq!(grid_checked(&app), Some(false));
+        assert!(!app.ui.show_grid, "the viewport's Grid switch stays untouched");
+
+        app.viewport.compass_view = Some(other);
+        assert_eq!(grid_checked(&app), Some(false), "another view reflects the viewport's Grid switch");
+        toggle_grid(&mut app);
+        assert!(app.ui.show_grid);
+        assert_eq!(grid_checked(&app), Some(true));
+
+        app.viewport.compass_view = Some(owner);
+        assert!(crate::viewport::active_view(&app).hide_grid, "the other view's toggle leaves the sketch grid hidden");
+        assert_eq!(grid_checked(&app), Some(false));
+        toggle_grid(&mut app);
+        assert!(!crate::viewport::active_view(&app).hide_grid);
+        assert_eq!(grid_checked(&app), Some(true));
+        assert!(app.ui.show_grid);
     }
 
     #[test]
@@ -867,37 +691,45 @@ mod tests {
         h.app.preferences.navigation_bar.slots.push(ISOLATE.into());
         h.app.run("select.set", json!({"items": []})).unwrap();
         h.settle();
-        let slot = find(ISOLATE).expect("the Isolate slot");
-        let view = |h: &crate::scenario::Harness| {
+        fn view<'a>(h: &crate::scenario::Harness, root: &'a Node) -> SlotView<'a> {
+            let slot = find(ISOLATE).expect("the Isolate slot");
             let bar = measured(&h.app, &h.ctx, Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0)));
-            slot_view(&h.app, &bar, slot, 0, Rect::NOTHING, None)
-        };
-        let idle = view(&h);
+            live_slot(&h.app, root, &bar, slot, 0, Rect::NOTHING).unwrap()
+        }
+        let navigation = ViewNavigation::new().unwrap();
+        let root = navigation.describe(&h.app);
+        let idle = view(&h, &root);
         assert!(!idle.enabled && !idle.selected && idle.icon == ISOLATE, "greyed out with nothing selected");
         h.app.run("select.set", json!({"items": [{"type": "body", "name": kept}]})).unwrap();
         h.settle();
-        assert!(view(&h).enabled);
-        activate(&mut h.app, slot);
+        assert!(view(&h, &navigation.describe(&h.app)).enabled);
+        crate::test_support::click(&mut h, "nav:slot:isolate");
         h.settle();
         assert_eq!(h.app.session.visibility.hidden_bodies.len(), 1, "the other body is hidden");
         h.app.preferences.navigation_bar.labels = crate::navigation_bar::Labels::Labels;
-        let on = view(&h);
+        // Publish the labelled bar's new button rectangles before the next pointer click.
+        h.frames(2);
+        let root = navigation.describe(&h.app);
+        let on = view(&h, &root);
         assert!(on.enabled && on.selected && on.icon == "unisolate" && !on.show_text, "on, Unisolate's icon alone");
         assert!(navigation_bar::strong(ISOLATE) && !navigation_bar::strong("grid"), "only Isolate takes the strong fill");
         // Its right-click rows choose how the view shows what an Isolate hid, the current marked.
-        let rows: Vec<(&str, bool)> = on.context.iter().map(|(id, _, selected)| (id.as_str(), *selected)).collect();
+        let rows: Vec<(&str, bool)> = on.context.iter().map(|item| (item.id.as_str(), item.checked == Some(true))).collect();
         assert_eq!(rows, [("hidden", true), ("transparent", false), ("wireframe", false)], "no click choice while hidden");
-        run(&mut h.app, &h.ctx, NavAction::Item { menu: ISOLATE.into(), item: "wireframe".into() });
+        let module = h.app.navigation_placement(&h.ctx).unwrap();
+        dispatch(&mut h.app, &h.ctx, &module, NavAction::Item { menu: ISOLATE.into(), item: "wireframe".into() });
         assert_eq!(h.app.preferences.isolate_others, solidcraft_engine::schema::view_navigation::IsolateShow::Wireframe);
-        let rows: Vec<(String, bool)> = view(&h).context.into_iter().map(|(id, _, selected)| (id, selected)).collect();
+        let rows: Vec<(String, bool)> =
+            view(&h, &navigation.describe(&h.app)).context.into_iter().map(|item| (item.id, item.checked == Some(true))).collect();
         let rows: Vec<(&str, bool)> = rows.iter().map(|(id, selected)| (id.as_str(), *selected)).collect();
         assert_eq!(rows, [("hidden", false), ("transparent", false), ("wireframe", true), ("pick:select", true), ("pick:through", false)]);
-        run(&mut h.app, &h.ctx, NavAction::Item { menu: ISOLATE.into(), item: "pick:through".into() });
+        let module = h.app.navigation_placement(&h.ctx).unwrap();
+        dispatch(&mut h.app, &h.ctx, &module, NavAction::Item { menu: ISOLATE.into(), item: "pick:through".into() });
         assert!(!h.app.preferences.isolate_others_pick, "clicks go through");
-        activate(&mut h.app, slot);
+        crate::test_support::click(&mut h, "nav:slot:isolate");
         h.settle();
         assert!(h.app.session.visibility.hidden_bodies.is_empty(), "every body is back");
-        assert!(!view(&h).selected);
+        assert!(!view(&h, &navigation.describe(&h.app)).selected);
     }
 
     #[test]
@@ -925,5 +757,32 @@ mod tests {
             }
         }
         assert!(find("future_slot").is_none(), "unknown slots have no catalogue description");
+    }
+
+    /// On a drawing sheet the line-width switch is on the bar beside Home and one click changes
+    /// the open sheet's mode. The model bar does not carry it. The mode is not a preference.
+    #[test]
+    fn the_line_width_switch_sits_beside_home_on_a_drawing_sheet() {
+        crate::navigation_slots::install();
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        assert!(!crate::drawing_sheet_page::line_width_is_ideal(&h.app));
+        assert!((crate::drawing_sheet_page::line_width_scale_now(&h.app) - 1.0).abs() < 1e-9);
+        let home = solidcraft_ui_registry::handle_at("nav:slot:home").expect("Home is on the bar");
+        let width = solidcraft_ui_registry::handle_at("nav:slot:line_width").expect("the line-width switch is on the bar");
+        assert!(width.x > home.x, "the switch sits to the right of Home: {width:?} {home:?}");
+        crate::test_support::click(&mut h, "nav:slot:line_width");
+        h.frames(2);
+        assert!(crate::drawing_sheet_page::line_width_is_ideal(&h.app));
+        crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+        h.frames(3);
+        assert!(!crate::drawing_workspace::active(&h.app), "Design is showing");
+        assert!(live_preferences(&h.app).slots.iter().all(|id| id != LINE_WIDTH), "the model bar does not gain the line-width switch");
     }
 }

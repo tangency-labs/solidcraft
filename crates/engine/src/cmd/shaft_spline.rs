@@ -1,5 +1,5 @@
 //! `shaft_spline.insert`: a spline on a picked shaft, in a picked bore, or both, or with nothing picked a new
-//! splined shaft, its hub, or both, from the kernel's exact tooth outlines (`solidcore::teeth`), with a
+//! splined shaft, its hub, or both, from the kernel's exact tooth outlines (`solidcraft_feature_shaft_spline`), with a
 //! master spline when asked for.
 //!
 //! The command adds ONE feature, `FeatureKind::ShaftSpline` (#17693): it stores the picked faces and every number
@@ -11,8 +11,8 @@
 
 use std::collections::HashMap;
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::expr::{Kind, is_bare_number};
 use solidcraft_doc::shaft_spline::{
     MasterArc, SplineCorner, SplineForm, SplineMake, SplineMaster as MasterKind, SplineNumbers, SplinePlan, ToothOutline, outline_points, plan,
@@ -116,10 +116,10 @@ fn worked_out(s: &Session, p: &Value, key: &str, kind: Kind) -> Result<Option<(E
     let e = req_expr(CMD, p, key)?;
     let v = if kind == Kind::Angle && is_bare_number(&e) {
         // A bare angle is degrees as it stands.
-        s.doc.eval(&e, Kind::Unitless)
+        crate::cmd::features::typed_value(&s.doc, &e, Kind::Unitless)
     } else {
         let typed = s.doc.with_design_unit(&e, kind);
-        s.doc.eval(&typed, kind).map(|v| if kind == Kind::Angle { v.to_degrees() } else { v })
+        crate::cmd::features::typed_value(&s.doc, &typed, kind).map(|v| if kind == Kind::Angle { v.to_degrees() } else { v })
     };
     let v = v.map_err(|err| bad(CMD, format!("{key}: {err}")))?;
     Ok(Some((e, v)))

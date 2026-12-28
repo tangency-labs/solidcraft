@@ -1,0 +1,23 @@
+{
+  "en": {
+    "cmd.inspect.holes": "Inspect Holes"
+  },
+  "ar": {
+    "cmd.inspect.holes": "فحص الثقوب"
+  },
+  "he": {
+    "cmd.inspect.holes": "בדיקת חורים"
+  },
+  "ja": {
+    "cmd.inspect.holes": "穴を調べる"
+  },
+  "vi": {
+    "cmd.inspect.holes": "Kiểm tra lỗ"
+  },
+  "zh": {
+    "cmd.inspect.holes": "检查孔"
+  },
+  "fr": {
+    "cmd.inspect.holes": "Inspecter les trous"
+  }
+}

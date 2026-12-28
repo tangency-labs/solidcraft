@@ -11,6 +11,7 @@
 //! directly. Platform primary is Ctrl on Windows/Linux and Cmd on macOS; the
 //! physical Ctrl key on macOS is never treated as primary.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 
 use egui::Modifiers;
@@ -146,7 +147,7 @@ impl ModifierCombo {
     pub fn shown_label(self) -> String {
         let platform = Platform::host();
         if self == Self::CTRL_ALT {
-            return solidcraft_ui_text::format("ui.modifiers_either", &[("first", ctrl_name_for(platform)), ("second", alt_name_for(platform))]);
+            return tr!("ui.modifiers_either", first = ctrl_name_for(platform), second = alt_name_for(platform));
         }
         if self == Self::NONE {
             return solidcraft_ui_text::tr_label("None").to_string();
@@ -172,6 +173,33 @@ pub fn alt_name_for(platform: Platform) -> &'static str {
         Platform::Mac => "Option",
         Platform::Other => "Alt",
     }
+}
+
+/// A hint written with the Ctrl and Alt key names, with the keys a Mac has for them: Cmd and
+/// Option. Every language's text is rewritten, German Strg and Basque Ktrl too. Only for text
+/// whose keys really are Cmd and Option on a Mac: the camera drags take the Control key there, and
+/// their help keeps saying Ctrl.
+pub fn mac_key_names<'a>(ctx: &egui::Context, text: &'a str) -> Cow<'a, str> {
+    if Platform::of(ctx) != Platform::Mac {
+        return Cow::Borrowed(text);
+    }
+    let latin = |c: char| c.is_alphabetic() && c < '\u{250}';
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    for c in text.chars().map(Some).chain([None]) {
+        if let Some(c) = c.filter(|c| latin(*c)) {
+            word.push(c);
+            continue;
+        }
+        out.push_str(match word.as_str() {
+            "Ctrl" | "Strg" | "Ktrl" => ctrl_name_for(Platform::Mac),
+            "Alt" => alt_name_for(Platform::Mac),
+            other => other,
+        });
+        word.clear();
+        out.extend(c);
+    }
+    Cow::Owned(out)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,10 +233,10 @@ impl PreviewModifier {
 
     pub fn shown_label(self, platform: Platform, app: &crate::SolveApp) -> &'static str {
         if self == Self::PrimaryAtLeast {
-            app.tr(match platform {
-                Platform::Mac => "prefs.preview_reselect_primary_at_least_mac",
-                Platform::Other => "prefs.preview_reselect_primary_at_least",
-            })
+            match platform {
+                Platform::Mac => tr!(app, "prefs.preview_reselect_primary_at_least_mac"),
+                Platform::Other => tr!(app, "prefs.preview_reselect_primary_at_least"),
+            }
         } else {
             app.tr_label(self.label(platform))
         }
@@ -299,6 +327,7 @@ pub enum ModAction {
     ExtendPair = 10,
     KeepSnapPoints = 11,
     SquareRectangle = 12,
+    TraceTolerance = 13,
 }
 
 impl ModAction {
@@ -316,6 +345,7 @@ impl ModAction {
         Self::ExtendPair,
         Self::KeepSnapPoints,
         Self::SquareRectangle,
+        Self::TraceTolerance,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -333,6 +363,7 @@ impl ModAction {
             Self::ExtendPair => "extend_pair",
             Self::KeepSnapPoints => "keep_snap_points",
             Self::SquareRectangle => "square_rectangle",
+            Self::TraceTolerance => "trace_tolerance",
         }
     }
 
@@ -397,6 +428,8 @@ pub enum Scope {
     /// Point inputs that take snap points (Move, Align, Measure, joints): a held key keeps the
     /// shown points while the pointer moves.
     PointPick,
+    /// Transient image-region tracing controls.
+    CanvasTrace,
 }
 
 impl Scope {
@@ -407,9 +440,18 @@ impl Scope {
             Self::Manipulator => MANIPULATOR_BINDINGS,
             Self::FeaturePreview => FEATURE_PREVIEW_BINDINGS,
             Self::PointPick => POINT_PICK_BINDINGS,
+            Self::CanvasTrace => TRACE_BINDINGS,
         }
     }
 }
+
+const TRACE_BINDINGS: &[Binding] = &[Binding {
+    action: ModAction::TraceTolerance,
+    defaults: &[ModifierCombo::ALT],
+    matching: Match::Exact,
+    trigger: Trigger::Live,
+    rebindable: true,
+}];
 
 const SELECTION_BINDINGS: &[Binding] = &[
     Binding { action: ModAction::SelectAdd, defaults: &[ModifierCombo::SHIFT], matching: Match::AtLeast, trigger: Trigger::Press, rebindable: true },
@@ -806,6 +848,35 @@ mod tests {
     }
 
     #[test]
+    fn rounded_and_three_point_rectangles_share_the_square_action() {
+        let held = Held { shift: true, ..Default::default() };
+        let scopes = [Scope::SketchDraw, Scope::SketchDrag];
+        for tool in ["sketch.rectangle.rounded", "sketch.rectangle.three_point"] {
+            let live = resolve(&scopes, descriptor(tool), held, Trigger::Live);
+            assert!(live.contains(ModAction::SquareRectangle), "{tool}");
+            assert!(!live.contains(ModAction::TargetMidpoint), "{tool}");
+            let plain = resolve(&scopes, descriptor(tool), Held::default(), Trigger::Live);
+            assert!(!plain.contains(ModAction::SquareRectangle), "{tool}");
+        }
+        let edge_center = resolve(&scopes, descriptor("sketch.rectangle.edge_center"), held, Trigger::Live);
+        assert!(!edge_center.contains(ModAction::SquareRectangle));
+    }
+
+    #[test]
+    fn canvas_trace_alt_wheel_leaves_selection_and_zoom_combinations_alone() {
+        let action = |held| resolve(&[Scope::CanvasTrace], None, held, Trigger::Live).contains(ModAction::TraceTolerance);
+        assert!(action(Held { alt: true, ..Default::default() }));
+        for held in [
+            Held::default(),
+            Held { primary: true, ..Default::default() },
+            Held { alt: true, primary: true, ..Default::default() },
+            Held { alt: true, shift: true, ..Default::default() },
+        ] {
+            assert!(!action(held));
+        }
+    }
+
+    #[test]
     fn action_ids_are_unique() {
         let mut seen = std::collections::BTreeSet::new();
         for a in ModAction::ALL {
@@ -843,5 +914,64 @@ mod tests {
         for entry in HOSTS.iter().flat_map(|h| h.iter()) {
             assert_ne!(entry.audit, Audit::Unaudited, "{} still Unaudited", entry.tool);
         }
+    }
+
+    /// A hint that names Ctrl or Alt names Cmd or Option on a Mac, in every language.
+    #[test]
+    fn hints_name_cmd_and_option_on_a_mac_in_every_language() {
+        const HINTS: [&str; 8] = [
+            "ui.agent_chat_placeholder_busy",
+            "ui.agent_chat_send_now_tip",
+            "ui.ai_toolbar_button_note",
+            "ui.browser_search_tip",
+            "ui.frame_arrow_a_tip",
+            "ui.frame_rotate_tip",
+            "forms.prototype.short_help",
+            "render.pick_help",
+        ];
+        let ctx = egui::Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Mac);
+        let _h = crate::scenario::Harness::new();
+        assert!(solidcraft_ui_text::locales().len() >= 20, "the catalogs are installed");
+        for catalog in solidcraft_ui_text::locales() {
+            let language = catalog.id;
+            let _scope = solidcraft_ui_text::scope(language);
+            for key in HINTS {
+                let shown = mac_key_names(&ctx, solidcraft_ui_text::tr_by_id(key)).into_owned();
+                assert!(shown.contains("Cmd"), "{language} {key}: {shown}");
+                for other in ["Ctrl", "Strg", "Ktrl"] {
+                    assert!(!shown.contains(other), "{language} {key}: {shown}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mac_key_names_rewrite_whole_words_only() {
+        let ctx = egui::Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Mac);
+        assert_eq!(mac_key_names(&ctx, "Alt+Left, Ctrl-click, Altitude, とCtrlを"), "Option+Left, Cmd-click, Altitude, とCmdを");
+        ctx.set_os(egui::os::OperatingSystem::Nix);
+        assert_eq!(mac_key_names(&ctx, "Alt or Ctrl"), "Alt or Ctrl");
+    }
+
+    /// The app bar's editor says Option+Left/Right on a Mac, the keys that move an item there.
+    #[test]
+    fn the_app_bar_editor_names_option_on_a_mac() {
+        let mut h = crate::scenario::Harness::new();
+        h.ctx.set_os(egui::os::OperatingSystem::Mac);
+        h.app.home.open = false;
+        h.app.toolbar_custom.app_bar_customizing = true;
+        h.frames(4);
+        let mut texts = Vec::new();
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape {
+                    texts.push(text.galley.text().to_string());
+                }
+            });
+        }
+        let hint = texts.iter().find(|t| t.contains("Left/Right")).unwrap_or_else(|| panic!("the editor's key hint: {texts:?}"));
+        assert!(hint.contains("Option+Left/Right"), "{hint}");
     }
 }

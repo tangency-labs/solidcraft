@@ -2,8 +2,8 @@
 //! and a pen dot's filled disk. The families, marks and regions are the record's
 //! (`solidcore_record::profile::line_family`).
 
+use cad_values::{Region2, Vec2};
 use solidcore_record::profile::line_family::{Invalid, LineFamily, Mark};
-use solidcore_record::{Region2, Vec2};
 
 use crate::Backend;
 

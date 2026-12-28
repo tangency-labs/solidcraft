@@ -57,7 +57,7 @@ pub struct BlendSide {
     pub edges: Vec<Point3>,
 }
 
-/// One end, with the handler's messages. A malformed point, which the handler drops, is refused.
+/// One end, with the handler's messages.
 fn side(key: &str, v: &Value) -> Result<BlendSide, String> {
     let body = v.get("body").and_then(Value::as_str).ok_or_else(|| format!("`{key}.body` must name a body"))?;
     let list = v.get("edges").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
@@ -139,7 +139,3 @@ fn point_pair_schema(generator: &mut SchemaGenerator) -> Schema {
     let point = generator.subschema_for::<Point3>();
     json_schema!({"type": ["array", "null"], "items": point, "minItems": 2, "maxItems": 2})
 }
-
-#[cfg(test)]
-#[path = "surface_blend_tests.rs"]
-mod tests;

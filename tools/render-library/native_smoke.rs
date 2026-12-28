@@ -51,7 +51,7 @@ fn scene() -> Result<ProductScene, Box<dyn Error>> {
     })
 }
 fn map(root: &Path, name: &str, role: MapRole) -> Result<TextureMap, Box<dyn Error>> {
-    let file = root.join("assets/render/starter/materials/exports/SURF-001").join(format!("{name}.png"));
+    let file = root.join("crates/render/inputs/assets/render/starter/materials/exports/SURF-001").join(format!("{name}.png"));
     Ok(TextureMap::new(fs::read(file)?, role)?)
 }
 fn request(root: &Path) -> Result<ImageRequest, Box<dyn Error>> {

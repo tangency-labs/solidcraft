@@ -18,7 +18,15 @@ fn verify(root: &Path, relative: &str, expected: &str) -> Result<(), String> {
     if Path::new(relative).is_absolute() || expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
         return Err(format!("invalid render source receipt: {relative}"));
     }
-    let boundary = root.join("assets/render").canonicalize().map_err(|e| e.to_string())?;
+    // Compile-time maps live with their owning crate.
+    let boundary = if relative.starts_with("crates/render/inputs/assets/render/") {
+        "crates/render/inputs/assets/render"
+    } else if relative.starts_with("crates/doc/inputs/assets/render/") {
+        "crates/doc/inputs/assets/render"
+    } else {
+        "assets/render"
+    };
+    let boundary = root.join(boundary).canonicalize().map_err(|e| e.to_string())?;
     let path = root.join(relative).canonicalize().map_err(|e| format!("{relative}: {e}"))?;
     if !path.starts_with(boundary) || std::fs::metadata(&path).map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
         return Err(format!("render source outside resource boundary or over 16 MiB: {relative}"));

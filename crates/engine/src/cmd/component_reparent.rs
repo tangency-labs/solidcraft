@@ -44,6 +44,13 @@ fn plane_paths(p: &mut PlaneRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize
     }
 }
 
+/// Whether plane `p` names a placement path `test` picks (a datum of a placement, or an edge on one).
+pub(in crate::cmd) fn reads_placements(p: &PlaneRef, mut test: impl FnMut(&[u64]) -> bool) -> bool {
+    let mut found = false;
+    plane_paths(&mut p.clone(), &mut |path| found |= test(path), 0);
+    found
+}
+
 /// [`plane_paths`] for a construct reference: an origin datum, a plane, an edge on a placement
 /// or a snap point of one of them.
 fn geo_paths(g: &mut GeoRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize) -> bool {
@@ -63,6 +70,9 @@ fn geo_paths(g: &mut GeoRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize) ->
     true
 }
 
+/// `occurrence.reparent`, as the module comment describes it. The move is made on a scratch copy
+/// of the session and taken over only when no feature that worked before fails after it, so a
+/// refusal changes nothing.
 pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "occurrence.reparent";
     let id = occurrence(s, p, cmd)?;
@@ -74,8 +84,14 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.inside_component(to, o.component) {
         return Err(bad(cmd, format!("{} can't go inside itself or a component within it", o.name)));
     }
+    if let Some(why) = crate::cmd::component_link::kept_component_refusal(s, to) {
+        return Err(bad(cmd, why));
+    }
     if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
-        return Err(bad(cmd, "finish timeline rollback before moving placements"));
+        return Err(bad(cmd, "finish timeline rollback before moving placements: move the timeline marker to the end first (timeline.roll_to_end)"));
+    }
+    if let Some(why) = crate::cmd::component_link::kept_occurrence_refusal(s, id) {
+        return Err(bad(cmd, why));
     }
     if s.held_by_rigid_group(id).is_some() {
         return Err(bad(cmd, format!("{} is held by a rigid group: Unlock Contents (component.unlock) first", o.name)));
@@ -90,9 +106,12 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     let world = solidcraft_doc::mat_mul(&from_frame, &local);
     let inverse = solidcraft_doc::mat_inverse(&to_frame).ok_or_else(|| bad(cmd, "the new parent's frame is not invertible"))?;
     let transform = solidcraft_doc::mat_mul(&inverse, &world);
-    if !solidcraft_doc::valid_transfer_matrix(&transform) {
-        return Err(bad(cmd, "the move exceeds the supported rigid coordinate range"));
-    }
+    // The product of the placements down both paths carries the rounding of each; it is stored
+    // as the exact placement nearest it.
+    let placements = from_path.len() + to_path.len() + 1;
+    let transform = solidcraft_doc::exact_placement(&transform)
+        .filter(|_| solidcraft_doc::is_composed_placement(&transform, placements))
+        .ok_or_else(|| bad(cmd, "the move exceeds the supported rigid coordinate range"))?;
     drop(doc);
     let old_path: Vec<u64> = from_path.iter().copied().chain([id]).collect();
     let new_path: Vec<u64> = to_path.iter().copied().chain([id]).collect();
@@ -119,7 +138,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(base) = x.base_transform {
             let reframed = solidcraft_doc::mat_mul(&inverse, &solidcraft_doc::mat_mul(&from_frame, &base));
-            x.base_transform = solidcraft_doc::is_placement(&reframed).then_some(reframed);
+            x.base_transform = solidcraft_doc::exact_placement(&reframed).filter(|_| solidcraft_doc::is_composed_placement(&reframed, placements));
         }
         x.parent = to;
         x.transform = transform;
@@ -141,7 +160,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
         c.parent = to;
     }
     // Reparenting can change the common ancestor of a feature and its cross-component profile
-    // sketch; rebase stored `profile_frame` matrices so bodies keep their world position.
+    // sketch (or a Boundary Fill's tools); rebase stored `profile_frame` matrices so bodies keep their world position.
     let new_placed = scratch.placed_document();
     let rebased_frames: Vec<(u64, solidcraft_doc::Mat)> = scratch
         .doc
@@ -149,8 +168,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .filter_map(|f| {
             let m = f.profile_frame?;
-            let sketch_id = f.kind.constructor_profile_sketch()?;
-            let owner = old_placed.feature(sketch_id)?.component;
+            let owner = solidcraft_doc::frame_source(&old_placed, &s.model.state_before(f.id), f.component, &f.kind)?.component;
             let old_lca = old_placed.common_ancestor(f.component, owner);
             let new_lca = new_placed.common_ancestor(f.component, owner);
             if old_lca == new_lca {
@@ -188,34 +206,103 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
                 rebase(&mut face.path);
                 rebase(&mut face.author_path);
             }
-            FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } => {
+            FeatureKind::Sketch { plane, sketch } => {
+                // A projection link names its source placement by path from the design (#34741).
+                for link in &mut sketch.links {
+                    if let Some(placement) = &mut link.placement {
+                        rebase(&mut placement.source);
+                        rebase(&mut placement.author);
+                    }
+                }
                 if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
                     rebase(&mut anchor.path);
                     rebase(&mut anchor.author_path);
                 }
             }
+            FeatureKind::ConstructionPlane { plane } => {
+                if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
+                    rebase(&mut anchor.path);
+                    rebase(&mut anchor.author_path);
+                }
+            }
+            FeatureKind::Mirror { plane, placements, .. } => {
+                for path in placements {
+                    rebase(path);
+                }
+                if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
+                    rebase(&mut anchor.path);
+                    rebase(&mut anchor.author_path);
+                }
+                nested_too_deep |= !plane_paths(plane, &mut rebase, 0);
+            }
+            FeatureKind::Pattern { pattern, placements, .. } => {
+                for path in placements {
+                    rebase(path);
+                }
+                let skip_members = match pattern {
+                    solidcraft_doc::PatternKind::Rectangular { reference1, reference2, skip_members, .. } => {
+                        for end in [reference1, reference2].into_iter().flatten() {
+                            nested_too_deep |= !geo_paths(&mut end.target, &mut rebase, 0);
+                        }
+                        skip_members
+                    }
+                    solidcraft_doc::PatternKind::Circular { axis_ref, skip_members, .. } => {
+                        if let Some(geo) = axis_ref {
+                            nested_too_deep |= !geo_paths(geo, &mut rebase, 0);
+                        }
+                        skip_members
+                    }
+                    solidcraft_doc::PatternKind::Path { skip_members, .. } => skip_members,
+                };
+                for member in skip_members {
+                    if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { path, .. }) = &mut member.2 {
+                        rebase(path);
+                    }
+                }
+            }
             _ => {}
         }
+    }
+    // So does the plane a mirrored occurrence is placed across.
+    for m in &mut scratch.doc_mut().assembly.mirrors {
+        if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(&mut m.plane) {
+            rebase(&mut anchor.path);
+            rebase(&mut anchor.author_path);
+        }
+        nested_too_deep |= !plane_paths(&mut m.plane, &mut rebase, 0);
     }
     // A joint side on a placement's origin plane or axis names it by its path from the design
     // (`o:4/origin/XY`), which follows the move the same way (#22216), also when the plane is
     // built on it (an offset of it, a plane through one of its points).
     for joint in &mut scratch.doc_mut().assembly.joints {
         for side in [&mut joint.a, &mut joint.b] {
-            use solidcraft_doc::joints::{AxisRef, AxisTarget, Snap};
-            match &mut side.snap {
-                Snap::Plane { plane, .. } => nested_too_deep |= !plane_paths(plane, &mut rebase, 0),
-                Snap::Axis { axis, .. } => match axis.as_mut() {
-                    AxisRef::Target(AxisTarget::Datum { datum }) => rebase(&mut datum.path),
-                    AxisRef::Target(AxisTarget::Geo { geo }) => nested_too_deep |= !geo_paths(geo, &mut rebase, 0),
-                    _ => {}
-                },
-                _ => {}
+            fn rebase_snap(snap: &mut solidcraft_doc::joints::Snap, rebase: &mut impl FnMut(&mut Vec<u64>)) -> bool {
+                use solidcraft_doc::joints::{AxisRef, AxisTarget, Snap};
+                match snap {
+                    Snap::Plane { plane, .. } => !plane_paths(plane, rebase, 0),
+                    Snap::Axis { axis, .. } => match axis.as_mut() {
+                        AxisRef::Target(AxisTarget::Datum { datum }) => {
+                            rebase(&mut datum.path);
+                            false
+                        }
+                        AxisRef::Target(AxisTarget::Geo { geo }) => !geo_paths(geo, rebase, 0),
+                        _ => false,
+                    },
+                    Snap::BetweenFaces { snap: Some(inner), .. } => rebase_snap(inner, rebase),
+                    _ => false,
+                }
             }
+            nested_too_deep |= rebase_snap(&mut side.snap, &mut rebase);
         }
     }
     if too_deep || nested_too_deep {
-        return Err(bad(cmd, format!("moving {} would nest a face attachment or a joint's origin plane more than 64 placements deep", o.name)));
+        return Err(bad(
+            cmd,
+            format!(
+                "moving {} would nest a face attachment, mirror or pattern placement, or joint origin plane more than 64 placements deep",
+                o.name
+            ),
+        ));
     }
     // The paths through it follow it before the model is worked out again: that drops a selected
     // or active placement whose path no longer leads anywhere.
@@ -240,18 +327,36 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("moving {} would break {}: {error}", o.name, f.name)));
         }
     }
+    let names = s.placed_body_names();
     s.accept_computed(scratch)?;
     follow_visibility(s, &old_path, &new_path);
+    s.follow_moved_body_opacity(&names, &[(old_path, new_path.clone())]);
+    // A mirrored occurrence: where it is once the design has refreshed. Its mirror places it again
+    // by its parent's first placement, which need not be the one named in `parent_path`. Any
+    // other occurrence replies with the transform worked out for `parent_path`, as before.
+    let transform = if s.doc.assembly.mirrors.iter().any(|m| m.occurrence == id) {
+        s.doc.occurrences.iter().find(|x| x.id == id).map_or(transform, |x| x.transform)
+    } else {
+        transform
+    };
     Ok(json!({"occurrence": id, "parent": to, "path": new_path, "transform": transform}))
 }
 
-/// Hidden placements and folders under `old_path` follow it to `new_path`: in the computed copy
+/// Hidden and disabled placements and folders under `old_path` follow it to `new_path`: in the computed copy
 /// before its refresh, and in the session after accepting it, for what was hidden meanwhile.
 pub(super) fn follow_visibility(s: &mut Session, old_path: &[u64], new_path: &[u64]) {
-    for hidden in &mut s.visibility.hidden_occurrences {
+    for hidden in s.visibility.hidden_occurrences.iter_mut().chain(s.visibility.disabled_occurrences.iter_mut()) {
         if let Some(moved) = rebased(hidden, old_path, new_path) {
             *hidden = moved;
         }
+    }
+    for paths in s.visibility.hidden_sketch_copies.values_mut() {
+        *paths = std::mem::take(paths).into_iter().map(|path| rebased(&path, old_path, new_path).unwrap_or(path)).collect();
+    }
+    let mut opacity = (*s.visibility.opacity).clone();
+    opacity.move_placements(|path| rebased(path, old_path, new_path));
+    if opacity != *s.visibility.opacity {
+        s.visibility.opacity = opacity.into();
     }
     let (old_scope, new_scope) = (Session::folder_scope(old_path), Session::folder_scope(new_path));
     for key in &mut s.visibility.hidden_folders {
