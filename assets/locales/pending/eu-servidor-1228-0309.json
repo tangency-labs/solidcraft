@@ -19,7 +19,7 @@
     "move.reverse_target": "Alderantzikatu helburua",
     "move.reverse_target_tip": "Helburuko ertzean zehar kontrako norabidea erabiltzen du.",
     "parts.family.hex_nut_flange": "Azkoin hexagonal hegaldunak",
-    "ui.hole_allowance": "Tolerantzia",
+    "ui.hole_allowance": "Gehikuntza",
     "ui.loft_keep_circle_starts": "Mantendu zirkuluen hasiera-puntuak",
     "ui.loft_keep_circle_starts_tip": "Desaktibatuta: zirkulu bakoitza aurrekoarekin lerrokatuta hasten da, beraz zirkuluen arteko hormak ez dira bihurritzen. Aktibatuta: zirkulu bakoitzak marraztu zen hasiera-puntua mantentzen du, beraz angelu desberdinetan marraztutako zirkuluek hormak bihurritzen dituzte (laurden bira desberdintzen diren zirkuluen arteko loft arautua hiperboloide bat da)."
   }
