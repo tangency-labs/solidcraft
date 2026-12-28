@@ -1090,15 +1090,31 @@ that is no round hole, and a hole that leaves a strip of the moved side beside t
 then a face of its own.
 
 **A round that rests on an edge** (tangency-labs/solidcraft#42589). At a wall's foot, on a ledge
-narrower than the ball, the round is tangent to the wall alone and ends on the ledge's edge
-(`generic-blend.md`), so it is no blend that follows, and the move left it as it was, or cut or
-carried it on. Where the ball sits hangs on the wall, on the ledge and on the face past the edge.
-`offset_faces/edge_rests.rs` finds such a face from its definition (a support that has shrunk to a
-curve) or, a straight round being stored as its cylinder, from its shape: a concave cylinder or
-torus that is tangent to a wall and ends along its length on a sharp edge, and lies on no floor. An
-arc somebody drew there looks the same, so `rounds_left_on_edges` only names the faces, and the
-application, which knows that a fillet made one, refuses the move before it starts. A turn about the
-edge itself leaves the ball where it is. Test: `offset_side_beside_foot_round.rs`.
+narrower than the ball, the round touches the wall and passes through the ledge's sharp edge
+(`generic-blend.md`). It has only one tangent neighbour, so taking it off as an ordinary
+between-faces fillet cannot restore its foot. `offset_faces/edge_rests.rs` finds that dependency.
+The application supplies fillet ownership, distinguishing a drawn arc, and surviving faces named
+as pieces of the fillet's original supports, distinguishing a ledge from an unrelated plane.
+Offset Face, Transform Face, Replace Face, their repetitions and previews use one transaction.
+
+For an exact straight cylinder beside a planar wall, a parallel wall move leaves the supporting
+edge fixed. In a normal section let `s` be the distance from wall to edge and `r` the radius.
+The centre is `r` from the wall and `r` from the edge: its transverse distances from the edge
+are `r-s` and `sqrt(s(2r-s))`, with the old ball choosing the side. This needs no missing ledge.
+When the face past the edge moves parallel to itself, the edge slides in the plane of a surviving
+piece of the original ledge. Without such a named piece the move stays refused; no plane is
+guessed. Only `0 < s < r`, separated from the bounds by the body's tolerance, is supported.
+At `s >= r` the ball lies on a face instead; at `s <= 0` the ledge has gone.
+
+The existing circular-section generator builds the round from its centre line, wall contact and
+edge rail. The ordinary face-move executive retrims wall and round together, preserving their
+attributes. Exact cylinder recognition, wall tangency and the straight supporting rail are
+checked before committing. A failed construction, changed contact or unsupported support rolls
+back the whole move and keeps the existing refusal; cancellation propagates as cancellation.
+Rings need the coaxial cylinder/circular-rail construction and torus fold proof and stay refused,
+as do tilted walls, non-exact cylinders and unknown ledges. A fillet cut later by the moved face
+keeps its existing behaviour, and moves without these dependencies keep their existing path.
+Tests: `offset_side_beside_foot_round.rs` and solidcore-ops' offset tests.
 
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane not square to the pull turns about its
 line on the neutral plane until its angle with the pull is its own lean plus the draft angle (a

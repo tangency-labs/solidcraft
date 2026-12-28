@@ -558,64 +558,99 @@ impl RibBySlot {
     }
 }
 
-/// #42589: a round that rests on a slot's edge can't follow a face it depends on: the rib's wall, the
-/// slot's wall or the face the rib stands on. Moved, it was left as it was, cut or carried, with no
-/// message (38446.802 for 38451.333 mm³ with the rib's wall out by 0.5). The move is refused, saying
-/// what to do, and that gives the part by hand.
+/// #42589: the round follows its tangent wall, or the slot's edge where the original ledge is
+/// known. Mirroring the part changes neither construction nor volume. Moving the floor still
+/// needs a different construction and is refused without changing the body.
 #[test]
-fn a_face_beside_a_round_resting_on_a_slot_s_edge_is_refused_and_moves_before_the_round() {
+fn a_face_beside_a_round_resting_on_a_slot_s_edge_moves_with_the_round() {
     for side in [1.0, -1.0] {
         let part = RibBySlot { side };
         let mut s = part.drawn(0.0, 0.0);
         part.round(&mut s, 0.0);
         let before = volume(&mut s);
+        let face_names = names(&mut s);
         assert!(rel(before, RibBySlot::volume(0.0, 0.0)) < 1e-9, "side {side}: {before}");
-        let (rib, slot, floor) = (json!([side * 3.0, 7, 5]), json!([side * 5.0, -4, 5]), json!([-side * 30.0, 0, 12]));
-        for by in [0.5, -0.5] {
-            for (face, way) in [(&rib, [side * by, 0.0, 0.0]), (&slot, [side * by, 0.0, 0.0]), (&floor, [0.0, by, 0.0])] {
-                for (command, params) in [
-                    ("solid.offset_face", json!({"body": "P", "faces": [face], "distance": by})),
-                    ("solid.transform_face", json!({"body": "P", "face": face, "translate": way})),
-                ] {
-                    let e = s.execute(command, &params).unwrap_err().to_string();
-                    assert!(e.contains("move the face first, then make the fillet"), "{command} {params}: {e}");
-                    assert!(rel(volume(&mut s), before) < 1e-12, "{command} {params}: unchanged");
-                }
+        for (rib_by, slot_by) in [(0.5, 0.0), (-0.5, 0.0), (0.0, 0.5), (0.0, -0.5)] {
+            let (face, by) = if rib_by == 0.0 { ([side * 5.0, -4.0, 5.0], slot_by) } else { ([side * 3.0, 7.0, 5.0], rib_by) };
+            for (command, params) in [
+                ("solid.offset_face", json!({"body": "P", "faces": [face], "distance": by})),
+                ("solid.transform_face", json!({"body": "P", "face": face, "translate": [side * by, 0, 0]})),
+            ] {
+                assert!(s.preview(&[(command.to_owned(), params.clone())]).is_ok(), "side {side}: {command} {params}");
+                assert!(rel(volume(&mut s), before) < 1e-12, "preview leaves the document unchanged");
+                run(&mut s, command, params);
+                let (got, want) = (volume(&mut s), RibBySlot::volume(rib_by, slot_by));
+                assert!(rel(got, want) < 1e-9, "side {side}, {command}, {rib_by} {slot_by}: {got}, want {want}");
+                assert_eq!(names(&mut s), face_names, "the round and its neighbours keep their names");
+                run(&mut s, "edit.undo", json!({}));
             }
         }
+        for by in [0.5, -0.5] {
+            let floor = [-side * 30.0, 0.0, 12.0];
+            for (command, params) in [
+                ("solid.offset_face", json!({"body": "P", "faces": [floor], "distance": by})),
+                ("solid.transform_face", json!({"body": "P", "face": floor, "translate": [0, by, 0]})),
+            ] {
+                let e = s.execute(command, &params).unwrap_err().to_string();
+                assert!(e.contains("move the face first, then make the fillet"), "{command} {params}: {e}");
+                assert!(rel(volume(&mut s), before) < 1e-12, "{command} {params}: unchanged");
+            }
+        }
+        // Moving the sharp face first and then rounding remains supported too.
         for (rib_by, slot_by) in [(0.5, 0.0), (-0.5, 0.0), (0.0, 0.5), (0.0, -0.5)] {
             let mut s = part.drawn(0.0, 0.0);
-            let (face, by) = if rib_by == 0.0 { (&slot, slot_by) } else { (&rib, rib_by) };
+            let (face, by) = if rib_by == 0.0 { ([side * 5.0, -4.0, 5.0], slot_by) } else { ([side * 3.0, 7.0, 5.0], rib_by) };
             run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [face], "distance": by}));
             part.round(&mut s, rib_by);
             let (got, want) = (volume(&mut s), RibBySlot::volume(rib_by, slot_by));
-            assert!(rel(got, want) < 1e-9, "side {side}, {rib_by} {slot_by}: {got}, want {want}");
+            assert!(rel(got, want) < 1e-9, "side {side}, moved first, {rib_by} {slot_by}: {got}, want {want}");
         }
     }
 }
 
-/// The same with Replace Face, which moves the wall onto a plane as Offset Face or Transform Face does.
-/// The wall on the other side still moves. A wall that lies on the plane already is not moved.
+/// Replace Face uses the same construction for parallel planes. A leaned target still refuses,
+/// including a selection whose first face could move: the whole command rolls back.
 #[test]
-fn a_wall_replaced_beside_a_round_on_an_edge_is_refused_and_replaced_before_the_round() {
+fn a_wall_replaced_beside_a_round_on_an_edge_takes_the_round_with_it() {
     for side in [1.0, -1.0] {
         let part = RibBySlot { side };
         let mut s = part.drawn(0.0, 0.0);
         part.round(&mut s, 0.0);
         let before = volume(&mut s);
+        let face_names = names(&mut s);
         let (wall, other) = ([side * 3.0, 7.0, 5.0], [-side * 3.0, 7.0, 5.0]);
         let onto = |faces: &[[f64; 3]], x: f64, lean: f64| json!({"body": "P", "faces": faces, "target": {"origin": [side * x, 0, 0], "normal": [side, lean, 0]}});
-        for params in [onto(&[wall], 3.5, 0.0), onto(&[wall], 2.5, 0.0), onto(&[wall], 3.3, 0.05), onto(&[wall], 3.3, -0.05)] {
+        for by in [0.5, -0.5] {
+            run(&mut s, "solid.replace_face", onto(&[wall], 3.0 + by, 0.0));
+            let (got, want) = (volume(&mut s), RibBySlot::volume(by, 0.0));
+            assert!(rel(got, want) < 1e-9, "side {side}, replaced by {by}: {got}, want {want}");
+            assert_eq!(names(&mut s), face_names);
+            run(&mut s, "edit.undo", json!({}));
+        }
+        for by in [0.5, -0.5] {
+            run(&mut s, "solid.replace_face", onto(&[[side * 5.0, -4.0, 5.0]], 5.0 + by, 0.0));
+            let (got, want) = (volume(&mut s), RibBySlot::volume(0.0, by));
+            assert!(rel(got, want) < 1e-9, "side {side}, edge replaced by {by}: {got}, want {want}");
+            assert_eq!(names(&mut s), face_names);
+            run(&mut s, "edit.undo", json!({}));
+        }
+        for params in [onto(&[wall], 3.3, 0.05), onto(&[wall], 3.3, -0.05)] {
             let e = s.execute("solid.replace_face", &params).unwrap_err().to_string();
             assert!(e.contains("move the face first, then make the fillet"), "{params}: {e}");
             assert!(rel(volume(&mut s), before) < 1e-12, "{params}: unchanged");
         }
-        // picked with a wall that moves first
         let x = if side > 0.0 { -3.0 } else { -2.5 };
         run(&mut s, "solid.box", json!({"corner": [x, -1, 14], "length": 5.5, "width": 9, "height": 8, "operation": "join", "targets": ["P"]}));
         let (more, first) = (volume(&mut s), [side * 2.5, 7.0, 18.0]);
-        let e = s.execute("solid.replace_face", &onto(&[first, wall], 3.5, 0.0)).unwrap_err().to_string();
+        let e = s.execute("solid.replace_face", &onto(&[first, wall], 3.3, 0.05)).unwrap_err().to_string();
         assert!(e.contains("move the face first, then make the fillet"), "side {side}, second: {e}");
+        assert!(rel(volume(&mut s), more) < 1e-12, "the first face also rolls back");
+        run(&mut s, "solid.replace_face", onto(&[first, wall], 3.5, 0.0));
+        // The upper wall adds 1 * 8 * 8; the rib and round add their independent section change.
+        let want = more + 64.0 + RibBySlot::volume(0.5, 0.0) - before;
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-9, "side {side}, both walls: {got}, want {want}");
+        run(&mut s, "edit.undo", json!({}));
         run(&mut s, "solid.replace_face", onto(&[first], 3.5, 0.0));
         let got = volume(&mut s);
         assert!(rel(got, more + 8.0 * 8.0) < 1e-9, "side {side}, the first wall alone: {got}");
@@ -626,13 +661,160 @@ fn a_wall_replaced_beside_a_round_on_an_edge_is_refused_and_replaced_before_the_
         run(&mut s, "solid.replace_face", onto(&[other], -3.5, 0.0));
         let got = volume(&mut s);
         assert!(rel(got, before + 0.5 * 8.0 * 10.0) < 1e-9, "side {side}, the other wall: {got}");
-
         let mut s = part.drawn(0.0, 0.0);
         run(&mut s, "solid.replace_face", onto(&[wall], 3.5, 0.0));
         part.round(&mut s, 0.5);
         let (got, want) = (volume(&mut s), RibBySlot::volume(0.5, 0.0));
         assert!(rel(got, want) < 1e-9, "side {side}, replaced first: {got}, want {want}");
     }
+}
+
+/// The ball is supported by the wall and edge only for 0 < s < r. Check both sides of both
+/// limits; a refused command or preview preserves the body and all face names.
+#[test]
+fn a_round_resting_on_an_edge_follows_only_inside_the_strip_limits() {
+    let part = RibBySlot { side: 1.0 };
+    let mut s = part.drawn(0.0, 0.0);
+    part.round(&mut s, 0.0);
+    let before = volume(&mut s);
+    let face_names = names(&mut s);
+    for slot in [false, true] {
+        let face = if slot { [5.0, -4.0, 5.0] } else { [3.0, 7.0, 5.0] };
+        for width in [0.01, 2.99, 0.0, -0.01, 3.0, 3.01] {
+            let by = if slot { width - 2.0 } else { 2.0 - width };
+            for (command, params) in [
+                ("solid.offset_face", json!({"body": "P", "faces": [face], "distance": by})),
+                ("solid.transform_face", json!({"body": "P", "face": face, "translate": [by, 0, 0]})),
+            ] {
+                let preview = s.preview(&[(command.to_owned(), params.clone())]);
+                if width > 0.0 && width < FOOT {
+                    assert!(preview.is_ok(), "{command}, slot {slot}, width {width}");
+                    run(&mut s, command, params);
+                    let want = if slot { RibBySlot::volume(0.0, by) } else { RibBySlot::volume(by, 0.0) };
+                    let got = volume(&mut s);
+                    assert!(rel(got, want) < 1e-9, "{command}, slot {slot}, width {width}: {got}, want {want}");
+                    assert_eq!(names(&mut s), face_names);
+                    run(&mut s, "edit.undo", json!({}));
+                } else {
+                    let shown = preview.err().map(|e| e.to_string()).unwrap_or_default();
+                    let made = s.execute(command, &params).unwrap_err().to_string();
+                    assert!(shown.contains("move the face first, then make the fillet"), "preview {command}, width {width}: {shown}");
+                    assert!(made.contains("move the face first, then make the fillet"), "{command}, width {width}: {made}");
+                }
+                assert!(rel(volume(&mut s), before) < 1e-12, "{command}, width {width}: unchanged");
+                assert_eq!(names(&mut s), face_names);
+            }
+        }
+    }
+}
+
+/// Rotating the whole part does not change which wall and edge support its round.
+#[test]
+fn a_turned_wall_takes_its_round_along_the_edge() {
+    let part = RibBySlot { side: 1.0 };
+    let mut s = part.drawn(0.0, 0.0);
+    part.round(&mut s, 0.0);
+    run(&mut s, "solid.move", json!({"bodies": ["P"], "origin": [0, 0, 0], "axis": [0, 1, 0], "angle": "37 deg"}));
+    let (sin, cos) = (37.0 * PI / 180.0).det_sin_cos();
+    let face = [3.0 * cos + 5.0 * sin, 7.0, -3.0 * sin + 5.0 * cos];
+    let before = names(&mut s);
+    for by in [0.5, -0.5] {
+        for (command, params) in [
+            ("solid.offset_face", json!({"body": "P", "faces": [face], "distance": by})),
+            ("solid.transform_face", json!({"body": "P", "face": face, "translate": [by * cos, 0, -by * sin]})),
+        ] {
+            run(&mut s, command, params);
+            let (got, want) = (volume(&mut s), RibBySlot::volume(by, 0.0));
+            assert!(rel(got, want) < 1e-9, "{command}, by {by}: {got}, want {want}");
+            assert_eq!(names(&mut s), before);
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+}
+
+/// The opposite wall has its own edge-supported round. Only the moved wall's round changes;
+/// both names survive. The extra slot removes 8 * 5 * 12 and the extra foot adds 10 A(2).
+#[test]
+fn one_wall_moves_on_a_rib_with_two_rounds_resting_on_edges() {
+    let part = RibBySlot { side: 1.0 };
+    let mut s = part.drawn(0.0, 0.0);
+    run(&mut s, "solid.box", json!({"corner": [-13, -5, -1], "length": 8, "width": 6, "height": 13, "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "radius": FOOT, "edges": [[3, 0, 5], [-3, 0, 5]]}));
+    let added = RibBySlot::volume(0.0, 0.0) - 80.0 * 20.0 * 24.0;
+    let before = names(&mut s);
+    for side in [1.0, -1.0] {
+        for by in [0.5, -0.5] {
+            run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [[side * 3.0, 7, 5]], "distance": by}));
+            let (got, want) = (volume(&mut s), RibBySlot::volume(by, 0.0) - 8.0 * 5.0 * 12.0 + added);
+            assert!(rel(got, want) < 1e-9, "side {side}, by {by}: {got}, want {want}");
+            assert_eq!(names(&mut s), before);
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+}
+
+/// A repeated face move goes through the same operation after an earlier copy changed the body.
+/// Three separate copies of the rib and slot contribute three copies of the analytic section.
+#[test]
+fn a_patterned_wall_move_takes_each_round_along_its_edge() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-40, -20, 0], "length": 80, "width": 20, "height": 24, "body_name": "P"}));
+    for x in [-24, 0, 24] {
+        run(&mut s, "solid.box", json!({"corner": [x + 5, -5, -1], "length": 8, "width": 6, "height": 13, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "solid.box", json!({"corner": [x - 3, -1, 0], "length": 6, "width": 9, "height": 10, "operation": "join", "targets": ["P"]}));
+    }
+    run(&mut s, "solid.fillet", json!({"body": "P", "radius": FOOT, "edges": [[-21, 0, 5], [3, 0, 5], [27, 0, 5]]}));
+    let before = names(&mut s);
+    run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [[-21, 7, 5]], "distance": 0.5, "name": "Widen"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Widen"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 24}));
+    let want = 80.0 * 20.0 * 24.0 + 3.0 * (RibBySlot::volume(0.5, 0.0) - 80.0 * 20.0 * 24.0);
+    let got = volume(&mut s);
+    assert!(rel(got, want) < 1e-9, "{got}, want {want}");
+    assert_eq!(names(&mut s), before);
+}
+
+/// A toroidal foot needs a ring construction, so it keeps the existing refusal and body.
+#[test]
+fn a_round_resting_on_a_disc_s_edge_stays_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 6, "height": 5, "body_name": "P"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 4], "radius": 4, "height": 9, "operation": "join", "targets": ["P"]}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "radius": FOOT, "edges": [[4, 0, 5]]}));
+    let before = volume(&mut s);
+    let face_names = names(&mut s);
+    for face in [[4, 0, 11], [6, 0, 2]] {
+        for by in [0.5, -0.5] {
+            let params = json!({"body": "P", "faces": [face], "distance": by});
+            let e = s.execute("solid.offset_face", &params).unwrap_err().to_string();
+            assert!(e.contains("move the face first, then make the fillet"), "{params}: {e}");
+            assert!(rel(volume(&mut s), before) < 1e-12);
+            assert_eq!(names(&mut s), face_names);
+        }
+    }
+}
+
+/// Saving and reopening retain the names that identify the original ledge for the next move.
+#[test]
+fn a_round_following_its_wall_can_follow_again_after_opening() {
+    let part = RibBySlot { side: 1.0 };
+    let mut s = part.drawn(0.0, 0.0);
+    part.round(&mut s, 0.0);
+    run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [[3, 7, 5]], "distance": 0.5}));
+    let before = names(&mut s);
+    let dir = std::env::temp_dir().join(format!("solidcraft-edge-rest-follow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("part.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(names(&mut opened), before);
+    for s in [&mut s, &mut opened] {
+        run(s, "solid.offset_face", json!({"body": "P", "faces": [[5, -4, 5]], "distance": 0.25}));
+        let (got, want) = (volume(s), RibBySlot::volume(0.5, 0.25));
+        assert!(rel(got, want) < 1e-9, "{got}, want {want}");
+        assert_eq!(names(s), before);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The same with a fillet that is stored as a spline, only close to a cylinder: with the rib's wall out
@@ -704,7 +886,7 @@ fn faces_a_round_on_a_slot_s_edge_does_not_depend_on_still_move() {
 
 /// `offset-beside-round-on-edge-0.75.0.sc`, saved by SolidCraft 0.75.0, is that part with the rib's
 /// wall moved out by 0.5 after the round was made. It opens as it was saved, with a note, and Undo
-/// shows the step refused, with what to do instead.
+/// shows the rebuilt wall with its round following it.
 #[test]
 fn a_wall_moved_beside_a_round_on_an_edge_by_0_75_0_is_kept_and_said() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-beside-round-on-edge-0.75.0.sc");
@@ -716,8 +898,9 @@ fn a_wall_moved_beside_a_round_on_an_edge_by_0_75_0_is_kept_and_said() {
     assert!(said.contains("as it was saved"), "{said}");
     assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
     run(&mut s, "edit.undo", json!({}));
-    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(ToString::to_string)).collect();
-    assert!(matches!(errors.as_slice(), [one] if one.contains("move the face first")), "{errors:?}");
+    let want = RibBySlot::volume(0.5, 0.0);
+    assert!(rel(volume(&mut s), want) < 1e-9, "rebuilt: {}, want {want}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
 /// #42589: a fillet that a cut ended later looks the same as one that rests on an edge, and the face
@@ -838,10 +1021,10 @@ fn the_face_of_a_cut_along_a_foot_fillet_still_moves() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A round that rests on an older face's edge stays refused with other features after it: a face moved
-/// elsewhere, a hole, a sketch.
+/// A round follows an older edge with unrelated features after it: a face moved elsewhere,
+/// a hole and a sketch. Those features do not change the original ledge's identity.
 #[test]
-fn a_round_on_a_slot_s_edge_is_refused_with_features_after_it_too() {
+fn a_round_on_a_slot_s_edge_follows_with_features_after_it_too() {
     let part = RibBySlot { side: 1.0 };
     let mut s = part.drawn(0.0, 0.0);
     part.round(&mut s, 0.0);
@@ -851,8 +1034,12 @@ fn a_round_on_a_slot_s_edge_is_refused_with_features_after_it_too() {
     run(&mut s, "sketch.finish", json!({}));
     let before = volume(&mut s);
     for by in [0.5, -0.5] {
-        let e = s.execute("solid.offset_face", &json!({"body": "P", "faces": [[5, -4, 5]], "distance": by})).unwrap_err().to_string();
-        assert!(e.contains("move the face first, then make the fillet"), "by {by}: {e}");
-        assert!(rel(volume(&mut s), before) < 1e-12, "by {by}: unchanged");
+        run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [[5, -4, 5]], "distance": by}));
+        // The opposite wall adds 0.5 * 8 * 10; the hole removes pi * 2^2 * 24.
+        let want = RibBySlot::volume(0.0, by) + 40.0 - 96.0 * PI;
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-9, "by {by}: {got}, want {want}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(rel(volume(&mut s), before) < 1e-12, "by {by}: undo");
     }
 }

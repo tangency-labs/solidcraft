@@ -2031,8 +2031,10 @@ pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
 /// sweeps: `warning` then says so, once.
 fn offset_faces_noting(by: (&Document, &Feature), mb: &ModelBody, faces: &[Vec3], d: f64, warning: &mut Option<String>) -> Result<Body> {
     let body = &mb.body;
-    refuse_round_left_on_edge(by, mb, None, faces, None)?;
-    let moved = kernel::offset_faces(body, faces, d)?;
+    let moved = match move_rounds_on_edges(by, mb, None, faces, d, None)? {
+        Some(moved) => moved,
+        None => kernel::offset_faces(body, faces, d)?,
+    };
     if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(body) && !warning.as_deref().is_some_and(|w| w.contains(APPROXIMATE_FLANK)) {
         append_warning(
             warning,
@@ -2044,8 +2046,8 @@ fn offset_faces_noting(by: (&Document, &Feature), mb: &ModelBody, faces: &[Vec3]
     Ok(moved)
 }
 
-/// Refuses a move of the faces at `faces` that a fillet's round, resting on a sharp edge, would not
-/// follow (#42589): it was left as it was, cut or carried, with nothing said. The kernel finds the
+/// Moves fillets resting on sharp edges with the faces at `faces`, or refuses the whole move
+/// where their supports cannot follow (#42589). The kernel finds the
 /// faces that lie so by their shape, and a face's name says that a fillet made it: an arc that was
 /// drawn stays where it was drawn, and a face with no such name (in an imported file) is let be.
 /// So is a fillet that the moved face cut into after it was made ([`crate::cut_later`]): it ends
@@ -2053,17 +2055,23 @@ fn offset_faces_noting(by: (&Document, &Feature), mb: &ModelBody, faces: &[Vec3]
 /// `motion` is Transform Face's translation, origin, axis and angle. `step` is what the feature has
 /// made of `mb` so far, where it has changed it: such a body has no names yet, so its faces are
 /// followed back to those of `mb`.
-fn refuse_round_left_on_edge(
+fn move_rounds_on_edges(
     (doc, f): (&Document, &Feature),
     mb: &ModelBody,
     step: Option<&Traced>,
     faces: &[Vec3],
+    distance: f64,
     motion: Option<(Vec3, Vec3, Vec3, f64)>,
-) -> Result<()> {
-    // (a question that fails refuses nothing: the move itself says what is wrong)
-    let left = kernel::rounds_left_on_edges(step.map_or(&mb.body, |step| &step.body), faces, motion).unwrap_or_default();
+) -> Result<Option<Body>> {
+    let body = step.map_or(&mb.body, |step| &step.body);
+    let left = match kernel::rounds_left_on_edges(body, faces, motion) {
+        Ok(left) => left,
+        Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+        // An inconclusive discovery query keeps the ordinary move's own answer.
+        Err(_) => Vec::new(),
+    };
     if left.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let names = crate::naming::face_names(mb);
     // The names of the faces of `mb` that face `f` was.
@@ -2087,16 +2095,42 @@ fn refuse_round_left_on_edge(
         };
         own.into_iter().filter_map(|f| names.get(f).map(String::as_str)).collect()
     };
-    let stays_behind = |round: usize, holds: Option<usize>| {
-        named(round)
-            .into_iter()
-            .filter(|round| crate::naming::blend_sides(round).is_some())
-            .any(|round| holds.is_none_or(|face| named(face).into_iter().any(|face| crate::cut_later::was_there_first(doc, f, face, round))))
-    };
-    if left.iter().any(|&(round, holds)| stays_behind(round, holds)) {
-        return Err(DocError::Invalid(ROUND_LEFT_ON_EDGE.into()));
+    // Compare names, not positions: only surviving pieces of the original supports may
+    // establish the ledge. Include the copy suffix so a different instance cannot supply it.
+    let plain = |name: &str| crate::naming::strip_piece(&crate::piece_names::strip_qualifiers(name)).to_string();
+    let mut rounds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (round, holds) in left {
+        let mut ledges = Vec::new();
+        let mut follows = false;
+        for name in named(round) {
+            let Some((one, two)) = crate::naming::blend_sides(name) else { continue };
+            if holds.is_some_and(|face| !named(face).into_iter().any(|face| crate::cut_later::was_there_first(doc, f, face, name))) {
+                continue;
+            }
+            follows = true;
+            let copy = crate::naming::split_instance(name).1;
+            let supports = [plain(&format!("{one}{copy}")), plain(&format!("{two}{copy}"))];
+            for face in 0..body.face_count() {
+                if named(face).into_iter().any(|face| supports.contains(&plain(face)) && crate::cut_later::was_there_first(doc, f, face, name)) {
+                    ledges.push(face);
+                }
+            }
+        }
+        if follows {
+            ledges.sort_unstable();
+            ledges.dedup();
+            rounds.entry(round).or_default().extend(ledges);
+        }
     }
-    Ok(())
+    if rounds.is_empty() {
+        return Ok(None);
+    }
+    let rounds: Vec<_> = rounds.into_iter().collect();
+    match kernel::move_faces_with_edge_rounds(body, faces, distance, motion, &rounds) {
+        Ok(body) => Ok(Some(body)),
+        Err(e @ kernel::KernelError::Stopped(_)) => Err(e.into()),
+        Err(_) => Err(DocError::Invalid(ROUND_LEFT_ON_EDGE.into())),
+    }
 }
 
 /// Why such a move is refused, and what to do instead.
@@ -33851,8 +33885,11 @@ impl FaceMotion {
     }
 
     fn apply(self, by: (&Document, &Feature), owner: &mut ModelBody) -> Result<()> {
-        refuse_round_left_on_edge(by, owner, None, &[self.at], Some((self.translate, self.origin, self.axis, self.angle)))?;
-        let result = kernel::transform_face(&owner.body, self.at, self.translate, self.origin, self.axis, self.angle)?;
+        let motion = Some((self.translate, self.origin, self.axis, self.angle));
+        let result = match move_rounds_on_edges(by, owner, None, &[self.at], 0.0, motion)? {
+            Some(moved) => moved,
+            None => kernel::transform_face(&owner.body, self.at, self.translate, self.origin, self.axis, self.angle)?,
+        };
         if !result.same_shape(&owner.body) {
             *owner = owner.remade(Traced::step(result, &[&owner.traced()]));
         }

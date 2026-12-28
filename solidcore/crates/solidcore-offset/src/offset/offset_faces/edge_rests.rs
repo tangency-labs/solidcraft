@@ -4,14 +4,15 @@
 //! instead of the ledge (`blend::edge_support`). Such a round has one tangent neighbour only, the
 //! wall, so it is no blend that a face move takes off and puts back: the wall, the ledge or the
 //! face past its edge moved, and the round stayed where it was, or was cut or carried on, with
-//! nothing said. The ball's place hangs on all three faces, so every such move leaves a wrong
-//! round. The faces that lie so are found here; whether one is a fillet's, and no arc somebody
-//! drew, is the caller's to know: a straight round is stored as its cylinder, with no definition.
+//! nothing said. Discovery names those dependencies; the caller identifies the fillets and
+//! surviving pieces of their original ledges. Straight rounds follow parallel wall moves or
+//! edges sliding in a known ledge plane, through the existing circular section and face-move
+//! construction. Unsupported contacts keep the refusal. A drawn arc has no fillet ownership.
 
 use super::{
     edge, end_vertices, face_across, face_edges, outward_normal, Stretch, TANGENCY_TOL_DEG,
 };
-use crate::error::Result;
+use crate::error::{Result, SolidError};
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3};
@@ -299,6 +300,8 @@ pub fn rounds_left_on_edges(
 
 /// How a round rests on an edge.
 struct Rest {
+    /// The actual sharp rail, where it is present in the topology.
+    rim: Option<EdgeId>,
     /// Points of the edge.
     edge: [Point3; 3],
     /// The walls the round is tangent to.
@@ -361,12 +364,16 @@ fn rest_of(k: &Kernel, b: &mut Brep, round: FaceId, tol: f64) -> Result<Option<R
                 walls.extend(face_across(b, e, round)?);
             }
         }
-        return Ok(Some(Rest { edge, walls }));
+        return Ok(Some(Rest {
+            rim: None,
+            edge,
+            walls,
+        }));
     }
     let Some(ball) = Ball::of(k, b, round, tol)? else {
         return Ok(None);
     };
-    let (mut walls, mut edge) = (Vec::new(), None);
+    let (mut walls, mut edge, mut rim) = (Vec::new(), None, None);
     for e in face_edges(b, round)? {
         let Some(other) = face_across(b, e, round)? else {
             continue;
@@ -381,6 +388,7 @@ fn rest_of(k: &Kernel, b: &mut Brep, round: FaceId, tol: f64) -> Result<Option<R
             walls.push(other);
         } else {
             edge = Some(at);
+            rim = Some(e);
         }
     }
     let Some(edge) = edge.filter(|_| !walls.is_empty()) else {
@@ -402,7 +410,7 @@ fn rest_of(k: &Kernel, b: &mut Brep, round: FaceId, tol: f64) -> Result<Option<R
             }
         }
     }
-    Ok(Some(Rest { edge, walls }))
+    Ok(Some(Rest { rim, edge, walls }))
 }
 
 /// Points of the edge that `round` rests on by its own definition. The support a ball rests on is
@@ -465,4 +473,319 @@ fn lies_on(k: &Kernel, points: &[Point3], surface: &Surface, tol: f64) -> Result
         }
     }
     Ok(true)
+}
+
+const FOLLOW: &str = "offset::offset_faces::edge_rests::follow";
+
+fn cannot_follow() -> SolidError {
+    SolidError::invalid_input(
+        FOLLOW,
+        "the fillet beside this face rests on an edge, so it cannot follow the face",
+    )
+}
+
+/// Moves faces and the named fillets that rest on edges together. The caller supplies only
+/// fillet ownership and surviving faces named as its original supports, where known. A wall
+/// move needs no ledge: the fixed edge and the wall determine its ball. A moving edge needs
+/// that ledge; its plane is never inferred from the missing face below the round.
+///
+/// The circular section generator builds the round between the ball's wall contact and the
+/// edge. The ordinary face-move executive retrims all the new surfaces in one transaction,
+/// including any ordinary blends beside them. No sharp foot is restored or invented.
+///
+/// # Errors
+/// Unsupported supports, a strip outside `0 < s < r`, a failed move or a failed exact support
+/// check. Cancellation is propagated. Every failure leaves the input untouched.
+pub fn move_with_edge_rounds(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    distance: f64,
+    motion: Option<&crate::topology::brep::local_operation::FaceMotion>,
+    rounds: &[(FaceId, Vec<FaceId>)],
+) -> Result<()> {
+    use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+    b.with_rollback(
+        |b| {
+            let mut moved = faces.to_vec();
+            let mut surfaces = Vec::new();
+            for &face in faces {
+                k.check_cancelled(FOLLOW)?;
+                let offset;
+                let motion = match motion {
+                    Some(motion) => motion,
+                    None => {
+                        let plane = consumed::plane(b, face)?.ok_or_else(cannot_follow)?;
+                        offset =
+                            FaceMotion::new(plane.normal * distance, Point3::ZERO, Vec3::Z, 0.0)?;
+                        &offset
+                    }
+                };
+                surfaces
+                    .push(transformed_face_surface(k, b, face, motion)?.ok_or_else(cannot_follow)?);
+            }
+            let mut checks = Vec::new();
+            for (round, ledges) in rounds {
+                let round = *round;
+                if moved.contains(&round) {
+                    return Err(cannot_follow());
+                }
+                let (surface, check) = rebuilt(k, b, round, ledges, faces, &surfaces)?;
+                moved.push(round);
+                surfaces.push(surface);
+                checks.push(check);
+            }
+            super::OffsetFacesExecutive::new().move_onto(k, b, &moved, surfaces)?;
+            for check in checks {
+                check.verify(k, b)?;
+            }
+            Ok(())
+        },
+        Result::is_ok,
+    )
+}
+
+/// The exact cylinder and its two contacts that the move must leave, on the same named face.
+struct Contacts {
+    round: FaceId,
+    wall: FaceId,
+    centre: Point3,
+    axis: Vec3,
+    radius: f64,
+    edge: Point3,
+}
+
+impl Contacts {
+    fn verify(&self, k: &Kernel, b: &mut Brep) -> Result<()> {
+        k.check_cancelled(FOLLOW)?;
+        let tol = b.tolerance();
+        let surface = b
+            .face(self.round)?
+            .surface
+            .as_ref()
+            .ok_or_else(cannot_follow)?;
+        let (origin, axis, radius) = exact_cylinder(k, surface, tol)?;
+        if (radius - self.radius).abs() > tol
+            || axis.cross(self.axis).length() * radius > tol
+            || (origin - self.centre).cross(self.axis).length() > tol
+            || ((self.edge - origin).cross(axis).length() - radius).abs() > tol
+        {
+            return Err(cannot_follow());
+        }
+        let wall = consumed::plane(b, self.wall)?.ok_or_else(cannot_follow)?;
+        if (wall.normal.dot(self.centre - wall.origin) - radius).abs() > tol
+            || wall.normal.dot(axis).abs() * radius > tol
+        {
+            return Err(cannot_follow());
+        }
+        let contact = self.centre - wall.normal * radius;
+        let (mut touches_wall, mut through_edge) = (false, false);
+        for e in face_edges(b, self.round)? {
+            let rail = Stretch::of(b, e)?;
+            if face_across(b, e, self.round)? == Some(self.wall) {
+                let (a, z, _) = straight(k, &rail, tol)?;
+                if [a, z]
+                    .iter()
+                    .any(|&p| (p - contact).cross(axis).length() > tol)
+                {
+                    return Err(cannot_follow());
+                }
+                touches_wall = true;
+            } else if samples_of(k, b, e)?
+                .iter()
+                .all(|&p| (p - self.edge).cross(axis).length() <= tol)
+            {
+                let (a, z, _) = straight(k, &rail, tol)?;
+                if [a, z]
+                    .iter()
+                    .any(|&p| (p - self.edge).cross(axis).length() > tol)
+                {
+                    return Err(cannot_follow());
+                }
+                through_edge = true;
+            }
+        }
+        if !touches_wall || !through_edge {
+            return Err(cannot_follow());
+        }
+        Ok(())
+    }
+}
+
+fn exact_cylinder(k: &Kernel, surface: &Surface, tol: f64) -> Result<(Point3, Vec3, f64)> {
+    let found = analytic_of(k, surface, tol)?
+        .filter(|found| found.exact)
+        .ok_or_else(cannot_follow)?;
+    match found.implicit {
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } if tan_angle == 0.0 && radius.is_finite() && radius > 0.0 => Ok((origin, axis, radius)),
+        _ => Err(cannot_follow()),
+    }
+}
+
+/// A straight rail proved by its rational control hull, rather than a few collinear samples.
+fn straight(k: &Kernel, stretch: &Stretch, tol: f64) -> Result<(Point3, Point3, Vec3)> {
+    let a = stretch.curve.evaluate_point(k, stretch.over.min())?;
+    let z = stretch.curve.evaluate_point(k, stretch.over.max())?;
+    let axis = (z - a).unitize()?;
+    let net = stretch.curve.bspline_part(k)?.ok_or_else(cannot_follow)?;
+    let data = net.canonical()?;
+    if data.control_points.is_empty()
+        || data.weights.iter().any(|&w| !w.is_finite() || w <= 0.0)
+        || data
+            .control_points
+            .iter()
+            .any(|&p| (p - a).cross(axis).length() > tol)
+    {
+        return Err(cannot_follow());
+    }
+    Ok((a, z, axis))
+}
+
+/// A parallel plane replacement, preserving the old outward sense.
+fn plane_onto(
+    b: &Brep,
+    face: FaceId,
+    faces: &[FaceId],
+    surfaces: &[Surface],
+) -> Result<consumed::Plane> {
+    let mut plane = consumed::plane(b, face)?.ok_or_else(cannot_follow)?;
+    if let Some(i) = faces.iter().position(|&f| f == face) {
+        let Some(SurfaceKind::Plane(onto)) = surfaces.get(i).map(Surface::kind) else {
+            return Err(cannot_follow());
+        };
+        let normal = onto.evaluate_normal().unitize()?;
+        // A tilted wall needs a varying section, not this cylinder construction.
+        if plane.normal.cross(normal).length() > crate::math::EFF_ZERO {
+            return Err(cannot_follow());
+        }
+        plane.origin = onto.position().origin();
+    }
+    Ok(plane)
+}
+
+fn rebuilt(
+    k: &Kernel,
+    b: &mut Brep,
+    round: FaceId,
+    ledges: &[FaceId],
+    faces: &[FaceId],
+    surfaces: &[Surface],
+) -> Result<(Surface, Contacts)> {
+    use crate::blend::fillet_standard_solver::p1::{CircularCrossSectionFsg, FilletSolverType};
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    let tol = b.tolerance();
+    let rest = rest_of(k, b, round, tol)?.ok_or_else(cannot_follow)?;
+    let [wall] = rest.walls.as_slice() else {
+        return Err(cannot_follow());
+    };
+    let old = b.face(round)?.surface.as_ref().ok_or_else(cannot_follow)?;
+    let (origin, cylinder_axis, radius) = exact_cylinder(k, old, tol)?;
+    let rim = Stretch::of(b, rest.rim.ok_or_else(cannot_follow)?)?;
+    let (mut a, mut z, axis) = straight(k, &rim, tol)?;
+    if axis.cross(cylinder_axis).length() * radius > tol {
+        return Err(cannot_follow());
+    }
+    let wall_plane = plane_onto(b, *wall, faces, surfaces)?;
+    let n = wall_plane.normal;
+    if axis.dot(n).abs() > crate::math::EFF_ZERO {
+        return Err(cannot_follow());
+    }
+    let old_centre = origin + cylinder_axis * cylinder_axis.dot(a - origin);
+    let from = old_centre - a;
+    let up = (from - n * from.dot(n)).unitize()?;
+    let raw_normal = old.evaluate_normal(
+        k,
+        b.face(round)?.uv_domain.evaluate(0.5, 0.5),
+        Side::Left,
+        Side::Left,
+    )?;
+    let raw_point = old.evaluate_point(k, b.face(round)?.uv_domain.evaluate(0.5, 0.5))?;
+    let raw_out =
+        raw_normal.dot(raw_point - origin - cylinder_axis * cylinder_axis.dot(raw_point - origin));
+    let hangs = hangs_on(k, b, round, &rest, faces, None, tol)?;
+    if hangs.is_empty() {
+        return Err(cannot_follow());
+    }
+    for moved in hangs.into_iter().flatten() {
+        let mut floor = None;
+        for &ledge in ledges {
+            if let Some(plane) = consumed::plane(b, ledge)? {
+                if plane.normal.cross(up).length() <= crate::math::EFF_ZERO
+                    && plane.normal.dot(a - plane.origin).abs() <= tol
+                    && plane.normal.dot(z - plane.origin).abs() <= tol
+                {
+                    floor = Some(plane);
+                    break;
+                }
+            }
+        }
+        let floor = floor.ok_or_else(cannot_follow)?;
+        let past = plane_onto(b, moved, faces, surfaces)?;
+        // The edge must slide along the known ledge and stay parallel to its original line.
+        let dir = floor.normal.cross(axis).unitize()?;
+        let denominator = past.normal.dot(dir);
+        if denominator.abs() <= crate::math::EFF_ZERO {
+            return Err(cannot_follow());
+        }
+        let shift = dir * (past.normal.dot(past.origin - a) / denominator);
+        a += shift;
+        z += shift;
+    }
+    let strip = n.dot(a - wall_plane.origin);
+    if !(strip > tol && strip < radius - tol) {
+        return Err(cannot_follow());
+    }
+    // C is on the wall's radius-offset plane and on the edge's radius pipe. The old ball
+    // chooses the side of the pipe; no ledge is needed to determine it for a wall move.
+    let across = radius - strip;
+    let height = (strip * (2.0 * radius - strip)).sqrt();
+    let centre = a + n * across + up * height;
+    let end_centre = centre + (z - a);
+    let mut centres = BSplineCurve::create_line_segment(3, centre, end_centre)?;
+    let mut contact =
+        BSplineCurve::create_line_segment(3, centre - n * radius, end_centre - n * radius)?;
+    let mut edge = BSplineCurve::create_line_segment(3, a, z)?;
+    let generator = CircularCrossSectionFsg {
+        approximate_arcs: false,
+        ..Default::default()
+    };
+    let net = generator.create_surface(
+        k,
+        tol,
+        FilletSolverType::ConstRadius,
+        &mut centres,
+        &mut contact,
+        &mut edge,
+    )?;
+    let mut surface = Surface::from(net.clone());
+    let found = analytic_of(k, &surface, tol)?
+        .filter(|f| f.exact)
+        .ok_or_else(cannot_follow)?;
+    // Keep the exact analytic support and the section generator's parameterisation.
+    surface = found.support.ok_or_else(cannot_follow)?.build(k, net)?;
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let uv = domain.evaluate(0.5, 0.5);
+    let p = surface.evaluate_point(k, uv)?;
+    let normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+    if normal.dot(p - centre - axis * axis.dot(p - centre)) * raw_out < 0.0 {
+        surface.reverse(k, SurfParamType::U)?;
+    }
+    surface.set_allow_extension(true);
+    Ok((
+        surface,
+        Contacts {
+            round,
+            wall: *wall,
+            centre,
+            axis,
+            radius,
+            edge: a,
+        },
+    ))
 }

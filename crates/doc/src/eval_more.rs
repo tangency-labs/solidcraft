@@ -219,13 +219,20 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 match cad_geom::plane_geom::face_onto_plane(p.0, n, &tp) {
                     Some(FaceOntoPlane::Offset(d)) => {
                         if d.abs() > 1e-9 {
-                            refuse_round_left_on_edge((doc, f), &mb, changed.then_some(&b), &[p.0], None)?;
-                            b = Traced::step(kernel::offset_faces(&b.body, &[p.0], d)?, &[&b]);
+                            let moved = match move_rounds_on_edges((doc, f), &mb, changed.then_some(&b), &[p.0], d, None)? {
+                                Some(moved) => moved,
+                                None => kernel::offset_faces(&b.body, &[p.0], d)?,
+                            };
+                            b = Traced::step(moved, &[&b]);
                         }
                     }
                     Some(FaceOntoPlane::Turn { origin, axis, angle, translate }) => {
-                        refuse_round_left_on_edge((doc, f), &mb, changed.then_some(&b), &[p.0], Some((translate, origin, axis, angle)))?;
-                        b = Traced::step(kernel::transform_face(&b.body, p.0, translate, origin, axis, angle)?, &[&b]);
+                        let moved =
+                            match move_rounds_on_edges((doc, f), &mb, changed.then_some(&b), &[p.0], 0.0, Some((translate, origin, axis, angle)))? {
+                                Some(moved) => moved,
+                                None => kernel::transform_face(&b.body, p.0, translate, origin, axis, angle)?,
+                            };
+                        b = Traced::step(moved, &[&b]);
                     }
                     None => return Err(DocError::Invalid("not supported yet: replacing a face that is not planar".into())),
                 }

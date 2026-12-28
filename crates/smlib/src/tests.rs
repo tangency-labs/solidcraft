@@ -231,6 +231,7 @@ const ANSWERING: &[&str] = &[
     "shell_faces",
     "shell_faces_with_walls",
     "curved_wall_at_four_face_corner",
+    "move_faces_with_edge_rounds",
     "rounds_left_on_edges",
     "offset_faces_by_index",
     "offset_faces",
@@ -453,6 +454,10 @@ fn every_entry_point_answers() {
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
     assert!(a.offset_faces_by_index(&[usize::MAX], 1.0).is_err());
+    says("move_faces_with_edge_rounds", a.move_faces_with_edge_rounds(&[0], 0.5, None, &[(1, Vec::new())]));
+    assert!(a.move_faces_with_edge_rounds(&[usize::MAX], 0.5, None, &[(0, Vec::new())]).is_err());
+    assert!(a.move_faces_with_edge_rounds(&[0], 0.5, None, &[(usize::MAX, Vec::new())]).is_err());
+    assert!(a.move_faces_with_edge_rounds(&[0], 0.5, None, &[(1, vec![usize::MAX])]).is_err());
     says("rounds_left_on_edges", a.rounds_left_on_edges(&[0, usize::MAX], None));
     says("rounds_left_on_edges", a.rounds_left_on_edges(&[0], Some(([1.0; 3], [0.0; 3], [f64::NAN; 3], 0.5))));
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };

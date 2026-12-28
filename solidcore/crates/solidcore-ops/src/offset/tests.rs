@@ -28807,3 +28807,135 @@ fn two_cylinders_side_by_side_shell_with_a_wall_past_half_their_overlap() {
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
+
+/// A radius-3 foot round between a rib's wall and the edge of a narrower ledge follows either
+/// support. In section, s is the wall-to-edge distance, q = r - s and h = sqrt(r^2 - q^2).
+/// Its added area is A(s) = (r - q/2) h - r^2 acos(q/r)/2, the integral of
+/// h - sqrt(r^2 - (x - r)^2) from 0 to s. The round runs 10 mm along the rib.
+/// Moving the rib out/in 0.5 adds/removes 0.5 * 8 * 10 from the sharp body; moving the slot
+/// away adds 0.5 * 5 * 12. Thus the totals are 38440 + 10 A(1.5), 38360 + 10 A(2.5),
+/// and 38430 + 10 A(2.5). Both entry forms require the exact contact proof before committing.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_round_on_a_sharp_edge_follows_its_wall_and_its_known_ledge() {
+    all_fixes();
+    let op =
+        |a: Body, b: Body, operation| crate::boolean::boolean(a, b, operation).unwrap().unwrap();
+    let block = make_box([-40.0, -20.0, 0.0], [80.0, 20.0, 24.0]).unwrap();
+    let slot = make_box([5.0, -5.0, -1.0], [8.0, 6.0, 13.0]).unwrap();
+    let rib = make_box([-3.0, -1.0, 0.0], [6.0, 9.0, 10.0]).unwrap();
+    let body = op(
+        op(block, slot, crate::BooleanOp::Subtract),
+        rib,
+        crate::BooleanOp::Union,
+    );
+    let foot = edge_at(&body, [3.0, 0.0, 5.0]);
+    blend(&body, Blend::Round, &[foot], &[3.0], &[], Corners::Filled).unwrap();
+    let area = |s: f64| {
+        let q = 3.0 - s;
+        let h = (9.0 - q * q).sqrt();
+        (3.0 - q / 2.0) * h - 4.5 * det::acos(q / 3.0)
+    };
+    assert!(rel(volume(&body), 38_400.0 + 10.0 * area(2.0)) < 1e-9);
+    for transformed in [false, true] {
+        for (point, distance, sharp, width) in [
+            ([3.0, 7.0, 5.0], 0.5, 38_440.0, 1.5),
+            ([3.0, 7.0, 5.0], -0.5, 38_360.0, 2.5),
+            ([5.0, -4.0, 5.0], 0.5, 38_430.0, 2.5),
+        ] {
+            let b = body.copy().unwrap();
+            let o = order(&b);
+            let picked = through(&b, &o, point);
+            // At x=4 the circle's lower branch is y=sqrt(8)-sqrt(5), inside the round.
+            let round = through(&b, &o, [4.0, 8.0_f64.sqrt() - 5.0_f64.sqrt(), 5.0]);
+            // This fixture has one curved face only. Its other faces are all planar pieces
+            // of the original block, slot and rib; the core selects the actual ledge from them.
+            let ledges = if point[0] == 5.0 {
+                (0..o.faces.len()).filter(|&i| i != round).collect()
+            } else {
+                Vec::new()
+            };
+            let motion = transformed.then_some(Motion {
+                translate: [distance, 0.0, 0.0],
+                origin: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                angle: 0.0,
+            });
+            super::move_faces_with_edge_rounds(
+                &b,
+                &o,
+                &[picked],
+                distance,
+                motion,
+                &[(round, ledges)],
+                Contract::Proved,
+            )
+            .unwrap_or_else(|e| {
+                panic!("transformed {transformed}, {point:?}, by {distance}: {e:?}")
+            });
+            b.check_solid().unwrap();
+            assert!(b.is_manifold_solid().unwrap());
+            let (got, want) = (volume(&b), sharp + 10.0 * area(width));
+            assert!(
+                rel(got, want) < 1e-9,
+                "transformed {transformed}, {point:?}, by {distance}: {got}, want {want}"
+            );
+        }
+    }
+    // At s <= 0 there is no ledge; at s >= r the ball sits on the ledge instead of its edge.
+    // The operation must refuse either transition without changing any record geometry.
+    for (point, distance) in [
+        ([3.0, 7.0, 5.0], 2.0),
+        ([3.0, 7.0, 5.0], 2.01),
+        ([3.0, 7.0, 5.0], -1.0),
+        ([3.0, 7.0, 5.0], -1.01),
+        // The moving edge needs a known ledge; an empty list cannot invent one.
+        ([5.0, -4.0, 5.0], 0.5),
+    ] {
+        let b = body.copy().unwrap();
+        let o = order(&b);
+        let picked = through(&b, &o, point);
+        let round = through(&b, &o, [4.0, 8.0_f64.sqrt() - 5.0_f64.sqrt(), 5.0]);
+        let before = serde_json::to_vec(&b.to_record().unwrap().0).unwrap();
+        assert!(
+            super::move_faces_with_edge_rounds(
+                &b,
+                &o,
+                &[picked],
+                distance,
+                None,
+                &[(round, Vec::new())],
+                Contract::Proved,
+            )
+            .is_err(),
+            "by {distance}"
+        );
+        assert_eq!(
+            serde_json::to_vec(&b.to_record().unwrap().0).unwrap(),
+            before,
+            "by {distance}"
+        );
+    }
+    let b = body.copy().unwrap();
+    let o = order(&b);
+    let picked = through(&b, &o, [3.0, 7.0, 5.0]);
+    let round = through(&b, &o, [4.0, 8.0_f64.sqrt() - 5.0_f64.sqrt(), 5.0]);
+    let before = serde_json::to_vec(&b.to_record().unwrap().0).unwrap();
+    let token = crate::cancel::CancelToken::after_polls(1);
+    let cancelled = crate::cancel::within(&token, || {
+        super::move_faces_with_edge_rounds(
+            &b,
+            &o,
+            &[picked],
+            0.5,
+            None,
+            &[(round, Vec::new())],
+            Contract::Proved,
+        )
+    });
+    assert!(matches!(cancelled, Err(Error::Cancelled)), "{cancelled:?}");
+    assert_eq!(
+        serde_json::to_vec(&b.to_record().unwrap().0).unwrap(),
+        before
+    );
+}

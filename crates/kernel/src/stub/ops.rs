@@ -1495,6 +1495,20 @@ pub fn rounds_left_on_edges(_b: &Body, _at: &[Vec3], _motion: Option<(Vec3, Vec3
     Ok(Vec::new())
 }
 
+/// Move faces with their edge-supported fillets.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn move_faces_with_edge_rounds(
+    _b: &Body,
+    _at: &[Vec3],
+    _distance: f64,
+    _motion: Option<(Vec3, Vec3, Vec3, f64)>,
+    _rounds: &[(usize, Vec<usize>)],
+) -> Result<Body> {
+    refused("move faces with edge rounds")
+}
+
 /// How many faces of `b` its record holds by their definition as a sweep: none, as the solidcore
 /// build answers for every body another kernel holds.
 #[must_use]

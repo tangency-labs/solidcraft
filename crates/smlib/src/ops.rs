@@ -1003,6 +1003,27 @@ impl Brep {
         r
     }
 
+    /// Move `faces` with the fillet faces in `rounds`, each with the surviving faces named
+    /// as its original supports. Solidcore selects the ledge among these candidates by geometry.
+    /// The indices use this body's own face order. `motion` takes precedence over `distance`.
+    /// A failure leaves this body unchanged.
+    pub fn move_faces_with_edge_rounds(
+        &self,
+        faces: &[usize],
+        distance: f64,
+        motion: Option<([f64; 3], [f64; 3], [f64; 3], f64)>,
+        rounds: &[(usize, Vec<usize>)],
+    ) -> Result<Brep> {
+        let r = core::offset::move_faces_with_edge_rounds(self.core(), faces, distance, motion, rounds).map(Brep::made_core);
+        trace::made(
+            "move_faces_with_edge_rounds",
+            &[self],
+            &r,
+            || json!({"faces": traced_face_indices(faces), "distance": distance, "motion": motion, "rounds": rounds}),
+        );
+        r
+    }
+
     /// The faces, by index in this body's face order, that look like a round resting on a sharp
     /// edge and that a move of `faces` leaves behind; `motion` is [`Brep::transform_face`]'s
     /// translation, origin, axis and angle, none for [`Brep::offset_faces`]. With each the moved

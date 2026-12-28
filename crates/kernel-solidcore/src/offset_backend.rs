@@ -791,6 +791,48 @@ pub fn rounds_left_on_edges(b: &Body, at: &[Vec3], motion: Option<(Vec3, Vec3, V
     Ok(left.into_iter().filter_map(|(round, by)| Some((own(round)?, by.and_then(own)))).collect())
 }
 
+/// Move the selected faces with the fillet faces `rounds`, carrying the surviving faces named
+/// as each round's original supports. Solidcore selects the ledge among these candidates by
+/// geometry. Face numbers are converted once into native order and carried through the tagged
+/// copy. The result retains the native face history.
+///
+/// # Errors
+/// A missing face or face order; the move's refusal, including cancellation.
+pub fn move_faces_with_edge_rounds(
+    b: &Body,
+    at: &[Vec3],
+    distance: f64,
+    motion: Option<(Vec3, Vec3, Vec3, f64)>,
+    rounds: &[(usize, Vec<usize>)],
+) -> Result<Body> {
+    const NAME: &str = "move faces with edge rounds";
+    b.require_brep(NAME)?;
+    let (sb, order) = smlib_operand_ordered(b)?;
+    let order = order.ok_or_else(|| KernelError::Failed(format!("{NAME}: cannot match the body's face order")))?;
+    let picked = picked_faces(NAME, b, &sb, Some(&order), at, motion.is_none())?;
+    let native = |face: usize| -> Result<usize> {
+        if face >= b.face_count() {
+            return Err(KernelError::Invalid(format!("{NAME}: no face {face}")));
+        }
+        if order.faces.is_empty() {
+            Ok(face)
+        } else {
+            order.faces.iter().position(|&f| f == face).ok_or_else(|| KernelError::Failed(format!("{NAME}: missing selected face")))
+        }
+    };
+    let mapped = rounds
+        .iter()
+        .map(|(round, candidates)| Ok((native(*round)?, candidates.iter().map(|&face| native(face)).collect::<Result<Vec<_>>>()?)))
+        .collect::<Result<Vec<_>>>()?;
+    let motion = motion.map(|(translate, origin, axis, angle)| (translate.into(), origin.into(), axis.into(), angle));
+    let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
+    let made = tagged.move_faces_with_edge_rounds(&picked.smlib, distance, motion, &mapped).map_err(|e| refused(NAME, None, e))?;
+    let (made, history) = finish_run(NAME, b, &sb, Some(order), made)?;
+    let mut changed = picked.input;
+    changed.extend(rounds.iter().map(|(round, _)| *round));
+    Ok(moved_faces(made, history, b, &changed).with_split_lines(b.splits.clone()).inherit_regularization_protection(b))
+}
+
 /// The faces `picked` of `b` moved by `distance`. `sb` is the SMLib form `b` keeps, with its
 /// numbering, and `at` the points that picked the faces, where points did.
 fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFaces, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
