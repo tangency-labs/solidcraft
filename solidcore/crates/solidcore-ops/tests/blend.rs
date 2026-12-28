@@ -49477,7 +49477,7 @@ fn arc_ended_plate_round(width: f64, phi: f64, turned: f64, shift: f64, scale: f
         line([0.0, width], [0.0, 0.0]),
     ];
     let up = [0.0, 0.0, 1.0];
-    let mut b = extrude(
+    let b = extrude(
         &profile,
         up,
         scale * height,
@@ -49490,15 +49490,8 @@ fn arc_ended_plate_round(width: f64, phi: f64, turned: f64, shift: f64, scale: f
     let corner = if far { width } else { 0.0 };
     let e = nearest_edge(&b, place(100.0, corner, height / 2.0));
     let what = format!("width {width} r {r} turned {turned} shift {shift} scale {scale} far {far}");
-    blend(
-        &mut b,
-        Blend::Round,
-        &[e],
-        &[scale * r],
-        &[],
-        Corners::Filled,
-    )
-    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    blend(&b, Blend::Round, &[e], &[scale * r], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{what}: {report}");
     assert_eq!(b.counts().unwrap()[0], 7, "{what}");
