@@ -1606,7 +1606,6 @@ impl SavedModel {
         // All states of a loaded model share one `OriginFrames` cache (as evaluated states do),
         // so joint origin resolution on one state is reused across the timeline.
         let origin_frames = OriginFrames::default();
-        let stock_bodies = vec![std::sync::OnceLock::new(); model_bodies.len()];
         let built = kernel::map_on_threads(records, 16, |s: &Json| -> Result<ModelState> {
             // Runs of consecutive indices, each within the list it indexes.
             let ids = |key: &str, len: usize| -> Result<Vec<usize>> {
@@ -1783,8 +1782,7 @@ impl SavedModel {
                         .get(id)
                         .filter(|b| b.feature == member.feature && b.name == member.body && member.fitted.iter().any(Option::is_some))
                         .ok_or_else(|| bad("saved model: fitted member stock"))?;
-                    let shared = stock_bodies.get(id).ok_or_else(|| bad("saved model: fitted member stock"))?;
-                    member.joint_stock = Some(shared.get_or_init(|| Arc::new(stock.clone())).clone());
+                    member.joint_stock = Some(stock.clone());
                 }
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
                 let unmodified = record.get("unmodified").and_then(Json::as_bool).ok_or_else(|| bad("saved model: frame member identity"))?;
