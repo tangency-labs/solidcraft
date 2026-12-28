@@ -1094,6 +1094,7 @@ fn mirrored_spline_tangent_drag_directions_are_consistent() {
             }
         }
     }
+}
 
 /// Ctrl+Tab with a sketch point held: the drag ends in its own design. It used to go on in the
 /// design that came in, moving its points and dropping its undo steps.

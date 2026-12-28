@@ -15360,157 +15360,157 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::tools::on_click(app, &proj, from, mods.shift);
         app.viewport.draw_drag = Some(from);
     }
-    // A tool's click that moved on the way (#2448) clicks where the button is let go.
-    if resp.dragged_by(egui::PointerButton::Primary) && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.spline.fit_point_5" && t.spline_drag) {
-        let tip = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)).and_then(|p| sketch_point_at(app, &proj, p).map(|v| v.0));
-        if let Some(tool) = app.tool.as_mut()
-            && let Some(last) = tool.spline_tips.last_mut()
-        {
-            *last = tip;
-        }
-    }
-    // Escape can stop egui dragging too; only a real primary-button release ends this handle drag.
-    if resp.drag_stopped_by(egui::PointerButton::Primary) && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.spline.fit_point_5" && t.spline_drag)
-    {
-        let tip = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)).and_then(|p| sketch_point_at(app, &proj, p).map(|v| v.0));
-        if let Some(tool) = app.tool.as_mut() {
-            if let Some(last) = tool.spline_tips.last_mut() {
-                *last = tip;
-            }
-            tool.spline_drag = false;
-        }
+    // A tool's click that moved on the way (#2448) clicks where the button is let go.
+    if resp.dragged_by(egui::PointerButton::Primary) && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.spline.fit_point_5" && t.spline_drag) {
+        let tip = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)).and_then(|p| sketch_point_at(app, &proj, p).map(|v| v.0));
+        if let Some(tool) = app.tool.as_mut()
+            && let Some(last) = tool.spline_tips.last_mut()
+        {
+            *last = tip;
+        }
+    }
+    // Escape can stop egui dragging too; only a real primary-button release ends this handle drag.
+    if resp.drag_stopped_by(egui::PointerButton::Primary) && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.spline.fit_point_5" && t.spline_drag)
+    {
+        let tip = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)).and_then(|p| sketch_point_at(app, &proj, p).map(|v| v.0));
+        if let Some(tool) = app.tool.as_mut() {
+            if let Some(last) = tool.spline_tips.last_mut() {
+                *last = tip;
+            }
+            tool.spline_drag = false;
+        }
     }
 
-    let click_reach = ui.ctx().options(|o| o.input_options.max_click_dist);
-    // A press whose motion past a click's reach arrives in the same frame as its release: egui
-    // reports no drag for it (its drag needs Primary down, and the release clears the press
-    // origin), so the press is remembered while it is held and the whole drag is done on the
-    // release (#29994 review). It runs before the release's fallback click below, so a release
-    // that moves a value only moves it: a press held still past the click timeout is already
-    // the tool's click, and without this order its release would also open the value's editor.
-    // A fresh Primary press is a gesture of its own: the decline of the press before it (a drag
-    // on empty canvas) must not refuse it, even when its release comes in this same frame and
-    // Primary is down again by the frame's end (#29997 review). It stays for the rest of a press.
-    let declined_before = crate::dim_view::value_drag_declined(ui.ctx().viewport_id());
-    let pressed_in_frame = primary_pressed_in_frame(ui);
-    // The press that accepted the open value editor is the editor's, though the editor has
-    // closed since. The flag stays until Primary is up with no new press, so a fresh press whose
-    // release and press came batched in one frame is told apart here, and stays free to drag in
-    // the frames after (#29997 review).
-    let consumed = crate::dim_view::consumed_outside_press(ui.ctx().viewport_id());
-    // The window whose fresh press came after the accepting one: like that press, it is the
-    // accepting window's alone (#29997 review).
-    std::thread_local! {
-        static FRESH_AFTER_ACCEPT: std::cell::Cell<Option<egui::ViewportId>> = const { std::cell::Cell::new(None) };
-    }
-    let here = ui.ctx().viewport_id();
-    let fresh = FRESH_AFTER_ACCEPT.get() == Some(here);
-    // whether the press held when this frame began is such a fresh press: its release, in this
-    // frame, ends a gesture of its own, not the accepting one
-    let held_was_fresh = consumed && fresh;
-    if !consumed {
-        if fresh {
-            FRESH_AFTER_ACCEPT.set(None);
-        }
-    } else if pressed_in_frame && primary_first_event_is_release(ui) {
-        FRESH_AFTER_ACCEPT.set(Some(here));
-    }
-    let editor_press = consumed && FRESH_AFTER_ACCEPT.get() != Some(here);
-    if pressed_in_frame {
-        crate::dim_view::forget_declined_value_drag(ui.ctx().viewport_id());
-    }
-    let (held_before, held_from) = remembered_primary_press(
-        ui,
-        resp.id,
-        resp.is_pointer_button_down_on() || batched_press_on(app, ui, &resp),
-        // A navigation mode drives the view only once the camera moves: a Middle click while
-        // Primary holds a value, which moves nothing, leaves the press a value drag (#29997
-        // review); a Middle pan marks it from its first camera step on.
-        primary_nav.is_some() || (mode.is_some() && app.cam != cam_before),
-    );
-    // Whether the frame's last release moved a value: egui may still report it as a click (a
-    // pen lift that reports its place only with the release), which must not then also pick
-    // what lies under it (#29997 review). A later press and release in the frame is a click of
-    // its own and stays one.
-    let mut last_release_moved_value = false;
-    // A value already captured whose release is the frame's first Primary event, in a frame that
-    // also holds another press released in it: the captured drag ends here at its own release,
-    // so the batched gestures below take the later press as a drag of its own, rather than
-    // leaving it unhandled while the first is still captured (#29997 review). A view that moved
-    // under the drag is rebased first, from the last step's screen point seen in the new view,
-    // as the captured path below does for a lift: the pointer's own way is the later press's.
-    let finished_captured = matches!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::Sketch(_)))
-        && crate::dim_view::value_drag_owned_by(ui.ctx().viewport_id())
-        && crate::dim_view::value_drag_in((ui.ctx().viewport_id(), proj.rect), app.viewport.tile)
-        && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension)
-        && primary_nav.is_none()
-        && mode.is_none()
-        && primary_first_event_is_release(ui)
-        && pressed_in_frame
-        && primary_release_ends_press(ui)
-        && primary_first_released_at(ui).and_then(|p| active_sketch_point(app, &proj, p)).is_some_and(|q| {
-            if crate::dim_view::drag_view_moved(app.cam)
-                && let Some(from) = crate::dim_view::drag_screen().and_then(|s| active_sketch_point(app, &proj, s))
-            {
-                crate::dim_view::rebase_drag(from);
-            }
-            crate::dim_view::drag_to(app, q);
-            crate::dim_view::drag_end();
-            app.viewport.tool_click = None;
-            true
-        });
-    if app.tool.as_ref().is_some_and(|t| crate::dim_view::tool_reaches_existing(app, t))
-        && app.dialog.is_none()
-        && !ink_drag
-        && primary_nav.is_none()
-        && mode.is_none()
-        && !held
-        && crate::dim_view::dragged().is_none()
-    {
-        // Each press a release ends in this frame, in order, as its own gesture: the press held
-        // when the frame began, ended by the frame's first event; then the frame's last press,
-        // when a release follows it. A move, a release, a press and a release batched in one
-        // frame are two drags, and the first is not lost (#29997 review).
-        let released_first = primary_first_event_is_release(ui);
-        let first = (released_first && !finished_captured && !declined_before && (!consumed || held_was_fresh))
-            .then(|| held_before.zip(primary_first_released_at(ui)))
-            .flatten();
-        let last =
-            (pressed_in_frame && primary_release_ends_press(ui) && !crate::dim_view::value_drag_declined(ui.ctx().viewport_id()) && !editor_press)
-                .then(|| held_from.zip(primary_released_at(ui)))
-                .flatten();
-        let gestures = usize::from(first.is_some()) + usize::from(last.is_some());
-        let had_first = first.is_some();
-        let later_release = pressed_in_frame && primary_release_ends_press(ui);
-        for (n, (a, r)) in first.into_iter().chain(last).enumerate() {
-            // the frame's last press, released in it, or the held press ended first
-            let is_last_press = n == 1 || !had_first;
-            if solidcraft_kernel::points::point_distance([f64::from(a.x), f64::from(a.y), 0.0], [f64::from(r.x), f64::from(r.y), 0.0])
-                .is_ok_and(|d| d.value > f64::from(click_reach))
-                && let (Some(q), Some(to)) = (active_sketch_point(app, &proj, a), active_sketch_point(app, &proj, r))
-            {
-                let on_geometry = matches!(
-                    pick(app, &proj, a).into_iter().next(),
-                    Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. })
-                );
-                if crate::dim_view::drag_start(app, (ui.ctx().viewport_id(), proj.rect), a, q, on_geometry) {
-                    crate::dim_view::drag_to(app, to);
-                    crate::dim_view::drag_end();
-                    app.viewport.tool_click = None;
-                    // the frame's last release: the last gesture, unless a press released later
-                    // in the frame was declined as a drag and is a click of its own
-                    last_release_moved_value = n + 1 == gestures && (is_last_press || !later_release);
-                }
-            }
-        }
-    }
-    // A tool's click that moved on the way (#2448). Let go close to the press, the hand drifted:
-    // it clicks where the button went down, where it aimed (an existing point, a curve, an axis;
-    // #35751). Let go further, it clicks where it is let go. Let go outside the view, it clicks
-    // nothing.
-    if app.viewport.tool_click.is_some() && resp.drag_stopped() {
-        let press = app.viewport.tool_click.take();
-        if !crate::dim_view::consumed_outside_press(ui.ctx().viewport_id())
+    let click_reach = ui.ctx().options(|o| o.input_options.max_click_dist);
+    // A press whose motion past a click's reach arrives in the same frame as its release: egui
+    // reports no drag for it (its drag needs Primary down, and the release clears the press
+    // origin), so the press is remembered while it is held and the whole drag is done on the
+    // release (#29994 review). It runs before the release's fallback click below, so a release
+    // that moves a value only moves it: a press held still past the click timeout is already
+    // the tool's click, and without this order its release would also open the value's editor.
+    // A fresh Primary press is a gesture of its own: the decline of the press before it (a drag
+    // on empty canvas) must not refuse it, even when its release comes in this same frame and
+    // Primary is down again by the frame's end (#29997 review). It stays for the rest of a press.
+    let declined_before = crate::dim_view::value_drag_declined(ui.ctx().viewport_id());
+    let pressed_in_frame = primary_pressed_in_frame(ui);
+    // The press that accepted the open value editor is the editor's, though the editor has
+    // closed since. The flag stays until Primary is up with no new press, so a fresh press whose
+    // release and press came batched in one frame is told apart here, and stays free to drag in
+    // the frames after (#29997 review).
+    let consumed = crate::dim_view::consumed_outside_press(ui.ctx().viewport_id());
+    // The window whose fresh press came after the accepting one: like that press, it is the
+    // accepting window's alone (#29997 review).
+    std::thread_local! {
+        static FRESH_AFTER_ACCEPT: std::cell::Cell<Option<egui::ViewportId>> = const { std::cell::Cell::new(None) };
+    }
+    let here = ui.ctx().viewport_id();
+    let fresh = FRESH_AFTER_ACCEPT.get() == Some(here);
+    // whether the press held when this frame began is such a fresh press: its release, in this
+    // frame, ends a gesture of its own, not the accepting one
+    let held_was_fresh = consumed && fresh;
+    if !consumed {
+        if fresh {
+            FRESH_AFTER_ACCEPT.set(None);
+        }
+    } else if pressed_in_frame && primary_first_event_is_release(ui) {
+        FRESH_AFTER_ACCEPT.set(Some(here));
+    }
+    let editor_press = consumed && FRESH_AFTER_ACCEPT.get() != Some(here);
+    if pressed_in_frame {
+        crate::dim_view::forget_declined_value_drag(ui.ctx().viewport_id());
+    }
+    let (held_before, held_from) = remembered_primary_press(
+        ui,
+        resp.id,
+        resp.is_pointer_button_down_on() || batched_press_on(app, ui, &resp),
+        // A navigation mode drives the view only once the camera moves: a Middle click while
+        // Primary holds a value, which moves nothing, leaves the press a value drag (#29997
+        // review); a Middle pan marks it from its first camera step on.
+        primary_nav.is_some() || (mode.is_some() && app.cam != cam_before),
+    );
+    // Whether the frame's last release moved a value: egui may still report it as a click (a
+    // pen lift that reports its place only with the release), which must not then also pick
+    // what lies under it (#29997 review). A later press and release in the frame is a click of
+    // its own and stays one.
+    let mut last_release_moved_value = false;
+    // A value already captured whose release is the frame's first Primary event, in a frame that
+    // also holds another press released in it: the captured drag ends here at its own release,
+    // so the batched gestures below take the later press as a drag of its own, rather than
+    // leaving it unhandled while the first is still captured (#29997 review). A view that moved
+    // under the drag is rebased first, from the last step's screen point seen in the new view,
+    // as the captured path below does for a lift: the pointer's own way is the later press's.
+    let finished_captured = matches!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::Sketch(_)))
+        && crate::dim_view::value_drag_owned_by(ui.ctx().viewport_id())
+        && crate::dim_view::value_drag_in((ui.ctx().viewport_id(), proj.rect), app.viewport.tile)
+        && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension)
+        && primary_nav.is_none()
+        && mode.is_none()
+        && primary_first_event_is_release(ui)
+        && pressed_in_frame
+        && primary_release_ends_press(ui)
+        && primary_first_released_at(ui).and_then(|p| active_sketch_point(app, &proj, p)).is_some_and(|q| {
+            if crate::dim_view::drag_view_moved(app.cam)
+                && let Some(from) = crate::dim_view::drag_screen().and_then(|s| active_sketch_point(app, &proj, s))
+            {
+                crate::dim_view::rebase_drag(from);
+            }
+            crate::dim_view::drag_to(app, q);
+            crate::dim_view::drag_end();
+            app.viewport.tool_click = None;
+            true
+        });
+    if app.tool.as_ref().is_some_and(|t| crate::dim_view::tool_reaches_existing(app, t))
+        && app.dialog.is_none()
+        && !ink_drag
+        && primary_nav.is_none()
+        && mode.is_none()
+        && !held
+        && crate::dim_view::dragged().is_none()
+    {
+        // Each press a release ends in this frame, in order, as its own gesture: the press held
+        // when the frame began, ended by the frame's first event; then the frame's last press,
+        // when a release follows it. A move, a release, a press and a release batched in one
+        // frame are two drags, and the first is not lost (#29997 review).
+        let released_first = primary_first_event_is_release(ui);
+        let first = (released_first && !finished_captured && !declined_before && (!consumed || held_was_fresh))
+            .then(|| held_before.zip(primary_first_released_at(ui)))
+            .flatten();
+        let last =
+            (pressed_in_frame && primary_release_ends_press(ui) && !crate::dim_view::value_drag_declined(ui.ctx().viewport_id()) && !editor_press)
+                .then(|| held_from.zip(primary_released_at(ui)))
+                .flatten();
+        let gestures = usize::from(first.is_some()) + usize::from(last.is_some());
+        let had_first = first.is_some();
+        let later_release = pressed_in_frame && primary_release_ends_press(ui);
+        for (n, (a, r)) in first.into_iter().chain(last).enumerate() {
+            // the frame's last press, released in it, or the held press ended first
+            let is_last_press = n == 1 || !had_first;
+            if solidcraft_kernel::points::point_distance([f64::from(a.x), f64::from(a.y), 0.0], [f64::from(r.x), f64::from(r.y), 0.0])
+                .is_ok_and(|d| d.value > f64::from(click_reach))
+                && let (Some(q), Some(to)) = (active_sketch_point(app, &proj, a), active_sketch_point(app, &proj, r))
+            {
+                let on_geometry = matches!(
+                    pick(app, &proj, a).into_iter().next(),
+                    Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. })
+                );
+                if crate::dim_view::drag_start(app, (ui.ctx().viewport_id(), proj.rect), a, q, on_geometry) {
+                    crate::dim_view::drag_to(app, to);
+                    crate::dim_view::drag_end();
+                    app.viewport.tool_click = None;
+                    // the frame's last release: the last gesture, unless a press released later
+                    // in the frame was declined as a drag and is a click of its own
+                    last_release_moved_value = n + 1 == gestures && (is_last_press || !later_release);
+                }
+            }
+        }
+    }
+    // A tool's click that moved on the way (#2448). Let go close to the press, the hand drifted:
+    // it clicks where the button went down, where it aimed (an existing point, a curve, an axis;
+    // #35751). Let go further, it clicks where it is let go. Let go outside the view, it clicks
+    // nothing.
+    if app.viewport.tool_click.is_some() && resp.drag_stopped() {
+        let press = app.viewport.tool_click.take();
+        if !crate::dim_view::consumed_outside_press(ui.ctx().viewport_id())
             && let Some(release) = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p))
             && app.tool.is_some()
         {
@@ -15890,6 +15890,28 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     && crate::dialogs::split_trim::pick_piece(app, &name)
                 {
                     // The trim preview takes this click before the uncut body beneath it.
+                } else if app.dialog.as_ref().is_some_and(|d| {
+                    d.active == 0
+                        && matches!(
+                            d.kind,
+                            crate::dialogs::Kind::SketchModify(
+                                crate::sketch_modify_ui::Mod::Scale { .. }
+                                    | crate::sketch_modify_ui::Mod::Mirror
+                                    | crate::sketch_modify_ui::Mod::Move { .. }
+                                    | crate::sketch_modify_ui::Mod::Transform { .. }
+                                    | crate::sketch_modify_ui::Mod::PatternRect { .. }
+                                    | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                            )
+                        )
+                }) && let Some(group) = sketch_group_glyph_at(app, p, cand.as_ref().map(|c| &c.0))
+                    && let Some(member) = crate::sketch_group_tree::a_member(app, &group)
+                {
+                    if app.applying.is_none()
+                        && let Some(mut d) = app.dialog.take()
+                    {
+                        d.pick(&app.session, member);
+                        app.dialog = Some(d);
+                    }
                 } else if let Some((hit, Some(sel))) = cand {
                     // Ctrl+click on a point of Frame Member's path takes out its last occurrence.
                     if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, add && allow_toggle) {
@@ -16390,7 +16412,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     let mapping = crate::open_meshing::shown_world(app)
                         .sketch(sketch)
                         .map_or_else(PointDragTransform::identity, |ss| point_drag_mapping(&ss.sketch, &id, at, pointer_at, &app.session.selection));
-                    let start = undo_before.clone().filter(|_| stored_handle).unwrap_or_else(|| crate::undo_merge::GestureStart::of(&app.session.undo));
+                    let start =
+                        undo_before.clone().filter(|_| stored_handle).unwrap_or_else(|| crate::undo_merge::GestureStart::of(&app.session.undo));
                     app.viewport.point_drag = Some((id, start, grab, mapping))
                 }
                 Some(Hit::SketchCurve { sketch, id, ink_frame: None, .. } | Hit::SketchMidpoint { sketch, id, .. }) if Some(sketch) == active => {
@@ -17684,8 +17707,23 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                 }
             }
         }
-        // A closed group is taken whole or not at all, as a click takes it.
-        if app.dialog.is_none() {
+        // A closed group is taken whole or not at all, as a click takes it (also for SketchModify
+        // Entities inputs such as Pattern, Move, Transform, Scale and Mirror).
+        let group_box = app.dialog.as_ref().is_none_or(|d| {
+            d.active == 0
+                && matches!(
+                    d.kind,
+                    crate::dialogs::Kind::SketchModify(
+                        crate::sketch_modify_ui::Mod::Scale { .. }
+                            | crate::sketch_modify_ui::Mod::Mirror
+                            | crate::sketch_modify_ui::Mod::Move { .. }
+                            | crate::sketch_modify_ui::Mod::Transform { .. }
+                            | crate::sketch_modify_ui::Mod::PatternRect { .. }
+                            | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                    )
+                )
+        });
+        if group_box {
             out = crate::sketch_group_tree::box_groups(&app.session, out, bx.crossing && !bx.is_lasso());
         }
         if app.dialog.is_none() && crate::tools::takes_box(app) {
