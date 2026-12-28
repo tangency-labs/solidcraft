@@ -293,6 +293,52 @@ fn a_named_occurrence_keeps_the_pick_where_another_occurrence_coincides() {
     assert!(pick.x.abs() < 1e-9 && pick.y.abs() < 1e-9 && (pick.z - 15.0).abs() < 1e-9, "picked on the copy: {pick:?}");
 }
 
+/// #41753: without `body` a pick takes a face of a shown body, also where the part is placed more
+/// than once. The panel and its copy, 10 mm lower, both have a face through (0, 0, 5): the one shown
+/// is picked, at (0, 0, 5) of the panel's own frame on the first placement and (0, 0, 15) on the
+/// copy, on the model and in Form mode. With both hidden, or the only one there, nothing is picked.
+#[test]
+fn a_hidden_occurrence_does_not_take_a_pick_that_names_no_body() {
+    let (first, copy) = ("Panel", "Panel (Part:2)");
+    let placed = |hidden: &[&str]| {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part"}));
+        panel(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"occurrence": "Part:1", "translate": [0, 0, -10]}));
+        run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+        s
+    };
+    let edit = json!({"face": [0, 0, 5], "moves": [{"at": [1, 1], "by": [0.0, 4.0, 3.0]}]});
+    for (hidden, own) in [(first, 15.0), (copy, 5.0)] {
+        let mut s = placed(&[hidden]);
+        run(&mut s, "form.edit_face", json!({"face": [0, 0, 5]}));
+        let source = s.forms_prototype.as_ref().and_then(|f| f.edit_face.as_ref()).unwrap();
+        assert!(near(source.face, [0.0, 0.0, own]), "Form mode, {hidden} hidden: {:?}", source.face);
+        // The cage is placed where the shown one is.
+        let at = source.frame.origin;
+        assert!(near([at.x, at.y, at.z], [0.0, 0.0, 5.0 - own]), "Form mode, {hidden} hidden: the cage at {at:?}");
+        run(&mut s, "form.prototype.close", json!({}));
+        run(&mut s, "surface.edit_face", edit.clone());
+        let pick = s.doc.features.iter().find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::EditFace { face, .. } => Some([face.0.x, face.0.y, face.0.z]),
+            _ => None,
+        });
+        let pick = pick.expect("the Edit Face");
+        assert!(near(pick, [0.0, 0.0, own]), "{hidden} hidden: {pick:?}");
+    }
+    // (0, 0, 15) is on the first placement alone, (0, 0, -5) on the copy alone.
+    for (hidden, at) in [(vec![first, copy], [0, 0, 5]), (vec![first], [0, 0, 15]), (vec![copy], [0, 0, -5])] {
+        let mut s = placed(&hidden);
+        for (command, params) in [("surface.edit_face", edit.clone()), ("form.edit_face", json!({}))] {
+            let mut params = params;
+            params["face"] = json!(at);
+            let e = s.execute(command, &params).expect_err(command).to_string();
+            assert!(e.contains("no face of a shown body"), "{command}, {hidden:?} hidden: {e}");
+        }
+    }
+}
+
 fn volume(s: &Session, name: &str) -> f64 {
     solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().volume
 }
@@ -1189,6 +1235,121 @@ fn a_box_wall_corner_moved_square_to_the_wall_adds_its_bilinear_bulge() {
     run(&mut s, "surface.edit_face", json!({"body": "Box", "face": front, "moves": [{"at": at, "by": [0, -1, 0]}], "freeform": true}));
     let v = volume(&s, "Box");
     assert!((v - 1025.0).abs() <= 1e-6 * 1025.0, "{v}");
+}
+
+/// A prism 40 high on the triangle (0, 0), (60, 0), (0, 60), as body `P`.
+fn triangular_prism(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [60, 0], [0, 60]], "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "P"}));
+}
+
+/// The moves of the net points at `corner` (every one of them) of `P`'s face at `on` by `by` up.
+fn corner_raised(s: &mut Session, on: [f64; 3], corner: [f64; 3], by: f64) -> Vec<Value> {
+    edit_points(s, "P", on).into_iter().filter(|(_, p)| near(*p, corner)).map(|(at, _)| json!({"at": at, "by": [0, 0, by]})).collect()
+}
+
+/// The length of the edge of `P` that stands on the origin.
+fn upright_at_origin(s: &mut Session) -> f64 {
+    let r = run(s, "model.edges", json!({"body": "P"}));
+    let on_axis = |p: &Value| p[0].as_f64().is_some_and(|x| x.abs() < 1e-9) && p[1].as_f64().is_some_and(|y| y.abs() < 1e-9);
+    let edge = r["edges"].as_array().and_then(|e| e.iter().find(|e| on_axis(&e["start"]) && on_axis(&e["end"])));
+    edge.and_then(|e| e["length"].as_f64()).unwrap_or_else(|| panic!("no upright edge at the origin: {r}"))
+}
+
+/// #39640: each corner of a prism's flat triangular end moved 1 up or down, and the whole end. Two
+/// of the net's four points lie on one corner, and moving it was refused as no closed solid. The
+/// end stays flat, so one corner changes the volume, 1800 x 40, by a third of the area, 600, and
+/// the whole end by 1800.
+#[test]
+fn each_corner_of_a_flat_triangle_and_the_whole_of_it_can_be_moved() {
+    for z in [0.0, 40.0] {
+        let on = [20.0, 20.0, z];
+        let corners = [[0.0, 0.0, z], [60.0, 0.0, z], [0.0, 60.0, z]];
+        for by in [1.0, -1.0] {
+            for picked in [&corners[..1], &corners[1..2], &corners[2..], &corners[..]] {
+                let mut s = Session::default();
+                triangular_prism(&mut s);
+                let mut moves = Vec::new();
+                for c in picked {
+                    moves.extend(corner_raised(&mut s, on, *c, by));
+                }
+                run(&mut s, "surface.edit_face", json!({"body": "P", "face": on, "moves": moves, "freeform": true}));
+                let added = 600.0 * picked.len() as f64 * if z > 0.0 { by } else { -by };
+                let v = volume(&s, "P");
+                assert!((v - 72000.0 - added).abs() <= 1e-6 * 72000.0, "{picked:?} by {by}: {v}");
+            }
+        }
+    }
+}
+
+/// The same corner on an open surface body, the prism with its wall on y = 0 taken off: no solid
+/// is checked there, and the edge standing on the corner kept its old end, 40 long, while the
+/// corner had moved up to z = 1. It is 39 long.
+#[test]
+fn a_flat_triangle_s_corner_takes_its_upright_edge_along_on_an_open_body() {
+    let mut s = Session::default();
+    triangular_prism(&mut s);
+    run(&mut s, "surface.unstitch", json!({"body": "P", "faces": [[30, 0, 20]]}));
+    let bottom = [20.0, 20.0, 0.0];
+    let moves = corner_raised(&mut s, bottom, [0.0; 3], 1.0);
+    run(&mut s, "surface.edit_face", json!({"body": "P", "face": bottom, "moves": moves, "freeform": true}));
+    let length = upright_at_origin(&mut s);
+    assert!((length - 39.0).abs() <= 1e-9, "{length}");
+}
+
+/// A flat triangle stitched along y = 0 to a flat wall under it, whose other edge at the origin,
+/// the corner two of the triangle's net points lie on, is an arc. The triangle's other corners
+/// move, as they did before #39640, the wall's upright edge at (60, 0), 40 long, with the first
+/// of them: the arc's corner stays. That corner itself cannot move: the arc cannot follow it.
+#[test]
+fn an_arc_on_a_flat_triangle_s_still_corner_does_not_hold_the_other_corners() {
+    let bottom = [20.0, 20.0, 0.0];
+    let on_the_arc = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [60, 0], [0, 60]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "S", "body_name": "P"}));
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "W"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 40]]}));
+        run(s, "sketch.arc.three_point", json!({"start": [60, 40], "end": [0, 0], "through": [20, 30]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "W", "body_name": "Wall"}));
+        run(s, "surface.stitch", json!({"bodies": ["P", "Wall"]}));
+    };
+    // the wall stands below the triangle (the XZ sketch's y is -Z), so a rise makes the upright longer
+    for (corner, upright) in [([60.0, 0.0, 0.0], 41.0), ([0.0, 60.0, 0.0], 40.0)] {
+        let mut s = Session::default();
+        on_the_arc(&mut s);
+        let moves = corner_raised(&mut s, bottom, corner, 1.0);
+        assert_eq!(moves.len(), 1, "{moves:?}");
+        run(&mut s, "surface.edit_face", json!({"body": "P", "face": bottom, "moves": moves, "freeform": true}));
+        let r = run(&mut s, "model.edges", json!({"body": "P"}));
+        let at_60 = |p: &Value| p[0].as_f64().is_some_and(|x| (x - 60.0).abs() < 1e-9) && p[1].as_f64().is_some_and(|y| y.abs() < 1e-9);
+        let edge = r["edges"].as_array().and_then(|e| e.iter().find(|e| at_60(&e["start"]) && at_60(&e["end"])));
+        let length = edge.and_then(|e| e["length"].as_f64()).unwrap_or_else(|| panic!("no upright edge at (60, 0): {r}"));
+        assert!((length - upright).abs() <= 1e-9, "{corner:?}: {length}");
+    }
+    let mut s = Session::default();
+    on_the_arc(&mut s);
+    let moves = corner_raised(&mut s, bottom, [0.0; 3], 1.0);
+    assert_eq!(moves.len(), 2, "{moves:?}");
+    let why = refused(&mut s, json!({"body": "P", "face": bottom, "moves": moves, "freeform": true}));
+    assert!(why.contains("cannot follow its moved end"), "{why}");
+}
+
+/// SolidCraft 0.72.0 saved `edit-face-triangle-corner-open-0.72.0.sc` from the open body above, its
+/// upright edge at the moved corner left 40 long. It opens, and built again the edge is 39 long.
+#[test]
+fn an_open_triangle_edit_saved_by_0_72_0_rebuilds_with_its_upright_edge() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edit-face-triangle-corner-open-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let r = run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(r["errors"], json!(0), "{r}");
+    let length = upright_at_origin(&mut s);
+    assert!((length - 39.0).abs() <= 1e-9, "{length}");
 }
 
 /// SolidCraft 0.69.0 saved `edit-face-flat-wall-refused-0.69.0.sc` from a flat 10 by 20 loft with

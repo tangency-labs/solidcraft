@@ -1279,11 +1279,14 @@ fn a_disc_written_as_a_flat_revolution_is_a_flat_face_that_faces_out() {
             let [[u0, u1], [v0, v1]] = face.domain;
             // The plane as a net over the face's domain, in the same (u, v): its trims stay as they are.
             let at = |u: f64, v: f64| -> [f64; 3] { (origin + u_axis * u + v_axis * v).into() };
-            face.nurbs = Some(Surface::Spline {
-                u_knots: vec![u0, u0, u1, u1],
-                v_knots: vec![v0, v0, v1, v1],
-                points: vec![vec![at(u0, v0), at(u0, v1)], vec![at(u1, v0), at(u1, v1)]],
-            });
+            face.nurbs = Some(
+                Surface::Spline {
+                    u_knots: vec![u0, u0, u1, u1],
+                    v_knots: vec![v0, v0, v1, v1],
+                    points: vec![vec![at(u0, v0), at(u0, v1)], vec![at(u1, v0), at(u1, v1)]],
+                }
+                .into(),
+            );
             let centre = [0.0, 0.0, origin.z];
             face.surface = Surface::PlacedRevolution {
                 profile: Box::new(Curve::Line { start: centre, end: [5.0, 0.0, origin.z] }),

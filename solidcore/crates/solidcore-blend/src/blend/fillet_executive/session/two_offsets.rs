@@ -699,19 +699,23 @@ fn unanchored_chain_offsets_vary(
     size: ChamferSize,
     tol: f64,
 ) -> Result<bool> {
-    let mut r_min = f64::INFINITY;
-    let mut r_max = f64::NEG_INFINITY;
+    let mut r_min = [f64::INFINITY; 2];
+    let mut r_max = [f64::NEG_INFINITY; 2];
     for &other in on_chain {
         let w = wedges
             .get(other)
             .copied()
             .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
-        if let Ok([r, _]) = ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
-            r_min = r_min.min(r);
-            r_max = r_max.max(r);
+        if let Ok([r0, r1]) = ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
+            r_min[0] = r_min[0].min(r0);
+            r_max[0] = r_max[0].max(r0);
+            r_min[1] = r_min[1].min(r1);
+            r_max[1] = r_max[1].max(r1);
         }
     }
-    Ok(r_min.is_finite() && r_max.is_finite() && r_max - r_min > tol)
+    Ok(r_min.iter().all(|v| v.is_finite())
+        && r_max.iter().all(|v| v.is_finite())
+        && (r_max[0] - r_min[0] > tol || r_max[1] - r_min[1] > tol))
 }
 
 /// Whether the walls of the closed rim made of `edges` at `on_chain` meet in creases: every
@@ -2365,8 +2369,8 @@ impl FilletSession<'_> {
             let closed = closed_unanchored.get(index).copied().unwrap_or(false);
             if !conic && equal_chamfer && !varying_chain && !super::open_chains_one_offset() {
                 let tol = 0.5 * target.tolerance();
-                let mut low = f64::INFINITY;
-                let mut high = f64::NEG_INFINITY;
+                let mut low = [f64::INFINITY; 2];
+                let mut high = [f64::NEG_INFINITY; 2];
                 // a wedge the size has no positive offsets at: the faces tangent (the chain runs
                 // out into a tangent end, where no setback can be held: its offsets grow
                 // without bound there), or, for two setbacks that differ, a wedge so sharp that
@@ -2413,8 +2417,10 @@ impl FilletSession<'_> {
                         if let Some(w) = wedges.get(other).copied() {
                             match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
                                 Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
-                                    low = low.min(r);
-                                    high = high.max(r);
+                                    low[0] = low[0].min(r);
+                                    high[0] = high[0].max(r);
+                                    low[1] = low[1].min(r2);
+                                    high[1] = high[1].max(r2);
                                 }
                                 _ => runs_out = true,
                             }
@@ -2440,14 +2446,20 @@ impl FilletSession<'_> {
                     for w in samples {
                         match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
                             Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
-                                low = low.min(r);
-                                high = high.max(r);
+                                low[0] = low[0].min(r);
+                                high[0] = high[0].max(r);
+                                low[1] = low[1].min(r2);
+                                high[1] = high[1].max(r2);
                             }
                             _ => runs_out = true,
                         }
                     }
                 }
-                if !runs_out && low.is_finite() && high.is_finite() && high - low > tol {
+                if !runs_out
+                    && low.iter().all(|v| v.is_finite())
+                    && high.iter().all(|v| v.is_finite())
+                    && (high[0] - low[0] > tol || high[1] - low[1] > tol)
+                {
                     super::note_open_chain_stationwise();
                     // a closed chain has no ends and keeps main's room checks
                     for &other in on_chain.iter().filter(|_| !closed) {
@@ -3335,5 +3347,28 @@ mod tests {
         let other = crate::math::PI - det::atan(0.375);
         assert!(!offsets_agree(size, other, w, 0.5e-6));
         assert!(!offsets_agree(size, w, other, 0.5e-6));
+    }
+
+    /// Near `cos(w) = d1 / d2` (`w = pi/3` for `Distances([1, 2])`), `r0(w) = (d2 - d1 cos w)/sin w`
+    /// is stationary (`dr0/dw = 0`) while `r1(w) = (d1 - d2 cos w)/sin w` varies linearly with `w`.
+    /// `unanchored_chain_offsets_vary` must detect the variation in `r1`, not only `r0`.
+    #[test]
+    fn unanchored_chain_offsets_vary_checks_second_offset() {
+        let size = ChamferSize::Distances([1.0, 2.0]);
+        let w1 = crate::math::PI / 3.0 + 0.001;
+        let w2 = crate::math::PI / 3.0 + 0.002;
+        let [r0_1, r1_1] = ChamferDefinition::new(size, w1).unwrap().offsets().unwrap();
+        let [r0_2, r1_2] = ChamferDefinition::new(size, w2).unwrap().offsets().unwrap();
+        assert!(r0_1 > 0.0 && r1_1 > 0.0 && r0_2 > 0.0 && r1_2 > 0.0);
+        let tol = 1e-5;
+        assert!((r0_2 - r0_1).abs() < tol, "r0 should stay within tol");
+        assert!(
+            (r1_2 - r1_1).abs() > 100.0 * tol,
+            "r1 should vary far beyond tol"
+        );
+        assert!(
+            unanchored_chain_offsets_vary(&[w1, w2], &[0, 1], size, tol).unwrap(),
+            "variation in second offset must be detected"
+        );
     }
 }
