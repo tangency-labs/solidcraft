@@ -1446,3 +1446,32 @@ fn concentric_accepts_semicircular_slot_arc_and_half_cylinder() {
     let moved = place(&s, "Ring", Vec3::new(100.0, 40.0, 5.0));
     assert!((moved.x - 30.0).abs() < 1e-5 && (moved.y - 30.0).abs() < 1e-5, "offset torus aligned: {moved:?}");
 }
+
+/// A block made at the plate's own origin, so the two components' datums start on each other.
+fn plate_and_block_at_one_origin() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [50, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let plate = occ(&s, "Plate");
+    run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    s
+}
+
+/// An axis given by a point on an edge, in the part's own coordinates, is the edge of that part,
+/// also where an edge of another part runs through the same coordinates: the plate's long edge has
+/// its middle where the block's upright edge has its own.
+#[test]
+fn an_axis_from_an_edge_is_found_on_its_own_part() {
+    let mut s = plate_and_block_at_one_origin();
+    let block = occ(&s, "Block");
+    run(&mut s, "occurrence.move", json!({"occurrence": block, "translate": [200, 0, 0], "capture": true}));
+    let upright = json!({"occurrence": "Block", "axis": {"type": "geo", "geo": {"type": "edge", "at": [50, 0, 10]}}});
+    let r = constrain(&mut s, "parallel", json!({"occurrence": "Plate", "axis": "Z"}), upright, json!({}));
+    assert!(clean(&r), "{r}");
+    let up = place(&s, "Block", Vec3::Z) - place(&s, "Block", Vec3::ZERO);
+    assert!(up.z.abs() > 1.0 - 1e-9, "the block's upright edge stays upright: {up:?}");
+}
