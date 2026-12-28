@@ -4073,6 +4073,37 @@ fn a_bridged_server_sends_the_folders_the_agent_saved_designs_in() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// #28320, bridged: a folder given with `--allow-path` that was not there when the server started is
+/// left out for the whole run. The app that refuses a path in it can't know, so the server says it.
+#[test]
+fn a_bridged_refusal_names_the_allowed_folder_the_server_left_out() {
+    solidcraft_engine_app::install();
+    use solidcraft_engine::io::vfs::PathScope;
+    let base = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-left-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (there, late) = (base.join("there"), base.join("late"));
+    std::fs::create_dir_all(&there).unwrap();
+    let refusal = |roots: Vec<std::path::PathBuf>, error: &'static str| {
+        let (addr, _) = scripted_app(move |_| json!({"ok": false, "error": error}));
+        let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+        let mut s = Server::new(Box::new(remote)).with_path_scope(Some(PathScope::new(roots)));
+        // Back before the call, as when a drive returns: still left out, so still named.
+        std::fs::create_dir_all(&late).unwrap();
+        let r = raw_tool(&mut s, "save", json!({"path": late.join("a.solidcraft").to_string_lossy()}));
+        std::fs::remove_dir(&late).unwrap();
+        assert_eq!(r["result"]["isError"], json!(true), "{r}");
+        r["result"]["content"].to_string()
+    };
+    for error in ["x: outside the folders this agent may use (none)", "the active design is outside the folders this caller may use"] {
+        let said = refusal(vec![there.clone(), late.clone()], error);
+        assert!(said.contains(error) && said.contains("late (it doesn't exist)") && said.contains("restart the MCP server"), "{said}");
+        assert!(!said.contains("there ("), "only the folder left out: {said}");
+        assert!(!refusal(vec![there.clone()], error).contains("--allow-path"), "every folder was there");
+    }
+    assert!(!refusal(vec![late.clone()], "the disk is full").contains("--allow-path"), "refused for another reason");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// #528: an agent saves the angle of a product photo as a named view once, then renders the
 /// model from that view after each change. The render must use the saved camera, not a
 /// standard view.

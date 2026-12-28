@@ -312,7 +312,8 @@ Tool calls read, write and delete files only inside the server's folders:
   hidden files included. A folder that does not exist (or can't be resolved) is left out and
   stderr says so (`allow-path DIR ignored: it doesn't exist`); the server still starts. In a
   server that decides paths itself (not bridged to the app with `--connect`), a refused path
-  under it names that `--allow-path` in the error. A folder that does not exist yet is not
+  under it names that `--allow-path` in the error; bridged, the server adds the folders it left
+  out to the app's refusal. A folder that does not exist yet is not
   accepted: create it, then name it. `--require-allow-path` makes the server refuse to start
   when every `--allow-path` is unusable. When bridged with `--connect` and at least one
   `--allow-path`, commands targeting an active design whose saved file lies outside this session's
@@ -1424,7 +1425,8 @@ or `config.table` without `reply: "short"` when the full records are needed.
 - **File path refused (`outside the folders this agent may use`).** The server's working directory
   is not allowed by default, and hidden files or folders (`.git`, `.env`, etc.) inside a design
   folder remain blocked. Verify that every `--allow-path DIR` directory already exists before the
-  server starts (missing folders are logged to stderr as `allow-path ... ignored`), and pass
+  server starts, also when the client restarts it (missing folders are logged to stderr as
+  `allow-path ... ignored` and named in the refusal), and pass
   `--require-allow-path` in scripts to fail fast if none are usable.
 
 ## Demo: an enclosure built over MCP

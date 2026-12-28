@@ -430,6 +430,21 @@ fn design_files(name: &str, args: &Value) -> Vec<String> {
     }
 }
 
+/// What to add to a call the app refused for its folders when this server left out a folder it was
+/// given with `--allow-path` (#28320): a client that restarts the server while the folder is out of
+/// reach sees only that its folder is refused from then on. `None` for any other result.
+fn left_out_note(scope: &PathScope, result: &Value) -> Option<String> {
+    let says_so = |c: &Value| c["text"].as_str().is_some_and(|t| t.contains("outside the folders"));
+    if scope.rejected().is_empty() || result["isError"] != true || !result["content"].as_array()?.iter().any(says_so) {
+        return None;
+    }
+    let folders: Vec<String> = scope.rejected().iter().map(|r| format!("{} ({})", r.path.display(), r.reason)).collect();
+    Some(format!(
+        "When this server started, it left out folders given with `--allow-path`: {}. They are looked up only at the start: make sure the folder is there, then restart the MCP server.",
+        folders.join(", ")
+    ))
+}
+
 /// Read-only status/inspection `tools/call` answered apart from any in-flight tool call (#14007,
 /// #25) so `running`, `measure`, `inspect_design`, `body_topology`, and read-only `execute` /
 /// `call_command` queries never stall behind a long or wedged call.
@@ -1001,6 +1016,13 @@ impl Tools for Agent {
             }
         }
         if let Some(note) = self.backend.notice()
+            && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
+        {
+            content.push(json!({"type": "text", "text": note}));
+        }
+        // The app that refused the call was sent only the folders in use, so it can't say this.
+        if !self.backend.in_process()
+            && let Some(note) = self.scope.as_ref().and_then(|scope| left_out_note(scope, &result))
             && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
         {
             content.push(json!({"type": "text", "text": note}));
