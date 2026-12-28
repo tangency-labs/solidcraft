@@ -482,17 +482,18 @@ mod tests {
 mod bead_names {
     use crate::bead::{
         self, AngleRange, BeadFace, BeadStop, BeadStretch, Chain, CornerRead, End, HoleUnder, JointRead, Meet, MeetRead, OutsideCorners, Placed,
-        PlacedStop, Run, Size, StopCause,
+        PlacedStop, Run, Size, StopCause, ToeUnproved,
     };
     use crate::{Body, Result};
 
     #[test]
     fn bead_gives_what_welds_call_in_both_builds() {
         type Within<'a> = &'a [Option<Vec<[f64; 2]>>];
-        let _ = |b: &Body, r: &[Run], s: &[[f64; 2]], w: Within, e: [End; 2]| -> Result<(Body, Vec<CornerRead>)> {
+        type Among = (Body, Vec<PlacedStop>, Vec<CornerRead>, Vec<ToeUnproved>);
+        let _ = |b: &Body, r: &[Run], s: &[[f64; 2]], w: Within, e: [End; 2]| -> Result<(Body, Vec<CornerRead>, Vec<ToeUnproved>)> {
             bead::weld(b, r, BeadFace::Arc(0.0), s, w, e, &OutsideCorners::default())
         };
-        let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]], e: [End; 2], w: Within| -> Result<(Body, Vec<PlacedStop>, Vec<CornerRead>)> {
+        let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]], e: [End; 2], w: Within| -> Result<Among> {
             bead::weld_among(p, j, BeadFace::Arc(0.0), s, e, &[], w, &OutsideCorners::default())
         };
         let _: fn(&Body, &Run, BeadFace, f64) -> Result<Vec<BeadStretch>> = bead::run_stretches;

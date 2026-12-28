@@ -7476,9 +7476,75 @@ fn lengths_round_a_rod_are_pieces_of_its_ring_w335() {
         let p = [31.0 * angle.det_cos(), 31.0 * angle.det_sin(), 9.0];
         got.bodies.iter().any(|b| matches!(b.classify_point(p.into()), Ok(solidcraft_kernel::PointClass::Inside)))
     };
-    assert!(made(-19.0, -9.0).is_none(), "over the notch");
-    let beside = made(0.0, 10.0).unwrap().volume_at(1e-9).unwrap();
-    assert!((beside - 125.0).abs() < 1e-6, "{beside}");
+    for l in &row {
+        let [a, b] = l.ends.map(|p| p[1].det_atan2(p[0]));
+        let way = 0.01 * (b - a).det_sin().signum();
+        assert_eq!([a + way, b - way, a - way, b + way].map(held), [true, true, false, false], "length {}", l.number);
+    }
+}
+
+/// B11-8: the pieces themselves: two spans that touch over the path's start are one piece of 0.15 of
+/// the ring, 12.5 · 31.667 · 0.15 · 2 pi = 373.06 mm³, with three faces and two ends, whichever way the
+/// path runs. A hole under the toe, 2 off the rod and between the eight places the ring is looked at, changes
+/// nothing (W586): a tenth of the ring, 248.71 mm³; one through the joint leaves the lengths to the kernel.
+#[test]
+fn lengths_over_a_ring_s_start_are_one_piece_w335() {
+    let rod = solidcraft_kernel::cylinder([0.0, 0.0, 8.0].into(), UP.into(), 30.0, 40.0).unwrap();
+    let plate = block([-75.0, -75.0, 0.0], [75.0, 75.0, 8.0]);
+    let wall = rod.face_hits_by_ray([60.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap()[0].face;
+    let made = |plate: &Body, way: f64, spans: &[[f64; 2]]| {
+        let points: Vec<[f64; 3]> =
+            (0..=64).map(|k| way * TAU * f64::from(k) / 64.0).map(|a| [30.0 * a.det_cos(), 30.0 * a.det_sin(), 8.0]).collect();
+        let (legs, flat) = (crate::weld_fillet::FilletSize::Legs([5.0; 2]), crate::weld_fillet::FilletFace::Flat);
+        super::direct::ring_lengths(&[&rod, plate], [(0, wall), (1, face_at(plate, UP, [50.0, 0.0, 8.0]))], legs, flat, &points, spans)
+    };
+    for way in [1.0, -1.0] {
+        let over = made(&plate, way, &[[0.0, 0.1], [0.95, 1.0]]).unwrap();
+        assert_eq!((over.lumps().unwrap().len(), over.face_count()), (1, 5), "way {way}");
+        let volume = over.volume_at(1e-9).unwrap();
+        assert!((volume - 373.06).abs() < 1e-2, "way {way}: {volume}");
+        // (from 18 degrees before the start to 36 past it)
+        let holds = |degrees: f64| {
+            let a = way * degrees.to_radians();
+            let p = [31.0 * a.det_cos(), 31.0 * a.det_sin(), 9.0];
+            matches!(over.classify_point(p.into()), Ok(solidcraft_kernel::PointClass::Inside))
+        };
+        assert_eq!([-19.0, -17.0, 0.0, 35.0, 37.0].map(holds), [false, true, true, true, false], "way {way}");
+    }
+    let a = 22.5_f64.to_radians();
+    let holed = |far: f64| without(&plate, &bar_of([far * a.det_cos(), far * a.det_sin(), -1.0], UP, 1.0, 10.0));
+    let over = made(&holed(33.0), 1.0, &[[0.0, 0.1]]).unwrap().volume_at(1e-9).unwrap();
+    assert!((over - 248.71).abs() < 1e-2, "over a hole under the toe: {over}");
+    assert!(made(&holed(30.5), 1.0, &[[0.0, 0.1]]).is_none(), "over a hole through the joint");
+}
+
+/// W202: a length is made as a prism only where its joint is proved whole: a notch 2 wide in the base's edge
+/// that runs right up to the web stops the length over it, and not the one beside it. Sampled at its ends and
+/// its middle, the length over it would pass. W586: one that comes to 3 mm from the web (legs 5) stops neither:
+/// 12.5 mm2 along 10 mm, 125 mm3 each.
+#[test]
+fn a_length_over_a_notch_through_its_joint_is_left_to_the_kernel_w202() {
+    for (reach, stops) in [(-7.0, false), (-3.0, true)] {
+        let [web, base] = web_on_base(false);
+        let notch = block([-31.0, -13.0, -1.0], [reach, -11.0, 9.0]);
+        let base = solidcraft_kernel::boolean(&base, &notch, BoolOp::Cut).unwrap().unwrap();
+        let on = [(0, face_at(&web, [1.0, 0.0, 0.0], [-4.0, 0.0, 20.0])), (1, face_at(&base, UP, [-15.0, 0.0, 8.0]))];
+        let made = |from: f64, to: f64| {
+            let line = [[-4.0, from, 8.0], [-4.0, to, 8.0]];
+            super::direct::straight_lengths(
+                &[&web, &base],
+                on,
+                crate::weld_fillet::FilletSize::Legs([5.0; 2]),
+                crate::weld_fillet::FilletFace::Flat,
+                &[line],
+            )
+        };
+        let volume = |bead: Option<Body>| bead.map(|bead| bead.volume_at(1e-9).unwrap());
+        let whole = |volume: Option<f64>| volume.is_some_and(|v| (v - 125.0).abs() < 1e-6);
+        let (over, beside) = (volume(made(-19.0, -9.0)), volume(made(0.0, 10.0)));
+        assert!(if stops { over.is_none() } else { whole(over) }, "over the notch to {reach}: {over:?}");
+        assert!(whole(beside), "{beside:?}");
+    }
 }
 
 /// T345: lengths past the joint's end are cut there, with a notice: 3 lengths of 10 at a pitch of

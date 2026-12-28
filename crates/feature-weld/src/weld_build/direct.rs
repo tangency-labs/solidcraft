@@ -26,7 +26,8 @@ const BOUND_SHARE: f64 = 0.99;
 pub(super) const BESIDE: f64 = 2.0 * TOUCH;
 /// The shortest stretch of a joint a bead is laid on (mm), a straight corner's own least.
 const LEAST: f64 = 0.1;
-
+/// The share of its leg at which a toe is asked whether it lies on its part.
+pub(crate) const TOE_ASKED: f64 = 0.98;
 /// The stretches of a straight joint between `ends` (along the unit `along` from `root`) that both
 /// `bodies` lie beside, each across its own way in `ways` ([`stretches`]).
 pub(super) fn straight_runs(bodies: [&Body; 2], root: [f64; 3], along: [f64; 3], ways: [[f64; 3]; 2], ends: [f64; 2]) -> Option<Vec<[f64; 2]>> {
@@ -170,6 +171,93 @@ fn crossings(body: &Body, track: &Track) -> Option<Vec<f64>> {
     Some(out)
 }
 
+/// Whether both `bodies` lie all along the piece `[a, b]` of the corner `c`, each asked `off` out from it
+/// across its own face.
+pub(super) fn held_along(bodies: [&Body; 2], c: &StraightCorner, off: [f64; 2], [a, b]: [f64; 2]) -> bool {
+    let on: Option<Vec<(&Body, Track)>> =
+        (0..2).map(|i| Some((bodies[i], Track::Straight { root: c.root, along: c.along, way: vunit(c.toes[i])?, off: off[i] }))).collect();
+    let Some(Ok(on)) = on.map(<[(&Body, Track); 2]>::try_from) else { return false };
+    // (a piece nothing crosses is not asked for by `stretches`)
+    let middle = |(body, track): &(&Body, Track)| {
+        body.points_within_faces(&[Vec3::from(track.at(0.5 * (a + b)))], TOUCH).is_ok_and(|held| held.first() == Some(&true))
+    };
+    on.iter().all(middle) && matches!(stretches(on, Some([a, b]), LEAST).as_deref(), Some(&[[p, q]]) if p == a && q == b)
+}
+
+/// The edges of the outline of face `face` of `body`: its loop that reaches farthest along a joint (`along`: how
+/// far along it a point is), the holes lying inside that.
+pub(super) fn outline(body: &Body, face: usize, along: impl Fn([f64; 3]) -> f64) -> Option<Vec<u32>> {
+    let edges = body.edge_faces_and_points();
+    let reach = |edges_of: &Vec<(u32, bool)>| {
+        let places = edges_of.iter().filter_map(|(e, _)| edges.get(*e as usize)).flat_map(|(_, points)| points).map(|&p| along(arr(p)));
+        let [lo, hi] = places.fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], t| [lo.min(t), hi.max(t)]);
+        hi - lo
+    };
+    let farthest = body.topology().face_edge_loops(face)?.into_iter().max_by(|a, b| reach(a).total_cmp(&reach(b)))?;
+    Some(farthest.into_iter().map(|(e, _)| e).collect())
+}
+
+/// Which of the `pieces` of `line` lie on `body`, or in its material where its face rises past the line (a web's
+/// root radius). `None` where the kernel gives no answer.
+fn lying(body: &Body, line: &Track, pieces: &[[f64; 2]]) -> Option<Vec<bool>> {
+    let middles: Vec<Vec3> = pieces.iter().map(|&[a, b]| Vec3::from(line.at(0.5 * (a + b)))).collect();
+    let held = body.points_within_faces(&middles, TOUCH).ok().filter(|held| held.len() == middles.len())?;
+    let inside = |p: &Vec3| matches!(body.classify_point(*p), Ok(PointClass::Inside));
+    Some(held.iter().zip(&middles).map(|(held, p)| *held || inside(p)).collect())
+}
+
+/// Whether the toe of a leg, `toe` out from the straight joint through `root` along the unit `along`, lies on
+/// `body` somewhere along the stretches `runs` of the joint: over an opening beside that, which leaves the joint
+/// itself whole, the bead runs on at its size and the user is told where ([`super::toe_openings`]); the size that
+/// fits is for a toe off its face all along (AlexanderMech, 24 Dec). `ends`: how far both parts reach along the
+/// joint. `off`: whether the face's own shape takes the toe off it ([`runs_off`]), asked only where the toe is off it at
+/// one of them. `None` where an edge cannot be read.
+pub(crate) fn rests(body: &Body, [root, along, toe]: [[f64; 3]; 3], ends: [f64; 2], runs: &[[f64; 2]], off: impl FnOnce() -> bool) -> Option<bool> {
+    let line = Track::Straight { root, along, way: vunit(toe)?, off: dot(toe, toe).sqrt() };
+    let pieces = track::pieces(crossings(body, &line)?, Some(ends), LEAST);
+    let held = track::stretches(&pieces, &lying(body, &line, &pieces)?, false, LEAST);
+    let over = |h: &[f64; 2]| runs.iter().any(|r| h[1].min(r[1]) - h[0].max(r[0]) > LEAST);
+    let (Some(first), Some(last)) = (held.first(), held.last()) else { return Some(false) };
+    let to_ends = first[0] <= ends[0] && last[1] >= ends[1];
+    Some(held.iter().any(over) && (to_ends || !off()))
+}
+
+/// [`rests`] of the toe that runs along the circle `line` of radius `radius`, over the arcs `runs`.
+pub(super) fn rests_round(body: &Body, line: &Track, radius: f64, runs: &[[f64; 2]]) -> Option<bool> {
+    use std::f64::consts::TAU;
+    let least = LEAST / radius;
+    let pieces = track::pieces(crossings(body, line)?, None, least);
+    let held = track::stretches(&pieces, &lying(body, line, &pieces)?, true, least);
+    let shared = |h: &[f64; 2], r: &[f64; 2]| [-TAU, 0.0, TAU].iter().any(|k| (h[1] + k).min(r[1]) - (h[0] + k).max(r[0]) > least);
+    Some(held.iter().any(|h| runs.iter().any(|r| shared(h, r))))
+}
+
+/// How far face `face` of `body` reaches all round from the foot of `ring` on it, notches in its outline apart.
+/// `None` for a bead inside the ring.
+pub(super) fn room_round(body: &Body, face: usize, ring: &Ring) -> Option<f64> {
+    let on = |p: [f64; 3]| {
+        let w = vsub(p, ring.centre);
+        [dot(w, ring.y), dot(w, ring.z)]
+    };
+    let edges = body.edge_faces_and_points();
+    let of = outline(body, face, |p| on(p)[0]).filter(|_| ring.out > 0.0)?;
+    let points: Vec<[f64; 2]> = of.into_iter().filter_map(|e| edges.get(e as usize)).flat_map(|(_, points)| points).map(|&p| on(arr(p))).collect();
+    Some(track::reach_all_round(&points) - ring.radius)
+}
+
+/// Whether one of `points`, places along a toe, lies on `body`: past an opening under the others the bead runs on.
+/// For a toe on a face [`rests`] does not read (along a cylinder, round a bend).
+pub(super) fn some_touch(body: &Body, points: &[[f64; 3]]) -> bool {
+    let points: Vec<Vec3> = points.iter().map(|&p| p.into()).collect();
+    body.points_within_faces(&points, TOUCH).is_ok_and(|on| on.iter().any(|on| *on))
+}
+
+/// Whether nothing of `body` stands over `p`, a point on an edge of its face of normal `n` there: the edge of an
+/// opening or of the face itself, not the foot of a rib.
+fn open_over(body: &Body, p: [f64; 3], n: [f64; 3]) -> bool {
+    matches!(body.classify_point(vadd(p, vscale(n, BESIDE)).into()), Ok(PointClass::Outside))
+}
+
 /// A ring fillet's section `region` (x up the ring's axis from the flat face, y out from the axis)
 /// turned along each of the arcs `runs`, as one body. `inside`: a point in the section.
 pub(super) fn turned(ring: &Ring, region: &Region2, runs: &[[f64; 2]], inside: [f64; 2]) -> Option<Body> {
@@ -238,7 +326,7 @@ pub(crate) fn lengths_ended(
         }
     };
     let [(p, n), (q, m)] = [flat(on[0])?, flat(on[1])?];
-    // (an opening beside the lines is no matter, one under a line is: `leg_held`)
+    // (an opening beside the lines is no matter, one right through the joint under a line is: `leg_held`)
     let c = corner_with_openings([p, q], [(on[0].0, on[0].1, n), (on[1].0, on[1].1, m)], &named, size, face, None, false)?;
     if !height_fits(&c, face) {
         return None;
@@ -260,7 +348,8 @@ pub(crate) fn lengths_ended(
     if spans.windows(2).any(|w| w[1][0] - w[0][1] < TOUCH) {
         return None;
     }
-    if !spans.iter().all(|&span| (0..2).all(|i| leg_held(parts[on[i].0], on[i].1, &c, c.toes[i], span))) {
+    let held = |span: [f64; 2]| (0..2).all(|i| leg_held(parts[on[i].0], on[i].1, &c, c.toes[i], span));
+    if !spans.iter().all(|&span| span[1] - span[0] > LEAST && held(span)) {
         return None;
     }
     let turned = lines.first().is_some_and(|line| dot(vsub(line[1], line[0]), c.along) < 0.0);
@@ -582,14 +671,25 @@ fn leg_held(body: &Body, face: usize, c: &StraightCorner, toe: [f64; 3], [from, 
         let w = vsub(arr(p), c.root);
         [dot(w, c.along), dot(w, way)]
     };
-    let entered = body.edge_faces_and_points().iter().enumerate().filter(|(_, (faces, _))| faces.contains(&(face as u32))).any(|(e, (_, points))| {
-        let grown = if matches!(body.edge_curve_kind(e), EdgeCurveKind::Line) { 0.0 } else { chord };
-        // (the leg's end inside the face by a hair: right on its edge the kernel decides)
-        let (lo, hi) = ([from + HAIR - grown, HAIR - grown], [to - HAIR + grown, leg + HAIR + grown]);
-        points.windows(2).any(|w| enters(at(w[0]), at(w[1]), lo, hi))
-    });
-    let middle = vadd(c.root, vadd(vscale(c.along, 0.5 * (from + to)), vscale(toe, 0.5)));
-    !entered && body.point_lies_on_face(face, middle.into(), TOUCH).ok().flatten().is_some()
+    let Some(FaceSurface::Plane { normal, .. }) = face_surface(body, face) else { return false };
+    let edges = body.edge_faces_and_points();
+    // (the middle of a piece of each edge that comes less than `far` out from the joint)
+    let entering = |far: f64| -> Vec<[f64; 3]> {
+        let own = edges.iter().enumerate().filter(|(_, (faces, _))| faces.contains(&(face as u32)));
+        own.filter_map(|(e, (_, points))| {
+            let grown = if matches!(body.edge_curve_kind(e), EdgeCurveKind::Line) { 0.0 } else { chord };
+            let (lo, hi) = ([from + HAIR - grown, HAIR - grown], [to - HAIR + grown, far + grown]);
+            points.windows(2).find_map(|w| {
+                let &[p, q] = w else { return None };
+                enters(at(p), at(q), lo, hi).then_some(arr((p + q) * 0.5))
+            })
+        })
+        .collect()
+    };
+    let middle = vadd(c.root, vadd(vscale(c.along, 0.5 * (from + to)), vscale(way, BESIDE)));
+    entering(BESIDE).is_empty()
+        && entering(leg).into_iter().all(|p| open_over(body, p, arr(normal.vec())))
+        && body.point_lies_on_face(face, middle.into(), TOUCH).ok().flatten().is_some()
 }
 
 /// Whether the straight line from `p` to `q` enters the open rectangle from `lo` to `hi`.

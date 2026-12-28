@@ -1,7 +1,7 @@
 //! A fillet between two parts that do not quite touch: an 8 mm plate standing on a 5 mm base, legs
 //! 6 along its 40 mm side. Touching, a gap within the silent band, a gap past it (legs grown by
 //! the whole gap), a gap past the standard's limit (ISO 5817 level D; AWS's 5 mm), an overlap,
-//! a leg off its face, a notch under a leg; volumes against (legs² / 2) × 40; the parts
+//! a leg off its face, a notch under a leg built over; volumes against (legs² / 2) × 40; the parts
 //! unchanged; the weld moving and turning with the parts (T216); a tab through a slot welded
 //! round on top in one piece, its corners wrapped (T264); beads along joints over a thick and a
 //! thin part, each gap refused by its own limit and all grown by one silent band.
@@ -256,16 +256,6 @@ fn an_obtuse_corner_at_a_leaning_plate_s_flat_cut_foot_builds() {
     let w = weld(&p, &j, &iso()).unwrap_or_else(|e| panic!("{e}"));
     let (got, want) = (w.body.volume_at(1e-9).unwrap(), 6.0 * 6.0 / 2.0 * (90f64.to_radians() + lean).det_sin() * 40.0);
     assert!((got - want).abs() <= 1e-6 * want, "volume {got} against {want}");
-}
-
-#[test]
-fn a_notch_under_a_leg_between_the_joint_s_ends_is_refused() {
-    // a slot across the base from x 9 to its edge, y 6..8: under the leg on the base (x 4..10),
-    // away from the joint's ends and middle
-    let [base, plate] = parts(0.0, 40.0);
-    let base = boolean(&base, &cuboid([9.0, 6.0, -1.0], [31.0, 8.0, 1.0]), BoolOp::Cut).unwrap().unwrap();
-    let p = [base, plate];
-    assert!(matches!(weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()), Err(FilletRefusal::LegPastFace { part: 0, .. })));
 }
 
 #[test]

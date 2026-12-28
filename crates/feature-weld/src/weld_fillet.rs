@@ -355,6 +355,10 @@ pub enum FilletNotice {
     /// others in order), without crossing the joint: the root and the throat are whole, so the bead
     /// is built over it (#24180 W19 item 2).
     HoleUnderToe { joint: usize, part: usize },
+    /// The bead on joint `joint` is built, but the kernel does not find a toe of it on its face all along:
+    /// near `at` it runs over an edge of the part, a notch or a cut, or may (W27). One for each such
+    /// place; with no place where the kernel's proof did not get so far, or failed.
+    ToeNotProved { joint: usize, at: Option<[f64; 3]> },
     /// The intermittent lengths ([`Row`]) reach past the end of joint `joint`, `length` long
     /// (T345): `built` of the `saved` lengths are built, the last one cut at the joint's end where
     /// it runs past; none of them on a joint that ends before the first one starts, beside others

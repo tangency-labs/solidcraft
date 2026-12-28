@@ -6,16 +6,12 @@ use std::f64::consts::FRAC_1_SQRT_2;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use super::{
-    END_FIT, FilletFace, FilletPick, FilletSize, MARK_HEIGHT, TOUCH, all_touch, dot, joint_faces, leg_room, quick_fillet, ring_at, ring_foot,
-    thinner_sheet, vadd, vscale, vsub,
+    END_FIT, FilletFace, FilletPick, FilletSize, MARK_HEIGHT, TOUCH, direct, dot, joint_faces, leg_room, quick_fillet, ring_at, thinner_sheet,
+    vscale, vsub,
 };
 
 /// The share of its leg at which [`quick_fillet`] asks whether a toe lies on its part.
-const ASKED_AT: f64 = 0.98;
-
-/// The places round a ring its toe on the flat face is asked at: [`quick_fillet`]'s eight miss a square
-/// plate's edge by up to 8 % of the toe's radius, these by a tenth of a percent.
-const ROUND_PLACES: u32 = 64;
+const ASKED_AT: f64 = direct::TOE_ASKED;
 
 /// The largest size of [`quick_fillet`] of `pick` that fits its joint, and the share of `size` it is; for
 /// a joint that does not take `size` itself. Between two flat faces the leg ends where the lower face does
@@ -71,22 +67,16 @@ pub(super) fn largest(
         FilletSize::Legs([z1, z2]) => FilletSize::Legs([z1 * k, z2 * k]),
         FilletSize::Throat(a) => FilletSize::Throat(a * k),
     };
-    // a whole ring's toe on the flat face all the way round
+    // a ring's toe on the flat face all the way round, but for the notches in it: `quick_fillet` takes one that
+    // rests on it anywhere, as a size asked is kept where only a part of the toe hangs over
+    let room_round = ring.as_ref().and_then(|(ring, flat)| direct::room_round(parts[on[*flat].0].1, on[*flat].1, ring));
     let on_plate = |k: f64| {
-        let Some((ring, flat)) = &ring else { return true };
+        let (Some((_, flat)), Some(room)) = (&ring, room_round) else { return true };
         let across = match scaled(k) {
             FilletSize::Legs(legs) => legs[*flat],
             FilletSize::Throat(_) => leg(k),
         };
-        let round = |far: f64| -> Vec<[f64; 3]> {
-            (0..ROUND_PLACES)
-                .map(|i| ring_foot(ring.centre, ring.radius, ring.y, ring.z, std::f64::consts::TAU * f64::from(i) / f64::from(ROUND_PLACES)))
-                .map(|(foot, radial)| vadd(foot, vscale(radial, ring.out * far)))
-                .collect()
-        };
-        let plate = parts[on[*flat].0].1;
-        // (an opening under the ring: its arcs are held to the plate one by one)
-        !all_touch(plate, &round(2.0 * TOUCH)) || all_touch(plate, &round(across * ASKED_AT))
+        across * ASKED_AT <= room + TOUCH
     };
     let fits = |k: f64| k > 0.0 && k < 1.0 && on_plate(k) && quick_fillet(pick, parts, scaled(k), face, run_out).is_some();
 

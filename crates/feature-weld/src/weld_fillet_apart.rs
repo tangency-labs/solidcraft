@@ -17,7 +17,8 @@
 //! An overlap (the edge inside the other part) builds on the outer faces, legs from where they
 //! meet, with a notice past the silent band. A leg that runs off its face is refused, except
 //! where its face ends across the joint's end (a mitred tube on a rounded tube's flat, a leaning
-//! brace's flat side): the weld is trimmed along that end.
+//! brace's flat side): the weld is trimmed along that end. Over an opening under its toe that leaves the
+//! joint whole (a notch, a hole) the bead runs on at its size ([`direct::rests`]).
 //!
 //! | Rust                     | What it is                                   |
 //! |--------------------------|----------------------------------------------|

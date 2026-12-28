@@ -407,7 +407,7 @@ fn rising(body: &Body, wall: usize, ends: [P3; 2]) -> [Option<P3>; 2] {
     ends.map(rising)
 }
 
-/// Stops each free end of the open `foot` where a leg would run off a wall cut at a slant
+/// Stops each free end of the open `foot` where the leg would run off a wall cut at a slant
 /// ([`slanted`]), as [`super::cut_back_fillet`] a prism's; whether one was moved. `None` where a leg
 /// runs off at the end of any other wall, or no place near the end holds both legs.
 fn stop_ends(foot: &mut Foot, ask: &Ask) -> Option<bool> {
@@ -424,12 +424,11 @@ fn stop_ends(foot: &mut Foot, ask: &Ask) -> Option<bool> {
         let [wall, wide] = own.map(|leg| leg + ask.run_out.unwrap_or(0.0));
         let out = vunit(vsub(n, vscale(foot.m, dot(n, foot.m))))?;
         let length = dot(vsub(b, a), way);
-        let holds = |t: f64| {
-            let at = vadd(a, vscale(way, t));
-            on(foot.post.1, vadd(at, vscale(up, 0.98 * wall))) && on(foot.floor.1, vadd(at, vscale(out, 0.98 * wide)))
-        };
+        // (over an opening in the floor under its toe the bead runs on: only the wall stops it)
+        let holds = |t: f64| on(foot.post.1, vadd(vadd(a, vscale(way, t)), vscale(up, 0.98 * wall)));
+        let on_floor = |k: u32| on(foot.floor.1, vadd(vadd(a, vscale(way, length * f64::from(k) / 8.0)), vscale(out, 0.98 * wide)));
         // (a floor that falls away all along is run on under: [`fitted`])
-        if !holds(length / 2.0) {
+        if !holds(length / 2.0) || !(1..8).any(on_floor) {
             continue;
         }
         let (from, inward) = if e == 0 { (0.0, 1.0) } else { (length, -1.0) };
@@ -711,7 +710,7 @@ fn stations(foot: &Foot, plan: &Plan) -> Vec<(P3, Vec<P3>)> {
     for (i, run) in foot.runs.iter().enumerate() {
         let [a, b] = &plan.ends[i];
         // shortcut: a rounded corner by its two ends only; try its middle too where a floor's rounded
-        // edge is found to fall away faster between them
+        // edge is found to fall away faster between them (a toe past a sharp edge there is told: [`rests`])
         if run.bend.is_none() && a.nodes.len() == b.nodes.len() {
             for t in [0.02, 0.25, 0.5, 0.75, 0.98] {
                 at.push((between(a.root, b.root, t), a.nodes.iter().zip(&b.nodes).map(|(p, q)| between(*p, *q, t)).collect()));

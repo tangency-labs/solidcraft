@@ -136,6 +136,71 @@ fn a_ring_stops_at_a_slot_under_it() {
     assert!(!inside(AT + Vec3::new(20.0, 0.0, 1.0)) && inside(AT + Vec3::new(-20.0, 0.0, 1.0)));
 }
 
+/// W586: a hole of radius 8 in the plate, its near side 2 from the post, lies under the ring's toe (radius 23) for 11.8
+/// degrees each way: cos = (23² + 29² - 8²) / (2 · 23 · 29). The joint is whole, so a length of the ring has its legs
+/// over it: 10 degrees wholly over the hole, and 40 that start and that end over its middle, each 8 mm2 by its angle
+/// by 19 + 4/3. The leg on the plate was cut to 2 there.
+#[test]
+fn a_length_over_a_hole_under_its_toe_keeps_its_legs_w586() {
+    let (post, plate) = post_on_plate();
+    let found = roots(&post, 19.0, &plate);
+    let (edge, wall_face, _) = *found.first().expect("a root");
+    let curve = post.edge_curve(edge).expect("the root's curve");
+    let [a, b] = curve.interval();
+    let point = |t: f64| curve.point(t).expect("a point of the root");
+    let out = (point(0.5 * (a + b)) - AT).normalized().expect("a way out");
+    let hole = solidcraft_kernel::cylinder(AT + out * 29.0 - Vec3::Z * 20.0, Vec3::Z, 8.0, 30.0).expect("a hole");
+    let plate = made(solidcraft_kernel::boolean(&plate, &hole, BoolOp::Cut));
+    let (_, seat_face) = plate.face_and_dist_at(AT - out * 25.0, 1e-3).expect("the plate's top");
+    let joint = Joint { wall: &post, wall_face, edge, seat: &plate, seat_face, others: &[] };
+    let turn = 360.0 / found.len() as f64;
+    for on in [[-5.0, 5.0], [0.0, 40.0], [-40.0, 0.0]] {
+        let on = on.map(|degrees: f64| 0.5 * (a + b) + (b - a) * degrees / turn);
+        let length = Length { on, shapes: [None, None] };
+        let size = Size { legs: [4.0, 4.0], finish: Finish::Flat };
+        let sewn = fillet_length_sewn(&joint, size, &Ends::both(End::Square), &length).unwrap_or_else(|e| panic!("{on:?}: {e}"));
+        let total = sound("a length over a hole", &[Ok(sewn.bead)]);
+        let angle = 2.0 * cad_geom::det::asin((point(on[1]) - point(on[0])).len() / 38.0);
+        let want = 8.0 * angle * (19.0 + 4.0 / 3.0);
+        assert!((total - want).abs() < 2e-3 * want, "{on:?}: {total} against {want}");
+    }
+}
+
+/// W586: a web 40 mm long, legs 4, an opening under the toe over its last 10 mm: a notch in the plate 2 mm from the
+/// web, or the web itself cut down to 2 mm. The bead keeps its legs to its end, 8 x 40 = 320 mm3 (it was cut to 2 there).
+/// The web's top falling at 45 degrees to a nose 1 high is no opening but its shape: the leg up it follows the slope
+/// from 3 mm before the end, 8 x 37 + 15 = 311 mm3 (the triangle 4 wide and 4 to 1 high, 2 x 7.5).
+#[test]
+fn an_opening_that_runs_out_at_a_root_s_end_keeps_the_legs_and_a_nose_does_not_w586() {
+    let solid = |lo: [f64; 3], hi: [f64; 3]| solidcraft_kernel::box_solid(AT + Vec3::from(lo), AT + Vec3::from(hi)).expect("a box");
+    let less = |a: &Body, b: &Body| made(solidcraft_kernel::boolean(a, b, BoolOp::Cut));
+    let (plate, web) = (solid([-60.0, -60.0, -12.0], [60.0, 60.0, 0.0]), solid([-20.0, -4.0, 0.0], [20.0, 4.0, 30.0]));
+    let nose = AT + Vec3::new(20.0, 0.0, 1.0);
+    let turn = solidcraft_kernel::affine::rotation(nose.into(), [0.0, 1.0, 0.0], 0.25 * PI).expect("a turn");
+    let over = solidcraft_kernel::transform_matrix(&solid([-30.0, -10.0, 1.0], [70.0, 10.0, 51.0]), turn).expect("what the slope cuts off");
+    for (what, web, plate, want) in [
+        ("a notch in the plate", web.clone(), less(&plate, &solid([10.0, -61.0, -13.0], [61.0, -6.0, 1.0])), 320.0),
+        ("a step in the web", less(&web, &solid([10.0, -5.0, 2.0], [21.0, 5.0, 31.0])), plate.clone(), 320.0),
+        ("a nose", less(&web, &over), plate.clone(), 311.0),
+    ] {
+        let toe = AT + Vec3::new(0.0, -4.0, 0.0);
+        let middle = |e: usize| {
+            let curve = web.edge_curve(e)?;
+            let [a, b] = curve.interval();
+            curve.point(0.5 * (a + b))
+        };
+        let edge = (0..web.edge_count()).find(|&e| middle(e).is_some_and(|p| (p - toe).len() < 1e-6)).expect("the web's lower edge");
+        let upright =
+            |f: &usize| matches!(solidcraft_kernel::face_surface(&web, *f), Some(FaceSurface::Plane { normal, .. }) if normal.vec().z.abs() < 0.5);
+        let wall_face = web.topology().edge_faces(edge).into_iter().find(upright).expect("the web's side");
+        let (_, seat_face) = plate.face_and_dist_at(toe - Vec3::Y, 1e-3).expect("the plate's top");
+        let joint = Joint { wall: &web, wall_face, edge, seat: &plate, seat_face, others: &[] };
+        let bead = fillet(&joint, Size { legs: [4.0, 4.0], finish: Finish::Flat }).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let total = sound(what, &[Ok(bead)]);
+        assert!((total - want).abs() < 0.5, "{what}: {total} mm3, not {want}");
+    }
+}
+
 /// A 40 mm tube with a 3 mm wall laid across the ring cuts it off at its outer skin: the bead
 /// under its wall goes, and so does the bead in its hollow. Two stretches are left.
 #[test]

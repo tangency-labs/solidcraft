@@ -16,7 +16,7 @@ use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use super::{
-    BuiltWeld, Result, StraightCorner, TOUCH, WeldBuildRefusal, WeldNotice, all_touch, arr, direct, dot, faced_section, foot, joint_faces, root_arc,
+    BuiltWeld, Result, StraightCorner, TOUCH, WeldBuildRefusal, WeldNotice, arr, direct, dot, faced_section, foot, joint_faces, root_arc,
     sections_told, start_pick, straight_corner, vadd, vscale, vsub, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
@@ -132,16 +132,18 @@ impl Rounded {
         Some(Fit { size, face, share, ends: self.ends(size, face)?, told: Some(told) })
     }
 
-    /// The section of `fit`. `None` where a leg does not lie on its part at both ends and in the middle, or
-    /// the face cannot be built.
+    /// The section of `fit`. `None` where a leg's toe lies nowhere on its part (over an opening under a stretch of
+    /// it the bead runs on), or the face cannot be built.
     fn section(&self, parts: &[(&str, &Body)], fit: &Fit) -> Option<Region2> {
         let c = &self.c;
         let short = both_ends(&self.lines, self.legs(fit.size, fit.face).map(|leg| 0.98 * leg), 0.0)?;
-        let along = [c.from + 0.05, 0.5 * (c.from + c.to), c.to - 0.05].map(|t| vadd(c.root, vscale(c.along, t)));
+        const PLACES: u32 = 32;
+        let at = |k: u32| c.from + 0.05 + (c.to - c.from - 0.1) * f64::from(k) / f64::from(PLACES);
+        let along: Vec<P3> = (0..=PLACES).map(|k| vadd(c.root, vscale(c.along, at(k)))).collect();
         let held = |i: usize| {
             let toe = short[i].at;
             let toe = vadd(vscale(arr(c.frame.x), toe.x), vscale(arr(c.frame.y), toe.y));
-            all_touch(parts[self.on[i].0].1, &along.map(|p| vadd(p, toe)))
+            direct::some_touch(parts[self.on[i].0].1, &along.iter().map(|&p| vadd(p, toe)).collect::<Vec<P3>>())
         };
         if !held(0) || !held(1) {
             return None;

@@ -460,13 +460,14 @@ fn chained(mut pieces: Vec<Piece>) -> Vec<Path> {
     out
 }
 
-/// A course along a weld: its points, each with how far along it is (mm), whether it closes, and
-/// where along it turns a corner.
+/// A course along a weld: its points, each with how far along it is (mm), whether it closes, where along it turns a
+/// corner, and from where to where a hole or a notch takes it (over a closed one's start: past its length).
 #[derive(Clone, Debug)]
 struct Path {
     points: Vec<(f64, [f64; 3])>,
     closed: bool,
     corners: Vec<f64>,
+    open: Vec<[f64; 2]>,
 }
 
 impl Path {
@@ -484,7 +485,7 @@ impl Path {
         if closed && ways.last().zip(ways.first()).is_some_and(|(a, b)| turns(a, b)) {
             corners.push(0.0);
         }
-        Some(Self { points, closed, corners })
+        Some(Self { points, closed, corners, open: Vec::new() })
     }
 
     fn length(&self) -> f64 {

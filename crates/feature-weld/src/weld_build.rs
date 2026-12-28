@@ -347,6 +347,33 @@ pub enum WeldNotice {
     PathLength {
         length: f64,
     },
+    /// The bead lies on one foot of its joint, `length` long, in one piece: on the one clicked, the others told
+    /// beside it (W501); or a bead on each wall round a hopper, `length` long together (W590). For the weld list; the
+    /// bead stops at no gap, so it has no text of its own.
+    FootLaid {
+        length: f64,
+    },
+    /// A hole or a notch leaves `beads` pieces of bead of the weld or of its lengths, `length` long together. For the
+    /// weld list and the symbol: the words are told beside it, with the parts' names, so it has none of its own.
+    BeadsLaid {
+        beads: usize,
+        length: f64,
+    },
+    /// From where to where along the course told just before (mm) a hole or a notch takes it: its lengths run on over
+    /// them, one row. Read where the lengths are laid, so it has no text of its own.
+    PathOpen {
+        stretches: Vec<[f64; 2]>,
+    },
+    /// The path length told just before is several paths' together, `lengths` in the order lengths are laid
+    /// on them (joints that do not meet end to end); `closed`, whether the longest runs closed. Lengths
+    /// are measured and counted anew on each, so the Weld panel goes by the longest: no text of its own.
+    JointPaths {
+        lengths: Vec<f64>,
+        closed: bool,
+    },
+    /// The path of a weld built whole runs closed (a ring): the Weld panel counts intermittent
+    /// lengths round it, so it has no text of its own ([`path_closes`]).
+    PathCloses,
     /// The straight run a From/To is laid along, from the end its start is measured from: the
     /// Weld panel's drag arrows stand on it (6a), so it has no text of its own.
     PathRun {
@@ -436,6 +463,11 @@ pub enum WeldNotice {
     /// words): the arrow side is built, and the symbol shows that side only
     /// ([`crate::weld::WeldSettings::as_built`]).
     OtherSideNotBuilt {
+        why: String,
+    },
+    /// Of a weld on both sides, the arrow side does not fit its joint (`why`, its builder's words): the other
+    /// side alone is built, and the symbol and the weld list show that side only (W560).
+    ArrowSideNotBuilt {
         why: String,
     },
     /// A fillet all around a foot whose bead round the foot cannot be built (`why`, its builder's
@@ -755,6 +787,16 @@ impl std::fmt::Display for WeldNotice {
                 FilletNotice::HoleUnderToe { joint, part } => {
                     write!(f, "a hole lies under a toe of joint {joint}'s bead in part {part}, without crossing the joint: the bead is built over it")
                 }
+                FilletNotice::ToeNotProved { joint, at: Some([x, y, z]) } => write!(
+                    f,
+                    "a toe of joint {joint}'s bead is not proved to lie on its face near x {x:.1} mm, y {y:.1} mm, z {z:.1} mm: \
+                     the bead is built all the same"
+                ),
+                FilletNotice::ToeNotProved { joint, at: None } => write!(
+                    f,
+                    "a toe of joint {joint}'s bead is not proved to lie on its face all along, the place is not known: the bead is built \
+                     all the same"
+                ),
                 FilletNotice::ConcavityPastStandard { joint, throat, size, source } => write!(
                     f,
                     "joint {joint}: the concave face takes the throat to {throat:.2} mm, under the {size:.2} mm throat its legs give: \
@@ -5413,18 +5455,21 @@ struct FootLoop {
 /// the order of the clicks: a plate clicked first was taken for the standing part, the edge face at
 /// its far side for a foot (B11-1).
 fn standing_first(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(&str, &Body)]) -> [usize; 2] {
-    let off = |wall: usize| {
-        let ((part, side, _), (floor, m)) = (on[wall], (pair[1 - wall], on[1 - wall].2));
-        let body = parts[part].1;
-        let down = |f: u32| f as usize != side && body.face_plane_normal(f as usize).ok().flatten().is_some_and(|n| dot(n.value, m) < -0.999);
-        body.edge_faces_and_points()
-            .iter()
-            .filter(|(fs, _)| fs.contains(&(side as u32)) && fs.iter().any(|&f| down(f)))
-            .flat_map(|(_, pts)| pts)
-            .map(|p| dot(vsub(arr(*p), floor), m).abs())
-            .fold(f64::INFINITY, f64::min)
-    };
-    if off(1) + TOUCH < off(0) { [1, 0] } else { [0, 1] }
+    if foot_off(pair, on, 1, parts) + TOUCH < foot_off(pair, on, 0, parts) { [1, 0] } else { [0, 1] }
+}
+
+/// How far off the other face of a joint (as [`standing_first`] has it) the flat foot beside its face `wall` lies; infinite
+/// where none looks down on that face.
+fn foot_off(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], wall: usize, parts: &[(&str, &Body)]) -> f64 {
+    let ((part, side, _), (floor, m)) = (on[wall], (pair[1 - wall], on[1 - wall].2));
+    let body = parts[part].1;
+    let down = |f: u32| f as usize != side && body.face_plane_normal(f as usize).ok().flatten().is_some_and(|n| dot(n.value, m) < -0.999);
+    body.edge_faces_and_points()
+        .iter()
+        .filter(|(fs, _)| fs.contains(&(side as u32)) && fs.iter().any(|&f| down(f)))
+        .flat_map(|(_, pts)| pts)
+        .map(|p| dot(vsub(arr(*p), floor), m).abs())
+        .fold(f64::INFINITY, f64::min)
 }
 
 /// [`around_foot`]'s loop, with its edges.
@@ -6921,8 +6966,11 @@ fn fillet_side_built(
                 stops.extend(openings::stop(k + 1, &openings::runs(&stretches)).map(WeldNotice::Fillet));
                 chosen.extend(stretches);
             }
-            let Some(legs) =
-                chosen.iter().map(|j| apart_legs(pair, j, size, face)).collect::<Option<Vec<f64>>>().and_then(|l| l.into_iter().reduce(f64::min))
+            let Some(legs) = chosen
+                .iter()
+                .map(|j| apart_legs(pair, j, size, (face, second_face)))
+                .collect::<Option<Vec<f64>>>()
+                .and_then(|l| l.into_iter().reduce(f64::min))
             else {
                 return Err(e.into());
             };
@@ -8892,6 +8940,10 @@ fn cut_back_fillet(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize,
     c.prisms(&c.region)
 }
 
+/// Legs (mm) that hardly leave a joint, to read the joint itself with: a toe that comes off its wall within 0.1 of the
+/// joint's end is taken to reach it, so that a slope down to there of more than 1.1 degrees is read (at 0.02, 11).
+const HARDLY_OUT: f64 = 0.002;
+
 /// The fillet at a straight corner of two flat faces, one of which runs out to a point at the joint's end
 /// (a gusset without a nose), and the share of `size` it has. At the point itself no leg fits, so the size
 /// is kept and the bead ends where its leg reaches that face's sloping edge, however far back that is.
@@ -8905,7 +8957,7 @@ fn pointed_fillet(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, 
         return None;
     }
     // (the joint itself, from legs that hardly leave it)
-    let c = straight_corner(pair, on, parts, FilletSize::Legs([0.02; 2]), FilletFace::Flat, None, false)?;
+    let c = straight_corner(pair, on, parts, FilletSize::Legs([HARDLY_OUT; 2]), FilletFace::Flat, None, false)?;
     let ways = [vunit(c.toes[0])?, vunit(c.toes[1])?];
     // the edges that lean in over the joint from its ends: whose face, where each leaves the joint, and
     // how far along the joint it goes for each mm up its face
@@ -8944,13 +8996,17 @@ fn pointed_fillet(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, 
     if slopes.is_empty() || !long(ends(legs(1.0))) {
         return None;
     }
-    // each leg on its face from one end to the other
+    // each toe rests on its face somewhere along the bead, over an opening beside that it runs on ([`direct::rests`]);
+    // on the face that leans in, at the bead's ends too
     let held = |k: f64| {
         let legs = legs(k);
         let (from, to) = ends(legs);
         let on_part = |i: usize| {
-            let toe = vadd(c.root, vscale(ways[i], 0.98 * legs[i]));
-            all_touch(parts[on[i].0].1, &[from + 0.05, (from + to) / 2.0, to - 0.05].map(|t| vadd(toe, vscale(c.along, t))))
+            let (body, toe) = (parts[on[i].0].1, vscale(ways[i], direct::TOE_ASKED * legs[i]));
+            let at = |t: f64| vadd(vadd(c.root, toe), vscale(c.along, t));
+            let leans = slopes.iter().any(|slope| slope.0 == i);
+            (!leans || all_touch(body, &[at(from + 0.05), at(to - 0.05)]))
+                && direct::rests(body, [c.root, c.along, toe], [from, to], &[[from, to]], || false) == Some(true)
         };
         long((from, to)) && on_part(0) && on_part(1)
     };
@@ -10004,6 +10060,15 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
 /// The refusal of a weld made on the stretch of a joint (T241) whose parts no longer meet there.
 const STRETCH_GONE: WeldBuildRefusal = WeldBuildRefusal::Picks("the two parts no longer meet along the stretch of the joint this weld was made on");
 
+/// The stretch of its joint the butt weld `s` is made on, found again on the parts as they are.
+fn stretch_joint(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<FoundJoint> {
+    let groove = picked(s, "groove", parts)?;
+    let [a, b] = named(&[&groove])[..] else {
+        return Err(STRETCH_GONE);
+    };
+    crate::weld_joints::joint_of(s, [parts[a].1, parts[b].1], DEFAULT_REACH_MM)?.ok_or(STRETCH_GONE)
+}
+
 /// A butt weld `built` on the stretch of its joint left where another part stands on it (T241:
 /// weld all found joints): its bodies cut square to the joint at the stretch's ends, not through
 /// the other part. `built` itself for a weld on its whole joint.
@@ -10013,18 +10078,18 @@ fn butt_to_stretch(s: &WeldSettings, parts: &[(&str, &Body)], built: BuiltWeld) 
     if s.stretch.is_none() {
         return Ok(built);
     }
-    let groove = picked(s, "groove", parts)?;
-    let [a, b] = named(&[&groove])[..] else {
-        return Err(STRETCH_GONE);
-    };
-    let joint = crate::weld_joints::joint_of(s, [parts[a].1, parts[b].1], DEFAULT_REACH_MM)?.ok_or(STRETCH_GONE)?;
-    let [p, q] = joint.path;
+    let [p, q] = stretch_joint(s, parts)?.path;
     let dir = vunit(vsub(q, p)).ok_or(STRETCH_GONE)?;
     let bodies = lengths_between(&built.bodies, dir, &[[Some(p), Some(q)]])?;
     if bodies.is_empty() {
         return Err(STRETCH_GONE);
     }
-    Ok(BuiltWeld { bodies, notices: built.notices })
+    // (the whole seam's run told, a mitre's: the stretch's own, from the end nearer the seam's start)
+    let own = |n: WeldNotice| match n {
+        WeldNotice::PathRun { ends: [a, _] } => WeldNotice::PathRun { ends: if run_length([a, q]) < run_length([a, p]) { [q, p] } else { [p, q] } },
+        n => n,
+    };
+    Ok(BuiltWeld { bodies, notices: built.notices.into_iter().map(own).collect() })
 }
 
 /// A butt weld's bead from the arrow side, or from the other side (`other_side`). With `through`
@@ -10130,11 +10195,7 @@ fn butt_read(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool, throug
     let sides_bent = bent.is_some();
     // (the other plate found, not picked: its side of the groove is read, not told from the face nearest the pick)
     let found = !other_side && !through && groove.iter().any(|p| p.at.is_none());
-    let read = if area.is_empty() && bent.is_none() {
-        round_groove::flush_in_hole(parts[a].1, parts[b].1).or_else(|| groove_sides(parts[a].1, parts[b].1, groove.iter().find_map(|p| p.at), found))
-    } else {
-        None
-    };
+    let read = if area.is_empty() && bent.is_none() { groove_sides(parts[a].1, parts[b].1, groove.iter().find_map(|p| p.at), found) } else { None };
     // both sides of a groove open one way whose picks alone say it (a V, bevel, U or J with no root
     // face): read for one bead through it too, not the same bead laid again from the back (W97)
     let read = read.or_else(|| {
