@@ -16,7 +16,7 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface};
 use super::crossing::{Bar, off_skin};
 use super::{
     Asking, BuiltWeld, GAP_SLACK, NO_INSIDE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, boxes_beyond, carried, cross, dot, fillet_leg,
-    named, on_face, partly_off, picked_as_saved, plate_thickness, row_of, vadd, vscale, vsub,
+    lengths, named, on_face, partly_off, picked_as_saved, plate_thickness, row_of, run_length, vadd, vscale, vsub, walked_apart,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet_apart::FilletRefusal;
@@ -34,6 +34,11 @@ const IN_LINE: f64 = 1e-6;
 /// The bar cannot be carried on to the round one.
 const NOT_CLOSED: WeldBuildRefusal =
     WeldBuildRefusal::NotBuiltYet("a fillet round this bar's sawn end: cope the bar to the round one, or cut its end square and clean");
+
+/// Where the bead stops, its lengths are cut from it whole ([`lengths::build`]); told only where that fails.
+const IN_LENGTHS: WeldBuildRefusal = WeldBuildRefusal::NotBuiltYet(
+    "lengths, or a start and an end, on a fillet round a bar's sawn end that stops at the bar's sides: weld it along its whole length",
+);
 
 /// A bar's sawn end standing against a round part.
 pub(super) struct Sawn {
@@ -56,7 +61,7 @@ pub(super) struct Sawn {
 }
 
 /// The round skin of face `face`.
-fn skin(body: &Body, face: usize) -> Option<Bar> {
+pub(super) fn skin(body: &Body, face: usize) -> Option<Bar> {
     match face_surface(body, face)? {
         FaceSurface::Cylinder { origin, axis, radius } => Some((arr(origin), arr(axis.vec()), radius)),
         _ => None,
@@ -64,7 +69,7 @@ fn skin(body: &Body, face: usize) -> Option<Bar> {
 }
 
 /// Whether two skins lie about one axis.
-fn same_axis(a: &Bar, b: &Bar) -> bool {
+pub(super) fn same_axis(a: &Bar, b: &Bar) -> bool {
     dot(a.1, b.1).abs() > 1.0 - IN_LINE && off_skin(&(a.0, a.1, 0.0), b.0) <= TOUCH
 }
 
@@ -269,7 +274,8 @@ pub(super) fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) ->
             Ok(far) => {
                 built.bodies.extend(far.bodies);
                 for notice in far.notices {
-                    if !built.notices.contains(&notice) {
+                    // (the Weld panel shows one side's courses, the arrow side's)
+                    if !built.notices.contains(&notice) && !matches!(notice, WeldNotice::PathCourse { .. }) {
                         built.notices.push(notice);
                     }
                 }
@@ -289,6 +295,12 @@ pub(super) fn closed_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
             let whole = |x: &Sawn| x.limit(s, parts).is_some_and(|(_, limit)| !x.past(&limit));
             !all.is_empty() && used.iter().all(|used| *used) && all.iter().all(whole)
         })
+}
+
+/// Whether the bead of fillet `s` stops short of going round a sawn end its picks name.
+pub(super) fn stops_short(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    let stops = |x: &Sawn| x.limit(s, parts).is_some_and(|(_, limit)| x.past(&limit));
+    s.weld_type == "fillet" && picked_as_saved(s, "line", parts).is_ok_and(|line| found(&line, parts).0.iter().any(stops))
 }
 
 /// Why a fillet round the sawn ends `line` names has no other side, `Some(None)` where it has one (a
@@ -343,7 +355,11 @@ fn laid(
     let mut told: Vec<WeldNotice> = Vec::new();
     for (x, (reach, limit)) in all.iter().zip(&reached) {
         let (bar, wall) = (x.parts[0], if behind { x.behind.unwrap_or(x.wall) } else { x.wall });
-        let (roots, length) = x.roots(&bodies[bar], &wall, *reach);
+        let (mut roots, length) = x.roots(&bodies[bar], &wall, *reach);
+        // (the bead clicked is the first: its lengths start where the weld's do)
+        if let Some(q) = line.first().and_then(|p| p.at) {
+            roots.sort_by(|a, b| run_length([a.1, q]).total_cmp(&run_length([b.1, q])));
+        }
         let names = x.parts.map(|part| parts[part].0);
         told.extend(limit.as_ref().and_then(|limit| partly_off::bare_told(s, length, names, limit)));
         if roots.is_empty() {
@@ -367,6 +383,9 @@ fn laid(
     asked.picks.insert("line".to_owned(), picks);
     asked.picks.remove("start");
     let stops = reached.iter().any(|(_, limit)| limit.is_some());
+    if stops && row_of(s, 0.0, false).is_some() {
+        return Err(IN_LENGTHS);
+    }
     // (every edge that can carry a bead is picked: nothing to look for on round the bar)
     asked.all_around &= !(stops && used.iter().all(|used| *used));
     if partly_off::grows(s, stops) {
@@ -374,6 +393,12 @@ fn laid(
     }
     let _asking = Asking::start(&now);
     super::build_parts(&asked, &now, None, curved).map(|(mut built, _)| {
+        if stops {
+            // (the model's own rim runs on past the beads' ends)
+            let courses = lengths::courses(&asked, &now, curved, &built);
+            built.notices.retain(|n| !matches!(n, WeldNotice::PathCourse { .. }));
+            built.notices.extend(courses);
+        }
         built.notices.extend(told);
         built
     })

@@ -113,7 +113,8 @@ pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
         "edge" => &["w", "h", "c", "s"],
         // (s: a stake weld's depth into the web)
         "seam" => &["w", "l", "s"],
-        "plug" => &["h", "e"],
+        // s: the depth of filling of a hole not filled full (ISO 2553:2019 5.6, 5.7)
+        "plug" => &["h", "s", "e"],
         "spot" | "stud" => &["d", "e"],
         "surfacing" => &["t", "w", "n"],
         "tack" => &["l", "e", "n"],
@@ -899,11 +900,13 @@ impl WeldSettings {
             }
         } else {
             // the one size the symbol carries: a spot's or a stud's diameter, a seam's or an edge
-            // weld's width, a surfacing layer's thickness (a plug's hole is the model's)
+            // weld's width, a surfacing layer's thickness, a plug's depth of filling where it is
+            // not full (its hole is the model's)
             let key = match self.weld_type.as_str() {
                 "spot" | "stud" => "d",
                 "seam" | "edge" => "w",
                 "surfacing" => "t",
+                "plug" => "s",
                 _ => "",
             };
             self.size.get(key).map(|value| Size::Nominal(*value))
@@ -1039,8 +1042,9 @@ impl WeldSettings {
         {
             return Err(format!("`size.{k}` is not a size of a {} weld: give {}", self.weld_type, keys.join(", ")));
         }
-        // an edge weld needs no size: its cap spans the stack at its default face
-        if (self.size.is_empty() && self.weld_type != "edge")
+        // an edge weld needs no size: its cap spans the stack at its default face; nor does a plug, which
+        // fills its hole
+        if (self.size.is_empty() && !matches!(self.weld_type.as_str(), "edge" | "plug"))
             || self.size.len() > SIZE_KEYS.len()
             || self.size.iter().any(|(k, v)| !size_keys(&self.weld_type).contains(&k.as_str()) || !dimension(*v))
         {
@@ -1115,6 +1119,9 @@ impl WeldSettings {
         }
         if self.weld_type == "butt" && (self.penetration == "partial") != self.size.contains_key("s") {
             return Err("partial penetration requires s; full penetration omits s".into());
+        }
+        if self.weld_type == "plug" && self.penetration == "partial" && !self.size.contains_key("s") {
+            return Err("a partly filled plug requires s, its depth of filling".into());
         }
         if self.weld_type == "tack" {
             let valid = self.size.contains_key("l")

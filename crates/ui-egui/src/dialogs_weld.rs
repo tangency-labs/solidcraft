@@ -1033,10 +1033,15 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             }
             let read = built.groove;
             state.panel.groove_read = read.is_some();
-            if read != state.read_groove {
+            // (an edited weld's plates taken out on the way to others: still the groove read before them)
+            if read != state.panel.read_groove && (read.is_some() || state.editing.is_none()) {
                 // an edited weld opens with the groove it was saved with
-                let saved = state.editing.is_some() && state.read_groove.is_none();
-                state.read_groove = read;
+                let saved = state.editing.is_some() && state.panel.read_groove.is_none();
+                state.panel.read_groove = read;
+                if saved {
+                    // (it does not say who chose Both: on plates cut from both faces, the groove)
+                    state.panel.both_by_groove = from_both_faces(read) && state.panel.both_sides && state.panel.other.is_none();
+                }
                 if !saved && let Some(groove) = read.and_then(|g| solidcraft_engine::doc::weld::ALL_GROOVES.iter().position(|x| *x == g)) {
                     // (beside a round either channel or both, as asked)
                     let asked = read.is_some_and(flare_named).then_some((state.panel.side, state.panel.both_sides));
@@ -1394,7 +1399,12 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
             WeldType::Tack => key == "l" || (key == "e" && p.tack_mode == 0) || (key == "n" && p.tack_mode == 1),
             // one smooth layer has no row width
             WeldType::Surfacing => key != "w" || p.surfacing_rows,
-            WeldType::Seam | WeldType::Plug | WeldType::Stud | WeldType::Spot | WeldType::Edge => true,
+            WeldType::Plug => match key {
+                "h" => curved(p.face),
+                "s" => p.partial_penetration,
+                _ => true,
+            },
+            WeldType::Seam | WeldType::Stud | WeldType::Spot | WeldType::Edge => true,
         };
         if visible && solidcraft_engine::doc::weld::size_keys(weld_type).contains(&key) && !value.trim().is_empty() {
             size.insert(key.into(), json!(value));
@@ -1977,7 +1987,8 @@ fn shape_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSett
     p.face = face_named(&s.face);
     p.blend_toes = s.blend_toes;
     p.groove = solidcraft_engine::doc::weld::ALL_GROOVES.iter().position(|g| *g == s.groove).unwrap_or(p.groove);
-    p.partial_penetration = s.penetration == "partial";
+    // (a plug made by a command may have its depth of filling alone)
+    p.partial_penetration = s.penetration == "partial" || (s.weld_type == "plug" && s.size.contains_key("s"));
 }
 
 /// A weld of the list of welds made with this panel, opened in it to be edited: the weld being

@@ -56,13 +56,13 @@ The stable type ids, in order, are `fillet`, `butt`, `edge`, `plug`, `spot`,
 | butt | h, s (omit s for full penetration) |
 | edge | w |
 | seam | w; Advanced: l |
-| plug | h (fill depth); Advanced: e |
+| plug | h (a curved face's crown or dip), s (depth of filling; omit s for a full plug); Advanced: e |
 | spot | d |
 | stud | d; Advanced: e |
 | surfacing | t; Advanced: w |
 | tack | pitch: l, e; count: l, n; points: l |
 
-At least one size is required. Default settings contain only fillet `a = 3`.
+At least one size is required, but for an edge weld and a plug. Default settings contain only fillet `a = 3`.
 Values are length expressions, evaluated once and stored in millimetres.
 Tack `n` is a unitless positive integer stored as a number (maximum 100000).
 Sizes must be within the annotation record's 0.000001–100000 mm bounds.
@@ -124,8 +124,9 @@ dimension focuses its field and scrolls that field into view. The sketches are
 schematic: dimensions change their drawn lengths, and repeated elements are
 capped at six in the illustration. Intermittent spans keep their own sketch
 inputs, separate from tack length, pitch and count. Spans and Chain / Staggered live together in Extent;
-Ends stays in Advanced for every line type. The sketch letters `w` for edge/seam
-width and `h` for plug fill depth are the owner's chosen provisional letters.
+Ends stays in Advanced for every line type. The sketch letter `w` for edge/seam
+width is the owner's chosen provisional letter; a plug's depth of filling is `s`
+(ISO 2553:2019 5.6, 5.7).
 
 Still open: number/spacing annotations for spot welds and number of plug/stud
 welds, surfacing layers, closed-path all-around detection, type-specific face

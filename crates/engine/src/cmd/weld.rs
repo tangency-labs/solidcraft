@@ -187,6 +187,8 @@ fn sized(s: &Session, cmd: &str, raw: &mut serde_json::Map<String, Value>, tack_
             Some("seam") => serde_json::json!({"w":"6 mm"}),
             // a plug's h is its face's crown or dip, 1 mm as the panel and the builder take it (h 20 was
             // saved for a 6 mm deep hole)
+            // (a flat one has neither: its hole gives its size)
+            Some("plug") if !matches!(raw.get("face").and_then(Value::as_str), Some("convex" | "concave")) => serde_json::json!({}),
             Some("plug") => serde_json::json!({"h":"1 mm"}),
             Some("spot" | "stud") => serde_json::json!({"d":"5 mm"}),
             Some("surfacing") => serde_json::json!({"t":"2 mm"}),

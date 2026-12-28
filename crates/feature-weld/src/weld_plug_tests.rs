@@ -279,7 +279,10 @@ fn parts_that_overlap_under_the_hole_are_refused() {
 
 /// F12 ruling (19 Dec, guide TS03): a tab standing through its slot, its top flush with the
 /// plate's and nothing under the slot, is filled round: the clearance through the plate, one body,
-/// flush or partly; convex and concave are refused, as a dome takes one outline.
+/// flush or partly; concave is refused, as a dome takes one outline. W497: a convex face lies between the
+/// slot's walls and the tab, at the top or 2 deep. By hand: 0.8 wide and 0.2 high it is a segment of a circle
+/// r 0.5, 0.111824 mm2, its middle 0.4 off the tab all round, 2 (40 + 6) + 8 x 0.4 = 95.2 long: 10.6456 mm3;
+/// higher than half the gap it is refused, naming 0.4.
 #[test]
 fn a_tab_standing_in_its_slot_is_filled_round_slottab() {
     let plate = cut(cuboid([-50.0, -45.0, 34.0], [50.0, 45.0, 40.0]), cuboid([-20.8, -3.8, 33.0], [20.8, 3.8, 41.0]));
@@ -294,8 +297,16 @@ fn a_tab_standing_in_its_slot_is_filled_round_slottab() {
     close(volume(&flush), ring * 6.0);
     let two = PlugStyle { fill: PlugFill::Partial { depth: 2.0 }, ..PlugStyle::default() };
     close(volume(&weld(&plate, &tab, at, side, two).unwrap()), ring * 2.0);
-    for face in [PlugFace::Convex { height: 1.0, shape: None }, PlugFace::Concave { depth: 1.0, shape: None }] {
-        let got = weld(&plate, &tab, at, side, PlugStyle { face, ..PlugStyle::default() });
-        assert!(matches!(got, Err(PlugRefusal::Dome(DomeRefusal::Holes))), "{face:?}: {got:?}");
+    let convex = |height: f64| PlugFace::Convex { height, shape: None };
+    for (fill, deep) in [(PlugFill::Full, 6.0), (PlugFill::Partial { depth: 2.0 }, 2.0)] {
+        let got = weld(&plate, &tab, at, side, PlugStyle { face: convex(0.2), fill }).unwrap();
+        assert!((volume(&got) - ring * deep - 10.6456).abs() < 1e-3, "{deep} deep: {}", volume(&got));
+        assert_eq!(got.body.lumps().unwrap().len(), 1, "{deep} deep: one body");
+        close(got.body.exact_bounds().unwrap().max.z, 34.0 + deep + 0.2);
     }
+    let refused = |face: PlugFace| weld(&plate, &tab, at, side, PlugStyle { face, ..PlugStyle::default() });
+    let high = refused(convex(1.0));
+    assert!(matches!(high, Err(PlugRefusal::CrownTooHigh { fits }) if (fits - 0.4).abs() < 1e-6), "{high:?}");
+    let dish = refused(PlugFace::Concave { depth: 1.0, shape: None });
+    assert!(matches!(dish, Err(PlugRefusal::Dome(DomeRefusal::Holes))), "{dish:?}");
 }

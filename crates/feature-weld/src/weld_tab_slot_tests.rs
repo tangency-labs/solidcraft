@@ -71,10 +71,12 @@ fn the_butt_weld_fills_the_clearance_round_the_tab_through_the_plate() {
     close(b.max.z, 0.0, "its top");
     close(b.min.z, -6.0, "its bottom");
     close(b.max.x, 10.3, "its end");
-    // a partial penetration fills down its depth only, and never past the plate
+    // a partial penetration fills the lowest of the slot, up to its depth, and never past the plate
     let partial = slot_groove(&slot, Some(2.0)).unwrap().expect("a clearance to fill");
     close(partial.volume_at(1e-9).unwrap(), (20.6 * 6.6 - 120.0) * 2.0, "the fill 2 deep");
-    close(partial.exact_bounds().unwrap().min.z, -2.0, "its bottom");
+    let b = partial.exact_bounds().unwrap();
+    close(b.min.z, -6.0, "its bottom, the plate's");
+    close(b.max.z, -4.0, "its top, the slot open over it");
     let deep = slot_groove(&slot, Some(9.0)).unwrap().expect("a clearance to fill");
     close(deep.exact_bounds().unwrap().min.z, -6.0, "no deeper than the plate");
     assert!(matches!(slot_groove(&slot, Some(0.0)), Err(SlotRefusal::Invalid(_))));
@@ -567,7 +569,9 @@ fn a_butt_or_an_edge_weld_on_a_flush_tab_runs_round_its_slot_from_its_settings()
     let partial = WeldSettings { penetration: "partial".into(), passes_shown: true, ..flat(settings("butt", "groove", &[("s", 2.0)])) };
     let built = build_weld(&partial, &parts).unwrap();
     close(built.bodies[0].volume_at(1e-9).unwrap(), (20.6 * 6.6 - 120.0) * 2.0, "the butt weld 2 deep");
-    assert_eq!(built.notices, vec![crate::weld_build::WeldNotice::PassesNotShown]);
+    // (and that no concave face is laid here, for the panel: W451)
+    let told: Vec<_> = built.notices.iter().filter(|n| n.text().is_some()).collect();
+    assert_eq!(told, [&crate::weld_build::WeldNotice::PassesNotShown]);
     let fillet = WeldSettings { add_fillet: true, ..settings("butt", "groove", &[]) };
     assert!(matches!(build_weld(&fillet, &parts), Err(crate::weld_build::WeldBuildRefusal::NotBuiltYet(_))));
     let edge = build_weld(&settings("edge", "line", &[("w", 3.0)]), &parts).unwrap().bodies;

@@ -561,7 +561,7 @@ fn gap_tolerance(settings: &WeldSettings, parts: &[&ModelBody]) -> f64 {
             (bb.max.x - bb.min.x).min(bb.max.y - bb.min.y).min(bb.max.z - bb.min.z)
         })
         .fold(f64::INFINITY, f64::min);
-    let a = settings.size.get("a").copied().or_else(|| settings.size.get("z").map(|z| z * std::f64::consts::FRAC_1_SQRT_2));
+    let a = solidcraft_doc::weld_build::fillet_throat(settings);
     let sizes = Sizes { t: if t.is_finite() { t } else { 0.0 }, a, ..Sizes::default() };
     let level = solidcraft_doc::weld_build::level(settings);
     settings.tolerance(joint, Deviation::Gap, sizes, level).map_or(f64::INFINITY, |band| band.silent)

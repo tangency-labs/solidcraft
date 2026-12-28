@@ -19738,7 +19738,8 @@ fn a_square_gap_in_plates_past_the_standard_s_15_mm_is_laid_and_told_w729() {
 
 /// The widest gaps of [`crate::weld_joints::max_gap`]: by groove, side, backing strip and the
 /// thinner plate's thickness, the larger of ISO 9692-1:2004 Tables 1 and 2 and AWS D1.1:2000
-/// Figure 3.4; a fillet's from its standard at level D (ISO 5817 row 3.2: 1 + 0.3 a for a = 3).
+/// Figure 3.4; a fillet's from its standard at level D (ISO 5817 row 3.2: 1 + 0.3 a for a = 3; W515: with legs 5 and
+/// 6 by the shorter one, ISO 2553:2019 3.16, a = 5 / root 2: 2.0607).
 #[test]
 fn each_weld_s_widest_gap_comes_from_its_standard() {
     use crate::weld_joints::max_gap;
@@ -19765,6 +19766,13 @@ fn each_weld_s_widest_gap_comes_from_its_standard() {
     assert_eq!(gap(&|s| s.penetration = "partial".into(), None), Some(5.0));
     assert_eq!(gap(&|s| s.weld_type = "fillet".into(), None), Some(1.0 + 0.3 * 3.0));
     assert_eq!(gap(&|s| (s.weld_type, s.symbol_standard) = ("fillet".into(), "aws_a2_4_2020".into()), None), Some(5.0));
+    for z in [[5.0, 6.0], [6.0, 5.0]] {
+        let legs = |s: &mut WeldSettings| {
+            s.weld_type = "fillet".into();
+            s.size = [("z1".to_owned(), z[0]), ("z2".to_owned(), z[1])].into();
+        };
+        assert!(gap(&legs, None).is_some_and(|mm| (mm - 2.0607).abs() < 1e-4), "{z:?}: {:?}", gap(&legs, None));
+    }
     assert_eq!(gap(&|s| s.weld_type = "tack".into(), None), Some(5.0));
     assert_eq!(gap(&|s| (s.groove, s.root) = ("bevel".into(), "backing_permanent".into()), None), Some(16.0));
     assert_eq!(gap(&|s| (s.groove, s.root) = ("square".into(), "backing_permanent".into()), Some(8.0)), Some(14.0));
@@ -21755,6 +21763,480 @@ fn a_plug_through_two_holed_plates_fills_both_holes_down_to_the_base_stackthroug
     assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
 }
 
+/// W426: a plug that does not fit as asked is built as it fits, and told (B24-9, B24-12, B24-13). By hand,
+/// a hole r 6 through a sheet of 3: 113.097 mm² × 3 = 339.292.
+#[test]
+fn a_plug_s_dip_and_depth_of_filling_are_lowered_to_the_hole_and_told_w426() {
+    let built = |parts: &[(&str, &Body)], picks: Vec<WeldPick>, size: &[(&str, f64)], shape: &str| {
+        let s = saved("plug", size, vec![("hole", picks)], |s| s.face = shape.into());
+        let got = build_weld(&s, parts).unwrap_or_else(|e| panic!("{size:?} {shape}: {e}"));
+        assert_eq!(got.bodies.len(), 1, "{size:?} {shape}");
+        (volume_of(&got.bodies), got.notices)
+    };
+    let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() <= 1e-6 * want, "{what}: {got} against {want}");
+    let area = std::f64::consts::PI * 36.0;
+    let dish = |h: f64| std::f64::consts::PI * h * (3.0 * 36.0 + h * h) / 6.0;
+    let (base, sheets) = sheets_on_base(&[40.0], &[10.0]);
+    let parts = [("base", &base), ("sheet", &sheets[0])];
+    let hole = || vec![pick_by_ray("sheet", &sheets[0], [40.0, 30.0, 11.5], [1.0, 0.0, 0.0])];
+    // filled 2 deep, with nothing to tell; 5 deep in 3: full
+    let (v, told) = built(&parts, hole(), &[("s", 2.0)], "flat");
+    near(v, area * 2.0, "2 deep");
+    assert!(told.is_empty(), "{told:?}");
+    let (v, told) = built(&parts, hole(), &[("s", 5.0)], "flat");
+    near(v, area * 3.0, "5 deep in 3");
+    assert!(told.iter().any(|n| n.text().is_some_and(|t| t.contains("filled full"))), "{told:?}");
+    // a crown's height on a flat face is not used, and told
+    let (v, told) = built(&parts, hole(), &[("h", 1.0)], "flat");
+    near(v, area * 3.0, "flat with h");
+    assert!(told.iter().any(|n| n.text().is_some_and(|t| t.contains("is not used"))), "{told:?}");
+    // a dip of 4 in 3: 0.2 of weld left under it, so 2.8; a dip of 1 fits
+    let (v, told) = built(&parts, hole(), &[("h", 4.0)], "concave");
+    near(v, area * 3.0 - dish(2.8), "a dip of 4 in 3");
+    assert!(
+        told.iter().any(|n| matches!(n, WeldNotice::FaceDepthReduced { asked, depth } if *asked == 4.0 && (*depth - 2.8).abs() < 1e-6)),
+        "{told:?}"
+    );
+    let (v, told) = built(&parts, hole(), &[("h", 1.0)], "concave");
+    near(v, area * 3.0 - dish(1.0), "a dip of 1 in 3");
+    assert!(told.is_empty(), "{told:?}");
+
+    // a round sleeve on a tube (r 20 to 24, hole r 6): by the hole's wall, the sleeve's outside or the
+    // tube through the hole; a crown is told and left off
+    let along = |x: f64, r: f64, l: f64| solidcraft_kernel::cylinder([x, 0.0, 0.0].into(), [1.0, 0.0, 0.0].into(), r, l).unwrap();
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let drill = solidcraft_kernel::cylinder([30.0, 0.0, 10.0].into(), UP.into(), 6.0, 30.0).unwrap();
+    let sleeve = cut(&cut(&along(0.0, 24.0, 60.0), &along(-1.0, 20.0, 62.0)), &drill);
+    let tube = cut(&along(-20.0, 20.0, 100.0), &along(-21.0, 16.0, 102.0));
+    let parts = [("tube", &tube), ("sleeve", &sleeve)];
+    let wall = pick_by_ray("sleeve", &sleeve, [30.0, 0.0, 22.0], [1.0, 0.0, 0.0]);
+    let outside = pick_by_ray("sleeve", &sleeve, [45.0, 0.0, 40.0], [0.0, 0.0, -1.0]);
+    let through = pick_by_ray("tube", &tube, [30.0, 0.0, 40.0], [0.0, 0.0, -1.0]);
+    for (what, pick) in [("wall", wall.clone()), ("outside", outside), ("tube", through)] {
+        let (v, told) = built(&parts, vec![pick], &[], "flat");
+        near(v, 456.756_157, what);
+        assert!(told.is_empty(), "{what}: {told:?}");
+    }
+    let (v, told) = built(&parts, vec![wall], &[("h", 1.0)], "convex");
+    near(v, 456.756_157, "convex");
+    assert!(told.iter().any(|n| n.text().is_some_and(|t| t.contains("curved plate"))), "{told:?}");
+}
+
+/// W426: a round dome that cannot be made is the oval one, told, never a refusal; nothing else is hidden so.
+#[test]
+fn a_ball_s_cap_that_cannot_be_made_is_an_oval_dome_and_told_w426() {
+    use crate::weld_plug::{PlugFace, PlugFill, PlugRefusal, PlugStyle};
+    for face in [PlugFace::Convex { height: 1.0, shape: None }, PlugFace::Concave { depth: 1.0, shape: None }] {
+        let mut told = Vec::new();
+        let made = super::stack::fitted(&PlugStyle { face, fill: PlugFill::Full }, &mut told, |style| match style.face {
+            PlugFace::Convex { shape: None, .. } | PlugFace::Concave { shape: None, .. } => Err(PlugRefusal::BallCap.into()),
+            face => Ok(face),
+        });
+        let shape = match made.unwrap() {
+            PlugFace::Convex { height: 1.0, shape } | PlugFace::Concave { depth: 1.0, shape } => shape,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(shape, Some(solidcraft_kernel::DomeShape::Elliptical));
+        assert!(told.len() == 1 && told[0].text().is_some_and(|t| t.contains("oval dome")), "{told:?}");
+    }
+    let mut told = Vec::new();
+    let refused = super::stack::fitted(&PlugStyle::default(), &mut told, |_| Err::<(), _>(PlugRefusal::NoTopFace.into()));
+    assert!(refused.is_err() && told.is_empty());
+}
+
+/// The plates of [`plug_in_a_stack_is_one_plug_whatever_was_clicked_w425`]: a base z 0..10 and sheets 3
+/// thick from each `z`, 80 x 60, a round hole r 6 through each sheet at each x of `holes` on y 30.
+fn sheets_on_base(holes: &[f64], z: &[f64]) -> (Body, Vec<Body>) {
+    let sheet = |z: f64| {
+        holes.iter().fold(block([0.0, 0.0, z], [80.0, 60.0, z + 3.0]), |sheet, &x| {
+            let hole = solidcraft_kernel::cylinder([x, 30.0, z - 1.0].into(), UP.into(), 6.0, 5.0).unwrap();
+            solidcraft_kernel::boolean(&sheet, &hole, BoolOp::Cut).unwrap().unwrap()
+        })
+    };
+    (block([0.0, 0.0, 0.0], [80.0, 60.0, 10.0]), z.iter().map(|&z| sheet(z)).collect())
+}
+
+/// W425 (B24-3, B24-4, B24-7, B24-8): a hole through two or three sheets on a base is one plug from the base
+/// to the top, whichever wall, face or the base through the holes was clicked, both walls included, and
+/// whatever order the parts come in; 1 mm between the sheets leaves that gap open, told, and fills both.
+/// By hand: a round r 6 is 113.097 mm², 339.292 mm³ a sheet of 3.
+#[test]
+fn plug_in_a_stack_is_one_plug_whatever_was_clicked_w425() {
+    let one = std::f64::consts::PI * 36.0 * 3.0;
+    let check = |what: &str, parts: &[(&str, &Body)], picks: Vec<WeldPick>, count: usize, want: f64| {
+        let s = saved("plug", &[], vec![("hole", picks)], |s| s.face = "flat".into());
+        let got = build_weld(&s, parts).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let v = volume_of(&got.bodies);
+        assert!(got.bodies.len() == count && (v - want).abs() <= 1e-6 * want, "{what}: {} bodies, {v} against {want}", got.bodies.len());
+        // the symbol points at the top of the stack
+        let (at, up) = super::plug_mouth(&s, parts).unwrap();
+        let top = got.bodies.iter().map(|b| b.exact_bounds().unwrap().max.z).fold(f64::MIN, f64::max);
+        assert!((at[2] - top).abs() < 1e-6 && up[2] > 0.999, "{what}: {at:?} {up:?}");
+        got.notices
+    };
+    let on_base = |base: &Body, x: f64| face("base", face_at(base, UP, [x, 30.0, 10.0]), [x, 30.0, 10.0]);
+
+    let (base, sheets) = sheets_on_base(&[40.0], &[10.0, 13.0]);
+    let [mid, top] = &sheets[..] else { panic!("two sheets") };
+    let wall = |name: &str, b: &Body, z: f64| pick_by_ray(name, b, [40.0, 30.0, z], [1.0, 0.0, 0.0]);
+    let (on_mid, on_top) = (wall("mid", mid, 11.5), wall("top", top, 14.5));
+    let plate = face("top", face_at(top, UP, [10.0, 10.0, 16.0]), [10.0, 10.0, 16.0]);
+    for parts in [[("base", &base), ("mid", mid), ("top", top)], [("top", top), ("mid", mid), ("base", &base)]] {
+        for (what, picks) in [
+            ("both walls", vec![on_top.clone(), on_mid.clone()]),
+            ("both walls, the lower first", vec![on_mid.clone(), on_top.clone()]),
+            ("the lower wall", vec![on_mid.clone()]),
+            ("the base through both", vec![on_base(&base, 40.0)]),
+            ("top wall and base", vec![on_top.clone(), on_base(&base, 40.0)]),
+            ("top face and base", vec![plate.clone(), on_base(&base, 40.0)]),
+        ] {
+            assert!(check(what, &parts, picks, 1, 2.0 * one).is_empty(), "{what}");
+        }
+    }
+
+    // three sheets, the lowest one's wall
+    let (base, sheets) = sheets_on_base(&[40.0], &[10.0, 13.0, 16.0]);
+    let parts = [("c", &sheets[2]), ("b", &sheets[1]), ("a", &sheets[0]), ("base", &base)];
+    check("three sheets", &parts, vec![wall("a", &sheets[0], 11.5)], 1, 3.0 * one);
+
+    // two holes, by the base through each
+    let (base, sheets) = sheets_on_base(&[20.0, 60.0], &[10.0, 13.0]);
+    let parts = [("base", &base), ("mid", &sheets[0]), ("top", &sheets[1])];
+    check("two holes by the base", &parts, vec![on_base(&base, 20.0), on_base(&base, 60.0)], 2, 4.0 * one);
+
+    // 1 mm between the sheets
+    let (base, sheets) = sheets_on_base(&[40.0], &[10.0, 14.0]);
+    let parts = [("base", &base), ("mid", &sheets[0]), ("top", &sheets[1])];
+    for (what, pick) in [("gap, top wall", wall("top", &sheets[1], 15.5)), ("gap, lower wall", wall("mid", &sheets[0], 11.5))] {
+        let told = check(what, &parts, vec![pick], 2, 2.0 * one);
+        assert!(matches!(told[..], [WeldNotice::PlugGap { gap }] if (gap - 1.0).abs() < 1e-6), "{what}: {told:?}");
+    }
+}
+
+/// W497: a stack is filled down to its base however far apart its plates are, each gap told and none refused
+/// (W30 Q2): 3 mm between two sheets, clicked on the top wall alone or with the base; two sheets together 5
+/// over the base; 4 between the sheets and 3 under them. By hand r 6 through both sheets of 3 is 678.584 mm3.
+#[test]
+fn a_stack_of_plates_far_apart_is_filled_down_to_its_base_w497() {
+    let want = std::f64::consts::PI * 36.0 * 6.0;
+    for (z, with_base, count, gaps) in [
+        ([10.0, 16.0], false, 2, vec![3.0]),
+        ([10.0, 16.0], true, 2, vec![3.0]),
+        ([15.0, 18.0], false, 1, vec![5.0]),
+        ([13.0, 20.0], false, 2, vec![4.0, 3.0]),
+    ] {
+        let what = format!("sheets at {z:?}, the base clicked: {with_base}");
+        let (base, sheets) = sheets_on_base(&[40.0], &z);
+        let parts = [("base", &base), ("mid", &sheets[0]), ("top", &sheets[1])];
+        let mut picks = vec![pick_by_ray("top", &sheets[1], [40.0, 30.0, z[1] + 1.5], [1.0, 0.0, 0.0])];
+        if with_base {
+            picks.push(face("base", face_at(&base, UP, [40.0, 30.0, 10.0]), [40.0, 30.0, 10.0]));
+        }
+        let s = saved("plug", &[], vec![("hole", picks)], |s| s.face = "flat".into());
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let v = volume_of(&got.bodies);
+        assert!(got.bodies.len() == count && (v - want).abs() <= 1e-6 * want, "{what}: {} bodies, {v} against {want}", got.bodies.len());
+        let told: Vec<f64> = got.notices.iter().filter_map(|n| if let WeldNotice::PlugGap { gap } = n { Some(*gap) } else { None }).collect();
+        assert!(told.len() == gaps.len() && told.iter().zip(&gaps).all(|(a, b)| (a - b).abs() < 1e-6), "{what}: {told:?}");
+    }
+}
+
+/// Builds the plug of `picks`, checks its bodies and volume, the gaps told, and that its symbol points at z
+/// `top`, up; gives the other notices.
+fn plug_built(what: &str, parts: &[(&str, &Body)], picks: Vec<WeldPick>, (count, want): (usize, f64), gaps: &[f64], top: f64) -> Vec<WeldNotice> {
+    let s = saved("plug", &[], vec![("hole", picks)], |s| s.face = "flat".into());
+    let got = build_weld(&s, parts).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let v = volume_of(&got.bodies);
+    assert!(got.bodies.len() == count && (v - want).abs() <= 1e-6 * want, "{what}: {} bodies, {v} against {want}", got.bodies.len());
+    let (told, rest): (Vec<_>, Vec<_>) = got.notices.into_iter().partition(|n| matches!(n, WeldNotice::PlugGap { .. }));
+    let same = |n: &WeldNotice, g: f64| matches!(n, WeldNotice::PlugGap { gap } if (gap - g).abs() < 1e-6);
+    assert!(told.len() == gaps.len() && told.iter().zip(gaps).all(|(n, g)| same(n, *g)), "{what}: {told:?}");
+    let (at, up) = super::plug_mouth(&s, parts).unwrap();
+    assert!((at[2] - top).abs() < 1e-6 && up[2] > 0.999, "{what}: {at:?} {up:?}");
+    rest
+}
+
+/// W126: a quarter of the way round a post r 20 on a plate, a path of 40 pi = 125.664, lies on the same quarter with plain
+/// toes and with blended ones, whichever way the post's rim runs (made upwards or downwards), before a start is saved and
+/// after. A quarter's box is about 20 wide; the next quarter's middle is 20 off.
+#[test]
+fn a_from_to_round_a_post_stays_when_its_toes_are_blended_w929() {
+    let plate = block([-60.0, -60.0, -10.0], [60.0, 60.0, 0.0]);
+    for (made, from, way) in [("upwards", 0.0, 1.0), ("downwards", 50.0, -1.0)] {
+        let post = solidcraft_kernel::cylinder([0.0, 0.0, from].into(), [0.0, 0.0, way].into(), 20.0, 50.0).unwrap();
+        let q = [20.0, 0.0, 0.0];
+        let line = vec![edge_pick("post", post.nearest_edge(q.into(), 0.1).unwrap().unwrap().0, q)];
+        let parts = [("post", &post), ("plate", &plate)];
+        let mut first: Option<[f64; 2]> = None;
+        for blended in [false, true] {
+            let mut s = saved("fillet", &[("a", 3.0)], vec![("line", line.clone())], |s| {
+                (s.face, s.extent) = ("flat".into(), Some([0.0, 10.0 * std::f64::consts::PI]));
+                (s.blend_toes, s.overlap) = (blended, blended.then_some(1.0));
+            });
+            let placed = super::build_saving_start(&mut s, &parts).unwrap_or_else(|e| panic!("{made}, blended {blended}: {e}"));
+            assert!(s.picks.contains_key("start"), "{made}, blended {blended}: no start saved");
+            let again = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{made}, blended {blended}: {e}"));
+            for bodies in [&placed.bodies, &again.bodies] {
+                let middle = [0, 1].map(|k| reach_along(bodies, k).iter().sum::<f64>() / 2.0);
+                let want = *first.get_or_insert(middle);
+                assert!((0..2).all(|k| (middle[k] - want[k]).abs() < 3.0), "{made}, blended {blended}: {middle:?}, not {want:?}");
+            }
+        }
+    }
+}
+
+/// W130: the slot 80 x 10 through 8 over a plate from its end to x -20 and a bar 4 wide, x 4 to 8, between the places asked
+/// along its edges: the weld stands on both, (20 + 4) x 10 x 8 = 1920 mm3 in two bodies; the 24 between them and the 32 past
+/// the bar are told open, with a base 10 down too.
+#[test]
+fn a_narrow_bar_beside_another_part_under_a_slot_is_welded_too_w930b() {
+    let plate = block_less([-60.0, -30.0, 0.0], [60.0, 30.0, 8.0], [-40.0, -5.0, -1.0], [40.0, 5.0, 9.0]);
+    let left = block([-60.0, -30.0, -5.0], [-20.0, 30.0, 0.0]);
+    let bar = block([4.0, -30.0, -5.0], [8.0, 30.0, 0.0]);
+    let base = block([-60.0, -30.0, -15.0], [60.0, 30.0, -10.0]);
+    for parts in [
+        vec![("plate", &plate), ("left", &left), ("bar", &bar)],
+        vec![("bar", &bar), ("left", &left), ("plate", &plate)],
+        vec![("plate", &plate), ("left", &left), ("bar", &bar), ("base", &base)],
+    ] {
+        let s = saved("plug", &[], vec![("hole", vec![pick_by_ray("plate", &plate, [0.0, 0.0, 4.0], [0.0, 1.0, 0.0])])], |s| s.face = "flat".into());
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{} parts: {e}", parts.len()));
+        let v = volume_of(&got.bodies);
+        assert!(got.bodies.len() == 2 && (v - 1920.0).abs() < 2e-3, "{} parts: {} bodies, {v}", parts.len(), got.bodies.len());
+        let told: Vec<String> = got.notices.iter().filter_map(WeldNotice::text).collect();
+        for open in ["10.00 mm by 24.00 mm", "10.00 mm by 32.00 mm"] {
+            assert!(told.iter().any(|t| t.contains(open)), "{} parts, {open}: {told:?}", parts.len());
+        }
+    }
+}
+
+/// W130, W135: a slot 30 x 10 through two sheets of 3 on each other, over a base that ends at x 5: one weld through both over the
+/// base there is, 20 x 10 x 6 = 1200 mm3, by the upper sheet's wall or the base seen through it; the base 1 lower, the same,
+/// that gap told.
+#[test]
+fn a_hole_through_two_sheets_over_a_base_s_edge_is_filled_over_the_base_w930b() {
+    let sheet = |z: f64| block_less([-40.0, -30.0, z], [40.0, 30.0, z + 3.0], [-15.0, -5.0, z - 1.0], [15.0, 5.0, z + 4.0]);
+    let (one, two) = (sheet(0.0), sheet(3.0));
+    let wall = pick_by_ray("two", &two, [-5.0, 0.0, 4.5], [0.0, 1.0, 0.0]);
+    for (z, gaps) in [(0.0, vec![]), (-1.0, vec![1.0])] {
+        let base = block([-40.0, -30.0, z - 8.0], [5.0, 30.0, z]);
+        let on_base = [-5.0, 0.0, z];
+        let parts = [("one", &one), ("base", &base), ("two", &two)];
+        for pick in [wall.clone(), face("base", face_at(&base, UP, on_base), on_base)] {
+            plug_built("over a base's edge", &parts, vec![pick], (1, 1200.0), &gaps, 6.0);
+        }
+    }
+}
+
+/// W510: a tube's bore is no hole in a sheet. A square tube 60 x 4 on a base, 500 or 40 high (its wall, 5.66 at the
+/// corners, is thinner than that), a plug clicked on the base inside it, on its inner wall or on its upper end: told
+/// to use a fillet inside the tube. With a sheet of 3 under the tube, the base clicked through the sheet's hole r 6
+/// fills that hole alone, 339.292 mm3.
+#[test]
+fn a_tube_s_bore_is_no_plug_s_hole_w510() {
+    let cut = |plate: &Body, tool: &Body| solidcraft_kernel::boolean(plate, tool, BoolOp::Cut).unwrap().unwrap();
+    let tube = |z: f64, h: f64| cut(&block([20.0, 20.0, z], [80.0, 80.0, z + h]), &block([24.0, 24.0, z - 1.0], [76.0, 76.0, z + h + 1.0]));
+    let base = block([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]);
+    let q = [50.0, 50.0, 10.0];
+    let through = face("base", face_at(&base, UP, q), q);
+    for h in [500.0, 40.0] {
+        let on_base = tube(10.0, h);
+        let end = [22.0, 50.0, 10.0 + h];
+        for (what, pick) in [
+            ("the base", through.clone()),
+            ("the wall", pick_by_ray("tube", &on_base, [50.0, 50.0, 20.0], [1.0, 0.0, 0.0])),
+            ("the end", face("tube", face_at(&on_base, UP, end), end)),
+        ] {
+            let s = saved("plug", &[], vec![("hole", vec![pick])], |s| s.face = "flat".into());
+            let why = build_weld(&s, &[("base", &base), ("tube", &on_base)]).err().unwrap_or_else(|| panic!("{h}, {what}: built"));
+            assert!(why.to_string().contains("fillet weld") && why.to_string().contains("tube's inside"), "{h}, {what}: {why}");
+        }
+    }
+    let drill = solidcraft_kernel::cylinder([50.0, 50.0, 9.0].into(), UP.into(), 6.0, 5.0).unwrap();
+    let (sheet, over) = (cut(&block([0.0, 0.0, 10.0], [100.0, 100.0, 13.0]), &drill), tube(13.0, 40.0));
+    let parts = [("base", &base), ("tube", &over), ("sheet", &sheet)];
+    let rest = plug_built("a sheet under the tube", &parts, vec![through], (1, std::f64::consts::PI * 108.0), &[], 13.0);
+    assert!(rest.is_empty(), "{rest:?}");
+}
+
+/// W425 (B24-5, B24-6, B7-5): every hole named by a pick of its own is filled, however each is named: by its
+/// wall, its rim, the plate's face near it or the base seen through it; two straps by their faces; a plate's
+/// two holes over a part each. By hand: r 6 through 8 is 904.779 mm³, through 5 565.487 mm³.
+#[test]
+fn plugs_in_holes_named_in_different_ways_are_all_filled_w425() {
+    let filled = |what: &str, parts: &[(&str, &Body)], picks: Vec<WeldPick>, count: usize, each: f64| {
+        let s = saved("plug", &[("h", 1.0)], vec![("hole", picks)], |s| s.face = "flat".into());
+        let got = build_weld(&s, parts).unwrap_or_else(|e| panic!("{what}: {e}")).bodies;
+        let (v, want) = (volume_of(&got), count as f64 * each);
+        assert!(got.len() == count && (v - want).abs() <= 1e-6 * want, "{what}: {} bodies, {v} against {want}", got.len());
+    };
+    let drilled = |lo: [f64; 3], hi: [f64; 3], holes: &[[f64; 2]]| {
+        holes.iter().fold(block(lo, hi), |plate, c| {
+            let hole = solidcraft_kernel::cylinder([c[0], c[1], lo[2] - 1.0].into(), UP.into(), 6.0, hi[2] - lo[2] + 2.0).unwrap();
+            solidcraft_kernel::boolean(&plate, &hole, BoolOp::Cut).unwrap().unwrap()
+        })
+    };
+    let up = |name: &str, b: &Body, p: [f64; 3]| face(name, face_at(b, UP, p), p);
+    let base = block([0.0, 0.0, 0.0], [80.0, 60.0, 10.0]);
+    let area = std::f64::consts::PI * 36.0;
+
+    let top = drilled([0.0, 0.0, 10.0], [80.0, 60.0, 18.0], &[[20.0, 15.0], [60.0, 15.0], [20.0, 45.0], [60.0, 45.0]]);
+    let parts = [("base", &base), ("top", &top)];
+    let wall = |x: f64| pick_by_ray("top", &top, [x, 15.0, 14.0], [1.0, 0.0, 0.0]);
+    let through = up("base", &base, [60.0, 15.0, 10.0]);
+    filled("a wall and the base through another", &parts, vec![wall(20.0), through], 2, area * 8.0);
+    filled("a wall and the base through the same", &parts, vec![wall(20.0), up("base", &base, [20.0, 15.0, 10.0])], 1, area * 8.0);
+    filled("two walls and the face near a third", &parts, vec![wall(20.0), wall(60.0), up("top", &top, [28.0, 45.0, 18.0])], 3, area * 8.0);
+
+    let strap = |y: f64| drilled([0.0, y - 10.0, 10.0], [80.0, y + 10.0, 15.0], &[[40.0, y]]);
+    let (s1, s2) = (strap(15.0), strap(45.0));
+    let parts = [("base", &base), ("s1", &s1), ("s2", &s2)];
+    let faces = vec![up("s1", &s1, [10.0, 15.0, 15.0]), up("s2", &s2, [10.0, 45.0, 15.0])];
+    filled("two straps by their faces", &parts, faces, 2, area * 5.0);
+
+    let plate = drilled([0.0, 0.0, 10.0], [80.0, 30.0, 15.0], &[[20.0, 15.0], [60.0, 15.0]]);
+    let (left, right) = (block([0.0, 0.0, 0.0], [35.0, 30.0, 10.0]), block([45.0, 0.0, 0.0], [80.0, 30.0, 10.0]));
+    let parts = [("left", &left), ("right", &right), ("plate", &plate)];
+    let faces = vec![up("plate", &plate, [20.0, 25.0, 15.0]), up("plate", &plate, [60.0, 25.0, 15.0])];
+    filled("a plate over two parts", &parts, faces, 2, area * 5.0);
+}
+
+/// W130, W562: a slot 30 x 10 (x -15 to 15) through 6 over two plates side by side is one weld over both, whatever is
+/// clicked and in whatever order the parts are. By hand: 30 x 10 x 6 = 1800 mm3; its oval dome, 1 high, 2/3 x 300 = 200
+/// more; 2.5 deep 750. The plates up to 2 apart: run on over the gap, 1800, told; 3 apart: nothing over it, 27 x 60 =
+/// 1620 in two bodies, the gap told, with a base 8 down in it too; its domes 2/3 x 270 = 180. 0.04 apart is touching.
+/// The right plate 2 lower: down to it, 15 x 10 x 2 = 300 more, 2100, its dome 200; 5 or 20 lower: the left half alone,
+/// 900, the rest told open. 0.04 higher it is a floor too, its 15 x 10 x 0.04 = 6 left out: 1794. The right one ending
+/// at x 10: 25 x 60 = 1500, the 5 left open told; at x 14 the 1 left is beside a plate, not between two: 1740, open.
+/// A round hole r 8: 201.0619 x 6 = 1206.3716, and 3 apart, less the strip
+/// 2 (1.5 sqrt(64 - 2.25) + 64 asin(1.5 / 8)) = 47.7172 mm2, 920.0681.
+#[test]
+fn a_slot_over_two_plates_is_filled_over_both_w562() {
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let plate = block([-40.0, -30.0, 0.0], [40.0, 30.0, 6.0]);
+    let slotted = cut(&plate, &block([-15.0, -5.0, -1.0], [15.0, 5.0, 7.0]));
+    let drilled = cut(&plate, &solidcraft_kernel::cylinder([0.0, 0.0, -1.0].into(), UP.into(), 8.0, 8.0).unwrap());
+    let base = block([-40.0, -30.0, -18.0], [40.0, 30.0, -8.0]);
+    // (the hole; how far apart the plates are, how much lower the right one is and where it ends; a base; face, size;
+    // bodies, mm3; the lower gaps told; the open stretch told)
+    type Case<'a> = (&'a str, &'a Body, [f64; 3], bool, &'a str, &'a [(&'a str, f64)], (usize, f64), &'a [f64], Option<&'a str>);
+    let cases: [Case<'_>; 18] = [
+        ("touching", &slotted, [0.0, 0.0, 40.0], false, "flat", &[], (1, 1800.0), &[], None),
+        ("touching, convex", &slotted, [0.0, 0.0, 40.0], false, "convex", &[("h", 1.0)], (1, 2000.0), &[], None),
+        ("touching, 2.5 deep", &slotted, [0.0, 0.0, 40.0], false, "flat", &[("s", 2.5)], (1, 750.0), &[], None),
+        ("0.04 apart", &slotted, [0.04, 0.0, 40.0], false, "flat", &[], (1, 1800.0), &[], None),
+        ("0.5 apart", &slotted, [0.5, 0.0, 40.0], false, "flat", &[], (1, 1800.0), &[], Some("lie 0.50 mm apart")),
+        ("2 apart", &slotted, [2.0, 0.0, 40.0], false, "flat", &[], (1, 1800.0), &[], Some("lie 2.00 mm apart")),
+        ("3 apart", &slotted, [3.0, 0.0, 40.0], false, "flat", &[], (2, 1620.0), &[], Some("3.00 mm by 10.00 mm")),
+        ("3 apart, convex", &slotted, [3.0, 0.0, 40.0], false, "convex", &[("h", 1.0)], (2, 1800.0), &[], Some("3.00 mm by 10.00 mm")),
+        (
+            "3 apart on a base",
+            &slotted,
+            [3.0, 0.0, 40.0],
+            true,
+            "flat",
+            &[],
+            (2, 1620.0),
+            &[],
+            Some("3.00 mm by 10.00 mm of the hole lies 8.00 mm down"),
+        ),
+        ("2 lower", &slotted, [0.0, 2.0, 40.0], false, "flat", &[], (1, 2100.0), &[], Some("lies 2.00 mm lower")),
+        ("2 lower, convex", &slotted, [0.0, 2.0, 40.0], false, "convex", &[("h", 1.0)], (1, 2300.0), &[], Some("lies 2.00 mm lower")),
+        ("5 lower", &slotted, [0.0, 5.0, 40.0], false, "flat", &[], (1, 900.0), &[], Some("10.00 mm by 15.00 mm of the hole lies 5.00 mm down")),
+        ("20 lower", &slotted, [0.0, 20.0, 40.0], false, "flat", &[], (1, 900.0), &[], Some("10.00 mm by 15.00 mm of the hole lies 20.00 mm down")),
+        ("0.04 higher", &slotted, [0.0, -0.04, 40.0], false, "flat", &[], (1, 1794.0), &[], None),
+        ("to x 14", &slotted, [0.0, 0.0, 14.0], false, "flat", &[], (1, 1740.0), &[], Some("1.00 mm by 10.00 mm")),
+        ("to x 10", &slotted, [0.0, 0.0, 10.0], false, "flat", &[], (1, 1500.0), &[], Some("5.00 mm by 10.00 mm")),
+        ("round", &drilled, [0.0, 0.0, 40.0], false, "flat", &[], (1, 1_206.371_6), &[], None),
+        ("round, 3 apart", &drilled, [3.0, 0.0, 40.0], false, "flat", &[], (2, 920.068_1), &[], Some("3.00 mm by ")),
+    ];
+    let mut off = Vec::new();
+    for (what, top, [apart, lower, end], on_base, look, size, (count, want), gaps, open) in cases {
+        let left = block([-40.0, -30.0, -8.0], [-apart / 2.0, 30.0, 0.0]);
+        let right = block([apart / 2.0, -30.0, -8.0 - lower], [end, 30.0, -lower]);
+        let mut parts = vec![("left", &left), ("right", &right), ("top", top)];
+        parts.extend(on_base.then_some(("base", &base)));
+        let up = |name: &str, b: &Body, p: [f64; 3]| face(name, face_at(b, UP, p), p);
+        let picks = [
+            ("the wall", pick_by_ray("top", top, [3.0, 0.0, 3.0], [0.0, 1.0, 0.0])),
+            ("the plate", up("top", top, [0.0, 20.0, 6.0])),
+            ("the left one", up("left", &left, [-5.0, 0.0, 0.0])),
+            ("the right one", up("right", &right, [5.0, 0.0, -lower])),
+        ];
+        for turned in [false, true] {
+            if turned {
+                parts.reverse();
+            }
+            for (how, pick) in &picks {
+                let what = format!("{what}, by {how}, turned {turned}");
+                let s = saved("plug", size, vec![("hole", vec![pick.clone()])], |s| s.face = look.into());
+                let got = match build_weld(&s, &parts) {
+                    Ok(got) => got,
+                    Err(e) => {
+                        off.push(format!("{what}: refused: {e}"));
+                        continue;
+                    }
+                };
+                let v = volume_of(&got.bodies);
+                if got.bodies.len() != count || (v - want).abs() > 1e-6 * want {
+                    off.push(format!("{what}: {} bodies, {v} mm3, for {count} and {want}", got.bodies.len()));
+                }
+                let words: Vec<String> = got.notices.iter().filter_map(WeldNotice::text).collect();
+                let mut told: Vec<String> = gaps.iter().map(|gap| format!("lies {gap:.2} mm under the hole")).collect();
+                told.extend(open.map(str::to_owned));
+                if words.len() != told.len() || !told.iter().all(|t| words.iter().any(|w| w.contains(t))) {
+                    off.push(format!("{what}: told {words:?}, for {told:?}"));
+                }
+                let mouth = super::plug_mouth(&s, &parts);
+                if !mouth.is_some_and(|(at, up)| at.iter().zip([0.0, 0.0, 6.0]).all(|(a, b)| (a - b).abs() < 1e-6) && up[2] > 0.999) {
+                    off.push(format!("{what}: its symbol at {mouth:?}"));
+                }
+            }
+        }
+    }
+    assert!(off.is_empty(), "{} off:\n{}", off.len(), off.join("\n"));
+}
+
+/// W562: the slot of [`a_slot_over_two_plates_is_filled_over_both_w562`] through two sheets of 3 on each other, over the
+/// two plates: one weld through both sheets, 1800 mm3; the plates 3 apart, 1620 in two bodies. Both plates 1 under the
+/// sheets: 1800, that gap told once. With a block 4 x 4 up in the slot on the left plate, a part standing in it, the
+/// hole is not read this way: what is laid stays clear of the block. A block 4 x 4 that reaches 0.001 up into it holds
+/// 0.016 mm3, less than the film the kernel's tolerance allows, 1e-5 x (30 + 10 + 6)^2 = 0.021: it only touches the hole.
+/// 0.002 and 0.04 up it is a floor like those beside it, as parts that touch may be 0.05 apart (24 Dec); 0.06 up it stands
+/// in the hole.
+#[test]
+fn a_slot_through_two_sheets_over_two_plates_is_one_weld_w562() {
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let sheet = |z: f64| cut(&block([-40.0, -30.0, z], [40.0, 30.0, z + 3.0]), &block([-15.0, -5.0, -1.0], [15.0, 5.0, 7.0]));
+    let (one, two) = (sheet(0.0), sheet(3.0));
+    for (what, apart, under, count, want, words) in [
+        ("touching", 0.0, 0.0, 1, 1800.0, None),
+        ("3 apart", 3.0, 0.0, 2, 1620.0, Some("3.00 mm by 10.00 mm")),
+        ("1 under", 0.0, 1.0, 1, 1800.0, Some("lies 1.00 mm under the hole")),
+    ] {
+        let left = block([-40.0, -30.0, -8.0], [-apart / 2.0, 30.0, -under]);
+        let right = block([apart / 2.0, -30.0, -8.0], [40.0, 30.0, -under]);
+        let parts = [("right", &right), ("one", &one), ("left", &left), ("two", &two)];
+        let s = saved("plug", &[], vec![("hole", vec![pick_by_ray("two", &two, [3.0, 0.0, 4.5], [0.0, 1.0, 0.0])])], |s| s.face = "flat".into());
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let v = volume_of(&got.bodies);
+        assert!(got.bodies.len() == count && (v - want).abs() <= 1e-6 * want, "{what}: {} bodies, {v} against {want}", got.bodies.len());
+        let told: Vec<String> = got.notices.iter().filter_map(WeldNotice::text).collect();
+        assert!(told.len() == usize::from(words.is_some()) && told.iter().all(|t| words.is_some_and(|w| t.contains(w))), "{what}: {told:?}");
+    }
+
+    let whole = cut(&block([-40.0, -30.0, 0.0], [40.0, 30.0, 6.0]), &block([-15.0, -5.0, -1.0], [15.0, 5.0, 7.0]));
+    let (left, right) = (block([-40.0, -30.0, -8.0], [0.0, 30.0, 0.0]), block([0.0, -30.0, -8.0], [40.0, 30.0, 0.0]));
+    let stands = block([-10.0, -2.0, 0.0], [-6.0, 2.0, 6.0]);
+    let wall = whole.face_hits_by_ray([3.0, 0.0, 3.0], [0.0, 1.0, 0.0]).unwrap()[0].face;
+    let floors = |parts: &[&Body]| crate::weld_plug::floors_under(&whole, &left, parts, wall, 25.0, 2.0).unwrap().is_some();
+    assert!(floors(&[&left, &right]) && !floors(&[&left, &right, &stands]) && !floors(&[&left]));
+    let up = |z: f64| block([-10.0, -2.0, -4.0], [-6.0, 2.0, z]);
+    for (high, read) in [(0.001, true), (0.002, true), (0.04, true), (0.06, false)] {
+        assert_eq!(floors(&[&left, &right, &up(high)]), read, "a block {high} up in the hole");
+    }
+}
+
 /// Guide BT08's T: a base (x 0..120, y -40..52, z -12..0) and a stem 12 thick (y 0..12, z 0..60)
 /// on it with a 2 mm root face, bevelled on its +y side from (y 2, z 0) up to (y 12, z 11.92).
 fn bevelled_t() -> (Body, Body) {
@@ -22442,27 +22924,27 @@ fn a_plug_weld_from_its_wall_alone_takes_the_part_down_its_hole_not_the_part_nea
     let below = block([-30.0, -30.0, -6.5], [30.0, 30.0, -1.5]);
     let beside = block([10.5, -10.0, 8.0], [20.0, 10.0, 12.0]);
     let wall = top.face_hits_by_ray([0.0, 0.0, 4.0], [0.0, 1.0, 0.0]).unwrap()[0];
-    let s = saved("plug", &[("h", 1.0)], vec![("hole", vec![face("top", wall.face, wall.point)])], |s| s.face = "flat".into());
+    let s = saved("plug", &[], vec![("hole", vec![face("top", wall.face, wall.point)])], |s| s.face = "flat".into());
     let built = build_weld(&s, &[("top", &top), ("beside", &beside), ("below", &below)]).unwrap();
     assert_eq!(built.bodies.len(), 1);
     assert!(matches!(built.notices[..], [WeldNotice::PlugGap { gap }] if (gap - 1.5).abs() < 1e-6), "{:?}", built.notices);
 }
 
-/// pg2, 14 Dec: the part below a plug's hole picked 3 mm under it, past the 2 mm faying surfaces
-/// may be apart (AWS D1.1:2000 5.22.1.1): refused.
+/// W30 Q2: the part below a plug's hole picked 3 mm under it, past the 2 mm faying surfaces may be apart
+/// (AWS D1.1:2000 5.22.1.1): built and told, never refused. By hand 20 x 6 x 8 = 960 mm3.
 #[test]
-fn a_plug_weld_over_a_part_too_far_below_is_refused() {
+fn a_plug_weld_over_a_part_past_the_faying_gap_is_built_and_told_w486() {
     let hole = block([-10.0, -3.0, -1.0], [10.0, 3.0, 9.0]);
     let top = solidcraft_kernel::boolean(&block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]), &hole, BoolOp::Cut).unwrap().unwrap();
     let below = block([-30.0, -30.0, -8.0], [30.0, 30.0, -3.0]);
     let wall = top.face_hits_by_ray([0.0, 0.0, 4.0], [0.0, 1.0, 0.0]).unwrap()[0];
     let p = [0.0, 0.0, -3.0];
     let picks = vec![("hole", vec![face("top", wall.face, wall.point)]), ("area", vec![face("below", face_at(&below, UP, p), p)])];
-    let s = saved("plug", &[("h", 1.0)], picks, |s| s.face = "flat".into());
-    match build_weld(&s, &[("top", &top), ("below", &below)]) {
-        Err(WeldBuildRefusal::TooFarApart { gap, max, .. }) => assert!((gap - 3.0).abs() < 1e-6 && max == 2.0, "{gap} {max}"),
-        other => panic!("{:?}", other.err()),
-    }
+    let s = saved("plug", &[], picks, |s| s.face = "flat".into());
+    let got = build_weld(&s, &[("top", &top), ("below", &below)]).unwrap_or_else(|e| panic!("{e}"));
+    let v = volume_of(&got.bodies);
+    assert!((v - 960.0).abs() < 1e-3, "{v}");
+    assert!(matches!(got.notices[..], [WeldNotice::PlugGap { gap }] if (gap - 3.0).abs() < 1e-6), "{:?}", got.notices);
 }
 
 /// T353: a resistance seam on two lapped sheets, built from its record with no process picked,
@@ -26513,21 +26995,22 @@ fn a_rod_s_face_picked_just_above_the_plate_it_lies_on_is_the_rod_s() {
     assert!((on.min.x + 30.0).abs() < 1e-6 && (on.max.x - 30.0).abs() < 1e-6, "{on:?}");
 }
 
-/// A plug weld whose part below lies 12 under the hole (PL18): refused naming the gap and the
-/// plug's limit, not as no hole found.
+/// A plug weld whose part below, not picked, lies 12 under the hole (PL18): built, the gap told (W30 Q2).
+/// By hand 20 x 6 x 8 = 960 mm3.
 #[test]
 fn a_plug_weld_over_a_part_too_far_below_names_the_gap() {
     let hole = block([-10.0, -3.0, -1.0], [10.0, 3.0, 9.0]);
     let top = solidcraft_kernel::boolean(&block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]), &hole, BoolOp::Cut).unwrap().unwrap();
     let below = block([-30.0, -30.0, -17.0], [30.0, 30.0, -12.0]);
     let wall = top.face_hits_by_ray([0.0, 0.0, 4.0], [0.0, 1.0, 0.0]).unwrap()[0];
-    let s = saved("plug", &[("h", 1.0)], vec![("hole", vec![face("top", wall.face, wall.point)])], |s| s.face = "flat".into());
-    let got = build_weld(&s, &[("top", &top), ("below", &below)]);
-    assert!(
-        matches!(got, Err(WeldBuildRefusal::TooFarApart { gap, what: "a plug or slot weld", .. }) if (gap - 12.0).abs() < 0.01),
-        "{:?}",
-        got.err()
-    );
+    let plug = |pick: WeldPick, parts: &[(&str, &Body)]| {
+        let s = saved("plug", &[], vec![("hole", vec![pick])], |s| s.face = "flat".into());
+        build_weld(&s, parts).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let got = plug(face("top", wall.face, wall.point), &[("top", &top), ("below", &below)]);
+    let v = volume_of(&got.bodies);
+    assert!((v - 960.0).abs() < 1e-3, "{v}");
+    assert!(matches!(got.notices[..], [WeldNotice::PlugGap { gap }] if (gap - 12.0).abs() < 1e-6), "{:?}", got.notices);
 }
 
 /// A size key the weld's type does not take is named, with the ones it does (plug and seam

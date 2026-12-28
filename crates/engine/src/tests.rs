@@ -854,6 +854,12 @@ mod weld_tests {
         assert!(!weld.fits(&shift(0.0, 0.0, -3.0)), "pushed 3 mm into the plate");
         let both = s.welds_carried_by(&world, &["Plate".to_string(), "Stem".to_string()]);
         assert!(both.len() == 1 && both[0].fits(&shift(0.0, 0.0, 50.0)), "both parts moved: the weld moves whole");
+        // W539: unequal legs have a throat too, the shorter one's; with none read any gap fitted
+        s.doc_mut().welds[0].settings.size = [("z1".to_owned(), 5.0), ("z2".to_owned(), 6.0)].into();
+        let _ = s.with_weld_beads(world.clone());
+        let legs = s.welds_carried_by(&world, &["Stem".to_string()]);
+        assert_eq!(legs.len(), 1, "legs 5 and 6");
+        assert!(legs[0].fits(&shift(0.0, 0.0, 0.2)) && !legs[0].fits(&shift(0.0, 0.0, 5.0)), "legs 5 and 6, 0.2 and 5 mm off");
         s.set_weld_hidden(s.doc.welds[0].id, true);
         assert!(s.welds_carried_by(&world, &["Stem".to_string()]).is_empty(), "a hidden weld is not drawn");
     }

@@ -49,8 +49,11 @@ pub enum FusionRefusal {
     Path(#[from] SeamRefusal),
     /// Arc `piece` of the path turns tighter than the weld is wide. `fits` is the largest width
     /// it takes.
-    #[error("arc {piece} of the fusion seam turns tighter than the seam is wide; at most {fits} fits")]
+    #[error("arc {piece} of the fusion seam turns tighter than the seam is wide; at most {} fits", crate::weld_spot::hundredth(.fits))]
     ArcTighterThanSeam { piece: usize, fits: f64 },
+    /// Inside a round sheet the face rises over the cap of a weld this wide. `fits` is the widest it takes.
+    #[error("the fusion weld is too wide for the hollow of its sheet: its cap would not stand off it; at most {} fits", crate::weld_spot::hundredth(.fits))]
+    TooWideForHollow { fits: f64 },
     /// A profile call the kernel refused, in the kernel's words.
     #[error(transparent)]
     Profile(#[from] profiles::ProfileRefused),

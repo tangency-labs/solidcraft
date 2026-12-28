@@ -81,7 +81,7 @@ pub fn max_gap(settings: &WeldSettings, thickness: Option<f64>) -> Option<GapLim
         // ISO 5817 / ISO 10042 row 3.2 at level D for the weld's throat, or AWS D1.1's 5 mm. ISO
         // 9692-1:2004 Tables 3 and 4 recommend 2 mm at most
         "fillet" => {
-            let a = settings.size.get("a").copied().or(settings.size.get("z").map(|z| z / std::f64::consts::SQRT_2));
+            let a = crate::weld_build::fillet_throat(settings);
             let sizes = Sizes { t: thickness.unwrap_or(f64::INFINITY), a, ..Sizes::default() };
             match settings.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::D) {
                 Some(Band { refused_past: Some(mm), source, .. }) if a.is_some() => limit(mm, source),

@@ -10,13 +10,12 @@ use super::{BuiltWeld, WeldNotice};
 use super::{GAP_SLACK, StraightCorner, corner_with_openings, direct, joint_faces, level, thinner_sheet, vadd, vscale};
 use crate::weld::WeldSettings;
 use crate::weld_fillet::{FilletFace, FilletNotice, FilletPick, FilletSize};
-use crate::weld_tolerance::{Deviation, Joint, Sizes};
+use crate::weld_tolerance::{Deviation, Joint, Sizes, throat_of_legs};
 
 /// The widest slit the bead of corner `c` runs over: the silent band of a fillet's root gap.
 fn widest(s: &WeldSettings, parts: &[(&str, &Body)], pick: &FilletPick, c: &StraightCorner) -> Option<f64> {
     let [z1, z2] = c.toes.map(|toe| super::dot(toe, toe).sqrt());
-    // (the throat as at a square corner, as the gap builder reads it)
-    let throat = z1 * z2 / (z1 * z1 + z2 * z2).sqrt();
+    let throat = throat_of_legs([z1, z2]);
     let sizes = Sizes { t: thinner_sheet(std::slice::from_ref(pick), parts, false)?, a: Some(throat), ..Sizes::default() };
     let band = s.tolerance(Joint::Fillet, Deviation::Gap, sizes, level(s))?;
     // (a slit as wide as a leg leaves the bead nothing to stand on)

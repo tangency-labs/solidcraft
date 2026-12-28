@@ -521,6 +521,8 @@ impl Weld {
         for (side, spec) in [(Side::Arrow, &self.arrow_side), (Side::Other, &self.other_side)] {
             if let Some(s) = spec {
                 let (size, length) = callout(s, convention, &format_number)?;
+                // (a plug's depth of filling goes inside its sign, below)
+                let size = if s.kind == Kind::Plug { String::new() } else { size };
                 for (role, text) in [(TextRole::Size(side), size), (TextRole::Length(side), length)] {
                     if !text.is_empty() {
                         let width = measure(&text, h);
@@ -620,8 +622,14 @@ impl Weld {
                     None => 0.0,
                 };
                 let beyond = height + g * room;
+                // a plug's depth of filling stands inside its sign (ISO 2553:2019 5.6, 5.7)
+                let (inside, role, high_at) = if s.kind == Kind::Plug {
+                    (s.size.map(Size::value), TextRole::Size(side), 0.5 * height)
+                } else {
+                    (gap, TextRole::Gap(side), GAP_AT * height)
+                };
                 for (value, role, high, x_at, y_at, unit) in [
-                    (gap, TextRole::Gap(side), GAP_HIGH * h, x + w * opening(s.kind), GAP_AT * height, ""),
+                    (inside, role, GAP_HIGH * h, x + w * opening(s.kind), high_at, ""),
                     (s.angle_deg, TextRole::Angle(side), ANGLE_HIGH * h, x + w / 2.0, beyond + (0.5 * ANGLE_HIGH + 0.2) * h, "°"),
                 ] {
                     let Some(value) = value else { continue };

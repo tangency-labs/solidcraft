@@ -44,20 +44,28 @@
 //! # Not covered
 //!
 //! A dome needs a top outline that is star-shaped about its centre ([`DomeRefusal::NotStar`]): an
-//! L-shaped slot is filled flush or partly, not convex or concave. So is the ring round a part
-//! standing in the hole: a dome takes one outline ([`DomeRefusal::Holes`]).
+//! L-shaped slot is filled flush or partly, not convex or concave. The ring round a part
+//! standing in the hole takes no concave face: a dome takes one outline ([`DomeRefusal::Holes`]).
 
-use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::{FRAC_PI_2, TAU};
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_kernel::api::FaceHit;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
-use solidcraft_kernel::{Body, BoolOp, DomeRefusal, DomeShape, KernelError, PointClass, affine};
+use solidcraft_kernel::{Body, BoolOp, DomeRefusal, DomeShape, EdgeCircle, KernelError, PointClass, affine, edge_circle, levels_along_direction};
+
+use crate::weld_build::{NEIGHBOUR_REACH, TOUCH};
+use crate::weld_edge::FLUSH_MARK;
+use crate::weld_tab_slot::{SlotRefusal, plug_crowned};
 
 mod curved;
+mod floors;
+mod held;
 mod standing;
 
-pub(crate) use standing::{inner_point, open_room};
+pub(crate) use floors::floors_under;
+pub(crate) use standing::{inner_point, open_room, opening, walled_by};
 
 pub use curved::{CurvedOpening, openings as curved_openings};
 
@@ -95,9 +103,23 @@ pub enum PlugRefusal {
     /// face `face` of the part below is the first face it meets, facing down.
     #[error("the part below reaches into the top part under the hole (face {face} of the part below)")]
     PartsOverlap { face: usize },
-    /// A partial depth or a concave face's depth reaches `max` or past it.
+    /// A partial depth reaches `max` or past it, or a concave face's leaves less than [`FLUSH_MARK`]
+    /// of weld under it there.
     #[error("the depth reaches {max} or past it")]
     TooDeep { max: f64 },
+    /// The hole is in a curved plate, and the style is not flush and full.
+    #[error("a plug in a curved plate is built flush and to the full depth only")]
+    CurvedPlate,
+    /// The weld's face is round, and the ball's cap that no shape asked for means could not be made on it.
+    #[error("the weld's round face could not be made as part of a ball")]
+    BallCap,
+    /// A convex face round a part standing in the hole is higher than half a circle over the gap there: `fits`
+    /// is the most.
+    #[error("the convex face round the part in the hole is higher than half the gap there: make it at most {fits:.2} mm")]
+    CrownTooHigh { fits: f64 },
+    /// A part stands in the hole, and the gap round it could not be read: nothing is filled another way.
+    #[error("another part stands in the hole, and the gap round it could not be read")]
+    Held,
     /// The hole's faces and its two caps do not sew into a solid.
     #[error("the hole's faces do not close into a solid")]
     NotClosed,
@@ -259,9 +281,12 @@ pub fn gap_below(top: &Body, below: &Body, wall: usize) -> Result<Option<f64>> {
     let tol = profiles::zone_tolerance()?;
     let hole = match find_hole(top, below, wall, tol) {
         Ok(hole) => hole,
-        // no loop of the hole with `below` under it
-        Err(PlugRefusal::NotAHole { .. }) => return Ok(None),
-        Err(e) => return Err(e),
+        Err(why) => match curved_hole(top, below, wall, tol, why) {
+            Ok(h) => return Ok(Some(h.gap)),
+            // no loop of the hole with `below` under it
+            Err(PlugRefusal::NotAHole { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        },
     };
     Ok(hits_below(below, hole.at, hole.up, tol)?.first().map(|h| h.distance))
 }
@@ -274,6 +299,123 @@ pub fn gap_below(top: &Body, below: &Body, wall: usize) -> Result<Option<f64>> {
 /// positive. The other [`PlugRefusal`]s where the parts do not take the weld; the errors of the
 /// kernel calls otherwise.
 pub fn plug_weld(top: &Body, below: &Body, wall: usize, style: &PlugStyle) -> Result<Plug> {
+    plug_among(top, below, &[], wall, style)
+}
+
+/// [`plug_weld`] among the parts `others`: what those that stand in the hole hold of it is left out too (a second
+/// tab in the slot, a loose post on the part below). They are read, never changed.
+///
+/// # Errors
+/// As [`plug_weld`]'s.
+pub(crate) fn plug_among(top: &Body, below: &Body, others: &[&Body], wall: usize, style: &PlugStyle) -> Result<Plug> {
+    checked(top, wall, style)?;
+    let tol = profiles::zone_tolerance()?;
+    let hole = match find_hole(top, below, wall, tol) {
+        Ok(hole) => hole,
+        Err(why) => {
+            let h = curved_hole(top, below, wall, tol, why)?;
+            if *style != PlugStyle::default() {
+                return Err(PlugRefusal::CurvedPlate);
+            }
+            if !h.reaches {
+                return Err(PlugRefusal::FloorShort { face: h.floor });
+            }
+            // (round a part standing in it there is no weld yet)
+            let body = empty(curved::fill(top, &h)?, others, None, tol)?;
+            if held::floor_reaches(&body, below, h.hole.up)? {
+                return Err(PlugRefusal::Held);
+            }
+            return Ok(Plug { body, gap: (h.gap > tol).then_some(h.gap) });
+        }
+    };
+    // (a part standing in the hole is no floor: the fill goes through the plate, the clearance round it: F12 ruling,
+    // 19 Dec)
+    if hole.room.is_some() {
+        let hole = standing::off_its_base(top, below, hole, others, tol);
+        let stand: Vec<&Body> = std::iter::once(below).chain(others.iter().copied()).collect();
+        let body = filled(top, &hole, style, tol, |room| left_round(room, &stand, &hole, tol))?;
+        return Ok(Plug { body, gap: None });
+    }
+    let gap = floor_under(top, below, &hole, tol)?;
+    let body = filled_among([top, below], hole, others, wall, style, tol, Ok)?;
+    Ok(Plug { body, gap: (gap > tol).then_some(gap) })
+}
+
+/// [`plug_weld`] where the floor does not reach under the whole hole (W130): the hole filled
+/// straight above the floor that is there, its face in `style` on what is filled, round those of `others` that
+/// stand in it; round the part below itself where it stands in the hole.
+///
+/// # Errors
+/// As [`plug_weld`]'s; [`PlugRefusal::FloorShort`] where none of the floor lies under the hole.
+pub fn plug_on_floor(top: &Body, below: &Body, others: &[&Body], wall: usize, style: &PlugStyle) -> Result<Plug> {
+    checked(top, wall, style)?;
+    let tol = profiles::zone_tolerance()?;
+    let hole = flat_hole(top, below, wall, tol)?;
+    if hole.room.is_some() {
+        return plug_among(top, below, others, wall, style);
+    }
+    let (floor, gap) = floor_at(below, &hole, tol)?;
+    // up past the plate's top, however thick it is
+    let height = gap + reach_of(top)?;
+    let up = hole.up;
+    let body = filled_among([top, below], hole, others, wall, style, tol, |whole| over_floor(whole, below, floor, up, height))?;
+    Ok(Plug { body, gap: (gap > tol).then_some(gap) })
+}
+
+/// The hole of `top` filled from end to end over a part `below` that lies apart from it, whatever
+/// that part has there: one plate of a stack, the gap under it not filled, round those of `others` that stand in
+/// it. `None` where the two touch.
+///
+/// # Errors
+/// As [`plug_weld`]'s, but for the floor's reach.
+pub fn fill_over_gap(top: &Body, below: &Body, others: &[&Body], wall: usize, style: &PlugStyle) -> Result<Option<Plug>> {
+    checked(top, wall, style)?;
+    let tol = profiles::zone_tolerance()?;
+    let hole = flat_hole(top, below, wall, tol)?;
+    if hole.room.is_some() {
+        return plug_among(top, below, others, wall, style).map(Some);
+    }
+    let (_, gap) = floor_at(below, &hole, tol)?;
+    if gap <= tol {
+        return Ok(None);
+    }
+    Ok(Some(Plug { body: filled_among([top, below], hole, others, wall, style, tol, Ok)?, gap: Some(gap) }))
+}
+
+/// The weld that fills the through hole of `part` whose record face `wall` is given shut, no part
+/// lying under it (W135), in `style`: its face at the end of the hole nearer `from` (the point
+/// clicked), a partial fill's depth from the other end. What `others` (the parts round it) hold of
+/// the hole is left out: round one that stands in it the fill is [`plug_weld`]'s. The parts are read, never changed.
+///
+/// # Errors
+/// As [`plug_weld`]'s.
+pub fn shut_weld(part: &Body, others: &[&Body], wall: usize, from: Option<[f64; 3]>, style: &PlugStyle) -> Result<Body> {
+    checked(part, wall, style)?;
+    let tol = profiles::zone_tolerance()?;
+    let (stood, unread) = stood_in(part, others, wall, tol);
+    if let Some((i, _)) = stood {
+        let rest: Vec<&Body> = others.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, b)| *b).collect();
+        return Ok(plug_among(part, others[i], &rest, wall, style)?.body);
+    }
+    let hole = match shut_hole(part, wall, from, tol) {
+        Ok(hole) => hole,
+        Err(why) => return shut_curved(part, others, wall, style, why),
+    };
+    filled(part, &hole, style, tol, |whole| empty(whole, others, unread, tol))
+}
+
+/// [`shut_weld`] of a hole through a curved wall, a round tube's; `why` it is no hole with flat ends is the refusal
+/// where it is none of these either. Where one of `others` stands in it there is no weld yet, told as such.
+fn shut_curved(part: &Body, others: &[&Body], wall: usize, style: &PlugStyle, why: PlugRefusal) -> Result<Body> {
+    let Some(hole) = curved_shut_holes(part)?.into_iter().find(|h| h.faces.contains(&wall)) else { return Err(why) };
+    if *style != PlugStyle::default() {
+        return Err(PlugRefusal::CurvedPlate);
+    }
+    empty(curved::healed(part, &hole.faces)?, others, None, profiles::zone_tolerance()?)
+}
+
+/// The sizes of `style` and the picked face `wall` of `top`, before the kernel is asked anything.
+fn checked(top: &Body, wall: usize, style: &PlugStyle) -> Result<()> {
     let positive = |v: f64| v.is_finite() && v > 0.0;
     let sizes_ok = match style.face {
         PlugFace::Flush => true,
@@ -289,7 +431,8 @@ pub fn plug_weld(top: &Body, below: &Body, wall: usize, style: &PlugStyle) -> Re
     if wall >= top.face_count() {
         return Err(PlugRefusal::Invalid("a face the top part does not have"));
     }
-    let tol = profiles::zone_tolerance()?;
+    Ok(())
+}
 
     let hole = find_hole(top, below, wall, tol)?;
     // (a part standing in the hole is no floor: the fill goes through the plate round it)
@@ -318,20 +461,28 @@ pub fn plug_weld(top: &Body, below: &Body, wall: usize, style: &PlugStyle) -> Re
         }
     };
 
-    let body = match style.face {
+    Ok(match style.face {
         PlugFace::Flush => fill,
         PlugFace::Convex { height, shape } => {
             let face = square_face_at(&fill, hole.up, hole.at, level)?.ok_or(PlugRefusal::NoTopFace)?;
-            domed(&fill, face, height, shape)?
+            if face_loops(&fill, face).len() > 1 {
+                // round a part standing up through the face: between it and the hole's walls
+                plug_crowned(&fill, face, hole.up, top, height).map_err(|why| match why {
+                    SlotRefusal::CrownTooHigh { fits } => PlugRefusal::CrownTooHigh { fits },
+                    _ => PlugRefusal::Dome(DomeRefusal::Holes),
+                })?
+            } else {
+                domed(&fill, face, height, shape)?
+            }
         }
-        PlugFace::Concave { depth, .. } if depth >= level => return Err(PlugRefusal::TooDeep { max: level }),
+        PlugFace::Concave { depth, .. } if depth > level - FLUSH_MARK => return Err(PlugRefusal::TooDeep { max: level }),
         PlugFace::Concave { depth, shape } => {
             // a prism of the weld's top outline, its lower face domed down, taken out of the fill
             let face = square_face_at(&fill, hole.up, hole.at, level)?.ok_or(PlugRefusal::NoTopFace)?;
             let loops = face_loops(&fill, face);
-            // shortcut: the ring round a part standing up through the face (F12) takes no dish, as
-            // the convex face's dome refuses it: a dish cut from the outer outline would dip
-            // lopsided, deepest at the part; upgrade with a crown swept round the ring
+            // shortcut: the ring round a part standing up through the face (F12) takes no dish: one
+            // cut from the outer outline would dip lopsided, deepest at the part; upgrade with a dish
+            // swept round the ring, as the convex face is
             if loops.len() > 1 {
                 return Err(PlugRefusal::Dome(DomeRefusal::Holes));
             }
@@ -363,26 +514,212 @@ pub struct PlugHole {
 
 /// Every closed hole of `top` with a flat top face that opens onto a face facing `below`, in the
 /// order found: what a face of the plate, a rim or the two parts picked can mean. A hole open at
-/// the part's side or with no flat top is left out. Both parts are read, never changed.
+/// the part's side or with no flat top is left out. Then those in a curved plate. Both parts are read, never changed.
 ///
 /// # Errors
 /// The errors of the kernel calls.
 pub fn plug_holes(top: &Body, below: &Body) -> Result<Vec<PlugHole>> {
     let tol = profiles::zone_tolerance()?;
-    let holes = holes_over(top, below, None, tol)?;
-    Ok(holes.into_iter().map(|h| PlugHole { faces: h.faces, ends: [h.top, h.bottom], up: h.up, at: h.at, standing: h.standing }).collect())
+    let mut out: Vec<PlugHole> = holes_over(top, Some(below), None, tol)?.into_iter().map(listed).collect();
+    // (a curved face the kernel cannot read hides none of the others)
+    out.extend(curved::holes(top, below, tol).unwrap_or_default().into_iter().map(|h| h.hole));
+    Ok(out)
+}
+
+/// Every closed hole through `part` with flat ends, whatever lies under it, each once, with either
+/// end as its top: what a pick can mean where no part lies under the hole ([`shut_weld`]).
+///
+/// # Errors
+/// The errors of the kernel calls.
+pub fn through_holes(part: &Body) -> Result<Vec<PlugHole>> {
+    let mut out: Vec<PlugHole> = Vec::new();
+    for hole in holes_over(part, None, None, profiles::zone_tolerance()?)? {
+        if !out.iter().any(|o| o.faces.iter().any(|f| hole.faces.contains(f))) {
+            out.push(listed(hole));
+        }
+    }
+    Ok(out)
+}
+
+/// [`through_holes`] for those that open onto a curved face: a hole through a round tube's wall. The tube's bore is
+/// none.
+///
+/// # Errors
+/// The errors of the kernel calls.
+pub fn curved_shut_holes(part: &Body) -> Result<Vec<PlugHole>> {
+    Ok(curved::through(part, None, profiles::zone_tolerance()?)?.into_iter().map(|(hole, _)| hole).collect())
+}
+
+/// The smallest hole or slot width a plug weld may be laid in, in a part `thickness` thick (mm): the thickness
+/// and 8 mm (AWS D1.1/D1.1M:2025, 4.5.5.1).
+fn least_hole(thickness: f64) -> f64 {
+    thickness + 8.0
+}
+
+/// The widest one: the smallest and 3 mm, or 2 1/4 times the thickness, whichever is greater (the same clause).
+fn widest_hole(thickness: f64) -> f64 {
+    (least_hole(thickness) + 3.0).max(2.25 * thickness)
+}
+
+/// The longest slot in a part `thickness` thick: ten times the thickness (AWS D1.1/D1.1M:2025, 4.5.5.2).
+fn longest_slot(thickness: f64) -> f64 {
+    10.0 * thickness
+}
+
+/// The hole of `part` with face `wall`, read from each end: the part's thickness, the hole's width there and,
+/// where it is not round, its length. Empty where it cannot be read.
+fn hole_sizes(part: &Body, wall: usize, tol: f64) -> Vec<(f64, f64, Option<f64>)> {
+    holes_over(part, None, Some(wall), tol).unwrap_or_default().iter().filter_map(|hole| hole_size(part, hole)).collect()
+}
+
+/// [`hole_sizes`] of one `hole`, at its bottom face.
+fn hole_size(part: &Body, hole: &Hole) -> Option<(f64, f64, Option<f64>)> {
+    if let Some(rim) = round_loop(part, &hole.bottom_loop).ok()? {
+        return Some((hole.thickness, 2.0 * rim.first()?.radius, None));
+    }
+    // (each edge's two ends and seven points between: a slot's straight sides give its width)
+    let mut points = Vec::new();
+    for &e in &hole.bottom_loop {
+        for k in 0..=8 {
+            points.push(solidcraft_kernel::datum::point_along_edge(part, e, f64::from(k) / 8.0).ok()?.0.into());
+        }
+    }
+    let [width, length] = cad_geom::vector::narrowest_span(&points, hole.up)?;
+    Some((hole.thickness, width, Some(length)))
+}
+
+/// How wide the hole of `top` with face `wall` is where it meets `below` (the faying surface), and whether it is
+/// a slot, not round: what a plug weld's symbol gives (ISO 2553:2019 5.6, 5.7). None where a part stands in the
+/// hole, in a curved plate, and for a hole that cannot be read.
+pub fn faying_width(top: &Body, below: &Body, wall: usize) -> Option<(f64, bool)> {
+    let hole = find_hole(top, below, wall, profiles::zone_tolerance().ok()?).ok().filter(|hole| hole.room.is_none())?;
+    hole_size(top, &hole).map(|(_, width, length)| (width, length.is_some()))
+}
+
+/// How the hole of `part` with face `wall` is past what the standard allows a plug or slot weld, in words
+/// that go on from its name; `None` where it is not, or cannot be read. Its larger end counts.
+pub fn past_widest(part: &Body, wall: usize) -> Option<String> {
+    let tol = profiles::zone_tolerance().ok()?;
+    hole_sizes(part, wall, tol).into_iter().find_map(|(t, width, length)| {
+        let (most, longest) = (widest_hole(t), longest_slot(t));
+        if width > most + tol {
+            return Some(format!(
+                "is {width:.2} mm wide, more than the {most:.2} mm a plug weld's may be in a part {t:.2} mm thick (AWS D1.1:2025, 4.5.5.1)"
+            ));
+        }
+        length.filter(|l| *l > longest + tol).map(|l| {
+            format!("is {l:.2} mm long, more than the {longest:.2} mm a slot weld's may be in a part {t:.2} mm thick (AWS D1.1:2025, 4.5.5.2)")
+        })
+    })
+}
+
+/// How the hole of `part` with face `wall` is smaller than the standard asks of a plug or slot weld's, as
+/// [`past_widest`] says it. Its smaller end counts.
+pub fn under_least(part: &Body, wall: usize) -> Option<String> {
+    let tol = profiles::zone_tolerance().ok()?;
+    hole_sizes(part, wall, tol).into_iter().find_map(|(t, width, _)| {
+        let least = least_hole(t);
+        (width < least - tol).then(|| {
+            format!("is {width:.2} mm wide, less than the {least:.2} mm a plug weld's must be in a part {t:.2} mm thick (AWS D1.1:2025, 4.5.5.1)")
+        })
+    })
+}
+
+/// Whether `hole` of `part` is a tube's bore and no hole in a sheet: all round it the part is a wall, thinner than
+/// the hole is deep. Read from the outline of the face it ends on; a hole with an end that is not flat is none.
+pub fn is_bore(part: &Body, hole: &PlugHole) -> bool {
+    depth_of(part, hole).is_some_and(|deep| walled(part, hole, deep))
+}
+
+/// Whether `hole` of `part` is a tube's inside though `seat` stands in it: a ring round it ([`is_bore`]) that goes on past
+/// an end of that part, standing higher than it. One no higher is filled round it (AlexanderMech, 24 Dec).
+pub fn is_bore_round(part: &Body, hole: &PlugHole, seat: &Body) -> bool {
+    let Some(deep) = depth_of(part, hole) else { return false };
+    let Ok([low, high]) = levels_along_direction(seat, v3(hole.at), v3(hole.up)) else { return false };
+    low.max(deep - high) > TOUCH && walled(part, hole, deep)
+}
+
+/// How deep `hole` of `part` is; none where its ends are not flat and square to it.
+fn depth_of(part: &Body, hole: &PlugHole) -> Option<f64> {
+    part.face_square_level(hole.ends[0], v3(hole.up), v3(hole.at)).ok().flatten().map(|l| l.level)
+}
+
+/// Whether `part` is a wall all round `hole`, thinner than `deep`.
+fn walled(part: &Body, hole: &PlugHole, deep: f64) -> bool {
+    let Some(outline) = face_loops(part, hole.ends[1]).into_iter().next() else { return false };
+    let thin = |p: [f64; 3]| part.closest_to_point(&hole.faces, &[], p).ok().flatten().is_some_and(|c| c.distance < deep);
+    // (each edge's two ends and seven points between, as in [`hole_sizes`]; a sheet is told by the first)
+    let along = |e: usize| (0..=8).all(|k| solidcraft_kernel::datum::point_along_edge(part, e, f64::from(k) / 8.0).is_ok_and(|q| thin(q.0.into())));
+    !outline.is_empty() && outline.into_iter().all(along)
+}
+
+/// Each of `edges` of `b` by its two ends and seven points between.
+fn points_along(b: &Body, edges: &[usize]) -> Result<Vec<[f64; 3]>> {
+    let mut points = Vec::new();
+    for &e in edges {
+        for k in 0..=8 {
+            points.push(solidcraft_kernel::datum::point_along_edge(b, e, f64::from(k) / 8.0)?.0.into());
+        }
+    }
+    Ok(points)
+}
+
+/// Every closed hole through `part` with flat ends, once from each end: a stack is read up from its rim on
+/// the lower face, whichever that is.
+///
+/// # Errors
+/// The errors of the kernel calls.
+pub fn holes_either_way(part: &Body) -> Result<Vec<PlugHole>> {
+    Ok(holes_over(part, None, None, profiles::zone_tolerance()?)?.into_iter().map(listed).collect())
+}
+
+fn listed(h: Hole) -> PlugHole {
+    PlugHole { faces: h.faces, ends: [h.top, h.bottom], up: h.up, at: h.at, standing: h.room.is_some() }
 }
 
 /// Where the hole of `top` over `below` whose face is `wall` opens: the middle of its outline on
 /// the top face, and the way up out of it. Where a plug weld's symbol points.
 ///
-/// Among the parts `others`, as [`plug_among`] fills it.
-///
 /// # Errors
 /// As [`gap_below`].
 pub fn hole_mouth(top: &Body, below: &Body, wall: usize) -> Result<([f64; 3], [f64; 3])> {
-    let hole = find_hole(top, below, wall, profiles::zone_tolerance()?)?;
-    let bounds = profiles::planar_faces(&curves(top, &hole.top_loop)?)?.exact_bounds()?;
+    mouth_among(top, below, &[], wall)
+}
+
+/// [`hole_mouth`] among the parts `others`, as [`plug_among`] fills it.
+///
+/// # Errors
+/// As [`hole_mouth`].
+pub(crate) fn mouth_among(top: &Body, below: &Body, others: &[&Body], wall: usize) -> Result<([f64; 3], [f64; 3])> {
+    let tol = profiles::zone_tolerance()?;
+    match find_hole(top, below, wall, tol) {
+        Ok(hole) if hole.room.is_some() => mouth(top, &standing::off_its_base(top, below, hole, others, tol)),
+        Ok(hole) => mouth(top, &hole),
+        Err(why) => curved_hole(top, below, wall, tol, why).map(|h| (h.mouth, h.hole.up)),
+    }
+}
+
+/// [`hole_mouth`] of a hole with no part under it, filled by [`shut_weld`] from `from`.
+///
+/// # Errors
+/// As [`shut_weld`].
+pub fn shut_mouth(part: &Body, wall: usize, from: Option<[f64; 3]>) -> Result<([f64; 3], [f64; 3])> {
+    let tol = profiles::zone_tolerance()?;
+    match shut_hole(part, wall, from, tol) {
+        Ok(hole) => mouth(part, &hole),
+        Err(why) => curved::through(part, from, tol)?.into_iter().find(|(h, _)| h.faces.contains(&wall)).map(|(h, at)| (at, h.up)).ok_or(why),
+    }
+}
+
+fn mouth(top: &Body, hole: &Hole) -> Result<([f64; 3], [f64; 3])> {
+    let outline = match &hole.room {
+        Some(room) => {
+            let face = square_face_at(room, hole.up, hole.at, hole.thickness)?.ok_or(PlugRefusal::NoTopFace)?;
+            curves(room, face_loops(room, face).first().ok_or(PlugRefusal::NoTopFace)?)?
+        }
+        None => curves(top, &hole.top_loop)?,
+    };
+    let bounds = profiles::planar_faces(&outline)?.exact_bounds()?;
     let (lo, hi): ([f64; 3], [f64; 3]) = (bounds.min.into(), bounds.max.into());
     Ok((std::array::from_fn(|i| f64::midpoint(lo[i], hi[i])), hole.up))
 }
@@ -410,7 +747,36 @@ struct Hole {
 /// part below `b` at the faying surface: a candidate whose top is not more than `tol` above it is
 /// passed over (brett19 on #22646).
 fn find_hole(t: &Body, b: &Body, picked: usize, tol: f64) -> Result<Hole> {
-    holes_over(t, b, Some(picked), tol)?.into_iter().next().ok_or(PlugRefusal::NotAHole { face: picked })
+    holes_over(t, Some(b), Some(picked), tol)?.into_iter().next().ok_or(PlugRefusal::NotAHole { face: picked })
+}
+
+/// The hole of a curved plate that face `wall` belongs to, where its reading as one with flat ends was
+/// refused with `why`; that refusal where it is none.
+fn curved_hole(top: &Body, below: &Body, wall: usize, tol: f64, why: PlugRefusal) -> Result<curved::CurvedHole> {
+    curved::hole(top, below, wall, tol).ok().flatten().ok_or(why)
+}
+
+/// [`find_hole`] for what is built on flat floors only: a curved plate's hole is asked here where the
+/// part below does not reach under all of it, or is itself holed there, and is refused so.
+fn flat_hole(top: &Body, below: &Body, wall: usize, tol: f64) -> Result<Hole> {
+    find_hole(top, below, wall, tol).map_err(|why| match curved_hole(top, below, wall, tol, why) {
+        Ok(h) => PlugRefusal::FloorShort { face: h.floor },
+        Err(why) => why,
+    })
+}
+
+/// The through hole of `t` that face `picked` belongs to, no part under it: its top is the end
+/// whose level is nearer `from`, the first found where neither is.
+fn shut_hole(t: &Body, picked: usize, from: Option<[f64; 3]>, tol: f64) -> Result<Hole> {
+    let mut best: Option<(f64, Hole)> = None;
+    for hole in holes_over(t, None, Some(picked), tol)? {
+        let level = |q: [f64; 3]| (0..3).map(|i| (q[i] - hole.at[i]) * hole.up[i]).sum::<f64>();
+        let off = from.map_or(0.0, |q| (level(q) - hole.thickness).abs());
+        if best.as_ref().is_none_or(|(d, _)| off < d - tol) {
+            best = Some((off, hole));
+        }
+    }
+    best.map(|(_, hole)| hole).ok_or(PlugRefusal::NotAHole { face: picked })
 }
 
 /// The holes of the top part `t` over the part below `b`, as [`find_hole`] reads them. With
@@ -504,15 +870,11 @@ fn holes_over(t: &Body, b: &Body, picked: Option<usize>, tol: f64) -> Result<Vec
                 }
             }
             let [top] = stops[..] else {
-                if picked.is_some() && !standing {
-                    return Err(PlugRefusal::NoTopFace);
-                }
+                refused = refused.or(picked.map(|_| PlugRefusal::NoTopFace));
                 continue;
             };
             let Some(thickness) = t.face_square_level(top, v3(up), v3(at))?.map(|l| l.level) else {
-                if picked.is_some() && !standing {
-                    return Err(PlugRefusal::NoTopFace);
-                }
+                refused = refused.or(picked.map(|_| PlugRefusal::NoTopFace));
                 continue;
             };
             // not the faying surface: a face above it, as a counterbore's ceiling from below
@@ -532,7 +894,11 @@ fn holes_over(t: &Body, b: &Body, picked: Option<usize>, tol: f64) -> Result<Vec
             }
         }
     }
-    Ok(found)
+    let refused = unread.or(refused);
+    match refused {
+        Some(why) if found.is_empty() => Err(why),
+        _ => Ok(found),
+    }
 }
 
 /// Whether `b` stands in the hole whose bottom loop is `bottom_loop` (a tab in its slot, F12): it
@@ -587,6 +953,13 @@ fn floor_under(t: &Body, b: &Body, hole: &Hole, tol: f64) -> Result<f64> {
     if !faces_up {
         return Err(PlugRefusal::PartsOverlap { face: floor });
     }
+    Ok((floor, gap))
+}
+
+/// The gap under the hole, once the floor is found ([`floor_at`]) and holds the whole bottom loop.
+fn floor_under(t: &Body, b: &Body, hole: &Hole, tol: f64) -> Result<f64> {
+    let (floor, gap) = floor_at(b, hole, tol)?;
+    let down = hole.up.map(|v| -v);
     // no edge of the floor under the loop: none closer to it than the gap
     let rims = b.rim_edges(&[floor])?;
     for &e in &hole.bottom_loop {
@@ -640,17 +1013,80 @@ pub(crate) fn block(centre: [f64; 3], up: [f64; 3], half: f64, height: f64) -> R
 }
 
 /// The dome of `height` on record face `face` of `body` in `shape`; with none, spherical where the
-/// face is a circle (the dome itself says when it is not) and elliptical otherwise.
+/// face is round and elliptical otherwise.
 fn domed(body: &Body, face: usize, height: f64, shape: Option<DomeShape>) -> Result<Body> {
-    let Some(shape) = shape else {
-        return match solidcraft_kernel::dome(body, face, height, DomeShape::Spherical, false) {
-            Err(KernelError::Dome(DomeRefusal::SphericalNeedsCircle)) => {
-                Ok(solidcraft_kernel::dome(body, face, height, DomeShape::Elliptical, false)?)
+    match solidcraft_kernel::dome(body, face, height, shape.unwrap_or(DomeShape::Spherical), false) {
+        // the kernel's dome takes a rim of one edge only, and by its own exact check misses some of
+        // those by the way the plate faces (B24-1), so the rim is read here before it is called oval
+        Err(KernelError::Dome(DomeRefusal::SphericalNeedsCircle)) => {
+            let ball = round_rim(body, face).and_then(|rim| rim.map(|rim| ball_cap(body, face, &rim, height)).transpose());
+            match (ball, shape) {
+                (Ok(Some(made)), _) => Ok(made),
+                (Ok(None), None) => Ok(solidcraft_kernel::dome(body, face, height, DomeShape::Elliptical, false)?),
+                (Ok(None), Some(_)) => Err(PlugRefusal::Dome(DomeRefusal::SphericalNeedsCircle)),
+                (Err(_), None) => Err(PlugRefusal::BallCap),
+                (Err(why), Some(_)) => Err(why),
             }
-            r => Ok(r?),
-        };
+        }
+        r => Ok(r?),
+    }
+}
+
+/// The edges round face `face` of `body` where they make one whole circle.
+fn round_rim(body: &Body, face: usize) -> Result<Option<Vec<EdgeCircle>>> {
+    let loops = face_loops(body, face);
+    let [rim] = &loops[..] else { return Ok(None) };
+    round_loop(body, rim)
+}
+
+/// The edges `rim` of `body` where they make one whole circle.
+fn round_loop(body: &Body, rim: &[usize]) -> Result<Option<Vec<EdgeCircle>>> {
+    let tol = profiles::zone_tolerance()?;
+    let Some(arcs) = rim.iter().map(|&e| edge_circle(body, e)).collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let Some(first) = arcs.first() else { return Ok(None) };
+    let same = |a: &EdgeCircle| {
+        let (p, q): ([f64; 3], [f64; 3]) = (first.center.into(), a.center.into());
+        (a.radius - first.radius).abs() <= tol && p.iter().zip(q).all(|(p, q)| (p - q).abs() <= tol)
     };
-    Ok(solidcraft_kernel::dome(body, face, height, shape, false)?)
+    let turn: f64 = arcs.iter().map(|a| a.angle).sum();
+    let whole = (turn - TAU).abs() * first.radius <= tol && arcs.iter().all(same);
+    Ok(whole.then_some(arcs))
+}
+
+/// `body` with the ball's cap of `height` in place of its round flat face `face`, whose edges are `rim`:
+/// the cap turned about the circle's axis, a piece from each edge so that their ends meet, and sewn on.
+fn ball_cap(body: &Body, face: usize, rim: &[EdgeCircle], height: f64) -> Result<Body> {
+    let tol = profiles::zone_tolerance()?;
+    let Some(n) = body.face_plane_normal(face)?.map(|n| n.value) else { return Err(PlugRefusal::NoTopFace) };
+    let mut sheets = vec![solidcraft_kernel::remove_faces(body, &[face])?];
+    for arc in rim {
+        let (centre, start): ([f64; 3], [f64; 3]) = (arc.center.into(), arc.start.into());
+        let out: [f64; 3] = std::array::from_fn(|i| (start[i] - centre[i]) / arc.radius);
+        // the ball through the rim and the crest, its middle `deep` under the face
+        let radius = (arc.radius * arc.radius + height * height) / (2.0 * height);
+        let deep = radius - height;
+        let up_by = |h: f64| -> [f64; 3] { std::array::from_fn(|i| centre[i] + n[i] * h) };
+        // turning about this axis goes from `out` towards `n`
+        let across = affine::apply_point(&affine::rotation([0.0; 3], n, -FRAC_PI_2)?, out);
+        let profile = [
+            Curve::Arc { center: up_by(-deep), axis: across, reference: out, radius, start: deep.det_atan2(arc.radius), end: FRAC_PI_2 },
+            Curve::Line { start: up_by(height), end: centre },
+            Curve::Line { start: centre, end: start },
+        ];
+        let piece = profiles::revolve_curves(&profile, centre, (*arc.axis).into(), arc.angle, true, None)?;
+        let mut flat = Vec::new();
+        for f in 0..piece.face_count() {
+            if piece.face_plane_normal(f)?.is_some() {
+                flat.push(f);
+            }
+        }
+        sheets.push(solidcraft_kernel::remove_faces(&piece, &flat)?);
+    }
+    let made = solidcraft_kernel::stitch(&sheets.iter().collect::<Vec<_>>(), tol)?;
+    if made.open_edge_count()? > 0 {
+        return Err(PlugRefusal::NotClosed);
+    }
+    Ok(made)
 }
 
 /// The face of `body` square to `up` at `level` above `at`.

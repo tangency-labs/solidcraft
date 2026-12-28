@@ -763,6 +763,21 @@ fn weld_symbol_full_penetration_keeps_contour_side_and_tail() {
     assert!(symbol::record(&state).unwrap().tail.is_some_and(|tail| tail.ends_with("tack 5\u{d7}10")));
 }
 
+/// W426: a plug filled partly asks its depth of filling s, which goes on its symbol; full, it has none.
+#[test]
+fn a_plug_filled_partly_has_its_depth_in_the_panel_and_on_its_symbol() {
+    use solidcraft_feature_weld::symbol_drawing::Size;
+    let mut state = WeldPanelState::default();
+    state.pick_type(WeldType::Plug);
+    let size = |state: &WeldPanelState| symbol::record(state).unwrap().arrow_side.and_then(|side| side.size);
+    assert!(!state.size_letters().contains(&"s"));
+    assert_eq!(size(&state), None);
+    state.partial_penetration = true;
+    state.size.s = "4".into();
+    assert!(state.size_letters().contains(&"s"));
+    assert_eq!(size(&state), Some(Size::Nominal(4.0)));
+}
+
 #[test]
 fn weld_symbol_spans_use_length_count_and_centre_pitch_only_when_supported() {
     let mut state = WeldPanelState {

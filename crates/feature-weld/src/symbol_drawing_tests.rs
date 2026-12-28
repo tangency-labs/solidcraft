@@ -770,6 +770,32 @@ const EVERY_KIND: [Kind; 21] = [
     Kind::BackingStrip,
 ];
 
+/// W426: a plug's depth of filling stands inside its sign (ISO 2553:2019 5.6, 5.7), not before it; a
+/// plug to the full depth has no number.
+#[test]
+fn a_plug_s_depth_of_filling_stands_inside_its_sign() {
+    let plug = |size| WeldSide { kind: Kind::Plug, size, length_mm: None, contour: Some(Contour::Flush), ..fillet(5.0) };
+    let note = |size| Weld { arrow_side: Some(plug(size)), other_side: None, all_round: false, field: false, tail: None };
+    // the sign's own lines, from its left side to its right one
+    let sign = |d: &Drawing| {
+        let xs = d.items.iter().find_map(|item| match item {
+            Item::Stroke { path, .. } if path.len() == 3 => match (&path[0], &path[2]) {
+                (Seg2::Line { a, .. }, Seg2::Line { b, .. }) => Some([a.x, b.x]),
+                _ => None,
+            },
+            _ => None,
+        });
+        xs.unwrap()
+    };
+    for convention in [a(IdentificationLine::Below), Convention::Iso2553_2019B, Convention::AwsA2_4_2020] {
+        assert!(draw(&note(None), convention).text.is_empty());
+        let d = draw(&note(Some(Size::Nominal(4.0))), convention);
+        let (text, [left, right]) = (label(&d, TextRole::Size(Side::Arrow)), sign(&d));
+        assert_eq!((text.text.as_str(), d.text.len()), ("4", 1));
+        assert!(text.baseline.x > left && text.baseline.x + text.width_mm < right, "{:?} in {left}..{right}", text.baseline);
+    }
+}
+
 /// ISO 2553:2019 Table 1 No. 22: a stake weld is a narrow triangle standing on its point on the
 /// reference line; 5.13 and Table 6 No. 5.3: its size d, the width at the faying surface, to its
 /// left. A seam's symbol turns into it, its width replaced by d; a fillet is kept.

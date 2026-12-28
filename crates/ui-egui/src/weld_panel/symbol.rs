@@ -39,6 +39,12 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
                     size.insert("s".into(), number(&state.size.s, "penetration is not a number")?);
                 }
             }
+            // a hole not filled full: its depth of filling, an empty box the basic one it is built with
+            WeldType::Plug => {
+                if state.partial_penetration {
+                    size.insert("s".into(), state.mm(&state.size.s).unwrap_or(3.0));
+                }
+            }
             // the one size these carry on the symbol; an empty box leaves it off
             WeldType::Spot | WeldType::Stud | WeldType::Seam | WeldType::Edge | WeldType::Surfacing => {
                 let (key, value) = match state.weld_type {
@@ -64,7 +70,6 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
                     }
                 }
             }
-            WeldType::Plug => {}
         }
     }
     let spans = if state.spans && sized {
@@ -124,6 +129,11 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         face2: Some(face_name(state.face2).into()),
         side: if on_other_side(state) { "other" } else { "arrow" }.into(),
         spans,
+        // a From/To short of the whole path: it takes the all-around circle off
+        extent: state
+            .mm(&state.extent_length)
+            .filter(|_| state.extent && state.extent_built() && state.path_length.is_none_or(|path| state.covered_length(path) < path - 1e-9))
+            .map(|length| [state.extent_from(), length]),
         staggered: state.staggered_shown() && state.staggered,
         both_sides: state.both_sides,
         all_around: state.all_around,

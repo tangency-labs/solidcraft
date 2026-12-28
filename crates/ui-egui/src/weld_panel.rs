@@ -1055,6 +1055,9 @@ impl WeldPanelState {
             if self.blend_toes {
                 letters.push("o");
             }
+            if self.fills_to_a_depth() {
+                letters.push("s");
+            }
             return letters;
         }
         match self.weld_type {
@@ -1100,6 +1103,10 @@ impl WeldPanelState {
             WeldType::Plug => {
                 if curved {
                     letters.push("h");
+                }
+                // the depth of filling of a hole not filled full
+                if self.partial_penetration {
+                    letters.push("s");
                 }
             }
             WeldType::Surfacing => {

@@ -970,7 +970,7 @@ fn mitre(secs: [Section; 2], b: [f64; 3], ways: [[f64; 3]; 2], angle: f64, quart
 
 /// Everything within `r` of `b` past the plane through it along unit `u` and `v` on `way`'s side:
 /// a block `r` deep, `2r` square, to cut what runs past a mitre.
-fn past(b: [f64; 3], way: [f64; 3], u: [f64; 3], v: [f64; 3], r: f64) -> Result<Body> {
+pub(crate) fn past(b: [f64; 3], way: [f64; 3], u: [f64; 3], v: [f64; 3], r: f64) -> Result<Body> {
     if !(r.is_finite() && r <= profiles::MAX_COORD) {
         return bad("an edge weld corner so sharp that its point passes the model's size limit");
     }
