@@ -1195,6 +1195,24 @@ pub(crate) mod doc_copies {
     }
 }
 
+/// How many exact edge lengths this thread worked out for Measure (`cmd::measure_sel::body_edge_len`).
+pub(crate) mod exact_edge_lengths {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last call.
+    pub fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
+}
+
 /// How many times this thread worked out a drawing view's hardware holes rather than reusing the list
 /// (`drawing_hardware_callout::holes`), for the perf tests.
 pub(crate) mod hardware_holes_read {
@@ -1665,6 +1683,185 @@ fn pieces_cut_off_a_body_keep_its_material_and_appearance() {
     // Undone, the cut takes the pieces' material and look with it.
     run(&mut s, "edit.undo", json!({}));
     assert!(pieces.iter().filter(|p| *p != "Bar").all(|p| !s.doc.materials.contains_key(p) && !s.doc.appearances.bodies.contains_key(p)));
+}
+
+/// The colour of its own the face of `body` through `at` is shown in.
+fn painted(s: &Session, body: &str, at: [f64; 3]) -> Option<String> {
+    let st = s.model.state();
+    let b = st.body(body).unwrap_or_else(|| panic!("no body {body}"));
+    let face = solidcraft_doc::appearance::face_index_at(b, cad_values::Vec3::new(at[0], at[1], at[2]))
+        .unwrap_or_else(|| panic!("no face of {body} at {at:?}"));
+    s.doc.face_colors(b).into_iter().find(|(i, _)| *i == face).map(|(_, look)| look.hex())
+}
+
+/// A painted face keeps its colour on whichever body has it after Split Body or a cut splits its
+/// body: both pieces of a top face, and an end face on the piece that was split off. Before, the
+/// split-off piece had none of them, and a top face picked on its side lost the colour on both.
+#[test]
+fn painted_faces_stay_painted_on_the_pieces_of_a_split_body() {
+    for cut in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10, "body_name": "blk"}));
+        // Both picks are on the side that becomes the second piece.
+        run(&mut s, "appearance.assign", json!({"faces": [[-10, 0, 10]], "color": "#ff0000"}));
+        run(&mut s, "appearance.assign", json!({"faces": [[-20, 0, 5]], "color": "#0000ff"}));
+        if cut {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-1, -15, -10], "length": 2, "width": 30, "height": 30, "operation": "cut", "targets": ["blk"]}),
+            );
+        } else {
+            run(&mut s, "solid.split_body", json!({"body": "blk", "plane": "YZ"}));
+        }
+        let check = |s: &Session, when: &str| {
+            let st = s.model.state();
+            assert_eq!(st.bodies.len(), 2, "cut {cut} {when}");
+            let at = |x: f64, z: f64| {
+                let p = cad_values::Vec3::new(x, 0.0, z);
+                let body = st.bodies.iter().find(|b| solidcraft_doc::appearance::face_index_at(b, p).is_some());
+                painted(s, &body.unwrap_or_else(|| panic!("no body at {x}, {z}")).name, [x, 0.0, z])
+            };
+            assert_eq!(at(-10.0, 10.0).as_deref(), Some("#ff0000"), "cut {cut} {when}: top of the -x piece");
+            assert_eq!(at(10.0, 10.0).as_deref(), Some("#ff0000"), "cut {cut} {when}: top of the +x piece");
+            assert_eq!(at(-20.0, 5.0).as_deref(), Some("#0000ff"), "cut {cut} {when}: the -x end");
+            assert_eq!(at(20.0, 5.0), None, "cut {cut} {when}: the +x end was never painted");
+        };
+        check(&s, "split");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.appearances.faces.len(), 2, "cut {cut}: undone, the pieces' entries go");
+        run(&mut s, "edit.redo", json!({}));
+        check(&s, "redone");
+        let path = std::env::temp_dir().join(format!("solidcraft-painted-pieces-{}-{cut}.scraft", std::process::id()));
+        run(&mut s, "file.save_as", json!({"path": path}));
+        run(&mut s, "doc.open", json!({"path": path}));
+        let _ = std::fs::remove_file(&path);
+        check(&s, "reopened");
+    }
+}
+
+/// The two caps one extrude makes from two profiles share one name. Painting one and splitting the
+/// body between them leaves the painted cap painted and the other one plain.
+#[test]
+fn splitting_between_two_caps_of_one_name_paints_no_cap_that_was_not_painted() {
+    for x in [-25, 25] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-50, -20, 0], "length": 100, "width": 40, "height": 10, "body_name": "Base"}));
+        let top = {
+            let world = s.world_state().unwrap();
+            let face = world.body("Base").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| (f.centroid.z - 10.0).abs() < 1e-6).unwrap();
+            json!({"body": "Base", "index": face.index, "face": [face.centroid.x, face.centroid.y, face.centroid.z]})
+        };
+        run(&mut s, "sketch.create", json!({"plane": top}));
+        for (p0, p1) in [([-30, -5], [-20, 5]), ([20, -5], [30, 5])] {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "join"}));
+        run(&mut s, "appearance.assign", json!({"faces": [[x, 0, 15]], "color": "#ff0000"}));
+        run(&mut s, "solid.split_body", json!({"body": "Base", "plane": "YZ"}));
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 2, "painted {x}");
+        for cap in [-25.0, 25.0] {
+            let p = cad_values::Vec3::new(cap, 0.0, 15.0);
+            let body = st.bodies.iter().find(|b| solidcraft_doc::appearance::face_index_at(b, p).is_some());
+            let shown = painted(&s, &body.unwrap_or_else(|| panic!("no cap at {cap}")).name, [cap, 0.0, 15.0]);
+            assert_eq!(shown.as_deref(), (cap == f64::from(x)).then_some("#ff0000"), "painted {x}: the cap at {cap}");
+        }
+    }
+}
+
+/// A top cut in two by a groove, with only the left part painted: a split and a join paint the
+/// pieces of the left part and nothing of the right one.
+#[test]
+fn a_divided_face_with_one_part_painted_paints_no_other_part() {
+    for how in ["split", "cut", "combine"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -10, 0], "length": 40, "width": 20, "height": 10, "body_name": "blk"}));
+        run(&mut s, "solid.box", json!({"corner": [19, -15, 8], "length": 2, "width": 30, "height": 5, "operation": "cut", "targets": ["blk"]}));
+        run(&mut s, "appearance.assign", json!({"faces": [[10, 5, 10]], "color": "#ff0000"}));
+        match how {
+            "split" => {
+                run(&mut s, "solid.split_body", json!({"body": "blk", "plane": "XZ"}));
+            }
+            "cut" => {
+                let slot = json!({"corner": [-5, -1, -5], "length": 50, "width": 2, "height": 20, "operation": "cut", "targets": ["blk"]});
+                run(&mut s, "solid.box", slot);
+            }
+            _ => {
+                run(&mut s, "solid.box", json!({"corner": [-30, -10, -5], "length": 35, "width": 20, "height": 10, "body_name": "tgt"}));
+                run(&mut s, "solid.combine", json!({"target": "tgt", "tools": ["blk"], "operation": "join"}));
+            }
+        }
+        let st = s.model.state();
+        let ys: &[f64] = if how == "combine" { &[5.0] } else { &[5.0, -5.0] };
+        for &y in ys {
+            for (x, colour) in [(10.0, Some("#ff0000")), (30.0, None)] {
+                let p = cad_values::Vec3::new(x, y, 10.0);
+                let body = st.bodies.iter().find(|b| solidcraft_doc::appearance::face_index_at(b, p).is_some());
+                let shown = painted(&s, &body.unwrap_or_else(|| panic!("{how}: no face at {x},{y}")).name, [x, y, 10.0]);
+                assert_eq!(shown.as_deref(), colour, "{how}: the face at {x},{y}");
+            }
+        }
+    }
+}
+
+/// A painted block is split or cut in two, and the split goes away again: suppressed, rolled back
+/// past or deleted, the block shows the colours it was given.
+#[test]
+fn a_painted_block_keeps_its_colours_when_the_split_goes_away_again() {
+    let paint = [([0.0, 0.0, 5.0], "#0000ff"), ([40.0, 0.0, 5.0], "#00ff00"), ([10.0, 0.0, 10.0], "#ff0000")];
+    for how in ["split", "cut"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -10, 0], "length": 40, "width": 20, "height": 10, "body_name": "blk"}));
+        for (at, colour) in paint {
+            run(&mut s, "appearance.assign", json!({"faces": [at], "color": colour}));
+        }
+        let before = s.doc.features.len();
+        if how == "split" {
+            run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 20, "name": "Middle"}));
+            run(&mut s, "solid.split_body", json!({"body": "blk", "plane": "Middle", "name": "Divide"}));
+        } else {
+            let slot =
+                json!({"corner": [19, -15, -5], "length": 2, "width": 30, "height": 20, "operation": "cut", "targets": ["blk"], "name": "Divide"});
+            run(&mut s, "solid.box", slot);
+        }
+        let check = |s: &Session, when: &str| {
+            for (at, colour) in paint {
+                assert_eq!(painted(s, "blk", at).as_deref(), Some(colour), "{how}, {when}: the face at {at:?}");
+            }
+        };
+        run(&mut s, "timeline.suppress", json!({"feature": "Divide", "suppressed": true}));
+        check(&s, "suppressed");
+        run(&mut s, "timeline.suppress", json!({"feature": "Divide", "suppressed": false}));
+        run(&mut s, "timeline.roll_to", json!({"position": before}));
+        check(&s, "rolled back");
+        run(&mut s, "timeline.roll_to", json!({}));
+        run(&mut s, "timeline.delete", json!({"feature": "Divide"}));
+        check(&s, "deleted");
+    }
+}
+
+/// A tool's painted face keeps its colour on the body a Combine join takes it into, whether the
+/// tool is kept or not. Before, the colour stayed with the tool's name and the joined face showed
+/// none.
+#[test]
+fn a_painted_face_of_a_tool_stays_painted_on_the_joined_body() {
+    for (keep, by_feature) in [(false, false), (true, false), (true, true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10, "body_name": "tool", "name": "Tool"}));
+        run(&mut s, "appearance.assign", json!({"faces": [[20, 0, 5]], "color": "#ff0000"}));
+        run(&mut s, "solid.box", json!({"corner": [-60, -10, -5], "length": 40, "width": 20, "height": 20, "body_name": "tgt"}));
+        let mut params = json!({"target": "tgt", "operation": "join", "keep_tools": keep});
+        let key = if by_feature { "tool_features" } else { "tools" };
+        params[key] = json!([if by_feature { "Tool" } else { "tool" }]);
+        run(&mut s, "solid.combine", params);
+        assert_eq!(painted(&s, "tgt", [20.0, 0.0, 5.0]).as_deref(), Some("#ff0000"), "keep {keep} by feature {by_feature}");
+        assert_eq!(painted(&s, "tgt", [-60.0, 0.0, 5.0]), None, "keep {keep}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.appearances.faces.len(), 1, "keep {keep}: undone, the joined body's entry goes");
+        assert_eq!(painted(&s, "tool", [20.0, 0.0, 5.0]).as_deref(), Some("#ff0000"), "keep {keep}");
+    }
 }
 
 /// #30359: Split Body's pieces are made of what the body was, as a cut's are: the second piece,
@@ -2847,6 +3044,7 @@ mod combine_pattern_saved;
 mod component_frames;
 mod cone_past_apex_import_saved;
 mod cone_section_region_saved;
+mod conic_profile_member_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_feature_materials;
 mod copied_hole_wall_piece_saved;
@@ -2860,6 +3058,7 @@ mod curvature_radius;
 mod curved_seam_round;
 mod cut_a_hair_off_two_ways;
 mod cut_round_press_pull_saved;
+mod cylinder_join_lost_saved;
 mod delete_face_cone_saved;
 mod dogbone_corner_off_square_saved;
 mod drafted_octagon_shell_saved;
@@ -2891,17 +3090,20 @@ mod graze_side_saved;
 mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
 mod hole_across_two_breaks_saved;
+mod hole_touches_bore_saved;
 mod hollow_ball_trimmed_block_saved;
 mod import_component;
 mod import_kept;
 mod import_loose_edge_saved;
 mod imported_ball_pocket_saved;
 mod imported_band_rims_wind_alike_saved;
+mod imported_bent_seam_saved;
 mod imported_face_with_branched_slit_saved;
 mod imported_strips_on_two_rounds_saved;
 mod join_beside_chamfered_bore;
 mod join_copies_saved;
 mod join_cylinder_sliver_saved;
+mod join_pieces_copied;
 mod join_targets_merged_saved;
 mod join_touching_cylinders_saved;
 mod joined_body_made_a_part;
@@ -2912,6 +3114,7 @@ mod kicad_import;
 pub(crate) mod large_step_import;
 mod leaning_common_saved;
 mod leaning_loft_shell_saved;
+mod leaning_round_walls_saved;
 mod leg_foot_cut_saved;
 mod loft_between_sizes_saved;
 mod loft_connector_after_a_gap_saved;
@@ -2972,6 +3175,7 @@ mod rim_cut;
 mod ring_lost_saved;
 mod ring_sliver_saved;
 mod robustness;
+mod rods_and_caps_by_a_hair;
 mod round_beside_seam_saved;
 mod round_both_pieces_saved;
 mod round_end_at_square_crease_saved;
@@ -2985,6 +3189,7 @@ mod rounds_at_chamfer_size_saved;
 mod rounds_in_turns_left_sharp_saved;
 mod seam_end_closed_saved;
 mod seam_point_follows_height_saved;
+mod sheet_takes_moved_end;
 mod shell_a_duct_whose_quick_try_gaps;
 mod shell_bar_across_edge_saved;
 mod shell_beside_a_slight_turn;
@@ -3006,6 +3211,7 @@ mod shell_thin_rounds_saved;
 mod shelled_ball_saved;
 mod shelled_rim_sweep_saved;
 mod short_pin_under_a_blend;
+mod short_trim_saved;
 mod sketch_line_beside_a_projected_edge;
 mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
@@ -3013,6 +3219,7 @@ mod sphere_lens;
 mod spindle_torus_flag_saved;
 mod spiral_join;
 mod spline_corner_side_saved;
+mod split_copies;
 mod split_openings_shelled_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
@@ -3664,7 +3871,7 @@ fn a_profile_arc_almost_straight_revolves_into_a_body_that_splits() {
     // the sketch's y runs along -Z
     run(&mut s, "solid.split_body", json!({"body": "B", "plane": {"origin": [0, 0, -10], "normal": [0, 0, 1]}}));
     let part = |s: &Session, b: &str| s.model.state().body(b).unwrap().measure().unwrap().volume;
-    let (low, high) = (part(&s, "B"), part(&s, "B (1)"));
+    let (high, low) = (part(&s, "B"), part(&s, "B (1)"));
     let cylinder = PI * 400.0 * 10.0;
     assert!(rel(low, cylinder) < 1e-6 && rel(high, whole - cylinder) < 1e-6, "split: {low} + {high}, want {cylinder} + {}", whole - cylinder);
 }
@@ -9645,6 +9852,161 @@ fn split_body_pieces_are_shown_where_the_body_was() {
     assert!((a.min.x.min(b.min.x) - before.min.x).abs() < 1e-6 && (a.max.x.max(b.max.x) - before.max.x).abs() < 1e-6);
 }
 
+/// #39553: the issue's 20 x 10 x 10 bar split 2 mm from either end, with the plane's normal either
+/// way and by a trim plane too: the 1800 mm³ piece keeps `Body1` and the 200 mm³ offcut is
+/// `Body1 (1)`. Of two equal pieces the one on the plane's positive side keeps it, as before, and
+/// `keep_name_at` can still give it to the offcut.
+#[test]
+fn the_largest_piece_of_a_split_body_keeps_its_name() {
+    let bar = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Body1"}));
+        s
+    };
+    for (x, side) in [(2, 1), (2, -1), (18, 1), (18, -1)] {
+        let plane = json!({"origin": [x, 0, 0], "normal": [side, 0, 0]});
+        for tool in [json!({"body": "Body1", "plane": plane}), json!({"body": "Body1", "trim_planes": [plane]})] {
+            let mut s = bar();
+            run(&mut s, "solid.split_body", tool.clone());
+            let (kept, offcut) = (named_body_volume(&mut s, "Body1"), named_body_volume(&mut s, "Body1 (1)"));
+            assert!((kept - 1800.0).abs() < 1e-6 && (offcut - 200.0).abs() < 1e-6, "{tool}: {kept} {offcut}");
+        }
+    }
+    for side in [1.0, -1.0] {
+        let mut s = bar();
+        run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [side, 0, 0]}}));
+        let bounds = s.model.state().body("Body1").unwrap().body.exact_bounds().unwrap();
+        assert!(((bounds.min.x + bounds.max.x) / 2.0 - (10.0 + 5.0 * side)).abs() < 1e-6, "{side}: {bounds:?}");
+    }
+    let mut s = bar();
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [18, 0, 0], "normal": [1, 0, 0]}, "keep_name_at": [19, 5, 5]}));
+    assert!((named_body_volume(&mut s, "Body1") - 200.0).abs() < 1e-6);
+}
+
+/// #39553: the name stays on the piece it was given to when an edit makes the other larger. The bar
+/// split at x = 18 and then made 60 long has pieces of 1800 and 4200 mm³: the first keeps `Body1`,
+/// evaluated from the features alone and copied with its component too.
+#[test]
+fn the_piece_a_split_gave_the_name_keeps_it_when_an_edit_makes_the_other_larger() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Body1", "name": "Bar"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [18, 0, 0], "normal": [1, 0, 0]}, "name": "Split"}));
+    let record = kept_record(&s, "Split");
+    assert_eq!(record.as_ref().map(Vec::len), Some(1), "{record:?}");
+    run(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"length": 60}}));
+    let mut fresh = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut fresh] {
+        let (kept, other) = (named_body_volume(s, "Body1"), named_body_volume(s, "Body1 (1)"));
+        assert!((kept - 1800.0).abs() < 1e-6 && (other - 4200.0).abs() < 1e-6, "{kept} {other}");
+        assert_eq!(kept_record(s, "Split"), record);
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copied = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, -40, 0]}))["component"].as_u64().unwrap();
+    let bar = s.doc.features.iter().find(|f| f.component == copied).unwrap().id;
+    let state = s.model.state();
+    let kept: Vec<f64> = state.bodies.iter().filter(|b| b.feature == bar).map(|b| b.volume().unwrap()).collect();
+    assert!(kept.len() == 1 && (kept[0] - 1800.0).abs() < 1e-6, "the copy: {kept:?}");
+}
+
+/// #39553: a split saved before then has no record: its offcut keeps `Body1`, and stays there when
+/// the design is evaluated, edited and saved again.
+#[test]
+fn a_split_saved_before_the_largest_piece_kept_the_name_opens_with_its_names() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Body1", "name": "Bar"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [18, 0, 0], "normal": [1, 0, 0]}, "name": "Split"}));
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for f in file["features"].as_array_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("name_kept_by");
+    }
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+    let volumes = |s: &mut Session| (named_body_volume(s, "Body1"), named_body_volume(s, "Body1 (1)"));
+    let (offcut, rest) = volumes(&mut old);
+    assert!((offcut - 200.0).abs() < 1e-6 && (rest - 1800.0).abs() < 1e-6, "{offcut} {rest}");
+    run(&mut old, "timeline.edit", json!({"feature": "Bar", "set": {"length": 21}}));
+    let (offcut, rest) = volumes(&mut old);
+    assert!((offcut - 300.0).abs() < 1e-6 && (rest - 1800.0).abs() < 1e-6, "{offcut} {rest}");
+    assert_eq!(kept_record(&old, "Split"), None);
+}
+
+/// #39553: a U cut across its legs is three pieces, two of them on one side of the plane. The base
+/// is 30 x 10 x 10 with legs 4 and 10 wide that end at z = 40 and z = 70: above z = 12 they are
+/// 4 x 10 x 28 = 1120 and 10 x 10 x 58 = 5800 mm³, below it 3000 + 14 x 10 x 2 = 3280 mm³. The wide
+/// leg keeps `U`, not the thin one as before, and still does cut down to z = 22 (1000 mm³), when it is the
+/// smallest.
+#[test]
+fn a_leg_of_a_u_split_across_keeps_the_name_when_it_becomes_the_smallest() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "U"}));
+    for (name, x, length, height) in [("Thin", 26, 4, 35), ("Wide", 0, 10, 65)] {
+        let leg = json!({"length": length, "width": 10, "height": height, "corner": [x, 0, 5], "operation": "join", "targets": ["U"], "name": name});
+        run(&mut s, "solid.box", leg);
+    }
+    run(&mut s, "solid.split_body", json!({"body": "U", "plane": {"origin": [0, 0, 12], "normal": [0, 0, 1]}, "name": "Split"}));
+    let volumes = |s: &mut Session| ["U", "U (1)", "U (2)"].map(|name| named_body_volume(s, name));
+    let check = |s: &mut Session, wide: f64| {
+        let found = volumes(s);
+        let mut others = [found[1], found[2]];
+        others.sort_by(f64::total_cmp);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(near(found[0], wide) && near(others[0], 1120.0) && near(others[1], 3280.0), "{found:?}, {:?}", kept_record(s, "Split"));
+    };
+    check(&mut s, 5800.0);
+    run(&mut s, "timeline.edit", json!({"feature": "Wide", "set": {"height": 17}}));
+    check(&mut s, 1000.0);
+    check(&mut Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), 1000.0);
+}
+
+/// #2588, #39553: where a whole solid cuts, the part inside it keeps the name, whatever its size. A
+/// bar 6 x 6 through a 20 mm cube leaves 720 mm³ inside, and 5780 of 8000 mm³ made 17 x 17. With the
+/// bar's side x = 8 as the tool, extended, the larger piece has the name: 12 x 20 x 20 = 4800 mm³.
+#[test]
+fn the_part_inside_a_solid_that_splits_a_body_keeps_its_name() {
+    let cube_and_bar = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
+        let bar = json!({"length": 6, "width": 6, "height": 30, "corner": [2, 2, -5], "operation": "new", "body_name": "Bar", "name": "Bar"});
+        run(&mut s, "solid.box", bar);
+        s
+    };
+    let check = |s: &mut Session, kept: f64| {
+        let (cube, other) = (named_body_volume(s, "Cube"), named_body_volume(s, "Cube (1)"));
+        assert!((cube - kept).abs() < 1e-6 && (other - (8000.0 - kept)).abs() < 1e-6, "{cube} {other}, not {kept}");
+    };
+    let mut s = cube_and_bar();
+    let whole = json!({"body": "Cube", "tool": {"body": "Bar", "point": [8, 5, 10]}, "tool_sheet": "body", "name": "Split"});
+    run(&mut s, "solid.split_body", whole.clone());
+    check(&mut s, 720.0);
+    run(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"length": 17, "width": 17}}));
+    check(&mut s, 5780.0);
+    check(&mut Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), 5780.0);
+    let mut s = cube_and_bar();
+    let mut named = whole;
+    named["keep_name_at"] = json!([15, 15, 10]);
+    run(&mut s, "solid.split_body", named);
+    check(&mut s, 7280.0);
+    let mut s = cube_and_bar();
+    run(&mut s, "solid.split_body", json!({"body": "Cube", "tool": {"body": "Bar", "point": [8, 5, 10]}}));
+    check(&mut s, 4800.0);
+}
+
+/// #39553: the pieces of a body in a placed component stay where they are shown when the piece on
+/// the plane's negative side, the larger, keeps the name.
+#[test]
+fn the_largest_piece_of_a_placed_split_body_keeps_the_name_in_its_place() {
+    let mut s = Session::default();
+    let (_, occurrence) = block_in_component(&mut s);
+    run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [30, 0, 0], "capture": true}));
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [37, 0, 0], "normal": [1, 0, 0]}}));
+    let world = s.world_state().unwrap();
+    for (name, from, to) in [("Block", 30.0, 37.0), ("Block (1)", 37.0, 40.0)] {
+        let bounds = world.body(name).unwrap().body.exact_bounds().unwrap();
+        assert!((bounds.min.x - from).abs() < 1e-6 && (bounds.max.x - to).abs() < 1e-6, "{name}: {bounds:?}");
+    }
+}
+
 #[test]
 fn split_body_keep_name_at_uses_the_placed_bodys_frame() {
     let mut s = Session::default();
@@ -14437,6 +14799,62 @@ fn a_shell_outward_saved_without_a_wall_by_0_74_0_says_so_when_opened() {
     assert!(said.contains("Import") && said.contains("came out differently") && said.contains("shown as rebuilt"), "{said}");
     let got = volume(&mut s);
     assert!(rel(got, 539_328.0) < 1e-6, "built again: {got}");
+}
+
+/// #42230: `shell-opening-0.75.0.sc`, saved by SolidCraft 0.75.0, holds two Shells to the outside: a
+/// slotted block whose slot wall was opened, cut 30 mm high where the slot's floor has its wall, and a
+/// block whose rounded edge was opened, which the walls closed. Both open and stay as saved, and say so:
+/// the first comes out differently now, the second is refused. Undo shows the first with the whole wall.
+#[test]
+fn shells_with_an_opening_saved_by_0_75_0_open_as_saved_and_say_so() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-opening-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session, name: &str| {
+        let m = run(s, "inspect.measure", json!({"bodies": [name]}));
+        m["bodies"][0]["volume_mm3"].as_f64().unwrap()
+    };
+    for (name, saved) in [("Slot", 132_732.0), ("Round", 59_341.671_894)] {
+        let got = volume(&mut s, name);
+        assert!(rel(got, saved) < 1e-6, "{name} as saved: {got}");
+    }
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Slot came out differently") && said.contains("Round Shell can't be rebuilt"), "{said}");
+    for (name, saved) in [("Slot", 132_732.0), ("Round", 59_341.671_894)] {
+        let got = volume(&mut s, name);
+        assert!(rel(got, saved) < 1e-6, "{name} kept: {got}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    // Grown by 4 with the opened wall at x = 40 in place, less the part.
+    let got = volume(&mut s, "Slot");
+    assert!(rel(got, 83.0 * (108.0 * 48.0 - 16.0 * 30.0) - 75.0 * (100.0 * 40.0 - 20.0 * 30.0)) < 1e-6, "built again: {got}");
+}
+
+/// #42475: a Shell to both sides that was right comes out to the last digit as it did in 0.74.0, so
+/// a design saved then, with a round, a chamfer, an offset face and a cut on the Shell, is not taken
+/// for a changed one: nothing is said, no base feature is put in, and every face keeps its name.
+#[test]
+fn a_shell_saved_by_0_74_0_keeps_the_names_of_its_faces() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-names-0.74.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert_eq!(s.doc.features.len(), 7, "no base feature for a body kept as saved");
+    let faces = run(&mut s, "model.faces", json!({"body": "P"}));
+    let mut names: Vec<&str> = faces["faces"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names.len(), 36, "{names:?}");
+    // The names 0.74.0 itself wrote beside the design, of its last body.
+    let mut saved = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(&path).unwrap())).unwrap();
+    let saved: Value = serde_json::from_reader(saved.by_name("cache/model.json").unwrap()).unwrap();
+    let last = saved["model"]["model_bodies"].as_array().unwrap().last().unwrap();
+    let last = &saved["model"]["names"][last["names"].as_u64().unwrap() as usize]["faces"];
+    let mut last: Vec<&str> = last.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    last.sort_unstable();
+    assert_eq!(names, last, "a face has another name than in 0.74.0");
+    assert!(names.iter().all(|n| !n.contains(":face:")), "{names:?}");
+    assert_eq!(names.iter().filter(|n| n.starts_with("F3:inner(")).count(), 9, "the cavity's walls and floor: {names:?}");
 }
 
 /// #209: selecting a tangent chain must explain why no shell can remain.
