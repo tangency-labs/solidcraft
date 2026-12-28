@@ -129,7 +129,6 @@ crates/ui-egui/src/prefs/interface.rs::appearance
 crates/ui-egui/src/prefs/interface.rs::layout
 crates/ui-egui/src/prefs/mouse3d.rs::show
 crates/ui-egui/src/prefs/navbar.rs::show
-crates/ui-egui/src/prefs/navigation.rs::show
 crates/ui-egui/src/prefs/panel_layout.rs::confirm
 crates/ui-egui/src/prefs/panel_layout.rs::show
 crates/ui-egui/src/prefs/pen.rs::show

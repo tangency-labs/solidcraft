@@ -1,0 +1,1 @@
+offset: a moved side takes its round along where a hole cuts through the round (#41611)

@@ -215,3 +215,50 @@ fn a_loft_angle_0_69_0_refused_between_circles_builds_when_opened() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!((volume(&mut s) - (8000.0 + 2249.316941337)).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
 }
+
+/// Both fixtures were written by the release CLI of the version in their name: the two
+/// cubic-Bezier sides in `a_single_rail_airfoil_loft_keeps_the_equal_sections_span`, 100 mm apart,
+/// followed by a section scaled by 0.8 and shifted over the last 20 mm: by 20 mm in 0.71.0's, and
+/// by 8 in 0.69.0's, where it stands over the others' middle. Shifted by 20 the old stations tip
+/// out of their planes and run backwards, and such a loft is made anew whichever way it is spaced.
+fn airfoil_loft_saved_by(version: &str) -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/loft-rails-airfoil-{version}.sc"));
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    s
+}
+
+/// 0.69.0 spaced its lofts another way, and a loft it saved keeps the shape it was made with,
+/// its stations between the sections included: it rebuilds to the saved volume and follows edits.
+/// A new loft of the same sketches does not pinch between its equal sections
+/// (`a_single_rail_airfoil_loft_keeps_the_equal_sections_span`).
+#[test]
+fn a_railed_loft_saved_by_0_69_0_rebuilds_as_it_was() {
+    let mut opened = airfoil_loft_saved_by("0.69.0");
+    let saved = volume(&mut opened);
+    assert!(saved < 100.0 * 162.0, "the old spacing pinches the equal sections' span: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.kept_as_saved().is_empty(), "no saved body is kept in its place");
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    let rebuilt = volume(&mut again);
+    assert!(rel(rebuilt, saved) < 1e-9, "rebuilt: {rebuilt}, saved {saved}");
+}
+
+/// 0.71.0 made the loft with today's spacing and pinched the span between the equal sections.
+/// Green's theorem gives the airfoil area as 162 mm². The equal span alone
+/// therefore contributes 16200 mm³. The full volume is at most the root area
+/// times the rail's chord-length bound used in the command regression.
+#[test]
+fn a_railed_loft_saved_by_0_71_0_says_it_came_out_differently() {
+    let mut opened = airfoil_loft_saved_by("0.71.0");
+    let saved = volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    let minimum = 100.0 * 162.0;
+    let maximum = 162.0 * (100.0 + 800.0_f64.sqrt());
+    assert!(rebuilt >= minimum && rebuilt <= maximum, "rebuilt volume {rebuilt} outside [{minimum}, {maximum}]");
+}
