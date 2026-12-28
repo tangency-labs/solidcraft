@@ -8,6 +8,7 @@ pub(in crate::offset) use round_end::cap_contact;
 pub(super) mod rounded_seam;
 pub(super) mod thread_core;
 mod thread_extent;
+mod thread_ridge;
 
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;

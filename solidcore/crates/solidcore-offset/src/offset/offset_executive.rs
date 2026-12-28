@@ -40,7 +40,7 @@ pub mod p1;
 pub mod p2;
 mod parted_edges;
 pub mod past_axis;
-mod past_opening;
+pub(in crate::offset) mod past_opening;
 mod patch_solid;
 mod patch_walls;
 mod periodic_boundary;

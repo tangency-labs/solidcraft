@@ -357,6 +357,7 @@ fn thread_round_trims_in_domain(
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
 use crate::offset::offset_geometry_creation::make_edges_on_analytics_exact;
+use crate::offset::screw_reach::thread_core::{rod_inset, RodInset};
 use crate::offset::shell_seams::SeamReport;
 use crate::sweep::topology_sweep::store::SweepIdentities;
 use crate::topology::edge::{NotificationStores, NotifyState};
@@ -6786,14 +6787,15 @@ fn run_shell_offset_closing(
         {
             return Ok(cavity);
         }
-        // (not upstream, solidcraft#29672) a rod whose modelled thread the wall consumes: its
-        // cavity is its core's
-        let clipped =
-            match crate::offset::screw_reach::thread_core::rod_core(kernel, &attributed, faces, t)?
-            {
-                Some(core) => Some(core),
-                None => super::consumed::regularize(kernel, &attributed, faces, t)?,
-            };
+        // (not upstream, solidcraft#29672, solidcraft#41668) a rod whose modelled thread the
+        // wall consumes, whose cavity is its core's, or thins to a sharp ridge
+        let clipped = match rod_inset(kernel, &attributed, faces, t)? {
+            Some(RodInset::Cavity(cavity)) => {
+                return super::isolated::adopt(cavity, notifications);
+            }
+            Some(RodInset::Core(core, open)) => Some((core, open)),
+            None => super::consumed::regularize(kernel, &attributed, faces, t)?,
+        };
         let was_clipped = clipped.is_some();
         let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets

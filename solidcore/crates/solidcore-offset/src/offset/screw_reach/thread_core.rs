@@ -17,6 +17,9 @@
 //! at the inner land is the ridge's. Anything else, and any proof that does not come out,
 //! leaves the body to the ordinary offset.
 //!
+//! **A ridge that is left.** Where the wall uses up only the crest, the flanks meet in a sharp
+//! edge outside the sunk root, and the cavity itself is made ([`super::thread_ridge`]).
+//!
 //! **Other faces inside the root** (solidcraft#21873: a socket, slots or a bore in a rod's
 //! end). Every face that is not beside a flank must lie inside the root land's cylinder,
 //! proved on its control hulls ([`within_cylinder`]). (A piece of a land that a loop splits
@@ -30,9 +33,10 @@
 //! Upstream: none (regularized inner offsets). Deviations: one boolean for a rod with other
 //! faces. No recursion.
 
+use super::thread_ridge::{self, Ridge};
 use super::{
-    bad, cell, family, group_lands, outward_distance, section_band, Affine, Ivl, Kernel, Land,
-    Result, Surface, SurfaceKind,
+    bad, cell, family, group_lands, outward_distance, section_band, Affine, Band, Ivl, Kernel,
+    Land, Result, ScrewMotion, Surface, SurfaceKind,
 };
 use crate::boolean::api_brep::boolean_intersection;
 use crate::error::EntityRef;
@@ -42,6 +46,7 @@ use crate::nurbs::math::gamma;
 use crate::offset::offset_executive::cancel::privately;
 use crate::offset::offset_executive::consumed::{match_plane, plane, within_cylinder};
 use crate::offset::offset_executive::p2::copy_local_sweep_attributes;
+use crate::offset::offset_executive::past_opening::as_it_came;
 use crate::offset::offset_faces::outward_normal;
 use crate::primitive::api_primitives::create_cylinder_on;
 use crate::query::api_queries::{brep_is_manifold_solid, face_bounding_box};
@@ -65,41 +70,54 @@ type Wall = ([Vec3; 2], f64, f64);
 
 /// A cap of the rod: its face and its height along the screw axis.
 #[derive(Clone, Copy)]
-struct Cap {
-    face: FaceId,
-    height: f64,
+pub(super) struct Cap {
+    pub(super) face: FaceId,
+    pub(super) height: f64,
 }
 
 /// The threaded rod's core: the cylinder of `radius` from the cap `low` to the cap `high`.
-struct Core {
-    origin: Point3,
-    axis: Vec3,
-    radial: Vec3,
-    radius: f64,
+pub(super) struct Core {
+    pub(super) origin: Point3,
+    pub(super) axis: Vec3,
+    pub(super) radial: Vec3,
+    pub(super) radius: f64,
     /// A piece of the root land, whose attributes the core's side carries.
-    root: FaceId,
-    low: Cap,
-    high: Cap,
+    pub(super) root: FaceId,
+    pub(super) low: Cap,
+    pub(super) high: Cap,
     /// Whether the rod has faces besides its thread's and its caps, all inside the root.
     holds_faces: bool,
 }
 
-/// The source of the inner offset of `body` by `-t` where that inset consumes the whole
-/// modelled thread of a rod, with `open` (caps) mapped onto it; `None` where `body` is no such
-/// rod, opens another face, or keeps some of its thread, and where a rod with other faces
-/// cannot be cut to its core ([`cut_core`]).
+/// What the inner offset of a threaded rod is made from ([`rod_inset`]).
+pub(in crate::offset) enum RodInset {
+    /// The wall uses up the thread: the source of the offset, the rod's core, and the opened
+    /// caps found again on it.
+    Core(Brep, Vec<FaceId>),
+    /// The wall leaves a sharp ridge of the thread: the cavity itself ([`thread_ridge`]).
+    Cavity(Brep),
+}
+
+/// The inner offset of `body` by `-t`, or its source, where `body` is a threaded rod and that
+/// inset leaves nothing of its thread's crest, with `open` (caps) kept open. `None` where
+/// `body` is no such rod or opens another face, where the crest keeps some of its inset, and
+/// where the construction for what is left cannot be made: the cut of a rod with other faces
+/// to its core ([`cut_core`]), or the ridge ([`thread_ridge::cavity`]), which a rod with other
+/// faces does not take.
 ///
 /// # Errors
 ///
-/// A cancellation or an unported step of the reading or the cut; those of building the core.
-pub(in crate::offset) fn rod_core(
+/// A cancellation or an unported step of the reading, the cut or the ridge's cavity; those of
+/// building the core.
+pub(in crate::offset) fn rod_inset(
     k: &mut Kernel,
     body: &Brep,
     open: &[FaceId],
     t: f64,
-) -> Result<Option<(Brep, Vec<FaceId>)>> {
-    // A reading or a proof that fails shows no consumed thread: the ordinary offset runs.
-    let Some(Some(rod)) = crate::error::ignored(consumed_rod(k, body, t))? else {
+) -> Result<Option<RodInset>> {
+    // A reading or a proof that fails shows no such rod: the ordinary offset runs.
+    let Some(Some(Rod { core: rod, left })) = crate::error::ignored(threaded_rod(k, body, t))?
+    else {
         return Ok(None);
     };
     if !open
@@ -108,9 +126,33 @@ pub(in crate::offset) fn rod_core(
     {
         return Ok(None);
     }
+    if let Some((band, ridge, motion)) = left {
+        let made = as_it_came(k, |k| {
+            privately(k, |k| {
+                thread_ridge::cavity(k, body, &rod, (&band, &ridge), &motion, open, t)
+            })
+        });
+        return Ok(crate::error::ignored(made)?.flatten().map(RodInset::Cavity));
+    }
+    let core = rod_core(k, body, &rod, open)?;
+    Ok(core.map(|(core, openings)| RodInset::Core(core, openings)))
+}
+
+/// The core of the rod `rod` of `body`, and the caps `open` found again on it; `None` where a
+/// rod with other faces cannot be cut to its core.
+///
+/// # Errors
+///
+/// A cancellation or an unported step of the cut; those of building the core.
+fn rod_core(
+    k: &mut Kernel,
+    body: &Brep,
+    rod: &Core,
+    open: &[FaceId],
+) -> Result<Option<(Brep, Vec<FaceId>)>> {
     if rod.holds_faces {
         // A cut that fails shows no core: the ordinary offset runs, as for a failed reading.
-        return Ok(crate::error::ignored(cut_core(k, body, &rod, open))?.flatten());
+        return Ok(crate::error::ignored(cut_core(k, body, rod, open))?.flatten());
     }
     let frame = Axis2Placement::new(
         rod.origin + rod.axis * rod.low.height,
@@ -355,9 +397,17 @@ fn land(
     }))
 }
 
+/// A threaded rod of whose thread an inset leaves no crest.
+struct Rod {
+    core: Core,
+    /// What the inset leaves of the ridge, under the thread's motion; `None` where the wall
+    /// uses up the whole thread.
+    left: Option<(Band, Ridge, ScrewMotion)>,
+}
+
 /// Reads `body` as a threaded rod (module docs) and proves that its inset by `t` keeps nothing
-/// of the thread.
-fn consumed_rod(k: &Kernel, body: &Brep, t: f64) -> Result<Option<Core>> {
+/// of the thread, or a sharp ridge of it ([`Ridge::left`]).
+fn threaded_rod(k: &Kernel, body: &Brep, t: f64) -> Result<Option<Rod>> {
     let faces = bp1::faces(body, None)?;
     let Some(motion) = family::edited_motion(body, &faces)? else {
         return Ok(None);
@@ -497,19 +547,35 @@ fn consumed_rod(k: &Kernel, body: &Brep, t: f64) -> Result<Option<Core>> {
     };
     let radii = [inner.radius, outer.radius];
     let band = section_band(k, motion, sections, radii, (radial, away))?;
-    if !band.closed_at_inner_land(1.0)? {
-        return Ok(None);
-    }
-    let [radius, _] = inner.nominal;
-    Ok(Some(Core {
-        origin,
-        axis,
-        radial,
-        radius,
-        root,
-        low,
-        high,
-        holds_faces: !inside.is_empty(),
+    let [radius, sunk] = inner.nominal;
+    let left = if band.closed_at_inner_land(1.0)? {
+        None
+    } else {
+        let Some(ridge) = Ridge::left(&band, sunk, t, body.tolerance())? else {
+            return Ok(None);
+        };
+        // a ridge no higher than the tolerance is none, and one beside other faces is left to
+        // the ordinary offset
+        if ridge.edge_radius() - sunk <= body.tolerance() {
+            None
+        } else if inside.is_empty() {
+            Some((band, ridge, motion.clone()))
+        } else {
+            return Ok(None);
+        }
+    };
+    Ok(Some(Rod {
+        core: Core {
+            origin,
+            axis,
+            radial,
+            radius,
+            root,
+            low,
+            high,
+            holds_faces: !inside.is_empty(),
+        },
+        left,
     }))
 }
 
@@ -527,6 +593,19 @@ mod tests {
 
     const PITCH: f64 = 1.25;
     const WALL: f64 = 0.875;
+
+    /// The core [`rod_inset`] takes for the rod, `None` where it takes none.
+    fn rod_core(
+        k: &mut Kernel,
+        body: &Brep,
+        open: &[FaceId],
+        t: f64,
+    ) -> Result<Option<(Brep, Vec<FaceId>)>> {
+        Ok(rod_inset(k, body, open, t)?.and_then(|inset| match inset {
+            RodInset::Core(core, openings) => Some((core, openings)),
+            RodInset::Cavity(_) => None,
+        }))
+    }
 
     /// The root radius of the basic M8 x 1.25 profile (ISO 68-1): `4 - 5 sqrt(3) / 16 P`.
     fn root() -> f64 {

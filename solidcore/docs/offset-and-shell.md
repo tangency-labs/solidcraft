@@ -397,7 +397,7 @@ radius, so once it is negative at the sunk root it is negative at every radius o
 rod's core, the cylinder of the root radius between the same caps, and the offset is made from that
 core; the shell's outer operand keeps the thread. The scope is a rod of one single-start thread on
 a coordinate direction that runs from one flat cap to the other. A thread on part of a rod or on a
-larger body, or a wall that leaves some of the ridge, takes the ordinary offset.
+larger body, or a wall that leaves some of the crest, takes the ordinary offset.
 
 The rod may hold other faces, such as a socket, slots or a bore in an end. None of them may lie
 beside a flank, and each must lie inside the root land's cylinder, which is proved on the face's
@@ -407,6 +407,20 @@ body cut by the root land's cylinder, which keeps those faces as they are (`thre
 `cut_core`; `a_threaded_rod_bored_in_its_end_gets_its_cores_cavity`,
 `solidcore-ops/src/offset/tests.rs`). A face that reaches the root, or a cut that leaves no
 manifold solid, leaves the body to the ordinary offset.
+
+A thinner wall uses up only the crest: the flanks' insets meet in a helical edge below the crest's
+inset, and the crest is a face eliminated by the offset, the edge event of [14] in the thread's
+section. The same enclosed sections prove it before any face is offset: at the end of the move the
+band between the sunk root and the flanks' one crossing survives (`section_order.rs`,
+`Band::surviving_section`), and the crossing lies below the sunk crest. A screw motion carries a
+moved flank along itself, so what is left of the ridge is the screw sweep of its section, and the
+cavity is built from that and not from offset faces (`screw_reach/thread_ridge.rs`): the two
+flanks' meridian curves, each a cubic spline whose distance from the exact section is certified
+(`screw_offset.rs`, `approximate_meridian`), swept past both ends, united with the cylinder of the
+sunk root and cut at the insets of the caps, or at a cap itself where it is open
+(`a_threaded_rods_shell_keeps_the_ridge_its_wall_leaves`, `solidcore-ops/src/offset/tests.rs`). The
+scope is the rod above without other faces; one with a socket or a bore in its end takes the
+ordinary offset for such a wall.
 
 The executive also takes out a face whose offset is empty because its neighbours' offsets
 overtake it (a face eliminated by the offset, one of the changes of topology a shell meets
