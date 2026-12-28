@@ -6541,6 +6541,72 @@ fn a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim() {
     }
 }
 
+/// #42616: the same with a rounded top edge the ball touches above the post's straight wall: it rolls
+/// on the ledge's rim and on that round. By hand, in the plane through the axis: the ball's centre
+/// lies `r` from the rim and `r + top` from the centre of the top's round; the section between post
+/// and ball is turned about the axis, slice by slice. The post is turned, so its seam lies elsewhere.
+#[test]
+fn a_foot_round_on_a_narrow_ledge_s_rim_ends_on_the_round_of_the_post_s_top() {
+    fixes();
+    for (q, ledge, height, top, r, turn) in [
+        (5.292_f64, 1.333_f64, 3.917_f64, 0.716_f64, 5.244_f64, 0.0),
+        (5.292, 1.333, 3.917, 0.716, 4.9, 2.15),
+        (5.292, 1.333, 3.917, 0.716, 5.3, 4.71),
+        (9.7788, 2.5987, 6.0742, 2.5654, 6.0898, 0.65),
+        (44.7963, 19.0171, 42.9857, 12.3364, 53.5155, 4.71),
+    ] {
+        let case = format!("post {q}, ledge {ledge}, height {height}, top {top}, r {r}");
+        let (rim, round) = ([q + ledge, 0.0], [q - top, height - top]);
+        let (dx, dz) = (round[0] - rim[0], round[1] - rim[1]);
+        let apart = (dx * dx + dz * dz).sqrt();
+        let along = (r * r - (r + top) * (r + top) + apart * apart) / (2.0 * apart);
+        let off = (r * r - along * along).sqrt();
+        let ball = [
+            rim[0] + (along * dx + off * dz) / apart,
+            rim[1] + (along * dz - off * dx) / apart,
+        ];
+        let reach = round[1] + (ball[1] - round[1]) * top / (r + top);
+        assert!(reach > height - top && reach < height, "{case}: {reach}");
+        let slice = |z: f64| {
+            let outer = ball[0] - (r * r - det::powi(z - ball[1], 2)).sqrt();
+            let up = (z - round[1]).max(0.0);
+            let inner = round[0] + (top * top - up * up).sqrt();
+            PI * (outer * outer - inner * inner)
+        };
+        let mut added = 0.0;
+        for (from, to) in [(0.0, round[1]), (round[1], reach)] {
+            let n = 2_000;
+            let step = (to - from) / f64::from(n);
+            for i in 0..n {
+                let z = from + step * f64::from(i);
+                added += step / 6.0 * (slice(z) + 4.0 * slice(z + 0.5 * step) + slice(z + step));
+            }
+        }
+        let base = make_cylinder([0.0, 0.0, -9.0], q + ledge, 9.0).unwrap();
+        let post = make_cylinder([0.0; 3], q, height).unwrap();
+        let b = boolean(base, post, BooleanOp::Union).unwrap().unwrap();
+        let rounded = |b: &Body, at: [f64; 3], r: f64| {
+            let e = edge_at(b, at);
+            blend(b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        };
+        rounded(&b, [0.0, q, height], top);
+        b.transform(&solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap())
+            .unwrap();
+        let want = b.volume(1e-10).unwrap() + added;
+        // (clear of the seam)
+        let at = turn + 1.0;
+        rounded(&b, [q * det::cos(at), q * det::sin(at), 0.0], r);
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        let volume = b.volume(1e-10).unwrap();
+        assert!(
+            (volume - want).abs() < 1e-8 * want,
+            "{case}: volume {volume}, expected {want}"
+        );
+    }
+}
+
 /// An outline in the xy plane swept `height` up.
 fn upright(outline: &[[f64; 2]; 4], height: f64) -> Body {
     use solidcore::curve::curve::Curve as KCurve;
