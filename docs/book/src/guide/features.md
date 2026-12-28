@@ -57,7 +57,7 @@ does the same.
 
 | Panel | Features |
 |---|---|
-| Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points), thread, shaft spline, rectangular/circular/path patterns, mirror |
+| Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points; with a print allowance), thread, shaft spline, rectangular/circular/path patterns, mirror |
 | Modify | press pull, fillet, chamfer, shell, draft, parting draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
 | Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
@@ -680,6 +680,11 @@ or with a solid.
 3. For **Splitting tool**, pick the other body in the Browser. Or click a face of it in the view:
    a **Cut with** choice appears, and **Whole body** makes all of it cut.
 4. Press OK.
+
+The largest piece keeps the body's name, and the others are named after it: `Body1 (1)` and so on. The
+name stays on that piece when a later change of size makes another piece larger, and in a copy of the
+split. When a whole solid cuts, the part inside the solid keeps the name instead, whatever its size.
+Pieces of an open surface have no volume, so there the side of the tool decides.
 
 A solid leaves two pieces: the part inside it, and the rest. The solid itself stays as it was. A
 surface cuts as it is, without being extended, so it must reach all the way through the body.

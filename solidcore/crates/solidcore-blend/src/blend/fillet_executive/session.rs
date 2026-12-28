@@ -655,6 +655,9 @@ struct SessionObjects<'target> {
     /// Not upstream (solidcraft#20018): sides roll over at a joint of the blend too
     /// ([`FilletSession::set_roll_over_at_joints`]).
     roll_over_at_joints: bool,
+    /// A tube a concave round can't keep is the caller's to join back
+    /// ([`FilletSession::set_tubes_left_to_caller`]).
+    tubes_left_to_caller: bool,
     /// Not upstream (solidcraft#20018): a side was kept on its own face because its rail comes
     /// onto it at a joint ([`FilletSession::kept_a_side_at_a_joint`]).
     kept_a_side_at_a_joint: bool,
@@ -2475,6 +2478,7 @@ impl<'target> FilletSession<'target> {
                 auto_turn_asked: false,
                 met_a_turn: false,
                 roll_over_at_joints: false,
+                tubes_left_to_caller: false,
                 kept_a_side_at_a_joint: false,
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
@@ -4349,6 +4353,14 @@ impl<'target> FilletSession<'target> {
     /// [`Self::create_corners`], which rolls the rounds over.
     pub fn set_roll_over_at_joints(&mut self, roll: bool) {
         self.objects.roll_over_at_joints = roll;
+    }
+
+    /// Not upstream: whether a tube in a concave round that can't be kept, because the edges it
+    /// cuts the round in end in the open, is taken by the round, bore and all, instead of the
+    /// round refused (tangency-labs/solidcraft#39741). For a caller that joins the tube back and
+    /// opens its bore again.
+    pub fn set_tubes_left_to_caller(&mut self, left: bool) {
+        self.objects.tubes_left_to_caller = left;
     }
 
     /// Not upstream (solidcraft#20018): whether this session kept a side on its own face
