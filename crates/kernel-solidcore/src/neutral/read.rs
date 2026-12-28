@@ -26,6 +26,7 @@ use solidcraft_kernel_api::{DefinitionKind, HandedOver, Item, NeutralBody, NotKe
 
 use solidcraft_kernel_services::brep::eval::CurveEval;
 
+use super::cover::looked;
 use super::loose::{Loose, nothing};
 use super::prove::off_curve;
 use super::rebuild::{Held, RECEIVED, Recipes, give, undone};
@@ -963,14 +964,20 @@ type BoundUses = (Bound, Vec<Option<Curve2>>);
 
 impl<'m> Builder<'_, 'm, '_> {
     /// The two ends of each edge of no length in the region's loops made one vertex. Ends apart
-    /// stay apart, and the edge is refused when it is read.
+    /// stay apart, and the edge is refused when it is read. What is listed twice is refused before it
+    /// is walked again, so this is as much work as the model is large.
     fn join_collapsed(&mut self, shells: &[&'m model::Shell]) -> Result<()> {
         let r = self.r;
-        for id in shells.iter().flat_map(|s| &s.faces) {
-            for l in loops_of(r.ids.faces.of(&r.m.faces, id)?.1).0 {
-                let model::Boundary::Ring(ring) = &r.ids.loops.of(&r.m.loops, l)?.1.boundary else { continue };
+        let mut seen = Used::default();
+        for (shell, id) in shells.iter().flat_map(|s| s.faces.iter().map(move |f| (s, f))) {
+            let (_, face) = r.ids.faces.of(&r.m.faces, id)?;
+            once(&mut seen.faces, "face", id, &face.shell, &shell.id)?;
+            for l in loops_of(face).0 {
+                let (_, of) = r.ids.loops.of(&r.m.loops, l)?;
+                once(&mut seen.loops, "loop", l, &of.face, &face.id)?;
+                let model::Boundary::Ring(ring) = &of.boundary else { continue };
                 for c in ring.iter().take(MAX_LOOP) {
-                    let (_, coedge) = r.ids.coedges.of(&r.m.coedges, c)?;
+                    let (_, coedge) = r.ids.coedges.of(&r.m.coedges, looked(c))?;
                     let (_, edge) = r.ids.edges.of(&r.m.edges, &coedge.edge)?;
                     if !r.collapses(edge)? {
                         continue;

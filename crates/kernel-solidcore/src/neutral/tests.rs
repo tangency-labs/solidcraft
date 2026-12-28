@@ -2170,6 +2170,28 @@ fn an_extrusion_is_read_and_its_spline_named() {
 }
 
 #[test]
+fn a_loop_or_a_face_listed_many_times_is_walked_once() {
+    let given = to_neutral(&block()).unwrap();
+    let uses = given.model.coedges.len();
+    let walked = |bad: &NeutralBody| {
+        super::cover::looks::taken();
+        let e = from_neutral(bad).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("is listed twice"), "{e}");
+        super::cover::looks::taken()
+    };
+    let mut loops = given.clone();
+    let of = loops.model.faces[0].id.clone();
+    let l = loops.model.loops.iter().find(|l| l.face == of).unwrap().id.clone();
+    loops.model.faces[0].loops = model::FaceLoops::Unspecified(vec![l; 1000]);
+    let mut faces = given.clone();
+    faces.model.shells[0].faces.extend(vec![of; 1000]);
+    for bad in [loops, faces] {
+        let n = walked(&bad);
+        assert!(n > 0 && n <= uses, "{n} uses of an edge walked, and the block has {uses}");
+    }
+}
+
+#[test]
 fn an_original_edge_of_no_length_is_named_as_not_kept() {
     // A block with an edge from a corner to itself put in where two edges of a face meet: with no curve,
     // and on a curve that is that corner.
