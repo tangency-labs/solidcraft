@@ -434,6 +434,7 @@ pub(super) fn look_up(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     let reply = app.session.execute(id, &params).map_err(|error| error.to_string());
     if reply.is_err() {
         app.finish_command(id, &reply);
+        crate::issue_report::ticket::step_params(app, id, &params);
     }
     reply
 }
@@ -3067,5 +3068,6 @@ mod studio_browser_tests {
         assert!(choose(&mut h.app, &mut view, "surfaces", "SURF-none").is_err());
         let last = h.app.issue_report.steps.back().unwrap();
         assert_eq!((&last["command"], &last["ok"]), (&json!("render.library.describe"), &json!(false)));
+        assert!(last["params"].to_string().contains("SURF-none"), "with what was asked for: {last}");
     }
 }
