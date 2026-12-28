@@ -194,12 +194,12 @@ fn cap(k: &mut Kernel, end: End, p: Plane) -> Result<Brep> {
             height,
         } => {
             let mut tip = create_cone(k, origin, radius, 0.0, height)?;
-            bp5::transform(k, &mut tip, &placement, None, false)?;
+            privately(k, |k| bp5::transform(k, &mut tip, &placement, None, false))?;
             Ok(tip)
         }
         End::Ball { placement, radius } => {
             let mut ball = create_sphere(k, origin, radius)?;
-            bp5::transform(k, &mut ball, &placement, None, false)?;
+            privately(k, |k| bp5::transform(k, &mut ball, &placement, None, false))?;
             let cutter = cutter_beyond(k, &ball, p)?.ok_or_else(no_solid)?;
             as_it_came(k, |k| {
                 privately(k, |k| boolean_intersection(k, ball, cutter))
