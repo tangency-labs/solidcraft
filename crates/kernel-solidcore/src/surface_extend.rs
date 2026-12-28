@@ -4475,8 +4475,8 @@ mod tests {
     }
 
     /// #41326 on a sheet of several faces: a flat wall 15 long before the arc. By the 15 π left open
-    /// the arc's face closes on itself, with a seam, and comes off the wall: as many joins as the
-    /// sheet has, so only the seam tells it. It is built with a gap, and stays on the wall. Up to
+    /// the arc's face closes on itself and comes off the wall, which is refused as faces that part.
+    /// Built to be cut back it gets a gap instead, and stays on the wall. Up to
     /// x = -6 the arc ends at the first crossing at any height; up to a plane that leans away and
     /// crosses only the lower two thirds of the cylinder it is refused.
     #[test]
@@ -4488,8 +4488,8 @@ mod tests {
             assert_eq!((sheet.face_count(), joins(sheet.record()), seams(sheet.record())), (2, 1, 0), "{height}");
             let at = [Vec3::new(0.0, 10.0, 0.5 * height)];
             let picked = picked_edges(sheet.record(), sheet.size(), &at).unwrap();
-            let closed = continued(&sheet, &at, &picked, 15.0 * PI, ExtendMode::Natural, false).unwrap().0;
-            assert_eq!((joins(closed.record()), seams(closed.record())), (1, 1), "{height}");
+            let closed = continued(&sheet, &at, &picked, 15.0 * PI, ExtendMode::Natural, false);
+            assert_eq!(closed.err().map(|r| KernelError::from(r).to_string()), Some(parted().to_string()), "{height}");
             let open = continued_open(&sheet, &at, &picked, 15.0 * PI, ExtendMode::Natural).unwrap().0;
             assert_eq!((joins(open.record()), seams(open.record())), (1, 0), "{height}");
 
