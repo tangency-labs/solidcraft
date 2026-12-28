@@ -75,6 +75,7 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
             target: BodyName::from(target),
             edges: edges.into_iter().map(Position).collect(),
             order,
+            turned_side: true,
         },
     )
 }

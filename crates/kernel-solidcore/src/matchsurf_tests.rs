@@ -34,7 +34,7 @@ fn circ(a: f64) -> Vec3 {
 /// carries is kept, or the match is refused. The cases that warn call
 /// [`match_surface_with_warning`] itself.
 fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<Body> {
-    match_surface_with_warning(body, faces, target, target_pick, order).map(|(made, warning)| {
+    match_surface_with_warning(body, faces, target, target_pick, order, true).map(|(made, warning)| {
         assert!(warning.is_none(), "no trim is lost: {warning:?}");
         made
     })
@@ -157,6 +157,10 @@ fn a_match_takes_the_sense_of_a_turned_target() {
         let dot = facing(&made).dot(facing(target));
         assert!(dot > 0.99, "the rebuilt face turns with its target: {dot}");
     }
+    // A match saved before keeps the side of the target's surface, turned over or not.
+    let (made, _) = match_surface_with_warning(&sheet, &pick, &turned, &picks, Continuity::G1, false).unwrap();
+    let dot = facing(&made).dot(facing(&wall));
+    assert!(dot > 0.99, "a saved match rebuilds as it was: {dot}");
 }
 
 #[test]
@@ -1216,7 +1220,7 @@ fn a_match_warns_of_a_corner_cut_whose_side_moves() {
     let target = plate(rect(25.0, -5.0, 35.0, 25.0), vec![]);
     let picks = [Vec3::new(25.0, 10.0, 0.0)];
     let pick = [Vec3::new(15.0, 15.0, 0.0)];
-    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &target, &picks, Continuity::G1).unwrap();
+    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &target, &picks, Continuity::G1, true).unwrap();
     let warning = warning.expect("the lost bite is named");
     println!("corner cut on a moving side: {warning}");
     assert!(warning.starts_with("the corner cut at the kept side could not be kept: "), "{warning}");
@@ -1230,7 +1234,7 @@ fn a_match_warns_of_a_corner_cut_whose_side_moves() {
     let slope = crate::patch_region(&turned, &Region2 { outer: rect(0.0, 0.0, 200f64.sqrt(), 20.0), holes: vec![] }).unwrap();
     let at = [Vec3::new(15.0 + 10.0 * sn, 10.0 * cs, 0.0)];
     let pick = [Vec3::new(2.0, 15.0, 0.0)];
-    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &slope, &at, Continuity::G1).unwrap();
+    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &slope, &at, Continuity::G1, true).unwrap();
     let warning = warning.expect("the lost bite is named");
     println!("corner cut on a turned slope: {warning}");
     assert!(
@@ -1310,7 +1314,7 @@ fn a_match_warns_of_a_corner_cut_beside_a_taper_from_the_kept_side() {
     let runs = side_trims(r, 0, &original, near, &far, mixed.size() * 1e-6 + 1e-9);
     assert_eq!(runs.carried.len(), 1, "the bite");
     assert!(runs.carried[0].leaves_kept && runs.kept_side_rebuilt, "the taper leaves the kept side into the moved corner");
-    let (made, warning) = match_surface_with_warning(&mixed, &pick, &target, &picks, Continuity::G1).unwrap();
+    let (made, warning) = match_surface_with_warning(&mixed, &pick, &target, &picks, Continuity::G1, true).unwrap();
     let warning = warning.expect("the lost bite is named");
     println!("bite and taper: {warning}");
     assert!(warning.starts_with("the corner cut at the kept side could not be kept: "), "{warning}");

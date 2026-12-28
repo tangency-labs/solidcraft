@@ -88,6 +88,7 @@ pub fn match_surface_with_warning(
     target: &Body,
     target_pick: &[Vec3],
     order: Continuity,
+    turned_side: bool,
 ) -> Result<(Body, Option<String>)> {
     body.require_brep("match")?;
     target.require_brep("match")?;
@@ -139,7 +140,8 @@ pub fn match_surface_with_warning(
     // turned where its normal at the seam's middle opposes the target's there.
     // The sense counts: a target turned over (Reverse Normal) points against its surface's own
     // normal (#42459).
-    let target_sense = if crate::surfaces::face_sides(target_record).get(target_face).copied().unwrap_or(true) { 1.0 } else { -1.0 };
+    let turned = turned_side && !crate::surfaces::face_sides(target_record).get(target_face).copied().unwrap_or(true);
+    let target_sense = if turned { -1.0 } else { 1.0 };
     let target_normal = Patch::of(target_record, target_face)?.normal_near(mid_near).map(|(t, _)| t * target_sense);
     let opposes = |m: Vec3| target_normal.is_some_and(|t| m.dot(t) < 0.0);
     // The stations of the seam: what the target does there along the direction the match leaves

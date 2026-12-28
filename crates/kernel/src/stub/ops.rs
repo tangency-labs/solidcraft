@@ -1074,7 +1074,14 @@ pub fn profile_curve_point(_pieces: &[Seg2], _fraction: f64) -> Result<Vec2> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn match_surface(_body: &Body, _faces: &[Vec3], _target: &Body, _target_pick: &[Vec3], _order: Continuity) -> Result<(Body, Option<String>)> {
+pub fn match_surface(
+    _body: &Body,
+    _faces: &[Vec3],
+    _target: &Body,
+    _target_pick: &[Vec3],
+    _order: Continuity,
+    _turned_side: bool,
+) -> Result<(Body, Option<String>)> {
     refused("match surface")
 }
 
