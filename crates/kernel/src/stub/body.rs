@@ -498,6 +498,14 @@ impl Body {
         refused("the edges of the body as polylines")
     }
 
+    /// One edge as a polyline.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its edges.
+    pub fn edge_polyline(&self, _edge: usize, _t: &MeshTolerance) -> Result<Vec<Vec3>> {
+        refused("an edge of the body as a polyline")
+    }
+
     /// Where the line through `through` along `direction` meets face `face_index`.
     ///
     /// # Errors
@@ -1544,6 +1552,14 @@ impl Body {
         refused("open boundary edges")
     }
 
+    /// The edges that lie whole along an edge two other faces share.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no topology of its own.
+    pub fn edges_on_shared_edges(&self, _tol: f64) -> Result<Vec<usize>> {
+        refused("edges on shared edges")
+    }
+
     /// Whether the body reads back in the kernel's own form.
     ///
     /// # Errors
@@ -2427,6 +2443,14 @@ pub fn offset_surface_with(
     _tolerance: f64,
     _corners: solidcraft_kernel_api::OffsetCorners,
 ) -> Result<(Body, Vec<solidcraft_kernel_api::OffsetKeptApart>)> {
+    refused("offset")
+}
+
+/// Two faces of `body` whose offsets in `moved` cross each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offsets_that_cross(_body: &Body, _moved: &Body) -> Result<Option<solidcraft_kernel_api::OffsetsCross>> {
     refused("offset")
 }
 

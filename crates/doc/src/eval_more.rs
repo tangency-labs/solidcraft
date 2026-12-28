@@ -193,12 +193,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Rib { .. } => {
+        FeatureKind::Rib { growth, .. } => {
             // The rib is built against the bodies where its sketch is drawn: a body of another,
             // moved component is met where it is shown (#17655), whether it takes part or only
             // stops the wall.
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
-            let tools = rib_tools(vals, &shown, f)?;
+            let tools = rib_tools(doc, vals, &shown, f)?;
+            if growth.is_some() {
+                let mut bounds = Aabb3::EMPTY;
+                for tool in &tools {
+                    bounds = bounds.union(&tool.body.exact_bounds()?);
+                }
+                st.rib_bounds.insert(f.id, bounds);
+            }
             apply_traced(doc, st, f, tools, feature_op(f).0, &[])?;
             round_rib_roots(vals, st, f, None)
         }
@@ -210,6 +217,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // the result could take a sketch's attachment.
             let mut b = mb.traced();
             for p in faces {
+                // (by the faces before this one)
+                let changed = !b.body.same(&mb.body);
                 let n = planar_normal_at(&b.body, p.0)
                     .ok_or_else(|| DocError::Invalid("not supported yet: replacing a face that is not planar".into()))?;
                 // A parallel target moves the face along its normal (Offset Face); a target at an
@@ -217,10 +226,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 match cad_geom::plane_geom::face_onto_plane(p.0, n, &tp) {
                     Some(FaceOntoPlane::Offset(d)) => {
                         if d.abs() > 1e-9 {
+                            refuse_round_left_on_edge((doc, f), &mb, changed.then_some(&b), &[p.0], None)?;
                             b = Traced::step(kernel::offset_faces(&b.body, &[p.0], d)?, &[&b]);
                         }
                     }
                     Some(FaceOntoPlane::Turn { origin, axis, angle, translate }) => {
+                        refuse_round_left_on_edge((doc, f), &mb, changed.then_some(&b), &[p.0], Some((translate, origin, axis, angle)))?;
                         b = Traced::step(kernel::transform_face(&b.body, p.0, translate, origin, axis, angle)?, &[&b]);
                     }
                     None => return Err(DocError::Invalid("not supported yet: replacing a face that is not planar".into())),
@@ -254,8 +265,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             Ok(())
         }
         FeatureKind::Remove { bodies, body_features } => {
-            let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+            let resolved_bodies = bodies_to_remove(doc, st, f, bodies, body_features, warning)?;
             if resolved_bodies.is_empty() {
+                if f.added_by_open.is_some() {
+                    return Ok(());
+                }
                 return Err(DocError::Invalid("no bodies to remove".into()));
             }
             for n in &resolved_bodies {
@@ -422,7 +436,7 @@ pub(super) fn round_rib_roots(vals: &BTreeMap<String, Value>, st: &mut ModelStat
     use crate::lineage::Operand;
     use kernel::history::FaceOrigin;
 
-    let FeatureKind::Rib { fillet: Some(e), normal, .. } = &src.kind else { return Ok(()) };
+    let FeatureKind::Rib { fillet: Some(e), normal, growth, .. } = &src.kind else { return Ok(()) };
     let radius = val(vals, e, Kind::Length)?;
     if radius == 0.0 {
         return Ok(());
@@ -464,12 +478,14 @@ pub(super) fn round_rib_roots(vals: &BTreeMap<String, Value>, st: &mut ModelStat
                 _ => return Face::Other,
             };
             // In plane the walls are the two extrusion caps. Along the normal they
-            // are the two offsets of the sketched curve, never the start/end cuts.
+            // are the two offsets of the sketched curve, never the start/end cuts. A wall
+            // along a selected direction spans its sketch line, so its caps, unless they are
+            // drafted, are named by the side of the line they lie on.
             let side = |role: &String| {
                 if *normal {
                     role.starts_with("wall:") && (role.ends_with(":left") || role.ends_with(":right"))
                 } else {
-                    matches!(role.as_str(), "start" | "end")
+                    matches!(role.as_str(), "start" | "end") || (growth.is_some() && matches!(role.as_str(), "bottom" | "top"))
                 }
             };
             if roles.get(face).is_some_and(|names| names.iter().any(side)) { Face::Wall } else { Face::Other }
@@ -566,17 +582,17 @@ fn fitted_rib_tool(st: &ModelState, walls: Vec<Traced>, curves: &[String]) -> Re
 /// Pattern markers, member keys and path bounds rebuild the seed in the model *after*
 /// the feature ran. Its own separate result cannot support or trim that seed. Actual
 /// copies still meet every solid at their new placement.
-pub(super) fn rib_source_tools(vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Vec<Traced>> {
+pub(super) fn rib_source_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Vec<Traced>> {
     let mut shown = targets_as_shown(st, src, &["*".to_string()])?;
     if matches!(src.kind, FeatureKind::Rib { new_body: true, .. }) && shown.bodies.iter().any(|b| b.feature == src.id) {
         shown.to_mut().bodies.retain(|b| b.feature != src.id);
     }
-    rib_tools(vals, &shown, src)
+    rib_tools(doc, vals, &shown, src)
 }
 
 /// The walls of rib `f` where it is drawn ([`rib_walls`]).
-pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Traced>> {
-    rib_walls(vals, st, f, None, &[])?
+pub(super) fn rib_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Traced>> {
+    rib_walls(doc, vals, st, f, None, &[], None)?
 }
 
 /// What a copy keeps of one wall of a rib, whichever way the bodies lie at the copy.
@@ -592,8 +608,8 @@ pub(super) enum WallSide {
 
 /// [`WallSide`] of each wall of rib `f`, built against `st` where it is drawn, for a copy to keep
 /// ([`rib_walls`]).
-pub(super) fn rib_sides(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<WallSide>> {
-    Ok(walls_before_fitting(vals, st, f, None, &[])?.into_iter().filter_map(|(_, side)| side).collect())
+pub(super) fn rib_sides(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<WallSide>> {
+    Ok(walls_before_fitting(doc, vals, st, f, None, &[], None)?.into_iter().filter_map(|(_, side)| side).collect())
 }
 
 /// Whether a copy of rib `f` keeps a side of the rib's own ([`rib_sides`]): the taper of a
@@ -612,19 +628,22 @@ pub(super) fn rib_copies_keep_sides(f: &Feature) -> bool {
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
 /// `own` is what a copy keeps of the rib's own walls ([`rib_sides`]). A separate rib or web is one
-/// fitted tool, with no side of its own.
+/// fitted tool, with no side of its own. `seed_direction` is the direction the rib's own walls grew
+/// in, already resolved, for a copy of a rib along a selected direction ([`rib_direction`]).
 ///
 /// A separate rib or web whose every wall lies entirely inside the part has nothing to make:
 /// `Ok(Err(why))`, so that a copy of it can be left out. A web with only some of its walls
 /// buried is an error, wherever it is.
 pub(super) fn rib_walls(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
     at: Option<&crate::Mat>,
     own: &[WallSide],
+    seed_direction: Option<Vec3>,
 ) -> Result<std::result::Result<Vec<Traced>, DocError>> {
-    let walls = walls_before_fitting(vals, st, f, at, own)?;
+    let walls = walls_before_fitting(doc, vals, st, f, at, own, seed_direction)?;
     let walls: Vec<Traced> = walls.into_iter().map(|(wall, _)| wall).collect();
     // Join deliberately runs a wall a little way into its supports. A removable
     // divider must end on those faces without losing any of its walls.
@@ -668,13 +687,16 @@ pub(super) fn rib_copy_beside(copy: Traced, bounds: &Option<Aabb3>, earlier: &[(
 
 /// The walls of [`rib_walls`] as they run into the bodies, a separate rib's not yet fitted.
 fn walls_before_fitting(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
     at: Option<&crate::Mat>,
     own: &[WallSide],
+    seed_direction: Option<Vec3>,
 ) -> Result<Vec<(Traced, Option<WallSide>)>> {
-    let FeatureKind::Rib { sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric, .. } = &f.kind else {
+    let FeatureKind::Rib { sketch, curves, growth, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric, .. } = &f.kind
+    else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
@@ -705,6 +727,41 @@ fn walls_before_fitting(
     };
     if curves.is_empty() || curves.len() > 1000 {
         return Err(DocError::Invalid("a rib needs 1…1000 sketch curves".into()));
+    }
+    if let Some(growth) = growth {
+        if *normal || *extend || *symmetric {
+            return Err(DocError::Invalid("a custom rib direction cannot be combined with Normal, Extend ends or Symmetric".into()));
+        }
+        if !*web && curves.len() != 1 {
+            return Err(DocError::Invalid("a custom rib direction needs one straight line. Use Web for several lines".into()));
+        }
+        let direction = match seed_direction {
+            Some(dir) => dir,
+            None => rib_direction(doc, vals, st, f.component, growth)?,
+        };
+        // A pattern or mirror copies the direction as well as the run. Resolve the
+        // original reference once, before applying the placement to that vector.
+        let direction = at.map_or(direction, |m| crate::apply_vector(m, direction));
+        let participants = effective_participants(st, f);
+        let supports: Vec<_> = to_next_bodies(st)
+            .into_iter()
+            .filter_map(|i| st.bodies.get(i))
+            .filter(|b| participants.is_empty() || participants.iter().any(|name| name == "*" || name == &b.name))
+            .collect();
+        return curves
+            .iter()
+            .map(|id| {
+                let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
+                let Some(CurveKind::Line { a, b }) = ss.sketch.curves.get(ci).map(|c| &c.kind) else {
+                    return Err(DocError::Invalid(format!("a custom rib direction needs a straight line, but `{id}` is not straight")));
+                };
+                let point =
+                    |p| ss.sketch.point(p).map(|p| ss.plane.to_world(p)).ok_or_else(|| DocError::Invalid(format!("missing endpoint of `{id}`")));
+                let wall = cad_geom::plane_geom::DirectedWall::new([point(*a)?, point(*b)?], direction, *flip)
+                    .ok_or_else(|| DocError::Invalid(format!("the rib direction must be nonzero and cannot run parallel to `{id}`")))?;
+                directed_rib(st, &supports, &wall, id, t, depth, draft).map(|wall| (wall, None))
+            })
+            .collect();
     }
     // A rib's curves are one chain in whatever order they were picked: listed end to end they
     // are read as listed, else along the chain they make (as a sweep's path is).
@@ -738,6 +795,116 @@ fn walls_before_fitting(
         });
     }
     Ok(tools)
+}
+
+/// A picked direction in the wall's frame. An oriented axis keeps its sense,
+/// while an unoriented edge uses a stable sense independent of the order of its vertices.
+pub(super) fn rib_direction(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    growth: &crate::RibGrowth,
+) -> Result<Vec3> {
+    use crate::construct::{GeoRef, straight_direction};
+    let line = match growth {
+        crate::RibGrowth::Vector { dir } => {
+            return crate::unit_direction(dir.0).ok_or_else(|| DocError::Invalid("the rib growth vector must be nonzero".into()));
+        }
+        crate::RibGrowth::Reference { line } => &line.0,
+    };
+    let resolved = match line {
+        GeoRef::Axis { feature } => construction_axis_in(Some(doc), st, *feature, component).map(|(_, d)| d),
+        GeoRef::Datum { .. } => crate::construct::model_axis_in(Some(doc), st, line, component).map(|(_, d)| d),
+        GeoRef::Edge { name: Some(_), .. } => straight_direction(doc, vals, st, line).map(crate::construct::canonical_dir),
+        GeoRef::SketchCurve { .. } => straight_direction(doc, vals, &*construction_state(doc, st, component)?, line),
+        GeoRef::World { .. } => {
+            let axis = straight_direction(doc, vals, st, line)?;
+            kernel::affine::line_in_frame(&doc.component_transform(component), [0.; 3], axis.into())
+                .map(|(_, d)| d.into())
+                .map_err(|_| DocError::Invalid("the rib's component frame is invalid".into()))
+        }
+        _ => return Err(DocError::Invalid("pick a straight edge, sketch line or axis for the rib direction".into())),
+    };
+    resolved.map_err(|e| DocError::Invalid(format!("reselect the rib direction: {e}")))
+}
+
+/// Run a straight wall past the supports and keep the portion from the sketch to
+/// the first face across the entire thickness. A fixed depth measures travel instead.
+fn directed_rib(
+    st: &ModelState,
+    supports: &[&ModelBody],
+    wall: &cad_geom::plane_geom::DirectedWall,
+    id: &str,
+    thickness: f64,
+    depth: Option<f64>,
+    draft: RibDraft,
+) -> Result<Traced> {
+    let Some(travel) = depth else { return directed_rib_to_next(st, supports, wall, id, thickness, draft) };
+    extrude_within_reach([0.0, travel])?;
+    let half = thickness / 2.0;
+    let region = wall.region(travel);
+    let none = || DocError::Invalid("the rib made no solid".into());
+    if draft.angle == 0.0 {
+        return centered_extrude(&wall.plane, &region, -half, half, None, None, CapRoles::ByHeight, None)?.into_iter().next().ok_or_else(none);
+    }
+    let body = kernel::extrude(&wall.plane, std::slice::from_ref(&region), -half, half)?.into_iter().next().ok_or_else(none)?;
+    let profile = crate::lineage::ProfileRoles::swept(None, Some(&region));
+    draft.wall(body, &profile, &wall.plane, wall.draft_section(), false)
+}
+
+/// [`directed_rib`] with no depth: the wall from the sketch to the first face of `supports`.
+fn directed_rib_to_next(
+    st: &ModelState,
+    supports: &[&ModelBody],
+    wall: &cad_geom::plane_geom::DirectedWall,
+    id: &str,
+    thickness: f64,
+    draft: RibDraft,
+) -> Result<Traced> {
+    use cad_geom::plane_geom::WallFace;
+    let missed = || DocError::Invalid(format!("the rib direction does not reach a support across `{id}`. Flip the direction or choose another one"));
+    if supports.is_empty() {
+        return Err(missed());
+    }
+    // Size the wall against the bodies that can stop it. A distant,
+    // excluded body could otherwise push it beyond the extrusion limit.
+    let names: Vec<_> = supports.iter().map(|b| b.name.clone()).collect();
+    let travel = through_all_distance(st, &wall.start, 0.0, &names)?;
+    extrude_within_reach([0.0, travel])?;
+    let turn = (draft.angle != 0.0).then(|| draft.turn(&wall.plane, wall.draft_section(), false)).transpose()?;
+    let lean = turn.as_ref().map(|(neutral, pull)| (neutral, *pull, draft.angle));
+    let bodies: Vec<_> = supports.iter().map(|b| &b.body).collect();
+    let (body, faces, end) = kernel::wall_to_next(&wall.planes(travel, thickness), lean, &bodies)?;
+    // The long sides answer to the names the same wall gives them with a depth.
+    let ([low, high], [also_low, also_high]) = if draft.angle == 0.0 {
+        extrude_cap_names(CapRoles::ByHeight, -thickness / 2.0, thickness / 2.0, None)
+    } else {
+        let swept = crate::lineage::ProfileRoles::swept(None, None);
+        (swept.caps, swept.cap_synonyms)
+    };
+    let roles = faces
+        .iter()
+        .map(|face| match face {
+            WallFace::Below => low.iter().chain(&also_low).cloned().collect(),
+            WallFace::Above => high.iter().chain(&also_high).cloned().collect(),
+            WallFace::Start | WallFace::Far | WallFace::End => Vec::new(),
+        })
+        .collect();
+    let tool = Traced::made(body, Some(roles));
+    match end {
+        kernel::ToNextEnd::Stopped { body, .. } => {
+            let operands: Vec<_> = supports.iter().map(|b| b.traced()).collect();
+            let inputs: Vec<_> = std::iter::once(&tool).chain(&operands).collect();
+            Ok(Traced::step(*body, &inputs))
+        }
+        kernel::ToNextEnd::NoBody | kernel::ToNextEnd::Missed { .. } if !faces.contains(&WallFace::Far) => Err(DocError::Invalid(format!(
+            "the rib direction does not reach a support across `{id}` before the draft closes the rib. Reduce the draft angle, flip the direction or choose another one"
+        ))),
+        kernel::ToNextEnd::NoBody | kernel::ToNextEnd::Missed { .. } | kernel::ToNextEnd::RunsOnPast { .. } => Err(missed()),
+        kernel::ToNextEnd::Unproved { .. } => Err(DocError::Invalid(format!("cannot verify where the rib on `{id}` first meets the support"))),
+        kernel::ToNextEnd::Mixed => Err(DocError::Invalid(format!("the rib on `{id}` starts partly inside a support"))),
+    }
 }
 
 /// Unit outward normal of the planar face through `p`: of the planar faces whose plane runs
@@ -918,6 +1085,13 @@ struct RibDraft {
 }
 
 impl RibDraft {
+    /// The neutral plane and the pull the sides of a wall lean about.
+    fn turn(self, plane: &Plane, section: WallSection, both: bool) -> Result<(Plane, Vec3)> {
+        section
+            .draft_plane(plane, self.pull.or(self.both_sides.filter(|_| both)))
+            .ok_or_else(|| DocError::Invalid("the rib draft needs a pull direction".into()))
+    }
+
     fn wall(self, body: Body, profile: &crate::lineage::ProfileRoles<'_>, plane: &Plane, section: WallSection, both: bool) -> Result<Traced> {
         if self.angle == 0.0 {
             return Ok(profile.tool(body, None));
@@ -941,9 +1115,7 @@ impl RibDraft {
         if faces.len() < 2 || !wanted.iter().all(|role| found.contains(role)) {
             return Err(unknown());
         }
-        let (neutral, pull) = section
-            .draft_plane(plane, self.pull.or(self.both_sides.filter(|_| both)))
-            .ok_or_else(|| DocError::Invalid("the rib draft needs a pull direction".into()))?;
+        let (neutral, pull) = self.turn(plane, section, both)?;
         let drafted = kernel::draft_faces(&body, &faces, &neutral, pull, self.angle)?;
         Ok(Traced::made(body, Some(roles)).then(drafted))
     }
@@ -1789,8 +1961,7 @@ fn surface_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&St
 /// Why nothing bends on the edge of sheet `sk` at `p`, where it closes a corner: the edge is there
 /// to see, but the wall beside it takes the room (#24682).
 fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
-    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first";
-    sk.closes_corner_at(p).then(|| DocError::Invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) {why}", p.x, p.y, p.z)))
+    sk.closes_corner_at(p).then(|| crate::sheet_surface_features::no_room_in_corner(p))
 }
 
 /// The free edge of sheet `sk` along the edge of its body (as `st` has it) that the model's edge
@@ -1864,6 +2035,11 @@ fn converted_face_names(mb: &ModelBody, plain: Option<&(ModelBody, crate::lineag
         .collect()
 }
 
+/// Whether one of `b`'s faces is a cone.
+fn has_cone(b: &Body) -> bool {
+    (0..b.face_count()).any(|f| matches!(solidcraft_kernel::face_surface(b, f), Some(solidcraft_kernel::FaceSurface::Cone { .. })))
+}
+
 /// Converts the body `body` to sheet metal from its surfaces (#6748), its `faces` as Convert or
 /// Recognize chooses them, the faces at `engrave` engravings of Convert's panels, and the model
 /// keeps the sheet. The sheet is the rule's: its thickness and bends are, whatever the body's.
@@ -1892,19 +2068,6 @@ fn convert_to_sheet(
     let to_world = doc.model_body_offset(&mb).map(|offset| crate::mat_mul(&placement, offset)).unwrap_or(placement);
     let plain = crate::sheet_plain_threads::plain_threads(&mb);
     let source = plain.as_ref().map_or(&mb, |(p, _)| p);
-    let conversion = crate::sheet_surface_convert::convert_surfaces_checked(
-        source,
-        &values,
-        &picks,
-        faces,
-        engrave,
-        direction == "outside",
-        &to_world,
-        f.require_sheet_faces,
-    )?;
-    for note in &conversion.notes {
-        append_warning(warning, note.clone());
-    }
     // Converting, the sheet is a body of its own, whether the body converted is kept or not: the
     // name the feature keeps for it, else the body's. Recognizing, the body becomes the sheet.
     let sheet_name = match keep_body {
@@ -1916,32 +2079,59 @@ fn convert_to_sheet(
         None => mb.name.clone(),
     };
     let names = converted_face_names(&mb, plain.as_ref());
-    let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &conversion, f.id, &names)?;
-    // Recognizing, a shell's or a plate's recesses are the sheet's, from either face: read where
-    // the body has its own thickness, and kept, each as deep from its face, at the rule's.
-    // Converting, the body has none of its own: only the engravings the user picked are kept,
-    // and the conversion has them already.
-    let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(1.0);
-    let bend_radius = |j: usize| match conversion.sheet.joints.get(j).map(|joint| &joint.kind) {
-        Some(solidcraft_feature_sheet_metal::JointKind::Bend(bend)) => Some(bend.radius),
-        _ => None,
+    let made = |conversion: &crate::SurfaceConversion| -> Result<(crate::SurfaceSheet, Body)> {
+        let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, conversion, f.id, &names)?;
+        // Recognizing, a shell's or a plate's recesses are the sheet's, from either face: read where
+        // the body has its own thickness, and kept, each as deep from its face, at the rule's.
+        // Converting, the body has none of its own: only the engravings the user picked are kept,
+        // and the conversion has them already.
+        let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(1.0);
+        let bend_radius = |j: usize| match conversion.sheet.joints.get(j).map(|joint| &joint.kind) {
+            Some(solidcraft_feature_sheet_metal::JointKind::Bend(bend)) => Some(bend.radius),
+            _ => None,
+        };
+        let as_ruled =
+            |own: f64| same(own, sheet.thickness) && conversion.modelled_radii.iter().all(|(j, r)| bend_radius(*j).is_some_and(|b| same(*r, b)));
+        Ok(match conversion.own_thickness {
+            None => (sheet, solid),
+            Some(own) if as_ruled(own) => crate::sheet_surface_cuts::engraved(&sheet, &solid, &source.body)?,
+            Some(own) => {
+                let mut as_modelled = sheet.as_modelled(own, &conversion.modelled_radii);
+                let built = as_modelled.build()?;
+                let (read, _) = crate::sheet_surface_cuts::engraved(&as_modelled, &built, &source.body)?;
+                let mut sheet = sheet;
+                sheet.recesses = read.recesses;
+                sheet.countersinks = read.countersinks;
+                let solid = if sheet.recesses.is_empty() && sheet.countersinks.is_empty() { solid } else { sheet.build()? };
+                (sheet, solid)
+            }
+        })
     };
-    let as_ruled =
-        |own: f64| same(own, sheet.thickness) && conversion.modelled_radii.iter().all(|(j, r)| bend_radius(*j).is_some_and(|b| same(*r, b)));
-    let (sheet, solid) = match conversion.own_thickness {
-        None => (sheet, solid),
-        Some(own) if as_ruled(own) => crate::sheet_surface_cuts::engraved(&sheet, &solid, &source.body)?,
-        Some(own) => {
-            let mut as_modelled = sheet.as_modelled(own, &conversion.modelled_radii);
-            let built = as_modelled.build()?;
-            let (read, _) = crate::sheet_surface_cuts::engraved(&as_modelled, &built, &source.body)?;
-            let mut sheet = sheet;
-            sheet.recesses = read.recesses;
-            sheet.countersinks = read.countersinks;
-            let solid = if sheet.recesses.is_empty() && sheet.countersinks.is_empty() { solid } else { sheet.build()? };
-            (sheet, solid)
+    let require_all = f.require_sheet_faces;
+    let read = crate::sheet_surface_convert::convert_surfaces_checked(
+        source,
+        &values,
+        &picks,
+        faces,
+        engrave,
+        direction == "outside",
+        &to_world,
+        require_all,
+    )
+    .and_then(|conversion| made(&conversion).map(|sheet| (conversion, sheet)));
+    let (conversion, (sheet, solid)) = match read {
+        // A body recognized that can't be made with the countersinks on its surface is made with
+        // holes as wide as they open, and says so.
+        Err(e) if keep_body.is_none() && !e.to_string().to_ascii_lowercase().contains("cancel") && has_cone(&source.body) => {
+            let conversion = crate::sheet_surface_convert::recognize_without_countersinks(source, &values, &picks, faces, &to_world, require_all)?;
+            let sheet = made(&conversion)?;
+            (conversion, sheet)
         }
+        read => read?,
     };
+    for note in &conversion.notes {
+        append_warning(warning, note.clone());
+    }
     // A rule gap wider than the body's flanges stand apart at a corner cuts them back: say where,
     // and by how much.
     if keep_body.is_none()
@@ -2449,9 +2639,44 @@ fn segment_runs(
 /// One stretch an edge flange bends (see [`segment_runs`]): its span, `(from, to, height, angle,
 /// flip)` as `SurfaceSheet::flanges_on` takes it, and the relief its last segment asks for at the
 /// junction after it, with that segment's index.
+#[derive(PartialEq)]
 struct SegmentRun {
     span: (f64, f64, f64, f64, bool),
     relief: Option<(sheet::JunctionRelief, usize)>,
+}
+
+/// What a feature says whose picks number `j` and `k` (from 0), at the points beside them, are one
+/// edge of the sheet but ask for two different bends there: `how` they differ, `what` one edge
+/// takes one of, and what else to do than pick it once.
+fn picked_twice([how, what, or]: [&str; 3], (j, p): (usize, Vec3), (k, q): (usize, Vec3)) -> String {
+    format!(
+        "edges {} and {}, picked at ({:.3}, {:.3}, {:.3}) and ({:.3}, {:.3}, {:.3}), are one edge of the sheet, {how}: one edge takes one {what}, so pick it once{or}",
+        j + 1,
+        k + 1,
+        p.x,
+        p.y,
+        p.z,
+        q.x,
+        q.y,
+        q.z
+    )
+}
+
+/// Builds the sheet of a flange or hem, `twice` what it says of an edge its picks ask two
+/// different bends of (see [`picked_twice`]). The two lie over each other. Where that makes no
+/// solid, this is the reason, not the sewing's. Where it does (two flanges at different angles, as
+/// saved designs may hold), the part is built as before, with a warning.
+fn build_picked(front: SheetFront<'_>, st: &mut ModelState, twice: Option<String>, warning: &mut Option<String>) -> Result<()> {
+    let Some(twice) = twice else { return front.build(st) };
+    match front.build(st) {
+        Ok(()) => {
+            append_warning(warning, twice);
+            Ok(())
+        }
+        // A build that was stopped, or broke inside the kernel, says nothing of the part.
+        Err(e @ DocError::Kernel(kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_))) => Err(e),
+        Err(_) => Err(DocError::Invalid(twice)),
+    }
 }
 
 /// Why a relief has no junction after the segment that asks for one: the two stretches are one
@@ -3441,7 +3666,11 @@ pub(super) fn sheet_eval(
                 took.extend(sk.take_cuts_into_panel_at(named.map_or(e.point.0, |(mid, at)| mid.unwrap_or(at))));
             }
             let before = sk.clone();
-            let mut picks = Vec::with_capacity(edges.len());
+            let mut picks: Vec<(crate::sheet_surface_features::FreeEdge, Vec<SegmentRun>)> = Vec::with_capacity(edges.len());
+            // Each pick's place in `edges`, which a refusal names: an edge picked again with the
+            // same values is read once.
+            let mut place: Vec<usize> = Vec::with_capacity(edges.len());
+            let mut twice: Option<String> = None;
             for (k, (e, runs)) in edges.iter().zip(runs_of).enumerate() {
                 let edge = match surface_edge_pick(st, &before, f.edge_names.get(k), e.point.0) {
                     Ok(edge) => edge,
@@ -3457,7 +3686,22 @@ pub(super) fn sheet_eval(
                     }
                     Err(why) => return Err(why),
                 };
+                let again = || picks.iter().zip(&place).filter(|((other, _), _)| other.is_same_edge(&edge));
+                if again().any(|((other, had), _)| other.far_face == edge.far_face && *had == runs) {
+                    continue;
+                }
+                if let Some((_, &j)) = again().next() {
+                    let first = edges.get(j).map_or(e.point.0, |e| e.point.0);
+                    twice.get_or_insert_with(|| {
+                        picked_twice(
+                            ["with different values or on its two faces", "flange", ", or give its parts their own `segments`"],
+                            (j, first),
+                            (k, e.point.0),
+                        )
+                    });
+                }
                 picks.push((edge, runs));
+                place.push(k);
             }
             // The corner relief these flanges ask for in place of the rule's, at the corners
             // their bends make.
@@ -3489,6 +3733,7 @@ pub(super) fn sheet_eval(
             let several = picks.len() > 1;
             // Each edge's error names it, among several.
             let named = |k: usize| {
+                let k = place.get(k).copied().unwrap_or(k);
                 move |e: DocError| match e {
                     DocError::Invalid(m) if several => DocError::Invalid(format!("edge {}: {m}", k + 1)),
                     e => e,
@@ -3610,7 +3855,7 @@ pub(super) fn sheet_eval(
                 }
                 for (r, run) in runs.iter().enumerate() {
                     if let (Some((relief, j)), Some(&earlier), Some(&later)) = (run.relief, joints.get(r), joints.get(r + 1)) {
-                        asked.push(([later, earlier], relief, k, j));
+                        asked.push(([later, earlier], relief, place.get(k).copied().unwrap_or(k), j));
                     }
                 }
                 made.push(joints);
@@ -3632,7 +3877,7 @@ pub(super) fn sheet_eval(
             let made: Vec<usize> = made.into_iter().flatten().collect();
             sk.clear_of_neighbours(&made)?;
             // The cuts those edges were left by don't take the flanges on them.
-            sk.give_back_cuts(&before, &took)?;
+            sk.give_back_cuts(&before, &took, &picked)?;
             // The reliefs are cut once every bend is where it stands: a notch crosses the bends'
             // zones and both stretches' panels. A feature may not leave the blank in more pieces
             // than it found it, whatever its reliefs and the junctions it leaves unrelieved
@@ -3700,7 +3945,7 @@ pub(super) fn sheet_eval(
                 sk.parts = prev;
             }
             front.warn_hem_overruns(warning);
-            front.build(st)?;
+            build_picked(front, st, twice, warning)?;
             for note in st.surface_sheets.get(i).map(|s| s.notes.clone()).unwrap_or_default() {
                 append_warning(warning, note);
             }
@@ -3806,14 +4051,23 @@ pub(super) fn sheet_eval(
             let mut front = SheetFront::open(doc, vals, f, st, i, Some("refold the sheet before adding hems"))?;
             let g = front.length_or(gap.as_ref(), |rule| rule.hem_gap)?;
             let before = &front.sheet;
-            let mut found = Vec::with_capacity(edges.len());
+            let mut found: Vec<(crate::sheet_surface_features::FreeEdge, [bool; 2], usize, crate::Position)> = Vec::with_capacity(edges.len());
+            // An edge picked again on the same face is read once, as for a flange.
+            let mut twice: Option<String> = None;
             for (k, p) in edges.iter().enumerate() {
                 let whole = surface_edge_pick(st, before, f.edge_names.get(k), p.0)?;
                 let edge = before.edge_left_by_cuts(whole, p.0)?;
-                found.push((edge, before.hole_corners(&whole, &edge)));
+                let again = || found.iter().filter(|(other, ..)| other.is_same_edge(&edge));
+                if again().any(|(other, ..)| other.far_face == edge.far_face) {
+                    continue;
+                }
+                if let Some((_, _, j, first)) = again().next() {
+                    twice.get_or_insert_with(|| picked_twice(["on its two faces", "hem", ""], (*j, first.0), (k, p.0)));
+                }
+                found.push((edge, before.hole_corners(&whole, &edge), k, *p));
             }
             front.keyed(PanelsBy::Bends(&[], 0.0), |sk| {
-                for ((edge, corners), p) in found.into_iter().zip(edges) {
+                for (edge, corners, _, p) in found {
                     // An end at a bend across the edge: the hem stops where the bend starts (#29606).
                     let back = sk.bend_setbacks_at_ends(&edge);
                     if back.iter().any(|&s| s > 1e-9) {
@@ -3834,7 +4088,7 @@ pub(super) fn sheet_eval(
                 Ok(())
             })?;
             front.warn_hem_overruns(warning);
-            front.build(st)
+            build_picked(front, st, twice, warning)
         }
         FeatureKind::SheetFold { sketch, curve, a: _, b: _, angle, radius, position, flip, fixed, stays, side_as_before, body } => {
             let (i, a, b) =

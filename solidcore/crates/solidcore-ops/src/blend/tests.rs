@@ -781,7 +781,8 @@ fn crossing_in_turns_refuses_to_overwrite_a_concurrent_edit() {
             asked,
             Blend::Chamfer,
             BlendOptions::default(),
-            &[[0, 1]]
+            &[[0, 1]],
+            None
         )
         .unwrap()
         .is_some(),
@@ -798,7 +799,8 @@ fn crossing_in_turns_refuses_to_overwrite_a_concurrent_edit() {
             asked,
             Blend::Chamfer,
             BlendOptions::default(),
-            &[[0, 1]]
+            &[[0, 1]],
+            None
         ),
         Err(Error::ChangedMeanwhile)
     );
