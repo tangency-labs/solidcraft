@@ -675,11 +675,10 @@ fn same_callout(a: &Weld, b: &Weld) -> bool {
 impl WeldSettings {
     /// Why this weld's row of lengths is not one length every pitch, all alike: what AWS's
     /// length-pitch, which has no count, says of it, or not the row and the size of `symbol`, the
-    /// weld's own or one given with it. None where it is, or `symbol` counts no lengths.
+    /// weld's own or one given with it. None where it is, or `symbol` counts no fillet's lengths.
     pub fn uneven_row(&self, symbol: &Weld) -> Option<&'static str> {
         const NOT_ITS_OWN: &str = "the symbol it was given counts lengths that are not the weld's, or another size or side";
-        let sides = [&symbol.arrow_side, &symbol.other_side];
-        if !sides.iter().any(|side| side.as_ref().is_some_and(|side| side.intermittent.as_ref().is_some_and(|i| i.count.is_some()))) {
+        if !symbol.counts_fillets() {
             return None;
         }
         let Some(row) = &self.spans else { return Some(NOT_ITS_OWN) };
@@ -689,8 +688,9 @@ impl WeldSettings {
             |s: &WeldSection| (s.skip || s.start.is_some() || s.length.is_some()) && (self.both_sides || self.side == "other" || !s.other_side);
         let deep = |kind: &str, size: &BTreeMap<String, f64>| kind == "fillet" && size.contains_key("s");
         let whole = f64::from(row.count.saturating_sub(1)) * row.pitch_mm + row.length_mm;
-        // (a panel in inches rounds each length, pitch and From/To to its sixth decimal)
-        let rounded = 25.4 * 0.5e-6 * f64::from(row.count.saturating_add(1)) + 1e-9;
+        // (a panel rounds each length, pitch and From/To to the sixth decimal of its unit, at most a
+        // metre; never more than no gauge would tell)
+        let rounded = (0.5e-3 * f64::from(row.count.saturating_add(1))).min(0.01);
         if self.all_around {
             Some("the AWS callout of a weld all around has no lengths")
         } else if self.staggered && self.both_sides {

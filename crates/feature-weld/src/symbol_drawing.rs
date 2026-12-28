@@ -494,6 +494,12 @@ pub struct Drawing {
 }
 
 impl Weld {
+    /// Whether it gives the number of lengths of a fillet, the count AWS's length-pitch leaves out.
+    pub fn counts_fillets(&self) -> bool {
+        let counted = |side: &WeldSide| side.kind == Kind::Fillet && side.intermittent.as_ref().is_some_and(|i| i.count.is_some());
+        [&self.arrow_side, &self.other_side].into_iter().flatten().any(counted)
+    }
+
     /// [`Self::draw`] for a weld on the model, whose row of lengths is `uneven`, and why
     /// ([`crate::weld::WeldSettings::uneven_row`]): AWS's length-pitch would be wrong for it.
     pub fn draw_for_weld(
@@ -505,9 +511,7 @@ impl Weld {
         measure: impl FnMut(&str, f64) -> f64,
     ) -> Result<Drawing> {
         // (a symbol given with no count says what its author meant of the row)
-        let counted =
-            [&self.arrow_side, &self.other_side].into_iter().flatten().any(|side| side.intermittent.as_ref().is_some_and(|i| i.count.is_some()));
-        if let Some(why) = uneven.filter(|_| counted && convention == Convention::AwsA2_4_2020) {
+        if let Some(why) = uneven.filter(|_| self.counts_fillets() && convention == Convention::AwsA2_4_2020) {
             return Err(Invalid(why));
         }
         self.draw(convention, style, format_number, measure)

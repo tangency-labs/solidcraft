@@ -922,13 +922,14 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
                     // a symbol built from the settings follows them, as weld.edit's does; one the
                     // weld was given stays
                     let built = weld.symbol.is_some() && weld.symbol == weld.settings.symbol().ok();
-                    let sizes = |w: &WeldSettings| (w.size.clone(), w.other_side.as_ref().map(|o| o.size.clone()));
+                    let counted = weld.symbol.clone().or_else(|| weld.settings.symbol().ok()).is_some_and(|symbol| symbol.counts_fillets());
+                    let sizes = |w: &WeldSettings| (w.size.clone(), w.other_side.as_ref().filter(|_| w.both_sides).map(|o| o.size.clone()));
                     let before = sizes(&weld.settings);
                     by_leg(s, &mut weld.settings).map_err(|why| {
                         bad(CMD, format!("{} cannot be sized by its leg for {AWS}: {why}. Give it a leg z, then switch", weld.name()))
                     })?;
                     // (its own leg would have to be proved to leave its bead as it is)
-                    if weld.settings.spans.is_some() && sizes(&weld.settings) != before {
+                    if counted && sizes(&weld.settings) != before {
                         let why = "an intermittent fillet sized by its throat is not switched";
                         return Err(bad(CMD, format!("{} has no symbol under {AWS} ({why}): give it a leg z, then switch", weld.name())));
                     }

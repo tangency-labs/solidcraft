@@ -426,7 +426,10 @@ mod tests {
             (json!({"size":{"z":"5 mm"}}), Some("not the weld's")),
             (json!({"side":"other"}), Some("not the weld's")),
             (json!({"size":{"a":3},"size_by_leg":false}), Some("sized by its throat")),
-            (json!({"spans":{"count":12,"length_mm":2,"pitch_mm":3},"extent":[0,34.99987]}), None),
+            // (its own symbol has no lengths, or the throat is on a side it does not weld: as before)
+            (json!({"size":{"a":3},"size_by_leg":false,"both_sides":true,"staggered":true}), None),
+            (json!({"other_side":{"weld_type":"fillet","size":{"a":3}}}), None),
+            (json!({"spans":{"count":12,"length_mm":2,"pitch_mm":3},"extent":[0,34.9995]}), None),
             (json!({"side":"other","sections":[{"number":2,"other_side":true,"skip":true}]}), Some("skipped, moved or resized")),
             (json!({"sections":[{"number":2,"start":15,"length":8}]}), Some("skipped, moved or resized")),
             (json!({"sections":[{"number":5,"skip":true}]}), Some("skipped, moved or resized")),
