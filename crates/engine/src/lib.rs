@@ -6984,12 +6984,13 @@ impl Session {
         // frames rely on `Arc::make_mut` updating `ModelState` in place (strong=1, weak=0).
         let before_state = track_copy_appearances.then(|| self.model.state());
         // Likewise only for the first frame of a drag, which copies the state anyway. In a sketch opened with
-        // a rollback the later features are not built: the sketch's entry has the model to compare with.
+        // a rollback the later features are not built: the sketch's entry has the model to compare with. Cancel
+        // leaves the entry of a sketch no longer open.
         let drag_start = (outermost
             && live.is_some()
             && !self.live_drag
             && self.looks_before.is_none()
-            && self.sketch_entry.as_ref().is_none_or(|entry| entry.model.is_none()))
+            && self.sketch_entry.as_ref().is_none_or(|entry| Some(entry.sketch) != self.active_sketch || entry.model.is_none()))
         .then(|| (self.doc.clone(), self.model.state()));
         // The open sketch, and the design and model from before it was opened: what Finish Sketch
         // compares with, as the change was made in the commands before it.

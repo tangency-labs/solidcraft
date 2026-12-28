@@ -1960,8 +1960,16 @@ fn bar_with_a_cut_beside_it() -> Session {
 
 /// The ways to move the circle of [`bar_with_a_cut_beside_it`] that leave the later features to be evaluated after
 /// the change: the sketch left without Finish Sketch, or a live drag.
-const LATE_WAYS: [&str; 7] =
-    ["another command", "another sketch", "dragged", "dragged, then another command", "dragged in the open sketch", "dragged, sketch left", "window"];
+const LATE_WAYS: [&str; 8] = [
+    "another command",
+    "another sketch",
+    "dragged",
+    "dragged, then another command",
+    "dragged in the open sketch",
+    "dragged, sketch left",
+    "dragged after Cancel Sketch",
+    "window",
+];
 
 fn move_slot_late(s: &mut Session, way: &str, from: [f64; 2], to: [f64; 2]) {
     let block = json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"});
@@ -1969,6 +1977,9 @@ fn move_slot_late(s: &mut Session, way: &str, from: [f64; 2], to: [f64; 2]) {
         run(s, "sketch.edit", json!({"sketch": "Slot"}));
     } else if way == "dragged in the open sketch" {
         run(s, "sketch.edit", json!({"sketch": "Slot", "restore_marker": false}));
+    } else if way == "dragged after Cancel Sketch" {
+        run(s, "sketch.edit", json!({"sketch": "Slot"}));
+        run(s, "sketch.cancel", json!({}));
     }
     if way.starts_with("dragged") {
         let half = [(from[0] + to[0]) / 2.0, (from[1] + to[1]) / 2.0];
