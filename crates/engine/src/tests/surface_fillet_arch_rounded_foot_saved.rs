@@ -23,8 +23,8 @@ fn an_arch_0_75_0_rounded_at_its_nearer_foot_alone_stays_so() {
         assert!(rel(got, want) < 1e-6, "{what}: {got}, not {want}");
     };
     shows(&mut s, "as saved", 0.5);
-    s.settle_recheck(true);
-    assert!(s.model.recomputed > 0, "the saved round is another build's: evaluated again");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
     shows(&mut s, "rebuilt", 0.5);
     for r in [0.3, 0.6] {
         run(&mut s, "timeline.edit", json!({"feature": "Round", "set": {"radius": r}}));
