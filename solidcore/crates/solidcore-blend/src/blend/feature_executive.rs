@@ -113,6 +113,7 @@ use crate::geom::tol::{self, SmallTopoType};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
+use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::face::p3::{
     FaceBreps, FaceIntersectOptions, FaceIntersection, IntersectObjects,
@@ -2386,10 +2387,19 @@ fn cap_curves(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<Vec<LoopCurve>> 
         if curve.natural_interval() == *interval || edge::is_closed(b, e)? {
             continue;
         }
-        if let Some(cut) = edge::create_trimmed_nurbs_curve(k, b, e)? {
-            *interval = cut.natural_interval();
-            *curve = cut;
+        // (a line stays a line and an arc an arc, so that later steps still know the edge)
+        let (mut cut, mut part) = (curve.clone(), *interval);
+        match cut.trim(k, &mut part, TrimMode::Notify) {
+            Ok(()) => {}
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            // a kind of curve that cannot be cut itself
+            Err(_) => match edge::create_trimmed_nurbs_curve(k, b, e)? {
+                Some(piece) => cut = piece,
+                None => continue,
+            },
         }
+        *interval = cut.natural_interval();
+        *curve = cut;
     }
     Ok(out)
 }

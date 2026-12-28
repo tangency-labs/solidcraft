@@ -17427,6 +17427,14 @@ fn shell_hollows_a_flush_boss_over_a_pocket_on_the_apps_body() {
     assert!(b.is_manifold_solid().unwrap());
     let report = b.check(crate::CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
+    // the edges along the foot are still known as lines and arcs, as a fillet or a drawing needs
+    let made = serde_json::to_value(b.to_record().unwrap().0).unwrap();
+    let edges = made["edges"].as_array().unwrap();
+    assert!(!edges.is_empty());
+    for edge in edges {
+        let kind = &edge["curve"]["kind"];
+        assert!(kind == "line" || kind == "circle", "{edge}");
+    }
 }
 
 /// Where the hollow of a flush boss comes in behind the pocket's wall by more than a wall, the

@@ -724,3 +724,33 @@ fn a_flat_moved_past_the_round_of_a_leg_beside_it_is_refused() {
         assert!((got - want).abs() < 1e-4, "rounded {rounded} by {d}: {got} against {want}");
     }
 }
+
+/// The top of a block moves with the round along its front edge while a rib, a narrow rib or a pin
+/// stands on it and hangs out over the round (#43175). The edges of its foot are pieces of longer
+/// curves, and these moves were refused. By hand: the block is 60 x 40 x (20 + d) less the
+/// round's corner, (1 - pi/4) 3^2 60, and what stands on it, 8 high before, is 8 - d high.
+#[test]
+fn a_top_moves_with_its_round_under_a_rib_that_hangs_over_it() {
+    let ribs = [
+        ("solid.box", json!({"corner": [20, 1, 20], "length": 10, "width": 9, "height": 8, "operation": "join", "targets": ["B"]}), 90.0),
+        ("solid.box", json!({"corner": [20, -2, 20], "length": 10, "width": 12, "height": 8, "operation": "join", "targets": ["B"]}), 120.0),
+        ("solid.box", json!({"corner": [20, 1, 20], "length": 1.5, "width": 9, "height": 8, "operation": "join", "targets": ["B"]}), 13.5),
+        (
+            "solid.cylinder",
+            json!({"base": [30, 3.5, 20], "axis": [0, 0, 1], "radius": 3, "height": 8, "operation": "join", "targets": ["B"]}),
+            9.0 * PI,
+        ),
+    ];
+    for (command, params, area) in &ribs {
+        for d in [2.0, -2.0, 0.5] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "B"}));
+            run(&mut s, "solid.fillet", json!({"body": "B", "edges": [[30, 0, 20]], "radius": 3}));
+            run(&mut s, command, params.clone());
+            run(&mut s, "solid.offset_face", json!({"body": "B", "faces": [[5, 20, 20]], "distance": d}));
+            let want = 2400.0 * (20.0 + d) - (1.0 - PI / 4.0) * 9.0 * 60.0 + area * (8.0 - d);
+            let got = volume(&mut s);
+            assert!((got - want).abs() < 1e-4, "{params} at {d}: {got} against {want}");
+        }
+    }
+}
