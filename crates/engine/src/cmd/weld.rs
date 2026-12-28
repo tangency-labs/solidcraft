@@ -878,16 +878,23 @@ impl WeldMetals {
     }
 }
 /// The body names of a design that are not a new body's to take: those its features keep, of bodies
-/// shown or not, those it reserves, and those it notes a material, a look (its own or a face's), a
-/// mass or a place under, now or in a configuration.
+/// shown or not, those it reserves, and those it notes a property of a body under (a material, a
+/// look, a mass, a place: the ones [`solidcraft_doc::Document::rename_body_keys`] moves to a body's
+/// new name), now or in a configuration.
 fn body_names_held(doc: &solidcraft_doc::Document) -> std::collections::HashSet<String> {
     use solidcraft_doc::config::Column;
-    let mut held = super::component_link::stored_body_names(doc);
+    // (a kept name is read without the spaces around it)
+    let mut held: std::collections::HashSet<String> = super::component_link::stored_body_names(doc).iter().map(|n| n.trim().to_string()).collect();
     held.extend(doc.appearances.bodies.keys().chain(doc.appearances.faces.iter().map(|f| &f.body)).cloned());
-    held.extend(doc.materials.keys().chain(doc.body_masses.keys()).chain(&doc.massless_bodies).cloned());
+    held.extend(doc.materials.keys().chain(doc.file_materials.keys()).chain(doc.plastic.assigned.keys()).cloned());
+    held.extend(doc.body_masses.keys().chain(&doc.massless_bodies).chain(doc.collision_shapes.keys()).cloned());
     held.extend(doc.body_components.keys().chain(doc.body_offsets.keys()).chain(&doc.reserved_body_names).cloned());
+    held.extend(doc.print_faces.keys().chain(doc.identification.bodies.keys()).cloned());
+    held.extend(doc.edgeless_bodies.iter().chain(&doc.triangle_edge_bodies).cloned());
+    held.extend(doc.plugin_screens.values().map(|screen| screen.body.clone()));
     held.extend(doc.configs.columns.iter().filter_map(|column| match column {
         Column::Material(body) | Column::Appearance(body) => Some(body.clone()),
+        Column::FaceAppearance(target) => Some(target.body.clone()),
         _ => None,
     }));
     held

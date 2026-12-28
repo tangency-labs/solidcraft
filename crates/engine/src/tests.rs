@@ -848,7 +848,15 @@ mod weld_tests {
         s.doc_mut().appearances.bodies.insert(format!("{name} (5)"), look);
         let face = serde_json::from_value(json!({"body":format!("{name} (6)"),"point":[0,0,0],"look":{"name":"Custom","color":[255,0,0]}})).unwrap();
         s.doc_mut().appearances.faces.push(face);
-        assert_eq!(first(&mut s), format!("{name} (7)"));
+        s.doc_mut().file_materials.insert(format!("{name} (7)"), "Steel".into());
+        s.doc_mut().edgeless_bodies.insert(format!("{name} (8)"));
+        // a suppressed box whose kept name has spaces around it
+        let block = json!({"length":10,"width":10,"height":10,"corner":[200,0,0],"operation":"new","name":"block","body_name":"Block"});
+        s.execute("solid.box", &block).unwrap();
+        s.execute("timeline.suppress", &json!({"feature":"block","suppressed":true})).unwrap();
+        let at = s.doc.features.iter().position(|f| f.name == "block").unwrap();
+        s.doc_mut().features[at].body_names = vec![format!(" {name} (9) ")];
+        assert_eq!(first(&mut s), format!("{name} (10)"));
         let mut s = welded();
         let every = std::iter::once(name.clone()).chain((2..100_002).map(|k| format!("{name} ({k})")));
         s.doc_mut().materials.extend(every.map(|n| (n, "Steel".to_string())));
