@@ -646,8 +646,8 @@ fn body_name(b: &solidcraft_kernel::ImportedBody, names: StepNames, solidworks: 
 }
 
 /// The automatic names the bodies of a SolidWorks file had while its feature names counted as
-/// names (before #8196), in one flat component or not; `None` for any other file. A link saved
-/// then finds its bodies by them.
+/// names (before #8196), in one flat component or not; `None` for any other file. A link
+/// finds its bodies by them: the part's name is the same for all its bodies.
 pub fn names_with_solidworks_features(import: &solidcraft_kernel::StepImport, flat: bool) -> Option<Vec<String>> {
     if !written_by_solidworks(import) {
         return None;
