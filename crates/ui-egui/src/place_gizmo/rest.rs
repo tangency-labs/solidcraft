@@ -33,6 +33,7 @@ use crate::{
 
 const MODULE: &str = "rest";
 const POSITION: &str = "rest/position";
+pub(crate) const ATTACHMENT: &str = "rest_sketch_attachment";
 const ROTATE: &str = "rest/rotate";
 const HEIGHT: &str = "rest/height";
 const MIN_HEIGHT: f64 = 0.01;
@@ -40,6 +41,26 @@ const STEP_DEG: f64 = 5.0;
 
 pub(crate) fn enabled(app: &SolveApp, dialog: &Dialog) -> bool {
     super::on(app) && matches!(dialog.kind, Kind::Plastic(Pl::Rest { .. }))
+}
+
+/// A fresh exact face pick replaces any snap retained by the drag.
+pub(crate) fn picked(app: &SolveApp, d: &mut Dialog, selected: &Sel, input: usize) {
+    if input != 0 || !matches!(d.kind, Kind::Plastic(Pl::Rest { .. })) || d.inputs.first().and_then(|input| input.items.first()) != Some(selected) {
+        return;
+    }
+    let Sel::Face { body, index, .. } = selected else { return };
+    d.extra.remove(ATTACHMENT);
+    let Some((_, normal)) = crate::dialogs::planar_face(&app.session, body, *index) else { return };
+    if let Some(old) = d.extra.get("direction").and_then(vec3_of) {
+        if let Some(along) = d.extra.get("along").and_then(vec3_of) {
+            if let Ok(transported) = solidcraft_manipulation::surface::transport(along.into(), old.into(), normal.into()) {
+                d.extra.insert("along".into(), pt(transported.into()));
+            } else {
+                d.extra.remove("along");
+            }
+        }
+        d.extra.insert("direction".into(), pt(normal));
+    }
 }
 
 fn angle(d: &Dialog, n: Vec3) -> f64 {
@@ -126,19 +147,32 @@ fn supports(app: &SolveApp, body: &str, index: usize) -> Option<Vec<Support>> {
     Some(result)
 }
 
+fn attachment_point(app: &SolveApp, id: &NodeId) -> Option<[f64; 3]> {
+    let (sketch, point) = surface::sketch_point_reference(id)?;
+    let world = crate::open_meshing::session_world(&app.session);
+    solidcraft_engine::doc::construct::sketch_point_position(&world, sketch, point).map(Into::into)
+}
+
 #[derive(Clone, PartialEq)]
 struct Draft {
     position: Sel,
     height: String,
     along: Option<Value>,
     direction: Option<Value>,
+    attachment: Option<NodeId>,
 }
 
 impl Draft {
     fn read(d: &Dialog) -> Option<Self> {
         let Kind::Plastic(Pl::Rest { height, .. }) = &d.kind else { return None };
         let position = d.inputs.first()?.items.first()?.clone();
-        Some(Self { position, height: height.clone(), along: d.extra.get("along").cloned(), direction: d.extra.get("direction").cloned() })
+        Some(Self {
+            position,
+            height: height.clone(),
+            along: d.extra.get("along").cloned(),
+            direction: d.extra.get("direction").cloned(),
+            attachment: d.extra.get(ATTACHMENT).and_then(Value::as_str).and_then(|id| NodeId::new(id).ok()),
+        })
     }
 
     fn write(&self, d: &mut Dialog) {
@@ -151,6 +185,11 @@ impl Draft {
             } else {
                 d.extra.remove(key);
             }
+        }
+        if let Some(attachment) = &self.attachment {
+            d.extra.insert(ATTACHMENT.into(), Value::String(attachment.to_string()));
+        } else {
+            d.extra.remove(ATTACHMENT);
         }
         d.error = None;
     }
@@ -174,7 +213,13 @@ impl Description {
         let Sel::Face { body, index, point } = &draft.position else { return None };
         let (_, normal) = crate::dialogs::planar_face(&app.session, body, *index)?;
         let supports = supports(app, body, *index)?;
-        let support = supports.first()?.face.support.clone();
+        let first = supports.first()?;
+        let support = first.face.support.clone();
+        let tolerance = solidcraft_kernel::query::Query::of(&first.face.body).tolerance();
+        let attachment = draft.attachment.as_ref().and_then(|id| {
+            let at = attachment_point(app, id)?;
+            (point.dist(at.into()) <= tolerance).then(|| (id.clone(), at))
+        });
         let height = crate::length_input::eval(&app.session.doc, &draft.height, ValueKind::Length).ok().filter(|n| *n >= MIN_HEIGHT && n.is_finite());
         let heading = (!round).then(|| angle(d, normal));
         let instance = InstanceEpoch { module: MODULE.into(), instance: d.opened };
@@ -182,7 +227,7 @@ impl Description {
             version: surface::VERSION,
             revision: surface::Revision { instance: instance.clone(), draft: revision, model: app.session.revision },
             support: support.clone(),
-            attachment: None,
+            attachment: attachment.as_ref().map(|(id, _)| id.clone()),
             turn: heading.map(|_| surface::Turn::Orientation),
             span: height.map(|_| surface::Span { min_mm: MIN_HEIGHT, max_mm: f64::MAX }),
         };
@@ -261,7 +306,7 @@ impl Description {
         let scene = Arc::new(Scene {
             revision: surface.recipe.revision.clone(),
             faces: supports.into_iter().map(|s| Some(s.face)).collect(),
-            attachment: None,
+            attachment,
             heading: heading.map(surface::Heading::Radians),
             span_mm: height,
         });
@@ -277,7 +322,17 @@ impl Description {
         Some(Key { instance: self.instance.clone(), canvas: self.canvas.id.clone(), operation: NodeId::new(operation).ok()? })
     }
 
-    fn reduce(&self, app: &SolveApp, draft: &mut Draft, writes: &[(NodeId, ValueData)], drag: Option<(bool, f64)>) -> Result<(), String> {
+    fn reduce(
+        &self,
+        app: &SolveApp,
+        draft: &mut Draft,
+        writes: &[(NodeId, ValueData)],
+        location: Option<&surface::Location>,
+        drag: Option<(bool, f64)>,
+    ) -> Result<(), String> {
+        if let Some(location) = location {
+            return self.place(app, draft, location);
+        }
         match writes {
             [(field, ValueData::Length(height))] if field.as_str() == "rest/height_mm" => {
                 draft.height = if let Some((false, step)) = drag {
@@ -295,24 +350,33 @@ impl Description {
                 let angle = drag.map_or(*radians, |(free, _)| pulled(radians.to_degrees(), self.normal, STEP_DEG, free).to_radians());
                 draft.along = Some(pt(dir_at(self.normal, angle)));
             }
-            [(_, ValueData::Choice(support)), (_, ValueData::Length(x)), (_, ValueData::Length(y)), (_, ValueData::Length(z))] => {
-                let [support] = support.as_slice() else { return Err("invalid Rest support".into()) };
-                let support = support.parse::<u16>().map_err(|_| "invalid Rest support")?;
-                let candidate = surface::Location { support, point_mm: [*x, *y, *z] };
-                let tangent = (!self.round).then_some((self.point.into(), self.along.into()));
-                let (placed, along) = self.scene.placement(&self.surface, candidate, tangent).map_err(|e| e.to_string())?;
-                let offset = usize::from(support);
-                let body = self.bodies.get(offset).ok_or("missing Rest body")?.clone();
-                let index = self.scene.faces.get(offset).and_then(Option::as_ref).ok_or("missing Rest face")?.index;
-                draft.position = Sel::Face { body, index, point: placed.point_mm.into() };
-                if draft.direction.is_some() {
-                    draft.direction = Some(pt(placed.normal.into()));
-                }
-                if (!self.round && support != 0) || draft.along.is_some() {
-                    draft.along = along.map(|along| pt(along.into()));
-                }
-            }
             _ => return Err("invalid Rest edit".into()),
+        }
+        Ok(())
+    }
+
+    fn place(&self, app: &SolveApp, draft: &mut Draft, candidate: &surface::Location) -> Result<(), String> {
+        if app.session.revision != self.scene.revision.model {
+            return Err("stale Rest model".into());
+        }
+        let offset = usize::from(candidate.support);
+        let body = self.bodies.get(offset).ok_or("missing Rest body")?;
+        let face = self.scene.faces.get(offset).and_then(Option::as_ref).ok_or("missing Rest face")?;
+        let world = crate::open_meshing::session_world(&app.session);
+        let current = world.body(body).ok_or("stale Rest body")?;
+        let names = solidcraft_engine::doc::naming::face_names(current);
+        let current_face = names.get(face.index).and_then(|name| model_id("model/face/", name));
+        if current_face.as_ref() != Some(&face.support.face) || model_id("model/body/", &current.name).as_ref() != Some(&face.support.occurrence) {
+            return Err("stale Rest support".into());
+        }
+        let tangent = (!self.round).then_some((self.point.into(), self.along.into()));
+        let (placed, along) = self.scene.placement(&self.surface, candidate, tangent, |id| attachment_point(app, id)).map_err(|e| e.to_string())?;
+        draft.position = Sel::Face { body: body.clone(), index: face.index, point: placed.point_mm.into() };
+        draft.attachment = placed.attachment;
+        // The command's point alone is ambiguous at a shared edge.
+        draft.direction = Some(pt(placed.normal.into()));
+        if !self.round && (candidate.support != 0 || draft.along.is_some()) {
+            draft.along = along.map(|along| pt(along.into()));
         }
         Ok(())
     }
@@ -388,13 +452,18 @@ impl State {
         let actions = binding.actions(self.edit.attempt_revision()).map_err(|e| e.to_string())?;
         let exact_surface = actions.contains(&intent.node) || binding.coordinates.contains(&intent.node) || binding.support == intent.node;
         let exact = matches!(intent.act, Act::SetAt { .. });
-        let reduce =
-            |draft: &mut Draft, values: &[(NodeId, ValueData)]| self.description.reduce(app, draft, values, (!exact).then_some((free, step)));
+        let reduce = |draft: &mut Draft, values: &[(NodeId, ValueData)], location: Option<&surface::Location>| {
+            self.description.reduce(app, draft, values, location, (!exact).then_some((free, step)))
+        };
         let outcome = if exact_surface {
-            let current = surface::Location { support: 0, point_mm: self.description.point.into() };
-            self.edit.handle_surface(host, intent, &operation, current, reduce)
+            let current = surface::Location {
+                support: 0,
+                point_mm: self.description.point.into(),
+                attachment: self.description.surface.recipe.attachment.clone(),
+            };
+            self.edit.handle_surface(host, intent, &operation, current, |draft, writes, location| reduce(draft, writes, Some(location)))
         } else {
-            self.edit.handle(host, intent, reduce)
+            self.edit.handle_with_surface(host, intent, reduce)
         };
         outcome.map(|_| ()).map_err(|e| format!("{e:?}"))
     }
@@ -445,7 +514,7 @@ pub(crate) fn obstacles(app: &SolveApp, d: &Dialog) -> Vec<Rect> {
         .collect()
 }
 
-pub(crate) fn route(app: &mut SolveApp, ui: &Ui, response: &Response, proj: &Proj, camera: Navigation, _: bool) -> bool {
+pub(crate) fn route(app: &mut SolveApp, ui: &Ui, response: &Response, proj: &Proj, camera: Navigation, pressed: bool) -> bool {
     let design = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
     if design != crate::view_windows::focused_view(app) || app.viewport.card || !crate::view_windows::shows_tool(app) {
         if app.viewport.rest_handles.as_ref().is_some_and(|s| s.design == design) {
@@ -481,6 +550,27 @@ pub(crate) fn route(app: &mut SolveApp, ui: &Ui, response: &Response, proj: &Pro
             state
         }
     };
+    if state.active() && ui.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ui.ctx()) {
+        state.discard(app);
+        app.esc_handled = true;
+        return true;
+    }
+    if pressed
+        && response.is_pointer_button_down_on()
+        && let Some(point) = ui.input(|i| i.pointer.press_origin())
+        && let Some(field) = crate::ui_kit::focused_value_field(ui.ctx())
+        && app.dialog.as_ref().and_then(Dialog::value_focus) == Some(field)
+    {
+        let press = Press {
+            view: response.id,
+            point,
+            precision: crate::viewport_manipulation::input::press_precision(app, ui, point),
+            owner: Owner::Primary,
+        };
+        if !state.index.hits(press, |_| true).is_empty() {
+            ui.ctx().memory_mut(|m| m.surrender_focus(field));
+        }
+    }
     let host = HostInstance::default();
     let sink = state.queue.sink(host);
     let step = crate::canvas::snap_step(app.cam.half_height());

@@ -9225,6 +9225,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
             d.refuse(app, why.to_string());
         }
     }
+    crate::place_gizmo::rest::picked(app, &mut d, &sel, target);
     if let Some(input) = d.inputs.get_mut(target) {
         input.from_face.retain(|(x, ..)| x != &sel && input.items.contains(x));
         if let Some((kind, from)) = from_face.filter(|_| input.items.contains(&sel)) {

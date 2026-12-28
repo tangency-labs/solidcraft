@@ -431,6 +431,11 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
     k.fill_simple_params(&mut p);
     if let Value::Object(m) = &mut p {
         for (key, v) in extra {
+            if matches!(k, Pl::Rest { .. }) && key == crate::place_gizmo::rest::ATTACHMENT
+                || matches!(k, Pl::Rest { round: true, .. }) && key == "along"
+            {
+                continue;
+            }
             m.entry(key.clone()).or_insert_with(|| v.clone());
         }
     }
