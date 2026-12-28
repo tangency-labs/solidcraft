@@ -24,13 +24,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blend::fillet_section::station::as_b_spline;
+use crate::boolean::api_brep::coincidence_bound;
 use crate::boolean::merge::coincident_edges::analytic_surfaces_coincide;
+use crate::curve::curve::p2::{Curve, CurveKind};
 use crate::error::{Result, SM_FALSE};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tree::{NodeGeomType, Tree};
 use crate::heal::stitch::p2::edge_box;
 use crate::kernel::Kernel;
 use crate::math::{det, Vec3, PI};
+use crate::nurbs::crv_deviation::{certified_rational_distance_by_span, norm_up};
 use crate::query::edge as query_edge;
 use crate::query::face::p1::{point_inside_face, surface_comparison_extent};
 use crate::surface::bspline_coincide::certify_nurbs_within_tolerance;
@@ -756,20 +760,83 @@ fn same_ends(x: &Rim, y: &Rim, tolerance: f64) -> bool {
         && (x.closed || (near(a, c) && near(b, d)) || (near(a, d) && near(b, c)))
 }
 
-/// Whether three points along `x` lie on `y`.
+/// Whether two rims with [`same_ends`] are proved within `tolerance` of each other over their whole
+/// length. A pair without a proof is not: points along the one that lie on the other say nothing of
+/// what is between them.
 fn same_course(k: &Kernel, b: &Brep, x: &Rim, y: &Rim, tolerance: f64) -> Result<bool> {
+    let (of_x, of_y) = (b.edge(x.edge)?, b.edge(y.edge)?);
+    let (Some(cx), Some(cy)) = (of_x.curve.as_ref(), of_y.curve.as_ref()) else {
+        return Ok(false);
+    };
+    let (ix, iy) = (&of_x.interval, &of_y.interval);
+    // written so that a NaN bound refuses
+    let within = |bound: Option<f64>| bound.is_some_and(|d| d <= tolerance);
+    if within(coincidence_bound(cx, ix, cy, iy)) || within(rational_bound(cx, ix, cy, iy)) {
+        return Ok(true);
+    }
+    if !within(ellipse_bound(cx, cy)) {
+        return Ok(false);
+    }
+    // Two arcs of one circle that end at the same points are the same arc or the two that make it
+    // whole, and the middle of each tells which.
+    Ok(x.closed
+        || (middle_lies_on(k, b, x, y, tolerance)? && middle_lies_on(k, b, y, x, tolerance)?))
+}
+
+/// Whether the middle of edge `x` lies on `y`.
+fn middle_lies_on(k: &Kernel, b: &Brep, x: &Rim, y: &Rim, tolerance: f64) -> Result<bool> {
     let Some(curve) = edge::curve(b, x.edge)? else {
         return Ok(false);
     };
-    let span = edge::interval(b, x.edge)?;
-    for t in [0.25, 0.5, 0.75] {
-        let p = curve.evaluate_point(k, span.evaluate(t))?;
-        let on = query_edge::closest_point(k, b, y.edge, p)?;
-        if !on.is_some_and(|c| c.distance <= tolerance) {
-            return Ok(false);
-        }
+    let p = curve.evaluate_point(k, edge::interval(b, x.edge)?.evaluate(0.5))?;
+    let on = query_edge::closest_point(k, b, y.edge, p)?;
+    Ok(on.is_some_and(|c| c.distance <= tolerance))
+}
+
+/// A bound of the distance at each parameter between two rational B-splines over one interval, as
+/// two solids of a file have the wall they share; `None` for any other pair, which
+/// [`coincidence_bound`] answers where it can.
+fn rational_bound(a: &Curve, ia: &Extent1d, b: &Curve, ib: &Extent1d) -> Option<f64> {
+    let (CurveKind::BSpline(a), CurveKind::BSpline(b)) = (a.kind(), b.kind()) else {
+        return None;
+    };
+    if ia.min().to_bits() != ib.min().to_bits() || ia.max().to_bits() != ib.max().to_bits() {
+        return None;
     }
-    Ok(true)
+    let spans = certified_rational_distance_by_span(a.nurb_ref().ok()?, b.nurb_ref().ok()?).ok()?;
+    spans
+        .iter()
+        .map(|s| s.bound)
+        .reduce(|worst, d| if d <= worst { worst } else { d })
+}
+
+/// A bound of how far the whole of each of two ellipses is from the other; `None` for other curves.
+///
+/// With one angle for both, `c + u cos t + v sin t` of the two are at most
+/// `|c - c'| + |u - u'| + |v - v'|` apart, whichever way `u'` and `v'` point along their axes. Two
+/// circles may start anywhere: a direction in the plane of the one is off the plane of the other by
+/// at most the distance `n` of their normals, so a direction of that plane is within `2 n` of it, and
+/// the circles are within `|c - c'| + |r - r'| + 2 r n`.
+fn ellipse_bound(a: &Curve, b: &Curve) -> Option<f64> {
+    let (CurveKind::Ellipse(a), CurveKind::Ellipse(b)) = (a.kind(), b.kind()) else {
+        return None;
+    };
+    let (p, q) = (a.position(), b.position());
+    let size = |v: Vec3| norm_up(v.x, v.y, v.z);
+    // the same line, either way along it
+    let apart = |v: Vec3, w: Vec3| Some(size(v - w)?.min(size(v + w)?));
+    let centres = size(p.origin() - q.origin())?;
+    let axes = apart(p.x_axis() * a.radius_x, q.x_axis() * b.radius_x)?
+        + apart(p.y_axis() * a.radius_y, q.y_axis() * b.radius_y)?;
+    let round = |e: &crate::curve::ellipse::Ellipse| e.radius_x.to_bits() == e.radius_y.to_bits();
+    let bound = if round(a) && round(b) {
+        let tilt = 2.0 * a.radius_x.abs() * apart(p.z_axis(), q.z_axis())?;
+        axes.min((a.radius_x - b.radius_x).abs() + tilt)
+    } else {
+        axes
+    };
+    let bound = centres + bound;
+    bound.is_finite().then_some(bound)
 }
 
 /// The pairs of faces that lie on each other: the same edges all round, none of them sewn yet,
@@ -983,7 +1050,11 @@ fn share_a_pair(sets: &mut Sets, twins: &[[usize; 2]], round_edges: &[Vec<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curve::ellipse::{Ellipse, EllipseOptions};
     use crate::kernel::CancelToken;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::crv_basic::Curve as NurbCurve;
+    use crate::nurbs::math::CPoint;
 
     /// The faces that leave an edge, each with its angle in degrees and whether its normal points
     /// the way the angle grows, and the links the material round it makes, sorted.
@@ -1203,6 +1274,58 @@ mod tests {
         for part in &shared {
             assert_ne!(part.contains(&4), part.contains(&10), "{shared:?}");
         }
+    }
+
+    /// A curve that swings 0.3 mm off a line and crosses it at the quarters, the middle and the ends
+    /// has no bound that calls it the line's course, though every one of those points lies on it
+    /// (#42975 review); the same spline twice has.
+    #[test]
+    fn a_course_is_proved_between_the_points_too() {
+        let k = Kernel::default();
+        let spline = |lift: f64| {
+            let points = [0.0, -1.875, 4.0625, -4.0625, 1.875, 0.0]
+                .iter()
+                .zip(0_u8..);
+            let points = points
+                .map(|(y, i)| CPoint::from_point(Vec3::new(f64::from(i) / 5.0, y * lift, 0.0)))
+                .collect();
+            let mut knots = vec![0.0; 6];
+            knots.extend([1.0; 6]);
+            let nurb = NurbCurve::new(points, 5, knots).unwrap();
+            Curve::from(BSplineCurve::from_nurb(nurb, 3, false))
+        };
+        let span = Extent1d::from_raw(0.0, 1.0);
+        let (straight, swung) = (spline(0.0), spline(1.0));
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let gap = |c: &Curve| c.evaluate_point(&k, t).unwrap();
+            assert!(gap(&straight).distance(gap(&swung)) < 1e-12, "apart at {t}");
+        }
+        let bound = |a: &Curve, b: &Curve| coincidence_bound(a, &span, b, &span);
+        assert!(bound(&straight, &swung).is_none_or(|d| d > 0.3));
+        assert!(bound(&swung, &spline(1.0)).is_some_and(|d| d <= 1e-9));
+    }
+
+    /// The bound of two whole circles: nought but for rounding wherever each starts and whichever way
+    /// it runs, and never less than how far a moved, a wider and a tilted one are apart.
+    #[test]
+    fn whole_circles_are_bounded_wherever_they_start() {
+        let k = Kernel::default();
+        let circle = |centre: Point3, x: Vec3, y: Vec3, radius: f64| {
+            let whole = Extent1d::from_raw(0.0, 360.0);
+            let options = EllipseOptions::default();
+            Curve::from(Ellipse::new_circle(&k, centre, x, y, whole, radius, &options).unwrap())
+        };
+        let base = circle(Point3::ZERO, Vec3::X, Vec3::Y, 2.0);
+        let bound = |other: &Curve| ellipse_bound(&base, other).unwrap();
+        let turned = Vec3::new(0.6, 0.8, 0.0);
+        let across = Vec3::new(0.8, -0.6, 0.0);
+        assert!(bound(&circle(Point3::ZERO, turned, across, 2.0)) < 1e-12);
+        let up = Point3::new(0.0, 0.0, 0.1);
+        assert!(bound(&circle(up, Vec3::X, Vec3::Y, 2.0)) >= 0.1);
+        assert!(bound(&circle(Point3::ZERO, turned, across, 2.1)) >= 0.099);
+        // tilted by 0.06 about X: its top is 0.12 off the plane
+        let tilted = Vec3::new(0.0, 0.9982, 0.06);
+        assert!(bound(&circle(Point3::ZERO, Vec3::X, tilted, 2.0)) >= 0.119);
     }
 
     /// Edges far apart whose centres are all at one place along the line they are sorted on, as
