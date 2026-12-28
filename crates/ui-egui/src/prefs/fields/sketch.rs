@@ -145,8 +145,8 @@ macro_rules! sketch_preferences {
             /// Snap a drawing point to where the two most recent centre or midpoint guides cross.
             /// Off: the guides stay visual and the cursor does not move (#8694).
             sketch_recent_snap: bool = false, PAGE_SKETCH;
-            /// A point snaps to the crossings of the lines the grid draws, and to the finer lattice
-            /// between them. Off: the point snaps to the finer lattice only.
+            /// A point snaps to the nearest crossing of the lines the grid draws. Off: the point
+            /// snaps to a lattice ten times finer.
             sketch_snap_to_visible_grid: bool = true, PAGE_SKETCH;
             /// Shift while drawing a Two-Point, Center, Rounded or 3-Point Rectangle makes it a square and adds an Equal
             /// constraint (#18114). Off (the default): Shift prefers a line midpoint there, as it always has.
