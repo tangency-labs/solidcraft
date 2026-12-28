@@ -50,6 +50,8 @@ pub(super) struct Target {
 pub(super) struct Inputs {
     /// The drives, in the solver's order.
     pub(super) drives: Vec<Target>,
+    /// A replay starting away from the assembly can project onto a different branch.
+    pub(super) repositioned: bool,
     pub(super) warnings: Vec<String>,
     /// Whether drives, motors or loads put work into the run (springs do not: they store it).
     pub(super) has_input: bool,
@@ -309,6 +311,7 @@ pub(super) fn apply(s: &Session, params: &SimulateParams, map: &Mapping, duratio
     if let Some(study) = &params.study {
         study_drives(s, map, study, duration, &mut wanted, &mut warnings)?;
     }
+    let mut repositioned = false;
     let mut seen: Vec<(usize, usize)> = Vec::new();
     for (t, motion) in &wanted {
         if seen.contains(&(t.slot, t.index)) {
@@ -322,6 +325,7 @@ pub(super) fn apply(s: &Session, params: &SimulateParams, map: &Mapping, duratio
             let gap = from - start;
             let gap = if t.angle { gap - TAU * (gap / TAU).round() } else { gap };
             if gap.abs() > START_TOLERANCE {
+                repositioned = true;
                 let (shown, unit, now) = if t.angle { (from.to_degrees(), "deg", start.to_degrees()) } else { (from, "mm", start) };
                 warnings.push(format!(
                     "the drive on value {} of joint `{}` starts at {shown:.6} {unit} but the joint is at {now:.6} {unit}: the run starts from the drive's value",
@@ -351,6 +355,7 @@ pub(super) fn apply(s: &Session, params: &SimulateParams, map: &Mapping, duratio
     let has_forces = params.forces.as_ref().is_some_and(|f| !f.is_empty());
     let pushes = params.forces.iter().flatten().any(|f| matches!(f, ForceParam::Motor { .. } | ForceParam::Load { .. }));
     Ok(Inputs {
+        repositioned,
         drives: wanted.into_iter().map(|(t, _)| t).collect(),
         warnings,
         has_input: !model.drives.is_empty() || pushes,
