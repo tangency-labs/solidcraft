@@ -40529,6 +40529,7 @@ fn eval_feature(
             previous_import,
             history,
             sources,
+            overflow_scope.as_ref(),
         );
         if made.is_ok() && slivers.any() {
             *st = again_st;
