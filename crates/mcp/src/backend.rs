@@ -37,6 +37,20 @@ impl DesignState {
     }
 }
 
+/// What the reply to the last command said of the design's revision (`revisions` beside `ok`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Revisions {
+    /// The design's revision right before and right after the command ran. No `before` when the
+    /// command was sent twice: its own first run may be what changed the design.
+    Said { before: Option<u64>, after: u64 },
+    /// A reply without them, from an app before the field or for a command it answers elsewhere;
+    /// or a command refused here, never sent.
+    Unsaid,
+    /// No reply: the app may still be running the command.
+    #[default]
+    NoReply,
+}
+
 /// Outcome error from calling `engine.batch`: distinguishes an explicit `{"ok": false}`
 /// reply (or pre-send unrun refusal) from a lost connection / bad reply where the app may have run.
 pub enum BatchCallError {
@@ -156,6 +170,17 @@ pub trait Backend {
     fn design_state(&mut self) -> Option<DesignState> {
         None
     }
+    /// The design's revisions around the last [`Backend::call`], as the app said them with its
+    /// reply. Nothing is known of a session in this process, which no one else edits.
+    fn last_revisions(&self) -> Revisions {
+        Revisions::NoReply
+    }
+    /// Whether ending this process would lose work held here: a design with changes not saved,
+    /// or a render still running (`solidcraft_mcp_server::Tools::holds_work`). A bridge to the app
+    /// holds none: the design is the app's.
+    fn holds_work(&self) -> bool {
+        false
+    }
     /// The design as it is now, for a step's `delta`, worked out in the session itself
     /// (`solidcraft_engine::step_delta`). `None`: the design is elsewhere (a bridged app), and
     /// the delta reads it through the control channel instead.
@@ -170,6 +195,29 @@ pub trait Backend {
     }
     /// Close any open control connection held by this backend when the MCP session ends (#32652).
     fn disconnect(&mut self) {}
+    /// Take a temporary internal checkpoint without evicting user-created milestone checkpoints.
+    fn take_internal_checkpoint(&mut self) -> Option<u64> {
+        let mut take = |params: Value| self.call("engine.execute", json!({"command": "edit.checkpoint", "params": params}));
+        let taken = match take(json!({"internal": true, "held": true})) {
+            // An older app that checks parameters strictly does not know the key and took none.
+            Err(e) if e.contains("`held`") => take(json!({"internal": true})),
+            taken => taken,
+        };
+        taken.ok().and_then(|v| v["checkpoint"].as_u64())
+    }
+    /// Snapshot the current camera/view before a temporary render so automatic feedback or
+    /// `capture_views` does not alter the user's viewport camera.
+    fn save_camera(&mut self) -> Option<Value> {
+        if self.has_ui() { self.call("ui.camera", json!({})).ok() } else { None }
+    }
+    /// Restore a camera/view snapshot previously captured by [`Backend::save_camera`].
+    fn restore_camera(&mut self, saved: Option<Value>) {
+        if self.has_ui()
+            && let Some(cam) = saved
+        {
+            let _ = self.call("ui.camera", cam);
+        }
+    }
 }
 
 /// How a tool error starts when a request is still running in the app after the wait: the
@@ -187,6 +235,12 @@ pub use remote::{Auto, Remote};
 pub(crate) const NOT_RUNNING: &str = "no SolidCraft app is listening at";
 
 pub(crate) const BODY_LABELS_NOT_ADVERTISED: &str = "screenshot: the connected app does not advertise body labels; update it and try again";
+
+pub(crate) const TRANSPARENT_NOT_ADVERTISED: &str = "screenshot: the connected app does not take `transparent`; update it and try again";
+pub(crate) const PICTURE_SHOWN_NOT_ADVERTISED: &str = "screenshot: the connected app does not take `isolate`, `hide` and `opacity` for one picture; update it, or set them with browser.visibility and browser.opacity";
+
+pub(crate) const THREADS_NOT_ADVERTISED: &str =
+    "screenshot: the connected app does not take `threads: false` and would draw the thread marks; update it, or leave `threads` out";
 
 /// What a call refused at the app's connection limit says (#10967): the app ran nothing, so
 /// `batch` says that, not that the steps may have run.
@@ -262,7 +316,8 @@ impl Headless {
         let failing_before = solidcraft_engine::batch_failing::Before::read(&self.session);
         let mut results = Vec::new();
         for (i, step) in steps.iter().enumerate() {
-            let result = step_command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| self.execute_command(id, &call_params(step)?));
+            let params = |step: &Value| if method == "engine.script" { script_params(p, step) } else { call_params(step) };
+            let result = step_command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| self.execute_command(id, &params(step)?));
             match result {
                 Ok(result) => results.push(result),
                 Err(error) if method == "engine.batch" => return Ok(commands::sequential_failure(i, step_command(step), error, results)),
@@ -285,6 +340,13 @@ fn step_command(step: &Value) -> Option<&str> {
 /// list is refused, as a script step's is.
 fn call_params(step: &Value) -> Result<Value, String> {
     let params = solidcraft_engine::step_params(step).map_err(|e| e.to_string())?;
+    Ok(if params.is_null() { json!({}) } else { params })
+}
+
+/// A script step's `params`, as [`call_params`] reads them, with what the script's `about` says
+/// about its steps (`solidcraft_engine::script_step_params`, #34235).
+fn script_params(script: &Value, step: &Value) -> Result<Value, String> {
+    let params = solidcraft_engine::script_step_params(script, step).map_err(|e| e.to_string())?;
     Ok(if params.is_null() { json!({}) } else { params })
 }
 
@@ -355,20 +417,50 @@ impl Headless {
                 };
                 // The grid and the axes are drawn unless the request leaves them out.
                 let shown = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(true);
-                let guides = Guides { grid: shown("grid"), axes: shown("axes") };
+                let guides =
+                    Guides { grid: shown("grid"), axes: shown("axes"), viewport_height_px: h, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
+                // Cosmetic thread marks are left out unless the request asks for them.
+                let threads = match p.get("threads").filter(|v| !v.is_null()) {
+                    Some(v) => v.as_bool().ok_or("ui.render: `threads` must be true or false")?,
+                    None => false,
+                };
                 let path = str_p("path").ok_or("missing `path`")?;
                 // A path outside the agent's folders is refused before anything is drawn.
-                solidcraft_engine::io::vfs::check(path).map_err(|e| format!("{path}: {e}"))?;
-                let mut scene = solidcraft_engine::view::scene_with_guides(s, &cam, &s.section, guides).map_err(|e| e.to_string())?;
+                solidcraft_engine::io::vfs::check(path).map_err(|e| solidcraft_engine::io::vfs::named(path, &e))?;
+                // Bodies this picture hides, isolates or fades: drawn from a copy, the design
+                // and its undo history stay as they are.
+                let shown = solidcraft_engine::view::picture_shown(s, &p).map_err(|e| e.to_string())?;
+                let section = s.section.clone();
+                let s = shown.as_ref().unwrap_or(s);
+                let cam = match p.get("fit").and_then(Value::as_bool) {
+                    Some(true) => solidcraft_engine::view::picture_fit(s, cam).map_err(|e| e.to_string())?,
+                    _ => cam,
+                };
+                let mut scene = solidcraft_engine::view::scene_with_thread_markings(
+                    s,
+                    &cam,
+                    &section,
+                    solidcraft_engine::view::world_curve_parts,
+                    &solidcraft_engine::view::Palette::DEFAULT,
+                    guides,
+                    threads,
+                )
+                .map_err(|e| e.to_string())?;
                 // Drawn on the GPU by the renderer the host installed (`solidcraft-cli mcp`).
                 use solidcraft_engine::capture;
+                let transparent = p.get("transparent").and_then(Value::as_bool).unwrap_or(false);
+                if transparent && labels {
+                    return Err("ui.render: `transparent` and `labels` cannot be used together".into());
+                }
                 let (png, labels) = if labels {
                     let (png, labels) = capture::png_with_body_labels(s, &mut scene, &cam, w, h, false)?;
                     (png, Some(labels))
+                } else if transparent {
+                    (capture::png_transparent(&mut scene, &cam, w, h)?, None)
                 } else {
                     (capture::png(&scene, &cam, w, h)?, None)
                 };
-                solidcraft_engine::io::vfs::write(path, &png.bytes).map_err(|e| format!("{path}: {e}"))?;
+                solidcraft_engine::io::vfs::write(path, &png.bytes).map_err(|e| solidcraft_engine::io::vfs::named(path, &e))?;
                 let mut reply = json!({
                     "path": path,
                     "bytes": png.bytes.len(),
@@ -451,6 +543,10 @@ impl Backend for Headless {
     fn param_check(&self) -> ParamCheck {
         self.session.param_check
     }
+    fn holds_work(&self) -> bool {
+        let renders = self.session.render_queue_state();
+        self.session.is_dirty() || renders.running > 0 || renders.waiting > 0 || renders.preparing
+    }
     fn design_state(&mut self) -> Option<DesignState> {
         let revision = self.session.design_revision();
         let document_id = self.session.document_id.clone();
@@ -459,5 +555,21 @@ impl Backend for Headless {
         let sketches = model.sketches.iter().map(|sk| (sk.feature, sk.name.clone())).collect();
         let features = self.session.doc.features.iter().map(|f| (f.id, f.name.clone())).collect();
         Some(DesignState { document_id, revision, structure: Some(DesignStructure { bodies, sketches, features }) })
+    }
+    fn take_internal_checkpoint(&mut self) -> Option<u64> {
+        Some(self.session.held_checkpoint())
+    }
+    fn save_camera(&mut self) -> Option<Value> {
+        Some(json!({
+            "view": self.view,
+            "camera": self.session.camera,
+        }))
+    }
+    fn restore_camera(&mut self, saved: Option<Value>) {
+        let Some(saved) = saved else { return };
+        if let Ok(view) = serde_json::from_value(saved["view"].clone()) {
+            self.view = view;
+        }
+        self.session.camera = serde_json::from_value(saved["camera"].clone()).ok().flatten();
     }
 }

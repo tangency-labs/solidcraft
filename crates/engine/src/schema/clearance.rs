@@ -9,6 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::check::whole;
+use super::clash_review::{PairReview, ReviewSummary};
 use super::types::StringList;
 use crate::params;
 
@@ -42,6 +43,18 @@ pub(super) fn ignore_thread_engagement_key<'de, D: Deserializer<'de>>(d: D) -> R
         Value::Null => Ok(None),
         Value::Bool(b) => Ok(Some(b)),
         _ => Err(D::Error::custom(whole(IGNORE_THREAD_ENGAGEMENT_MESSAGE))),
+    }
+}
+
+/// What `review` says when it is neither true nor false.
+pub(crate) const REVIEW_MESSAGE: &str = "`review` must be true (compare with the last saved check) or false";
+
+/// `review`: true or false, `null` as left out, with the handler's message for anything else.
+fn review_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole(REVIEW_MESSAGE))),
     }
 }
 
@@ -93,6 +106,13 @@ pub struct ClearanceParams {
     /// other pair.
     #[serde(default, deserialize_with = "ignore_thread_engagement_key")]
     pub ignore_thread_engagement: Option<bool>,
+    /// True says of each pair found what became of it since the last saved check
+    /// (`assembly.clash_review.save_check`): new, changed, open, to fix or accepted, and lists the
+    /// saved findings that are fixed or could not be checked. `clearance`, `min_volume`,
+    /// `tolerance`, `skip_within`, `envelopes` and `ignore_thread_engagement` are then the saved
+    /// check's where they are left out. Only reads. Default false.
+    #[serde(default, deserialize_with = "review_key")]
+    pub review: Option<bool>,
 }
 
 /// `pairs`: a list of `[body_a, body_b]`, each two body names, at most [`MAX_PAIR_LIST`].
@@ -135,11 +155,18 @@ impl JsonSchema for PairList {
     }
 }
 
+/// What `key` says when it is not a number from 0 to `max`, here and in `inspect.clearance`.
+/// `params::num` refuses a size of 1e9 or more, so a `max` at or past it is stated as that
+/// limit, "below 1e9", not as the unreachable `max` itself.
+pub(crate) fn up_to_message(key: &str, max: f64) -> String {
+    if max >= 1e9 { format!("`{key}` must be a number from 0 to below 1e9") } else { format!("`{key}` must be a number from 0 to {max}") }
+}
+
 /// A number from 0 to `max`, read as the handler reads it (`params::num`: finite, under 1e9 in
 /// size), with its message; `null` is the default.
 macro_rules! up_to {
     ($read:ident, $schema:ident, $key:literal, $max:expr) => {
-        fn $read<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+        pub(super) fn $read<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
             match Value::deserialize(d)? {
                 Value::Null => Ok(None),
                 v => v
@@ -147,11 +174,11 @@ macro_rules! up_to {
                     .and_then(params::finite)
                     .filter(|x| (0.0..=$max).contains(x))
                     .map(Some)
-                    .ok_or_else(|| D::Error::custom(whole(format!("`{}` must be a number from 0 to {}", $key, $max)))),
+                    .ok_or_else(|| D::Error::custom(whole(up_to_message($key, $max)))),
             }
         }
 
-        fn $schema(_: &mut SchemaGenerator) -> Schema {
+        pub(super) fn $schema(_: &mut SchemaGenerator) -> Schema {
             json_schema!({"type": ["number", "null"], "minimum": 0, "maximum": f64::min($max, 1e9), "exclusiveMaximum": 1e9})
         }
     };
@@ -199,15 +226,15 @@ impl JsonSchema for SkipWithin {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Clearance {
     /// Pairs that share at least `min_volume`.
-    pub overlaps: Vec<Overlap>,
+    pub overlaps: Vec<Reviewed<Overlap>>,
     /// Pairs closer than `clearance`, nearest first; a pair in contact is at 0.
-    pub near: Vec<NearPair>,
+    pub near: Vec<Reviewed<NearPair>>,
     /// The pairs that overlap or are closer than `clearance` but were declared intended, for the
     /// session (`inspect.interference`'s `exclude_pairs` with a reason) or saved in the design
     /// (`assembly.intended_contact.add`): left out of `overlaps` and `near`. Absent when there are
     /// none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub intended: Vec<IntendedPair>,
+    pub intended: Vec<Reviewed<IntendedPair>>,
     /// The pairs of `overlaps` and `near` that are a threaded part in a tapped hole of its own
     /// thread. Absent when there are none; left out of those two lists with
     /// `ignore_thread_engagement`.
@@ -245,9 +272,28 @@ pub struct Clearance {
     /// Why nothing was compared, when the call's parameters make no pair. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// With `review`: how the check compares with the last saved one. Absent without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewSummary>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A pair found, and with `review` what became of it since the last saved check.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Reviewed<T> {
+    #[serde(flatten)]
+    pub pair: T,
+    /// With `review`: the pair's state. Absent without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<PairReview>,
+}
+
+impl<T> From<T> for Reviewed<T> {
+    fn from(pair: T) -> Self {
+        Reviewed { pair, review: None }
+    }
 }
 
 /// A pair that overlaps or is too close, declared intended.
@@ -322,6 +368,40 @@ pub struct ThreadEngagement {
     pub designation: String,
     /// How far the two threads overlap along their common axis (mm).
     pub engagement_length_mm: f64,
+}
+
+/// A threaded part in a plain hole no thread is declared on, read as tapped because the hole is
+/// the tap-drill diameter of the screw's thread: a guess (`thread_from_drill`), not a thread
+/// the design records. Shared with `inspect.interference`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AssumedThreadEngagement {
+    /// The body with the external thread (the screw).
+    pub a: String,
+    /// The body with the plain hole.
+    pub b: String,
+    /// The thread the hole is taken to be tapped to: the screw's designation (`M6`).
+    pub assumed_thread: String,
+    /// The diameter of the hole as read from its cylindrical face (mm).
+    pub hole_diameter_mm: f64,
+    /// How far the bore and the screw's threaded stretch overlap along the axis (mm).
+    pub engagement_length_mm: f64,
+    /// The volume the two share (mm³): at most the thread's ring over `engagement_length_mm`.
+    pub volume_mm3: f64,
+    /// Says this is an assumption: no thread is declared on `b` here, and gives the hole read and
+    /// the range of diameters the thread's drill allows.
+    pub assumption: String,
+}
+
+/// What `thread_from_drill` says when it is neither true nor false.
+pub(crate) const THREAD_FROM_DRILL_MESSAGE: &str = "`thread_from_drill` must be true or false";
+
+/// `thread_from_drill`: true or false, `null` as left out.
+pub(super) fn thread_from_drill_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole(THREAD_FROM_DRILL_MESSAGE))),
+    }
 }
 
 /// A threaded part on the axis of a tapped hole of its size and pitch but of the other hand,

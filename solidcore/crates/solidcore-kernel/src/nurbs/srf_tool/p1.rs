@@ -49,7 +49,7 @@ use std::borrow::Cow;
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::geom::Rectangle;
-use crate::nurbs::knots::{KnotVector, Side, MAX_DEGREE};
+use crate::nurbs::knots::{KnotVector, Side, BEZIER_POLL_MASK, MAX_DEGREE};
 use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_basic::{Direction, Surface};
 
@@ -655,6 +655,24 @@ struct Patch {
     v: Vec<f64>,
 }
 
+fn allocate_patches(
+    rows: usize,
+    cols: usize,
+    blank: &Patch,
+    poll: impl Fn() -> Result<()>,
+) -> Result<Vec<Vec<Patch>>> {
+    let mut patches = Vec::new();
+    for _ in 0..rows {
+        let mut row = Vec::new();
+        for _ in 0..cols {
+            poll()?;
+            row.push(blank.clone());
+        }
+        patches.push(row);
+    }
+    Ok(patches)
+}
+
 /// `patches[iq][jq]`.
 fn patch_mut<'a>(
     patches: &'a mut [Vec<Patch>],
@@ -704,6 +722,14 @@ fn pput(
 /// Errors with `InvalidInput` for knot vectors upstream cannot decompose (no
 /// non-zero span, or more breakpoints than spans).
 pub fn decompose_to_bez(sur: &Surface) -> Result<Vec<Vec<Surface>>> {
+    decompose_to_bez_with_poll(sur, || Ok(()))
+}
+
+/// Also spends caller work or stops for cancellation while extracting patches.
+pub(crate) fn decompose_to_bez_with_poll(
+    sur: &Surface,
+    poll: impl Fn() -> Result<()>,
+) -> Result<Vec<Vec<Surface>>> {
     const OP: &str = "nurbs::srf_tool::p1::decompose_to_bez";
     let Local {
         m,
@@ -719,8 +745,8 @@ pub fn decompose_to_bez(sur: &Surface) -> Result<Vec<Vec<Surface>>> {
 
     // Allocate memory.
     let (knu, knv) = sur.knot_vectors()?;
-    let nsu = sx(knu.span_count(ix(p, OP)?), OP)?;
-    let nsv = sx(knv.span_count(ix(q, OP)?), OP)?;
+    let nsu = sx(knu.span_count_with_poll(ix(p, OP)?, &poll)?, OP)?;
+    let nsv = sx(knv.span_count_with_poll(ix(q, OP)?, &poll)?, OP)?;
     if nsu < 1 || nsv < 1 {
         return Err(oob(OP));
     }
@@ -729,7 +755,8 @@ pub fn decompose_to_bez(sur: &Surface) -> Result<Vec<Vec<Surface>>> {
         u: zeros1(succ(twice(p, OP)?, OP)?, OP)?,
         v: zeros1(succ(twice(q, OP)?, OP)?, OP)?,
     };
-    let mut sur_a: Vec<Vec<Patch>> = vec![vec![blank; ix(nsv, OP)?]; ix(nsu, OP)?];
+    let mut sur_a = allocate_patches(ix(nsu, OP)?, ix(nsv, OP)?, &blank, &poll)?;
+    let poll_mask = BEZIER_POLL_MASK as isize;
 
     let mut bw: Net = zeros2(p, m, OP)?;
     let mut nbw: Net = zeros2(p, m, OP)?;
@@ -748,18 +775,25 @@ pub fn decompose_to_bez(sur: &Surface) -> Result<Vec<Vec<Surface>>> {
 
     for i in 0..=p {
         for l in 0..=m {
+            if l & poll_mask == 0 {
+                poll()?;
+            }
             put2(&mut bw, i, l, at2(&pw, i, l, OP)?, OP)?;
         }
     }
 
     // Decompose in u-direction into Bezier strips.
     while ieu < r {
+        poll()?;
         iq += 1;
 
         // Get knot multiplicity.
         let i0 = ieu;
         while ieu < r && at(up, ieu, OP)? == at(up, ieu + 1, OP)? {
             ieu += 1;
+            if (ieu - i0) & poll_mask == 0 {
+                poll()?;
+            }
         }
         let mlu = ieu - i0 + 1;
         let ru = p - mlu;
@@ -781,6 +815,9 @@ pub fn decompose_to_bez(sur: &Surface) -> Result<Vec<Vec<Surface>>> {
                 let mut j = p;
                 while j >= su {
                     for l in 0..=m {
+                        if l & poll_mask == 0 {
+                            poll()?;
+                        }
                         let c = CPoint::combine2(
                             at(&uals, j - su, OP)?,
                             at2(&bw, j, l, OP)?,
@@ -793,6 +830,9 @@ pub fn decompose_to_bez(sur: &Surface) -> Result<Vec<Vec<Surface>>> {
                 }
                 if ieu < r {
                     for l in 0..=m {
+                        if l & poll_mask == 0 {
+                            poll()?;
+                        }
                         put2(&mut nbw, save, l, at2(&bw, p, l, OP)?, OP)?;
                     }
                 }
@@ -812,6 +852,7 @@ pub fn decompose_to_bez(sur: &Surface) -> Result<Vec<Vec<Surface>>> {
 
         // Decompose in v-direction into Bezier patches.
         while iev < s {
+            poll()?;
             jq += 1;
             let qw = (iq, jq);
             if jq < nsv - 1 {
@@ -822,6 +863,9 @@ pub fn decompose_to_bez(sur: &Surface) -> Result<Vec<Vec<Surface>>> {
             let i0 = iev;
             while iev < s && at(vp, iev, OP)? == at(vp, iev + 1, OP)? {
                 iev += 1;
+                if (iev - i0) & poll_mask == 0 {
+                    poll()?;
+                }
             }
             let mlv = iev - i0 + 1;
             let rv = q - mlv;
@@ -894,6 +938,9 @@ pub fn decompose_to_bez(sur: &Surface) -> Result<Vec<Vec<Surface>>> {
         if ieu < r {
             for i in ru..=p {
                 for l in 0..=m {
+                    if l & poll_mask == 0 {
+                        poll()?;
+                    }
                     put2(&mut nbw, i, l, at2(&pw, ieu - p + i, l, OP)?, OP)?;
                 }
             }
@@ -908,7 +955,10 @@ pub fn decompose_to_bez(sur: &Surface) -> Result<Vec<Vec<Surface>>> {
         .into_iter()
         .map(|row| {
             row.into_iter()
-                .map(|pt| surface(pt.net, p, q, pt.u, pt.v, OP))
+                .map(|pt| {
+                    poll()?;
+                    surface(pt.net, p, q, pt.u, pt.v, OP)
+                })
                 .collect()
         })
         .collect()
@@ -1555,6 +1605,19 @@ mod tests {
         assert_eq!(b.u_knots(), &[0.4, 0.4, 0.4, 0.4, 1.0, 1.0, 1.0, 1.0]);
         assert_eq!(b.v_knots(), &[0.5, 0.5, 0.5, 1.0, 1.0, 1.0]);
         assert_eq!(b.cpt(3, 2).unwrap(), s.cpt(4, 3).unwrap());
+    }
+
+    #[test]
+    fn decomposition_can_stop_before_allocating_all_patches() {
+        let blank = Patch {
+            net: zeros2(1, 1, "test patch").unwrap(),
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            v: vec![0.0, 0.0, 1.0, 1.0],
+        };
+        let token = crate::kernel::CancelToken::after_polls(3);
+        let result = allocate_patches(2, 2, &blank, || token.check("test decomposition"));
+        assert!(matches!(result, Err(error) if error.is_cancelled()));
+        assert_eq!(token.polls(), Some(3));
     }
 
     #[test]

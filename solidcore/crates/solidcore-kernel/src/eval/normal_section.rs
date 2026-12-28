@@ -90,6 +90,13 @@ pub fn normal_section(d: &Partials, normal: Vec3, direction: Vec3) -> Option<Sec
     jet.values().iter().all(|x| x.is_finite()).then_some(jet)
 }
 
+/// The natural unit normal `r_u × r_v` at the point of `d`: on the side of a knot its partials are
+/// those of. `None` where they span no plane (a pole, a degenerate point).
+#[must_use]
+pub fn natural_normal(d: &Partials) -> Option<Vec3> {
+    d[1][0].cross(d[0][1]).normalized()
+}
+
 /// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) at the point of `d` (`d[i][j]` the
 /// derivative `i` times in u and `j` times in v), signed positive where the surface bends towards
 /// its natural normal `r_u × r_v`: the surface evaluator's own

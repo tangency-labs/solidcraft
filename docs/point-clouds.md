@@ -128,21 +128,32 @@ colours).
 
 ## Deviation from a body
 
-`pointcloud.deviation` measures how far each point of a cloud lies from a body. It reads the
-cloud and the body where they are placed now and changes nothing: no placement, no colour, no undo
-step. It does not align the cloud, scale it or leave points out as outliers.
+`pointcloud.deviation` measures how far a scan lies from a CAD body. Give either a point cloud
+(`cloud`, by id or name) or a mesh body (`mesh`, by its placed body name). Both inputs keep their
+current placements. Measuring leaves the design and its undo history unchanged.
+
+For example, to check a partial STL or OBJ scan called Scan against a part called Housing, use
+
+```json
+{"command": "pointcloud.deviation", "params": {"mesh": "Scan", "body": "Housing", "tolerance": 0.1, "per_point": true}}
+```
+
+The command samples the mesh body's stored vertices in index order. A vertex shared by several
+triangles counts once. Indices in `worst` and `failures` refer to the placed mesh, whose vertex
+order can differ from the file's. The result gives `mesh` and `mesh_vertices` in place of
+`cloud` and `cloud_points`. The cloud's `point_precision_mm` field is absent for a mesh.
 
 - **Exact geometry.** Each distance is the kernel's closest-point solve on the body's faces as they
   are trimmed, with their edges and vertices. A point past a face's edge is measured to that edge,
   not to the face's unbounded surface. The display mesh plays no part, so a finer or coarser view
-  gives the same result. A mesh body is refused.
+  gives the same result. The reference `body` must have exact faces.
 - **Sign.** For a body that encloses a volume, measured on all its faces, each distance has a sign:
   positive outside the material, negative inside it, zero on the boundary within the body's own
   tolerance. The kernel's exact point classification decides the side. A face set (`faces`) or an
   open body has no inside, so its distances are unsigned and `signed: true` is refused.
-- **Sampling.** At most `max_samples` points are measured (100,000 unless asked). A larger cloud is
+- **Sampling.** At most `max_samples` points are measured (100,000 unless asked). A larger scan is
   sampled at every *n*-th point, from the first point, with *n* the smallest whole number that keeps
-  the count within the limit. The result gives `cloud_points`, `sample_step`, `sampled`, `measured`
+  the count within the limit. The result gives `sample_step`, `sampled`, `measured`
   and `failed`, and `sampled` = `measured` + `failed`. A point the kernel cannot measure is listed in
   `failures` and left out of the statistics; it never counts as 0.
 - **Statistics.** `mean_abs_mm`, `rms_mm`, `max_abs_mm`, `mean_signed_mm` (signed only) and
@@ -150,8 +161,16 @@ step. It does not align the cloud, scale it or leave points out as outliers.
   `within_tolerance_fraction` is `within_tolerance` / `measured`. With no measured point, each is
   `null`, not 0. `worst` lists the farthest points with their closest point on the body, and
   `per_point: true` adds every distance in sampling order.
-- **Filters and visibility** change only what the view shows. Every point of the cloud is a
-  candidate to measure.
+- **Filters and visibility** are ignored by default. For a cloud, set `shown_only: true`
+  to apply visibility and up to four point filters before sampling. This uses the placed
+  points, regardless of camera position or occlusion. A hidden cloud, or one in a hidden Point
+  Clouds folder, gives no measurements. The filters are read as the 3D view reads them: limits
+  as 32-bit floats, ends included, and of a property's named values only those less than 32
+  above the smallest.
+  The command refuses mesh inputs, filters on other elements and more than four filters
+  with this option. `left_out` counts excluded points before sampling. `left_out_by` lists
+  the active filter properties or `visibility`. With `per_point: true`, `sample_indices`
+  maps the distances back to the original cloud.
 
 What the numbers do and do not say:
 
@@ -159,7 +178,7 @@ What the numbers do and do not say:
   `body_tolerance_mm` is the body's own tolerance. The cloud stores its coordinates as 32-bit floats,
   and `point_precision_mm` says how far a stored point may lie from the value in its file.
 - **Sampling error.** `max_abs_mm` is the largest distance among the measured points, not a
-  certified maximum. A point the cloud does not have, or that sampling skipped, may lie farther.
+  certified maximum. A point missing from the scan or skipped by sampling may lie farther.
 - **Coverage.** The distances go from the points to the body only. A part of the body with no
   points near it does not show up, so a missing feature or a gap in the scan can go unseen.
 - **Scanner uncertainty.** The scanner's own noise and errors are in the points, and the command
@@ -201,7 +220,14 @@ gives each point-cloud hit `sketch_point`, where it projects onto that sketch in
 coordinates (mm), and `off_plane`, its signed distance from the plane along the normal (mm),
 computed as the snap computes them for its sample. The sample can differ: between two clouds
 `view.pick` ranks hits by depth, nearest the eye first, while the snap takes the sample nearer the
-cursor on screen. The headless engine and the running app answer `view.pick` the same way.
+cursor on screen.
+
+## Align Scan
+
+In **Align Scan**, pick points for the primary plane, direction and **Origin**. Once the live
+preview moves the point cloud, click the points where the preview shows them to add or remove
+origin picks. Align Scan uses their positions in the original cloud to calculate the alignment.
+Scripted `view.pick` calls use the stored point cloud placement, even while the preview is open.
 
 ## Commands
 
@@ -216,8 +242,8 @@ cursor on screen. The headless engine and the running app answer `view.pick` the
   `occurrence.move` takes it).
 - `pointcloud.reload` — `cloud`; reads its file again (see [Reloading](#reloading)).
 - `pointcloud.delete`.
-- `pointcloud.deviation` — `cloud`, `body`; `faces?`, `tolerance?` (mm, default 0.1),
-  `max_samples?`, `signed?`, `worst?`, `per_point?` (see [Deviation from a body](#deviation-from-a-body)).
+- `pointcloud.deviation` — `cloud` or `mesh`, `body`; `faces?`, `tolerance?` (mm, default 0.1),
+  `max_samples?`, `shown_only?`, `signed?`, `worst?`, `per_point?` (see [Deviation from a body](#deviation-from-a-body)).
 - `pointcloud.list` — each cloud with its `source`, its segment and triangle counts, its properties (name, whole-numbered or not, span, named
   values), its filters and its ramp's range as drawn (`color_range`).
 - `view.pick` — with `clouds: true` (or `cloud_radius`, or `point_px` in the app) picks cloud
