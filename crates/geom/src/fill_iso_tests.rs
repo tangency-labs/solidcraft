@@ -600,6 +600,26 @@ fn bilinear_patches_are_raised_only_when_halving_is_used_up() {
     assert!(fill.patches.len() == 8 && fill.patches.iter().all(|p| p.surface.degree() == [2, 2]));
 }
 
+/// A fill stopped at any of its checks comes back as stopped, never as a refusal or as a fill, and one
+/// that isn't stopped is the same as without the checks. The loop is the one above that is halved four
+/// times: at least two checks in each of its five spaces.
+#[test]
+fn a_fill_stopped_at_any_check_says_so() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let shallow = closed_lines(&[[-100.0, -100.0, 0.0], [0.0, -101.0, 3.0], [100.0, -100.0, 0.0], [100.0, 100.0, 0.0], [-100.0, 100.0, 0.0]]);
+    let after = |limit: usize| {
+        let asked = AtomicUsize::new(0);
+        let fill = iso_fill_until(&shallow, &mut g0, &spec(), &|| asked.fetch_add(1, Ordering::Relaxed) >= limit);
+        (fill, asked.into_inner())
+    };
+    let (whole, checks) = after(usize::MAX);
+    assert_eq!(whole.unwrap(), Some(iso_fill(&shallow, &mut g0, &spec()).unwrap()));
+    assert!(checks >= 10, "{checks}");
+    for limit in 0..checks {
+        assert_eq!(after(limit).0, Ok(None), "stopped at check {limit}");
+    }
+}
+
 /// A square of lines with the middle of one side 2 out and 20 up, five corners: five patches that
 /// join smoothly at degree two, on the loop's own lines. The least-bending patches stay within the
 /// loop's heights, 0 to 20, as far as they are held to it. Four lines are still one bilinear patch.

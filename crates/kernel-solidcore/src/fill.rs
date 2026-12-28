@@ -290,7 +290,9 @@ fn general_fill(
         points,
         least_degree,
     };
-    let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
+    let fill = solidcraft_geom::fill_iso::iso_fill_until(&edges, &mut across, &spec, &crate::watch::stopped)
+        .map_err(spline_error)?
+        .ok_or_else(|| KernelError::Stopped("patch cancelled".into()))?;
     let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
     refuse_flat_corners(&made)?;
     let a = fill.achieved;
@@ -2562,6 +2564,50 @@ mod tests {
         let top: Vec<b::Curve> = arcs.into_iter().map(|a| a.1).collect();
         let rim = top.iter().map(|c| ExactCurve::read(c).unwrap().point(0.5).unwrap()).collect();
         (walls(&corners, &top, Vec3::new(0.0, 0.0, -10.0)), rim, corners)
+    }
+
+    /// A square loop with a bump 10 wide in one side, 0.5 up and 0.1 out, and a far corner 40 up: the
+    /// patches about a centre fold on every space, so the patch is one face and says how far it runs
+    /// out. Cancelled while the patches are tried, by the watch or by the stop token, it is a
+    /// cancel: not the one face, and not the patches' refusal.
+    #[test]
+    fn a_patch_cancelled_while_its_patches_are_tried_is_a_cancel() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CancelAt(AtomicUsize, usize);
+        impl crate::watch::Watch for CancelAt {
+            fn cancelled(&self) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed) >= self.1
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+
+        let corners = [
+            [-100.0, -100.0, 0.0],
+            [-5.0, -100.0, 0.0],
+            [0.0, -100.1, 0.5],
+            [5.0, -100.0, 0.0],
+            [100.0, -100.0, 0.0],
+            [100.0, 100.0, 40.0],
+            [-100.0, 100.0, 0.0],
+        ];
+        let next = |k: usize| corners[(k + 1) % corners.len()];
+        let top: Vec<b::Curve> = corners.iter().enumerate().map(|(k, p)| b::Curve::Line { start: *p, end: next(k) }).collect();
+        let body = walls(&corners.map(v3), &top, Vec3::new(0.0, 0.0, -2000.0));
+        let rim: Vec<Vec3> = corners.iter().enumerate().map(|(k, p)| (v3(*p) + v3(next(k))) * 0.5).collect();
+        let patch = || super::patch_edges_report(&body, &rim, &super::PatchSpec::default());
+
+        let (whole, report) = patch().unwrap();
+        assert!(whole.face_count() == 1 && report.past.is_some(), "{} faces, {report:?}", whole.face_count());
+        for limit in [0, 1, 4] {
+            let made = crate::watch::watching(Arc::new(CancelAt(AtomicUsize::new(0), limit)), patch);
+            assert!(matches!(made, Err(crate::KernelError::Stopped(_))), "at check {limit}: {:?}", made.map(|(b, _)| b.face_count()));
+        }
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let made = stop.within(patch);
+        assert!(matches!(made, Err(crate::KernelError::Stopped(_))), "{:?}", made.map(|(b, _)| b.face_count()));
     }
 
     /// The point a patch refusal names: the three numbers in the brackets after "corner at".

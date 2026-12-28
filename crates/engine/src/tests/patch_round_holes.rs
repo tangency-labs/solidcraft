@@ -227,12 +227,13 @@ fn a_steep_patch_saved_by_0_75_0_opens_as_saved_and_says_it_came_out_differently
     let (faces, [low, _]) = faces_and_heights(&mut s, "E");
     assert!(faces == 5 && low > -0.02, "{faces} faces, lowest {low}");
     // The body kept as saved stays through edits of the patch behind it, until the rebuilt one is
-    // asked for: that is this build's fill of the design as it is then.
+    // asked for, and the edit's reply says so: that is this build's fill of the design as it is then.
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     s.settle_recheck(true);
     as_saved(&mut s);
-    run(&mut s, "timeline.edit", json!({"feature": "Patch1", "set": {"crown": 0.1}}));
+    let told = run(&mut s, "timeline.edit", json!({"feature": "Patch1", "set": {"crown": 0.1}}))["warnings"].to_string();
+    assert!(told.contains("E is kept as it was saved") && told.contains("timeline.use_rebuilt"), "{told}");
     as_saved(&mut s);
     run(&mut s, "timeline.use_rebuilt", json!({}));
     let (faces, [low, _]) = faces_and_heights(&mut s, "E");

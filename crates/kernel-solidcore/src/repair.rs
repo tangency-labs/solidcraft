@@ -972,6 +972,8 @@ fn patch_holes(
                 along.push(edges.get(k).cloned().unwrap_or_default());
                 h.patched = true;
             }
+            // A cancel is no reason of the hole's: it ends the repair.
+            Err(e @ KernelError::Stopped(_)) => return Err(e),
             Err(e) => h.why = Some(e.to_string()),
         }
     }
