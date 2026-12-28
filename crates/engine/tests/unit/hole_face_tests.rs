@@ -2337,6 +2337,54 @@ fn saved_sketch_holes_keep_legacy_tie_break_and_look_ahead_order() {
     assert!(!solid_at(&s, 20.0, 20.0, 4.0) && solid_at(&s, 20.0, 20.0, 16.0));
 }
 
+/// A sketch on the top face of the 80 x 30 x 10 plate, its normal into the plate, its plane leaning
+/// by a hair: its second axis is (1, 0, t), so the point at (0, -64) on it lies 64 t / sqrt(1 + t²)
+/// under the first one. A point under the face is inside the plate, where a drill either way
+/// starts in material: it must not turn the holes away from a point on the face, or over it, which
+/// then drills nothing and says nothing (#42629). The holes drill along the normal (t, 0, -1), at
+/// atan(t) to the vertical: a hole of radius 4 right through takes pi 4² 10 sqrt(1 + t²) (every
+/// level section is an ellipse of area pi 4² sqrt(1 + t²)); one 5 deep from the face takes
+/// pi 4² 5 (the slanted face passes through the axis point, so it adds on one side what it takes
+/// on the other).
+#[test]
+fn holes_at_points_on_and_a_hair_under_the_face_of_a_leaning_sketch_are_all_drilled() {
+    let plate = |s: &mut Session, origin_z: f64, t: f64| {
+        run(s, "solid.box", json!({"length": 80, "width": 30, "height": 10, "corner": [-40, 0, 0], "body_name": "Plate"}));
+        let plane = json!({"origin": [32, 15, origin_z], "x_dir": [0, 1, 0], "y_dir": [1, 0, t]});
+        run(s, "sketch.create", json!({"plane": plane, "name": "Points"}));
+        run(s, "sketch.point", json!({"point": [0, 0], "id": "p1"}));
+        run(s, "sketch.point", json!({"point": [0, -64], "id": "p2"}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let through = |t: f64| 24_000.0 - 2.0 * pi() * 160.0 * (1.0 + t * t).sqrt();
+    // The first point on the face, the second 1.92e-4 or 0.064 under it: both holes, silently.
+    for t in [3e-6, 1e-3] {
+        let mut s = crate::session();
+        plate(&mut s, 10.0, t);
+        run(&mut s, "solid.hole", json!({"sketch": "Points", "points": ["p1", "p2"], "diameter": 8, "targets": ["Plate"], "name": "H"}));
+        assert_eq!(said(&s, "H"), "", "t = {t}");
+        exactly(volume(&mut s), through(t));
+        assert!(!solid_at(&s, 32.0, 15.0, 5.0) && !solid_at(&s, -32.0, 15.0, 5.0), "t = {t}");
+    }
+    // The first point 0.02 over the face, in the air, the second 0.044 under it: no point touches
+    // the face from one side, and the bodies ahead of the first decide.
+    let mut s = crate::session();
+    plate(&mut s, 10.02, 1e-3);
+    run(&mut s, "solid.hole", json!({"sketch": "Points", "points": ["p1", "p2"], "diameter": 8, "targets": ["Plate"], "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    exactly(volume(&mut s), through(1e-3));
+    assert!(!solid_at(&s, 32.0, 15.0, 5.0) && !solid_at(&s, -32.0, 15.0, 5.0));
+    // 5 deep: both holes go down from the top face, where the sketch is.
+    let mut s = crate::session();
+    plate(&mut s, 10.0, 1e-3);
+    run(&mut s, "solid.hole", json!({"sketch": "Points", "points": ["p1", "p2"], "diameter": 8, "depth": 5, "targets": ["Plate"], "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    exactly(volume(&mut s), 24_000.0 - 2.0 * pi() * 80.0);
+    for x in [32.0, -32.0] {
+        assert!(!solid_at(&s, x, 15.0, 7.5) && solid_at(&s, x, 15.0, 2.5), "x = {x}");
+    }
+}
+
 #[cfg(feature = "solidcore")]
 /// Build a ring sector (r 988..1000+eps, z -85..5, -63°..-45°) and drill two through countersunk
 /// holes (Ø 6.6, cs Ø 12.4, 90°) from a sketch on the plane tangent to r = 1000 at θ = -60.95°.

@@ -2912,6 +2912,7 @@ mod kicad_import;
 pub(crate) mod large_step_import;
 mod leaning_common_saved;
 mod leaning_loft_shell_saved;
+mod leaning_sketch_hole_points_saved;
 mod leg_foot_cut_saved;
 mod loft_between_sizes_saved;
 mod loft_connector_after_a_gap_saved;

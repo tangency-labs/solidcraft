@@ -1,0 +1,1 @@
+boolean: holes at the points of a sketch on a face all drill into the part when a point lies a hair under the face, where that point turned them all away from it (#42629)
