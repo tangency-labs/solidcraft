@@ -340,10 +340,14 @@ pub fn product_bounds(s: &Session) -> Result<Aabb3> {
 /// The Point Clouds folder's tree key (`Visibility::hidden_folders`).
 pub const POINT_CLOUDS_FOLDER: &str = "c0/point_clouds";
 
-/// The point clouds drawn now: shown, in a shown folder.
+/// Is the point cloud drawn now: shown, in a shown folder?
+pub fn point_cloud_shown(s: &Session, cloud: &solidcraft_doc::point_cloud::PointCloud) -> bool {
+    cloud.visible && !s.folder_hidden(POINT_CLOUDS_FOLDER)
+}
+
+/// The point clouds drawn now ([`point_cloud_shown`]).
 pub fn shown_point_clouds(s: &Session) -> impl Iterator<Item = &solidcraft_doc::point_cloud::PointCloud> {
-    let folder = !s.folder_hidden(POINT_CLOUDS_FOLDER);
-    s.doc.point_clouds.iter().filter(move |c| folder && c.visible)
+    s.doc.point_clouds.iter().filter(move |c| point_cloud_shown(s, c))
 }
 
 /// [`bounds`] without meshing anything: a body not meshed yet counts with its outline
