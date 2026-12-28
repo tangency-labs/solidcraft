@@ -4105,8 +4105,9 @@ impl Instances {
         if !oit || self.kept.contains_key(&address) || self.by_mesh.contains_key(&(address, crate::gpu::InstanceLook::Faded)) {
             return None;
         }
+        // A look none of the mesh's faces has left a part with no faces, which was never packed.
         let made = |part: &std::sync::Arc<solidcraft_engine::geom::Mesh>| {
-            part.triangles.is_empty() || self.kept.contains_key(&(std::sync::Arc::as_ptr(part) as usize))
+            part.tri_face.is_empty() || self.kept.contains_key(&(std::sync::Arc::as_ptr(part) as usize))
         };
         let (key, parts) = self
             .parts
@@ -4115,7 +4116,7 @@ impl Instances {
             .map(|(key, (_, parts))| (*key, parts.clone()))?;
         self.parts_used.insert(key);
         let closed = b.is_closed();
-        for part in parts.iter().filter(|part| !part.triangles.is_empty()) {
+        for part in parts.iter().filter(|part| !part.tri_face.is_empty()) {
             self.add_placement(part, &m, false, closed, col, edge, crate::gpu::InstanceLook::Faded, false, None, motion)?;
         }
         Some((mesh, m))
