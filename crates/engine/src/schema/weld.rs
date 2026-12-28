@@ -1226,7 +1226,12 @@ mod tests {
             (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"other_side":vee}), "`other_side`", one_side),
             (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"both_sides":true}), "`both_sides`", one_side),
             (json!({"weld_type":"fillet","size":{"z":5},"both_sides":true}), "`both_sides`", one_side),
-            (json!({"weld_type":"butt","groove":"x","size":{"t":12},"both_sides":true,"other_side":vee}), "`other_side`", "a groove x along a sketch"),
+            (json!({"weld_type":"seam","size":{"w":4},"both_sides":true,"other_side":vee}), "`other_side`", one_side),
+            (
+                json!({"weld_type":"butt","groove":"x","size":{"t":12},"both_sides":true,"other_side":vee}),
+                "`other_side`",
+                "a groove x along a sketch",
+            ),
         ] {
             let mut weld = weld;
             weld["path"] = path.clone();
@@ -1248,7 +1253,7 @@ mod tests {
         (first.both_sides, first.other_side) = (true, other_side);
         let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
         assert_eq!(back.welds, s.doc.welds);
-        let mut opened = Session { doc: std::sync::Arc::new(back), ..Session::default() };
+        let mut opened = Session::new(back);
         assert_eq!(opened.execute("weld.status", &json!({})).unwrap()["welds"][0]["status"], "built");
     }
 
@@ -1535,7 +1540,7 @@ pub struct WeldCreateParams {
     pub both_sides: Option<bool>,
     /// With both_sides: the other side's own weld where it differs from the arrow side's (its
     /// type, groove, penetration, face and sizes). Omitted: the same weld on both sides. Refused
-    /// without both_sides, and for a fillet, butt, edge, tack or surfacing weld with path.
+    /// without both_sides, and for a weld with path.
     #[serde(default)]
     pub other_side: Option<WeldOtherSideParams>,
     /// staggered. Default: false.

@@ -186,9 +186,10 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
     if settings.sharp_mitre && !matches!(kind, "fillet" | "edge") {
         return Some("`sharp_mitre`: corners are turned by fillet and edge welds".into());
     }
-    // along a sketch the types that float are laid on one side; a double groove is prepared, and
-    // built, from both faces as it is
-    let floats = settings.path.is_some() && matches!(kind, "fillet" | "butt" | "edge" | "tack" | "surfacing");
+    // along a sketch a weld is laid on one side, a seam guided on its sheets too; a double groove is
+    // prepared, and built, from both faces as it is (a seam lies between its sheets: `both_sides`
+    // drops no weld of it)
+    let floats = settings.path.is_some() && matches!(kind, "fillet" | "butt" | "edge" | "tack" | "surfacing" | "seam");
     let double = kind == "butt" && matches!(settings.groove.as_str(), "x" | "k" | "uu" | "jj");
     let own = settings.other_side.is_some();
     if floats && double && own {
@@ -197,7 +198,7 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
             settings.groove
         ));
     }
-    if floats && !double && (own || settings.both_sides) {
+    if floats && !double && (own || (settings.both_sides && kind != "seam")) {
         let key = if own { "other_side" } else { "both_sides" };
         let same = if kind == "butt" { ", or take groove x, k, uu or jj for the same shape on both sides" } else { "" };
         return Some(format!("`{key}`: a weld along a sketch is built on one side only: add the other side's weld as a weld of its own{same}"));
@@ -358,9 +359,6 @@ fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings, repla
     if !has_place(settings) {
         return Err(bad(cmd, NO_PLACE));
     }
-    if let Some(why) = not_built(settings) {
-        return Err(bad(cmd, why));
-    }
     // A weld placed on the model must build: one whose bead cannot is refused, never saved. (The
     // weld tool may place one it is still working out: its beads are then built in the
     // background, and the user told if they cannot be.)
@@ -370,6 +368,10 @@ fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings, repla
     solidcraft_doc::weld_path::chain_edge_picks(settings, &state);
     // a seam clicked at the ends of a guide sketch's curves follows them (SE16)
     solidcraft_doc::weld_path::seam_clicks_on_sketch(settings, &state);
+    // (asked with the path a seam's clicks gave it)
+    if let Some(why) = not_built(settings) {
+        return Err(bad(cmd, why));
+    }
     // an edited weld whose look alone changed keeps its beads and all else as saved: nothing is
     // built or measured (W120). Asked with every edge its chain brings: with the chain just turned
     // on it is another weld.
