@@ -1456,7 +1456,9 @@ const LIMIT_BISECTIONS: usize = 40;
 /// (`sm_TestManifoldTangentRollover`), has a face beyond that carries the ball at every one
 /// ([`carried`]). The first such edge in the face's edge order is taken. Where both sides roll
 /// over, the ball rolled on both faces beyond together must be carried too, or neither side
-/// rolls, unless the one side was a ledge rolled off by a hair: then the other rolls alone. A
+/// rolls, unless the one side was a ledge rolled off by a hair: then the other rolls alone.
+/// Two sharp rims are also tried together where neither carries the ball on its own: both
+/// contacts can lie past their original faces until the ball rests on both rims. A
 /// side whose rail comes onto its own face at one of `joints` (the vertices of the edge another
 /// round of the blend runs on from) does not roll over: its contact lies on its face past the
 /// edge's sections ([`rail_starts_at_a_joint`]); `kept` is set where a side stays so. The ball is
@@ -1533,6 +1535,23 @@ fn rails_wholly_past(
             if carried(k, on, solver, inputs, &sides, trial, true)? {
                 *slot = Some(rollover);
                 break;
+            }
+        }
+    }
+    // Neither sharp edge need carry the ball while the other contact stays on its face:
+    // both contacts can lie past their faces until the ball rests on both edges together.
+    // Try those pairs before leaving both sides unrolled. The same fan and section checks
+    // apply, including the tangency margin for a ball carried on two edges.
+    if out.iter().all(Option::is_none) && sides.wholly_off.iter().all(|off| *off) {
+        let [first, second] = &sides.candidates;
+        for &a in first.iter().filter(|r| r.onto_edge) {
+            for &b in second.iter().filter(|r| r.onto_edge) {
+                k.check_cancelled(OP)?;
+                let trial = [Some(a), Some(b)];
+                let on = copy_of(&mut copy, target)?;
+                if carried(k, on, solver, inputs, &sides, trial, true)? {
+                    return Ok((trial, sides.past_a_wall));
+                }
             }
         }
     }
