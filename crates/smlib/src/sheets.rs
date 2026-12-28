@@ -19,6 +19,15 @@ impl Brep {
         r
     }
 
+    /// [`Brep::stitch`] for sheets a user sees each side of: where more than two end on one seam,
+    /// two that run on into each other across it are joined there if the stored order left them
+    /// facing opposite ways.
+    pub fn stitch_sheets(&self, tolerance: f64) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_sheets(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call("stitch_sheets", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        r
+    }
+
     /// Sew with `tolerance` as the pairing distance, without widening it by entity uncertainty.
     pub fn stitch_at_requested_tolerance(&self, tolerance: f64) -> Result<(Brep, bool)> {
         let r = core::merge::stitch_at_requested_tolerance(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
@@ -27,10 +36,11 @@ impl Brep {
     }
 
     /// [`Brep::stitch`] for a copy of what [`Brep::stitch_at_requested_tolerance`] sewed: solids
-    /// whose faces lie on each other are each sewn alone, as they were there.
-    pub fn stitch_copy(&self, tolerance: f64) -> Result<(Brep, bool)> {
-        let r = core::merge::stitch_copy(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
-        trace::call("stitch_copy", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+    /// whose faces lie on each other are each sewn alone, as they were there. With `sheets`, those
+    /// at a seam are joined as [`Brep::stitch_sheets`] does.
+    pub fn stitch_copy(&self, tolerance: f64, sheets: bool) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_copy(self.core(), tolerance, sheets).map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call("stitch_copy", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance, "sheets": sheets}));
         r
     }
 
@@ -38,6 +48,14 @@ impl Brep {
     /// ([`solidcore_ops::stitch::solids_that_cross`]).
     pub fn solids_that_cross(&self) -> Result<Option<[f64; 3]>> {
         core::merge::solids_that_cross(self.core())
+    }
+
+    /// [`Brep::stitch_at_requested_tolerance`], joining sheets at a seam as [`Brep::stitch_sheets`]
+    /// does.
+    pub fn stitch_sheets_at_requested_tolerance(&self, tolerance: f64) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_sheets_at_requested_tolerance(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call("stitch_sheets_at_requested_tolerance", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        r
     }
 
     /// [`Brep::stitch`] without raising the body's tolerance to cover the widest sewn item: the

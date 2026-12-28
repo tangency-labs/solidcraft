@@ -690,6 +690,14 @@ pub fn stitch(_bodies: &[&Body], _tol: f64) -> Result<Body> {
     refused("stitch")
 }
 
+/// Sheets sewn along edges that coincide within `tol`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_sheets(_bodies: &[&Body], _tol: f64) -> Result<Body> {
+    refused("stitch")
+}
+
 /// [`stitch`], the faces numbered by the rank of the body each came from.
 ///
 /// # Errors
@@ -718,7 +726,15 @@ pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Bod
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn stitch_copy(_bodies: &[&Body], _tol: f64, _stays_surface: bool) -> Result<Body> {
+pub fn stitch_copy(_bodies: &[&Body], _tol: f64, _stays_surface: bool, _one_way: bool) -> Result<Body> {
+    refused("stitch")
+}
+
+/// Sew for the explicit Sew command, its sheets facing one way across a seam.
+///
+/// # Errors
+/// This kernel cannot sew bodies.
+pub fn stitch_sheets_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Body> {
     refused("stitch")
 }
 
@@ -726,7 +742,7 @@ pub fn stitch_copy(_bodies: &[&Body], _tol: f64, _stays_surface: bool) -> Result
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn stitch_as_surface(_bodies: &[&Body], _tol: f64, _requested: bool) -> Result<Body> {
+pub fn stitch_as_surface(_bodies: &[&Body], _tol: f64, _requested: bool, _one_way: bool) -> Result<Body> {
     refused("stitch")
 }
 
@@ -1605,6 +1621,29 @@ pub fn mutual_trim_noted(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimK
     refused("mutual trim")
 }
 
+/// One step of a trim of several surfaces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mutual_trim_part(
+    _part: &Body,
+    _sheet: &Body,
+    _tool: &Body,
+    _keep: TrimKeep,
+    _keep_tool: TrimKeep,
+    _extend: bool,
+) -> Result<(Body, bool, [bool; 2])> {
+    refused("mutual trim")
+}
+
+/// Two surfaces, the one that stops short of the other extended to meet it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extended_to_meet(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep) -> Result<([Option<Body>; 2], [bool; 2])> {
+    refused("mutual trim")
+}
+
 /// Why Split Body by a face leaves the body whole where the face's surface can't be continued:
 /// never asked in the stub build.
 ///
@@ -1819,6 +1858,14 @@ pub fn rounded_parts(_body: &Body, _a: Vec3, _b: Vec3) -> Result<(Body, Vec<Body
 /// Always, in the stub build.
 pub fn thicken_opposite_sides(_body: &Body, _thickness: f64) -> Result<(Body, History)> {
     refused("thicken opposite sides")
+}
+
+/// A sheet thickened by a thickness that changes at a constant rate from `from` to `to`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn thicken_tapered(_body: &Body, _from: Vec3, _from_thickness: f64, _to: Vec3, _to_thickness: f64, _symmetric: bool) -> Result<Body> {
+    refused("thicken with a varying thickness")
 }
 
 /// Per edge (in `Body::edges` order): is it a seam of a curved surface, between two pieces of it

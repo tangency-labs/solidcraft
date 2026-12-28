@@ -16,6 +16,11 @@
 //! gluing (a partition the body came with) stays, and so do the edges of more than two faces
 //! the body came with.
 //!
+//! **Sheets round a seam.** Where three sheets or more end on one curve, `StitchFaces` joins the
+//! first two in their stored order. [`stitch_sheets`] and [`stitch_sheets_at_requested_tolerance`] then
+//! look for sheets that run on into each other there and face opposite ways, and sew again with
+//! those joined first; the other callers' joining stays as it is.
+//!
 //! **A wall two solids share** is there twice, once for each. At its edges the stitch could glue
 //! a side of the one solid to the wall of the other. The Stitch command and the copies a pattern
 //! makes of it tell such solids apart first and sew each alone ([`touching_shells_sewn`]); where
@@ -39,9 +44,12 @@
 //! bodies themselves and leave them unchanged. While a failure callback is installed, the body
 //! is written before the call, so a failure reports it as it came in.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore::error::EntityRef;
+use solidcore::heal::stitch::parted::{
+    face_pair, joined_smoothly, parted_seams, shared_edges, JoinFirst, PartedSeam, SharedEdge,
+};
 use solidcore::heal::stitch::walls::{box_within, filled_twice, shells_apart, Shells};
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::region_material;
@@ -56,19 +64,26 @@ use solidcore::topology::brep::p3::{
     notify_serial, orient_trimmed_surfaces, topology_ref, with_kernel_callbacks, CopySource,
     DeleteFaceOptions,
 };
-use solidcore::topology::brep::p4::{stitch_faces, stitch_faces_at_requested_tolerance};
+use solidcore::topology::brep::p4::{
+    stitch_faces, stitch_faces_at_requested_tolerance, stitch_faces_joining_first,
+};
 use solidcore::topology::brep::p5::{
     find_and_set_infinite_region, remove_topological_edges_and_vertices,
     remove_topological_joins_between_curves,
 };
 use solidcore::topology::brep::p7::copy_faces_carrying_checked;
-use solidcore::topology::brep::validation::{validate_and_update_tolerances, CheckLevel};
+use solidcore::topology::brep::validation::{
+    check_brep_scoped, validate_and_update_tolerances, CheckLevel, ValidityScope,
+};
 use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::edgeuse::p3::has_very_long_edges;
+use solidcore::topology::face::p1::swap_uv_with_notifications;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
+use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::topology_traverser::{face_edges, Marks};
 use solidcore::topology::vertexuse::edge_is_wire;
 use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
+use solidcore::EntityRef;
 
 use crate::body::{finish, finish_under, give_missing_trims, Body, Contract, Expect, Proof};
 use crate::error::status;
@@ -76,7 +91,7 @@ use crate::history::{self, History, Made};
 use crate::measure::{locate_points, Located};
 use crate::order::{self, Order};
 use crate::pick::{self, Miss};
-use crate::session::{read_body, run_on, run_taking, with_body};
+use crate::session::{note, note_back, read_body, run_on, run_taking, with_body};
 use crate::{Error, Result};
 
 type Out<T> = std::result::Result<T, Error>;
@@ -95,7 +110,7 @@ type Out<T> = std::result::Result<T, Error>;
 // The body is consumed: its B-rep is taken out under the kernel's lock.
 #[allow(clippy::needless_pass_by_value)]
 pub fn stitch(body: Body, tolerance: f64) -> Result<(Body, bool)> {
-    stitch_with(body, tolerance, Sewing::default())
+    stitch_with(body, How::construction(tolerance))
 }
 
 /// Sew a body with the requested tolerance as a hard pairing distance. Solids whose faces lie on
@@ -105,26 +120,60 @@ pub fn stitch(body: Body, tolerance: f64) -> Result<(Body, bool)> {
 /// Those of [`stitch`]; [`Error::FilledTwice`] where the faces of such solids don't say which is
 /// whose and sewing them gives no solids that only touch.
 pub fn stitch_at_requested_tolerance(body: Body, tolerance: f64) -> Result<(Body, bool)> {
-    let how = Sewing {
+    let how = How {
         requested: true,
         apart: true,
-        ..Sewing::default()
+        ..How::construction(tolerance)
     };
-    stitch_with(body, tolerance, how)
+    stitch_with(body, how)
 }
 
-/// [`stitch`] for a copy of what [`stitch_at_requested_tolerance`] sewed, as a pattern makes:
-/// solids whose faces lie on each other are each sewn alone, as they were there.
+/// [`stitch_at_requested_tolerance`], joining the sheets at a seam more than two of them share as
+/// [`stitch_sheets`] does.
 ///
 /// # Errors
 /// Those of [`stitch_at_requested_tolerance`].
-#[allow(clippy::needless_pass_by_value)]
-pub fn stitch_copy(body: Body, tolerance: f64) -> Result<(Body, bool)> {
-    let how = Sewing {
+pub fn stitch_sheets_at_requested_tolerance(body: Body, tolerance: f64) -> Result<(Body, bool)> {
+    let how = How {
+        requested: true,
+        sheets: true,
         apart: true,
-        ..Sewing::default()
+        ..How::construction(tolerance)
     };
-    stitch_with(body, tolerance, how)
+    stitch_with(body, how)
+}
+
+/// [`stitch`] for a copy of what [`stitch_at_requested_tolerance`] sewed (with `sheets`,
+/// [`stitch_sheets_at_requested_tolerance`]), as a pattern makes: solids whose faces lie on each
+/// other are each sewn alone, as they were there.
+///
+/// # Errors
+/// Those of [`stitch_at_requested_tolerance`].
+pub fn stitch_copy(body: Body, tolerance: f64, sheets: bool) -> Result<(Body, bool)> {
+    let how = How {
+        sheets,
+        apart: true,
+        ..How::construction(tolerance)
+    };
+    stitch_with(body, how)
+}
+
+/// [`stitch`] for sheets a user sees each side of. Where more than two sheets end on one seam the
+/// sewing joins two at a time, in the order they are stored; two that run on into each other
+/// there (one flat sheet cut by the seam a wall stands on) can be joined to the wall alone, and
+/// then come out facing opposite ways. Such a seam is sewn again with those two joined first and
+/// the wall left beside them, where every other joined edge stays joined, no faces disagree that
+/// agreed, and the check passes the result. A body with no such seam comes out as [`stitch`] makes
+/// it.
+///
+/// # Errors
+/// Those of [`stitch`].
+pub fn stitch_sheets(body: Body, tolerance: f64) -> Result<(Body, bool)> {
+    let how = How {
+        sheets: true,
+        ..How::construction(tolerance)
+    };
+    stitch_with(body, how)
 }
 
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
@@ -133,13 +182,12 @@ pub fn stitch_copy(body: Body, tolerance: f64) -> Result<(Body, bool)> {
 ///
 /// # Errors
 /// Those of [`stitch`].
-#[allow(clippy::needless_pass_by_value)]
 pub fn stitch_uncovered(body: Body, tolerance: f64) -> Result<(Body, bool)> {
-    let how = Sewing {
+    let how = How {
         cover: false,
-        ..Sewing::default()
+        ..How::construction(tolerance)
     };
-    stitch_with(body, tolerance, how)
+    stitch_with(body, how)
 }
 
 /// [`stitch`] of the faces a file's import read. In a part that [`has_very_long_edges`], the trims
@@ -152,41 +200,53 @@ pub fn stitch_uncovered(body: Body, tolerance: f64) -> Result<(Body, bool)> {
 /// Those of [`stitch`].
 #[allow(clippy::needless_pass_by_value)]
 pub fn stitch_imported(body: Body, tolerance: f64) -> Result<(Body, bool)> {
-    let how = Sewing {
+    let how = How {
         imported: true,
-        ..Sewing::default()
+        ..How::construction(tolerance)
     };
-    stitch_with(body, tolerance, how)
+    stitch_with(body, how)
 }
 
 /// How [`stitch_with`] sews.
 #[derive(Clone, Copy)]
-struct Sewing {
-    /// The body's tolerance is raised over its widest item.
+#[allow(clippy::struct_excessive_bools)] // independent switches of the sewing
+struct How {
+    /// The distance vertices and edges are paired within.
+    tolerance: f64,
+    /// Raise the body's tolerance over its widest item ([`cover_widest_tolerance`]).
     cover: bool,
     /// Explicit Sew: the gap limit rather than entity uncertainty in both passes.
     requested: bool,
+    /// Sew seams again whose sheets run on into each other facing opposite ways
+    /// ([`with_smooth_seams_joined`]).
+    sheets: bool,
     /// The faces are a file's ([`stitch_imported`]), with very long edges among theirs.
     imported: bool,
     /// Solids whose faces lie on each other are told apart first ([`touching_shells_sewn`]).
     apart: bool,
 }
 
-impl Default for Sewing {
-    fn default() -> Self {
+impl How {
+    /// [`stitch`]'s own.
+    const fn construction(tolerance: f64) -> Self {
         Self {
+            tolerance,
             cover: true,
             requested: false,
+            sheets: false,
             imported: false,
             apart: false,
         }
     }
 }
 
-/// [`stitch`] as `how` says.
+/// A sewn B-rep and its count of lamina edges.
+type Sheets = (Brep, u32);
+
+/// `body` sewn as `how` says; with whether it closed into a solid.
 #[allow(clippy::needless_pass_by_value)]
-fn stitch_with(body: Body, tolerance: f64, how: Sewing) -> Result<(Body, bool)> {
-    if !positive(tolerance) {
+fn stitch_with(body: Body, how: How) -> Result<(Body, bool)> {
+    if !positive(how.tolerance) {
         return Err(Error::Argument);
     }
     if body.is_poisoned() {
@@ -196,61 +256,65 @@ fn stitch_with(body: Body, tolerance: f64, how: Sewing) -> Result<(Body, bool)> 
     }
     run_taking("SmBrep::StitchFaces", &[("body", &body)], |k| {
         if how.imported && has_very_long_edges(&body.lock())? {
-            k.with_long_trims_sampled(|k| sewn(k, &body, tolerance, how))
+            k.with_long_trims_sampled(|k| taken_sewn(k, &body, how))
         } else {
-            let how = Sewing {
+            let how = How {
                 imported: false,
                 ..how
             };
-            sewn(k, &body, tolerance, how)
+            taken_sewn(k, &body, how)
         }
     })?
 }
 
 /// [`stitch_with`]'s work on `body`'s B-rep, which it takes; the outer error is the kernel's, the
 /// inner one the stitch's refusal.
-fn sewn(
-    k: &mut Kernel,
-    body: &Body,
-    tolerance: f64,
-    how: Sewing,
-) -> solidcore::Result<Out<(Body, bool)>> {
+fn taken_sewn(k: &mut Kernel, body: &Body, how: How) -> solidcore::Result<Out<(Body, bool)>> {
     let mut b = std::mem::replace(&mut *body.lock(), Brep::new());
-    let Sewing {
-        cover,
-        requested,
-        imported,
-        apart,
-    } = how;
-    let shells = if apart {
-        shells_apart(k, &mut b, tolerance)?
+    let shells = if how.apart {
+        shells_apart(k, &mut b, how.tolerance)?
     } else {
         Shells::Alone
     };
     let touching = shells != Shells::Alone;
-    let told = match shells {
-        Shells::Apart(shells) => touching_shells_sewn(k, &mut b, shells, tolerance, requested)?,
-        Shells::Alone | Shells::Unclear => None,
-    };
-    let (mut b, lamina) = match told {
-        Some(sewn) => (sewn, 0),
-        None => match sew_faces(k, b, tolerance, requested)? {
-            Ok(sewn) => sewn,
-            Err(e) => return Ok(Err(e)),
-        },
-    };
-    if imported {
-        give_missing_trims(k, &mut b)?;
-    }
-    if cover {
-        if let Err(e) = cover_widest_tolerance(k, &mut b) {
-            return Ok(Err(status(e)));
+    if let Shells::Apart(shells) = shells {
+        if let Some(all) = touching_shells_sewn(k, &mut b, shells, how)? {
+            return match completed(k, all, how)? {
+                Ok(all) => solid_or_sheets(k, (all, 0), how, touching),
+                Err(e) => Ok(Err(e)),
+            };
         }
     }
-    b.refresh_cached_topology();
+    // the sheets as they came, to sew again: two alone share no seam with a third
+    let unsewn = if how.sheets && b.face_list().len() > 2 {
+        unless_stopped(brep_copy_mapped(k, &b))?
+    } else {
+        None
+    };
+    let mut sewn = match sewn(k, b, how, &[])? {
+        Ok(sewn) => sewn,
+        Err(e) => return Ok(Err(e)),
+    };
+    if let Some((unsewn, copies)) = unsewn {
+        // a sewing tried and given up is no refusal of this one
+        let noted = note();
+        sewn = with_smooth_seams_joined(k, sewn, &unsewn, &copies, how)?;
+        note_back(noted);
+    }
+    solid_or_sheets(k, sewn, how, touching)
+}
+
+/// The sewn body with whether it is a closed solid. With `touching`, solids in it lie on each
+/// other: one whose material would take the same space twice is refused ([`filled_twice`]).
+fn solid_or_sheets(
+    k: &mut Kernel,
+    (mut b, lamina): Sheets,
+    how: How,
+    touching: bool,
+) -> solidcore::Result<Out<(Body, bool)>> {
     let closed = lamina == 0 && is_manifold_solid(&b)?;
     if touching && closed {
-        if let Some(at) = filled_twice(k, &mut b, tolerance)? {
+        if let Some(at) = filled_twice(k, &mut b, how.tolerance)? {
             let at = [at.x, at.y, at.z];
             return Ok(Err(Error::FilledTwice { at }));
         }
@@ -258,16 +322,22 @@ fn sewn(
     Ok(Ok((Body::new(b), closed)))
 }
 
-/// `b`'s faces sewn within `tolerance` and oriented, with the number of edges left free: one
-/// stitch, then the edges still free onto the shared edges they lie on
-/// ([`close_onto_shared_edges`]). `requested`: the tolerance is a hard pairing distance.
-fn sew_faces(
+/// `b` glued, closed onto shared edges where that closes a space, and its faces oriented; the
+/// pairs `join_first` glued before any other at their seams.
+fn sewn(
     k: &mut Kernel,
     mut b: Brep,
-    tolerance: f64,
-    requested: bool,
-) -> solidcore::Result<Out<(Brep, u32)>> {
-    let outcome = if requested {
+    how: How,
+    join_first: &[JoinFirst],
+) -> solidcore::Result<Out<Sheets>> {
+    let How {
+        tolerance,
+        requested,
+        ..
+    } = how;
+    let outcome = if !join_first.is_empty() {
+        stitch_faces_joining_first(k, &mut b, tolerance, requested, join_first)
+    } else if requested {
         stitch_faces_at_requested_tolerance(k, &mut b, tolerance, false)
     } else {
         stitch_faces(k, &mut b, tolerance, None, false)
@@ -288,7 +358,25 @@ fn sew_faces(
         let mut marks = Marks::default();
         orient_trimmed_surfaces(k, b, env, &mut marks, true, lamina != 0, None)
     });
-    Ok(oriented.map(|_| (b, lamina)).map_err(status))
+    if let Err(e) = oriented {
+        return Ok(Err(status(e)));
+    }
+    Ok(completed(k, b, how)?.map(|b| (b, lamina)))
+}
+
+/// The sewn `b` with the trims a file lacks, and its tolerance raised over its widest item, as `how`
+/// says.
+fn completed(k: &mut Kernel, mut b: Brep, how: How) -> solidcore::Result<Out<Brep>> {
+    if how.imported {
+        give_missing_trims(k, &mut b)?;
+    }
+    if how.cover {
+        if let Err(e) = cover_widest_tolerance(k, &mut b) {
+            return Ok(Err(status(e)));
+        }
+    }
+    b.refresh_cached_topology();
+    Ok(Ok(b))
 }
 
 /// The solids in `b` that touch, given the faces of each shell ([`shells_apart`]): each sewn alone,
@@ -305,9 +393,9 @@ fn touching_shells_sewn(
     k: &mut Kernel,
     b: &mut Brep,
     shells: Vec<Vec<FaceId>>,
-    tolerance: f64,
-    requested: bool,
+    how: How,
 ) -> solidcore::Result<Option<Brep>> {
+    let tolerance = how.tolerance;
     // a region the kernel is unsure of is for the stitch of the whole
     let Ok(partitions) = faces_between_material(b) else {
         return Ok(None);
@@ -336,7 +424,7 @@ fn touching_shells_sewn(
     }
     let mut solids = Vec::new();
     for faces in shells {
-        let Some(solid) = sew_solid(k, b, &faces, tolerance, requested)? else {
+        let Some(solid) = sew_solid(k, b, &faces, how)? else {
             return Ok(None);
         };
         solids.push((faces, solid));
@@ -364,7 +452,7 @@ fn touching_shells_sewn(
             continue; // a cavity, sewn with the solid round it
         }
         faces.extend(own);
-        let Some(solid) = sew_solid(k, b, &faces, tolerance, requested)? else {
+        let Some(solid) = sew_solid(k, b, &faces, how)? else {
             return Ok(None);
         };
         pieces.push((depth, solid));
@@ -463,14 +551,18 @@ fn sew_solid(
     k: &mut Kernel,
     b: &mut Brep,
     faces: &[FaceId],
-    tolerance: f64,
-    requested: bool,
+    how: How,
 ) -> solidcore::Result<Option<Brep>> {
     let alone = faces_alone(k, b, faces)?;
-    let Ok((mut solid, 0)) = sew_faces(k, alone, tolerance, requested)? else {
+    // its tolerance and the trims a file lacks are for the whole body, in the end
+    let how = How {
+        cover: false,
+        imported: false,
+        ..how
+    };
+    let Ok((solid, 0)) = sewn(k, alone, how, &[])? else {
         return Ok(None);
     };
-    solid.refresh_cached_topology();
     let whole = bl::faces(&solid, None)?.len() == faces.len() && is_manifold_solid(&solid)?;
     Ok(whole.then_some(solid))
 }
@@ -486,6 +578,10 @@ pub fn solids_that_cross(body: &Body) -> Result<Option<[f64; 3]>> {
     read_body("stitch::solids_that_cross", body, |k, b| {
         let mut b = brep_copy(k, b)?;
         let tolerance = b.tolerance();
+        let how = How {
+            requested: true,
+            ..How::construction(tolerance)
+        };
         let mut left: BTreeSet<FaceId> = bl::faces(&b, None)?.into_iter().collect();
         let mut solids = Vec::new();
         while let Some(first) = left.pop_first() {
@@ -498,7 +594,7 @@ pub fn solids_that_cross(body: &Body) -> Result<Option<[f64; 3]>> {
                 }
                 at += 1;
             }
-            let Some(mut solid) = sew_solid(k, &mut b, &shell, tolerance, true)? else {
+            let Some(mut solid) = sew_solid(k, &mut b, &shell, how)? else {
                 return Ok(None);
             };
             let around = calculate_bounding_box(k, &mut solid, BoundingBoxOptions::default())?;
@@ -627,6 +723,425 @@ fn cavities_of(
     }
     let depths = holders.iter().map(Vec::len).collect();
     Ok(Some(Nesting { cavities, depths }))
+}
+
+/// Most times [`with_smooth_seams_joined`] sews one body again.
+const MAX_SEWN_AGAIN: usize = 32;
+
+/// Most parted seams [`with_smooth_seams_joined`] joins one by one, which changes the fewest; a
+/// body with more has them all joined at once first.
+const JOINED_ONE_BY_ONE: usize = 8;
+
+/// What [`with_smooth_seams_joined`] compares two sewings of the same sheets by, each face named
+/// by its id in the unsewn body.
+struct Seams {
+    /// The sheets that run on into each other facing opposite ways.
+    parted: Vec<PartedSeam>,
+    /// The edges two faces share.
+    shared: Vec<SharedEdge>,
+}
+
+/// The result `r`, `None` for a failure the caller does without; the kernel's stop is passed on.
+fn unless_stopped<T>(r: solidcore::Result<T>) -> solidcore::Result<Option<T>> {
+    match r {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// `today`, the sheets `unsewn` sewn in their stored order (`copies`: each entity of the body
+/// `today` was sewn from to its copy in `unsewn`), or, where it leaves sheets that run on into
+/// each other facing opposite ways ([`parted_seams`]), the same sheets with whole separate ones
+/// turned over ([`turned_one_way`]), which costs no edge, or sewn again with those joined first.
+/// Turning a face over cannot mend two that are connected: it would then disagree across the edge
+/// it does share (tangency-labs/solidcraft#38412).
+///
+/// Joining two sheets can turn a third, so it goes step by step, at most [`MAX_SEWN_AGAIN`]
+/// sewings in all. Each step joins one more parted seam of the last sewing, the first that comes
+/// out right ([`right`]), and the steps end where none does or none is parted. The result is
+/// the one with the fewest parted seams, the sheets turned over before any sewn again and the
+/// earliest of those, that the check of a stitched body passes; `today` itself, untouched, unless
+/// one has fewer than it.
+///
+/// Only sheets are sewn again: a body with a closed space, whose faces are turned by its
+/// material, is `today`.
+///
+/// # Errors
+/// The kernel's cancelled status; a copy without a face it copied.
+fn with_smooth_seams_joined(
+    k: &mut Kernel,
+    today: Sheets,
+    unsewn: &Brep,
+    copies: &CopyBrepMap<EntityRef>,
+    how: How,
+) -> solidcore::Result<Sheets> {
+    let names: BTreeMap<FaceId, FaceId> = bl::faces(&today.0, None)?
+        .into_iter()
+        .filter_map(|f| copy_of(copies, f).map(|named| (f, named)))
+        .collect();
+    let Some(Some(mut last)) = unless_stopped(seams_of(k, &today, &names, how))? else {
+        return Ok(today);
+    };
+    let mut best: Option<Sheets> = None;
+    let mut fewest = last.parted.len();
+    if fewest > 0 {
+        let turned = unless_stopped(turned_one_way(k, &today, unsewn, &last, &names, how))?;
+        if let Some((made, parted)) = turned.flatten() {
+            if parted == 0 {
+                return Ok(made);
+            }
+            fewest = parted;
+            best = Some(made);
+        }
+    }
+    let mut join_first: Vec<JoinFirst> = Vec::new();
+    let mut left = MAX_SEWN_AGAIN;
+    'steps: while !last.parted.is_empty() {
+        let mut tries: Vec<Vec<PartedSeam>> = Vec::new();
+        if last.parted.len() > JOINED_ONE_BY_ONE {
+            tries.push(last.parted.clone());
+        }
+        tries.extend(last.parted.iter().map(|seam| vec![seam.clone()]));
+        for seams in tries {
+            if left == 0 {
+                break 'steps;
+            }
+            left -= 1;
+            let mut asked = join_first.clone();
+            asked.extend(seams.iter().map(|seam| seam.join));
+            let again = unless_stopped(sewn_again(k, unsewn, how, &asked))?.flatten();
+            let Some((made, now)) = again else {
+                continue;
+            };
+            if !right(&last, &now, &seams) {
+                continue;
+            }
+            if now.parted.len() < fewest {
+                if unless_stopped(passes_check(k, &made.0))? != Some(true) {
+                    continue;
+                }
+                fewest = now.parted.len();
+                best = Some(made);
+            }
+            join_first = asked;
+            last = now;
+            continue 'steps;
+        }
+        break;
+    }
+    Ok(best.unwrap_or(today))
+}
+
+/// `today` with whole sheets turned over so that fewer run on into each other facing opposite ways,
+/// and the count of parted seams it has left; `None` where that takes turning over part of a
+/// sheet, or helps nothing. A sheet here is every face reached from one across edges, whatever else
+/// shares them: two of them share none, so turning one over costs no edge and no two faces come to
+/// disagree across one. Of the sheets that run on into each other, the one with the first face in
+/// the order of `unsewn` (the first body picked: [`gather`]) keeps its side.
+///
+/// A sheet turned over can come to face away from a third it faced the same way as, which is then
+/// turned too: each round adds what the last one's parted seams say of two sheets, and the rounds
+/// end where they say nothing new, at most [`MAX_SEWN_AGAIN`] of them.
+///
+/// `last` is `today`'s [`Seams`], its faces named through `names`. The result has the same shared
+/// edges, agreeing as they did, and passes the check of a stitched body.
+fn turned_one_way(
+    k: &mut Kernel,
+    today: &Sheets,
+    unsewn: &Brep,
+    last: &Seams,
+    names: &BTreeMap<FaceId, FaceId>,
+    how: How,
+) -> solidcore::Result<Option<(Sheets, usize)>> {
+    let place: BTreeMap<FaceId, usize> = bl::faces(unsewn, None)?
+        .into_iter()
+        .enumerate()
+        .map(|(i, f)| (f, i))
+        .collect();
+    let sheets = separate_sheets(&today.0, names, &place)?;
+    let sorted = |edges: &[SharedEdge]| {
+        let mut edges: Vec<_> = edges.iter().map(|e| (e.faces, e.agrees)).collect();
+        edges.sort_unstable();
+        edges
+    };
+    let mut over: BTreeMap<usize, bool> = BTreeMap::new();
+    let mut apart: BTreeMap<[usize; 2], bool> = BTreeMap::new();
+    let mut parted = last.parted.clone();
+    let mut best: Option<(Sheets, usize)> = None;
+    for _ in 0..MAX_SEWN_AGAIN {
+        let known = apart.len();
+        for seam in &parted {
+            let [x, y] = seam.join.faces.map(|f| sheets.get(&f).copied());
+            let (Some(x), Some(y)) = (x, y) else {
+                return Ok(None);
+            };
+            if x != y {
+                let turned = |sheet| over.get(&sheet).copied().unwrap_or(false);
+                let differ = turned(x) == turned(y);
+                apart.entry([x.min(y), x.max(y)]).or_insert(differ);
+            }
+        }
+        if apart.len() == known {
+            break;
+        }
+        over = sides(&apart);
+        let turned = |name: &FaceId| sheets.get(name).and_then(|s| over.get(s)) == Some(&true);
+        let Some((made, now)) = with_faces_turned(k, today, names, how, turned)? else {
+            break;
+        };
+        if sorted(&now.shared) != sorted(&last.shared) {
+            break;
+        }
+        let fewest = best.as_ref().map_or(last.parted.len(), |(_, left)| *left);
+        if now.parted.len() < fewest && passes_check(k, &made.0)? {
+            best = Some((made, now.parted.len()));
+        }
+        parted = now.parted;
+    }
+    Ok(best)
+}
+
+/// Whether each sheet of `apart` is turned over: `apart` says of two whether one of them is to be
+/// and the other not. The first of those it ties together keeps its side; of three that cannot
+/// all be as it says, the nearer to the first goes before.
+fn sides(apart: &BTreeMap<[usize; 2], bool>) -> BTreeMap<usize, bool> {
+    let mut beside: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
+    for (&[x, y], &differ) in apart {
+        beside.entry(x).or_default().push((y, differ));
+        beside.entry(y).or_default().push((x, differ));
+    }
+    let mut over: BTreeMap<usize, bool> = BTreeMap::new();
+    for &first in beside.keys() {
+        if over.contains_key(&first) {
+            continue;
+        }
+        over.insert(first, false);
+        let mut reached = vec![(first, false)];
+        let mut next = 0;
+        while let Some(&(sheet, side)) = reached.get(next) {
+            next += 1;
+            for &(other, differ) in beside.get(&sheet).into_iter().flatten() {
+                if let Entry::Vacant(slot) = over.entry(other) {
+                    slot.insert(side != differ);
+                    reached.push((other, side != differ));
+                }
+            }
+        }
+    }
+    over
+}
+
+/// A copy of `today` with the faces whose names `turned` picks turned over, and its [`Seams`].
+fn with_faces_turned(
+    k: &mut Kernel,
+    today: &Sheets,
+    names: &BTreeMap<FaceId, FaceId>,
+    how: How,
+    turned: impl Fn(&FaceId) -> bool,
+) -> solidcore::Result<Option<(Sheets, Seams)>> {
+    k.check_cancelled("stitch::with_faces_turned")?;
+    let (mut b, copies) = brep_copy_mapped(k, &today.0)?;
+    let mut copy_names = BTreeMap::new();
+    let mut turn = Vec::new();
+    for (&f, &name) in names {
+        let Some(copy) = copy_of(&copies, f) else {
+            return Ok(None);
+        };
+        copy_names.insert(copy, name);
+        if turned(&name) {
+            turn.push(copy);
+        }
+    }
+    with_kernel_callbacks(k, &mut b, |k, b, env| {
+        for f in turn {
+            swap_uv_with_notifications(k, b, f, env)?;
+        }
+        Ok(())
+    })?;
+    b.refresh_cached_topology();
+    let made = (b, today.1);
+    let now = seams_of(k, &made, &copy_names, how)?;
+    Ok(now.map(|now| (made, now)))
+}
+
+/// The separate sheet each face of `b` is of, by the face's name: the smallest `place` of the faces
+/// reached from it across edges.
+fn separate_sheets(
+    b: &Brep,
+    names: &BTreeMap<FaceId, FaceId>,
+    place: &BTreeMap<FaceId, usize>,
+) -> solidcore::Result<BTreeMap<FaceId, usize>> {
+    let mut beside: BTreeMap<FaceId, BTreeSet<FaceId>> = BTreeMap::new();
+    for e in bl::edges(b, None)? {
+        let faces = edge::faces(b, e, None)?;
+        let Some((&first, others)) = faces.split_first() else {
+            continue;
+        };
+        for &other in others {
+            beside.entry(first).or_default().insert(other);
+            beside.entry(other).or_default().insert(first);
+        }
+    }
+    let mut sheet_of: BTreeMap<FaceId, usize> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for &start in names.keys() {
+        if !seen.insert(start) {
+            continue;
+        }
+        let mut sheet = vec![start];
+        let mut next = 0;
+        while let Some(f) = sheet.get(next) {
+            next += 1;
+            let more = beside.get(f).into_iter().flatten().copied();
+            let more: Vec<FaceId> = more.filter(|f| seen.insert(*f)).collect();
+            sheet.extend(more);
+        }
+        let named: Vec<FaceId> = sheet.iter().filter_map(|f| names.get(f).copied()).collect();
+        let first = named.iter().filter_map(|f| place.get(f).copied()).min();
+        if let Some(first) = first {
+            sheet_of.extend(named.into_iter().map(|f| (f, first)));
+        }
+    }
+    Ok(sheet_of)
+}
+
+/// The copy of face `f` by the map of a [`brep_copy_mapped`].
+fn copy_of(copies: &CopyBrepMap<EntityRef>, f: FaceId) -> Option<FaceId> {
+    match copies.get_at(Some(EntityRef::Face(f))) {
+        Ok(Some(EntityRef::Face(copy))) => Some(copy),
+        _ => None,
+    }
+}
+
+/// [`Seams`] of `sheets`, its faces named through `names`; `None` for a body that is closed,
+/// encloses a space, or has a face with no name.
+fn seams_of(
+    k: &mut Kernel,
+    sheets: &Sheets,
+    names: &BTreeMap<FaceId, FaceId>,
+    how: How,
+) -> solidcore::Result<Option<Seams>> {
+    let (b, lamina) = sheets;
+    if *lamina == 0 || bl::regions(b, None)?.len() > 1 {
+        return Ok(None);
+    }
+    let named = |[x, y]: [FaceId; 2]| Some(face_pair(*names.get(&x)?, *names.get(&y)?));
+    let parted = parted_seams(k, b, how.tolerance)?
+        .into_iter()
+        .map(|seam| {
+            Some(PartedSeam {
+                join: JoinFirst {
+                    faces: named(seam.join.faces)?,
+                    ..seam.join
+                },
+                given_up: seam
+                    .given_up
+                    .into_iter()
+                    .map(named)
+                    .collect::<Option<_>>()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>();
+    // most bodies end here: only a parted seam needs the shared edges
+    let Some(parted) = parted else {
+        return Ok(None);
+    };
+    let shared = shared_edges(b)?
+        .into_iter()
+        .map(|edge| {
+            Some(SharedEdge {
+                faces: named(edge.faces)?,
+                ..edge
+            })
+        })
+        .collect::<Option<Vec<_>>>();
+    Ok(shared.map(|shared| Seams { parted, shared }))
+}
+
+/// A copy of `unsewn` sewn with the pairs `asked` (its own faces) joined first, and its
+/// [`Seams`]; `None` where the sewing is refused, closes a space, or does not join every pair
+/// asked for facing one way in one tangent plane all along the seam ([`joined_smoothly`]).
+fn sewn_again(
+    k: &mut Kernel,
+    unsewn: &Brep,
+    how: How,
+    asked: &[JoinFirst],
+) -> solidcore::Result<Option<(Sheets, Seams)>> {
+    k.check_cancelled("stitch::sewn_again")?;
+    let (copy, copies) = brep_copy_mapped(k, unsewn)?;
+    let mut names = BTreeMap::new();
+    for f in bl::faces(unsewn, None)? {
+        if let Some(copy) = copy_of(&copies, f) {
+            names.insert(copy, f);
+        }
+    }
+    let copied = asked.iter().map(|join| {
+        let [x, y] = join.faces;
+        Some(JoinFirst {
+            faces: face_pair(copy_of(&copies, x)?, copy_of(&copies, y)?),
+            ..*join
+        })
+    });
+    let Some(join_first) = copied.collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    let Ok(made) = sewn(k, copy, how, &join_first)? else {
+        return Ok(None);
+    };
+    let Some(seams) = seams_of(k, &made, &names, how)? else {
+        return Ok(None);
+    };
+    for join in &join_first {
+        if !joined_smoothly(k, &made.0, join, how.tolerance)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some((made, seams)))
+}
+
+/// Whether `now`, sewn with the parted `seams` of `last` joined first, costs no other edge:
+/// every edge two faces shared and agreed across they still do, but for the ones given up at those
+/// seams; no more edges are left open; and no two faces disagree across an edge that did not
+/// before.
+fn right(last: &Seams, now: &Seams, seams: &[PartedSeam]) -> bool {
+    let agreeing = |edges: &[SharedEdge]| {
+        let mut count: BTreeMap<[FaceId; 2], usize> = BTreeMap::new();
+        for edge in edges.iter().filter(|edge| edge.agrees) {
+            *count.entry(edge.faces).or_default() += 1;
+        }
+        count
+    };
+    let (mut kept, have) = (agreeing(&last.shared), agreeing(&now.shared));
+    // an edge given up once, though two parted pairs at one seam both name it
+    let mut given_up = Vec::new();
+    for seam in seams {
+        for pair in &seam.given_up {
+            let edge = (seam.join.at, *pair);
+            if given_up.contains(&edge) {
+                continue;
+            }
+            given_up.push(edge);
+            if let Some(count) = kept.get_mut(pair) {
+                *count = count.saturating_sub(1);
+            }
+        }
+    }
+    now.shared.len() >= last.shared.len()
+        && kept
+            .iter()
+            .all(|(pair, count)| have.get(pair).copied().unwrap_or(0) >= *count)
+        && now
+            .shared
+            .iter()
+            .all(|edge| edge.agrees || last.shared.contains(edge))
+}
+
+/// Whether the kernel's check, held as a stitch's result is, passes `b`.
+fn passes_check(k: &mut Kernel, b: &Brep) -> solidcore::Result<bool> {
+    let mut copy = brep_copy(k, b)?;
+    let check = check_brep_scoped(k, &mut copy, CheckLevel::Level2, ValidityScope::Stitched)?;
+    Ok(check.is_valid())
 }
 
 /// Copies of `bodies` put in one body, unsewn: the first copied, the others merged into it
