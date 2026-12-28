@@ -98,6 +98,13 @@ pub trait RailClassificationContext {
     fn trims_concave_overflow(&self) -> bool {
         true
     }
+    /// Not the fork's (#32426): whether an open concave round whose rail leaves its face across
+    /// the rim beside the edge's end wall is trimmed by both walls, where that run is otherwise
+    /// passed to the end or refused ([`RailsFit::end_rim_passed`]). The live session's says what
+    /// its caller set (`FilletSession::set_end_rim_trim`); off everywhere else.
+    fn trims_end_rims(&self) -> bool {
+        false
+    }
     /// Not the fork's (#16948): whether a concave round whose rail leaves its face partway
     /// across a sharp convex edge rides that edge ([`RailsFit::rides_edge`]) instead of being
     /// judged as running off its face. The live session's says what its caller set
@@ -690,6 +697,42 @@ mod tests {
     use crate::blend::fillet_geom::p1::{FilletEdge, FilletGeom, FilletVertex};
     use crate::intersect::point_class::PointClassType;
     use crate::math::Vec3;
+
+    #[test]
+    fn a_coplanar_split_is_not_an_end_wall() {
+        use crate::boolean::{api_brep::boolean_with_options, merge::MergeOptions};
+        use crate::geom::a_object::BooleanOperation;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let tool = create_box(&mut k, Vec3::new(5.0, -1.0, -1.0), 6.0, 12.0, 12.0).unwrap();
+        let mut body = boolean_with_options(
+            &mut k,
+            block,
+            tool,
+            BooleanOperation::Imprint,
+            MergeOptions::new(false, true, false, false, true),
+        )
+        .unwrap()
+        .result;
+        // The imprint splits the four long edges and adds four flat seams at x = 5.
+        let edges: Vec<_> = body.edges().ids().collect();
+        assert_eq!(edges.len(), 20);
+        for e in edges {
+            let t = edge::interval(&body, e).unwrap().evaluate(0.5);
+            let mid = edge::curve(&body, e)
+                .unwrap()
+                .unwrap()
+                .evaluate_point(&k, t)
+                .unwrap();
+            assert_eq!(
+                rails_fit::convex_end_side(&k, &mut body, e).unwrap(),
+                (mid.x - 5.0).abs() > 1e-8,
+                "edge at {mid:?}"
+            );
+        }
+    }
 
     /// A corner store resolving only corner types, through `F`; a blend corner (`NByTwo`)
     /// is one closed blend meeting itself.
