@@ -4211,7 +4211,7 @@ pub(crate) fn cylinder_chart_in(b: &Body, q: &Query, f: usize, host: usize, tol:
         return None;
     };
     // The place on `f`'s own axis level with the host's origin.
-    let origin = own + axis * (origin - own).dot(axis);
+    let origin = cad_geom::lean_geom::plane_shadow(own, origin, axis);
     let shape = Shape::Cylinder { origin, axis, e1, e2, radius, inward };
     let sag = (b.size() * 1e-4).max(1e-4);
     face_chart(b, q, &shape, f, sag, tol).ok().map(|(r, _)| r)
