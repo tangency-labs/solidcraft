@@ -2636,6 +2636,8 @@ struct FlangeLanding {
     m: crate::Mat,
     picks: Vec<Vec3>,
     turned: Vec<bool>,
+    /// How far beside the copied edges the edges lie, at most: 0 where they lie along them.
+    beside: f64,
 }
 
 /// A corner choice of a copied flange: the choice, which of the flange's bends (in the order it
@@ -2691,38 +2693,61 @@ pub(super) fn replay_sheet_flange(
     // The sheet with a free edge along every copied edge, the source's own first; and whether each
     // of those edges runs the other way than the copy of the source's does. The copied pick is a
     // point of the copied edge, not a person's click beside one: an edge as near as a click may be
-    // is another edge (#42005). An edge runs with the sheet's material on one side of it, so a copy
-    // onto the opposite edge of a panel, or a mirrored one, starts where the source ends.
-    let landing = |sheet: &crate::SurfaceSheet| -> Result<Option<FlangeLanding>> {
+    // is another edge (#42005). Where no sheet has them all, `near` takes the edge beside, as a wall
+    // a little lower has, and the feature says how far off it is. An edge runs with the sheet's
+    // material on one side of it, so a copy onto the opposite edge of a panel, or a mirrored one,
+    // starts where the source ends.
+    let landing = |sheet: &crate::SurfaceSheet, near: bool| -> Result<Option<FlangeLanding>> {
         let target = st.body(&sheet.body).map_or(own, |b| doc.model_body_component(b));
         let m = crate::mat_mul(&relative_transform(doc, own, target).unwrap_or(crate::IDENTITY), &moved);
         // As near as two points of the body are one, for the body copied from and the one landed on.
         let tol = [&source.body, &sheet.body].into_iter().filter_map(|name| st.body(name)).map(|b| b.body.tolerance()).sum::<f64>();
         let mut picks = Vec::with_capacity(source.edges.len());
         let mut turned = Vec::with_capacity(source.edges.len());
+        let mut beside = 0.0_f64;
         for edge in &source.edges {
             // A pick on a bend's line is refused there: no free edge either.
             let (pick, along) = (apply_point(&m, edge.pick), crate::apply_vector(&m, edge.way));
-            let Ok(Some(free)) = sheet.free_edge_along(pick, along, tol) else { return Ok(None) };
+            let free = match sheet.free_edge_along(pick, along, tol) {
+                Ok(Some(free)) => free,
+                _ if near => {
+                    let Ok(Some((free, off))) = sheet.free_edge_beside(pick, along) else { return Ok(None) };
+                    beside = beside.max(off);
+                    free
+                }
+                _ => return Ok(None),
+            };
             let (on, way) = sheet.free_edge_run(&free, pick)?;
             // An edge that ends short of the copied pick is picked on itself.
             picks.push(if on.dist(pick) <= tol { pick } else { on });
             turned.push(affine::distance_along([0.0; 3], along.into(), way.into()) < 0.0);
         }
-        Ok(Some(FlangeLanding { body: sheet.body.clone(), component: target, m, picks, turned }))
+        Ok(Some(FlangeLanding { body: sheet.body.clone(), component: target, m, picks, turned, beside }))
     };
     let (first, others): (Vec<_>, Vec<_>) =
         st.surface_sheets.iter().filter(|s| body.as_ref().is_none_or(|name| name.0 == s.body)).partition(|s| s.body == source.body);
     let mut landed = None;
-    for sheet in first.into_iter().chain(others) {
-        landed = landing(sheet)?;
+    let sheets: Vec<_> = first.into_iter().chain(others).collect();
+    for (sheet, near) in [false, true].into_iter().flat_map(|near| sheets.iter().map(move |sheet| (*sheet, near))) {
+        landed = landing(sheet, near)?;
         if landed.is_some() {
             break;
         }
     }
-    let Some(FlangeLanding { body: name, component: target, m, picks, turned }) = landed else {
+    let Some(FlangeLanding { body: name, component: target, m, picks, turned, beside }) = landed else {
         return Err(DocError::Invalid("the copied flange must land on a free sheet edge; change the mirror plane or pattern spacing".into()));
     };
+    if beside > 0.0 {
+        let off = if beside < 0.0001 { "less than 0.0001".to_owned() } else { crate::frame::short(beside) };
+        let note = format!(
+            "a copy of {} is on the nearest free edge, {off} mm beside the copied edge: if {} stands on a tab, copy the tab too",
+            src.name, src.name
+        );
+        // Several copies may land as far beside.
+        if warning.as_ref().is_none_or(|said| !said.contains(&note)) {
+            append_warning(warning, note);
+        }
+    }
     // How many bends each edge makes, for the corner choices: one, or one for each run of segments.
     let bends_of = if corners.is_empty() {
         Vec::new()

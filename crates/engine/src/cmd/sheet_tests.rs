@@ -18299,12 +18299,12 @@ fn a_patterned_tab_carries_its_flange_along_the_wall() {
     }
 }
 
-/// The lip copied without its tab has no edge to land on, 4 mm above the other wall's top: refused,
-/// and the design stays as it was. So is a flange copied after a tab that the sheet can't hold: the
-/// other wall is only 15 high, so the copied tab stands clear of it, and building the sheet for the
-/// flange copied onto the wall's end would leave the tab out.
+/// A flange is copied after a tab that the sheet can't hold: the other wall is only 15 high, so the
+/// copied tab stands clear of it, and building the sheet for the flange copied onto the wall's end
+/// would leave the tab out. Refused, and the design stays as it was. So is a lip copied without its
+/// tab 4.5 mm above the other wall's top, further than twice the thickness from any edge.
 #[test]
-fn a_flange_copied_without_its_tab_is_refused() {
+fn a_copied_flange_that_would_lose_a_tab_or_has_no_edge_near_is_refused() {
     let refused = |s: &mut Session, features: Value| {
         let (before, count) = (volume(s), s.doc.features.len());
         let mirror = json!({"features": features, "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}});
@@ -18312,17 +18312,49 @@ fn a_flange_copied_without_its_tab_is_refused() {
         assert_eq!((volume(s), s.doc.features.len()), (before, count));
         why
     };
-    let mut s = plate_with_walls(20.0, 20.0);
-    tab_on_the_wall(&mut s, 4.0, (10.0, 40.0));
-    lip_on_the_wall(&mut s, 25.0, 24.0);
-    let why = refused(&mut s, json!(["Lip"]));
-    assert!(why.contains("must land on a free sheet edge"), "{why}");
-
     let mut s = plate_with_walls(20.0, 15.0);
     tab_on_the_wall(&mut s, 4.0, (10.0, 40.0));
     run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 80, 12]], "height": 10, "name": "End"}));
     let why = refused(&mut s, json!(["Tab", "End"]));
     assert!(why.contains("the copy of End would build") && why.contains("can't hold"), "{why}");
+
+    let mut s = plate_with_walls(20.0, 20.0);
+    tab_on_the_wall(&mut s, 4.5, (10.0, 40.0));
+    lip_on_the_wall(&mut s, 25.0, 24.5);
+    let why = refused(&mut s, json!(["Lip"]));
+    assert!(why.contains("must land on a free sheet edge"), "{why}");
+}
+
+/// A flange copied onto a wall a little lower than its own, or by a mirror that leans, goes on that
+/// wall's top, as it always did, and says how far beside the copied edge it is. The lower wall is
+/// 80 x 2 for each mm less, and each lip adds [`lip_adds`] of 80. So does a lip copied without the
+/// 30 x 4 x 2 = 240 mm3 tab it stands on, onto the whole top of the other wall 4 mm below: it adds
+/// [`lip_adds`] of its own 30 and of 80, and is no longer silent.
+#[test]
+fn a_flange_copied_beside_an_edge_says_how_far() {
+    let copied = |s: &mut Session, lean: f64| {
+        run(s, "solid.mirror", json!({"features": ["Lip"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, lean]}}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        s.model.results.iter().filter_map(|r| r.warning.clone()).collect::<Vec<_>>()
+    };
+    for (left, lean, off) in [(19.0, 0.0, "1 mm"), (19.999, 0.0, "0.001 mm"), (16.5, 0.0, "3.5 mm"), (21.0, 0.0, "1 mm"), (20.0, 1e-5, "mm")] {
+        let mut s = plate_with_walls(20.0, left);
+        lip_on_the_wall(&mut s, 40.0, 20.0);
+        let said = copied(&mut s, lean);
+        let [note] = said.as_slice() else { panic!("one message at {left}, leaning {lean}: {said:?}") };
+        assert!(note.contains(&format!("{off} beside the copied edge")), "{left}, leaning {lean}: {note}");
+        let want = WALLED - (20.0 - left) * 160.0 + lip_adds(160.0);
+        assert!(rel(volume(&mut s), want) < 1e-9, "{left}, leaning {lean}: {}, not {want}", volume(&mut s));
+        flat(&mut s);
+    }
+
+    let mut s = plate_with_walls(20.0, 20.0);
+    tab_on_the_wall(&mut s, 4.0, (10.0, 40.0));
+    lip_on_the_wall(&mut s, 25.0, 24.0);
+    let said = copied(&mut s, 0.0);
+    assert!(matches!(said.as_slice(), [note] if note.contains("4 mm beside the copied edge") && note.contains("copy the tab too")), "{said:?}");
+    let want = WALLED + 240.0 + lip_adds(110.0);
+    assert!(rel(volume(&mut s), want) < 1e-9, "{}, not {want}", volume(&mut s));
 }
 
 /// A lip on the whole top of one wall is copied onto the whole top of the other: [`lip_adds`] of 80

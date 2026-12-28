@@ -892,14 +892,25 @@ impl SurfaceSheet {
     /// point `p` and runs the way `way` (its length), and the edge is on that line to within `tol`,
     /// anywhere across the sheet's rim. Of several it is the one nearest `p`, which may lie past the
     /// end of a shorter edge by as much as [`SurfaceSheet::free_edge_at`] allows a pick. `None`, and
-    /// refused, as there: a copied pick is exact, so an edge beside the line is another edge (#42005).
+    /// refused, as there: an edge beside the line is another edge (#42005).
     pub fn free_edge_along(&self, p: Vec3, way: Vec3, tol: f64) -> Result<Option<FreeEdge>> {
-        self.free_edge_near(p, Some((way, tol)))
+        self.free_edge_near(p, Some((way, Some(tol))))
     }
 
-    /// [`SurfaceSheet::free_edge_at`], or with the way and the tolerance of a copied edge
-    /// [`SurfaceSheet::free_edge_along`].
-    fn free_edge_near(&self, p: Vec3, copied: Option<(Vec3, f64)>) -> Result<Option<FreeEdge>> {
+    /// The free edge nearest a copied edge that no edge of the sheet lies along (see
+    /// [`SurfaceSheet::free_edge_along`]): as near as [`SurfaceSheet::free_edge_at`] reads a pick, and
+    /// running more along the copied edge than across it. A wall a little lower than the one copied
+    /// from has its top there. With how far beside the edge's line the point `p` of the copy lies.
+    pub fn free_edge_beside(&self, p: Vec3, way: Vec3) -> Result<Option<(FreeEdge, f64)>> {
+        let Some(edge) = self.free_edge_near(p, Some((way, None)))? else { return Ok(None) };
+        let (on, run) = self.free_edge_run(&edge, p)?;
+        let Some(d) = cad_geom::affine::directed_unit(run.into()) else { return Ok(None) };
+        Ok(Some((edge, across(on.into(), d, p.into()))))
+    }
+
+    /// [`SurfaceSheet::free_edge_at`], or with the way of a copied edge and the tolerance it is met
+    /// to [`SurfaceSheet::free_edge_along`], or without that [`SurfaceSheet::free_edge_beside`].
+    fn free_edge_near(&self, p: Vec3, copied: Option<(Vec3, Option<f64>)>) -> Result<Option<FreeEdge>> {
         match self.edge_near(p, copied)? {
             Some((_, None)) => err("that edge is the bend line of a flange; pick a free edge of the sheet"),
             near => Ok(near.and_then(|(_, edge)| edge)),
@@ -920,7 +931,7 @@ impl SurfaceSheet {
 
     /// The edge [`SurfaceSheet::free_edge_near`] reads at the point `p` and how far off it lies:
     /// `None` for the edge where a bend's is nearer than any free one.
-    fn edge_near(&self, p: Vec3, copied: Option<(Vec3, f64)>) -> Result<Option<(f64, Option<FreeEdge>)>> {
+    fn edge_near(&self, p: Vec3, copied: Option<(Vec3, Option<f64>)>) -> Result<Option<(f64, Option<FreeEdge>)>> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let folded = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?;
         let t = self.sheet.thickness;
@@ -936,11 +947,15 @@ impl SurfaceSheet {
             let at = Vec2::new(q.x, q.y);
             let off = cad_geom::plane_geom::off_layer(q, t);
             // Whether the line from `a` to `b` is the copied edge's: both ends of that edge's run from
-            // the pick lie on it, and level with the sheet.
+            // the pick lie on it, and level with the sheet. Without a tolerance, whether it runs more
+            // that way than across it.
             let on_line = |a: Vec2, b: Vec2| {
                 copied.is_none_or(|(way, tol)| {
                     let Some(d) = cad_geom::affine::directed_unit((b - a).extend(0.0).into()) else { return false };
                     let w = place.inverse().vector(way);
+                    let Some(tol) = tol else {
+                        return cad_geom::affine::distance_along([0.0; 3], d, w.into()).abs() > across([0.0; 3], d, w.into());
+                    };
                     let gap = |x: Vec2| across(a.extend(0.0).into(), d, x.extend(0.0).into());
                     off <= tol && w.z.abs() <= tol && [at, at + Vec2::new(w.x, w.y)].into_iter().all(|x| gap(x) <= tol)
                 })
