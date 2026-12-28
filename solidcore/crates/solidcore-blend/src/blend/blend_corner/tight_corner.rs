@@ -341,7 +341,7 @@ fn edge_tangent_leaving(
 
 /// Strict dihedral convexity of a manifold edge bounding solid material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EdgeConvexity {
+pub(crate) enum EdgeConvexity {
     /// Material wedge spans more than a half turn (e.g. pocket floor).
     Concave,
     /// Material wedge spans less than a half turn (e.g. box top perimeter).
@@ -351,7 +351,7 @@ enum EdgeConvexity {
 /// Read-only convexity classification on `edge_id` at its midpoint: returns `Some(Concave)`
 /// or `Some(Convex)` for a manifold edge bounding solid material with a non-tangent dihedral
 /// angle, or `None` for a sheet/wire/tangent edge, without modifying `target`.
-fn edge_convexity_readonly(
+pub(crate) fn edge_convexity_readonly(
     k: &Kernel,
     target: &Brep,
     edge_id: EdgeId,
