@@ -387,6 +387,8 @@ impl Drag {
             }
             // A geometric miss consumes no live edit or sequence number.
             Err(ResolveError::Unavailable) if !commit => return Ok(self.last),
+            // A release can preserve a live edit only if a sample was published.
+            Err(ResolveError::Unavailable) if self.sequence == 0 => return Err(ResolveError::Unavailable.to_string()),
             Err(ResolveError::Unavailable) => (self.last, None),
             Err(error) => return Err(error.to_string()),
         };
