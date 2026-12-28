@@ -434,7 +434,14 @@ fn turned_outward_of(body: &Body) -> Option<Body> {
     if !matches!(failed, solidcore_ops::SolidTest::Invalid | solidcore_ops::SolidTest::VolumeNegative) {
         return None;
     }
-    let mut record = r.clone();
+    let turned = turned_over(body).ok()?;
+    turned.ops_body()?.0.check_solid().ok()?;
+    Some(turned)
+}
+
+/// `body` with every face used on its other side, its volume negated.
+pub(crate) fn turned_over(body: &Body) -> Result<Body> {
+    let mut record = body.record().clone();
     for shell in &mut record.shells {
         if let b::Shell::Faces { faces, .. } = shell {
             for side in faces {
@@ -443,10 +450,8 @@ fn turned_outward_of(body: &Body) -> Option<Body> {
         }
     }
     // The edges' uses follow the faces' sides: canonical order walks them again.
-    let record = record.canonical().ok()?.brep;
-    let turned = Body::from_record(record).ok()?.with_color(body.color());
-    turned.ops_body()?.0.check_solid().ok()?;
-    Some(turned)
+    let record = record.canonical().map_err(|e| KernelError::Invalid(format!("turning a body over: {e}")))?.brep;
+    Ok(Body::from_record(record)?.with_color(body.color()))
 }
 
 fn largest_tolerance(r: &Brep) -> f64 {
@@ -544,7 +549,7 @@ fn rebuilt_face(r: &Brep, f: usize) -> Result<Option<b::Face>> {
             };
             *end = u32::try_from(k).map_err(|_| invalid("too many vertices"))?;
         }
-        edges.push(TrimEdge { curve: &edge.curve, nurbs: edge.nurbs.as_ref(), interval: edge.interval, vertices: ends, tolerance: edge.tolerance });
+        edges.push(TrimEdge { curve: &edge.curve, nurbs: edge.nurbs.as_deref(), interval: edge.interval, vertices: ends, tolerance: edge.tolerance });
     }
     let points = vertices
         .iter()
@@ -571,14 +576,14 @@ fn rebuilt_face(r: &Brep, f: usize) -> Result<Option<b::Face>> {
     };
     let pcurves = solidcraft_smlib::pcurves::SmlibTrims.trims(&trim).map_err(KernelError::Failed)?;
     let mut out = face.clone();
-    out.nurbs = Some(form);
+    out.nurbs = Some(form.into());
     out.domain = domain;
     let mut it = pcurves.into_iter();
     for l in &mut out.loops {
         let b::Loop::Edges { edges } = l else { continue };
         let pcs = it.next().ok_or_else(|| invalid("pcurves of a loop"))?;
         for (u, pc) in edges.iter_mut().zip(pcs) {
-            u.pcurve = pc;
+            u.pcurve = pc.into();
         }
     }
     Ok(Some(out))
@@ -1095,7 +1100,7 @@ mod tests {
     #[track_caller]
     fn comes_back(solid: &Body, gone: &[[f64; 3]], holes: usize) {
         let want = measure(solid).unwrap();
-        let gone: std::collections::BTreeSet<usize> = gone.iter().map(|p| crate::surfaces::picked_face(solid, v3(*p)).unwrap()).collect();
+        let gone: std::collections::BTreeSet<usize> = gone.iter().map(|p| crate::surfaces::nearest_face(solid, v3(*p)).unwrap()).collect();
         let kept: Vec<Vec3> = (0..solid.face_count()).filter(|f| !gone.contains(f)).map(|f| on_face(solid, f)).collect();
         let open = copy_faces(solid, &kept).unwrap();
         assert_eq!(open.face_count() + gone.len(), solid.face_count());
@@ -1149,7 +1154,7 @@ mod tests {
     #[test]
     fn a_planar_rim_on_a_curved_wall_still_calls_for_a_tangent_patch() {
         let cylinder = bore(0.0, 0.0, 0.0, 5.0, 10.0);
-        let top = crate::surfaces::picked_face(&cylinder, Vec3::new(0.0, 0.0, 10.0)).unwrap();
+        let top = crate::surfaces::nearest_face(&cylinder, Vec3::new(0.0, 0.0, 10.0)).unwrap();
         let kept: Vec<_> = (0..cylinder.face_count()).filter(|&f| f != top).map(|f| on_face(&cylinder, f)).collect();
         let open = copy_faces(&cylinder, &kept).unwrap();
         let record = open.record();
@@ -2023,7 +2028,7 @@ mod tests {
                         if let Loop::Edges { edges: loop_edges } = l {
                             for oe in loop_edges {
                                 if oe.edge == ei {
-                                    oe.pcurve = Curve2::Spline { knots: knots.clone(), points: pts.clone() };
+                                    oe.pcurve = Curve2::Spline { knots: knots.clone(), points: pts.clone() }.into();
                                 }
                             }
                         }
@@ -2116,7 +2121,7 @@ mod tests {
                     if let Loop::Edges { edges } = l {
                         for oe in edges {
                             if oe.edge == ei3 {
-                                oe.pcurve = Curve2::Spline { knots: vec![t30, t30, t31, t31], points: vec![project(a3), project(b3)] };
+                                oe.pcurve = Curve2::Spline { knots: vec![t30, t30, t31, t31], points: vec![project(a3), project(b3)] }.into();
                             }
                         }
                     }
@@ -2195,7 +2200,7 @@ mod tests {
         let wall_face =
             stale_rec.faces.iter_mut().find(|f| !matches!(f.surface, solidcore_record::brep::Surface::Plane { .. })).expect("cylindrical wall face");
         if let solidcore_record::brep::Loop::Edges { edges } = &mut wall_face.loops[0] {
-            if let solidcore_record::brep::Curve2::Spline { points, .. } = &mut edges[0].pcurve {
+            if let solidcore_record::brep::Curve2::Spline { points, .. } = &mut *edges[0].pcurve {
                 points[0][0] += 0.25;
             } else {
                 panic!("expected spline pcurve");
@@ -2270,7 +2275,7 @@ mod tests {
                 frame.y_axis = rot(frame.y_axis);
             }
             let mut nurbs = cyl_side.nurbs.clone();
-            let (u_min, u_period, v_min, v_period) = if let Some(Surface::RationalSpline { u_knots, v_knots, homogeneous }) = &mut nurbs {
+            let (u_min, u_period, v_min, v_period) = if let Some(Surface::RationalSpline { u_knots, v_knots, homogeneous }) = nurbs.as_deref_mut() {
                 for row in homogeneous.iter_mut() {
                     for h in row.iter_mut() {
                         let nx = h[0] * c - h[1] * s;
@@ -2303,7 +2308,7 @@ mod tests {
                     let p0 = record.vertices[ed.vertices[0] as usize].point;
                     let p1 = record.vertices[ed.vertices[1] as usize].point;
                     let [t0, t1] = ed.interval;
-                    oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![uv_of(p0), uv_of(p1)] };
+                    oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![uv_of(p0), uv_of(p1)] }.into();
                 }
             }
         }
@@ -2423,7 +2428,7 @@ mod tests {
             .map(|u| t0 + u * (t1 - t0))
             .collect();
         rec.edges[ei].curve = Curve::Circle { frame: Frame { origin: frame.origin, x_axis: x_rot, y_axis: y_rot }, radius };
-        rec.edges[ei].nurbs = Some(Curve::RationalSpline { knots: bad_knots, homogeneous: bad_h });
+        rec.edges[ei].nurbs = Some(Curve::RationalSpline { knots: bad_knots, homogeneous: bad_h }.into());
         rec.edges[ei].tolerance = 1e-4;
         rec.vertices[v_idx].tolerance = 1e-4;
 
@@ -2491,7 +2496,10 @@ mod tests {
         });
         let pcurve = b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(a), uv(c)] };
         r.faces[top].loops.push(b::Loop::Edges {
-            edges: vec![b::OrientedEdge { edge, forward: true, pcurve: pcurve.clone() }, b::OrientedEdge { edge, forward: false, pcurve }],
+            edges: vec![
+                b::OrientedEdge { edge, forward: true, pcurve: pcurve.clone().into() },
+                b::OrientedEdge { edge, forward: false, pcurve: pcurve.into() },
+            ],
         });
         let bad = Body::from_record(r.canonical().unwrap().brep).unwrap();
         assert!(bad.smlib_refusal().is_none(), "SMLib takes the part");
@@ -2548,7 +2556,10 @@ mod tests {
         });
         let pcurve = b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(a), uv(c)] };
         r.faces[top].loops.push(b::Loop::Edges {
-            edges: vec![b::OrientedEdge { edge, forward: true, pcurve: pcurve.clone() }, b::OrientedEdge { edge, forward: false, pcurve }],
+            edges: vec![
+                b::OrientedEdge { edge, forward: true, pcurve: pcurve.clone().into() },
+                b::OrientedEdge { edge, forward: false, pcurve: pcurve.into() },
+            ],
         });
         r.faces[top].loops.push(b::Loop::Vertex { vertex: first });
         let bad = Body::from_record(r.canonical().unwrap().brep).unwrap();
