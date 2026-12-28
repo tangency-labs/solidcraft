@@ -23,7 +23,7 @@ use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
 
 use crate::fonts::fallback::{self, Han, Query};
-use crate::fonts::{DEFAULT_FONT_FAMILY, FontData, SavedFontNote, face_at, face_family, font_data_saved, font_data_styled, font_dirs, variable_bold};
+use crate::fonts::{DEFAULT_FONT_FAMILY, FontData, SavedFontNote, face_at, face_family, font_data_saved, font_data_styled, font_dirs};
 use crate::link::{LinkGeom, LinkKind, LinkSource, MAX_LINK_ENTITIES};
 use crate::model::{Result, Sketch, SketchError};
 use crate::text_corners;
@@ -317,6 +317,9 @@ fn is_one(x: &f64) -> bool {
     *x == 1.0
 }
 
+/// How far every side of a letter moves outwards where bold is made up, as a part of the capital
+/// height: its strokes get a sixteenth of that height heavier, about what a bold face adds.
+const HEAVIER: f64 = 1.0 / 32.0;
 /// How far a slanted (made-up italic) glyph leans: 12 degrees.
 pub(crate) const SLANT_DEG: f64 = 12.0;
 /// Largest letter spacing (mm either way) and line spacing factor accepted.
@@ -356,6 +359,8 @@ pub struct TextMetrics<'a> {
     fallback: Option<ttf_parser::GlyphId>,
     letter_spacing: f64,
     line_spacing: f64,
+    /// How far each side of a glyph moves outwards, in font units, where bold is made up; else 0.
+    heavier: f64,
     /// The font's bytes, face index, and optional variable weight (`wght`), for shaping.
     bytes: &'a [u8],
     index: u32,
@@ -421,8 +426,10 @@ impl<'a> TextMetrics<'a> {
         if let Some(weight) = font.weight {
             face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight);
         }
+        let cap = cap_height(&face);
         Ok(TextMetrics {
-            cap: cap_height(&face),
+            cap,
+            heavier: if font.heavier { cap * HEAVIER } else { 0.0 },
             pitch: f64::from(face.ascender()) - f64::from(face.descender()) + f64::from(face.line_gap()),
             fallback: face.glyph_index('?'),
             letter_spacing: style.letter_spacing,
@@ -434,6 +441,12 @@ impl<'a> TextMetrics<'a> {
             face,
             on_paper: false,
         })
+    }
+
+    /// The advance (mm) of a glyph the font moves on by `advance` font units, at `k` mm per unit: a letter made
+    /// heavier needs as much more room as it gets wider, a mark needs none.
+    fn room(&self, advance: f64, k: f64) -> f64 {
+        if advance == 0.0 { 0.0 } else { (advance + 2.0 * self.heavier) * k }
     }
 
     /// The capital height text is scaled by, in font units ([`cap_height`]).
@@ -486,7 +499,7 @@ impl<'a> TextMetrics<'a> {
         let mut pen = 0.0f64;
         line.char_indices().filter_map(move |(cluster, ch)| {
             let id = self.face.glyph_index(ch).or(self.fallback)?;
-            let advance = f64::from(self.face.glyph_hor_advance(id).unwrap_or(0)) * k;
+            let advance = self.room(f64::from(self.face.glyph_hor_advance(id).unwrap_or(0)), k);
             let x = pen;
             pen += advance + self.letter_spacing;
             Some(Glyph { id, x, advance, rise: 0.0, cluster })
@@ -601,7 +614,7 @@ impl<'a> TextMetrics<'a> {
         buffer.guess_segment_properties();
         let shaped = shaper.shape(buffer, ShapeOptions::new().features(&kerning_off));
         for (glyph, place) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
-            let advance = f64::from(place.x_advance) * k;
+            let advance = self.room(f64::from(place.x_advance), k);
             laying.glyphs.push(Glyph {
                 id: ttf_parser::GlyphId(u16::try_from(glyph.glyph_id).ok()?),
                 x: laying.pen + f64::from(place.x_offset) * k,
@@ -852,12 +865,12 @@ pub struct SavedTextGeometry {
     pub note: Option<SavedFontNote>,
     pub missing: Vec<char>,
     /// True when `font_data_saved` fell back to the built-in font (`data.path().is_none()`),
-    /// false when the requested font's own face (requested style or regular fallback) was used.
+    /// false when the requested font's own face was used.
     pub used_builtin: bool,
 }
 
-/// [`text_geometry_styled`] for a text saved in a design: when this computer lacks its font or
-/// its bold face, it is set in what is here instead, with a note saying so ([`font_data_saved`],
+/// [`text_geometry_styled`] for a text saved in a design: when this computer lacks its font,
+/// it is set in what is here instead, with a note saying so ([`font_data_saved`],
 /// #19230).
 pub fn saved_text_geometry(
     font: Option<&str>,
@@ -1022,11 +1035,8 @@ fn sketch_fallback_faces(dirs: &[PathBuf], lacking: &BTreeSet<char>, style: &Tex
             Some(place) => *place,
             None => {
                 let Some(mut face_data) = face_at(&key.0, key.1) else { continue };
-                if style.bold
-                    && ttf_parser::Face::parse(face_data.bytes(), face_data.index).is_ok_and(|f| !f.is_bold())
-                    && let Some(weight) = variable_bold(&face_data)
-                {
-                    face_data.weight = Some(weight);
+                if style.bold && ttf_parser::Face::parse(face_data.bytes(), face_data.index).is_ok_and(|f| !f.is_bold()) {
+                    face_data.embolden();
                 }
                 if TextMetrics::new(&face_data, style).is_err() {
                     continue;
@@ -1089,7 +1099,9 @@ pub(crate) fn lay_text_with_missing_in(
     // Only installed fallbacks can vary between computers and trigger a saved-font warning.
     let system_faces = other_data.len();
     if text.contains('⌀') && metrics.is_missing('⌀') {
-        other_data.push(crate::fonts::drawing_symbols());
+        let mut symbols = crate::fonts::drawing_symbols();
+        symbols.heavier = style.bold;
+        other_data.push(symbols);
         found.insert('⌀', other_data.len());
     }
     let mut unresolved_complex = lacking.iter().any(|ch| !found.contains_key(ch));
@@ -1114,6 +1126,8 @@ pub(crate) fn lay_text_with_missing_in(
         std::iter::once(shear).chain(other_metrics.iter().map(|f| if style.italic && !f.is_italic() { lean } else { 0.0 })).collect();
 
     let mut out = Vec::new();
+    // The heavier glyphs worked out so far, by face, glyph and whether they stand on a letter: the same letters come again.
+    let mut heavy: HashMap<(usize, u16, bool), Vec<Vec<Seg2>>> = HashMap::new();
     let mut used_fallback = false;
     let mut missing = Vec::new();
     let mut seen_missing = HashSet::new();
@@ -1187,17 +1201,25 @@ pub(crate) fn lay_text_with_missing_in(
                     ob.finish();
                     ob.loops
                 };
-                let mut loops = outline(origin, dir, up, rise);
                 // Asked of the glyph upright at the sketch's origin and cut there, then set in its
                 // place, so every copy of a letter is cut alike, whatever way it faces, and the
                 // answer is worked out once.
-                let upright = outline(Vec2::ZERO, Vec2::X, Vec2::new(0.0, 1.0), 0.0);
-                if let Some(how) = text_corners::corner_for(&upright, noise, height)?
-                    && let Some(cut) = text_corners::cut(&upright, noise, how)
-                {
-                    let place = Rigid2::along_unit(dir, origin + up * rise);
-                    loops = cut.iter().map(|contour| contour.iter().map(|s| place.seg(s)).collect()).collect();
+                let mut upright = outline(Vec2::ZERO, Vec2::X, Vec2::new(0.0, 1.0), 0.0);
+                let by = face_metrics.heavier * face_scale;
+                if by > 0.0 {
+                    // The pen moved on past the wider letter before a mark that stands on it.
+                    let after_letter = advance == 0.0 && !run.rtl;
+                    let made = heavy.entry((run.face, gid.0, after_letter));
+                    upright = made.or_insert_with(|| heavier_letter(&upright, by, face_metrics.cap * face_scale, after_letter)).clone();
                 }
+                let place = Rigid2::along_unit(dir, origin + up * rise);
+                let placed = |loops: &[Vec<Seg2>]| loops.iter().map(|contour| contour.iter().map(|s| place.seg(s)).collect()).collect();
+                let cut = text_corners::corner_for(&upright, noise, height)?.and_then(|how| text_corners::cut(&upright, noise, how));
+                let loops: Vec<Vec<Seg2>> = match cut {
+                    Some(cut) => placed(&cut),
+                    None if by > 0.0 => placed(&upright),
+                    None => outline(origin, dir, up, rise),
+                };
                 out.extend(loops.iter().flatten().filter_map(LinkGeom::from_seg));
                 // A font can give a glyph any number of points: stop where the link would be refused anyway.
                 if out.len() > MAX_LINK_ENTITIES {
@@ -1216,6 +1238,14 @@ pub(crate) fn lay_text_with_missing_in(
         return Err(SketchError::Invalid("the text does not fit its path".into()));
     }
     Ok((out, unresolved_complex, used_fallback, missing))
+}
+
+/// The outline `loops` of a glyph standing on y = 0 with every side moved out `by`, its capitals still `cap` high and
+/// its left edge where it was; a mark set `after_letter` stays over that letter's middle instead. A glyph too fine to
+/// be made heavier stays as it is.
+fn heavier_letter(loops: &[Vec<Seg2>], by: f64, cap: f64, after_letter: bool) -> Vec<Vec<Seg2>> {
+    let shift = if after_letter { -by } else { by };
+    cad_geom::heavier_glyph::heavier_glyph(loops, by, cap, shift).unwrap_or_else(|| loops.to_vec())
 }
 
 /// Default-ignorable codepoints hidden by HarfRust during shaping (`ot_shape::hide_default_ignorables`).

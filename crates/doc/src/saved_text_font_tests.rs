@@ -33,16 +33,15 @@ fn a_saved_text_in_a_font_that_is_not_installed_keeps_its_outlines_in_the_built_
 }
 
 #[test]
-fn a_saved_bold_text_in_the_built_in_font_falls_back_to_its_regular_face() {
+fn a_saved_bold_text_in_the_built_in_font_is_drawn_heavier() {
     let mut sk = saved("", true);
     let warnings = refresh(&mut sk);
     assert!(!sk.curves.is_empty(), "the text lost its outlines: {warnings:?}");
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].contains("no bold face") && warnings[0].contains("regular face"), "{warnings:?}");
-    // In a font it has, nothing to say.
+    assert_eq!(warnings, Vec::<String>::new());
     let mut plain = saved("", false);
     assert_eq!(refresh(&mut plain), Vec::<String>::new());
-    assert!(!plain.curves.is_empty());
+    let area = |sk: &Sketch| find_profiles(sk).iter().map(|p| p.area).sum::<f64>();
+    assert!(area(&sk) > 1.2 * area(&plain), "{} {}", area(&sk), area(&plain));
 }
 
 #[test]
@@ -87,17 +86,16 @@ fn refresh_links_warns_on_missing_glyphs_and_stays_silent_for_supported_text() {
 }
 
 #[test]
-fn bold_regular_fallback_keeps_requested_font_and_missing_font_reports_liberation_sans() {
+fn heavier_letters_keep_the_requested_font_and_a_missing_font_reports_liberation_sans() {
     let regular_only = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../look/fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf");
     let regular_only = regular_only.to_str().unwrap();
 
     let mut reg_fallback = saved_with_text("A \u{2161} B", Some(regular_only), true);
     let reg_warnings = refresh(&mut reg_fallback);
     assert!(!reg_fallback.curves.is_empty(), "the text lost its outlines: {reg_warnings:?}");
-    assert_eq!(reg_warnings.len(), 2, "{reg_warnings:?}");
-    assert!(reg_warnings[0].contains("regular face"), "{reg_warnings:?}");
+    assert_eq!(reg_warnings.len(), 1, "{reg_warnings:?}");
     assert!(
-        reg_warnings[1].contains("IBMPlexMono-Regular.ttf") && reg_warnings[1].contains("'Ⅱ'") && !reg_warnings[1].contains("Liberation Sans"),
+        reg_warnings[0].contains("IBMPlexMono-Regular.ttf") && reg_warnings[0].contains("'Ⅱ'") && !reg_warnings[0].contains("Liberation Sans"),
         "{reg_warnings:?}"
     );
 
