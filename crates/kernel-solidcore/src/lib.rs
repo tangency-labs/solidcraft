@@ -187,6 +187,7 @@ mod matchsurf;
 mod measure;
 mod memory;
 mod mesh_cache;
+mod mesh_centres;
 mod mesh_export;
 mod meshbody;
 #[cfg(test)]
@@ -732,6 +733,7 @@ pub use solidcraft_kernel_api::OffsetCorners;
 pub use solidcraft_kernel_api::OffsetKeptApart;
 pub use solidcraft_kernel_api::OffsetsCross;
 pub use solidcraft_kernel_api::op_values::ClosedLoftSection;
+pub use solidcraft_kernel_api::{FurtherSide, OtherThere, ShortSides};
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]

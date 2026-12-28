@@ -195,6 +195,11 @@ pub enum Target {
     },
     /// The tubes picked in the Frame Member dialog: Remove Tube (#15705).
     FrameTubes,
+    /// A part right-clicked in the 3D view while the Joint window is open, or the space beside the
+    /// parts (`body` None).
+    JointPart {
+        body: Option<String>,
+    },
     /// A section's outline in the Loft or Surface Loft dialog: Add Connector (#16528).
     LoftOutline,
     /// The cage of the T-spline Surface being edited: Split in Four, Finish, Cancel (#446).
@@ -601,16 +606,55 @@ fn viewport_isolate_item(bodies: &[String], placements: &mut crate::dialogs::Pla
 
 /// Build `Show/Hide` and `Isolate` items for a viewport face or edge selection.
 fn viewport_visibility_items(app: &SolveApp) -> Vec<Item> {
-    let bodies = selected_viewport_bodies(app);
-    let all_hidden = !bodies.is_empty() && bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
-    let mut out = vec![act(if all_hidden { "ui.show" } else { "ui.hide" }, "Show/Hide", "eye").key("V").with(json!({ "bodies": bodies }))];
     // One table of placements for both.
     let mut placements = crate::dialogs::PlacementPaths::new(&app.session);
-    if let Some(isolate) = viewport_isolate_item(&bodies, &mut placements) {
-        out.push(isolate);
-    }
+    let mut out = hide_and_isolate_items(app, &selected_viewport_bodies(app), &mut placements);
     out.extend(enable_item(app, &viewport_selected_paths(app, &mut placements)));
     out
+}
+
+/// `Show/Hide` and `Isolate` for `bodies`.
+fn hide_and_isolate_items(app: &SolveApp, bodies: &[String], placements: &mut crate::dialogs::PlacementPaths) -> Vec<Item> {
+    let all_hidden = !bodies.is_empty() && bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
+    let mut out = vec![act(if all_hidden { "ui.show" } else { "ui.hide" }, "Show/Hide", "eye").key("V").with(json!({ "bodies": bodies }))];
+    out.extend(viewport_isolate_item(bodies, placements));
+    out
+}
+
+/// The menu while the Joint window is open (#40808): the part under the pointer goes out of the way,
+/// and beside the parts everything comes back. Nothing here changes the window or its picks.
+fn joint_part_items(app: &SolveApp, body: Option<&str>) -> Vec<Item> {
+    match body {
+        Some(body) => hide_and_isolate_items(app, &[body.to_owned()], &mut crate::dialogs::PlacementPaths::new(&app.session)),
+        None => vec![show_all_item(app), exit_isolation_item(app)],
+    }
+}
+
+/// Anything of the bodies or placements is hidden.
+fn parts_hidden(app: &SolveApp) -> bool {
+    !app.session.visibility.hidden_bodies.is_empty() || !app.session.visibility.hidden_occurrences.is_empty()
+}
+
+/// The empty-space menus' Show All.
+fn show_all_item(app: &SolveApp) -> Item {
+    let vis = &app.session.visibility;
+    // Swap Shown and Hidden can leave only Origin items, joints or cable routes hidden; Show All shows them.
+    let anything_hidden = parts_hidden(app)
+        || !vis.hidden_sketches.is_empty()
+        || !vis.hidden_sketch_copies.is_empty()
+        || !vis.hidden_folders.is_empty()
+        || !vis.hidden_origin.is_empty()
+        || !vis.hidden_joints.is_empty()
+        || !vis.hidden_routes.is_empty();
+    let key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
+    act("ui.showAll", "Show All", "eye").key(&key).on(anything_hidden)
+}
+
+/// The empty-space menus' Exit Isolation: the same Unisolate as the toggled Isolate entry on the
+/// item menus (#8120).
+fn exit_isolation_item(app: &SolveApp) -> Item {
+    let key = crate::keymap::display_for(app, "browser.unisolate").unwrap_or_default();
+    act("ui.unisolate", "Exit Isolation", "eye").key(&key).on(parts_hidden(app) || isolating(app))
 }
 
 /// The placements the viewport's selection stands for: the placements selected, and the placement
@@ -903,6 +947,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::WeldSymbol { id } => crate::browser::weld_symbol_items(app, *id),
         Target::SavedSection { name } => crate::browser::saved_section_items(app, name),
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
+        Target::JointPart { body } => joint_part_items(app, body.as_deref()),
         Target::LoftOutline => crate::loft_handles::menu_items(app),
         Target::TsplineCage => crate::tspline_edit::menu_items(app),
         Target::TsplineRimMark => crate::tspline_rim::menu_items(app),
@@ -1829,23 +1874,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.fit", "Fit", "fit"));
         v.push(act("ui.home", "Home View", "home"));
         v.push(Item::sep());
-        let can_unisolate = !app.session.visibility.hidden_bodies.is_empty() || !app.session.visibility.hidden_occurrences.is_empty();
-        let vis = &app.session.visibility;
-        // Swap Shown and Hidden can leave only Origin items, joints or cable routes hidden; Show All shows them.
-        let anything_hidden = can_unisolate
-            || !vis.hidden_sketches.is_empty()
-            || !vis.hidden_sketch_copies.is_empty()
-            || !vis.hidden_folders.is_empty()
-            || !vis.hidden_origin.is_empty()
-            || !vis.hidden_joints.is_empty()
-            || !vis.hidden_routes.is_empty();
-        let show_all_key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
-        v.push(act("ui.showAll", "Show All", "eye").key(&show_all_key).on(anything_hidden));
+        v.push(show_all_item(app));
         // Flips what shows and what is hidden, for working on the hidden parts and back.
         v.push(cmd(app, "browser.swap_visibility", "Swap Shown and Hidden"));
-        // The same Unisolate as the toggled Isolate entry on the item menus (#8120).
-        let key = crate::keymap::display_for(app, "browser.unisolate").unwrap_or_default();
-        v.push(act("ui.unisolate", "Exit Isolation", "eye").key(&key).on(can_unisolate || isolating(app)));
+        v.push(exit_isolation_item(app));
         v.push(Item::sep());
         v.push(cmd(app, "solid.extrude", "Extrude"));
         v.push(cmd(app, "solid.fillet", "Fillet"));
@@ -4067,9 +4099,9 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     app.menu.opened = Some((at, held));
     app.menu.picked = None;
     let before = app.session.selection.clone();
-    // A section's cut face has Select Other and the section's own entries, and leaves the
+    // What a section cuts has Select Other and the section's own entries, and leaves the
     // selection as it is.
-    let hover = app.viewport.hover.as_ref().filter(|h| !matches!(h, crate::viewport::Hit::CutFace { .. }));
+    let hover = app.viewport.hover.as_ref().filter(|h| !h.is_cut());
     app.menu.over_geometry = app.viewport.hover.is_some();
     app.menu.note_at =
         match &app.viewport.hover {
@@ -4413,6 +4445,10 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::WeldSymbol { id } => doc.welds.iter().any(|w| w.id == *id && !w.symbol_deleted),
         Target::SavedSection { name } => doc.saved_sections.iter().any(|s| s.name == *name),
         Target::FrameTubes => matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(m)) if !m.picked_tubes.is_empty()),
+        Target::JointPart { body } => {
+            crate::dialogs_assembly::joint_window_open(app)
+                && body.as_ref().is_none_or(|name| crate::open_meshing::session_world(&app.session).body(name).is_some())
+        }
         // The list is the one selected view's: it goes with that selection.
         Target::ViewToSheet { .. } => crate::drawing_sheet_page::selected_drawing_view(app).is_some(),
         Target::LoftOutline => crate::loft_handles::menu_valid(app),
