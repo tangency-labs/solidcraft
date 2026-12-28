@@ -2155,6 +2155,11 @@ pub enum RoomReason {
     /// The round runs past the faces beside its edge and could not be met with the face at its
     /// end there: a failure given a size, as [`Self::PastFacesNotBuilt`].
     PastFacesEndNotBuilt,
+    /// A chamfer of two sizes ends past the face its first size runs along (solidcraft#41301).
+    PastFirstFace,
+    /// A chamfer of two sizes ends past the other face, the one its first size does not run along
+    /// (solidcraft#41301).
+    PastSecondFace,
     /// A round over both floor edges of a groove would fill a hole in the floor, or in a side
     /// below its contact line.
     HoleInBand,
@@ -2230,6 +2235,12 @@ impl RoomReason {
             }
             RoomReason::PastFacesEndNotBuilt => {
                 "the round runs past the faces beside its edge, and could not be met with the face at its end"
+            }
+            RoomReason::PastFirstFace => {
+                "it reaches past the end of the face its first distance runs along"
+            }
+            RoomReason::PastSecondFace => {
+                "it reaches past the end of the other face, the one its first distance does not run along"
             }
             RoomReason::HoleInBand => {
                 "the round would remove the hole inside its band, which it cannot keep yet: round it smaller, or make the hole after the round"

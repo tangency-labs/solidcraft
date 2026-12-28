@@ -1234,3 +1234,128 @@ fn a_mesh_takes_the_name_of_the_body_it_stands_in_for_only() {
         assert_eq!(read(&text, None), exact, "the exact bodies alone, with their names");
     }
 }
+
+/// A 20 mm cube with a 3 x 3 x 5 mm hollow at (3, 3, 3), in a STEP file that writes it as a surface
+/// model: the cube's closed shell and the hollow's, which faces into its own space, beside each
+/// other in one list (`hollow_first`: the hollow's before the cube's).
+fn cube_with_a_hollow_as_a_surface_model(dir: &std::path::Path, hollow_first: bool) -> std::path::PathBuf {
+    let path = dir.join(format!("hollow-{hollow_first}.step"));
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [3, 3, 3], "length": 3, "width": 3, "height": 5, "operation": "cut"}));
+    run(&mut s, "file.export", json!({"path": path}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    // `#n=BREP_WITH_VOIDS('P',#outer,(#oriented));`, with `#oriented` naming the hollow's own shell
+    let between = |from: &str, a: &str, b: &str| {
+        let rest = &from[from.find(a).unwrap_or_else(|| panic!("{a} in {from}")) + a.len()..];
+        rest[..rest.find(b).unwrap()].to_string()
+    };
+    let solid = between(&text, "BREP_WITH_VOIDS('P',", ";");
+    let (outer, oriented) = (between(&solid, "", ","), between(&solid, "(", ")"));
+    let hollow = between(&between(&text, &format!("\n{oriented}=ORIENTED_CLOSED_SHELL("), ";"), "*,", ",");
+    let shells = if hollow_first { format!("{hollow},{outer}") } else { format!("{outer},{hollow}") };
+    let text = text
+        .replace(&format!("BREP_WITH_VOIDS('P',{solid}"), &format!("SHELL_BASED_SURFACE_MODEL('P',({shells}))"))
+        .replace("ADVANCED_BREP_SHAPE_REPRESENTATION", "MANIFOLD_SURFACE_SHAPE_REPRESENTATION")
+        // in a file of ours, a closed surface model is a surface body
+        .replace("'SolidCraft','SolidCraft'", "'other','other'");
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// #42564: the hollow of a surface model is no material, so what is made of the part is what is
+/// made of the same part written as a solid with a void: a Shell puts a wall round the hollow too,
+/// a cut and a round build (both were refused), and an export and import again keeps it a hollow (it
+/// was filled: 8045 for 7955 mm3).
+#[test]
+fn a_hollow_in_a_surface_model_stays_a_hollow_in_what_is_made_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let again = dir.path().join("again.step");
+    let hollow = 45.0;
+    let cut = |z: f64| json!({"corner": [-5, -5, z], "length": 30, "width": 30, "height": 30, "operation": "cut"});
+    // the wall inside the cube is 8000 - 18^3, the one round the hollow 5 * 5 * 7 - 45 = 130
+    let steps = [
+        ("as opened", Vec::new(), 8000.0 - hollow),
+        ("shell", vec![("solid.shell", json!({"faces": [], "thickness": 1}))], 2168.0 + 130.0),
+        ("shell open on top", vec![("solid.shell", json!({"faces": [[10, 10, 20]], "thickness": 1}))], 1844.0 + 130.0),
+        ("cut through the hollow", vec![("solid.box", cut(5.0))], 2000.0 - 18.0),
+        ("cut above it", vec![("solid.box", cut(10.0))], 4000.0 - hollow),
+        ("round", vec![("solid.fillet", json!({"edges": [[20, 20, 10]], "radius": 2}))], 8000.0 - hollow - 20.0 * (4.0 - std::f64::consts::PI)),
+        ("out and in again", vec![("file.export", json!({"path": again})), ("file.new", json!({})), ("doc.open", json!({"path": again}))], 7955.0),
+    ];
+    for hollow_first in [false, true] {
+        let path = cube_with_a_hollow_as_a_surface_model(dir.path(), hollow_first);
+        for (what, made, want) in &steps {
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path}));
+            for (id, params) in made {
+                run(&mut s, id, params.clone());
+            }
+            let measured = run(&mut s, "inspect.measure", json!({}));
+            let got = measured["total"]["volume_mm3"].as_f64().unwrap();
+            assert!((got - want).abs() < 1e-6, "{what}, hollow first {hollow_first}: {got} against {want}");
+        }
+    }
+}
+
+/// #42564: `hollow-first-0.75.0.sc` was saved by SolidCraft 0.75.0: the import of the cube of
+/// [`cube_with_a_hollow_as_a_surface_model`], its hollow written first, a Shell 1 mm thick, and a
+/// box cut through the corner at (20, 20) of `P`. 0.75.0 read the hollow as a block of material and
+/// left out the 130 mm3 of wall round it: 2168 - (5 * 5 * 20 - 4 * 4 * 18) = 1956 mm3. The hollow's
+/// faces now come last in the body, but each keeps its number in the file, and the part keeps the
+/// name `P`, so the cut still meets it; the new wall is a body of its own.
+#[test]
+fn a_design_saved_with_a_hollow_written_first_keeps_its_picks() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hollow-first-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume(&mut s) - 1956.0).abs() < 1e-6, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true);
+    assert!(said.iter().any(|one| one.contains("130.000 mm³")), "the new wall is said: {said:?}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let built = run(&mut s, "inspect.measure", json!({}));
+    let bodies: Vec<(&str, f64)> =
+        built["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap(), b["volume_mm3"].as_f64().unwrap())).collect();
+    assert_eq!(bodies.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["P", "P (1)"], "{built}");
+    assert!((bodies[0].1 - 1956.0).abs() < 1e-6 && (bodies[1].1 - 130.0).abs() < 1e-6, "{built}");
+}
+
+/// #42564: a colour on a wall of the hollow, its own or one per configuration, whichever shell the
+/// file lists first, stays on that wall when the design is opened again, also where the wall is
+/// saved by its number in the file alone, as 0.75.0 saves it.
+#[test]
+fn a_wall_of_a_hollow_keeps_its_colour() {
+    // The walls painted on P: each one's lowest and highest x, and its height.
+    let painted = |s: &Session| -> Vec<[f64; 3]> {
+        let state = s.model.state();
+        let body = state.body("P").unwrap();
+        let boxes = body.body.face_boxes().unwrap();
+        s.doc.face_colors(body).iter().map(|(face, _)| &boxes[*face]).map(|b| [b.min.x, b.max.x, b.max.z - b.min.z]).collect()
+    };
+    let wall = [3.0, 4.5, 5.0]; // on the hollow's wall at x = 3
+    for (hollow_first, by_configuration) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": cube_with_a_hollow_as_a_surface_model(dir.path(), hollow_first)}));
+        if by_configuration {
+            let table = run(&mut s, "config.configure", json!({"face_appearances": [{"body": "P", "point": wall}]}));
+            let key = table["columns"][0].as_str().unwrap();
+            run(&mut s, "config.row", json!({"name": "Painted", "values": {key: "ABS - Red"}}));
+        } else {
+            run(&mut s, "appearance.assign", json!({"faces": [wall], "color": "#ff0000"}));
+        }
+        let saved = s.doc.to_json();
+        let by_number = saved.replace(":within:", ":face:");
+        assert_eq!(by_number != saved, hollow_first, "only a hollow the file lists first is named so");
+        for design in [saved, by_number] {
+            let mut s = Session::new(solidcraft_doc::Document::from_json(&design).unwrap());
+            if by_configuration {
+                assert!(painted(&s).is_empty(), "{:?}", painted(&s));
+                run(&mut s, "config.activate", json!({"row": "Painted"}));
+            }
+            let [[low, high, tall]] = painted(&s)[..] else { panic!("hollow first: {hollow_first}: {:?}", painted(&s)) };
+            assert!((low - 3.0).abs() < 1e-3 && (high - 3.0).abs() < 1e-3 && (tall - 5.0).abs() < 1e-3, "{low} {high} {tall}");
+        }
+    }
+}

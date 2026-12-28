@@ -342,8 +342,7 @@ pub(super) fn run_op(
             let vds = r
                 .mgr
                 .proto_vertex(v)
-                .map(|x| x.vertex_definitions().to_vec())
-                .unwrap_or_default();
+                .map_or_default(|x| x.vertex_definitions().to_vec());
             if has_dup(&vds) {
                 *skip = true;
                 return Ok(());
@@ -447,8 +446,7 @@ pub(super) fn run_op(
                 let others = r
                     .mgr
                     .proto_edge(o)
-                    .map(|x| x.edge_definitions().to_vec())
-                    .unwrap_or_default();
+                    .map_or_default(|x| x.edge_definitions().to_vec());
                 let no = others.len();
                 if no >= 1 && (ne > 0 || no >= 2) {
                     if ne > 0 && (zero_len(&ivl) || !pe_tangent_ok(&r.k, r, e)?) {
@@ -476,8 +474,7 @@ pub(super) fn run_op(
             let eds = r
                 .mgr
                 .proto_edge(e)
-                .map(|x| x.edge_definitions().to_vec())
-                .unwrap_or_default();
+                .map_or_default(|x| x.edge_definitions().to_vec());
             if has_dup(&eds) {
                 *skip = true;
                 return Ok(());
@@ -489,8 +486,7 @@ pub(super) fn run_op(
             let kept: Vec<H> = r
                 .mgr
                 .proto_edge(e)
-                .map(|x| x.edge_definitions().to_vec())
-                .unwrap_or_default()
+                .map_or_default(|x| x.edge_definitions().to_vec())
                 .iter()
                 .filter_map(|&d| r.mgr.edge_def(d))
                 .flat_map(|d| [d.xsect_curve_3d(), d.xsect_uv_curve(1), d.xsect_uv_curve(2)])
