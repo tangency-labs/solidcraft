@@ -13,7 +13,7 @@ use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
 use super::features::{add_feature, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id};
-use crate::params::{bad, bool_, direction3, expr, expr_problem, num_any, str_, string_list, vec3};
+use crate::params::{bad, bool_, direction3, expr, expr_problem, listed_points, num_any, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
     FairParams, InsetParams, OffsetParams, PatchParams, PatchResult, ReverseNormalParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams,
@@ -423,7 +423,7 @@ fn body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<cad_valu
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let faces: Vec<cad_values::Vec3> = p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let faces = listed_points(p, "faces").ok_or_else(|| bad(cmd, "`faces` must list points [x, y, z] on the body's faces"))?;
     if faces.len() > 10_000 {
         return Err(bad(cmd, "too many faces"));
     }
@@ -942,10 +942,9 @@ fn keep_picks_on_source(s: &Session, kind: &mut FeatureKind) {
 
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.offset";
-    let faces: Vec<cad_values::Vec3> = p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
-    if faces.is_empty() || faces.len() > 10_000 {
+    let Some(faces) = listed_points(p, "faces").filter(|faces| (1..=10_000).contains(&faces.len())) else {
         return Err(bad(cmd, "`faces` must list points on the faces to offset"));
-    }
+    };
     let distance = required_expr(p, "distance", cmd, "`distance` is required")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let tolerance = expr(p, "tolerance");
@@ -1523,10 +1522,9 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let edges: Vec<cad_values::Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
-    if edges.is_empty() || edges.len() > 10_000 {
+    let Some(edges) = listed_points(p, "edges").filter(|edges| (1..=10_000).contains(&edges.len())) else {
         return Err(bad(cmd, "`edges` must list points on a chain of the body's edges"));
-    }
+    };
     let distance = required_expr(p, "distance", cmd, "`distance` is required")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let mode = match str_(p, "mode").map(str::to_ascii_lowercase).as_deref() {
@@ -8003,6 +8001,33 @@ mod tests {
             assert_eq!(cold_wall.body.record(), wall.body.record());
             assert_eq!(exact_names(cold_wall), names);
         }
+    }
+
+    /// A point list with an entry that isn't a point is refused: the entry isn't skipped, and one
+    /// point given without its outer list isn't read as no points, which means every face.
+    #[test]
+    fn a_point_list_with_an_entry_that_is_no_point_is_refused() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
+        let (top, side) = (json!([10, 10, 20]), json!([0, 10, 10]));
+        let bad = json!([top, "side"]);
+        let calls = [
+            ("surface.offset", json!({"body": "Box", "faces": bad, "distance": 1})),
+            ("surface.reverse_normal", json!({"body": "Box", "faces": bad})),
+            ("surface.reverse_normal", json!({"body": "Box", "faces": top})),
+            ("surface.unstitch", json!({"body": "Box", "faces": [side, [1, 2]]})),
+            ("surface.ruled", json!({"body": "Box", "edges": [[10, 0, 20], [1]], "distance": 5})),
+            ("surface.match", json!({"body": "Box", "target": "Box", "faces": top, "edges": [top]})),
+            ("surface.match", json!({"body": "Box", "target": "Box", "edges": bad})),
+            ("solid.boundary_fill", json!({"tools": ["Box"], "cells": [[10, 10, 10], {"x": 1}]})),
+        ];
+        let features = s.doc.features.len();
+        for (cmd, p) in calls {
+            let e = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(e.contains("must list"), "{cmd} {p}: {e}");
+            assert_eq!(s.doc.features.len(), features, "{cmd} {p}");
+        }
+        s.execute("surface.offset", &json!({"body": "Box", "faces": [top], "distance": 1})).unwrap();
     }
 
     /// A patch turned over thickens the other way; a solid is not turned over.

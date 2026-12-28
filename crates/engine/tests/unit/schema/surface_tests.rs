@@ -211,9 +211,9 @@ fn strict_keeps_todays_errors() {
     );
 }
 
-/// #12627: keys of the wrong type that the handlers ignore today (an item of `faces` that isn't
-/// a point is skipped; a `chain`, `outer` or `strength` that isn't the right type is read as left
-/// out) are refused by the contracts: in Warn the call still works, with a warning.
+/// #12627: keys of the wrong type that the handlers ignore today (a `chain`, `outer` or `strength`
+/// that isn't the right type is read as left out) are refused by the contracts: in Warn the call
+/// still works, with a warning.
 #[test]
 fn the_contracts_refuse_what_the_handlers_ignore() {
     let fair = |extra: Value| {
@@ -224,13 +224,9 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
         p
     };
     let cases: Vec<(fn(ParamCheck) -> Session, &str, Value, &str)> = vec![
-        (cube, "surface.unstitch", json!({"body": "Box", "faces": [[5, 5, 10], "top"]}), "faces"),
-        (cube, "surface.unstitch", json!({"body": "Box", "faces": 5}), "faces"),
-        (sheet, "surface.reverse_normal", json!({"body": "Sheet", "faces": "all"}), "faces"),
         (sheet, "surface.stitch", json!({"bodies": ["Sheet"], "tolerance": true}), "tolerance"),
         (sheet, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 1, "symmetric": "yes"}), "symmetric"),
         (sheet, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 1, "operation": 5}), "operation"),
-        (cube, "surface.offset", json!({"faces": [[5, 5, 10], "top"], "distance": 1}), "faces"),
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "body": 5}), "body"),
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "chain": "yes"}), "chain"),
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "tolerance": true}), "tolerance"),

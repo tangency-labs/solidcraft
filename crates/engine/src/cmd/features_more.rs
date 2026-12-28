@@ -1686,10 +1686,9 @@ fn boundary_fill_body(s: &mut Session, p: &Value) -> Result<Value> {
     if (tools.is_empty() && tool_features.is_empty()) || tools.len() > 64 || tools.iter().any(|t| st.body(t).is_none()) {
         return Err(bad(cmd, "`tools` must list 1…64 bodies"));
     }
-    let cells: Vec<Vec3> = p.get("cells").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
-    if cells.is_empty() || cells.len() > 1000 {
+    let Some(cells) = crate::params::listed_points(p, "cells").filter(|cells| (1..=1000).contains(&cells.len())) else {
         return Err(bad(cmd, "`cells` must list 1…1000 points [x, y, z], one inside each cell"));
-    }
+    };
     // Planes that also bound the cells: origin planes or construction planes, by name.
     let mut planes = Vec::new();
     for name in string_list(cmd, p, "planes")? {
