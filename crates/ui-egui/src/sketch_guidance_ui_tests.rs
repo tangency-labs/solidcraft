@@ -763,6 +763,39 @@ fn a_point_near_a_visible_grid_intersection_snaps_to_it_7114() {
     assert_eq!(hover, at, "the point lands on the visible grid intersection");
 }
 
+/// #41286: with "Snap to the grid's visible crossings" off, a point and the free coordinate of a
+/// lined-up point land on a tenth of the drawn step, not on the drawn lines. Snap off (Sketch
+/// Palette) only frees the point that lines up with nothing.
+#[test]
+fn a_point_between_the_grid_lines_snaps_to_a_tenth_with_the_preference_off_41286() {
+    let mut h = lining_up_fixture(&[("sketch.point", json!({"point":[3.7,100.3]}))]);
+    h.call("ui.camera", json!({"target":[25,60,0],"distance":1000}));
+    h.frames(3);
+    let drawn = solidcraft_engine::view::sketch_grid_step(h.app.cam.half_height()).0;
+    assert!((drawn - 10.0).abs() < 1e-9, "the view draws the 10 mm lines: {drawn}");
+    step(&mut h, json!({"start":"sketch.point"}));
+    // (visible crossings, Snap, where a mid-cell pointer lands, where one level with the point lands)
+    for (visible, snap, free, lined) in [
+        (true, true, [40.0, 30.0], [40.0, 100.3]),
+        (false, true, [43.0, 27.0], [43.0, 100.3]),
+        (true, false, [43.2, 26.9], [40.0, 100.3]),
+        (false, false, [43.2, 26.9], [43.0, 100.3]),
+    ] {
+        h.app.preferences.sketch_snap_to_visible_grid = visible;
+        h.app.run("sketch.options", json!({"snap":snap})).unwrap();
+        for (pointer, lands) in [([43.2, 26.9], free), ([43.2, 101.5], lined)] {
+            step(&mut h, json!({"move":{"sketch":pointer}}));
+            let at = h.app.tool.as_ref().unwrap().hover.as_ref().unwrap().0;
+            // A point left at the cursor is only as exact as the screen position.
+            let within = if snap { 1e-9 } else { 1e-3 };
+            assert!(
+                at.dist(Vec2::new(lands[0], lands[1])) < within,
+                "visible crossings {visible}, snap {snap}: {pointer:?} landed at {at:?}, not {lands:?}"
+            );
+        }
+    }
+}
+
 /// A box with a Ø6 hole at (15, 20), seen from the top, and a sketch on XY under it.
 fn holed_box_sketch() -> Harness {
     let mut h = Harness::new();

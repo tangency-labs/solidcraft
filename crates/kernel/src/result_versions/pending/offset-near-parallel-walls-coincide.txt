@@ -1,0 +1,1 @@
+offset: two walls whose ends stand within the tolerance of each other's sides are coincident there at every height, not planes crossing at a small angle (#38927)

@@ -1491,10 +1491,7 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
 
 /// The label of the closed group of the active sketch that holds the dimension `id`, if any.
 fn holding_group(app: &SolveApp, id: &str) -> Option<String> {
-    app.session
-        .active_sketch
-        .and_then(|s| app.session.doc.sketch(s).ok())
-        .and_then(|sk| sk.groups.iter().find(|b| b.held.iter().any(|h| h == id)).map(crate::sketch_group_tree::label))
+    app.session.active_sketch.and_then(|s| app.session.doc.sketch(s).ok()).and_then(|sk| sk.holding_group(id).map(crate::sketch_group_tree::label))
 }
 
 /// Whether a closed group holds the dimension `id`: it changes only with Edit Group Contents.
@@ -1811,8 +1808,8 @@ pub(crate) enum Dragged {
     /// A sketch dimension, by its constraint id: `sketch.dimension_text`.
     Sketch(String),
     /// Anything placed on a drawing's sheet, by its id: a view, a dimension's text, a note, a balloon,
-    /// a GD&T frame or datum feature, a table, a revision tag, an image. Each moves its own place by
-    /// the pointer's way, all by one `drawing.object.move`.
+    /// a GD&T frame or datum feature, a weld symbol, a table, a revision tag, an image. Each moves its
+    /// own place by the pointer's way, all by one `drawing.object.move`.
     Drawing(u64),
     /// A drawing view's label, by its view's id: `drawing.object.move` with `labels`.
     Label(u64),
