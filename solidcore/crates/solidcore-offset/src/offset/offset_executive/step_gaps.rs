@@ -3204,8 +3204,7 @@ impl OffsetExecutive {
                 notifications,
             )? {
                 Held::One(piece) => return Ok(Some(piece)),
-                // two held sections, as above: refused here, not handed to `iso_bridge`
-                // (#35649 review)
+                // (as in the first pass: the gap is refused, not bridged some other way, #39522 review)
                 Held::Two => return Err(self.loop_gap_uncertified(original, f)),
                 Held::None => {}
             }

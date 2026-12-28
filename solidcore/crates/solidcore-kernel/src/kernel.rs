@@ -458,9 +458,9 @@ pub struct ContactReadings {
     /// other's surface all over ([`Self::along_all_over`]).
     all_over: bool,
     grazes: Grazes,
+    offset_edges: OffsetEdges,
     /// ([`Self::without_lines_beside`])
     drops_lines_beside: bool,
-    offset_edges: OffsetEdges,
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold

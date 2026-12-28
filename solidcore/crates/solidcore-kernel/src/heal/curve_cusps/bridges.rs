@@ -47,7 +47,7 @@ use crate::error::{ignored, Result};
 use crate::geom::assert_array::ObjectKey;
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
-use crate::math::Vec3;
+use crate::math::{Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve::p3::EdgeEnds;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -387,6 +387,13 @@ fn own_curve(curve: &Curve) -> Option<&BSplineCurve> {
 }
 
 /// The trims of `e`; `None` where one fails a test other than the turn's.
+///
+/// A bridge is proved near the face's net, also where that net is fitted to an offset: the gap of the
+/// trim it takes the place of, and the tolerance of its edge, are stated to the same net, and how far
+/// the net is from the offset is the face's own bound, the same with either trim. Left out there, the
+/// walls of #20595's loft at 4.05, 4.3 and 5 mm are refused again
+/// (`a_lofted_shell_whose_edge_steps_sideways_builds`,
+/// `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall`).
 fn trims_of(k: &Kernel, b: &Brep, e: EdgeId, ends: &EdgeEnds) -> Result<Option<Trims>> {
     let mut trims = Trims {
         of_splines: Vec::new(),
@@ -495,7 +502,10 @@ fn stretches(places: &[f64], [t0, t1]: [f64; 2], reach: f64) -> Vec<[f64; 2]> {
 /// `c` over `[t0, t1]` with one cubic piece over each of `over` in its place: from its point and
 /// derivative where the stretch starts to those where it ends. At an end of the edge, where the
 /// sharp place may be the end itself, the derivative is the one that leaves the piece a parabola.
-/// `None` where `c` cannot be cut or the pieces do not join.
+/// `None` where `c` cannot be cut or the pieces do not join, and where they join over more or less
+/// than `[t0, t1]`: a cut may take a knot beside its place, and the pieces after a bridge are then
+/// moved along to its end. The proof of the gap reads `[t0, t1]` alone (#35649 review,
+/// `a_bridge_that_ends_beside_a_knot_keeps_the_interval`).
 fn bridged(
     k: &Kernel,
     c: &BSplineCurve,
@@ -550,7 +560,12 @@ fn bridged(
         };
         parts.push(kept);
     }
-    Ok(BSplineCurve::create_by_joining(&mut parts, None).ok())
+    let joined = BSplineCurve::create_by_joining(&mut parts, None).ok();
+    let zero = EFF_ZERO.max(4.0 * f64::EPSILON * t0.abs().max(t1.abs()));
+    Ok(joined.filter(|joined| {
+        let ivl = joined.natural_interval();
+        (ivl.min() - t0).abs() <= zero && (ivl.max() - t1).abs() <= zero
+    }))
 }
 
 #[cfg(test)]
@@ -821,6 +836,34 @@ mod tests {
             }
             for side in 0..2 {
                 assert!(s.off(side) <= tolerance, "at {at}, side {side}");
+            }
+        }
+    }
+
+    /// #35649 (review): a bridge that ends just past a knot. The cut of what comes after it takes the
+    /// knot, and joined to the bridge it reached past the end of the edge by as much: the proof of the
+    /// gap, over the edge's interval, did not read that far. Such a bridge is refused, and one that
+    /// ends clear of the knot, or on it, is made.
+    #[test]
+    fn a_bridge_that_ends_beside_a_knot_keeps_the_interval() {
+        let k = Kernel::default();
+        let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let points = (0..5).map(|i| {
+            let g = (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+            CPoint::new(10.0 * g, g * g, 0.0, NOW)
+        });
+        let c = NlCurve::new(points.collect(), 3, knots.to_vec()).unwrap();
+        let c = BSplineCurve::from_nurb(c, 3, false);
+        let made = |end: f64| bridged(&k, &c, [0.0, 1.0], &[[0.3, end]]).unwrap();
+        for end in [0.5, 0.6] {
+            assert!(made(end).is_some(), "a bridge to {end}");
+        }
+        for past in [1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15] {
+            let end = 0.5 + past;
+            if let Some(joined) = made(end) {
+                let ivl = joined.natural_interval();
+                let off = ivl.min().abs().max((ivl.max() - 1.0).abs());
+                assert!(off <= 1e-12, "a bridge to {end}: past the edge by {off:e}");
             }
         }
     }

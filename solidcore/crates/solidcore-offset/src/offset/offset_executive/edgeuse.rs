@@ -1484,6 +1484,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.refined_rounded_thread_corners()
     }
 
+    fn known_corner(&self, vertex: Handle) -> Option<Point3> {
+        match vertex.object {
+            Object::Topology(Arena::Original, EntityRef::Vertex(v)) => {
+                self.inner.strip_corners.get(&v).copied()
+            }
+            _ => None,
+        }
+    }
+
     fn exact_blunt_ends(&self) -> bool {
         self.inner.exact_blunt_ends()
     }

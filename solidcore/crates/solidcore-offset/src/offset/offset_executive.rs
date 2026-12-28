@@ -17,6 +17,7 @@ pub(in crate::offset) mod cancel;
 pub(in crate::offset) mod cavity;
 pub(in crate::offset) mod clip;
 pub mod closed_thicken;
+mod closing_strips;
 pub(in crate::offset) mod consumed;
 mod covered_opening;
 mod covered_recess;

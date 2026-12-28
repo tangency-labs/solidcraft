@@ -1755,6 +1755,73 @@ fn a_refusal_with_crossings_kept_apart_is_tried_with_one_vertex_for_both() {
     assert_eq!(trying_again(|| run(true, &[2], false, true)), (1, 1));
 }
 
+/// #34749: an offset that is refused with a start point or a curve taken by the new rules is made
+/// once more as traced, and only then; where neither stands, the first refusal is the answer. A
+/// second try inside another one's starts no third.
+#[test]
+fn an_offset_refused_with_another_curve_is_made_as_traced() {
+    let run = |changes: bool, refused: &[u8]| {
+        let (mut ran, mut as_traced) = (0_u8, Vec::new());
+        let answer = settling_offset_edges(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    as_traced.push(c.offset_edges().are_as_traced());
+                    if changes && !c.offset_edges().are_as_traced() {
+                        c.offset_edges().note_changed();
+                    }
+                });
+                ran
+            },
+            |r| !refused.contains(r),
+        );
+        (answer, as_traced)
+    };
+    assert_eq!(run(true, &[1]), (2, vec![false, true]));
+    assert_eq!(run(true, &[1, 2]), (1, vec![false, true]));
+    assert_eq!(run(true, &[]), (1, vec![false]));
+    assert_eq!(run(false, &[1]), (1, vec![false]));
+    let nested = CONTACTS.with(|c| c.borrow().clone());
+    let nested = nested.with_offset_edges(OffsetEdges::as_traced());
+    assert_eq!(with_readings(nested, || run(true, &[1])), (1, vec![true]));
+}
+
+/// #39522 review: a shell's first try is refused, and the second fails inside the kernel. That
+/// failure is the answer, here and after the tries that would follow; it used to give way to the
+/// first refusal. A second refusal still does.
+#[test]
+fn an_internal_failure_of_a_second_try_is_the_answer() {
+    use crate::offset::is_the_answer;
+    let refused = || Err(Error::Argument);
+    let run = |second: fn() -> Result<()>| {
+        let first = settling_by(refused(), second, is_the_answer);
+        settling_by(first, || Ok(()), is_the_answer)
+    };
+    assert!(matches!(
+        run(|| Err(Error::Internal("shell: panicked".into()))),
+        Err(Error::Internal(_))
+    ));
+    assert!(matches!(
+        run(|| Err(Error::Record("the second".into()))),
+        Ok(())
+    ));
+    let spent = || {
+        Err(Error::OutOfFuel {
+            op: "shell",
+            spent: 2,
+            limit: 1,
+        })
+    };
+    assert!(matches!(run(spent), Err(Error::OutOfFuel { .. })));
+    let twice = settling_by(
+        refused(),
+        || Err(Error::Record("the second".into())),
+        is_the_answer,
+    );
+    assert!(matches!(twice, Err(Error::Argument)));
+}
+
 /// A ball met again turned about its centre (tangency-labs/solidcraft#32271) is the same ball
 /// with its poles elsewhere: what is left of it on one side of a plane half its radius from its
 /// centre is a cap of 5 pi r^3 / 24, or the ball less that, however it is turned, and its
@@ -1875,36 +1942,4 @@ fn a_try_with_a_ball_turned_starts_no_second_try_for_poles_or_splits() {
     ));
     assert_eq!(later, BallTurn::ALL.map(|turn| (turn, true)));
     assert!(!again());
-}
-
-/// #34749: an offset that is refused with a start point or a curve taken by the new rules is made
-/// once more as traced, and only then; where neither stands, the first refusal is the answer. A
-/// second try inside another one's starts no third.
-#[test]
-fn an_offset_refused_with_another_curve_is_made_as_traced() {
-    let run = |changes: bool, refused: &[u8]| {
-        let (mut ran, mut as_traced) = (0_u8, Vec::new());
-        let answer = settling_offset_edges(
-            || {
-                ran += 1;
-                CONTACTS.with(|c| {
-                    let c = c.borrow();
-                    as_traced.push(c.offset_edges().are_as_traced());
-                    if changes && !c.offset_edges().are_as_traced() {
-                        c.offset_edges().note_changed();
-                    }
-                });
-                ran
-            },
-            |r| !refused.contains(r),
-        );
-        (answer, as_traced)
-    };
-    assert_eq!(run(true, &[1]), (2, vec![false, true]));
-    assert_eq!(run(true, &[1, 2]), (1, vec![false, true]));
-    assert_eq!(run(true, &[]), (1, vec![false]));
-    assert_eq!(run(false, &[1]), (1, vec![false]));
-    let nested = CONTACTS.with(|c| c.borrow().clone());
-    let nested = nested.with_offset_edges(OffsetEdges::as_traced());
-    assert_eq!(with_readings(nested, || run(true, &[1])), (1, vec![true]));
 }

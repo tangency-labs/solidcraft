@@ -110,6 +110,7 @@ use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::crv_deviation::certified_hausdorff_with_poll;
 use crate::nurbs::math::gamma;
+use crate::nurbs::nurbs_crv::MAX_DEGREE;
 use std::cell::OnceCell;
 
 const OP: &str = "curve::proximity::proved_near";
@@ -868,8 +869,9 @@ fn breaks_between(knots: &[f64], a: f64, b: f64, most: Option<usize>) -> Option<
 /// The control points of `form` over `[a, b]` (`a < b`), one hull for each piece within a knot
 /// span, in the curve's order, each with the rounding of its points' coordinates. `None` where a
 /// piece has no hull. For a proof with an allowance of its own (`within` its kernel) also `None`
-/// where there are more than [`MAX_PIECES`] of them, found before the first is read; and each asks
-/// that kernel whether to stop.
+/// where there are more than [`MAX_PIECES`] of them, found before the first is read, or where they are
+/// of a degree no evaluation takes ([`MAX_DEGREE`]): the points of one piece cost the cube of it
+/// (#39522 review). And each asks that kernel whether to stop.
 ///
 /// The span of a piece is found by bisection where the knots allow it ([`searchable_knots`]): a pass
 /// over all of them for each made one question cost their square (#34749 review).
@@ -910,7 +912,8 @@ fn control_pieces(
                 Some(_) => 1,
                 None => c.nurb_ref()?.knots().len(),
             };
-            if within.is_some() && (cuts.len() - 1).saturating_mul(each) > MAX_PIECES {
+            let too_many = (cuts.len() - 1).saturating_mul(each) > MAX_PIECES;
+            if within.is_some() && (too_many || c.degree()? >= MAX_DEGREE) {
                 return Ok(None);
             }
             for w in cuts.windows(2) {
@@ -957,6 +960,21 @@ fn reads_stored_knots(curve: &Curve) -> Result<bool> {
         )),
         None => Ok(false),
     }
+}
+
+/// Whether the products of the curve's weights stay far from the smallest numbers, below which a
+/// rounding is no share of what it rounds and the bounds of a hull do not hold: of two weights of
+/// 2e-162 nothing is left. A curve without weights has no such products.
+fn weights_leave_room(curve: &Curve) -> bool {
+    use crate::nurbs::math::NOW;
+    let Some(Form::Spline(c, _)) = form(curve) else {
+        return true;
+    };
+    c.gw_nurb().is_some_and(|nurb| {
+        nurb.cpts()
+            .iter()
+            .all(|q| q.w == NOW || (q.w > 1e-100 && q.w < 1e100))
+    })
 }
 
 impl Curve {
@@ -1171,7 +1189,9 @@ impl Curve {
         if !(connected_over(self, a, b)? && connected_over(other, c, d)?) {
             return Ok(None);
         }
-        if !(reads_stored_knots(self)? && reads_stored_knots(other)?) {
+        if !(weights_leave_room(self) && weights_leave_room(other))
+            || !(reads_stored_knots(self)? && reads_stored_knots(other)?)
+        {
             return Ok(None);
         }
         let Some(own) = self.tangent_cone_within(a, b, Some(k))? else {
@@ -2646,6 +2666,29 @@ mod tests {
         assert_eq!(falls.leaving_sine(&k, whole, &line, along).unwrap(), None);
     }
 
+    /// (#40645 review) One segment written twice leaves its start at no angle, also where the
+    /// weights of the one are so small that their products are lost.
+    #[test]
+    fn a_leaving_angle_is_not_read_off_weights_too_small_to_multiply() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+
+        let end = Point3::new(1.0, 0.5, 0.0);
+        let line = Curve::from(Line::from_points(Point3::ZERO, end, 3));
+        let along = line.natural_interval();
+        let along = ([along.min(), along.max()], true);
+        let sine = |w: f64, y: f64| {
+            let points = vec![CPoint::new(0.0, 0.0, 0.0, w), CPoint::new(w, w * y, 0.0, w)];
+            let net = NurbCurve::new(points, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+            let same = Curve::from(BSplineCurve::from_nurb(net, 3, true));
+            line.leaving_sine(&Kernel::default(), along, &same, ([0.0, 1.0], true))
+                .unwrap()
+        };
+        assert_eq!(sine(1.0, 0.5), None, "one segment twice");
+        assert_eq!(sine(2e-162, 0.5), None, "the same with small weights");
+        assert!(sine(1.0, 0.0).is_some_and(|s| s > 0.44), "two segments");
+    }
+
     /// #34749 review: one question for a leaving angle has a bounded cost. Against a line, a curve of
     /// 5000 spans, all in one direction, is told nothing of as a whole, before a span of it is read;
     /// over its first 2500 the angle comes out. No span is looked for by a scan of the 5003 knots,
@@ -2867,6 +2910,31 @@ mod tests {
         assert!(!circle
             .proved_together(&k, &ic, &other, &io, 2e-6, &[])
             .unwrap());
+    }
+
+    /// #39522 (review): a file may hold a single span of any degree, and the points of one cost the
+    /// cube of it. A degree no evaluation takes is told before they are read, for a proof with an
+    /// allowance of its own.
+    #[test]
+    fn a_span_of_a_degree_no_evaluation_takes_is_told_before_its_points_are_read() {
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = Kernel::default();
+        let pieces = |degree: usize| {
+            let points = (0..=degree)
+                .map(|i| CPoint::new(i as f64 / degree as f64, 0.0, 0.0, NOW))
+                .collect();
+            let knots = [vec![0.0; degree + 1], vec![1.0; degree + 1]].concat();
+            let nurb = Nurb::new(points, degree, knots).unwrap();
+            let curve = Curve::from(BSplineCurve::from_nurb(nurb, 3, true));
+            let form = form(&curve).unwrap();
+            let found = control_pieces(&form, 0.0, 1.0, Some(&k)).unwrap();
+            found.map(|p| p.len())
+        };
+        assert_eq!(pieces(5), Some(1));
+        assert_eq!(pieces(MAX_DEGREE), None);
+        assert_eq!(pieces(1024), None);
     }
 
     #[test]

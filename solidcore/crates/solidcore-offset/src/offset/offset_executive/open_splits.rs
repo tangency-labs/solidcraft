@@ -53,6 +53,9 @@ const GROWTH: f64 = 10.0;
 pub(super) enum OpenSplits {
     /// Makes them one face where a wall ends on their surface ([`join`]).
     Joined,
+    /// As [`Self::Joined`], and the strips whose inset closes along a part of their length split
+    /// there (`closing_strips`).
+    JoinedStripsSplit,
     /// Takes them as they were picked.
     Apart,
 }

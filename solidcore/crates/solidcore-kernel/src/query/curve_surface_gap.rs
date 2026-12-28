@@ -923,12 +923,18 @@ impl<'d> NetSurface<'d> {
     /// less continuous than its net, at least `p - 1` and at least one. The one rule of
     /// [`Self::low_lines`] and [`Self::onto_knot_lines`].
     fn low_knot(knots: &[f64], p: usize, lowered: bool, x: f64, d: Ivl) -> bool {
-        let p = if lowered {
+        x > d.lo
+            && x < d.hi
+            && knots.iter().filter(|&&y| y == x).count() >= Self::low_multiplicity(p, lowered)
+    }
+
+    /// The least multiplicity of a knot of [`Self::low_knot`].
+    fn low_multiplicity(p: usize, lowered: bool) -> usize {
+        if lowered {
             p.saturating_sub(1).max(1)
         } else {
             p
-        };
-        x > d.lo && x < d.hi && knots.iter().filter(|&&y| y == x).count() >= p
+        }
     }
 
     /// The knot lines strictly inside `u x v` across which the surface is not C^1 (a knot of
@@ -940,15 +946,14 @@ impl<'d> NetSurface<'d> {
         let n = &self.net;
         let lowered = self.offset.is_some();
         let lines = |knots: &[f64], p: usize, d: Ivl| {
-            let mut out: Vec<f64> = Vec::new();
-            for &x in knots {
-                if out.last() != Some(&x) && Self::low_knot(knots, p, lowered, x, d) {
-                    out.push(x);
-                }
-            }
-            out.sort_by(f64::total_cmp);
-            out.dedup();
-            out
+            // (the knots never decrease, so equal ones stand together: one pass, where asking
+            // [`Self::low_knot`] of each passed them all once per knot, #39522 review)
+            let least = Self::low_multiplicity(p, lowered);
+            let runs = knots.chunk_by(|a, b| a == b);
+            runs.filter(|run| run.len() >= least)
+                .filter_map(|run| run.first().copied())
+                .filter(|&x| x > d.lo && x < d.hi)
+                .collect::<Vec<f64>>()
         };
         (lines(&n.u, n.p, u), lines(&n.v, n.q, v))
     }

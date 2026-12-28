@@ -61,6 +61,7 @@
 
 use super::cancel::privately;
 use super::clip::{cutter_beyond, edge_hull, face_hull, projection};
+use super::closing_strips::Splits;
 use super::consumed::{plane, Plane};
 use super::p2::{inset_surface, OffsetNotifications, ShellOptions};
 use super::step_gaps::LoopGaps;
@@ -398,8 +399,16 @@ pub(super) fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> 
         seams_clear_of_loops(k, &mut part, &open, Clearance::Features)
     })?;
     as_it_came(k, |k| {
-        let gaps = LoopGaps::default();
-        isolated::private_cavity(k, &mut part, options, &open, false, gaps, &mut false)
+        isolated::private_cavity(
+            k,
+            &mut part,
+            options,
+            &open,
+            false,
+            &Splits::default(),
+            LoopGaps::default(),
+            &mut false,
+        )
     })
 }
 

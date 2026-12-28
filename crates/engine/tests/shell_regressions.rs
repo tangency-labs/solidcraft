@@ -1368,24 +1368,70 @@ fn a_lofted_shell_whose_edge_steps_sideways_builds() {
     quarters_are_alike(&[&round[..], &both.map(|(t, whole)| (BOTH_ENDS, t, whole))].concat());
 }
 
+/// A point of each face the dome of #25995 is opened at: its wide end, its narrow end, its bottom.
+const WIDE_END: [f64; 3] = [182.0, 0.0, -7.87];
+const NARROW_END: [f64; 3] = [0.0, 0.0, -8.3];
+const BOTTOM: [f64; 3] = [168.27, 8.17, -20.0];
+
 /// #34749: the dome of #25995, hollowed. The dome is a loft through 15 arches, each a cosine from
 /// its ridge down to a straight foot 3 mm high. `main` refuses these walls: 2 and 2.9 mm with the
 /// wide end open, 1 mm with the narrow end open, and 2.999 and 4 mm with the bottom open. The last
 /// two stand for one branch of an intersection traced twice, which was taken for two.
 ///
-/// From 2.999 mm up the walls with an end open stay refused, as on `main`: the inset of the foot
-/// closes along a part of its length there.
+/// From 2.999 mm up with an end open the inset of the foot closes along a part of its length:
+/// [`the_dome_of_25995_shells_at_every_wall`].
 ///
 /// The shells run as they do in the app for a design with "Certify geometry" off, the setting of a
 /// new design. With it on the offset of the dome's roof is not proved within its bound, at any of
 /// these walls and at thinner ones, and the shell is refused (on `main` as well).
 #[test]
 fn the_dome_of_25995_shells() {
-    solidcraft_kernel::rigor::following_designs(shell_the_dome);
+    solidcraft_kernel::rigor::following_designs(|| {
+        shell_the_dome(&[
+            (WIDE_END, 2.0, 81_123.140, 15),
+            (WIDE_END, 2.9, 115_475.059, 15),
+            (NARROW_END, 1.0, 42_082.184, 15),
+            (BOTTOM, 2.999, 82_459.756, 15),
+            (BOTTOM, 4.0, 107_989.483, 15),
+        ]);
+    });
 }
 
-/// [`the_dome_of_25995_shells`].
-fn shell_the_dome() {
+/// #39522: the dome of [`the_dome_of_25995_shells`] with an end open, at walls about as thick as its
+/// foot is high. On the inset of that low strip the wall takes 3 mm at the bottom and less at the
+/// curved side, which leans: about a 3 mm wall the inset closes along one part of the strip and
+/// stays open along the rest, and its loop crossed itself where the two parts meet. From 2.999 mm up
+/// every wall was refused. The strip is now split where its inset closes (`closing_strips`), and the
+/// closed part gets no face.
+///
+/// The walls stand for the measures behind that, each of which fails without its own: the split
+/// and its corner (3.5 mm, both ends), a closed part that ends in a sliver (2.999 mm, narrow end),
+/// one branch traced twice (2.9999 mm, wide end).
+///
+/// With the wide end open the strip closes from both its ends as the wall grows, and is open in the
+/// middle alone from 3.4 mm to about 3.65: a lens on each side, 0.23 mm high at 3.4 mm. The shell has
+/// 15 faces with the two and 13 without (3.75 mm). Leaving them out filled a corner of 0.2 by 0.1 mm
+/// along the foot, 1.18 mm^3 at 3.4 mm and 0.39 at 3.5 mm: too thick, which no check of the wall tells
+/// (#39522), so the faces are counted.
+///
+/// Each volume was checked against the area of the inner walls: from one wall to the next it grows
+/// by that area times the step, to 0.3 mm^3 over a step of 0.25 mm.
+#[test]
+fn the_dome_of_25995_shells_at_every_wall() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        shell_the_dome(&[
+            (WIDE_END, 2.9999, 119_206.575, 15),
+            (WIDE_END, 3.5, 137_643.329, 15),
+            (WIDE_END, 3.75, 146_710.083, 13),
+            (NARROW_END, 2.999, 120_940.448, 15),
+            (NARROW_END, 3.5, 139_618.578, 15),
+        ]);
+    });
+}
+
+/// Builds the dome of #25995 and shells it once for each of `walls`: the face it is opened at, the
+/// wall in mm, and the volume and the number of faces of the shell.
+fn shell_the_dome(walls: &[([f64; 3], f64, f64, usize)]) {
     // each arch's half width, foot, ridge and half width at the bottom, 13 mm apart
     const ARCHES: [[f64; 4]; 15] = [
         [19.0, -1.0, 5.0, 19.0],
@@ -1424,11 +1470,8 @@ fn shell_the_dome() {
     run(&mut s, "solid.loft", json!({"sections": sections, "body_name": "Dome"}));
     let whole = volume(&s);
     assert!((whole - 512_638.887).abs() < 0.001, "the dome holds {whole}");
-    let (wide, narrow, bottom) = ([182.0, 0.0, -7.87], [0.0, 0.0, -8.3], [168.27, 8.17, -20.0]);
-    let walls =
-        [(wide, 2.0, 81_123.140), (wide, 2.9, 115_475.059), (narrow, 1.0, 42_082.184), (bottom, 2.999, 82_459.756), (bottom, 4.0, 107_989.483)];
     let mut failures = Vec::new();
-    for (open, t, want) in walls {
+    for &(open, t, want, faces) in walls {
         let shell = json!({"body": "Dome", "faces": [open], "thickness": format!("{t} mm"), "direction": "inside", "tangent_chain": true});
         if let Err(e) = s.execute("solid.shell", &shell) {
             failures.push(format!("{t} mm open at {open:?}: refused: {e}"));
@@ -1441,7 +1484,196 @@ fn shell_the_dome() {
         if !same {
             failures.push(format!("{t} mm open at {open:?}: {got:.3} mm^3, want {want:.3}"));
         }
+        let made = s.model.state().bodies[0].body.face_count();
+        if made != faces {
+            failures.push(format!("{t} mm open at {open:?}: {made} faces, want {faces}"));
+        }
         run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// #39522: a foot 3 mm high under a cone that leans out by 45 degrees, its cylinder of radius 20 parted
+/// in two halves, hollowed from the top. The hollow's floor is the wall `t` above the bottom, and its
+/// cylinder, of radius `20 - t`, goes on up to the cone's inset, at `3 + t tan(22.5)`: the foot has a
+/// face in the hollow up to `t = 3 / (1 - tan(22.5)) = 5.121` mm. Each half was taken for the last piece
+/// of a round inside the bottom's wall (#38694), as all of it is within 3 mm of the bottom, and left
+/// out from 3 mm on. The cone then ran down to the floor, and the wall was too thick there without a word:
+/// 21.39 mm^3 at 4 mm. The volumes are worked out by hand, and the last wall is past the limit.
+#[test]
+fn a_parted_foot_under_a_wall_that_leans_out_keeps_its_inset() {
+    let pi = std::f64::consts::PI;
+    let (radius, foot, high) = (20.0, 3.0, 20.0);
+    let frustum = |a: f64, b: f64, h: f64| pi * h * (a * a + a * b + b * b) / 3.0;
+    let solid = pi * radius * radius * foot + frustum(radius, radius + high, high);
+    let mut failures = Vec::new();
+    // the wall, whether the top is closed, and how many faces the shell has
+    for (t, closed, faces) in [(4.0, false, 9), (4.0, true, 10), (5.1, false, 9), (5.13, false, 7), (5.2, false, 7), (6.0, false, 7)] {
+        let case = format!("{t} mm, {}", if closed { "closed" } else { "open at the top" });
+        let mut s = crate::session();
+        for (z, name) in [(0.0, "Foot"), (foot, "Up")] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "solid.extrude", json!({"sketch": "Foot", "distance": foot, "body_name": "Cup"}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Up", "distance": high, "taper": "45 deg", "operation": "join"}));
+        run(&mut s, "solid.split_face", json!({"faces": [[0, radius, 1.5]], "plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}));
+        let halves = s.model.state().bodies[0].body.face_count();
+        assert_eq!(halves, 5, "the bottom, two halves of the foot, the cone and the top");
+        let top = foot + high;
+        let open = if closed { json!([]) } else { json!([[0, 0, top]]) };
+        if let Err(e) = s.execute("solid.shell", &json!({"faces": open, "thickness": t, "direction": "inside"})) {
+            failures.push(format!("{case}: refused: {e}"));
+            continue;
+        }
+        // the cone's inset has the radius `z + lean` at `z`; it meets the foot's at `corner`, or the floor
+        let lean = radius - foot - t * 2.0_f64.sqrt();
+        let corner = (radius - t - lean).max(t);
+        let lid = if closed { top - t } else { top };
+        let hollow = pi * (radius - t) * (radius - t) * (corner - t) + frustum(corner + lean, lid + lean, lid - corner);
+        let (got, want) = (volume(&s), solid - hollow);
+        // (a volume that cannot be measured is not a number, and is no match)
+        let same = (got - want).abs() <= 1e-4;
+        if !same {
+            failures.push(format!("{case}: {got} mm^3, want {want}"));
+        }
+        let st = s.model.state();
+        let body = &st.bodies[0].body;
+        if body.face_count() != faces || !body.validity().is_empty() {
+            failures.push(format!("{case}: {} faces, want {faces}; {:?}", body.face_count(), body.validity()));
+        }
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// #39522: thin walls of a block with a spline side, whose top edge there has a round that varies,
+/// found in its review: the round's last piece, a hundredth of a millimetre long, was carried on past
+/// the end of its curve ("parameter outside the natural domain"), and every wall from 0.288 to 0.48 mm
+/// was refused, though they built before.
+///
+/// Worked out without a volume of the kernel to compare with: moved in by `t`, a solid with the same
+/// faces and corners loses `A t - H t^2 + K t^3`, with `A` its area. So the volume over the wall is a
+/// parabola in `t`, and the one through these three walls reaches the block's own area at `t = 0`.
+#[test]
+fn thin_walls_of_a_block_with_a_varying_round_along_a_spline_build() {
+    let block = || {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
+        run(&mut s, "sketch.line", json!({"points": [[40, 0], [0, -42.75653], [0, 0]]}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[40, 0], [26.66667, 1.51873], [13.33333, 1.07918], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Foot", "distance": 17.16287}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[26.66667, 1.51873, 17.16287]], "type": "variable", "smooth": false, "radius": 7.35336,
+                "start": [40, 0, 17.16287], "mid": [[0.5, 1.03516]], "radius2": 5.27402}),
+        );
+        s
+    };
+    let area = volume_and_area(&block()).1;
+    let [a, b, c] = [0.3, 0.4, 0.48];
+    let [at_a, at_b, at_c] = [a, b, c].map(|t| {
+        let mut s = block();
+        run(&mut s, "solid.shell", json!({"faces": [], "thickness": t}));
+        let st = s.model.state();
+        let body = &st.bodies[0].body;
+        assert_eq!((body.shell_count(), body.face_count()), (2, 16), "{t} mm: the outside and the hollow, eight faces each");
+        assert!(body.validity().is_empty(), "{t} mm: {:?}", body.validity());
+        volume(&s) / t
+    });
+    let first = (at_b - at_a) / (b - a);
+    let second = ((at_c - at_b) / (c - b) - first) / (c - a);
+    let reached = at_a - a * first + a * b * second;
+    assert!((reached - area).abs() < 1e-5 * area, "the walls reach an area of {reached}, the block has {area}");
+}
+
+/// What the prism of [`a_prism_with_a_widening_chamfer_on_a_flat_net_keeps_its_wall`] holds inside
+/// its planes moved in by `t`: the triangle `x, y >= t`, `x + y <= 60 - t sqrt(2)` (60 where the
+/// `side` is open), from the bottom `z = tilt u / 60`, moved in, up to `lid`, less the chamfer
+/// `u < 2 + z / 20` (`gain` 0.05) or `u < 4 - z / 20` (-0.05), moved in. All of it depends on
+/// `u = x + y` alone, and between `u` and `u + du` lie `(u - 2 t) du` of the triangle: a cubic
+/// between the breaks, which Simpson's rule takes exactly.
+fn chamfered_prism(t: f64, tilt: f64, gain: f64, lid: f64, side: bool) -> f64 {
+    let far = if side { 60.0 } else { 60.0 - t * 2.0_f64.sqrt() };
+    let (slope, up) = (tilt / 60.0, t * (1.0 + 2.0 * (tilt / 60.0) * (tilt / 60.0)).sqrt());
+    let foot = if gain > 0.0 { 2.0 } else { 4.0 } + t * (2.0 + gain * gain).sqrt();
+    let height = |u: f64| {
+        let (floor, cut) = (slope * u + up, (u - foot) / gain);
+        let (from, to) = if gain > 0.0 { (floor, lid.min(cut)) } else { (floor.max(cut), lid) };
+        (to - from).max(0.0) * (u - 2.0 * t)
+    };
+    // where the chamfer meets the lid, and the bottom
+    let mut breaks = vec![2.0 * t, foot + gain * lid, (foot + gain * up) / (1.0 - gain * slope), far];
+    breaks.retain(|u| (2.0 * t..=far).contains(u));
+    breaks.sort_by(f64::total_cmp);
+    breaks.windows(2).map(|w| (w[1] - w[0]) / 6.0 * (height(w[0]) + 4.0 * height(0.5 * (w[0] + w[1])) + height(w[1]))).sum()
+}
+
+/// #39522, beside #37932: a prism 40 tall on the triangle (0, 0), (60, 0), (0, 60), its upright
+/// corner at (0, 0) cut off by a plane that leans by 1 in 20, shelled at 5 mm. The inset of that
+/// chamfer closes along a part of its length, 18.5 mm from its narrow end, and the prism's ends
+/// are faces of four edges between the same two walls, so the edge between the chamfer and the end
+/// closes in both. Closed, the shell was refused for it: "an edge of the wall closes to nothing".
+/// Open at the top or at the far side it was built, without the split.
+///
+/// The bottom has a freeform net of two by two points drawn to a point, at the cut corner or away
+/// from it, and is flat: raised by 1e-7, or by `(x + y) / 60`. It has to give the wall a plane
+/// gives: the volume is that of the planes ([`chamfered_prism`]), and a point 1 mm above the
+/// cavity's floor is 1 mm from the body beside each corner of the triangle, so the wall under it is
+/// 5 mm thick there.
+#[test]
+fn a_prism_with_a_widening_chamfer_on_a_flat_net_keeps_its_wall() {
+    let (wall, half) = (5.0, 0.5_f64.sqrt());
+    let nets = [([[0, 0], [60, 0], [0, 60]], [1, 1], 1e-7), ([[0, 0], [60, 0], [0, 60]], [1, 1], 1.0), ([[60, 0], [0, 0], [0, 60]], [0, 0], 1e-7)];
+    let mut failures = Vec::new();
+    for (corners, at, tilt) in nets {
+        for gain in [0.05, -0.05] {
+            for (open, faces) in [("nowhere", json!([])), ("at the top", json!([[20, 20, 40]])), ("at the side", json!([[30, 30, 20]]))] {
+                let case = format!("net from {:?}, raised by {tilt}, chamfer {gain}, open {open}", corners[0]);
+                let mut s = crate::session();
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+                run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "P"}));
+                // the net's corners that are not at (0, 0)
+                let moved = if at == [1, 1] { vec![[1, 0], [1, 1]] } else { vec![[0, 0], [0, 1], [1, 1]] };
+                let moves: Vec<_> = moved.into_iter().map(|at| json!({"at": at, "by": [0, 0, tilt]})).collect();
+                run(&mut s, "surface.edit_face", json!({"face": [20, 20, 0], "body": "P", "moves": moves, "freeform": true}));
+                let cut = |z: f64| (if gain > 0.0 { 2.0 } else { 4.0 } + gain * z) * half;
+                run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [half, half, 0], "y_dir": [0, 0, 1]}, "name": "C"}));
+                run(&mut s, "sketch.line", json!({"points": [[cut(-5.0), -5], [cut(45.0), 45], [-10, 45], [-10, -5]], "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"sketch": "C", "distance": 40, "direction": "symmetric", "operation": "cut", "targets": ["P"]}));
+                if let Err(e) = s.execute("solid.shell", &json!({"body": "P", "faces": faces, "thickness": wall, "direction": "inside"})) {
+                    failures.push(format!("{case}: refused: {e}"));
+                    continue;
+                }
+                let lid = if open == "at the top" { 40.0 } else { 40.0 - wall };
+                let want = chamfered_prism(0.0, tilt, gain, 40.0, false) - chamfered_prism(wall, tilt, gain, lid, open == "at the side");
+                let got = volume(&s);
+                if !((got - want).abs() < 1e-4) {
+                    failures.push(format!("{case}: {got} mm^3, want {want}"));
+                }
+                let (faces, wanted) = (s.model.state().bodies[0].body.face_count(), if open == "nowhere" { 12 } else { 11 });
+                if faces != wanted {
+                    failures.push(format!("{case}: {faces} faces, want {wanted}"));
+                }
+                // 1 mm above the floor, over a point of the bottom beside each corner of the hollow
+                let slope = tilt / 60.0;
+                let up = (wall + 1.0) / (1.0 + 2.0 * slope * slope).sqrt();
+                let above = |[x, y]: [f64; 2]| [x - slope * up, y - slope * up, slope * (x + y) + up];
+                let points = [[6.5, 6.5], [44.5, 6.5], [6.5, 44.5]].map(above);
+                let told = s.execute("inspect.distance_to_body", &json!({"body": "P", "points": points})).unwrap();
+                for (i, point) in points.iter().enumerate() {
+                    let off = told["results"][i]["distance_mm"].as_f64().unwrap();
+                    if !((off - 1.0).abs() < 1e-6) {
+                        failures.push(format!("{case}: {off} mm from the wall at {point:?}, want 1"));
+                    }
+                }
+            }
+        }
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }

@@ -372,7 +372,8 @@ fn refused_unless_inherited(name: &str, b: &Body, sb: &Brep, body: &Body, histor
 /// `a_crowned_patch_keeps_the_walls_it_had` (engine).
 fn either_offset_edges(name: &str, b: &Body, mut attempt: impl FnMut() -> Result<(Body, Option<History>)>) -> Result<(Body, Option<History>)> {
     let deferred = crate::validation::step() == crate::validation::Step::Defer;
-    // a stop or an internal failure of that check, which is the answer whatever was made
+    // a check that was stopped or failed inside says nothing of the result: its end is the answer
+    // (#40645 review)
     let ended = RefCell::new(None);
     let refused = |made: &Result<(Body, Option<History>)>| match made {
         Err(e) => !ends_the_search(e) && !stopped(),
@@ -644,7 +645,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             Err(first)
                 if !crate::smlib_boolean::stopped(&first.0)
                     // (an internal failure is the answer, as for the closing hairs above: #40645 review)
-                    && !matches!(first.0, KernelError::Internal(_))
+                    && !ends_the_search(&first.0)
                     && first.1.as_ref().is_some_and(rules_may_cure)
                     && tagged.curved_wall_at_four_face_corner().unwrap_or(false) =>
             {

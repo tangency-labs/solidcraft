@@ -21,18 +21,34 @@
 //! and so holds between the zone's edges where it holds on both. It is read at points of all the
 //! edges of S and of the zone, with a margin of [`CLEAR`] tolerances.
 //!
+//! **At a crease** with the face before it (solidcraft#39522) the two offsets run on to the corner between them, or end
+//! there: a point of the edge where S has the normal `n` and the face across it `m` moves by
+//! `d (n + m) / (1 + n·m)` where both are flat, and that has to lie beyond E' as well. Where the two
+//! go on smoothly it is `d n` again. Curved faces' offsets meet beside that corner, by how the two
+//! curve across the edge ([`curved_corner`]), so there it is that point that has to lie beyond.
+//! `d n` is asked for beside it ([`beyond`]): the edge's own offset on S bounds S' where the corner is
+//! not reached. So a foot under a wall that leans out keeps its inset, though every point of it
+//! is within the wall of E: one 3 mm high, under a wall that leans out by 45 degrees, inset by 4 mm
+//! still reaches 0.66 mm above E'. It is read as a last piece where it is parted in two or more
+//! faces with one face above them all, as a strip is once `closing_strips` has split it. The face
+//! above meets every part of such a foot at a crease, so the parts go together or not at all
+//! ([`whole_feet`]): the rounded strip of a tube's side has a crease above it too, but the flat
+//! sides beside it stay, and no part of that foot goes.
+//!
 //! **What is built.** S and the zone join the executive's collapsed faces and get no offset. R'
 //! and E' are mated across them, and the edges of the two walls along S, which close to the points
 //! where those meet R' and E', are squeezed out as the ends of an eliminated strip are.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::consumed::{plane, Plane};
 use super::eliminated_strip::neighbour;
 use crate::error::Result;
 use crate::kernel::Kernel;
+use crate::math::{Point2, Point3, Vec3};
+use crate::query::continuity::continuity_at;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2};
@@ -46,6 +62,10 @@ const CLEAR: f64 = 10.0;
 
 /// How far a face's normal as evaluated may be from unit length to be one.
 const UNIT: f64 = 1.0e-6;
+
+/// One plus the cosine between the normals of two faces that meet at an edge: down to here they
+/// fold back on each other, and their offsets have no corner to read.
+const FOLDED: f64 = 1.0e-6;
 
 /// The ends of rounds an inset passes, and what lies across them.
 #[derive(Clone, Debug, Default)]
@@ -71,6 +91,26 @@ struct LastPiece {
     outer: EdgeId,
     /// Each edge along the round, with its vertex away from the plane and the one on it.
     along: [(EdgeId, VertexId, VertexId); 2],
+    /// The faces beside the piece that `before` meets at a crease ([`whole_feet`]).
+    creased: Vec<FaceId>,
+}
+
+/// Those of `found` whose neighbours past a crease are among them too, on the same plane and under
+/// the same face: the parts of one foot, which an inset passes as a whole. Where a side of the foot
+/// stays, its inset bounds the cavity next to the parts left out, and they stay as well.
+fn whole_feet(mut found: Vec<LastPiece>) -> Vec<LastPiece> {
+    loop {
+        let parts: BTreeSet<_> = found.iter().map(|l| (l.piece, l.before, l.end)).collect();
+        let before = found.len();
+        found.retain(|l| {
+            l.creased
+                .iter()
+                .all(|&f| parts.contains(&(f, l.before, l.end)))
+        });
+        if found.len() == before {
+            return found;
+        }
+    }
 }
 
 /// The edge uses of face `f`'s one loop; `None` for a face of more loops.
@@ -197,6 +237,7 @@ fn last_piece(
             continue;
         };
         let mut along = Vec::new();
+        let mut creased = Vec::new();
         for u in [left, right] {
             let Some((e, wall)) = neighbour(b, piece, u)? else {
                 break;
@@ -226,9 +267,10 @@ fn last_piece(
             if others.iter().any(|f| !known.contains(&Some(*f))) {
                 break;
             }
-            // the piece before is of the same round: smooth to the same wall
+            // the piece before is of the same round where it is smooth to the same wall; else the
+            // two are parts of one foot
             if !smooth_at(k, b, before, wall, near, tangency_degrees)? {
-                break;
+                creased.push(wall);
             }
             along.push((e, near, far));
         }
@@ -241,6 +283,7 @@ fn last_piece(
                 end,
                 outer,
                 along: [left, right],
+                creased,
             };
             return Ok(Some((found, at)));
         }
@@ -248,8 +291,107 @@ fn last_piece(
     Ok(None)
 }
 
-/// Whether the plane's offset by `wall` passes the offsets of the whole piece and of its zone (see
-/// the module's documentation). `false` where a point cannot be read.
+/// Where the offsets by `wall` of two faces that meet at a crease meet beside a point of it, from that
+/// point, in the plane across the crease. `n`, `m`: their outward normals. `a`, `b`: their curvatures
+/// across it, positive where the face bends towards its outward normal.
+///
+/// To second order the offset of a face is the points `w` with `w·n = a x / 2 - d`, where
+/// `x = |w|^2 - d^2` is the squared way along the face: exact for a line and for a circle about any
+/// centre. Two such equations give `w` as a linear function of `x`, and `x` as the root of a quadratic
+/// that goes over into the corner of the tangent planes, `-d (n + m) / (1 + n·m)`, as `a` and `b` go
+/// to nought.
+///
+/// `None` where the two offsets do not meet there, or one of them has passed its own centre.
+///
+/// Pinned by `the_corner_of_two_curved_offsets_is_where_they_meet`.
+fn curved_corner([n, m]: [Vec3; 2], [a, b]: [f64; 2], wall: f64) -> Option<Vec3> {
+    let c = n.dot(m);
+    if 1.0 + c <= FOLDED || !(1.0 + a * wall > 0.0 && 1.0 + b * wall > 0.0) {
+        return None;
+    }
+    let flat = (n + m) * (-wall / (1.0 + c));
+    let across = 1.0 - c * c;
+    if across <= FOLDED * FOLDED {
+        return Some(flat); // the two go on smoothly
+    }
+    let by = (n * (a - c * b) + m * (b - c * a)) * (0.5 / across);
+    let square = by.dot(by);
+    let line = 2.0 * flat.dot(by) - 1.0;
+    let rest = flat.dot(flat) - wall * wall;
+    let root = line * line - 4.0 * square * rest;
+    (line < 0.0 && root >= 0.0).then(|| flat + by * (2.0 * rest / (root.sqrt() - line)))
+}
+
+/// The point at `t` of the edge that `u` uses, and how far from it an inset by `wall` moves it: by the
+/// normal of the face of `u`, and to the corner with the face of `across` ([`curved_corner`]), or by
+/// that normal again without `across`. `None` where a normal or a curvature cannot be read, the two
+/// faces fold back on each other, or their insets do not meet there.
+fn corner(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    [u, across]: [Option<EdgeuseId>; 2],
+    t: f64,
+    wall: f64,
+) -> Result<Option<(Point3, [Vec3; 2])>> {
+    let mut read = |u: Option<EdgeuseId>| -> Result<Option<(Point3, Vec3, Point2)>> {
+        let Some(u) = u else {
+            return Ok(None);
+        };
+        let at = eu2::binormal_ignoring_status(k, b, u, t, false)?;
+        // (where the evaluation fails, its values are out of all bounds)
+        let unit = (at.face_normal.length() - 1.0).abs() <= UNIT;
+        Ok(unit.then_some((at.point, at.face_normal, at.uv)))
+    };
+    let Some((at, n, uv)) = read(u)? else {
+        return Ok(None);
+    };
+    let (Some(u), Some(across)) = (u, across) else {
+        return Ok(Some((at, [n * -wall; 2])));
+    };
+    let Some((_, m, other_uv)) = read(Some(across))? else {
+        return Ok(None);
+    };
+    let (Some(one), Some(other)) = (eu::faceuse(b, u)?, eu::faceuse(b, across)?) else {
+        return Ok(None);
+    };
+    let guess = [Some(uv), Some(other_uv)];
+    let Some(meet) = continuity_at(k, b, e, [one, other], t, guess)? else {
+        return Ok(None);
+    };
+    Ok(curved_corner([n, m], meet.curvatures, wall).map(|w| (at, [n * -wall, w])))
+}
+
+/// Whether a point at `depth` under the plane lies beyond the plane's offset by `wall`, moved by each
+/// of `moves`: how far the inset of the piece there, and its corner with the face beside it, go along
+/// the plane's own normal. Both have to. A foot of radius 100 under a groove, both turned about its
+/// axis, was left out by the corner of the two tangent planes where 0.17 mm of its inset by 3.34 still
+/// bounds the cavity, and by the normal alone a foot goes that its corner keeps (#39522 review).
+///
+/// A point on the plane's outward side has a negative depth, which would meet the rule for every
+/// wall though the wall does not hold the piece there: it is not beyond (#40697).
+///
+/// Pinned by `a_corner_leaves_out_no_piece_that_its_normal_keeps` and
+/// `a_shell_keeps_a_g2_round_a_joined_box_does_not_hold`.
+fn beyond(depth: f64, moves: [f64; 2], wall: f64, margin: f64) -> bool {
+    // (a NaN is no proof)
+    depth >= -margin
+        && moves
+            .into_iter()
+            .all(|along| depth - along <= wall - margin)
+}
+
+/// Whether the plane's offset by `wall` passes the offsets of the whole piece and of its zone, up
+/// to their corners with the faces beside them (see the module's documentation). `false` where a
+/// point cannot be read.
+///
+/// The corners are asked for only at a foot, a piece that the face before it meets at a crease. The
+/// last piece of a round runs on smoothly into the one before it, whose offset goes on from its own,
+/// and at its ends and beside the walls a curvature often cannot be read: with the corners asked for
+/// there, 36 of 116 shells of blocks with a varying round were refused that build without
+/// (solidcraft#39522 review).
+/// Pinned by `a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds` and
+/// `a_shell_passes_the_last_piece_of_a_varying_round` (solidcore-ops).
 fn passed(k: &Kernel, b: &mut Brep, last: &LastPiece, end: Plane, wall: f64) -> Result<bool> {
     let margin = CLEAR * b.tolerance();
     for f in [Some(last.piece), last.zone].into_iter().flatten() {
@@ -264,20 +406,23 @@ fn passed(k: &Kernel, b: &mut Brep, last: &LastPiece, end: Plane, wall: f64) -> 
             let Some(e) = eu::edge(b, u)? else {
                 return Ok(false);
             };
+            // at its edge on the plane the piece has no corner of its own: the plane's offset,
+            // which is to pass it, cuts it off there; and a piece that runs on smoothly into the
+            // round before it goes by its normal alone
+            let across = if last.creased.is_empty() || e == last.outer {
+                None
+            } else {
+                eu::radial(b, u)?
+            };
             let span = edge::interval(b, e)?;
             for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
-                let at = eu2::binormal_ignoring_status(k, b, u, span.evaluate(part), false)?;
-                let n = at.face_normal;
-                // (where the evaluation fails, its values are out of all bounds)
-                let unit = (at.face_normal.length() - 1.0).abs() <= UNIT;
-                if !unit {
+                let t = span.evaluate(part);
+                let Some((at, moves)) = corner(k, b, e, [Some(u), across], t, wall)? else {
                     return Ok(false);
-                }
-                let depth = (end.origin - at.point).dot(end.normal);
-                // The wall holds the piece only where the piece lies under E. A point on
-                // the outward side has a negative depth, and the offset rule below then
-                // holds for every wall, so the piece would be left out and its offset refused.
-                if depth < -margin || depth + wall * n.dot(end.normal) > wall - margin {
+                };
+                let depth = (end.origin - at).dot(end.normal);
+                let moves = moves.map(|m| m.dot(end.normal));
+                if !beyond(depth, moves, wall, margin) {
                     return Ok(false);
                 }
             }
@@ -309,6 +454,7 @@ impl RoundEnds {
                 }
             }
         }
+        let found = whole_feet(found);
         let gone: Vec<FaceId> = found
             .iter()
             .flat_map(|l| [Some(l.piece), l.zone])
@@ -393,5 +539,87 @@ impl RoundEnds {
         let from = b.vertex(from)?.point;
         let nearer = b.vertex(v)?.point.distance(from) <= b.vertex(w)?.point.distance(from);
         Ok(Some(if nearer { over_v } else { over_w }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{beyond, curved_corner};
+    use crate::math::Vec3;
+
+    /// #39522 (review): the corner of two tangent planes leaves out no piece that the normal alone
+    /// keeps. A cylinder of radius 100 stands on the plane `z = x / 50` and ends at `z = 3` in a groove
+    /// of radius 5, turned about the same axis: its normal there leans up by 4 in 5, so the corner of
+    /// the two tangent planes goes up by half the wall. At `x = -100` the edge is 5 above the plane.
+    /// Inset by 3.34 the two surfaces meet at `z = 7 - sqrt(8.34^2 - 6.34^2)` = 1.5815, and the plane's
+    /// inset is at 1.4075 there: the foot keeps a face, which the corner alone, at `z = 1.33`, took
+    /// away. By 5.5 both have passed it. And a foot under a wall that leans out by 45 degrees, 3 high
+    /// and inset by 4, passes by its normal alone, and is kept by its corner.
+    #[test]
+    fn a_corner_leaves_out_no_piece_that_its_normal_keeps() {
+        let margin = 1e-4;
+        let long = (1.0 + 0.02_f64 * 0.02).sqrt();
+        let normal = [0.02 / long, 0.0, -1.0 / long];
+        // the outward normal at x = -100, and the corner
+        let (n, corner) = ([-1.0, 0.0, 0.0], [-1.0, 0.0, 0.5]);
+        let along = |v: [f64; 3]| v.iter().zip(normal).map(|(a, b)| a * b).sum::<f64>();
+        let moves = |wall: f64| [-wall * along(n), -wall * along(corner)];
+        let depth = 5.0 / long;
+        assert!(
+            beyond(depth, [moves(3.34)[1]; 2], 3.34, margin),
+            "the corner alone"
+        );
+        assert!(
+            !beyond(depth, moves(3.34), 3.34, margin),
+            "the foot has an inset"
+        );
+        assert!(beyond(depth, moves(5.5), 5.5, margin), "the foot has none");
+
+        // tan(22.5 degrees)
+        let lean = 2.0_f64.sqrt() - 1.0;
+        assert!(beyond(3.0, [0.0; 2], 4.0, margin), "the normal alone");
+        assert!(
+            !beyond(3.0, [0.0, -4.0 * lean], 4.0, margin),
+            "the corner is above"
+        );
+    }
+
+    /// #39522 (review): the insets of two curved faces meet beside the corner of their tangent planes,
+    /// on either side of it. Two cases worked out by hand in the plane across the edge, each a wall
+    /// along the axis (normal `(1, 0)`) with an arc of radius 5 that starts under it:
+    /// - a groove, whose centre is outside: normal `(0.6, 0.8)`, so its inset is the arc of radius
+    ///   `5 + d` about `(3, 4)`, and meets `x = -d` at `y = 4 - sqrt((5 + d)^2 - (3 + d)^2)`;
+    /// - a bulge, whose centre is inside: normal `(0.6, -0.8)`, so its inset is the arc of radius
+    ///   `5 - d` about `(-3, 4)`, and meets `x = -d` at `y = 4 - sqrt((5 - d)^2 - (3 - d)^2)`, up to
+    ///   `d = 4`.
+    #[test]
+    fn the_corner_of_two_curved_offsets_is_where_they_meet() {
+        let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let side = v(1.0, 0.0);
+        for d in [0.5_f64, 2.1, 3.34, 3.9] {
+            let groove = 4.0 - ((5.0 + d) * (5.0 + d) - (3.0 + d) * (3.0 + d)).sqrt();
+            let bulge = 4.0 - ((5.0 - d) * (5.0 - d) - (3.0 - d) * (3.0 - d)).sqrt();
+            for (lean, bend, want) in [(0.8, 0.2, groove), (-0.8, -0.2, bulge)] {
+                let normals = [side, v(0.6, lean)];
+                let at = curved_corner(normals, [0.0, bend], d).unwrap();
+                assert!(at.distance(v(-d, want)) < 1e-12, "{d}: {at:?}, want {want}");
+                // the corner of the tangent planes stands off it
+                let flat = curved_corner(normals, [0.0; 2], d).unwrap();
+                assert!(
+                    flat.distance(v(-d, -0.5 * lean * d / 0.8)) < 1e-12,
+                    "{flat:?}"
+                );
+                assert!(flat.distance(at) > 0.005, "{d}: {}", flat.distance(at));
+            }
+        }
+        // past 4 the bulge's inset is too small to reach the wall's, past 5 it has passed its centre
+        for d in [4.1, 4.9, 5.1] {
+            assert!(curved_corner([side, v(0.6, -0.8)], [0.0, -0.2], d).is_none());
+        }
+        // two faces that go on smoothly move by their normal
+        let smooth = curved_corner([side; 2], [0.1, -0.1], 2.0).unwrap();
+        assert!(smooth.distance(v(-2.0, 0.0)) < 1e-12);
+        // two that fold back on each other have no corner
+        assert!(curved_corner([side, v(-1.0, 0.0)], [0.0; 2], 1.0).is_none());
     }
 }

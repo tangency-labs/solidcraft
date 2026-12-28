@@ -60,6 +60,8 @@ pub struct Piece {
     /// Its rectangle in the surface's NURB parameters, `[u0, u1, v0, v1]` (to the rounding
     /// of the splits that made it).
     pub uv: [f64; 4],
+    /// How far that rounding may have moved a side of it, along `u` and along `v`.
+    pub off: [f64; 2],
 }
 
 impl PartialEq for Piece {
@@ -90,7 +92,32 @@ impl Piece {
             lower,
             depth,
             uv,
+            off: [0.0; 2],
         })
+    }
+
+    /// A rectangle that holds the parameters its coefficients stand for: they are cut at the middle
+    /// itself, its own rectangle at the double nearest to it. What decides by a line of the parameters
+    /// whether the piece lies on one side of it reads this one (#39522 review).
+    pub(crate) fn around(&self) -> [f64; 4] {
+        let ([u0, u1, v0, v1], [by_u, by_v]) = (self.uv, self.off);
+        [u0 - by_u, u1 + by_u, v0 - by_v, v1 + by_v]
+    }
+
+    /// How far a side of its parts may be moved, cut along `u` and along `v` as `cut` says: the mean of
+    /// two ends is off by no more than they are, and by its own rounding, half of what is counted.
+    #[must_use]
+    pub fn off_cut(&self, cut: [bool; 2]) -> [f64; 2] {
+        let ([u0, u1, v0, v1], [by_u, by_v]) = (self.uv, self.off);
+        let after = |cut: bool, off: f64, from: f64, to: f64| {
+            if cut {
+                off + f64::EPSILON * from.abs().max(to.abs())
+            } else {
+                off
+            }
+        };
+        let [cut_u, cut_v] = cut;
+        [after(cut_u, by_u, u0, u1), after(cut_v, by_v, v0, v1)]
     }
 
     /// The box of its Euclidean control points about the point, each coordinate widened
@@ -133,6 +160,41 @@ impl Piece {
         Ok((least - slack, most + slack))
     }
 
+    /// Its halves along `u` (or `v`): one de Casteljau level, its rounding as in [`Self::quarters`].
+    pub(crate) fn halves(&self, along_u: bool) -> Result<[Self; 2]> {
+        let size = |h: &Bernstein2| h.max_abs_coefficient();
+        let largest = self.h.iter().map(size).fold(0.0_f64, f64::max);
+        let degrees = self.h.each_ref().map(Bernstein2::degrees);
+        let degree = degrees.map(|(du, dv)| if along_u { du } else { dv });
+        let degree = degree.into_iter().fold(0, usize::max);
+        let err = self.err + gamma(2 * degree + 2) * (largest + self.err);
+        let split = |h: &Bernstein2| {
+            if along_u {
+                h.split_u(0.5)
+            } else {
+                h.split_v(0.5)
+            }
+        };
+        let [(x0, x1), (y0, y1), (z0, z1), (w0, w1)] = self.h.each_ref().map(split);
+        let [u0, u1, v0, v1] = self.uv;
+        let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        let (low, high) = if along_u {
+            ([u0, um, v0, v1], [um, u1, v0, v1])
+        } else {
+            ([u0, u1, v0, vm], [u0, u1, vm, v1])
+        };
+        let depth = self.depth + 1;
+        let off = self.off_cut([along_u, !along_u]);
+        let part = |h, uv| Self::new(h, err, depth, uv).map(|p| Self { off, ..p });
+        Ok([part([x0, y0, z0, w0], low)?, part([x1, y1, z1, w1], high)?])
+    }
+
+    /// Its control points about the point, and how far each coordinate of one may be off.
+    pub(crate) fn hull(&self) -> Result<(Vec<[f64; 3]>, f64)> {
+        let (_, _, widen) = euclid_box(&self.h, self.err)?;
+        Ok((euclid_points(&self.h), widen))
+    }
+
     /// Its four quarters: one de Casteljau level each way, which adds the rounding of a
     /// convex combination per level (`gamma` of twice the degree plus two) of the largest
     /// coefficient.
@@ -157,11 +219,13 @@ impl Piece {
         let [u0, u1, v0, v1] = self.uv;
         let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
         let depth = self.depth + 1;
+        let off = self.off_cut([true; 2]);
+        let part = |h, uv| Self::new(h, err, depth, uv).map(|p| Self { off, ..p });
         Ok([
-            Self::new([x0, y0, z0, w0], err, depth, [u0, um, v0, vm])?,
-            Self::new([x1, y1, z1, w1], err, depth, [u0, um, vm, v1])?,
-            Self::new([x2, y2, z2, w2], err, depth, [um, u1, v0, vm])?,
-            Self::new([x3, y3, z3, w3], err, depth, [um, u1, vm, v1])?,
+            part([x0, y0, z0, w0], [u0, um, v0, vm])?,
+            part([x1, y1, z1, w1], [u0, um, vm, v1])?,
+            part([x2, y2, z2, w2], [um, u1, v0, vm])?,
+            part([x3, y3, z3, w3], [um, u1, vm, v1])?,
         ])
     }
 }
@@ -630,6 +694,11 @@ pub struct BezierPatches {
     patches: Vec<Vec<crate::nurbs::srf_basic::Surface>>,
     /// The error of the form's coefficients against its definition (module docs).
     form_err: f64,
+    /// The bound of a piece's weights alone, 0 for a net without any: all are one then, exactly.
+    /// `form_err` counts a weight as if it were as large as a coordinate (#34749).
+    weight_err: f64,
+    /// Whether a piece counts its weights' error by `weight_err` ([`Self::weights_apart`]).
+    apart: bool,
     /// The slack every distance from the pieces is to lose.
     slack: f64,
     /// The patches' knot range: `[ulo, uhi, vlo, vhi]`.
@@ -668,12 +737,15 @@ impl BezierPatches {
         let slack = definition_bound(surf);
         // the net's largest homogeneous coefficient, for the extraction's and the form's rounding
         let mut net_size = 0.0_f64;
+        let (mut weighted, mut weights) = (false, 0.0_f64);
         for row in nurb.rows() {
             for (i, q) in row.iter().enumerate() {
                 if i & BEZIER_POLL_MASK == 0 {
                     poll()?;
                 }
                 let w = if q.w == NOW { 1.0 } else { q.w };
+                weighted |= q.w != NOW;
+                weights = weights.max(w.abs());
                 net_size = net_size
                     .max(q.x.abs())
                     .max(q.y.abs())
@@ -703,6 +775,12 @@ impl BezierPatches {
                 i += m;
             }
             Ok(false)
+        };
+        // (the form's and the extraction's as below, and the cut to a box, each on the weights alone)
+        let weight_err = if weighted {
+            gamma(24 * (np + nq) + 48) * weights * (1.0 + gamma(4))
+        } else {
+            0.0
         };
         let mut form_err = 0.0;
         if inserts(nurb.u_knots(), np)? || inserts(nurb.v_knots(), nq)? {
@@ -752,6 +830,8 @@ impl BezierPatches {
         Ok(Self {
             patches,
             form_err,
+            weight_err,
+            apart: false,
             slack,
             range: [ulo, uhi, vlo, vhi],
         })
@@ -912,6 +992,23 @@ impl BezierPatches {
         self.piece(patch, knots_of(patch)?, WHOLE, p)
     }
 
+    /// The same patches, whose pieces count the point times the error of the weights alone
+    /// ([`Self::weight_err`]) where that is less than the form's: nothing for a net without
+    /// weights. Only the proof of a wall asks for it (`query::contact::clearance`). Another error
+    /// moves a bound's last digits, so every other caller keeps the one it had, to the bit
+    /// (#39522: `goldens`' `wr56_stitched_rows_are_covered_and_checked`).
+    #[must_use]
+    pub(crate) const fn weights_apart(mut self) -> Self {
+        self.apart = true;
+        self
+    }
+
+    /// The bound of a piece's weights alone, before it is halved; 0 where all of them are one.
+    #[must_use]
+    pub(crate) const fn weight_err(&self) -> f64 {
+        self.weight_err
+    }
+
     /// The slack every distance from the pieces is to lose (as [`Self::pieces_about`] returns
     /// it).
     #[must_use]
@@ -956,8 +1053,13 @@ impl BezierPatches {
                 }
             }
         }
-        // the form's error in H and in W, carried through the translation
-        err += self.form_err * (1.0 + p_size) * (1.0 + gamma(2));
+        // the form's error in H and, `p` times, in W: as if W had the form's too, or its own
+        let form = if self.apart {
+            self.form_err + p_size * self.weight_err.min(self.form_err)
+        } else {
+            self.form_err * (1.0 + p_size)
+        };
+        err += form * (1.0 + gamma(2));
         let [cx, cy, cz, cw] = c;
         let h = [
             Bernstein2::new(pu, pv, cx)?,
@@ -995,13 +1097,22 @@ fn knots_of(patch: &crate::nurbs::srf_basic::Surface) -> Result<[f64; 4]> {
 }
 
 /// The rectangle in the surface's parameters of `part` (`[a0, a1, b0, b1]` of `[0, 1]^2`) of the
-/// patch over `knots` (`[u0, u1, v0, v1]`).
+/// patch over `knots` (`[u0, u1, v0, v1]`). At the patch's own ends these are the knots, to the last
+/// digit: `u0 + (u1 - u0)` need not be `u1`, and two patches of a line are told to meet at it by its
+/// parameter (#39522 review, `a_crease_is_seen_wherever_its_parameters_start`).
 fn rectangle([u0, u1, v0, v1]: [f64; 4], [a0, a1, b0, b1]: [f64; 4]) -> [f64; 4] {
+    let at = |from: f64, to: f64, part: f64| {
+        if part >= 1.0 {
+            to
+        } else {
+            from + part * (to - from)
+        }
+    };
     [
-        u0 + a0 * (u1 - u0),
-        u0 + a1 * (u1 - u0),
-        v0 + b0 * (v1 - v0),
-        v0 + b1 * (v1 - v0),
+        at(u0, u1, a0),
+        at(u0, u1, a1),
+        at(v0, v1, b0),
+        at(v0, v1, b1),
     ]
 }
 
@@ -1313,6 +1424,117 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #34749: halves along `u` cut along `v` are the quarters: the same coefficients over the same
+    /// rectangles, the rounding of both levels added to the error.
+    #[test]
+    fn halves_of_halves_are_the_quarters() {
+        let net = |f: fn(f64, f64) -> f64| {
+            let at = |i: i32| (f64::from(i / 4), f64::from(i % 4));
+            let c = (0..12).map(at).map(|(i, j)| f(i, j)).collect();
+            Bernstein2::new(2, 3, c).unwrap()
+        };
+        let h = [
+            net(|i, j| 3.0 * i + 0.1 * j),
+            net(|i, j| 2.0 * j - 0.3 * i * j),
+            net(|i, j| 0.7 * i * i - 0.2 * j * j),
+            net(|i, j| 1.0 + 0.1 * i + 0.05 * j),
+        ];
+        let whole = Piece::new(h, 1e-15, 0, [0.0, 2.0, 1.0, 5.0]).unwrap();
+        let halves = whole.halves(true).unwrap();
+        let twice = halves.iter().flat_map(|p| p.halves(false).unwrap());
+        for (half, quarter) in twice.zip(whole.quarters().unwrap()) {
+            assert_eq!(half.h, quarter.h);
+            assert_eq!(half.uv, quarter.uv);
+            assert!(half.err > whole.err);
+        }
+    }
+
+    /// #39522 (review): a piece is cut at the middle of its parameters, which lies between two doubles
+    /// where they span five of them: at 1 + 2.5 of their steps, while the sides of the parts' own
+    /// rectangles lie at 1 + 2. A trim curve between the two was told to pass beside the first part. The
+    /// rectangles a trim is held against take in the middle itself, however the piece is cut.
+    #[test]
+    fn a_cut_between_two_doubles_lies_in_the_rectangles_of_both_parts() {
+        let one = |c: [f64; 4]| Bernstein2::new(1, 1, c.to_vec()).unwrap();
+        let h = [
+            one([0.0, 0.0, 1.0, 1.0]),
+            one([0.0, 1.0, 0.0, 1.0]),
+            one([3.0; 4]),
+            one([1.0; 4]),
+        ];
+        let step = f64::EPSILON;
+        let (from, to) = (1.0, 1.0 + 5.0 * step);
+        let whole = Piece::new(h, 0.0, 0, [from, to, from, to]).unwrap();
+        assert_eq!(whole.around(), whole.uv, "nothing is cut yet");
+        let (below, above) = (1.0 + 2.0 * step, 1.0 + 3.0 * step);
+        for along_u in [true, false] {
+            let along = |p: &Piece| {
+                let [u0, u1, v0, v1] = p.around();
+                if along_u {
+                    ([u0, u1], [v0, v1])
+                } else {
+                    ([v0, v1], [u0, u1])
+                }
+            };
+            let [low, high] = whole.halves(along_u).unwrap();
+            let (([a0, a1], across), ([b0, b1], _)) = (along(&low), along(&high));
+            assert!(
+                a0 <= from && above <= a1,
+                "the first half along u {along_u}: {a0} {a1}"
+            );
+            assert!(
+                b0 <= below && to <= b1,
+                "the second half along u {along_u}: {b0} {b1}"
+            );
+            assert_eq!(across, [from, to], "not cut that way");
+        }
+        for (i, part) in whole.quarters().unwrap().iter().enumerate() {
+            let [u0, u1, v0, v1] = part.around();
+            for (first, a, b) in [(i < 2, u0, u1), (i % 2 == 0, v0, v1)] {
+                let holds = if first {
+                    a <= from && above <= b
+                } else {
+                    a <= below && to <= b
+                };
+                assert!(holds, "quarter {i}: {a} {b}");
+            }
+        }
+    }
+
+    /// #39522: a net without weights is off by no more about a point 91 from the origin than about the
+    /// origin itself, but for the rounding of the difference: all its weights are one exactly, so the
+    /// point times one is not off. Counted as if they were off as much as a coordinate, the error was
+    /// 92 times the form's; the patches of every other caller still count it so.
+    #[test]
+    fn the_error_of_a_net_without_weights_does_not_grow_with_the_point() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        let row = |i: i32| {
+            let at = |j: i32| {
+                let (x, y) = (182.0 - 30.0 * f64::from(i), 9.0 * f64::from(j));
+                CPoint::new(x, y, f64::from(i * j), NOW)
+            };
+            (0..4).map(at).collect::<Vec<_>>()
+        };
+        let net = (0..5).map(row).collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let v = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let net = crate::nurbs::srf_basic::Surface::new(net, 3, 3, u, v).unwrap();
+        let net = Surface::from(BSplineSurface::from_nurb(net, false));
+        let patches = BezierPatches::of(&Kernel::default(), &net).unwrap();
+        let most = |patches: &BezierPatches, p: Point3| {
+            let (pieces, _) = patches.pieces_about(None, p).unwrap();
+            assert_eq!(pieces.len(), 2);
+            pieces.iter().fold(0.0_f64, |m, p| m.max(p.err))
+        };
+        let out = Point3::new(91.0, 0.0, 0.0);
+        let shared = most(&patches, out);
+        let patches = patches.weights_apart();
+        let (here, there) = (most(&patches, Point3::ZERO), most(&patches, out));
+        assert!(here > 0.0 && there < 2.0 * here, "{here} {there}");
+        assert!(shared > 50.0 * here, "{here} {shared}");
     }
 
     /// Each quarter's coefficient error encloses exact midpoint de Casteljau,
@@ -1640,6 +1862,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #39522: a net with weights has them off by the extraction's rounding, `gamma_{24 (p + q) + 48}`
+    /// of the largest, and about a point `p` out that comes into the coordinates `p` times over. With
+    /// weights from 0.001 to 100 on a net of degree 3 by 1 it passes the least of them between 2^29
+    /// and 2^30 out (`144 u 100 2^29 = 0.00086`): bounded at the first, refused at the second. The
+    /// same net without weights has none to be off, and is bounded at both.
+    #[test]
+    fn weights_are_refused_where_the_point_is_too_far_out_to_prove_them() {
+        let k = Kernel::default();
+        let points: Vec<Point3> = (0..5)
+            .flat_map(|i| [0.0, 2.0].map(|y| Point3::new(f64::from(i), y, 0.0)))
+            .collect();
+        let weights = [1.0, 1.0, 1e-3, 1.0, 1.0, 1.0, 1.0, 100.0, 1.0, 1.0];
+        let net = |weights: Option<&[f64]>| {
+            Surface::from(
+                BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: 3,
+                    v_degree: 1,
+                    control_points: &points,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &[4, 1, 4],
+                    v_multiplicities: &[2, 2],
+                    u_knots: &[0.0, 0.5, 1.0],
+                    v_knots: &[0.0, 1.0],
+                    knot_type: KnotType::Unspecified,
+                    weights,
+                    uv_domain: None,
+                })
+                .unwrap(),
+            )
+        };
+        let (weighted, plain) = (net(Some(&weights)), net(None));
+        let [.., stored] = stored_net(&k, &weighted);
+        assert_eq!(stored, weights);
+        let about = |s: &Surface, out: i32| {
+            let p = Point3::new(det::powi(2.0_f64, out), 1.0, 0.0);
+            let patches = BezierPatches::of(&k, s).unwrap().weights_apart();
+            patches.distance_lower_bound(None, p, 0.0)
+        };
+        assert!(about(&weighted, 29).is_ok() && about(&plain, 30).is_ok());
+        let refused = about(&weighted, 30);
+        assert!(
+            matches!(refused, Err(SolidError::Unsupported { .. })),
+            "{refused:?}"
+        );
     }
 
     /// A sheet of degree `p` in u with one simple interior knot `t`, a ridge at the knot,
