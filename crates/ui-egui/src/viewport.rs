@@ -23565,6 +23565,7 @@ mod tests {
 
     #[test]
     fn imported_mesh_edges_draw_in_each_style_without_brep_picks() {
+        let _turn = crate::dialogs_save_mesh::tests::SlicerTurn::take();
         let h = crate::scenario::Harness::new();
         let path = h.dir.join("box.3mf");
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
@@ -23644,6 +23645,7 @@ mod tests {
 
     #[test]
     fn mesh_outline_hover_cache_follows_measure_and_preserves_modeling_picks() {
+        let _turn = crate::dialogs_save_mesh::tests::SlicerTurn::take();
         let h = crate::scenario::Harness::new();
         let path = h.dir.join("box.stl");
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
