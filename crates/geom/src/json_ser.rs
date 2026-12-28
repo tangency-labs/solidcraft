@@ -736,39 +736,269 @@ pub fn skipped_variant_err() -> Error {
     Error::custom("cannot serialize skipped variant")
 }
 
-/// Flatten a serialized struct/map emitted by `emit` (or `null`) into the current JSON object,
-/// preserving raw fragment spans if active.
-#[inline(never)]
-pub fn flatten_fn(first: &mut bool, emit: &mut dyn FnMut() -> Result<(), Error>) -> Result<(), Error> {
-    let track = ACTIVE_OUT.with(|s| s.borrow().last().is_some_and(|o| o.spans.is_some()));
-    let guard = OutGuard::push(track);
-    emit()?;
-    let inner_out = guard.finish();
-    let bytes = inner_out.buf.as_slice();
-    if bytes == b"null" {
-        return Ok(());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlattenState {
+    Start,
+    InNull(u8),
+    InsideEmpty,
+    InsideNonEmpty,
+    Done,
+}
+
+struct FlattenReturn {
+    inner: Option<Box<dyn JsonSink>>,
+    state: FlattenState,
+    wrote_any: bool,
+}
+
+struct FlattenStripSink {
+    inner: Option<Box<dyn JsonSink>>,
+    ret: std::rc::Rc<RefCell<FlattenReturn>>,
+    need_comma: bool,
+    state: FlattenState,
+    brace_depth: usize,
+    in_string: bool,
+    escape: bool,
+    wrote_any: bool,
+}
+
+impl FlattenStripSink {
+    fn new(inner: Box<dyn JsonSink>, need_comma: bool, ret: std::rc::Rc<RefCell<FlattenReturn>>) -> Self {
+        Self { inner: Some(inner), ret, need_comma, state: FlattenState::Start, brace_depth: 0, in_string: false, escape: false, wrote_any: false }
     }
-    if bytes.len() < 2 || bytes[0] != b'{' || bytes[bytes.len() - 1] != b'}' {
-        return Err(Error::custom("can only flatten structs and maps"));
+
+    fn inner_mut(&mut self) -> Result<&mut (dyn JsonSink + 'static), Error> {
+        self.inner.as_deref_mut().ok_or_else(|| Error::custom("streaming flatten sink closed"))
     }
-    let body = &bytes[1..bytes.len() - 1];
-    if body.is_empty() {
-        return Ok(());
-    }
-    with_out_result(|o| {
-        if *first {
-            *first = false;
-        } else {
-            o.buf.push(b',');
+}
+
+impl Drop for FlattenStripSink {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.ret.try_borrow_mut() {
+            slot.inner = self.inner.take();
+            slot.state = self.state;
+            slot.wrote_any = self.wrote_any;
         }
-        let base = o.buf.len();
-        o.buf.extend_from_slice(body);
-        if let (Some(dst_spans), Some(src_spans)) = (o.spans.as_mut(), inner_out.spans.as_ref()) {
-            for sp in src_spans {
-                if sp.start >= 1 && sp.end >= sp.start {
-                    dst_spans.push((base + sp.start - 1)..(base + sp.end - 1));
+    }
+}
+
+impl JsonSink for FlattenStripSink {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let mut i = 0;
+        while let Some(&b) = bytes.get(i) {
+            match self.state {
+                FlattenState::Start => {
+                    i += 1;
+                    if b == b'{' {
+                        self.state = FlattenState::InsideEmpty;
+                        self.brace_depth = 1;
+                    } else if b == b'n' {
+                        self.state = FlattenState::InNull(1);
+                    } else {
+                        return Err(Error::custom("can only flatten structs and maps"));
+                    }
+                }
+                FlattenState::InNull(n) => {
+                    i += 1;
+                    if b"null".get(usize::from(n)).copied() == Some(b) {
+                        self.state = FlattenState::InNull(n + 1);
+                    } else {
+                        return Err(Error::custom("can only flatten structs and maps"));
+                    }
+                }
+                FlattenState::InsideEmpty => {
+                    if b == b'}' {
+                        i += 1;
+                        self.brace_depth = 0;
+                        self.state = FlattenState::Done;
+                    } else {
+                        if self.need_comma {
+                            self.inner_mut()?.write_bytes(b",")?;
+                        }
+                        self.wrote_any = true;
+                        self.state = FlattenState::InsideNonEmpty;
+                    }
+                }
+                FlattenState::InsideNonEmpty => {
+                    let run_start = i;
+                    let mut closed = false;
+                    while let Some(&cur) = bytes.get(i) {
+                        if self.in_string {
+                            if self.escape {
+                                self.escape = false;
+                            } else if cur == b'\\' {
+                                self.escape = true;
+                            } else if cur == b'"' {
+                                self.in_string = false;
+                            }
+                            i += 1;
+                        } else {
+                            match cur {
+                                b'"' => {
+                                    self.in_string = true;
+                                    i += 1;
+                                }
+                                b'{' => {
+                                    self.brace_depth += 1;
+                                    i += 1;
+                                }
+                                b'}' => {
+                                    self.brace_depth -= 1;
+                                    if self.brace_depth == 0 {
+                                        closed = true;
+                                        break;
+                                    }
+                                    i += 1;
+                                }
+                                _ => {
+                                    i += 1;
+                                }
+                            }
+                        }
+                    }
+                    if i > run_start
+                        && let Some(chunk) = bytes.get(run_start..i)
+                    {
+                        self.inner_mut()?.write_bytes(chunk)?;
+                    }
+                    if closed {
+                        i += 1;
+                        self.state = FlattenState::Done;
+                    }
+                }
+                FlattenState::Done => {
+                    return Err(Error::custom("can only flatten structs and maps"));
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn on_f64(&mut self, v: f64) -> Result<bool, Error> {
+        if self.state != FlattenState::InsideNonEmpty {
+            return Err(Error::custom("can only flatten structs and maps"));
+        }
+        self.inner_mut()?.on_f64(v)
+    }
+
+    fn on_f32(&mut self, v: f32) -> Result<bool, Error> {
+        if self.state != FlattenState::InsideNonEmpty {
+            return Err(Error::custom("can only flatten structs and maps"));
+        }
+        self.inner_mut()?.on_f32(v)
+    }
+
+    fn on_f64_slice(&mut self, slice: &[f64]) -> Result<bool, Error> {
+        if self.state != FlattenState::InsideNonEmpty {
+            return Err(Error::custom("can only flatten structs and maps"));
+        }
+        self.inner_mut()?.on_f64_slice(slice)
+    }
+
+    fn on_u32_slice(&mut self, slice: &[u32]) -> Result<bool, Error> {
+        if self.state != FlattenState::InsideNonEmpty {
+            return Err(Error::custom("can only flatten structs and maps"));
+        }
+        self.inner_mut()?.on_u32_slice(slice)
+    }
+}
+
+struct FlattenRestore {
+    ret: std::rc::Rc<RefCell<FlattenReturn>>,
+}
+
+impl Drop for FlattenRestore {
+    fn drop(&mut self) {
+        let _ = with_out(|o| {
+            let old = o.sink.take();
+            drop(old);
+            if let Ok(mut slot) = self.ret.try_borrow_mut() {
+                o.sink = slot.inner.take();
+            }
+        });
+    }
+}
+
+/// Flatten a serialized struct/map emitted by `emit` (or `null`) into the current JSON object,
+/// streaming through the active [`JsonSink`] when streaming or rewriting in place when buffered,
+/// while preserving raw fragment spans if active.
+#[inline(never)]
+pub fn flatten_fn(first: &mut bool, emit: &mut dyn FnMut() -> Result<(), Error>) -> Result<(), Error> {
+    let is_streaming = ACTIVE_OUT.with(|s| s.borrow().last().is_some_and(|o| o.sink.is_some()));
+    if is_streaming {
+        let ret = std::rc::Rc::new(RefCell::new(FlattenReturn { inner: None, state: FlattenState::Start, wrote_any: false }));
+        with_out_result(|o| {
+            o.flush_sink()?;
+            let outer_sink = o.sink.take().ok_or_else(|| Error::custom("missing streaming JSON sink"))?;
+            o.sink = Some(Box::new(FlattenStripSink::new(outer_sink, !*first, std::rc::Rc::clone(&ret))));
+            Ok(())
+        })?;
+        let restore = FlattenRestore { ret: std::rc::Rc::clone(&ret) };
+        let mut res = emit();
+        if res.is_ok() {
+            res = with_out_result(|o| o.flush_sink());
+        }
+        drop(restore);
+        res?;
+        with_out_result(|o| o.check_aborted())?;
+        let (state, wrote_any) = {
+            let slot = ret.try_borrow().map_err(|_| Error::custom("streaming flatten state busy"))?;
+            (slot.state, slot.wrote_any)
+        };
+        return match state {
+            FlattenState::Done => {
+                if wrote_any {
+                    *first = false;
+                }
+                Ok(())
+            }
+            FlattenState::InNull(4) => Ok(()),
+            _ => Err(Error::custom("can only flatten structs and maps")),
+        };
+    }
+
+    let (start, span_start) =
+        with_out(|o| (o.buf.len(), o.spans.as_ref().map_or(0, Vec::len))).ok_or_else(|| Error::custom("no active JSON output buffer"))?;
+    if let Err(err) = emit() {
+        let _ = with_out(|o| {
+            o.buf.truncate(start);
+            if let Some(spans) = o.spans.as_mut() {
+                spans.truncate(span_start);
+            }
+        });
+        return Err(err);
+    }
+    with_out_result(|o| {
+        let bytes = o.buf.get(start..).unwrap_or_default();
+        if bytes == b"null" || bytes == b"{}" {
+            o.buf.truncate(start);
+            if let Some(spans) = o.spans.as_mut() {
+                spans.truncate(span_start);
+            }
+            return Ok(());
+        }
+        if bytes.len() < 2 || bytes.first() != Some(&b'{') || bytes.last() != Some(&b'}') {
+            o.buf.truncate(start);
+            if let Some(spans) = o.spans.as_mut() {
+                spans.truncate(span_start);
+            }
+            return Err(Error::custom("can only flatten structs and maps"));
+        }
+        o.buf.pop();
+        if *first {
+            *first = false;
+            o.buf.copy_within((start + 1).., start);
+            o.buf.pop();
+            if let Some(spans) = o.spans.as_mut()
+                && let Some(tail) = spans.get_mut(span_start..)
+            {
+                for sp in tail {
+                    sp.start = sp.start.saturating_sub(1);
+                    sp.end = sp.end.saturating_sub(1);
+                }
+            }
+        } else if let Some(slot) = o.buf.get_mut(start) {
+            *slot = b',';
         }
         Ok(())
     })
@@ -1836,5 +2066,79 @@ mod tests {
         assert!(err.to_string().contains("non-finite in slice"), "{err}");
         // Aborted before formatting the 10,000-element `tris` array.
         assert!(seen.get() < 128, "sink should abort early, saw {} bytes", seen.get());
+    }
+
+    #[test]
+    fn streaming_and_buffered_flatten_preserves_sink_hooks_and_nesting() {
+        #[derive(serde::Serialize)]
+        struct Leaf {
+            #[serde(serialize_with = "serialize_f64_slice")]
+            pts: Vec<f64>,
+            tag: String,
+        }
+        #[derive(serde::Serialize)]
+        struct Empty {}
+
+        struct NestedFlatten {
+            id: u32,
+            empty_first: bool,
+            none_mid: bool,
+            leaf: Leaf,
+            tail: i32,
+        }
+        impl EmitJson for NestedFlatten {
+            fn emit_json(&self) -> Result<(), Error> {
+                begin_obj();
+                let mut first = true;
+                if self.empty_first {
+                    flatten_field(&mut first, &Empty {})?;
+                }
+                field_u64(&mut first, b"\"id\":", u64::from(self.id));
+                if self.none_mid {
+                    flatten_field(&mut first, &Option::<Empty>::None)?;
+                }
+                flatten_fn(&mut first, &mut || {
+                    begin_obj();
+                    let mut inner_first = true;
+                    flatten_field(&mut inner_first, &self.leaf)?;
+                    end_obj();
+                    Ok(())
+                })?;
+                field_i64(&mut first, b"\"tail\":", i64::from(self.tail));
+                end_obj();
+                Ok(())
+            }
+        }
+
+        let good = NestedFlatten { id: 7, empty_first: true, none_mid: true, leaf: Leaf { pts: vec![1.0, 2.5], tag: "a}b\"c".into() }, tail: -3 };
+        let want = r#"{"id":7,"pts":[1.0,2.5],"tag":"a}b\"c","tail":-3}"#;
+        assert_eq!(to_compact_json_dyn(&good).unwrap(), want);
+
+        let streamed = std::rc::Rc::new(RefCell::new(Vec::<u8>::new()));
+        struct BufSink(std::rc::Rc<RefCell<Vec<u8>>>);
+        impl JsonSink for BufSink {
+            fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+                self.0.borrow_mut().extend_from_slice(bytes);
+                Ok(())
+            }
+        }
+        stream_sink_dyn(Box::new(BufSink(std::rc::Rc::clone(&streamed))), &good).unwrap();
+        assert_eq!(String::from_utf8(streamed.borrow().clone()).unwrap(), want);
+
+        struct RejectNanSlice;
+        impl JsonSink for RejectNanSlice {
+            fn write_bytes(&mut self, _bytes: &[u8]) -> Result<(), Error> {
+                Ok(())
+            }
+            fn on_f64_slice(&mut self, slice: &[f64]) -> Result<bool, Error> {
+                if slice.iter().any(|v| !v.is_finite()) {
+                    return Err(Error::custom("nan in flattened slice"));
+                }
+                Ok(true)
+            }
+        }
+        let bad = NestedFlatten { id: 7, empty_first: true, none_mid: true, leaf: Leaf { pts: vec![1.0, f64::NAN], tag: "x".into() }, tail: 1 };
+        let err = stream_sink_dyn(Box::new(RejectNanSlice), &bad).unwrap_err();
+        assert!(err.to_string().contains("nan in flattened slice"), "{err}");
     }
 }
