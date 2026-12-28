@@ -3657,7 +3657,7 @@ pub(super) fn sheet_eval(
             let made: Vec<usize> = made.into_iter().flatten().collect();
             sk.clear_of_neighbours(&made)?;
             // The cuts those edges were left by don't take the flanges on them.
-            sk.give_back_cuts(&before, &took)?;
+            sk.give_back_cuts(&before, &took, &picked)?;
             // The reliefs are cut once every bend is where it stands: a notch crosses the bends'
             // zones and both stretches' panels. A feature may not leave the blank in more pieces
             // than it found it, whatever its reliefs and the junctions it leaves unrelieved
