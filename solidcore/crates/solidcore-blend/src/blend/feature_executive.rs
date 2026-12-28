@@ -2886,26 +2886,29 @@ fn trim_patches(
             }
 
             // Get one point in this patch face
-            let (puv, ppt) = match crate::topology::face::p2::points_in_face(k, patch, pf, 1) {
-                Ok(p) => {
-                    if let (Some(&uv), Some(&pt)) = (p.uv.first(), p.pv.first()) {
-                        (uv, pt)
-                    } else {
+            let found = match crate::topology::face::p2::points_in_face(k, patch, pf, 1) {
+                Ok(p) => p.uv.first().copied().zip(p.pv.first().copied()),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+            };
+            let (puv, ppt) = match found {
+                Some((uv, pt)) => (Some(uv), pt),
+                // not upstream (#42125): one line across the box of the face's trims can miss a
+                // face bounded by an arc, whose control points reach far past it
+                None => match crate::query::api_queries::face_internal_point(k, patch, pf) {
+                    Ok(pt) => (None, pt),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => {
                         to_delete.push(pf);
                         continue;
                     }
-                }
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => {
-                    to_delete.push(pf);
-                    continue;
-                }
+                },
             };
 
             // Compare with every face that should be done already
             for &this_face in faces {
                 // Classify point from patch against face in pBrep
-                if point_in_face(k, source, this_face, ppt, tol, Some(puv))? {
+                if point_in_face(k, source, this_face, ppt, tol, puv)? {
                     delete_face = true;
                     break;
                 }

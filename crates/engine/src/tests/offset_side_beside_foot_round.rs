@@ -396,3 +396,120 @@ fn moves_saved_wrong_open_as_saved_and_say_what_changed() {
         assert!(rel(volume(&mut s), rebuilt) < 1e-7, "{file}: {} for {rebuilt}", volume(&mut s));
     }
 }
+
+/// #41440: a slot cuts through the plate's other corner before the side moves. That corner's round is
+/// in two pieces, none a round between the two sides any more, and the slot is no round hole that is
+/// filled for the move (#41724). The side moved without the round once the boss's foot round came
+/// off for the move. It is refused, and the part stays as it was.
+///
+/// With a round hole there, the corner goes with the side and the hole stays where it is. The circles
+/// of the corner and of the hole share a lens, and what the plate loses to the hole is that lens: the
+/// volume grows by `t (w d - lens after + lens before)`, the corner's centre `d` further out after.
+#[test]
+fn a_side_takes_a_corner_that_a_hole_cuts_through_and_is_refused_beside_one_cut_by_a_slot() {
+    let boss = Boss { b: 5.77, h: 11.63, f: 1.208, x: 20.453, y: 19.777, chamfer: false };
+    let plate = Plate { l: 55.4, w: 53.7, t: 6.74, c: 8.01, bosses: &[boss] };
+    let radius: f64 = 2.0;
+    // the hole's centre from the corner's, along both sides
+    let out = |past: f64| (plate.c - radius + past) * 0.5_f64.sqrt();
+    let side = |d: f64| json!({"body": "P", "faces": [[plate.l / 2.0, 0, plate.t / 2.0]], "distance": d});
+    let holed = |past: f64| {
+        let mut s = plate.made();
+        let (x, y) = (plate.l / 2.0 - plate.c + out(past), -plate.w / 2.0 + plate.c - out(past));
+        run(&mut s, "solid.cylinder", json!({"base": [x, y, -1], "radius": radius, "height": plate.t + 2.0, "operation": "cut", "targets": ["P"]}));
+        (s, x, y)
+    };
+    let lens = |past: f64, d: f64| {
+        let (c, r) = (plate.c, radius);
+        let apart = ((out(past) - d) * (out(past) - d) + out(past) * out(past)).sqrt();
+        if apart <= c - r {
+            return PI * r * r;
+        }
+        let half = |r: f64, other: f64| {
+            let to = (apart * apart + r * r - other * other) / (2.0 * apart);
+            r * r * (to / r).det_acos() - to * (r * r - to * to).sqrt()
+        };
+        half(c, r) + half(r, c)
+    };
+    for (past, d) in [(1.3, 0.5), (1.3, 0.263), (0.05, 0.5), (-0.05, 0.5)] {
+        let (mut s, ..) = holed(past);
+        run(&mut s, "solid.offset_face", side(d));
+        let (got, want) = (volume(&mut s), plate.volume(d) - lens(past, d) * plate.t);
+        assert!(rel(got, want) < 1e-7, "{past} past the round, by {d}: {got}, want {want}");
+    }
+    // the hole run on out of the corner: a slot open to the outside
+    for d in [0.5, 0.263] {
+        let (mut s, x, y) = holed(1.3);
+        let (along, across) = (6.0 * 0.5_f64.sqrt(), radius * 0.5_f64.sqrt());
+        let slot =
+            [[x + across, y + across], [x + along + across, y - along + across], [x + along - across, y - along - across], [x - across, y - across]];
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 0, "name": "Slot"}));
+        run(&mut s, "sketch.line", json!({"points": slot, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Slot", "profiles": "all", "distance": plate.t, "operation": "cut", "targets": ["P"]}));
+        let before = volume(&mut s);
+        let said = s.execute("solid.offset_face", &side(d)).unwrap_err().to_string();
+        assert!(said.contains("offset faces"), "a slot, by {d}: {said}");
+        assert_eq!(volume(&mut s), before, "a slot, by {d}");
+    }
+}
+
+/// #41440: a notch 3.24 high in the 101.3 x 69.72 x 5.28 plate's right side, which starts 0.3
+/// before the corner round of 10.1 ends, so nothing of that round is left beside the side. The side
+/// above the notch moves with the corner above it, and what lies below the notch stays, as with a
+/// notch higher up: the volume grows by d · t · (69.72 - 13.04). 0.73.0 made the same.
+#[test]
+fn a_side_above_a_notch_that_ends_the_corner_round_moves_up_to_the_notch() {
+    let (l, w, t, c) = (101.3, 69.72, 5.28, 10.1);
+    let (x, y0, y1) = (98.127, 9.8, 13.04);
+    // the round's line at y = 9.8 is short of the side by c - √(c² - 0.3²)
+    let bulge = |u: f64| 0.5 * (u * (c * c - u * u).sqrt() + c * c * (u / c).det_asin());
+    let notch = (l - x) * (y1 - c) + (l - c - x) * (c - y0) + bulge(c - y0);
+    for d in [0.94, -0.82] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": t, "body_name": "P"}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "radius": c, "edges": [[l, 0, t / 2.0], [l, w, t / 2.0]]}));
+        run(&mut s, "solid.box", json!({"corner": [x, y0, 0], "length": 12, "width": y1 - y0, "height": t, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [[l, 40, t / 2.0]], "distance": d}));
+        let corners = 2.0 * (1.0 - std::f64::consts::FRAC_PI_4) * c * c;
+        let want = (l * w - corners - notch + d * (w - y1)) * t;
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-6, "by {d}: {got}, want {want}");
+    }
+}
+
+/// #41440, #41611: a hole of 3.6 takes the end of the 74.74 x 45.72 x 8.02 plate's corner round, so
+/// nothing of that round is left beside the right side, and a boss's foot round comes off for the
+/// move. The round goes with the side all the same and the hole stays where it is: the part is the
+/// plate drawn `d` longer, with that hole. By hand, 27350.7743 mm³: `t` times the outline less the
+/// hole, slice by slice across the plate, and the boss with its foot round, which then stands wholly
+/// on the plate. With the round left where it was it would be 11.5 mm³ less.
+#[test]
+fn a_side_beside_a_hole_that_ends_the_corner_round_moves_with_the_round() {
+    let (l, w, t, d, c) = (74.74, 45.72, 8.02, 0.322, 7.5);
+    let (x, y, r) = (73.457, 7.964, 3.6);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": t, "body_name": "P"}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "radius": c, "edges": [[l, 0, t / 2.0], [l, w, t / 2.0]]}));
+    let boss = Boss { b: 3.26, h: 7.98, f: 0.81, x: 70.435, y: 39.905, chamfer: false };
+    boss.on_plate(&mut s, t);
+    run(&mut s, "solid.cylinder", json!({"base": [x, y, -1], "radius": r, "height": t + 2.0, "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [[l, w / 2.0, t / 2.0]], "distance": d}));
+    let n = 200_000;
+    let step = w / f64::from(n);
+    let slice = |i: i32| {
+        let at = (f64::from(i) + 0.5) * step;
+        let into = (c - at).max(at - (w - c)).max(0.0);
+        let end = l + d - c + (c * c - into * into).sqrt();
+        let half = (r * r - (at - y) * (at - y)).max(0.0).sqrt();
+        end - ((x + half).min(end) - (x - half)).max(0.0)
+    };
+    let plate = t * step * (0..n).map(slice).sum::<f64>();
+    let Boss { b, h, f, .. } = boss;
+    // Pappus: the square between the boss and the plate, less the quarter disc of the round
+    let foot = 2.0 * PI * (f * f * (b + f / 2.0) - PI * f * f / 4.0 * (b + f - 4.0 * f / (3.0 * PI)));
+    let want = plate + PI * b * b * h + foot;
+    let got = volume(&mut s);
+    assert!((want - 27_350.774_3).abs() < 1e-3, "{want}");
+    assert!(rel(got, want) < 1e-7, "{got}, want {want}");
+}
