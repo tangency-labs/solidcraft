@@ -188,6 +188,7 @@ const ANSWERING: &[&str] = &[
     "write",
     "try_clone",
     "transformed",
+    "turned_ball",
     "volume",
     "counts",
     "boolean",
@@ -232,6 +233,7 @@ const ANSWERING: &[&str] = &[
     "shell_faces",
     "shell_faces_with_walls",
     "curved_wall_at_four_face_corner",
+    "rounds_left_on_edges",
     "offset_faces_by_index",
     "offset_faces",
     "transform_face",
@@ -255,6 +257,7 @@ const ANSWERING: &[&str] = &[
     "extend_sheet",
     "extend_sheet_measured",
     "extend_sheet_keeping_splits",
+    "extend_pick",
     "extend_distances_at_corners",
     "extend_room_to_a_turn",
     "face_points",
@@ -262,7 +265,9 @@ const ANSWERING: &[&str] = &[
     "trim_by_dropped_curves",
     "trim_faces_by_curves",
     "stitch",
+    "stitch_sheets",
     "stitch_at_requested_tolerance",
+    "stitch_sheets_at_requested_tolerance",
     "stitch_uncovered",
     "stitch_imported",
     "sheet_from_net",
@@ -389,6 +394,9 @@ fn every_entry_point_answers() {
     says("read", Brep::read(&path, false));
     says("try_clone", a.try_clone());
     says("transformed", a.transformed(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]));
+    says("turned_ball", a.turned_ball(solidcore_ops::session::BallTurn::First));
+    let ball = says("make_sphere", Brep::make_sphere([0.0; 3], 5.0));
+    assert!(ball.and_then(|ball| says("turned_ball", ball.turned_ball(solidcore_ops::session::BallTurn::Second))).flatten().is_some());
     says("volume", a.volume(1e-6));
     says("counts", a.counts());
     says("boolean", a.boolean(&t, BooleanOp::Union));
@@ -449,6 +457,8 @@ fn every_entry_point_answers() {
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
     assert!(a.offset_faces_by_index(&[usize::MAX], 1.0).is_err());
+    says("rounds_left_on_edges", a.rounds_left_on_edges(&[0, usize::MAX], None));
+    says("rounds_left_on_edges", a.rounds_left_on_edges(&[0], Some(([1.0; 3], [0.0; 3], [f64::NAN; 3], 0.5))));
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
@@ -478,6 +488,7 @@ fn every_entry_point_answers() {
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
     says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
     says("extend_sheet_keeping_splits", sheet.extend_sheet_keeping_splits(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
+    assert!(matches!(says("extend_pick", sheet.extend_pick(p(5.0, 0.0, 5.0), 0.1)), Some(Some(_))));
     says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
     says("extend_room_to_a_turn", sheet.extend_room_to_a_turn(&[p(5.0, 0.0, 5.0)], 0.1));
     assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
@@ -487,7 +498,9 @@ fn every_entry_point_answers() {
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("trim_faces_by_curves", sheet.trim_faces_by_curves(&[(0, lines.clone())], &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
+    says("stitch_sheets", sheet.stitch_sheets(0.1));
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
+    says("stitch_sheets_at_requested_tolerance", sheet.stitch_sheets_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
     says("stitch_imported", sheet.stitch_imported(0.1));
     says("sheet_from_net", Brep::sheet_from_net([1, 1], None, &[vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]], None));

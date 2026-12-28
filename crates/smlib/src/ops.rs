@@ -1035,6 +1035,14 @@ impl Brep {
         r
     }
 
+    /// The faces, by index in this body's face order, that look like a round resting on a sharp
+    /// edge and that a move of `faces` leaves behind; `motion` is [`Brep::transform_face`]'s
+    /// translation, origin, axis and angle, none for [`Brep::offset_faces`]. With each the moved
+    /// face that holds the edge, none where the wall the round is tangent to moves.
+    pub fn rounds_left_on_edges(&self, faces: &[usize], motion: Option<([f64; 3], [f64; 3], [f64; 3], f64)>) -> Result<Vec<(usize, Option<usize>)>> {
+        core::offset::rounds_left_on_edges(self.core(), faces, motion)
+    }
+
     /// Rotate the selected support about `axis` through `origin`, then translate it. The
     /// boolean is false if the support was unchanged; no retrim took place in that case.
     pub fn transform_face(&self, face: PickedFace, translate: [f64; 3], origin: [f64; 3], axis: [f64; 3], angle: f64) -> Result<(Brep, bool)> {

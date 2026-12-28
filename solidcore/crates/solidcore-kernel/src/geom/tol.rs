@@ -237,6 +237,13 @@ pub fn zone_tol3d(k: &Kernel, d: f64) -> f64 {
     })
 }
 
+/// Not upstream (#37969): ten times the tolerance `d`, how far from a boundary a point has to be
+/// to lie well off it.
+#[must_use]
+pub fn well_off_tol3d(d: f64) -> f64 {
+    10.0 * d
+}
+
 /// `SmXSectTol3d(double)`: [`USE_DEFAULT`] becomes twice the system zone tolerance,
 /// then `fabs`.
 #[must_use]
