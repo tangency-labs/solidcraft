@@ -449,6 +449,9 @@ pub(crate) fn step_pmi(annotations: &Annotations, sketches: &[SketchPmi], units:
             let what = format!("{} frame {} on {}", f.characteristic.text(), f.id, plane.name);
             let written = (|| {
                 f.frame(standard).validate().map_err(|e| e.to_string())?;
+                if !f.filters.is_empty() {
+                    return Err("the flatness filter cannot be written to STEP".to_owned());
+                }
                 if f.zone.projected_height_mm.is_some() {
                     return Err("a projected zone is not written yet".to_owned());
                 }
