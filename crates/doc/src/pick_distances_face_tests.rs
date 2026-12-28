@@ -121,6 +121,7 @@ fn distances_that_read_otherwise_in_new_units_are_dropped_with_a_warning() {
         ("w", "", false),
         ("w / 2 + 1", "", false),
         ("(w - 4) / 4", "", false),
+        ("1 mm + (w - 4)", "", false),
         ("max(w, 1)", "in", false),
     ] {
         let mut d = each();
@@ -378,6 +379,65 @@ fn distances_given_on_their_own_are_kept_or_said_to_be_dropped() {
         assert!(said.is_none_or(|said| said.contains("(5 mm, 10 mm) are dropped")), "{what}");
         let FeatureKind::SurfaceOffset { face_distances, distances_saved_with, .. } = &feature.kind else { panic!("{what}") };
         assert_eq!((face_distances.is_empty(), distances_saved_with.is_none()), (!kept, true), "{what}");
+    }
+}
+
+/// A Surface Offset given on its own as an older build wrote it, with no names for the distances of
+/// its faces, `y` (5 mm) and `z` (`y * 2`): they get those they were saved under, in a design that has
+/// them free, and a name the step gives stays. Where something else in the design, or a parameter of
+/// the step, is `y`, the distances are dropped: `y * 2` would read that. Where it is `z`, which nothing
+/// reads, that one is left without a name. A name of distances that are dropped is no
+/// reason to refuse the step: with the design's units changed from inches to mm, `1 mm + (w - 1)` is
+/// 1 mm in both while the count `w` is 1, and 26.4 mm or 2 mm once it is 2.
+#[test]
+fn distances_given_on_their_own_get_their_names_back_or_are_dropped_before_the_step_goes_in() {
+    let step = |second: &str, units: &str, names: Value| {
+        let mut d = each();
+        d.units = units.into();
+        d.set_param("w", "1", Some(""), None).unwrap();
+        if let FeatureKind::SurfaceOffset { face_distances, .. } = &mut d.features[0].kind {
+            *face_distances = vec!["5".into(), second.into()];
+        }
+        d.features[0].param_names = ["d1", "y", "z"].map(String::from).to_vec();
+        let mut f = saved(&d)["features"][0].clone();
+        f["param_names"] = names;
+        let saved_with: crate::SavedWith = serde_json::from_value(f.as_object_mut().unwrap().remove("distances_saved_with").unwrap()).unwrap();
+        let mut feature: crate::Feature = serde_json::from_value(f).unwrap();
+        assert!(crate::settle_recorded(&mut feature, saved_with.clone()).is_none());
+        (feature, saved_with.inputs.unwrap())
+    };
+    let design = |name: &str| {
+        let mut d = Document::new("Other");
+        d.set_param("w", "1", Some(""), None).unwrap();
+        if !name.is_empty() {
+            d.set_param(name, "30", Some("mm"), None).unwrap();
+        }
+        d
+    };
+    let older = || json!(["d1"]);
+    let all = || json!(["d1", "y", "z"]);
+    for (what, second, units, given, has, names, said) in [
+        ("free", "y * 2", "mm", older(), "", &["d1", "y", "z"][..], None),
+        ("given", "10", "mm", json!(["d1", "q"]), "", &["d1", "q", "z"], None),
+        ("as this build has it", "y * 2", "mm", all(), "", &["d1", "y", "z"], None),
+        ("one nothing reads is taken", "y * 2", "mm", older(), "z", &["d1", "y", ""], None),
+        ("one a distance reads is taken", "y * 2", "mm", older(), "y", &["d1"], Some("depends on `y`")),
+        ("other units", "1 mm + (w - 1)", "in", older(), "", &["d1"], Some("saved with `in`")),
+        ("other units, a name taken", "1 mm + (w - 1)", "in", all(), "z", &["d1"], Some("saved with `in`")),
+    ] {
+        for with_the_step in [false, true] {
+            let what = format!("{what}, a parameter of the step: {with_the_step}");
+            let (mut feature, inputs) = step(second, units, given.clone());
+            let mut into = design(if with_the_step { "" } else { has });
+            let params: Vec<_> = design(has).params.into_iter().filter(|p| with_the_step && p.name != "w").collect();
+            let dropped = crate::settle_recorded_in(&into, &params, &mut feature, inputs);
+            assert_eq!(dropped.is_some(), said.is_some(), "{what}: {dropped:?}");
+            assert!(said.is_none_or(|why| dropped.is_some_and(|dropped| dropped.contains(why) && dropped.contains("are dropped"))), "{what}");
+            assert_eq!(feature.param_names, names, "{what}");
+            let FeatureKind::SurfaceOffset { face_distances, .. } = &feature.kind else { panic!("{what}") };
+            assert_eq!(face_distances.is_empty(), said.is_some(), "{what}");
+            into.insert_feature(feature, params).unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
     }
 }
 

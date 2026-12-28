@@ -991,23 +991,29 @@ pub fn is_literal(s: &str) -> bool {
     }
 }
 
-/// `e`'s value when it means the same whatever unit the design is in, `None` when a number in it
-/// is read as a length, an area or a volume without a unit of its own (`max(w, 1)`, `n + 1 mm`
-/// with `n` a count). This is so for every value of the parameters: both branches of an `if`
-/// count, and so does a number that makes no difference now. A result without a unit is the
-/// caller's to read.
+/// `e`'s value when it means the same whatever unit the design is in ([`units_given`]), `None`
+/// where it doesn't, or has no value now.
 pub fn eval_with_units_given(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<Value> {
-    let unknown = Defaults { len: f64::NAN, area: f64::NAN, vol: f64::NAN, ..Defaults::default() };
-    // A count that is 0 now, and so 0 in every unit, can be another number later: the first of
-    // these that `e` works out with (`w / (n - 1)` has no value at 1, whatever its units).
-    for count in [1.0, 0.5, 2.0] {
-        let counted = |name: &str| lookup(name).map(|v| if v.unitless() && v.v == 0.0 { Value::num(count) } else { v });
-        if eval_with(e, &counted).is_ok() {
-            eval_with_defaults(e, &counted, unknown).ok()?;
-            break;
-        }
-    }
-    eval_with_defaults(e, lookup, unknown).ok()
+    units_given(e, lookup)?;
+    eval_with_defaults(e, lookup, NO_DESIGN_UNIT).ok()
+}
+
+/// Numbers read in no design's unit: one that needs it as a length, an area or a volume is refused
+/// ([`scale_bare`]).
+const NO_DESIGN_UNIT: Defaults = Defaults { len: f64::NAN, ang: std::f64::consts::PI / 180.0, mass: 1000.0, vol: f64::NAN, area: f64::NAN };
+
+/// What `e` is a value of (its powers) when it means the same whatever unit the design is in; `None`
+/// when a number in it is read as a length, an area or a volume without a unit of its own
+/// (`max(w, 1)`, `n + 1 mm` with `n` a count), and where that can't be told (`w ^ n`, a length or
+/// not as `n` is). A result without a unit is the caller's to read.
+///
+/// It is told by how `e` is written and by what kind of value each parameter is, never by the
+/// values: each parameter stands for every number (its value here is NaN, and so is that of all
+/// that is worked out with it), so `1 mm + (w - 1)` needs a unit also while the count `w` is 1.
+/// A number that no parameter changes is what it is: 0 is 0 in every unit.
+pub fn units_given(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<Value> {
+    let any = |name: &str| lookup(name).map(|value| Value { v: f64::NAN, ..value });
+    parsed(e, &any, None, NO_DESIGN_UNIT).ok()
 }
 
 /// Is the expression a bare number without a unit, like `20`, `-1.5` or `2,5`? A leading `=` only marks
@@ -1362,7 +1368,8 @@ impl Parser<'_> {
                     } else {
                         self.pos += 1;
                     }
-                    return call(&id, &args, self.defaults);
+                    let any = self.defaults.len.is_nan() && args.iter().any(|arg| arg.v.is_nan());
+                    return if any { call_with_any(&id, &args, self.defaults) } else { call(&id, &args, self.defaults) };
                 }
                 // A name with dots: the coordinate of a point (`p1.x`). It is read as that
                 // whatever the name is, so a point named `pi` is read like any other.
@@ -1404,7 +1411,7 @@ impl Parser<'_> {
 }
 
 /// A unit-less number next to a value with these powers, in that value's default unit. 0 is 0 in
-/// every unit. A default that is NaN refuses the number ([`eval_with_units_given`]).
+/// every unit. A default that is NaN refuses the number ([`units_given`]).
 fn scale_bare(x: Value, dims: Dims, d: Defaults) -> Result<f64, DocError> {
     match Kind::of_dims(dims) {
         Some(k) if x.unitless() && x.v != 0.0 => {
@@ -1494,6 +1501,19 @@ fn quarter_turns(a: f64) -> Option<i64> {
 /// quarter-turn and rounding checks count it; an angle that small is below what a design holds.
 fn snap_to_one(x: f64) -> f64 {
     if (x.abs() - 1.0).abs() <= 4.0 * f64::EPSILON { x.signum() } else { x }
+}
+
+/// [`call`] where one of `args` stands for every number ([`units_given`]): so does the result, whose
+/// kind is that of any call with such arguments.
+fn call_with_any(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
+    // (these take only some numbers, and 1 is one of them for each but `atanh`)
+    let within = |x: f64| args.iter().map(|arg| if arg.v.is_nan() { Value { v: x, ..*arg } } else { *arg }).collect::<Vec<_>>();
+    let made = match f {
+        "asin" | "acos" | "acosh" => call(f, &within(1.0), d)?,
+        "atanh" => call(f, &within(0.0), d)?,
+        _ => call(f, args, d)?,
+    };
+    Ok(Value { v: f64::NAN, ..made })
 }
 
 fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
@@ -1736,6 +1756,20 @@ pub fn eval_with_defaults_members(
     members: Option<&dyn Fn(&str, &str) -> Result<Value, DocError>>,
     defaults: Defaults,
 ) -> Result<Value, DocError> {
+    let v = parsed(s, lookup, members, defaults)?;
+    if !v.v.is_finite() {
+        return Err(DocError::Expr(format!("`{s}` is not a finite number")));
+    }
+    Ok(v)
+}
+
+/// [`eval_with_defaults_members`], also where the result is no finite number.
+fn parsed(
+    s: &str,
+    lookup: &dyn Fn(&str) -> Result<Value, DocError>,
+    members: Option<&dyn Fn(&str, &str) -> Result<Value, DocError>>,
+    defaults: Defaults,
+) -> Result<Value, DocError> {
     let (toks, spans): (Vec<Tok>, Vec<(usize, usize)>) = lex_spans(s)?.into_iter().map(|(t, a, b)| (t, (a, b))).unzip();
     if toks.is_empty() {
         if let Some((name, _)) = definition(s) {
@@ -1747,9 +1781,6 @@ pub fn eval_with_defaults_members(
     let v = p.expr()?;
     if p.pos < p.toks.len() {
         return Err(DocError::Expr(format!("unexpected input in `{s}`")));
-    }
-    if !v.v.is_finite() {
-        return Err(DocError::Expr(format!("`{s}` is not a finite number")));
     }
     Ok(v)
 }
@@ -2113,6 +2144,52 @@ mod tests {
         ] {
             assert_eq!(eval_with_units_given(e, &look), None, "{e}");
         }
+    }
+
+    /// Whether a unit is needed is a matter of how it is written, not of the values, here all 1 or
+    /// 1 mm: `one - 1` is 0 now, and 0 mm in every unit, but 1 in or 1 mm once `one` is 2; the same of
+    /// a comparison, a function and a power that a parameter gives. What no parameter changes stays as
+    /// it is (`2 - 2`), and an expression without a value now (`w / (one - 1)`) needs no unit for that.
+    #[test]
+    fn whether_a_unit_is_needed_is_told_by_the_expression_alone() {
+        let look = |name: &str| match name {
+            "w" => Ok(Value::length(1.0)),
+            "one" => Ok(Value::num(1.0)),
+            _ => Err(DocError::Expr(format!("unknown parameter `{name}`"))),
+        };
+        for e in [
+            "1 mm + (one - 1)",
+            "(one - 1) + w",
+            "max(w, one - 1)",
+            "w + ln(one)",
+            "w + acos(one) / (1 rad)",
+            "w + gt(one, 2)",
+            "w + if(one, 0, 1)",
+            "w + min(one, 0)",
+            "w + (one - 1) * 0",
+            "w * w ^ (one - 1) + 0 mm",
+            "w ^ one",
+            "mod(w, one)",
+            "w + other",
+        ] {
+            assert_eq!(units_given(e, &look), None, "{e}");
+            assert_eq!(eval_with_units_given(e, &look), None, "{e}");
+        }
+        for e in [
+            "w + (2 - 2)",
+            "1 mm + (one - 1) * 1 mm",
+            "w * (one - 1)",
+            "w / (one - 1)",
+            "w * (1 + asin(one) / (1 rad))",
+            "w * acosh(one) * atanh(one / 2)",
+            "w ^ (4 / 2) / w",
+            "if(gt(one, 2), w, 0)",
+            "sqrt(w * w + w ^ 2)",
+        ] {
+            assert_eq!(units_given(e, &look).and_then(|v| v.kind()), Some(Kind::Length), "{e}");
+        }
+        assert_eq!(eval_with_units_given("w / (one - 1)", &look), None, "no value now");
+        assert_eq!(units_given("one - 1", &look).and_then(|v| v.kind()), Some(Kind::Unitless));
     }
 
     /// `Kind::ALL` lists every kind once: a new kind fails to build in this match, which counts

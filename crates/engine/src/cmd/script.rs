@@ -98,9 +98,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (Recorded { mut feature, params, dropped, inputs }, step_raw) = read;
     capture_pick_names(s, &step_raw, &mut feature);
+    let dropped = dropped.or_else(|| solidcraft_doc::settle_recorded_in(&s.doc, &params, &mut feature, inputs?));
     let id = s.doc_mut().insert_feature(feature, params)?;
-    // In its place, where the step's parameters are the design's.
-    let dropped = dropped.or_else(|| solidcraft_doc::settle_recorded_units(s.doc_mut(), id, inputs?));
     s.refresh();
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let r = s.model.result(id);
