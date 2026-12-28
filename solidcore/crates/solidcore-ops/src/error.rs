@@ -633,10 +633,13 @@ pub enum Error {
     /// the edge closes: its slope along the edge at the start differs from its slope at the end
     /// (the kernel's `BlendRefusal::LawCornerWhereItCloses`, #24765). The round's two ends at
     /// the edge's one vertex are two circles of one ball, which a round closing on itself joins
-    /// only where they nearly coincide. Given in place of the round's own failure to build (a
-    /// generic kernel failure, [`Error::BlendFailed`], or a result that is not a solid) because
-    /// the law has that corner, not as a proof that the corner caused it: the failure is kept as
-    /// `cause`. A law with one slope at both ends has no such corner.
+    /// only where they nearly coincide. A circular rim is then built from another place on it (the
+    /// kernel's `closed_rim`, #29647); this is for an edge that does not build so either. Given
+    /// in place of the round's own failure to build (a generic kernel failure,
+    /// [`Error::BlendFailed`], or a result that is not a solid) because the law has that corner,
+    /// not as a proof that the corner caused it: the failure is kept as `cause`, a circular rim's
+    /// second one where that is an [`Error::BlendFailed`]. A law with one slope at both ends has
+    /// no such corner.
     LawCornerWhereItCloses {
         /// The closed edge's index.
         edge: usize,
@@ -3325,8 +3328,8 @@ mod no_answer_tests {
         defeature::DefeatureFailure, fill::FillFailure, geom::GeomFailure, heal::HealFailure,
         intersect::IntersectFailure, mass::MassFailure, nurbs::NurbsFailure, offset::OffsetFailure,
         primitive::PrimitiveFailure, query::QueryFailure, surface::SurfaceFailure,
-        sweep::SweepFailure, teeth::TeethFailure, threads::ThreadFailure,
-        topology::TopologyFailure, Failure, Reason, SM_ERR, SM_ERR_INVALID_INPUT,
+        sweep::SweepFailure, threads::ThreadFailure, topology::TopologyFailure, Failure, Reason,
+        SM_ERR, SM_ERR_INVALID_INPUT,
     };
     use solidcore::surface::extend::ExtendRefusal;
     use solidcore::topology::{EdgeId, FaceId, RegionId};
@@ -3462,12 +3465,6 @@ mod no_answer_tests {
                 stations: 64,
             })),
             typed(Reason::Fill(FillFailure::NoTouchingLine)),
-            typed(Reason::Teeth(TeethFailure::OutOfRange {
-                what: "x",
-                value: 0.0,
-                above: 0.0,
-                up_to: 1.0,
-            })),
             typed(Reason::Threads(ThreadFailure::NotFinite { what: "x" })),
             typed(Reason::FootPastDomainEnd {
                 support: 0,
