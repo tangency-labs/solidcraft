@@ -1479,13 +1479,18 @@ fn surface_fillet(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
-/// `corners`: how ruled strips meet at a sharp corner of their edges (Ruled Surface, a law
-/// extension).
+/// `corners`: how ruled strips meet at a sharp corner of their edges (Ruled Surface, an Angle
+/// extension): mitred when absent or null; a value that is no text is refused rather than read as
+/// absent.
 fn corners_param(p: &Value, cmd: &str) -> Result<RuledCorners> {
-    match str_(p, "corners").map(str::to_ascii_lowercase).as_deref() {
-        None | Some("mitre") | Some("miter") => Ok(RuledCorners::Mitre),
-        Some("round") => Ok(RuledCorners::Round),
-        Some(o) => Err(bad(cmd, format!("unknown corners `{o}` (mitre or round)"))),
+    match p.get("corners") {
+        None | Some(Value::Null) => Ok(RuledCorners::Mitre),
+        Some(Value::String(c)) => match c.to_ascii_lowercase().as_str() {
+            "mitre" | "miter" => Ok(RuledCorners::Mitre),
+            "round" => Ok(RuledCorners::Round),
+            o => Err(bad(cmd, format!("unknown corners `{o}` (mitre or round)"))),
+        },
+        Some(_) => Err(bad(cmd, "`corners` must be mitre or round")),
     }
 }
 
@@ -10689,7 +10694,8 @@ mod tests {
     /// 800 + π · 10 cos 30° · 10 / 4 = 868.017; along +Z off them, 800, 10 high. Each is saved and
     /// reopens to the same sheet, and an undo gives the square back. Refused at the command:
     /// `corners` or `direction` in another mode, `direction` with `angle` or of no length, corners
-    /// of another name.
+    /// of another name, and corners that are no text, here and in Ruled Surface; null is the
+    /// default, mitred: 800 + 100 cos 30°, each strip 10 cos 30° longer at its far edge.
     #[test]
     fn extend_law_off_several_chains_with_round_corners_and_along_a_direction() {
         let mut s = Session::default();
@@ -10724,6 +10730,10 @@ mod tests {
             (json!({"mode": "law", "direction": [0, 0, 1], "corners": "round"}), "`corners: round` goes with `angle`"),
             (json!({"mode": "law", "direction": [0, 0, 0]}), "non-zero"),
             (json!({"mode": "law", "corners": "sharp"}), "unknown corners `sharp`"),
+            (json!({"mode": "law", "corners": 1}), "`corners` must be mitre or round"),
+            (json!({"mode": "law", "corners": true}), "`corners` must be mitre or round"),
+            (json!({"mode": "law", "corners": {"kind": "round"}}), "`corners` must be mitre or round"),
+            (json!({"mode": "law", "direction": "up"}), "non-zero"),
         ] {
             let mut p = more;
             for (k, v) in [("body", json!("Sheet")), ("edges", json!([[20, 10, 0]])), ("distance", json!(10))] {
@@ -10732,6 +10742,11 @@ mod tests {
             let e = s.execute("surface.extend", &p).unwrap_err().to_string();
             assert!(e.contains(why), "{p}: {e}");
         }
+        let e = s.execute("surface.ruled", &json!({"body": "Sheet", "edges": [[20, 10, 0]], "distance": 10, "corners": 1})).unwrap_err().to_string();
+        assert!(e.contains("`corners` must be mitre or round"), "{e}");
+        let corner = json!([[20, 10, 0], [10, 20, 0]]);
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": corner, "mode": "law", "angle": 30, "distance": 10, "corners": null}));
+        assert!((area(&s, "Sheet") - 800.0 - 100.0 * c30).abs() < 1e-4, "{}", area(&s, "Sheet"));
     }
 
     #[cfg(feature = "solidcore")]
