@@ -3257,6 +3257,79 @@ fn a_law_that_closes_over_another_range_than_its_spine_is_not_carried_on() {
     }
 }
 
+#[test]
+fn a_law_that_does_not_close_is_not_carried_on_where_its_spine_goes_round() {
+    use super::cover::{Short, round};
+    let open = |knots: [f64; 7]| {
+        let mut law = falling_and_rising(knots);
+        law.points[4][0] = 1.1;
+        round_a_square(law)
+    };
+    // The spine turns back to its last side; the radius, 1 at its start and 1.1 at its end, is
+    // stated for neither.
+    for short in [Short::Lengthened, Short::Refused] {
+        let said = round(&mut open([0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0]), &over(-5e-10), short);
+        assert!(said.as_ref().is_err_and(|why| why.contains("does not close")), "{short:?}: {said:?}");
+        // Stated as far as the net goes, it is as it says.
+        let mut far = open([-0.5, -0.5, 1.0, 2.0, 3.0, 4.0, 4.0]);
+        let law = far.radius.clone();
+        assert!(round(&mut far, &over(-5e-10), short).is_ok(), "{short:?}");
+        assert_eq!(far.radius, law);
+    }
+}
+
+#[test]
+fn feet_are_followed_over_all_of_the_net_and_past_the_stations() {
+    // A rod's rim, whose stations go all round. Its net is taken to run past them by a tenth of
+    // what is let pass for a rounding: at the one end, at the other, and at both; and from either.
+    let rod = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 5.0, 4.0).unwrap();
+    let (d, net) = procedural(&crate::fillet_g2(&rod, &[v(5.0, 0.0, 4.0)], 1.0).unwrap());
+    let net = net_record(&net);
+    let [from, to] = ends_of(if d.map.swapped { &net.v_knots } else { &net.u_knots });
+    let stations = ends_of(&d.seeds[0].knots);
+    let short = 1e-10 * (stations[1] - stations[0]);
+    for (before, after) in [(0.0, 0.0), (short, 0.0), (0.0, short), (short, short)] {
+        for turned in [false, true] {
+            let what = format!("{before} before, {after} after, turned: {turned}");
+            let ends = [stations[0] - before, stations[1] + after];
+            let [first, last] = if turned { [ends[1], ends[0]] } else { ends };
+            let mut d = d.clone();
+            let slope = (last - first) / (to - from);
+            (d.map.a[0], d.map.b[0]) = (first - slope * from, slope);
+            let at = [from, to].map(|t| d.map.a[0] + d.map.b[0] * t);
+            let at = [at[0].min(at[1]), at[0].max(at[1])];
+            assert!((at[0] < stations[0] || before == 0.0) && (at[1] > stations[1] || after == 0.0), "{what}: {at:?}");
+            let parts = super::cover::followed(&d, &net).unwrap().unwrap_or_else(|why| panic!("{what}: {why}"));
+            assert_eq!([parts[0][0], parts[parts.len() - 1][1]], at, "{what}: from end to end");
+            assert!(parts.windows(2).all(|p| p[0][1] == p[1][0]), "{what}: nothing left out");
+        }
+    }
+    // The one foot's stations short of the other's are not one row of them.
+    for i in 0..2 {
+        let mut one = d.clone();
+        let (n, k) = (one.seeds[i].knots.len(), one.seeds[i].degree as usize + 1);
+        one.seeds[i].knots[..k].fill(stations[0] + short);
+        one.seeds[1 - i].knots[n - k..].fill(stations[1] - short);
+        assert!(super::cover::followed(&one, &net).unwrap().is_err(), "the feet on support {i} start later");
+    }
+}
+
+#[test]
+fn a_round_whose_feet_take_too_long_to_follow_is_kept_by_its_net() {
+    let (body, _, _) = on_a_patch(SupportKindRecord::Free, 1.5, true);
+    assert_eq!(definitions(&to_neutral(&body).unwrap()).count(), 0);
+    let given = super::cover::halvings::within(0, || to_neutral(&body)).unwrap();
+    let lost: Vec<&NotKept> = definitions(&given).collect();
+    assert!(
+        matches!(lost.as_slice(), [NotKept { reason: NotKeptReason::Other(why), .. }] if why.contains("not seen to stay on its supports")),
+        "{lost:?}"
+    );
+    let back = from_neutral(&given).unwrap();
+    assert!(held(&back.body).is_empty(), "by its net");
+    let (is, was) = (measure_mass(&back.body).unwrap(), measure_mass(&body).unwrap());
+    close("on its net", is.volume, was.volume, 1.0 + was.area);
+}
+
 /// The round of the arch's top edge, with its flat support put on a patch of its own: `u` runs
 /// out across the edge where the round's foot bends the most between two of its stations, and the
 /// patch ends `share` of the way from those two out to where the foot goes. `chords`: the foot is

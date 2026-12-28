@@ -789,9 +789,12 @@ a definition made from other surfaces and curves of the model.
 - **A section stays on its supports between the places it is solved at, too.** The kernel's proof
   of a net carries a support's polynomial pieces on past their ends, and does not say that a foot
   stayed on them. So for every rolled round written or read, and each it is made from, the kernel's
-  own enclosure of the solved feet is held to the piece of the support they are on, over each span
-  of the spine the net uses. Where that is not seen the definition is lost by name. An exact round
-  says nothing of its feet and is not asked.
+  own enclosure of the solved feet over the whole of a part of the spine is held to the piece of the
+  support that proof takes there, for every part of what the net runs over, to its very ends. The
+  stated feet are where a solve starts and shorten nothing. Where that is not seen, a part is
+  halved, up to a limit; what is still not seen loses the definition by name, and the net builds the
+  face. The spine's knots have to be stations. An exact round says nothing of its feet and is not
+  asked.
 - **A chamfer whose offsets' rounding is over a thousandth of them is refused.** That is a policy
   for chamfers in very narrow wedges, not a proof of the offsets' signs. The kernel still checks
   the sides and distances of those let through.

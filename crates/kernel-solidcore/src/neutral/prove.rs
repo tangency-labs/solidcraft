@@ -15,6 +15,7 @@ use solidcore_ops::{eval_curve, eval_surface};
 use solidcore_record::brep::sweep::{SweepDefinition, SweepMap, SweepMotion};
 use solidcore_record::brep::{Brep, Curve, Loop, Surface};
 
+use super::cover::looked;
 use super::define::Stated;
 use super::{P3, along, cross, dot, sub, unit};
 
@@ -92,7 +93,7 @@ pub(super) fn spans(knots: &[f64], p: usize, points: usize) -> impl Iterator<Ite
 pub(super) fn span_on(knots: &[f64], p: usize, points: usize, q: [f64; 2]) -> Option<usize> {
     let (first, last) = (*knots.get(p)?, *knots.get(points)?);
     // The last knot at or before `q`'s start, and the last of those as far on as it.
-    let from = if q[0] >= last { knots.partition_point(|t| *t < last) } else { knots.partition_point(|t| *t <= q[0].max(first)) };
+    let from = if q[0] >= last { knots.partition_point(|t| looked(*t < last)) } else { knots.partition_point(|t| looked(*t <= q[0].max(first))) };
     let k = from.checked_sub(1).filter(|k| (p..points).contains(k))?;
     let end = *knots.get(k + 1)?;
     (end == last || q[1] <= end).then_some(k)
