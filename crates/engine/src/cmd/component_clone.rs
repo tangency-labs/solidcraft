@@ -249,6 +249,13 @@ pub(crate) fn graph(doc: &Document, root: u64) -> Result<Vec<u64>> {
     Ok(sorted)
 }
 
+/// The pieces join `id` split off its targets in `state`, in the order its `split_names` name them,
+/// each with the target it was split off (empty: not known).
+pub(crate) fn split_off(state: &solidcraft_doc::ModelState, id: u64) -> Vec<(String, String)> {
+    let target = |piece: &str| state.body(piece).and_then(|b| b.split_from.clone()).unwrap_or_default();
+    state.split_off(id).iter().map(|piece| (piece.clone(), target(piece))).collect()
+}
+
 /// Evaluated model view used by [`Source`]: either a live session's [`solidcraft_doc::Model`]
 /// or the slim [`crate::CopiedModel`] stored inside a [`crate::ForeignCopy`].
 pub(super) enum SourceModel<'a> {
@@ -301,6 +308,15 @@ impl SourceModel<'_> {
         let mut names = self.created_body_names(id, false)?;
         names.extend(self.created_body_names(id, true).unwrap_or_default());
         Some(names)
+    }
+
+    /// The pieces join `id` split off its targets ([`split_off`]).
+    fn split_off(&self, id: u64) -> Vec<(String, String)> {
+        match self {
+            SourceModel::Live(model) => model.result(id).map(|r| split_off(&r.state, id)),
+            SourceModel::Copied(copied) => copied.results.get(&id).map(|r| r.split_bodies.clone()),
+        }
+        .unwrap_or_default()
     }
 
     fn result_state(&self, id: u64) -> Option<std::sync::Arc<solidcraft_doc::ModelState>> {
@@ -705,8 +721,30 @@ enum ExternalBodyChange {
 #[derive(Clone)]
 struct FrozenBodyInfo {
     import_id: u64,
+    /// The feature that made the body in the source.
+    maker: u64,
     source_cut_idx: usize,
     face_map: BTreeMap<String, Option<String>>,
+}
+
+/// What the copy of a Split Body records of the piece that keeps the name of the body `maker` made
+/// ([`Feature::name_kept_by`]). A body that came in from outside (`base`) is made by the import that
+/// stands in for it in the copy, and has that import's faces.
+fn copied_split_piece(
+    maker: u64,
+    piece: &str,
+    base: Option<&FrozenBodyInfo>,
+    features: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+) -> Option<(u64, String)> {
+    let Some(base) = base.filter(|base| base.maker == maker) else {
+        return Some((*features.get(&maker)?, solidcraft_doc::remap_topology(piece, features, bodies)));
+    };
+    // A record names a face without the number of its piece. Only the piece that keeps the name has
+    // faces of that name, so any one of them tells it.
+    let of_import = base.face_map.iter().filter(|(name, _)| solidcraft_doc::naming::strip_piece(name) == piece).find_map(|(_, now)| now.clone());
+    let piece = of_import.or_else(|| solidcraft_doc::remap_topology_faces(piece, features, bodies, &base.face_map).ok())?;
+    Some((base.import_id, piece))
 }
 
 fn is_external_entry(f: &Feature, selected: &BTreeSet<u64>, body_name: &str, origin: &Source<'_>, source: &Document) -> bool {
@@ -958,7 +996,7 @@ fn build_to(
     // Bodies made later are absent from the rolled-back model but still own their names.
     if let Some(at) = s.doc.marker {
         for f in s.doc.features.iter().skip(at) {
-            used_bodies.extend(f.body_names.iter().chain(&f.kept_names).cloned());
+            used_bodies.extend(f.body_names.iter().chain(&f.kept_names).chain(&f.split_names).cloned());
         }
     }
     let mut new_ids = Vec::new();
@@ -1050,6 +1088,8 @@ fn build_to(
     let mut shown: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     // The material a cut that keeps what it removes kept, named apart from the bodies it makes.
     let mut kept: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    // The pieces a join split off, which count as made by the feature that made its target.
+    let mut split: BTreeMap<u64, Vec<(String, String)>> = BTreeMap::new();
     for f in &feats {
         // Its names as the material has them, and the names stored past them for more pieces.
         let made = origin.model.created_body_names(f.id, true).unwrap_or_default();
@@ -1068,6 +1108,13 @@ fn build_to(
                 shown.insert(f.id, created.clone());
             }
             outputs.insert(f.id, created);
+        }
+        let pieces = origin.model.split_off(f.id);
+        for (name, _) in &pieces {
+            bodies.entry(name.clone()).or_insert_with(|| unique(name, &mut used_bodies, origin.other_design));
+        }
+        if !pieces.is_empty() {
+            split.insert(f.id, pieces);
         }
         // Later features name a body as the model shows it. Where that differs from the stored name,
         // the stored name is only a label (the first body of another import may be called so).
@@ -1088,7 +1135,10 @@ fn build_to(
     let mut live_in_scratch: BTreeSet<String> = BTreeSet::new();
     let mut externally_removed: BTreeSet<String> = BTreeSet::new();
     let mut initial_entry_feature: BTreeMap<String, u64> = BTreeMap::new();
-    for body in state.bodies.iter().filter(|b| selected.contains(&source_body_comp(b)) && !owned_features.contains(&b.feature)) {
+    // A piece a copied join splits off a body from outside is made again by the join's copy.
+    let split_here: BTreeSet<&str> = split.values().flatten().map(|(name, _)| name.as_str()).collect();
+    let from_outside = |b: &solidcraft_doc::ModelBody| !owned_features.contains(&b.feature) && !split_here.contains(b.name.as_str());
+    for body in state.bodies.iter().filter(|b| selected.contains(&source_body_comp(b)) && from_outside(b)) {
         // An external transfer establishes the local baseline in this graph.
         // Freeze AFTER that boundary, then replay it as an identity ownership event.
         let entry = feats.iter().find(|f| is_external_entry(f, &selected, &body.name, origin, source));
@@ -1142,7 +1192,7 @@ fn build_to(
             &mut frozen,
             "Paste New of a reassigned mesh body is not supported yet",
         )?;
-        frozen_info_by_body.insert(body.name.clone(), FrozenBodyInfo { import_id, source_cut_idx: cut_idx, face_map });
+        frozen_info_by_body.insert(body.name.clone(), FrozenBodyInfo { import_id, maker: base.feature, source_cut_idx: cut_idx, face_map });
         live_in_scratch.insert(body.name.clone());
         if let Some(id) = entry_id {
             initial_entry_feature.insert(body.name.clone(), id);
@@ -1186,7 +1236,8 @@ fn build_to(
                         &mut frozen,
                         "Paste New of a mesh body modified outside the component is not supported yet",
                     )?;
-                    frozen_info_by_body.insert(body_name.clone(), FrozenBodyInfo { import_id, source_cut_idx: src_idx, face_map });
+                    frozen_info_by_body
+                        .insert(body_name.clone(), FrozenBodyInfo { import_id, maker: snap.feature, source_cut_idx: src_idx, face_map });
                     externally_removed.remove(&body_name);
                     live_in_scratch.insert(body_name);
                 }
@@ -1255,7 +1306,8 @@ fn build_to(
                         &mut frozen,
                         "Paste New of a mesh body modified outside the component is not supported yet",
                     )?;
-                    frozen_info_by_body.insert(b_key.to_string(), FrozenBodyInfo { import_id, source_cut_idx: cut_idx, face_map });
+                    frozen_info_by_body
+                        .insert(b_key.to_string(), FrozenBodyInfo { import_id, maker: entered_body.feature, source_cut_idx: cut_idx, face_map });
                     externally_removed.remove(b_key);
                     live_in_scratch.insert(b_key.to_string());
                 }
@@ -1434,12 +1486,16 @@ fn build_to(
     let empty_frozen_faces = BTreeMap::new();
     let empty_frozen_info = BTreeMap::new();
     let mut pending_anchor_rebinds: Vec<(u64, usize)> = Vec::new();
+    let mut splits: Vec<(u64, Vec<(String, String)>)> = Vec::new();
     let mut scoped_feats: Vec<Feature> = Vec::with_capacity(feats.len());
     for (feat_index, old) in feats.iter().enumerate() {
         let frozen_faces = frozen_faces_at_feat.get(feat_index).unwrap_or(&empty_frozen_faces);
         let frozen_info = frozen_info_at_feat.get(feat_index).unwrap_or(&empty_frozen_info);
         let frozen_body_imports: BTreeMap<String, u64> = frozen_info.iter().map(|(body, info)| (body.clone(), info.import_id)).collect();
         let mut f = old.clone();
+        if origin.other_design {
+            super::clipboard_foreign::freeze_bolt(source, &mut f);
+        }
         if let Some((units, values)) = &other_units {
             super::clipboard_foreign::keep_foreign_units(&mut f.kind, units, values);
         }
@@ -1459,9 +1515,18 @@ fn build_to(
         // record names its bodies' features and faces after the original.
         // The copy of a join's record (#37253) names the copies of its features, so its pieces are
         // named as the original's.
-        f.name_kept_by = old.name_kept_by.as_ref().map(|record| match solidcraft_doc::names_pieces_by_size(old) {
-            true => Vec::new(),
-            false => {
+        // So does the copy of a split's (#39553), which names the body's own faces or a place.
+        f.name_kept_by = old.name_kept_by.as_ref().map(|record| match &old.kind {
+            FeatureKind::Split { body, .. } => {
+                // The body's maker now, which the record names too unless the body's history was
+                // removed since. Of a component copied from another design only the record tells it.
+                let now = origin.model.state_before(old.id).body(body.as_ref()).map(|b| b.feature);
+                let base = frozen_info.get(body.as_ref());
+                let copied = |(id, piece): &(u64, String)| copied_split_piece(now.unwrap_or(*id), piece, base, &features, &bodies);
+                record.iter().filter_map(copied).collect()
+            }
+            _ if solidcraft_doc::names_pieces_by_size(old) => Vec::new(),
+            _ => {
                 let faces = |face: &str| solidcraft_doc::remap_topology(face, &features, &BTreeMap::new());
                 record.iter().filter_map(|(id, face)| Some((*features.get(id)?, faces(face)))).collect()
             }
@@ -1504,6 +1569,13 @@ fn build_to(
         // The copy's kept material takes the names the copied features after it use (#29393).
         if let Some(names) = kept.get(&old.id) {
             f.kept_names = names.iter().map(|name| bodies.get(name).cloned().unwrap_or_else(|| name.clone())).collect();
+        }
+        // So do the pieces its join splits off.
+        if let Some(pieces) = split.get(&old.id) {
+            let copied = |name: &String| bodies.get(name).unwrap_or(name).clone();
+            let pieces: Vec<(String, String)> = pieces.iter().map(|(piece, target)| (copied(piece), copied(target))).collect();
+            f.split_names = pieces.iter().map(|(name, _)| name.clone()).collect();
+            splits.push((f.id, pieces));
         }
         // The copy asks for its own bodies' names: asking for its source's, it took them from the
         // source wherever a configuration suppresses the source and not the copy.
@@ -1870,7 +1942,13 @@ fn build_to(
         rename_motion_parameters(scratch.doc_mut(), (joints_before, links_before, studies_before), &parameters);
     }
     if !origin.other_design {
-        scratch.doc_mut().clone_joint_configs(&joint_map)?;
+        // The top placement is a new one, which no row has suppressed; what is inside it is copied.
+        let mut inside = occurrences.clone();
+        if let Some(o) = &source_occurrence {
+            inside.remove(&o.id);
+        }
+        inside.remove(&0);
+        scratch.doc_mut().clone_suppression_configs(&features, &inside, &joint_map)?;
     } else {
         // A motion link's offset expression names the other design's parameters, so the copy
         // keeps the offset as a number, as a linked design's carried links do (#34095).
@@ -2208,6 +2286,7 @@ fn build_to(
     notices.dedup();
     seed_cloned_capture_bases(&mut scratch, source, &occurrences, &cloned_feature_ids, into.map(|_| root_occurrence))?;
     scratch.refresh();
+    super::clipboard::name_pieces_by_target(&mut scratch, &splits);
     if !pending_anchor_rebinds.is_empty() || !cloned_config_sources.is_empty() {
         let mut dirty_since_refresh = false;
         for (cloned_feat_id, feat_index) in &pending_anchor_rebinds {
