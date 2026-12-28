@@ -7750,6 +7750,12 @@ pub fn pick(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
     pick_with_sketch_points(app, proj, pos, false)
 }
 
+/// The body under `pos`, also where the section on show cuts it open, whatever the active input takes.
+pub(crate) fn body_under(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<String> {
+    let hits = picks_with(app, proj, pos, PickOptions { cut_parts: true, ..PickOptions::default() })?;
+    hits.iter().find_map(crate::select_other::body_of).map(str::to_owned)
+}
+
 /// Operand picking excludes idle MID selection, including while a tool is temporarily taken
 /// out of `app.tool` to handle its click.
 pub(crate) fn pick_for_tool(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
@@ -8095,6 +8101,8 @@ struct PickOptions<'a> {
     /// Offer the section's cut faces too (#6620): for what a click selects and Select Other. Other
     /// askers look for things of the model, where a cut face counts as nothing.
     cut_faces: bool,
+    /// Offer the section's cut of any body, whatever input waits: for menus about the part itself.
+    cut_parts: bool,
     feedback: Option<&'a egui::Context>,
     tool: Option<&'a crate::tools::Tool>,
     #[cfg(test)]
@@ -9064,11 +9072,14 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         surf.push(f);
     }
     // After a face at the same depth: the sort below keeps their order.
-    if options.cut_faces
+    if (options.cut_faces || options.cut_parts)
         && let Some((t_cap, plane, body)) = cut
-        && let Some(hit) = section.get(plane).and_then(|c| crate::cut_face::hit(app, c, body, o + d * t_cap))
+        && let Some(c) = section.get(plane)
     {
-        surf.push((t_cap, hit));
+        let point = o + d * t_cap;
+        let hit =
+            if options.cut_parts { Some(Hit::CutFace { body, plane: c.id, point, face: None }) } else { crate::cut_face::hit(app, c, body, point) };
+        surf.extend(hit.map(|h| (t_cap, h)));
     }
     let mut planes: Vec<(f64, Hit)> = Vec::new();
     for (name, _, q) in origin_planes(app) {

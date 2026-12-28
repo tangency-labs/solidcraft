@@ -5229,14 +5229,37 @@ fn a_right_click_hides_a_part_while_the_joint_window_is_open() {
     let (body, menu) = right_click(&mut h, [10.0, 10.0, 10.0]);
     assert_eq!(menu.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Show/Hide", "Isolate"]);
     run(&mut h, &menu, "Show/Hide");
-    assert!(h.app.session.visibility.hidden_bodies.contains(&body.expect("the part under the pointer")));
+    assert!(h.app.session.visibility.hidden_bodies.contains(body.as_ref().expect("the part under the pointer")));
     assert_eq!(picks(&h), picked, "the window keeps its picks");
 
     // Where the hidden part was there is nothing now.
-    let (body, menu) = right_click(&mut h, [10.0, 10.0, 10.0]);
-    assert_eq!(body, None);
+    let (none, menu) = right_click(&mut h, [10.0, 10.0, 10.0]);
+    assert_eq!(none, None);
     run(&mut h, &menu, "Show All");
     assert_eq!(hidden(&h), 0);
+
+    // Show All is offered too when only a joint origin or a weld symbol is hidden.
+    let show_all = |h: &crate::scenario::Harness| {
+        let menu = items(&h.app, &Target::JointPart { body: None });
+        menu.iter().find(|i| i.label == "Show All").unwrap().enabled
+    };
+    assert!(!show_all(&h));
+    h.app.session.visibility.hidden_joint_origins.push("Pin".into());
+    assert!(show_all(&h));
+    h.app.session.visibility.hidden_joint_origins.clear();
+    h.app.session.visibility.hidden_weld_symbols.push(1);
+    assert!(show_all(&h));
+    h.app.session.visibility.hidden_weld_symbols.clear();
+
+    // On the cut a section makes through the part, the menu is about that part too.
+    h.app.run("inspect.section", json!({ "plane": "XY", "at": 5 })).unwrap();
+    h.settle();
+    let (cut, menu) = right_click(&mut h, [10.0, 10.0, 5.0]);
+    assert_eq!(cut, body);
+    assert_eq!(menu.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Show/Hide", "Isolate"]);
+    crate::context_menu::close(&mut h.app);
+    h.app.run("inspect.section", json!({ "clear": true })).unwrap();
+    h.settle();
 
     let (_, menu) = right_click(&mut h, [40.0, 10.0, 10.0]);
     run(&mut h, &menu, "Isolate");
