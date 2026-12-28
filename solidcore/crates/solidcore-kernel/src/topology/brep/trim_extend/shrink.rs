@@ -181,6 +181,19 @@ pub fn shrink_trim(
             return Err(SolidError::invalid_input(OP, "an edge given twice"));
         }
     }
+    // told before any is moved: an edge a step before cut away is one too far, not a wrong one
+    let loops = loops_of(k, b, f)?;
+    let on_outer = |e: &EdgeId| {
+        loops
+            .first()
+            .is_some_and(|l| l.iter().any(|u| u.edge == *e))
+    };
+    if !edges.iter().all(on_outer) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "an edge not on the face's outer loop",
+        ));
+    }
     let (refusal, bound) = match all_edges(k, b, f, edges, distance, Proof::Now)? {
         Ok(made) => return Ok(made),
         Err(too_far) => too_far,

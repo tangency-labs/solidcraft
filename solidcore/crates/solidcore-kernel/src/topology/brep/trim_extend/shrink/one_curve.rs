@@ -18,6 +18,7 @@
 //! The bend along an edge is read at the ends and quarters of its knot spans ([`pieces_of`]).
 
 use crate::curve::curve::Curve;
+use crate::curve::proximity::PieceTubes;
 use crate::error::{native_failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -79,7 +80,7 @@ fn is_flat(k: &Kernel, c: &Curve, ivl: &Extent1d, tol: f64) -> Result<bool> {
         return Ok(false);
     };
     let off = |p: Vec3| (p - from - along * (p - from).dot(along)).length();
-    let Some(mut ends) = c.hull_breaks(lo, hi)? else {
+    let (Some(mut ends), Some(tubes)) = (c.hull_breaks(lo, hi)?, PieceTubes::of(c)) else {
         return Ok(false);
     };
     ends.extend([lo, hi]);
@@ -91,7 +92,7 @@ fn is_flat(k: &Kernel, c: &Curve, ivl: &Extent1d, tol: f64) -> Result<bool> {
         for i in 0..parts {
             let at = |i: u32| a + (z - a) * (f64::from(i) / f64::from(parts));
             let end = if i + 1 == parts { *z } else { at(i + 1) };
-            let Some(([p, q], reach)) = c.piece_tube(at(i), end)? else {
+            let Some(([p, q], reach)) = tubes.over(at(i), end)? else {
                 return Ok(false);
             };
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
