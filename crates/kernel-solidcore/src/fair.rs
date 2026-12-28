@@ -826,7 +826,7 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
         if (matches!(face.surface, b::Surface::Sweep { .. }) || solidcore_ops::surface_cvs::keeps_offset(face))
             && let Some(net) = face.nurbs.take()
         {
-            face.surface = net;
+            face.surface = net.into_inner();
         }
         if let Some(report) = held_face(&face.surface, &opts)? {
             reports.push(report);

@@ -52,7 +52,7 @@ pub fn planar_tensor(
             let edge = edges.get(edge_use.edge as usize).ok_or(Error::Argument)?;
             let curve = solidcore_convert::curve(&edge.curve).map_err(|_| Error::Argument)?;
             let pcurve = plane.parameter_curve(curve).ok_or(Error::Argument)?;
-            edge_use.pcurve = solidcore_convert::record_curve2(pcurve.clone());
+            edge_use.pcurve = solidcore_convert::record_curve2(pcurve.clone()).into();
             curves.push(pcurve);
         }
     }
@@ -174,7 +174,7 @@ impl FaceSurface {
         let conv = |s: &Surface| solidcore_convert::surface(s).map_err(|_| Error::Argument);
         // A blend is built on its net; a label on its form; a ball patch's loops, which the
         // kernel certifies on its sphere.
-        let (label, form, definition) = match (&f.surface, &f.nurbs) {
+        let (label, form, definition) = match (&f.surface, f.nurbs.as_deref()) {
             (Surface::Blend { definition }, Some(net)) => (
                 conv(net)?,
                 None,
@@ -183,7 +183,7 @@ impl FaceSurface {
             (Surface::Blend { .. } | Surface::Sweep { .. }, None) => return Err(Error::Argument),
             // A sweep is built on its net (its definition is not yet given back).
             (Surface::Sweep { .. }, Some(net)) => (conv(net)?, None, None),
-            (label, form) => (conv(label)?, form.as_ref().map(conv).transpose()?, None),
+            (label, form) => (conv(label)?, form.map(conv).transpose()?, None),
         };
         let mut boundary = Vec::new();
         if matches!(f.surface, Surface::BallPatch { .. }) {
@@ -192,7 +192,7 @@ impl FaceSurface {
                     for u in edges {
                         let e = record.edges.get(u.edge as usize).ok_or(Error::Argument)?;
                         boundary.push(
-                            solidcore_convert::curve(e.nurbs.as_ref().unwrap_or(&e.curve))
+                            solidcore_convert::curve(e.nurbs.as_deref().unwrap_or(&e.curve))
                                 .map_err(|_| Error::Argument)?,
                         );
                     }

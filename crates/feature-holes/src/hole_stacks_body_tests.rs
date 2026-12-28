@@ -70,7 +70,7 @@ fn the_entry_rise_on_a_kept_offset_is_its_nets() {
     let kept = solidcraft_kernel::thicken(&sheet, 2.0, false).unwrap();
     let face = kept.record().faces.iter().position(|f| f.keeps_offset()).expect("the far face keeps its offset");
     let mut record = kept.record().clone();
-    let net = record.faces[face].nurbs.take().unwrap();
+    let net = record.faces[face].nurbs.take().unwrap().into_inner();
     record.faces[face].surface = net;
     let plain = solidcraft_kernel::Body::from_record(record).unwrap();
 

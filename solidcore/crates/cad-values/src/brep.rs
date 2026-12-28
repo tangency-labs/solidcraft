@@ -15,8 +15,10 @@ use serde::{Deserialize, Serialize};
 pub use crate::blend;
 mod curve2;
 mod footprint;
+mod share;
 /// A body's face and edge history, also reachable here as `brep::history`.
 pub use crate::history;
+pub use crate::shared::Shared;
 pub mod part;
 pub mod sweep;
 mod topology;
@@ -150,7 +152,7 @@ pub struct Face {
     /// cylinder, cone, sphere, ball patch, torus or placed revolution
     /// (docs/native-brep.md, "Surfaces").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nurbs: Option<Surface>,
+    pub nurbs: Option<Shared<Surface>>,
     /// The modelled rectangle in surface parameters, `[[u0, u1], [v0, v1]]`, inside the
     /// surface's natural domain and around every loop.
     pub domain: [[f64; 2]; 2],
@@ -182,7 +184,7 @@ pub struct OrientedEdge {
     pub forward: bool,
     /// The edge in this face's (u, v), on the edge's own interval and running min → max
     /// whatever `forward` says. A seam edge has two uses on one face, each with its pcurve.
-    pub pcurve: Curve2,
+    pub pcurve: Shared<Curve2>,
 }
 
 /// A bounded piece of a curve (SMLib `SmEdgeData`, STEP `EDGE_CURVE`).
@@ -197,7 +199,7 @@ pub struct Edge {
     /// are this curve's, and `curve` only says what it is; it is a `Spline` or `RationalSpline` and
     /// `curve` is a line, circle or ellipse (docs/native-brep.md, "Curves").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nurbs: Option<Curve>,
+    pub nurbs: Option<Shared<Curve>>,
     /// The modelled interval in the edge's parameter ([`Edge::parameters`]), min < max.
     pub interval: [f64; 2],
     /// `[start, end]`, at interval min and max; equal for a closed edge.
@@ -849,7 +851,7 @@ impl Edge {
     /// The curve the edge's parameter is on: its NURBS form when it has one, else its curve.
     /// Everything that evaluates the edge at a parameter goes through this, with `interval`.
     pub fn parameters(&self) -> &Curve {
-        self.nurbs.as_ref().unwrap_or(&self.curve)
+        self.nurbs.as_deref().unwrap_or(&self.curve)
     }
 }
 
@@ -857,20 +859,20 @@ impl Face {
     /// The surface the face's (u, v) are on: its NURBS form when it has one, else its surface.
     /// Everything that evaluates the face's domain or pcurves goes through this.
     pub fn parameters(&self) -> &Surface {
-        self.nurbs.as_ref().unwrap_or(&self.surface)
+        self.nurbs.as_deref().unwrap_or(&self.surface)
     }
 
     /// Whether the face keeps its offset: its surface is an offset's definition
     /// ([`blend::BlendDefinition::Offset`]), with the net that stands for it in `nurbs`
     /// (tangency-labs/solidcraft#32919).
     pub fn keeps_offset(&self) -> bool {
-        self.surface.kept_offset(self.nurbs.as_ref()).is_some()
+        self.surface.kept_offset(self.nurbs.as_deref()).is_some()
     }
 
     /// The surface the face counts as ([`Surface::modelled_on`]): its own, but its net where it
     /// keeps an offset.
     pub fn modelled(&self) -> &Surface {
-        self.surface.modelled_on(self.nurbs.as_ref())
+        self.surface.modelled_on(self.nurbs.as_deref())
     }
 }
 
@@ -976,7 +978,7 @@ impl Brep {
         }
         for e in &self.edges {
             curve(&e.curve, 0, budget)?;
-            if let Some(n) = &e.nurbs {
+            if let Some(n) = e.nurbs.as_deref() {
                 curve(n, 0, budget)?;
                 require(
                     matches!(n, Curve::Spline { .. } | Curve::RationalSpline { .. }),
@@ -1024,7 +1026,7 @@ impl Brep {
             } else {
                 surface(&f.surface, 0, budget)?;
             }
-            if let Some(n) = &f.nurbs {
+            if let Some(n) = f.nurbs.as_deref() {
                 surface(n, 0, budget)?;
                 require(
                     matches!(n, Surface::Spline { .. } | Surface::RationalSpline { .. }),

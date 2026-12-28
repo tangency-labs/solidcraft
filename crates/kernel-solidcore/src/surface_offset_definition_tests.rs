@@ -118,7 +118,7 @@ fn pcurves(body: &Body) -> Vec<(bool, solidcore_record::brep::Curve2)> {
         .loops
         .iter()
         .flat_map(|l| match l {
-            Loop::Edges { edges } => edges.iter().map(|u| (u.forward, u.pcurve.clone())).collect(),
+            Loop::Edges { edges } => edges.iter().map(|u| (u.forward, u.pcurve.clone().into_inner())).collect(),
             Loop::Vertex { .. } => Vec::new(),
         })
         .collect()
@@ -344,8 +344,7 @@ fn an_offset_not_asked_for_its_definition_is_the_net_it_was() {
 /// The net of face 0 of `b`, the one it lies on or, for a kept offset, the one beside its
 /// definition.
 fn net(b: &Body) -> solidcore_record::brep::Surface {
-    let f = &b.record().faces[0];
-    f.nurbs.clone().unwrap_or_else(|| f.surface.clone())
+    b.record().faces[0].parameters().clone()
 }
 
 /// A kept offset is read and edited on its certified net, and only the edited face gives its
@@ -495,7 +494,7 @@ fn a_conversion_of_a_kept_offset_leaves_the_other_faces_marks() {
             let (made, report) = Solidcore.convert_to_nurbs(&off, &[picked]).unwrap();
             assert_eq!((report[0].face, report[0].was, report[0].already()), (picked, "offset", false), "{rigor:?}");
             let (was, now) = (&off.record().faces, &made.record().faces);
-            assert_eq!((Some(&now[picked].surface), &now[picked].nurbs), (was[picked].nurbs.as_ref(), &None), "{rigor:?}: its own net");
+            assert_eq!((Some(&now[picked].surface), &now[picked].nurbs), (was[picked].nurbs.as_deref(), &None), "{rigor:?}: its own net");
             assert_eq!((&now[picked].domain, &now[picked].loops), (&was[picked].domain, &was[picked].loops), "{rigor:?}");
             for f in (0..was.len()).filter(|&f| f != picked) {
                 assert_eq!(now[f], was[f], "{rigor:?}: face {f}");

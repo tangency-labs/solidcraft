@@ -35,7 +35,7 @@ pub fn on_offset_nets(body: &Brep) -> Cow<'_, Brep> {
             continue;
         }
         if let Some(net) = face.nurbs.take() {
-            face.surface = net;
+            face.surface = net.into_inner();
         }
     }
     Cow::Owned(out)
@@ -51,7 +51,7 @@ pub fn keep_offset_definitions(before: &Brep, after: &mut Brep, edited: &[usize]
         let same = keeps_offset(was)
             && !edited.contains(&i)
             && now.nurbs.is_none()
-            && was.nurbs.as_ref() == Some(&now.surface);
+            && was.nurbs.as_deref() == Some(&now.surface);
         if same {
             now.surface = was.surface.clone();
             now.nurbs.clone_from(&was.nurbs);
@@ -106,7 +106,7 @@ mod tests {
         let refused = face_surface_net(&body, 0, usize::MAX).unwrap_err();
         assert_eq!(refused, NetRefusal::NotSpline { kind: "blend" });
         let nets = on_offset_nets(&body).into_owned();
-        assert_eq!(Some(&nets.faces[0].surface), body.faces[0].nurbs.as_ref());
+        assert_eq!(Some(&nets.faces[0].surface), body.faces[0].nurbs.as_deref());
         assert!(nets.faces[0].nurbs.is_none() && !keeps_offset(&nets.faces[0]));
         assert!(!face_surface_net(&nets, 0, usize::MAX).unwrap().trimmed);
         let net = control_net(&nets).unwrap();
@@ -159,7 +159,7 @@ mod tests {
     fn a_body_with_no_kept_offset_is_borrowed() {
         let mut body = moved();
         for face in &mut body.faces {
-            face.surface = face.nurbs.take().unwrap();
+            face.surface = face.nurbs.take().unwrap().into_inner();
         }
         assert!(matches!(on_offset_nets(&body), Cow::Borrowed(_)));
     }
