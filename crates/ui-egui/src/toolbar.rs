@@ -5334,7 +5334,7 @@ mod header_report_tests {
         use crate::ui_intent::{Availability, Node, NodeKind};
         fn visit(node: &Node, rows: &[crate::ui_kit::Item], count: &mut usize) {
             let NodeKind::Menu { children, .. } = &node.kind else { return };
-            for child in children {
+            for (index, child) in children.iter().enumerate() {
                 let key = child.id.as_str().rsplit('/').next().unwrap();
                 if matches!(key, "ui.file.clear_recent" | "ui.file.save_json" | "ui.file.export" | "ui.file.export_mesh") {
                     continue;
@@ -5346,7 +5346,11 @@ mod header_report_tests {
                 *count += 1;
                 match &child.kind {
                     NodeKind::Action(a) => {
-                        assert_eq!(row.id, if key == "ui.appbarcustomize" { "ui.appBarCustomize" } else { key });
+                        if key.starts_with("recent:") {
+                            assert_eq!(row.id, format!("recent:{index}"));
+                        } else {
+                            assert_eq!(row.id, if key == "ui.appbarcustomize" { "ui.appBarCustomize" } else { key });
+                        }
                         assert_eq!(row.label, crate::ui_kit::present::resolve(&a.label));
                         assert_eq!(row.enabled, a.availability == Availability::Enabled, "{}", child.id);
                     }
