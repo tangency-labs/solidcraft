@@ -6,7 +6,7 @@
 //! depths along the drilling direction. Every function takes plain values and returns a value,
 //! `None` or an empty list where there is no answer; none panics. No outside sources.
 
-use std::f64::consts::{FRAC_1_SQRT_2, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2, TAU};
 
 use cad_values::Vec3;
 
@@ -23,6 +23,18 @@ pub enum Recess {
         radius: f64,
         /// How deep it goes (mm).
         depth: f64,
+    },
+    /// A cylinder with two printed bridge layers under its floor, as the least round shape that
+    /// holds them: a slot as long as the cylinder is wide, then a square.
+    Bridged {
+        /// The cylinder's radius (mm).
+        radius: f64,
+        /// How deep the cylinder goes (mm).
+        depth: f64,
+        /// How thick each layer is (mm).
+        layer: f64,
+        /// Half the side of the square (mm).
+        half: f64,
     },
     /// A cone from `radius` down to the hole's own, `half` its half angle, under a cylinder
     /// `above` deep.
@@ -66,6 +78,22 @@ impl Drilled {
             match recess {
                 Some(Recess::Bore { radius, depth }) if radius > r && depth > 0.0 => {
                     vec![[radius, 0.0], [radius, depth], [r, depth]]
+                }
+                Some(Recess::Bridged {
+                    radius,
+                    depth,
+                    layer,
+                    half,
+                }) if radius > r && depth > 0.0 && layer > 0.0 => {
+                    let corner = (half * SQRT_2).max(r).min(radius);
+                    let (slot, square) = (depth + layer, depth + 2.0 * layer);
+                    vec![
+                        [radius, 0.0],
+                        [radius, slot],
+                        [corner, slot],
+                        [corner, square],
+                        [r, square],
+                    ]
                 }
                 Some(Recess::Cone {
                     radius,
@@ -194,6 +222,14 @@ pub fn is_opening(normal: Vec3, dir: Vec3) -> bool {
     normal.dot(dir).abs() >= FRAC_1_SQRT_2
 }
 
+/// Whether a hole along `dir` comes out sideways where it leaves the material through a face of
+/// this unit normal, rather than starting in it: the face runs along the hole or faces away from
+/// where it comes, but for a slope of about 14 degrees (a quarter), which a drafted wall has.
+#[must_use]
+pub fn is_beside(normal: Vec3, dir: Vec3) -> bool {
+    normal.dot(dir) > -0.25
+}
+
 /// The point halfway between two.
 #[must_use]
 pub fn halfway(a: Vec3, b: Vec3) -> Vec3 {
@@ -300,55 +336,72 @@ fn radius_at(outline: &[[f64; 2]], depth: f64) -> Option<f64> {
         .reduce(f64::max)
 }
 
-/// The material two holes along the unit `dir`, starting at `a` and `b`, leave between them,
-/// measured square to them at the depths both reach, and the middle of it. Zero or less where they
-/// run into each other. `None` when they share no depth or lie on one axis.
+/// A piece of the wall two parallel holes leave between them: over it the width changes evenly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Between {
+    /// The width at each end of the piece (mm), square to the holes; zero or less where they run
+    /// into each other.
+    pub widths: [f64; 2],
+    /// The point half way between the two holes at each end.
+    pub middles: [Vec3; 2],
+}
+
+impl Between {
+    /// The least width over the parts `from` to `to` of the piece, 0 being its first end and 1 its
+    /// second.
+    #[must_use]
+    pub fn least(&self, [from, to]: [f64; 2]) -> f64 {
+        let [a, b] = self.widths;
+        (a + (b - a) * from).min(a + (b - a) * to)
+    }
+}
+
+/// The wall two holes along the unit `dir`, starting at `a` and `b`, leave between them at the
+/// depths both reach, piece by piece down the holes. Empty when they share no depth or lie on one
+/// axis.
 #[must_use]
 pub fn between_holes(
     dir: Vec3,
     (a, outline_a): (Vec3, &[[f64; 2]]),
     (b, outline_b): (Vec3, &[[f64; 2]]),
-) -> Option<(f64, Vec3)> {
+) -> Vec<Between> {
     let across = b - a;
     let shift = across.dot(dir);
     let flat = across - dir * shift;
     let apart = flat.len();
-    let out = flat.normalized()?;
+    let Some(out) = flat.normalized() else {
+        return Vec::new();
+    };
     let mut depths: Vec<f64> = outline_a
         .iter()
         .map(|p| p[1])
         .chain(outline_b.iter().map(|p| p[1] + shift))
         .collect();
     depths.sort_by(f64::total_cmp);
-    // Radii run straight between these depths, so the least gap is at one of them. The middles go
-    // first, so two plain holes give a point half way down and not one on the face they start on.
-    let middles: Vec<f64> = depths
+    // Radii run straight between these depths. Each is read at the quarters, inside the piece, and
+    // carried on to its ends: at a step the ends of two pieces have a radius each.
+    depths
         .windows(2)
-        .filter_map(|w| {
-            // (none between two that are one depth: that is a depth, not a middle)
-            if let [lo, hi] = w
-                && hi > lo
-            {
-                Some((lo + hi) * 0.5)
-            } else {
-                None
+        .filter_map(|pair| {
+            let [lo, hi] = pair else { return None };
+            let deep = hi - lo;
+            if deep <= 1e-9 {
+                return None;
             }
+            let ends = |outline: &[[f64; 2]], from: f64| -> Option<[f64; 2]> {
+                let first = radius_at(outline, lo + deep * 0.25 - from)?;
+                let second = radius_at(outline, lo + deep * 0.75 - from)?;
+                let half = (second - first) * 0.5;
+                Some([first - half, second + half])
+            };
+            let ([a0, a1], [b0, b1]) = (ends(outline_a, 0.0)?, ends(outline_b, shift)?);
+            let widths = [apart - a0 - b0, apart - a1 - b1];
+            let middle =
+                |depth: f64, ra: f64, width: f64| a + dir * depth + out * (ra + width * 0.5);
+            let middles = [middle(*lo, a0, widths[0]), middle(*hi, a1, widths[1])];
+            Some(Between { widths, middles })
         })
-        .collect();
-    let mut best: Option<(f64, Vec3)> = None;
-    for depth in middles.into_iter().chain(depths) {
-        let (Some(ra), Some(rb)) = (
-            radius_at(outline_a, depth),
-            radius_at(outline_b, depth - shift),
-        ) else {
-            continue;
-        };
-        let gap = apart - ra - rb;
-        if best.is_none_or(|(least, _)| gap < least - 1e-9) {
-            best = Some((gap, a + dir * depth + out * (ra + gap * 0.5)));
-        }
-    }
-    best
+        .collect()
 }
 
 #[cfg(test)]
@@ -423,6 +476,30 @@ mod tests {
             .outline(),
             &[[5.0, 0.0], [5.0, 1.0], [2.0, 4.0], [2.0, 10.0]],
         );
+        // Bridge layers of 0.5 mm: as wide as the counterbore, then to the corners of the square.
+        let bridged = |half: f64| Drilled {
+            near: Some(Recess::Bridged {
+                radius: 4.0,
+                depth: 3.0,
+                layer: 0.5,
+                half,
+            }),
+            ..drilled(2.0, 10.0)
+        };
+        let corner = 2.1 * SQRT_2;
+        close(
+            bridged(2.1).outline(),
+            &[
+                [4.0, 0.0],
+                [4.0, 3.5],
+                [corner, 3.5],
+                [corner, 4.0],
+                [2.0, 4.0],
+                [2.0, 10.0],
+            ],
+        );
+        // (corners past the counterbore's wall are cut off by it, as far as is looked at)
+        assert!(bridged(3.9).outline().iter().all(|p| p[0] <= 4.0));
         // A cone cut off by the end, and a start below the face.
         close(
             Drilled {
@@ -459,17 +536,49 @@ mod tests {
             ..drilled(2.0, 10.0)
         }
         .outline();
-        let gap =
+        let wall =
             |b: Vec3| between_holes(Vec3::new(0.0, 0.0, -1.0), (Vec3::ZERO, &bore), (b, &bore));
-        let (side, at) = gap(Vec3::new(10.0, 0.0, 0.0)).unwrap();
-        assert!(
-            (side - 2.0).abs() < 1e-12 && (at - Vec3::new(5.0, 0.0, -1.5)).len() < 1e-12,
-            "{side} at {at:?}"
-        );
+        let pieces = wall(Vec3::new(10.0, 0.0, 0.0));
+        // Down to the counterbores' floor, and from there to the end.
+        assert_eq!(pieces.len(), 2, "{pieces:?}");
+        for (piece, width, depths) in [(pieces[0], 2.0, [0.0, 3.0]), (pieces[1], 6.0, [3.0, 10.0])]
+        {
+            for (i, depth) in depths.into_iter().enumerate() {
+                let middle = Vec3::new(5.0, 0.0, -depth);
+                assert!(
+                    (piece.widths[i] - width).abs() < 1e-12
+                        && (piece.middles[i] - middle).len() < 1e-12,
+                    "{piece:?}, not {width} at {middle:?}"
+                );
+            }
+        }
+        let least = |b: Vec3| {
+            wall(b)
+                .iter()
+                .map(|p| p.least([0.0, 1.0]))
+                .fold(f64::INFINITY, f64::min)
+        };
         // The second starts 5 mm lower: its counterbore stands beside the first one's bore.
-        assert!((gap(Vec3::new(10.0, 0.0, -5.0)).unwrap().0 - 4.0).abs() < 1e-12);
-        assert!(gap(Vec3::new(7.0, 0.0, 0.0)).unwrap().0 < 0.0);
-        assert!(gap(Vec3::new(10.0, 0.0, -30.0)).is_none() && gap(Vec3::ZERO).is_none());
+        assert!((least(Vec3::new(10.0, 0.0, -5.0)) - 4.0).abs() < 1e-12);
+        assert!(least(Vec3::new(7.0, 0.0, 0.0)) < 0.0);
+        assert!(wall(Vec3::new(10.0, 0.0, -30.0)).is_empty() && wall(Vec3::ZERO).is_empty());
+        // Beside a cone the width grows down the piece, and a part of it has its own least one.
+        let sink = Drilled {
+            near: Some(Recess::Cone {
+                radius: 4.0,
+                half: std::f64::consts::FRAC_PI_4,
+                above: 0.0,
+            }),
+            ..drilled(2.0, 10.0)
+        }
+        .outline();
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        let pieces = between_holes(down, (Vec3::ZERO, &sink), (Vec3::new(9.0, 0.0, 0.0), &sink));
+        assert!(
+            (pieces[0].least([0.0, 1.0]) - 1.0).abs() < 1e-12
+                && (pieces[0].least([0.5, 1.0]) - 3.0).abs() < 1e-12,
+            "{pieces:?}"
+        );
     }
 
     /// A cone's stretch gives the point at its radius for the depth and the direction square to the
@@ -527,6 +636,15 @@ mod tests {
         assert_eq!(look(from), Toward::Met);
         assert!(
             is_opening(Vec3::new(0.0, 0.6, 0.8), dir) && !is_opening(Vec3::new(0.0, 0.8, 0.6), dir)
+        );
+        // An upright wall, one of 5 degrees of draft and an overhang; not a slope to drill into.
+        assert!(
+            [0.0, 0.0872, -0.5]
+                .iter()
+                .all(|z| is_beside(Vec3::new(0.0, 1.0, *z), dir))
+        );
+        assert!(
+            !is_beside(Vec3::new(0.0, 0.8, 0.6), dir) && !is_beside(Vec3::new(0.0, 0.0, 1.0), dir)
         );
         let (p, out) = wall_point(Vec3::ZERO, dir, 0.3, 2.0, 4.0);
         assert!(

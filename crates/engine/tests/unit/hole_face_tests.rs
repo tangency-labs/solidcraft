@@ -4088,6 +4088,63 @@ fn the_least_wall_is_kept_between_the_holes_of_one_feature() {
     }
 }
 
+/// The cases of the review of #42435, on the block of 60 x 40 x 20 mm.
+/// - Two plates of 9 mm with 2 mm of air between them, joined at one end: each has the 2 mm wall between holes 12 mm
+///   apart, though half way down the holes there is air.
+/// - A countersink 12 mm wide 4 mm from the face x = 0 comes out through that face, while its
+///   hole of 5 mm leaves 1.5 mm; 7 mm from it the countersink leaves 1 mm.
+/// - A modelled M6 thread is bored wider than its 5 mm drill, and the drill point stays where the
+///   drill's is: 2.5 / tan 59 deg = 1.50215 mm past 18 mm, so 0.4978 mm of the 20 are left.
+/// - A slot across the block, 7.5 mm from the axis and its top 6.9 mm down, is 1.03 mm from the edge
+///   of a counterbore of 14 x 6 mm (0.5 across, 0.9 down). A bridge layer of 0.6 mm comes nearer than
+///   the 1 mm asked for (0.5 and 0.3), one of 0.02 mm does not (0.5 and 0.88).
+#[test]
+fn the_least_wall_sees_plates_countersinks_drill_points_and_bridges() {
+    let block = || {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+        s
+    };
+    let slot = |s: &mut Session, corner: Value, size: [f64; 3]| {
+        run(s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "cut"}));
+    };
+    let mut s = block();
+    slot(&mut s, json!([-1, -1, 9]), [56.0, 42.0, 2.0]);
+    let ids = points_sketch(&mut s, 20.0, &[[20.0, 20.0], [32.0, 20.0]]);
+    drill(&mut s, &ids, json!({"min_wall": 3}));
+    assert_eq!(said(&s, "H"), "2 of 2 holes: the wall between two of the holes is 2 mm, and 3 mm was asked for");
+
+    let sink = |x: f64| json!({"position": [x, 20, 20], "diameter": 5, "type": "countersink", "cs_diameter": 12, "cs_angle": "90 deg", "min_wall": 1.2, "name": "H"});
+    for (x, want) in
+        [(4.0, "the hole breaks out through its side, and 1.2 mm was asked for"), (7.0, "the wall beside the hole is 1 mm, and 1.2 mm was asked for")]
+    {
+        let mut s = block();
+        run(&mut s, "solid.hole", sink(x));
+        assert_eq!(said(&s, "H"), want, "countersink at x = {x}");
+    }
+
+    let thread = json!({"position": [30, 20, 20], "diameter": 5, "depth": 18, "type": "drilled", "tip_angle": "118 deg", "thread": "M6", "modeled": true, "min_wall": 0.51, "name": "H"});
+    let mut s = block();
+    run(&mut s, "solid.hole", thread);
+    let floor = said(&s, "H");
+    assert!(floor.contains("the floor under the hole is 0.497 mm, and 0.51 mm was asked for"), "{floor}");
+
+    let bridged = |bridge: Option<f64>| {
+        let mut s = block();
+        slot(&mut s, json!([37.5, -1, 9.1]), [4.0, 42.0, 4.0]);
+        let mut hole =
+            json!({"position": [30, 20, 20], "diameter": 8, "type": "counterbore", "cb_diameter": 14, "cb_depth": 6, "min_wall": 1, "name": "H"});
+        if let Some(layer) = bridge {
+            hole["bridge"] = json!(layer);
+        }
+        run(&mut s, "solid.hole", hole);
+        said(&s, "H")
+    };
+    assert_eq!(bridged(None), "");
+    assert_eq!(bridged(Some(0.02)), "", "a thin layer");
+    assert_eq!(bridged(Some(0.6)), "something may be nearer to the bridge layers under the counterbore, and 1 mm was asked for");
+}
+
 /// A least wall that is no length over 0 is refused, and the design stays as it was.
 #[test]
 fn a_least_wall_has_to_be_a_length_over_zero() {

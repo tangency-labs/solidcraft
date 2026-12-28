@@ -7,7 +7,7 @@
 use crate::body::{Body, PointClass};
 use crate::build::revolve_about_axis;
 use crate::{KernelError, Result};
-use cad_geom::hole_wall::{Band, Toward, bands, halfway, is_opening, opens_floor, toward, turn_of, turned_region, wall_point};
+use cad_geom::hole_wall::{Band, Toward, bands, halfway, is_beside, is_opening, opens_floor, toward, turn_of, turned_region, wall_point};
 use solidcore_record::Vec3;
 use solidcraft_geom::Vec3Geom;
 
@@ -90,9 +90,10 @@ pub fn hole_wall(body: &Body, start: Vec3, dir: Vec3, outline: &[[f64; 2]], thro
     if look_closer {
         turns.extend((0..TURNS).map(|i| f64::from(i) / f64::from(TURNS)));
         let opens = through || found.floor == Some(0.0);
+        let entry = first_face(body, start, dir, 10.0 * tol)?;
         for band in bands(outline) {
             let enters = outline.first().is_some_and(|p| p[1] == band.depths[0]);
-            along_the_wall(body, &Wall { start, dir, band, enters, through: opens, tol }, &turns, least, &mut found)?;
+            along_the_wall(body, &Wall { start, dir, band, enters, entry, through: opens, tol }, &turns, least, &mut found)?;
         }
     }
     Ok(found)
@@ -105,28 +106,55 @@ struct Wall {
     band: Band,
     /// Whether the hole starts with it.
     enters: bool,
+    /// The face its axis goes in through.
+    entry: Option<usize>,
     /// Whether the hole comes out at its end.
     through: bool,
     tol: f64,
 }
 
-/// A stretch of a line down the hole's wall, and whether it runs in the body's material.
-type Stretch = ([f64; 2], bool);
+/// A stretch of a line, as parts of its length from 0 to 1.
+struct Stretch {
+    span: [f64; 2],
+    /// Whether it runs in the body's material.
+    solid: bool,
+    /// The face it ends at.
+    ends_at: Option<usize>,
+}
+
+/// The face of `body` a hole from `start` along the unit `dir` goes in through, looked for from
+/// `back` mm before its start; `None` where the axis runs beside the body.
+fn first_face(body: &Body, start: Vec3, dir: Vec3, back: f64) -> Result<Option<usize>> {
+    let from = wall_point(start, dir, 0.0, 0.0, -back).0;
+    let hits = body.face_hits_by_ray(from.into(), dir.into())?;
+    Ok(hits.into_iter().min_by(|a, b| a.distance.total_cmp(&b.distance)).map(|h| h.face))
+}
+
+/// Where the straight line from `from` to `to` runs in the material of `body`, as parts of its
+/// length from 0 to 1.
+///
+/// # Errors
+/// What the kernel says when it cannot tell.
+pub fn solid_along(body: &Body, from: Vec3, to: Vec3) -> Result<Vec<[f64; 2]>> {
+    let line = stretches(body, from, to, body.tolerance().max(1e-7))?;
+    Ok(line.into_iter().filter(|s| s.solid).map(|s| s.span).collect())
+}
 
 /// Looks at a stretch of the hole's wall along the lines down it at `turns` and by rays straight
 /// out of it: where it runs out of the material sideways, and the thinnest wall the rays go
 /// through.
 fn along_the_wall(body: &Body, wall: &Wall, turns: &[f64], least: f64, found: &mut HoleWall) -> Result<()> {
-    let lines: Vec<(f64, Vec<Stretch>)> = turns.iter().map(|&turn| Ok((turn, stretches(body, wall, turn)?))).collect::<Result<_>>()?;
-    if breaks_out(wall, &lines) {
+    let lines: Vec<(f64, Vec<Stretch>)> = turns.iter().map(|&turn| Ok((turn, down_the_wall(body, wall, turn)?))).collect::<Result<_>>()?;
+    if breaks_out(body, wall, &lines)? {
         found.add_side(0.0);
         return Ok(());
     }
+    let [lo, hi] = wall.band.depths;
     let mut thinnest: Option<(f64, [f64; 2])> = None;
     for (turn, line) in &lines {
-        for ([lo, hi], _) in line.iter().filter(|(_, solid)| *solid) {
+        for [a, b] in line.iter().filter(|s| s.solid).map(|s| s.span) {
             for part in DOWN {
-                let at = [*turn, lo + (hi - lo) * part];
+                let at = [*turn, lo + (hi - lo) * (a + (b - a) * part)];
                 if let Some(w) = wall_out(body, wall, at)?.filter(|w| thinnest.is_none_or(|(t, _)| *w < t)) {
                     thinnest = Some((w, at));
                 }
@@ -134,7 +162,6 @@ fn along_the_wall(body: &Body, wall: &Wall, turns: &[f64], least: f64, found: &m
         }
     }
     let Some((mut thin, mut at)) = thinnest else { return Ok(()) };
-    let [lo, hi] = wall.band.depths;
     let mut step = [0.5 / f64::from(TURNS), (hi - lo) * 0.125];
     for _ in 0..HALVINGS {
         for [turn, down] in [[step[0], 0.0], [-step[0], 0.0], [0.0, step[1]], [0.0, -step[1]]] {
@@ -155,24 +182,32 @@ fn along_the_wall(body: &Body, wall: &Wall, turns: &[f64], least: f64, found: &m
 }
 
 /// The line down `wall` at `turn`, cut where it crosses a face of `body`.
-fn stretches(body: &Body, wall: &Wall, turn: f64) -> Result<Vec<Stretch>> {
+fn down_the_wall(body: &Body, wall: &Wall, turn: f64) -> Result<Vec<Stretch>> {
     let [lo, hi] = wall.band.depths;
     let point = |depth: f64| wall.band.point(wall.start, wall.dir, turn, depth).0;
-    let from = point(lo);
-    let down = point(hi) - from;
-    let deeper = (hi - lo) / down.len();
-    let mut cuts: Vec<f64> =
-        body.face_hits_by_ray(from.into(), down.into())?.into_iter().map(|h| lo + h.distance * deeper).filter(|d| *d < hi).collect();
-    cuts.extend([lo, hi]);
-    cuts.sort_by(f64::total_cmp);
-    cuts.dedup_by(|a, b| (*a - *b).abs() <= wall.tol);
+    stretches(body, point(lo), point(hi), wall.tol)
+}
+
+/// The line from `from` to `to`, cut where it crosses a face of `body`; empty for one no longer
+/// than `tol`.
+fn stretches(body: &Body, from: Vec3, to: Vec3, tol: f64) -> Result<Vec<Stretch>> {
+    let along = to - from;
+    let length = along.len();
+    if length.is_nan() || length <= tol {
+        return Ok(Vec::new());
+    }
+    let hits = body.face_hits_by_ray(from.into(), along.into())?;
+    let mut cuts: Vec<(f64, Option<usize>)> = hits.into_iter().map(|h| (h.distance / length, Some(h.face))).filter(|(d, _)| *d < 1.0).collect();
+    cuts.extend([(0.0, None), (1.0, None)]);
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    cuts.dedup_by(|a, b| (a.0 - b.0).abs() * length <= tol);
     let mut out: Vec<Stretch> = Vec::new();
     for pair in cuts.windows(2) {
-        let [a, b] = pair else { continue };
-        let solid = body.classify_point(point((a + b) * 0.5))? != PointClass::Outside;
+        let [(a, _), (b, ends_at)] = pair else { continue };
+        let solid = body.classify_point(from + along * ((a + b) * 0.5))? != PointClass::Outside;
         match out.last_mut() {
-            Some((span, was)) if *was == solid => span[1] = *b,
-            _ => out.push(([*a, *b], solid)),
+            Some(last) if last.solid == solid => (last.span[1], last.ends_at) = (*b, *ends_at),
+            _ => out.push(Stretch { span: [*a, *b], solid, ends_at: *ends_at }),
         }
     }
     Ok(out)
@@ -182,16 +217,34 @@ fn stretches(body: &Body, wall: &Wall, turn: f64) -> Result<Vec<Stretch>> {
 /// material on another at the same depth. The open part at the top is the face it goes in
 /// through, and at the end of a through hole the one it comes out of; a line open all the way is
 /// neither. A hollow the whole hole passes through has no material round it at that depth.
-fn breaks_out(wall: &Wall, lines: &[(f64, Vec<Stretch>)]) -> bool {
-    let [lo, hi] = wall.band.depths;
-    lines.iter().any(|(_, line)| {
-        line.iter().filter(|(_, solid)| !solid).any(|([a, b], _)| {
-            let goes_in = wall.enters && *a <= lo && *b < hi;
-            let comes_out = wall.through && *b >= hi && *a > lo;
+fn breaks_out(body: &Body, wall: &Wall, lines: &[(f64, Vec<Stretch>)]) -> Result<bool> {
+    for (turn, line) in lines {
+        for open in line.iter().filter(|s| !s.solid) {
+            let [a, b] = open.span;
+            if wall.through && b >= 1.0 && a > 0.0 {
+                continue;
+            }
             let middle = (a + b) * 0.5;
-            !goes_in && !comes_out && lines.iter().any(|(_, l)| l.iter().any(|([c, d], solid)| *solid && *c < middle && middle < *d))
-        })
-    })
+            if !lines.iter().any(|(_, l)| l.iter().any(|s| s.solid && s.span[0] < middle && middle < s.span[1])) {
+                continue;
+            }
+            // A recess wider at its top than the body is there goes back in through the body's
+            // side, not through the face it starts on.
+            if !(wall.enters && a <= 0.0 && b < 1.0) || comes_in_sideways(body, wall, *turn, open)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the line down `wall` at `turn`, `open` at its top, comes into the material through a
+/// side of the body.
+fn comes_in_sideways(body: &Body, wall: &Wall, turn: f64, open: &Stretch) -> Result<bool> {
+    let Some(face) = open.ends_at.filter(|f| Some(*f) != wall.entry) else { return Ok(false) };
+    let [lo, hi] = wall.band.depths;
+    let at = wall.band.point(wall.start, wall.dir, turn, lo + (hi - lo) * open.span[1]).0;
+    Ok(body.face_normal_at(face, at)?.is_some_and(|n| is_beside(n, wall.dir)))
 }
 
 /// The wall straight out from the hole at `[turn, depth]`: how far to the first face, `None` when

@@ -1877,6 +1877,14 @@ pub fn hole_wall(_body: &Body, _start: Vec3, _dir: Vec3, _outline: &[[f64; 2]], 
     refused("the wall beside a hole")
 }
 
+/// Where the straight line from `from` to `to` runs in the material of `body`.
+///
+/// # Errors
+/// Always, in the stub build: it measures no face.
+pub fn solid_along(_body: &Body, _from: Vec3, _to: Vec3) -> Result<Vec<[f64; 2]>> {
+    refused("the material along a line")
+}
+
 /// A body made ready for distance queries. The stub build keeps the body's mesh, where it is
 /// placed and its chord tolerance, which give the box around the body, and answers no exact query
 /// ([`body_distance`], [`overlap_witness`]).

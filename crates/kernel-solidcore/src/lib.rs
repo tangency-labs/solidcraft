@@ -528,7 +528,7 @@ pub use helix::HELIX_CURVE_MAX_TURNS;
 pub use helix::MAX_HELIX_TURNS;
 pub use helix::helix_curve;
 pub use helix::require_unfolded_screw_section;
-pub use hole_wall::{HoleWall, hole_wall};
+pub use hole_wall::{HoleWall, hole_wall, solid_along};
 pub use iges_in::MAX_IGES_BYTES;
 pub use iges_in::iges_import;
 pub use iges_in::iges_native_system;

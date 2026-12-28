@@ -219,6 +219,17 @@ impl Preset {
                 // Keep the expression, not its evaluated number. Explicit mm matters too:
                 // an unsuffixed value would otherwise acquire the destination design's unit.
                 Ok(if expr::is_bare_number(text) { format!("{} {unit}", text.trim()) } else { format!("({text}) * 1 {unit}") })
+            } else if expr::differs_between_design_units(text, &lookup) {
+                // A bare number beside a length (`1 + 1 mm`) is in this design's unit, too. Where
+                // its unit can't be written after it (`max(w, 1)`), the length it comes to is kept.
+                let unit = expr::length_unit_or_mm(&doc.units);
+                let scale = expr::unit_info(unit).map_or(1.0, |(_, mm)| mm);
+                if let Some(written) = expr::with_unit_on_added_numbers(text, unit, scale, &lookup) {
+                    return Ok(written);
+                }
+                let defaults = expr::Defaults { len: scale, ..expr::Defaults::default() };
+                let read = expr::eval_with_defaults(text, &lookup, defaults).and_then(|v| v.to_kind_in(expr::Kind::Length, defaults));
+                read.map(|mm| format!("{mm} mm")).map_err(|_| "hole_presets.invalid_parameters")
             } else {
                 Ok(text.into())
             }
@@ -740,6 +751,25 @@ mod tests {
         let Kind::Hole { opts, .. } = &mut dialog.kind else { panic!("expected Hole") };
         opts.min_wall = "0 mm".into();
         assert!(Preset::capture(&dialog, "Zero", &doc).unwrap().validate_active(&doc).is_err());
+    }
+
+    /// A bare number beside a length is in the unit of the design it was typed in: `1 + 1 mm` of an
+    /// inch design is 26.4 mm, and stays that in a design in millimetres. One that says its units
+    /// stays as typed; one whose number can't be given a unit is kept as the length it comes to.
+    #[test]
+    fn hole_presets_keep_the_length_of_a_mixed_formula() {
+        let harness = crate::scenario::Harness::new();
+        let doc = Document { units: "in".into(), ..Document::default() };
+        for (typed, kept) in
+            [("1 + 1 mm", "1 in + 1 mm"), ("1 in + 1 mm", "1 in + 1 mm"), ("2 * 3 mm", "2 * 3 mm"), ("1", "1 in"), ("max(1, 2 mm)", "25.4 mm")]
+        {
+            let mut dialog = Dialog::for_command(&harness.app, "solid.hole").unwrap();
+            let Kind::Hole { opts, .. } = &mut dialog.kind else { panic!("expected Hole") };
+            opts.min_wall = typed.into();
+            let preset = Preset::capture(&dialog, "Mixed", &doc).unwrap();
+            assert_eq!(preset.min_wall.as_deref(), Some(kept), "{typed}");
+            assert_eq!(preset.validate_active(&Document::default()), Ok(()), "{typed}: in a design in mm");
+        }
     }
 
     /// A clearance preset keeps the bolt size, the fit and a diameter typed over the table's;

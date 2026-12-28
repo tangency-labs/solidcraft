@@ -3,7 +3,7 @@
 //! costs nothing here.
 
 use super::*;
-use cad_geom::hole_wall::{Drilled, Recess, between_holes, reach};
+use cad_geom::hole_wall::{Between, Drilled, Recess, between_holes, reach};
 
 /// What to say of hole `f`, drilled at `spots` along `dir`, when it leaves less than its `min_wall`
 /// beside it, under it or between two of its own holes. `None` when it asks for no wall or leaves
@@ -48,6 +48,10 @@ struct Walls {
     side: Option<f64>,
     floor: Option<f64>,
     between: Option<f64>,
+    /// Whether something may lie too near the bridge layers of a printed counterbore. The room
+    /// they are looked at in is the least round one that holds them, so what is nearer than that
+    /// is not measured.
+    bridge: bool,
     /// Which spots leave too little.
     thin: std::collections::BTreeSet<usize>,
 }
@@ -64,6 +68,7 @@ impl Walls {
         ]
         .into_iter()
         .flatten()
+        .chain(self.bridge.then(|| "something may be nearer to the bridge layers under the counterbore".to_string()))
         .collect();
         // Spots past the ones looked at are said, not passed over, also when the others are fine.
         let unchecked = spots > HOLE_OPENING_SPOTS;
@@ -91,14 +96,23 @@ fn measured(
     let mut walls = Walls::default();
     let to_at = hole_to_at(doc, vals, st, f)?;
     let shifts = hole_measure_shifts(doc, vals, st, f, spots, dir)?;
-    let mut drilled: Vec<(usize, Vec3, Vec<[f64; 2]>)> = Vec::new();
+    let mut drilled: Vec<(usize, Vec3, Outline)> = Vec::new();
     for (i, spot) in spots.iter().enumerate().take(HOLE_OPENING_SPOTS) {
-        let Some((outline, through)) = hole_outline(doc, vals, st, f, spot.at, dir, to_at.as_ref(), shifts.get(i).copied().unwrap_or(0.0), targets)?
-        else {
+        let Some(outline) = hole_outline(doc, vals, st, f, spot.at, dir, to_at.as_ref(), shifts.get(i).copied().unwrap_or(0.0), targets)? else {
             continue;
         };
         for b in targets {
-            let wall = kernel::hole_wall(&b.body, spot.at, dir, &outline, through, least)?;
+            let measure = |points: &[[f64; 2]]| kernel::hole_wall(&b.body, spot.at, dir, points, outline.through, least);
+            let mut wall = measure(outline.widest())?;
+            // Too near the round room of its bridge layers: the hole without them tells what is sure.
+            if outline.bridged.is_some() && (wall.side.is_some() || wall.floor.is_some()) {
+                let sure = measure(&outline.points)?;
+                if under(wall.side, sure.side) || under(wall.floor, sure.floor) {
+                    walls.bridge = true;
+                    walls.thin.insert(i);
+                }
+                wall = sure;
+            }
             for (thinnest, now) in [(&mut walls.side, wall.side), (&mut walls.floor, wall.floor)] {
                 if let Some(now) = now {
                     *thinnest = Some(thinnest.map_or(now, |t| t.min(now)));
@@ -110,13 +124,17 @@ fn measured(
     }
     for (n, (i, a, outline_a)) in drilled.iter().enumerate() {
         for (j, b, outline_b) in drilled.iter().skip(n + 1) {
-            let Some((wall, middle)) = between_holes(dir, (*a, outline_a), (*b, outline_b)).filter(|(w, _)| *w < least) else { continue };
-            // Holes in separate bodies, or with a gap between them already, share no wall.
-            let mut solid = false;
-            for t in targets {
-                solid |= t.body.classify_point(middle)? == kernel::PointClass::Inside;
+            let measure = |of_a: &[[f64; 2]], of_b: &[[f64; 2]]| shared_wall(targets, &between_holes(dir, (*a, of_a), (*b, of_b)), least);
+            let mut wall = measure(outline_a.widest(), outline_b.widest())?;
+            if wall.is_some() && (outline_a.bridged.is_some() || outline_b.bridged.is_some()) {
+                let sure = measure(&outline_a.points, &outline_b.points)?;
+                if under(wall, sure) {
+                    walls.bridge = true;
+                    walls.thin.extend([*i, *j]);
+                }
+                wall = sure;
             }
-            if solid {
+            if let Some(wall) = wall {
                 walls.between = Some(walls.between.map_or(wall, |t| t.min(wall)));
                 walls.thin.extend([*i, *j]);
             }
@@ -125,11 +143,50 @@ fn measured(
     Ok(walls)
 }
 
-/// The outline ([`cad_geom::hole_wall`]) of hole `f` at `at`, and whether it comes out of the
-/// bodies it cuts. Its depths are the ones the hole is cut to: to an object, from the hole's own
-/// position (`shift` along the axis from the face it enters), or through all of `targets`. Where
-/// its axis runs beside them the hole may still cut into their side: it then goes as far as they
-/// reach. `None` where they end before it starts.
+/// Whether the wall `found` is less than `sure`, where there is one.
+fn under(found: Option<f64>, sure: Option<f64>) -> bool {
+    found.is_some_and(|found| sure.is_none_or(|sure| found < sure - 1e-6))
+}
+
+/// The least width under `least` of the `pieces` between two holes that is in the material of one
+/// of `targets`. Holes in separate bodies, or with a gap between them already, share no wall; two
+/// plates one over the other each have their own.
+fn shared_wall(targets: &[&ModelBody], pieces: &[Between], least: f64) -> Result<Option<f64>> {
+    let mut found: Option<f64> = None;
+    for piece in pieces.iter().filter(|p| p.least([0.0, 1.0]) < least) {
+        let [from, to] = piece.middles;
+        for t in targets {
+            for part in kernel::solid_along(&t.body, from, to)? {
+                let width = piece.least(part);
+                if width < least {
+                    found = Some(found.map_or(width, |f| f.min(width)));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// A hole as it is measured.
+struct Outline {
+    /// Its outline ([`cad_geom::hole_wall`]), without the bridge layers of a printed counterbore.
+    points: Vec<[f64; 2]>,
+    /// The outline with the round room that holds its bridge layers.
+    bridged: Option<Vec<[f64; 2]>>,
+    /// Whether it comes out of the bodies it cuts.
+    through: bool,
+}
+
+impl Outline {
+    fn widest(&self) -> &[[f64; 2]] {
+        self.bridged.as_deref().unwrap_or(&self.points)
+    }
+}
+
+/// The [`Outline`] of hole `f` at `at`. Its depths are the ones the hole is cut to: to an object,
+/// from the hole's own position (`shift` along the axis from the face it enters), or through all of
+/// `targets`. Where its axis runs beside them the hole may still cut into their side: it then goes
+/// as far as they reach. `None` where they end before it starts.
 #[allow(clippy::too_many_arguments)]
 fn hole_outline(
     doc: &Document,
@@ -141,7 +198,7 @@ fn hole_outline(
     to: Option<&crate::construct::ObjectAt>,
     shift: f64,
     targets: &[&ModelBody],
-) -> Result<Option<(Vec<[f64; 2]>, bool)>> {
+) -> Result<Option<Outline>> {
     let FeatureKind::Hole { diameter, depth, hole, far, .. } = &f.kind else { return Ok(None) };
     // The drill its thread comes to now, as the cut takes it.
     let diameter = &hole_diameter(doc, vals, f, diameter)?;
@@ -164,14 +221,20 @@ fn hole_outline(
     // As the cut's own note of a blind hole deeper than its body (`hole_past_body_note`).
     let blind = depth.filter(|d| *d < exit - 1e-6 * (1.0 + exit));
     // A modelled thread's hole is bored to the thread's own size.
-    let radius = tapped_bore(doc, vals, f, diameter).map_or_else(|| length(diameter).map(|d| d / 2.0), Ok)?;
+    let drill = length(diameter)? / 2.0;
+    let radius = tapped_bore(doc, vals, f, diameter).unwrap_or(drill);
     // The recesses as they are cut: a screw head's grow by the hole's print allowance too.
     let (hole, far) = (&hole_recess(vals, f, hole)?, hole_far_seat(vals, f, far.as_ref())?);
+    let mut bridged = None;
     let (near, tip) = match hole {
         HoleKind::Simple => (None, None),
         HoleKind::Drilled { tip_angle } => (None, Some(tip_angle)),
-        HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, bridge: _ } => {
-            (Some(Recess::Bore { radius: length(cb_diameter)? / 2.0, depth: length(cb_depth)? - shift }), tip_angle.as_ref())
+        HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, bridge } => {
+            let (radius, depth) = (length(cb_diameter)? / 2.0, length(cb_depth)? - shift);
+            if let Some(layer) = bridge {
+                bridged = Some(Recess::Bridged { radius, depth, layer: length(layer)?, half: drill + BRIDGE_CLEARANCE / 2.0 });
+            }
+            (Some(Recess::Bore { radius, depth }), tip_angle.as_ref())
         }
         HoleKind::Countersink { cs_diameter, cs_angle, tip_angle, head_clearance } => {
             let above = head_clearance.as_ref().map(length).transpose()?.unwrap_or(0.0);
@@ -189,10 +252,17 @@ fn hole_outline(
     };
     // Clear of the faces it goes in and out through, so they are not taken for its walls.
     let clear = targets.iter().map(|b| b.body.tolerance()).fold(1e-5, f64::max) * 10.0;
-    let end = blind.unwrap_or(exit - clear);
+    let mut end = blind.unwrap_or(exit - clear);
     let tip = if blind.is_some() { tip.map(half_angle).transpose()? } else { None };
-    let outline = Drilled { radius, start: clear, end, near, far: far.filter(|_| blind.is_none()), tip }.outline();
-    Ok((outline.len() > 1).then_some((outline, blind.is_none())))
+    // The drill point stays where the drill's is, and the bore meets it at its own radius, as the
+    // cut makes them.
+    if let Some(half) = tip.filter(|half| *half > 1e-3 && *half < std::f64::consts::FRAC_PI_2) {
+        end += (drill - radius) / half.det_tan();
+    }
+    let hole = Drilled { radius, start: clear, end, near, far: far.filter(|_| blind.is_none()), tip };
+    let points = hole.outline();
+    let bridged = bridged.map(|near| Drilled { near: Some(near), ..hole }.outline());
+    Ok((points.len() > 1).then_some(Outline { points, bridged, through: blind.is_none() }))
 }
 
 #[cfg(test)]
