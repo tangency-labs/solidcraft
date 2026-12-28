@@ -5820,7 +5820,8 @@ mod header_report_tests {
                 crate::StatusAction { label: "Share or save file".into(), activate: Box::new(move || sink.set(sink.get() + 1)) },
             );
             h.frames(3);
-            let description = h.call("ui.describe", json!({}));
+            assert!(h.app.shows_status_action());
+            let description = h.call("ui.describe", json!({"all": false}));
             let module = description["result"]["modules"].as_array().unwrap().iter().find(|m| m["role"] == "notices").unwrap();
             let entries = module["root"]["kind"]["feed"]["entries"].as_array().unwrap();
             let notice = entries.iter().find(|n| n["id"].as_str().is_some_and(|id| id.starts_with("notices/status:"))).unwrap();
@@ -5832,6 +5833,7 @@ mod header_report_tests {
             assert_eq!(reply["result"]["results"][0]["outcome"], "handled");
             assert_eq!(called.get(), 1, "activation runs in the intent handler, without a future or another frame");
             h.app.set_status("Another message", false);
+            assert!(!h.app.shows_status_action());
             assert!(h.app.status_action.is_none(), "a new status releases the previous file/action");
         }
     }

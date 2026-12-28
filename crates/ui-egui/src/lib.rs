@@ -5707,6 +5707,11 @@ impl SolveApp {
         self.status_action = Some(action);
     }
 
+    /// Whether a message set with [`Self::set_status_with_action`] is still open.
+    pub fn shows_status_action(&self) -> bool {
+        self.status.is_some() && self.status_action.is_some()
+    }
+
     /// [`Self::set_status_sticky`] for text that carries a file path or a name the user chose:
     /// shown exactly as built, as [`Self::set_localized_status`] does.
     pub(crate) fn set_localized_status_sticky(&mut self, text: String) {

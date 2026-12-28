@@ -1511,8 +1511,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         dispatch(app, ui.ctx(), action);
     }
     // A stored design can be downloaded from Home too. Keep its host action reachable there.
-    if app.status.is_some() && app.status_action.is_some() {
+    if app.shows_status_action() {
         let t = solidcraft_theme::Tokens::get();
+        app.record_viewport_module(ui.ctx(), "notices");
         crate::notice_host::paint(app, ui, ui.max_rect().shrink(t.space_16), None, None);
     } else {
         // The first start usually opens on Home: the usage statistics notice shows here as in the view.
