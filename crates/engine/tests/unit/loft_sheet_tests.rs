@@ -104,6 +104,23 @@ fn a_loft_between_sections_sharing_an_edge_on_their_planes_common_line_is_a_wedg
     }
 }
 
+/// Two triangles 8 high standing on the X axis, square to each other, their bases 10 and 8 long
+/// (#40869), loft to the solid between them: 96 mm³ by the divergence theorem over the two ruled
+/// walls. It was refused as "not a closed solid", while a second triangle 7 high built.
+#[test]
+fn a_loft_between_triangles_with_bases_of_two_lengths_on_one_line_builds() {
+    let mut s = crate::session();
+    for (name, w, y_dir) in [("Flat", 5, [0, 1, 0]), ("Up", 4, [0, 0, 1])] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": y_dir}, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[-w, 0], [w, 0], [0, 8]], "infer": false, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Flat"}, {"sketch": "Up"}], "operation": "new", "body_name": "Tent"}));
+    let tent = run(&mut s, "inspect.measure", json!({"bodies": ["Tent"]}))["bodies"][0].clone();
+    assert_eq!(tent["closed"], json!(true), "{tent}");
+    assert!((tent["volume_mm3"].as_f64().unwrap() - 96.0).abs() < 1e-7, "{tent}");
+}
+
 /// The line from x = −10 to 10 sketched `y` across on the plane `z` up.
 fn line_section(s: &mut Session, name: &str, y: f64, z: f64) {
     run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
@@ -523,6 +540,42 @@ fn a_closed_surface_loft_kept_to_each_side_of_its_middle_section_is_halved() {
         let what = format!("square {square}, ends {ends}");
         let [whole, first, _] = kept_parts(&mut s, &sections, &json!({"continuity": [ends, ends]}), &what);
         assert!((first - whole / 2.0).abs() < 1e-6 * whole, "{what}: {first} is half of {whole}");
+    }
+}
+
+/// Closed sections in one plane, each inside the next, make the flat ring between them (#33031), and
+/// kept between two of the three it is the ring between those two: squares 20, 30 and 60 wide,
+/// 30² − 20² = 500 and 60² − 30² = 2700 of the whole 60² − 20² = 3200. Each has four flat walls,
+/// which lie in one plane and so are measured as one face. The steps are not equal, so a part cut
+/// half way across would show. From the widest in the parts change places, and squares drawn in 3D
+/// sketches give the same.
+#[test]
+fn a_flat_ring_through_three_sections_is_kept_between_two_of_them() {
+    let mut s = crate::session();
+    for (name, r) in [("A", 10.0), ("B", 15.0), ("C", 30.0)] {
+        closed_section(&mut s, name, 5.0, r, true);
+        run(&mut s, "sketch.create3d", json!({"name": format!("{name}3")}));
+        let c = [[-r, -r, 5.0], [r, -r, 5.0], [r, r, 5.0], [-r, r, 5.0]];
+        for k in 0..4 {
+            run(&mut s, "sketch.line3d", json!({"points": [c[k], c[(k + 1) % 4]]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let drawn = |name: &str| json!({"sketch": name, "curves": ["w1", "w2", "w3", "w4"]});
+    for (what, sections, want) in [
+        ("planar sketches", json!([{"sketch": "A"}, {"sketch": "B"}, {"sketch": "C"}]), [500.0, 2700.0]),
+        ("the widest first", json!([{"sketch": "C"}, {"sketch": "B"}, {"sketch": "A"}]), [2700.0, 500.0]),
+        ("3D sketches", json!([drawn("A3"), drawn("B3"), drawn("C3")]), [500.0, 2700.0]),
+    ] {
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let [whole, first, second] = kept_parts(&mut s, &sections, &json!({}), what);
+        for (part, got, want) in [("whole", whole, 3200.0), ("first", first, want[0]), ("second", second, want[1])] {
+            assert!((got - want).abs() < 1e-6 * want, "{what}, {part}: {got} vs {want}");
+        }
+        for body in ["Whole", "First", "Second"] {
+            let m = run(&mut s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0].clone();
+            assert_eq!((&m["face_types"], &m["kernel"]["faces"]), (&json!({"plane": 1}), &json!(4)), "{what}: {body} {m}");
+        }
     }
 }
 

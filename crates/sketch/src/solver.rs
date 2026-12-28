@@ -140,6 +140,15 @@ pub struct SolveReport {
 }
 
 impl SolveReport {
+    /// Take the points `gone` (indices, ascending) out, as the sketch did.
+    pub fn forget_points(&mut self, gone: &[usize]) {
+        let mut index = 0;
+        self.point_determined.retain(|_| {
+            index += 1;
+            gone.binary_search(&(index - 1)).is_err()
+        });
+    }
+
     pub fn ok(&self) -> bool {
         self.status == SolveStatus::Solved
     }
@@ -3368,10 +3377,11 @@ fn solved_for(sk: &Sketch, old: &DrivingValues) -> bool {
 /// sketch (or turn it half round a point) and still report it solved. Empty when the two
 /// sketches are not the same entities (a link was rebuilt).
 pub fn flips_from_stored(solved: &Sketch, stored: &Sketch) -> Vec<String> {
-    flips(solved, stored, Turned::Both, 0.0)
+    flips(solved, stored, Turned::WithAxes, 0.0)
 }
 
-/// [`flips_from_stored`] without the senses of parallel and perpendicular lines: the turns a
+/// [`flips_from_stored`] without the senses of parallel and perpendicular lines and the sides of
+/// level and upright ones along the axes: the turns a
 /// solve after a link move must not make. A turned sense only asks for the walk
 /// ([`solve_after_link_move`]): where the walk cannot keep it either, the links may run the line
 /// through zero length, which turns it end for end as the only solution.
@@ -3387,6 +3397,8 @@ enum Turned {
     /// The senses of parallel and perpendicular lines ([`senses`]).
     Senses,
     Both,
+    /// Both, and the sides of level and upright lines along the axes ([`level_sides`]).
+    WithAxes,
 }
 
 /// [`flips_from_stored`] of the orientations `which` names; a sense is no reference for a line
@@ -3406,10 +3418,12 @@ fn flips(solved: &Sketch, stored: &Sketch, which: Turned, reach: f64) -> Vec<Str
     let before = State { sk: stored, lay: &lay_before, x: &x_before };
     let now = State { sk: solved, lay: &lay_now, x: &x_now };
     let (blocks, _) = build_blocks(stored, &lay_before, &points_on_curves(stored));
-    let mut checked = Vec::new();
-    if which != Turned::Senses {
-        checked = orients(&before, &blocks);
+    let mut checked = orients(&before, &blocks);
+    let across = if which == Turned::WithAxes { level_sides(&before, &now, &blocks, &checked, reach) } else { Vec::new() };
+    if which == Turned::Senses {
+        checked.clear();
     }
+    checked.extend(across);
     if which != Turned::Sides {
         checked.extend(senses(&before, &now, &blocks, reach));
     }
@@ -3433,8 +3447,43 @@ const LINK_STEPS: usize = 4096;
 /// The walk's first step (in [`LINK_STEPS`]), small enough to stay on the stored solution's
 /// branch; the secant of it predicts the next.
 const LINK_FIRST_STEP: usize = 4;
-/// Most solves one [`solve_after_link_move`] may spend.
+/// Most solves the walks of one [`solve_after_link_move`] may spend together.
 const LINK_STEP_SOLVES: usize = 400;
+/// Fewest solves they may spend, however large the sketch: more than a walk that arrives takes
+/// (up to 53 in 6,000 random moves, #42500), so a large sketch isn't left mirrored where a walk
+/// would keep it.
+const LINK_STEP_SOLVES_LARGE: usize = 60;
+/// The work they may spend between the two: the sketch's unknowns, once for each iteration (a solve
+/// that fails takes hundreds) and [`LINK_SOLVE_WORK`] times for each solve. About half a second on a
+/// fast desktop. Work and not time, so that a design solves alike on a slow computer.
+const LINK_STEP_WORK: usize = 1_000_000;
+/// What a solve costs beside its iterations, in iterations (measured, #42500).
+const LINK_SOLVE_WORK: usize = 4;
+
+/// What the walks of one [`solve_after_link_move`] may still spend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LinkAllowance {
+    pub(crate) solves: usize,
+    pub(crate) work: usize,
+}
+
+impl LinkAllowance {
+    pub(crate) const FULL: LinkAllowance = LinkAllowance { solves: LINK_STEP_SOLVES, work: LINK_STEP_WORK };
+
+    /// Takes the next solve; `None` when there is none left.
+    fn take_solve(&mut self) -> Option<()> {
+        if self.work == 0 && self.solves <= LINK_STEP_SOLVES - LINK_STEP_SOLVES_LARGE {
+            return None;
+        }
+        self.solves = self.solves.checked_sub(1)?;
+        Some(())
+    }
+
+    /// Takes the work of a solve of `unknowns` unknowns.
+    fn charge(&mut self, unknowns: usize, iterations: usize) {
+        self.work = self.work.saturating_sub(unknowns.saturating_mul(iterations.saturating_add(LINK_SOLVE_WORK)));
+    }
+}
 /// In a finest step of the walk, a sense is no reference for a line no longer than this many
 /// times the farthest a linked point moves in the step: the links may run such a line through
 /// zero length within the step, which turns it end for end as the only solution.
@@ -3452,7 +3501,45 @@ const THROUGH_ZERO: f64 = 4.0;
 /// its new values applied (what [`solve_after_edit`] takes), `old` the values `stored` is
 /// solved for. `None` (and `sk` left as it was) when nothing moved, the point lists differ (a
 /// link was rebuilt), or the walk does not reach the end.
+///
+/// The walk keeps the sides of level and upright lines too ([`level_sides`]), and those can stop it
+/// where the links take a point across such a line. Then it is walked again without them, unless
+/// `sk`, as the jump left it, is solved and turned nothing else.
+///
+/// The walks share one allowance ([`LinkAllowance`]), so a large sketch is not followed for seconds.
 pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValues, analysis: Analysis) -> Option<SolveReport> {
+    walk_links_within(sk, stored, old, analysis, &mut { LinkAllowance::FULL })
+}
+
+/// [`solve_after_link_move`] with what is `left` to spend, which it counts down.
+pub(crate) fn walk_links_within(
+    sk: &mut Sketch,
+    stored: &Sketch,
+    old: &DrivingValues,
+    analysis: Analysis,
+    left: &mut LinkAllowance,
+) -> Option<SolveReport> {
+    let mut stopped = false;
+    let walked = walk_links(sk, stored, old, analysis, Turned::WithAxes, &mut stopped, left);
+    if walked.is_some() || !stopped {
+        return walked;
+    }
+    let jump_stands = solved_for(sk, &sk.driving_values()) && flips(sk, stored, Turned::Both, 0.0).is_empty();
+    if jump_stands { None } else { walk_links(sk, stored, old, analysis, Turned::Both, &mut stopped, left) }
+}
+
+/// One walk of [`solve_after_link_move`], each step keeping what `keep` names. `stopped` is set where a
+/// step kept everything but the side of a level or upright line. It takes its solves from `left` and
+/// gives up when there are none.
+fn walk_links(
+    sk: &mut Sketch,
+    stored: &Sketch,
+    old: &DrivingValues,
+    analysis: Analysis,
+    keep: Turned,
+    stopped: &mut bool,
+    left: &mut LinkAllowance,
+) -> Option<SolveReport> {
     let aligned = sk.points.len() == stored.points.len() && sk.points.iter().zip(&stored.points).all(|(p, q)| p.id == q.id);
     if !aligned || sk.curves.len() != stored.curves.len() {
         return None;
@@ -3528,18 +3615,16 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
     }
     let mut solved = walked(&first);
     let values = target.driving_values();
+    let unknowns = layout(&target, &Hold::default()).n;
     // Predictor and corrector: each step starts from the last two solutions carried on along
     // their secant (a tangent to a moving circle moves with it instead of hopping to the
     // circle's other side) and is solved from there. A tiny first step gives the secant; a
     // step grows while it solves, and stays below one that failed (a failed solve costs the
     // iteration's whole budget) until a run of solved steps lets it grow again.
     let mut prev: Option<(usize, Walked)> = None;
-    let (mut t, mut h, mut cap, mut run, mut spent) = (0usize, LINK_FIRST_STEP, LINK_STEPS, 0usize, 0usize);
+    let (mut t, mut h, mut cap, mut run) = (0usize, LINK_FIRST_STEP, LINK_STEPS, 0usize);
     while t < LINK_STEPS {
-        if spent >= LINK_STEP_SOLVES {
-            return None;
-        }
-        spent += 1;
+        left.take_solve()?;
         let next = (t + h).min(LINK_STEPS);
         let start: Walked = match &prev {
             Some((tp, pp)) if *tp < t => {
@@ -3557,9 +3642,14 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
         // A sense that turns in a larger step halves it; in a finest one, a line the links move
         // across zero length may come out end for end.
         let reach = if h == 1 { THROUGH_ZERO * span * (next - t) as f64 / LINK_STEPS as f64 } else { 0.0 };
-        if solve_after_edit_with_analysis(&mut step, &values, before.as_deref(), Analysis::StatusOnly).keeps_orientation()
-            && flips(&step, &last, Turned::Both, reach).is_empty()
-        {
+        let report = solve_after_edit_with_analysis(&mut step, &values, before.as_deref(), Analysis::StatusOnly);
+        left.charge(unknowns, report.iterations);
+        let solves = report.keeps_orientation();
+        let kept = solves && flips(&step, &last, keep, reach).is_empty();
+        if solves && !kept && keep == Turned::WithAxes && !*stopped {
+            *stopped = flips(&step, &last, Turned::Both, reach).is_empty();
+        }
+        if kept {
             prev = Some((t, std::mem::replace(&mut solved, walked(&step))));
             t = next;
             run += 1;
@@ -4574,6 +4664,48 @@ fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> 
     out
 }
 
+/// The `sides` that [`orients`] reads along a line that `sub` holds level or upright, read along the axis
+/// across it instead: above or below, left or right. A line that comes back end for end on the other
+/// side of its point keeps the side read along it (#42192). Where the links leave no other solution
+/// that is no fault, so, as a sense does, it only asks for the walk; and as there, a line no longer
+/// than `reach` in either state has none.
+fn level_sides(before: &State, now: &State, sub: &[(Block, Vec<usize>)], sides: &[(Orient, Vec<usize>)], reach: f64) -> Vec<(Orient, Vec<usize>)> {
+    let ends = |l: usize| match before.sk.curves.get(l).map(|c| &c.kind) {
+        Some(CurveKind::Line { a, b }) => Some((*a, *b)),
+        _ => None,
+    };
+    // By the two ends of the line, in order: whether it is level.
+    let held: std::collections::BTreeMap<(usize, usize), bool> = sub
+        .iter()
+        .filter_map(|(b, _)| {
+            let Block::User(_, kind) = b else { return None };
+            let ((p, q), level) = match **kind {
+                ConstraintKind::Horizontal { l } => (ends(l)?, true),
+                ConstraintKind::Vertical { l } => (ends(l)?, false),
+                ConstraintKind::HorizontalPoints { p, q } => ((p, q), true),
+                ConstraintKind::VerticalPoints { p, q } => ((p, q), false),
+                _ => return None,
+            };
+            Some(((p.min(q), p.max(q)), level))
+        })
+        .collect();
+    if held.is_empty() {
+        return Vec::new();
+    }
+    let length = |s: &State, l: usize| {
+        let (a, b) = s.line(l);
+        a.dist(b)
+    };
+    let across = |(o, cs): &(Orient, Vec<usize>)| {
+        let Orient::OfLine(p, l, size) = *o else { return None };
+        let (a, b) = ends(l)?;
+        let level = *held.get(&(a.min(b), a.max(b)))?;
+        let short = length(before, l).min(length(now, l)) <= reach;
+        (!short).then_some((if level { Orient::SideY(a, p, size) } else { Orient::SideX(a, p, size) }, cs.clone()))
+    };
+    sides.iter().filter_map(across).collect()
+}
+
 /// The senses of the lines the driving constraints of `sub` hold parallel or square to each other
 /// ([`Orient::Sense`]), each with its constraint, where `before` is the reference state and `now`
 /// the solved one. A pair the solve cannot turn (both lines given: their ends fixed, linked or
@@ -5177,6 +5309,8 @@ fn solve_inner(
     }
     sk.prune_patterns();
     sk.prune_groups();
+    sk.prune_patterns();
+    sk.prune_groups();
     sk.refresh_pattern_shapes();
     place_pierced_points(sk);
     let mut orientation_before = Vec::new();
@@ -5604,15 +5738,22 @@ fn solve_inner(
         let rest = unpinned(vars, &pin_flags, pin.anchor());
         columns(&mut col, &rest, vars);
         let reading = blocks_reading(&sub, &rest);
-        let (_, j, _) = local_system(sk, &lay, &reading, &mut *pose, &col, rest.len());
+        let (r_rest, j, owner_rest) = local_system(sk, &lay, &reading, &mut *pose, &col, rest.len());
         let reduced = Reduced::of(&j, 1e-7);
         let (rest_det, rest_rank) = if j.rows > 0 { reduced.determined() } else { (vec![false; rest.len()], 0) };
         let near = Nearby { blocks: &reading, rest: &rest, col: &col };
-        let mut nearby = near.determined(sk, &lay, lifted.as_deref().unwrap_or(&x), &j, &rest_det, rest_rank, false);
+        let mut nearby = near.determined(sk, &lay, pose, &j, &rest_det, rest_rank, false);
+        let locks = if max_abs(&r) < ACCEPT && rest_rank < rest.len() && j.rows > rest_rank && vars.len() <= redundancy::MAX_REDUNDANCY_VARS {
+            Some(redundancy::second_order_locks(sk, &lay, &reading, &rest, &col, pose, &r_rest, &j, &owner_rest, &reduced, rest_rank))
+        } else {
+            None
+        };
+        let locked_rank = locks.as_ref().map_or(0, |l| l.locked_rank);
         let comp_rank = pin_flags.iter().filter(|p| **p).count() + rest_rank;
-        rank += comp_rank;
+        let effective_comp_rank = comp_rank + locked_rank;
+        rank += effective_comp_rank;
         // More rows than rank: some constraint may be implied by the others.
-        if analysis == Analysis::Full && r.len() > comp_rank && vars.len() <= redundancy::MAX_REDUNDANCY_VARS {
+        if analysis == Analysis::Full && r.len() > effective_comp_rank && vars.len() <= redundancy::MAX_REDUNDANCY_VARS {
             let (dependent, _) = redundancy::dependent_blocks(sk, &lay, &sub, vars, &mut x, lifted.as_deref_mut(), None);
             for ((b, _), d) in sub.iter().zip(dependent) {
                 if d && let Some(c) = redundancy::block_constraint(b).and_then(|ci| sk.constraints.get(ci))
@@ -5763,6 +5904,21 @@ fn solve_inner(
                 *slot = false;
             }
         }
+        // Upgrade variables locked at second order (never overwriting variables `Nearby` un-determined).
+        if let Some(locks) = locks.as_ref().filter(|l| l.locked_rank > 0) {
+            let moves = matches!(pin, Pin::Floating(_));
+            for (c, &v) in rest.iter().enumerate() {
+                let near_ok = nearby.as_ref().is_none_or(|n| n.determined.get(c).copied().unwrap_or(true));
+                if !rest_det.get(c).copied().unwrap_or(false)
+                    && near_ok
+                    && !(moves && lay.is_point(v))
+                    && locks.remaining_null.iter().all(|nv| nv.get(c).copied().unwrap_or(0.0).abs() <= 1e-7)
+                    && let Some(slot) = det.get_mut(v)
+                {
+                    *slot = true;
+                }
+            }
+        }
     }
     let consts = blocks_of(&mut constant_blocks.iter().copied());
     if !consts.is_empty() {
@@ -5859,7 +6015,7 @@ fn solve_inner(
             point.pos = position;
         }
     }
-    if status == SolveStatus::Solved && !sk.sync_group_texts() {
+    if status == SolveStatus::Solved && !sk.sync_group_sources() {
         status = SolveStatus::Failed;
         write_back(sk, &x0);
     }
