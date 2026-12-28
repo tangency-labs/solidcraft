@@ -1985,6 +1985,156 @@ fn viewport_manipulation_perspective_resumes_and_commits_across_unsolvable_sampl
     assert_eq!(index.marks().count(), 3);
 }
 
+#[cfg(feature = "solidcore")]
+#[test]
+fn viewport_manipulation_surface_miss_releases_only_a_published_free_sample() {
+    use crate::viewport::Proj;
+    use crate::viewport_manipulation::{Index, Key, Owner, Press};
+    use solidcraft_kernel::query::Query;
+    use solidcraft_manipulation::Snap;
+    use solidcraft_manipulation::surface::{Face, Scene};
+    use solidcraft_ui_intent::manipulation::{Binding, Candidate, Capture, Datum, Edit, Frame, ManipulationSet, Motion, Operation, surface};
+    use solidcraft_ui_intent::{
+        Act, Action, ActionRef, Availability, Cardinality, ChoiceOption, CommitPolicy, GroupPurpose, HostInstance, InstanceEpoch, IntentQueue, Node,
+        NodeId, NodeKind, Phase, PointerPrecision, Text, UiAction, ValueData, ValueNode, ValueType,
+    };
+    use std::sync::Arc;
+
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.point", json!({"point":[4., 3.], "id":"snap"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    crate::browser::set_sketch_visible(&mut h.app, sketch, true);
+    h.settle();
+    h.app.preferences.snap_points = true;
+    let attachment = surface::sketch_point_attachment(sketch, "snap").unwrap();
+
+    let id = |path| NodeId::new(path).unwrap();
+    let node = |id, kind| Node { id, kind, hints: Default::default() };
+    let instance = InstanceEpoch { module: "fixture".into(), instance: 1 };
+    let revision = surface::Revision { instance: instance.clone(), draft: 1, model: h.app.session.revision };
+    let support = surface::Support { occurrence: id("model/block"), face: id("model/top") };
+    let binding = surface::Binding {
+        support: id("fixture/support"),
+        coordinates: [id("fixture/x"), id("fixture/y"), id("fixture/z")],
+        accept: id("fixture/accept"),
+        cancel: id("fixture/cancel"),
+    };
+    let label = Text::User("Placement".into());
+    let value = |ty, value| {
+        NodeKind::Value(ValueNode {
+            label: Some(label.clone()),
+            ty,
+            value,
+            revision: revision.draft,
+            availability: Availability::Enabled,
+            commit: CommitPolicy::OnRelease,
+            help: None,
+        })
+    };
+    let choice = ChoiceOption { id: "0".into(), label: label.clone(), icon: None, availability: Availability::Enabled };
+    let mut children = vec![node(
+        binding.support.clone(),
+        value(ValueType::Choice { cardinality: Cardinality::One, options: vec![choice] }, ValueData::Choice(vec!["0".into()])),
+    )];
+    children.extend(binding.coordinates.iter().cloned().map(|id| node(id, value(ValueType::Length, ValueData::Length(0.)))));
+    children.extend(binding.actions(revision.draft).unwrap().map(|id| {
+        node(
+            id,
+            NodeKind::Action(Action {
+                label: label.clone(),
+                icon: None,
+                action: ActionRef::Ui(UiAction::ApplyPreset),
+                availability: Availability::Enabled,
+                checked: None,
+                pressed: false,
+                busy: false,
+                help: None,
+                shortcut: None,
+            }),
+        )
+    }));
+    let drivers = binding.coordinates.clone().map(Binding::length).to_vec();
+    let operation = Operation {
+        id: id("fixture/place"),
+        datum: Datum { reference: support.face.clone(), frame: Frame::Support(support.face.clone()), origin_mm: [0.; 3] },
+        motion: Motion::Surface(Box::new(surface::Motion {
+            binding,
+            transitions: vec![],
+            recipe: surface::Recipe {
+                version: surface::VERSION,
+                revision: revision.clone(),
+                support: support.clone(),
+                attachment: None,
+                turn: None,
+                span: None,
+            },
+        })),
+    };
+    let key = Key { instance, canvas: id("fixture/canvas"), operation: operation.id.clone() };
+    let fallback = node(id("fixture/fields"), NodeKind::Group { purpose: GroupPurpose::Section, label: None, children });
+    let canvas = node(key.canvas.clone(), ManipulationSet::new(drivers, vec![operation]).canvas(fallback).unwrap());
+    let body = solidcraft_kernel::box_solid(Vec3::new(-12., -12., -8.), Vec3::new(12., 12., 0.)).unwrap();
+    let query = Query::of(&body);
+    let faces = query.faces_at(Vec3::ZERO, query.tolerance());
+    let [(_, face)] = faces.as_slice() else { panic!("expected one top face") };
+    let face = *face;
+    let scene = Scene { revision, faces: vec![Some(Face { support, body, index: face })], attachment: None, heading: None, span_mm: None };
+    let mut cam = Camera { distance: 80., fov: 0., ..Camera::default() };
+    cam.set_view(StandardView::Top);
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(640., 640.));
+    let proj = Proj { cam, vp: cam.view_proj(1., 100.), rect, bounds: None };
+    let view = egui::Id::unique("surface_release");
+    let mut index = Index::new(view, proj);
+    index.add(&key.instance, &canvas).unwrap();
+    index.surface(&key, Arc::new(scene)).unwrap();
+    let grab = index.marks().next().unwrap().1.grip().unwrap();
+    let press = Press { view, point: grab, owner: Owner::Primary, precision: PointerPrecision::Fine };
+    let snapped_at = proj.on_screen_at([4., 3., 0.]).unwrap();
+    let free_at = proj.on_screen_at([-6., 0., 0.]).unwrap();
+    // This ray stays inside the pane but falls beyond the trimmed top face.
+    let miss = proj.on_screen_at([20., 0., 0.]).unwrap();
+    assert!(rect.contains(miss));
+
+    let mut queue = IntentQueue::new();
+    let sink = queue.sink(HostInstance(1));
+    for (serial, preview, retains_preview) in [(1, Some((snapped_at, Some(&attachment))), false), (2, Some((free_at, None)), true), (3, None, false)]
+    {
+        let capture = Capture { id: serial, revision: 1 };
+        let mut drag = index.begin(press, &key, serial, &sink, |_| true).unwrap();
+        let mut expected = vec![(Phase::Live, Edit::Begin { operation: key.operation.clone(), capture })];
+        let live = preview.map(|(point, named)| {
+            let value = drag.update_with_hover(&index, &h.app, point, Snap::Free).unwrap();
+            let Candidate::Surface(location) = &value else { panic!("expected a Surface sample") };
+            assert_eq!(location.attachment.as_ref(), named);
+            expected.push((Phase::Live, Edit::Update { capture, sequence: 1, value: value.clone() }));
+            assert_eq!(drag.update_with_hover(&index, &h.app, miss, Snap::Free).unwrap(), value);
+            value
+        });
+        if preview.is_none() {
+            assert!(drag.update_with_hover(&index, &h.app, miss, Snap::Free).is_ok());
+        }
+        let release = drag.release_with_hover(&index, &h.app, miss, Snap::Free);
+        if retains_preview {
+            let value = live.unwrap();
+            assert_eq!(release.unwrap(), value);
+            expected.push((Phase::Commit, Edit::Commit { capture, sequence: 2, value }));
+        } else {
+            assert_eq!(release.unwrap_err(), solidcraft_manipulation::ResolveError::Unavailable.to_string());
+            expected.push((Phase::Cancel, Edit::Cancel { capture }));
+        }
+        let emitted: Vec<_> = queue
+            .drain()
+            .into_iter()
+            .map(|message| {
+                let Act::Canvas(data) = message.intent.act else { panic!("expected canvas edit") };
+                (message.intent.phase, serde_json::from_value::<Edit>(data).unwrap())
+            })
+            .collect();
+        assert_eq!(emitted, expected);
+    }
+}
+
 #[test]
 fn viewport_manipulation_navigation_owns_middle_press() {
     use crate::viewport_manipulation::Owner;
