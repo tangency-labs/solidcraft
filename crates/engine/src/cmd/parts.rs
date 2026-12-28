@@ -2676,7 +2676,11 @@ fn first_hole_size(s: &Session, family: &str, p: &Value, cmd: &str) -> Result<St
     } else if p.get("at").is_some_and(|v| !v.is_null()) {
         let at = hole_picks(p, cmd)?.first().copied().ok_or_else(none)?;
         let scene = hole_scene(s);
-        let (wall, _) = hole_wall_in(scene.as_ref(), at)?.ok_or_else(|| bad(cmd, "the point at `at` is on no hole: give `size`"))?;
+        let found = match countersink_wall_in(scene.as_ref(), at) {
+            Ok(Some(found)) => Some(found),
+            _ => hole_wall_in(scene.as_ref(), at)?,
+        };
+        let (wall, _) = found.ok_or_else(|| bad(cmd, "the point at `at` is on no hole: give `size`"))?;
         (2.0 * wall.radius, None)
     } else {
         return Err(none());
@@ -2776,14 +2780,19 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         let placed = s.placed_document();
         let placements = placed.body_frames_with_source(&st);
         for (i, pick) in picks.iter().enumerate() {
-            let (wall, host, origin) = resolve_insert_pick(s, &world, &st, &placed, &placements, pick, i, cmd)?;
+            let (wall, host, origin) = resolve_insert_pick(s, &world, &st, &placed, &placements, &sh, pick, i, cmd)?;
             add_seat(&mut seats, i, host, wall, origin);
         }
     } else {
         let picks = hole_picks(p, cmd)?;
         let scene = if picks.is_empty() { None } else { hole_scene(s) };
+        let names = scene.as_ref().filter(|_| flat_reach(&sh).is_some()).map(|_| SeatNames::new(s));
         let countersunk = matches!(sh, Shape::Screw { head: Head::Countersunk { .. }, .. });
         for (i, a) in picks.into_iter().enumerate() {
+            if let Some((wall, host, origin)) = flat_seat_at(s, scene.as_ref(), names.as_ref(), &sh, a, cmd) {
+                add_seat(&mut seats, i, host, wall, origin);
+                continue;
+            }
             let in_countersink = if countersunk { countersink_wall_in(scene.as_ref(), a)? } else { None };
             let found = match in_countersink {
                 Some(found) => Some(found),
@@ -2794,7 +2803,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
                 None => {
                     let path = super::joints::placement_at(s, a).ok_or_else(|| bad(cmd, "no body at `at` (pick a hole's rim or wall)"))?;
                     let flat = outward_normal(s, &path, a);
-                    (HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0 }, path, flat)
+                    (HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0, flat_support: None }, path, flat)
                 }
             };
             add_seat(&mut seats, i, host, wall, SeatOrigin::At(flat));
@@ -3246,12 +3255,124 @@ fn countersunk_seat(sh: &Shape, radius: f64) -> Option<f64> {
     }
 }
 
+/// How far from its axis a part's flat seating face reaches: a round head's or a ring's radius, a
+/// hexagon's corners, or the circle a nut's chamfered corners leave. `None` for a part without
+/// one (a countersunk head, a pin, a set screw, a split spring washer).
+fn flat_reach(sh: &Shape) -> Option<f64> {
+    let corner = |across_flats: f64| across_flats / 3.0_f64.sqrt();
+    match *sh {
+        Shape::Screw { head: Head::Round { dk, .. } | Head::Dome { dk, .. } | Head::Pan { dk, .. }, .. } => Some(dk / 2.0),
+        Shape::Screw { head: Head::Hex { s, .. }, .. } => Some(corner(s)),
+        Shape::Nut { s, chamfer, .. } => Some(corner(s) - chamfer),
+        Shape::Ring { d_out, .. } => Some(d_out / 2.0),
+        Shape::Shoulder { head_diameter, .. } => Some(head_diameter / 2.0),
+        Shape::Bearing { outer, od_chamfer, .. } => Some(outer / 2.0 - od_chamfer),
+        Shape::TeeNut { flange, .. } => Some(flange / 2.0),
+        _ => None,
+    }
+}
+
+/// Where a flat seating face that reaches `reach` from its axis rests on a chamfered or countersunk
+/// hole: the way out from [`countersink_bore`]'s. From the rim of wall `bore` nearest `wall.at`, over
+/// each internal cone that widens outwards, to the last one's outer rim, where a flat face square to
+/// the axis begins: the outermost cone, a point on that rim, and the rim's centre. `None` where
+/// there is no such cone (a drill tip narrows), a rim isn't whole, the hole opens into anything
+/// but that flat face, or the part is narrower than the rim, which would leave it on no face.
+fn flat_support(body: &solidcraft_kernel::Body, bore: usize, wall: &HoleWall, reach: f64) -> Option<(usize, Vec3, Vec3)> {
+    let topology = body.topology();
+    let tolerance = body.tolerance().max(1e-6);
+    let rims = |face: usize| {
+        solidcraft_kernel::face_edge_indices(body, face)
+            .into_iter()
+            .filter_map(move |edge| Some((edge, solidcraft_kernel::edge_circle(body, edge)?)))
+            .filter(move |(_, rim)| rim.start.dist(rim.end) <= tolerance)
+    };
+    let across = |edge: usize, face: usize| topology.edge_uses(edge)?.map(|u| u.face as usize).find(|&f| f != face);
+    let (mut face, mut outward) = (bore, None);
+    let (mut edge, mut rim) = rims(bore).min_by(|(_, a), (_, b)| a.center.dist(wall.at).total_cmp(&b.center.dist(wall.at)))?;
+    loop {
+        let next = across(edge, face)?;
+        let Some((cone, _)) = solidcraft_kernel::cone_face(body, next).filter(|(cone, _)| cone.internal) else {
+            let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(body, next) else { return None };
+            // A cone's axis runs the way it widens, and a plane's normal out of the material.
+            return (Vec3::from(normal).dist(outward?) <= 1e-6).then_some((face, rim.start, rim.center));
+        };
+        let (wide, wide_rim) = rims(next).max_by(|(_, a), (_, b)| a.radius.total_cmp(&b.radius))?;
+        // Each step is wider than the one before, so the walk ends.
+        if wide_rim.radius <= rim.radius + tolerance || wide_rim.radius > reach + tolerance {
+            return None;
+        }
+        (face, edge, rim, outward) = (next, wide, wide_rim, Some(Vec3::from(cone.axis)));
+    }
+}
+
+/// `wall`, the wall of `face`, seated where `sh`'s flat face rests on the hole's chamfer
+/// ([`flat_support`]), with the face that names that seat. The radius and the ends stay the
+/// bore's: they size the part, measure a stack and tell one hole from another.
+fn flat_wall(body: &solidcraft_kernel::Body, wall: HoleWall, face: usize, sh: &Shape) -> Option<(HoleWall, usize)> {
+    let (cone, at, centre) = flat_support(body, face, &wall, flat_reach(sh)?)?;
+    Some((HoleWall { at, seat: centre, flat_support: Some(centre), ..wall }, cone))
+}
+
+/// Naming data shared by every coordinate pick in one insert, like the world in `HoleScene`.
+struct SeatNames {
+    state: std::sync::Arc<solidcraft_doc::ModelState>,
+    document: solidcraft_doc::Document,
+    placements: Vec<(String, String, u64, Vec<u64>, solidcraft_doc::Mat)>,
+}
+
+impl SeatNames {
+    fn new(s: &Session) -> Self {
+        let state = s.model.state();
+        let document = s.placed_document();
+        let placements = document.body_frames_with_source(&state);
+        Self { state, document, placements }
+    }
+}
+
+/// Coordinate picks use the same support rule and persistent origin as structured picks.
+/// When support cannot be proved, the caller retains its coordinate-pick behaviour exactly.
+fn flat_seat_at(
+    s: &Session,
+    scene: Option<&HoleScene>,
+    names: Option<&SeatNames>,
+    sh: &Shape,
+    at: Vec3,
+    cmd: &str,
+) -> Option<(HoleWall, Vec<u64>, SeatOrigin)> {
+    let (world, _) = scene?;
+    let names = names?;
+    let mut hits = Vec::new();
+    for body in world.bodies.iter().filter(|b| !b.body.is_mesh()) {
+        let tol = body.display_tol().max(1e-6);
+        if body.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(tol + 2.0 * body.body.tolerance()).contains(at)) {
+            continue;
+        }
+        let Ok(near) = body.body.faces_within(at, tol) else { continue };
+        for (face, distance) in near {
+            let pick = BorePick { body: body.name.clone(), kind: BorePickKind::Face, index: face, point: crate::schema::types::Point3(at) };
+            let Some((wall, bore)) = picked_wall(body, &pick, false) else { continue };
+            let Some((supported, support_face)) = flat_wall(&body.body, wall, bore, sh) else { continue };
+            let Some((_, source, component, path, _)) = names.placements.iter().find(|(name, ..)| name == &body.name) else { continue };
+            let Some(origin) = named_bore_origin(s, &names.document, &names.state, source, *component, path, &supported, support_face, cmd) else {
+                continue;
+            };
+            hits.push((distance, supported, path.clone(), origin));
+        }
+    }
+    let Ok(Some((wall, path))) = nearest_hole(hits.iter().map(|(distance, wall, path, _)| (*distance, *wall, path.clone())).collect()) else {
+        // An uncertain promotion must not make a previously valid coordinate pick fail.
+        return None;
+    };
+    hits.into_iter().find(|(_, w, p, _)| p == &path && w.same_hole(&wall)).map(|(_, _, _, origin)| (wall, path, SeatOrigin::Named(origin)))
+}
+
 /// Where a pick on a hole's rim seats a part.
 #[derive(Clone, Copy, Debug)]
 struct HoleWall {
-    /// A point on the hole's cylindrical wall, a little in from the picked rim.
+    /// A point on the cylindrical wall just inside the picked rim, or on a proven support rim.
     at: Vec3,
-    /// The point on the hole's axis level with `at` (the same for every pick on one rim).
+    /// The point on the hole's axis level with `at`, or the selected flat support's centre.
     seat: Vec3,
     /// The hole's axis, when the pick is on a hole.
     axis: Option<Vec3>,
@@ -3261,6 +3382,8 @@ struct HoleWall {
     open: bool,
     /// The wall's radius (0 when the pick is not on a hole).
     radius: f64,
+    /// A proven flat support beyond the cylindrical wall, used as the stack's actual seat.
+    flat_support: Option<Vec3>,
 }
 
 impl HoleWall {
@@ -3329,6 +3452,7 @@ fn resolve_insert_pick(
     st: &solidcraft_doc::ModelState,
     placed: &solidcraft_doc::Document,
     placements: &[(String, String, u64, Vec<u64>, solidcraft_doc::Mat)],
+    sh: &Shape,
     pick: &BorePick,
     index: usize,
     cmd: &str,
@@ -3337,6 +3461,11 @@ fn resolve_insert_pick(
     let (_, source, component, path, _) =
         placements.iter().find(|(name, ..)| name == &pick.body).ok_or_else(|| bad(cmd, "the picked placement is missing"))?;
     if let Some((wall, face)) = picked_wall(body, pick, false) {
+        if let Some((supported, support_face)) = flat_wall(&body.body, wall, face, sh)
+            && let Some(origin) = named_bore_origin(s, placed, st, source, *component, path, &supported, support_face, cmd)
+        {
+            return Ok((supported, path.clone(), SeatOrigin::Named(origin)));
+        }
         let origin = named_bore_origin(s, placed, st, source, *component, path, &wall, face, cmd).map_or(SeatOrigin::At(None), SeatOrigin::Named);
         return Ok((wall, path.clone(), origin));
     }
@@ -3370,7 +3499,7 @@ fn resolve_insert_pick(
                 BorePickKind::Face => None,
             };
             let at = centre.unwrap_or(on);
-            let wall = HoleWall { at, seat: at, axis: None, ends: None, open: true, radius: 0.0 };
+            let wall = HoleWall { at, seat: at, axis: None, ends: None, open: true, radius: 0.0, flat_support: None };
             // The rim of a hole that opens into a cross bore: its round face has one circular rim only, so
             // the part is joined to that rim by name and follows the hole (#34468).
             let named = matches!(pick.kind, BorePickKind::Edge)
@@ -3445,7 +3574,8 @@ fn named_bore_origin(
     solidcraft_doc::joints::pin_end(placed, st, component, &mut snap);
     // A round face with one circular rim only (a hole into a cross bore) has no two rims to pin an end by.
     // That rim must be where the part is seated: under a curved mouth the one circle is the hole's floor.
-    let lone_rim = solidcraft_kernel::cylinder_between_rims(&source_body.body, face).is_none();
+    let lone_rim = solidcraft_kernel::cylinder_between_rims(&source_body.body, face).is_none()
+        && solidcraft_kernel::cone_face(&source_body.body, face).is_none();
     if matches!(snap, solidcraft_doc::joints::Snap::CircleCenter { end: None, .. })
         && let Some(single) = solidcraft_doc::joints::single_rim_end(placed, st, component, at, &circle)
     {
@@ -3658,6 +3788,7 @@ fn wall_from_cylinder(body: &solidcraft_kernel::Body, c: solidcraft_kernel::Cyli
         ends: Some([c.axis_point + axis * c.start, c.axis_point + axis * c.end]),
         open: matches!(body.classify_point(rim_center), Ok(solidcraft_kernel::PointClass::Outside)),
         radius: c.radius,
+        flat_support: None,
     }
 }
 
@@ -3784,7 +3915,7 @@ fn curved_mouth(body: &solidcraft_doc::ModelBody, pick: &BorePick) -> Option<(Ho
             .min_by(|a, b| (a.0 - along).abs().total_cmp(&(b.0 - along).abs()))?;
         let seat = origin + axis * end_at;
         let ends = Some([origin + axis * start, origin + axis * end]);
-        Some((HoleWall { at: seat, seat, axis: Some(axis), ends, open: true, radius }, outward))
+        Some((HoleWall { at: seat, seat, axis: Some(axis), ends, open: true, radius, flat_support: None }, outward))
     })
 }
 
@@ -4306,6 +4437,321 @@ mod tests {
         // The blind drill tip also meets the bore, but it narrows away from it.
         let tip = face_pick("F2:bore:side:2", [22.3, 15., 7.]);
         assert!(s.execute("parts.seats", &json!({"picks":[tip]})).is_err());
+    }
+
+    /// A through bore of radius 3.3 in a 20 mm plate, chamfered by the ordinary command.
+    /// A 1 x 45-degree chamfer has its foot at z=top-1, outer radius 3.3+1=4.3.
+    /// In a counterbore 4 mm deep, that same construction starts at its z=16 floor.
+    fn chamfered_fastener_plate(counterbore: bool) -> (Session, u64) {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":60, "width":30, "height":20, "body_name":"Plate", "name":"Blank"}));
+        let mut hole = json!({"position":[20,15,20], "diameter":6.6, "name":"Bore"});
+        if counterbore {
+            hole["type"] = json!("counterbore");
+            hole["cb_diameter"] = json!(16);
+            hole["cb_depth"] = json!(4);
+        }
+        run(&mut s, "solid.hole", hole);
+        let top = if counterbore { 16.0 } else { 20.0 };
+        let bevel = run(&mut s, "solid.chamfer", json!({"edges":[[23.3,15,top]], "distance":1, "name":"Mouth"}));
+        (s, bevel["feature"].as_u64().unwrap())
+    }
+
+    /// All four picks refer to the same end of the narrow bore. Read exact entities rather
+    /// than relying on face indices or a tessellation's vertices.
+    fn chamfered_fastener_picks(s: &Session, x: f64, top: f64) -> Vec<Value> {
+        let state = s.model.state();
+        let b = &state.body("Plate").unwrap().body;
+        let edge = |radius: f64, height: f64| {
+            let (index, circle) = (0..b.edge_count())
+                .find_map(|i| {
+                    let circle = solidcraft_kernel::edge_circle(b, i)?;
+                    (circle.center.dist(Vec3::new(x, 15., height)) < 1e-6 && (circle.radius - radius).abs() < 1e-6).then_some((i, circle))
+                })
+                .unwrap();
+            json!({"body":"Plate", "type":"edge", "index":index, "point":circle.start})
+        };
+        let face = |cone: bool, point: Vec3| {
+            let index = (0..b.face_count())
+                .find(|&i| {
+                    let kind = if cone {
+                        solidcraft_kernel::cone_face(b, i).is_some()
+                    } else {
+                        solidcraft_kernel::cylinder_between_rims(b, i).is_some_and(|c| (c.radius - 3.3).abs() < 1e-6)
+                    };
+                    kind && b.point_lies_on_face(i, point, 1e-6).unwrap().is_some()
+                })
+                .unwrap();
+            json!({"body":"Plate", "type":"face", "index":index, "point":point})
+        };
+        vec![edge(4.3, top), face(true, Vec3::new(x + 3.8, 15., top - 0.5)), edge(3.3, top - 1.), face(false, Vec3::new(x + 3.3, 15., top - 2.))]
+    }
+
+    fn fastener_seat(s: &Session, inserted: &Value) -> Vec3 {
+        let joint = s.doc.assembly.joints.iter().find(|j| Some(j.id) == inserted["joint"].as_u64()).unwrap();
+        let placed = s.placed_document();
+        let state = s.model.state();
+        let host = placed.origin_world(&state, &joint.a).unwrap();
+        let part = placed.origin_world(&state, &joint.b).unwrap();
+        let at = |m: solidcraft_doc::Mat| Vec3::new(m[3][0], m[3][1], m[3][2]);
+        assert!(at(host).dist(at(part)) < 1e-6, "the solved joint mates both seats");
+        at(host)
+    }
+
+    #[test]
+    fn flat_fasteners_span_a_chamfer_for_each_rim_cone_and_bore_pick() {
+        let (base, _) = chamfered_fastener_plate(false);
+        let picks = chamfered_fastener_picks(&base, 20., 20.);
+        // Cap r=5, washer r=6, and the nut's turned flat r=10/sqrt(3)-1.2 > 4.3:
+        // all bear on the z=20 plane beyond the 4.3 mm mouth, never its z=19 foot.
+        for family in ["socket_head_cap_screw", "washer", "hex_nut", "hex_bolt", "button_head_cap_screw", "pan_head_screw"] {
+            for pick in &picks {
+                for structured in [true, false] {
+                    let mut s = base.scratch();
+                    let mut args = json!({"family":family, "size":"M6"});
+                    if structured {
+                        args["picks"] = json!([pick]);
+                    } else {
+                        args["at"] = pick["point"].clone();
+                    }
+                    let inserted = run(&mut s, "parts.fastener", args);
+                    assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 15., 20.)) < 1e-6, "{family}, {pick}, structured={structured}");
+                    let joint = s.doc.assembly.joints.iter().find(|j| Some(j.id) == inserted["joint"].as_u64()).unwrap();
+                    assert!(matches!(&joint.a.snap, solidcraft_doc::joints::Snap::CircleCenter { face: Some(_), end: Some(_), .. }));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_flat_fastener_uses_the_chamfered_counterbore_floor_and_keeps_the_far_end() {
+        let (base, _) = chamfered_fastener_plate(true);
+        // The 4 mm counterbore leaves a floor at 20-4=16. Its radius 8 clears even
+        // the washer's r=6 and the nut's enclosing r=10/sqrt(3).
+        for family in ["socket_head_cap_screw", "washer", "hex_nut"] {
+            for pick in chamfered_fastener_picks(&base, 20., 16.) {
+                let mut s = base.scratch();
+                let inserted = run(&mut s, "parts.fastener", json!({"family":family, "size":"M6", "picks":[pick]}));
+                assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 15., 16.)) < 1e-6);
+            }
+            let mut s = base.scratch();
+            let inserted = run(&mut s, "parts.fastener", json!({"family":family, "size":"M6", "at":[23.3,15,0]}));
+            assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 15., 0.)) < 1e-6, "the far end is still z=0");
+            assert!(vec3(&inserted["directions"][0]).unwrap().dist(-Vec3::Z) < 1e-6);
+        }
+    }
+
+    #[test]
+    fn flat_chamfer_seats_follow_edits_and_resize_without_replacing_the_joint() {
+        let (mut s, bevel) = chamfered_fastener_plate(false);
+        let picks = chamfered_fastener_picks(&s, 20., 20.);
+        let inserted = run(&mut s, "parts.fastener", json!({"family":"socket_head_cap_screw", "size":"M6", "picks":[picks[2]]}));
+        let joint = s.doc.assembly.joints.iter().find(|j| Some(j.id) == inserted["joint"].as_u64()).unwrap().clone();
+        run(&mut s, "timeline.edit", json!({"feature":bevel, "set":{"distance":"0.5 mm"}}));
+        assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 15., 20.)) < 1e-6, "a smaller chamfer lowers no support plane");
+        run(&mut s, "timeline.edit", json!({"feature":"Blank", "set":{"height":"28 mm"}}));
+        assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 15., 28.)) < 1e-6, "the named end follows the thicker plate");
+        run(&mut s, "timeline.edit", json!({"feature":"Bore", "set":{"diameter":"6.8 mm"}}));
+        assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 15., 28.)) < 1e-6, "the bore's radius does not pin an old point");
+        run(&mut s, "parts.resize", json!({"component":inserted["component"], "size":"M5"}));
+        assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 15., 28.)) < 1e-6);
+        let now = s.doc.assembly.joints.iter().find(|j| j.id == joint.id).unwrap();
+        assert_eq!((now.a.clone(), now.b.clone()), (joint.a, joint.b));
+        // Opening the same saved document must not run insertion's seat selection again.
+        let before = s.doc.assembly.clone();
+        let bytes = crate::io::write_design_container(&s.doc).unwrap();
+        let reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+        assert_eq!(reopened.doc.assembly, before);
+        assert!(fastener_seat(&reopened, &inserted).dist(Vec3::new(20., 15., 28.)) < 1e-6);
+    }
+
+    #[test]
+    fn countersunk_heads_and_partless_seats_keep_the_bore_below_a_chamfer() {
+        let (base, _) = chamfered_fastener_plate(false);
+        let picks = chamfered_fastener_picks(&base, 20., 20.);
+        for pick in &picks {
+            let mut s = base.scratch();
+            for diameter in [None, Some(6.0)] {
+                let mut args = json!({"picks":[pick]});
+                if let Some(d) = diameter {
+                    args["countersunk_shank_diameter"] = json!(d);
+                }
+                let seat = run(&mut s, "parts.seats", args);
+                assert!(vec3(&seat["seats"][0]["point"]).unwrap().dist(Vec3::new(20., 15., 19.)) < 1e-6);
+            }
+            let sizes = run(&mut s, "parts.hole_size", json!({"family":"socket_head_cap_screw", "picks":[pick]}));
+            assert!((sizes["diameter"].as_f64().unwrap() - 6.6).abs() < 1e-6);
+            assert_eq!(sizes["size"], "M6");
+            // Reusing one selection with flat -> countersunk -> flat recipes, as the dialog's
+            // preview does, must recompute the rule for each part instead of caching a seat.
+            for family in ["socket_head_cap_screw", "countersunk_socket_screw", "socket_head_cap_screw"] {
+                let mut preview = base.scratch();
+                let inserted = run(&mut preview, "parts.fastener", json!({"family":family, "size":"M6", "picks":[pick]}));
+                let height = if family == "countersunk_socket_screw" { 19. } else { 20. };
+                assert!(fastener_seat(&preview, &inserted).dist(Vec3::new(20., 15., height)) < 1e-6);
+                if family == "countersunk_socket_screw" {
+                    let joint = preview.doc.assembly.joints.iter().find(|j| Some(j.id) == inserted["joint"].as_u64()).unwrap();
+                    // ISO 10642 M6 k=(13.44-6)/2=3.72, shank offset=3-3.3=-0.3;
+                    // the part's seat stays -3.72-(-0.3)=-3.42, exactly as before.
+                    assert!(matches!(&joint.b.snap, solidcraft_doc::joints::Snap::Point { point, .. } if (point.z + 3.42).abs() < 1e-9));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_chamfer_picks_count_once_and_several_holes_keep_their_seats() {
+        let (mut s, _) = chamfered_fastener_plate(false);
+        run(&mut s, "solid.hole", json!({"position":[40,15,20], "diameter":6.6}));
+        run(&mut s, "solid.chamfer", json!({"edges":[[43.3,15,20]], "distance":1}));
+        let mut picks = chamfered_fastener_picks(&s, 20., 20.);
+        picks.extend(chamfered_fastener_picks(&s, 40., 20.));
+        let inserted = run(&mut s, "parts.fastener", json!({"family":"washer", "picks":picks}));
+        assert_eq!(inserted["size"], "M6", "size is chosen from the 6.6 mm bore");
+        assert_eq!(inserted["joints"].as_array().unwrap().len(), 2);
+        for (joint, x) in inserted["joints"].as_array().unwrap().iter().zip([20., 40.]) {
+            assert!(fastener_seat(&s, &json!({"joint":joint})).dist(Vec3::new(x, 15., 20.)) < 1e-6);
+        }
+    }
+
+    #[test]
+    fn undersized_flat_faces_and_interrupted_chamfers_keep_the_existing_seat() {
+        let (mut wide, bevel) = chamfered_fastener_plate(false);
+        run(&mut wide, "timeline.edit", json!({"feature":bevel, "set":{"distance":"2.5 mm"}}));
+        // Mouth r=3.3+2.5=5.8: larger than a cap's r=5 or narrow washer's r=5.5.
+        // No complete planar bearing circle is established, so keep the z=17.5 bore end.
+        for family in ["socket_head_cap_screw", "washer_narrow", "hex_nut"] {
+            let mut s = wide.scratch();
+            let pick = bore_pick_at(&s, [23.3, 15., 16.]);
+            let inserted = run(&mut s, "parts.fastener", json!({"family":family, "size":"M6", "picks":[pick]}));
+            assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 15., 17.5)) < 1e-6);
+        }
+        let (mut interrupted, _) = chamfered_fastener_plate(false);
+        run(
+            &mut interrupted,
+            "solid.box",
+            json!({"length":20, "width":30, "height":0.6, "corner":[0,0,19.4], "operation":"cut", "targets":["Plate"]}),
+        );
+        let pick = bore_pick_at(&interrupted, [23.3, 15., 18.]);
+        let inserted = run(&mut interrupted, "parts.fastener", json!({"family":"socket_head_cap_screw", "size":"M6", "picks":[pick]}));
+        assert!(fastener_seat(&interrupted, &inserted).dist(Vec3::new(20., 15., 19.)) < 1e-6, "a partial mouth supplies no new support");
+    }
+
+    fn bore_pick_at(s: &Session, point: [f64; 3]) -> Value {
+        let state = s.model.state();
+        let b = &state.body("Plate").unwrap().body;
+        let index = (0..b.face_count())
+            .find(|&f| {
+                solidcraft_kernel::cylinder_between_rims(b, f).is_some_and(|c| c.internal)
+                    && b.point_lies_on_face(f, point.into(), 1e-6).unwrap().is_some()
+            })
+            .unwrap();
+        json!({"body":"Plate", "type":"face", "index":index, "point":point})
+    }
+
+    #[test]
+    fn a_washer_screw_and_far_side_nut_keep_the_chamfer_out_of_the_stack() {
+        let (mut s, _) = chamfered_fastener_plate(false);
+        let picks = chamfered_fastener_picks(&s, 20., 20.);
+        let washer = run(&mut s, "parts.fastener", json!({"family":"washer", "size":"M6", "picks":[picks[0]]}));
+        assert!(fastener_seat(&s, &washer).dist(Vec3::new(20., 15., 20.)) < 1e-6);
+        // ISO 7089 M6 is 1.6 thick: the screw seats at 20+1.6=21.6. A through bolt
+        // needs 21.6 + 5.2 (nut) + 2*1 (pitches) = 28.8, so the catalogue selects 30.
+        let screw = run(
+            &mut s,
+            "parts.fastener",
+            json!({"family":"socket_head_cap_screw", "size":"M6", "at":[23.2,15,21.6], "auto_length":true, "through_bolt":true}),
+        );
+        assert!(fastener_seat(&s, &screw).dist(Vec3::new(20., 15., 21.6)) < 1e-6);
+        assert_eq!(screw["length_mm"], 30.0);
+        let nut = run(&mut s, "parts.fastener", json!({"family":"hex_nut", "size":"M6", "at":[23.3,15,0]}));
+        assert!(fastener_seat(&s, &nut).dist(Vec3::new(20., 15., 0.)) < 1e-6);
+    }
+
+    #[test]
+    fn auto_length_starts_at_the_flat_chamfer_support_instead_of_the_bore_end() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":60, "width":30, "height":18.5, "body_name":"Plate"}));
+        run(&mut s, "solid.hole", json!({"position":[20,15,18.5], "diameter":6.6}));
+        run(&mut s, "solid.chamfer", json!({"edges":[[23.3,15,18.5]], "distance":1}));
+        // Required length is 18.5 + 5.2 + 2 = 25.7: the 30 mm standard screw. Measuring
+        // from the chamfer's foot at 17.5 would incorrectly select 25 for a 24.7 mm stack.
+        let screw = run(
+            &mut s,
+            "parts.fastener",
+            json!({"family":"socket_head_cap_screw", "size":"M6", "at":[23.3,15,17.4], "auto_length":true, "through_bolt":true}),
+        );
+        assert_eq!(screw["length_mm"], 30.0);
+        assert!(fastener_seat(&s, &screw).dist(Vec3::new(20., 15., 18.5)) < 1e-6);
+    }
+
+    #[test]
+    fn a_flat_fastener_follows_several_widening_chamfer_steps() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":60, "width":30, "height":20, "body_name":"Plate"}));
+        run(&mut s, "solid.hole", json!({"position":[20,15,20], "diameter":6.6, "type":"countersink", "cs_diameter":8.6, "cs_angle":"60 deg"}));
+        run(&mut s, "solid.chamfer", json!({"edges":[[24.3,15,20]], "distance":0.3}));
+        // The 30-degree cone and the outer chamfer both widen towards the same z=20
+        // support plane. Their mouth radius is 4.3+0.3=4.6, below the cap's r=5.
+        let pick = bore_pick_at(&s, [23.3, 15., 17.]);
+        let screw = run(&mut s, "parts.fastener", json!({"family":"socket_head_cap_screw", "size":"M6", "picks":[pick]}));
+        assert!(fastener_seat(&s, &screw).dist(Vec3::new(20., 15., 20.)) < 1e-6);
+    }
+
+    #[test]
+    fn opening_a_saved_flat_fastener_keeps_its_existing_bore_joint() {
+        let (mut s, bevel) = chamfered_fastener_plate(false);
+        run(&mut s, "timeline.edit", json!({"feature":bevel, "set":{"distance":"2.5 mm"}}));
+        let pick = bore_pick_at(&s, [23.3, 15., 16.]);
+        let screw = run(&mut s, "parts.fastener", json!({"family":"socket_head_cap_screw", "size":"M6", "picks":[pick]}));
+        // This joint has the old bore-end form. After narrowing the chamfer, a fresh insert
+        // would choose z=20; the existing joint still names the bore's end, now at 20-1=19.
+        run(&mut s, "timeline.edit", json!({"feature":bevel, "set":{"distance":"1 mm"}}));
+        assert!(fastener_seat(&s, &screw).dist(Vec3::new(20., 15., 19.)) < 1e-6);
+        let before = s.doc.assembly.clone();
+        let bytes = crate::io::write_design_container(&s.doc).unwrap();
+        let opened = Session::new(crate::io::read_design(&bytes).unwrap());
+        assert_eq!(opened.doc.assembly, before);
+        assert!(fastener_seat(&opened, &screw).dist(Vec3::new(20., 15., 19.)) < 1e-6);
+    }
+
+    /// A 1.7 mm chamfer opens the 6.6 mm hole to r=3.3+1.7=5.0, just as wide as the M6 cap's head:
+    /// at the chamfer's foot, z=18.3, that head would stand inside the plate.
+    #[test]
+    fn a_head_as_wide_as_the_chamfers_rim_rests_on_the_face() {
+        let (mut s, bevel) = chamfered_fastener_plate(false);
+        run(&mut s, "timeline.edit", json!({"feature":bevel, "set":{"distance":"1.7 mm"}}));
+        let pick = bore_pick_at(&s, [23.3, 15., 17.]);
+        let inserted = run(&mut s, "parts.fastener", json!({"family":"socket_head_cap_screw", "size":"M6", "picks":[pick]}));
+        assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 15., 20.)) < 1e-6);
+        assert!(vec3(&inserted["directions"][0]).unwrap().dist(Vec3::Z) < 1e-6, "the head is outside");
+    }
+
+    /// The hole's axis is 5 mm from the plate's edge, less than the M6 washer's r=6: the washer
+    /// hangs over the edge and still lies on the plate's face.
+    #[test]
+    fn a_washer_over_the_plates_edge_still_rests_on_the_face() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":60, "width":30, "height":20, "body_name":"Plate"}));
+        run(&mut s, "solid.hole", json!({"position":[20,5,20], "diameter":6.6}));
+        run(&mut s, "solid.chamfer", json!({"edges":[[23.3,5,20]], "distance":1}));
+        let pick = bore_pick_at(&s, [23.3, 5., 18.]);
+        let inserted = run(&mut s, "parts.fastener", json!({"family":"washer", "size":"M6", "picks":[pick]}));
+        assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 5., 20.)) < 1e-6);
+    }
+
+    #[test]
+    fn a_nuts_corner_chamfer_does_not_count_as_a_flat_bearing_face() {
+        let (mut base, bevel) = chamfered_fastener_plate(false);
+        run(&mut base, "timeline.edit", json!({"feature":bevel, "set":{"distance":"1.5 mm"}}));
+        let pick = bore_pick_at(&base, [23.3, 15., 17.]);
+        // Mouth r=3.3+1.5=4.8. The nut's corners are at 10/sqrt(3)=5.77, but their chamfer
+        // leaves its flat face only 10/sqrt(3)-1.2=4.57: narrower than that rim. The cap's r=5 is not.
+        for (family, height) in [("hex_nut", 18.5), ("socket_head_cap_screw", 20.)] {
+            let mut s = base.scratch();
+            let inserted = run(&mut s, "parts.fastener", json!({"family":family, "size":"M6", "picks":[pick]}));
+            assert!(fastener_seat(&s, &inserted).dist(Vec3::new(20., 15., height)) < 1e-6);
+        }
     }
 
     #[test]
