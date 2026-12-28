@@ -4342,7 +4342,7 @@ mod tests {
                 let x = built
                     .evaluate_point(&k, crate::geom::vector2d::Point2::new(u, v))
                     .unwrap();
-                let err = (x.x.hypot(x.y) - 2.0).abs();
+                let err = (crate::math::det::hypot(x.x, x.y) - 2.0).abs();
                 assert!(err < 1e-9, "({u}, {v}): radius err {err}");
                 checked += 1;
             }
