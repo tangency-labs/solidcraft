@@ -2625,3 +2625,51 @@ fn an_offset_of_unnamed_projected_lines_reopens_where_it_was_drawn() {
         }
     }
 }
+
+/// A cylinder's wall, and the wall of a hole, projected along their axis: both rims fall on one
+/// circle (#29732). The saved link stays current when the design is built again, and follows a
+/// new radius, and the extrude made of the circle carries no warning.
+#[test]
+fn a_round_wall_projected_along_its_axis_stays_linked() {
+    use serde_json::json;
+    let block = json!({"type": "box", "corner": [20, -5, 0], "length": "20", "width": "20", "height": "12"});
+    let round = |cut: bool, r: f64| {
+        let operation = if cut { "cut" } else { "new_body" };
+        json!({"type": "cylinder", "axis": [0.0, 0.0, 1.0], "base": [30.0, 5.0, 0.0], "height": "12", "radius": r.to_string(), "operation": operation})
+    };
+    for cut in [false, true] {
+        let mut doc = Document::default();
+        if cut {
+            doc.add_feature(serde_json::from_value(block.clone()).unwrap(), None).unwrap();
+        }
+        let wall = doc.add_feature(serde_json::from_value(round(cut, 4.0)).unwrap(), None).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let source = LinkSource::Face { body: state.bodies[0].name.clone(), at: Vec3::new(34.0, 5.0, 6.0) };
+        let read = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &source).unwrap();
+        let mut sketch = Sketch::default();
+        let link = sketch.add_link(LinkKind::Project, read.source.clone(), &read.geom).unwrap();
+        let names = crate::naming::face_names(&state.bodies[0]);
+        sketch.links[0].face_name = names.get(read.face_index.unwrap()).cloned();
+        assert_eq!(solidcraft_sketch::find_profiles(&sketch).len(), 1, "cut {cut}: {:?}", read.geom);
+        let sketch = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Custom { plane: Plane::XY }, sketch }, None).unwrap();
+        let disc = json!({"type": "extrude", "sketch": sketch, "profiles": {"type": "all"}, "extent": {"distance": "-3"}, "operation": "new_body"});
+        let disc = doc.add_feature(serde_json::from_value(disc).unwrap(), None).unwrap();
+        for r in [4.0, 5.0] {
+            doc.feature_mut(wall).unwrap().kind = serde_json::from_value(round(cut, r)).unwrap();
+            model.evaluate(&doc);
+            for feature in [sketch, disc] {
+                let result = model.result(feature).unwrap();
+                assert!(result.error.is_none() && result.warning.is_none(), "cut {cut}, radius {r}: {result:?}");
+            }
+            let state = model.state();
+            let shown = &state.sketch(sketch).unwrap().sketch;
+            assert!(!shown.link(&link).unwrap().lost, "cut {cut}, radius {r}");
+            for curve in shown.link_curves(&link) {
+                let Some(LinkGeom::Circle(_, radius)) = shown.curve_link_geom(curve) else { panic!("a whole rim") };
+                assert!((radius - r).abs() < 1e-9, "cut {cut}: {radius}, not {r}");
+            }
+        }
+    }
+}

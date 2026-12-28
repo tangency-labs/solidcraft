@@ -3253,3 +3253,49 @@ fn a_saved_slotted_edge_keeps_its_arc_ids_beside_a_hole_saved_in_halves() {
     assert_eq!(areas.len(), 2, "{areas:?}");
     assert!((areas[0] - std::f64::consts::PI).abs() < 1e-9 && (areas[1] - (whole - std::f64::consts::PI)).abs() < 1e-9, "{areas:?}");
 }
+
+/// A round wall seen along its axis projects both of its rims to one circle (#29732): the link
+/// holds it twice, gives one profile, and follows the wall instead of being marked lost.
+#[test]
+fn a_round_wall_seen_along_its_axis_keeps_its_link() {
+    let halves = |c: Vec2, r: f64| {
+        let (a, b) = (c + Vec2::X * r, c - Vec2::X * r);
+        vec![LinkGeom::Arc { c, a, b }, LinkGeom::Arc { c, a: b, b: a }]
+    };
+    let whole = |c: Vec2, r: f64| vec![LinkGeom::Circle(c, r)];
+    let twice = |rim: Vec<LinkGeom>| [rim.clone(), rim].concat();
+    let (at, moved_to) = (Vec2::new(30.0, 5.0), Vec2::new(31.0, 4.5));
+    for (name, was, now) in [
+        ("whole rims", twice(whole(at, 4.0)), twice(whole(moved_to, 4.3))),
+        ("rims in halves", twice(halves(at, 4.0)), twice(halves(moved_to, 4.3))),
+        // The second rim comes a rounding error off the first.
+        ("rounding", [whole(at, 4.0), whole(at + Vec2::new(4e-15, 0.0), 4.0 - 4e-16)].concat(), twice(whole(moved_to, 4.3))),
+    ] {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &was).unwrap();
+        let ids = |sk: &Sketch| sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect::<Vec<_>>();
+        let before = ids(&sk);
+        assert_eq!((before.len(), crate::find_profiles(&sk).len()), (was.len(), 1), "{name}");
+        for (step, fresh) in [("read again", &was), ("moved and resized", &now)] {
+            let updated = sk.update_link(&link, fresh);
+            assert!(updated.is_ok(), "{name}, {step}: {updated:?}");
+            assert!(!sk.link(&link).unwrap().lost, "{name}, {step}");
+            assert_eq!(ids(&sk), before, "{name}, {step}");
+        }
+        let radius = |sk: &Sketch| sk.link_curves(&link).iter().map(|c| sk.curve_link_geom(*c).unwrap()).collect::<Vec<_>>();
+        for g in radius(&sk) {
+            let r = match g {
+                LinkGeom::Circle(_, r) => r,
+                LinkGeom::Arc { c, a, .. } => c.dist(a),
+                other => panic!("{name}: {other:?}"),
+            };
+            assert!((r - 4.3).abs() < 1e-9, "{name}: {r}");
+        }
+        assert_eq!(crate::find_profiles(&sk).len(), 1, "{name}");
+    }
+    // Two circles that really differ and cross are still refused.
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &twice(whole(at, 4.0))).unwrap();
+    assert!(sk.update_link(&link, &[whole(at, 4.0), whole(at + Vec2::X * 1e-3, 4.0)].concat()).is_err());
+    assert!(sk.link(&link).unwrap().lost);
+}
