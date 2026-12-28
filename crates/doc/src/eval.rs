@@ -19393,6 +19393,8 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
             }
         }
         operands.push(tool_in(&tool, into_keep)?);
+        // Where each absorbed body goes in the kept one's frame, for its thread records.
+        let mut moved: Vec<(String, Mat)> = Vec::new();
         for name in met.iter().skip(1) {
             if let Some(b) = by_name.get(name.as_str()).copied() {
                 // A body placed differently from the one kept joins it where it is shown.
@@ -19402,6 +19404,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
                 };
                 let m = from.map(|from| crate::mat_mul(&into_keep.unwrap_or(crate::IDENTITY), &from)).filter(|m| !crate::is_identity(m));
                 operands.push(tool_in(&b.traced(), m)?);
+                moved.extend(m.map(|m| (name.clone(), m)));
             }
             if let Some(pos) = pending.iter().position(|p| p.keep == *name) {
                 for (queued, _) in pending.remove(pos).tools {
@@ -19419,7 +19422,12 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
             target_boxes.remove(name);
         }
         state.bodies.retain(|b| !absorbed.contains(&b.name));
-        for t in state.threads.iter_mut().filter(|t| absorbed.contains(&t.body)) {
+        for t in state.threads.iter_mut().chain(state.modelled_threads.values_mut().flatten()).filter(|t| absorbed.contains(&t.body)) {
+            if let Some((_, m)) = moved.iter().find(|(name, _)| *name == t.body)
+                && let Some(there) = t.moved(m)
+            {
+                *t = there;
+            }
             t.body = keep.clone();
         }
         live.retain(|n| !absorbed.contains(n));
@@ -30220,20 +30228,52 @@ fn joined_threads(st: &mut ModelState, sources: &[String], outputs: &[String]) -
             t.body.clone_from(name);
             continue;
         }
+        // A neighbour can come as near the axis as the thread's face does, so the thread's body
+        // is the one that keeps to it all the way round: the farthest of points at the thread's
+        // radius, halfway along it, decides.
+        let middle = t.axis_point + t.axis * ((t.start + t.end) * 0.5);
+        let radius = if t.radius > 0.0 { t.radius } else { t.major_diameter * 0.5 };
+        let across = Plane::from_normal(middle, *t.axis).ok_or_else(|| DocError::Invalid("a joined thread has no axis".into()))?;
+        let around =
+            [0.0, std::f64::consts::FRAC_PI_3].map(|from| cad_geom::constraint::values::circle_points(middle, across.x, across.y, radius, from));
         let mut closest: Option<(f64, &String)> = None;
-        let point = t.axis_point + t.axis * ((t.start + t.end) * 0.5);
         for name in outputs {
             let Some(body) = st.bodies.iter().find(|b| b.name == *name) else { continue };
             let faces: Vec<usize> = (0..body.body.face_count()).collect();
-            if let Some(hit) = kernel::point_closest(point, &body.body, kernel::Members::Faces(&faces))?
-                && closest.is_none_or(|(distance, _)| hit.distance < distance)
+            let mut farthest: Option<f64> = None;
+            for point in around.as_flattened() {
+                if let Some(hit) = kernel::point_closest(*point, &body.body, kernel::Members::Faces(&faces))? {
+                    farthest = Some(farthest.map_or(hit.distance, |d: f64| d.max(hit.distance)));
+                }
+            }
+            if let Some(far) = farthest
+                && closest.is_none_or(|(distance, _)| far < distance)
             {
-                closest = Some((hit.distance, name));
+                closest = Some((far, name));
             }
         }
         t.body = closest.ok_or_else(|| DocError::Invalid("a joined thread has no output body".into()))?.1.clone();
     }
     Ok(())
+}
+
+/// The thread records of the bodies a Combine joined into `target` and removed go to the body
+/// that now has their place: `target`, or a piece this feature split off it. `tools` holds each
+/// removed body with the transform that brought it into the target's frame.
+fn combined_threads(st: &mut ModelState, feature: u64, target: &str, tools: &[(String, Mat)]) -> Result<()> {
+    for t in st.threads.iter_mut().chain(st.modelled_threads.values_mut().flatten()) {
+        if let Some((_, m)) = tools.iter().find(|(name, _)| *name == t.body)
+            && !crate::is_identity(m)
+            && let Some(moved) = t.moved(m)
+        {
+            *t = moved;
+        }
+    }
+    let mut outputs = vec![target.to_string()];
+    outputs.extend(st.split_off.get(&feature).into_iter().flatten().cloned());
+    let mut sources: Vec<String> = tools.iter().map(|(name, _)| name.clone()).collect();
+    sources.push(target.to_string());
+    joined_threads(st, &sources, &outputs)
 }
 
 /// Copy all `bodies` across every transform in `mats`, running independent `transform_matrix`
@@ -43624,6 +43664,8 @@ fn eval_feature_kind(
                 }
             }
             let mut tb = Vec::new();
+            // Where each tool of the model goes in the target's frame, for its thread records.
+            let mut moved = Vec::new();
             for t in &resolved_tools {
                 match st.body(t) {
                     Some(b) => {
@@ -43634,9 +43676,13 @@ fn eval_feature_kind(
                                 let into_target = crate::mat_inverse(&w)
                                     .ok_or_else(|| DocError::Invalid(format!("`{target}` is placed where it cannot be combined")))?;
                                 let rel = crate::mat_mul(&into_target, &world);
+                                moved.push((t.0.clone(), rel));
                                 tb.push((t.0.clone(), Traced::step(kernel::transform_matrix(&b.body, rel)?, &[&traced])));
                             }
-                            None => tb.push((t.0.clone(), traced)),
+                            None => {
+                                moved.push((t.0.clone(), crate::IDENTITY));
+                                tb.push((t.0.clone(), traced));
+                            }
                         }
                     }
                     None if placed.body(t).is_some() => {
@@ -43730,6 +43776,10 @@ fn eval_feature_kind(
                     .into_iter()
                     .map(|t| {
                         let m = combine_tool_placement(doc, vals, st, &w, t.body.size(), placement)?.world;
+                        // A placement places one tool.
+                        for (_, at) in &mut moved {
+                            *at = crate::mat_mul(&m, at);
+                        }
                         Ok(Traced::step(kernel::transform_matrix(&t.body, m)?, &[&t]))
                     })
                     .collect::<Result<Vec<_>>>()?,
@@ -43742,6 +43792,9 @@ fn eval_feature_kind(
             }
             if !keep_tools {
                 st.bodies.retain(|b| !resolved_tools.iter().any(|t| *t == b.name));
+                if op == Operation::Join {
+                    combined_threads(st, f.id, &target.0, &moved)?;
+                }
             }
             Ok(())
         }
