@@ -60,7 +60,10 @@ pub(crate) const MAX_BREAK_POINTS: usize = 1_000;
 /// The most corners one fillet or chamfer takes.
 const MAX_CORNERS: usize = 500;
 /// The most curves one offset takes.
-const MAX_OFFSET_CURVES: usize = 500;
+pub(crate) const MAX_OFFSET_CURVES: usize = 2_000;
+/// The most separate chains those curves may form. Each is offset on its own through the whole
+/// sketch, so the time grows with their number much faster than with the curves in one outline.
+pub(crate) const MAX_OFFSET_CHAINS: usize = 500;
 
 type Read<T> = Result<T, String>;
 
@@ -738,7 +741,8 @@ impl ChamferDistanceAngleParams {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = offset_required)]
 pub struct OffsetParams {
-    /// The curves to offset, 1 to 500 ids (one id is taken as a list of one).
+    /// The curves to offset, 1 to 2000 ids (one id is taken as a list of one), in at most 500
+    /// separate chains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
     pub curves: Option<Vec<String>>,
@@ -1022,9 +1026,9 @@ pub struct MoveParams {
     /// unchanged. Default: true. Not used with `copy`.
     #[serde(default)]
     pub rotate_constraints: Option<bool>,
-    /// How far along the sketch's normal, in mm, within 1 km: in a 3D sketch the moved lines
-    /// and fit-point splines (or their copies) become drawn 3D curves that far off the plane.
-    /// Default: 0.
+    /// How far along the sketch's normal, in mm, within 1 km: in a 3D sketch the moved lines,
+    /// arcs, circles and fit-point splines (or their copies) become drawn 3D curves that far off
+    /// the plane, a circle staying one exact circle. Default: 0.
     #[serde(default)]
     pub z: Option<f64>,
     /// Rigid world-space Move/Copy, instead of `translate`, `angle`, `center` and `z`.
@@ -1318,8 +1322,8 @@ fn pattern_forms(circular: bool) -> &'static [&'static [&'static str]] {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = circular_required)]
 pub struct CircularPatternParams {
-    /// The curves and points to copy, by id (one id is taken as a list of one). Left out only
-    /// with `pattern`.
+    /// The curves, points or closed sketch groups to copy, by id (one id is taken as a list of
+    /// one). Left out only with `pattern`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
     pub entities: Option<Vec<String>>,
@@ -1328,8 +1332,9 @@ pub struct CircularPatternParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PointOrId")]
     pub center: Option<PointOrId>,
-    /// How many, the original included: a whole number from 2 to 500 or a unitless expression
-    /// (kept as an expression). Left out only with `pattern`.
+    /// How many, the original included: a whole number from 1 to 500 (1 keeps the original alone,
+    /// with no copy) or a unitless expression that works out to a whole number from 2 to 500 (kept
+    /// as an expression). Left out only with `pattern`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "count_schema")]
     pub count: Option<Value>,
@@ -1401,8 +1406,8 @@ impl CircularPatternParams {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rectangular_required)]
 pub struct RectangularPatternParams {
-    /// The curves and points to copy, by id (one id is taken as a list of one). Left out only
-    /// with `pattern`.
+    /// The curves, points or closed sketch groups to copy, by id (one id is taken as a list of
+    /// one). Left out only with `pattern`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
     pub entities: Option<Vec<String>>,
@@ -1686,6 +1691,10 @@ pub struct TrimResult {
     pub result: TrimOutcome,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The ids of the sketch patterns the cut released: their copies are ordinary geometry now, and
+    /// no longer follow the pattern's quantity or spacing. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
@@ -1705,6 +1714,10 @@ pub struct TrimPathResult {
     pub skipped: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The ids of the sketch patterns the trims released (in a `dry_run`, would release): their copies are ordinary geometry now, and
+    /// no longer follow the pattern's quantity or spacing. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// `true` for a `dry_run`, which changed nothing; left out otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<bool>,
@@ -1723,6 +1736,10 @@ pub struct BreakResult {
     pub curves: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The ids of the sketch patterns the cut released: their copies are ordinary geometry now, and
+    /// no longer follow the pattern's quantity or spacing. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
@@ -1965,9 +1982,26 @@ pub struct TransformResult {
     pub param_warnings: Vec<String>,
 }
 
+/// A constraint or dimension that went with a sketch pattern's copy.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LostWithCopy {
+    /// The name of the sketch it was in; left out for the sketch being edited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<String>,
+    /// Its id.
+    pub constraint: String,
+    /// What it was, such as `Coincident` or `LinearDimension`.
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
 /// What the `sketch.pattern.*` commands return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PatternResult {
+    /// The constraints and dimensions that were on copies the edited pattern no longer makes: they
+    /// went with those copies. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_with_copies: Vec<LostWithCopy>,
     /// The pattern's id: give it as `pattern` to edit it.
     pub pattern: String,
     /// A circular pattern's centre point id; `null` for a rectangular one.
@@ -1979,6 +2013,9 @@ pub struct PatternResult {
     /// A rectangular pattern's spacing dimensions, one for each direction set by count and
     /// spacing with a copy along it: `sketch.toggle_driven` lets other constraints set it.
     pub dimensions: Vec<String>,
+    /// The copy sketch groups created when patterning closed sketch groups. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
