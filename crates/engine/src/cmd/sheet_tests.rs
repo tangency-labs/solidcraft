@@ -18283,17 +18283,17 @@ fn a_copied_tab_is_part_of_the_wall_it_lands_on() {
 }
 
 /// Two copies along one wall: tabs 20 long at y = 5 and y = 45, each with its lip on it, add
-/// 20 x 4 x 2 = 160 and [`lip_adds`] of 20 each. With the second copy left out there is one pair.
+/// 20 x 8 x 2 = 320 and [`lip_adds`] of 20 each. With the second copy left out there is one pair.
 #[test]
 fn a_patterned_tab_carries_its_flange_along_the_wall() {
     for (skip, pairs) in [(json!([]), 2.0), (json!([2]), 1.0)] {
         let mut s = plate_with_walls(20.0, 20.0);
-        tab_on_the_wall(&mut s, 4.0, (5.0, 25.0));
-        lip_on_the_wall(&mut s, 15.0, 24.0);
+        tab_on_the_wall(&mut s, 8.0, (5.0, 25.0));
+        lip_on_the_wall(&mut s, 15.0, 28.0);
         let params = json!({"features": ["Tab", "Lip"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 40, "skip": skip});
         run(&mut s, "solid.pattern.rectangular", params);
         assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
-        let want = WALLED + pairs * (160.0 + lip_adds(20.0));
+        let want = WALLED + pairs * (320.0 + lip_adds(20.0));
         assert!(rel(volume(&mut s), want) < 1e-9, "{pairs}: {}, not {want}", volume(&mut s));
         flat(&mut s);
     }
