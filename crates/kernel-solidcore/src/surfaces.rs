@@ -2511,8 +2511,36 @@ fn faces_thicken_one_by_one(body: &Body) -> bool {
 /// faces don't sew into one solid. Its history is over `[body]`, as [`wall_history`] has it: each rim
 /// edge has a wall of its own, so `every_wall` ([`thicken_walls`]) asks for nothing more here.
 fn flat_walls(body: &Body, thickness: f64, symmetric: bool) -> Option<Body> {
-    use cad_geom::sheet_walls::{SheetFace, runs_along_segment, thickened_sheet};
+    use cad_geom::sheet_walls::thickened_sheet;
     use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+    let faces = flat_faces(body)?;
+    let sheet = body.kernel_record();
+    let points: Vec<[f64; 3]> = sheet.vertices.iter().map(|v| v.point).collect();
+    let mut sides = Vec::new();
+    let walls = thickened_sheet(&points, &faces, thickness, symmetric)?;
+    for wall in &walls {
+        let loops: Vec<ProfileCurve> = wall
+            .corners
+            .iter()
+            .zip(wall.corners.iter().cycle().skip(1))
+            .map(|(start, end)| ProfileCurve::Line { start: *start, end: *end })
+            .collect();
+        sides.push(crate::backend::Solidcore.planar_faces(&loops).ok()?);
+    }
+    let made = stitch(&sides.iter().collect::<Vec<_>>(), 0.0).ok()?;
+    let solid = !made.is_surface() && made.shell_count() == 1 && made.material_region_count() == 1;
+    if !solid {
+        return None;
+    }
+    let history = wall_history(sheet, &made, &walls, symmetric);
+    Some(made.with_checked_history(history, &record::counts(&[body])))
+}
+
+/// The faces of the sheet `body`, each flat with one loop of straight edges, their corners by the
+/// sheet's vertices. `None` for any other body.
+fn flat_faces(body: &Body) -> Option<Vec<cad_geom::sheet_walls::SheetFace>> {
+    use cad_geom::sheet_walls::{SheetFace, runs_along_segment};
 
     if !body.is_surface() {
         return None;
@@ -2542,25 +2570,15 @@ fn flat_walls(body: &Body, thickness: f64, symmetric: bool) -> Option<Body> {
             .collect::<Option<Vec<_>>>()?;
         faces.push(SheetFace { corners, normal: [normal.x, normal.y, normal.z] });
     }
-    let points: Vec<[f64; 3]> = sheet.vertices.iter().map(|v| v.point).collect();
-    let mut sides = Vec::new();
-    let walls = thickened_sheet(&points, &faces, thickness, symmetric)?;
-    for wall in &walls {
-        let loops: Vec<ProfileCurve> = wall
-            .corners
-            .iter()
-            .zip(wall.corners.iter().cycle().skip(1))
-            .map(|(start, end)| ProfileCurve::Line { start: *start, end: *end })
-            .collect();
-        sides.push(crate::backend::Solidcore.planar_faces(&loops).ok()?);
-    }
-    let made = stitch(&sides.iter().collect::<Vec<_>>(), 0.0).ok()?;
-    let solid = !made.is_surface() && made.shell_count() == 1 && made.material_region_count() == 1;
-    if !solid {
-        return None;
-    }
-    let history = wall_history(sheet, &made, &walls, symmetric);
-    Some(made.with_checked_history(history, &record::counts(&[body])))
+    Some(faces)
+}
+
+/// Whether two flat faces of the sheet `body` meet at a crease the kernel takes for smooth, though
+/// their offsets come apart there ([`cad_geom::sheet_walls::has_shallow_crease`]).
+fn turns_too_little(body: &Body, thickness: f64, symmetric: bool) -> bool {
+    let reach = if symmetric { 0.5 * thickness } else { thickness };
+    let smooth = solidcore::geom::tol::ANG_TOL_RAD;
+    body.face_count() > 1 && flat_faces(body).is_some_and(|faces| cad_geom::sheet_walls::has_shallow_crease(&faces, reach, smooth))
 }
 
 /// The history over the sheet of `made`, sewn by [`stitch`] from `walls` one body each: each skin
@@ -2795,6 +2813,12 @@ fn mitred_walls(body: &Body, thickness: f64, walls: &Body, every_wall: bool) -> 
 /// one shell at a shared vertex. Thickening them together can turn one wall inside out, so
 /// thicken each sheet on its own and unite the walls where they overlap. `every_wall` as
 /// [`thicken_walls`] has it.
+///
+/// Where the walls don't unite, or into a body its check refuses, the sheets with a crease SMLib
+/// takes for smooth are thickened as [`flat_walls`] does it, and the walls united again (#43010):
+/// SMLib leaves the faces' offsets apart at such a crease and widens the edge to cover the gap,
+/// and the union with the wall that stands on it can fail on that. What unites as it is stays as
+/// it is, in the certified run that follows a fast one's refusal too: these attempts are the last.
 fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Body> {
     let r = body.record();
     let mut groups = vec![Vec::new(); sheets.count];
@@ -2802,29 +2826,86 @@ fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetri
         let group = piece.and_then(|i| groups.get_mut(i)).ok_or_else(|| invalid("thicken: a face has no sheet"))?;
         group.push((f, false));
     }
-    let mut made: Option<Body> = None;
-    for picked in &groups {
-        let part = taken(body, r, picked)?;
-        let wall = thicken_walls(&part, thickness, symmetric, every_wall)?;
-        // The wall's history over `body`, through the sheet taken from it.
+    // The wall's history over `body`, through the sheet taken from it.
+    let over_body = |wall: Body, part: &Body| {
         let history = wall.history().cloned().zip(part.history()).and_then(|(mut h, inner)| h.substitute(0, inner).ok().map(|()| h));
-        let wall = wall.with_checked_history(history, &record::counts(&[body]));
-        made = Some(match made {
-            None => wall,
-            Some(so_far) => {
-                let joined =
-                    crate::boolean(&so_far, &wall, crate::BoolOp::Union)?.ok_or_else(|| invalid("thicken: the union of the sheet walls is empty"))?;
-                let history = joined.history().cloned().zip(so_far.history()).zip(wall.history()).and_then(|((mut h, a), b)| {
-                    h.substitute(1, b).ok()?;
-                    h.substitute(0, a).ok()?;
-                    h.renumber(&[Some(0), Some(0)], 1).ok()?;
-                    Some(h)
-                });
-                joined.with_checked_history(history, &record::counts(&[body]))
-            }
-        });
+        wall.with_checked_history(history, &record::counts(&[body]))
+    };
+    let parts = groups.iter().map(|picked| taken(body, r, picked)).collect::<Result<Vec<_>>>()?;
+    let mut walls = Vec::with_capacity(parts.len());
+    for part in &parts {
+        walls.push(over_body(thicken_walls(part, thickness, symmetric, every_wall)?, part));
     }
-    made.ok_or_else(|| invalid("thicken: no faces"))
+    let shallow: Vec<bool> = parts.iter().map(|part| turns_too_little(part, thickness, symmetric)).collect();
+    let checked = shallow.contains(&true) && !crate::validation::skipped();
+    let last = !crate::rigor::certified_retry_follows();
+    let made = walls_united(body, &walls, last, checked);
+    if matches!(made, Ok((_, true)) | Err(KernelError::Stopped(_))) {
+        return made.map(|(made, _)| made);
+    }
+    if !last {
+        crate::rigor::worded_by_rigor();
+        return Err(made.err().unwrap_or_else(|| failed("thicken: the check refuses the union of the sheets' walls")));
+    }
+    let mut mitred = false;
+    for ((part, wall), _) in parts.iter().zip(&mut walls).zip(shallow).filter(|(_, shallow)| *shallow) {
+        let Some(flat) = flat_walls(part, thickness, symmetric) else { continue };
+        match with_every_face(part, &|_| thickness, symmetric, flat) {
+            Ok(flat) => (*wall, mitred) = (over_body(flat, part), true),
+            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+            Err(_) => {}
+        }
+    }
+    if mitred {
+        match walls_united(body, &walls, true, checked) {
+            Ok((whole, true)) => return Ok(whole),
+            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    // (one its check refuses is refused where the feature ends, with the check's reason)
+    made.map(|(made, _)| made)
+}
+
+/// The `walls` thickened from the sheets of `body`, united one after the other, and whether the
+/// result passes the check it is kept on, asked only where `checked` (else it is taken to pass).
+/// Which of two comes first can decide whether they unite, where one stands on the other within
+/// the tolerance (#43010): where `either_way`, two that don't are tried the other way round
+/// before the refusal stands.
+fn walls_united(body: &Body, walls: &[Body], either_way: bool, checked: bool) -> Result<(Body, bool)> {
+    let Some((first, rest)) = walls.split_first() else { return Err(invalid("thicken: no faces")) };
+    let mut made = (first.clone(), true);
+    for (i, wall) in rest.iter().enumerate() {
+        let (so_far, _) = made;
+        let unite = |one: &Body, other: &Body| -> Result<(Body, bool)> {
+            let joined = united(body, one, other)?;
+            let passes = !checked || i + 1 < rest.len() || crate::validation::would_keep("SMLib boolean", &joined, &[one, other])?;
+            Ok((joined, passes))
+        };
+        let as_given = unite(&so_far, wall);
+        made = if !either_way || matches!(as_given, Ok((_, true)) | Err(KernelError::Stopped(_))) {
+            as_given?
+        } else {
+            match unite(wall, &so_far) {
+                Ok(swapped @ (_, true)) => swapped,
+                Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+                Ok(_) | Err(_) => as_given?,
+            }
+        };
+    }
+    Ok(made)
+}
+
+/// The union of two walls thickened from sheets of `body`, with its history over `body`.
+fn united(body: &Body, one: &Body, other: &Body) -> Result<Body> {
+    let joined = crate::boolean(one, other, crate::BoolOp::Union)?.ok_or_else(|| invalid("thicken: the union of the sheet walls is empty"))?;
+    let history = joined.history().cloned().zip(one.history()).zip(other.history()).and_then(|((mut h, a), b)| {
+        h.substitute(1, b).ok()?;
+        h.substitute(0, a).ok()?;
+        h.renumber(&[Some(0), Some(0)], 1).ok()?;
+        Some(h)
+    });
+    Ok(joined.with_checked_history(history, &record::counts(&[body])))
 }
 
 /// Form a symmetric wall by joining two one-sided half walls. Require the join
@@ -8922,6 +9003,50 @@ mod tests {
             assert_eq!(wall.face_count(), 22, "{rigor:?}, retried: {retried}");
         }
         is_the_wall(&flat_walls(&sheet, 0.6, true).unwrap(), "face by face");
+    }
+
+    /// Two floors 50 x 60 that turn down by a small angle a at the edge they share, thickened half
+    /// each way and joined to the wall that stands on that edge, 22 high and as thick. The floors'
+    /// wall has the volume 2·50·60·t: the mitre gives one floor what it takes from the other. With
+    /// h = t/2, the wall adds 60·t·(22 − h), and where the floor falls away under it the triangle
+    /// from the mitre at h·tan(a/2) to its side at h: 60·½·(h − h·tan(a/2))²·tan a. In both orders
+    /// it is one solid of 11 faces and 27 edges, and no edge of the floors' wall is wider than the
+    /// floors' own (#43010).
+    #[test]
+    fn two_floors_that_are_nearly_flat_are_mitred_and_join_the_wall_on_their_edge() {
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+        let face = |corners: [[f64; 3]; 4]| {
+            let sides: Vec<ProfileCurve> =
+                corners.iter().zip(corners.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
+            crate::backend::Solidcore.planar_faces(&sides).unwrap()
+        };
+        let widest = |body: &Body| body.record().edges.iter().map(|e| e.tolerance).fold(0.0_f64, f64::max);
+        let upright = face([[0.0, 0.0, 0.0], [0.0, 60.0, 0.0], [0.0, 60.0, 22.0], [0.0, 0.0, 22.0]]);
+        let left = face([[-50.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 60.0, 0.0], [-50.0, 60.0, 0.0]]);
+        for degrees in [0.001_f64, 0.003, 0.005, 0.01, 0.02, 0.1, 0.45, 1.0] {
+            let (sin, cos) = cad_geom::det::sin_cos(-degrees.to_radians());
+            let right = face([[0.0, 0.0, 0.0], [50.0 * cos, 0.0, 50.0 * sin], [50.0 * cos, 60.0, 50.0 * sin], [0.0, 60.0, 0.0]]);
+            let floors = stitch(&[&left, &right], 0.0).unwrap();
+            for t in [0.5, 1.0, 2.0] {
+                let case = format!("{degrees} degrees, {t} mm");
+                assert_eq!(turns_too_little(&floors, t, true), degrees < 0.5, "{case}");
+                let (floor, wall) = (flat_walls(&floors, t, true).unwrap(), thicken(&upright, t, true).unwrap());
+                let v = measure(&floor).unwrap().volume;
+                assert!(rel(v, 6000.0 * t) < 1e-9 && floor.validity().is_empty(), "{case}: {v}");
+                assert!(widest(&floor) <= widest(&floors), "{case}: {}", widest(&floor));
+                let h = 0.5 * t;
+                let under = 30.0 * (h - h * cad_geom::det::tan(0.5 * degrees.to_radians())).det_powi(2) * (sin / cos).abs();
+                let want = 6000.0 * t + 60.0 * t * (22.0 - h) + under;
+                for (one, other) in [(&floor, &wall), (&wall, &floor)] {
+                    let made = crate::boolean(one, other, crate::BoolOp::Union).unwrap().unwrap();
+                    let v = measure(&made).unwrap().volume;
+                    assert!((v - want).abs() < 1e-6, "{case}: {v}, not {want}");
+                    assert!(made.validity().is_empty() && !made.is_surface(), "{case}");
+                    assert_eq!((made.face_count(), made.edge_count()), (11, 27), "{case}");
+                }
+            }
+        }
     }
 
     /// The sheets a loft makes thicken face by face (#38581): (0,0)-(40,0)-(40,30) at z = 0 to

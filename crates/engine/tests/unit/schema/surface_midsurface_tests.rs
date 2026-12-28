@@ -1349,6 +1349,47 @@ fn a_stepped_walls_midsurface_thickens_in_every_order_it_was_joined_in() {
     }
 }
 
+/// #43010: two floors 50 x 60 x 4, the right one turned down by a few thousandths of a degree, and
+/// a wall 3 thick and 22 high on the edge between them, joined in all six orders. The floors run
+/// straightest on, so they are one sheet. Half a millimetre to each side of it and the wall is
+/// 2·50·60 + 60·(22 - 0.5) = 7290 mm³. All to one side it is 7260, the wall's foot in the floor,
+/// or 7320, the wall standing on it; the turn adds or takes less than 0.03.
+#[test]
+fn nearly_flat_floors_beside_a_wall_thicken_in_every_order_they_were_joined_in() {
+    let slab = |angle: f64, order: [usize; 3]| {
+        let names = ["Left", "Right", "Wall"];
+        let boxes = [([-50.0, 0.0, -2.0], [50.0, 60.0, 4.0]), ([0.0, 0.0, -2.0], [50.0, 60.0, 4.0]), ([-1.5, 0.0, 0.0], [3.0, 60.0, 22.0])];
+        let mut commands = Vec::new();
+        for part in order {
+            let (corner, [length, width, height]) = boxes[part];
+            commands.push(("solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "body_name": names[part]})));
+            if part == 1 {
+                commands.push(("solid.move", json!({"bodies": ["Right"], "axis": [0, 1, 0], "angle": format!("{angle} deg")})));
+            }
+        }
+        let [first, second, third] = order.map(|part| names[part]);
+        commands.push(("solid.combine", json!({"operation": "join", "target": first, "tools": [second, third]})));
+        commands.push(("surface.midsurface", json!({"body": first, "body_name": "Mid", "max_thickness": 6})));
+        let mut s = design(&commands);
+        [true, false].map(|symmetric| {
+            let what = format!("{angle} degrees, {first} {second} {third}, symmetric {symmetric}");
+            let p = json!({"bodies": ["Mid"], "thickness": 1, "symmetric": symmetric, "body_name": "Slab"});
+            s.execute("surface.thicken", &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let body = s.model.state().body("Slab").unwrap_or_else(|| panic!("{what}: no slab")).body.clone();
+            assert_eq!(solidcraft_kernel::failing_check(&body), Ok(solidcraft_kernel::Checked::Passed), "{what}");
+            s.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{what}: {e}"));
+            solidcraft_kernel::measure(&body).unwrap_or_else(|e| panic!("{e}")).volume
+        })
+    };
+    for angle in [0.001, 0.005, 0.01, 0.02] {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let [centred, one_sided] = slab(angle, order);
+            assert!((centred - 7_290.0 - 7.5 * angle.to_radians()).abs() < 1e-5, "{angle} {order:?}: {centred}");
+            assert!([7_260.0, 7_320.0].iter().any(|v| (one_sided - v).abs() < 0.03), "{angle} {order:?}: {one_sided}");
+        }
+    }
+}
+
 /// The midsurface of body `P` built unstitched with `extra` parameters: the areas of its level
 /// sheets (each face lying in a plane of constant z), smallest first, the area of all its upright
 /// ones together, and the reply's warning. Every body passes the kernel's check.

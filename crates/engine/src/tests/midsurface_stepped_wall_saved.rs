@@ -68,3 +68,27 @@ fn a_stepped_walls_thickened_midsurface_saved_by_0_75_0_and_0_76_0_is_kept_as_sa
         }
     }
 }
+
+/// `midsurface-nearly-flat-floors-0.75.0.sc` and `-0.76.0.sc` were saved by those versions' CLIs from
+/// one part (#43010): two floors 50 x 60 x 4, the right one turned down by 0.01 degrees, and a wall
+/// 3 thick and 22 high on the edge between them, with a Midsurface and a Thicken of it by 1, half
+/// each way: 2·50·60 + 60·(22 - 0.5) mm³ and 60·½·0.5²·tan(0.01°) under the wall. Both open with
+/// that shape and keep it through the rebuild, which refuses nothing.
+#[test]
+fn nearly_flat_floors_thickened_and_saved_by_0_75_0_and_0_76_0_keep_their_shape() {
+    let want = 7_290.0 + 7.5 * 0.01_f64.to_radians();
+    for version in ["0.75.0", "0.76.0"] {
+        let file = format!("src/tests/fixtures/midsurface-nearly-flat-floors-{version}.sc");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        for when in ["shown at first", "after the rebuild"] {
+            let made = run(&mut opened, "inspect.measure", json!({"bodies": ["Slab"]}));
+            let volume = made["bodies"][0]["volume_mm3"].as_f64().unwrap();
+            assert!((volume - want).abs() < 1e-6, "{version}, {when}: {volume} against {want}");
+            let said = opened.settle_recheck(true).join(" ");
+            assert!(!said.contains("failed"), "{version}, {when}: {said}");
+        }
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{version}: {:?}", opened.model.results);
+    }
+}

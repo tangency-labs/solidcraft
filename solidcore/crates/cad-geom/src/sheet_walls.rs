@@ -168,6 +168,37 @@ fn neighbour(loops: &[Vec<usize>], face: usize, a: usize, b: usize) -> Across {
     found
 }
 
+/// Whether two faces of the sheet `faces` meet at a crease that turns by less than `angle`
+/// (radians) and still by enough that their copies `reach` away come apart there, by more than
+/// the distance at which two points are one. A kernel that takes such a crease for smooth leaves
+/// that gap open where [`thickened_sheet`] mitres it. Two faces in one plane have no crease.
+#[must_use]
+pub fn has_shallow_crease(faces: &[SheetFace], reach: f64, angle: f64) -> bool {
+    let half = 0.5 * angle.clamp(0.0, core::f64::consts::PI);
+    let most = 2.0 * crate::det::sin(half);
+    let sides = |face: &SheetFace| -> Vec<[usize; 2]> {
+        let n = face.corners.len();
+        (0..n)
+            .filter_map(|i| Some([at(&face.corners, i, 0)?, at(&face.corners, i, 1)?]))
+            .map(|[a, b]| [a.min(b), a.max(b)])
+            .collect()
+    };
+    let known: Vec<_> = faces
+        .iter()
+        .filter_map(|face| Some((direction(face.normal)?, sides(face))))
+        .collect();
+    known.iter().enumerate().any(|(i, (one, mine))| {
+        known.iter().skip(i + 1).any(|(other, theirs)| {
+            // the unit normals' difference: twice the sine of half the turn, and how far apart
+            // the two copies of a point of the crease are at a distance of 1
+            let apart = length(sub(*one, *other));
+            apart < most
+                && apart * reach.abs() > SAME
+                && mine.iter().any(|side| theirs.contains(side))
+        })
+    })
+}
+
 /// The faces of the solid that thickening the sheet `faces` by `thickness` makes (negative:
 /// against the normals), or half of it each way when `symmetric`: flat polygons that close up,
 /// each with its corners in order (their winding is for the sewing to settle) and what it comes
@@ -568,6 +599,44 @@ mod tests {
             "{} against {volume}",
             enclosed(&made)
         );
+    }
+
+    /// Two floors 10 wide that share the edge from point 0 to point 1, one turned up by `degrees`.
+    /// Half a millimetre away their copies are 0.5 times the turn in radians apart: 8.7e-5 mm at
+    /// 0.01 degrees, 8.7e-7 at 0.0001, less than two points can be told apart by.
+    #[test]
+    fn a_shallow_crease_turns_by_less_than_the_angle_and_still_parts_the_copies() {
+        let limit = 0.5_f64.to_radians();
+        let floors = |degrees: f64, corners: [usize; 4]| {
+            let (sin, cos) = crate::det::sin_cos(degrees.to_radians());
+            [
+                SheetFace {
+                    corners: vec![0, 1, 2, 3],
+                    normal: [0.0, 0.0, 3.0],
+                },
+                SheetFace {
+                    corners: corners.to_vec(),
+                    normal: [-sin, 0.0, cos],
+                },
+            ]
+        };
+        let joined = [1, 0, 4, 5];
+        for (degrees, shallow) in [
+            (0.0, false),
+            (0.0001, false),
+            (0.01, true),
+            (-0.01, true),
+            (0.49, true),
+            (0.51, false),
+            (90.0, false),
+        ] {
+            let got = has_shallow_crease(&floors(degrees, joined), 0.5, limit);
+            assert_eq!(got, shallow, "{degrees}");
+        }
+        // ten thousand times as far away, 0.0001 degrees part them too
+        assert!(has_shallow_crease(&floors(0.0001, joined), 5000.0, limit));
+        // one corner in common is no crease
+        assert!(!has_shallow_crease(&floors(0.01, [0, 4, 5, 6]), 0.5, limit));
     }
 
     /// A face's normal only says which way: one whose square overflows or is far below the
