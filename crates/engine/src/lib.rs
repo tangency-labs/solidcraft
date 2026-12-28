@@ -2186,6 +2186,10 @@ pub struct Session {
     /// For each join in [`Self::clipboard`], the pieces it had split off its targets as it was
     /// copied (`cmd::component_clone::split_off`).
     pub(crate) clipboard_splits: std::collections::BTreeMap<u64, Vec<(String, String)>>,
+    /// For each feature in [`Self::clipboard`] that picks faces or edges by name, the names of those
+    /// on bodies the copied features made on their own, as they were copied: a paste gives the copy
+    /// these names, pointed at the pasted features (#43004).
+    pub(crate) clipboard_names: std::collections::BTreeMap<u64, std::collections::BTreeSet<String>>,
     /// The design [`Self::clipboard`] was copied from, as it was then: what its bodies have been
     /// renamed to since is read from the two designs (#39383).
     pub(crate) clipboard_doc: Option<Arc<Document>>,
@@ -3463,6 +3467,7 @@ impl Session {
             clipboard_ups: Default::default(),
             clipboard_picks: Default::default(),
             clipboard_splits: Default::default(),
+            clipboard_names: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,
@@ -7921,6 +7926,7 @@ impl Session {
             clipboard_ups: self.clipboard_ups.clone(),
             clipboard_picks: self.clipboard_picks.clone(),
             clipboard_splits: self.clipboard_splits.clone(),
+            clipboard_names: self.clipboard_names.clone(),
             clipboard_doc: self.clipboard_doc.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
             appearance_clipboard: self.appearance_clipboard.clone(),
@@ -8223,6 +8229,7 @@ impl Session {
             clipboard_ups: Default::default(),
             clipboard_picks: Default::default(),
             clipboard_splits: Default::default(),
+            clipboard_names: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,

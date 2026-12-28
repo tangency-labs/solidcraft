@@ -3,15 +3,56 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, Rounds, Suffix};
+use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, Place, Rounds, Suffix};
 use crate::walk::{Ref, Walk};
 use crate::{FeatureKind, PlaneRef};
 
 /// Remap persistent topology tokens without rewriting arbitrary user expressions or labels.
 pub fn remap_topology(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> String {
+    remap_noting_left(name, ids, bodies, &std::cell::Cell::new(false))
+}
+
+/// `name` remapped as [`remap_topology`] remaps it, when everything it names was copied: each
+/// feature has a copy in `ids` and each body face's body one in `bodies`. It then names the
+/// copies' own face or edge. `None` when it names a feature or a body that was not copied, or
+/// text of no known form that names neither.
+pub fn copied_topology(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> Option<String> {
+    let left = std::cell::Cell::new(false);
+    let mapped = remap_noting_left(name, ids, bodies, &left);
+    (!left.get()).then_some(mapped)
+}
+
+/// Whether `name`, a face or edge name a feature holds, names faces of bodies that the features in
+/// `copied` made on their own, in `state`, the model just before that feature: every body with a
+/// face made by a feature `name` names was made by one of them, and every name its faces have or
+/// answer to names them alone. Copies of those features make such a body again, with the same
+/// faces under the names [`copied_topology`] gives. A name of no feature (a body face's) looks at
+/// every body. False when no body has such a face.
+pub fn named_on_copied_bodies(state: &crate::ModelState, name: &str, copied: &BTreeSet<u64>) -> bool {
+    let bare = crate::naming::legacy_name(name).unwrap_or(name);
+    let named: BTreeSet<u64> =
+        EdgeName::parse(bare).map(|edge| edge.faces.iter().flat_map(FaceName::features).map(|id| id.0).collect()).unwrap_or_default();
+    let ids: BTreeMap<u64, u64> = copied.iter().map(|id| (*id, *id)).collect();
+    let made = state.bodies.iter().filter(|b| copied.contains(&b.feature));
+    let bodies: BTreeMap<String, String> = made.map(|b| (b.name.clone(), b.name.clone())).collect();
+    let mut on = state
+        .bodies
+        .iter()
+        .map(|b| (b, crate::naming::names(b)))
+        .filter(|(_, names)| named.is_empty() || named.iter().any(|id| names.answers_to(*id)))
+        .peekable();
+    on.peek().is_some()
+        && on.all(|(b, names)| {
+            let all = names.faces.iter().chain(names.info.iter().flat_map(|i| i.aliases.iter().chain(&i.synonyms)));
+            copied.contains(&b.feature) && all.filter(|n| !n.is_empty()).all(|n| copied_topology(n, &ids, &bodies).is_some())
+        })
+}
+
+/// [`remap_topology`], setting `left` when it leaves a feature or body of `name` as it is.
+fn remap_noting_left(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>, left: &std::cell::Cell<bool>) -> String {
     // An older design's name keeps its mark; what follows it is remapped as any name.
     if let Some(old) = crate::naming::legacy_name(name) {
-        return format!("{}{}", crate::naming::LEGACY_MARK, remap_topology(old, ids, bodies));
+        return format!("{}{}", crate::naming::LEGACY_MARK, remap_noting_left(old, ids, bodies, left));
     }
     // Imported names belong to the complete canonical body prefix, even when that prefix
     // happens to contain text resembling a feature token.
@@ -24,7 +65,7 @@ pub fn remap_topology(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<St
         && edge.faces.len() > 1
         && edge.to_string() == name
     {
-        let mut faces: Vec<String> = edge.faces.iter().map(|face| remap_topology(&face.to_string(), ids, bodies)).collect();
+        let mut faces: Vec<String> = edge.faces.iter().map(|face| remap_noting_left(&face.to_string(), ids, bodies, left)).collect();
         faces.sort();
         let tie = edge.tie.map(|k| format!("~{k}")).unwrap_or_default();
         return format!("{}{tie}", faces.join("|"));
@@ -34,12 +75,24 @@ pub fn remap_topology(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<St
     }
     // A name that reads is remapped by its structure: every feature it names, and a body
     // face's body. Text of no known form is remapped token by token below.
+    let mut feature = |id: FeatureId, _: Place| {
+        let new = ids.get(&id.0).map(|n| FeatureId(*n));
+        left.set(left.get() || new.is_none());
+        Some(new.unwrap_or(id))
+    };
+    let mut body = |b: &str| {
+        let new = bodies.get(b).cloned();
+        left.set(left.get() || new.is_none());
+        new
+    };
     if let Ok(face) = FaceName::parse(name)
         && !matches!(face.base, Base::Other(_))
-        && let Some(mapped) = face.map(&mut |id, _| Some(ids.get(&id.0).map_or(id, |n| FeatureId(*n))), &mut |b| bodies.get(b).cloned())
+        && let Some(mapped) = face.map(&mut feature, &mut body)
     {
         return mapped.to_string();
     }
+    // Text of no known form names what was copied only through a feature token it remaps.
+    let mut remapped = false;
     let mut out = String::new();
     let mut at = 0;
     while at < name.len() {
@@ -52,11 +105,16 @@ pub fn remap_topology(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<St
             if end > 1
                 && matches!(rest.as_bytes().get(end), Some(b':') | Some(b'.'))
                 && let Ok(id) = rest[1..end].parse::<u64>()
-                && let Some(new) = ids.get(&id)
             {
-                out.push_str(&format!("F{new}"));
-                at += end;
-                continue;
+                match ids.get(&id) {
+                    Some(new) => {
+                        out.push_str(&format!("F{new}"));
+                        at += end;
+                        remapped = true;
+                        continue;
+                    }
+                    None => left.set(true),
+                }
             }
         }
         let Some(ch) = rest.chars().next() else { break };
@@ -69,6 +127,7 @@ pub fn remap_topology(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<St
     {
         return format!("{new}:face:{suffix}");
     }
+    left.set(left.get() || !remapped);
     out
 }
 
@@ -1346,6 +1405,43 @@ mod clone_tests {
         assert_eq!(remap_topology("F1:Housing:face:0", &ids, &bodies), "F1:Housing (copy):face:0");
         assert_eq!(remap_topology("F10:end@F1.2|F1:+x", &ids, &bodies), "F20:end@F2.2|F2:+x");
         assert_eq!(remap_topology("UserF1:label", &ids, &bodies), "UserF1:label");
+    }
+
+    /// A name is the copies' only where every feature and body face it names was copied: a
+    /// feature in a piece's qualifier, a blend's edge, a pattern copy or a sheet panel's name
+    /// counts as much as the one that made the face.
+    #[test]
+    fn a_name_is_the_copies_only_where_everything_it_names_was_copied() {
+        let ids = BTreeMap::from([(2, 20), (3, 30), (12, 13), (15, 16)]);
+        let bodies = BTreeMap::from([("Plate".to_string(), "Plate (2)".to_string())]);
+        let copied = |name: &str| copied_topology(name, &ids, &bodies);
+        for (name, copy) in [
+            ("F3:+x", "F30:+x"),
+            ("F3:+x|F2:+z", "F20:+z|F30:+x"),
+            ("F3:+x#[F2:top]", "F30:+x#[F20:top]"),
+            ("F2:face:3", "F20:face:3"),
+            ("Plate:face:3", "Plate (2):face:3"),
+            ("Plate:face:3|F2:top~1", "F20:top|Plate (2):face:3~1"),
+            ("?F3:+x", "?F30:+x"),
+            ("F15.F12.base.l2.far", "F16.F13.base.l2.far"),
+        ] {
+            assert_eq!(copied(name).as_deref(), Some(copy), "{name}");
+            assert_eq!(remap_topology(name, &ids, &bodies), copy, "{name}");
+        }
+        for name in [
+            "F3:+x|F1:+z",
+            "F3:+x#[F1:top]",
+            "F3:+x@F9.2",
+            "F8:blend(F2:top|F3:+x)",
+            "F3:inner(F1:top)",
+            "Other:face:3",
+            "Plate:face:3|F1:top",
+            "?F1:+x",
+            "F15.F11.base.l2.far",
+            "UserF1:label",
+        ] {
+            assert_eq!(copied(name), None, "{name}");
+        }
     }
     #[test]
     fn an_edge_name_with_a_body_face_maps_every_face() {

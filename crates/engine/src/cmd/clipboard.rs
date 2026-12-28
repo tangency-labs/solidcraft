@@ -72,6 +72,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     let names: Vec<String> = copied.iter().map(|f| f.name.clone()).collect();
     s.copied_profiles = copied_profiles(s, &copied);
     (s.clipboard_ups, s.clipboard_picks) = body_frames(s, &copied);
+    s.clipboard_names = names_on_copied_bodies(s, &copied);
     let pieces = |f: &solidcraft_doc::Feature| s.model.result(f.id).map(|r| (f.id, split_off(&r.state, f.id)));
     s.clipboard_splits = copied.iter().filter_map(pieces).filter(|(_, pieces)| !pieces.is_empty()).collect();
     s.clipboard = copied;
@@ -175,6 +176,24 @@ fn body_frames(s: &Session, copied: &[solidcraft_doc::Feature]) -> (BTreeMap<u64
         (f.id, f.kind.bodies_picked_on().into_iter().filter_map(made).collect())
     });
     (ups, picked.collect())
+}
+
+/// What [`Session::clipboard_names`] keeps of `copied`, in the order of the history: the face and
+/// edge names of each that lie on bodies the copied features made on their own, read just before
+/// it. A copy of the features makes such a body again, and finds its faces under the same names. A
+/// pick of a body something else made or changed can find another face on the copy's body, or
+/// none. Where the history is rolled back before one, its bodies are read in a copy of the design,
+/// built once, to the last of them.
+fn names_on_copied_bodies(s: &Session, copied: &[solidcraft_doc::Feature]) -> BTreeMap<u64, std::collections::BTreeSet<String>> {
+    let names = |f: &solidcraft_doc::Feature| f.face_names.iter().chain(&f.edge_names).filter(|n| !n.is_empty()).cloned().collect::<Vec<_>>();
+    let built = copied.iter().rfind(|f| !names(f).is_empty()).and_then(|f| super::edit::built_to(s, f.id));
+    let s = built.as_ref().unwrap_or(s);
+    let ids: std::collections::BTreeSet<u64> = copied.iter().map(|f| f.id).collect();
+    let on_copies = |f: &solidcraft_doc::Feature| -> std::collections::BTreeSet<String> {
+        let before = s.model.state_before(f.id);
+        names(f).into_iter().filter(|n| solidcraft_doc::named_on_copied_bodies(&before, n, &ids)).collect()
+    };
+    copied.iter().filter(|f| !names(f).is_empty()).map(|f| (f.id, on_copies(f))).collect()
 }
 
 /// What [`Session::clipboard_ups`] keeps of `f`, a Surface Chamfer, in `s`, where what it is made on
@@ -615,6 +634,34 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 name
             })
             .collect();
+        // The copy finds its faces and edges by its original's names, pointed at the pasted
+        // features and bodies, where it picks a body the pasted features made on their own: it then
+        // follows its own face through later changes as the original follows its (#43004). Any other
+        // pick keeps no name: it is found by its point, where the paste puts it, as a feature pasted
+        // alone works where it is moved to (#39383). A cylinder Emboss finds its face only by its
+        // name (#1035): it keeps it in any case.
+        let emboss = matches!(f.kind, FeatureKind::Emboss { face: Some(_), .. });
+        let on_copies = s.clipboard_names.get(&f.id);
+        let pasted_names = |names: &[String]| -> Vec<String> {
+            let pasted = |n: &String| {
+                if emboss {
+                    solidcraft_doc::remap_topology(n, &sketches, &bodies)
+                } else if on_copies.is_some_and(|kept| kept.contains(n)) {
+                    solidcraft_doc::copied_topology(n, &sketches, &bodies).unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            };
+            let names: Vec<String> = names.iter().map(pasted).collect();
+            if names.iter().all(String::is_empty) { Vec::new() } else { names }
+        };
+        let (face_names, edge_names) = (pasted_names(&f.face_names), pasted_names(&f.edge_names));
+        // The names are read as the original's are.
+        let old_cap_names: Vec<String> = if face_names.is_empty() && edge_names.is_empty() {
+            Vec::new()
+        } else {
+            f.old_cap_names.iter().filter_map(|n| solidcraft_doc::copied_topology(n, &sketches, &bodies)).collect()
+        };
         let body_moved = |name: &str| picked_on.get(name).copied();
         let doc = s.doc_mut();
         if let FeatureKind::Sketch { sketch, .. } = &mut kind {
@@ -671,22 +718,17 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         } else if kind.keeps_picks_on_bodies() {
             kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_moved);
         }
-        // A cylinder Emboss finds its face only by the persistent name recorded when it was made
-        // (#1035): the copy keeps that name, pointed at the pasted features and bodies.
-        let face_names: Vec<String> = if matches!(kind, FeatureKind::Emboss { face: Some(_), .. }) {
-            f.face_names.iter().map(|n| solidcraft_doc::remap_topology(n, &sketches, &bodies)).collect()
-        } else {
-            Vec::new()
-        };
         // A copy keeps its original's name, numbered: `Sketch1` → `Sketch1 (2)`, past a name that
         // would clash (a sketch's in any letter case).
         let name = solidcraft_doc::copy_name(&f.name, |n| doc.features.iter().any(|x| x.name == n) || doc.name_clash(&kind, n, comp));
         let id = doc.add_feature_in(kind, Some(&name), comp)?;
         if let Some(nf) = doc.feature_mut(id) {
             nf.body_names = copied_names;
+            nf.plain_face_names = f.plain_face_names && !face_names.is_empty();
+            nf.piece_face_names = f.piece_face_names && !face_names.is_empty();
             nf.face_names = face_names;
-            nf.plain_face_names = false;
-            nf.piece_face_names = false;
+            nf.edge_names = edge_names;
+            nf.old_cap_names = old_cap_names;
             nf.participant_features =
                 f.participant_features.iter().map(|fid| solidcraft_doc::FeatureId(sketches.get(&fid.0).copied().unwrap_or(fid.0))).collect();
             nf.participants = participants;
@@ -1801,6 +1843,105 @@ mod tests {
     /// One body's measures (bounding box, volume).
     fn measures(s: &mut Session, body: &str) -> serde_json::Value {
         run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0].clone()
+    }
+
+    /// The part of #43004: a plate 50 x 10 x 2 (`Plate`) and ribs 5 x 10 x 10 on it at x = `p` and
+    /// `p` + 10 (`Rib1`, `Rib2`), `p` = 20, all of body `Part`, and `change` made on the first rib.
+    fn ribbed_plate(change: &Value) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "p", "expression": "20 mm"}));
+        run(&mut s, "solid.box", json!({"length": 50, "width": 10, "height": 2, "name": "Plate", "body_name": "Part"}));
+        for (name, x) in [("Rib1", "p"), ("Rib2", "p + 10 mm")] {
+            let rib = json!({"length": 5, "width": 10, "height": 10, "corner": [x, 0, 2], "operation": "join", "targets": ["Part"], "name": name});
+            run(&mut s, "solid.box", rib);
+        }
+        run(&mut s, change["command"].as_str().unwrap(), change["params"].clone());
+        s
+    }
+
+    /// Where the centre of mass of `body` is along x.
+    fn mass_x(s: &mut Session, body: &str) -> f64 {
+        measures(s, body)["center_of_mass"][0].as_f64().unwrap_or(f64::NAN)
+    }
+
+    /// #43004: features pasted with the body their face or edge is on follow that face or edge of the
+    /// copy when a parameter moves the faces, as their originals do; also when the parameter changed
+    /// before the copy, so that the copied picks lie where the faces were. They found it by its
+    /// point alone, and took whichever face was there then: the second rib's. The x of the centres
+    /// of mass by hand, from the plate's 1000 mm³ at x 25 and each rib's 500 at its middle:
+    /// - Offset Face of the first rib's side by 2 makes it 7 thick: (25000 + 700 (p + 3.5) +
+    ///   500 (p + 12.5)) / 2200, 26.2273 at p = 20 and 20.7727 at p = 10 (21.6818 with the second
+    ///   rib thickened instead);
+    /// - a 2 mm round of the first rib's top outer edge takes (1 − π/4) · 2² · 10 = 8.5841 mm³ off,
+    ///   whose middle is 2 (5/6 − π/4) / (1 − π/4) = 0.4467 inside the edge along x: (25000 +
+    ///   500 (p + 2.5) + 500 (p + 12.5) − 8.5841 (p + 5 − 0.4467)) / 1991.4159, 26.2573 at p = 20
+    ///   and 21.2789 at p = 10 (21.2358 with the second rib rounded instead).
+    #[test]
+    fn features_pasted_with_their_body_follow_its_faces_when_a_parameter_moves_them() {
+        let quarter = std::f64::consts::FRAC_PI_4;
+        let (taken, inside) = ((1.0 - quarter) * 4.0 * 10.0, 2.0 * (5.0 / 6.0 - quarter) / (1.0 - quarter));
+        let offset = |p: f64| (25000.0 + 700.0 * (p + 3.5) + 500.0 * (p + 12.5)) / 2200.0;
+        let round = |p: f64| (25000.0 + 500.0 * (p + 2.5) + 500.0 * (p + 12.5) - taken * (p + 5.0 - inside)) / (2000.0 - taken);
+        let changes: [(Value, &dyn Fn(f64) -> f64); 2] = [
+            (json!({"command": "solid.offset_face", "params": {"faces": [[25, 5, 8]], "distance": 2, "name": "Change"}}), &offset),
+            (json!({"command": "solid.fillet", "params": {"edges": [[25, 5, 12]], "radius": 2, "name": "Change"}}), &round),
+        ];
+        for (change, x) in changes {
+            for before in [false, true] {
+                let what = format!("{}, p changed before the copy: {before}", change["command"]);
+                let mut s = ribbed_plate(&change);
+                if before {
+                    run(&mut s, "parameters.change", json!({"name": "p", "expression": "10 mm"}));
+                }
+                run(&mut s, "timeline.copy", json!({"features": ["Plate", "Rib1", "Rib2", "Change"]}));
+                let r = run(&mut s, "timeline.paste", json!({"translate": [0, 50, 0]}));
+                assert_eq!(r["errors"], json!([]), "{what}: {r}");
+                if !before {
+                    let got = mass_x(&mut s, "Part (2)");
+                    assert!((got - x(20.0)).abs() < 1e-6, "{what}: {got}, not {}", x(20.0));
+                    run(&mut s, "parameters.change", json!({"name": "p", "expression": "10 mm"}));
+                }
+                let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                for (when, s) in [("pasted", &mut s), ("saved and opened again", &mut reopened)] {
+                    for body in ["Part", "Part (2)"] {
+                        let got = mass_x(s, body);
+                        assert!((got - x(10.0)).abs() < 1e-6, "{what}, {when}: {body} at {got}, not {}", x(10.0));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A feature pasted with no body, or with a body something it leaves behind made or changed,
+    /// keeps no face or edge names: the copy picks where the paste puts its points, as before #43004.
+    /// An Offset Face of the first rib's side pasted alone 10 along x offsets the second rib's side,
+    /// which makes both ribs 7 thick: (25000 + 700 · 23.5 + 700 · 33.5) / 2400 = 27.0417. A round of
+    /// the first rib's top outer edge pasted with the ribs but not the plate, 12 lower, rounds the
+    /// edge where the moved pick lands: where the lower first rib meets the plate's underside,
+    /// which it fills as much as the other round takes off, 2000 + 1000 mm³ in all. The top edge's
+    /// name finds no edge on the lower rib, whose top is against the plate.
+    #[test]
+    fn a_feature_pasted_without_the_body_it_picks_finds_its_picks_by_their_points() {
+        let offset = json!({"command": "solid.offset_face", "params": {"faces": [[25, 5, 8]], "distance": 2, "name": "Change"}});
+        let mut s = ribbed_plate(&offset);
+        run(&mut s, "timeline.copy", json!({"features": ["Change"]}));
+        let r = run(&mut s, "timeline.paste", json!({"translate": [10, 0, 0]}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        let copy = s.doc.find_feature(r["pasted"][0]["name"].as_str().unwrap()).unwrap();
+        assert!(copy.face_names.is_empty(), "{:?}", copy.face_names);
+        let got = mass_x(&mut s, "Part");
+        assert!((got - (25000.0 + 700.0 * 23.5 + 700.0 * 33.5) / 2400.0).abs() < 1e-6, "{got}");
+
+        let round = json!({"command": "solid.fillet", "params": {"edges": [[25, 5, 12]], "radius": 2, "name": "Change"}});
+        let mut s = ribbed_plate(&round);
+        run(&mut s, "timeline.copy", json!({"features": ["Rib1", "Rib2", "Change"]}));
+        let r = run(&mut s, "timeline.paste", json!({"translate": [0, 0, -12]}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        let copy = s.doc.find_feature(r["pasted"][2]["name"].as_str().unwrap()).unwrap();
+        assert!(copy.edge_names.is_empty(), "{:?}", copy.edge_names);
+        let part = measures(&mut s, "Part");
+        assert!((part["volume_mm3"].as_f64().unwrap() - 3000.0).abs() < 1e-6, "{part}");
+        assert!((part["bbox"]["min"][2].as_f64().unwrap() + 10.0).abs() < 1e-6, "{part}");
     }
 
     /// Pasting with a translate moves an extrude's `to` and `from` picks with it: the pasted posts

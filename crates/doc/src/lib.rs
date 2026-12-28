@@ -28,6 +28,8 @@ pub use clipboard::ClonePlacements;
 pub use clipboard::FaceMap;
 pub use clipboard::FrozenFaces;
 pub use clipboard::clone_expression;
+pub use clipboard::copied_topology;
+pub use clipboard::named_on_copied_bodies;
 pub use clipboard::plane_expressions;
 pub use clipboard::remap_plane_clone;
 pub use clipboard::remap_topology;
