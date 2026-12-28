@@ -283,10 +283,42 @@ fn the_first_solids_that_share_material_are_found() {
     assert_eq!(first_overlap(&[&two, &block(30.0, 0.0, 30.0)], 0.0).unwrap(), None);
 }
 
+/// Blocks that touch, and rods a few millimetres apart whose boxes touch, are proved apart within the
+/// first look, and nothing more is done for them: no part they share is made.
+#[test]
+fn blocks_that_touch_are_settled_by_the_first_look() {
+    let block = |x: f64, y: f64| box_solid(v(x, y, 0.0), v(x + 10.0, y + 10.0, 10.0)).unwrap();
+    let rod = |x: f64, y: f64| cylinder(v(x, y, 0.0), v(0.0, 0.0, 1.0), 5.0, 10.0).unwrap();
+    let mut wrong = Vec::new();
+    for (what, a, b) in [
+        ("blocks side by side", block(0.0, 0.0), block(10.0, 0.0)),
+        ("blocks at an edge", block(0.0, 0.0), block(10.0, 10.0)),
+        ("rods 4 mm apart", rod(0.0, 0.0), rod(10.0, 10.0)),
+    ] {
+        for (a, b) in [(&a, &b), (&b, &a)] {
+            let look = polls(&mut || {
+                assert_eq!(interiors_disjoint_within(a, b, Some(FIRST_LOOK_POLLS)), Some(Some(true)), "{what}");
+            });
+            let compared = polls(&mut || assert!(!share_material(a, b, 0.0).unwrap(), "{what}"));
+            if compared == 0 || compared > look {
+                wrong.push(format!("{what}: {compared} polls, the first look {look}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The kernel's count of its own work in `work`.
+fn polls(work: &mut dyn FnMut()) -> u64 {
+    let token = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+    solidcore_ops::cancel::within(&token, work);
+    token.polls().unwrap()
+}
+
 /// Two stars left between touching circles of radius 10, their tips a ten-millionth of a mm apart:
 /// round walls that all but touch, where the certificate searches for seconds (#42836). They are
-/// compared without it: hundreds of polls, the kernel's count of its own work, not 3.8 million. A star
-/// 2 mm into the other (0.5 mm³) still overlaps it.
+/// compared without all of it: under 10,000 polls, not 3.8 million. A star 2 mm into the other
+/// (0.5 mm³) still overlaps it.
 #[test]
 fn solids_whose_round_walls_all_but_touch_are_compared_with_little_work() {
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
@@ -300,11 +332,6 @@ fn solids_whose_round_walls_all_but_touch_are_compared_with_little_work() {
         };
         let segs = (0..).zip([(10.0, 10.0), (-10.0, 10.0), (-10.0, -10.0), (10.0, -10.0)]).map(side).collect();
         crate::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 8.0).unwrap().remove(0)
-    };
-    let polls = |work: &mut dyn FnMut()| {
-        let token = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
-        solidcore_ops::cancel::within(&token, work);
-        token.polls().unwrap()
     };
     let (a, b) = (star(0.0), star(20.0 + 1e-7));
     for pair in [[&a, &b], [&b, &a]] {
