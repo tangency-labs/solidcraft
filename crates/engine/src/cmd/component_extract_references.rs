@@ -41,9 +41,9 @@ impl<'a> BuiltAnew<'a> {
         self.now.iter().copied().find(|b| b.name == body)
     }
 
-    /// What the face or edge `name` of `body` is called now, and the body that has it: one body in pieces is
-    /// a body a piece behind a link. `near` is a point of it in the body's own frame. The one in the very same
-    /// place first: another piece close by can have a face that lies as this one does.
+    /// What the face `name` of `body` is called now, and the body that has it: one body in pieces is a body a
+    /// piece behind a link. `near` is a point of it in the body's own frame. The one in the very same place first:
+    /// another piece close by can have a face that lies as this one does.
     fn renamed(&self, body: &str, name: &str, near: Vec3) -> Option<(&'a ModelBody, String)> {
         let (state, was) = self.before(body)?;
         let in_place = renamed_with(state, &self.now, name, near, true);
@@ -51,6 +51,18 @@ impl<'a> BuiltAnew<'a> {
         let has_it = |b: &&ModelBody| annotated_face(b, &name).is_some() || solidcraft_doc::naming::find_edge(b, &name, near).is_ok();
         let holder = self.after(body).filter(has_it).or_else(|| self.now.iter().copied().find(has_it))?;
         Some((holder, name))
+    }
+
+    /// [`Self::renamed`] for the edge `name` of `body`, looked for from its middle: other edges end where it ends, so
+    /// neither the point it was picked at nor the one nearest to a point elsewhere will do. `picked` is only for an
+    /// edge the body no longer had by this name (a fillet took it). `None` where there is no point to look from.
+    fn renamed_edge(&self, body: &str, name: &str, picked: Option<Vec3>) -> Option<(&'a ModelBody, String)> {
+        let (_, was) = self.before(body)?;
+        let near = match solidcraft_doc::naming::edge_named(was, name) {
+            Some(edge) => solidcraft_kernel::edge_middle(&was.body, edge).ok().flatten(),
+            None => picked,
+        };
+        self.renamed(body, name, near?)
     }
 
     /// [`Self::renamed`] for the vertex `name` of `body`: the vertex in the same place.
@@ -64,14 +76,18 @@ impl<'a> BuiltAnew<'a> {
     }
 
     /// The face or edge `name` of `body`, which feature `maker` made, placed through `path`: all three as they are
-    /// now. `at` is a point of it in the design. One that is not found stays as it is, and reads lost.
+    /// now. `at` is a point of a face in the design; an edge has none. One that is not found stays as it is, and
+    /// reads lost.
     fn follow(&self, doc: &Document, (body, maker, name): (&mut String, &mut u64, &mut String), path: &[u64], at: Option<Vec3>) {
         if !self.before(body).is_some_and(|(_, was)| was.feature == *maker) {
             return;
         }
         let frame = self.after(body).and_then(|b| doc.body_frame_at(b, path).ok());
-        let near = at.map_or(Vec3::ZERO, |at| frame.map_or(at, |frame| inside(&frame, at)));
-        if let Some((holder, new)) = self.renamed(body, name, near) {
+        let renamed = match at {
+            Some(at) => self.renamed(body, name, frame.map_or(at, |frame| inside(&frame, at))),
+            None => self.renamed_edge(body, name, None),
+        };
+        if let Some((holder, new)) = renamed {
             *name = new;
             *maker = holder.feature;
             body.clone_from(&holder.name);
@@ -95,7 +111,8 @@ impl<'a> BuiltAnew<'a> {
         }
         let near = item.get("point").and_then(|p| serde_json::from_value::<Vec3>(p.clone()).ok());
         let renamed = match (item.get("name").and_then(Value::as_str), near) {
-            (Some(name), Some(near)) if kind != "body" => self.renamed(body, name, inside(&placed.source_transform, near)),
+            (Some(name), Some(near)) if kind == "face" => self.renamed(body, name, inside(&placed.source_transform, near)),
+            (Some(name), Some(near)) if kind == "edge" => self.renamed_edge(body, name, Some(inside(&placed.source_transform, near))),
             _ => None,
         };
         let Some(holder) = renamed.as_ref().map(|(b, _)| *b).or_else(|| self.after(body)) else { return };
@@ -122,15 +139,14 @@ impl<'a> BuiltAnew<'a> {
     fn follow_link(&self, link: &mut Link) {
         let (LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at }) = &mut link.source else { return };
         let near = *at;
-        let named = |name: &String| self.renamed(body, name, near);
-        let face = link.face_name.as_ref().map(named);
-        let edge = link.edge_name.as_ref().map(named);
+        let face = link.face_name.as_ref().map(|name| self.renamed(body, name, near));
+        let edge = link.edge_name.as_ref().map(|name| self.renamed_edge(body, name, Some(near)));
         let vertex = link.vertex_name.as_ref().map(|name| self.renamed_vertex(body, name));
         // The one it is read by, of the one its source is.
         let Some(Some((holder, _))) = face.as_ref().or(edge.as_ref()).or(vertex.as_ref()) else { return };
         let holder = *holder;
         for name in link.curve_edges.iter_mut().chain(&mut link.omit_edges).filter(|name| !name.is_empty()) {
-            if let Some((_, new)) = self.renamed(body, name, near) {
+            if let Some((_, new)) = self.renamed_edge(body, name, None) {
                 *name = new;
             }
         }
