@@ -24,7 +24,7 @@
 
 use solidcore::blend::fillet_executive::api::{fillet_edges, fillet_edges_rolling_past};
 use solidcore::blend::fillet_executive::NoRoomReason;
-use solidcore::boolean::api_brep::boolean_difference;
+use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
@@ -274,6 +274,73 @@ fn the_disc_round_keeps_its_bottom_rim() {
     let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), big, t).unwrap();
     round(&mut k, &mut b, [0.0, big, t], r).unwrap();
     holds(&mut k, &mut b, 3, want, 1e-9);
+}
+
+/// What a turned wall of radius `big` and height `t` loses to a round of `r` past it that keeps
+/// its far rim, by [`the_disc_round_keeps_its_bottom_rim`]'s integral: 2π ∫ ρ dA above the arc,
+/// `w` from the tangent point, at ρ = `big` + xc - w about a hole and `big` - xc + w on a disc.
+fn lost_turned(big: f64, t: f64, r: f64, hole: bool) -> f64 {
+    let xc = (r * r - (r - t) * (r - t)).sqrt();
+    let side = if hole { 1.0 } else { -1.0 };
+    let moment = r * xc * xc / 2.0 + ((r - t) * (r - t) * (r - t) - r * r * r) / 3.0;
+    2.0 * PI * ((big + side * xc) * lost_keeping_the_edge(t, r) - side * moment)
+}
+
+/// #31932: the wall of a hole keeps the surface of the cylinder it was cut with, as far as that
+/// ran past the plate, and a disc's that of the bar it was cut from; the round on either rim is
+/// the same whatever it was. A 30 x 30 plate with a hole, the floor of a tub with one, and a
+/// disc: each `t` thick, the cylinder of radius `big` from z = `from` to `to`. Before, the
+/// cylinder that ran far past the rim gave the round on the continued wall: 827.975 mm³ in place
+/// of 835.783 on the first plate.
+#[test]
+fn a_turned_round_is_the_same_however_long_its_wall_s_cylinder_was() {
+    let first = (900.0 - PI * 16.0) - lost_turned(4.0, 1.0, 2.0, true);
+    assert!((first - 835.782_961_922_809).abs() < 1e-9, "{first}");
+    let slab = |k: &mut Kernel, half: f64, z: f64, h: f64| {
+        create_box(k, Point3::new(-half, -half, z), 2.0 * half, 2.0 * half, h).unwrap()
+    };
+    for (big, t, r) in [
+        (4.0_f64, 1.0_f64, 2.0_f64),
+        (1.5, 0.8, 2.0),
+        (6.0, 3.0, 4.0),
+    ] {
+        for (from, to) in [(-1.0, 4.0), (-50.0, 4.0), (-1.0, 50.0), (-50.0, 50.0)] {
+            for (body, z) in [("plate", 0.0), ("plate", t), ("tub", 0.0), ("tub", t)]
+                .into_iter()
+                .chain([("disc", 0.0), ("disc", t)])
+            {
+                let mut k = kernel();
+                let hole = body != "disc";
+                // a ball past the disc's axis is not built this way
+                if !hole && big <= (2.0 * r * t - t * t).sqrt() + r {
+                    continue;
+                }
+                let mut a = slab(&mut k, 15.0, 0.0, if body == "tub" { 8.0 } else { t });
+                let (mut want, mut faces) = (900.0 * t, 7);
+                if body == "tub" {
+                    let room = slab(&mut k, 13.0, t, 10.0);
+                    a = boolean_difference(&mut k, a, room).unwrap();
+                    (want, faces) = (900.0 * 8.0 - 676.0 * (8.0 - t), 12);
+                }
+                let c = create_cylinder(&mut k, Point3::new(0.0, 0.0, from), big, to - from);
+                let mut b = if hole {
+                    want -= PI * big * big * t;
+                    boolean_difference(&mut k, a, c.unwrap()).unwrap()
+                } else {
+                    (want, faces) = (PI * big * big * t, 3);
+                    boolean_intersection(&mut k, a, c.unwrap()).unwrap()
+                };
+                round(&mut k, &mut b, [big, 0.0, z], r).unwrap();
+                let case = format!("{body} R{big} x {t}, r {r} at z {z}, from {from} to {to}");
+                let v = volume(&k, &mut b);
+                want -= lost_turned(big, t, r, hole);
+                assert!((v - want).abs() <= 1e-9 * want, "{case}: {v} vs {want}");
+                holds(&mut k, &mut b, faces, want, 1e-9);
+                let d = to_nearest_edge(&k, &b, Point3::new(0.0, big, t - z));
+                assert!(d <= 1e-9, "{case}: the far rim moved by {d}");
+            }
+        }
+    }
 }
 
 /// Rig `fillets/5158`: #1467's 40 x 20 x 10 box, its top edge on the 10 mm face rounded

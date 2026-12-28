@@ -143,7 +143,7 @@
     "ui.surface_types_domain": "Bereich u {u0} bis {u1}, v {v0} bis {v1}",
     "ui.surface_types_made_by": "Erzeugt von {feature}: {time}",
     "ui.surface_types_built_by": "Körper zuletzt erzeugt von {feature}: {time}",
-    "ui.surface_types_time_note": "Die Zeiten gelten für das ganze Feature: Der Kernel speichert keine pro Fläche.",
+    "ui.surface_types_time_note": "Die Zeiten gelten für das ganze Merkmal: Der Kernel speichert keine pro Fläche.",
     "cmd.inspect_face_kernel_info": "Kernel-Info zur Fläche",
     "ui.surface_types": "Flächentypen",
     "cmd.inspect_surface_types": "Flächentypen",

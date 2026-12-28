@@ -133,11 +133,15 @@ pub enum Kind {
 
 impl Kind {
     fn of(path: &Path) -> Option<Kind> {
+        if path.to_str().is_some_and(solidcraft_engine::io::is_step_file_path) {
+            return Some(Kind::Step);
+        }
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         Some(match ext.as_str() {
             e if solidcraft_engine::io::DESIGN_EXTS.contains(&e) => Kind::Design,
-            "step" | "stp" => Kind::Step,
-            "stl" | "3mf" | "obj" | "glb" | "gltf" => Kind::Mesh,
+            _ if solidcraft_engine::io::formats::target_of(&format!("a.{ext}")) == Some(solidcraft_engine::io::formats::ImportTarget::Mesh) => {
+                Kind::Mesh
+            }
             _ => return None,
         })
     }
@@ -213,6 +217,9 @@ pub struct LibraryState {
 /// come back in name order with the folders first; the panel orders them again by the sort
 /// preference (#23334).
 pub fn list(dir: &Path) -> Result<Vec<Entry>, String> {
+    if dir.ancestors().any(|p| p.join("generator.toml").is_file()) {
+        return Ok(Vec::new());
+    }
     let read = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut out = Vec::new();
     for item in read.flatten().take(MAX_ENTRIES * 4) {
@@ -223,9 +230,12 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, String> {
         }
         // A linked folder (a symlink, a junction) is listed as the folder it points to.
         let is_dir = item.file_type().map(|t| if t.is_symlink() { path.is_dir() } else { t.is_dir() }).unwrap_or(false);
+        if is_dir && path.join("generator.toml").is_file() {
+            continue;
+        }
         let kind = if is_dir { Some(Kind::Folder) } else { Kind::of(&path) };
         if let Some(kind) = kind {
-            let shown = if kind == Kind::Folder { name } else { path.file_stem().map_or(name.clone(), |s| s.to_string_lossy().to_string()) };
+            let shown = if kind == Kind::Folder { name } else { part_name(&path) };
             let count = if kind == Kind::Folder { parts_in(&path) } else { 0 };
             // A link's own time and length stay as they are when the part it points to is saved
             // again: the stamp is of the file the picture is drawn from.
@@ -241,6 +251,13 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, String> {
     }
     out.sort_by(|a, b| (a.kind != Kind::Folder).cmp(&(b.kind != Kind::Folder)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok(out)
+}
+
+/// A part's name on its card: its file's name without the extension (`pin.step.gz` is "pin").
+fn part_name(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let name = Path::new(solidcraft_engine::io::step_package::unpacked_name(&path));
+    name.file_stem().map_or_else(String::new, |s| s.to_string_lossy().to_string())
 }
 
 /// `entries` in the library's sort order (#23334): folders first, then by name or by date
@@ -276,6 +293,9 @@ const COUNT_FOLDERS: usize = MAX_ENTRIES;
 /// of depth and folders opened cut the walk short, the parts beyond them are not counted.
 fn parts_in(dir: &Path) -> usize {
     fn walk(dir: &Path, depth: usize, reads: &mut usize, seen: &mut std::collections::HashSet<PathBuf>) -> usize {
+        if dir.join("generator.toml").is_file() {
+            return 0;
+        }
         // The same folder reached again, through a link: its parts are already counted.
         if !seen.insert(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())) {
             return 0;
@@ -653,7 +673,7 @@ pub fn view_drop(app: &mut SolveApp, ui: &egui::Ui, rect: egui::Rect, proj: &cra
 /// The status after a part is dropped on the view. The part's file name is shown as it is: the
 /// status translator would rewrite a name that holds an English engine sentence.
 fn say_inserted(app: &mut SolveApp, part: &Path) {
-    let name = part.file_stem().map_or_else(String::new, |s| s.to_string_lossy().to_string());
+    let name = part_name(part);
     app.set_localized_status(tr!("parts_library.inserted", name = &name), false);
 }
 
@@ -1194,7 +1214,9 @@ fn list_items(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &
                             PartFace::Folder { count: &parts }
                         } else {
                             let key = e.path.to_string_lossy().to_string();
-                            PartFace::Part { picture: thumb(&mut app.parts_library, &key, e.stamp()), badge }
+                            // main draws the picture again when the file is written anew (its stamp),
+                            // and this branch shows the sizes a family comes in; a single file shows none.
+                            PartFace::Part { picture: thumb(&mut app.parts_library, &key, e.stamp()), badge, sizes: None }
                         };
                         let dragging = dragging.as_ref() == Some(&e.path);
                         let mut card = ui.new_child(egui::UiBuilder::new().max_rect(place).id_salt(&e.path));
@@ -1358,6 +1380,11 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
 mod tests {
     use super::*;
 
+    #[test]
+    fn sprutcam_drawings_are_mesh_parts() {
+        assert_eq!(Kind::of(Path::new("Quill.OSD")), Some(Kind::Mesh));
+    }
+
     /// A folder of parts: two designs, a STEP file, a subfolder, and files the library leaves out.
     fn parts(dir: &Path) {
         let mut s = solidcraft_engine::Session::default();
@@ -1381,16 +1408,29 @@ mod tests {
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(h.dir.join("part").join("dir1").join("sp.step"), "x").unwrap();
         std::fs::write(h.dir.join("part").join("dir1").join("sp2.stl"), "x").unwrap();
-        std::fs::write(deep.join("deep.step"), "x").unwrap();
+        std::fs::write(h.dir.join("part").join("dir1").join("sp3.step.gz"), "x").unwrap();
+        std::fs::write(deep.join("deep.stpZ"), "x").unwrap();
         std::fs::write(deep.join("notes.txt"), "x").unwrap();
+        std::fs::write(deep.join("notes.gz"), "x").unwrap();
         std::fs::write(deep.join(".hidden.step"), "x").unwrap();
         let entries = list(&h.dir).unwrap();
         let part = entries.iter().find(|e| e.name == "part").unwrap();
-        assert_eq!(part.count, 3, "the folder holds only a subfolder, which holds three parts in all");
+        assert_eq!(part.count, 4, "the folder holds only a subfolder, which holds four parts in all");
         let inner = list(&h.dir.join("part")).unwrap();
-        assert_eq!(inner[0].count, 3, "dir1 counts its own two and the one in dir2");
+        assert_eq!(inner[0].count, 4, "dir1 counts its own three and the one in dir2");
         let deepest = list(&h.dir.join("part").join("dir1")).unwrap();
+        let shown: Vec<&str> = deepest.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(shown, ["dir2", "sp", "sp2", "sp3"], "a packed STEP file is named as the file inside it");
         assert_eq!(deepest.iter().find(|e| e.name == "dir2").unwrap().count, 1);
+    }
+
+    /// Every mesh format opened as one is a part, whatever its case; a scan is not.
+    #[test]
+    fn every_mesh_format_is_a_part() {
+        for name in ["a.stl", "a.3mf", "a.obj", "a.GLB", "a.gltf", "a.usdz"] {
+            assert_eq!(Kind::of(Path::new(name)), Some(Kind::Mesh), "{name}");
+        }
+        assert_eq!(Kind::of(Path::new("scan.ply")), None);
     }
 
     /// The count leaves out what the listing leaves out, treats `assembly.step/` as a folder, and
@@ -1411,6 +1451,20 @@ mod tests {
             std::os::unix::fs::symlink(&top, top.join("back")).unwrap();
             assert_eq!(parts_in(&top), 3, "a link back to the folder adds nothing");
         }
+    }
+
+    #[test]
+    fn generator_packages_and_their_contents_are_not_static_parts() {
+        let h = crate::scenario::Harness::new();
+        let package = h.dir.join("Catalog parts/Generators/tiny");
+        std::fs::create_dir_all(package.join("nested")).unwrap();
+        std::fs::write(package.join("generator.toml"), "format = \"solidcraft-generator/2\"").unwrap();
+        std::fs::write(package.join("tiny.sc"), "model").unwrap();
+        std::fs::write(package.join("nested/other.sc"), "model").unwrap();
+        assert!(list(package.parent().unwrap()).unwrap().is_empty());
+        assert!(list(&package).unwrap().is_empty());
+        assert!(list(&package.join("nested")).unwrap().is_empty());
+        assert_eq!(parts_in(&h.dir), 0);
     }
 
     #[test]

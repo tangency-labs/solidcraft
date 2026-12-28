@@ -379,7 +379,7 @@ fn point_operand(v: Option<&Value>) -> Result<Option<PointOperand>, Wrong> {
     }
 }
 
-/// One of the two points of `sketch.constraint.horizontal_vertical`'s `points`: a point id, a
+/// One of the points of `sketch.constraint.horizontal_vertical`'s `points`: a point id, a
 /// model/external reference projected into the sketch first, or a line's middle as
 /// `{midpoint: line_id}` (or `{midpoint: {edge, body?}}`).
 #[derive(Clone, Debug, PartialEq)]
@@ -532,12 +532,27 @@ pub struct Constrained {
     pub determined_by: Option<Vec<String>>,
 }
 
-/// What `sketch.constraint.horizontal_vertical`, `horizontal`, `vertical`, `parallel`, `perpendicular`, `collinear`,
+/// What `sketch.constraint.parallel`, `perpendicular`, `collinear`,
 /// `concentric` and `midpoint` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConstraintResult {
     #[serde(flatten)]
     pub made: Constrained,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What Horizontal/Vertical, Horizontal and Vertical return. A list of more than two
+/// points adds one constraint from the first point to each other point in one undo step.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AxisAlignResult {
+    /// The first constraint's id and redundancy information; `sketch` is the final solve.
+    #[serde(flatten)]
+    pub made: Constrained,
+    /// Every alignment constraint added, in selection order. Absent for a line or two points.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -751,11 +766,14 @@ macro_rules! two_operands {
 
 two_operands! {
     /// Make two curves, a curve and a sketch axis, or a curve's end point and another curve,
-    /// tangent. Two different curves are needed.
+    /// tangent. Two different curves are needed. In a 3D sketch, also a drawn 3D curve and a
+    /// 2D curve, a model edge, or a plane.
     TangentParams,
-    a: "A curve's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge, or the end point of a line or an arc (such as `l1.end`): that end then lies on the other curve, and its curve is tangent there (`constraints` lists both).",
-    b: "The other curve or end point, as `a`.",
-    what: "a curve id, or x / y for a sketch axis"
+    a: "A curve's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge, or the end point of a line or an arc (such as `l1.end`): that end then lies on the other curve, and its curve is tangent there (`constraints` lists both). In a 3D sketch also a plane: `xy`, `yz` or `xz`, a construction plane's name, or a planar model face `{face: [x, y, z], body?}`.",
+    b: "The other curve, end point or plane, as `a`.",
+    what: "a curve id, or x / y for a sketch axis",
+    operand: "ParallelOperand",
+    read: parallel_operand_of
 }
 
 two_operands! {
@@ -771,11 +789,13 @@ two_operands! {
 
 two_operands! {
     /// Make two lines, or a line and a sketch axis, perpendicular. Two different lines are
-    /// needed.
+    /// needed. In a 3D sketch, also a drawn 3D line and a plane.
     PerpendicularParams,
-    a: "A line's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge.",
-    b: "The other line, as `a`.",
-    what: "a curve id, or x / y for a sketch axis"
+    a: "A line's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge. In a 3D sketch also a plane: `xy`, `yz` or `xz`, a construction plane's name, or a planar model face `{face: [x, y, z], body?}`.",
+    b: "The other line or plane, as `a`.",
+    what: "a curve id, or x / y for a sketch axis",
+    operand: "ParallelOperand",
+    read: parallel_operand_of
 }
 
 two_operands! {
@@ -895,7 +915,7 @@ impl<'de> Deserialize<'de> for CoincidentParams {
     }
 }
 
-/// Make a line horizontal or vertical, or two points level (same height) or plumb (one above the
+/// Make a line horizontal or vertical, or points level (same height) or plumb (one above the
 /// other), by `line` or by `points`.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = horizontal_vertical_required)]
@@ -904,13 +924,14 @@ pub struct HorizontalVerticalParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub line: Option<String>,
-    /// Exactly two points: ids, or a line's middle as `{midpoint: line_id}`. When it is a list,
+    /// Two to 200 distinct points: ids, or a line's middle as `{midpoint: line_id}`. When it is a list,
     /// `line` is ignored; anything else is ignored, as if the key were left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "[AlignPoint; 2]")]
-    pub points: Option<[AlignPoint; 2]>,
+    #[schemars(with = "Vec<AlignPoint>", length(min = 2, max = 200))]
+    pub points: Option<Vec<AlignPoint>>,
     /// `horizontal` or `vertical` (in any case). Default, and for any other text: horizontal when
-    /// the line or the two points are further apart across than up, else vertical.
+    /// the line or the first two points are further apart across than up, else vertical.
+    /// Every remaining point is aligned along that same direction.
     #[serde(default)]
     pub mode: Option<String>,
     /// `refuse` (in any case) refuses the call when the sketch already determines the new
@@ -941,8 +962,10 @@ fn horizontal_vertical_of(m: &Fields) -> Read<HorizontalVerticalParams> {
     let sketch = sketch_of(m)?;
     let if_redundant = if_redundant_of(m)?;
     if let Some(list) = m.get("points").and_then(Value::as_array) {
-        let [a, b] = list.as_slice() else { return refuse("`points` needs exactly two point references") };
-        let points = Some([align_point(a)?, align_point(b)?]);
+        if !(2..=200).contains(&list.len()) {
+            return refuse("`points` needs 2 to 200 distinct point references");
+        }
+        let points = Some(list.iter().map(align_point).collect::<Read<Vec<_>>>()?);
         return Ok(HorizontalVerticalParams { line: None, points, mode, if_redundant, sketch });
     }
     let line = match m.get("line") {
@@ -954,7 +977,7 @@ fn horizontal_vertical_of(m: &Fields) -> Read<HorizontalVerticalParams> {
 }
 
 /// Make a line horizontal (`sketch.constraint.horizontal`) or vertical
-/// (`sketch.constraint.vertical`), or two points level (same height) or plumb (one above the
+/// (`sketch.constraint.vertical`), or points level (same height) or plumb (one above the
 /// other), by `line` or by `points`: as `sketch.constraint.horizontal_vertical`, with the
 /// direction set by the command instead of by `mode`.
 #[derive(Debug, JsonSchema)]
@@ -964,11 +987,11 @@ pub struct AxisAlignParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub line: Option<String>,
-    /// Exactly two points: ids, or a line's middle as `{midpoint: line_id}`. When it is a list,
+    /// Two to 200 distinct points: ids, or a line's middle as `{midpoint: line_id}`. When it is a list,
     /// `line` is ignored; anything else is ignored, as if the key were left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "[AlignPoint; 2]")]
-    pub points: Option<[AlignPoint; 2]>,
+    #[schemars(with = "Vec<AlignPoint>", length(min = 2, max = 200))]
+    pub points: Option<Vec<AlignPoint>>,
     /// `refuse` (in any case) refuses the call when the sketch already determines the new
     /// constraint, instead of keeping it as a redundant one (any other text keeps it). Read
     /// only when the constraint turns out redundant.
@@ -1076,7 +1099,7 @@ impl SymmetryMode {
 #[schemars(deny_unknown_fields, transform = symmetry_required)]
 pub struct SymmetryParams {
     /// The first point or curve (circles and arcs mirror their centres). It stays; the second
-    /// moves onto its mirror image.
+    /// moves onto its mirror image. In 3D, either may move unless it is fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub a: Option<Operand>,
@@ -1086,9 +1109,10 @@ pub struct SymmetryParams {
     pub b: Option<Operand>,
     /// The symmetry line's id, or `x` / `y` for the sketch's own axis (a curve with that id wins;
     /// an axis becomes a linked construction line, reported in `created`). A point's id (or
-    /// `origin`) instead makes the symmetry about that point. Read when `point` is not given.
+    /// `origin`) instead makes the symmetry about that point. For 3D points and curves, the plane
+    /// they mirror across. Read when `point` is not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Operand")]
+    #[schemars(with = "ParallelOperand")]
     pub line: Option<Operand>,
     /// The point the symmetry is about. When the key is given (`null` too), `line` is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1119,7 +1143,7 @@ impl<'de> Deserialize<'de> for SymmetryParams {
                 // A `null` is a value here, which the handler refuses.
                 point = operand_of(&m, "point", "`point` must be a point reference")?;
             } else {
-                line = operand_of(&m, "line", "`line` must be a curve id, or x / y for a sketch axis")?;
+                line = parallel_operand_of(&m, "line", "`line` must be a curve id, or x / y for a sketch axis")?;
             }
             let a = operand_of(&m, "a", "`a` must be a point or curve")?;
             let b = operand_of(&m, "b", "`b` must be a point or curve")?;

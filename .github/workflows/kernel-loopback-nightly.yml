@@ -7,10 +7,10 @@
 # instead of when someone next measures by hand.
 #
 # The job judges the comparison, and the loopback's own unit tests (the router's and the
-# adapter's tests of a registered kernel's path), which no pull request job builds. The corpus
-# test itself also fails on a design that does not load on solidcore (tests/KNOWN_FAILING_TESTS
-# lists the ones known); that is CI's nightly to report, and such a design compares identical here
-# when it fails the same way on both kernels.
+# adapter's tests of a registered kernel's path), which pull requests run only when a kernel
+# crate changes. The corpus test itself also fails on a design that does not load on solidcore
+# (tests/KNOWN_FAILING_TESTS lists the ones known); that is CI's nightly to report, and such a
+# design compares identical here when it fails the same way on both kernels.
 #
 # Schedule and Run workflow only, never on pull requests or the merge queue: it builds a second
 # CLI (with the `kernel-loopback` feature) and runs the whole corpus twice, which pull requests
@@ -102,13 +102,26 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
       # The tests of a registered kernel's path with the loopback registered as one (the router's
-      # and the adapter's, `#[cfg(feature = "backend-loopback")]`): no pull request job builds that
-      # feature, so they run here. They run after the corpus and fail the job on their own.
+      # and the adapter's, `#[cfg(feature = "backend-loopback")]`): CI's Native Linux tests run them
+      # only when a kernel crate changes, so they run here every night. They run after the corpus
+      # and fail the job on their own. Every library test, not only the `loopback` module's:
+      # the feature's tests elsewhere (backend/topology.rs) are named otherwise. As in CI, through
+      # nextest's `ci-features` profile (the `ci` filter) and graded against tests/KNOWN_FAILING_TESTS,
+      # so a library test known to fail today does not fail the job.
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        if: ${{ !cancelled() }}
+        with:
+          tool: cargo-nextest
       - name: The loopback's unit tests
         if: ${{ !cancelled() }}
         run: |
-          cargo test --locked --profile ci -p solidcraft-kernel --features backend-loopback --lib
-          cargo test --locked --profile ci -p solidcraft-kernel-solidcore --features backend-loopback --lib loopback
+          junit=target/nextest/ci-features/junit.xml
+          rm -f "$junit"
+          status=0
+          cargo nextest run -p solidcraft-kernel -p solidcraft-kernel-solidcore --features backend-loopback --lib \
+            --cargo-profile ci --locked --profile ci-features --no-tests=pass || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
+          cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

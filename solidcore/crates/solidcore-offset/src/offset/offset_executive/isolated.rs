@@ -12,6 +12,7 @@ use super::attributes;
 use super::p2::{
     configured_shell_executive, OffsetNotifications, ShellOptions, SolidOffsetOptions,
 };
+use super::step_gaps::LoopGaps;
 use crate::error::{EntityRef, Result};
 use crate::geom::attribute::AttributeStore;
 use crate::kernel::Kernel;
@@ -23,9 +24,18 @@ pub(super) fn shell_offset(
     source: &mut Brep,
     options: ShellOptions,
     open: &[FaceId],
+    recharted_shell_triangles: bool,
+    loop_gaps: LoopGaps,
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
-    let cavity = private_cavity(kernel, source, options, open)?;
+    let cavity = private_cavity(
+        kernel,
+        source,
+        options,
+        open,
+        recharted_shell_triangles,
+        loop_gaps,
+    )?;
     adopt(cavity, caller)
 }
 
@@ -41,6 +51,8 @@ pub(super) fn private_cavity(
     source: &mut Brep,
     options: ShellOptions,
     open: &[FaceId],
+    recharted_shell_triangles: bool,
+    loop_gaps: LoopGaps,
 ) -> Result<Brep> {
     let source_owners: BTreeMap<_, _> = attributes::live_entities(source)
         .into_iter()
@@ -80,6 +92,8 @@ pub(super) fn private_cavity(
             private.attributes,
         )?;
         let mut executive = configured_shell_executive(source, options, open);
+        executive.recharted_shell_triangles = recharted_shell_triangles;
+        executive.loop_gaps = loop_gaps;
         executive.use_creator_tangency_tol(kernel);
         executive.do_solid_offset(
             kernel,

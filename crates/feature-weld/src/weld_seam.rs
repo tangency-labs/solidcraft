@@ -1014,7 +1014,7 @@ fn flat_stack(sheets: &[&Body], site: &SeamSite) -> Result<bool> {
 }
 
 impl SeamPiece {
-    fn to(&self) -> [f64; 3] {
+    pub(crate) fn to(&self) -> [f64; 3] {
         match *self {
             Self::Line { to } | Self::Arc { to, .. } => to,
         }

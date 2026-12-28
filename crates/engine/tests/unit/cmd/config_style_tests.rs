@@ -290,7 +290,8 @@ fn a_resized_part_or_an_edited_gear_stays_suppressed_where_a_configuration_suppr
     let gear = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}))["component"].as_u64().unwrap();
     let own = |s: &Session, c: u64| -> Vec<u64> { s.doc.features.iter().filter(|f| f.component == c).map(|f| f.id).collect() };
     let (bolt_features, gear_features) = (own(&s, bolt), own(&s, gear));
-    let folder = run(&mut s, "timeline.group", json!({"name": "Gear", "features": gear_features}))["group"].as_u64().unwrap();
+    let made = run(&mut s, "timeline.group", json!({"name": "Gear", "features": gear_features}));
+    let folder = solidcraft_doc::ids::ObjectId::from_json(&made["group"]).unwrap();
     let table = run(&mut s, "config.configure", json!({"features": bolt_features, "folders": [folder]}));
     let bare: serde_json::Map<String, Value> =
         table["columns"].as_array().unwrap().iter().map(|key| (key.as_str().unwrap().to_string(), json!(true))).collect();

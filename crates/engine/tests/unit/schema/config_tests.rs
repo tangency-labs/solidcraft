@@ -29,11 +29,11 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ConfigRowParams>(), &["refuse_failures", "row"]);
     assert_keys(
         input_schema_for::<ConfigConfigureParams>(),
-        &["appearances", "component_appearances", "face_appearances", "features", "folders", "joints", "materials", "params"],
+        &["appearances", "component_appearances", "face_appearances", "features", "folders", "joints", "materials", "occurrences", "params", "welds"],
     );
     assert_keys(
         input_schema_for::<ConfigColumnParams>(),
-        &["appearance", "component_appearance", "delete", "face_appearance", "feature", "folder", "joint", "material", "param"],
+        &["appearance", "component_appearance", "delete", "face_appearance", "feature", "folder", "joint", "material", "occurrence", "param", "weld"],
     );
     assert_keys(input_schema_for::<ConfigRowEditParams>(), &["delete", "from", "index", "name", "rename", "reply", "values"]);
     assert_keys(input_schema_for::<ConfigRuleParams>(), &["delete", "id", "index", "rule", "rules"]);
@@ -58,6 +58,12 @@ fn strict_keeps_todays_errors() {
         ("config.configure", json!({"component_appearances": null})),
         ("config.configure", json!({"component_appearances": [true]})),
         ("config.configure", json!({"component_appearances": ["Nope"]})),
+        ("config.configure", json!({"occurrences": null})),
+        ("config.configure", json!({"occurrences": [true]})),
+        ("config.configure", json!({"occurrences": [42]})),
+        ("config.column", json!({"occurrence": null})),
+        ("config.column", json!({"occurrence": -1})),
+        ("config.column", json!({"occurrence": 42, "joint": 1})),
         ("config.configure", json!({"joints": null})),
         ("config.configure", json!({"joints": "Nope"})),
         ("config.configure", json!({"joints": [true]})),
@@ -163,6 +169,10 @@ fn the_table_editing_schemas_take_what_the_handlers_read() {
     check(input_schema_for::<ConfigConfigureParams>(), json!({"joints": "Hinge"}), false);
     check(input_schema_for::<ConfigConfigureParams>(), json!({"face_appearances": [{"body": "A", "point": [0, 0, 5]}]}), true);
     check(input_schema_for::<ConfigConfigureParams>(), json!({"face_appearances": ["face_appearance:A"]}), false);
+    check(input_schema_for::<ConfigColumnParams>(), json!({"occurrence": 3}), true);
+    check(input_schema_for::<ConfigColumnParams>(), json!({"occurrence": "3"}), false);
+    check(input_schema_for::<ConfigConfigureParams>(), json!({"occurrences": [3, 5]}), true);
+    check(input_schema_for::<ConfigConfigureParams>(), json!({"occurrences": vec![3; 501]}), false);
     check(input_schema_for::<ConfigColumnParams>(), json!({"joint": "Hinge"}), true);
     check(input_schema_for::<ConfigColumnParams>(), json!({"joint": 3, "delete": true}), true);
     check(input_schema_for::<ConfigColumnParams>(), json!({"joint": -1}), false);
@@ -187,11 +197,17 @@ fn the_table_editing_schemas_take_what_the_handlers_read() {
     check(input_schema_for::<ConfigRowEditParams>(), json!({"name": "R", "index": -1}), false);
     check(input_schema_for::<ConfigRuleParams>(), json!({"id": "r1", "index": 0}), true);
     check(input_schema_for::<ConfigRuleParams>(), json!({"id": "r1", "index": -1}), false);
+    // A weld by its id too (#24180 W36): `config.configure` takes a list of them, `config.column` one.
+    check(input_schema_for::<ConfigConfigureParams>(), json!({"welds": [3, 1]}), true);
+    check(input_schema_for::<ConfigConfigureParams>(), json!({"welds": [true]}), false);
+    check(input_schema_for::<ConfigColumnParams>(), json!({"weld": 3}), true);
+    check(input_schema_for::<ConfigColumnParams>(), json!({"weld": -1}), false);
     // The schema of `config.column` says that exactly one target is given (`conforms` doesn't
     // read `oneOf`).
     let column = input_schema_for::<ConfigColumnParams>();
     let one_of = column.as_value()["oneOf"].as_array().map(Vec::len);
-    assert_eq!(one_of, Some(8), "{}", column.as_value());
+    assert_eq!(one_of, Some(10), "{}", column.as_value());
+    assert!(column.as_value()["oneOf"].as_array().is_some_and(|targets| targets.contains(&json!({"required":["occurrence"]}))));
 }
 
 /// #20924: a column given no target, or a key that is none, names the accepted targets and the
@@ -204,7 +220,7 @@ fn a_column_without_a_target_names_the_targets_and_the_unknown_key() {
     let message = refused(&mut s, json!({"parameter": "a"}));
     assert!(
         message.contains(
-            "give exactly one configuration target: `param`, `feature`, `joint`, `material`, `appearance`, `component_appearance`, `face_appearance` or `folder`"
+            "give exactly one configuration target: `param`, `feature`, `joint`, `occurrence`, `material`, `appearance`, `component_appearance`, `face_appearance`, `folder` or `weld`"
         ),
         "{message}"
     );
@@ -305,4 +321,36 @@ fn table_edits_reply_with_the_table() {
     assert_eq!(r["rules"].as_array().map(Vec::len), Some(1), "{r}");
     edit("config.row", json!({"name": "Default", "valuse": {"W": "12 mm"}}), true);
     edit("config.column", json!({"param": "W", "delet": true}), true);
+}
+
+#[test]
+fn configuration_short_replies_match_their_contracts() {
+    use crate::schema::config::{ConfigActivateParams, ConfigActivationOutput, ConfigTableOutput, ConfigTableReadParams};
+
+    assert_keys(input_schema_for::<ConfigTableReadParams>(), &["reply"]);
+    assert_keys(input_schema_for::<ConfigActivateParams>(), &["refuse_failures", "reply", "row"]);
+    for reply in ["full", "short"] {
+        for (schema, params) in [
+            (input_schema_for::<ConfigTableReadParams>(), json!({"reply":reply})),
+            (input_schema_for::<ConfigActivateParams>(), json!({"row":"Big","reply":reply})),
+        ] {
+            assert!(conforms(schema.as_value(), schema.as_value(), &params), "{params}: {}", schema.as_value());
+        }
+    }
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    configured(&mut s);
+    for (command, params, schema) in [
+        ("config.table", json!({"reply":"short"}), output_schema_for::<ConfigTableOutput>()),
+        ("config.activate", json!({"row":"Big","reply":"short"}), output_schema_for::<ConfigActivationOutput>()),
+        ("config.table", json!({}), output_schema_for::<ConfigTableOutput>()),
+        ("config.activate", json!({"row":"Default"}), output_schema_for::<ConfigActivationOutput>()),
+    ] {
+        let reply = run(&mut s, command, params);
+        assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{command}: {reply} does not match {}", schema.as_value());
+        assert!(reply.get("param_warnings").is_none());
+    }
+    for reply in [json!(false), json!(1), json!([]), json!({}), json!("brief")] {
+        assert!(serde_json::from_value::<ConfigTableReadParams>(json!({"reply":reply})).is_err());
+        assert!(serde_json::from_value::<ConfigActivateParams>(json!({"row":"Big","reply":reply})).is_err());
+    }
 }

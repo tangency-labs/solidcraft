@@ -2,41 +2,41 @@
   "ar": {
     "ui.drawing_parts_list.number": "اكتب عددًا من المليمترات.",
     "ui.drawing_parts_list.place": "انقر على الورقة لوضع قائمة الأجزاء. بالقرب من زاوية الإطار تلتصق بتلك الزاوية.",
-    "ui.drawing_parts_list.renumber": "إعادة الترقيم من الرسم غير متاحة بعد."
+    "ui.drawing_parts_list.renumber": "يعيد ترقيم عناصر القائمة بدءًا من 1 دون فجوات، وتتبعها البالونات."
   },
   "de": {
     "ui.drawing_parts_list.number": "Geben Sie eine Zahl in Millimetern ein.",
     "ui.drawing_parts_list.place": "Klicken Sie auf das Blatt, um die Stückliste zu platzieren. Nahe einer Ecke des Rahmens rastet sie an dieser Ecke ein.",
-    "ui.drawing_parts_list.renumber": "Neu nummerieren ist in einer Zeichnung noch nicht möglich."
+    "ui.drawing_parts_list.renumber": "Nummeriert die Positionen der Liste ab 1 ohne Lücken neu; die Positionsnummern folgen."
   },
   "en": {
     "ui.drawing_parts_list.number": "Type a number of millimeters.",
     "ui.drawing_parts_list.place": "Click the sheet to place the parts list. Near a corner of the border, it snaps to that corner.",
-    "ui.drawing_parts_list.renumber": "Renumbering from a drawing isn't available yet."
+    "ui.drawing_parts_list.renumber": "Numbers the list's items again from 1, with no gaps; the balloons follow."
   },
   "he": {
     "ui.drawing_parts_list.number": "הקלידו מספר במילימטרים.",
     "ui.drawing_parts_list.place": "לחצו על הגיליון כדי למקם את רשימת החלקים. ליד פינה של המסגרת היא נצמדת לפינה זו.",
-    "ui.drawing_parts_list.renumber": "מספור מחדש מתוך שרטוט עדיין אינו זמין."
+    "ui.drawing_parts_list.renumber": "ממספר מחדש את פריטי הרשימה החל מ-1, ללא פערים; הבלונים מתעדכנים בהתאם."
   },
   "ja": {
     "ui.drawing_parts_list.number": "ミリメートル単位の数値を入力してください。",
     "ui.drawing_parts_list.place": "シートをクリックして部品表を配置します。枠の角の近くでは、その角にスナップします。",
-    "ui.drawing_parts_list.renumber": "図面からの番号の振り直しはまだ使用できません。"
+    "ui.drawing_parts_list.renumber": "リストの項目に 1 から隙間なく番号を振り直します。バルーンも追従します。"
   },
   "ko": {
     "ui.drawing_parts_list.number": "밀리미터 단위의 숫자를 입력하세요.",
     "ui.drawing_parts_list.place": "시트를 클릭하여 부품 목록을 배치하세요. 테두리 모서리 근처에서는 그 모서리에 맞춰집니다.",
-    "ui.drawing_parts_list.renumber": "도면에서 번호 다시 매기기는 아직 사용할 수 없습니다."
+    "ui.drawing_parts_list.renumber": "목록 항목의 번호를 1부터 빈틈없이 다시 매깁니다. 풍선도 따라 바뀝니다."
   },
   "vi": {
     "ui.drawing_parts_list.number": "Nhập một số tính bằng milimét.",
     "ui.drawing_parts_list.place": "Bấm vào tờ bản vẽ để đặt danh mục chi tiết. Gần một góc của khung, danh mục sẽ bám vào góc đó.",
-    "ui.drawing_parts_list.renumber": "Chưa thể đánh số lại từ bản vẽ."
+    "ui.drawing_parts_list.renumber": "Đánh số lại các mục của danh sách từ 1, không bỏ trống số nào; các bóng chú thích cập nhật theo."
   },
   "zh": {
     "ui.drawing_parts_list.number": "请输入以毫米为单位的数字。",
     "ui.drawing_parts_list.place": "点击图纸以放置明细表。靠近图框的角时，它会吸附到该角。",
-    "ui.drawing_parts_list.renumber": "暂不支持从工程图重新编号。"
+    "ui.drawing_parts_list.renumber": "从 1 开始重新为列表项编号，不留空号；序号气泡随之更新。"
   }
 }

@@ -56,8 +56,11 @@ pub(super) fn collapse(doc: &Document, asm: &Assembly, st: &ModelState, held: &H
     if by_pair.is_empty() {
         return None;
     }
-    // A component-pattern copy is placed from its seed, not by its joints.
-    let copies = doc.pattern_occurrence_seeds();
+    // A component-pattern copy or associative mirror image is placed from its source, not by its joints.
+    let mut copies = doc.pattern_occurrence_seeds();
+    for (image, source) in doc.mirror_occurrence_sources() {
+        copies.entry(image).or_insert(source);
+    }
     let linked: BTreeSet<u64> = asm.links.iter().flat_map(|l| [l.a, l.b]).collect();
     let driven: BTreeSet<u64> = held.keys().map(|(id, _)| *id).collect();
     let params = Params::new(doc);
@@ -158,6 +161,7 @@ fn solve_pair<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         fixed: BTreeMap::from([(a, IDENTITY)]),
         parent: BTreeMap::from([(b, (a, first.id, first.a.occurrence == a))]),
         order: vec![b],
+        stored: Values::new(),
     };
     let closing: Vec<u64> = rest.iter().map(|j| j.id).collect();
     let asm = Assembly { joints: joints.iter().map(|j| (*j).clone()).collect(), ..Assembly::default() };
@@ -330,6 +334,7 @@ fn rigid(id: u64, (a, b): (u64, u64), relative: &Mat, joints: &[&Joint]) -> Join
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     }
 }
 

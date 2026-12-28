@@ -575,6 +575,54 @@ fn joint_tools_start_without_the_capture_question_and_modelling_still_asks() {
     let hinge = h.app.session.doc.assembly.joints[0].values[0].to_degrees();
     assert!((hinge - 45.0).abs() < 1e-6, "the driven pose stays as it was, got {hinge}");
 
+    // #31977: a command that cannot edit the design does not ask; where the moved part sits makes
+    // no difference to it. The buttons of the Inspect tab's Check panel:
+    for id in [
+        "inspect.measure",
+        "inspect.center_of_mass",
+        "component.properties",
+        "inspect.interference",
+        "inspect.draft",
+        "inspect.accessibility",
+        "contact.check",
+        "inspect.zebra",
+        "inspect.curvature_map",
+        "inspect.curvature_comb",
+        "inspect.isocurve",
+        "document.inspect",
+    ] {
+        assert!(!crate::browser::needs_capture(&h.app, id), "{id} only reads the design and must not ask for Capture Position");
+    }
+    // Section and Note add an undo step (a saved plane, a note in the design) and still ask.
+    for id in ["inspect.section", "note.add"] {
+        assert!(crate::browser::needs_capture(&h.app, id), "{id} edits the design and asks");
+    }
+    // Other commands that add no undo step ask as before: they write the shown model out, or end
+    // a mode that moved parts.
+    for id in [
+        "file.save",
+        "file.save_as",
+        "file.export",
+        "doc.open",
+        "assemble.finish",
+        "assemble.cancel",
+        "component.edit_in_place",
+        "component.finish_edit",
+        "drawing.save_file",
+        "sheet.export_dxf",
+        "frame.export_cope_dxf",
+        "motion.export",
+        "render.start",
+        "library.export",
+    ] {
+        assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is a command");
+        assert!(crate::browser::needs_capture(&h.app, id), "{id} asks");
+    }
+    h.app.start("inspect.measure");
+    h.frames(3);
+    assert!(h.app.tree.capture_prompt.is_none(), "Measure opened the Capture Position question");
+    crate::dialogs::cancel(&mut h.app);
+
     // Modelling and saving still ask.
     assert!(crate::browser::needs_capture(&h.app, "sketch.create"));
     assert!(crate::browser::needs_capture(&h.app, crate::browser::SAVE));
@@ -588,7 +636,7 @@ fn joint_tools_start_without_the_capture_question_and_modelling_still_asks() {
 /// Enter, not the Browser, which would open (activate) the row it last had the keyboard on
 /// (#26051). Returns the harness once Enter is in, for the caller's checks.
 fn delete_row_with_keys(mut h: Harness, row: &str) -> Harness {
-    assert!(h.app.preferences.browser_arrow_keys, "the Browser takes the arrow keys and Enter by default");
+    assert!(h.app.preferences.navigation.browser_arrow_keys, "the Browser takes the arrow keys and Enter by default");
     h.frames(3);
     assert!(scenario::handle_at(row).is_some(), "no {row}");
     h.step(&json!({"click": {"handle": row}})).unwrap();
@@ -652,13 +700,69 @@ fn esc_cancels_the_browser_delete_confirmation_and_the_arrow_keys_work_after() {
     assert!(h.app.menu.confirm.is_none(), "Esc closed the confirmation");
     assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == occurrence), "Esc kept the component");
     let before = h.app.session.selection.clone();
-    // The clicked row may be the first or the last one the keys can reach.
-    for key in ["ArrowDown", "ArrowUp"] {
-        h.step(&json!({"key": key})).unwrap();
-        h.frames(3);
-        if h.app.session.selection != before {
-            break;
+    // The clicked row may be the first or the last one the keys can reach, and the keys stop on
+    // the folders between items too, which select nothing: a few presses each way.
+    'keys: for key in ["ArrowDown", "ArrowUp"] {
+        for _ in 0..6 {
+            h.step(&json!({"key": key})).unwrap();
+            h.frames(3);
+            if h.app.session.selection != before {
+                break 'keys;
+            }
         }
     }
     assert_ne!(h.app.session.selection, before, "the arrow keys move the Browser's selection again");
+}
+
+/// A 3D mouse's or a pen's button runs no command behind a card that asks a question, as no key
+/// does: Undo behind "Save changes?" changed the design that Save then wrote. A button that types
+/// Escape still answers the card.
+#[test]
+fn device_buttons_run_no_command_behind_a_question_card() {
+    use crate::pen_buttons::{PenButton, PenJob};
+    use crate::space_mouse::{ButtonJob, ButtonKey, ButtonSet, Buttons, buttons_hook};
+    let device = "hid 046d:c62b".to_string();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.space_mouse.device = Some(device.clone());
+    h.app.preferences.space_mouse_enabled = true;
+    let jobs = [(1, ButtonJob::Command("edit.undo".into())), (2, ButtonJob::Settings), (3, ButtonJob::Key(ButtonKey::Esc))];
+    h.app.preferences.space_mouse_buttons.insert(device.clone(), jobs.into());
+    h.app.preferences.pen_buttons.insert(PenButton::Barrel, PenJob::Run(ButtonJob::Command("edit.undo".into())));
+    let pen_press = |h: &mut Harness| {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let at = egui::pos2(400.0, 300.0);
+        for (phase, buttons) in [(Phase::Down, 2), (Phase::Up, 0)] {
+            let mut frame = PointerFrame::default();
+            frame.push(PointerEvent { buttons, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, phase, at, 0.0) });
+            let mut raw = egui::RawInput::default();
+            h.app.raw_input_hook_with_input(&h.ctx, &mut raw, frame);
+            h.frame_with(raw.events);
+            h.frames(2);
+        }
+    };
+    let press = |h: &mut Harness, mask: u32| {
+        let buttons = ButtonSet::from_mask(mask);
+        let mut raw = egui::RawInput { focused: true, ..Default::default() };
+        let seen = Buttons { device: Some(device.clone()), down: buttons, taps: buttons, ..Default::default() };
+        buttons_hook(&mut h.app, &h.ctx, seen, &mut raw);
+        h.frame_with(raw.events);
+        h.frames(2);
+        buttons_hook(&mut h.app, &h.ctx, Buttons { device: Some(device.clone()), ..Default::default() }, &mut egui::RawInput::default());
+    };
+    h.app.docs.closing = Some(h.app.docs.active);
+    h.frames(3);
+    card_is_drawn(&mut h);
+    let undo = h.app.session.undo.len();
+    press(&mut h, 0b01);
+    assert_eq!(h.app.session.undo.len(), undo, "the 3D mouse's Undo did not run");
+    press(&mut h, 0b10);
+    assert!(!h.app.prefs_window.shell.open, "Preferences did not open over the card");
+    pen_press(&mut h);
+    assert_eq!(h.app.session.undo.len(), undo, "the pen's Undo did not run");
+    press(&mut h, 0b100);
+    assert!(h.app.docs.closing.is_none(), "Escape answered the card");
+    press(&mut h, 0b01);
+    assert_eq!(h.app.session.undo.len(), undo - 1, "with the card gone the button works");
 }

@@ -340,45 +340,81 @@ pub fn pick(policy: Policy) -> Option<(wgpu::Adapter, AdapterReport)> {
     pick_among(adapters().0, policy)
 }
 
-/// Open the first device that works, in the existing adapter preference order.
+/// Open the first device that works, in the existing adapter preference order. When both native
+/// backends on Windows (`VULKAN | DX12`) are eligible, check Vulkan for an admitted discrete GPU
+/// first so a standalone Vulkan card skips enumerating D3D12.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn open_headless_device(policy: Policy) -> crate::Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    let found = adapters().0.into_iter().map(|adapter| {
-        let info = adapter.get_info();
-        let device_type = info.device_type;
-        (adapter, device_type, report(&info))
-    });
-    let (adapter, (device, queue)) = open_first(policy, found, crate::open_device)?;
+    let tag = |all: Vec<wgpu::Adapter>| {
+        all.into_iter().map(|adapter| {
+            let info = adapter.get_info();
+            (adapter, info.device_type, report(&info))
+        })
+    };
+    let (adapter, (device, queue)) = if native_backends() == (wgpu::Backends::VULKAN | wgpu::Backends::DX12) {
+        let for_backend = |backends| {
+            let mut desc = crate::instance_descriptor_from_env();
+            desc.backends = backends;
+            tag(list_adapters(desc, backends)).collect()
+        };
+        open_preferring_discrete(policy, || for_backend(wgpu::Backends::VULKAN), || for_backend(wgpu::Backends::DX12), crate::open_device)?
+    } else {
+        open_preferring_discrete(policy, || tag(adapters().0).collect(), Vec::new, crate::open_device)?
+    };
     Ok((adapter, device, queue))
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
-fn open_first<T, U>(
+fn open_preferring_discrete<T, U>(
     policy: Policy,
-    found: impl IntoIterator<Item = (T, wgpu::DeviceType, AdapterReport)>,
+    first: impl FnOnce() -> Vec<(T, wgpu::DeviceType, AdapterReport)>,
+    fallback: impl FnOnce() -> Vec<(T, wgpu::DeviceType, AdapterReport)>,
     mut open: impl FnMut(&T) -> crate::Result<U>,
 ) -> crate::Result<(T, U)> {
-    let mut found: Vec<_> = found.into_iter().collect();
-    rank_adapters(&mut found, |(_, device_type, _)| *device_type);
     let mut failures = Vec::new();
-    for (adapter, _, info) in found {
-        if !policy.admits(info.tier) {
-            continue;
-        }
-        match open(&adapter) {
-            Ok(device) => return Ok((adapter, device)),
-            Err(error) => {
-                let failure = format!("{} ({}): {error}", info.name, info.backend);
-                log::warn!("Headless adapter failed: {failure}");
-                failures.push(failure);
+    let mut try_ranked = |mut items: Vec<(T, wgpu::DeviceType, AdapterReport)>| {
+        rank_adapters(&mut items, |(_, device_type, _)| *device_type);
+        for (adapter, _, info) in items {
+            if !policy.admits(info.tier) {
+                continue;
+            }
+            match open(&adapter) {
+                Ok(device) => return Some((adapter, device)),
+                Err(error) => {
+                    let failure = format!("{} ({}): {error}", info.name, info.backend);
+                    log::warn!("Headless adapter failed: {failure}");
+                    failures.push(failure);
+                }
             }
         }
+        None
+    };
+    let (discrete, mut rest): (Vec<_>, Vec<_>) = if policy.admits(Tier::Hardware) {
+        first().into_iter().partition(|(_, dt, _)| *dt == wgpu::DeviceType::DiscreteGpu)
+    } else {
+        (Vec::new(), first())
+    };
+    if let Some(hit) = try_ranked(discrete) {
+        return Ok(hit);
+    }
+    rest.extend(fallback());
+    if let Some(hit) = try_ranked(rest) {
+        return Ok(hit);
     }
     if failures.is_empty() {
         Err(crate::GpuError::NoAdapter(policy.name()))
     } else {
         Err(crate::GpuError::Device(format!("under the '{}' policy: {}", policy.name(), failures.join("; "))))
     }
+}
+
+#[cfg(test)]
+fn open_first<T, U>(
+    policy: Policy,
+    found: impl IntoIterator<Item = (T, wgpu::DeviceType, AdapterReport)>,
+    open: impl FnMut(&T) -> crate::Result<U>,
+) -> crate::Result<(T, U)> {
+    open_preferring_discrete(policy, || found.into_iter().collect(), Vec::new, open)
 }
 
 /// The adapter `policy` picks among `found`, as [`pick`] picks among the native backends' (best
@@ -588,5 +624,120 @@ mod tests {
         assert_eq!(native_backends() & !wgpu::Backends::METAL, wgpu::Backends::empty());
         let s = survey(Policy::Auto);
         assert!(s.adapters.iter().all(|a| a.backend == "Metal"), "{s:?}");
+    }
+
+    fn candidate_on(name: &'static str, backend: &'static str, device_type: DeviceType) -> (&'static str, DeviceType, AdapterReport) {
+        let info = AdapterReport {
+            name: name.into(),
+            backend: backend.into(),
+            device_type: format!("{device_type:?}"),
+            driver: String::new(),
+            tier: tier_of(device_type),
+        };
+        (name, device_type, info)
+    }
+
+    #[test]
+    fn vulkan_discrete_skips_dx12_enumeration() {
+        let mut fallback_calls = 0usize;
+        let mut attempted = Vec::new();
+        let opened = open_preferring_discrete(
+            Policy::Auto,
+            || vec![candidate_on("vk-dgpu", "Vulkan", DeviceType::DiscreteGpu)],
+            || {
+                fallback_calls += 1;
+                vec![candidate_on("dx12-dgpu", "Dx12", DeviceType::DiscreteGpu)]
+            },
+            |name| {
+                attempted.push(*name);
+                Ok(())
+            },
+        );
+        assert_eq!(opened.unwrap(), ("vk-dgpu", ()));
+        assert_eq!(attempted, ["vk-dgpu"]);
+        assert_eq!(fallback_calls, 0);
+    }
+
+    #[test]
+    fn integrated_vulkan_falls_back_to_discrete_dx12() {
+        let mut fallback_calls = 0usize;
+        let mut attempted = Vec::new();
+        let opened = open_preferring_discrete(
+            Policy::Auto,
+            || vec![candidate_on("vk-igpu", "Vulkan", DeviceType::IntegratedGpu)],
+            || {
+                fallback_calls += 1;
+                vec![candidate_on("dx12-dgpu", "Dx12", DeviceType::DiscreteGpu)]
+            },
+            |name| {
+                attempted.push(*name);
+                Ok(())
+            },
+        );
+        assert_eq!(fallback_calls, 1);
+        assert_eq!(attempted, ["dx12-dgpu"]);
+        assert_eq!(opened.unwrap(), ("dx12-dgpu", ()));
+    }
+
+    #[test]
+    fn refused_vulkan_discrete_tries_dx12_without_retrying_and_keeps_errors() {
+        let mut attempted = Vec::new();
+        let opened = open_preferring_discrete(
+            Policy::Auto,
+            || vec![candidate_on("vk-dgpu", "Vulkan", DeviceType::DiscreteGpu), candidate_on("vk-igpu", "Vulkan", DeviceType::IntegratedGpu)],
+            || vec![candidate_on("dx12-dgpu", "Dx12", DeviceType::DiscreteGpu)],
+            |name| {
+                attempted.push(*name);
+                if *name == "vk-dgpu" { Err(crate::GpuError::Device("vk failed".into())) } else { Ok(()) }
+            },
+        );
+        assert_eq!(opened.unwrap(), ("dx12-dgpu", ()));
+        assert_eq!(attempted, ["vk-dgpu", "dx12-dgpu"]);
+
+        attempted.clear();
+        let err = open_preferring_discrete::<&'static str, ()>(
+            Policy::Auto,
+            || vec![candidate_on("vk-dgpu", "Vulkan", DeviceType::DiscreteGpu), candidate_on("vk-igpu", "Vulkan", DeviceType::IntegratedGpu)],
+            || vec![candidate_on("dx12-dgpu", "Dx12", DeviceType::DiscreteGpu)],
+            |name| {
+                attempted.push(*name);
+                Err(crate::GpuError::Device(format!("{name} failed")))
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(attempted, ["vk-dgpu", "dx12-dgpu", "vk-igpu"]);
+        assert!(err.contains("vk-dgpu (Vulkan): the GPU device could not be opened: vk-dgpu failed"), "{err}");
+        assert!(err.contains("dx12-dgpu (Dx12): the GPU device could not be opened: dx12-dgpu failed"), "{err}");
+    }
+
+    #[test]
+    fn software_policy_checks_fallback_and_ignores_discrete() {
+        let mut fallback_calls = 0usize;
+        let mut attempted = Vec::new();
+        let opened = open_preferring_discrete(
+            Policy::Software,
+            || vec![candidate_on("vk-dgpu", "Vulkan", DeviceType::DiscreteGpu)],
+            || {
+                fallback_calls += 1;
+                vec![candidate_on("warp", "Dx12", DeviceType::Cpu)]
+            },
+            |name| {
+                attempted.push(*name);
+                Ok(())
+            },
+        );
+        assert_eq!(fallback_calls, 1);
+        assert_eq!(attempted, ["warp"]);
+        assert_eq!(opened.unwrap(), ("warp", ()));
+    }
+
+    #[test]
+    fn empty_lists_return_same_no_adapter_error() {
+        for policy in [Policy::Auto, Policy::Hardware, Policy::Software] {
+            let expected = open_first::<&'static str, ()>(policy, [], |_| Ok(())).unwrap_err().to_string();
+            let got = open_preferring_discrete::<&'static str, ()>(policy, Vec::new, Vec::new, |_| Ok(())).unwrap_err().to_string();
+            assert_eq!(got, expected);
+        }
     }
 }

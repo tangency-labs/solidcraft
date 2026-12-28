@@ -5,7 +5,6 @@
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_kernel::api::record::Vec3;
-use solidcraft_kernel::services::tess::EvaluateMesh as _;
 
 use super::run;
 use crate::*;
@@ -280,7 +279,10 @@ fn assert_as_evaluated_afresh(s: &Session) {
         assert!(x.edges.iter().flatten().zip(y.edges.iter().flatten()).all(|(p, q)| p.dist(*q) < 1e-7), "{}: edges", a.name);
         assert_same_surface(&x, &y, &a.name);
         // A plan's ties fall by the pose it was made at.
-        let (x, y) = (a.display_plan().unwrap().evaluate_mesh(), b.display_plan().unwrap().evaluate_mesh());
+        let (x, y) = (
+            solidcraft_kernel::evaluate::plan_mesh(&a.display_plan().unwrap()).unwrap(),
+            solidcraft_kernel::evaluate::plan_mesh(&b.display_plan().unwrap()).unwrap(),
+        );
         assert_eq!(x.triangles.len(), y.triangles.len(), "{}: plan", a.name);
         assert_same_surface(&x, &y, &a.name);
     }
@@ -476,7 +478,7 @@ fn a_joint_drive_evaluates_only_what_reads_the_mirrored_copy() {
 fn a_joint_drive_keeps_a_combined_mirror_inside_the_part_it_moves() {
     for inside in [true, false] {
         let mut s = Session::default();
-        let (component, _) = moved_arm(&mut s);
+        let (component, occurrence) = moved_arm(&mut s);
         run(
             &mut s,
             "joint.as_built",
@@ -485,7 +487,14 @@ fn a_joint_drive_keeps_a_combined_mirror_inside_the_part_it_moves() {
         if inside {
             run(&mut s, "component.activate", json!({"component": component}));
         }
-        run(&mut s, "solid.mirror", json!({"bodies": ["ArmBody"], "plane": "YZ", "combine": true}));
+        // Bare picks of the active component's own bodies leave `placements` empty, so pass
+        // `placements` explicitly here to keep exercising relative-frame caching (#14271).
+        let params = if inside {
+            json!({"bodies": ["ArmBody"], "plane": "YZ", "combine": true, "placements": [[occurrence]]})
+        } else {
+            json!({"bodies": ["ArmBody"], "plane": "YZ", "combine": true})
+        };
+        run(&mut s, "solid.mirror", params);
         let placed =
             s.doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Mirror { placements, .. } if !placements.is_empty()));
         assert!(placed, "the mirror keeps the placement it picked the body at");
@@ -785,4 +794,211 @@ fn mirror_explicit_placement_is_not_shadowed_by_same_named_root_body() {
     s.refresh();
     let err_copy = s.model.result(mirror).and_then(|r| r.error.as_deref()).unwrap_or("");
     assert!(err_copy.contains("no longer shows it"), "root pattern copy must not shadow explicit placement: {err_copy:?}");
+}
+
+/// A Thicken that cuts or joins builds its slab from the mirrored copy of a sheet in a part a
+/// joint turns: driving the joint moves the copy (a pose-only mirror), so the Thicken is evaluated
+/// again and meets its target where the copy now is. The sheet is 10 × 10 at x 10…20, y 0…10 in
+/// the part, its copy at x -20…-10 over the root's 10 × 10 × 5 block (z -5…0). Thickened 2 mm
+/// down, the cut leaves 500 - 200 = 300; 2 mm up, the join makes 700. Turned 90° about z, the
+/// sheet is at x -10…0, y 10…20 and its copy at x 0…10, y 10…20, clear of the block, which keeps
+/// its 500 (a cut) or holds its own 500 beside the 200 slab (a join). Only the mirror and the
+/// Thicken are evaluated again; a Thicken kept from before would leave the slab where the copy was.
+#[test]
+fn a_thicken_of_a_mirrored_sheet_follows_a_joint_drive() {
+    for (operation, thickness, at_rest, turned) in [("cut", -2, 300.0, 500.0), ("join", 2, 700.0, 700.0)] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sheet sketch"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "Sheet sketch", "body_name": "Sheet"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(
+            &mut s,
+            "joint.as_built",
+            json!({"type": "revolute", "name": "Pan", "a": 0, "b": "Arm", "at": {"occurrence": 0, "point": [0, 0, 0], "z": [0, 0, 1]}}),
+        );
+        let copy = created(&run(&mut s, "solid.mirror", json!({"bodies": ["Sheet"], "plane": "YZ"})));
+        run(&mut s, "solid.box", json!({"corner": [-20, 0, -5], "length": 10, "width": 10, "height": 5, "body_name": "Block"}));
+        run(&mut s, "surface.thicken", json!({"bodies": [copy], "thickness": thickness, "operation": operation, "targets": ["Block"]}));
+        let volume = |s: &Session| s.world_state().unwrap().body("Block").unwrap().measure().unwrap().volume;
+        assert!((volume(&s) - at_rest).abs() < 1e-6, "{operation} at rest: {}", volume(&s));
+        run(&mut s, "joint.drive", json!({"joint": "Pan", "value": 90, "quiet": true}));
+        assert_eq!(s.model.last_recomputed + s.model.last_restored, 2, "the mirror and the {operation} Thicken at 90°");
+        assert!((volume(&s) - turned).abs() < 1e-6, "{operation} at 90°: {}", volume(&s));
+        assert_model_as_evaluated_afresh(&s);
+        run(&mut s, "joint.drive", json!({"joint": "Pan", "value": 0, "quiet": true}));
+        assert!((volume(&s) - at_rest).abs() < 1e-6, "{operation} back at 0°: {}", volume(&s));
+        assert_model_as_evaluated_afresh(&s);
+    }
+}
+
+/// The world boxes of every body, each `[min x, min y, max x, max y]` in whole micrometres, sorted.
+fn plan_boxes(s: &Session) -> Vec<[i64; 4]> {
+    let um = |x: f64| (x * 1000.0).round() as i64;
+    let mut boxes: Vec<[i64; 4]> = s
+        .world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .map(|b| {
+            let b = b.mesh().bounds();
+            [um(b.min.x), um(b.min.y), um(b.max.x), um(b.max.y)]
+        })
+        .collect();
+    boxes.sort_unstable();
+    boxes
+}
+
+/// A body of a component patterned or mirrored while that component is active, in a design where
+/// a part was moved before: the copies are bodies of the component, so a second placement of it
+/// shows them too. Before, they stayed at the first placement alone, without a word, though the
+/// same steps with nothing moved gave both placements all of them. The seed is a 10 x 6 x 4 mm box
+/// at x 10 to 20, y 0 to 6 in its component; the second placement stands 100 mm further along y.
+#[test]
+fn every_placement_shows_the_copies_made_inside_a_component() {
+    let boxes: [(&str, &[[i64; 4]]); 3] = [
+        ("solid.pattern.circular", &[[10, 0, 20, 6], [-6, 10, 0, 20], [-20, -6, -10, 0], [0, -20, 6, -10]]),
+        ("solid.pattern.rectangular", &[[10, 0, 20, 6], [30, 0, 40, 6], [50, 0, 60, 6]]),
+        ("solid.mirror", &[[10, 0, 20, 6], [-20, 0, -10, 6]]),
+    ];
+    for (command, local) in boxes {
+        for (itself, copied_first) in [(false, false), (true, false), (false, true), (true, true)] {
+            let what = format!("{command}, the component itself moved: {itself}, placed again before: {copied_first}");
+            let mut s = Session::default();
+            let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 10, "width": 6, "height": 4, "body_name": "Seed"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            let moved = if itself { part.clone() } else { run(&mut s, "component.create", json!({"name": "Other", "grounded": false})) };
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "occurrence.move", json!({"occurrence": moved["occurrence"], "translate": [30, 5, 0]}));
+            let again = json!({"component": part["component"], "translate": [0, 100, 0]});
+            if copied_first {
+                run(&mut s, "occurrence.copy", again.clone());
+            }
+            // Where the component stands, as commands take points: in the world.
+            let (x, y) = if itself { (30, 5) } else { (0, 0) };
+            let params = match command {
+                "solid.pattern.circular" => {
+                    json!({"bodies": ["Seed"], "count": 4, "angle": "360 deg", "axis": {"origin": [x, y, 0], "dir": [0, 0, 1]}})
+                }
+                "solid.pattern.rectangular" => json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20}),
+                _ => json!({"bodies": ["Seed"], "plane": {"origin": [x, y, 0], "normal": [1, 0, 0]}}),
+            };
+            run(&mut s, "component.activate", json!({"component": part["component"]}));
+            let r = run(&mut s, command, params);
+            assert!(r["warning"].is_null(), "{what}: {r}");
+            run(&mut s, "component.activate", json!({"component": 0}));
+            if !copied_first {
+                run(&mut s, "occurrence.copy", again);
+            }
+            let mut want: Vec<[i64; 4]> = [0, 100]
+                .iter()
+                .flat_map(|up| local.iter().map(move |b| [b[0] + x, b[1] + y + up, b[2] + x, b[3] + y + up].map(|v| v * 1000)))
+                .collect();
+            want.sort_unstable();
+            assert_eq!(plan_boxes(&s), want, "{what}");
+            let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert_eq!(plan_boxes(&reopened), want, "{what}, reopened");
+        }
+    }
+}
+
+/// The same for a body made at the top of the design and moved into the component, as an imported
+/// one is: once there it is the component's own.
+#[test]
+fn every_placement_shows_the_copies_of_a_body_moved_into_the_component() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 10, "width": 6, "height": 4, "body_name": "Seed"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [30, 5, 0]}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Seed"], "component": "Part"}));
+    run(&mut s, "component.activate", json!({"component": part["component"]}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"component": part["component"], "translate": [0, 100, 0]}));
+    // The seed stayed where it was in the world.
+    let mut want: Vec<[i64; 4]> = [0, 100].iter().flat_map(|y| [10, 30, 50].map(|x| [x, *y, x + 10, y + 6].map(|v| v * 1000))).collect();
+    want.sort_unstable();
+    assert_eq!(plan_boxes(&s), want);
+}
+
+/// A body picked at another placement than the active one is still copied at that placement alone,
+/// and a pattern saved with its placement keeps it when it is edited.
+#[test]
+fn a_placement_picked_or_saved_keeps_the_copies_there() {
+    let placements = |s: &Session| match &s.doc.features.last().unwrap().kind {
+        solidcraft_doc::FeatureKind::Pattern { placements, .. } | solidcraft_doc::FeatureKind::Mirror { placements, .. } => placements.clone(),
+        other => panic!("{other:?}"),
+    };
+    let part_twice = |s: &mut Session| {
+        let part = run(s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(s, "solid.box", json!({"corner": [10, 0, 0], "length": 10, "width": 6, "height": 4, "body_name": "Seed"}));
+        run(s, "component.activate", json!({"component": 0}));
+        let second = run(s, "occurrence.copy", json!({"component": part["component"], "translate": [0, 100, 0]}))["occurrence"].as_u64().unwrap();
+        run(s, "component.activate", json!({"component": part["component"]}));
+        (part["occurrence"].as_u64().unwrap(), second)
+    };
+    let mut s = Session::default();
+    let (_, second) = part_twice(&mut s);
+    run(&mut s, "solid.mirror", json!({"bodies": ["Seed (Part:2)"], "plane": "YZ"}));
+    assert_eq!(placements(&s), [vec![second]]);
+    assert_eq!(plan_boxes(&s).len(), 3, "both seeds and one copy");
+
+    let mut s = Session::default();
+    let (first, _) = part_twice(&mut s);
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": "Row"}));
+    assert_eq!(plan_boxes(&s).len(), 4, "both placements show the seed and its copy");
+    // As earlier versions saved it.
+    if let Some(solidcraft_doc::FeatureKind::Pattern { placements, .. }) = s.doc_mut().features.last_mut().map(|f| &mut f.kind) {
+        *placements = vec![vec![first]];
+    }
+    s.refresh();
+    assert_eq!(plan_boxes(&s).len(), 3, "the copy at the first placement alone");
+    let params = json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20});
+    run(&mut s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": params}));
+    assert_eq!(placements(&s), [vec![first]]);
+    assert_eq!(plan_boxes(&s).len(), 4, "both seeds and two copies");
+    // A copy picked to skip in the edit's preview is one the edit has.
+    let row = s.doc.features.last().unwrap().id;
+    let mut params = json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20});
+    let markers = s.pattern_marker_info_for_edit("solid.pattern.rectangular", &params, Some(row)).unwrap().markers;
+    assert_eq!(markers.len(), 2);
+    params["skip_members"] = json!([markers[0].member]);
+    run(&mut s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": params}));
+    assert_eq!(placements(&s), [vec![first]]);
+    assert_eq!(plan_boxes(&s).len(), 3, "both seeds and the copy not skipped");
+}
+
+/// The copies are made at the component's second placement, turned 90 degrees about z and 200 mm
+/// along x, while that one is active: a point (x, y) of the component stands at (200 - y, x) there.
+/// The first placement shows the same copies in its own frame.
+#[test]
+fn copies_made_at_a_turned_second_placement_show_at_the_first() {
+    let commands: [(&str, Value, &[[i64; 4]]); 3] = [
+        (
+            "solid.pattern.circular",
+            json!({"count": 4, "angle": "360 deg", "axis": {"origin": [200, 0, 0], "dir": [0, 0, 1]}}),
+            &[[10, 0, 20, 6], [-6, 10, 0, 20], [-20, -6, -10, 0], [0, -20, 6, -10]],
+        ),
+        ("solid.pattern.rectangular", json!({"dir1": [0, 1, 0], "count1": 3, "spacing1": 20}), &[[10, 0, 20, 6], [30, 0, 40, 6], [50, 0, 60, 6]]),
+        ("solid.mirror", json!({"plane": {"origin": [200, 0, 0], "normal": [0, 1, 0]}}), &[[10, 0, 20, 6], [-20, 0, -10, 6]]),
+    ];
+    for (command, mut params, local) in commands {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 10, "width": 6, "height": 4, "body_name": "Seed"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let second = run(&mut s, "occurrence.copy", json!({"component": part["component"], "translate": [0, 100, 0]}))["occurrence"].clone();
+        run(&mut s, "occurrence.move", json!({"occurrence": second, "to_matrix": [0, -1, 0, 200, 1, 0, 0, 0, 0, 0, 1, 0]}));
+        run(&mut s, "component.activate", json!({"component": part["component"], "occurrence": second, "path": [second]}));
+        params["bodies"] = json!(["Seed (Part:2)"]);
+        run(&mut s, command, params);
+        let turned = |b: &[i64; 4]| [200 - b[3], b[0], 200 - b[1], b[2]];
+        let mut want: Vec<[i64; 4]> = local.iter().flat_map(|b| [*b, turned(b)]).map(|b| b.map(|v| v * 1000)).collect();
+        want.sort_unstable();
+        assert_eq!(plan_boxes(&s), want, "{command}");
+    }
 }

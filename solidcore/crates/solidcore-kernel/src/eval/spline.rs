@@ -24,11 +24,9 @@ use crate::nurbs::srf_nurb::EuclidNet;
 
 /// The highest spline degree the evaluator takes (`solidcore-nurbs`, shared with the applications).
 pub use solidcore_nurbs::MAX_SPLINE_DEGREE;
-/// Most knots in one evaluable knot vector. A record spline of `131_072` controls has at most
-/// degree 16, so at most `131_089` knots; `262_144` covers that.
-pub const MAX_EVAL_KNOTS: usize = 1 << 18;
-/// Most control points in one evaluable surface.
-pub const MAX_EVAL_POINTS: usize = 1 << 18;
+/// Most knots in one evaluable knot vector, and most control points in one evaluable surface
+/// (`solidcore-nurbs`, shared with the applications).
+pub use solidcore_nurbs::{MAX_EVAL_KNOTS, MAX_EVAL_POINTS};
 
 /// The highest total order of [`Partials`].
 pub const MAX_PARTIAL_ORDER: usize = 4;
@@ -50,6 +48,34 @@ pub(crate) fn tabulate(mut f: impl FnMut(usize, usize) -> Option<Vec3>) -> Optio
         *d.get_mut(i)?.get_mut(j)? = x;
     }
     Some(d)
+}
+
+/// The first three derivatives of the parameter line `uv + t * [u, v]` at the point whose partials
+/// are `d` (the chain rule along a straight line of parameters). `None` when one is not finite.
+#[must_use]
+pub fn line_derivatives(d: &Partials, [u, v]: [f64; 2]) -> Option<[Vec3; 3]> {
+    let d1 = d[1][0] * u + d[0][1] * v;
+    let d2 = d[2][0] * (u * u) + d[1][1] * (2.0 * u * v) + d[0][2] * (v * v);
+    let d3 = d[3][0] * (u * u * u)
+        + d[2][1] * (3.0 * u * u * v)
+        + d[1][2] * (3.0 * u * v * v)
+        + d[0][3] * (v * v * v);
+    [d1, d2, d3]
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some([d1, d2, d3])
+}
+
+/// The parameter step `[du, dv]` that moves along the tangent `w`: `S_u du + S_v dv = w`. `None`
+/// where the partials `su` and `sv` span no plane.
+fn parameter_step(su: Vec3, sv: Vec3, w: Vec3) -> Option<[f64; 2]> {
+    let (a, b, c) = (su.dot(su), su.dot(sv), sv.dot(sv));
+    let det = a * c - b * b;
+    let scale = a.max(c);
+    (det > 1e-12 * scale * scale).then(|| {
+        let (p, q) = (w.dot(su), w.dot(sv));
+        [(c * p - b * q) / det, (a * q - b * p) / det]
+    })
 }
 
 /// The `k`-th derivatives of cos and sin at `t`: `cos(t + kπ/2)` and `sin(t + kπ/2)`.
@@ -74,6 +100,14 @@ pub fn basis_check(p: usize, n: usize, knots: &[f64]) -> bool {
 /// range's end for derivatives of the second order and up: rounding (a boundary point carried
 /// off by a pcurve's evaluation), not an extrapolation.
 const BOUNDARY_ROUNDING: f64 = 1e-9;
+
+/// How far from an interior knot, relative to the range's width, a parameter is still at the knot:
+/// what a projection leaves of it.
+const KNOT_ROUNDING: f64 = 1e-9;
+
+/// How many units in the last place of the range's larger bound such a parameter may be off as
+/// well: where the range starts far from 0, its width says nothing of the rounding there.
+const KNOT_ROUNDING_ULPS: f64 = 64.0;
 
 /// `t` on the knot range `[knots[p], knots[n]]`: the range's end when `t` is past it by no more
 /// than rounding ([`BOUNDARY_ROUNDING`]), `None` when farther out (higher derivatives are taken
@@ -223,8 +257,16 @@ impl EvalCurve {
     /// Past the knot range by no more than rounding, `t` is the range's end; farther out,
     /// `None`.
     pub fn derivatives(&self, t: f64, order: usize) -> Option<Vec<Vec3>> {
+        self.derivatives_from(t, order, false)
+    }
+
+    /// [`EvalCurve::derivatives`] from the side of `t` named where `t` is a knot: with `below`,
+    /// those of the span that ends there (the curve as it arrives at `t`), else of the span
+    /// that starts there. Elsewhere the two are the same.
+    #[must_use]
+    pub fn derivatives_from(&self, t: f64, order: usize, below: bool) -> Option<Vec<Vec3>> {
         let t = onto_knots(&self.knots, self.degree, self.ctrl.len(), t)?;
-        self.derivs_from(t, order, Side::Left)
+        self.derivs_from(t, order, if below { Side::Right } else { Side::Left })
     }
 
     /// The homogeneous Bézier control points of the curve's piece over `[ta, tb]`, which lies
@@ -265,10 +307,9 @@ impl EvalCurve {
         // The span `ta` lies in: from its start up to, not including, its end. Not the span
         // of the piece's middle: that rounds onto the next knot for a piece ending at it whose
         // start is the float below.
-        let mut span = degree;
-        while span + 1 < count && *knots.get(span + 1)? <= ta {
-            span += 1;
-        }
+        // Searched by halves: a curve is taken apart span by span, so a walk from its first knot
+        // would cost the square of its spans.
+        let mut span = degree + knots.get(degree + 1..count)?.partition_point(|k| *k <= ta);
         // `ta` at the interval's end (`tb` is then too): the last span with any width.
         while span > degree && *knots.get(span)? >= *knots.get(span + 1)? {
             span -= 1;
@@ -323,6 +364,129 @@ impl EvalCurve {
             })
             .collect()
     }
+
+    /// Whether the curve over `[ta, tb]` strays from the straight segment between its own ends
+    /// there by more than `tol`, anywhere. `chord` is that segment as the caller drew it: its
+    /// ends may be off the curve's by a vertex's tolerance, which does not count as straying.
+    ///
+    /// Every knot span is settled on its control points, not on points of the curve, so a bump
+    /// between any points looked at is found. A piece of positive weights lies within the convex
+    /// hull of its control points, and the distance to a segment is largest over a hull at one of
+    /// them: a piece whose control points are all within `tol` is within it. One that starts or
+    /// ends past `tol` strays. Any other is halved, and one still undecided after
+    /// [`MAX_CHORD_HALVINGS`] strays by `tol` to rounding and counts as within. `false` too where
+    /// the control points say nothing: a weight that is not positive, or malformed data.
+    #[must_use]
+    pub fn strays_from_chord(&self, [ta, tb]: [f64; 2], chord: [Vec3; 2], tol: f64) -> bool {
+        let (count, degree) = (self.ctrl.len(), self.degree);
+        if self.nl.is_none() || !(ta < tb) {
+            return false;
+        }
+        let Some(inner) = self.knots.get(degree..=count) else {
+            return false;
+        };
+        // The knot spans `[ta, tb]` runs through, the first and the last.
+        let first = degree + inner.partition_point(|k| *k <= ta).saturating_sub(1);
+        let last = degree + inner.partition_point(|k| *k < tb).saturating_sub(1);
+        let (first, last) = (first.min(count - 1), last.min(count - 1));
+        let Some(near) = self.ctrl.get(first - degree..=last.max(first)) else {
+            return false;
+        };
+        if near
+            .iter()
+            .any(|h| !(h[3] > 0.0 && h[3].is_finite() && h.iter().all(|x| x.is_finite())))
+        {
+            return false;
+        }
+        let within = |cp: &[[f64; 4]], chord: [Vec3; 2]| {
+            cp.iter().all(|h| to_segment(euclid(h), chord) <= tol)
+        };
+        if within(near, chord) {
+            return false;
+        }
+        let mut pieces: Vec<(Vec<[f64; 4]>, u32)> = Vec::new();
+        for span in first..=last {
+            let (Some(&a), Some(&b)) = (self.knots.get(span), self.knots.get(span + 1)) else {
+                continue;
+            };
+            let (a, b) = (a.max(ta), b.min(tb));
+            if !(a < b) {
+                continue;
+            }
+            let Some(piece) = self.bezier(a, b) else {
+                return false;
+            };
+            pieces.push((piece.into_iter().map(|(p, _)| p).collect(), 0));
+        }
+        let ends = [
+            pieces.first().and_then(|(cp, _)| cp.first()),
+            pieces.last().and_then(|(cp, _)| cp.last()),
+        ];
+        let [Some(from), Some(to)] = ends else {
+            return false;
+        };
+        let chord = [euclid(from), euclid(to)];
+        while let Some((cp, depth)) = pieces.pop() {
+            if within(&cp, chord) {
+                continue;
+            }
+            if [cp.first(), cp.last()]
+                .into_iter()
+                .flatten()
+                .any(|h| to_segment(euclid(h), chord) > tol)
+            {
+                return true;
+            }
+            if depth < MAX_CHORD_HALVINGS {
+                let (left, right) = halves(cp);
+                pieces.push((left, depth + 1));
+                pieces.push((right, depth + 1));
+            }
+        }
+        false
+    }
+}
+
+/// The most halvings [`EvalCurve::strays_from_chord`] makes of one knot span's piece.
+const MAX_CHORD_HALVINGS: u32 = 24;
+
+/// The point of a homogeneous control point.
+fn euclid(h: &[f64; 4]) -> Vec3 {
+    Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])
+}
+
+/// The distance from `p` to the segment between `a` and `b`.
+fn to_segment(p: Vec3, [a, b]: [Vec3; 2]) -> f64 {
+    let along = b - a;
+    let length2 = along.len2();
+    let t = if length2 > 0.0 {
+        ((p - a).dot(along) / length2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p - (a + along * t)).len()
+}
+
+/// The control points of the two halves of the Bézier piece on `points` (de Casteljau's steps
+/// at the middle).
+fn halves(points: Vec<[f64; 4]>) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    let mut level = points;
+    while let (Some(&first), Some(&last)) = (level.first(), level.last()) {
+        left.push(first);
+        right.push(last);
+        level = level
+            .iter()
+            .zip(level.iter().skip(1))
+            .map(|(a, b)| {
+                std::array::from_fn(|i| {
+                    0.5 * (a.get(i).copied().unwrap_or(0.0) + b.get(i).copied().unwrap_or(0.0))
+                })
+            })
+            .collect();
+    }
+    right.reverse();
+    (left, right)
 }
 
 /// A rational tensor B-spline: control point `(i, j)` is `ctrl[j·count[0] + i]`.
@@ -341,6 +505,9 @@ pub struct Nurbs {
     /// NLib's surface and its Euclidean net, `None` when the data are malformed (nothing
     /// then evaluates).
     nl: Option<(NlSurface, EuclidNet)>,
+    /// Cached projection search grid ([`super::uv::Starts`]), built lazily on first projection so
+    /// repeated [`super::SurfaceEval::project`] / [`super::uv::project`] calls reuse one grid.
+    starts: uv::Starts,
 }
 
 impl Nurbs {
@@ -349,6 +516,47 @@ impl Nurbs {
         let [k0, k1] = &self.knots;
         let ([p0, p1], [n0, n1]) = (self.degree, self.count);
         Some([onto_knots(k0, p0, n0, u)?, onto_knots(k1, p1, n1, v)?])
+    }
+
+    /// The partials at (u, v), each parameter at a knot read on its side's span.
+    fn partials(&self, [u, v]: [f64; 2], [side_u, side_v]: [Side; 2]) -> Option<Partials> {
+        let (surface, _) = self.nl.as_ref()?;
+        let d = surface
+            .derivs(
+                u,
+                v,
+                side_u,
+                side_v,
+                true,
+                MAX_PARTIAL_ORDER,
+                MAX_PARTIAL_ORDER,
+            )
+            .ok()?;
+        tabulate(|i, j| d.get(i)?.get(j).copied())
+    }
+
+    /// The knot of direction `d` that `t` (on its range) is at, to rounding
+    /// ([`KNOT_ROUNDING`], the same wherever the range starts): an interior knot (of several, the last one the step `into` passes),
+    /// or where the spline closes along `d` the end of the range that a step `into` runs into the
+    /// range from. `None` at no knot and at an open end.
+    fn knot_at(&self, d: usize, t: f64, into: f64) -> Option<f64> {
+        let knots = self.knots.get(d)?;
+        let lo = *knots.get(*self.degree.get(d)?)?;
+        let hi = *knots.get(*self.count.get(d)?)?;
+        let slack = KNOT_ROUNDING * (hi - lo).abs()
+            + KNOT_ROUNDING_ULPS * f64::EPSILON * lo.abs().max(hi.abs());
+        let at = |k: f64| (t - k).abs() <= slack;
+        if at(lo) || at(hi) {
+            let closed = *self.closed.get(d)?;
+            return closed.then_some(if into < 0.0 { hi } else { lo });
+        }
+        // Knots closer together than the slack bound slivers: the span past all of them is meant.
+        let near = knots.iter().copied().filter(|k| at(*k));
+        if into < 0.0 {
+            near.min_by(f64::total_cmp)
+        } else {
+            near.max_by(f64::total_cmp)
+        }
     }
 
     /// NLib's surface on the net as it is (a non-rational net carries no weights), `None` when
@@ -385,6 +593,10 @@ impl Nurbs {
     /// Whole-surface certified bounds for pole classification ([`super::collapse`]).
     pub(super) fn collapse_bounds(&self) -> super::collapse::CollapseBounds {
         self.collapse_bounds
+    }
+    /// Lazily populated projection search grid shared by repeated projections onto this surface.
+    pub(super) fn starts(&self) -> &uv::Starts {
+        &self.starts
     }
 }
 
@@ -474,6 +686,7 @@ impl EvalSurface {
             closed,
             collapse_bounds,
             nl,
+            starts: uv::Starts::default(),
         }))
     }
 
@@ -656,18 +869,12 @@ impl EvalSurface {
             EvalSurface::Plane { .. } => Some((Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)),
             EvalSurface::Nurbs(n) => {
                 let [u, v] = n.onto_knots(self.wrap([u, v]))?;
-                let d =
-                    n.nl.as_ref()?
-                        .0
-                        .derivs(u, v, Side::Left, Side::Left, true, 2, 2)
-                        .ok()?;
-                let at = |i: usize, j: usize| {
-                    d.get(i)
-                        .and_then(|r| r.get(j))
-                        .copied()
-                        .filter(|x| x.is_finite())
-                };
-                Some((at(2, 0)?, at(1, 1)?, at(0, 2)?))
+                let (nl, euclid) = n.nl.as_ref()?;
+                let mut d = [[Vec3::ZERO; 3]; 3];
+                nl.second_derivs_net_into(Some(euclid), u, v, Side::Left, Side::Left, true, &mut d)
+                    .ok()?;
+                let [[_, _, vv], [_, uv, _], [uu, _, _]] = d;
+                (uu.is_finite() && uv.is_finite() && vv.is_finite()).then_some((uu, uv, vv))
             }
             EvalSurface::Revolved { .. } => {
                 let d = self.partials(u, v)?;
@@ -702,18 +909,51 @@ impl EvalSurface {
                 return None;
             }
         }
-        let d = self.partials(uv[0], uv[1])?;
-        let [u, v] = direction;
-        let d1 = d[1][0] * u + d[0][1] * v;
-        let d2 = d[2][0] * (u * u) + d[1][1] * (2.0 * u * v) + d[0][2] * (v * v);
-        let d3 = d[3][0] * (u * u * u)
-            + d[2][1] * (3.0 * u * u * v)
-            + d[1][2] * (3.0 * u * v * v)
-            + d[0][3] * (v * v * v);
-        [d1, d2, d3]
-            .iter()
-            .all(|v| v.is_finite())
-            .then_some([d1, d2, d3])
+        line_derivatives(&self.partials(uv[0], uv[1])?, direction)
+    }
+
+    /// The [`Self::partials`] on the side of a knot a face keeps, for a face whose boundary runs
+    /// along the knot at `uv` in the direction `run`, the face on its left seen from the natural
+    /// normal `S_u × S_v`. The spans either side can bend differently, and the one past the
+    /// boundary is no part of the face. A knot that crosses the boundary has the face on both
+    /// sides: it is read as [`Self::partials`] reads it, so two faces that meet along the boundary
+    /// read it alike. `along` is the tangent the caller reads the shape along. The ends of a
+    /// direction the spline closes along are a knot too. `None` where no knot runs along the boundary (to rounding, [`KNOT_ROUNDING`]),
+    /// where `along` runs along the boundary, where the kept span has no tangent plane, and on any
+    /// other surface.
+    #[must_use]
+    pub fn partials_kept(&self, uv: [f64; 2], run: Vec3, along: Vec3) -> Option<Partials> {
+        /// The sine of the angle within which two tangents run along each other.
+        const PARALLEL: f64 = 1e-4;
+        let EvalSurface::Nurbs(n) = self else {
+            return None;
+        };
+        let (_, su, sv) = self.derivs(uv[0], uv[1])?;
+        let (run, along) = (run.normalized()?, along.normalized()?);
+        let inwards = su.cross(sv).normalized()?.cross(run).dot(along);
+        if inwards.abs() <= PARALLEL {
+            return None;
+        }
+        // The parameter step along the caller's line, turned to run into the face.
+        let into = parameter_step(su, sv, along)?.map(|x| x * inwards.signum());
+        let [u, v] = n.onto_knots(self.wrap(uv))?;
+        let [ku, kv] = [n.knot_at(0, u, into[0]), n.knot_at(1, v, into[1])];
+        // The boundary runs along a knot of u where it does not move in u, and the same for v.
+        let [ru, rv] = parameter_step(su, sv, run)?;
+        let ku = ku.filter(|_| (ru * su.len()).abs() <= PARALLEL);
+        let kv = kv.filter(|_| (rv * sv.len()).abs() <= PARALLEL);
+        if ku.is_none() && kv.is_none() {
+            return None;
+        }
+        let side = |knot: Option<f64>, x: f64| match knot {
+            Some(_) if x < 0.0 => Side::Right,
+            _ => Side::Left,
+        };
+        n.partials(
+            [ku.unwrap_or(u), kv.unwrap_or(v)],
+            [side(ku, into[0]), side(kv, into[1])],
+        )
+        .filter(|d| parameter_step(d[1][0], d[0][1], along).is_some())
     }
 
     /// The partial derivatives at (u, v) up to the fourth order ([`Partials`]), exactly: a closed
@@ -734,21 +974,7 @@ impl EvalSurface {
                 })
             }),
             EvalSurface::Nurbs(n) => {
-                let [u, v] = n.onto_knots(self.wrap([u, v]))?;
-                let d =
-                    n.nl.as_ref()?
-                        .0
-                        .derivs(
-                            u,
-                            v,
-                            Side::Left,
-                            Side::Left,
-                            true,
-                            MAX_PARTIAL_ORDER,
-                            MAX_PARTIAL_ORDER,
-                        )
-                        .ok()?;
-                tabulate(|i, j| d.get(i)?.get(j).copied())
+                n.partials(n.onto_knots(self.wrap([u, v]))?, [Side::Left, Side::Left])
             }
             EvalSurface::Revolved {
                 profile,

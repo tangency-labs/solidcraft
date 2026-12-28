@@ -333,6 +333,8 @@ fn points_classify_against_a_mesh_body() {
     assert_eq!(m.classify_point(Vec3::new(5.0, 5.0, 5.0)).unwrap(), Outside);
     assert_eq!(m.classify_point(Vec3::new(1.0, 1.0, 0.0)).unwrap(), OnBoundary);
     assert_eq!(m.classify_point(Vec3::X * 10.0).unwrap(), OnBoundary);
+    let points = [Vec3::new(1.0, 1.0, 1.0), Vec3::new(5.0, 5.0, 5.0), Vec3::new(1.0, 1.0, 0.0), Vec3::X * 10.0];
+    assert_eq!(m.classify_points(&points).unwrap(), [Inside, Outside, OnBoundary, OnBoundary]);
 }
 
 #[test]
@@ -437,4 +439,67 @@ fn ops_refusal_on_exact_body_surfaces_reason_not_mesh_error() {
     assert!(matches!(&err, KernelError::Failed(msg) if msg.contains("surface derive failed") && !msg.contains("needs an exact body")), "{err:?}");
     let ray_err = body.fire_ray(Vec3::new(-5.0, 5.0, 5.0), Vec3::X).unwrap_err();
     assert!(matches!(&ray_err, KernelError::Failed(msg) if msg.contains("surface derive failed")), "{ray_err:?}");
+}
+
+/// A 100 x 100 x 1 mm plate on z = 0, and a point on its top (z = 1), 1 mm from the front wall
+/// (y = 0): the point is 0 mm from the top and 1 mm from the wall, but the wall's display
+/// triangles have corners and middles nearer to it than any of the top's.
+fn plate_and_a_point_on_its_top() -> (Body, Vec3) {
+    (box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 1.0)).unwrap(), Vec3::new(50.0, 1.0, 1.0))
+}
+
+/// A face pick takes the face the point lies on, by exact distance; on a body whose record
+/// solidcore-ops refuses, it says why and gives no other face.
+#[test]
+fn a_face_pick_on_a_refused_record_says_why() {
+    let (plate, at) = plate_and_a_point_on_its_top();
+    let face = crate::surfaces::nearest_face(&plate, at).unwrap();
+    assert!(plate.point_lies_on_face(face, at, 1e-9).unwrap().is_some());
+
+    let (refused, _) = plate_and_a_point_on_its_top();
+    refused.ops.refuse(OpsRefusal { why: "surface derive failed".into(), internal: false });
+    let why = crate::surfaces::nearest_face(&refused, at).unwrap_err();
+    assert!(matches!(&why, KernelError::Failed(m) if m.contains("surface derive failed")), "{why:?}");
+}
+
+/// The plate with the back edge of its bottom 1.04 mm loose: over the kernel's 1 mm limit, so it
+/// measures no face of the body. (The record is made here: a stored or imported body comes back
+/// with 1 mm at most, `native::within_tolerance_limit`.) Unstitch at the point on the top says so
+/// and takes no face off, not the front wall. Without a pick it takes all six faces apart, and a
+/// pick on one of those pieces is its only face, whether the kernel takes the piece or not.
+#[test]
+fn unstitch_at_a_point_on_a_body_with_a_loose_edge_says_why() {
+    let (plate, at) = plate_and_a_point_on_its_top();
+    let mut record = plate.record().clone();
+    let loose = record
+        .edges
+        .iter()
+        .position(|e| {
+            e.vertices.into_iter().all(|v| {
+                let [_, y, z] = record.vertices[v as usize].point;
+                y == 100.0 && z == 0.0
+            })
+        })
+        .unwrap();
+    record.edges[loose].tolerance = 1.04;
+    for v in record.edges[loose].vertices {
+        record.vertices[v as usize].tolerance = 1.04;
+    }
+    let body = Body::from_record(record).unwrap();
+    let why = crate::unstitch(&body, &[at]).map(|(pieces, _)| pieces[0].exact_bounds()).unwrap_err();
+    assert!(matches!(&why, KernelError::Failed(m) if m.contains("tolerance")), "{why:?}");
+    let (pieces, rest) = crate::unstitch(&body, &[]).unwrap();
+    assert!(pieces.len() == 6 && pieces.iter().all(|p| (p.face_count(), p.edge_count()) == (1, 4)) && rest.is_none());
+    assert!(pieces.iter().any(|p| p.ops_body().is_none()), "a piece with the loose edge is refused too");
+    for piece in &pieces {
+        assert_eq!(crate::surfaces::nearest_face(piece, at).unwrap(), 0);
+    }
+}
+
+/// A point that is not finite is on no face, and the error is about the point.
+#[test]
+fn a_face_pick_at_a_point_that_is_not_finite_is_refused() {
+    let (plate, _) = plate_and_a_point_on_its_top();
+    let why = crate::surfaces::nearest_face(&plate, Vec3::new(50.0, f64::NAN, 1.0)).unwrap_err();
+    assert!(matches!(&why, KernelError::Invalid(m) if m.contains("not finite")), "{why:?}");
 }

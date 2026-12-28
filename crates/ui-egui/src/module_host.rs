@@ -267,7 +267,7 @@ impl SolveApp {
                 && (query.all || query.module.is_some() || search_shown(id) || navigation_shown(id) || viewport_shown(id))
         });
         let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| cached(&m.module) && selected(&m.module));
-        let tools = crate::tool_form::adapter::descriptions(ctx, self.dialog.as_ref().map(|d| d.opened));
+        let tools = crate::tool_form::adapter::descriptions(ctx, |instance| tool_panel_open(self.dialog.as_ref(), &self.plugin_menu, instance));
         let modules = visible
             .chain(search)
             .chain(visible_filter)
@@ -308,7 +308,9 @@ impl SolveApp {
     }
 
     pub(crate) fn post_module_intents(&mut self, ctx: &egui::Context, p: &Value, reply: Sender<Value>) -> Result<(), String> {
-        self.module_presentation.agent.enqueue(ctx, p, &self.ui_runtime.post(), reply)?;
+        let dialog = self.dialog.as_ref();
+        let plugins = &self.plugin_menu;
+        self.module_presentation.agent.enqueue(ctx, p, &self.ui_runtime.post(), reply, |instance| tool_panel_open(dialog, plugins, instance))?;
         self.module_presentation.waiting.get_or_insert_with(|| (ctx.clone(), false));
         ctx.request_repaint();
         Ok(())
@@ -434,4 +436,14 @@ fn status_spoken(node: &str, shown: &str) -> Option<String> {
         "status/navigation" => Some(solidcraft_ui_text::format("status.navigation", &[("mapping", shown)])),
         _ => None,
     }
+}
+
+fn tool_panel_open(dialog: Option<&crate::dialogs::Dialog>, plugins: &crate::plugin_menu::State, instance: &crate::ui_intent::InstanceEpoch) -> bool {
+    if instance.module == "tool" {
+        return dialog.is_some_and(|d| d.opened == instance.instance);
+    }
+    if instance.module.starts_with("tool:plugin:") {
+        return plugins.has_dialog(instance.instance);
+    }
+    true
 }

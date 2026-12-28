@@ -40,7 +40,7 @@ impl Binding<'_> {
         let mut revision = 0;
         if let Some((prior, rev)) = p.previous.remove(self.id) {
             revision = rev.saturating_add(u64::from(prior != value));
-            if prior != value {
+            if prior != value && !p.expressions.contains_key(self.id) {
                 p.live.remove(self.id);
             }
         }
@@ -49,11 +49,11 @@ impl Binding<'_> {
             Ty::Number { .. } | Ty::Integer { .. } | Ty::Length => CommitPolicy::OnRelease,
             _ => CommitPolicy::OnChange,
         };
-        // Consume a run of previews on this binding before returning it to the
-        // controller. Only the final value reaches drawing and preview work.
+        // Coalesce consecutive Live values for this binding. A terminal edit
+        // waits until the controller has had a chance to settle the preview.
         let available = p.phase.is_none();
         while available
-            && p.pending.front().is_some_and(|e| e.intent.node == *self.id)
+            && p.pending.front().is_some_and(|e| e.intent.node == *self.id && (p.phase.is_none() || e.intent.phase == Phase::Live))
             && let Some(edit) = p.pending.pop_front()
         {
             let phase = edit.intent.phase;

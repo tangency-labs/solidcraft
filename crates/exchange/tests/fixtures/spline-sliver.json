@@ -1,0 +1,308 @@
+{
+  "format": "solidcraft/91",
+  "name": "Untitled",
+  "units": "mm",
+  "params": [
+    {
+      "name": "cal",
+      "expr": "6.83 mm",
+      "unit": "mm",
+      "model": false
+    },
+    {
+      "name": "d1",
+      "expr": "47.2 mm",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d2",
+      "expr": "46.8 mm",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d3",
+      "expr": "cal",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d4",
+      "expr": "cal / 8",
+      "unit": "mm",
+      "model": true
+    }
+  ],
+  "features": [
+    {
+      "id": 1,
+      "name": "stopper",
+      "suppressed": false,
+      "type": "sketch",
+      "plane": {
+        "type": "origin",
+        "name": "XY"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "c1.center",
+            "pos": [0.0, 0.0],
+            "fixed": false
+          },
+          {
+            "id": "c2.center",
+            "pos": [0.0, 0.0],
+            "fixed": false
+          },
+          {
+            "id": "c3.center",
+            "pos": [0.0, 23.4],
+            "fixed": false
+          },
+          {
+            "id": "p1",
+            "pos": [-2.5609078780490124, 23.46064259222553],
+            "fixed": false
+          },
+          {
+            "id": "p2",
+            "pos": [-2.300298, 23.673073],
+            "fixed": false
+          },
+          {
+            "id": "p3",
+            "pos": [-2.327935, 24.032397],
+            "fixed": false
+          },
+          {
+            "id": "p4",
+            "pos": [-2.33052, 24.548565],
+            "fixed": false
+          },
+          {
+            "id": "p5",
+            "pos": [-2.250822, 25.187984],
+            "fixed": false
+          },
+          {
+            "id": "p6",
+            "pos": [-1.944833, 25.866119],
+            "fixed": false
+          },
+          {
+            "id": "p7",
+            "pos": [-1.43092, 26.250652],
+            "fixed": false
+          },
+          {
+            "id": "p8",
+            "pos": [-0.818066, 26.405556],
+            "fixed": false
+          },
+          {
+            "id": "p9",
+            "pos": [-0.773428910864875, 26.814999999999998],
+            "fixed": false
+          },
+          {
+            "id": "p10",
+            "pos": [0.0, 26.814999999999998],
+            "fixed": false
+          },
+          {
+            "id": "q4",
+            "pos": [-3.4146578780490127, 23.35166185897436],
+            "fixed": false
+          }
+        ],
+        "curves": [
+          {
+            "id": "c1",
+            "type": "circle",
+            "c": 1,
+            "r": 23.6,
+            "construction": false
+          },
+          {
+            "id": "c2",
+            "type": "circle",
+            "c": 2,
+            "r": 23.4,
+            "construction": true
+          },
+          {
+            "id": "c3",
+            "type": "circle",
+            "c": 3,
+            "r": 3.415,
+            "construction": false
+          },
+          {
+            "id": "s1",
+            "type": "spline",
+            "pts": [4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+            "control": true,
+            "degree": 5,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "coincident",
+            "p": 1,
+            "q": 0
+          },
+          {
+            "id": "k2",
+            "type": "coincident",
+            "p": 2,
+            "q": 0
+          },
+          {
+            "id": "k3",
+            "type": "point_on_curve",
+            "p": 3,
+            "c": 1
+          },
+          {
+            "id": "k4",
+            "type": "point_on_curve",
+            "p": 14,
+            "c": 2
+          },
+          {
+            "id": "k5",
+            "type": "point_on_curve",
+            "p": 14,
+            "c": 0
+          },
+          {
+            "id": "k6",
+            "type": "point_on_curve",
+            "p": 4,
+            "c": 0
+          },
+          {
+            "id": "k7",
+            "type": "point_on_curve",
+            "p": 13,
+            "c": 2
+          },
+          {
+            "id": "k8",
+            "type": "vertical_points",
+            "p": 0,
+            "q": 3
+          },
+          {
+            "id": "k9",
+            "type": "vertical_points",
+            "p": 3,
+            "q": 13
+          },
+          {
+            "id": "k10",
+            "type": "tangent",
+            "a": 3,
+            "b": 2
+          },
+          {
+            "id": "k11",
+            "type": "diameter",
+            "c": 0,
+            "value": 47.2,
+            "param": "d1"
+          },
+          {
+            "id": "k12",
+            "type": "diameter",
+            "c": 1,
+            "value": 46.8,
+            "param": "d2"
+          },
+          {
+            "id": "k13",
+            "type": "diameter",
+            "c": 2,
+            "value": 6.83,
+            "param": "d3"
+          },
+          {
+            "id": "k14",
+            "type": "distance_x",
+            "p": 14,
+            "q": 4,
+            "value": 0.85375,
+            "param": "d4"
+          }
+        ],
+        "counters": {
+          "c": 3,
+          "k": 14,
+          "p": 10,
+          "s": 1
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "E",
+      "suppressed": false,
+      "body_names": [
+        "Body1"
+      ],
+      "param_names": [
+        "d5"
+      ],
+      "type": "extrude",
+      "sketch": 1,
+      "profiles": {
+        "type": "curves",
+        "loops": [
+          [
+            "c1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "s1",
+            "c3"
+          ]
+        ]
+      },
+      "extent": {
+        "distance": "2 mm",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    }
+  ],
+  "next_id": 3,
+  "reserved_body_names": [
+    "Body1"
+  ],
+  "next_component_color_index": 0
+}

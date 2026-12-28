@@ -117,17 +117,19 @@ pub fn earlier_tools(
                 }
                 continue;
             }
-            FeatureKind::Move { bodies, copy: false, .. } => {
+            FeatureKind::Move { bodies, body_features, copy: false, .. } => {
                 let r = move_matrix(vals, &g.kind);
-                for n in bodies {
-                    if let Some((_, poses)) = tracked.get_mut(n.as_ref()) {
+                for (name, (by, poses)) in &mut tracked {
+                    if bodies.iter().any(|n| n.0 == *name) || body_features.iter().any(|s| s.0 == *by) {
                         // A move the walk can't work out: those bodies' places are no longer known.
                         *poses = r.map_or_else(Vec::new, |r| poses.iter().map(|(s, m, k)| (*s, crate::mat_mul(&r, m), *k)).collect());
                     }
                 }
                 continue;
             }
-            FeatureKind::Move { bodies, .. } => (bodies.as_slice(), &[], move_matrix(vals, &g.kind).into_iter().collect()),
+            FeatureKind::Move { bodies, body_features, .. } => {
+                (bodies.as_slice(), body_features.as_slice(), move_matrix(vals, &g.kind).into_iter().collect())
+            }
             FeatureKind::Pattern { features, bodies, .. } => {
                 (bodies.as_slice(), features.as_slice(), own_copies(doc, vals, st, g).unwrap_or_default())
             }
@@ -279,7 +281,7 @@ fn span(tool: &Traced, (a, b): (Vec3, Vec3), piece: &solidcraft_geom::Aabb3, to_
     let mut body = tool.body.clone();
     for (at, normal) in [(from, d), (to, -d)] {
         let plane = cad_values::Plane::from_normal(a + d * at, normal).ok_or_else(|| DocError::Invalid("an earlier piece has no span".into()))?;
-        body = kernel::half_space(&body, &plane, true)?.0.ok_or_else(|| DocError::Invalid("an earlier piece's tool is empty".into()))?;
+        body = kernel::half_space_part(&body, &plane, true)?.ok_or_else(|| DocError::Invalid("an earlier piece's tool is empty".into()))?;
     }
     Ok(crate::lineage::numbered_tool(body))
 }

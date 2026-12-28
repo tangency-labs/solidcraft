@@ -18,6 +18,16 @@ Vec3 = Sequence[float]
 Names = Union[str, Sequence[str]]
 
 
+class _Unset:
+    """Default for optional arguments where None is a value."""
+
+    def __repr__(self) -> str:
+        return "<omitted>"
+
+
+_UNSET: Any = _Unset()
+
+
 class _Node:
     """A namespace of commands under one id prefix (``d.cmd.solid``)."""
 

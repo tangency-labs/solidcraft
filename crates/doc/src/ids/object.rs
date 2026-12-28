@@ -14,8 +14,15 @@
 //! - [`ObjectId::NIL`] (all bits 0) is no object: a design's root component, and a reference that
 //!   names nothing.
 //! - In a file an id is 26 characters of Crockford's base32, lowercase, as drawings write their
-//!   64-bit ids: the first digit holds the top three bits, so it is `0` to `7`. Reading also takes
-//!   a JSON number, which is a numbered id from an older design.
+//!   64-bit ids: the first digit holds the top three bits, so it is `0` to `7`. A numbered id
+//!   (one with a [`ObjectId::number`], [`ObjectId::NIL`] included) is written as a JSON number
+//!   instead, as the design saved it, so a design's file and replies stay as they were while its
+//!   ids are numbered. Reading takes either.
+//! - `Display` and `Debug` print a numbered id as its decimal number, so a name such as `F7:top`
+//!   and a message stay as they were. Any other id prints as its 26 characters (`Display`) or
+//!   as `ObjectId(` its 128 bits in decimal `)` (`Debug`). Parsing ([`FromStr`]) takes only the
+//!   26 characters, so a numbered id's printed number does not parse back: a caller reading a
+//!   name reads the number and makes it [`ObjectId::numbered`].
 
 use std::fmt;
 use std::str::FromStr;
@@ -33,7 +40,7 @@ const VERSION_SHIFT: u32 = 76;
 const VARIANT_SHIFT: u32 = 62;
 
 /// A design object's id. See the module notes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectId(u128);
 
 impl ObjectId {
@@ -105,11 +112,36 @@ impl ObjectId {
         // A first digit above `7` overflows the 128 bits.
         text.bytes().try_fold(0u128, |id, b| id.checked_mul(32)?.checked_add(DIGITS.iter().position(|&d| d == b)? as u128)).map(ObjectId)
     }
+
+    /// The id a command's parameter holds: a JSON number is a numbered id, and a string is read
+    /// as [`ObjectId::decode`] reads it. Anything else, a negative or fractional number included,
+    /// is none.
+    pub fn from_json(value: &serde_json::Value) -> Option<ObjectId> {
+        match value {
+            serde_json::Value::Number(n) => n.as_u64().map(ObjectId::numbered),
+            serde_json::Value::String(text) => ObjectId::decode(text),
+            _ => None,
+        }
+    }
 }
 
+/// A numbered id prints as its number; any other as its 26 characters.
 impl fmt::Display for ObjectId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.encode())
+        match self.number() {
+            Some(number) => write!(f, "{number}"),
+            None => f.write_str(&self.encode()),
+        }
+    }
+}
+
+/// A numbered id prints as its number; any other as a derived `Debug` would print it.
+impl fmt::Debug for ObjectId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.number() {
+            Some(number) => write!(f, "{number}"),
+            None => f.debug_tuple("ObjectId").field(&self.0).finish(),
+        }
     }
 }
 
@@ -132,9 +164,13 @@ impl fmt::Display for NotAnId {
 
 impl std::error::Error for NotAnId {}
 
+/// A numbered id writes as a number, as an older design saved it; any other as its 26 characters.
 impl Serialize for ObjectId {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&self.encode())
+        match self.number() {
+            Some(number) => s.serialize_u64(number),
+            None => s.serialize_str(&self.encode()),
+        }
     }
 }
 
@@ -191,7 +227,7 @@ mod tests {
         for (bits, text) in pinned {
             let id = ObjectId(bits);
             assert_eq!((id.encode(), ObjectId::decode(text)), (text.to_string(), Some(id)), "{bits:#x}");
-            assert_eq!(id.to_string().parse::<ObjectId>(), Ok(id));
+            assert_eq!(id.encode().parse::<ObjectId>(), Ok(id));
         }
     }
 
@@ -241,7 +277,7 @@ mod tests {
         assert_eq!(format!("{:032x}", id.bits()), "0123456789ab4def8123456789abcdef");
     }
 
-    /// A file holds an id as its text; a JSON number is a numbered id from an older design.
+    /// A file holds a new id as its text; a JSON number is a numbered id from an older design.
     /// Anything else is refused.
     #[test]
     fn a_file_holds_text_and_an_older_designs_number_reads_back() {
@@ -251,9 +287,55 @@ mod tests {
         assert_eq!(serde_json::from_str::<ObjectId>(&text).unwrap(), id);
         assert_eq!(serde_json::from_str::<ObjectId>("7").unwrap(), ObjectId::numbered(7));
         assert_eq!(serde_json::from_str::<ObjectId>("0").unwrap(), ObjectId::NIL);
-        assert_eq!(serde_json::to_string(&ObjectId::numbered(7)).unwrap(), "\"00000000000000000000000007\"");
+        // The 26 characters of a numbered id still read, as stage 1 wrote them.
+        assert_eq!(serde_json::from_str::<ObjectId>("\"00000000000000000000000007\"").unwrap(), ObjectId::numbered(7));
         for bad in ["-1", "1.5", "\"\"", "\"7\"", "null", "[]", "true", "\"0000000000007\""] {
             assert!(serde_json::from_str::<ObjectId>(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A numbered id, `NIL` and the largest number write as JSON numbers, so a design's file is
+    /// as it was while its ids are numbered. Each reads back as itself.
+    #[test]
+    fn a_numbered_id_writes_as_its_number() {
+        for (id, text) in [(ObjectId::numbered(7), "7"), (ObjectId::NIL, "0"), (ObjectId::numbered(u64::MAX), "18446744073709551615")] {
+            assert_eq!(serde_json::to_string(&id).unwrap(), text);
+            assert_eq!(serde_json::to_value(id).unwrap(), serde_json::json!(id.number().unwrap()));
+            assert_eq!(serde_json::from_str::<ObjectId>(text).unwrap(), id);
+        }
+        // One past the largest number is no longer numbered: it writes as text.
+        let past = ObjectId(u128::from(u64::MAX) + 1);
+        assert_eq!(serde_json::to_string(&past).unwrap(), "\"0000000000000g000000000000\"");
+        assert_eq!(serde_json::from_str::<ObjectId>("\"0000000000000g000000000000\"").unwrap(), past);
+    }
+
+    /// `Display` and `Debug` print a numbered id as its number, so names such as `F7:top` and
+    /// messages stay as they were; any other id as its 26 characters, or as a derived `Debug`.
+    #[test]
+    fn a_numbered_id_prints_as_its_number() {
+        assert_eq!((ObjectId::numbered(7).to_string(), format!("{:?}", ObjectId::numbered(7))), ("7".into(), "7".into()));
+        assert_eq!((ObjectId::NIL.to_string(), format!("{:?}", ObjectId::NIL)), ("0".into(), "0".into()));
+        assert_eq!(format!("F{}:top", ObjectId::numbered(12)), "F12:top");
+        assert_eq!(format!("{:?}", [ObjectId::numbered(3), ObjectId::numbered(4)]), "[3, 4]");
+        let id = ObjectId::from_random_bits(u128::MAX);
+        assert_eq!(id.to_string(), id.encode());
+        assert_eq!(id.to_string().parse::<ObjectId>(), Ok(id));
+        assert_eq!(format!("{id:?}"), format!("ObjectId({})", id.bits()));
+    }
+
+    /// A command's parameter names an id as a number (a numbered id) or as text; nothing else is
+    /// an id.
+    #[test]
+    fn a_parameter_holds_a_number_or_text() {
+        use serde_json::json;
+        let id = ObjectId::from_random_bits(1);
+        assert_eq!(ObjectId::from_json(&json!(7)), Some(ObjectId::numbered(7)));
+        assert_eq!(ObjectId::from_json(&json!(0)), Some(ObjectId::NIL));
+        assert_eq!(ObjectId::from_json(&json!(id.encode())), Some(id));
+        assert_eq!(ObjectId::from_json(&serde_json::to_value(id).unwrap()), Some(id));
+        assert_eq!(ObjectId::from_json(&serde_json::to_value(ObjectId::numbered(9)).unwrap()), Some(ObjectId::numbered(9)));
+        for bad in [json!(-1), json!(1.5), json!("7"), json!(""), json!(null), json!([7]), json!(true), json!({"id": 7})] {
+            assert_eq!(ObjectId::from_json(&bad), None, "{bad}");
         }
     }
 

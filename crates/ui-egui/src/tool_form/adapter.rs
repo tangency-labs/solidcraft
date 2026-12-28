@@ -35,10 +35,13 @@ struct Registry {
 #[derive(Clone)]
 struct Panel {
     frame: u64,
+    viewport: egui::ViewportId,
     tree: Described,
     blocks: Vec<Node>,
     pending: VecDeque<Edit>,
     live: BTreeMap<NodeId, ValueData>,
+    /// Scrubs backed by expressions restore the exact source text on Cancel.
+    expressions: BTreeMap<NodeId, (String, String)>,
     previous: BTreeMap<NodeId, (ValueData, u64)>,
     phase: Option<Phase>,
     signal: Option<String>,
@@ -52,12 +55,35 @@ fn active<R: Default>(ctx: &egui::Context, f: impl FnOnce(&mut Panel) -> R) -> R
     registry(ctx, |r| r.active.as_ref().and_then(|id| r.panels.get_mut(id)).map(f).unwrap_or_default())
 }
 
-pub(crate) fn descriptions(ctx: &egui::Context, opened: Option<u64>) -> Vec<Described> {
+pub(crate) fn descriptions(ctx: &egui::Context, open: impl Fn(&InstanceEpoch) -> bool) -> Vec<Described> {
     let now = ctx.cumulative_frame_nr();
+    let viewport = ctx.viewport_id();
     registry(ctx, |r| {
-        r.panels.retain(|_, p| now.saturating_sub(p.frame) <= 1);
-        r.panels.values().filter(|p| p.tree.module.as_str() != "tool" || Some(p.tree.instance.instance) == opened).map(|p| p.tree.clone()).collect()
+        r.panels
+            .values()
+            .filter(|p| (p.viewport != viewport || now.saturating_sub(p.frame) <= 1) && open(&p.tree.instance))
+            .map(|p| p.tree.clone())
+            .collect()
     })
+}
+
+pub(crate) fn finish_paint(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    let viewport = ctx.viewport_id();
+    registry(ctx, |r| {
+        r.panels.retain(|_, p| {
+            if p.viewport != viewport || p.frame == frame {
+                return true;
+            }
+            p.expire();
+            false
+        });
+    });
+}
+
+pub(crate) fn expire_pending(ctx: &egui::Context) {
+    let viewport = ctx.viewport_id();
+    registry(ctx, |r| r.panels.values_mut().filter(|p| p.viewport == viewport).for_each(Panel::expire));
 }
 
 pub(crate) fn is_tool(id: &str) -> bool {
@@ -69,10 +95,10 @@ fn stale(intent: &Intent, receipt: &Receipt) {
     let _ = receipt.set(Status::Stale);
 }
 
-pub(crate) fn enqueue(ctx: &egui::Context, intent: Intent) -> Receipt {
+pub(crate) fn enqueue_if(ctx: &egui::Context, intent: Intent, open: impl FnOnce(&InstanceEpoch) -> bool) -> Receipt {
     let receipt = Receipt::default();
     registry(ctx, |r| {
-        let Some(p) = r.panels.get_mut(&intent.instance.module).filter(|p| p.tree.instance == intent.instance) else {
+        let Some(p) = r.panels.get_mut(&intent.instance.module).filter(|p| p.tree.instance == intent.instance && open(&intent.instance)) else {
             stale(&intent, &receipt);
             return;
         };
@@ -89,8 +115,45 @@ pub(crate) fn previewing(ctx: &egui::Context, plugin: u64) -> bool {
     registry(ctx, |r| r.panels.get(&format!("tool:plugin:{plugin}")).is_some_and(|p| !p.live.is_empty()))
 }
 
-pub(crate) fn phase(ctx: &egui::Context, key: &str) -> Option<Phase> {
-    registry(ctx, |r| r.panels.get(key).and_then(|p| p.phase))
+pub(crate) fn edit_state(ctx: &egui::Context, key: &str) -> (Option<Phase>, bool) {
+    registry(ctx, |r| r.panels.get(key).map(|p| (p.phase, !p.live.is_empty())).unwrap_or_default())
+}
+
+pub(crate) fn active_phase(ctx: &egui::Context) -> Option<Phase> {
+    active(ctx, |p| p.phase)
+}
+
+/// Forget a scrub preview if the expression was independently replaced.
+pub(crate) fn prepare_expression(ctx: &egui::Context, key: &str, source: &str) {
+    active(ctx, |p| {
+        if let Some(id) = fields::child(p.parent(), key)
+            && p.expressions.get(&id).is_some_and(|(_, shown)| shown != source)
+        {
+            p.expressions.remove(&id);
+            p.live.remove(&id);
+        }
+    });
+}
+
+/// An expression-backed scrub writes the controller's usual formatted text on
+/// Live and Commit. Cancel restores the original string, including its units.
+pub(crate) fn scrub_expression(ctx: &egui::Context, key: &str, before: Option<Phase>, source: &mut String, replacement: String) {
+    let restored = active(ctx, |p| {
+        let id = fields::child(p.parent(), key)?;
+        match p.phase.filter(|phase| Some(*phase) != before) {
+            Some(Phase::Live) => {
+                let (_, shown) = p.expressions.entry(id).or_insert_with(|| (source.clone(), String::new()));
+                shown.clone_from(&replacement);
+            }
+            Some(Phase::Cancel) => return p.expressions.remove(&id).map(|(original, _)| original),
+            Some(Phase::Commit) | None => {
+                p.expressions.remove(&id);
+                p.live.remove(&id);
+            }
+        }
+        None
+    });
+    *source = restored.unwrap_or(replacement);
 }
 
 /// A tracked widget reports the remote edit alongside its normal response.
@@ -177,8 +240,8 @@ pub(crate) fn show<R>(
 ) -> R {
     let Ok(module) = ModuleId::new(key) else { return body() };
     let frame = ctx.cumulative_frame_nr();
+    let viewport = ctx.viewport_id();
     let (outer, queued) = registry(ctx, |r| {
-        r.panels.retain(|_, p| frame.saturating_sub(p.frame) <= 1);
         if let Some(p) = r.panels.get_mut(key)
             && epoch.is_some_and(|e| e != p.tree.instance.instance)
         {
@@ -191,16 +254,19 @@ pub(crate) fn show<R>(
             let instance = InstanceEpoch { module: key.to_owned(), instance: epoch.unwrap_or(r.serial) };
             Panel {
                 frame,
+                viewport,
                 tree: Described { module, instance, root, role: Role::ToolPanel },
                 blocks: Vec::new(),
                 pending: Default::default(),
                 live: Default::default(),
+                expressions: Default::default(),
                 previous: Default::default(),
                 phase: None,
                 signal: None,
             }
         });
         p.frame = frame;
+        p.viewport = viewport;
         p.pending.retain(|e| e.receipt.get().is_none());
         p.phase = None;
         p.signal = None;
@@ -226,7 +292,6 @@ pub(crate) fn show<R>(
         {
             stale(&edit.intent, &edit.receipt);
         }
-        p.live.retain(|id, _| !p.previous.contains_key(id));
         p.phase.is_some() || !p.pending.is_empty()
     });
     registry(ctx, |r| r.active = outer);

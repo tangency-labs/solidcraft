@@ -1,1 +1,0 @@
-blend: widen revolved concave side faces, evaluate binormals inside the edge interval, classify short two-vertex on-edges, and cap bevel-gap fillet tolerances (#31041)

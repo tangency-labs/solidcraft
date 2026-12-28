@@ -22,7 +22,6 @@ enum Post {
 struct Pending {
     nodes: Vec<(Post, NodeId)>,
     frame: u64,
-    waiting: bool,
     reply: Sender<Value>,
 }
 
@@ -53,7 +52,14 @@ impl AgentView {
         Ok(json!({"frame": frame, "caps": super::desktop_caps(), "modules": descriptions, "strings": strings}))
     }
 
-    pub(super) fn enqueue(&mut self, ctx: &egui::Context, p: &Value, sink: &IntentSink, reply: Sender<Value>) -> Result<(), String> {
+    pub(super) fn enqueue(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Value,
+        sink: &IntentSink,
+        reply: Sender<Value>,
+        tool_open: impl Fn(&crate::ui_intent::InstanceEpoch) -> bool,
+    ) -> Result<(), String> {
         let intents = if let Some(batch) = p.get("intents") {
             if let Some(extra) = p.as_object().and_then(|o| o.keys().find(|k| *k != "intents")) {
                 return Err(format!("unknown field `{extra}` alongside `intents`"));
@@ -72,13 +78,13 @@ impl AgentView {
         for intent in intents {
             let node = intent.node.clone();
             let post = if adapter::is_tool(&intent.instance.module) {
-                Post::Tool(adapter::enqueue(ctx, intent))
+                Post::Tool(adapter::enqueue_if(ctx, intent, &tool_open))
             } else {
                 Post::Runtime(sink.post_tracked(intent).map_err(|e| e.to_string())?)
             };
             nodes.push((post, node));
         }
-        self.pending.push(Pending { nodes, reply, frame: 0, waiting: false });
+        self.pending.push(Pending { nodes, reply, frame: 0 });
         Ok(())
     }
 
@@ -96,9 +102,6 @@ impl AgentView {
 
     pub(super) fn reply(&mut self) {
         self.ready.retain_mut(|pending| {
-            // A tool can paint after the module host. Allow a full paint without
-            // progress before expiring edits to a closed or minimized panel.
-            let mut progress = false;
             for (post, _) in &mut pending.nodes {
                 if let Post::Tool(receipt) = post
                     && let Some(status) = receipt.get()
@@ -108,11 +111,9 @@ impl AgentView {
                         adapter::Status::Stale => IntentOutcome::Stale,
                         adapter::Status::Invalid => IntentOutcome::Invalid,
                     });
-                    progress = true;
                 }
             }
-            if pending.nodes.iter().any(|(post, _)| matches!(post, Post::Tool(_))) && (!pending.waiting || progress) {
-                pending.waiting = true;
+            if pending.nodes.iter().any(|(post, _)| matches!(post, Post::Tool(_))) {
                 return true;
             }
             let frame = pending.frame;
@@ -125,12 +126,7 @@ impl AgentView {
                         "handled"
                     }
                     Post::Done(IntentOutcome::Unroutable) => "unroutable",
-                    Post::Done(IntentOutcome::Stale) => "stale",
-                    Post::Tool(receipt) => {
-                        log::warn!("Stale tool intent for {node}");
-                        let _ = receipt.set(adapter::Status::Stale);
-                        "stale"
-                    }
+                    Post::Done(IntentOutcome::Stale) | Post::Tool(_) => "stale",
                     Post::Done(IntentOutcome::Invalid) | Post::Runtime(_) => "invalid",
                 };
                 results.push(json!({"node": node, "outcome": status}));

@@ -2,24 +2,87 @@
 //! flushed to disk, and replaces the target in one rename. A crash or power cut at any moment
 //! leaves the old file or the new one, never a torn mix. The previous version can be kept as
 //! `<file>.bak`: the old file itself under that name (a hard link) where the file system allows,
-//! else a copy written the same way.
+//! else a copy written the same way. Where Windows lets a file be written but not deleted, no
+//! rename can replace it: a file saved with a backup is backed up first and then written in place
+//! ([`replace_in_place`]), and any other write is refused.
 
-use crate::design_lock::FileStamp;
+use crate::design_lock::{FileStamp, changed_since};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
-/// The backup of a file written with `backup: true`.
+/// The longest name a file system takes: 255 bytes, on Windows 255 UTF-16 units.
+const NAME_LIMIT: usize = 255;
+
+/// How much of [`NAME_LIMIT`] `name` takes.
+fn name_len(name: &std::ffi::OsStr) -> usize {
+    #[cfg(windows)]
+    return std::os::windows::ffi::OsStrExt::encode_wide(name).count();
+    #[cfg(not(windows))]
+    name.as_encoded_bytes().len()
+}
+
+/// What [`short_name`] adds to the start of a name: `~` and eight hex digits.
+const HASH_BYTES: usize = 9;
+
+/// The start of `name`, at most `bytes` bytes of it cut between characters, and a hash of the
+/// whole name, so that two long names with the same start stay apart. The hash is FNV-1a, which
+/// gives the same name in every build.
+pub(crate) fn short_name(name: &str, bytes: usize) -> String {
+    let mut cut = name.len().min(bytes);
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, b| (hash ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    format!("{}~{hash:08x}", name.get(..cut).unwrap_or_default())
+}
+
+/// Whether the name of the file at `path` is longer than a file system takes.
+pub fn name_too_long(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name_len(name) > NAME_LIMIT)
+}
+
+/// `<prefix><name><suffix>` beside `path`, with the name cut ([`short_name`]) where the whole of
+/// it would be longer than a file system takes.
+pub fn name_beside(path: &Path, prefix: &str, suffix: &str) -> PathBuf {
+    let name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("file"));
+    let around = prefix.len() + suffix.len();
+    let mut full = std::ffi::OsString::from(prefix);
+    if name_len(name) + around > NAME_LIMIT {
+        full.push(short_name(&name.to_string_lossy(), NAME_LIMIT.saturating_sub(around + HASH_BYTES)));
+    } else {
+        full.push(name);
+    }
+    full.push(suffix);
+    path.with_file_name(full)
+}
+
+/// The backup of a file written with `backup: true`: `<file>.bak`, with the file's name cut
+/// short where that would be too long a name.
 pub fn backup_path(path: &Path) -> PathBuf {
+    if path.file_name().is_some_and(|name| name_len(name) + ".bak".len() > NAME_LIMIT) {
+        return name_beside(path, "", ".bak");
+    }
     let mut s = path.as_os_str().to_owned();
     s.push(".bak");
     PathBuf::from(s)
 }
 
+/// Most bytes of a file's name that its temporary files repeat: with the dot, the tag, the process
+/// id, the time and `.tmp` around them, a temporary name stays under the 255 bytes a file system
+/// allows, however long the file's own name is.
+const TEMP_STEM_BYTES: usize = 200;
+
+/// What `name`'s temporary files repeat of it: the whole of a short name, else its start and a
+/// hash of the whole ([`short_name`]).
+fn temp_stem(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.len() <= TEMP_STEM_BYTES { name.into() } else { short_name(name, TEMP_STEM_BYTES).into() }
+}
+
 fn temp_beside(path: &Path, tag: &str) -> PathBuf {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-    path.with_file_name(format!(".{name}.{tag}.{}.{nanos}.tmp", std::process::id()))
+    path.with_file_name(format!(".{}.{tag}.{}.{nanos}.tmp", temp_stem(&name), std::process::id()))
 }
 
 /// Bytes written between checks for Cancel and reports of how far the write is.
@@ -215,11 +278,17 @@ fn set_path_permissions(p: &Path, perms: &fs::Permissions) -> std::io::Result<()
 // or deleting/truncating its existing target. ACL/read-only/other permanent
 // refusals still fail. No file lock is broken and no security setting is changed.
 fn replace_synced(source: &Path, destination: &Path) -> std::io::Result<()> {
+    replace_expected(source, destination, None)
+}
+
+/// [`replace_synced`], for a destination that must still be the file stamped `expected`. Asked
+/// before each attempt: the program Windows waits for may be the one writing the file.
+fn replace_expected(source: &Path, destination: &Path, expected: Option<&FileStamp>) -> std::io::Result<()> {
     // A read-only target is refused for good: fail at once rather than wait for it.
     let read_only = fs::metadata(destination).is_ok_and(|m| m.permissions().readonly());
     let windows = cfg!(windows);
-    rename_with_retry(|| fs::rename(source, destination), windows && !read_only, std::thread::sleep)
-        .map_err(|error| explain_refusal(error, windows, read_only))
+    let rename = || check_expected(destination, expected).and_then(|()| fs::rename(source, destination));
+    rename_with_retry(rename, windows && !read_only, std::thread::sleep).map_err(|error| explain_refusal(error, windows, read_only))
 }
 
 /// The waits between attempts at a rename Windows refuses: doubling from 1 ms, then 250 ms at a
@@ -279,7 +348,7 @@ fn rename_with_retry(
 /// modification time (the previous save's, where a copy has the time of this save), its owner
 /// and its permissions (a copy is given the same permissions), and until the target is replaced
 /// the two names share one file.
-fn link_backup(path: &Path) -> std::io::Result<bool> {
+fn link_backup(path: &Path, expected: Option<&FileStamp>) -> std::io::Result<bool> {
     #[cfg(test)]
     if tests::LINKS_REFUSED.with(std::cell::Cell::get) {
         return Ok(false);
@@ -292,7 +361,7 @@ fn link_backup(path: &Path) -> std::io::Result<bool> {
     if fs::hard_link(path, &bak_tmp).is_err() {
         return Ok(false);
     }
-    if let Err(e) = replace_synced(&bak_tmp, &backup_path(path)) {
+    if let Err(e) = check_expected(path, expected).and_then(|()| replace_synced(&bak_tmp, &backup_path(path))) {
         // Only the second name this call just made: the old file keeps its own.
         let _ = fs::remove_file(&bak_tmp);
         return Err(e);
@@ -396,13 +465,19 @@ fn document_portal_grant_parent(path: &Path, runtime_dir: Option<&Path>) -> bool
     is_grant(path) || path.canonicalize().is_ok_and(|resolved| is_grant(&resolved))
 }
 
+/// Decide atomically with Cancel that a write in place starts: from here it can't be cancelled.
+fn begin_commit() -> std::io::Result<()> {
+    if solidcraft_kernel::watch::current().is_some_and(|watch| !watch.begin_commit()) {
+        return Err(cancelled_error());
+    }
+    Ok(())
+}
+
 /// Write `bytes` directly to `path`, for virtual filesystems like the XDG document portal
 /// that refuse creating temporary files beside the target (#23097).
 fn write_in_place(path: &Path, bytes: &[u8], report: bool) -> std::io::Result<fs::File> {
-    // Opening the portal file truncates it. This is the last safe point to cancel.
-    if cancelled() {
-        return Err(cancelled_error());
-    }
+    // Before opening the file, which truncates it.
+    begin_commit()?;
     let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
     write_chunks(&mut f, bytes, report, Destination::InPlace)?;
     f.set_len(bytes.len() as u64)?;
@@ -410,8 +485,132 @@ fn write_in_place(path: &Path, bytes: &[u8], report: bool) -> std::io::Result<fs
     Ok(f)
 }
 
-fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, written: impl FnOnce(&fs::File)) -> std::io::Result<()> {
+/// Why a file without a backup is not replaced where [`delete_refused`].
+const NOT_REPLACEABLE: &str = "Windows does not let you delete or replace files in this folder; save under another name or in another folder";
+
+/// Whether Windows refuses to delete the file at `path`, for good: neither the file nor its folder
+/// grants the right. A rename over a file, or of it, needs that right, so no save by rename can go
+/// through there, though the file may still be written (#37107). Asked by opening the file for
+/// deletion, which deletes nothing. A file another program holds answers with a sharing violation
+/// (os error 32) instead, and is left to [`rename_with_retry`].
+fn delete_refused(path: &Path) -> bool {
+    #[cfg(test)]
+    if tests::DELETE_REFUSED.with(std::cell::Cell::get) {
+        return path.is_file();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        /// The `DELETE` access right.
+        const DELETE: u32 = 0x0001_0000;
+        OpenOptions::new().access_mode(DELETE).open(path).is_err_and(|e| e.raw_os_error() == Some(5))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// How many names (hard links) the open file `f` has.
+fn names_of(f: &fs::File) -> std::io::Result<u64> {
+    #[cfg(unix)]
+    return f.metadata().map(|m| std::os::unix::fs::MetadataExt::nlink(&m));
+    #[cfg(windows)]
+    return winapi_util::file::information(f).map(|i| i.number_of_links());
+    #[cfg(not(any(unix, windows)))]
+    f.metadata().map(|_| 1)
+}
+
+/// The start of a file being written in place, until the rest of it is on the disk. No design
+/// starts so (a container starts with `PK`, JSON with text), so a file that does was torn by a
+/// crash or a failed write.
+const TORN: [u8; 8] = [0; 8];
+
+/// Save over a file that can be written but not deleted ([`delete_refused`]). The old version is
+/// whole and flushed in `<file>.bak` before the file changes, so a crash at any moment leaves one
+/// of the two whole; a write that fails puts the old content back. The file is opened first, so a
+/// save it refuses leaves the backup as it was, and no temporary file is made, as that might not go
+/// again either.
+fn replace_in_place(path: &Path, bytes: &[u8], stop: Option<Step>, expected: Option<&FileStamp>) -> std::io::Result<fs::File> {
+    // A program that shares neither writing nor deleting: say so, as for a refused rename.
+    let held = |e: std::io::Error| if e.raw_os_error() == Some(32) { explain_refusal(e, true, false) } else { e };
+    let mut opened = None;
+    let open = || OpenOptions::new().read(true).write(true).open(path).map(|f| opened = Some(f));
+    rename_with_retry(open, cfg!(windows), std::thread::sleep).map_err(held)?;
+    let Some(mut f) = opened else { return Err(std::io::ErrorKind::NotFound.into()) };
+    let mut old = Vec::new();
+    f.read_to_end(&mut old)?;
+    check_expected(path, expected)?;
+    // The last moment Cancel stops it: nothing has changed yet.
+    begin_commit()?;
+    // A torn file never replaces the backup: that holds the last whole version.
+    if !old.starts_with(&TORN) {
+        back_up_in_place(path, &old)?;
+    }
+    if stop == Some(Step::BackupWritten) {
+        return Ok(f);
+    }
+    if let Err(e) = overwrite(&mut f, bytes, true) {
+        return Err(match overwrite(&mut f, &old, false) {
+            Err(_) => std::io::Error::new(e.kind(), format!("{e}; the previous version is kept in {}", backup_path(path).display())),
+            Ok(()) => e,
+        });
+    }
+    Ok(f)
+}
+
+/// Write `old`, what the file at `path` holds, to its backup without a rename: a new file, or over
+/// the backup already there.
+fn back_up_in_place(path: &Path, old: &[u8]) -> std::io::Result<()> {
+    let bak = backup_path(path);
+    let refuse = |why: &str| Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("the backup {} {why}", bak.display())));
+    match fs::symlink_metadata(&bak) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return write_synced(&bak, old, false, None).map(drop),
+        Err(e) => return Err(e),
+        // Never through a link, to a file elsewhere.
+        Ok(m) if !m.is_file() => return refuse("is not a regular file"),
+        Ok(_) => {}
+    }
+    let mut f = OpenOptions::new().write(true).open(&bak)?;
+    // Writing a file writes it under all its names. One may be the design itself: a save by rename
+    // that stopped between its two steps leaves the backup as a second name for it.
+    if names_of(&f)? > 1 {
+        return refuse("is a hard link that shares its content with another file; save under another name");
+    }
+    overwrite(&mut f, old, false)
+}
+
+/// Replace the content of the open file `f` with `bytes` and flush it. The file starts with
+/// [`TORN`] from before anything else changes until the rest is on the disk, so one left part way
+/// is known.
+fn overwrite(f: &mut fs::File, bytes: &[u8], report: bool) -> std::io::Result<()> {
+    let (head, rest) = bytes.split_at_checked(TORN.len()).unwrap_or((bytes, &[]));
+    f.rewind()?;
+    f.write_all(&TORN)?;
+    flush(f)?;
+    // The whole space at once: a full drive refuses it before the rest of the old content goes.
+    f.set_len(bytes.len().max(TORN.len()) as u64)?;
+    write_chunks(f, rest, report, Destination::InPlace)?;
+    flush(f)?;
+    f.rewind()?;
+    f.write_all(head)?;
+    f.set_len(bytes.len() as u64)?;
+    flush(f)
+}
+
+/// `expected`: the version the save may replace (`None`: any). It is checked before the backup is
+/// replaced, so a refused save leaves that as it was too, and again right before the file is.
+fn write_steps(
+    path: &Path,
+    bytes: &[u8],
+    backup: bool,
+    stop: Option<Step>,
+    expected: Option<&FileStamp>,
+    written: impl FnOnce(&fs::File),
+) -> std::io::Result<()> {
     if is_document_portal(path) {
+        check_expected(path, expected)?;
         return write_in_place(path, bytes, true).map(|file| written(&file));
     }
     let permissions = fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.permissions());
@@ -419,6 +618,13 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, writ
     // the backup is not refreshed (or made read-only) by a save that can't go through.
     if cfg!(windows) && permissions.as_ref().is_some_and(fs::Permissions::readonly) {
         return Err(explain_refusal(std::io::Error::from_raw_os_error(5), true, true));
+    }
+    if permissions.is_some() && delete_refused(path) {
+        // Without a backup a crash part way would lose both versions, so the file stays as it is.
+        if !backup {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, NOT_REPLACEABLE));
+        }
+        return replace_in_place(path, bytes, stop, expected).map(|file| written(&file));
     }
     let tmp = temp_beside(path, "new");
     if let Err(e) =
@@ -437,7 +643,7 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, writ
         let _ = fs::remove_file(&tmp);
         return Err(cancelled_error());
     }
-    let linked = if backup && path.is_file() { link_backup(path) } else { Ok(false) };
+    let linked = if backup && path.is_file() { link_backup(path, expected) } else { Ok(false) };
     let linked = match linked {
         Ok(linked) => linked,
         Err(e) => {
@@ -455,6 +661,7 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, writ
             .map(drop)
             .and_then(|_| keep_permissions(&permissions, &bak_tmp))
             .and_then(|_| if cancelled() { Err(cancelled_error()) } else { Ok(()) })
+            .and_then(|_| check_expected(path, expected))
             .and_then(|_| replace_synced(&bak_tmp, &backup_path(path)));
         if let Err(e) = r {
             let _ = fs::remove_file(&bak_tmp);
@@ -471,7 +678,7 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, writ
         let _ = fs::remove_file(&tmp);
         return Err(cancelled_error());
     }
-    if let Err(e) = replace_synced(&tmp, path) {
+    if let Err(e) = replace_expected(&tmp, path, expected) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -489,6 +696,10 @@ fn remove_old_temps(path: &Path) {
     }
 }
 
+/// What every [`WriteDenied`] message says, so a caller holding only the text can tell a refused
+/// save from any other failure.
+pub const WRITE_DENIED: &str = "it is read-only or you don't have permission";
+
 /// A save the file or its folder refuses: no permission to write there. It travels
 /// inside an `io::Error` of kind `PermissionDenied`, so a caller can tell it from any other
 /// failure and show its message as it is (it already names the file).
@@ -499,7 +710,7 @@ pub struct WriteDenied {
 
 impl std::fmt::Display for WriteDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "can't write {}: it is read-only or you don't have permission", self.path.display())
+        write!(f, "can't write {}: {WRITE_DENIED}", self.path.display())
     }
 }
 
@@ -508,6 +719,25 @@ impl std::error::Error for WriteDenied {}
 /// Whether `error` is a [`WriteDenied`].
 pub fn is_write_denied(error: &std::io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<WriteDenied>())
+}
+
+/// The file a design's save was about to replace is not the version the save expected. It travels
+/// inside an `io::Error`, as [`WriteDenied`] does.
+#[derive(Debug, thiserror::Error)]
+#[error("the file was changed by another program or computer while it was being saved")]
+struct ChangedOnDisk;
+
+/// Whether `error` is a save refused because the file is no longer the version it expected.
+pub fn is_changed_on_disk(error: &std::io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<ChangedOnDisk>())
+}
+
+/// Refuse to go on when `path` is no longer the file stamped `expected` (`None`: any file will do).
+fn check_expected(path: &Path, expected: Option<&FileStamp>) -> std::io::Result<()> {
+    match expected {
+        Some(known) if changed_since(&path.to_string_lossy(), known) => Err(std::io::Error::other(ChangedOnDisk)),
+        _ => Ok(()),
+    }
 }
 
 /// The bare "Permission denied (os error 13)" of a refused save becomes a [`WriteDenied`] naming
@@ -526,24 +756,37 @@ fn explain_denied(error: std::io::Error, path: &Path) -> std::io::Error {
 /// crash reports) write through this without a [`crate::vfs::PathScope`]; a command writing a
 /// path it was given calls [`crate::vfs::check`] first, which judges where the link leads.
 pub fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> std::io::Result<()> {
-    write_atomic_with(path, bytes, backup, |_| {})
+    write_atomic_with(path, bytes, backup, None, |_| {})
+}
+
+/// Whether `path` is a file marked read-only on disk: no write permission for anyone on Unix, the
+/// read-only attribute on Windows. Never in the browser, where the host stores files.
+pub fn is_read_only_on_disk(path: &Path) -> bool {
+    !cfg!(target_arch = "wasm32") && fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().readonly())
 }
 
 /// Save a design with its backup. Capture the stamp of the file just written, before another
 /// writer can replace the destination. A browser design has no disk stamp.
-pub fn write_design_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<Option<FileStamp>> {
+///
+/// `expected`: the version of the file this save may replace. If something else wrote the file
+/// since, even while `bytes` were being made or written, nothing is replaced and the error is one
+/// [`is_changed_on_disk`] knows. `None` replaces whatever is there.
+pub fn write_design_atomic(path: &Path, bytes: &[u8], expected: Option<&FileStamp>) -> std::io::Result<Option<FileStamp>> {
     let mut stamp = None;
-    write_atomic_with(path, bytes, true, |file| stamp = FileStamp::from_file(file))?;
+    write_atomic_with(path, bytes, true, expected, |file| stamp = FileStamp::from_file(file))?;
     Ok(stamp.map(|s| s.with_bytes(bytes)))
 }
 
-fn write_atomic_with(path: &Path, bytes: &[u8], backup: bool, written: impl FnOnce(&fs::File)) -> std::io::Result<()> {
+fn write_atomic_with(path: &Path, bytes: &[u8], backup: bool, expected: Option<&FileStamp>, written: impl FnOnce(&fs::File)) -> std::io::Result<()> {
     // In the browser the host stores files (one write is already atomic there).
     if cfg!(target_arch = "wasm32") {
         let _ = backup;
         return crate::vfs::write(&path.to_string_lossy(), bytes);
     }
-    atomic_write_path(path).and_then(|target| write_steps(&target, bytes, backup, None, written)).map_err(|e| explain_denied(e, path))
+    // A folder the active scope may only read is never written, by any writer (a plugin's
+    // read-only grant); the caller's own check judges every other path.
+    crate::vfs::check_not_read_only(&path.to_string_lossy())?;
+    atomic_write_path(path).and_then(|target| write_steps(&target, bytes, backup, None, expected, written)).map_err(|e| explain_denied(e, path))
 }
 
 /// Write validated relative files into a folder. Every file is written through the atomic
@@ -555,6 +798,7 @@ fn write_atomic_with(path: &Path, bytes: &[u8], backup: bool, written: impl FnOn
 pub fn write_files_atomic(path: &Path, files: &[crate::safe_zip::File], overwrite: bool) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     crate::vfs::check(&path.to_string_lossy())?;
+    crate::vfs::check_not_read_only(&path.to_string_lossy())?;
     for file in files {
         crate::safe_zip::checked_path(&file.path).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
         crate::vfs::check_new(&path.join(&file.path).to_string_lossy())?;
@@ -767,16 +1011,38 @@ pub fn write_atomic_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
 /// `path`, just before it takes the name: an error from `still` leaves `path` as it is. For a
 /// change that must find the file as it was read, checked as late as the write allows.
 pub(crate) fn write_atomic_no_follow_if(path: &Path, bytes: &[u8], still: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    write_atomic_no_follow_mode(path, bytes, still, false)
+}
+
+/// [`write_atomic_no_follow`] for a file only its owner may read: on Unix the new file is created
+/// `0600` (the mode is given at creation, not set after the write, and the umask never widens it),
+/// whatever the file it replaces had. Elsewhere it is the same as [`write_atomic_no_follow`]. For
+/// the app's own caches of a user's designs.
+pub fn write_atomic_no_follow_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_no_follow_mode(path, bytes, || Ok(()), true)
+}
+
+fn write_atomic_no_follow_mode(path: &Path, bytes: &[u8], still: impl FnOnce() -> std::io::Result<()>, private: bool) -> std::io::Result<()> {
     if cfg!(target_arch = "wasm32") {
         still()?;
         return crate::vfs::write(&path.to_string_lossy(), bytes);
     }
+    crate::vfs::check_not_read_only(&path.to_string_lossy())?;
     let there = fs::symlink_metadata(path).ok();
     if there.as_ref().is_some_and(|m| !m.is_file()) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{}: not a regular file", path.display())));
     }
     let tmp = temp_beside(path, "new");
     let permissions = there.map(|m| m.permissions());
+    #[cfg(unix)]
+    let permissions = if private {
+        use std::os::unix::fs::PermissionsExt;
+        Some(fs::Permissions::from_mode(0o600))
+    } else {
+        permissions
+    };
+    #[cfg(not(unix))]
+    let _ = private;
     if let Err(e) = write_synced(&tmp, bytes, false, permissions.as_ref()).map(drop).and_then(|_| keep_permissions(&permissions, &tmp)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -809,11 +1075,17 @@ pub fn create_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
         return crate::vfs::write(&name, bytes);
     }
+    crate::vfs::check_not_read_only(&path.to_string_lossy())?;
     if is_document_portal(path) {
-        if fs::symlink_metadata(path).is_ok() {
-            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination already exists"));
+        // A selected-sheet export creates each file exclusively. It must finish an open
+        // file, but cancellation still applies to the remaining sheets in the same job.
+        // Never put the whole batch into the irreversible replacement state.
+        if cancelled() {
+            return Err(cancelled_error());
         }
-        return write_in_place(path, bytes, false).map(drop);
+        let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+        write_chunks(&mut f, bytes, false, Destination::InPlace)?;
+        return flush(&f);
     }
     let tmp = temp_beside(path, "create");
     write_synced(&tmp, bytes, false, None)?;
@@ -848,6 +1120,8 @@ pub(crate) fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         crate::vfs::write(&to, &bytes)?;
         return crate::vfs::remove(&from);
     }
+    crate::vfs::check_not_read_only(&from.to_string_lossy())?;
+    crate::vfs::check_not_read_only(&to.to_string_lossy())?;
     // Windows keeps a read-only file where it is (its other name would be read-only too): refused before any step.
     if cfg!(windows) && fs::metadata(from).is_ok_and(|m| m.permissions().readonly()) {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{}: the file is read-only", from.display())));
@@ -946,13 +1220,18 @@ pub fn stale_temps(path: &Path) -> Vec<PathBuf> {
 fn temps_beside(path: &Path) -> Vec<PathBuf> {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else { return Vec::new() };
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let prefix = format!(".{name}.");
+    // A long name's temporary files from before they were cut repeat the whole of it.
+    let prefixes = [format!(".{}.", temp_stem(&name)), format!(".{name}.")];
     fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.file_name().map(|n| n.to_string_lossy().to_string()).is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".tmp")))
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .is_some_and(|n| prefixes.iter().any(|prefix| n.starts_with(prefix)) && n.ends_with(".tmp"))
+        })
         .collect()
 }
 
@@ -990,6 +1269,8 @@ mod tests {
         pub(super) static CHMOD_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// This thread's saves simulate an XDG document portal path (#23097).
         pub(super) static SIMULATE_PORTAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// This thread's saves find deleting refused, as in a Windows folder that lets files be written only (#37107).
+        pub(super) static DELETE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// A file this thread's folder export saves into the folder just after copying it, as another program would.
         pub(super) static LATE_FILE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
         /// Replace an existing file with equal-length bytes and preserve its modification time.
@@ -1194,7 +1475,7 @@ mod tests {
             write_atomic(&p, b"two", true).unwrap();
             assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"two".to_vec(), b"one".to_vec()), "refused {refused}");
             for stop in [Step::TempWritten, Step::BackupWritten] {
-                write_steps(&p, b"three", true, Some(stop), |_| {}).unwrap();
+                write_steps(&p, b"three", true, Some(stop), None, |_| {}).unwrap();
                 assert_eq!(fs::read(&p).unwrap(), b"two", "{stop:?}, refused {refused}");
                 let bak = fs::read(backup_path(&p)).unwrap();
                 let want: &[u8] = if stop == Step::TempWritten { b"one" } else { b"two" };
@@ -1684,6 +1965,39 @@ mod tests {
         LINKS_REFUSED.with(|r| r.set(false));
     }
 
+    /// A design's file written by another program since `expected` was taken is not replaced, nor is
+    /// its backup, whichever way the backup is made and where the file is written in place.
+    #[test]
+    fn a_design_save_replaces_only_the_version_it_expects() {
+        for (links_refused, portal, delete_refused) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+            let d = fresh_dir("expected");
+            let path = d.join("a.sc");
+            write_design_atomic(&path, b"one", None).unwrap();
+            let known = write_design_atomic(&path, b"two", None).unwrap().unwrap();
+            fs::write(&path, b"theirs").unwrap();
+            LINKS_REFUSED.with(|r| r.set(links_refused));
+            SIMULATE_PORTAL.with(|p| p.set(portal));
+            DELETE_REFUSED.with(|r| r.set(delete_refused));
+            let refused = write_design_atomic(&path, b"mine", Some(&known));
+            let kept = (fs::read(&path).unwrap(), fs::read(backup_path(&path)).unwrap());
+            fs::remove_file(&path).unwrap();
+            let gone = write_design_atomic(&path, b"mine", Some(&known));
+            LINKS_REFUSED.with(|r| r.set(false));
+            SIMULATE_PORTAL.with(|p| p.set(false));
+            DELETE_REFUSED.with(|r| r.set(false));
+            assert!(is_changed_on_disk(&refused.unwrap_err()));
+            assert_eq!(
+                kept,
+                (b"theirs".to_vec(), b"one".to_vec()),
+                "links refused {links_refused}, portal {portal}, delete refused {delete_refused}"
+            );
+            gone.expect("a file that is gone is written again");
+            assert_eq!(fs::read(&path).unwrap(), b"mine");
+            assert!(stale_temps(&path).is_empty(), "no temporary file is left");
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+
     /// A network share (SMB on macOS) refuses the drive flush `sync_all` asks for with "Operation
     /// not supported" (os error 45). The file is then flushed the plain way and the save goes on;
     /// any other failure still fails the save.
@@ -1750,6 +2064,48 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// A file name the file system allows (up to 255 bytes) saves and saves again, with its
+    /// backup: the temporary files and, past 251 bytes, the backup repeat only the start of the
+    /// name, so their names stay within the 255 bytes too, and a leftover one is still found.
+    #[test]
+    fn a_file_with_a_very_long_name_saves_again_and_again() {
+        let d = dir("long-name");
+        for stem in ["o".repeat(202), "a".repeat(240), "b".repeat(246), "c".repeat(249), "d".repeat(252), "é".repeat(126)] {
+            let p = d.join(format!("{stem}.sc"));
+            let len = p.file_name().map_or(0, |n| n.len());
+            write_atomic(&p, b"one", true).unwrap_or_else(|e| panic!("first save of a {len}-byte name: {e}"));
+            write_atomic(&p, b"two", true).unwrap_or_else(|e| panic!("second save of a {len}-byte name: {e}"));
+            assert_eq!(fs::read(&p).unwrap(), b"two");
+            assert_eq!(fs::read(backup_path(&p)).unwrap(), b"one");
+            assert!(stale_temps(&p).is_empty());
+            // A temporary file a crashed save left is found by the same stem.
+            let left = temp_beside(&p, "new");
+            fs::write(&left, b"half").unwrap();
+            assert_eq!(stale_temps(&p), std::slice::from_ref(&left));
+            fs::remove_file(left).unwrap();
+            // As is one from a save made before the name was cut, where its name fitted.
+            if len <= 230 {
+                let old = d.join(format!(".{stem}.sc.new.1.2.tmp"));
+                fs::write(&old, b"half").unwrap();
+                assert_eq!(stale_temps(&p), std::slice::from_ref(&old));
+                fs::remove_file(old).unwrap();
+            }
+        }
+        // Two names that differ only past the cut keep their own backups and temporary files.
+        let [p, q] = ["x", "y"].map(|end| d.join(format!("{}{end}.sc", "e".repeat(251))));
+        for (path, first) in [(&p, b"p1"), (&q, b"q1")] {
+            write_atomic(path, first, true).unwrap();
+            write_atomic(path, b"next", true).unwrap();
+        }
+        assert_eq!((fs::read(backup_path(&p)).unwrap(), fs::read(backup_path(&q)).unwrap()), (b"p1".to_vec(), b"q1".to_vec()));
+        let left = temp_beside(&p, "new");
+        fs::write(&left, b"half").unwrap();
+        assert!(stale_temps(&q).is_empty());
+        // A name that fits keeps the backup name it always had.
+        assert_eq!(backup_path(&d.join("plate.sc")), d.join("plate.sc.bak"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// A save stopped after any step leaves the old file whole (or the new one).
     #[test]
     fn a_save_stopped_part_way_keeps_the_old_file() {
@@ -1757,7 +2113,7 @@ mod tests {
         let p = d.join("a.solidcraft");
         write_atomic(&p, b"old", true).unwrap();
         for stop in [Step::TempWritten, Step::BackupWritten, Step::Replaced] {
-            write_steps(&p, b"new content", true, Some(stop), |_| {}).unwrap();
+            write_steps(&p, b"new content", true, Some(stop), None, |_| {}).unwrap();
             let now = fs::read(&p).unwrap();
             assert!(now == b"old" || now == b"new content", "{stop:?}: {now:?}");
             if stop < Step::Replaced {
@@ -1919,6 +2275,23 @@ mod tests {
             let _ = fs::remove_dir_all(&d);
         }
 
+        /// A private write creates the file `0600` even when the umask is open and when it replaces a
+        /// world-readable file, and leaves no readable temporary copy behind.
+        #[test]
+        fn a_private_write_is_owner_only_new_or_replacing() {
+            let d = dir("privatemode");
+            let p = d.join("entry.json");
+            write_atomic_no_follow_private(&p, b"one").unwrap();
+            assert_eq!(mode(&p), 0o600, "new file");
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            write_atomic_no_follow_private(&p, b"two").unwrap();
+            assert_eq!(mode(&p), 0o600, "replaced a 0644 file");
+            assert_eq!(fs::read(&p).unwrap(), b"two");
+            let left: Vec<_> = fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
+            assert_eq!(left.len(), 1, "no temporary file left: {left:?}");
+            let _ = fs::remove_dir_all(&d);
+        }
+
         #[test]
         fn a_save_through_a_link_keeps_the_targets_permissions() {
             let d = dir("linkmode");
@@ -2056,6 +2429,155 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    /// `test` with deleting refused on this thread, as in a Windows folder that lets files be written only.
+    fn without_deleting<T>(test: impl FnOnce() -> T) -> T {
+        DELETE_REFUSED.with(|r| r.set(true));
+        let result = test();
+        DELETE_REFUSED.with(|r| r.set(false));
+        result
+    }
+
+    /// #37107: a design that can be written but not deleted saves again and again, longer or
+    /// shorter, with the version before in its backup and no temporary file left.
+    #[test]
+    fn a_design_that_can_not_be_deleted_is_backed_up_and_written_in_place() {
+        let d = fresh_dir("no-delete");
+        let p = d.join("plate.sc");
+        without_deleting(|| {
+            // The first save finds no file, and makes it as everywhere.
+            write_atomic(&p, b"one", true).unwrap();
+            for (before, now) in [("one", "two, longer"), ("two, longer", "3"), ("3", "four")] {
+                let stamp = write_design_atomic(&p, now.as_bytes(), None).unwrap().unwrap();
+                assert_eq!(fs::read(&p).unwrap(), now.as_bytes());
+                assert_eq!(fs::read(backup_path(&p)).unwrap(), before.as_bytes(), "the backup of {now}");
+                assert!(!crate::design_lock::changed_since(&p.to_string_lossy(), &stamp), "{now}: the stamp is the saved file's");
+            }
+            // Stopped after the backup: both hold the last version, whole.
+            write_steps(&p, b"five", true, Some(Step::BackupWritten), None, |_| {}).unwrap();
+            assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"four".to_vec(), b"four".to_vec()));
+        });
+        assert!(stale_temps(&p).is_empty());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A file written without a backup (an export, the settings) is refused there and stays whole:
+    /// a crash while it is written in place would leave no whole version.
+    #[test]
+    fn a_file_without_a_backup_that_can_not_be_deleted_is_refused_whole() {
+        let d = fresh_dir("no-delete-export");
+        let p = d.join("plate.step");
+        without_deleting(|| {
+            write_atomic(&p, b"old export", false).unwrap();
+            let error = write_atomic(&p, b"new", false).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("save under another name"), "{error}");
+        });
+        assert_eq!(fs::read(&p).unwrap(), b"old export");
+        assert!(!backup_path(&p).exists() && stale_temps(&p).is_empty());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A design a crash tore while it was written in place never replaces its backup, which holds
+    /// the last whole version; the save after that one refreshes the backup again.
+    #[test]
+    fn a_torn_design_never_replaces_its_whole_backup() {
+        let d = fresh_dir("no-delete-torn");
+        let p = d.join("plate.sc");
+        fs::write(&p, [&TORN[..], b"half of a new vers"].concat()).unwrap();
+        fs::write(backup_path(&p), b"last whole version").unwrap();
+        without_deleting(|| {
+            write_atomic(&p, b"saved again", true).unwrap();
+            assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"saved again".to_vec(), b"last whole version".to_vec()));
+            write_atomic(&p, b"and again", true).unwrap();
+            assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"and again".to_vec(), b"saved again".to_vec()));
+        });
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// While a file is written in place it starts with the mark of a torn one, so a crash at any
+    /// point of the write leaves a file the next save knows as torn.
+    #[test]
+    fn a_file_is_marked_torn_until_the_rest_of_it_is_written() {
+        let d = fresh_dir("no-delete-mark");
+        let p = d.join("plate.sc");
+        fs::write(&p, b"the old version").unwrap();
+        struct ReadsWhileWriting(PathBuf, std::sync::Mutex<Vec<Vec<u8>>>);
+        impl solidcraft_kernel::watch::Watch for ReadsWhileWriting {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {
+                self.1.lock().unwrap().push(fs::read(&self.0).unwrap());
+            }
+        }
+        let watch = std::sync::Arc::new(ReadsWhileWriting(p.clone(), Default::default()));
+        let bytes = vec![7u8; CHUNK * 2];
+        without_deleting(|| solidcraft_kernel::watch::watching(watch.clone(), || write_atomic(&p, &bytes, true))).unwrap();
+        let seen = watch.1.lock().unwrap();
+        assert!(!seen.is_empty() && seen.iter().all(|s| s.starts_with(&TORN)), "marked at each of {} looks", seen.len());
+        assert_eq!(fs::read(&p).unwrap(), bytes);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A backup with another name (a hard link) is never written: that would change the file under
+    /// its other name too, be it the design itself or a file elsewhere.
+    #[test]
+    fn a_backup_with_another_name_is_never_written_in_place() {
+        let d = fresh_dir("no-delete-linked");
+        let p = d.join("plate.sc");
+        let other = d.join("other.txt");
+        fs::write(&p, b"only version").unwrap();
+        fs::write(&other, b"other file").unwrap();
+        for linked in [&p, &other] {
+            let _ = fs::remove_file(backup_path(&p));
+            if fs::hard_link(linked, backup_path(&p)).is_err() {
+                continue;
+            }
+            let error = without_deleting(|| write_atomic(&p, b"new", true)).unwrap_err();
+            assert!(error.to_string().contains("save under another name"), "{error}");
+            assert_eq!((fs::read(&p).unwrap(), fs::read(&other).unwrap()), (b"only version".to_vec(), b"other file".to_vec()));
+        }
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Cancelled before it starts, a save in place changes neither the design nor its backup.
+    #[test]
+    fn a_cancelled_save_in_place_keeps_the_design_and_its_backup() {
+        let d = fresh_dir("no-delete-cancel");
+        let p = d.join("plate.sc");
+        fs::write(&p, b"two").unwrap();
+        fs::write(backup_path(&p), b"one").unwrap();
+        let watch = watched(1);
+        watch.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        let result = without_deleting(|| solidcraft_kernel::watch::watching(watch, || write_atomic(&p, b"three", true)));
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"two".to_vec(), b"one".to_vec()));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn portal_commit_rechecks_cancel_at_the_point_of_no_return() {
+        // Simulate cancellation winning after an earlier poll, at the commit itself.
+        struct CancelAtCommit;
+        impl solidcraft_kernel::watch::Watch for CancelAtCommit {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn begin_commit(&self) -> bool {
+                false
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+
+        let directory = fresh_dir("portal-commit-race");
+        let path = directory.join("plate.sc");
+        fs::write(&path, b"saved design").unwrap();
+        let result = solidcraft_kernel::watch::watching(std::sync::Arc::new(CancelAtCommit), || write_in_place(&path, b"replacement", true));
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(&path).unwrap(), b"saved design");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn cancelling_before_a_portal_write_keeps_the_previous_file() {
         let directory = fresh_dir("portal-cancel-before");
@@ -2088,6 +2610,26 @@ mod tests {
         result.unwrap();
         assert_eq!(watch.reported.lock().unwrap().first(), Some(&("writing", CHUNK, bytes.len())));
         assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_portal_sheet_batch_can_stop_after_publishing_the_first_new_file() {
+        let directory = fresh_dir("portal-sheet-batch");
+        let first = directory.join("1.svg");
+        let second = directory.join("2.svg");
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        SIMULATE_PORTAL.with(|p| p.set(true));
+        let result = solidcraft_doc::progress::watch(progress.clone(), || {
+            create_atomic(&first, b"first sheet")?;
+            progress.cancel();
+            create_atomic(&second, b"second sheet")
+        });
+        SIMULATE_PORTAL.with(|p| p.set(false));
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert!(progress.is_cancelled());
+        assert_eq!(fs::read(&first).unwrap(), b"first sheet");
+        assert!(!second.exists());
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -2301,6 +2843,37 @@ mod rename_retry_tests {
         super::tests::LINKS_REFUSED.with(|r| r.set(false));
     }
 
+    /// #37107: Windows itself refuses the right to delete the design and anything in its folder.
+    /// The design still saves, twice, with its backup, and nothing else stays in the folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_design_windows_does_not_let_you_delete_still_saves() {
+        let d = std::env::temp_dir().join(format!("solidcraft-no-delete-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir(&d).unwrap();
+        let p = d.join("plate.sc");
+        write_atomic(&p, b"one", true).unwrap();
+        let icacls = |at: &Path, args: &[&str]| {
+            let done = std::process::Command::new("icacls").arg(at).args(args).output().unwrap();
+            assert!(done.status.success(), "icacls {args:?}: {}", String::from_utf8_lossy(&done.stdout));
+        };
+        // Everyone (S-1-1-0): no deleting this file (DE), nor any file in the folder (DC).
+        icacls(&p, &["/deny", "*S-1-1-0:(DE)"]);
+        icacls(&d, &["/deny", "*S-1-1-0:(DC)"]);
+        let refused = (delete_refused(&p), fs::rename(&p, d.join("moved.sc")).is_err());
+        let saves = [write_atomic(&p, b"two, longer", true), write_atomic(&p, b"3", true)];
+        let mut left: Vec<_> = fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        let kept = (fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap());
+        icacls(&d, &["/remove:d", "*S-1-1-0"]);
+        icacls(&p, &["/remove:d", "*S-1-1-0"]);
+        assert_eq!(refused, (true, true), "the folder is set up as reported");
+        assert!(saves.iter().all(Result::is_ok), "{saves:?}");
+        assert_eq!(kept, (b"3".to_vec(), b"two, longer".to_vec()));
+        assert_eq!(left, ["plate.sc", "plate.sc.bak"]);
+        fs::remove_dir_all(d).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn persistent_native_lock_is_an_error_without_destroying_or_bypassing_the_target() {
@@ -2319,5 +2892,43 @@ mod rename_retry_tests {
         write_atomic(&path, b"new whole raw master", false).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new whole raw master");
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// The atomic writers never put a file in a folder the active scope may only read (a plugin's
+    /// read-only grant), whoever calls them, and leave no temporary file there. Writable folders
+    /// and the app's own folders, which the scope does not name, are written as before.
+    #[test]
+    fn atomic_writers_refuse_a_read_only_folder() {
+        let dir = |tag: &str| {
+            let d = crate::vfs::temp_dir().join(format!("solidcraft-safe-write-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let d = dir("read-only");
+        let (ro, rw) = (d.join("ro"), d.join("rw"));
+        fs::create_dir_all(&ro).unwrap();
+        fs::create_dir_all(&rw).unwrap();
+        fs::write(ro.join("kept.sc"), b"keep").unwrap();
+        let app_own = dir("read-only-app");
+        let scope = crate::vfs::PathScope::new([ro.clone(), rw.clone()]).without_hidden().with_read_only([ro.clone()]);
+        let denied = |r: std::io::Result<()>| matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && e.to_string().contains("needs write access to"));
+        crate::vfs::scoped(Some(scope), || {
+            assert!(denied(write_atomic(&ro.join("kept.sc"), b"lost", true)), "replace");
+            assert!(denied(write_design_atomic(&ro.join("new.sc"), b"x", None).map(drop)), "save a design");
+            assert!(denied(create_atomic(&ro.join("created.sc"), b"x")), "create");
+            assert!(denied(write_atomic_no_follow(&ro.join("beside.json"), b"x")), "small file beside");
+            assert!(denied(move_no_replace(&rw.join("missing"), &ro.join("moved.sc"))), "move in");
+            assert!(denied(write_files_atomic(&ro.join("folder"), &[], false)), "folder of files");
+            write_atomic(&rw.join("out.sc"), b"ok", false).unwrap();
+            write_atomic(&app_own.join("autosave.sc"), b"ok", false).unwrap();
+        });
+        assert_eq!(fs::read(ro.join("kept.sc")).unwrap(), b"keep");
+        let mut left: Vec<_> = fs::read_dir(&ro).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, vec![std::ffi::OsString::from("kept.sc")], "nothing else, temporary files included, was made");
+        assert!(rw.join("out.sc").is_file() && app_own.join("autosave.sc").is_file());
+        fs::remove_dir_all(d).unwrap();
+        fs::remove_dir_all(app_own).unwrap();
     }
 }

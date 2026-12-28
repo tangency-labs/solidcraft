@@ -46,7 +46,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::geom::content::{Content, ContentId, Digest};
-use crate::topology::{Brep, EdgeId, FaceId, LoopId, VertexId};
+use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, LoopId, VertexId};
 use crate::Kernel;
 
 /// The most clean digests a set keeps (16 bytes each); past it the set starts again.
@@ -63,6 +64,9 @@ pub struct CheckMemo {
     current: Option<Stars>,
     last_clean: [usize; 3],
     update_skips: usize,
+    /// The orientations the 3D walk of a face loop found (upstream's `SmOrientType` codes), by
+    /// the digest of what it reads ([`crate::topology::face::p3`]'s `loop_walk_key`).
+    walks: HashMap<ContentId, u8>,
 }
 
 impl std::fmt::Debug for CheckMemo {
@@ -133,14 +137,28 @@ impl CheckMemo {
 pub(crate) struct Stars {
     /// The level of the check the digests are for (0 to 2): the level their keys are read at.
     level: u8,
-    faces: HashMap<FaceId, FaceDigests>,
-    edges: HashMap<EdgeId, ContentId>,
-    vertices: HashMap<VertexId, ContentId>,
-    loops: HashMap<LoopId, FaceId>,
-    clean_faces: HashSet<FaceId>,
-    clean_face_tolerances: HashSet<FaceId>,
-    clean_edges: HashSet<EdgeId>,
-    clean_vertices: HashSet<VertexId>,
+    faces: Vec<(FaceId, FaceDigests)>,
+    edges: Vec<(EdgeId, ContentId)>,
+    vertices: Vec<(VertexId, ContentId)>,
+    loops: Vec<Option<FaceId>>,
+    loops_overflow: HashMap<LoopId, FaceId>,
+    clean_faces: Vec<bool>,
+    clean_faces_overflow: HashSet<FaceId>,
+    clean_faces_count: usize,
+    clean_face_tolerances: Vec<bool>,
+    clean_face_tolerances_overflow: HashSet<FaceId>,
+    clean_edges: Vec<bool>,
+    clean_edges_overflow: HashSet<EdgeId>,
+    clean_edges_count: usize,
+    /// The edges whose radial order this check found, or knew, to need nothing past their own
+    /// digests ([`radial_order_apart`]).
+    radial_apart: HashSet<EdgeId>,
+    /// The edges with a use that has no UV trim. A check builds the trim on its own copy, so
+    /// what it measures with it is not in the edge's digest.
+    untrimmed: HashSet<EdgeId>,
+    clean_vertices: Vec<bool>,
+    clean_vertices_overflow: HashSet<VertexId>,
+    clean_vertices_count: usize,
 }
 
 impl Stars {
@@ -154,72 +172,182 @@ impl Stars {
         level: u8,
         trims_present: impl Fn(FaceId) -> bool,
     ) -> Self {
+        let face_slots = b
+            .faces()
+            .ids()
+            .next_back()
+            .map_or(0, |id| id.index() as usize + 1);
+        let edge_slots = b
+            .edges()
+            .ids()
+            .next_back()
+            .map_or(0, |id| id.index() as usize + 1);
+        let vertex_slots = b
+            .vertices()
+            .ids()
+            .next_back()
+            .map_or(0, |id| id.index() as usize + 1);
+        let loop_slots = b
+            .loops()
+            .ids()
+            .next_back()
+            .map_or(0, |id| id.index() as usize + 1);
         let mut out = Self {
             level,
+            loops: vec![None; loop_slots],
+            clean_faces: vec![false; face_slots],
+            clean_face_tolerances: vec![false; face_slots],
+            clean_edges: vec![false; edge_slots],
+            clean_vertices: vec![false; vertex_slots],
             ..Self::default()
         };
         let salt = body_salt(b, salt);
         let parts = Parts::of(b);
+        let mut scratch_eus = Vec::new();
+        let mut lacks_trims = false;
         for f in b.face_list().iter().copied() {
-            if let Some(mut d) = face_digest(b, f, salt, &parts) {
+            if let Some(mut d) = face_digest_with(b, f, salt, &parts, &mut scratch_eus) {
                 if !trims_present(f) {
                     d.geometry = d.tolerances;
+                    lacks_trims = true;
                 }
-                out.faces.insert(f, d);
+                out.faces.push((f, d));
             }
             if let Ok(face) = b.face(f) {
                 for &l in &face.loops {
-                    out.loops.insert(l, f);
+                    if let Some(slot) = out.loops.get_mut(l.index() as usize) {
+                        *slot = Some(f);
+                    } else {
+                        out.loops_overflow.insert(l, f);
+                    }
                 }
             }
         }
         for e in b.edge_list().iter().copied() {
             if let Some(d) = edge_digest(b, e, salt, &parts) {
-                out.edges.insert(e, d);
+                out.edges.push((e, d));
+                if lacks_trims && !uses_have_trims(b, e) {
+                    out.untrimmed.insert(e);
+                }
             }
         }
+        let mut ring = Ring::default();
         for v in b.vertex_list().iter().copied() {
-            if let Some(d) = vertex_digest(b, v, salt, &parts) {
-                out.vertices.insert(v, d);
+            if let Some(d) = vertex_digest_with(b, v, salt, &parts, &mut ring) {
+                out.vertices.push((v, d));
             }
         }
         out
     }
 
+    fn is_face_clean(&self, f: FaceId) -> bool {
+        self.clean_faces
+            .get(f.index() as usize)
+            .copied()
+            .unwrap_or_else(|| self.clean_faces_overflow.contains(&f))
+    }
+
+    fn is_face_tolerances_clean(&self, f: FaceId) -> bool {
+        self.clean_face_tolerances
+            .get(f.index() as usize)
+            .copied()
+            .unwrap_or_else(|| self.clean_face_tolerances_overflow.contains(&f))
+    }
+
+    fn is_edge_clean(&self, e: EdgeId) -> bool {
+        self.clean_edges
+            .get(e.index() as usize)
+            .copied()
+            .unwrap_or_else(|| self.clean_edges_overflow.contains(&e))
+    }
+
+    fn is_vertex_clean(&self, v: VertexId) -> bool {
+        self.clean_vertices
+            .get(v.index() as usize)
+            .copied()
+            .unwrap_or_else(|| self.clean_vertices_overflow.contains(&v))
+    }
+
+    fn loop_face(&self, l: LoopId) -> Option<FaceId> {
+        match self.loops.get(l.index() as usize) {
+            Some(&face) => face,
+            None => self.loops_overflow.get(&l).copied(),
+        }
+    }
+
     /// Marks which entities `clean` names at this check's level.
     fn mark(&mut self, clean: &HashSet<ContentId>) {
         let level = self.level;
-        for (&f, d) in &self.faces {
+        for &(f, d) in &self.faces {
             if clean.contains(&at_level(d.tolerances, level)) {
-                self.clean_face_tolerances.insert(f);
+                if let Some(slot) = self.clean_face_tolerances.get_mut(f.index() as usize) {
+                    *slot = true;
+                } else {
+                    self.clean_face_tolerances_overflow.insert(f);
+                }
             }
             if clean.contains(&at_level(d.geometry, level)) {
-                self.clean_faces.insert(f);
+                let inserted = if let Some(slot) = self.clean_faces.get_mut(f.index() as usize) {
+                    let was = *slot;
+                    *slot = true;
+                    !was
+                } else {
+                    self.clean_faces_overflow.insert(f)
+                };
+                if inserted {
+                    self.clean_faces_count += 1;
+                }
             }
         }
-        self.clean_edges = self
-            .edges
-            .iter()
-            .filter(|(_, &d)| clean.contains(&at_level(d, level)))
-            .map(|(&e, _)| e)
-            .collect();
-        self.clean_vertices = self
-            .vertices
-            .iter()
-            .filter(|(_, &d)| clean.contains(&at_level(d, level)))
-            .map(|(&v, _)| v)
-            .collect();
+        for &(e, d) in &self.edges {
+            if clean.contains(&at_level(d, level)) {
+                let inserted = if let Some(slot) = self.clean_edges.get_mut(e.index() as usize) {
+                    let was = *slot;
+                    *slot = true;
+                    !was
+                } else {
+                    self.clean_edges_overflow.insert(e)
+                };
+                if inserted {
+                    self.clean_edges_count += 1;
+                }
+                if clean.contains(&apart(d)) {
+                    self.radial_apart.insert(e);
+                }
+            }
+        }
+        for &(v, d) in &self.vertices {
+            if clean.contains(&at_level(d, level)) {
+                let inserted = if let Some(slot) = self.clean_vertices.get_mut(v.index() as usize) {
+                    let was = *slot;
+                    *slot = true;
+                    !was
+                } else {
+                    self.clean_vertices_overflow.insert(v)
+                };
+                if inserted {
+                    self.clean_vertices_count += 1;
+                }
+            }
+        }
     }
 
     /// The keys a pass of this check keeps: each digest at this check's level and at every
-    /// lower one (see the module documentation).
+    /// lower one (see the module documentation), and the edges' radial orders told apart by
+    /// their own digests.
     fn all(&self) -> impl Iterator<Item = ContentId> + '_ {
         self.faces
-            .values()
-            .flat_map(|d| [d.geometry, d.tolerances])
-            .chain(self.edges.values().copied())
-            .chain(self.vertices.values().copied())
+            .iter()
+            .flat_map(|(_, d)| [d.geometry, d.tolerances])
+            .chain(self.edges.iter().map(|&(_, d)| d))
+            .chain(self.vertices.iter().map(|&(_, d)| d))
             .flat_map(move |d| (0..=self.level).map(move |l| at_level(d, l)))
+            .chain(
+                self.edges
+                    .iter()
+                    .filter(|(e, _)| self.radial_apart.contains(e))
+                    .map(|&(_, d)| apart(d)),
+            )
     }
 }
 
@@ -232,9 +360,28 @@ pub(crate) fn salt(k: &Kernel, stitched: bool) -> Option<ContentId> {
     d.tag(0x5A18);
     d.bool(stitched);
     // the kernel inputs are plain numbers and flags; their derived form writes every one
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.write_debug(k, &mut d);
     d.f64(k.blend_net_tolerance.get());
     Some(d.finish())
+}
+
+/// The most loop orientations [`CheckMemo`] keeps from the 3D walk; past it the map starts
+/// again.
+const MOST_WALKS: usize = 4096;
+
+/// Not upstream: the orientation code the 3D walk of a face loop keyed `key` found before, if
+/// kept.
+pub(crate) fn loop_walk(k: &Kernel, key: ContentId) -> Option<u8> {
+    k.check_memo.borrow().walks.get(&key).copied()
+}
+
+/// Not upstream: keeps the orientation code the 3D walk of a face loop keyed `key` found.
+pub(crate) fn keep_loop_walk(k: &Kernel, key: ContentId, found: u8) {
+    let mut memo = k.check_memo.borrow_mut();
+    if memo.walks.len() >= MOST_WALKS {
+        memo.walks.clear();
+    }
+    memo.walks.insert(key, found);
 }
 
 /// The clean-set key of neighbourhood digest `d` for a check at `level`.
@@ -246,16 +393,31 @@ fn at_level(d: ContentId, level: u8) -> ContentId {
     out.finish()
 }
 
+/// The clean-set key of the radial order round an edge of digest `d`, told apart by the
+/// binormals alone. It holds no level: the walk is the same at every one.
+fn apart(d: ContentId) -> ContentId {
+    let mut out = Digest::new();
+    out.tag(0xAFA7);
+    out.hashed(&d);
+    out.finish()
+}
+
 /// `salt` with what the tests read of the body as a whole: its tolerance (the floor of
-/// the vertex gap tests and the limit of the tolerance a check may grow), whether it is
-/// only validated and whether editing is enabled (which decide whether a trim may be raised).
+/// the vertex gap tests and the limit of the tolerance a check may grow) and whether it is
+/// only validated (which decides whether a trim the check builds may raise its edge's
+/// tolerance, `edgeuse::p1::set_uv_trim_curve`).
+///
+/// Whether editing is enabled is not in it: no test reads it. Where a check meets it, it
+/// picks a cache's path (a face's trim tree implanted or made standalone, a modified face's
+/// trim cache kept or made again), which answers as the other does. So a body checked clean
+/// with editing on is clean with it off, and the other way round: a removal checks its
+/// result with editing on and the blend after it checks the same body with editing off.
 fn body_salt(b: &Brep, salt: ContentId) -> ContentId {
     let mut d = Digest::new();
     d.tag(0xB0D7);
     d.hashed(&salt);
     d.f64(b.tolerance());
     d.bool(b.validate_only());
-    d.bool(b.editing_enabled());
     d.finish()
 }
 
@@ -265,9 +427,9 @@ pub(crate) fn begin(k: &Kernel, mut stars: Stars) {
     let mut memo = k.check_memo.borrow_mut();
     stars.mark(&lock(&memo.clean));
     memo.last_clean = [
-        stars.clean_faces.len(),
-        stars.clean_edges.len(),
-        stars.clean_vertices.len(),
+        stars.clean_faces_count,
+        stars.clean_edges_count,
+        stars.clean_vertices_count,
     ];
     memo.current = Some(stars);
 }
@@ -300,7 +462,7 @@ pub(crate) fn face_clean(k: &Kernel, f: FaceId) -> bool {
         .borrow()
         .current
         .as_ref()
-        .is_some_and(|s| s.clean_faces.contains(&f))
+        .is_some_and(|s| s.is_face_clean(f))
 }
 
 /// Whether a previous clean body check recorded this face's gap-sensitive key.
@@ -309,7 +471,7 @@ pub(crate) fn face_tolerances_clean(k: &Kernel, f: FaceId) -> bool {
         .borrow()
         .current
         .as_ref()
-        .is_some_and(|s| s.clean_face_tolerances.contains(&f))
+        .is_some_and(|s| s.is_face_tolerances_clean(f))
 }
 
 /// Not upstream: which of `faces` the tolerance pass of a check of `b` at `level` would skip
@@ -329,11 +491,12 @@ pub(crate) fn clean_faces_before_check(
     let parts = Parts::default();
     let memo = k.check_memo.borrow();
     let clean = lock(&memo.clean);
+    let mut scratch_eus = Vec::new();
     faces
         .iter()
         .copied()
         .filter(|&f| {
-            face_digest(b, f, salt, &parts)
+            face_digest_with(b, f, salt, &parts, &mut scratch_eus)
                 .is_some_and(|d| clean.contains(&at_level(d.tolerances, level)))
         })
         .collect()
@@ -344,7 +507,7 @@ pub(crate) fn loop_clean(k: &Kernel, l: LoopId) -> bool {
     let memo = k.check_memo.borrow();
     memo.current
         .as_ref()
-        .and_then(|s| s.loops.get(&l).map(|f| s.clean_faces.contains(f)))
+        .and_then(|s| s.loop_face(l).map(|f| s.is_face_clean(f)))
         .unwrap_or(false)
 }
 
@@ -354,7 +517,30 @@ pub(crate) fn edge_clean(k: &Kernel, e: EdgeId) -> bool {
         .borrow()
         .current
         .as_ref()
-        .is_some_and(|s| s.clean_edges.contains(&e))
+        .is_some_and(|s| s.is_edge_clean(e))
+}
+
+/// Whether the radial order round edge `e` was measured on a body found valid before, with no
+/// two neighbouring faces' binormals tied. Such a walk reads those binormals alone, and they
+/// read the edge's curve, its uses' trims and the faces' surfaces, all in `e`'s own digest: so
+/// it is as clean as the edge, whatever became of the rest of the faces' boundaries.
+pub(crate) fn radial_order_apart(k: &Kernel, e: EdgeId) -> bool {
+    k.check_memo
+        .borrow()
+        .current
+        .as_ref()
+        .is_some_and(|s| s.is_edge_clean(e) && s.radial_apart.contains(&e))
+}
+
+/// Notes that the running check measured the radial order round edge `e` with no two
+/// neighbouring faces' binormals tied ([`radial_order_apart`]). Kept if the check passes; not
+/// where the check itself built a trim it measured with, which `e`'s digest does not hold.
+pub(crate) fn note_radial_order_apart(k: &Kernel, e: EdgeId) {
+    if let Some(current) = k.check_memo.borrow_mut().current.as_mut() {
+        if !current.untrimmed.contains(&e) {
+            current.radial_apart.insert(e);
+        }
+    }
 }
 
 /// Whether vertex `v`'s geometric tests passed on a body before.
@@ -363,9 +549,10 @@ pub(crate) fn vertex_clean(k: &Kernel, v: VertexId) -> bool {
         .borrow()
         .current
         .as_ref()
-        .is_some_and(|s| s.clean_vertices.contains(&v))
+        .is_some_and(|s| s.is_vertex_clean(v))
 }
 
+#[derive(Clone, Copy)]
 struct FaceDigests {
     geometry: ContentId,
     tolerances: ContentId,
@@ -376,15 +563,20 @@ struct FaceDigests {
 /// and tolerance, and the vertex it starts at. The tolerance key also names the
 /// vertex-to-face gap slots read by the tolerance pass and by seam classification,
 /// which enables large-gap processing.
-fn face_digest(b: &Brep, f: FaceId, salt: ContentId, parts: &Parts) -> Option<FaceDigests> {
-    use crate::topology::edgeuse::p1 as eu1;
+fn face_digest_with(
+    b: &Brep,
+    f: FaceId,
+    salt: ContentId,
+    parts: &Parts,
+    scratch_eus: &mut Vec<EdgeuseId>,
+) -> Option<FaceDigests> {
     let mut d = Digest::new();
     d.tag(0xF);
     d.hashed(&salt);
     let mut gaps = Digest::new();
     gaps.tag(0xF6);
     let mut vertex = |vu, d: &mut Digest| {
-        let v = crate::topology::vertexuse::vertex(b, vu).ok()??;
+        let v = b.vertexuse(vu).ok()?.vertex?;
         let part = parts.vertex_digests(b, v)?;
         d.hashed(&part.geometry);
         gaps.hashed(&part.with_face_gaps);
@@ -393,24 +585,39 @@ fn face_digest(b: &Brep, f: FaceId, salt: ContentId, parts: &Parts) -> Option<Fa
     // the surface, tolerance, domain and rectangular-trim flag ([`surface_id`])
     parts.surface(b, f, &mut d)?;
     let fu = crate::topology::face::p2::upward_faceuse(b, f).ok()??;
-    let loopuses = eu1::faceuse_loopuses(b, fu, false, None).ok()?;
+    let loopuses = &b.faceuse(fu).ok()?.loopuses;
+    let max_eus = b.edgeuses().len();
     d.usize(loopuses.len());
-    for lu in loopuses {
+    for &lu in loopuses {
         d.hashed(&b.loopuse(lu).ok()?.orientation);
-        let edgeuses = eu1::loopuse_edgeuses(b, lu).ok()?;
-        d.usize(edgeuses.len());
-        if edgeuses.is_empty() {
+        scratch_eus.clear();
+        if let Some(start) = eu1::loopuse_start_edgeuse(b, lu).ok()? {
+            let mut cur = Some(start);
+            while let Some(eu) = cur {
+                if scratch_eus.len() > max_eus {
+                    return None;
+                }
+                scratch_eus.push(eu);
+                cur = b.edgeuse(eu).ok()?.ccw;
+                if cur == Some(start) {
+                    break;
+                }
+            }
+        }
+        d.usize(scratch_eus.len());
+        if scratch_eus.is_empty() {
             // a vertex loop
             for vu in crate::topology::loopuse::vertexuses(b, lu, None).ok()? {
                 vertex(vu?, &mut d)?;
             }
         }
-        for eu in edgeuses {
-            d.hashed(&eu1::orientation(b, eu).ok()?);
+        for &eu in scratch_eus.iter() {
+            let eu_rec = b.edgeuse(eu).ok()?;
+            d.hashed(&eu_rec.orientation);
             parts.trim(b, eu, &mut d)?;
-            let e = eu1::edge(b, eu).ok()??;
+            let e = eu_rec.edge?;
             parts.edge(b, e, &mut d)?;
-            let vu = eu1::vertexuse(b, eu).ok()??;
+            let vu = eu_rec.vertexuse?;
             vertex(vu, &mut d)?;
         }
     }
@@ -429,7 +636,6 @@ fn face_digest(b: &Brep, f: FaceId, salt: ContentId, parts: &Parts) -> Option<Fa
 /// gap, binormal and radial tests read each face at the edge, through the use's own trim), so
 /// a hole cut into a face leaves the face's other edges clean.
 fn edge_digest(b: &Brep, e: EdgeId, salt: ContentId, parts: &Parts) -> Option<ContentId> {
-    use crate::topology::edgeuse::p1 as eu1;
     let mut d = Digest::new();
     d.tag(0xE);
     d.hashed(&salt);
@@ -440,26 +646,58 @@ fn edge_digest(b: &Brep, e: EdgeId, salt: ContentId, parts: &Parts) -> Option<Co
     }
     d.bool(edge.vertices[0] == edge.vertices[1]);
     let uses = &edge.edgeuses;
-    d.usize(uses.len());
-    let place =
-        |x: Option<crate::topology::EdgeuseId>| x.and_then(|x| uses.iter().position(|&u| u == x));
-    for &eu in uses {
-        d.hashed(&eu1::orientation(b, eu).ok()?);
+    let n = uses.len();
+    d.usize(n);
+    let prim_orient = uses
+        .first()
+        .and_then(|&prim| b.edgeuse(prim).ok().map(|r| r.orientation));
+    let all_unique = n <= 8
+        && uses
+            .iter()
+            .enumerate()
+            .all(|(i, &u)| !uses.get(i + 1..).is_some_and(|rest| rest.contains(&u)));
+    let place = |x: Option<EdgeuseId>| x.and_then(|x| uses.iter().position(|&u| u == x));
+    for (i, &eu) in uses.iter().enumerate() {
+        let eu_rec = b.edgeuse(eu).ok()?;
+        d.hashed(&eu_rec.orientation);
         d.bool(eu1::is_loop_edgeuse(b, eu).ok()?);
-        d.hashed(&place(eu1::radial(b, eu).ok()?));
-        d.hashed(&place(eu1::mate(b, eu).ok()?));
+        let (rad_pos, mate_pos) = if all_unique && eu_rec.edge == Some(e) {
+            let next_pos = if i + 1 == n { 0 } else { i + 1 };
+            let prev_pos = if i == 0 { n - 1 } else { i - 1 };
+            if eu1::is_shell_edgeuse(b, eu).ok()? {
+                (Some(next_pos), Some(next_pos))
+            } else {
+                let po = prim_orient?;
+                if po == eu_rec.orientation {
+                    (Some(prev_pos), Some(next_pos))
+                } else {
+                    (Some(next_pos), Some(prev_pos))
+                }
+            }
+        } else {
+            (
+                place(eu1::radial(b, eu).ok()?),
+                place(eu1::mate(b, eu).ok()?),
+            )
+        };
+        d.hashed(&rad_pos);
+        d.hashed(&mate_pos);
         parts.trim(b, eu, &mut d)?;
         // the binormal's face normal takes the face use's sense
-        match eu1::faceuse(b, eu).ok()? {
-            Some(fu) => d.hashed(&b.faceuse(fu).ok()?.orientation),
-            None => d.bool(false),
-        }
-        match eu1::face(b, eu).ok()? {
-            Some(f) => {
-                d.bool(true);
-                parts.surface(b, f, &mut d)?;
+        if let Some(lu) = eu1::loopuse(b, eu).ok()? {
+            let fu = b.loopuse(lu).ok()?.faceuse?;
+            let fu_rec = b.faceuse(fu).ok()?;
+            d.hashed(&fu_rec.orientation);
+            match fu_rec.face {
+                Some(f) => {
+                    d.bool(true);
+                    parts.surface(b, f, &mut d)?;
+                }
+                None => d.bool(false),
             }
-            None => d.bool(false),
+        } else {
+            d.bool(false);
+            d.bool(false);
         }
     }
     Some(d.finish())
@@ -473,14 +711,19 @@ fn edge_digest(b: &Brep, e: EdgeId, salt: ContentId, parts: &Parts) -> Option<Co
 /// neighbours, each with its sense, trim and edge geometry. Not the rest of the faces' or
 /// edges' boundaries, which no vertex test reads, so an edit elsewhere on a face leaves its
 /// other vertices clean.
-fn vertex_digest(b: &Brep, v: VertexId, salt: ContentId, parts: &Parts) -> Option<ContentId> {
-    use crate::topology::edgeuse::p1 as eu1;
+fn vertex_digest_with(
+    b: &Brep,
+    v: VertexId,
+    salt: ContentId,
+    parts: &Parts,
+    ring: &mut Ring,
+) -> Option<ContentId> {
     use crate::topology::{vertexuse as tvu, VertexuseOwner};
     let mut d = Digest::new();
     d.tag(0x77);
     d.hashed(&salt);
     parts.vertex(b, v, &mut d)?;
-    let mut ring = Ring::default();
+    ring.clear();
     let uses = &b.vertex(v).ok()?.vertexuses;
     d.usize(uses.len());
     for &vu in uses {
@@ -495,16 +738,19 @@ fn vertex_digest(b: &Brep, v: VertexId, salt: ContentId, parts: &Parts) -> Optio
             Some(fu) => ring.face(b, parts, b.faceuse(fu).ok()?.face?, &mut d)?,
             None => d.bool(false),
         }
-        let eu = tvu::edgeuse(b, vu).ok()?;
+        let eu = match owner {
+            VertexuseOwner::Edgeuse(eu) => eu,
+            _ => None,
+        };
         let cw = match eu {
             Some(eu) => b.edgeuse(eu).ok()?.cw,
             None => None,
         };
-        let mate = |x: Option<crate::topology::EdgeuseId>| match x {
-            Some(x) => eu1::mate(b, x).ok(),
+        let mate = |x: Option<EdgeuseId>| match x {
+            Some(x) => parts.mate(b, x).ok(),
             None => Some(None),
         };
-        let cw_of = |x: Option<crate::topology::EdgeuseId>| match x {
+        let cw_of = |x: Option<EdgeuseId>| match x {
             Some(x) => b.edgeuse(x).ok().map(|r| r.cw),
             None => Some(None),
         };
@@ -523,10 +769,15 @@ fn vertex_digest(b: &Brep, v: VertexId, salt: ContentId, parts: &Parts) -> Optio
 #[derive(Default)]
 struct Ring {
     faces: Vec<FaceId>,
-    edgeuses: Vec<crate::topology::EdgeuseId>,
+    edgeuses: Vec<EdgeuseId>,
 }
 
 impl Ring {
+    fn clear(&mut self) {
+        self.faces.clear();
+        self.edgeuses.clear();
+    }
+
     /// Writes face `f`'s number and, the first time, its surface digest.
     fn face(&mut self, b: &Brep, parts: &Parts, f: FaceId, d: &mut Digest) -> Option<()> {
         if let Some(i) = self.faces.iter().position(|&x| x == f) {
@@ -544,10 +795,9 @@ impl Ring {
         &mut self,
         b: &Brep,
         parts: &Parts,
-        x: Option<crate::topology::EdgeuseId>,
+        x: Option<EdgeuseId>,
         d: &mut Digest,
     ) -> Option<()> {
-        use crate::topology::edgeuse::p1 as eu1;
         let Some(x) = x else {
             d.bool(false);
             return Some(());
@@ -559,18 +809,41 @@ impl Ring {
         }
         d.usize(self.edgeuses.len());
         self.edgeuses.push(x);
-        d.hashed(&eu1::orientation(b, x).ok()?);
+        let eu_rec = b.edgeuse(x).ok()?;
+        d.hashed(&eu_rec.orientation);
         d.bool(eu1::is_loop_edgeuse(b, x).ok()?);
         parts.trim(b, x, d)?;
-        match eu1::edge(b, x).ok()? {
+        match eu_rec.edge {
             Some(e) => parts.edge(b, e, d)?,
             None => d.bool(false),
         }
-        match eu1::face(b, x).ok()? {
-            Some(f) => self.face(b, parts, f, d)?,
-            None => d.bool(false),
+        if let Some(lu) = eu1::loopuse(b, x).ok()? {
+            let fu = b.loopuse(lu).ok()?.faceuse?;
+            match b.faceuse(fu).ok()?.face {
+                Some(f) => self.face(b, parts, f, d)?,
+                None => d.bool(false),
+            }
+        } else {
+            d.bool(false);
         }
         Some(())
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Cached<T> {
+    #[default]
+    Unset,
+    None,
+    Some(T),
+}
+
+impl<T> Cached<T> {
+    fn from_option(opt: Option<T>) -> Self {
+        match opt {
+            Some(v) => Self::Some(v),
+            None => Self::None,
+        }
     }
 }
 
@@ -580,49 +853,185 @@ impl Ring {
 /// whose content has none.
 #[derive(Default)]
 struct Parts {
-    edges: HashMap<EdgeId, Option<ContentId>>,
-    vertices: HashMap<VertexId, Option<VertexDigests>>,
-    surfaces: HashMap<FaceId, Option<ContentId>>,
-    trims: HashMap<crate::topology::EdgeuseId, Option<ContentId>>,
+    edges: Vec<Cached<ContentId>>,
+    vertices: Vec<Cached<VertexDigests>>,
+    surfaces: Vec<Cached<ContentId>>,
+    trims: Vec<Cached<ContentId>>,
+    mates: Vec<Cached<Option<EdgeuseId>>>,
 }
 
 impl Parts {
     fn of(b: &Brep) -> Self {
-        let edges = b
-            .edge_list()
-            .iter()
-            .map(|&e| (e, edge_geometry_id(b, e)))
-            .collect();
-        let vertices = b
-            .vertex_list()
-            .iter()
-            .map(|&v| (v, vertex_digests(b, v)))
-            .collect();
-        let surfaces = b
-            .face_list()
-            .iter()
-            .map(|&f| (f, surface_id(b, f)))
-            .collect();
-        let trims = b
-            .edge_list()
-            .iter()
-            .filter_map(|&e| b.edge(e).ok())
-            .flat_map(|edge| edge.edgeuses.iter().copied())
-            .map(|eu| (eu, trim_id(b, eu)))
-            .collect();
+        let edge_slots = b
+            .edges()
+            .ids()
+            .next_back()
+            .map_or(0, |id| id.index() as usize + 1);
+        let vertex_slots = b
+            .vertices()
+            .ids()
+            .next_back()
+            .map_or(0, |id| id.index() as usize + 1);
+        let face_slots = b
+            .faces()
+            .ids()
+            .next_back()
+            .map_or(0, |id| id.index() as usize + 1);
+        let eu_slots = b
+            .edgeuses()
+            .ids()
+            .next_back()
+            .map_or(0, |id| id.index() as usize + 1);
+
+        let mut edges = vec![Cached::Unset; edge_slots];
+        for &e in b.edge_list() {
+            if let Some(slot) = edges.get_mut(e.index() as usize) {
+                *slot = Cached::from_option(edge_geometry_id(b, e));
+            }
+        }
+
+        let mut vertices = vec![Cached::Unset; vertex_slots];
+        for &v in b.vertex_list() {
+            if let Some(slot) = vertices.get_mut(v.index() as usize) {
+                *slot = Cached::from_option(vertex_digests(b, v));
+            }
+        }
+
+        let mut surfaces = vec![Cached::Unset; face_slots];
+        for &f in b.face_list() {
+            if let Some(slot) = surfaces.get_mut(f.index() as usize) {
+                *slot = Cached::from_option(surface_id(b, f));
+            }
+        }
+
+        let mut mates = vec![Cached::Unset; eu_slots];
+        let mut trims = vec![Cached::Unset; eu_slots];
+        for &e in b.edge_list() {
+            let Ok(edge) = b.edge(e) else {
+                continue;
+            };
+            let uses = &edge.edgeuses;
+            let n = uses.len();
+            let Some(&prim) = uses.first() else {
+                continue;
+            };
+            let prim_orient = b.edgeuse(prim).ok().map(|r| r.orientation);
+            // Precompute mate for each well-formed edgeuse once in O(1).
+            for (i, &eu) in uses.iter().enumerate() {
+                let eu_idx = eu.index() as usize;
+                if !matches!(mates.get(eu_idx), Some(Cached::Unset)) {
+                    continue;
+                }
+                let Ok(eu_rec) = b.edgeuse(eu) else {
+                    continue;
+                };
+                if eu_rec.edge != Some(e) {
+                    continue;
+                }
+                let forward = if eu1::is_shell_edgeuse(b, eu).unwrap_or(false) {
+                    true
+                } else if let Some(po) = prim_orient {
+                    po == eu_rec.orientation
+                } else {
+                    continue;
+                };
+                let next_i = if forward {
+                    if i + 1 == n {
+                        0
+                    } else {
+                        i + 1
+                    }
+                } else if i == 0 {
+                    n - 1
+                } else {
+                    i - 1
+                };
+                if let Some(slot) = mates.get_mut(eu_idx) {
+                    *slot = Cached::Some(uses.get(next_i).copied());
+                }
+            }
+            // Hash each owned UV trim curve once and share the base Digest with its mated
+            // partner when the partner holds no trim curve of its own.
+            for &eu in uses {
+                let eu_idx = eu.index() as usize;
+                if !matches!(trims.get(eu_idx), Some(Cached::Unset)) {
+                    continue;
+                }
+                let Ok(eu_rec) = b.edgeuse(eu) else {
+                    continue;
+                };
+                if eu_rec.uv_trim_curve.is_some() {
+                    let mut base = Digest::new();
+                    base.tag(0x7A);
+                    let hashed = eu_rec.uv_trim_curve.as_ref().content(&mut base).is_some();
+                    if let Some(slot) = trims.get_mut(eu_idx) {
+                        *slot = if hashed {
+                            let mut own = base;
+                            own.bool(true);
+                            Cached::Some(own.finish())
+                        } else {
+                            Cached::None
+                        };
+                    }
+                    if let Some(&Cached::Some(Some(mate_eu))) = mates.get(eu_idx) {
+                        let mate_idx = mate_eu.index() as usize;
+                        if mate_eu != eu
+                            && matches!(trims.get(mate_idx), Some(Cached::Unset))
+                            && matches!(mates.get(mate_idx), Some(&Cached::Some(Some(back))) if back == eu)
+                            && b.edgeuse(mate_eu)
+                                .is_ok_and(|mr| mr.uv_trim_curve.is_none())
+                        {
+                            if let Some(slot) = trims.get_mut(mate_idx) {
+                                *slot = if hashed {
+                                    let mut shared = base;
+                                    shared.bool(false);
+                                    Cached::Some(shared.finish())
+                                } else {
+                                    Cached::None
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            // Fallback for trimless or non-reciprocally-mated edgeuses.
+            for &eu in uses {
+                let eu_idx = eu.index() as usize;
+                if matches!(trims.get(eu_idx), Some(Cached::Unset)) {
+                    if let Some(slot) = trims.get_mut(eu_idx) {
+                        *slot = Cached::from_option(trim_id(b, eu));
+                    }
+                }
+            }
+        }
+
         Self {
             edges,
             vertices,
             surfaces,
             trims,
+            mates,
+        }
+    }
+
+    /// Cached [`eu1::mate`]; falls back on unset/out-of-range ids.
+    fn mate(&self, b: &Brep, eu: EdgeuseId) -> crate::error::Result<Option<EdgeuseId>> {
+        match self.mates.get(eu.index() as usize).copied() {
+            Some(Cached::Some(m)) => Ok(m),
+            Some(Cached::None) => Err(crate::SolidError::invalid_input(
+                "geom::check_memo",
+                "missing cached mate",
+            )),
+            Some(Cached::Unset) | None => eu1::mate(b, eu),
         }
     }
 
     /// Writes edge use `eu`'s trim digest; `None` when it has none.
-    fn trim(&self, b: &Brep, eu: crate::topology::EdgeuseId, d: &mut Digest) -> Option<()> {
-        let id = match self.trims.get(&eu) {
-            Some(id) => (*id)?,
-            None => trim_id(b, eu)?,
+    fn trim(&self, b: &Brep, eu: EdgeuseId, d: &mut Digest) -> Option<()> {
+        let id = match self.trims.get(eu.index() as usize).copied() {
+            Some(Cached::Some(id)) => id,
+            Some(Cached::None) => return None,
+            Some(Cached::Unset) | None => trim_id(b, eu)?,
         };
         d.hashed(&id);
         Some(())
@@ -630,9 +1039,10 @@ impl Parts {
 
     /// Writes face `f`'s surface digest; `None` when it has none.
     fn surface(&self, b: &Brep, f: FaceId, d: &mut Digest) -> Option<()> {
-        let id = match self.surfaces.get(&f) {
-            Some(id) => (*id)?,
-            None => surface_id(b, f)?,
+        let id = match self.surfaces.get(f.index() as usize).copied() {
+            Some(Cached::Some(id)) => id,
+            Some(Cached::None) => return None,
+            Some(Cached::Unset) | None => surface_id(b, f)?,
         };
         d.hashed(&id);
         Some(())
@@ -640,9 +1050,10 @@ impl Parts {
 
     /// Writes edge `e`'s geometry digest; `None` when it has none.
     fn edge(&self, b: &Brep, e: EdgeId, d: &mut Digest) -> Option<()> {
-        let id = match self.edges.get(&e) {
-            Some(id) => (*id)?,
-            None => edge_geometry_id(b, e)?,
+        let id = match self.edges.get(e.index() as usize).copied() {
+            Some(Cached::Some(id)) => id,
+            Some(Cached::None) => return None,
+            Some(Cached::Unset) | None => edge_geometry_id(b, e)?,
         };
         d.hashed(&id);
         Some(())
@@ -656,32 +1067,41 @@ impl Parts {
     }
 
     fn vertex_digests(&self, b: &Brep, v: VertexId) -> Option<VertexDigests> {
-        match self.vertices.get(&v) {
-            Some(part) => *part,
-            None => vertex_digests(b, v),
+        match self.vertices.get(v.index() as usize).copied() {
+            Some(Cached::Some(part)) => Some(part),
+            Some(Cached::None) => None,
+            Some(Cached::Unset) | None => vertex_digests(b, v),
         }
     }
 }
 
-fn edge_geometry_id(b: &Brep, e: EdgeId) -> Option<ContentId> {
+pub(crate) fn edge_geometry_id(b: &Brep, e: EdgeId) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0xE6);
     edge_geometry(b, e, &mut d)?;
     Some(d.finish())
 }
 
+/// Whether every use of edge `e` has a UV trim, its own or its mate's.
+fn uses_have_trims(b: &Brep, e: EdgeId) -> bool {
+    b.edge(e).is_ok_and(|edge| {
+        let has = |&eu: &EdgeuseId| matches!(eu1::uv_trim_curve(b, eu), Ok((Some(_), _)));
+        edge.edgeuses.iter().all(has)
+    })
+}
+
 /// Edge use `eu`'s UV trim and whether it holds the trim itself (or reads its mate's).
-fn trim_id(b: &Brep, eu: crate::topology::EdgeuseId) -> Option<ContentId> {
+fn trim_id(b: &Brep, eu: EdgeuseId) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0x7A);
-    let (trim, holder) = crate::topology::edgeuse::p1::uv_trim_curve(b, eu).ok()?;
+    let (trim, holder) = eu1::uv_trim_curve(b, eu).ok()?;
     trim.content(&mut d)?;
     d.bool(holder == Some(eu));
     Some(d.finish())
 }
 
 /// Face `f`'s surface, tolerance, parameter domain and whether its domain is its trim.
-fn surface_id(b: &Brep, f: FaceId) -> Option<ContentId> {
+pub(crate) fn surface_id(b: &Brep, f: FaceId) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0x5F);
     let face = b.face(f).ok()?;
@@ -775,6 +1195,16 @@ pub(crate) fn update_salt(k: &Kernel, b: &Brep, level: u8) -> Option<ContentId> 
     Some(body_salt(b, d.finish()))
 }
 
+/// [`update_salt`] with the rounding `room` the update leaves over each vertex gap (#36333): the
+/// pairs' tests compare their gaps with it too, and it comes from the whole body.
+pub(crate) fn update_salt_with_room(salt: ContentId, room: f64) -> ContentId {
+    let mut d = Digest::new();
+    d.tag(0x0BD8);
+    d.hashed(&salt);
+    d.f64(room);
+    d.finish()
+}
+
 /// The digest of everything the tolerance update reads for edge use `eu` and its mate on face
 /// `f` as it comes to them ([`crate::topology::brep::validation::update_tolerances_after_boolean`]):
 /// the face's surface, tolerance and domain; the two uses' sense, the trim they share and their
@@ -788,11 +1218,10 @@ pub(crate) fn update_salt(k: &Kernel, b: &Brep, level: u8) -> Option<ContentId> 
 pub(crate) fn update_pair_digest(
     b: &Brep,
     f: FaceId,
-    eu: crate::topology::EdgeuseId,
-    mate: crate::topology::EdgeuseId,
+    eu: EdgeuseId,
+    mate: EdgeuseId,
     salt: ContentId,
 ) -> Option<ContentId> {
-    use crate::topology::edgeuse::p1 as eu1;
     let mut d = Digest::new();
     d.tag(0x0BA1);
     d.hashed(&salt);
@@ -801,7 +1230,7 @@ pub(crate) fn update_pair_digest(
     d.f64(crate::topology::face::p2::tolerance(b, f).ok()?);
     face.uv_domain.content(&mut d)?;
     d.hashed(&face.rectangular_trim);
-    let use_geometry = |x: crate::topology::EdgeuseId, d: &mut Digest| -> Option<()> {
+    let use_geometry = |x: EdgeuseId, d: &mut Digest| -> Option<()> {
         d.hashed(&eu1::orientation(b, x).ok()?);
         d.bool(eu1::is_loop_edgeuse(b, x).ok()?);
         let (trim, holder) = eu1::uv_trim_curve(b, x).ok()?;
@@ -855,6 +1284,14 @@ fn use_vertex(b: &Brep, vu: crate::topology::VertexuseId, d: &mut Digest) -> Opt
 }
 
 /// Whether a tolerance update found the edge use pair with digest `d` ([`update_pair_digest`]) with no
+/// gap over its tolerance before, without incrementing `update_skips`.
+pub(crate) fn is_update_clean(k: &Kernel, d: ContentId) -> bool {
+    let memo = k.check_memo.borrow();
+    let clean = lock(&memo.clean).contains(&d);
+    clean
+}
+
+/// Whether a tolerance update found the edge use pair with digest `d` ([`update_pair_digest`]) with no
 /// gap over its tolerance before: the update then grows nothing there and reports nothing.
 pub(crate) fn update_clean(k: &Kernel, d: ContentId) -> bool {
     let mut memo = k.check_memo.borrow_mut();
@@ -873,4 +1310,184 @@ pub(crate) fn keep_update_clean(k: &Kernel, d: ContentId) {
         clean.clear();
     }
     clean.insert(d);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Vec3;
+
+    #[test]
+    fn flat_parts_and_stars_match_uncached_digests_bit_for_bit() {
+        let mut k = Kernel::default();
+        let box_b =
+            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let cyl_b = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Vec3::new(5.0, 5.0, -2.0),
+            2.0,
+            14.0,
+        )
+        .unwrap();
+        let box_b2 =
+            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let cyl_b2 = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Vec3::new(5.0, 5.0, -2.0),
+            2.0,
+            14.0,
+        )
+        .unwrap();
+        let mut drilled =
+            crate::boolean::api_brep::boolean_difference(&mut k, box_b2, cyl_b2).unwrap();
+        let sphere_b =
+            crate::primitive::api_primitives::create_sphere(&mut k, Vec3::ZERO, 5.0).unwrap();
+
+        let base_salt = salt(&k, false).unwrap();
+        for body in [&box_b, &cyl_b, &sphere_b, &drilled] {
+            let bsalt = body_salt(body, base_salt);
+            let cached = Parts::of(body);
+            let uncached = Parts::default();
+            let mut scratch1 = Vec::new();
+            let mut scratch2 = Vec::new();
+            for &f in body.face_list() {
+                let d1 = face_digest_with(body, f, bsalt, &cached, &mut scratch1).unwrap();
+                let d2 = face_digest_with(body, f, bsalt, &uncached, &mut scratch2).unwrap();
+                assert_eq!(d1.geometry, d2.geometry, "face geometry digest mismatch");
+                assert_eq!(
+                    d1.tolerances, d2.tolerances,
+                    "face tolerances digest mismatch"
+                );
+            }
+            for &e in body.edge_list() {
+                assert_eq!(
+                    edge_digest(body, e, bsalt, &cached),
+                    edge_digest(body, e, bsalt, &uncached),
+                    "edge digest mismatch"
+                );
+            }
+            let mut r1 = Ring::default();
+            let mut r2 = Ring::default();
+            for &v in body.vertex_list() {
+                assert_eq!(
+                    vertex_digest_with(body, v, bsalt, &cached, &mut r1),
+                    vertex_digest_with(body, v, bsalt, &uncached, &mut r2),
+                    "vertex digest mismatch"
+                );
+            }
+        }
+
+        // Verify begin/end/clean queries and clean_faces_before_check round-trip cleanly.
+        let s1 = Stars::of(&drilled, base_salt, 2, |_| true);
+        let expected_counts = [
+            drilled.face_list().len(),
+            drilled.edge_list().len(),
+            drilled.vertex_list().len(),
+        ];
+        begin(&k, s1);
+        assert_eq!(k.check_memo.borrow().last_clean(), [0, 0, 0]);
+        end(&k, true, None);
+
+        let before = clean_faces_before_check(&k, &drilled, drilled.face_list(), 2, false);
+        assert_eq!(before.len(), expected_counts[0]);
+
+        let s2 = Stars::of(&drilled, base_salt, 2, |_| true);
+        begin(&k, s2);
+        assert_eq!(k.check_memo.borrow().last_clean(), expected_counts);
+        for &f in drilled.face_list() {
+            assert!(face_clean(&k, f));
+            assert!(face_tolerances_clean(&k, f));
+            for &l in &drilled.face(f).unwrap().loops {
+                assert!(loop_clean(&k, l));
+            }
+        }
+        for &e in drilled.edge_list() {
+            assert!(edge_clean(&k, e));
+        }
+        for &v in drilled.vertex_list() {
+            assert!(vertex_clean(&k, v));
+        }
+        end(&k, true, None);
+        let _ = &mut drilled;
+    }
+
+    /// The edges of `b` whose own digests are clean, those whose radial order needs nothing
+    /// more ([`radial_order_apart`]), and the faces whose digests are clean, after a check of
+    /// `b` at level 2.
+    fn known_after(k: &mut Kernel, b: &mut Brep) -> [usize; 3] {
+        use crate::topology::brep::validation::{check_brep, CheckLevel};
+        let before = salt(k, false).unwrap();
+        let check = check_brep(k, b, CheckLevel::Level2).unwrap();
+        assert_eq!(check.lines(), Vec::<String>::new());
+        known(k, b, before)
+    }
+
+    fn known(k: &Kernel, b: &Brep, salt: ContentId) -> [usize; 3] {
+        begin(k, Stars::of(b, salt, 2, |_| true));
+        let edges = b.edge_list().iter();
+        let clean = edges.clone().filter(|&&e| edge_clean(k, e)).count();
+        let apart = edges.filter(|&&e| radial_order_apart(k, e)).count();
+        let faces = b.face_list().iter();
+        let faces = faces.filter(|&&f| face_clean(k, f)).count();
+        end(k, false, None);
+        [clean, apart, faces]
+    }
+
+    /// A second hole through a plate changes the plate's top and bottom, so their digests are
+    /// new, but round the 12 edges of the plate and the first hole's edges nothing changed: the
+    /// radial order of each is known, with no binormal evaluated again.
+    #[test]
+    fn a_hole_elsewhere_leaves_the_radial_orders_known() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+        let mut k = Kernel::default();
+        let plate = create_box(&mut k, Vec3::ZERO, 40.0, 20.0, 5.0).unwrap();
+        let pin = create_cylinder(&mut k, Vec3::new(10.0, 10.0, -1.0), 3.0, 7.0).unwrap();
+        let mut one = boolean_difference(&mut k, plate, pin).unwrap();
+        let edges = one.edge_list().len();
+        assert_eq!(known_after(&mut k, &mut one), [edges, edges, 7]);
+        let pin = create_cylinder(&mut k, Vec3::new(30.0, 10.0, -1.0), 3.0, 7.0).unwrap();
+        let mut two = boolean_difference(&mut k, one, pin).unwrap();
+        let salt = salt(&k, false).unwrap();
+        let [clean, apart, faces] = known(&k, &two, salt);
+        assert_eq!([clean, apart], [edges, edges]);
+        // the four sides and the first hole's wall, not the top and the bottom
+        assert_eq!(faces, 5);
+        let edges = two.edge_list().len();
+        assert_eq!(known_after(&mut k, &mut two), [edges, edges, 8]);
+    }
+
+    /// A check builds the UV trims a body lacks on its own copy. What it measured with one is
+    /// not told by the digest of the edge, which was taken without it.
+    #[test]
+    fn a_radial_order_measured_with_a_built_trim_is_not_kept() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::ZERO, 40.0, 20.0, 5.0).unwrap();
+        let uses = b.edge(b.edge_list()[0]).unwrap().edgeuses.clone();
+        for eu in uses {
+            b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+        }
+        let [clean, apart, _] = known_after(&mut k, &mut b);
+        assert_eq!([clean, apart], [12, 11]);
+    }
+
+    /// The radial order round an edge where a cylinder touches a plane is read by a step into
+    /// the faces, which reads their other boundaries too: the edge's own digest does not make
+    /// it known.
+    #[test]
+    fn a_tied_radial_order_is_not_known_by_its_edge_alone() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Vec3::new(20.0, 5.0, 5.0), 15.0, 15.0, 27.5).unwrap();
+        let pin = create_cylinder(&mut k, Vec3::new(25.0, 12.5, 22.5), 5.0, 25.0).unwrap();
+        let mut cut = boolean_difference(&mut k, block, pin).unwrap();
+        let edges = cut.edge_list().len();
+        let [clean, apart, _] = known_after(&mut k, &mut cut);
+        assert_eq!(clean, edges);
+        assert!(apart < edges, "{apart} of {edges}");
+    }
 }

@@ -46,5 +46,11 @@
     "ui.pen_button_orbit": "누르는 동안 회전",
     "ui.pen_button_right_click": "오른쪽 클릭",
     "ui.pen_buttons_hint": "펜의 버튼을 누르면 여기에 표시됩니다. 그런 다음 버튼이 할 일을 선택하세요."
+  },
+  "uk": {
+    "ui.pen_button_as_reported": "Як повідомляє система",
+    "ui.pen_button_orbit": "Обертати під час утримання",
+    "ui.pen_button_right_click": "Права кнопка миші",
+    "ui.pen_buttons_hint": "Натисніть кнопку на пері, щоб знайти її тут, а потім виберіть дію."
   }
 }
