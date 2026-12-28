@@ -5,7 +5,7 @@
 //! z); scx has no shortest turn from +Z, so that part is copied (scx PF6092 decides how scx gives
 //! it).
 
-use crate::vector::{cross, length_and_unit, unit};
+use crate::vector::{cross, length_and_unit};
 use scx_num::frame::Frame;
 use scx_num::vector3d::{Point3, Vec3};
 
@@ -54,9 +54,8 @@ pub fn z_frame(z: [f64; 3], x: Option<[f64; 3]>) -> Result<[[f64; 3]; 3], ZFrame
 /// when `x`, or `x × xy`, has no direction.
 #[must_use]
 pub fn frame(x: [f64; 3], xy: [f64; 3]) -> Option<[[f64; 3]; 3]> {
-    let x = unit(x)?;
-    let z = unit(cross(x, xy))?;
-    Some([x, cross(z, x), z])
+    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    Some(scx_num::affine_fit::frame(v(x), v(xy))?.map(|a| [a.x, a.y, a.z]))
 }
 
 /// Two z axes nearer than this (the sine of the angle between them) count as parallel in

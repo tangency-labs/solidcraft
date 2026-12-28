@@ -12,6 +12,7 @@ apps/solidcraft-cli/src/oracle.rs:MESH_TOL tolerance
 apps/solidcraft-cli/src/oracle.rs:REL_TOL tolerance
 apps/solidcraft-cli/src/plugin.rs:TOLERANCE tolerance
 crates/doc/src/assembly.rs:ROTATION_TOLERANCE tolerance
+crates/doc/src/clash_review.rs:PLACE_TOLERANCE tolerance
 crates/doc/src/document.rs:AT_ANGLE_TURN_TOL tolerance
 crates/doc/src/drawing/auto_marks.rs:BOX_TOL_SCALE tolerance
 crates/doc/src/drawing/hole_callout.rs:AXIS_CLUSTER_CHORD_TOL tolerance
@@ -63,6 +64,7 @@ crates/dynamics/src/system.rs:RANK_TOL tolerance
 crates/dynamics/src/system/endstops.rs:CONTACT_TOL tolerance
 crates/engine-cam/src/lib.rs:DEFAULT_FIT_TOLERANCE_MM tolerance
 crates/engine/src/cmd/canvas_sketch.rs:DEFAULT_TOLERANCE tolerance
+crates/engine/src/cmd/clearance.rs:TOLERANCE tolerance
 crates/engine/src/cmd/component.rs:UNTIL_CONTACT_TOLERANCE tolerance
 crates/engine/src/cmd/component_link.rs:RELINK_ANGLE_TOL_DEG tolerance
 crates/engine/src/cmd/component_link.rs:RELINK_SHIFT_TOL_MM tolerance

@@ -19,7 +19,7 @@ bernstein_roots scx-algo/src/bernstein.rs:bernstein_roots
 best_fit_plane scx-algo/src/geom/fit.rs:best_fit_plane
 best_fit_plane_to_points scx-algo/src/geom/fit.rs:best_fit_plane
 bezier_spans scx-nurbs/src/bezier.rs:bezier_spans
-binomial scx-algo/src/bernstein.rs:binomial
+binomial scx-num/src/binomial.rs:binomial
 bspline_closest scx-curve/src/planar_closest.rs:bspline_closest
 centroid_and_mean_radius scx-num/src/math.rs:centroid_and_mean_radius
 clamped_acos scx-num/src/ring.rs:acos_clamped

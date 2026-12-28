@@ -502,10 +502,12 @@ crates/kernel/src/surface_offset.rs::face_samples unknown main's c18 offset test
 crates/kernel/src/surface_offset.rs::faces_whose_offsets_lie_on_each_other_stay_two_faces D139+PF7474 it was faces_whose_offsets_lie_on_each_other_are_refused_by_the_stitch_as_on_main and wanted the stitch's refusal: two faces now, 2 x 100 x 60 = 12000
 crates/kernel/src/surface_offset.rs::joined_on_the_z_axis unknown main joins the walls' solidcore records by hand into a Y; the port stitches them
 crates/kernel/src/surface_offset.rs::same unknown main compares the joined and apart offsets' solidcore records; the port compares faces, edges, shells, area and box
+crates/kernel/src/surfaces.rs::a_tube_with_a_lid_too_far_below_it_is_refused_without_a_wrong_size unknown main refuses from 0.3 mm on (four times the gap round a closed seam); here the gap itself is judged, so 0.45 mm is sewn
 crates/kernel/src/surfaces.rs::faces_crossed_from_takes_the_faces_a_seam_runs_across unknown main reads outline_bounds, exact there for planes; the port's is grown by each entity's accuracy, so the exact box is read
 crates/kernel/src/surfaces.rs::stitch_ranked_numbers_the_faces_by_their_bodies_ranks unknown main keeps the three faces that meet together (their shell); scx numbers every face by its body's rank,...
 crates/kernel/src/sweeps_tests.rs::a_sweep_wider_than_a_bend_says_so_moved_and_in_a_boolean unknown main builds the joined body and refuses it when it is checked; scx refuses the join itself, since only a...
 crates/kernel/src/sweeps_tests.rs::a_sweep_wider_than_a_free_form_bend_is_refused_with_the_place_and_sizes unknown scx builds the folded sweep marked, for a cut alone to take, so the reason is read off the body, not off...
+crates/kernel/src/sweeps_tests.rs::a_sweep_with_a_mitre_near_the_plane_is_checked_where_it_is_made unknown main also asserts that solidcore's check verdict is kept for the feature's end; scx has no such store
 crates/kernel/src/tests.rs::a_ball_less_a_strip_nearer_its_walls_than_the_resolution_is_two_caps PF6288 the cut was refused at the pole; scx now builds its two caps, measured by the ball's sections
 crates/kernel/src/tests.rs::a_block_shelled_closed_keeps_a_cavity_of_two_hundredths D32 a wall of half the height leaves a cavity thinner than the resolution: scx 1115 builds the block (60000 mm³, one shell)
 crates/kernel/src/tests.rs::a_closed_sheet_is_one_shell_and_sound unknown main #35179 (a closed surface facing in or with a curved wall was said to be faulty before).
@@ -523,6 +525,8 @@ crates/kernel/src/tests.rs::fillet_max_each_reduces_only_where_the_radius_does_n
 crates/kernel/src/tests.rs::fillet_max_finds_the_largest_radius_that_works D39 the search ran on the 14 x 6 x 10 bar's uprights at 3.5, refused then and found 3
 crates/kernel/src/tests.rs::rounds_of_opposite_edges_that_just_meet_are_built PF3326 rule B: past where they meet the two rounds end in a ridge, held to what they leave of the block
 crates/kernel/src/tests.rs::rounds_of_opposite_edges_that_run_into_each_other_meet_in_a_ridge_until_nothing_is_left PF3326 rule B: main refuses these; was ..._are_refused_with_the_largest_that_fits
+crates/kernel/src/thread_tests.rs::a_ring_past_the_sweeps_limits_is_refused_past_a_free_end_too unknown main asserts the refusal by solidcore's largest coordinate, which scx does not have
+crates/kernel/src/thread_tests.rs::material_past_the_ends_of_a_shaft_face unknown main also reads solidcore's call trace for whether a probe solid was made; only the answers are read here
 crates/kernel/src/tspline.rs::sculpted_open_subdivision_charts_sew_into_one_sheet D57+PF5388 a pole is not an edge: it counted eight of them
 crates/kernel/tests/boolean_after_measuring.rs::a_part_with_bowed_edges_combines_whether_or_not_it_was_measured_before unknown main also let the part's kernel form go first; a body here holds its scx B-rep as long as it lives
 crates/kernel/tests/chamfer_curved_holder.rs::expected_removed PF2094 the feet were the contacts of a rolling ball (solidcore's wedge offsets)
