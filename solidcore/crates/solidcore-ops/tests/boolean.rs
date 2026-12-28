@@ -22214,7 +22214,7 @@ fn issue_29806_settled(
         let (a, b) = scene();
         boolean(a, b, op)
     };
-    session::settling_doubts(once, stands)
+    session::settling_doubts(once, stands, false)
 }
 
 /// The `[faces, edges, vertices]` of the join, the cut and what is shared, of two edges that touch

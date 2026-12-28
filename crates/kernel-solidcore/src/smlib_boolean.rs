@@ -499,14 +499,15 @@ mod smlib {
     /// [`boolean`] with the contacts read as this thread's calls read them, tried again where two
     /// edges that cross by a hair may need it (#29806), and where a curve's end was moved onto a
     /// point beside it where two faces touch (#42249): once for each, never both together
-    /// ([`solidcore_ops::session::settling_doubts`]). Or once with whole balls [`turned`] by
+    /// ([`solidcore_ops::session::settling_doubts`]). The second only in a feature's first run, not in
+    /// the certified repeat of a failed one ([`crate::rigor::repeating`]). Or once with whole balls [`turned`] by
     /// `turn`: a turned ball's try starts no other.
     pub(crate) fn boolean_as_read(a: &Body, b: &Body, op: BoolOp, turn: Option<BallTurn>) -> Result<Option<Body>> {
         if turn.is_some() {
             return boolean_once(a, b, op, turn);
         }
         let stands = |r: &Result<Option<Body>>| stands(r.as_ref().map(Option::as_ref));
-        solidcore_ops::session::settling_doubts(|| near_ends_limited(|| boolean_once(a, b, op, None)), stands)
+        solidcore_ops::session::settling_doubts(|| near_ends_limited(|| boolean_once(a, b, op, None)), stands, crate::rigor::is_repeating())
     }
 
     /// `attempt`, a try of [`solidcore_ops::session::settling_doubts`]. The one with near ends left
@@ -682,7 +683,7 @@ mod smlib {
             return union_all_once(bodies, turn);
         }
         let stands = |r: &Result<Body>| stands(r.as_ref().map(Some));
-        solidcore_ops::session::settling_doubts(|| near_ends_limited(|| union_all_once(bodies, None)), stands)
+        solidcore_ops::session::settling_doubts(|| near_ends_limited(|| union_all_once(bodies, None)), stands, crate::rigor::is_repeating())
     }
 
     /// One try of [`union_all_as_read`].

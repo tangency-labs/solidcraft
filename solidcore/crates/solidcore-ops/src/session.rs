@@ -595,7 +595,8 @@ fn settled<T>(
 /// - an end of a crossing curve was moved onto a node beside it: then with such ends left where they
 ///   were traced ([`ContactReadings::leaving_near_ends`], tangency-labs/solidcraft#42249). Once in
 ///   an operation ([`settling_splits_held`]), whatever its other tries, and not in a later try of
-///   it ([`trying_again`]).
+///   it ([`trying_again`]), nor where the operation repeats one that made this try and failed
+///   (`repeating`).
 ///
 /// The first of their answers that stands is returned, and where none does the first try's, with
 /// its failure's words and code for [`take_failure_detail`] and [`take_failure_code`]. It may be the
@@ -603,7 +604,11 @@ fn settled<T>(
 ///
 /// `stands` is asked only where there was such a doubt. It is to be `true` for stopped work, which
 /// is then passed on and not tried again.
-pub fn settling_doubts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+pub fn settling_doubts<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    repeating: bool,
+) -> T {
     let readings = CONTACTS.with(|c| c.borrow().clone());
     // (an operation before this one may have noted into the same record)
     readings.forget_short_lines();
@@ -613,6 +618,7 @@ pub fn settling_doubts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) ->
     let crossing = readings.had_short_line() && !readings.crosses_short_lines();
     let leaving = readings.moved_a_near_end()
         && !readings.leaves_near_ends()
+        && !repeating
         && !later_try()
         && !LEFT_NEAR_ENDS.with(Cell::get);
     let others = [

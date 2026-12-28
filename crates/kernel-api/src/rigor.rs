@@ -147,6 +147,31 @@ pub fn within_retry<R>(retried: bool, f: impl FnOnce() -> R) -> (R, bool) {
     (r, WORDING_LEFT.with(std::cell::Cell::get))
 }
 
+thread_local! {
+    /// This thread's work repeats work that failed ([`repeating`]).
+    static REPEATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, where `on` the certified run of work whose fast run failed ([`CertifiedRetry`]): the
+/// tries an operation makes only in its first run are not made in it again. The thread's own
+/// setting is back afterwards, also on a panic.
+pub fn repeating<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REPEATING.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(REPEATING.with(|c| c.replace(on)));
+    f()
+}
+
+/// Whether this thread's work repeats work that failed ([`repeating`]).
+#[must_use]
+pub fn is_repeating() -> bool {
+    REPEATING.with(std::cell::Cell::get)
+}
+
 /// Notes that this thread's fast work worded a refusal by its rigor: it left the wording to the
 /// certified run that follows it ([`certified_retry_follows`]), or worded it from fast work
 /// where none follows ([`CertifiedRetry::worded_by_rigor`]).

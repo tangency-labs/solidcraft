@@ -551,6 +551,9 @@ mod smlib {
         let (refused, tried) = within(1_000);
         let refused = refused.map(|_| ()).unwrap_err().to_string();
         assert!(tried >= 2 && !refused.contains("too long") && !refused.contains("cancelled"), "{tried} tries: {refused}");
+        // The certified repeat of a feature whose fast run failed makes that try no second time.
+        let (repeated, less) = crate::rigor::repeating(true, || within(u64::MAX));
+        assert!(repeated.is_err() && less < tried, "{less} tries, {tried} in the first run");
         let made = within(u64::MAX).0.unwrap().unwrap();
         let shared = volume(&slab) + volume(&block) - volume(&made);
         assert!((-1e-5..=1e-5).contains(&shared), "shared {shared}");

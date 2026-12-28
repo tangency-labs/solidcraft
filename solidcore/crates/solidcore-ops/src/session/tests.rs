@@ -1466,6 +1466,7 @@ fn a_second_try_does_not_leave_the_crossings_out() {
 #[test]
 fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
     let run = |doubt: bool, stands: [bool; 2]| {
+        // (in the repeat of a failed feature too, as before)
         let mut ran = 0_usize;
         let made = settling_doubts(
             || {
@@ -1480,6 +1481,7 @@ fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
                 ran
             },
             |&r| stands[r - 1],
+            true,
         );
         (made, ran)
     };
@@ -1497,10 +1499,11 @@ fn as_an_operation<T>(f: impl FnMut() -> T) -> T {
 
 /// solidcraft#42249: an operation that fails after an end was moved onto a node beside it runs
 /// again with such ends left as traced, and that answer is taken where it stands; one that stands,
-/// or fails without such an end, runs once, as does a later try of the operation. An end moved by
-/// the operation before does not count.
+/// or fails without such an end, runs once, as do a later try of the operation and the repeat of one
+/// that failed. An end moved by the operation before does not count.
 #[test]
 fn an_operation_that_moved_a_near_end_is_tried_with_it_left() {
+    let repeating = Cell::new(false);
     let run = |moved: bool, stands: [bool; 2]| {
         let mut ran = 0_usize;
         let made = as_an_operation(|| {
@@ -1517,6 +1520,7 @@ fn an_operation_that_moved_a_near_end_is_tried_with_it_left() {
                     ran
                 },
                 |&r| stands[r - 1],
+                repeating.get(),
             )
         });
         (made, ran)
@@ -1526,6 +1530,8 @@ fn an_operation_that_moved_a_near_end_is_tried_with_it_left() {
     assert_eq!(run(true, [true, true]), (1, 1));
     assert_eq!(run(false, [false, true]), (1, 1));
     assert_eq!(trying_again(|| run(true, [false, true])), (1, 1));
+    repeating.set(true);
+    assert_eq!(run(true, [false, true]), (1, 1));
 
     // stopped in the second try: that is the answer, not the first try's refusal
     let mut ran = 0_usize;
@@ -1543,6 +1549,7 @@ fn an_operation_that_moved_a_near_end_is_tried_with_it_left() {
                 })
             },
             |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled)),
+            false,
         )
     });
     assert!(matches!(stopped, Err(Error::Cancelled)));
@@ -1570,6 +1577,7 @@ fn an_operation_with_two_doubts_is_tried_once_for_each() {
                     ran.len()
                 },
                 |&r| Some(r) == stands,
+                false,
             )
         });
         (made, ran, take_failure_detail())
@@ -1595,6 +1603,7 @@ fn an_operation_with_two_doubts_is_tried_once_for_each() {
                 });
             },
             |()| false,
+            false,
         );
     };
     for _ in 0..2 {
