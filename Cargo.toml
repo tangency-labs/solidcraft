@@ -558,7 +558,11 @@ opt-level = 3
 [profile.web-release.package.emath]
 opt-level = 3
 
-# Core geometry helpers and hot containers stay at `"s"` (matching the workspace default).
+# Core geometry helpers and hot containers stay at `"s"` (matching the workspace default);
+# `libm` stays at `3` because WebAssembly has no native trig/fma instructions and `cad-geom`
+# routes kernel geometry through it.
+[profile.web-release.package.libm]
+opt-level = 3
 [profile.web-release.package.solidcore-nurbs]
 opt-level = "s"
 [profile.web-release.package.solidcore-numerics]
@@ -566,6 +570,8 @@ opt-level = "s"
 [profile.web-release.package.cad-geom]
 opt-level = "s"
 [profile.web-release.package.cad-mesh]
+opt-level = "s"
+[profile.web-release.package.cad-values]
 opt-level = "s"
 [profile.web-release.package.robust]
 opt-level = "s"
