@@ -6,10 +6,10 @@ use solidcore::geom::geom_utility::p2::segment_segment_closest_point;
 use solidcore::geom::tol::USE_DEFAULT;
 use solidcore::surface::surface::Surface;
 use solidcore::sweep::loft_rails::{
-    arc_nurbs as kernel_arc_nurbs, check_scale_rail_span as kernel_check_scale_rail_span,
-    loft_rails as kernel_loft_rails, loft_rails_space as kernel_loft_rails_space, polyline,
-    RailLoftOptions, RailSection as KernelSection, SpaceRailSection as KernelSpaceSection,
-    DEFAULT_MAX_WIRES,
+    arc_nurbs as kernel_arc_nurbs, loft_rails as kernel_loft_rails,
+    loft_rails_space as kernel_loft_rails_space, polyline,
+    scale_rails_pass as kernel_scale_rails_pass, RailLoftOptions, RailSection as KernelSection,
+    SpaceRailSection as KernelSpaceSection, DEFAULT_MAX_WIRES,
 };
 use solidcore::sweep::section_blend::{
     section_blend_surface, ClosedSection as KernelLoop, EndOrder, Pairing, SectionFrame,
@@ -111,18 +111,17 @@ impl RailLoft {
     }
 }
 
-/// Checks that two rails' guided wire parameters do not pass each other in a span of a scale
-/// loft, before its stations are made ([`solidcore::sweep::loft_rails::check_scale_rail_span`]).
+/// Whether two rails' guided wire parameters pass each other in a span of a scale loft, asked
+/// before its stations are made ([`solidcore::sweep::loft_rails::scale_rails_pass`]).
 /// `ends[r]` is rail `r`'s parameter on the first and last sections, after pairing their
 /// `curves` curves; `closed` says whether each section closes.
 ///
 /// # Errors
-/// [`Error::Refused`] for parameters out of range or rails that pass each other round the
-/// sections; cancellation keeps its status.
-pub fn check_scale_rail_span(ends: [[f64; 2]; 2], curves: usize, closed: bool) -> Result<()> {
-    crate::session::run("check_scale_rail_span", |k| {
+/// [`Error::Refused`] for a count or parameter out of range; cancellation keeps its status.
+pub fn scale_rails_pass(ends: [[f64; 2]; 2], curves: usize, closed: bool) -> Result<bool> {
+    crate::session::run("scale_rails_pass", |k| {
         k.check_cancelled("sweep::loft_rails")?;
-        Ok(kernel_check_scale_rail_span(ends, curves, closed).map_err(refused))
+        Ok(kernel_scale_rails_pass(ends, curves, closed).map_err(refused))
     })?
 }
 

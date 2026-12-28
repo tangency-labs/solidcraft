@@ -289,11 +289,26 @@ fn public_scale_lofts_name_rails_passing_round_sections() {
     }
 }
 
+/// Three squares going down are lofted last first; the rails pass each other between the first two
+/// as they are given, and the refusal says those two.
+#[test]
+fn rails_that_pass_name_the_sections_as_given() {
+    let sections = [0.0, -40.0, -80.0].map(|z| (at(z), square(10.0)));
+    let rails = [
+        vec![Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 0.0, -40.0), Vec3::new(10.0, 0.0, -80.0)],
+        vec![Vec3::new(10.0, -10.0, 0.0), Vec3::new(10.0, -10.0, -40.0), Vec3::new(10.0, -10.0, -80.0)],
+    ];
+    match loft_with_rails(&sections, &rails, RailFit::Scale) {
+        Err(KernelError::Invalid(m)) => assert!(m.contains("between sections 1 and 2:"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn cancelled_span_check_keeps_the_stop() {
     let token = solidcore_ops::cancel::CancelToken::new();
     token.cancel();
-    let result = solidcore_ops::cancel::within(&token, || solidcore_ops::sweep::railed::check_scale_rail_span([[0.0, 1.5], [1.0, 1.0]], 4, true));
+    let result = solidcore_ops::cancel::within(&token, || solidcore_ops::sweep::railed::scale_rails_pass([[0.0, 1.5], [1.0, 1.0]], 4, true));
     assert!(matches!(result, Err(solidcore_ops::Error::Cancelled)));
 }
 

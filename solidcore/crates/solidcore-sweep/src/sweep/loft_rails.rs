@@ -83,7 +83,7 @@
 //! a tolerance not finite and positive.
 //! Two rails whose guided points pass each other round a section are refused before stations
 //! are made: the scale fit would divide by their vanishing chord, whether or not a station
-//! happened to stand there ([`check_scale_rail_span`]).
+//! happened to stand there ([`scale_rails_pass`]).
 //!
 //! **One profile along two rails ([`sweep_two_rails`]).** The two-rail sweep (Piegl and
 //! Tiller, *The NURBS Book*, 2nd ed., §10.4: a sweep as a skin through placed sections): an open
@@ -1186,7 +1186,8 @@ fn interpolate_g(g0: f64, g1: f64, f: f64, n: usize, closed: bool) -> f64 {
     (g0 + f * d).rem_euclid(n)
 }
 
-/// Refuses two rails whose guided points pass each other in one span of a scale loft.
+/// Whether two rails' guided points pass each other in one span of a scale loft, which makes its
+/// fit singular.
 /// `ends[r]` is rail `r`'s wire parameter on the first and last sections, each with `curves`
 /// curves. The parameters are those used by the station fit, after section pairing.
 ///
@@ -1194,8 +1195,7 @@ fn interpolate_g(g0: f64, g1: f64, f: f64, n: usize, closed: bool) -> f64 {
 /// the chord `r` between their rail targets: its complex multiplier is `r / a`. If the guided
 /// parameters meet, `a` vanishes and this fit is singular. Inside a smooth section piece the
 /// chord changes direction by half a turn through that zero; at a corner its one-sided
-/// directions differ, but it still vanishes. A large positive scale with no passing is not
-/// refused here.
+/// directions differ, but it still vanishes. A large positive scale with no passing is `false`.
 ///
 /// The station interpolates *wire parameters*, not distances along the rails. Each lifted
 /// parameter is affine in the span fraction even for curved rails and rational sections.
@@ -1206,9 +1206,8 @@ fn interpolate_g(g0: f64, g1: f64, f: f64, n: usize, closed: bool) -> f64 {
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a count or parameter outside its range, or when the rails pass each
-/// other round the sections, so their scale fit is singular.
-pub fn check_scale_rail_span(ends: [[f64; 2]; 2], curves: usize, closed: bool) -> Result<()> {
+/// `InvalidInput` for a count or parameter outside its range.
+pub fn scale_rails_pass(ends: [[f64; 2]; 2], curves: usize, closed: bool) -> Result<bool> {
     if !(1..=MAX_CURVES).contains(&curves) {
         return Err(invalid("a rail span's section curve count"));
     }
@@ -1246,12 +1245,10 @@ pub fn check_scale_rail_span(ends: [[f64; 2]; 2], curves: usize, closed: bool) -
         let start = compare(lift(a0, 0), lift(b0, offset));
         let end = compare(lift(a1, al), lift(b1, bl + offset));
         if start.is_eq() || end.is_eq() || start != end {
-            return Err(invalid(
-                "the two guide rails pass each other round the sections: the loft's scale fit would turn over",
-            ));
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// The point at wire parameter `g` of a station's curves.
@@ -1635,7 +1632,11 @@ impl<'a> Loft<'a> {
                 for (a, b) in a.windows(2).zip(b.windows(2)) {
                     k.check_cancelled(OP)?;
                     if let ([a0, a1], [b0, b1]) = (a, b) {
-                        check_scale_rail_span([[a0.g, a1.g], [b0.g, b1.g]], n, opts.closed)?;
+                        if scale_rails_pass([[a0.g, a1.g], [b0.g, b1.g]], n, opts.closed)? {
+                            return Err(invalid(
+                                "the two guide rails pass each other round the sections: the loft's scale fit would turn over",
+                            ));
+                        }
                     }
                 }
             }
@@ -2637,29 +2638,29 @@ mod tests {
     fn scale_rail_passing_is_decided_over_the_whole_span() {
         for closed in [false, true] {
             // Square: g_a = 1.5 f, g_b = 1. They meet at f = 2/3, off a dyadic grid.
-            assert!(check_scale_rail_span([[0.0, 1.5], [1.0, 1.0]], 4, closed).is_err());
-            assert!(check_scale_rail_span([[1.0, 1.0], [0.0, 1.5]], 4, closed).is_err());
+            assert!(scale_rails_pass([[0.0, 1.5], [1.0, 1.0]], 4, closed).unwrap());
+            assert!(scale_rails_pass([[1.0, 1.0], [0.0, 1.5]], 4, closed).unwrap());
             // An arbitrarily small positive gap is not passing. No length/scale cutoff.
             let before = 1.0 - f64::EPSILON;
-            assert!(check_scale_rail_span([[0.0, before], [1.0, 1.0]], 4, closed).is_ok());
+            assert!(!scale_rails_pass([[0.0, before], [1.0, 1.0]], 4, closed).unwrap());
             // Both points really travel a quarter of the square, keeping their order.
-            assert!(check_scale_rail_span([[0.0, 1.0], [1.0, 2.0]], 4, closed).is_ok());
+            assert!(!scale_rails_pass([[0.0, 1.0], [1.0, 2.0]], 4, closed).unwrap());
         }
         // A single rational circle has one wire parameter range, not four edges.
-        assert!(check_scale_rail_span([[0.0, 0.3], [0.25, 0.25]], 1, true).is_err());
+        assert!(scale_rails_pass([[0.0, 0.3], [0.25, 0.25]], 1, true).unwrap());
         // A crossing through the closed wire's seam: the unwrapped ends exchange order.
-        assert!(check_scale_rail_span([[3.5, 0.5], [0.5, 3.5]], 4, true).is_err());
+        assert!(scale_rails_pass([[3.5, 0.5], [0.5, 3.5]], 4, true).unwrap());
         // Both cross the seam together, keeping a positive gap.
-        assert!(check_scale_rail_span([[3.5, 0.5], [3.75, 0.75]], 4, true).is_ok());
+        assert!(!scale_rails_pass([[3.5, 0.5], [3.75, 0.75]], 4, true).unwrap());
         // The positive gap survives even when adding a lap in doubles would lose it.
-        assert!(check_scale_rail_span([[3.5, 0.0], [3.75, 1e-20]], 4, true).is_ok());
-        assert!(check_scale_rail_span([[0.0, f64::NAN], [1.0, 1.0]], 4, true).is_err());
-        assert!(check_scale_rail_span([[0.0, 0.0], [1.0, 1.0]], 0, true).is_err());
+        assert!(!scale_rails_pass([[3.5, 0.0], [3.75, 1e-20]], 4, true).unwrap());
+        assert!(scale_rails_pass([[0.0, f64::NAN], [1.0, 1.0]], 4, true).is_err());
+        assert!(scale_rails_pass([[0.0, 0.0], [1.0, 1.0]], 0, true).is_err());
     }
 
     #[test]
     fn a_quarter_turn_similarity_keeps_its_map() {
-        check_scale_rail_span([[0.0, 0.0], [1.0, 1.0]], 4, true).unwrap();
+        assert!(!scale_rails_pass([[0.0, 0.0], [1.0, 1.0]], 4, true).unwrap());
         let pairs = [(Point3::ZERO, Point3::ZERO), (Vec3::X, Vec3::Y)];
         let map = station_map(&pairs, &[], Point3::ZERO, Vec3::Z, RailFit::Scale, 1.0).unwrap();
         // Multiplication by i: (x, y, z) -> (-y, x, z), exactly a quarter turn.
