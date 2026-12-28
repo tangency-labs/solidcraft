@@ -1,0 +1,1 @@
+blend: Join a reached split of one support surface beside an open blend end even when the split runs between the caps, so the rail ends on the next cap arc beside a leaning flat (#42151).

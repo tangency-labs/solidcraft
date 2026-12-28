@@ -62,8 +62,9 @@
 //! (a corner of the chain; at an end of the chain the round ends on, or rolls over, the faces
 //! past it, solidcraft#17345), a side edge not of the chain, proved no longer than the blend
 //! reaches there, that ends on a seam split of the face the blend rolls on, is joined as above
-//! ([`splits_beside`]). At an end of the chain the same is done only where the split runs up to
-//! the chain: a cylinder cut by a slanted flat whose seam ruling passes 3.04 from the flat's
+//! ([`splits_beside`]). This includes an end of the chain, whether the split runs up to the
+//! chain or continues between the end faces. A cylinder cut by a slanted flat whose seam ruling
+//! passes 3.04 from the flat's
 //! lower corner is split there from its bottom rim up to the flat's edge, 6.86 along the edge.
 //! The wedge between the edge, the rim and the split is 3.04 wide at the rim, and a round of
 //! the edge whose contact line on the cylinder passes the split's foot (from radius 4.903) has
@@ -2000,15 +2001,12 @@ fn split_across(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSplit>
 /// split X ([`split_of`]) at S's other end whose faces include a face of both `e` and S, the
 /// face the blend rolls on, which X narrows to a strip as wide as S. Joined, the strip is the
 /// face again and S runs on to the next edge, so the blend's rails end on it.
-/// - Where the chain runs on through `at` into another of its edges (a corner of the chain):
-///   every such split.
-/// - At an end of the chain: only a split that runs from S's far end up to the chain
-///   (solidcraft#26811). The chain, S and X then close the face off as a wedge with its tip
-///   on the chain, and a rail that passes S's far end has no edge of the wedge to end on.
-///   Also a split of the face the round ends on (S's face that is not `e`'s), wherever it
-///   runs: the rail runs on along that face past S (solidcraft#21939).
-///   Any other split there is left: the round ends on, or rolls over, the faces past it
-///   (solidcraft#17345).
+/// At a corner or an end of the chain, the split need not end on the chain. A cylinder's
+/// seam can run between both caps beside a leaning flat. The rail then ends on the cap's
+/// next circular arc, across the split, even though neither end of the split meets the
+/// picked edge. Only the parameterisation changes across a split read by [`split_of`];
+/// its two faces are joined before solving the rail, with their trim curves in one chart.
+/// At an end, a split of S's other face is joined too (solidcraft#21939).
 ///
 /// Where S's other end only splits its curve ([`across_split_point`]), or a split found there
 /// does ([`across_seam_split`]), the same is asked of the curve's next piece at its other end.
@@ -2074,19 +2072,7 @@ fn splits_beside(
                 let Some(split) = split_of(k, b, x)? else {
                     continue;
                 };
-                // at an end of the chain, only a split that runs up to the chain, or one of the
-                // face the round ends on
-                let mut to_chain = corner || ends_on;
-                for &v in &split.ends {
-                    if to_chain {
-                        break;
-                    }
-                    to_chain =
-                        v != far && vertex::edges(b, v, None)?.iter().any(|y| edges.contains(y));
-                }
-                if to_chain {
-                    beside.push(split);
-                }
+                beside.push(split);
             }
             if beside.is_empty() || !reaches(k, b, (e, at), far, side, reach)? {
                 break;

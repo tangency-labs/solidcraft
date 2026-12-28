@@ -4453,6 +4453,40 @@ fn slot_half_angle() -> f64 {
     det::asin(SLOT_W / 2.0 / HOLE_R).to_degrees()
 }
 
+/// Check the offered radius against the first contact of two slots' facing bands.
+/// For hole radius `R` and slot half-width `h`, each root is `alpha = asin(h/R)`
+/// from its slot's centre angle. The slot angles differ by `delta` (less than half
+/// a turn), leaving a root gap `D = delta - 2 alpha`. A ball of radius `r` has its
+/// centre `R+r` from the hole axis and `h+r` from the slot's centreline, so its
+/// cylindrical contact is at `beta = asin((h+r)/(R+r))` from that centreline.
+/// Each band spans `beta-alpha`; first contact gives `beta = alpha + D/2`, hence
+/// `r_contact = (R sin(alpha + D/2) - h)/(1 - sin(alpha + D/2))`.
+/// Require a verified radius within 0.001 mm of contact and not past it: the bands may touch
+/// there, and 1e-9 mm covers the rounding of the two ways the limit is worked out.
+fn assert_slot_roots_overlap(err: &Error, first_deg: f64, second_deg: f64) {
+    let h = SLOT_W / 2.0;
+    let alpha = det::asin(h / HOLE_R);
+    let gap = (first_deg - second_deg).abs().to_radians() - 2.0 * alpha;
+    let sine = det::sin(alpha + gap / 2.0);
+    let r_contact = (HOLE_R * sine - h) / (1.0 - sine);
+    // The joined seam pieces let the smaller size be found, so the refusal now
+    // names that size instead of returning NoRoom.
+    assert!(
+        matches!(
+            err,
+            Error::TooLarge {
+                size,
+                kind: FitKind::Radius,
+                why: Some(RoomReason::BandsOverlap),
+                builds: true,
+                ..
+            } if *size < r_contact + 1e-9 && r_contact - *size < 1e-3
+        ),
+        "slots {first_deg}, {second_deg}: {err:?}; expected a built radius at most \
+         0.001 mm below contact {r_contact}"
+    );
+}
+
 /// Controls for #18830: a second slot on the far side of the hole's seam, all four roots of
 /// both slots rounded R0.5 in one fillet. The first slot (at 14.8 degrees, a side 5 degrees
 /// past the seam) rolls one round over the seam onto the wall the second slot's near side
@@ -4476,10 +4510,7 @@ fn slot_roots_on_both_sides_of_a_hole_s_seam_build_apart_or_are_refused_overlapp
         edges.extend(slot_roots(&b, slots[1]));
         let result = blend(&b, Blend::Round, &edges, &[r; 4], &[], Corners::Filled);
         if past < 10.0 {
-            assert!(
-                matches!(result, Err(Error::NoRoom)),
-                "side {past} degrees past the seam: {result:?}"
-            );
+            assert_slot_roots_overlap(&result.unwrap_err(), slots[0], slots[1]);
             continue;
         }
         result.unwrap_or_else(|err| panic!("side {past} degrees past the seam: {err:?}"));
@@ -4514,10 +4545,8 @@ fn slot_roots_rolling_over_one_seam_from_both_sides_are_not_apart() {
         if reversed {
             edges.reverse();
         }
-        match blend(&b, Blend::Round, &edges, &[0.5; 4], &[], Corners::Filled) {
-            Err(Error::NoRoom) => {}
-            other => panic!("edges reversed {reversed}: {other:?}"),
-        }
+        let err = blend(&b, Blend::Round, &edges, &[0.5; 4], &[], Corners::Filled).unwrap_err();
+        assert_slot_roots_overlap(&err, slots[0], slots[1]);
     }
 }
 
@@ -4554,7 +4583,7 @@ fn slot_roots_beside_a_hole_s_seam_have_their_bands_checked() {
             b.volume(1e-9).unwrap()
         });
         match result {
-            Err(Error::NoRoom) if !builds => {}
+            Err(err) if !builds => assert_slot_roots_overlap(&err, slots[0], slots[1]),
             Ok(v) if builds => assert!(v.is_finite() && v > 0.0, "slots {slots:?}: volume {v}"),
             other => panic!("slots {slots:?}: {other:?}"),
         }
