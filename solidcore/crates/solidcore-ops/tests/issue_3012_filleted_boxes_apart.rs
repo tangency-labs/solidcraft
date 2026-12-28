@@ -20,6 +20,7 @@ use solidcore::surface::surface::SurfaceKind;
 use solidcore::topology::face::p2 as face;
 use solidcore::topology::face::p4::edges as face_edges;
 use solidcore::topology::vertex::corner;
+use solidcore::EdgeId;
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::{blend, make_box, session, Blend, Body, BooleanOp, CheckLevel, Corners};
@@ -149,17 +150,28 @@ fn issue_3012_cut_of_filleted_boxes_a_sliver_apart() {
             let (k, mut brep) = kernel_copy(&r);
             // #16854: a cap's certified area is the one inside its edges, the section above, and
             // says how far off it can be: its trims enclose dx^2 / 2 less, and the enclosure of
-            // that area alone left the section out. The caps are the two faces of an area near
-            // the section: every other face is at least three times larger or smaller. The strip
-            // between an edge and its trim is no wider than the edge's tolerance, so the
-            // enclosure is no wider than the edges' tubes seen on the cap, twice the tolerance
-            // times the length.
+            // that area alone left the section out. The caps are the two faces all of whose edges
+            // lie at one height, 0 or h. The strip between an edge and its trim is no wider than
+            // the edge's tolerance, so the enclosure is no wider than the edges' tubes seen on the
+            // cap, twice the tolerance times the length.
             let mut caps = 0;
             for f in brep.face_list().to_vec() {
-                let e = enclose_face_area(&k, &mut brep, &[f], 1e-9).unwrap();
-                if (0.5 * (e.lo + e.hi) - section).abs() > 0.1 * section {
+                let edges = face_edges(&brep, f, None, false, None).unwrap();
+                let height = |e: &EdgeId| {
+                    let e = brep.edge(*e).unwrap();
+                    let curve = e.curve.as_ref().unwrap();
+                    curve
+                        .evaluate_point(&k, e.interval.evaluate(0.5))
+                        .unwrap()
+                        .z
+                };
+                if ![0.0, h]
+                    .iter()
+                    .any(|z| edges.iter().all(|e| (height(e) - z).abs() < 1e-3))
+                {
                     continue;
                 }
+                let e = enclose_face_area(&k, &mut brep, &[f], 1e-9).unwrap();
                 caps += 1;
                 assert!(
                     e.lo <= section && section <= e.hi,
@@ -167,8 +179,7 @@ fn issue_3012_cut_of_filleted_boxes_a_sliver_apart() {
                     e.lo,
                     e.hi
                 );
-                let tubes: f64 = face_edges(&brep, f, None, false, None)
-                    .unwrap()
+                let tubes: f64 = edges
                     .into_iter()
                     .map(|e| {
                         let length = edge_length(&k, &brep, e, 1e-6).unwrap();
