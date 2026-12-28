@@ -93,7 +93,10 @@ truncates without overlapping the pair. The button retains the `dialog:apply`
 automation target and its tooltip; saving a bead keeps the tool open.
 
 Butt `groove` is `square`, `v` (default), `bevel`, `u`, `j`, `y`, `hy`, `x`
-or `k`. Only square and V have supported symbols; other grooves save a null
+or `k`. In the cutout of a corner between bends a `partial` weld lies on the side
+clicked; that side is saved with it (`corner_sides`: `inside`, `outside`, or
+`middle` where the picks tell neither), so it stays there when the part moves.
+Only square and V have supported symbols; other grooves save a null
 symbol and show a hint. `penetration` is `full` (default, omit `s`) or `partial`
 (requires `s`). `root` is `as_welded` (default), `melt_through`, `backing_run`,
 `backing_permanent` (a backing strip left in place, ISO 2553 `M`) or

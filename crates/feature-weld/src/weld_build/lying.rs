@@ -86,8 +86,41 @@ pub(super) fn course(s: &WeldSettings, parts: &[(&str, &Body)], notices: &[WeldN
     Some(lines)
 }
 
-/// The fillets along `picks`, each of `sizes`, their face's one arc or two halves `faces`, their free
-/// ends shaped as `ends`: joined round the corners they meet at where `join`. With `row` (one joint
+/// The root of a fillet's bead along such a joint, end to end, and the round face: its part and its place there.
+type Rooted = ([[f64; 3]; 2], (usize, usize));
+
+/// The roots of the beads of the fillet `s`: one for each joint picked, `None` for a joint of another kind (W852). None at
+/// all for another weld, or all around, which runs on past the joints picked.
+pub(super) fn roots(s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<Option<Rooted>> {
+    if s.weld_type != "fillet" || s.all_around {
+        return Vec::new();
+    }
+    let Ok(line) = picked(s, "line", parts) else { return Vec::new() };
+    fillet_joints(&line, parts).0.iter().map(|pick| root_at(s, parts, pick)).collect()
+}
+
+/// The root of the bead of `s` along the joint `pick`. `None` where that is no such joint ([`lies`]).
+fn root_at(s: &WeldSettings, parts: &[(&str, &Body)], pick: &FilletPick) -> Option<Rooted> {
+    let pick = if s.side == "other" { far_pick(pick, parts)? } else { *pick };
+    root_of(s, parts, &pick, fillet_size(s).ok()?)
+}
+
+/// [`root_at`] of the joint as it is given, on whichever side that is.
+fn root_of(s: &WeldSettings, parts: &[(&str, &Body)], pick: &FilletPick, size: FilletSize) -> Option<Rooted> {
+    if !lies(pick, parts) {
+        return None;
+    }
+    let (_, on) = joint_faces(pick, parts)?;
+    let round = on.iter().find(|(part, face, _)| matches!(face_surface(parts[*part].1, *face), Some(FaceSurface::Cylinder { .. })))?;
+    // (where the size asked does not fit, the bead is laid smaller, its root on the same line)
+    let smaller = || [1.0, 0.5, 0.25, 0.125].into_iter().find_map(|k| lying_of(pick, parts, over_round::scaled(size, k), (FilletFace::Flat, None)));
+    let run = lying_of(pick, parts, size, fillet_faces(s)).or_else(smaller)?;
+    let off = vadd(vscale(arr(run.frame.x), run.root.x), vscale(arr(run.frame.y), run.root.y));
+    Some((run.line().map(|p| vadd(p, off)), (round.0, round.1)))
+}
+
+/// The fillets along `picks`, each of `sizes`, its face's one arc or two halves of `faces`, their free
+/// ends shaped as `ends`: joined round the corners they meet at. With `row` (one joint
 /// only) its lengths, each with the shaped ends. `start`, `order`, `second` as in
 /// [`super::fillet_side`]; the start chosen afresh comes back for the weld to save.
 #[allow(clippy::too_many_arguments)]

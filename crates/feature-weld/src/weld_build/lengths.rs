@@ -788,7 +788,17 @@ fn root_pieces(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curve
         out.extend(super::gapped::found(s, parts).iter().flat_map(|f| &f.1).filter_map(|(_, joint)| Piece::joint(joint)));
     }
     out.retain(|p| on_bead(bodies, p, true));
-    if !out.is_empty() {
+    // (a sheet's bend or a bar shares no edge with the flat face it lies along: the root of its bead, where no edge of it
+    // was read above. Only a weld of nothing else had it: beside a sheet's ends the bends were left out, W852)
+    let roots = super::lying::roots(s, parts);
+    let every = roots.iter().all(Option::is_some);
+    let read = |(part, face): (usize, usize)| {
+        out.iter().any(|p| p.1.is_some_and(|(of, edge)| of == part && parts[part].1.topology().edge_faces(edge).contains(&face)))
+    };
+    let lying = roots.into_iter().flatten().filter(|(_, round)| !read(*round)).filter_map(|([a, b], _)| Piece::line(a, b));
+    let lying: Vec<Piece> = lying.filter(|p| on_bead(bodies, p, true)).collect();
+    if !out.is_empty() || (every && !lying.is_empty()) {
+        out.extend(lying);
         return out;
     }
     // across a gap: the found corner of each two faces picked
@@ -810,6 +820,7 @@ fn root_pieces(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curve
         }
     }
     out.retain(|p| on_bead(bodies, p, true));
+    out.extend(lying);
     out
 }
 

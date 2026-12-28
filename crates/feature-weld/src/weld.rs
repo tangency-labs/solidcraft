@@ -43,6 +43,10 @@ pub const ROOTS: &[&str] = &["as_welded", "melt_through", "backing_run", "backin
 /// section turned about the path's corner).
 pub const CORNERS: &[&str] = &["mitred", "rounded", "wrapped"];
 
+/// The sides of a corner between bends a weld can lie on ([`WeldSettings::corner_sides`]); `middle`: the pick tells
+/// neither, so the weld lies on the inside, told.
+pub const CORNER_SIDES: &[&str] = &["inside", "outside", "middle"];
+
 /// One corner of a weld's path turned on its own (pg2 W2: clicked in the Weld panel's preview).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CornerAt {
@@ -386,6 +390,14 @@ pub struct WeldSettings {
     /// as `corners`); follow them as picks are followed if that bites.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corners_at: Vec<CornerAt>,
+    /// For each pick (the groups by name, `start` left out) the side of its corner between bends that a butt weld lies on in
+    /// the cutout there (with full penetration: was clicked on), one of [`CORNER_SIDES`], empty for a pick on none: as clicked when the
+    /// weld was made or its picks were changed, so it stays there when the part moves or changes. A corner lies on the
+    /// side of its first pick that tells one; one word alone is every pick's. `side` "other" lays it on the other one.
+    /// Under an open seam between its walls it is not read: partial penetration there fills the corner from its root.
+    /// Left out of the file when empty, as for every other weld.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub corner_sides: Vec<String>,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -551,6 +563,7 @@ impl Default for WeldSettings {
             wrap_corners: false,
             corners: String::new(),
             corners_at: Vec::new(),
+            corner_sides: Vec::new(),
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
@@ -922,6 +935,9 @@ impl WeldSettings {
             || self.corners_at.iter().any(|c| !CORNERS.contains(&c.corners.as_str()) || !c.at.iter().all(|v| v.is_finite()))
         {
             return Err("unknown corner shape".into());
+        }
+        if self.corner_sides.len() > MAX_PICKS || self.corner_sides.iter().any(|side| !(side.is_empty() || CORNER_SIDES.contains(&side.as_str()))) {
+            return Err(format!("unknown side of a corner: give {}", CORNER_SIDES.join(", ")));
         }
         if self.face2.as_deref().is_some_and(|face2| !["flat", "convex", "concave"].contains(&face2)) {
             return Err("unknown weld face".into());

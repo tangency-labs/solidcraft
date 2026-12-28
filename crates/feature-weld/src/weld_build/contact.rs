@@ -367,7 +367,8 @@ pub(super) fn lost_picks(line: &[Picked], parts: &[(&str, &Body)], roots: &[Root
 
 /// The contact edges the picks `line` name, with `all_around` every edge they run on into. `None`
 /// where a pick names none, or all of them are straight edges between flat faces of two parts,
-/// which another builder takes, unless `straight_too`.
+/// which another builder takes, unless `straight_too`; that one takes them too beside a bar picked that lies along
+/// a face picked, where no edge names the joint (W964).
 pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around: bool, straight_too: bool) -> Option<Vec<ContactEdge>> {
     let candidate = contact_candidate(parts);
 

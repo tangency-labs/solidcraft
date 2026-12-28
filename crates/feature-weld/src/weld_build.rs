@@ -109,6 +109,7 @@ pub use contact::{WeldEdit, WeldTask, build_weld_with, curved_joint_ends, curved
 pub(crate) use float_fill::in_halves;
 pub use foot_picks::{chain_face_picks, open_edges};
 
+pub use corner_fill::{corner_sides, corner_sides_kept};
 pub(crate) use side_foot::as_edges;
 
 use crate::up_to;
@@ -2241,7 +2242,7 @@ fn relief_half(c: [f64; 3], dirs: [[f64; 3]; 3], r: f64, toe: f64, rise: f64, bl
 /// inside both inner ones, in front of both end faces, on the bends' side of the plane through
 /// both axes. `None` where a face is asked over it ([`corner_fill`] lays that) or the picks
 /// are not two such ends of one part, each facing the other bend's end, whose axes cross square
-/// near both faces.
+/// near both faces. Partial penetration fills a layer of it alone ([`relief::layers`]), on the side of `clicks`.
 /// shortcut: whole (no lengths or end shapes); upgrade when a relief corner is welded in lengths.
 fn relief_fill(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<BuiltWeld> {
     if relief_face(s).is_some() {
@@ -9804,8 +9805,24 @@ fn lying_run(
                         && touches(round, place(on_circle(toe_angle - sweep.signum() * run * 0.98 / radius), t))
                 })
         };
+        let on_flat_out = |run: f64| Vec2::new(toe_flat.x + out * side * run * 0.98, 0.0);
+        let on_round_out = |run: f64| {
+            let round_on = || on_circle(toe_angle - sweep.signum() * run * 0.98 / radius);
+            up_wall.map_or_else(round_on, |(_, line, reach)| line.at(reach + run * 0.98))
+        };
+        let round_toe = up_wall.map_or_else(|| on_circle(toe_angle + 0.02 * sweep), |(_, line, reach)| line.at(0.98 * reach));
+        let places = |p: Vec2| -> Vec<[f64; 3]> { (0..=32_u32).map(|k| place(p, from + 0.05 + (to - from - 0.1) * f64::from(k) / 32.0)).collect() };
+        let on_flat_face = |p: Vec2| direct::some_touch(body(flat), &places(p));
+        // (on a round face: on the wrong side of a sheet's bend the toe is inside the sheet, and there the first
+        // place lies on the sheet's end face)
+        let round_there = |q: [f64; 3]| {
+            let face = body(round).face_within(q.into(), TOUCH).ok().flatten();
+            face.is_some_and(|f| body(round).planar_face(f).is_none() || up_wall.is_some_and(|(wall, ..)| wall == f))
+        };
+        let on_round_face = |p: Vec2| places(p).into_iter().any(round_there);
         let middle = (from + to) / 2.0;
-        if !holds(middle) {
+        let ran_out = || run_out.is_none_or(|run| on_flat_face(on_flat_out(run)) && on_round_face(on_round_out(run)));
+        if !feet(middle) || !on_flat_face(toe_held) || !on_round_face(round_toe) || !ran_out() {
             return None;
         }
         // (nor along a flat face whose own edge runs in under the toe at a slant: the size that fits there)

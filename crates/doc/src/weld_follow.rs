@@ -24,7 +24,7 @@ use crate::name_lookup::{faces_with_stem, locate_edge, locate_on};
 use crate::naming::{edge_names, face_names, face_spot};
 use crate::persistent_name::{EdgeName, FaceName, FeatureId};
 use crate::weld::{FromEdges, WeldPick, WeldSettings};
-use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, WeldNotice, build_saving_start};
+use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, WeldNotice, build_saving_start, corner_sides};
 use crate::weld_fillet_apart::FilletRefusal as ApartRefusal;
 use crate::weld_fusion::FusionRefusal;
 use crate::weld_groove::GrooveRefusal;
@@ -86,6 +86,7 @@ fn follow(settings: &WeldSettings, parts: &[&ModelBody]) -> (FollowedWeld, Optio
         Ok(now) => now,
         Err((status, pick)) => return (FollowedWeld { settings: settings.clone(), status, built: None }, Some(pick)),
     };
+    sides_of_pieces(settings, &mut now);
     let named: Vec<_> = parts.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     // a start its intermittent lengths chose afresh is saved with the picks (T345), named against
     // the parts as they are now, so it follows them when they next move
@@ -307,7 +308,29 @@ pub fn follow_picks(settings: &WeldSettings, parts: &[&ModelBody]) -> Result<Wel
 
 /// [`follow_picks`], its error with the pick (as saved) that was not found.
 fn follow_picks_from(settings: &WeldSettings, parts: &[&ModelBody]) -> Result<WeldSettings, (WeldStatus, Box<WeldPick>)> {
-    follow_picks_dropping(settings, parts, false).map(|(now, _)| now)
+    follow_picks_dropping(settings, parts, false).map(|(mut now, ..)| {
+        sides_of_pieces(settings, &mut now);
+        now
+    })
+}
+
+/// The sides of corners `was` saved for its picks ([`WeldSettings::corner_sides`]) put with the picks of `now`, where a
+/// face split since, or whole again, changed how many there are: each piece has the name of the whole.
+fn sides_of_pieces(was: &WeldSettings, now: &mut WeldSettings) {
+    let picks = |s: &WeldSettings| -> Vec<(String, WeldPick)> {
+        let groups = s.picks.iter().filter(|(group, _)| group.as_str() != "start");
+        groups.flat_map(|(group, picks)| picks.iter().map(move |pick| (group.clone(), pick.clone()))).collect()
+    };
+    // (one word alone is every pick's)
+    if was.corner_sides.len() < 2 || picks(was).len() == picks(now).len() {
+        return;
+    }
+    let had: Vec<((String, WeldPick), &String)> = picks(was).into_iter().zip(&was.corner_sides).collect();
+    let word = |(group, pick): &(String, WeldPick)| {
+        let one = |of: &&((String, WeldPick), &String)| of.0.0 == *group && of.0.1.body == pick.body && of.0.1.name == pick.name;
+        had.iter().find(one).map(|(_, word)| (*word).clone()).unwrap_or_default()
+    };
+    now.corner_sides = picks(now).iter().map(word).collect();
 }
 
 /// [`follow_picks_from`]; with `drop`, a pick that is lost is left out where each pick of its
@@ -362,7 +385,8 @@ fn follow_picks_dropping(
 /// The picks of `settings` without a name (a weld just placed, which weld.create saves named so a
 /// later move or edit of its parts finds them, SY20; a start its intermittent lengths chose
 /// afresh, T345) named from `parts` as they are now, as [`follow_pick`] names a pick saved before
-/// names. A pick it cannot name stays as it was.
+/// names. A pick it cannot name stays as it was. With them the side of a corner between bends that was clicked
+/// ([`WeldSettings::corner_sides`]): a point moved onto its face again no longer tells it.
 pub fn name_new_picks(settings: &mut WeldSettings, parts: &[&ModelBody]) {
     let seam = settings.weld_type == "seam";
     for (kind, picks) in &mut settings.picks {
@@ -373,6 +397,12 @@ pub fn name_new_picks(settings: &mut WeldSettings, parts: &[&ModelBody]) {
                 *pick = named;
             }
         }
+    }
+    kept::keep_partner(settings, parts);
+    let bodies: Vec<_> = parts.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let sides = corner_sides(settings, &bodies);
+    if !sides.is_empty() {
+        settings.corner_sides = sides;
     }
 }
 
