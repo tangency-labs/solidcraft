@@ -287,9 +287,8 @@ mod tests {
         if shift != 0.0 {
             run(&mut s, "component.create", json!({"name": "StandPart", "grounded": false}));
         }
-        let reference = |z: &str, name: &str| {
-            json!({"corner": [0, 0, z], "length": 10, "width": 10, "height": 3, "operation": "new", "body_name": name})
-        };
+        let reference =
+            |z: &str, name: &str| json!({"corner": [0, 0, z], "length": 10, "width": 10, "height": 3, "operation": "new", "body_name": name});
         run(&mut s, "solid.box", reference("High", "Stand"));
         if shift != 0.0 {
             run(&mut s, "component.activate", json!({"component": "root"}));
@@ -338,14 +337,7 @@ mod tests {
     /// in a part shown 7 mm along x, it is the same.
     #[test]
     fn a_morph_follows_its_reference_faces_through_a_parameter_change() {
-        let changes = [
-            ("High", 23, 26.0),
-            ("High", 17, 20.0),
-            ("High", 20, 23.0),
-            ("Low", 13, 20.0),
-            ("Low", 7, 26.0),
-            ("Low", 10, 23.0),
-        ];
+        let changes = [("High", 23, 26.0), ("High", 17, 20.0), ("High", 20, 23.0), ("Low", 13, 20.0), ("Low", 7, 26.0), ("Low", 10, 23.0)];
         for shift in [0.0, 7.0] {
             let mut made = block_lifted_onto_a_stand(shift, false);
             let lift = made.doc.find_feature("Lift").unwrap();
