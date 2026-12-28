@@ -1054,6 +1054,14 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     // parts placed inside it and elsewhere come along as they are
     let goes = |c: &u64| sc.subtree.contains(c) || sc.along.contains(c);
     let to_root = |c: u64| if c == comp || !goes(&c) { 0 } else { c };
+    // A plane on a face of the component is on that face in the new design.
+    let rebase = |plane: &mut PlaneRef| {
+        if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
+            anchor.component = to_root(anchor.component);
+            local_path(&mut anchor.path, &sc.own);
+            local_path(&mut anchor.author_path, &sc.own);
+        }
+    };
     let mut part = (**source).clone();
     part.name = stem.to_string();
     part.marker = None;
@@ -1127,13 +1135,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
             }
             _ => {}
         }
-        for plane in attached_planes(&mut f.kind) {
-            if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
-                anchor.component = to_root(anchor.component);
-                local_path(&mut anchor.path, &sc.own);
-                local_path(&mut anchor.author_path, &sc.own);
-            }
-        }
+        attached_planes(&mut f.kind).into_iter().for_each(rebase);
     }
     // A body moved in from outside is already at the root
     part.features.retain(|f| !matches!(f.kind, FeatureKind::BodyTransfer { from: 0, to: 0, .. }));
@@ -1173,6 +1175,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.canvases.retain(|c| goes(&c.component));
     for c in &mut part.canvases {
         c.component = to_root(c.component);
+        rebase(&mut c.plane);
     }
     part.browser_groups.retain(|g| goes(&g.component));
     for g in &mut part.browser_groups {
@@ -4403,22 +4406,26 @@ mod tests {
     fn extracts_unchanged(mut s: Session, what: &str, bodies: usize) {
         let dir = folder(&format!("frame-part-{}", what.replace(' ', "-")));
         run(&mut s, "component.activate", json!({"component": 0}));
-        let before = volumes(&s);
-        assert_eq!(before.len(), bodies, "{what}: {before:?}");
+        let before = (volumes(&s), shapes(&s));
+        assert_eq!(before.0.len(), bodies, "{what}: {before:?}");
         let file = dir.join("part.solidcraft");
         run(&mut s, "component.extract", json!({"component": "Part", "path": file}));
-        assert_eq!(volumes(&s), before, "{what}: linked");
+        assert_eq!((volumes(&s), shapes(&s)), before, "{what}: linked");
         let mut part = Session::default();
         run(&mut part, "doc.open", json!({"path": file}));
         assert!(part.model.results.iter().all(|r| r.error.is_none()), "{what}");
-        assert_eq!(volumes(&part), before, "{what}: extracted");
+        assert_eq!((volumes(&part), shapes(&part)), before, "{what}: extracted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An end plate or cap on a tube of the extracted component goes with it (#43330).
     #[test]
     fn end_plates_and_caps_go_with_their_component() {
-        for (command, extra) in [("frame.end_plate", json!({"direction": "outward"})), ("frame.end_cap", json!({"thickness": 6}))] {
+        for (command, extra) in [
+            ("frame.end_plate", json!({"direction": "outward"})),
+            ("frame.end_plate", json!({"direction": "inward"})),
+            ("frame.end_cap", json!({"thickness": 6})),
+        ] {
             let mut s = tube_part();
             let mut p = extra;
             p["faces"] = json!([end_pick(&s, "Tube", [0.0, 47.5, 0.0], [-1.0, 0.0, 0.0])]);
@@ -4449,6 +4456,28 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.revolve", json!({"sketch": "Ring", "axis": "Z", "operation": "new", "to": {"face": [0, 11, 0]}, "body_name": "Bend"}));
         extracts_unchanged(s, "revolve to a face", 2);
+    }
+
+    /// A picture on a face of the component is on that face in the new design.
+    #[test]
+    fn a_canvas_on_a_face_goes_with_its_component() {
+        let dir = folder("canvas-on-a-face");
+        let picture = dir.join("dot.png");
+        image::RgbImage::from_pixel(4, 4, image::Rgb([200, 0, 0])).save(&picture).unwrap();
+        let mut s = tube_part();
+        let face = end_pick(&s, "Tube", [250.0, 0.0, 50.0], [0.0, 0.0, 1.0]);
+        run(&mut s, "canvas.insert", json!({"path": picture, "plane": face, "width": 8}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let file = dir.join("part.solidcraft");
+        run(&mut s, "component.extract", json!({"component": "Part", "path": file}));
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        let canvas = &part.doc.canvases[0];
+        let anchor = crate::cmd::sketch::face::anchor(&canvas.plane).unwrap();
+        assert_eq!((anchor.component, anchor.path.len(), anchor.author_path.len()), (0, 0, 0), "{anchor:?}");
+        let plane = part.doc.canvas_plane_local(&BTreeMap::new(), canvas, &part.model.state()).unwrap();
+        assert!((plane.origin.z - 50.0).abs() < 1e-6 && plane.normal().z > 0.999, "{plane:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An end plate on a tube that stays outside the extracted component is refused by name.
@@ -4482,9 +4511,7 @@ mod tests {
         let face = end_pick(&s, "Tube", [250.0, 0.0, 50.0], [0.0, 0.0, 1.0]);
         let joints = json!([{"face": face, "members": [{"body": "Tube"}, {"body": "Web"}]}]);
         run(&mut s, "frame.joint_plate", json!({"joints": joints, "reach": 150, "thickness": 10}));
-        let bodies = volumes(&s).len();
-        assert!(bodies > 2);
-        extracts_unchanged(s, "joint plate", bodies);
+        extracts_unchanged(s, "joint plate", 3);
 
         let mut s = tube_part();
         run(&mut s, "solid.box", json!({"corner": [600, -50, -50], "length": 40, "width": 100, "height": 100, "body_name": "Wall"}));
