@@ -20,9 +20,9 @@ use crate::vec_geom::{EPS, Vec3Geom as _};
 /// ends at the wall could be missed.
 pub(super) const OFF: f64 = 3.0;
 
-/// A stretch of wall no longer than this is one step. The outline of a round face makes a great
-/// many of those. It is still read at both ends and in the middle, and still not called exact.
-const SHORT: f64 = 0.05;
+/// A box is looked up here as well, in the wall's own outline errors. Its bounds are exact, and
+/// one that reaches less far than [`OFF`] off a wall with a corner further out would be missed.
+const BOX_OFF: f64 = 2.0;
 
 /// Whether a face of this shape runs along `up`, within `angle` radians: a plane whose normal
 /// is square to it, or a cylinder whose axis runs along it.
@@ -139,10 +139,10 @@ fn stuck_by(
         // straight line between two of those: where one of them is stuck, so is some wall.
         let stepped = over.iter().any(|b| b.rise == Rise::Curved);
         out.sloped |= over.iter().any(|b| b.rise != Rise::Straight);
-        let halves = match (stepped, long > SHORT) {
-            (true, true) => tol.steps.max(1).saturating_mul(2),
-            (true, false) => 2,
-            (false, _) => 1,
+        let halves = if stepped {
+            tol.steps.max(1).saturating_mul(2)
+        } else {
+            1
         };
         let heights = |at: f64| -> Vec<f64> {
             let over = over.iter();
@@ -497,15 +497,21 @@ impl Wall {
             .map(|&seen| (seen, true))
             .chain(below.iter().map(|&seen| (seen, false)));
         blockers
-            .filter_map(|(seen, above)| {
+            .flat_map(|(seen, above)| {
+                if matches!(seen.shape, Shape::Box) {
+                    let error = self.error.max(0.0);
+                    [Some(OFF * error), Some(BOX_OFF * error)].map(|off| (seen, above, off))
+                } else {
+                    [Some(OFF * seen.error.max(0.0)), None].map(|off| (seen, above, off))
+                }
+            })
+            .filter_map(|(seen, above, off)| {
+                let off = off?;
                 let reaches = if above {
                     seen.high > self.low + height
                 } else {
                     seen.low < self.high - height
                 };
-                let boxed = matches!(seen.shape, Shape::Box);
-                let error = if boxed { self.error } else { seen.error };
-                let off = OFF * error.max(0.0);
                 let (min, max) = self.reach(off);
                 let close = seen.min[0] <= max[0]
                     && min[0] <= seen.max[0]
@@ -1038,6 +1044,58 @@ pub(super) mod tests {
         near(got.unsure, 0.0, 0.0);
         assert_eq!(got.by, BTreeSet::from([1, 2]));
         assert!(!got.open);
+    }
+
+    /// A wall whose one corner lies 0.002 out is looked up from there, and a box that reaches
+    /// 0.0045 out of its surface must still be met.
+    #[test]
+    fn a_box_just_off_a_wall_with_a_loose_corner_is_met() {
+        let corners = [(10.0, 0.0), (10.0, 30.0), (10.0, 30.0), (10.002, 0.0)];
+        let heights = [0.0, 0.0, 10.0, 10.0];
+        let corners: Vec<Vec3> = std::iter::zip(corners, heights)
+            .map(|((x, y), z)| v(x, y, z))
+            .collect();
+        let wall = read(flat(v(1.0, 0.0, 0.0), &corners));
+        let floor = shelf(2, 0.0, 0.0, 30.0, true);
+        let under = |x: f64| {
+            let lid = boxed(rect(5.0, 10.0, x, 0.0, 30.0, true));
+            measure(&wall, &[lid, floor.clone()])
+        };
+        // 30 × 5, between the floor and the box.
+        near(under(10.0045).unsure, 150.0, 1e-6);
+        near(under(10.0045).blocked, 0.0, 0.0);
+        // One that ends at the wall's outermost corner isn't in its way.
+        near(under(10.002).unsure, 0.0, 0.0);
+    }
+
+    /// The outline of so thin a wall has stretches of 0.02 only. Each is still read in steps, or the
+    /// little that is stuck would be missed or taken for more.
+    #[test]
+    fn a_thin_round_wall_under_a_round_roof_is_read_in_steps() {
+        let ring = [circle(0.05, 0.0, SAG), circle(0.05, 10.0, SAG)];
+        let wall = read(round(0.05, 1.0, ring.to_vec()));
+        // The underside of a cylinder of radius 0.0531 along Y, its axis at z 5.06.
+        let (x, up) = (v(1.0, 0.0, 0.0), v(0.0, 0.0, 1.0));
+        let end = |y: f64, from: f64, to: f64| arc(v(0.0, y, 5.06), 0.0531, x, up, from, to);
+        let mut under = end(-1.0, -PI, 0.0);
+        under.extend(end(1.0, 0.0, -PI));
+        let roof = read(Patch {
+            face: 1,
+            ..cylinder(
+                v(0.0, 0.0, 5.06),
+                v(0.0, 1.0, 0.0),
+                0.0531,
+                1.0,
+                vec![under],
+            )
+        });
+        let floor = read(Patch {
+            face: 2,
+            ..rect(5.055, -1.0, 1.0, -1.0, 1.0, true)
+        });
+        // Looked up at radius 0.053, where it is over 0: the integral over θ of
+        // 0.05 × (0.005 − √(0.0531² − (0.053 cos θ)²)).
+        near(measure(&wall, &[roof, floor]).blocked, 1.5914e-05, 1e-6);
     }
 
     #[test]

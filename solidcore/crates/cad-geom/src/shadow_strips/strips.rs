@@ -130,10 +130,24 @@ pub(super) fn covered(
                         }
                         continue;
                     }
-                    let at = [strip.middle, shared.middle()];
-                    let further = height(blocker, *held, view, tol, at)
-                        - height(region, piece, view, tol, at);
-                    if region.side * further > tol.height {
+                    let further = |at| {
+                        region.side
+                            * (height(blocker, *held, view, tol, at)
+                                - height(region, piece, view, tol, at))
+                    };
+                    let there = further([strip.middle, shared.middle()]);
+                    // Two faces that touch along a line don't cross, so beside it one is still
+                    // further on. A told height goes with the middle of the strip only.
+                    let touches = there.abs() <= tol.height
+                        && ![region, *blocker]
+                            .iter()
+                            .any(|seen| told_by_outline(seen, view, tol));
+                    if there > tol.height
+                        || touches
+                            && shared
+                                .beside(strip, 4.0 * region.error.max(blocker.error))
+                                .any(|at| further(at) > tol.height)
+                    {
                         any.push((shared, blocker.face));
                         known.push((shared, blocker.face));
                     }
@@ -377,6 +391,40 @@ impl Piece {
     /// The y half way up, in the middle of the strip.
     fn middle(self) -> f64 {
         0.5 * (self.low.middle + self.high.middle)
+    }
+
+    /// Four places half way from the middle of the piece to its sides, two along x and two
+    /// along y: no straight line through the middle meets them all. None for a piece less than
+    /// `least` wide either way, as its outline may lie beside its surface by a part of that.
+    fn beside(self, strip: Strip, least: f64) -> impl Iterator<Item = [f64; 2]> {
+        let at = |x: f64, low: f64, high: f64, t: f64| [x, low + (high - low) * t];
+        let Line {
+            left,
+            middle,
+            right,
+            ..
+        } = self.low;
+        let high = self.high;
+        let half = f64::midpoint;
+        let wide = strip.right - strip.left > least && self.width() > least;
+        [
+            at(
+                half(strip.left, strip.middle),
+                half(left, middle),
+                half(high.left, high.middle),
+                0.5,
+            ),
+            at(
+                half(strip.middle, strip.right),
+                half(middle, right),
+                half(high.middle, high.right),
+                0.5,
+            ),
+            at(strip.middle, middle, high.middle, 0.25),
+            at(strip.middle, middle, high.middle, 0.75),
+        ]
+        .into_iter()
+        .filter(move |_| wide)
     }
 
     /// What two pieces of one strip share. No edges cross within it, so their order in the

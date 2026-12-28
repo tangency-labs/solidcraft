@@ -405,9 +405,12 @@ impl<'a> Alone<'a> {
     }
 }
 
-/// Whether the outline closed and the area is a number.
+/// Whether the outline closed and the areas are numbers.
 fn readable(found: &Covered) -> bool {
-    !found.open && found.total.is_finite()
+    !found.open
+        && [found.total, found.blocked, found.unsure]
+            .iter()
+            .all(|area| area.is_finite())
 }
 
 /// The view a face that is no wall is measured in: across its axis for a cylinder.
@@ -839,13 +842,16 @@ impl<'a> Poll<'a> {
         }
     }
 
-    /// Counts `n` steps. It asks whether to stop on the first call, then every 4,096 steps.
+    /// Counts `n` steps, but no more than the limit leaves. It asks whether to stop on the first
+    /// call, then every 4,096 steps.
     ///
     /// # Errors
     ///
     /// [`Halt::Stopped`] when asked to stop, [`Halt::Spent`] past the limit.
     pub fn tick(&mut self, n: u32) -> Result<(), Halt> {
-        self.used = self.used.saturating_add(u64::from(n));
+        let asked = u64::from(n);
+        let counted = self.left.map_or(asked, |left| left.min(asked));
+        self.used = self.used.saturating_add(counted);
         self.since = self.since.saturating_add(n);
         if self.since >= ASK_EVERY {
             self.since = 0;
@@ -1248,6 +1254,7 @@ mod tests {
                 let mut poll = Poll::new(&stopped, Some(limit));
                 let got = shade(&parts, z(), &tolerances(), &mut poll).unwrap();
                 assert_eq!(got.spent, limit < used, "limit {limit} of {used}");
+                assert_eq!(poll.used(), limit, "no more steps than allowed");
                 assert_eq!(got.parts.len(), parts.len());
                 for ((got, full), part) in got.parts.iter().zip(&full.parts).zip(&parts) {
                     if matches!(part, Part::Unread { .. }) {
@@ -1412,6 +1419,40 @@ mod tests {
             outward,
             vec![ring],
         )
+    }
+
+    /// A round face of radius 100 over a floor of 100 × 100, `gap` above it where they come
+    /// closest. Its axis runs along Y, or along X when `turned`.
+    fn trough(gap: f64, turned: bool) -> Shades {
+        let (x, along) = if turned {
+            (v(0.0, 1.0, 0.0), v(1.0, 0.0, 0.0))
+        } else {
+            (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0))
+        };
+        let (from, to) = (-TAU / 3.0, -TAU / 6.0);
+        let middle = v(0.0, 0.0, 100.0 + gap);
+        let mut ring = arc(middle, 100.0, x, z(), from, to);
+        ring.extend(arc(middle + along * 100.0, 100.0, x, z(), to, from));
+        let round = cylinder(middle, along, 100.0, 1.0, vec![ring]);
+        let floor = if turned {
+            rect(0.0, 0.0, 100.0, -50.0, 50.0, true)
+        } else {
+            rect(0.0, -50.0, 50.0, 0.0, 100.0, true)
+        };
+        run(&[exact(0, floor), exact(1, round)], z())
+    }
+
+    /// The place in the middle, where the two touch, says nothing of the rest.
+    #[test]
+    fn a_round_face_that_touches_a_flat_one_still_covers_it() {
+        for gap in [0.0, 5e-7, 2e-6, 1.0] {
+            for turned in [false, true] {
+                let got = trough(gap, turned);
+                areas(&got, 0, [0.0, 0.0, 0.0, 1e4, 0.0], 0.1);
+                // π/3 × 100 × 100.
+                areas(&got, 1, [0.0, 0.0, 0.0, 10_471.976, 0.0], 0.1);
+            }
+        }
     }
 
     #[test]
