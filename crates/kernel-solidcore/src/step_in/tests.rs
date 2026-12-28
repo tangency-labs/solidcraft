@@ -7655,6 +7655,23 @@ fn a_solid_refused_at_a_coarse_stated_tolerance_is_read_finer() {
     assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
 }
 
+/// The cone frustum of [`a_cone_band_with_two_rims_winding_alike_imports_closed`], 2 mm high, in a
+/// file stating 1 mm: each rim widened by that, the reader cannot tell which lies above the other
+/// and refuses the cone as "not supported yet". At a quarter of it the frustum is whole (#43413).
+#[test]
+fn a_cone_band_lower_than_its_files_tolerance_is_read_finer() {
+    let text = include_str!("../../../../tests/step-regressions/cone_band_rims_same_winding.step");
+    let coarse = text.replace("LENGTH_MEASURE(1.E-6)", "LENGTH_MEASURE(1.)");
+    assert_ne!(coarse, text);
+    let imp = step_import(&coarse).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+    assert!(imp.warnings.iter().any(|w| w.contains("not supported yet") && w.ends_with("): read at 2.500e-1 mm")), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!((m.faces, m.shells), (3, 1));
+    assert!(rel(m.volume, 98.0 * std::f64::consts::PI / 3.0) < 1e-6, "volume {}", m.volume);
+}
+
 /// Knot insertion leaves a rational quarter-cylinder unchanged. A ball as wide as
 /// the quarter-cylinder rounds its top edge into an octant of the sphere (#431).
 #[test]

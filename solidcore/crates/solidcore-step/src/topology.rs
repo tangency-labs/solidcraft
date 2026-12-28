@@ -757,7 +757,8 @@ fn read_with<'a>(
 ) -> R<Solid> {
     let stated = tolerance(&context);
     let from = from.unwrap_or(stated);
-    let as_first = if from < stated { format!("at {from:.3e} mm") } else { "as stated".to_owned() };
+    let (at_first, as_first) =
+        if from < stated { (format!("read at {from:.3e} mm"), format!("at {from:.3e} mm")) } else { ("at it".to_owned(), "as stated".to_owned()) };
     let before = *budget;
     let (first, ahead) = first_and_fine_ahead(ex, reader, item, from, stated, budget, trims, left_out, sheets, edge_partners, beside);
     let first = match first {
@@ -790,7 +791,7 @@ fn read_with<'a>(
                             }
                         }
                         solid.notes.push(format!(
-                            "the file states a tolerance of {stated} mm, but at it a face with edges as short as {size:.3e} mm encloses no area: read at {read:.3e} mm"
+                            "the file states a tolerance of {stated} mm, but {at_first} a face with edges as short as {size:.3e} mm encloses no area: read at {read:.3e} mm"
                         ));
                         return Ok(solid);
                     }

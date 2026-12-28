@@ -679,9 +679,7 @@ pub(super) fn smlib_part_mode(
         Ok((part, notes, _)) => return Ok((part, notes)),
         Err((refused, at)) => (refused, at.unwrap_or(stated)),
     };
-    // An edge only one face uses stays so at every tolerance, and so does what the import does not
-    // read yet.
-    if ["shell is not closed", "not supported yet"].iter().any(|why| refused.msg.contains(why)) {
+    if REFUSED_AT_ANY_TOLERANCE.iter().any(|why| refused.msg.contains(why)) {
         return Err(refused);
     }
     let mut tried = first;
@@ -703,6 +701,17 @@ pub(super) fn smlib_part_mode(
     }
     Err(refused)
 }
+
+/// What a refusal says that no finer read is tried for: a shell the file leaves open, which
+/// [`surface_part`] sews, and an entity the reader does not know. (Other refusals that say "not
+/// supported yet" are of a face as it was read, and may be the tolerance's doing.)
+const REFUSED_AT_ANY_TOLERANCE: [&str; 5] = [
+    "shell is not closed",
+    "not supported yet: surface ",
+    "not supported yet: curve ",
+    "not supported yet: transformation ",
+    "not supported yet: a SURFACE_REPLICA ",
+];
 
 /// The most finer reads of a refused solid, each at a quarter of the tolerance refused before
 /// ([`smlib_part_mode`]).
