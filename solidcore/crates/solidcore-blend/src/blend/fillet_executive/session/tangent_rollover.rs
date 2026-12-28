@@ -48,7 +48,7 @@ use crate::blend::edge_support::{
 use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId, FilletVertexType};
 use crate::blend::fillet_solver::p1::{
-    test_manifold_tangent_rollover, FilletSolver, FilletSurfaceGenerator,
+    manifold_turn_at, test_manifold_tangent_rollover, FilletSolver, FilletSurfaceGenerator,
     FilletSurfaceGeneratorType, OffsetSurfaceSlot, RolledEdge, RolloverProof, SeamDomain,
 };
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
@@ -182,7 +182,8 @@ pub(super) struct Inputs {
     pub(super) tangency: f64,
     /// A chamfer's linear section: it rolls over a smooth far edge only, never onto a sharp
     /// one, where a concave chamfer keeps the cliff edge and ends flush with the wall continued
-    /// (docs/generic-blend.md §3.4).
+    /// (docs/generic-blend.md §3.4). Adding material, it does not roll over a convex crease
+    /// between flat faces either, however slight ([`adds_past_crease`]).
     pub(super) chamfer: bool,
     /// The session builds the pieces of edges split where their ball's contact crosses a
     /// tangent seam (`FilletSession::set_seam_split`): only then does a piece's end on that
@@ -320,7 +321,21 @@ impl FilletSession<'_> {
                 }
                 && sharp_far_edge(k, &*self.objects.target, inputs, &mut tangency)?;
             let onto_edge_only = sharp && closed.is_some();
-            let mut rollovers = if let Some(rollovers) = closed.filter(|_| !sharp) {
+            let mut rollovers = if let Some(mut rollovers) = closed.filter(|_| !sharp) {
+                // (tangency-labs/solidcraft#42206) a chamfer that adds material does not roll
+                // over a convex crease between flat faces: that side is left to the refusals,
+                // as one whose face beyond cannot carry the ball
+                if inputs.chamfer {
+                    for (rail, side) in rollovers.iter_mut().enumerate() {
+                        let Some(rollover) = side.as_ref() else {
+                            continue;
+                        };
+                        let on = tangency.concavity_copy(k, &*self.objects.target)?;
+                        if adds_past_crease(k, on, inputs, rail, rollover)? {
+                            *side = None;
+                        }
+                    }
+                }
                 // the section is every section only on a face beyond that is prismatic
                 // along the edge too; elsewhere the rolled rails are proved after the trace
                 // (a lone round's as on main)
@@ -1732,6 +1747,43 @@ fn copy_of<'c>(copy: &'c mut Option<Brep>, target: &Brep) -> Result<&'c mut Brep
 /// Those of the concavity test.
 fn own_edge_concave(k: &Kernel, target: &mut Brep, inputs: &Inputs) -> Result<bool> {
     Ok(edge_bounds_material(target, inputs.edge)? && is_concave_edge(k, target, inputs.edge)?)
+}
+
+/// Whether the chamfer of `inputs` adds material and `rollover` would roll its rail `rail` over a
+/// convex crease between flat faces: its own edge is concave, its face on that side and the face
+/// beyond are planes, their edge is convex, and they turn there by more than the body's
+/// tolerance over the rail's offset (the ball's contact moves by that much as it rolls over).
+///
+/// A chamfer's flat runs through its two contacts on its own faces, the narrow one carried on
+/// past its far edge. Past a convex crease that carried-on face lies in the open beyond the face
+/// beyond, and so does the whole flat: it never reaches that face. A ball rolled onto that face
+/// keeps its offset from it instead, and its section is another flat, set back less along the
+/// other face (tangency-labs/solidcraft#42206).
+///
+/// # Errors
+/// Those of the surface lookups, the measure of the turn and the concavity tests.
+fn adds_past_crease(
+    k: &Kernel,
+    target: &mut Brep,
+    inputs: &Inputs,
+    rail: usize,
+    rollover: &Rollover,
+) -> Result<bool> {
+    let (Some(&face), Some(&offset)) = (inputs.faces.get(rail), inputs.offsets.get(rail)) else {
+        return Ok(false);
+    };
+    for f in [face, rollover.face] {
+        let surface = crate::topology::face::p2::surface(target, f)?;
+        if !surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))) {
+            return Ok(false);
+        }
+    }
+    let middle = edge::interval(target, rollover.edge)?.evaluate(0.5);
+    let turn = manifold_turn_at(k, target, rollover.edge, middle)?;
+    if crate::math::det::sin(turn) * offset.abs() <= target.tolerance() {
+        return Ok(false);
+    }
+    Ok(own_edge_concave(k, target, inputs)? && convex_far_edge(k, target, rollover.edge)?)
 }
 
 /// Whether a face of `inputs` has a sharp convex far edge the round may roll onto: a

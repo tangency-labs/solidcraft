@@ -1358,6 +1358,16 @@ chamfer's edge on the continued wall is split at the sliver's two ends. Test: `b
 `a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall`.
 Other concave hanging-cliff overflows, rounds among them, remain refused. Convex overflow still moves the sharp edge.
 
+A concave chamfer, which adds material, does not roll over a convex crease between flat faces
+that the solver's tangency tolerance lets a round roll over. Its flat runs through its two
+contacts on its own faces, the narrow one carried on past its far edge, and past a convex crease
+that flat lies in the open, short of the face beyond. A ball rolled onto that face keeps its
+offset from it, and its section there is another flat, set back less along the other face. That
+side is left to the refusals, as past a sharper crease: the chamfer is refused as larger than the
+narrow face allows, naming the size whose contact stays on it, and SolidCraft carries the face on
+and ends the chamfer square where the face ends. Test: `blend_room.rs`
+`an_added_chamfer_wider_than_a_short_side_is_not_rolled_over_a_slight_crease`.
+
 A round on the two parallel concave edges of a flat strip between flat faces (the floor of a V
 groove), so large that the ball touching both sides clears the strip, uses the strip up: it is
 the round of the part with the strip taken out and the sides extended to meet behind it, where

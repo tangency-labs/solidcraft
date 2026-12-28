@@ -1354,6 +1354,99 @@ fn a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall() {
     }
 }
 
+/// tangency-labs/solidcraft#42206: a block 12 high whose upright edge at E lies in an inside
+/// corner of 138.53 degrees between a wall from W = (-21.954, 5.139) and a side 1.5 long to
+/// C = (-0.990, 0.990), where the next side, to the origin, turns from it by 5 degrees towards the
+/// material: a convex crease, inside the tangency tolerance (10 degrees).
+///
+/// A chamfer `d` up to 1.5 lies on its two faces and adds the triangle of E and the two points `d`
+/// from it along them, 8.93994 at 1.5. A wider one is the flat through those points, the short
+/// side carried on past C. Past a convex crease that flat lies in the open and never reaches the
+/// next side, so the chamfer does not roll onto it: the kernel refuses it as larger than the short
+/// side allows, naming the size whose contact stays on it, as past a sharper crease, and SolidCraft
+/// ends it square where the side ends. Rolled over the crease as a ball, it kept the ball's
+/// offset from the next side instead: at 2 it was set back 1.9605 along the wall and added
+/// 12.1153 instead of 15.3254, with no refusal. The sizes that fit:
+/// - equal: the side's 1.5;
+/// - 2 along the wall and 2.5 along the side: the scale 1.5 / 2.5 = 0.6;
+/// - 2 along the wall at 20 degrees to it: the side's leg is d sin 20 / sin(138.53 + 20) by the
+///   triangle's sines, 1.5 at d = 1.605176.
+///
+/// Each one less the fit's margin, under a hundredth here.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
+fn an_added_chamfer_wider_than_a_short_side_is_not_rolled_over_a_slight_crease() {
+    all_fixes();
+    let w = (-21.954130908190976, 5.139016158339634);
+    let e = (-1.9541309081909755, 2.1390161583396337);
+    let c = (-0.9899494936611664, 0.9899494936611666);
+    let outline = [(0.0, 0.0), (20.0, 0.0), (20.0, 30.0), (w.0, 30.0), w, e, c];
+    let unit = |to: (f64, f64)| {
+        let (x, y) = (to.0 - e.0, to.1 - e.1);
+        let l = det::sqrt(x * x + y * y);
+        (x / l, y / l)
+    };
+    let (along_wall, along_side) = (unit(w), unit(c));
+    // the triangle's area, d^2 / 2 times the sine of the corner's angle
+    let sine = (along_wall.0 * along_side.1 - along_wall.1 * along_side.0).abs();
+    let corner = det::acos(along_wall.0 * along_side.0 + along_wall.1 * along_side.1);
+    assert!(
+        (corner.to_degrees() - 138.530_765_6).abs() < 1e-6,
+        "{corner}"
+    );
+    let b = prism(&outline, 12.0);
+    let v0 = b.volume(1e-12).unwrap();
+    let edge = edge_at(&b, [e.0, e.1, 6.0]);
+    blend(&b, Blend::Chamfer, &[edge], &[1.5], &[], Corners::Filled).unwrap();
+    let added = b.volume(1e-12).unwrap() - v0;
+    assert!(
+        (added - 6.0 * 1.5 * 1.5 * sine).abs() < 1e-9,
+        "1.5: {added}"
+    );
+    assert!((added - 8.939_940_2).abs() < 1e-6, "1.5: {added}");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // the wall's outward normal (down, into the open), along which it is the first face
+    let wall = [-along_wall.1, along_wall.0, 0.0];
+    let twenty = 20_f64.to_radians();
+    let at_20 = 1.5 * det::sin(corner + twenty) / det::sin(twenty);
+    assert!((at_20 - 1.605_176).abs() < 1e-6, "{at_20}");
+    let sizes = [
+        (None, 1.7, FitKind::Distance, 1.5),
+        (None, 2.0, FitKind::Distance, 1.5),
+        (None, 2.5, FitKind::Distance, 1.5),
+        (None, 3.0, FitKind::Distance, 1.5),
+        (Some(ChamferSecond::Distance(2.5)), 2.0, FitKind::Scale, 0.6),
+        (
+            Some(ChamferSecond::Angle(twenty)),
+            2.0,
+            FitKind::Distance,
+            at_20,
+        ),
+    ];
+    for (second, first, kind, fit) in sizes {
+        let b = prism(&outline, 12.0);
+        let edge = edge_at(&b, [e.0, e.1, 6.0]);
+        let refused = match second {
+            None => blend(&b, Blend::Chamfer, &[edge], &[first], &[], Corners::Filled).map(|_| ()),
+            Some(second) => chamfer_sides_facing(&b, &[edge], first, second, wall),
+        };
+        match refused {
+            Err(Error::TooLarge {
+                size,
+                kind: k,
+                why: Some(RoomReason::RailLeavesFace),
+                ..
+            }) if k == kind && size <= fit && size > fit - 0.01 => {}
+            other => panic!("{first} {second:?}: not refused naming {fit}: {other:?}"),
+        }
+        assert_eq!(
+            b.volume(1e-12).unwrap(),
+            v0,
+            "{first} {second:?}: the block is as it was"
+        );
+    }
+}
+
 /// A chamfer or round at the foot of a tab flush with the plate's side builds while a boss
 /// elsewhere on the plate's top has rounded upright edges and chamfered feet (solidcore#3741).
 /// Plate x 0..60, y 0..40, z -3..0; tab x 20..30, y 32..40, z 0..10, its back flush with the
