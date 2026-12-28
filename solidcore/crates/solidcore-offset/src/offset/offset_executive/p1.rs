@@ -380,6 +380,9 @@ pub struct OffsetExecutive {
     /// Not upstream (solidcraft#32440): `resolve_crossing_loops` rebuilt a face with a seam, so
     /// the merged inset is checked for edges left unjoined (`merge::leaves_doubled_edge`).
     pub(super) rebuilt_with_seam: bool,
+    /// Source faces whose spherical offsets have nearly meeting planar sections.
+    /// The source identifies all the patches left after cutting the loop.
+    pub(super) grazing_spheres: BTreeSet<FaceuseId>,
     /// Not upstream (solidcraft#37404): `resolve_crossing_loops` cut the outer loop of a face
     /// with inner loops where it crosses itself. Such a body was refused or lost its hollow
     /// before, so the merged inset is checked for lost pockets under its openings too
@@ -654,6 +657,7 @@ impl OffsetExecutive {
             round_ends: super::round_end::RoundEnds::default(),
             inverted_faces: BTreeSet::new(),
             rebuilt_with_seam: false,
+            grazing_spheres: BTreeSet::new(),
             outer_loop_cut: false,
             rebuilt_beside_seam: false,
             periodic_boundary_ends: Vec::new(),
@@ -1285,6 +1289,7 @@ impl OffsetExecutive {
         self.mated_edgeuses.clear();
         self.closed_edgeuses.clear();
         self.unreached_edgeuses.clear();
+        self.grazing_spheres.clear();
         self.wall_extensions.clear();
         self.walls_cut_through.clear();
     }
@@ -3382,7 +3387,10 @@ impl OffsetExecutive {
         let mut first = Vec::new();
         for &faceuse in &faceuses {
             let touching = self.touching_at_ball_zone(kernel, original, faceuse)?;
-            if !touching.is_empty() {
+            // Merge the spherical patches before the planes. Each wall then
+            // meets its own section. Merging the walls first can pair their
+            // nearby rims or split one just beside the end of the chord.
+            if !touching.is_empty() || self.grazing_spheres.contains(&faceuse) {
                 first.extend(self.faceuse_to_faces.seconds(faceuse));
             }
             for [one, other] in touching {

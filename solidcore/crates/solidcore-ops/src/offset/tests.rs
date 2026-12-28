@@ -28046,6 +28046,313 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
     }
 }
 
+/// The inset of a convex intersection is the intersection of the insets. At the height
+/// where the inset disc just contains the rectangle, each upright spherical strip splits
+/// into two faces, leaving a short edge between the sides. Integrate the exact sections
+/// on either side of that change.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_closed_shell_keeps_the_ball_trimmed_cavity_as_the_sides_meet() {
+    all_fixes();
+    let mut failures = Vec::new();
+    for (half, radius, walls) in [
+        (
+            [20.0, 28.9, 9.2],
+            34.67,
+            &[
+                1.218, 1.21878, 1.218782, 1.218785, 1.21879, 1.2188, 1.21885, 1.219, 1.2195,
+                1.2199, 1.22, 1.2201, 1.2205,
+            ][..],
+        ),
+        (
+            [15.0, 25.0, 8.0],
+            28.6,
+            &[
+                1.5045, 1.50454, 1.50455, 1.50456, 1.50458, 1.5046, 1.505, 1.506,
+            ][..],
+        ),
+        ([0.2, 0.289, 0.092], 0.3467, &[0.0122][..]),
+        (
+            [2000.0, 2890.0, 920.0],
+            3467.0,
+            &[121.8, 121.9, 122.0, 122.05, 122.5, 125.0][..],
+        ),
+    ] {
+        let block = make_box(half.map(|x: f64| -x), half.map(|x| 2.0 * x)).unwrap();
+        let ball = make_sphere([0.0; 3], radius).unwrap();
+        let body = crate::boolean::boolean(block, ball, crate::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let record = body.to_record().unwrap().0;
+        let inside = |w: f64| {
+            let [a, b, c] = half.map(|x| x - w);
+            let r = radius - w;
+            let h = (r * r - a * a - b * b).max(0.0).sqrt();
+            let v = 8.0 * a * b * h
+                + 2.0 * integral(h, c, |z| rectangle_in_disc((r * r - z * z).sqrt(), a, b));
+            (v, if h > 0.0 { 14 } else { 10 })
+        };
+        let (outer, outside_faces) = inside(0.0);
+        for &w in walls {
+            let (b, o) = Body::from_record(&record, true).unwrap();
+            let (cavity, inner_faces) = inside(w);
+            let want = (outer - cavity, outside_faces + inner_faces);
+            let result = shell_with(&b, &o, &[], -w, Contract::Closed);
+            // Just outside the sphere the line misses it by less than the
+            // model tolerance. Only a named touch is an admissible refusal.
+            if matches!(result, Err(Error::WallsTouch)) && matches!(w, 1.21878 | 1.50454) {
+                continue;
+            }
+            let result = result.map(|()| {
+                let check = b.check(crate::CheckLevel::All).unwrap();
+                assert!(check.is_valid(), "R {radius} wall {w}: {check}");
+                (b.volume(1e-10).unwrap(), b.counts().unwrap()[0])
+            });
+            match result {
+                Ok((v, n)) if rel(v, want.0) < 1e-9 && n == want.1 => b.check_solid().unwrap(),
+                got => failures.push(format!("R {radius} wall {w}: {got:?}, want {want:?}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The taller box joins the two corner patches on each long side over the
+/// middle of the side. On that single patch the left plane cuts a short
+/// chord with the side while the right plane touches it at the equator.
+#[test]
+#[allow(clippy::disallowed_methods)] // the exact right-hand tangency
+fn a_shell_with_a_spherical_crossing_and_a_touch_still_refuses_the_touch() {
+    all_fixes();
+    let (radius, wall, side) = (34.67_f64, 1.22, 28.9);
+    let r = radius - wall;
+    let y = side - wall;
+    let right = wall + (r * r - y * y).sqrt();
+    let block = make_box([-20.0, -side, -9.2], [20.0 + right, 2.0 * side, 31.2]).unwrap();
+    let ball = make_sphere([0.0; 3], radius).unwrap();
+    let body = crate::boolean::boolean(block, ball, crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let record = body.to_record().unwrap().0;
+    let (b, o) = Body::from_record(&record, true).unwrap();
+    assert_eq!(
+        shell_with(&b, &o, &[], -wall, Contract::Closed),
+        Err(Error::WallsTouch)
+    );
+    let (b, o) = Body::from_record(&record, true).unwrap();
+    shell_with(&b, &o, &[], -1.218, Contract::Closed).unwrap();
+    assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
+}
+
+/// On small spheres clipped away from the equator, two inset planar walls can
+/// have a supporting line whose sphere discriminant falls below 1e-12 outside
+/// the bounded spherical patch. That unrelated short chord must not abort a
+/// valid shell.
+#[test]
+fn a_small_clipped_sphere_ignores_an_unrelated_short_chord_outside_its_trims() {
+    all_fixes();
+    let cases = [
+        (
+            0.11_f64,
+            [0.02_f64, 0.02, 0.04],
+            [0.060_710_678_117_240_545, 0.060_710_678_117_240_545, 0.08],
+            0.01_f64,
+        ),
+        (
+            0.31_f64,
+            [-0.21_f64, -0.233_606_797_747_966_5, 0.04],
+            [0.42_f64, 0.467_213_595_495_933, 0.12],
+            0.01_f64,
+        ),
+    ];
+    for (radius, corner, size, wall) in cases {
+        let block = make_box(corner, size).unwrap();
+        let ball = make_sphere([0.0; 3], radius).unwrap();
+        let body = crate::boolean::boolean(block, ball, crate::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let record = body.to_record().unwrap().0;
+        let (b, o) = Body::from_record(&record, true).unwrap();
+        let outer = b.volume(1e-10).unwrap();
+        shell_with(&b, &o, &[], -wall, Contract::Closed).unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "R={radius}: {report}");
+        b.check_solid().unwrap();
+        let vol = b.volume(1e-10).unwrap();
+        assert!(
+            vol > 0.0 && vol < outer,
+            "R={radius}: expected hollowed solid, got {vol} vs outer {outer}"
+        );
+    }
+}
+
+/// For a ball clipped by a box the cavity is the intersection of the inset
+/// ball and box, leaving the lid plane fixed for an opening. The reference
+/// volumes integrate the area of the clipped disc between the two z limits.
+fn check_shell_of_ball(
+    radius: f64,
+    corner: [f64; 3],
+    size: [f64; 3],
+    wall: f64,
+    open: bool,
+    expected: f64,
+) {
+    all_fixes();
+    let block = make_box(corner, size).unwrap();
+    let ball = make_sphere([0.0; 3], radius).unwrap();
+    let b = crate::boolean::boolean(block, ball, crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let o = order(&b);
+    let opening = open.then(|| through(&b, &o, [0.0, 0.0, corner[2] + size[2]]));
+    shell_with(&b, &o, opening.as_slice(), -wall, Contract::Closed).unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "R={radius}: {report}");
+    b.check_solid().unwrap();
+    let v = b.volume(1e-10).unwrap();
+    assert!(
+        (v - expected).abs() < 1e-9 * expected,
+        "R={radius}: {v} vs {expected}"
+    );
+}
+
+#[test]
+fn open_shell_of_ball_when_the_inset_corner_misses_the_sphere() {
+    check_shell_of_ball(
+        5.208595709510513,
+        [-4.049876037995392, -3.5788370901901647, -2.7282107198870733],
+        [8.099752075990784, 7.157674180380329, 4.519088493114014],
+        0.476686862,
+        true,
+        79.888_312_599,
+    );
+}
+
+#[test]
+fn open_shell_of_ball_at_a_narrow_corner() {
+    check_shell_of_ball(
+        16.04582187030565,
+        [-12.500699344583262, -10.326472354275808, -3.942580884505372],
+        [20.22804967416294, 25.303112546617893, 10.553147416712862],
+        2.440628841354051,
+        true,
+        2_744.264_264,
+    );
+}
+
+#[test]
+fn open_shell_of_ball_at_a_wide_corner() {
+    check_shell_of_ball(
+        47.71850830419933,
+        [
+            -28.910586634094376,
+            -36.406104699399656,
+            -14.637652457791136,
+        ],
+        [66.36670230261542, 67.79578697673391, 27.17601811429838],
+        2.820335667270352,
+        true,
+        29_875.188_579,
+    );
+}
+
+#[test]
+fn closed_shell_of_ball_at_large_scale() {
+    check_shell_of_ball(
+        2410.5082781520036,
+        [-1893.0418779257495, -2116.467750780661, -757.4199074107249],
+        [2975.059852995001, 4289.25299997716, 1836.8515199769586],
+        49.76109898738206,
+        false,
+        2_325_999_385.733,
+    );
+}
+
+/// A swept rectangle read back from its record splits the spherical trims
+/// differently from a primitive box. Two lenses share one arc of the +Y
+/// wall. Their chords run along X at the lid and along Z at the right side.
+#[test]
+fn closed_shell_of_ball_with_two_crossings_on_one_wall_arc() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let (x, y, z) = (-1893.0418779257495, -2116.467750780661, -757.4199074107249);
+    let (dx, dy, dz) = (2975.059852995001, 4289.25299997716, 1836.8515199769586);
+    let corners = [
+        [x, y, z],
+        [x + dx, y, z],
+        [x + dx, y + dy, z],
+        [x, y + dy, z],
+    ];
+    let profile: Vec<_> = corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&start, &end)| Curve::Line { start, end })
+        .collect();
+    let block = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        dz,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let ball = make_sphere([0.0; 3], 2410.5082781520036).unwrap();
+    let read = |body: Body| Body::from_record(&body.to_record().unwrap().0, true).unwrap();
+    let clipped = crate::boolean::boolean(read(block).0, read(ball).0, crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let (body, order) = read(clipped);
+    shell_with(&body, &order, &[], -49.76109898738206, Contract::Closed).unwrap();
+    let (shell, _) = read(body);
+    let report = shell.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    shell.check_solid().unwrap();
+    let v = shell.volume(1e-10).unwrap();
+    assert!((v - 2_325_999_385.733).abs() < 0.001, "shell volume {v}");
+}
+
+#[test]
+fn closed_shell_of_ball_at_a_loop_vertex() {
+    check_shell_of_ball(
+        22.774405467721,
+        [-16.941543, -16.490343, -6.151664],
+        [33.883086, 32.980686, 12.303328],
+        2.095463,
+        false,
+        6_745.821_247,
+    );
+}
+
+/// Choose the radius so the inset vertical corner cuts a chord of length
+/// `2h`. Between -h and h the disc covers the entire inset rectangle.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_small_shell_of_ball_keeps_its_cavity_at_grazing_corners() {
+    let half = [0.3_f64, 0.4, 0.12];
+    let wall = 0.02;
+    let [a, b, c] = half.map(|d| d - wall);
+    for chord in [1e-6, 3e-6, 1e-5, 3e-5, 1e-4] {
+        let h = chord / 2.0;
+        let r = (a * a + b * b + h * h).sqrt();
+        let radius = r + wall;
+        let outer = 2.0
+            * integral(0.0, half[2], |z| {
+                rectangle_in_disc((radius * radius - z * z).sqrt(), half[0], half[1])
+            });
+        let cavity = 8.0 * a * b * h
+            + 2.0 * integral(h, c, |z| rectangle_in_disc((r * r - z * z).sqrt(), a, b));
+        check_shell_of_ball(
+            radius,
+            half.map(|d| -d),
+            half.map(|d| 2.0 * d),
+            wall,
+            false,
+            outer - cavity,
+        );
+    }
+}
+
 /// solidcraft#40635's block, 49.803 x 63.288 x 5.16, with a boss of radius 4.97, 23.8 high, on
 /// its top about each of `bosses` and a pocket of radius 0.72 cut up from below to z = 3.735.
 fn block_with_bosses_and_a_pocket_from_below(bosses: &[[f64; 2]]) -> Body {
