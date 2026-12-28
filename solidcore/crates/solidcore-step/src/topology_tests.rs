@@ -5842,6 +5842,122 @@ fn a_surface_model_of_a_closed_shell_is_a_closed_surface_only_in_our_own_file() 
     assert!(s.brep.regions[1].void, "our closed surface's inside is empty: {:?}", s.brep.regions);
 }
 
+/// A surface model of the boxes `(low, high, inward)`, each a closed shell in the order given, an
+/// `inward` one used with its faces into the box. The solid read, and which box each of its shells is.
+fn model_of_boxes(boxes: &[(V, V, bool)]) -> (Solid, Vec<usize>) {
+    let mut w = W::default();
+    let mut written = Vec::new();
+    let mut shells = Vec::new();
+    for &(low, high, inward) in boxes {
+        let faces = box_faces(&mut w, low, high, BoxStyle::default(), &mut |_, _| Vec::new());
+        let shell = closed_shell(&mut w, &faces);
+        shells.push(if inward { w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)")) } else { shell });
+        written.push(faces);
+    }
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',({}))", list(&shells)));
+    let s = one_solid(&w.file(&[model]));
+    assert!(!s.sheet);
+    let which = s.brep.shells.iter().map(|shell| {
+        let Shell::Faces { faces, .. } = shell else { panic!("a shell of faces") };
+        let from = |f: u64| written.iter().position(|b| b.contains(&f)).unwrap();
+        let first = from(s.face_origin[faces[0].face as usize]);
+        assert!(faces.len() == 6 && faces.iter().all(|f| from(s.face_origin[f.face as usize]) == first), "each face keeps its name in the file");
+        first
+    });
+    let which = which.collect();
+    (s, which)
+}
+
+/// The regions of `s` with each shell given as the box it is ([`model_of_boxes`]), and whether each is void.
+fn regions_of(s: &Solid, which: &[usize]) -> Vec<(Vec<usize>, bool)> {
+    s.brep.regions.iter().map(|r| (r.shells.iter().map(|&k| which[k as usize]).collect(), r.void)).collect()
+}
+
+/// #42564: a closed shell of a surface model that lies inside another one and faces into its own
+/// space is that solid's hollow, as in a solid with voids: its region is void, and the solid's
+/// region lists it. Each was read as a solid of its own, whatever lay around it. The 20 mm cube
+/// with a 3 x 3 x 5 mm hollow is the issue's, 8000 - 45 mm3.
+#[test]
+fn a_hollow_in_a_surface_model_is_void() {
+    let cube = ([0.0; 3], [20.0; 3], false);
+    let hollow = ([3.0; 3], [6.0, 6.0, 8.0], true);
+    for (boxes, outer, inner) in [([cube, hollow], 0, 1), ([hollow, cube], 1, 0)] {
+        let (s, which) = model_of_boxes(&boxes);
+        assert_eq!(regions_of(&s, &which), [(vec![outer], false), (vec![outer, inner], false), (vec![inner], true)]);
+        assert!((volume_of(&s) - 7955.0).abs() < 1e-6);
+        // Written first, the hollow now comes last, and each face says its shell's place in the file.
+        let listed = if outer == 0 { Vec::new() } else { [[1; 6], [0; 6]].concat() };
+        assert_eq!(s.shell_as_listed, listed);
+    }
+    // two solids beside each other, the second with two hollows
+    let (s, which) = model_of_boxes(&[
+        cube,
+        ([30.0, 0.0, 0.0], [50.0, 20.0, 20.0], false),
+        ([32.0, 2.0, 2.0], [36.0, 6.0, 6.0], true),
+        ([42.0, 2.0, 2.0], [46.0, 6.0, 6.0], true),
+    ]);
+    assert_eq!(regions_of(&s, &which), [(vec![0, 1], false), (vec![0], false), (vec![1, 2, 3], false), (vec![2], true), (vec![3], true)]);
+}
+
+/// #42564: a solid loose in a hollow, itself with a hollow: the outer hollow's region is what lies
+/// between the two, so it lists the loose solid's shell. 8000 - 1728 + 512 - 64 mm3.
+#[test]
+fn a_solid_loose_in_a_hollow_of_a_surface_model_stays_a_solid() {
+    let nested = |low: f64, inward: bool| ([low; 3], [20.0 - low; 3], inward);
+    let (s, which) = model_of_boxes(&[nested(0.0, false), nested(4.0, true), nested(6.0, false), nested(8.0, true)]);
+    let want = [(vec![0], false), (vec![0, 1], false), (vec![2, 3], false), (vec![1, 2], true), (vec![3], true)];
+    assert_eq!(regions_of(&s, &which), want);
+    assert!((volume_of(&s) - 6720.0).abs() < 1e-6);
+}
+
+/// #42564: what is no hollow, or does not tell, stays as it is read, each shell a solid of its own:
+/// solids beside each other, whichever way round the file writes them, one in another's box corner or
+/// inside it facing out, one written inside out in a hollow, which is only loose in it, and an inward
+/// shell that lies on the wall of the solid around it or crosses it.
+#[test]
+fn closed_shells_of_a_surface_model_that_are_no_hollow_stay_solids() {
+    let cube = ([0.0; 3], [20.0; 3], false);
+    for (what, other) in [
+        ("beside", ([30.0; 3], [40.0; 3], false)),
+        ("beside, inside out", ([30.0; 3], [40.0; 3], true)),
+        ("inside, facing out", ([5.0; 3], [10.0; 3], false)),
+        ("on the wall", ([0.0, 5.0, 5.0], [5.0, 10.0, 10.0], true)),
+        ("across the wall", ([15.0, 5.0, 5.0], [25.0, 10.0, 10.0], true)),
+        ("around, inside out", ([-5.0; 3], [25.0; 3], true)),
+    ] {
+        let (s, which) = model_of_boxes(&[cube, other]);
+        assert_eq!(regions_of(&s, &which), [(vec![0, 1], false), (vec![0], false), (vec![1], false)], "{what}");
+    }
+    let (s, which) = model_of_boxes(&[cube, ([4.0; 3], [16.0; 3], true), ([6.0; 3], [14.0; 3], true)]);
+    // (the third lies in the hollow whichever way round it is written)
+    assert_eq!(regions_of(&s, &which), [(vec![0], false), (vec![0, 1], false), (vec![2], false), (vec![1, 2], true)]);
+}
+
+/// #42564: a ball with a round hollow off its middle. Neither shell has a corner that tells: the
+/// only vertices are the ends of the seams.
+#[test]
+fn a_round_hollow_in_a_ball_of_a_surface_model_is_void() {
+    let mut w = W::default();
+    let mut shells = Vec::new();
+    for (c, radius, inward) in [([0.0; 3], 10.0, false), ([-0.6, 0.7, -0.4], 3.0, true)] {
+        let (south, north) = (w.vertex([c[0], c[1], c[2] - radius]), w.vertex([c[0], c[1], c[2] + radius]));
+        let k = w.circle(c, [0.0, -1.0, 0.0], [0.0, 0.0, -1.0], radius);
+        let seam = w.add(format!("EDGE_CURVE('',#{south},#{north},#{k},.T.)"));
+        let uses = [w.oe(seam, true), w.oe(seam, false)];
+        let bound = w.bound(&uses, true, true);
+        let a = w.axis(c, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let sphere = w.add(format!("SPHERICAL_SURFACE('',#{a},{})", real(radius)));
+        let face = w.face(&[bound], sphere, true);
+        let shell = closed_shell(&mut w, &[face]);
+        shells.push(if inward { w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)")) } else { shell });
+    }
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',({}))", list(&shells)));
+    let s = one_solid(&w.file(&[model]));
+    let regions: Vec<_> = s.brep.regions.iter().map(|r| (r.shells.clone(), r.void)).collect();
+    assert_eq!(regions, [(vec![0], false), (vec![0, 1], false), (vec![1], true)]);
+    assert!((volume_of(&s) - 4.0 / 3.0 * std::f64::consts::PI * (1000.0 - 27.0)).abs() < 1e-3);
+}
+
 /// A solid with a void read with a face of its outer shell left out ([`read_solid_without`],
 /// as the import does where that face cannot be made): the outer shell is a sheet and the void,
 /// still closed, bounds its cavity, a region of its own. Its one region with the sheet made the
