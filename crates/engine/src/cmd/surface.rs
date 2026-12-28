@@ -7381,23 +7381,43 @@ mod tests {
         }
     }
 
-    /// #38412: `stitched-floors-fillet-0.70.0.sc`, the same four sheets picked A, W1, W2, B and the
-    /// foot of W2, on the floors' seam, filleted by 2, saved by SolidCraft 0.70.0. There the seam's
-    /// edge is B's and W2's. Its area is the floor's 50 x 50 less a strip 2 wide, and a quarter
-    /// round: 2500 - 100 + 50 pi. It opens with nothing said, and an edit rebuilds the fillet too.
+    /// #38412, #40113: `stitched-floors-fillet-0.70.0.sc`, the same four sheets picked A, W1, W2, B
+    /// and the foot of W2, on the floors' seam, filleted by 2, saved by SolidCraft 0.70.0. There the
+    /// seam's edge is B's and W2's, so the round lies between those two and leaves
+    /// 7000 - 2 * 2 * 50 + 50 pi mm² of the 7000. That release kept 2400 + 50 pi: B less its strip
+    /// and the round, with W2, A and W1 gone. It opens as saved and the note names the fillet. The
+    /// rebuild, and an edit, find the edge and refuse for the trim, with the four sheets whole.
     #[test]
-    fn a_fillet_on_stitched_floors_saved_by_0_70_is_still_there_after_an_edit() {
+    fn a_fillet_that_lost_stitched_sheets_in_0_70_is_kept_as_saved_and_refused_when_rebuilt() {
+        let pi = std::f64::consts::PI;
         let mut s = opened_0_62_0("stitched-floors-fillet-0.70.0.sc");
-        let expected = 2400.0 + 50.0 * std::f64::consts::PI;
-        assert!((area(&s, "A") - expected).abs() < 1e-6, "saved: {}", area(&s, "A"));
+        let saved = 2400.0 + 50.0 * pi;
+        assert!((area(&s, "A") - saved).abs() < 1e-6, "saved: {}", area(&s, "A"));
         let said = s.settle_recheck(true).join(" ");
-        assert!(!said.contains("came out differently"), "{said}");
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        assert!(said.contains("Fillet1 can't be rebuilt") && said.contains("A came out differently"), "{said}");
+        assert!((area(&s, "A") - saved).abs() < 1e-6, "kept: {}", area(&s, "A"));
+
+        let refused_whole = |s: &Session, when: &str| {
+            let errors: Vec<&str> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+            assert!(errors.len() == 1 && errors[0].contains("(the trim leaks)"), "{when}: {errors:?}");
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 4, "{when}");
+            assert!((area(s, "A") - 7000.0).abs() < 1e-6, "{when}: {}", area(s, "A"));
+        };
+        run(&mut s, "edit.undo", json!({}));
+        refused_whole(&s, "rebuilt");
         let step = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Stitch { .. })).unwrap().name.clone();
         let params = json!({"bodies": ["A", "W1", "W2", "B"]});
         run(&mut s, "timeline.redefine", json!({"feature": step, "command": "surface.stitch", "params": params}));
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-        assert!((area(&s, "A") - expected).abs() < 1e-6, "rebuilt: {}", area(&s, "A"));
+        refused_whole(&s, "edited");
+
+        // The way round: B and W2 are filleted before the other two are stitched to them.
+        let mut s = Session::default();
+        flat_sheets(&mut s, &FLOORS_AND_WALLS);
+        run(&mut s, "surface.stitch", json!({"bodies": ["B", "W2"]}));
+        run(&mut s, "solid.fillet", json!({"body": "B", "edges": [[0, -25, 0]], "radius": 2}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["B", "A", "W1"], "allow_open": true}));
+        let made = area(&s, "B");
+        assert!((made - (6800.0 + 50.0 * pi)).abs() < 1e-6, "{made}");
     }
 
     /// `stitched-floors-thickened-0.74.0.sc`: three 100 mm floors, two of them at z = 0, and five
