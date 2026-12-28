@@ -10161,6 +10161,63 @@ fn trimming_a_projected_spline_leaves_pieces_that_follow_it() {
     }
 }
 
+/// Hidden through one of its pieces, a projection hides with the piece and the piece's points, for a
+/// cut line as for a cut spline, and shows with them again. The line that cut it stays as it was.
+#[test]
+fn a_piece_hides_and_shows_with_the_projection_it_was_cut_from() {
+    for spline in [false, true] {
+        let mut s = Session::default();
+        let (target, curve, at) = if spline {
+            (s_station_projected(&mut s).1, "s1".to_string(), [0.0, 0.0])
+        } else {
+            let (target, bottom, _) = top_face_sketch(&mut s);
+            (target, bottom, [5.0, 0.0])
+        };
+        rail(&mut s, "cutter", 10.0);
+        run(&mut s, "sketch.trim", json!({"curve": curve, "at": at}));
+        let pieces: Vec<String> =
+            s.doc.sketch(target).unwrap().curves.iter().filter(|c| c.cut_from.as_deref() == Some(curve.as_str())).map(|c| c.id.clone()).collect();
+        let [piece] = pieces.as_slice() else { panic!("spline {spline}: {pieces:?}") };
+        for visible in [false, true] {
+            let r = run(&mut s, "sketch.link_visibility", json!({"entities": [piece]}));
+            assert_eq!(r["visible"], json!(visible), "spline {spline}");
+            let sk = s.doc.sketch(target).unwrap();
+            let drawn = |id: &str| {
+                let i = sk.curve_index(id).unwrap();
+                let one = crate::view::sketch_curve_visible(sk, i);
+                assert_eq!(crate::view::sketch_curves_visible(sk)[i], one, "spline {spline}: {id}");
+                one
+            };
+            assert_eq!((drawn(piece), drawn("cutter"), drawn(&curve)), (visible, true, false), "spline {spline}");
+            let (a, b) = sk.curves[sk.curve_index(piece).unwrap()].kind.ends().unwrap();
+            assert_eq!([a, b].map(|p| crate::view::sketch_point_visible(sk, p)), [visible; 2], "spline {spline}");
+        }
+    }
+}
+
+/// A line that starts on the projected spline at x = 10, held on it there. Break at that place ends
+/// both pieces on the line's own start point, so no constraint joins them: the reply says all the
+/// same that this end is held on the line, and names neither the spline nor the other piece.
+#[test]
+fn breaking_a_projected_spline_at_a_lines_end_names_the_line() {
+    let mut s = Session::default();
+    let (_, target) = s_station_projected(&mut s);
+    run(&mut s, "sketch.line", json!({"points": [at_s(10.0), [10, -60]], "ids": ["tap"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "tap.start", "b": "s1"}));
+    let r = run(&mut s, "sketch.break", json!({"curve": "s1", "points": [at_s(10.0)]}));
+    let pieces = ids(&r["curves"]);
+    let sk = s.doc.sketch(target).unwrap();
+    let [first, second] = [&pieces[0], &pieces[1]].map(|id| end_ids(sk, id));
+    let start = end_ids(sk, "tap")[0].clone();
+    assert_eq!((&first[1], &second[0]), (&start, &start), "both end on the line's own point: {r}");
+    let want = json!([
+        {"point": first[0], "held_on": []},
+        {"point": start, "held_on": ["tap"]},
+        {"point": second[1], "held_on": []},
+    ]);
+    assert_eq!(r["ends"], want, "{r}");
+}
+
 /// Break makes two pieces with one point between them, free along the spline: with the two outer
 /// ends that is three freedoms. The point is dragged from x = 10 to x = -10, over the spline's
 /// knot at x = 0, and then the outer end of the second piece from x = 30 to x = 20: the pointer

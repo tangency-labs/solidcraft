@@ -1779,6 +1779,21 @@ impl Sketch {
         self.curves.iter().map(|c| c.link.is_some() && named.contains(c.id.as_str())).collect()
     }
 
+    /// Is curve `ci` a piece cut from a linked curve ([`crate::Curve::cut_from`]) whose link is
+    /// hidden? It names no link itself, but it stands for that curve, so it hides with it.
+    pub fn hidden_piece(&self, ci: usize) -> bool {
+        let source = self.curves.get(ci).and_then(|c| c.cut_from.as_deref()).and_then(|from| self.curves.iter().find(|c| c.id == from));
+        source.and_then(|c| self.link(c.link.as_deref()?)).is_some_and(|l| l.hidden)
+    }
+
+    /// [`Self::hidden_piece`] for every curve at once, by index.
+    pub fn hidden_pieces(&self) -> Vec<bool> {
+        let links: std::collections::BTreeSet<&str> = self.links.iter().filter(|l| l.hidden).map(|l| l.id.as_str()).collect();
+        let hidden = |c: &&Curve| c.link.as_deref().is_some_and(|l| links.contains(l));
+        let sources: std::collections::BTreeSet<&str> = self.curves.iter().filter(hidden).map(|c| c.id.as_str()).collect();
+        self.curves.iter().map(|c| c.cut_from.as_deref().is_some_and(|from| sources.contains(from))).collect()
+    }
+
     /// Is this curve text outline (linked, but drawn like normal geometry)?
     pub fn is_text_curve(&self, ci: usize) -> bool {
         self.curves.get(ci).and_then(|c| c.link.as_deref()).and_then(|l| self.link(l)).is_some_and(|l| l.kind == LinkKind::Text)

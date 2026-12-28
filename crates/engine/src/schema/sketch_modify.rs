@@ -1675,8 +1675,8 @@ pub enum TrimOutcome {
 pub struct PieceEnd {
     /// The end point.
     pub point: String,
-    /// The curves it ends on (what cut it there), where it stays when they or the projected curve
-    /// move. Empty: it is free to drag along the projected curve.
+    /// The curves it ends on (what cut it there, or a curve that has its own end or centre at this
+    /// point), where it stays when they or the projected curve move. Empty: it is free to drag along the projected curve.
     pub held_on: Vec<String>,
 }
 

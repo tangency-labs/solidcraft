@@ -264,14 +264,17 @@ pub(super) fn refuse_cut_spline_point(sk: &Sketch, p: usize, cmd: &str) -> Resul
     Err(bad(cmd, format!("`{id}` is inside `{piece}`, which follows a projected curve: use an end of `{piece}`, or Break Link on it first")))
 }
 
-/// The ends of the pieces `ids` of a projected spline, ellipse or conic, and what holds each one.
+/// The ends of the pieces `ids` of a projected spline, ellipse or conic, and what holds each one:
+/// the curves it is held on, and those that end there too, joined to it or by the same point.
 fn piece_ends(sk: &Sketch, ids: &[String]) -> Vec<PieceEnd> {
     let mut out: Vec<PieceEnd> = Vec::new();
     for ci in ids.iter().filter_map(|id| sk.curve_index(id)) {
         let (Some(source), Some((a, b))) = (sk.cut_spline_source(ci), sk.curves.get(ci).and_then(|c| c.kind.ends())) else { continue };
         for p in [a, b] {
             let Some(point) = sk.points.get(p).map(|q| q.id.clone()).filter(|id| out.iter().all(|e| e.point != *id)) else { continue };
-            let mut held: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+            // A curve of the sketch whose point was on the projected curve shares it with the pieces.
+            let shares = |c: &usize| *c != source && sk.cut_spline_source(*c) != Some(source) && sk.curves.get(*c).is_some_and(|c| c.kind.uses(p));
+            let mut held: std::collections::BTreeSet<usize> = (0..sk.curves.len()).filter(shares).collect();
             for k in sk.constraints.iter().filter(|k| !k.driven) {
                 match k.kind {
                     ConstraintKind::PointOnCurve { p: x, c } if x == p && c != source => {

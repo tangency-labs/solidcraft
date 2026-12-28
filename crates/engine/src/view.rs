@@ -1076,23 +1076,29 @@ fn sketch_lines_in(
 /// Drawing and picking share this one answer so they cannot drift: geometry that is not on
 /// screen is never clickable, and geometry on screen always is.
 pub fn sketch_curve_visible(sk: &Sketch, i: usize) -> bool {
-    curve_visible_with(sk, i, || sk.cut_source_of(i))
+    curve_visible_with(sk, i, || sk.cut_source_of(i), || sk.hidden_piece(i))
 }
 
-/// [`sketch_curve_visible`] for every curve at once (by index): the hidden cut sources are found
-/// once for the whole sketch, for a loop over its curves.
+/// [`sketch_curve_visible`] for every curve at once (by index): the hidden cut sources and the
+/// pieces of hidden links are found once for the whole sketch, for a loop over its curves.
 pub fn sketch_curves_visible(sk: &Sketch) -> Vec<bool> {
     let sources = sk.cut_sources();
-    (0..sk.curves.len()).map(|i| curve_visible_with(sk, i, || sources.get(i).copied().unwrap_or(false))).collect()
+    let pieces = sk.hidden_pieces();
+    let named = |of: &[bool], i: usize| of.get(i).copied().unwrap_or(false);
+    (0..sk.curves.len()).map(|i| curve_visible_with(sk, i, || named(&sources, i), || named(&pieces, i))).collect()
 }
 
-fn curve_visible_with(sk: &Sketch, i: usize, cut_source: impl FnOnce() -> bool) -> bool {
+fn curve_visible_with(sk: &Sketch, i: usize, cut_source: impl FnOnce() -> bool, hidden_piece: impl FnOnce() -> bool) -> bool {
     let Some(c) = sk.curves.get(i) else { return false };
     if c.spline_handle_of.is_some() || (c.spline_control_polygon_of.is_some() && sk.view.hide_control_polygons) {
         return false;
     }
     // The linked source of a trimmed projection stays in its link, but its pieces stand for it.
     if c.link.is_some() && c.construction && cut_source() {
+        return false;
+    }
+    // A piece is hidden with the link it was cut from.
+    if c.cut_from.is_some() && hidden_piece() {
         return false;
     }
     if c.link.is_some() && !sk.is_text_curve(i) {
@@ -1194,13 +1200,16 @@ impl<'a> SketchPointVisibility<'a> {
             hidden.extend(interior.filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
         }
         // The points of a projected curve that pieces were cut from (#8979), where no other curve
-        // uses them: the trimmed-away end of a projected edge is not there to snap to.
+        // uses them: the trimmed-away end of a projected edge is not there to snap to. Nor are those
+        // of the pieces themselves while their link is hidden.
         let sources = sk.cut_sources();
         if sources.contains(&true) {
             let mut shown = vec![false; sk.points.len()];
             let mut cut = vec![false; sk.points.len()];
+            let pieces = sk.hidden_pieces();
             for (i, curve) in sk.curves.iter().enumerate() {
-                let flags = if sources.get(i).copied().unwrap_or(false) { &mut cut } else { &mut shown };
+                let gone = [&sources, &pieces].into_iter().any(|of| of.get(i).copied().unwrap_or(false));
+                let flags = if gone { &mut cut } else { &mut shown };
                 for p in curve.kind.point_ids() {
                     if let Some(f) = flags.get_mut(p) {
                         *f = true;
