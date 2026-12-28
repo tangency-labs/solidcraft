@@ -31,8 +31,8 @@ Where the two differ, the issue is right. This file adds the rules we work by. D
     breaks are named;
   - the SolidCraft side: SolidCraft builds against the packed crates and passes the tests below;
   - the publishing session: the packages are right. It publishes them.
-- SolidCraft's tests before a release: a timed run (no API break), or the full suite and the
-  comparison of saved designs (API break). scx's own gate does not see everything: scx cafe8b1dce
+- SolidCraft's tests before a release: a timed run that also opens a set of saved designs (no API
+  break), or the full suite and the whole comparison of saved designs (API break). scx's own gate does not see everything: scx cafe8b1dce
   passed it and made modelled threads 10 to 13 times slower.
 - Planned: a short timed set on every scx main that passed its gate, and the full suite every night.
 - `scx-cadir-model` is agreed for crates.io, owned by tangency-labs, without the 14-day wait of
