@@ -402,3 +402,19 @@ fn an_end_on_a_second_placement_has_its_members_material() {
     let note = shown(&h.app.session, &Choice::Member, &members(&h.app.session, &picks)).1;
     assert_eq!(note, "Grade A, 7.80 g/cm³", "{placed:?}");
 }
+
+/// A material may be called `Member`, the word the commands use for following the members.
+#[test]
+fn a_material_called_member_is_not_same_as_member() {
+    let mut h = design(json!("Grade A"));
+    run(&mut h, "material.create", json!({"name": "Member", "density_g_cm3": 2.0}));
+    edit(&mut h, "F1");
+    choose(&mut h, named("Member"));
+    ok(&mut h);
+    assert_eq!(material(&h, "T1"), "Member");
+    connector(&mut h, &[1]);
+    choose(&mut h, named("Member"));
+    ok(&mut h);
+    let made = h.app.session.doc.features.last().unwrap();
+    assert_eq!(made.material, Some(FeatureMaterial::Named("Member".into())));
+}

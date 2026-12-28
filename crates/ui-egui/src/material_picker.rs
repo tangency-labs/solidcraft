@@ -80,6 +80,8 @@ impl Setting {
         match &self.choice {
             Choice::NotSet => params["material"] = Value::Null,
             Choice::Member => params["material"] = json!("member"),
+            // `member` alone is a connector's setting.
+            Choice::Named(name) if name.eq_ignore_ascii_case("member") => params["material"] = json!({"named": name}),
             Choice::Named(name) => params["material"] = json!(name),
             Choice::Entry(id) => params["entry"] = json!(id),
         }
