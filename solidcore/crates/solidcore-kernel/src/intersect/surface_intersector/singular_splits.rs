@@ -1885,6 +1885,15 @@ fn worst_off(k: &Kernel, surfaces: [&Surface; 2], c: [&Curve; 3], tol_3d: f64) -
     Ok(worst)
 }
 
+/// Which ends [`drop_repeated_curves`] takes as one point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RepeatEnds {
+    /// Those that meet, within the measure of a joint.
+    Meet,
+    /// Those within the reach of a singular point ([`node_reach`]) too.
+    WithinReach,
+}
+
 /// Not the fork's (tangency-labs/solidcraft#36413): keeps one of the crossing curves that are the
 /// same piece of the intersection: one on its surfaces ([`worst_off`]) before one that strays from
 /// them, then the one whose ends hook least ([`end_turn`]), of those with smooth ends the one of
@@ -1901,8 +1910,10 @@ fn worst_off(k: &Kernel, surfaces: [&Surface; 2], c: [&Curve; 3], tol_3d: f64) -
 /// Two curves are one piece when their ends are the same two points (in either order) and each runs
 /// along the other (`runs_along`). Two traces of one crossing need not stop at one point: each ends
 /// where its own last step met the side of a surface, or short of a point where the surfaces touch,
-/// so their ends are the same within the reach of such a point ([`node_reach`]), and of two that
-/// differ by more than `10 tol_3d` the longer is kept. Closed and degenerate curves and the other
+/// so their ends can be the same within the reach of such a point ([`node_reach`]), and of two that
+/// differ by more than `10 tol_3d` the longer is kept. But where the surfaces miss touching by a
+/// hair, `super::node_ends::end_at_nodes` brings the ends beside that point onto it and needs every
+/// trace that stops there, so ends apart count as one (`ends`) only once it is done. Closed and degenerate curves and the other
 /// types are left.
 ///
 /// # Errors
@@ -1913,10 +1924,15 @@ pub(crate) fn drop_repeated_curves(
     surfaces: [&Surface; 2],
     tol_3d: f64,
     size: f64,
+    ends: RepeatEnds,
     curves: &mut TsectCurves,
 ) -> Result<()> {
     // (the splits' own measure of a point at a curve's end)
     let (joint, reach) = (10.0 * tol_3d, node_reach(tol_3d, size));
+    let apart = match ends {
+        RepeatEnds::Meet => joint,
+        RepeatEnds::WithinReach => reach,
+    };
     // whether an end of `a` lies past the end of `b` there
     let runs_past = |a: usize, b: usize, curves: &TsectCurves| -> Result<bool> {
         let (Some(a), Some(b)) = (curves.curves_3d.get(a), curves.curves_3d.get(b)) else {
@@ -1982,7 +1998,7 @@ pub(crate) fn drop_repeated_curves(
     for (i, ends) in open {
         let mut same = None;
         for (at, &(j, other)) in kept.iter().enumerate() {
-            let meet = |p: Point3, q: Point3| p.distance(q) <= reach;
+            let meet = |p: Point3, q: Point3| p.distance(q) <= apart;
             let along = meet(ends[0], other[0]) && meet(ends[1], other[1]);
             let against = meet(ends[0], other[1]) && meet(ends[1], other[0]);
             if !(along || against) {
@@ -3708,7 +3724,15 @@ mod tests {
             (reversed, 2e-5),
             (straight(), 1e-5),
         ]);
-        drop_repeated_curves(&k, [&plane, &slope], 1e-4, 2.0, &mut curves).unwrap();
+        drop_repeated_curves(
+            &k,
+            [&plane, &slope],
+            1e-4,
+            2.0,
+            RepeatEnds::Meet,
+            &mut curves,
+        )
+        .unwrap();
         assert_eq!(curves.curves_3d.len(), 1);
         assert_eq!(curves.uv_curves.each_ref().map(Vec::len), [1, 1]);
         assert_eq!(curves.curve_types.len(), 1);
@@ -3716,6 +3740,33 @@ mod tests {
         for y in [-0.7, 0.0, 0.4] {
             let on = nearest_on(&k, &curves.curves_3d[0], Vec3::new(0.0, y, 0.0), 1e-9);
             assert!(on.unwrap().unwrap().1 < 1e-12, "y = {y}");
+        }
+    }
+
+    /// solidcraft#36413: a trace of the crossing that stops short of the other's end, by more than a
+    /// joint and less than the reach of a singular point, is the same piece only where ends apart
+    /// count as one: `node_ends` still moves such an end. The longer trace is left.
+    #[test]
+    fn a_trace_that_stops_short_repeats_only_within_reach() {
+        let k = Kernel::default();
+        let [plane, slope] = over_the_plane([-1.0, -1.0, 1.0, 1.0]);
+        let tol = 1e-6;
+        let short = 0.5 * node_reach(tol, 2.0);
+        assert!(short > 10.0 * tol);
+        for (ends, left) in [(RepeatEnds::Meet, 2), (RepeatEnds::WithinReach, 1)] {
+            let mut curves = found(vec![
+                (trace(&[(0.0, -1.0), (0.0, 1.0 - short)]), 0.0),
+                (trace(&[(0.0, -1.0), (0.0, 1.0)]), 0.0),
+            ]);
+            drop_repeated_curves(&k, [&plane, &slope], tol, 2.0, ends, &mut curves).unwrap();
+            assert_eq!(curves.curves_3d.len(), left, "{ends:?}");
+            let on = nearest_on(
+                &k,
+                &curves.curves_3d[left - 1],
+                Vec3::new(0.0, 1.0, 0.0),
+                1e-9,
+            );
+            assert!(on.unwrap().unwrap().1 < 1e-12, "{ends:?}");
         }
     }
 
@@ -3730,7 +3781,15 @@ mod tests {
             (trace(&[(0.0, -1.0), (0.0, 1.0)]), 0.0),
             (trace(&[(0.0, -1.0), (0.1, 0.0), (0.0, 1.0)]), 0.0),
         ]);
-        drop_repeated_curves(&k, [&plane, &slope], 1e-4, 2.0, &mut curves).unwrap();
+        drop_repeated_curves(
+            &k,
+            [&plane, &slope],
+            1e-4,
+            2.0,
+            RepeatEnds::Meet,
+            &mut curves,
+        )
+        .unwrap();
         assert_eq!(curves.curves_3d.len(), 2);
 
         // the trough z = (2 u - 1)^2 - h^2 dips below the plane z = 0 between u = (1 -+ h) / 2:
@@ -3756,7 +3815,15 @@ mod tests {
             (side((1.0 - h) / 2.0), 0.0),
             (side((1.0 + h) / 2.0), 0.0),
         ]);
-        drop_repeated_curves(&k, [&floor, &trough], tol, 2.0, &mut curves).unwrap();
+        drop_repeated_curves(
+            &k,
+            [&floor, &trough],
+            tol,
+            2.0,
+            RepeatEnds::WithinReach,
+            &mut curves,
+        )
+        .unwrap();
         assert_eq!(curves.curves_3d.len(), 2);
     }
 }

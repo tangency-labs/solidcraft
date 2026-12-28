@@ -132,6 +132,7 @@ use crate::surface::surface_cache::p1::{
 
 use super::p1::{IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt};
 use super::p2::{BoundaryPlaneTestResult, TsectCurves};
+use super::singular_splits::RepeatEnds;
 
 const OP_DI: &str = "intersect::surface_intersector::p5::AdvSurfaceIntersector::do_intersection";
 const OP_CACHES: &str = "intersect::surface_intersector::p5::intersection_surface_caches";
@@ -1183,6 +1184,21 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
             &mut deviations,
         )?;
 
+        let found_once = |mut found: TsectCurves, ends: RepeatEnds| -> Result<TsectCurves> {
+            super::singular_splits::drop_repeated_curves(
+                k,
+                [
+                    self.base.surface(SrfIndex::First),
+                    self.base.surface(SrfIndex::Second),
+                ],
+                self.base.this_approx_tol_3d,
+                crate::math::min2(root1.size().length(), root2.size().length()),
+                ends,
+                &mut found,
+            )?;
+            Ok(found)
+        };
+
         // not upstream (#25935): end crossing curves that stopped short of a singular point
         // on it, then (WR-77; the fork's sm_SplitCurvesAtSingularPoints) split crossing
         // curves at singular points (parallel normals) they pass through
@@ -1214,28 +1230,20 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 &mut deviations,
             )?;
             // not upstream (solidcraft#36413): a piece both passes found is reported once
-            let mut found = TsectCurves {
-                curves_3d,
-                uv_curves: [surface1_uv_curves, surface2_uv_curves],
-                curve_types,
-                deviations,
-            };
-            super::singular_splits::drop_repeated_curves(
-                k,
-                [
-                    self.base.surface(SrfIndex::First),
-                    self.base.surface(SrfIndex::Second),
-                ],
-                self.base.this_approx_tol_3d,
-                crate::math::min2(root1.size().length(), root2.size().length()),
-                &mut found,
-            )?;
             TsectCurves {
                 curves_3d,
                 uv_curves: [surface1_uv_curves, surface2_uv_curves],
                 curve_types,
                 deviations,
-            } = found;
+            } = found_once(
+                TsectCurves {
+                    curves_3d,
+                    uv_curves: [surface1_uv_curves, surface2_uv_curves],
+                    curve_types,
+                    deviations,
+                },
+                RepeatEnds::Meet,
+            )?;
         }
 
         // not upstream (solidcore#3774): a crossing curve ending where crossing curves meet
@@ -1253,6 +1261,21 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 &mut surface2_uv_curves,
                 &mut curve_types,
                 &mut deviations,
+            )?;
+            // (and one whose copies end apart beside a node, now that no end moves there)
+            TsectCurves {
+                curves_3d,
+                uv_curves: [surface1_uv_curves, surface2_uv_curves],
+                curve_types,
+                deviations,
+            } = found_once(
+                TsectCurves {
+                    curves_3d,
+                    uv_curves: [surface1_uv_curves, surface2_uv_curves],
+                    curve_types,
+                    deviations,
+                },
+                RepeatEnds::WithinReach,
             )?;
         }
 
