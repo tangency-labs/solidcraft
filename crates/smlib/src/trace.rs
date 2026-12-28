@@ -41,6 +41,8 @@ pub struct Run(Arc<Mutex<Log>>);
 struct Log {
     events: Vec<Event>,
     known: std::collections::HashSet<u64>,
+    /// How many edges the record has that each body read in the run was made from.
+    read: std::collections::HashMap<u64, usize>,
 }
 
 impl Run {
@@ -59,6 +61,7 @@ impl Run {
     pub fn take(&self) -> Vec<Event> {
         let mut log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         log.known.clear();
+        log.read.clear();
         std::mem::take(&mut log.events)
     }
 
@@ -72,6 +75,12 @@ impl Run {
             _ => {}
         }
         log.events.push(e);
+    }
+
+    /// How many edges the record has that body `id` was read from in the run; `None` for one it
+    /// was not read in.
+    fn edges_read(&self, id: u64) -> Option<usize> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).read.get(&id).copied()
     }
 
     /// Whether the run knows body `id`: made from a record in it, or by an operation it traced.
@@ -156,6 +165,9 @@ pub(crate) fn imported(r: &Result<Brep>, record: &b::Brep, trusted: bool, keepin
         return;
     }
     if let Ok(body) = r {
+        if let Some(run) = current() {
+            run.0.lock().unwrap_or_else(PoisonError::into_inner).read.insert(body.id, record.edges.len());
+        }
         push(Event::Import { id: body.id, record: Box::new(record.clone()), trusted, keeping_splines });
     }
 }
@@ -222,8 +234,9 @@ pub(crate) enum PickKind {
     NearestFace,
 }
 
-/// What one point picked: the entity's index (an edge's in the record the body is written as, any
-/// other's in the body's list of its kind), and where it is
+/// What one point picked: the entity's index (an edge's in the record a replay has the body from:
+/// the one it was read from in the run, or else the one it is written as; any other's in the
+/// body's list of its kind), and where it is
 /// (an edge's end points, a vertex's point), or why it picked none.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pick {
@@ -241,7 +254,8 @@ impl Pick {
 /// The points of a pick on `body` and what each picked: `{"points", "tolerance", "picked"}`,
 /// each of `picked` `{"index", "at"}` or `{"miss"}`.
 pub(crate) fn picks(body: &Brep, kind: PickKind, points: &[[f64; 3]], tolerance: f64) -> Value {
-    let picked = match crate::core::picked::picks(body.core(), kind, points, tolerance) {
+    let read = current().and_then(|run| run.edges_read(body.id));
+    let picked = match crate::core::picked::picks(body.core(), read, kind, points, tolerance) {
         Ok(p) => Value::Array(
             p.into_iter()
                 .map(|p| match (p.index, p.miss) {
@@ -406,6 +420,46 @@ mod tests {
             for end in ends {
                 assert!(!left.iter().any(|v| v.point.iter().zip(end).all(|(a, b)| (a - b).abs() < 1e-6)), "{corner:?}: {params}");
             }
+        }
+    }
+
+    /// A sheet read in the run from a record that lists its two holes the other way round, as the
+    /// record the sheet is written as need not: an edge picked has its index in the record read, the
+    /// one the trace gives a replay.
+    #[test]
+    fn a_pick_on_a_sheet_read_in_the_run_is_in_the_record_read() {
+        let square = |a: f64, z: f64| {
+            let p = [[a, a, 0.0], [z, a, 0.0], [z, z, 0.0], [a, z, 0.0]];
+            (0..4).map(move |i| Curve::Line { start: p[i], end: p[(i + 1) % 4] })
+        };
+        let sheet = Brep::planar_faces(&square(0.0, 20.0).chain(square(4.0, 8.0)).chain(square(12.0, 16.0)).collect::<Vec<_>>()).unwrap();
+        let mut record = sheet.to_native().unwrap();
+        assert_eq!((record.faces.len(), record.faces[0].loops.len(), record.edges.len()), (1, 3, 12));
+        record.faces[0].loops.swap(1, 2);
+        for u in record.edges.iter_mut().flat_map(|e| &mut e.uses) {
+            u.r#loop = [0, 2, 1][u.r#loop as usize];
+        }
+        let record = record.canonical().unwrap().brep;
+        // the middles of a side of each hole and of one of the outline
+        for (op, at) in [("extend_hole", [6.0, 4.0, 0.0]), ("extend_hole", [14.0, 12.0, 0.0]), ("shrink_sheet", [10.0, 0.0, 0.0])] {
+            let run = Run::new();
+            run.within(|| {
+                let read = Brep::from_record(&record, true).unwrap();
+                if op == "extend_hole" { read.extend_hole(&[at], 1e-3, 1.0) } else { read.shrink_sheet(&[at], 1e-3, 1.0) }
+            })
+            .unwrap();
+            let events = run.take();
+            let params = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::Call { op: o, params, .. } if *o == op => Some(params),
+                    _ => None,
+                })
+                .unwrap();
+            let index = params["edges"]["picked"][0]["index"].as_u64().unwrap() as usize;
+            let [a, b] = record.edges[index].vertices.map(|v| record.vertices[v as usize].point);
+            let middle: [f64; 3] = std::array::from_fn(|i| (a[i] + b[i]) / 2.0);
+            assert!(middle.iter().zip(at).all(|(m, p)| (m - p).abs() < 1e-9), "{op}: edge {index}, {middle:?}");
         }
     }
 

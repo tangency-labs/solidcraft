@@ -18,15 +18,16 @@ use crate::trace::{Pick, PickKind};
 const CALL: &str = "trace pick";
 
 /// The entity each of `points` picks within `tolerance` on `body`, as [`Pick`]s: its index (an
-/// edge's in the record the body is written as, which a replay reads its picks in; a face's or a
+/// edge's in the record a replay has the body from, which it reads its picks in: the one of `read`
+/// edges it was read from in the run traced, or else the one it is written as; a face's or a
 /// vertex's in the body's own list) (`None` where the point picks none or is ambiguous) and, for an
 /// edge, its end points; for a vertex, its point.
-pub(crate) fn picks(body: &Body, kind: PickKind, points: &[[f64; 3]], tolerance: f64) -> Result<Vec<Pick>> {
+pub(crate) fn picks(body: &Body, read: Option<usize>, kind: PickKind, points: &[[f64; 3]], tolerance: f64) -> Result<Vec<Pick>> {
     let b = ops_on(CALL, &[], || body.copy())?;
     let order = b.own_order();
     let adjacency = ops_on(CALL, &[], || b.adjacency(&order))?;
     let recorded = match kind {
-        PickKind::Edge | PickKind::NearestEdge => recorded_edges(&b, &order)?,
+        PickKind::Edge | PickKind::NearestEdge => recorded_edges(&b, &order, read)?,
         _ => Vec::new(),
     };
     let mut out = Vec::with_capacity(points.len());
@@ -67,10 +68,15 @@ pub(crate) fn picks(body: &Body, kind: PickKind, points: &[[f64; 3]], tolerance:
     Ok(out)
 }
 
-/// The place in the record `b` is written as of each edge of its own list: the record lists them
-/// in its canonical order. (Of an edge written in several pieces, its first; none for one the
-/// record leaves out.)
-fn recorded_edges(b: &Body, own: &solidcore_ops::Order) -> Result<Vec<Option<usize>>> {
+/// The place of each edge of `b`'s own list in the record a replay has it from. A body read from a
+/// record (of `read` edges) lists its edges as that does; where it has fewer or more (edges shared
+/// again, or healed) the places are not known. Any other is had from the record it is written as,
+/// which lists them in its canonical order. (Of an edge written in several pieces, its first; none
+/// for one the record leaves out.)
+fn recorded_edges(b: &Body, own: &solidcore_ops::Order, read: Option<usize>) -> Result<Vec<Option<usize>>> {
+    if let Some(n) = read {
+        return Ok((0..own.edges.len()).map(|i| Some(i).filter(|_| n == own.edges.len())).collect());
+    }
     let (_, record) = ops_on(CALL, &[], || b.to_record())?;
     let places = record.record_edges();
     Ok(own.edges.iter().map(|e| places.get(e).map(|&i| i as usize)).collect())
