@@ -6260,7 +6260,7 @@ mod tests {
         let end = face::named_round(&doc, &st, 0, pick, &names[wall], Some(&names[bottom])).unwrap().unwrap();
         assert!(end.centre.dist(Vec3::ZERO) < 1e-8);
         assert!(end.z.dist(-Vec3::Z) < 1e-8);
-        assert_eq!(face::named_end_meets(&doc, &st, 0, pick, &names[wall], &names[bottom]), Some(true));
+        assert_eq!(face::named_end_meets(&doc, &st, 0, pick, &names[wall], &names[bottom], false), Some(true));
         // A removed name leaves selection to the existing distance fallback.
         assert!(face::named_round(&doc, &st, 0, pick, &names[wall], Some("missing end")).unwrap().is_none());
         let reference = XRef::Face { face: names[wall].clone(), pick: Some(pick) };
