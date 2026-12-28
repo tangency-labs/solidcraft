@@ -2981,6 +2981,7 @@ fn onto_panels(
     let mut taken = Read::default();
     let mut recesses: Vec<Recess> = sk.recesses.clone();
     let mut countersinks: Vec<Countersink> = sk.countersinks.clone();
+    let slots = slots(sk, &dev, tol)?;
     // A cut whose walls cross a joint is read once across every piece it reaches, its shadow in
     // the flat, and kept as a cut of the sheet's, drawn in the flat chart of a panel it reaches;
     // the panels' own reading leaves it be. Unfolded, where the cut's walls are square to the
@@ -3391,7 +3392,28 @@ fn onto_panels(
                     own.push(across_laps(sk, p, g, &rips, tol)?);
                 }
             }
-            let left = if own.is_empty() { Left::Kept(region, origins, Vec::new()) } else { left(&region, origins, &own, &holders(sk, p), tol)? };
+            let slotted = match dev.placements.get(p).copied().flatten().map(|pl| pl.inverse()) {
+                Some(back) if !own.is_empty() => with_slots(own.clone(), &slots.iter().map(|s| back.region(s)).collect::<Vec<_>>(), tol)?,
+                _ => own.clone(),
+            };
+            let holders = holders(sk, p);
+            let cut = |own: &[Region2]| match own {
+                [] => Ok(Left::Kept(region.clone(), origins.clone(), Vec::new())),
+                own => left(&region, origins.clone(), own, &holders, tol),
+            };
+            let parts = |left: &Left| match left {
+                Left::Kept(_, _, parted) => parted.len(),
+                Left::Apart => usize::MAX,
+            };
+            // A slot can be all that joins the outline of a bend's band to the rest: parted there,
+            // the band would hold the panel's joints with no material of its own.
+            let (own, left) = match cut(&slotted)? {
+                left if slotted == own => (own, left),
+                left => match cut(&own)? {
+                    joined if parts(&joined) < parts(&left) => (own, joined),
+                    _ => (slotted, left),
+                },
+            };
             match left {
                 Left::Kept(kept, origins, parted) => {
                     out.set_panel_region(p, kept, origins).map_err(|e| e.to_string())?;
@@ -3473,10 +3495,63 @@ fn onto_panels(
             taken.bend_gone = true;
         }
     }
+    if !slots.is_empty() {
+        let read = out.sheet.cuts.split_off(sk.sheet.cuts.len().min(out.sheet.cuts.len()));
+        for Cut { panel, region } in read {
+            let Some(back) = dev.placements.get(panel).copied().flatten().map(|pl| pl.inverse()) else {
+                out.sheet.cuts.push(Cut { panel, region });
+                continue;
+            };
+            let slots: Vec<Region2> = slots.iter().map(|s| back.region(s)).collect();
+            out.sheet.cuts.extend(with_slots(vec![region], &slots, tol)?.into_iter().map(|region| Cut { panel, region }));
+        }
+    }
     if strict {
         keep_overhangs(sk, &mut out).map_err(|e| e.to_string())?;
     }
     Ok((out, taken))
+}
+
+/// What the slots of the bends' reliefs take from the panels' outlines, in the flat `dev`. The
+/// outlines run on across them, and the slots are cut when the sheet is built.
+fn slots(sk: &SurfaceSheet, dev: &Development, tol: f64) -> std::result::Result<Vec<Region2>, String> {
+    let mut out = Vec::new();
+    for trim in dev.trims.iter().filter(|t| t.slot) {
+        let (Some(panel), Some(place)) = (sk.sheet.panels.get(trim.panel), dev.placements.get(trim.panel).copied().flatten()) else { continue };
+        let own = [place.region(&panel.region)];
+        let slot = planar_regions_boolean(&own, std::slice::from_ref(&trim.region), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+        // The slot is cut into the panel alone: where it runs on into another bend, that has its
+        // material.
+        let bends: Vec<Region2> = dev.zones.iter().filter(|z| z.panels.contains(&trim.panel)).map(|z| z.region.clone()).collect();
+        out.extend(planar_regions_boolean(&slot, &bends, BoolOp::Cut, tol).map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+/// What a cut took (`gone`) with each of the `slots` it runs into. A slot has no material, so the
+/// cut takes none there and its regions stop at the slot's sides: without the slot, the outline
+/// would keep the slot's far part past the cut's edge, and it would come back as a strip where the
+/// bend's relief no longer reaches it.
+fn with_slots(gone: Vec<Region2>, slots: &[Region2], tol: f64) -> std::result::Result<Vec<Region2>, String> {
+    // Two regions that share a stretch of edge, or overlap, lose length of outline when joined.
+    let meet = |g: &Region2, s: &Region2| -> std::result::Result<bool, String> {
+        let apart = perimeter(std::slice::from_ref(g)) + perimeter(std::slice::from_ref(s));
+        let joined = union(vec![g.clone(), s.clone()], tol).map_err(|e| e.to_string())?;
+        Ok(apart - perimeter(&joined) > tol * 100.0)
+    };
+    let mut met = Vec::new();
+    for s in slots {
+        for g in &gone {
+            if meet(g, s)? {
+                met.push(s.clone());
+                break;
+            }
+        }
+    }
+    if met.is_empty() {
+        return Ok(gone);
+    }
+    union(gone.into_iter().chain(met).collect(), tol).map_err(|e| e.to_string())
 }
 
 /// Marks where the cut that made `out` of `sk` left material past a bend's

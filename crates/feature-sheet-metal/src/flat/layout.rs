@@ -1571,7 +1571,7 @@ fn add_zone(
                 frame.at(at_end(0, true), line + depth),
             ];
             let region = Region2 { outer: Loop2::polygon(&corners).ccw(), holes: Vec::new() };
-            out.trims.push(Trim { panel, joint: j, region, line: [corners[0], corners[1]] });
+            out.trims.push(Trim { panel, joint: j, region, line: [corners[0], corners[1]], slot: false });
         }
         // A bend relief where the panel runs on past an end: a slot past the end, from inside
         // the panel's tangent line out through the band, and on beside the zone and the other
@@ -1610,7 +1610,7 @@ fn add_zone(
             let corners = [frame.at(s0, l0), frame.at(s1, l0), frame.at(s1, l1), frame.at(s0, l1)];
             let outer = if round { obround(frame, (s0, s1), (l0, l1), depth.signum()) } else { Loop2::polygon(&corners) };
             let region = Region2 { outer: outer.ccw(), holes: Vec::new() };
-            out.trims.push(Trim { panel, joint: j, region, line: [corners[0], corners[1]] });
+            out.trims.push(Trim { panel, joint: j, region, line: [corners[0], corners[1]], slot: true });
         }
     }
     Ok(())
