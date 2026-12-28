@@ -129,14 +129,14 @@ impl Capture {
         };
         let (set, operation, initial) = (controls.declare)(handle, basis)?;
         let sample = if head.is_some() { Sample::Point(xyz(t.center)) } else { ray(proj, from) };
-        let solver = Resolver::begin(&set, &operation, initial, sample).ok()?;
+        let solver = Resolver::begin(&set, &operation, initial.clone(), sample).ok()?;
         Some(Self {
             epoch: controls.epoch,
             proj: *proj,
             triad: *t,
             handle,
             basis,
-            initial,
+            initial: initial.clone(),
             last: initial,
             solver,
             head,
@@ -164,7 +164,7 @@ impl Capture {
                 Err(_) => return None,
             }
         }
-        Some((change(self.handle, self.basis, self.initial, self.last)?, self.last))
+        Some((change(self.handle, self.basis, self.initial.clone(), self.last.clone())?, self.last.clone()))
     }
 
     fn valid(&self, t: &Triad, epoch: u64) -> bool {

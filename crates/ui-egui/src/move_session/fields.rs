@@ -49,7 +49,7 @@ impl Declaration<'_> {
     }
 
     pub fn control(&self) -> Control {
-        (self.set(), self.operation.id.clone(), self.initial)
+        (self.set(), self.operation.id.clone(), self.initial.clone())
     }
 
     pub(super) fn pair(&self) -> Option<PairEdit> {

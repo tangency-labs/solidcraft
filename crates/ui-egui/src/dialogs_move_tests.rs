@@ -4500,7 +4500,7 @@ fn move_projection_atomic_pair_cancel_and_retry_keep_the_original_expressions() 
     assert_eq!(zero, Candidate::Translate([0., 0.]));
     let live = Drag { handle, change: Change::Translate(Vec3::new(4., 5., 0.)), started: true, done: false };
     let value = Candidate::Translate([6., 8.]);
-    edit::drag(&mut h.app, &t, live, value, basis).unwrap();
+    edit::drag(&mut h.app, &t, live, value.clone(), basis).unwrap();
     assert!(!edit::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
     edit::cancel(&mut h.app);
     let d = h.app.dialog.as_ref().unwrap();
@@ -4508,7 +4508,7 @@ fn move_projection_atomic_pair_cancel_and_retry_keep_the_original_expressions() 
     assert_eq!((x.as_str(), y.as_str(), z.as_str()), ("1 mm + 1 mm", "3 mm", "20 mm / 2"));
     assert!(copies(d));
     assert!(edit::can_apply(&h.app, d));
-    assert!(edit::drag(&mut h.app, &t, Drag { started: false, done: true, ..live }, value, basis).is_err());
+    assert!(edit::drag(&mut h.app, &t, Drag { started: false, done: true, ..live }, value.clone(), basis).is_err());
     edit::drag(&mut h.app, &t, live, value, basis).unwrap();
     let bad = Candidate::Translate([f64::NAN, 9.]);
     assert!(edit::drag(&mut h.app, &t, Drag { started: false, done: true, ..live }, bad, basis).is_err());
@@ -4608,7 +4608,7 @@ fn move_dial_restores_off_grid_expression_when_released_at_the_grab() {
     *angle = raw.into();
     let (set, operation, initial) = edit::dial_controls(&h.app, h.app.dialog.as_ref().unwrap(), centre, Vec3::Z).unwrap();
     let grab = Sample::Point((centre + Vec3::X).into());
-    let mut solver = Resolver::begin(&set, &operation, initial, grab).unwrap();
+    let mut solver = Resolver::begin(&set, &operation, initial.clone(), grab).unwrap();
     let snap = Snap::Step(5f64.to_radians());
     let away = solver.resolve_dial(Sample::Point((centre + Vec3::Y).into()), snap).unwrap();
     assert_ne!(away, initial);
@@ -5084,7 +5084,7 @@ mod exact_move_pairs {
                 _ => panic!("exact profile cannot supply spatial input"),
             }
         };
-        let mut solver = Resolver::begin(&set, &operation, initial, at(0.)).unwrap();
+        let mut solver = Resolver::begin(&set, &operation, initial.clone(), at(0.)).unwrap();
         let step = if matches!(handle, Handle::Ring(_)) { 5f64.to_radians() } else { 1. };
         let mut started = true;
         let mut update = |app: &mut SolveApp, fraction: f64, done: bool| {
@@ -5092,7 +5092,7 @@ mod exact_move_pairs {
             if batched && fraction != 1. {
                 return;
             }
-            let change = gizmo::change(handle, basis, initial, next).unwrap();
+            let change = gizmo::change(handle, basis, initial.clone(), next.clone()).unwrap();
             move_session::drag(app, &t, Drag { handle, change, started, done }, next, basis).unwrap();
             started = false;
         };

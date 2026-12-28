@@ -58,7 +58,7 @@ fn depth_gesture(h: &mut Harness, cancel: bool) -> solidcraft_ui_intent::manipul
     let sink = edit::sink(&h.app);
     let post = |event: Edit| sink.post(event.intent(instance.clone(), canvas.id.clone()).unwrap()).unwrap();
     post(Edit::Begin { operation, capture });
-    post(Edit::Update { capture, sequence: 1, value });
+    post(Edit::Update { capture, sequence: 1, value: value.clone() });
     edit::flush(&mut h.app, None).unwrap();
     assert!(!edit::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
     let live = edit::preview(&h.app).unwrap().clone();
@@ -4121,7 +4121,7 @@ fn simulated_pilot_extrude_replays_extent_and_taper_modes() {
     use crate::extrude_fields::Slot;
     use crate::extrude_session as edit;
     use crate::test_support::replay;
-    use solidcraft_ui_intent::manipulation::Candidate::{Span, Translate, Turn};
+    use solidcraft_ui_intent::manipulation::Candidate::{Span, Surface, Translate, Turn};
 
     for (params, slot, end) in [
         (json!({"distance":"6 mm + 6 mm"}), Slot::Distance, Span(18.)),
@@ -4145,7 +4145,7 @@ fn simulated_pilot_extrude_replays_extent_and_taper_modes() {
         let payload = replay::scalar(
             &mut h.app,
             slot.operation().unwrap(),
-            end,
+            end.clone(),
             |app| {
                 let (canvas, map) = crate::canvas::extrude::replay_canvas(app, slot);
                 let instance = edit::open(app, &canvas).unwrap();
@@ -4158,7 +4158,7 @@ fn simulated_pilot_extrude_replays_extent_and_taper_modes() {
         assert_eq!(crate::dialogs::apply_commands(&h.app, d).unwrap(), payload);
         let expected = match end {
             Span(n) | Turn(n) => n,
-            Translate(_) => panic!("expected a scalar driver"),
+            Surface(_) | Translate(_) => panic!("expected a scalar driver"),
         };
         assert!((slot.value(d, &h.app).unwrap() - expected).abs() < 1e-9, "{params}");
         if slot == Slot::Taper {

@@ -7444,7 +7444,7 @@ fn simulated_pilot_hinge_replays_rest_fields_without_driving() {
         app.dialog = edit_joint(&app, id);
         let before = app.session.doc.assembly.joints[0].clone();
         let history = app.session.undo.len();
-        let payload = replay::scalar(&mut app, NodeId::new(key).unwrap(), end, joint_replay_session, rest::flush, rest::can_apply);
+        let payload = replay::scalar(&mut app, NodeId::new(key).unwrap(), end.clone(), joint_replay_session, rest::flush, rest::can_apply);
         let [(command, args)] = payload.as_slice() else { panic!("expected one joint command") };
         assert_eq!(command, "joint.edit");
         assert!(args.get("values").is_none());

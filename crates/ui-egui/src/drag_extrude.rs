@@ -232,7 +232,7 @@ impl Pull {
         let set = ManipulationSet::decode_canvas(&node.id, data, fallback)?;
         let operation = fields::Slot::Distance.operation()?;
         let last = Candidate::Span(0.);
-        let resolver = Resolver::begin(&set, &operation, last, ray(g.projection, g.press)).map_err(|e| e.to_string())?;
+        let resolver = Resolver::begin(&set, &operation, last.clone(), ray(g.projection, g.press)).map_err(|e| e.to_string())?;
         let instance = session::open(app, &node)?;
         let capture = Capture { id: instance.instance, revision };
         let pull = Self { instance, canvas: node.id, capture, resolver, sequence: 0, last, step: None };
@@ -258,7 +258,7 @@ impl Pull {
         };
         self.sequence = self.sequence.checked_add(1).ok_or("pull sequence overflow")?;
         self.step = step;
-        self.last = value;
+        self.last = value.clone();
         self.send(app, Edit::Update { capture: self.capture, sequence: self.sequence, value })
     }
 }
@@ -268,7 +268,7 @@ pub fn end(app: &mut SolveApp, released: bool) {
     app.viewport.drag_extrude.gesture = None;
     let Some(pull) = app.viewport.drag_extrude.pull.take() else { return };
     let edit = match pull.sequence.checked_add(1) {
-        Some(sequence) if released && pull.sequence != 0 => Edit::Commit { capture: pull.capture, sequence, value: pull.last },
+        Some(sequence) if released && pull.sequence != 0 => Edit::Commit { capture: pull.capture, sequence, value: pull.last.clone() },
         _ => Edit::Cancel { capture: pull.capture },
     };
     if pull.send(app, edit).is_err() {

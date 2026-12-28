@@ -145,11 +145,24 @@ impl Binding {
 
 /// One absolute location. The selector indexes the captured support list:
 /// zero is the recipe's support, followed by its declared transitions.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Location {
     pub support: u16,
     pub point_mm: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<NodeId>,
+}
+
+/// Identity shared by the picker and a consumer's exact sketch-point resolver.
+pub fn sketch_point_attachment(sketch: u64, point: &str) -> Result<NodeId, crate::IdError> {
+    NodeId::new(format!("sketch-point/{sketch}"))?.child(point)
+}
+
+pub fn sketch_point_reference(attachment: &NodeId) -> Option<(u64, &str)> {
+    let (sketch, point) = attachment.as_str().strip_prefix("sketch-point/")?.split_once('/')?;
+    let id: u64 = sketch.parse().ok()?;
+    (id.to_string() == sketch && !point.contains('/')).then_some((id, point))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -169,7 +182,7 @@ impl Motion {
         }
     }
 
-    pub fn accepts(&self, location: Location) -> bool {
+    pub fn accepts(&self, location: &Location) -> bool {
         self.support(location.support).is_some() && location.point_mm.iter().all(|n| n.is_finite())
     }
 

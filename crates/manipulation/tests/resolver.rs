@@ -77,7 +77,7 @@ fn oblique_offsets_are_independent_and_use_the_captured_view_plane() {
 fn singular_or_invalid_input_never_switches_constraint() {
     let mut set = description(Motion::Translate { offsets: [id("a"), id("b")], directions: [X, X] });
     let initial = Candidate::Translate([0.0; 2]);
-    assert!(matches!(Resolver::begin(&set, &id("edit"), initial, ray(0.0, 0.0)), Err(Unavailable)));
+    assert!(matches!(Resolver::begin(&set, &id("edit"), initial.clone(), ray(0.0, 0.0)), Err(Unavailable)));
     set.operations[0].motion = Motion::Translate { offsets: [id("a"), id("b")], directions: [X, Y] };
     let mut resolver = Resolver::begin(&set, &id("edit"), initial, ray(0.0, 0.0)).unwrap();
     for direction in [X, Z, [0.0; 3]] {
@@ -133,9 +133,9 @@ fn orientation_respects_upper_only_and_symmetric_bounds_at_rest() {
         set.bindings[2].min = min;
         set.bindings[2].max = Some(max);
         let start = Candidate::Turn(initial);
-        let mut resolver = Resolver::begin(&set, &id("edit"), start, Sample::Point(X)).unwrap();
-        assert_eq!(resolver.resolve(Sample::Point(X), Snap::Free), Ok(start));
-        assert_eq!(resolver.resolve(Sample::Point(X), Snap::Step(0.1)), Ok(start));
+        let mut resolver = Resolver::begin(&set, &id("edit"), start.clone(), Sample::Point(X)).unwrap();
+        assert_eq!(resolver.resolve(Sample::Point(X), Snap::Free), Ok(start.clone()));
+        assert_eq!(resolver.resolve(Sample::Point(X), Snap::Step(0.1)), Ok(start.clone()));
         assert_eq!(resolver.resolve(Sample::Point(X), Snap::Step(0.)), Err(InvalidSnap));
         assert_eq!(resolver.resolve(ray(1., 0.01), Snap::Step(0.1)), Ok(start));
     }
@@ -459,7 +459,7 @@ mod conformance {
                 inputs.push(edit(Edit::Update { capture, sequence: 1, value }));
             }
             let value = resolver.resolve(sample(end), snap).unwrap();
-            inputs.push(edit(Edit::Update { capture, sequence: 2, value }));
+            inputs.push(edit(Edit::Update { capture, sequence: 2, value: value.clone() }));
             (inputs, Edit::Commit { capture, sequence: 3, value })
         }
 
@@ -761,7 +761,7 @@ fn dial_restores_a_grab_without_a_legal_grid_tick() {
     set.bindings[2].max = Some(0.22);
     let at = Sample::Point(X);
     let initial = Candidate::Turn(0.215);
-    let mut resolver = Resolver::begin(&set, &id("edit"), initial, at).unwrap();
+    let mut resolver = Resolver::begin(&set, &id("edit"), initial.clone(), at).unwrap();
     assert_eq!(resolver.resolve_dial(at, Snap::Step(0.)), Err(InvalidSnap));
     assert_eq!(resolver.resolve_dial(Sample::Point(Y), Snap::Step(0.1)), Err(InvalidSnap));
     assert_eq!(resolver.resolve_dial(at, Snap::Step(0.1)), Ok(initial));
@@ -907,11 +907,24 @@ mod surface_conformance {
         let exact = scene.location(&motion, Sample::Point(edge), Some(1)).unwrap();
         assert_eq!(after, exact);
         assert!(scene.location(&motion, Sample::Point(edge), Some(2)).is_err());
-        let (placement, tangent) = scene.placement(&motion, after, Some((edge, X))).unwrap();
+        let (placement, tangent) = scene.placement(&motion, &after, Some((edge, X)), |_| Some(edge)).unwrap();
         assert_eq!(placement.normal, X);
         for (a, b) in tangent.unwrap().into_iter().zip([0., 0., -1.]) {
             close(a, b);
         }
+        let unsnapped = scene.drag_location(&motion, ray(2., 2.), None).unwrap();
+        assert_eq!(unsnapped.attachment, None);
+        let attachment = solidcraft_ui_intent::manipulation::surface::sketch_point_attachment(42, "corner").unwrap();
+        let acquired = scene.drag_location(&motion, ray(2., 2.), Some((&attachment, edge))).unwrap();
+        assert_eq!(acquired.attachment.as_ref(), Some(&attachment));
+        let crossed = scene.drag_location(&motion, on_side, Some((&attachment, edge))).unwrap();
+        assert_eq!(crossed.support, 1);
+        assert_eq!(crossed.attachment, acquired.attachment);
+        assert_eq!(crossed.point_mm, acquired.point_mm);
+        assert!(scene.placement(&motion, &crossed, None, |_| None).is_err());
+        assert!(scene.placement(&motion, &crossed, None, |_| Some([4., 3., 4.])).is_err());
+        assert_eq!(scene.drag_location(&motion, on_side, Some((&attachment, [2., 2., 4.]))), Err(Unavailable));
+        assert_eq!(scene.drag_location(&motion, on_side, None).unwrap().attachment, None);
         scene.revision.model += 1;
         assert_eq!(scene.location(&motion, on_side, None), Err(InvalidOperation));
     }
