@@ -5139,24 +5139,11 @@ impl Session {
     /// occurrence in `keep` (copies placed by an explicit joint) before comparing against
     /// `self.doc`, so unchanged refreshes keep the exact same `Arc<Document>`.
     fn reconcile_component_patterns_if_changed(&mut self, keep: &std::collections::BTreeSet<u64>) -> bool {
-        let state = self.model.state();
-        let mut doc = (*self.doc).clone();
-        if solidcraft_doc::reconcile_component_patterns(&mut doc, &state).is_ok() {
-            if !keep.is_empty() {
-                for occ in &mut doc.occurrences {
-                    if keep.contains(&occ.id)
-                        && let Some(prev) = self.doc.occurrences.iter().find(|o| o.id == occ.id)
-                    {
-                        occ.transform = prev.transform;
-                    }
-                }
-            }
-            if doc != *self.doc {
-                self.set_doc(doc);
-                return true;
-            }
-        }
-        false
+        let Some(doc) = reconciled_component_patterns(&self.doc, &self.model.state(), keep) else {
+            return false;
+        };
+        self.set_doc(doc);
+        true
     }
 
     /// Re-evaluate the model after occurrences moved (by expressed moves or a joint solve),
@@ -9560,6 +9547,27 @@ fn has_component_pattern(doc: &solidcraft_doc::Document) -> bool {
             doc.is_component_pattern(f.id)
         }
     })
+}
+
+/// `doc` with the copies its Patterns of components made laid out again
+/// ([`solidcraft_doc::reconcile_component_patterns`]), those in `keep` (placed by a joint) left
+/// where they are. `None` when that changes nothing or cannot be worked out.
+fn reconciled_component_patterns(
+    doc: &solidcraft_doc::Document,
+    state: &solidcraft_doc::ModelState,
+    keep: &std::collections::BTreeSet<u64>,
+) -> Option<solidcraft_doc::Document> {
+    let mut next = doc.clone();
+    solidcraft_doc::reconcile_component_patterns(&mut next, state).ok()?;
+    if !keep.is_empty() {
+        let kept: std::collections::HashMap<u64, _> = doc.occurrences.iter().filter(|o| keep.contains(&o.id)).map(|o| (o.id, o.transform)).collect();
+        for occ in &mut next.occurrences {
+            if let Some(at) = kept.get(&occ.id) {
+                occ.transform = *at;
+            }
+        }
+    }
+    (next != *doc).then_some(next)
 }
 
 #[cfg(test)]

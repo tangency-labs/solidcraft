@@ -667,9 +667,11 @@ fn settle_cams(s: &mut Session, mut solve: impl FnMut(&mut Session) -> joints::S
 
 /// Solves `doc`, a design no session holds, for its placements and moves it there, as [`place`]
 /// does a session's: its cam tables just worked out, and once more, with the new table, where that
-/// moved the part a cam turns on. Returns where its cam tables were worked out at.
-fn place_in(doc: &mut Document, st: &ModelState) -> CamSeats {
+/// moved the part a cam turns on. Returns where its cam tables were worked out at, and the copies
+/// a joint places.
+fn place_in(doc: &mut Document, st: &ModelState) -> (CamSeats, BTreeSet<u64>) {
     let mut seats = cam_seats(doc);
+    let mut jointed_copies = BTreeSet::new();
     for round in 0..=cam_rounds(&seats) {
         if round > 0 {
             let behind = cams_left_behind(doc, st, &mut seats);
@@ -683,8 +685,9 @@ fn place_in(doc: &mut Document, st: &ModelState) -> CamSeats {
         if !sol.world.is_empty() || !sol.placed.is_empty() {
             doc.apply_joint_solution(&sol);
         }
+        jointed_copies = sol.jointed_copies;
     }
-    seats
+    (seats, jointed_copies)
 }
 
 /// Store the ratios and cam tables [`recoupled`] worked out.
@@ -4439,30 +4442,71 @@ pub fn reach_preview(
     set_reexpressed(doc, changed);
     let changed = recoupled_for(doc, st, &std::collections::HashSet::new());
     set_recoupled(doc, changed);
-    let mut seats = place_in(doc, st);
-    follow_mirrors_in_pose(doc, st);
-    // Where a mirror moved a cam's bearing or guide, the next frame reads the cam from there.
+    let (mut seats, jointed_copies) = place_in(doc, st);
+    follow_copies_in_pose(doc, st, jointed_copies, |doc| {
+        let (again, jointed_copies) = place_in(doc, st);
+        seats = again;
+        jointed_copies
+    });
+    // Where a copy moved a cam's bearing or guide, the next frame reads the cam from there.
     let behind = cams_left_behind(doc, st, &mut seats);
     set_recoupled(doc, behind);
     reached
 }
 
+/// The copies a Pattern of components made go with their part in `doc`, a drag's own copy of the
+/// design whose joints were just solved, and so do mirror images, in the order the refresh after
+/// the command places them on release. `jointed` are the copies a joint places: they stay where it
+/// puts them. A part jointed to a copy that moved needs `place`, which solves the joints again,
+/// moves the parts there and returns the copies a joint places.
+fn follow_copies_in_pose(doc: &mut Document, st: &ModelState, mut jointed: BTreeSet<u64>, mut place: impl FnMut(&mut Document) -> BTreeSet<u64>) {
+    let patterns = crate::has_component_pattern(doc);
+    if patterns {
+        for _ in 0..3 {
+            let Some(next) = crate::reconciled_component_patterns(doc, st, &jointed) else { break };
+            *doc = next;
+            if !joint_on_a_pattern_copy(doc) {
+                break;
+            }
+            jointed = place(doc);
+        }
+    }
+    // A pattern may repeat a mirror image.
+    if follow_mirrors_in_pose(doc, st)
+        && patterns
+        && let Some(next) = crate::reconciled_component_patterns(doc, st, &jointed)
+    {
+        *doc = next;
+    }
+}
+
+/// Whether a joint the solve reads holds a copy that a Pattern of components places.
+fn joint_on_a_pattern_copy(doc: &Document) -> bool {
+    let active = doc.active_assembly();
+    let copies = active.pattern_occurrence_seeds();
+    let held = |j: &joints::Joint| !j.suppressed && (copies.contains_key(&j.a.occurrence) || copies.contains_key(&j.b.occurrence));
+    active.assembly.joints.iter().any(held)
+}
+
 /// A part kept at the mirror image of another (`component.mirror`) goes where its source and
 /// plane put it in `doc`, a drag's own copy of the design, as the refresh after the command
 /// places it on release. A chain of mirrors settles in as many passes as it is long. Nothing is
-/// evaluated: the frame shows placements only.
-fn follow_mirrors_in_pose(doc: &mut Document, st: &ModelState) {
+/// evaluated: the frame shows placements only. Returns whether one moved.
+fn follow_mirrors_in_pose(doc: &mut Document, st: &ModelState) -> bool {
+    let mut moved = false;
     for _ in 0..=doc.assembly.mirrors.len().min(solidcraft_doc::occurrence_mirror::MAX_MIRRORS) {
         let (moves, _, _) = solidcraft_doc::occurrence_mirror::follow(doc, Some(st));
         if moves.is_empty() {
-            return;
+            break;
         }
+        moved = true;
         for (id, t) in moves {
             if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
                 o.transform = t;
             }
         }
     }
+    moved
 }
 
 /// One frame of a joint-handle drag, shown before it is applied: drive joint `id`'s coordinate
@@ -4484,6 +4528,15 @@ pub fn drive_preview(doc: &mut Document, st: &ModelState, id: u64, index: usize,
     }
     let baseline = doc.clone();
     let held = joints::Held::from([((id, index), from)]);
+    // As the drive itself: a joined group nothing fixed reaches stays where the design has it
+    // (#26373).
+    let place = |doc: &mut Document| {
+        let sol = joints::solve_holding_with_analysis(doc, st, &held, joints::Analysis::Placement).grounded_placements();
+        if !sol.world.is_empty() {
+            doc.apply_joint_solution(&sol);
+        }
+        sol
+    };
     let try_with = |t: f64, tables: Recoupled| {
         let mut trial = baseline.clone();
         set_recoupled(&mut trial, tables);
@@ -4501,12 +4554,7 @@ pub fn drive_preview(doc: &mut Document, st: &ModelState, id: u64, index: usize,
             val = q.get(index).copied().unwrap_or(val);
             j.values = q;
         }
-        // As the drive itself: a joined group nothing fixed reaches stays where the design has it
-        // (#26373).
-        let sol = joints::solve_holding_with_analysis(&trial, st, &held, joints::Analysis::Placement).grounded_placements();
-        if !sol.world.is_empty() {
-            trial.apply_joint_solution(&sol);
-        }
+        let sol = place(&mut trial);
         (trial, sol, val)
     };
     // Solved again from the start where the drive moves the part a cam turns on.
@@ -4538,14 +4586,14 @@ pub fn drive_preview(doc: &mut Document, st: &ModelState, id: u64, index: usize,
                     Some(n) => (hi, name) = (mid, n),
                 }
             }
-            let (lo_doc, _, lo_val) = try_at(lo);
+            let (lo_doc, lo_sol, lo_val) = try_at(lo);
             *doc = lo_doc;
-            follow_mirrors_in_pose(doc, st);
+            follow_copies_in_pose(doc, st, lo_sol.jointed_copies, |doc| place(doc).jointed_copies);
             return (lo_val, Some(name));
         }
     }
     *doc = best_doc;
-    follow_mirrors_in_pose(doc, st);
+    follow_copies_in_pose(doc, st, sol.jointed_copies, |doc| place(doc).jointed_copies);
     (best_val, None)
 }
 
