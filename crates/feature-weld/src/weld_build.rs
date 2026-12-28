@@ -2179,65 +2179,6 @@ fn relief_face(s: &WeldSettings) -> Option<ReliefFace> {
     }
 }
 
-/// The bend `e`'s outer skin carried on into the relief with `face` (AlexanderMech 19 Dec: the simple
-/// corners' faces; every other corner is the general fill's W item): the solid turned about the
-/// bend's axis (through `c`), its radius the bend's outer one at the end face (the toe, flush) and,
-/// at the corner's middle (`d`, the outer radius over root 2 into the relief: halfway round the
-/// mitre), `h` more (Convex: a crowned arc, its toe at an angle; Blended toes: two arcs, tangent
-/// to the bend at the toe, ISO 2553:2019 Table 3 No. 4) or `h` less (Concave: an arc dipping to
-/// its lowest at the middle and back up). Convex and Concave are laid so only between two bends
-/// that differ, else by [`relief_half`]. Past the middle the skin keeps on, so the other bend's
-/// skin is the face there. `m` is any direction square to the axis; `far` how far the corner
-/// reaches. `None` where the kernel does not turn it.
-/// shortcut: `h` held under half of `d` (a face higher or deeper than that would not close
-/// round the corner); refuse it when someone asks for one.
-fn relief_skin(e: &BendEnd, m: [f64; 3], c: [f64; 3], far: f64, face: ReliefFace) -> Option<Body> {
-    use solidcraft_kernel::profiles::ProfileCurve as Curve;
-    let (r, n) = (e.radii[1], e.normal);
-    let d = r / std::f64::consts::SQRT_2;
-    let at = |s: f64, h: f64| vadd(c, vadd(vscale(n, s), vscale(m, h)));
-    // the arc about `centre` from `a` to `b`, the short way round
-    let arc = |centre: [f64; 3], a: [f64; 3], b: [f64; 3]| -> Option<Curve> {
-        let (u, v) = (vsub(a, centre), vsub(b, centre));
-        let radius = dot(u, u).sqrt();
-        let sweep = (dot(u, v) / (radius * dot(v, v).sqrt())).clamp(-1.0, 1.0).det_acos();
-        Some(Curve::Arc { center: centre, axis: vunit(cross(u, v))?, reference: vscale(u, 1.0 / radius), radius, start: 0.0, end: sweep })
-    };
-    let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
-    let h = |h: f64| h.min(d / 2.0);
-    let end = far.max(2.0 * d + 1.0);
-    let toe = at(0.0, r);
-    let mut curves = vec![line(at(-far, 0.0), at(-far, r)), line(at(-far, r), toe)];
-    let last = match face {
-        ReliefFace::Convex(h0) => {
-            let h = h(h0);
-            let rho = (d * d + h * h) / (2.0 * h);
-            curves.push(arc(at(d, r + h - rho), toe, at(d, r + h))?);
-            curves.push(line(at(d, r + h), at(end, r + h)));
-            at(end, r + h)
-        }
-        ReliefFace::Blended(h0) => {
-            let h = h(h0);
-            let rho = (d * d + h * h) / (4.0 * h);
-            let mid = at(d / 2.0, r + h / 2.0);
-            curves.push(arc(at(0.0, r + rho), toe, mid)?);
-            curves.push(arc(at(d, r + h - rho), mid, at(d, r + h))?);
-            curves.push(line(at(d, r + h), at(end, r + h)));
-            at(end, r + h)
-        }
-        ReliefFace::Concave(h0) => {
-            let h = h(h0);
-            let rho = (d * d + h * h) / (2.0 * h);
-            curves.push(arc(at(d, r - h + rho), toe, at(2.0 * d, r))?);
-            curves.push(line(at(2.0 * d, r), at(end, r)));
-            at(end, r)
-        }
-    };
-    curves.push(line(last, at(end, 0.0)));
-    curves.push(line(at(end, 0.0), at(-far, 0.0)));
-    solidcraft_kernel::profiles::revolve_curves(&curves, c, e.axis, std::f64::consts::TAU, false, None).ok()
-}
-
 /// One bend's half of a relief corner between two bends alike, up to the mitre plane between them,
 /// under a Convex (`rise` > 0), Concave (< 0) or `blended` face (#24180 W104, W105): the bend's outer
 /// cylinder (radius `r`, its axis through `c` along `n`, the bend's end `toe` along it) raised by
@@ -2497,7 +2438,13 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
             }
         }
     }
-    let (_, [ha, ma, hb, mb], _, [na, nb, d]) = best?;
+    let (_, [ha, ma, hb, mb], [t0, t1], [na, nb, d], [fa, fb]) = best?;
+    let cutout = (ma - ha).max(mb - hb) > t1 - t0 && seam::one_metal(&edges, [fa, fb], d, t1 - t0);
+    if cutout || !end(fa, na, nb, a.at) || !end(fb, nb, na, b.at) {
+        return Some(Err(WeldBuildRefusal::Picks(
+            "the picks lie in an inside corner of one part, not at a seam between two of its walls: pick the edges or faces where the walls end, or weld the corner with a fillet",
+        )));
+    }
     // every flat piece of each wall's end in its end plane, beside this notch: a relief of any
     // shape (round, square, slanted, torn, drawn in pieces) leaves the wall's end whatever
     // outline it cut, and the fill follows those outlines

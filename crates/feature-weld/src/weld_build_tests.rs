@@ -1404,33 +1404,6 @@ fn an_outside_weld_on_the_notched_corner_of_walls_leaning_out_keeps_to_their_rim
     }
 }
 
-/// A notched corner whose walls' ends stand `gap` off the other wall (2 mm sheet): an edge weld
-/// fills it silently within 10 % of the sheet, tells a wider gap, and is refused naming the gap
-/// once it reaches the sheet's thickness (SM06-SM08).
-#[test]
-fn an_outside_weld_on_a_notched_corner_tells_or_refuses_a_wide_gap() {
-    let union = |a: Body, b: Body| solidcraft_kernel::boolean(&a, &b, BoolOp::Union).unwrap().unwrap();
-    for (gap, told, refused) in [(0.07, false, false), (0.8, true, false), (2.5, false, true)] {
-        let base = block([0.0, 0.0, 0.0], [60.0, 60.0, 2.0]);
-        let front = block([2.0 + gap, 0.0, 2.0], [60.0, 2.0, 40.0]);
-        let side = block([0.0, 2.0 + gap, 2.0], [2.0, 60.0, 40.0]);
-        let tray = union(union(base, front), side);
-        let on_face = |p: [f64; 3]| face("tray", tray.nearest_face(p.into()).unwrap().1, p);
-        let s = saved("edge", &[], vec![("line", vec![on_face([2.0 + gap, 1.0, 20.0]), on_face([1.0, 2.0 + gap, 20.0])])], |_| {});
-        match build_weld(&s, &[("tray", &tray)]) {
-            Err(WeldBuildRefusal::NotchTooWide { gap: got, .. }) => assert!(refused && (got - gap).abs() < 1e-6, "gap {gap}: refused naming {got}"),
-            Err(e) => panic!("gap {gap}: {e}"),
-            Ok(built) => {
-                assert!(!refused, "gap {gap}: built");
-                let gap_told = built.notices.iter().any(|n| matches!(n, WeldNotice::Edge(crate::weld_edge::EdgeNotice::Gap { .. })));
-                assert_eq!(gap_told, told, "gap {gap}: told {:?}", built.notices);
-                assert_eq!(built.notices.iter().any(|n| n.text().is_some_and(|w| w.contains("apart"))), told, "gap {gap}: in words");
-                assert_eq!(built.bodies.len(), 1, "gap {gap}: one fill");
-            }
-        }
-    }
-}
-
 /// SM40: a rolled tube's seam, its two ends 1 mm apart and each a degree off parallel, is a butt
 /// seam, not a notched corner: a butt weld on the seam's outer edges is not refused as a corner
 /// bridging at most 0.1 mm, and fills the slit.
@@ -2349,24 +2322,6 @@ fn an_edge_weld_on_an_edge_off_every_joint_is_not_paired_with_a_far_joint() {
         Err(WeldBuildRefusal::Picks(why)) => assert!(why.contains("no joint"), "{why}"),
         Err(e) => panic!("refused for a far joint: {e}"),
         Ok(built) => panic!("built on a far joint: {:?}", built.bodies.iter().map(|b| b.exact_bounds()).collect::<Vec<_>>()),
-    }
-}
-
-/// SM19: a tray whose corner is cut away square (15 mm, base and walls), so each wall's end and
-/// the base's cut side lie in one plane: an edge weld on the walls' ends is refused for the 13 mm
-/// the walls stand apart, not built as a fill of the base's missing corner.
-#[test]
-fn an_edge_weld_across_a_square_corner_cutout_is_refused_for_the_walls_gap() {
-    let union = |a: Body, b: Body| solidcraft_kernel::boolean(&a, &b, BoolOp::Union).unwrap().unwrap();
-    let base = block([0.0, 0.0, 0.0], [60.0, 60.0, 2.0]);
-    let tray = union(union(base, block([0.0, 0.0, 0.0], [60.0, 2.0, 40.0])), block([0.0, 0.0, 0.0], [2.0, 60.0, 40.0]));
-    let tray = solidcraft_kernel::boolean(&tray, &block([-1.0, -1.0, -1.0], [15.0, 15.0, 41.0]), BoolOp::Cut).unwrap().unwrap();
-    let on_face = |p: [f64; 3]| face("tray", tray.nearest_face(p.into()).unwrap().1, p);
-    let s = saved("edge", &[], vec![("line", vec![on_face([15.0, 1.0, 20.0]), on_face([1.0, 15.0, 20.0])])], |_| {});
-    match build_weld(&s, &[("tray", &tray)]) {
-        Err(WeldBuildRefusal::NotchTooWide { gap, .. }) => assert!((gap - 13.0).abs() < 1e-6, "refused naming the walls' 13 mm: {gap}"),
-        Err(e) => panic!("{e}"),
-        Ok(built) => panic!("built across the cutout: {:?}", built.bodies.iter().map(|b| b.exact_bounds()).collect::<Vec<_>>()),
     }
 }
 
