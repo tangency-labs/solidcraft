@@ -3,11 +3,13 @@
 //! `rfd` opens the file chooser through the XDG desktop portal; without the portal it falls
 //! back to zenity, a window that does not belong to the app and that the app never mentions.
 //! The desktop's own chooser is the portal one, so the app has to know when it is not the one
-//! that opens, and say so in the session log.
+//! that opens, and say so in the status line and the session log. Without zenity nothing opens
+//! at all, which is said as an error (#34098).
 //!
 //! The session bus is asked once, on a thread of its own: a bus that answers late must not
 //! hold the window. What it answered is kept, and read when a file is opened.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// The portal's bus name: the desktop's own file chooser lives behind it.
@@ -26,9 +28,12 @@ const PORTAL_THERE: u8 = 3;
 static BUS: AtomicU8 = AtomicU8::new(UNKNOWN);
 /// A file chooser is opening: whether it is the desktop's own is to be said.
 static OPENING: AtomicBool = AtomicBool::new(false);
+/// The window's context, for the frame that says it.
+static CONTEXT: OnceLock<egui::Context> = OnceLock::new();
 
 /// Ask the session bus, on a thread of its own, whether the portal is there.
 pub fn start(ctx: &egui::Context) {
+    let _ = CONTEXT.set(ctx.clone());
     let thread_ctx = ctx.clone();
     let probe = move || {
         let answer = match session_bus() {
@@ -71,18 +76,26 @@ fn portal_on(connection: &zbus::blocking::Connection) -> bool {
 
 /// A file chooser is opening: ask for a frame, so that the reason it is not the desktop's own
 /// is said (#10159).
-pub fn note_opening(ctx: &egui::Context) {
+pub fn note_opening() {
     OPENING.store(true, Ordering::Relaxed);
-    ctx.request_repaint();
+    if let Some(ctx) = CONTEXT.get() {
+        ctx.request_repaint();
+    }
 }
 
-/// The reason the file chooser that is opening is not the desktop's own, if it is not.
+/// Whether `rfd` finds the `zenity` program it falls back to.
+fn zenity_there() -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("zenity").is_file()))
+}
+
+/// The reason the file chooser that is opening is not the desktop's own, if it is not, and whether
+/// that is an error because none opens.
 ///
 /// The decision is the one the test states: without a session bus there is no bus to reach the
 /// portal on; with a bus but no portal on it, `rfd` falls back to zenity; and under XWayland the
 /// window is an X11 one while the session is a Wayland one, which the portal refuses to parent
 /// its chooser to.
-pub fn take_reason() -> Option<&'static str> {
+pub fn take_reason() -> Option<(&'static str, bool)> {
     if !OPENING.load(Ordering::Relaxed) {
         return None;
     }
@@ -96,5 +109,6 @@ pub fn take_reason() -> Option<&'static str> {
     OPENING.store(false, Ordering::Relaxed);
     let wayland_display = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let x11_display = super::window_system_now() == Some("x11");
-    super::desktop_chooser_fallback(dbus_session, portal_service, wayland_display, x11_display)
+    let reason = super::desktop_chooser_fallback(dbus_session, portal_service, wayland_display, x11_display)?;
+    Some(super::chooser_message(reason, zenity_there()))
 }
