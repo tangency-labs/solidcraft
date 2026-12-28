@@ -10,7 +10,9 @@ use solidcraft_theme::Tokens;
 pub fn settings_mouse_mapping(ui: &mut Ui, bindings: &[(Vec<String>, String)], mapping: impl FnOnce(&mut Ui)) {
     let legend = |ui: &mut Ui| {
         // Registry identities only: this legend omits the opt-in table headers.
-        let columns = [("input", 1.5), ("action", 1.0)].map(|(id, weight)| super::Column::new(id, weight).flex());
+        // The key caps don't wrap or elide: their column keeps room for the longest row.
+        let columns =
+            [super::Column::new("input", 1.5).flex().min_content_width(binding_widths(ui, bindings).0), super::Column::new("action", 1.0).flex()];
         super::table_fitted(ui, "mouse_mapping", &columns, "", |ui, table| {
             for (index, (keys, action)) in bindings.iter().enumerate() {
                 let chord = keys.join(" + ");
@@ -40,7 +42,10 @@ pub fn settings_mouse_mapping(ui: &mut Ui, bindings: &[(Vec<String>, String)], m
     let available = dimension(ui.available_width());
     let figure_size = vec2(t.space_24 * 5.0, t.space_24 * 6.0);
     let gap = t.space_24 - t.space_2;
-    let beside = available >= figure_size.x + gap + t.space_24 * 12.0;
+    // Long key names (in German, say) put the figure above the legend rather than beside it.
+    let (keys, actions) = binding_widths(ui, bindings);
+    let legend_width = (keys + actions + t.space_24 * 2.0).max(t.space_24 * 12.0);
+    let beside = available >= figure_size.x + gap + legend_width;
     let content_width = if beside { available - figure_size.x - gap } else { available };
     ui.with_layout(egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true), |ui| {
         ui.spacing_mut().item_spacing.x = gap;
@@ -53,6 +58,13 @@ pub fn settings_mouse_mapping(ui: &mut Ui, bindings: &[(Vec<String>, String)], m
         let figure = Rect::from_center_size(pos2(figure.center().x, centre_y), figure.size());
         super::preferences_figure_ops::paint_mouse(&ui.painter_at(figure), figure);
     });
+}
+
+/// The widest key caps and the widest action name of the mouse mapping's rows.
+fn binding_widths(ui: &Ui, bindings: &[(Vec<String>, String)]) -> (f32, f32) {
+    bindings.iter().fold((0.0, 0.0), |(keys_widest, action_widest), (keys, action)| {
+        (super::shortcut_binding_width(ui, &keys.join("+"), "").max(keys_widest), super::ContentWidth::label(ui, action).max(action_widest))
+    })
 }
 
 /// Paint a calibrated live-input bar into an existing table cell or gallery slot.
