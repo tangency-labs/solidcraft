@@ -645,8 +645,10 @@ pub(super) fn reframe_wires(
 
 /// What a paste says of the 3D constraints of `sketch` that its copy `copy` does not have.
 pub(super) fn dropped_notice(copy: &str, sketch: &str, dropped: &[String]) -> Option<String> {
-    (!dropped.is_empty())
-        .then(|| format!("{copy} is without these 3D constraints of {sketch}, which can't hold where it was pasted: {}", dropped.join(", ")))
+    (!dropped.is_empty()).then(|| {
+        let list = super::clipboard::short_list(dropped);
+        format!("{copy} is without these 3D constraints of {sketch}, which can't hold where it was pasted: {list}")
+    })
 }
 
 /// The origin plane `matrix` turns `plane` onto, whether it turns the normal round (the plane's

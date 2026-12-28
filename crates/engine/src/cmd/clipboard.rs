@@ -422,7 +422,7 @@ fn held_planes(
 }
 
 /// `names` in one line, the first five by name.
-fn short_list(names: &[String]) -> String {
+pub(super) fn short_list(names: &[String]) -> String {
     let shown = names.iter().take(5).map(String::as_str).collect::<Vec<_>>().join(", ");
     if names.len() > 5 { format!("{shown} and {} more", names.len() - 5) } else { shown }
 }

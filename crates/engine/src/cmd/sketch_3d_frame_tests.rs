@@ -2859,27 +2859,6 @@ fn a_moved_paste_goes_by_the_plane_as_it_is_now() {
     near(solved_fit(&s, copy, &r, 0), Vec3::new(8.0, 0.0, 12.0));
 }
 
-/// Every constraint left out is named, however many there are.
-#[test]
-fn a_paste_names_all_the_constraints_it_leaves_out() {
-    let mut s = Session::default();
-    path_on_a_face_and_a_shelf(&mut s);
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "More"}));
-    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
-    let sketch = s.active_sketch.unwrap();
-    for x in 0..7 {
-        let p = run(&mut s, "sketch.point3d", json!({"point": [x, 4, 9]}))["point"].clone();
-        run(&mut s, "sketch.constraint.on_plane", json!({"point": p, "plane": "Shelf"}));
-    }
-    run(&mut s, "sketch.finish", json!({}));
-    let ids: Vec<String> = s.doc.sketch(sketch).unwrap().wire_constraints.iter().map(|c| c.id.clone()).collect();
-    run(&mut s, "timeline.copy", json!({"features": [sketch]}));
-    let mut t = Session { foreign_copy: s.foreign_copy.clone(), ..Default::default() };
-    let reply = run(&mut t, "timeline.paste", json!({"from_design": true}));
-    assert_eq!(ids.len(), 7);
-    assert!(reply["notices"][0].as_str().unwrap().ends_with(&format!(": {}", ids.join(", "))), "{reply}");
-}
-
 /// A face or plane that is gone when the copy is pasted: the paste names the constraint it leaves out.
 #[test]
 fn a_paste_names_the_constraints_whose_plane_is_gone() {
