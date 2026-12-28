@@ -115,6 +115,7 @@ pub mod mesh_fit;
 pub mod mid_joint;
 pub mod mid_sheet;
 pub mod morph;
+pub mod narrow_sides;
 pub mod net_sheet;
 pub mod network;
 pub mod offset;
