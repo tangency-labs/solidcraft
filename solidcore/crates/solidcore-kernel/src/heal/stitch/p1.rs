@@ -119,6 +119,7 @@ use crate::topology::{
 use crate::{Result, SolidError};
 
 use super::p2::{ClosedGap, ClosedGapKind};
+use super::parted::JoinFirst;
 
 const OP: &str = "heal::stitch::p1";
 /// The operation of the `SM_API` entry points' `SM_ERR_INVALID_INPUT` (null arguments).
@@ -1075,6 +1076,10 @@ pub struct Stitch<'c> {
     /// Not upstream (#37170): the vertices squeezed edges' ends now stand at, each with a
     /// bound on how far those ends came, until [`Stitch::state_squeezed`].
     squeezed: Vec<(VertexId, f64)>,
+    /// Not upstream (tangency-labs/solidcraft#38412): the faces to join at their seam before any
+    /// other pair is, where more than two sheets end on one curve and the order the edges are
+    /// stored in would choose; empty by default, and then the gluing is upstream's.
+    pub join_first: Vec<JoinFirst>,
     /// When `Some`, the stitch records what it closed: the entities, the gap it
     /// enclosed, and the tolerance growth its editing applied (not upstream,
     /// solidcore#2975). Nothing else changes.
@@ -1209,6 +1214,7 @@ impl<'c> Stitch<'c> {
         keep: VertexId,
         delete: VertexId,
         wire: Option<&[EdgeId]>,
+        scope: Option<&mut edge::NotifyEnv<'_>>,
     ) -> Result<()> {
         // (not upstream, #37170: a squeeze's ends at `delete` go on to `keep`)
         let carried = if self.squeezed.iter().any(|&(v, _)| v == delete) {
@@ -1218,6 +1224,16 @@ impl<'c> Stitch<'c> {
         };
         if let Some(edits) = self.edits.as_deref_mut() {
             edits.glue_vertices(k, b, keep, delete, wire)?;
+        } else if let Some(env) = scope {
+            crate::topology::brep::p3::ready_for_next_edit(b, env);
+            crate::topology::brep::p5::glue_with_notifications(
+                k,
+                b,
+                Some(keep),
+                Some(delete),
+                wire,
+                Some(env),
+            )?;
         } else {
             glue_vertices(k, b, keep, delete, wire)?;
         }
@@ -1286,6 +1302,7 @@ impl<'c> Stitch<'c> {
         half: InfiniteHalf,
         delete: EdgeId,
         inside: Option<&[FaceuseId]>,
+        run: Option<&mut EdgeGlues>,
     ) -> Result<()> {
         // (not upstream, #18166: the join's pending cover, taken before the glue deletes
         // `delete`; see `JoinCover`)
@@ -1297,6 +1314,8 @@ impl<'c> Stitch<'c> {
         // (an edit context's glue searches at each closed shell, as upstream)
         if let Some(edits) = self.edits.as_deref_mut() {
             edits.glue_edges(k, b, keep, orientation, dist, nest, delete, inside)?;
+        } else if let Some(run) = run {
+            run.glue(k, b, keep, orientation, dist, nest, half, delete, inside)?;
         } else {
             glue_edges_searching(k, b, keep, orientation, dist, nest, half, delete, inside)?;
         }
@@ -1399,6 +1418,7 @@ impl<'c> Stitch<'c> {
         b: &mut Brep,
         e: Option<EdgeId>,
         keep: VertexId,
+        scope: Option<&mut edge::NotifyEnv<'_>>,
     ) -> Result<()> {
         // Not upstream (#37170): the other vertex's edges now end at `keep`, a squeezed
         // edge's length away; [`Stitch::state_squeezed`] states that gap if it is left.
@@ -1415,6 +1435,10 @@ impl<'c> Stitch<'c> {
         };
         if let Some(edits) = self.edits.as_deref_mut() {
             edits.squeeze_edge(k, b, e, keep)?;
+        } else if let Some(env) = scope {
+            let e = e.ok_or_else(|| null_defect(SQUEEZE_OP, NO_SQUEEZE_EDGE))?;
+            crate::topology::brep::p3::ready_for_next_edit(b, env);
+            crate::topology::brep::p3::squeeze_edge(k, b, env, e, keep)?;
         } else {
             squeeze_edge_to(k, b, e, keep)?;
         }
@@ -1521,6 +1545,7 @@ impl<'c> Stitch<'c> {
             keep_edge_ends: false,
             state_squeezed_gaps: false,
             squeezed: Vec::new(),
+            join_first: Vec::new(),
             report_gaps: None,
             pending_covers: Vec::new(),
         }
@@ -1857,9 +1882,9 @@ impl<'c> Stitch<'c> {
                     }
                     let (keep, other) = if c.keep_first { (v0, v1) } else { (v1, v0) };
                     if do_squeeze {
-                        self.edit_squeeze_edge(k, b, squeeze_edge, keep)?;
+                        self.edit_squeeze_edge(k, b, squeeze_edge, keep, None)?;
                     } else if do_glue {
-                        self.edit_glue_vertices(k, b, keep, other, Some(&wire_edges))?;
+                        self.edit_glue_vertices(k, b, keep, other, Some(&wire_edges), None)?;
                     }
                 }
 
@@ -2345,7 +2370,7 @@ impl<'c> Stitch<'c> {
             let old_tol = vertex::tolerance(b, vtx2_to_glue)?;
             let s_lii = at1(&sorted1, lii_to_glue)?;
             let s_ljj = at1(&sorted2, ljj_to_glue)?;
-            match self.edit_glue_vertices(k, b, vtx1, vtx2_to_glue, None) {
+            match self.edit_glue_vertices(k, b, vtx1, vtx2_to_glue, None, None) {
                 Ok(()) => {}
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 Err(e) => {
@@ -2576,6 +2601,7 @@ impl<'c> Stitch<'c> {
                         self.do_region_nesting,
                         InfiniteHalf::Searched,
                         test_e,
+                        None,
                         None,
                     ) {
                         Ok(()) => {
@@ -2808,31 +2834,86 @@ pub(crate) fn glue_edges_searching(
     delete: EdgeId,
     inside_faceuses: Option<&[FaceuseId]>,
 ) -> Result<()> {
-    // (not upstream) with `b`'s own attributes, given back afterwards, and the kernel's
-    // reused record map (the same records a fresh state has)
-    let (tag, records) = take_arena_records(k, b);
-    let serial = k.context.issued_brep_serial(b.notify_identity());
-    let mut state =
-        crate::topology::brep::p2::ArenaNotifyState::with_attributes_of_reusing(records, b, serial);
-    let r = Context::with_notification_context(k, |k, context| {
-        let mut env = state.env(Some(context));
-        crate::topology::brep::p7::glue_edges_general_searching(
-            k,
-            b,
-            Some(keep),
-            orientation,
-            dist,
-            do_region_nesting,
-            half,
-            Some(delete),
-            inside_faceuses,
-            &mut env,
-        )
-    });
-    let restored = state.restore_attributes(b);
-    k.arena_notify_records = (tag, state.into_records());
-    r??;
+    let mut run = EdgeGlues::begin(k, b);
+    let r = run.glue(
+        k,
+        b,
+        keep,
+        orientation,
+        dist,
+        do_region_nesting,
+        half,
+        delete,
+        inside_faceuses,
+    );
+    let restored = run.end(k, b);
+    r?;
     restored
+}
+
+/// The notification state of a run of edge glues of one B-rep, each as
+/// [`glue_edges_searching`] makes it: with the B-rep's own attributes, given back when the run
+/// ends, and the kernel's reused record map (the same records a fresh state has). Not
+/// upstream, whose attributes live on the objects: giving them back looks at every attributed
+/// object of the B-rep, so a sew of many tagged sheets does it once for its glues, not once
+/// for each. Between [`Self::begin`] and [`Self::end`] the B-rep holds no attributes.
+pub(crate) struct EdgeGlues {
+    tag: std::sync::Weak<()>,
+    state: crate::topology::brep::p2::ArenaNotifyState,
+}
+
+impl EdgeGlues {
+    /// Takes `b`'s attributes for the run. The caller [`Self::end`]s it whatever its glues
+    /// return.
+    pub(crate) fn begin(k: &mut Kernel, b: &mut Brep) -> Self {
+        let (tag, records) = take_arena_records(k, b);
+        let serial = k.context.issued_brep_serial(b.notify_identity());
+        let state = crate::topology::brep::p2::ArenaNotifyState::with_attributes_of_reusing(
+            records, b, serial,
+        );
+        Self { tag, state }
+    }
+
+    /// One glue of the run ([`glue_edges_searching`]).
+    #[allow(clippy::too_many_arguments)] // upstream's arguments
+    pub(crate) fn glue(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        keep: EdgeId,
+        orientation: OrientType,
+        dist: f64,
+        do_region_nesting: bool,
+        half: InfiniteHalf,
+        delete: EdgeId,
+        inside_faceuses: Option<&[FaceuseId]>,
+    ) -> Result<()> {
+        let serial = k.context.issued_brep_serial(b.notify_identity());
+        self.state.ready_for_next_edit(b, serial);
+        let state = &mut self.state;
+        Context::with_notification_context(k, |k, context| {
+            let mut env = state.env(Some(context));
+            crate::topology::brep::p7::glue_edges_general_searching(
+                k,
+                b,
+                Some(keep),
+                orientation,
+                dist,
+                do_region_nesting,
+                half,
+                Some(delete),
+                inside_faceuses,
+                &mut env,
+            )
+        })?
+    }
+
+    /// Gives `b` its attributes back, and the kernel its record map.
+    pub(crate) fn end(mut self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
+        let restored = self.state.restore_attributes(b);
+        k.arena_notify_records = (self.tag, self.state.into_records());
+        restored
+    }
 }
 
 /// The kernel's reused arena record map for `b` ([`Kernel::arena_notify_records`]) and

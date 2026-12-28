@@ -1,1 +1,0 @@
-make: a sweep's guide rail that ends level with the path's end, short of the plane square to it, is followed to its end instead of refused (#34925)
