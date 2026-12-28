@@ -823,6 +823,19 @@ pub enum Hit {
         #[serde(skip)]
         face: Option<usize>,
     },
+    /// An edge around such a cut face: its middle, and its point under the pointer.
+    CutEdge {
+        body: String,
+        plane: u64,
+        mid: Vec3,
+        point: Vec3,
+    },
+    /// A corner of such a cut face.
+    CutVertex {
+        body: String,
+        plane: u64,
+        point: Vec3,
+    },
     /// An origin plane (XY, XZ, YZ) or a construction plane (by name, and its `feature` id).
     Plane {
         name: String,
@@ -8020,6 +8033,13 @@ fn picks_with(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) 
     Some(hits)
 }
 
+impl Hit {
+    /// Whether it is a section's cut face, or an edge or a corner of one.
+    pub(crate) fn is_cut(&self) -> bool {
+        matches!(self, Hit::CutFace { .. } | Hit::CutEdge { .. } | Hit::CutVertex { .. })
+    }
+}
+
 /// The same thing picked twice (one row per target in [`pick_all`]).
 pub fn same_target(a: &Hit, b: &Hit) -> bool {
     match (a, b) {
@@ -8035,6 +8055,8 @@ pub fn same_target(a: &Hit, b: &Hit) -> bool {
         | (Hit::Face { body: a, index: i, .. }, Hit::Face { body: b, index: j, .. }) => a == b && i == j,
         (Hit::Profile { sketch: s, index: i }, Hit::Profile { sketch: t, index: j }) => s == t && i == j,
         (Hit::CutFace { body: a, plane: p, face: f, .. }, Hit::CutFace { body: b, plane: q, face: g, .. }) => a == b && p == q && f == g,
+        (Hit::CutEdge { body: a, plane: p, mid: m, .. }, Hit::CutEdge { body: b, plane: q, mid: n, .. })
+        | (Hit::CutVertex { body: a, plane: p, point: m }, Hit::CutVertex { body: b, plane: q, point: n }) => a == b && p == q && m == n,
         (Hit::Plane { name: a, feature: f, .. }, Hit::Plane { name: b, feature: g, .. })
         | (Hit::Axis { name: a, feature: f }, Hit::Axis { name: b, feature: g })
         | (Hit::ConstructionPoint { name: a, feature: f }, Hit::ConstructionPoint { name: b, feature: g }) => a == b && f == g,
@@ -8852,6 +8874,16 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             let hidden = hidden_edges && kept(point) && cap.is_none_or(|t| (point - o).dot(d) <= t + body_slack);
             if dd < edge_reach && beste.wants(key) && (seen || hidden) {
                 beste.offer(key, Hit::Edge { body: b.name.clone(), index: ei, mid: at(polyline_mid(e)), point });
+            }
+        }
+    }
+    // The edges and corners of a section's cut faces, after the model's own as near.
+    if options.cut_faces {
+        for (dd, hit) in crate::cut_face::borders(app, proj, pos, edge_reach) {
+            match hit {
+                Hit::CutVertex { point, .. } if dd < 7.0 && bestv.wants(dd) && visible(point, slack) => bestv.offer(dd, hit),
+                Hit::CutEdge { point, .. } if beste.wants((dd, false)) && visible(point, slack) => beste.offer((dd, false), hit),
+                _ => {}
             }
         }
     }
@@ -10127,6 +10159,8 @@ pub fn hit_sel(h: &Hit) -> Option<Sel> {
         Hit::Profile { sketch, index } => Sel::Profile { sketch: *sketch, index: *index },
         Hit::Face { body, index, point } => Sel::Face { body: body.clone(), index: *index, point: *point },
         Hit::CutFace { body, plane, point, .. } => Sel::CutFace { body: body.clone(), plane: *plane, point: *point },
+        Hit::CutEdge { body, plane, mid, .. } => Sel::CutEdge { body: body.clone(), plane: *plane, point: *mid },
+        Hit::CutVertex { body, plane, point } => Sel::CutVertex { body: body.clone(), plane: *plane, point: *point },
         Hit::Plane { name, feature, .. } => Sel::Plane { name: name.clone(), feature: *feature },
         Hit::Axis { name, feature } => Sel::Axis { name: name.clone(), feature: *feature },
         Hit::ConstructionPoint { name, feature } => Sel::ConstructionPoint { name: name.clone(), feature: *feature },
@@ -10160,6 +10194,8 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
             let face = Some(crate::cut_face::lit(app, sel)).filter(|f| *f != 0);
             Hit::CutFace { body: body.clone(), plane: *plane, point: *point, face }
         }
+        Sel::CutEdge { body, plane, point } => Hit::CutEdge { body: body.clone(), plane: *plane, mid: *point, point: *point },
+        Sel::CutVertex { body, plane, point } => Hit::CutVertex { body: body.clone(), plane: *plane, point: *point },
         Sel::Vertex { body, point } => Hit::Vertex { body: body.clone(), point: *point },
         Sel::Profile { sketch, index } => Hit::Profile { sketch: *sketch, index: *index },
         Sel::Plane { name, feature } => Hit::Plane { name: name.clone(), point: Vec3::ZERO, feature: *feature },
@@ -11229,6 +11265,7 @@ pub(crate) fn hover_drawn(hover: &Option<Hit>) -> String {
     match hover {
         Some(Hit::Face { body, index, .. }) => format!("face {body:?} {index}"),
         Some(Hit::CutFace { body, plane, face, .. }) => format!("cut face {body:?} {plane} {face:?}"),
+        Some(Hit::CutEdge { body, plane, mid, .. }) => format!("cut edge {body:?} {plane} {mid:?}"),
         Some(Hit::Plane { name, .. }) => format!("plane {name:?}"),
         Some(Hit::Edge { body, index, mid, .. }) => format!("edge {body:?} {index} {mid:?}"),
         Some(Hit::SketchCurve { sketch, id, straight, ink_frame: Some(placement), .. }) => format!("ink {sketch} {id:?} {straight} {placement:?}"),
@@ -11371,8 +11408,13 @@ fn hash_sel(sel: &Sel, h: &mut impl Hasher) {
             19u8.hash(h);
             name.hash(h);
         }
-        Sel::CutFace { body, plane, point } => {
-            20u8.hash(h);
+        Sel::CutFace { body, plane, point } | Sel::CutEdge { body, plane, point } | Sel::CutVertex { body, plane, point } => {
+            match sel {
+                Sel::CutFace { .. } => 20u8,
+                Sel::CutEdge { .. } => 21,
+                _ => 22,
+            }
+            .hash(h);
             body.hash(h);
             plane.hash(h);
             hash_vec3(*point, h);
@@ -11408,7 +11450,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     selected.len().hash(&mut h);
     for item in selected {
         hash_sel(item, &mut h);
-        if matches!(item, Sel::CutFace { .. }) {
+        if item.cut().is_some() {
             crate::cut_face::lit(app, item).hash(&mut h);
         }
     }
@@ -11616,7 +11658,7 @@ fn refresh_highlight(app: &mut SolveApp, model_key: u64, proj: Proj) {
     if key == app.viewport.hl_key {
         return;
     }
-    let hl = build_highlight_with_projection(app, &routes, || proj);
+    let hl = build_highlight_with_projection(app, &routes, Some(proj));
     drop(routes);
     // Rebuilding one of these blocks builds it again.
     if let Ok(mut lit) = app.viewport.hl_blocks.lock() {
@@ -12103,10 +12145,11 @@ fn patch_edges<'a>(m: &'a solidcraft_engine::geom::Mesh, patch: &'a [usize]) -> 
 
 /// The highlight scene: origin widget, construction planes, selection and hover.
 pub(crate) fn build_highlight(app: &SolveApp) -> GpuScene {
-    build_highlight_with_projection(app, &shown_route_lines(app), || display_proj(app))
+    build_highlight_with_projection(app, &shown_route_lines(app), None)
 }
 
-fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)], projection: impl FnOnce() -> Proj) -> GpuScene {
+#[inline(never)]
+fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)], projection: Option<Proj>) -> GpuScene {
     let began = crate::now_ms();
     let t = Tokens::get();
     // The model scene's stable palette slots first: whole faded or see-through bodies are drawn
@@ -12287,7 +12330,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // axis inside a body stays visible to pick (#28555).
         let axes_through = through || app.picking_axis();
         let axes: Vec<_> = origin_axes(app).into_iter().chain(hidden_axis).collect();
-        let across = (app.preferences.origin_axes_across_view && !axes.is_empty()).then(projection);
+        let across = (app.preferences.origin_axes_across_view && !axes.is_empty()).then(|| projection.unwrap_or_else(|| display_proj(app)));
         for (name, dir) in axes {
             let col = match name {
                 "X" => t.axis_x,
@@ -12530,8 +12573,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         .hover_feature
         .filter(|id| crate::sketch_view::active_sketch(app) != Some(*id) && !sketches.contains(id) && st.sketch(*id).is_some());
     let projected = sel.iter().any(|s| matches!(s, Sel::Profile { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
-        || matches!(hover, Some(Hit::Profile { .. } | Hit::CutFace { .. }))
-        || sel.iter().any(|s| matches!(s, Sel::CutFace { .. }))
+        || matches!(hover, Some(Hit::Profile { .. } | Hit::CutFace { .. } | Hit::CutEdge { .. }))
+        || sel.iter().any(|s| s.cut().is_some())
         || !sketches.is_empty()
         || hover_sketch.is_some()
         || app.viewport.ink_move.is_some();
@@ -12716,6 +12759,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
             Sel::CutFace { body, .. } if crate::viewport::body_shown(app, body) && !replaced(body) => {
                 crate::cut_face::light(&mut feedback, app, x, t.sel_profile, t.sel_profile_edge);
+            }
+            Sel::CutEdge { body, .. } if crate::viewport::body_shown(app, body) && !replaced(body) => {
+                crate::cut_face::light(&mut feedback, app, x, t.sel_edge, t.sel_edge);
             }
             Sel::Body { name } => {
                 let moved = move_outlined.contains(name);
@@ -13273,6 +13319,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 crate::cut_face::light(&mut feedback, app, &x, t.hover_profile, t.hover_profile_edge);
             }
         }
+        Some(hit @ Hit::CutEdge { body, .. }) if !replaced(body) => {
+            if let Some(x) = hit_sel(hit).filter(|x| !sel.contains(x)) {
+                crate::cut_face::light(&mut feedback, app, &x, t.hover_edge, t.hover_edge);
+            }
+        }
         // While a dimension's value is typed the sketch is drawn at it: the design's profile
         // would show over the resized one.
         // A letter of a sketch text lights the whole text, as a click picks it.
@@ -13486,7 +13537,7 @@ pub(crate) fn sketch_plane_cursor(app: &SolveApp, proj: &Proj, pos: Pos2) -> Opt
 }
 
 /// Point on the active sketch plane under the cursor (sketch coordinates), snapped to sketch
-/// points within a few pixels and otherwise to a fine grid. Returns the snapped point and the
+/// points within a few pixels and otherwise to the grid. Returns the snapped point and the
 /// id of the sketch point it snapped to.
 pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, Option<String>)> {
     crate::sketch_tools::clear_reference_snap();
@@ -13520,10 +13571,11 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
         (lp, None)
     } else if app.preferences.sketch_snap_to_visible_grid {
         // On the lines the grid draws. The lattice is that same step, so a point between crossings
-        // lands on the nearest line. With the preference off the point still uses that step (#7114).
+        // lands on the nearest one (#7114).
         (solidcraft_engine::view::sketch_grid_point(lp, minor, fine), None)
     } else {
-        (solidcraft_engine::view::sketch_grid_lattice(lp, fine), None)
+        // With the preference off, on the finer lattice between the lines (#41286).
+        (solidcraft_engine::view::sketch_grid_lattice(lp, solidcraft_engine::view::sketch_grid_fine_step(minor)), None)
     };
     // The drawn grid's crossing takes the whole cell. A click the point pick did not take
     // (outside the usual reach, and not a woken centre) must not land on that point, or
@@ -15248,6 +15300,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // A rim marker of T-spline Fill's Opening: Corner, Straight, Remove.
             } else if crate::tspline_edit::open_menu(app, p) {
                 // The T-spline cage editor: its menu, on the hovered point, line or square.
+            } else if crate::dialogs_assembly::open_part_menu(app, &proj, p) {
+                // A part, or the space beside the parts, while the Joint window is open: hide and show (#40808).
             } else if app.preferences.right_click_confirms {
                 crate::dialogs::right_click(app);
             }
@@ -17237,7 +17291,7 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
         || app.dialog.is_some()
         || app.viewport.text_drag.is_some()
         || !crate::agent_chat::hovered_chip(app).is_empty()
-        || app.session.selection.iter().any(|x| matches!(x, Sel::Vertex { .. } | Sel::PointCloudPoint { .. }));
+        || app.session.selection.iter().any(|x| matches!(x, Sel::Vertex { .. } | Sel::CutVertex { .. } | Sel::PointCloudPoint { .. }));
     let highlighted = needs_highlighted.then(|| highlighted_cow(app));
     if !points.is_empty() {
         // The feature names the loop below asks for, cached per document Arc (#7313 review).
@@ -17289,7 +17343,7 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
         });
         for x in items {
             let point = match x {
-                Sel::Vertex { body, point } if app.display_opacity(body) > 0.0 => Some(*point),
+                Sel::Vertex { body, point } | Sel::CutVertex { body, point, .. } if app.display_opacity(body) > 0.0 => Some(*point),
                 Sel::PointCloudPoint { cloud, index, point } => match &preview_cloud {
                     Some(c) if c.id == *cloud => c.world_point(*index),
                     _ => Some(*point),
@@ -17301,7 +17355,7 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
             }
         }
     }
-    if let Some(hit @ (Hit::Vertex { point, .. } | Hit::PointCloudPoint { point, .. })) = &app.viewport.hover
+    if let Some(hit @ (Hit::Vertex { point, .. } | Hit::CutVertex { point, .. } | Hit::PointCloudPoint { point, .. })) = &app.viewport.hover
         && !matches!(hit, Hit::Vertex { body, .. } if app.display_opacity(body) <= 0.0)
         && let Some(p) = proj.to_screen(*point)
     {
@@ -18009,6 +18063,10 @@ pub(crate) struct DrawnNote {
     pub text_rect: Rect,
     /// The note's text.
     pub text: String,
+    /// The box's fill: the panel's, or the colour given to the note.
+    pub fill: Color32,
+    /// The text's colour on that fill.
+    pub ink: Color32,
     /// The text as laid out for the box: wrapped at the callout's width, so the box and the
     /// text drawn in it are measured from the same layout.
     pub galley: std::sync::Arc<egui::Galley>,
@@ -18032,9 +18090,10 @@ pub(crate) fn note_callouts(app: &SolveApp, painter: &egui::Painter, proj: &Proj
         .filter(|n| !n.hidden && Some(n.id) != editing && crate::model_annotations::note_shown(app, n))
         .filter_map(|n| {
             let anchor = proj.to_screen(n.anchor)?;
-            let galley = painter.layout(n.text.clone(), FontId::proportional(t.font_small), t.text, NOTE_WRAP_WIDTH);
+            let (fill, ink) = crate::model_notes::look(n.color, &t).unwrap_or((t.panel, t.text));
+            let galley = painter.layout(n.text.clone(), FontId::proportional(t.font_small), ink, NOTE_WRAP_WIDTH);
             let text_rect = Rect::from_min_size(anchor + vec2(14.0, -14.0) - vec2(0.0, galley.size().y + 8.0), galley.size() + vec2(12.0, 8.0));
-            Some(DrawnNote { id: n.id, anchor, text_rect, text: n.text.clone(), galley })
+            Some(DrawnNote { id: n.id, anchor, text_rect, text: n.text.clone(), fill, ink, galley })
         })
         .collect()
 }
@@ -18049,7 +18108,7 @@ pub(crate) fn draw_notes(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         // a rounded panel with the text, always parallel to the screen.
         painter.line_segment([note.anchor, note.text_rect.left_bottom() + vec2(6.0, -4.0)], Stroke::new(1.0, t.accent));
         painter.circle_filled(note.anchor, 3.0, t.accent);
-        painter.rect_filled(note.text_rect, 4.0, t.panel);
+        painter.rect_filled(note.text_rect, 4.0, note.fill);
         // A selected callout is outlined as a selected edge is; the one under the pointer, thicker.
         let outline = if app.viewport.notes.selected == Some(note.id) {
             Stroke::new(2.0, t.sel_edge)
@@ -18061,7 +18120,7 @@ pub(crate) fn draw_notes(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         painter.rect_stroke(note.text_rect, 4.0, outline, egui::StrokeKind::Inside);
         // The wrapped layout the box was sized from, not a fresh single-line one: a long note
         // wraps inside its box instead of running out of it.
-        painter.galley(note.text_rect.min + vec2(6.0, 4.0), note.galley.clone(), t.text);
+        painter.galley(note.text_rect.min + vec2(6.0, 4.0), note.galley.clone(), note.ink);
     }
 }
 
@@ -23660,6 +23719,7 @@ mod tests {
 
     #[test]
     fn imported_mesh_edges_draw_in_each_style_without_brep_picks() {
+        let _turn = crate::dialogs_save_mesh::tests::SlicerTurn::take();
         let h = crate::scenario::Harness::new();
         let path = h.dir.join("box.3mf");
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
@@ -23739,6 +23799,7 @@ mod tests {
 
     #[test]
     fn mesh_outline_hover_cache_follows_measure_and_preserves_modeling_picks() {
+        let _turn = crate::dialogs_save_mesh::tests::SlicerTurn::take();
         let h = crate::scenario::Harness::new();
         let path = h.dir.join("box.stl");
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
