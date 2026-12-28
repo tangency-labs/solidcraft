@@ -420,7 +420,7 @@ fn put_back(
     let mut apart = source.clone_standing_for_self_keeping_definitions()?;
     let mut made = as_it_came(k, |k| {
         let triangles = recharted_shell_triangles;
-        isolated::private_cavity(k, &mut apart, options, open, triangles, gaps)
+        isolated::private_cavity(k, &mut apart, options, open, triangles, gaps, &mut false)
     })?;
     made.refresh_cached_topology();
     if !is_manifold_solid(&made)? {
