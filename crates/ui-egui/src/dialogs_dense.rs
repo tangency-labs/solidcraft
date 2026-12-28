@@ -890,6 +890,8 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         }
         _ => {}
     }
+    // over the picks, in view however long the form is
+    super::other_part::rows(app, d, ui);
     let mut enter = false;
     let weld = matches!(d.kind, Kind::Weld(_));
     let mut body = |ui: &mut egui::Ui| {

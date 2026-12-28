@@ -1,0 +1,27 @@
+{
+  "en": {
+    "ui.other_part_activate": "Make {part} Active",
+    "ui.other_part_component": "What you picked is in {part}, but this feature goes into {active}.",
+    "ui.other_part_design": "What you picked is in {part}, but this feature goes into the design itself."
+  },
+  "de": {
+    "ui.other_part_activate": "{part} aktivieren",
+    "ui.other_part_component": "Ihre Auswahl liegt in {part}, dieses Merkmal kommt aber in {active}.",
+    "ui.other_part_design": "Ihre Auswahl liegt in {part}, dieses Merkmal kommt aber in die Konstruktion selbst."
+  },
+  "nl": {
+    "ui.other_part_activate": "{part} activeren",
+    "ui.other_part_component": "Wat u hebt gekozen zit in {part}, maar dit kenmerk komt in {active}.",
+    "ui.other_part_design": "Wat u hebt gekozen zit in {part}, maar dit kenmerk komt in het ontwerp zelf."
+  },
+  "fr": {
+    "ui.other_part_activate": "Activer {part}",
+    "ui.other_part_component": "Votre sélection est dans {part}, mais cette fonction ira dans {active}.",
+    "ui.other_part_design": "Votre sélection est dans {part}, mais cette fonction ira dans la conception elle-même."
+  },
+  "es": {
+    "ui.other_part_activate": "Activar {part}",
+    "ui.other_part_component": "Lo seleccionado está en {part}, pero esta operación irá a {active}.",
+    "ui.other_part_design": "Lo seleccionado está en {part}, pero esta operación irá al propio diseño."
+  }
+}

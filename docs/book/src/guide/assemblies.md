@@ -10,6 +10,10 @@ or a cylinder's base and its axis, land where you asked in the world (a box in a
 by other than quarter turns keeps its sides along the component's axes). A plane name such as `XY`
 is the active component's own.
 
+When everything you picked for a new feature is in one component and another is active, or the
+design itself, a note at the top of the tool's window says where the feature will go. **Make … Active** beside
+it makes the component you picked from the active one and keeps your picks.
+
 **Activate Parent** (`component.activate.parent`), at the right end of the **MODEL** tab while a
 component is active, activates the component one level up: a part inside a subassembly goes back
 to the subassembly, and the top component goes back to the design. A double-click on empty space

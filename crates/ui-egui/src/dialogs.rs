@@ -29,6 +29,7 @@ use solidcraft_theme::Tokens;
 mod auto;
 #[path = "dialogs_dense.rs"]
 mod dense;
+mod other_part;
 mod pick_list;
 pub(crate) mod section;
 #[path = "dialogs_split_trim.rs"]
