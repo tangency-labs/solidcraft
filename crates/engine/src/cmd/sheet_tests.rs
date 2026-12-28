@@ -17748,14 +17748,43 @@ fn inside_u_channel_return_flanges_allow_face_extrude_cut_partial_and_flush() {
     }
 }
 
+/// The top of the box is flush with the plate. Its shadow ends where the outside of
+/// each bend meets that plane, at 4 - 4 cos(angle) = 2, or 60° into the bend.
 #[test]
-fn cut_into_bend_along_coplanar_end_wall_remains_refused() {
+fn cut_into_bend_along_coplanar_end_wall_takes_its_shadow() {
     let mut s = u_channel_with_returns("inside", "inside", false);
-    let err = s
-        .execute("solid.box", &json!({"corner": [44.0, 0.0, 0.0], "length": 6.0, "width": 42.0, "height": 2.0, "operation": "cut"}))
-        .unwrap_err()
-        .to_string();
-    assert!(!err.is_empty());
+    let before = exact_volume(&s);
+    let blank = flat_area(&flat(&mut s));
+    run(&mut s, "solid.box", json!({"corner": [44.0, 0.0, 0.0], "length": 6.0, "width": 42.0, "height": 2.0, "operation": "cut"}));
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    let body = &s.model.state().bodies[0].body;
+    assert!(body.validity().is_empty() && body.shell_count() == 1);
+
+    // A strip of plate between the tangent lines, plus the last 2 mm of both bends up to 60°.
+    let strip = (48.0 - 2.0_f64.sqrt() - 44.0) * 34.0;
+    let span = 2.0 * (46.0 - 44.0);
+    let angle = PI / 3.0;
+    let sector = (4.0 * 4.0 - 2.0 * 2.0) * angle / 2.0;
+    let removed = strip * 2.0 + span * sector;
+    let loss = before - exact_volume(&s);
+    assert!(at(loss, removed), "{loss} vs {removed}");
+
+    // On the flat the cut reaches the same angle along the neutral radius past each tangent.
+    let reach = (2.0 + 0.44 * 2.0) * angle;
+    let f = flat(&mut s);
+    let area = blank - flat_area(&f);
+    let want = strip + span * reach;
+    assert!(at(area, want), "{area} vs {want}");
+    let outline = outline_points(&f);
+    for y in [4.0 - reach, 38.0 + reach] {
+        for x in [44.0, 46.0] {
+            assert!(outline.iter().any(|&(u, v)| at(u, x) && at(v, y)), "missing ({x}, {y}) in {outline:?}");
+        }
+    }
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!(at(exact_volume(&s), (blank - want) * 2.0));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!(at(before - exact_volume(&s), removed));
 }
 
 /// An L-shaped plate in 1.5 mm sheet (R 1.5, K 0.5) whose inside corner at (50, 50) opens `deg`, and
