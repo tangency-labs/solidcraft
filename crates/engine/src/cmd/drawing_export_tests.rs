@@ -3336,6 +3336,38 @@ fn the_same_drawing_made_again_exports_the_same_bytes() {
     }
 }
 
+/// The same holds for all that is drawn on the views and the sheet: marks, dimensions, labels, notes
+/// and tables have random ids too.
+#[test]
+fn a_dimensioned_drawing_made_again_exports_the_same_bytes() {
+    let export = || {
+        svg_without_ids(|s, sheet| {
+            for x in [-15, 0, 15] {
+                run(s, "solid.cylinder", json!({"diameter": 5, "height": 24, "base": [x, 4, -4], "operation": "cut"}));
+            }
+            let top = run(s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [150, 180]}));
+            let line = json!({"kind": "full", "points": [[-30, 4], [30, 4]], "arrows": "right"});
+            run(s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [150, 80]}}));
+            run(s, "drawing.auto_center_mark.set", json!({"view": top["view"], "enabled": true}));
+            run(s, "drawing.dimension.from_model", json!({"view": top["view"]}));
+            // The last two fill one box: only what they say tells them apart.
+            for (at, content) in [([60, 60], "ONE"), ([90, 60], "TWO"), ([60, 50], "88"), ([60, 50], "00")] {
+                run(s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": at, "content": content}));
+            }
+            for kind in ["parts_list", "revision"] {
+                run(s, "drawing.table.add", json!({"sheet": sheet, "kind": kind}));
+            }
+        })
+    };
+    let first = export();
+    for kind in ["dimension", "centre_mark", "note", "parts_list", "revision_table"] {
+        assert!(first.contains(&format!("data-kind=\"{kind}\"")), "the sheet has a {kind}");
+    }
+    for _ in 0..3 {
+        assert_eq!(export(), first);
+    }
+}
+
 /// Two views with one centre have no position to tell them apart by: what they drew does.
 #[test]
 fn views_sharing_a_centre_export_the_same_bytes_too() {
