@@ -628,6 +628,10 @@ pub struct Raised {
     /// Whether it ends so far before it that a round kept over the face alone would end in a ledge
     /// higher than [`LEDGE`] of its radius.
     pub ledge: bool,
+    /// Whether a blend kept straight over the face's outline can be wrong beside a hole in it: one that
+    /// runs at an angle to the face, however little, also through the face's end ([`leaning_end`]) or
+    /// in a foot, one that something standing beside it covers in part, and one that is [`Raised::unopened`].
+    pub not_straight: bool,
 }
 
 /// The mouth of a hole in a carried face ([`raised`]).
@@ -851,6 +855,9 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         // the first loop is the face's outer one
         for (i, &count) in loops.edge_counts.iter().enumerate() {
             let rim: Vec<(EdgeId, OrientType)> = uses.by_ref().take(count).collect();
+            if i == 0 {
+                out.not_straight |= leaning_end(k, b, c, &rim)?;
+            }
             // (a face in several pieces ends where they do together, not where one of them does)
             if i == 0 && faces.len() == 1 {
                 let mut sides = Vec::new();
@@ -968,6 +975,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             lid_depth: out.lid_depth,
             short: out.short,
             ledge: out.ledge,
+            not_straight: true,
             ..Raised::default()
         });
     }
@@ -1039,6 +1047,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             let aside = a.cross(up).length();
             aside > SQUARE && aside <= 2.0 * BORE_ASIDE
         });
+        out.not_straight |= leans.is_some();
         let outer = match leans {
             None => None,
             Some(axis) => aside_outline(k, b, piece, rim, axis, tol)?,
@@ -1097,7 +1106,42 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             holes: Vec::new(),
         });
     }
+    out.not_straight |= out.unopened || !out.covered.is_empty();
     Ok(out)
+}
+
+/// Whether a cylinder or a cone stands at an angle to the face of `c` beside one of the edges `rim` of
+/// its outer loop, as the wall of a hole that breaks through the face's end does.
+///
+/// # Errors
+/// A cancellation, and those of the topology queries.
+fn leaning_end(
+    k: &Kernel,
+    b: &Brep,
+    c: &CarriedFace,
+    rim: &[(EdgeId, OrientType)],
+) -> Result<bool> {
+    let up = c.along.cross(c.across);
+    for &(e, _) in rim {
+        for wall in edge::faces(b, e, None)? {
+            let support = match wall_support(k, b, wall) {
+                Err(e) if e.is_cancelled() => return Err(e),
+                // (one that can't be read is taken as none of these)
+                read => read.ok().flatten(),
+            };
+            if let Some(
+                AnalyticSupport::Cylinder { placement, .. }
+                | AnalyticSupport::Cone { placement, .. },
+            ) = support
+            {
+                let axis = placement.z_axis();
+                if axis.dot(up).abs() > SQUARE && axis.cross(up).length() > SQUARE {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The openings over `mouth`, a hole whose mouth what stands beside it covers in part: the holes

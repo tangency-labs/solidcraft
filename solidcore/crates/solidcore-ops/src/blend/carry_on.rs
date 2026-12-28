@@ -118,7 +118,9 @@ pub trait CarryOnOps {
     /// # Errors
     /// The application's.
     fn faces_sheet(&self, faces: &[usize]) -> Result<Self::Body, Self::Error>;
-    /// `sheet` thickened by `thickness` to both sides.
+    /// `sheet` thickened by `thickness` to both sides. `straight`: whether what lies straight over
+    /// the sheet is all that a blend may add over its faces. Where that isn't known, the sheet is
+    /// thickened as before solidcraft#41439 ([`crate::with_rims_stitched_wider`]).
     ///
     /// # Errors
     /// The application's.
@@ -126,6 +128,7 @@ pub trait CarryOnOps {
         &self,
         sheet: &Self::Body,
         thickness: f64,
+        straight: bool,
     ) -> Result<Self::Body, Self::Error>;
     /// `b`'s exact box.
     ///
@@ -742,8 +745,13 @@ pub fn carry_on<O: CarryOnOps>(
             [bounds.max.x, bounds.max.y, bounds.max.z],
             size,
         );
+        // Beside a hole at an angle, or one that something standing beside it covers in part, the
+        // blend straight over the face is not the right one (solidcraft#39498). No sheet is
+        // thickened for it that was refused before solidcraft#41439: it would be built wrong.
+        // (`faces` is empty where what stands on the face can't be read)
+        let straight = !raised.not_straight && !raised.faces.is_empty();
         let prism = ops
-            .thicken_both_sides(&sheet, room.thickness)
+            .thicken_both_sides(&sheet, room.thickness, straight)
             .map_err(failed("thickening the flat face's sheet"))?;
         // A bore through a pin is a hole in the face as any other: nothing is kept over it.
         let what = "keeping the bores through the pins open";
@@ -933,7 +941,7 @@ pub fn carry_on_loop<O: CarryOnOps>(
         size,
     );
     let prism = ops
-        .thicken_both_sides(&sheet, room.thickness)
+        .thicken_both_sides(&sheet, room.thickness, true)
         .map_err(failed("thickening the flat faces' sheet"))?;
     let what = "keeping the added material over the flat faces";
     let kept = ops

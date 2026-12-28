@@ -1313,8 +1313,9 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         crate::surfaces::taken(self.body, &rec.rec, &picked).map(Traced::made)
     }
 
-    fn thicken_both_sides(&self, sheet: &Traced, thickness: f64) -> Result<Traced> {
-        crate::thicken(&sheet.body, thickness, true).map(Traced::made)
+    fn thicken_both_sides(&self, sheet: &Traced, thickness: f64, straight: bool) -> Result<Traced> {
+        let thicken = || crate::thicken(&sheet.body, thickness, true).map(Traced::made);
+        if straight { thicken() } else { solidcore_ops::with_rims_stitched_wider(thicken) }
     }
 
     fn exact_bounds(&self, b: &Traced) -> Result<solidcraft_geom::Aabb3> {

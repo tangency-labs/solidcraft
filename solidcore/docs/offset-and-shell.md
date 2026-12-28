@@ -1152,7 +1152,9 @@ stitch:
    which widens its tolerance up to a 200th of the size over other gaps, stops where only that rim
    is left open (`open_at_rim_only`): widened, it welded corners of the rim to each other
    (solidcraft#41439, `a_sheet_far_smaller_than_its_wall_is_thick_keeps_its_corners_apart`,
-   `solidcore-ops/src/offset/tests.rs`). With `merge_sheet_side_walls` the side walls of a
+   `solidcore-ops/src/offset/tests.rs`). Not for a blend carried on past a flat face
+   (`with_rims_stitched_wider`) with a hole at an angle or one covered in part: kept straight over
+   that face it would be wrong, so its sheet stays refused. With `merge_sheet_side_walls` the side walls of a
    thickened sheet's coplanar edges become one face.
 5. **A solid** goes to `shell_difference`: an inset is the input minus the offset, an outset the
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°

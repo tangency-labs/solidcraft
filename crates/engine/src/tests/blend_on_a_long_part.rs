@@ -50,6 +50,54 @@ fn a_blend_wider_than_the_floor_beside_a_pocket_builds_on_a_long_part() {
     }
 }
 
+/// #41439, beside a pocket that leans in the floor: what the blend adds may not be kept straight over the
+/// floor's outline there, since the pocket is open along its own walls. On a part 400 long such a blend was
+/// refused, but only because the floor's sheet could not be thickened, and it stays refused. A chamfer
+/// would come out 0.007 mm³ too heavy where the pocket leans by 1 degree, and 0.025 where it leans by 3.
+/// The part with the blend made before the pocket is the right one.
+#[test]
+fn a_blend_beside_a_leaning_pocket_on_a_long_part_is_right_or_refused() {
+    let (hx, hy, deep) = (1.4796, 1.000_45, 2.4442);
+    for lean in [1.0_f64, 3.0] {
+        let (sin, cos) = lean.to_radians().det_sin_cos();
+        let origin = [30.6449 + hx, -10.0 - 1.9733 - hy - deep * sin, 10.0 - deep * cos];
+        for blend in
+            [("solid.chamfer", json!({"edges": [[3, -10, 10]], "distance": 2.5})), ("solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 2.5}))]
+        {
+            let pocket = [
+                ("sketch.create", json!({"plane": {"origin": origin, "x_dir": [1, 0, 0], "y_dir": [0, cos, -sin]}, "name": "H"})),
+                ("sketch.line", json!({"points": [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]], "closed": true})),
+                ("sketch.finish", json!({})),
+                ("solid.extrude", json!({"sketch": "H", "distance": 10, "operation": "cut", "targets": ["S"]})),
+            ];
+            let part = |steps: &[(&str, serde_json::Value)]| {
+                let mut s = Session::default();
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": [0, -30, 0], "length": 400, "width": 30, "height": 10, "operation": "new", "body_name": "S"}),
+                );
+                run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 400, "width": 10, "height": 12, "operation": "join"}));
+                for (id, params) in steps {
+                    if let Err(e) = s.execute(id, params) {
+                        assert_eq!(*id, blend.0, "{lean} degrees: {e}");
+                        return None;
+                    }
+                }
+                Some(volume(&mut s))
+            };
+            let mut first = vec![blend.clone()];
+            first.extend(pocket.clone());
+            let want = part(&first).expect("the blend alone builds");
+            let mut last = pocket.to_vec();
+            last.push(blend.clone());
+            if let Some(got) = part(&last) {
+                assert!((got - want).abs() < 1e-3, "{}, {lean} degrees: {got} against {want}", blend.0);
+            }
+        }
+    }
+}
+
 /// The same fault in Thicken itself: a small patch made into a long bar, and a plate with a narrow slit in
 /// it thickened by 2 mm, were refused as not a closed solid (#41439).
 #[test]

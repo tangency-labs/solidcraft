@@ -3309,7 +3309,8 @@ impl OffsetExecutive {
             // WR-455 (#855; tangency-labs/smlib@601d804): [`stitch_merged_offset`].
             let to_be_solid = self.create_offset_solid() || brep_is_manifold_solid(original)?;
             // (a sheet's side walls stand open on its rim until the sheet is stitched in)
-            let open_sheet = to_be_solid && !brep_is_manifold_solid(original)?;
+            let open_sheet =
+                to_be_solid && !kernel.stitches_rims_wider() && !brep_is_manifold_solid(original)?;
             stitch_merged_offset(
                 kernel,
                 &mut result,

@@ -1880,6 +1880,26 @@ pub fn thicken_lifting_exactly(body: &Body, thickness: f64, symmetric: bool) -> 
     thicken_sheet(body, thickness, symmetric, false, true)
 }
 
+thread_local! {
+    /// [`with_rims_stitched_wider`] is running on this thread.
+    static RIMS_STITCHED_WIDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, with every sheet it thickens on this thread stitched as before solidcraft#41439
+/// ([`Kernel::with_rims_stitched_wider`]): one with corners near together is refused under a thick
+/// wall. For [`crate::carry_on`], where the blend kept over such a sheet would be wrong.
+pub fn with_rims_stitched_wider<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            RIMS_STITCHED_WIDER.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(RIMS_STITCHED_WIDER.with(|c| c.replace(true)));
+    f()
+}
+
 /// [`thicken`], or (`by_joints`) [`thicken_by_joints`], or (`exact`) [`thicken_lifting_exactly`].
 fn thicken_sheet(
     body: &Body,
@@ -1964,11 +1984,19 @@ fn thicken_sheet(
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     };
-    with_body("SmApiShellBrepFull", body, |k, b| {
+    let lifted = |k: &mut Kernel, b: &mut Brep| {
         if exact {
             k.with_exact_plane_lift(|k| run(k, b))
         } else {
             run(k, b)
+        }
+    };
+    let wider = RIMS_STITCHED_WIDER.with(std::cell::Cell::get);
+    with_body("SmApiShellBrepFull", body, |k, b| {
+        if wider {
+            k.with_rims_stitched_wider(|k| lifted(k, b))
+        } else {
+            lifted(k, b)
         }
     })?
 }

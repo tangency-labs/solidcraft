@@ -11530,6 +11530,8 @@ pub struct Raised {
     pub short: bool,
     /// Whether a round kept over the face alone would end in a ledge there.
     pub ledge: bool,
+    /// Whether a blend kept straight over the face can be wrong beside a hole in it.
+    pub not_straight: bool,
 }
 
 /// `c` as the kernel's own, its face `face`: without the other face, which nothing read off the face
@@ -11641,6 +11643,7 @@ pub fn raised_ordered(
                 lid_depth: raised.lid_depth,
                 short: raised.short,
                 ledge: raised.ledge,
+                not_straight: raised.not_straight,
             })
             .ok_or(Error::Exception))
     })?
