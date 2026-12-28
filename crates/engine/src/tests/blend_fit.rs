@@ -4406,6 +4406,16 @@ fn trough_faces() -> [f64; 4] {
     [9.0, arc, l * (24.0_f64.sqrt() + 10.8) / 2.0, 15.0 * 3.0_f64.sqrt() - 12.0]
 }
 
+/// [`trough_faces`] with the sheet grown to the arc too, as Surface Trim grows it: its far edge,
+/// 0.6 short of the arc, comes to x = √(25 − z²) with z from −1 to −3 along L, so the sheet is
+/// L/2 ∫₁³ (4 + √(25 − z²)) dz = 4L + (L/2)(6 − √24/2 + 12.5 (asin(3/5) − asin(1/5))).
+fn sewn_trough_faces() -> [f64; 4] {
+    let l = 40.0_f64.sqrt();
+    let [flat, arc, _, wall] = trough_faces();
+    let sheet = 4.0 * l + l / 2.0 * (6.0 - 24.0_f64.sqrt() / 2.0 + 12.5 * (0.6_f64.det_asin() - 0.2_f64.det_asin()));
+    [flat, arc, sheet, wall]
+}
+
 /// The areas of `body`'s faces, smallest first.
 fn face_areas(s: &mut Session, body: &str) -> Vec<f64> {
     let found = run(s, "model.select", json!({"kind": "face"}));
@@ -4458,7 +4468,8 @@ fn a_surface_chamfer_whose_open_end_runs_onto_the_floor_builds_with_the_seam_s_e
 /// with `stitch` and `extend`), by 1.4. Since #38021 its open end, whose contact line on the wall
 /// runs onto the flat, read as crashing into the flat, nothing trimmed the flat there, and the
 /// trim took the wall, the flat and the arc: two faces were left. It is refused as larger than its
-/// faces, as before, and the sheet keeps its four faces ([`trough_faces`]).
+/// faces, as before, and the sheet keeps its four faces, grown to the wall and to the arc
+/// ([`sewn_trough_faces`]).
 #[test]
 fn a_chamfer_on_a_sewn_sheet_whose_open_end_runs_onto_the_floor_keeps_the_faces() {
     let mut s = Session::default();
@@ -4469,7 +4480,7 @@ fn a_chamfer_on_a_sewn_sheet_whose_open_end_runs_onto_the_floor_keeps_the_faces(
     let refused = s.execute("solid.chamfer", &json!({"edges": [[-4, 5, -2]], "distance": 1.4, "body": "Sheet"})).unwrap_err().to_string();
     assert!(refused.contains("the largest distance that fits is"), "{refused}");
     let got = face_areas(&mut s, "Sheet");
-    let mut want = trough_faces();
+    let mut want = sewn_trough_faces();
     want.sort_by(f64::total_cmp);
     assert_eq!(got.len(), 4, "{got:?}");
     assert!(got.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-6), "{got:?}, want {want:?}");
@@ -4480,7 +4491,7 @@ fn a_chamfer_on_a_sewn_sheet_whose_open_end_runs_onto_the_floor_keeps_the_faces(
 /// built the chamfer and kept two faces, the sheet less the chamfer's strip, L (√24 + 10.8)/2 −
 /// 1.4 L, and the chamfer, 1.4√2 wide along the seam's length L = √40. Opened now, it is shown as
 /// saved, the rebuild says the sheet came out differently and keeps it, and Undo shows the chamfer
-/// refused and the sheet's four faces.
+/// refused and the sheet's four faces, grown to the arc too ([`sewn_trough_faces`]).
 #[test]
 fn a_sheet_chamfer_past_its_open_end_saved_by_0_73_0_is_said_and_refused_when_rebuilt() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/trough-sheet-chamfer-past-its-open-end-0.73.0.sc");
@@ -4500,7 +4511,7 @@ fn a_sheet_chamfer_past_its_open_end_saved_by_0_73_0_is_said_and_refused_when_re
     run(&mut opened, "edit.undo", json!({}));
     assert!(feature_error(&opened, "Chamfer1").is_some(), "{:?}", opened.model.results);
     let rebuilt = face_areas(&mut opened, "Sheet");
-    let mut want = trough_faces();
+    let mut want = sewn_trough_faces();
     want.sort_by(f64::total_cmp);
     assert_eq!(rebuilt.len(), 4, "{rebuilt:?}");
     assert!(rebuilt.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-6), "{rebuilt:?}, want {want:?}");

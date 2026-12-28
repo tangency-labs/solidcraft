@@ -54,8 +54,10 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use crate::curve::curve::Curve;
 use crate::error::EntityRef;
 use crate::error::Result;
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::object::ObjectRef;
 use crate::intersect::point_class::{PointClassType, PointClassification};
@@ -256,6 +258,27 @@ pub struct SeamSplit {
     pub rolled_creases: Vec<(EdgeId, f64)>,
 }
 
+/// Where a round's ball leaves the faces of its edges ([`rolled_faces`]).
+#[derive(Default)]
+pub struct Rolled {
+    /// The faces beyond the edges' own that its contacts lie on.
+    pub onto: Vec<RolledFace>,
+    /// The edges' own faces meanwhile: the contacts on the one still rolled on, and the edges'
+    /// own points for the one rolled off.
+    pub beside: Vec<RolledFace>,
+}
+
+/// A face that a round's contacts lie on, and where.
+pub struct RolledFace {
+    /// The face.
+    pub face: FaceId,
+    /// How far the ball reaches from a contact (its radius, the largest where rounds differ).
+    pub reach: f64,
+    /// The contacts at each two neighbouring stations of an edge that both lie on the face, and
+    /// a contact there with no neighbour on it as two equal points.
+    pub contacts: Vec<[Point3; 2]>,
+}
+
 /// Where a side's contact crosses a seam: the edge's parameter there, and the faces the contact
 /// crosses from and to.
 type Crossing = (f64, FaceId, FaceId);
@@ -300,50 +323,23 @@ fn crossings_and_roll(
     radius: f64,
     neighbours: &mut Neighbours,
 ) -> Result<(Option<Vec<Crossing>>, Vec<RolledCrease>)> {
-    if !(radius.is_finite() && radius > 0.0) {
-        return Ok((None, Vec::new()));
-    }
-    let faces = edge::faces(b, e, None)?;
-    let [f0, f1] = faces.as_slice() else {
-        return Ok((None, Vec::new()));
+    let walk = match rolling(k, b, e, radius, neighbours)? {
+        Rolling::Undecided => return Ok((None, Vec::new())),
+        Rolling::NoSeam => return Ok((Some(Vec::new()), Vec::new())),
+        Rolling::Along(walk) => walk,
     };
-    let (f0, f1) = (*f0, *f1);
-    let budget_deg = crate::blend::blend_corner::join_within_xsect_tolerance_deg(
+    let Walk {
+        curve,
+        ivl,
+        sides,
         radius,
-        crate::topology::vertex::corner::xsect_tol_3d_of_brep(k, b),
-        ROLL_TANGENCY_DEG,
-    );
-    let mut sides = [
-        side_of(k, b, e, f0, budget_deg, neighbours)?,
-        side_of(k, b, e, f1, budget_deg, neighbours)?,
-    ];
-    if sides
-        .iter()
-        .all(|s| s.seams.is_empty() && s.creases.is_empty())
-    {
-        return Ok((Some(Vec::new()), Vec::new()));
-    }
-    let smooth = tangent_beyond(k, b, e, f0, ROLL_TANGENCY_DEG)?.is_some();
-    keep_apart(&mut sides, smooth);
-    for side in &mut sides {
-        side.find_boxes(k, b)?;
-    }
-    let sides = sides;
-    let convex = !crate::blend::fillet_solver::p5::is_concave_edge(k, b, e)?;
-    let Some(curve) = edge::evaluation_curve(b, e)? else {
-        return Ok((None, Vec::new()));
-    };
-    let ivl = edge::interval(b, e)?;
+        convex,
+        budget_deg,
+        ..
+    } = &*walk;
     let (t0, t1) = (ivl.min(), ivl.max());
-    if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
-        return Ok((None, Vec::new()));
-    }
-    let ball = |b: &mut Brep, t: f64| -> Result<Option<[Contact; 2]>> {
-        Ok(match ball_at(k, b, &curve, t, radius, convex, &sides)? {
-            Ball::Touches(contacts) => Some(contacts),
-            Ball::PastTheFaces | Ball::Unsolved => None,
-        })
-    };
+    let (radius, convex) = (*radius, *convex);
+    let ball = |b: &mut Brep, t: f64| walk.ball(k, b, t);
     let mut out = Vec::new();
     let mut rolled: Vec<(EdgeId, f64)> = Vec::new();
     let mut previous: Option<(f64, [Contact; 2])> = None;
@@ -353,7 +349,7 @@ fn crossings_and_roll(
         let t = ivl.evaluate(f64::from(i) / f64::from(STATIONS));
         // at the edge's ends a contact may lie past the sides' faces, where the body ends on a
         // face that leans over them: the ball is followed where it touches both
-        let contacts = match ball_at(k, b, &curve, t, radius, convex, &sides)? {
+        let contacts = match ball_at(k, b, curve, t, radius, convex, sides)? {
             Ball::Touches(contacts) => contacts,
             Ball::PastTheFaces => {
                 past_the_faces = previous.is_some();
@@ -417,7 +413,7 @@ fn crossings_and_roll(
                 // the seam's turn where the contact crosses it, not only where the tangency
                 // test samples it: the two faces' normals at the last contact on the earlier
                 // face, within the Join's budget
-                if !seam_within_budget_at(k, b, &ball, lo, rail, was.face, now.face, budget_deg)? {
+                if !seam_within_budget_at(k, b, &ball, lo, rail, was.face, now.face, *budget_deg)? {
                     return Ok((None, rolled));
                 }
                 out.push((0.5 * (lo + hi), was.face, now.face));
@@ -453,6 +449,175 @@ fn crossings_and_roll(
     out.sort_by(|a, c| a.0.total_cmp(&c.0));
     out.dedup_by(|a, c| (a.0 - c.0).abs() <= tol);
     Ok((Some(out), rolled))
+}
+
+/// A ball rolled along an edge between its two faces, and on over the smooth edges beside them.
+struct Walk {
+    curve: Curve,
+    /// The edge's interval on `curve`.
+    ivl: Extent1d,
+    /// The edge's own faces.
+    faces: [FaceId; 2],
+    /// What the ball may roll on to on each side.
+    sides: [Side; 2],
+    radius: f64,
+    convex: bool,
+    /// How far, in degrees, a seam may turn within the Join's budget.
+    budget_deg: f64,
+}
+
+impl Walk {
+    /// The ball's two contacts at parameter `t` ([`ball_at`]).
+    fn ball(&self, k: &Kernel, b: &mut Brep, t: f64) -> Result<Option<[Contact; 2]>> {
+        let at = ball_at(k, b, &self.curve, t, self.radius, self.convex, &self.sides)?;
+        Ok(match at {
+            Ball::Touches(contacts) => Some(contacts),
+            Ball::PastTheFaces | Ball::Unsolved => None,
+        })
+    }
+
+    /// The edge's point at parameter `t`.
+    fn edge_point(&self, k: &Kernel, t: f64) -> Result<Option<Point3>> {
+        let at = self.curve.evaluate(k, t, 0, true, false)?;
+        Ok(at.first().copied())
+    }
+}
+
+/// What [`rolling`] finds of an edge.
+enum Rolling {
+    /// No ball to roll: the radius, the edge's faces or its curve do not give one.
+    Undecided,
+    /// No smooth edge beside the edge's faces to roll over.
+    NoSeam,
+    Along(Box<Walk>),
+}
+
+/// The ball of radius `radius` to roll along edge `e`.
+///
+/// # Errors
+/// As [`contact_crossings`].
+fn rolling(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    radius: f64,
+    neighbours: &mut Neighbours,
+) -> Result<Rolling> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Ok(Rolling::Undecided);
+    }
+    let faces = edge::faces(b, e, None)?;
+    let &[f0, f1] = faces.as_slice() else {
+        return Ok(Rolling::Undecided);
+    };
+    let budget_deg = crate::blend::blend_corner::join_within_xsect_tolerance_deg(
+        radius,
+        crate::topology::vertex::corner::xsect_tol_3d_of_brep(k, b),
+        ROLL_TANGENCY_DEG,
+    );
+    let mut sides = [
+        side_of(k, b, e, f0, budget_deg, neighbours)?,
+        side_of(k, b, e, f1, budget_deg, neighbours)?,
+    ];
+    if sides
+        .iter()
+        .all(|s| s.seams.is_empty() && s.creases.is_empty())
+    {
+        return Ok(Rolling::NoSeam);
+    }
+    let smooth = tangent_beyond(k, b, e, f0, ROLL_TANGENCY_DEG)?.is_some();
+    keep_apart(&mut sides, smooth);
+    for side in &mut sides {
+        side.find_boxes(k, b)?;
+    }
+    let convex = !crate::blend::fillet_solver::p5::is_concave_edge(k, b, e)?;
+    let Some(curve) = edge::evaluation_curve(b, e)? else {
+        return Ok(Rolling::Undecided);
+    };
+    let ivl = edge::interval(b, e)?;
+    if !(ivl.min().is_finite() && ivl.max().is_finite() && ivl.min() < ivl.max()) {
+        return Ok(Rolling::Undecided);
+    }
+    Ok(Rolling::Along(Box::new(Walk {
+        curve,
+        ivl,
+        faces: [f0, f1],
+        sides,
+        radius,
+        convex,
+        budget_deg,
+    })))
+}
+
+/// The faces beyond the own ones of the edges `edges` that the contacts of a ball rolled along
+/// each, at the edge's radius of `radii`, lie on, at the stations where the ball is found, and
+/// where the edges' own faces lie there.
+///
+/// # Errors
+/// As [`contact_crossings`].
+pub fn rolled_faces(k: &Kernel, b: &mut Brep, edges: &[EdgeId], radii: &[f64]) -> Result<Rolled> {
+    let mut neighbours = Neighbours::default();
+    let mut rolled = Rolled::default();
+    for (&e, &radius) in edges.iter().zip(radii) {
+        let Rolling::Along(walk) = rolling(k, b, e, radius, &mut neighbours)? else {
+            continue;
+        };
+        // where the ball touched at the last station, and its points on the edge's own faces if
+        // it was off one of them
+        let mut previous: Option<([Contact; 2], Option<[Point3; 2]>)> = None;
+        for i in 0..=STATIONS {
+            let t = walk.ivl.evaluate(f64::from(i) / f64::from(STATIONS));
+            let Some(contacts) = walk.ball(k, b, t)? else {
+                previous = None;
+                continue;
+            };
+            let off = contacts.iter().any(|c| !walk.faces.contains(&c.face));
+            let edge = if off { walk.edge_point(k, t)? } else { None };
+            let mut own = None;
+            if let Some(edge) = edge {
+                let [c0, c1] = &contacts;
+                let [f0, f1] = walk.faces;
+                let on = |c: &Contact, f: FaceId| if c.face == f { c.point } else { edge };
+                let points = [on(c0, f0), on(c1, f1)];
+                let before = previous
+                    .as_ref()
+                    .and_then(|(_, own)| *own)
+                    .unwrap_or(points);
+                for (face, (was, now)) in walk.faces.into_iter().zip(before.into_iter().zip(points))
+                {
+                    note_rolled(&mut rolled.beside, face, radius, [was, now]);
+                }
+                own = Some(points);
+            }
+            for (rail, c) in contacts.iter().enumerate() {
+                if walk.faces.contains(&c.face) {
+                    continue;
+                }
+                let was = previous
+                    .as_ref()
+                    .and_then(|(before, _)| before.get(rail))
+                    .filter(|was| was.face == c.face)
+                    .map_or(c.point, |was| was.point);
+                note_rolled(&mut rolled.onto, c.face, radius, [was, c.point]);
+            }
+            previous = Some((contacts, own));
+        }
+    }
+    Ok(rolled)
+}
+
+/// Adds the contacts `on` of a ball of radius `radius` on `face` to `rolled`.
+fn note_rolled(rolled: &mut Vec<RolledFace>, face: FaceId, radius: f64, on: [Point3; 2]) {
+    if let Some(known) = rolled.iter_mut().find(|r| r.face == face) {
+        known.reach = known.reach.max(radius);
+        known.contacts.push(on);
+    } else {
+        rolled.push(RolledFace {
+            face,
+            reach: radius,
+            contacts: vec![on],
+        });
+    }
 }
 
 /// The parameter within `span` at which rail `rail`'s contact of the ball `ball` is on the one of
@@ -977,7 +1142,7 @@ enum Ball {
 fn ball_at(
     k: &Kernel,
     b: &mut Brep,
-    curve: &crate::curve::curve::Curve,
+    curve: &Curve,
     t: f64,
     radius: f64,
     convex: bool,
