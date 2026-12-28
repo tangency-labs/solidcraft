@@ -17248,6 +17248,203 @@ fn shell_does_not_fill_a_low_boss_the_blocks_hollow_rises_into() {
     }
 }
 
+/// A 60 x 40 x 20 block less `pockets` (each its corner and its size in x and y, 12 deep), joined
+/// with a boss of radius `r` and height `h` for each of `at` that stands flush on the top, as `turn`
+/// places the whole part. Shelled `t` inward open at y = 0, against its volume by hand: the block
+/// less its pockets, the bosses whole, less the block's hollow, `kept` of it left by the pockets
+/// grown by a wall, and the hollow of each boss, a cylinder a wall smaller.
+fn check_flush_bosses(
+    what: &str,
+    pockets: &[[f64; 4]],
+    at: &[[f64; 2]],
+    [r, h, t]: [f64; 3],
+    kept: f64,
+    turn: &[[f64; 4]; 4],
+) {
+    let mut body = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    for &[x, y, dx, dy] in pockets {
+        let pocket = make_box([x, y, 8.0], [dx, dy, 22.0]).unwrap();
+        body = crate::boolean::boolean(body, pocket, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    }
+    let block = volume(&body);
+    for &[x, y] in at {
+        let boss = turned_cylinder([x, y, 20.0], r, h);
+        body = crate::boolean::union_copies(&body, &boss).unwrap().unwrap();
+    }
+    body.transform(turn).unwrap();
+    let (b, o) = Body::from_record(&body.to_record().unwrap().0, true).unwrap();
+    let n = at.len() as f64;
+    let outside = block + n * PI * r * r * h;
+    assert!(rel(volume(&b), outside) < 1e-9, "{what}: {}", volume(&b));
+    let p = [3.0, 0.0, 10.0];
+    let placed =
+        [0, 1, 2].map(|i| p[0] * turn[0][i] + p[1] * turn[1][i] + p[2] * turn[2][i] + turn[3][i]);
+    let open = through(&b, &o, placed);
+    shell(&b, &o, &[open], -t).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let inner = (r - t).max(0.0);
+    let own = n * PI * inner * inner * (h - 2.0 * t).max(0.0);
+    let v = volume(&b);
+    let want = outside - kept - own;
+    assert!(rel(v, want) < 1e-9, "{what}: {v} vs {want}");
+    assert!(b.is_manifold_solid().unwrap(), "{what}");
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}: {}", report.text);
+}
+
+/// As modelled, for [`check_flush_bosses`].
+const AS_MODELLED: [[f64; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// solidcraft#43175: a boss flush on the top was left solid without a word up to 0.75.0, then the
+/// shell was refused: the pocket's wall meets only the boss's lower cap, not its side.
+#[test]
+fn shell_hollows_a_boss_flush_on_the_top_over_a_pockets_edge() {
+    let hollow = |t: f64| {
+        (60.0 - 2.0 * t) * (40.0 - t) * (20.0 - 2.0 * t)
+            - (20.0 + 2.0 * t) * (10.0 + 2.0 * t) * 12.0
+    };
+    let pocket = [[20.0, 15.0, 20.0, 10.0]];
+    for (at, r, h, t) in [
+        ([30.0, 23.0], 2.5, 4.0, 1.5),
+        ([30.0, 17.0], 2.5, 4.0, 1.5),
+        ([30.0, 25.0], 2.0, 6.0, 1.2),
+        ([22.0, 20.0], 3.2, 8.0, 1.3),
+        // over the pocket's corner
+        ([39.0, 24.0], 2.5, 5.0, 1.5),
+        ([20.5, 15.5], 2.0, 5.0, 1.5),
+        // no hollow of its own: two walls high, a wall in radius
+        ([30.0, 23.0], 2.5, 3.0, 1.5),
+        ([30.0, 24.0], 1.5, 6.0, 1.5),
+    ] {
+        let what = format!("at {at:?}, r {r}, height {h}, wall {t}");
+        check_flush_bosses(&what, &pocket, &[at], [r, h, t], hollow(t), &AS_MODELLED);
+    }
+    let two = [[25.0, 23.0], [35.0, 17.0]];
+    check_flush_bosses(
+        "two bosses",
+        &pocket,
+        &two,
+        [2.5, 5.0, 1.5],
+        hollow(1.5),
+        &AS_MODELLED,
+    );
+}
+
+/// The same over other edges: across a narrow pocket and a narrow slot, whose two walls both pass
+/// under the boss, over the edge of a slot, over the block's own edge and over its corner.
+#[test]
+fn shell_hollows_a_flush_boss_across_a_slot_and_over_the_blocks_edge() {
+    let whole = 57.0 * 38.5 * 17.0;
+    let size = [3.0, 5.0, 1.5];
+    let narrow = [[15.0, 18.5, 30.0, 3.0]];
+    let middle = [[30.0, 20.0]];
+    let kept = whole - 33.0 * 6.0 * 12.0;
+    check_flush_bosses(
+        "across a pocket",
+        &narrow,
+        &middle,
+        size,
+        kept,
+        &AS_MODELLED,
+    );
+    let slot = [[-1.0, 18.5, 62.0, 3.0]];
+    let kept = whole - 57.0 * 6.0 * 12.0;
+    check_flush_bosses("across a slot", &slot, &middle, size, kept, &AS_MODELLED);
+    let slot = [[-1.0, 15.0, 62.0, 10.0]];
+    let kept = whole - 57.0 * 13.0 * 12.0;
+    let size = [2.5, 5.0, 1.5];
+    check_flush_bosses(
+        "over a slot's edge",
+        &slot,
+        &[[30.0, 23.5]],
+        size,
+        kept,
+        &AS_MODELLED,
+    );
+    check_flush_bosses(
+        "over the edge",
+        &[],
+        &[[30.0, 39.8]],
+        size,
+        whole,
+        &AS_MODELLED,
+    );
+    check_flush_bosses(
+        "over a corner",
+        &[],
+        &[[0.2, 39.8]],
+        size,
+        whole,
+        &AS_MODELLED,
+    );
+}
+
+/// The part of [`shell_hollows_a_boss_flush_on_the_top_over_a_pockets_edge`] upside down, on its
+/// side and at an angle to all three axes.
+#[test]
+fn shell_hollows_a_flush_boss_whichever_way_the_part_is_turned() {
+    let (s, c) = det::sin_cos(0.7_f64);
+    let (u, w) = det::sin_cos(0.4_f64);
+    let turns = [
+        [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
+        [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+        [[c, s, 0.0], [-s * w, c * w, u], [s * u, -c * u, w]],
+    ];
+    let pocket = [[20.0, 15.0, 20.0, 10.0]];
+    let kept = 57.0 * 38.5 * 17.0 - 23.0 * 13.0 * 12.0;
+    for (i, [x, y, z]) in turns.into_iter().enumerate() {
+        let row = |v: [f64; 3]| [v[0], v[1], v[2], 0.0];
+        let turn = [row(x), row(y), row(z), [5.0, -3.0, 2.0, 1.0]];
+        for at in [[30.0, 23.0], [39.0, 24.0]] {
+            let what = format!("turn {i}, at {at:?}");
+            check_flush_bosses(&what, &pocket, &[at], [2.5, 5.0, 1.5], kept, &turn);
+        }
+    }
+}
+
+/// Where the hollow of a flush boss comes in behind the pocket's wall by more than a wall, the
+/// block's hollow runs up into it: the part of its circle past y = 26.5, from z = 18.5 to 21.5. Where
+/// only a sliver of it does, the shell may be refused, but the sliver is not left out in silence.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn shell_joins_the_hollow_of_a_flush_boss_to_the_blocks() {
+    let past = |d: f64| 2.25 * det::acos(d / 1.5) - d * (2.25 - d * d).sqrt();
+    let kept = 57.0 * 38.5 * 17.0 - 23.0 * 13.0 * 12.0;
+    for y in [27.0, 26.0] {
+        let kept = kept + 3.0 * past(26.5 - y);
+        let what = format!("at {y}");
+        let pocket = [[20.0, 15.0, 20.0, 10.0]];
+        check_flush_bosses(
+            &what,
+            &pocket,
+            &[[30.0, y]],
+            [3.0, 6.0, 1.5],
+            kept,
+            &AS_MODELLED,
+        );
+    }
+    let block = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let pocket = make_box([20.0, 15.0, 8.0], [20.0, 10.0, 22.0]).unwrap();
+    let cut = crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let boss = turned_cylinder([30.0, 25.5, 20.0], 3.0, 6.0);
+    let joined = crate::boolean::union_copies(&cut, &boss).unwrap().unwrap();
+    let (b, o) = Body::from_record(&joined.to_record().unwrap().0, true).unwrap();
+    let outside = volume(&b);
+    let open = through(&b, &o, [30.0, 0.0, 10.0]);
+    if shell(&b, &o, &[open], -1.5).is_ok() {
+        let want = outside - kept - PI * 2.25 * 3.0 - 3.0 * past(1.0);
+        assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+    }
+}
+
 /// A 20 x 40 x 20 block joined with a post of radius 4 from `z0` to `z1` whose axis is at
 /// (4 - `out`, `y`): it stands `out` proud of the side x = 0. The block is an extrusion and the
 /// body goes through its record, as in SolidCraft.

@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/shell-flush-boss-over-pocket-edge-0.75.0.sc`, `crates/engine/src/tests/fixtures/shell-flush-boss-over-pocket-edge-then-offset-face-0.75.0.sc` | SolidCraft | the block of issue #43175, made from its numbers and shelled, one with an Offset Face after it, saved with SolidCraft 0.75.0 (#43175) | MIT OR Apache-2.0 |

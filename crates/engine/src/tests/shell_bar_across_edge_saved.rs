@@ -6,7 +6,7 @@ fn volume(s: &mut Session) -> f64 {
     run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap()
 }
 
-/// Opens `file`, which SolidCraft 0.73.0 saved with the volume `saved`: it is shown so, and the
+/// Opens `file`, which SolidCraft 0.73.0 or 0.75.0 saved with the volume `saved`: it is shown so, and the
 /// recheck says that `body` came out differently. Undo shows the rebuild, which has to have no
 /// failed step and the volume `right`.
 #[track_caller]
@@ -63,6 +63,41 @@ fn a_shell_0_73_0_left_a_boss_over_a_pocket_solid_in_says_so_and_rebuilds_hollow
 #[test]
 fn an_offset_face_after_the_shell_of_a_boss_over_a_pocket_finds_its_wall_again() {
     opens_as_saved_and_rebuilds("shell-boss-over-pocket-edge-then-offset-face-0.73.0.sc", "B", 12_351.717_934, 12_348.576_342);
+}
+
+/// #43175: the block of #42125 with the boss flush on its top, from z = 20 to 24, saved by SolidCraft
+/// 0.75.0, which left the boss solid. 0.76.0 refused the Shell, and the body came back unshelled.
+///
+/// By hand: the block less its pocket is 45600 and the boss π·2.5²·4 = 78.539816. The block's hollow
+/// is 57 · 38.5 · 17 - 23 · 13 · 12 = 33718.5, which leaves 11960.039816, and the boss's own is
+/// π·1²·1.
+#[test]
+fn a_shell_0_75_0_left_a_flush_boss_solid_in_says_so_and_rebuilds_hollow() {
+    opens_as_saved_and_rebuilds("shell-flush-boss-over-pocket-edge-0.75.0.sc", "B", 11_960.039_816, 11_956.898_224);
+}
+
+/// The same with an Offset Face after the Shell, which moves the wall of the hollow at x = 1.5 in by
+/// 0.6 mm: 38.5 · 17 · 0.6 = 392.7 more than above.
+#[test]
+fn an_offset_face_after_the_shell_of_a_flush_boss_finds_its_wall_again() {
+    opens_as_saved_and_rebuilds("shell-flush-boss-over-pocket-edge-then-offset-face-0.75.0.sc", "B", 12_352.739_816, 12_349.598_224);
+}
+
+/// #43175: the part of the issue, and the same with the boss over the pocket's corner. Both are
+/// hollow, with the volume by hand as above.
+#[test]
+fn a_flush_boss_over_a_pocket_is_shelled_hollow() {
+    let pi = std::f64::consts::PI;
+    for at in [[30, 23, 20], [39, 24, 20]] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.box", json!({"corner": [20, 15, 8], "length": 20, "width": 10, "height": 22, "operation": "cut", "targets": ["B"]}));
+        run(&mut s, "solid.cylinder", json!({"base": at, "axis": [0, 0, 1], "radius": 2.5, "height": 4, "operation": "join", "targets": ["B"]}));
+        run(&mut s, "solid.shell", json!({"body": "B", "faces": [[30, 0, 10]], "thickness": 1.5}));
+        let right = 45_600.0 + pi * 25.0 - (57.0 * 38.5 * 17.0 - 23.0 * 13.0 * 12.0) - pi;
+        let got = volume(&mut s);
+        assert!((got - right).abs() < 1e-5, "boss at {at:?}: {got}, want {right}");
+    }
 }
 
 /// #42125: the boss over either long edge of the pocket is hollowed. Over the one on the side of
