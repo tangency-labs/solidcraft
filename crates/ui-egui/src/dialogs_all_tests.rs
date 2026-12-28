@@ -3137,6 +3137,63 @@ fn surface_extend_editor_from_the_root_keeps_its_picks_on_a_moved_sheet() {
     }
 }
 
+/// Edit Feature of a Surface Offset with a distance per face (#34044) of a block in a component
+/// moved 50 mm along x and turned a quarter turn about z: made in the component before the move,
+/// or in the root after it, where its picks are kept as shown. The window has one distance box,
+/// the first pick's, and gives the picks back where they are shown, so OK without a change keeps
+/// 2 on the block's top (40 x 30) and 4 on its x = 40 side (30 x 20). Joined, the top runs 4 past
+/// that side and the side 2 past the top: 44 x 30 + 30 x 22 = 1980 mm².
+#[test]
+fn surface_offset_editor_keeps_each_faces_distance_on_a_placed_component() {
+    for made_in_the_root in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        let occurrence = h.app.session.doc.occurrences.last().map(|o| o.id).unwrap_or_default();
+        let picks = [Vec3::new(20.0, 15.0, 20.0), Vec3::new(40.0, 15.0, 10.0)];
+        let offset = |h: &mut Harness, picks: [Vec3; 2]| {
+            let faces = picks.map(|p| json!([p.x, p.y, p.z]));
+            let params = json!({"faces": faces, "body": "Block", "distance": [2, 4], "body_name": "Sheet"});
+            h.app.run("surface.offset", params).unwrap()["feature"].as_u64().unwrap()
+        };
+        let mut id = if made_in_the_root { None } else { Some(offset(&mut h, picks)) };
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0]})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"})).unwrap();
+        let part = h.app.session.doc.occurrences.last().unwrap().component;
+        let frame = solidcraft_engine::frames::component_frame(&h.app.session, part);
+        let id = *id.get_or_insert_with(|| offset(&mut h, picks.map(|p| solidcraft_engine::doc::apply_point(&frame, p))));
+        let area = |h: &mut Harness| {
+            let measured = h.app.run("inspect.measure", json!({})).unwrap();
+            measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Sheet").unwrap()["area_mm2"].as_f64().unwrap()
+        };
+        let before = area(&mut h);
+        assert!((before - 1980.0).abs() < 1e-6, "in the root {made_in_the_root}: {before}");
+        h.app.edit_feature(id);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("in the root {made_in_the_root}: {e}"));
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in &commands {
+            h.app.run(name, sent.clone()).unwrap_or_else(|e| panic!("in the root {made_in_the_root}: {name} {sent}: {e:?}"));
+        }
+        let after = area(&mut h);
+        assert!((after - 1980.0).abs() < 1e-6, "in the root {made_in_the_root}: OK without a change gives {after}");
+        // the side picked at another point: it goes by the box's 2, 42 x 30 + 30 x 22, and the
+        // status line says so
+        let other = solidcraft_engine::doc::apply_point(&frame, Vec3::new(40.0, 10.0, 8.0));
+        for (name, sent) in &commands {
+            let mut sent = sent.clone();
+            if name == "timeline.redefine" {
+                sent["params"]["faces"][1] = json!([other.x, other.y, other.z]);
+            }
+            h.app.run(name, sent.clone()).unwrap_or_else(|e| panic!("in the root {made_in_the_root}: {name} {sent}: {e:?}"));
+        }
+        let again = area(&mut h);
+        assert!((again - 1920.0).abs() < 1e-6, "in the root {made_in_the_root}: the side picked again gives {again}");
+        let status = h.app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+        assert!(status.contains("its own distance, 4 mm, is dropped for 2 mm"), "in the root {made_in_the_root}: {status}");
+    }
+}
+
 /// Edit Feature of a Draft in a turned component sends its pull direction in the same world
 /// frame as its fixed neutral plane, so OK without a change keeps the faces and areas.
 #[test]

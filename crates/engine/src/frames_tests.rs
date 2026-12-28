@@ -4033,6 +4033,73 @@ fn a_barrels_side_gives_no_construction_axis_or_centre_as_before_it_was_a_torus(
     eprintln!("barrel side: axis {:?}; centre {:?}", axis.err().map(|e| e.to_string()), centre.err().map(|e| e.to_string()));
 }
 
+/// An edit's picks matched to the saved ones, one to one and by point, where the saved ones are
+/// shown.
+#[test]
+fn given_picks_are_matched_to_the_saved_ones_by_point() {
+    use super::{KeptPicks, match_saved_picks};
+    use solidcraft_doc::{IDENTITY, Mat, apply_point, mat_inverse};
+    let v = Vec3::new;
+    let (a, b, c) = (v(1.0, 0.0, 0.0), v(2.0, 0.0, 0.0), v(2.0, 5.0, 0.0));
+    let from = |given: &[Vec3], saved: &[Vec3], frames: &[Mat]| match_saved_picks(given, saved, frames).from;
+    let none: [Option<usize>; 0] = [];
+    // as saved, reordered, one taken away, one added
+    assert_eq!(from(&[a, b, c], &[a, b, c], &[IDENTITY]), [Some(0), Some(1), Some(2)]);
+    assert_eq!(from(&[c, a, b], &[a, b, c], &[IDENTITY]), [Some(2), Some(0), Some(1)]);
+    assert_eq!(from(&[c, a], &[a, b, c], &[IDENTITY]), [Some(2), Some(0)]);
+    assert_eq!(from(&[v(9.0, 0.0, 0.0), c], &[a, c], &[IDENTITY]), [None, Some(1)]);
+    // one given twice is the saved pick once
+    assert_eq!(from(&[a, a, b], &[a, b], &[IDENTITY]), [Some(0), None, Some(1)]);
+    assert_eq!(from(&[], &[a], &[IDENTITY]), none);
+    assert_eq!(from(&[a], &[], &[IDENTITY]), [None]);
+    // a micrometre away is another pick; two saved closer together than rounding each keep their
+    // own, whichever is given first
+    assert_eq!(from(&[v(1.000_001, 0.0, 0.0)], &[a], &[IDENTITY]), [None]);
+    let near = v(1.0 + 2e-10, 0.0, 0.0);
+    assert_eq!(from(&[near, a], &[a, near], &[IDENTITY]), [Some(1), Some(0)]);
+    assert_eq!(from(&[near], &[a, near], &[IDENTITY]), [Some(1)]);
+    // the nearest pair goes first: `off` is nearest `near` (1e-10 for 3e-10 to `a`), which `near`
+    // itself takes, so `off` goes to `a`; and a third pick at `a` finds none left
+    let (near, off) = (v(1.0 + 4e-10, 0.0, 0.0), v(1.0 + 3e-10, 0.0, 0.0));
+    assert_eq!(from(&[off, near], &[a, near], &[IDENTITY]), [Some(0), Some(1)]);
+    assert_eq!(from(&[a, a, a], &[a, near], &[IDENTITY]), [Some(0), Some(1), None]);
+    // one point picked 5,000 times and once more in the edit, beside another pick: each saved
+    // one is matched once, in order, without the 25,005,000 pairs there are between them
+    let many = [vec![b; 5000], vec![c]].concat();
+    let more = [vec![c], vec![b; 5001]].concat();
+    let want: Vec<Option<usize>> = std::iter::once(Some(5000)).chain((0..5000).map(Some)).chain([None]).collect();
+    assert_eq!(from(&more, &many, &[IDENTITY]), want);
+    // 3,000 picks and 3,000 saved ones, no two at one point and all within 1e-9 of each other, so that
+    // each given one is nearest the same saved one: the k-th nearest takes the k-th saved one, in the
+    // time of at most some 9,000 searches among them (27 million distances), not of the 9 billion of a search
+    // again for each given one whenever a saved one is taken
+    let close = |y: &dyn Fn(f64) -> f64| (0..3000).map(|k| v(1.0, y(f64::from(k)), 20.0)).collect::<Vec<_>>();
+    let (saved, given) = (close(&|k| k * 1e-13), close(&|k| -1e-10 - k * 1e-18));
+    let started = std::time::Instant::now();
+    let found = from(&given, &saved, &[IDENTITY]);
+    assert_eq!(found, (0..3000).map(Some).collect::<Vec<_>>());
+    let found = from(&given.iter().rev().copied().collect::<Vec<_>>(), &saved, &[IDENTITY]);
+    assert_eq!(found, (0..3000).rev().map(Some).collect::<Vec<_>>());
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    // shown 1 mm along x, `a` is where `b` is saved: the frame most are found in holds for all,
+    // and the first one where they tie
+    let mut along = IDENTITY;
+    along[3][0] = 1.0;
+    let shown = [a, b, c].map(|p| apply_point(&along, p));
+    assert_eq!(from(&shown, &[a, b, c], &[IDENTITY, along]), [Some(0), Some(1), Some(2)]);
+    assert_eq!(from(&[b], &[a, b], &[along, IDENTITY]), [Some(0)]);
+    assert_eq!(from(&[b], &[a, b], &[IDENTITY, along]), [Some(1)]);
+    // turned 30 degrees and 100 km away, a point saved from the world comes back within rounding,
+    // which is more than 1e-9 mm there
+    let (sin, cos) = cad_geom::det::sin_cos(30f64.to_radians());
+    let far: Mat = [[cos, sin, 0.0, 0.0], [-sin, cos, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1e8, -1e8, 1e8, 1.0]];
+    let back = mat_inverse(&far).unwrap();
+    let world = [a, b, c].map(|p| apply_point(&far, p));
+    let saved = world.map(|p| apply_point(&back, p));
+    let KeptPicks { from, frame } = match_saved_picks(&[world[2], world[0]], &saved, &[IDENTITY, far]);
+    assert_eq!((from, frame), (vec![Some(2), Some(0)], far));
+}
+
 /// A pattern in the root whose source stands in a moved component, ending To Object on the
 /// plate's far edge: the copies are spaced from where the source is shown, as they are with the
 /// component left where it was made (#40322). Plate 80 x 40 x 10 with a boss at (15, 20); the

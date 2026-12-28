@@ -241,15 +241,17 @@ pub struct ThickenParams {
 /// Surface Thicken's `thickness`: a length, or an object, one that varies across the sheet ([`sizes`]).
 fn thicken_thickness<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
     let v = Value::deserialize(d)?;
-    match &v {
-        Value::Object(o) => {
-            sizes(o, solidcraft_doc::VARYING_THICKNESS_PLACES).map_err(|m| D::Error::custom(whole(format!("`thickness`: {m}"))))?;
-        }
-        length => {
-            LengthExpr::deserialize(length.clone()).map_err(D::Error::custom)?;
-        }
-    }
+    length_or_varying::<D::Error>(&v, "thickness", solidcraft_doc::VARYING_THICKNESS_PLACES)?;
     Ok(v)
+}
+
+/// Checks `v`, given as the parameter `at`: a length, or an object, one that varies between two
+/// places ([`sizes`]; `places` says where they go).
+fn length_or_varying<E: serde::de::Error>(v: &Value, at: &str, places: &str) -> Result<(), E> {
+    match v {
+        Value::Object(o) => sizes(o, places).map(|_| ()).map_err(|m| E::custom(whole(format!("`{at}`: {m}")))),
+        length => LengthExpr::deserialize(length.clone()).map(|_| ()).map_err(E::custom),
+    }
 }
 
 fn thicken_thickness_schema(generator: &mut SchemaGenerator) -> Schema {
@@ -321,8 +323,12 @@ pub struct OffsetParams {
     /// The body the faces are on, by name. Default: the body at the points.
     #[serde(default)]
     pub body: Option<String>,
-    /// How far, along the faces' normals; negative: against them; 0 copies the faces.
-    pub distance: LengthExpr,
+    /// How far, along the faces' normals; negative: against them; 0 copies the faces. A list
+    /// gives each point of `faces` its own distance, in its order (#34044). Any of them may vary
+    /// across its face, given as a size at each of two places (#34045): a flat face goes to the
+    /// slanted plane it makes, and stays joined to the neighbours whose distances agree with its
+    /// own along the edge they share.
+    pub distance: OffsetDistance,
     /// True: each point picks its face's whole chain of smoothly joined faces. Default: false.
     #[serde(default)]
     pub chain: Option<bool>,
@@ -343,6 +349,61 @@ pub struct OffsetParams {
     pub corners: Option<OffsetCornersParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Surface Offset's `distance`: one length for every face, or a list of them, one per point of
+/// `faces` in its order (#34044), each read as the handler reads it: a length, or one that varies
+/// across the face (#34045). Whether the list is as long as `faces` is the handler's to check.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OffsetDistance {
+    /// One distance for every face.
+    One(Value),
+    /// Each pick's own.
+    Each(Vec<Value>),
+}
+
+impl<'de> Deserialize<'de> for OffsetDistance {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::Array(list) if list.is_empty() || list.len() > MAX_PICKS => {
+                Err(D::Error::custom(whole("`distance` lists one distance per point of `faces`")))
+            }
+            Value::Array(list) => {
+                for (i, v) in list.iter().enumerate() {
+                    length_or_varying::<D::Error>(v, &format!("distance[{i}]"), solidcraft_doc::VaryingFaceDistance::PLACES)?;
+                }
+                Ok(OffsetDistance::Each(list))
+            }
+            v => {
+                length_or_varying::<D::Error>(&v, "distance", solidcraft_doc::VaryingFaceDistance::PLACES)?;
+                Ok(OffsetDistance::One(v))
+            }
+        }
+    }
+}
+
+impl JsonSchema for OffsetDistance {
+    fn schema_name() -> Cow<'static, str> {
+        "OffsetDistance".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let one = generator.subschema_for::<LengthExpr>();
+        let varying = sizes_schema(
+            generator,
+            "A distance that varies across the face: a size at each of two different places (world coordinates, in mm), changing evenly along the line through them and on at that rate past them. The places are kept on the sheet with the picks. Flat faces only for now.",
+        );
+        json_schema!({
+            "description": "How far each face moves along its normal: one length for every face, or a list, one per point of `faces` in its order. Either may vary across the face.",
+            "anyOf": [
+                one,
+                varying,
+                {"type": "array", "items": {"anyOf": [one, varying]}, "minItems": 1, "maxItems": MAX_PICKS}
+            ]
+        })
+    }
 }
 
 /// Surface Offset's `corners`.

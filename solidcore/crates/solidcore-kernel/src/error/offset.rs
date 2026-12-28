@@ -38,6 +38,7 @@
 //! | [`OffsetFailure::ReachUncertified`]    | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::SeamOpened`]          | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::SheetFaceVanishes`], [`OffsetFailure::SheetOffsetEmpty`], [`OffsetFailure::SheetNonManifold`], [`OffsetFailure::SheetClosedBesideOpen`], [`OffsetFailure::SheetNotJoined`] | `SM_ERR` (#32027, solidcore-native) |
+//! | [`OffsetFailure::SheetDistancesUnfit`], [`OffsetFailure::SheetFaceWithoutDistance`], [`OffsetFailure::SheetWithoutFaces`] | `SM_ERR_INVALID_INPUT` (#34044, solidcore-native) |
 //! | [`OffsetFailure::SideMissesFace`]      | `SM_ERR` (#18252, solidcore-native)       |
 //! | [`OffsetFailure::SplitAtEdgeEnd`]      | `SM_ERR`                                  |
 //! | [`OffsetFailure::StageFailed`]         | the site's (`SM_ERR`, or `SM_ERR_NULL_POINTER` for an `NER`) |
@@ -693,6 +694,27 @@ pub enum OffsetFailure {
         /// The offset distance asked for (signed, along the faces' normals).
         distance: f64,
     },
+    /// A sheet's faces offset joined (tangency-labs/solidcraft#34044) were given distances
+    /// that do not fit them: `given` distances for `faces` faces, where it takes one, or one
+    /// per face; or, where `given` is one of those, distances not all non-zero and of one
+    /// sign (the joined offset moves every face to one side). The caller's input; refused
+    /// before anything is built.
+    SheetDistancesUnfit {
+        /// The faces of the sheet.
+        faces: usize,
+        /// The distances given.
+        given: usize,
+    },
+    /// A per-face one-sided thicken (tangency-labs/solidcraft#34044, the joined sheet
+    /// offset's `OffsetSpec::ThickenEach`) lists no distance for `face`, a face of the body it
+    /// was given. The caller's input; refused before anything is built.
+    SheetFaceWithoutDistance {
+        /// The face, of the operation's input.
+        face: FaceId,
+    },
+    /// A joined sheet offset (tangency-labs/solidcraft#34044) was given a body with no faces:
+    /// there is nothing to offset. The caller's input; refused before anything is built.
+    SheetWithoutFaces,
     /// A sheet's faces offset joined across their sharp edges (#32027): `edge` bounds three
     /// or more of the faces, so which offsets meet across it is not decided. Not built.
     SheetNonManifold {
@@ -1056,6 +1078,7 @@ impl OffsetFailure {
             | Self::WallsMeetAcross { face, .. }
             | Self::SheetFaceVanishes { face, .. }
             | Self::SheetClosedBesideOpen { face }
+            | Self::SheetFaceWithoutDistance { face }
             | Self::BossInsetsPart { face, .. }
             | Self::SeamOpened { face }
             | Self::SectionOrderLost {
@@ -1148,6 +1171,8 @@ impl OffsetFailure {
             | Self::Defect { .. }
             | Self::BrepNotGiven
             | Self::SheetOffsetEmpty { .. }
+            | Self::SheetDistancesUnfit { .. }
+            | Self::SheetWithoutFaces
             | Self::ShellLeavesNoCavity { .. }
             | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellVoidsTouch { .. }
@@ -1343,6 +1368,9 @@ impl OffsetFailure {
             | Self::WallsMeetAcross { .. }
             | Self::SheetFaceVanishes { .. }
             | Self::SheetOffsetEmpty { .. }
+            | Self::SheetDistancesUnfit { .. }
+            | Self::SheetFaceWithoutDistance { .. }
+            | Self::SheetWithoutFaces
             | Self::SheetNonManifold { .. }
             | Self::SheetClosedBesideOpen { .. }
             | Self::SheetNotJoined { .. }
@@ -1452,6 +1480,9 @@ impl OffsetFailure {
             | Self::WallsMeetAcross { .. }
             | Self::SheetFaceVanishes { .. }
             | Self::SheetOffsetEmpty { .. }
+            | Self::SheetDistancesUnfit { .. }
+            | Self::SheetFaceWithoutDistance { .. }
+            | Self::SheetWithoutFaces
             | Self::SheetNonManifold { .. }
             | Self::SheetClosedBesideOpen { .. }
             | Self::SheetNotJoined { .. }
@@ -1561,6 +1592,9 @@ impl OffsetFailure {
             | Self::FaceMoveSurfacesUnmatched { .. }
             | Self::InvalidValue(_)
             | Self::ShellFaceNotOfBody { .. }
+            | Self::SheetDistancesUnfit { .. }
+            | Self::SheetFaceWithoutDistance { .. }
+            | Self::SheetWithoutFaces
             | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellVoidsTouch { .. }
             | Self::ShellLeavesNoCavity { .. }
@@ -1655,6 +1689,9 @@ impl OffsetFailure {
             | Self::FollowedBlendIncomplete
             | Self::InvalidValue(_)
             | Self::ShellFaceNotOfBody { .. }
+            | Self::SheetDistancesUnfit { .. }
+            | Self::SheetFaceWithoutDistance { .. }
+            | Self::SheetWithoutFaces
             | Self::ShellHasNoRegion { .. }
             | Self::ShellWallUnresolved { .. }
             | Self::ToleranceUnresolved { .. }
@@ -2287,6 +2324,26 @@ impl core::fmt::Display for OffsetFailure {
                 f,
                 "the offset by {distance} leaves nothing: every face's offset is trimmed away \
                  by its neighbours'; use a smaller distance"
+            ),
+            Self::SheetDistancesUnfit { faces, given } if given == 1 || given == faces => write!(
+                f,
+                "invalid input: a joined sheet offset moves every face to one side, but its \
+                 distances are not all non-zero and of one sign"
+            ),
+            Self::SheetDistancesUnfit { faces, given } => write!(
+                f,
+                "invalid input: a joined sheet offset of {faces} faces was given {given} \
+                 distances: it takes one, or one for each face"
+            ),
+            Self::SheetFaceWithoutDistance { face } => write!(
+                f,
+                "invalid input: a per-face offset lists no distance for face {}, a face of \
+                 the body it was given",
+                face.index()
+            ),
+            Self::SheetWithoutFaces => write!(
+                f,
+                "invalid input: a joined sheet offset was given a body with no faces"
             ),
             Self::SheetNonManifold { edge } => write!(
                 f,
@@ -3188,11 +3245,25 @@ mod tests {
                 false,
             ),
             (
+                O::SheetDistancesUnfit { faces: 2, given: 3 },
+                ErrorKind::InvalidInput,
+                false,
+                false,
+                false,
+            ),
+            (
                 O::SheetFaceVanishes {
                     face,
                     distance: -21.0,
                 },
                 ErrorKind::OffsetCollapses,
+                false,
+                false,
+                false,
+            ),
+            (
+                O::SheetFaceWithoutDistance { face },
+                ErrorKind::InvalidInput,
                 false,
                 false,
                 false,
@@ -3223,6 +3294,13 @@ mod tests {
             (
                 O::SheetOffsetEmpty { distance: -10.0 },
                 ErrorKind::OffsetCollapses,
+                false,
+                false,
+                false,
+            ),
+            (
+                O::SheetWithoutFaces,
+                ErrorKind::InvalidInput,
                 false,
                 false,
                 false,
@@ -3530,6 +3608,9 @@ mod tests {
                 O::SheetFaceVanishes { .. } => "SheetFaceVanishes",
                 O::SheetNonManifold { .. } => "SheetNonManifold",
                 O::SheetOffsetEmpty { .. } => "SheetOffsetEmpty",
+                O::SheetDistancesUnfit { .. } => "SheetDistancesUnfit",
+                O::SheetFaceWithoutDistance { .. } => "SheetFaceWithoutDistance",
+                O::SheetWithoutFaces => "SheetWithoutFaces",
                 O::SelfIntersectionWithoutUvCurve { .. } => "SelfIntersectionWithoutUvCurve",
                 O::ShellFaceNotOfBody { .. } => "ShellFaceNotOfBody",
                 O::ShellFeatureOverhangsRound { .. } => "ShellFeatureOverhangsRound",
@@ -3869,6 +3950,28 @@ mod tests {
         assert_eq!(e.sm_status(), Some(SM_ERR), "{cause:?}");
         assert_eq!(e.entity(), Some(EntityRef::Edge(edge)), "{cause:?}");
         assert_eq!(e.kind(), ErrorKind::Unsupported, "{cause:?}");
+        // the joined sheet offset's caller input that does not fit (#34044): distances that do
+        // not fit the faces, a face the per-face thicken gives no distance (named), a body with
+        // no faces. Solidcore-native, they replaced no status, and are invalid input
+        for (cause, entity) in [
+            (
+                OffsetFailure::SheetDistancesUnfit { faces: 2, given: 3 },
+                None,
+            ),
+            (
+                OffsetFailure::SheetFaceWithoutDistance { face },
+                Some(EntityRef::Face(face)),
+            ),
+            (OffsetFailure::SheetWithoutFaces, None),
+        ] {
+            assert!(!cause.replaces_upstream_status(), "{cause:?}");
+            assert!(!cause.is_phrase() && !cause.is_defect(), "{cause:?}");
+            let e = SolidError::offset("offset::op", cause);
+            assert_eq!(e.upstream_status(), None, "{cause:?}");
+            assert_eq!(e.sm_status(), Some(SM_ERR_INVALID_INPUT), "{cause:?}");
+            assert_eq!(e.entity(), entity, "{cause:?}");
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{cause:?}");
+        }
         // a site that kept another status keeps it through `with_status`
         let e = Failure::new("offset::op", OffsetFailure::FaceHasNoOuterFaceuse { face })
             .with_status(SM_ERR_INVALID_INPUT)

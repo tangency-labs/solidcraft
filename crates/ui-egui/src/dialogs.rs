@@ -11783,7 +11783,7 @@ fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
 
 /// Placement used to edit a definition in the selected authoring occurrence.
 pub(crate) fn feature_frame(s: &Session, component: u64) -> solidcraft_engine::doc::Mat {
-    if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) }
+    solidcraft_engine::frames::component_frame(s, component)
 }
 
 /// The dialog and command receive world geometry, while a saved rectangular or circular pattern
@@ -15144,6 +15144,13 @@ pub(crate) fn saved_face_sel(s: &Session, body: Option<&str>, p: Vec3) -> Option
         Some(own) if !matches!(&hit, Some(Sel::Face { body, .. }) if body == own) => face_sel_on(s, Some(own), p),
         _ => hit,
     }
+}
+
+/// [`saved_face_sel`] for a pick the feature keeps where the body is shown (`shown_pick`), given in
+/// the world: the refill must not place it again.
+pub(crate) fn shown_face_sel(s: &Session, body: Option<&str>, world: Vec3) -> Option<Sel> {
+    let _world = WorldRefill::start();
+    saved_face_sel(s, body, world)
 }
 
 fn emboss_face_sel(s: &Session, component: u64, face: &solidcraft_engine::doc::EmbossFace, persistent: &str) -> Option<Sel> {

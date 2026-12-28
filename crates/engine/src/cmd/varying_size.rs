@@ -27,10 +27,24 @@ pub(super) fn varying_size(s: &Session, given: &Map<String, Value>, at: &str, pl
 /// it is written.
 pub(super) fn is_stored_length(s: &Session, given: Option<&Value>, stored: &Expr) -> bool {
     let Some(given) = given.and_then(|given| crate::params::expr(&json!({ "length": given }), "length")) else { return false };
-    let given = s.doc.with_design_unit(&given, Kind::Length);
+    compared(s, &given, stored, |given, stored| (given - stored).abs() <= 1e-9)
+}
+
+/// Whether `given`, read as in [`is_stored_length`], is the `stored` length itself, however it is
+/// written (`0.5 cm` is a stored `5`), and not one near it: two sizes a little apart at two places
+/// near each other are far apart on a face that goes on past them.
+pub(super) fn is_same_length(s: &Session, given: &Expr, stored: &Expr) -> bool {
+    // (a unit is a factor, which rounds)
+    compared(s, given, stored, |given, stored| (given - stored).abs() <= 4.0 * f64::EPSILON * given.abs())
+}
+
+/// `near` of `given`, in the design's units, and the `stored` length, in mm, where both are plain
+/// lengths; else whether they are written the same.
+fn compared(s: &Session, given: &str, stored: &Expr, near: impl Fn(f64, f64) -> bool) -> bool {
+    let given = s.doc.with_design_unit(given, Kind::Length);
     let mm = |e: &str| is_literal(e).then(|| s.doc.eval(e, Kind::Length).ok()).flatten();
     match (mm(&given), mm(stored)) {
-        (Some(given), Some(stored)) => (given - stored).abs() <= 1e-9,
+        (Some(given), Some(stored)) => near(given, stored),
         _ => given.trim() == stored.trim(),
     }
 }
@@ -68,5 +82,19 @@ mod tests {
             assert_eq!(is_stored_length(&s, Some(&given), &Expr::new(stored)), same, "{given} for {stored} in {units}");
         }
         assert!(!is_stored_length(&Session::default(), None, &Expr::new("5")));
+    }
+
+    /// One length in two units is the same one, `0.7 in` and 17.78 mm too, which round apart; one
+    /// 5e-10 mm longer is stored for an edit, and not the same.
+    #[test]
+    fn a_length_a_little_longer_is_not_the_same() {
+        let s = Session::default();
+        for (given, stored, same) in
+            [("1", "1", true), ("0.1 cm", "1", true), ("0.7 in", "17.78", true), ("1.0000000005", "1", false), ("0", "0", true)]
+        {
+            let (given, stored) = (Expr::new(given), Expr::new(stored));
+            assert_eq!(is_same_length(&s, &given, &stored), same, "{given} for {stored}");
+            assert!(is_stored_length(&s, Some(&json!(given.as_str())), &stored), "{given} for {stored}");
+        }
     }
 }

@@ -7095,7 +7095,7 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
 
 /// Edit Feature of a surface change made with the root active on a sheet of a moved part: OK on an
 /// unchanged form keeps the saved points, which the command takes where the sheet is shown; the
-/// places of a Thicken's varying thickness among them.
+/// places of a Thicken's varying thickness and of an Offset's varying distance among them.
 #[test]
 fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
     let cases = [
@@ -7113,7 +7113,11 @@ fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
             "surface.chamfer",
             json!({"a": {"body": "Post", "point": [113, 5, 5]}, "b": {"body": "Sheet", "point": [118, 5, 0]}, "distance": 1, "trim": "first"}),
         ),
-        // Its window shows the size at the first place alone.
+        // The windows of these two show the size at the first place alone.
+        (
+            "surface.offset",
+            json!({"body": "Next", "faces": [[140, 5, 0]], "distance": {"sizes": [{"at": [130, 0, 0], "size": 1}, {"at": [150, 0, 0], "size": 3}]}}),
+        ),
         ("surface.thicken", json!({"bodies": ["Next"], "thickness": {"sizes": [{"at": [130, 0, 0], "size": 1}, {"at": [150, 0, 0], "size": 3}]}})),
     ];
     for (command, params) in cases {

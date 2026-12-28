@@ -2515,6 +2515,24 @@ impl Body {
         solidcore_record::Plane::new(o, u, v)
     }
 
+    /// [`Body::planar_face`] of a face whose surface is that plane itself: a B-spline face only where
+    /// every control point is on it to rounding ([`cad_geom::plane_geom::on_one_plane`]), and not
+    /// where the kernel finds it flat within the face's tolerance. For what multiplies the face's
+    /// normal by a length: a bow within the tolerance could grow past it.
+    pub(crate) fn exact_plane(&self, index: usize) -> Option<solidcore_record::Plane> {
+        let plane = self.planar_face(index)?;
+        let net: Vec<Vec3> = match self.record.faces.get(index).map(|face| &face.surface) {
+            Some(Surface::Spline { points, .. }) => points.iter().flatten().map(|p| v3(*p)).collect(),
+            Some(Surface::RationalSpline { homogeneous, .. }) => {
+                homogeneous.iter().flatten().map(|[x, y, z, w]| Vec3::new(x / w, y / w, z / w)).collect()
+            }
+            _ => return Some(plane),
+        };
+        // (the face's vertex, which `planar_face` goes through, is on it within its tolerance)
+        let origin = *net.first()?;
+        cad_geom::plane_geom::on_one_plane(&net, plane.normal()).then_some(solidcore_record::Plane { origin, ..plane })
+    }
+
     /// The plane of B-spline face `index` when the kernel finds it flat: SMLib's `IsPlanar` at
     /// the face's own tolerance, with the normal facing out of the material as the face is used
     /// ([`solidcore_ops::Body::face_plane_normal`]), through the face's first vertex. A loft's

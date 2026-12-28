@@ -2651,9 +2651,16 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceOffset { faces, body, .. } => {
+        FeatureKind::SurfaceOffset { faces, body, shown_pick, picks_on_bodies, .. } => {
             let on = body.as_ref().map(|b| b.as_ref());
-            (Surf::simple_restore(kind)?, vec![faces.iter().filter_map(|p| crate::dialogs::saved_face_sel(s, on, p.0)).collect()])
+            let pick = |p: Vec3| {
+                if *shown_pick && !*picks_on_bodies {
+                    crate::dialogs::shown_face_sel(s, on, solidcraft_engine::doc::apply_point(frame, p))
+                } else {
+                    crate::dialogs::saved_face_sel(s, on, p)
+                }
+            };
+            (Surf::simple_restore(kind)?, vec![faces.iter().filter_map(|p| pick(p.0)).collect()])
         }
         FeatureKind::SurfaceRuled { body, edges, distance, mode, angle, direction, flip, corners, face, picks_on_bodies, .. } => {
             let k = Surf::Ruled {

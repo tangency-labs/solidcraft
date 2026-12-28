@@ -367,7 +367,7 @@ fn a_varying_thickness_given_on_its_own_is_dropped_with_a_warning() {
         }
         let saved_with = serde_json::from_value(fields.remove("distances_saved_with").unwrap()).unwrap();
         let mut feature: Feature = serde_json::from_value(f).unwrap();
-        let said = crate::settle_recorded(&mut feature, saved_with);
+        let said = crate::settle_recorded(&mut feature, Some(saved_with), None);
         let FeatureKind::Thicken { thickness: left, varying: None, distances_saved_with: None, .. } = &feature.kind else {
             panic!("one thickness: {:?}", feature.kind)
         };

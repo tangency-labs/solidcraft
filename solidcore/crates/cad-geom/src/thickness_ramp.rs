@@ -65,8 +65,29 @@ impl ThicknessRamp {
     #[must_use]
     pub fn slope(&self) -> Option<(Vec3, f64)> {
         // Not `normalized`, whose floor is for lengths in mm: a rate of 5e-10 per mm is 1e-6 over 2 m.
-        let rate = self.gradient.dot(self.gradient).sqrt();
-        (rate > 0.0).then(|| (self.gradient * (1.0 / rate), rate))
+        // By its largest part first: the square of a rate past 1e154 or under 1e-162 is no number.
+        let g = self.gradient;
+        let largest = g.x.abs().max(g.y.abs()).max(g.z.abs());
+        (largest > 0.0).then(|| {
+            let scaled = g / largest;
+            let len = scaled.dot(scaled).sqrt();
+            (scaled / len, largest * len)
+        })
+    }
+
+    /// Whether `other` is the same thickness at every point, given at other places of one line or
+    /// the other way round: as much at one point, and the same gradient, each to rounding.
+    #[must_use]
+    pub fn same_as(&self, other: &ThicknessRamp) -> bool {
+        /// Some thousands of roundings, of what is compared.
+        const ROUNDING: f64 = 1e-12;
+        let rate = |r: &ThicknessRamp| r.slope().map_or(0.0, |(_, rate)| rate);
+        let rates = rate(self) + rate(other);
+        let turned = self.gradient - other.gradient;
+        let reach = self.from.len() + other.from.len();
+        let size = self.from_thickness.abs() + other.from_thickness.abs() + rates * reach;
+        turned.len() <= ROUNDING * rates
+            && (self.at(other.from) - other.from_thickness).abs() <= ROUNDING * size
     }
 
     /// The thickness's least and greatest values over a set that reaches `[low, high]` along
@@ -98,6 +119,29 @@ impl ThicknessRamp {
             origin + normal * (c * self.at(origin)),
             normal - in_plane * c,
         )
+    }
+
+    /// The affine map that carries a flat sheet (the plane through `origin` with unit normal
+    /// `normal`) onto its skin at `c = 1` ([`ThicknessRamp::skin_plane`]), each point `p` of the
+    /// sheet to `p + t(p)·normal`: `x ↦ x + (t(origin) + g_P·(x − origin))·normal`, `g_P` the
+    /// gradient's part in the plane. A shear along the normal and a move, of determinant
+    /// `1 + g_P·normal = 1`: it keeps handedness and volume, lines stay lines and a conic a conic.
+    /// The matrix is in the row-vector convention (`p' = p·A + b`): rows 0-2 the images of x, y
+    /// and z, row 3 the move.
+    #[must_use]
+    pub fn skin_shear(&self, origin: Vec3, normal: Vec3) -> [[f64; 4]; 4] {
+        let in_plane = self.gradient - normal * self.gradient.dot(normal);
+        let row = |axis: Vec3| {
+            let image = axis + normal * in_plane.dot(axis);
+            [image.x, image.y, image.z, 0.0]
+        };
+        let by = normal * (self.at(origin) - in_plane.dot(origin));
+        [
+            row(Vec3::new(1.0, 0.0, 0.0)),
+            row(Vec3::new(0.0, 1.0, 0.0)),
+            row(Vec3::new(0.0, 0.0, 1.0)),
+            [by.x, by.y, by.z, 1.0],
+        ]
     }
 }
 
@@ -168,6 +212,55 @@ mod tests {
         );
     }
 
+    /// A rate whose square is no number still has a unit direction: 1 to 1e200 over 1 mm along +X
+    /// grows by 1e200 per mm, and 0 to 1e-200 by 1e-200, along +X. At 45° in XY, 0 to 1e200 over
+    /// (1, 1, 0) grows by 1e200/√2 along (1, 1, 0)/√2.
+    #[test]
+    fn a_very_steep_or_slight_ramp_keeps_its_slope() {
+        for (to, first, last, along, want) in [
+            (v(1.0, 0.0, 0.0), 1.0, 1e200, v(1.0, 0.0, 0.0), 1e200),
+            (v(1.0, 0.0, 0.0), 0.0, 1e-200, v(1.0, 0.0, 0.0), 1e-200),
+            (
+                v(1.0, 1.0, 0.0),
+                0.0,
+                1e200,
+                v(0.5f64.sqrt(), 0.5f64.sqrt(), 0.0),
+                1e200 * 0.5f64.sqrt(),
+            ),
+        ] {
+            let r = ThicknessRamp::new(v(0.0, 0.0, 0.0), first, to, last).unwrap();
+            let (dir, rate) = r.slope().unwrap();
+            assert!(
+                (dir - along).len() < 1e-15 && (rate / want - 1.0).abs() < 1e-15,
+                "{last}: {dir} {rate}"
+            );
+        }
+    }
+
+    /// 1 at x = 0 to 3 at x = 16 is 1 + x/8, as is 3 at x = 16 to 1 at x = 0, or 2 at x = 8 to 6 at
+    /// x = 40. Another rate, the same rate from another thickness, and the same two thicknesses
+    /// along another line are not it. 3x between 0.1 and 0.3, and between 0.2 and 0.7, agrees to
+    /// rounding.
+    #[test]
+    fn a_ramp_is_the_same_from_whichever_places() {
+        let along = |a: f64, ta: f64, b: f64, tb: f64| {
+            ThicknessRamp::new(v(a, 0.0, 0.0), ta, v(b, 0.0, 0.0), tb).unwrap()
+        };
+        let ramp = along(0.0, 1.0, 16.0, 3.0);
+        for same in [ramp, along(16.0, 3.0, 0.0, 1.0), along(8.0, 2.0, 40.0, 6.0)] {
+            assert!(ramp.same_as(&same) && same.same_as(&ramp), "{same:?}");
+        }
+        assert!(along(0.1, 0.3, 0.3, 0.9).same_as(&along(0.2, 0.6, 0.7, 2.1)));
+        let across = ThicknessRamp::new(v(0.0, 0.0, 0.0), 1.0, v(0.0, 16.0, 0.0), 3.0).unwrap();
+        for other in [
+            along(0.0, 1.0, 16.0, 3.000001),
+            along(0.0, 1.000001, 16.0, 3.000001),
+            across,
+        ] {
+            assert!(!ramp.same_as(&other) && !other.same_as(&ramp), "{other:?}");
+        }
+    }
+
     /// The issue's ramp over the sheet on XY (normal +Z): the skin `p + t(p)·Z` is the plane
     /// through (0, 0, 1) with normal (−0.1, 0, 1); (20, 0, 3) and (20, 20, 3) lie on it
     /// ((20, 0, 2)·(−0.1, 0, 1) = 0). Half each way (c = ½): through (0, 0, 0.5), normal
@@ -201,5 +294,37 @@ mod tests {
         let (o, m) = slant.skin_plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 1.0);
         assert_eq!(m, v(-0.1, 0.0, 1.0));
         assert!((v(20.0, 0.0, 3.0) - o).dot(m).abs() < 1e-15);
+    }
+
+    /// The shear carries the sheet's points onto the skin plane. On XY with the ramp 3 at x = 40
+    /// falling to 1.5 at x = 80 (−1.5/40 = −0.0375 per unit), (40, 0, 0) goes to z = 3,
+    /// (60, 7, 0) to 3 − 20·0.0375 = 2.25 and (80, 20, 0) to 1.5, x and y as they were. On the
+    /// slanted plane through (1, 2, 3) with normal (0, 0.6, 0.8) and a ramp not along it, each
+    /// point `p` lands on `p + t(p)·n` and on `skin_plane`'s plane.
+    #[test]
+    fn the_shear_carries_a_flat_sheet_onto_its_skin() {
+        let under = |m: &[[f64; 4]; 4], p: Vec3| {
+            let c = |j: usize| p.x * m[0][j] + p.y * m[1][j] + p.z * m[2][j] + m[3][j];
+            v(c(0), c(1), c(2))
+        };
+        let r = ThicknessRamp::new(v(40.0, 0.0, 0.0), 3.0, v(80.0, 0.0, 0.0), 1.5).unwrap();
+        let m = r.skin_shear(v(10.0, 5.0, 0.0), v(0.0, 0.0, 1.0));
+        for (p, z) in [
+            (v(40.0, 0.0, 0.0), 3.0),
+            (v(60.0, 7.0, 0.0), 2.25),
+            (v(80.0, 20.0, 0.0), 1.5),
+        ] {
+            assert!((under(&m, p) - v(p.x, p.y, z)).len() < 1e-14, "{p}");
+        }
+        let (o, n) = (v(1.0, 2.0, 3.0), v(0.0, 0.6, 0.8));
+        let r = ThicknessRamp::new(v(0.0, 0.0, 0.0), -1.0, v(10.0, 5.0, -4.0), 2.0).unwrap();
+        let (m, (so, sn)) = (r.skin_shear(o, n), r.skin_plane(o, n, 1.0));
+        // Two directions in the plane: X, and (0, 0.8, −0.6).
+        for (a, b) in [(0.0, 0.0), (3.0, 0.0), (0.0, 5.0), (-7.0, 2.0)] {
+            let p = o + v(1.0, 0.0, 0.0) * a + v(0.0, 0.8, -0.6) * b;
+            let q = under(&m, p);
+            assert!((q - (p + n * r.at(p))).len() < 1e-14, "{p}");
+            assert!((q - so).dot(sn).abs() < 1e-14, "{p}");
+        }
     }
 }

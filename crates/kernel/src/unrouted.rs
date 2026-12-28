@@ -418,6 +418,33 @@ pub fn offset_surface_with(
     solidcraft_kernel_solidcore::offset_surface_with(body, faces, distance, tolerance, corners)
 }
 
+/// [`solidcraft_kernel_solidcore::offset_surface_each`], marking the OffsetFaces operation's
+/// family used, as [`offset_surface`] does.
+pub fn offset_surface_each(
+    body: &Body,
+    faces: &[usize],
+    distances: &[f64],
+    tolerance: f64,
+    corners: OffsetCorners,
+) -> Result<(Body, Vec<OffsetKeptApart>)> {
+    let _ = which(OpKind::OffsetFaces);
+    solidcraft_kernel_solidcore::offset_surface_each(body, faces, distances, tolerance, corners)
+}
+
+/// [`solidcraft_kernel_solidcore::offset_surface_varying`], marking the OffsetFaces operation's
+/// family used, as [`offset_surface`] does: faces each by its own distance, which may change at a
+/// constant rate across a flat one (tangency-labs/solidcraft#34045).
+pub fn offset_surface_varying(
+    body: &Body,
+    faces: &[usize],
+    distances: &[FaceDistance],
+    tolerance: f64,
+    corners: OffsetCorners,
+) -> Result<(Body, Vec<OffsetKeptApart>)> {
+    let _ = which(OpKind::OffsetFaces);
+    solidcraft_kernel_solidcore::offset_surface_varying(body, faces, distances, tolerance, corners)
+}
+
 /// [`solidcraft_kernel_solidcore::offset_tool`], marking the OffsetFaces operation's family used.
 /// Asked first of the kernel holding the body, adopted over `[b]`; else solidcore's.
 #[allow(clippy::too_many_arguments)]
@@ -542,10 +569,12 @@ mod tests {
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
         let (with, kept_apart) = offset_surface_with(&cube, &all, 1.0, 0.01, OffsetCorners::Apart).expect("offset");
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
+        let (each, _) = offset_surface_each(&cube, &all, &vec![1.0; all.len()], 0.01, OffsetCorners::Apart).expect("offset");
+        assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
         let direct = solidcraft_kernel_solidcore::offset_surface(&cube, &all, 1.0, 0.01).expect("offset");
         assert!(take_used().is_empty(), "solidcore's own marks nothing");
         assert!(kept_apart.is_empty());
-        for b in [&moved, &with] {
+        for b in [&moved, &with, &each] {
             assert_eq!((b.face_count(), b.shell_count()), (6, 6));
             assert_eq!((b.face_count(), b.shell_count()), (direct.face_count(), direct.shell_count()));
         }

@@ -7,7 +7,7 @@ use solidcraft_doc::{
     RuledCorners, RuledMode, SurfaceFilletType, TrimCurves, expr::Kind,
 };
 use solidcraft_doc::{BodyName, SketchId};
-use solidcraft_doc::{Dir, FacePick, Position};
+use solidcraft_doc::{Dir, FacePick, Position, SizePlaces, VaryingFaceDistance};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{Construction, Continuity};
 
@@ -15,7 +15,7 @@ use super::CommandSpec;
 use super::features::{
     add_feature, add_feature_local, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id,
 };
-use super::varying_size::{is_stored_length, varying_size};
+use super::varying_size::{is_same_length, varying_size};
 use crate::params::{bad, bool_, direction3, expr, expr_problem, num_any, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
@@ -115,7 +115,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_offset")
         .contract(&OFFSET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape; faces across a sharp edge are joined exactly, without it); corners?: extended|apart (default extended: picked faces that turn sharply across an edge they share move as one sheet, each extended until the offsets meet or trimmed where they cross; faces it cannot join (facing different ways, three on one edge, a face left with nothing) move apart, with a warning naming them; apart: each face moves on its own and they come apart there, as features saved before it build). Every face moves to its exact offset, none is fitted: a sphere stays a sphere, a spline face keeps its exact offset surface, and an offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("faces: [[x,y,z]] (points on the faces); body?; distance: expr | {sizes: [{at: [x,y,z], size: expr}, {at, size}]} | [expr or {sizes}, …] (signed, along the faces' normals; 0 copies the faces; {sizes}: a distance that varies across a flat face, a size at each of two different places, changing evenly along the line through them and on at that rate past them, the places in world coordinates, where the sheet is shown, or with frame: component beside sizes where it is modelled, as timeline.inspect has them; a list gives each point of `faces` its own, in its order, with `chain` for the pick's whole chain: across a sharp edge two faces at different distances still meet where their offsets do, as at one distance; two faces that meet smoothly can't take different distances with corners extended, as their offsets never meet); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape; faces across a sharp edge are joined exactly, without it); corners?: extended|apart (default extended: picked faces that turn sharply across an edge they share move as one sheet, each extended until the offsets meet or trimmed where they cross; faces it cannot join (facing different ways, three on one edge, a face left with nothing) move apart, with a warning naming them; apart: each face moves on its own and they come apart there, as features saved before it build). Every face moves to its exact offset, none is fitted: a sphere stays a sphere, a spline face keeps its exact offset surface, and an offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.midsurface", "Midsurface", crate::checked!("surface.midsurface", midsurface)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_midsurface")
@@ -841,7 +841,13 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
 /// any body). An edit that keeps the body and picks keeps what the feature had, so one saved with
 /// picks where the sheet is modelled stays so. An Offset Surface, Ruled or Untrim with `shown_pick`
 /// then keeps its picks on the source ([`keep_picks_on_source`]).
-fn pick_frame(s: &Session, mut kind: FeatureKind) -> FeatureKind {
+fn pick_frame(s: &Session, kind: FeatureKind) -> FeatureKind {
+    pick_frame_given(s, kind, false)
+}
+
+/// [`pick_frame`]; with `in_world`, of an Offset Surface with points said to be given in the world: its
+/// picks are read there too, also where they have the numbers of the saved ones.
+fn pick_frame_given(s: &Session, mut kind: FeatureKind, in_world: bool) -> FeatureKind {
     use FeatureKind::{Patch, SurfaceOffset, SurfaceRuled, SurfaceUntrim};
     let redefined = s.redefining.and_then(|id| s.doc.feature(id));
     let old = redefined.map(|f| &f.kind);
@@ -859,7 +865,9 @@ fn pick_frame(s: &Session, mut kind: FeatureKind) -> FeatureKind {
         (Some(SurfaceOffset { picks_on_bodies: true, .. }), SurfaceOffset { .. })
         | (Some(SurfaceRuled { picks_on_bodies: true, .. }), SurfaceRuled { .. })
         | (Some(SurfaceUntrim { picks_on_bodies: true, .. }), SurfaceUntrim { .. }) => Some(true),
-        (Some(SurfaceOffset { body: a, faces: x, shown_pick, .. }), SurfaceOffset { body: b, faces: y, .. }) if a == b && x == y => Some(*shown_pick),
+        (Some(SurfaceOffset { body: a, faces: x, shown_pick, .. }), SurfaceOffset { body: b, faces: y, .. }) if a == b && x == y && !in_world => {
+            Some(*shown_pick)
+        }
         (Some(SurfaceRuled { body: a, edges: x, shown_pick, .. }), SurfaceRuled { body: b, edges: y, .. }) if a == b && x == y => Some(*shown_pick),
         (Some(SurfaceUntrim { face: a, shown_pick, .. }), SurfaceUntrim { face: b, .. }) if a == b => Some(*shown_pick),
         // A patch goes on following its source whatever the edit picks (#41739). The picks are given
@@ -949,8 +957,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     if faces.is_empty() || faces.len() > 10_000 {
         return Err(bad(cmd, "`faces` must list points on the faces to offset"));
     }
-    let distance = required_expr(p, "distance", cmd, "`distance` is required")?;
-    check_expr(s, &distance, Kind::Length, cmd, "distance")?;
+    let (distance, face_distances, varying) = offset_distances(s, p, faces.len(), cmd)?;
     let tolerance = expr(p, "tolerance");
     if let Some(t) = &tolerance {
         check_expr(s, t, Kind::Length, cmd, "tolerance")?;
@@ -959,6 +966,10 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         faces: faces.into_iter().map(FacePick).collect(),
         body: str_(p, "body").map(BodyName::from),
         distance,
+        face_distances,
+        varying,
+        distances_saved_with: None,
+        varying_saved_with: None,
         chain: bool_(p, "chain").unwrap_or(false),
         tolerance,
         stays_surface: stays_surface(p, cmd)?,
@@ -966,7 +977,117 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         shown_pick: false,
         picks_on_bodies: false,
     };
-    add_feature(s, p, pick_frame(s, kind))
+    let modelled = modelled_places(p.get("distance"), &kind);
+    let mut kind = pick_frame_given(s, kind, modelled.iter().any(Option::is_none));
+    put_modelled_places(s, &mut kind, modelled).map_err(|why| bad(cmd, why))?;
+    add_feature(s, p, kind)
+}
+
+/// The places of each distance of `kind`, a Surface Offset, that varies, where `given`, its `distance`,
+/// says that they are where the sheet is modelled (`frame`); `None` for one given in the world.
+fn modelled_places(given: Option<&Value>, kind: &FeatureKind) -> Vec<Option<SizePlaces>> {
+    let FeatureKind::SurfaceOffset { varying, .. } = kind else { return Vec::new() };
+    let one = |v: &VaryingFaceDistance| match given {
+        Some(Value::Array(list)) => list.get(v.face.unwrap_or(0)),
+        one => one,
+    };
+    varying.iter().map(|v| one(v).is_some_and(crate::schema::sizes::in_component).then(|| v.places.clone())).collect()
+}
+
+/// Puts the places given where the sheet is modelled ([`modelled_places`]) into a Surface Offset whose
+/// picks [`pick_frame_given`] has put where the feature keeps them, which is in the sheet's own frame too:
+/// on it (`picks_on_bodies`), or in the component it is not apart from. `Err` where they are in neither.
+fn put_modelled_places(s: &Session, kind: &mut FeatureKind, modelled: Vec<Option<SizePlaces>>) -> std::result::Result<(), String> {
+    let FeatureKind::SurfaceOffset { varying, shown_pick, picks_on_bodies, .. } = kind else { return Ok(()) };
+    // `add_feature` takes the points from the world into the active component
+    let active = if super::component::moves_into_active_frame(s) { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
+    for (v, places) in varying.iter_mut().zip(modelled) {
+        let Some(mut places) = places else { continue };
+        if *shown_pick && !*picks_on_bodies {
+            return Err(r#"places with `frame` "component" are where one sheet is modelled: name it in `body`"#.into());
+        }
+        places.move_by(&active);
+        v.places = places;
+    }
+    Ok(())
+}
+
+/// Surface Offset's `distance`, as the feature saves it: its one distance, each pick's own where they
+/// differ, and those that vary. One for every face, or (#34044) a list, each pick's own, in the
+/// order of `faces`; either may vary across the face (#34045, [`one_or_varying`]).
+fn offset_distances(s: &Session, p: &Value, faces: usize, cmd: &str) -> Result<(Expr, Vec<Expr>, Vec<VaryingFaceDistance>)> {
+    let every = |(distance, places): (Expr, Option<SizePlaces>)| {
+        let varying = places.map(|places| VaryingFaceDistance { face: None, places });
+        (distance, Vec::new(), varying.into_iter().collect())
+    };
+    let list = match p.get("distance") {
+        None | Some(Value::Null) => return Err(bad(cmd, "`distance` is required")),
+        Some(Value::Array(list)) => list,
+        Some(one) => return Ok(every(one_or_varying(s, one, "distance", VaryingFaceDistance::PLACES, cmd)?)),
+    };
+    if list.len() != faces {
+        return Err(bad(
+            cmd,
+            format!(
+                "`distance` lists {} distances for {faces} picked faces: give one per point of `faces`, in its order, or one for all",
+                list.len()
+            ),
+        ));
+    }
+    let mut each = Vec::with_capacity(list.len());
+    for (i, v) in list.iter().enumerate() {
+        each.push(one_or_varying(s, v, &format!("distance[{i}]"), VaryingFaceDistance::PLACES, cmd)?);
+    }
+    let first = each.first().cloned().ok_or_else(|| bad(cmd, "`distance` is required"))?;
+    // the same in every entry is that distance for every face: saved as one, as before (places with
+    // the same numbers in another frame are others)
+    let framed = |v: &Value| crate::schema::sizes::in_component(v);
+    let one_frame = first.1.is_none() || list.windows(2).all(|two| two.first().map(framed) == two.last().map(framed));
+    if one_frame && each.iter().all(|one| *one == first) {
+        return Ok(every(first));
+    }
+    let (own, places): (Vec<Expr>, Vec<Option<SizePlaces>>) = each.into_iter().unzip();
+    let (distance, _) = first;
+    // each pick's own distance is saved even where they are equal: one that varies is one pick's
+    let varying =
+        places.into_iter().enumerate().filter_map(|(i, places)| places.map(|places| VaryingFaceDistance { face: Some(i), places })).collect();
+    Ok((distance, own, varying))
+}
+
+/// A length, or one that varies between two places ([`varying_size`]; `places` says where they go),
+/// as a feature saves it: its own size and, where it varies, the places. `at` is the parameter's
+/// name for messages.
+fn one_or_varying(s: &Session, given: &Value, at: &str, places: &str, cmd: &str) -> Result<(Expr, Option<SizePlaces>)> {
+    if let Value::Object(varying) = given {
+        // the places can be anywhere, so one size at each is one length, saved as one; a length
+        // is the same however it is written, both read in the design's units. An edit that gives
+        // back sizes the feature has saved so leaves them: the next one's name may be read
+        let (own, places) = varying_size(s, varying, at, places, cmd)?;
+        let first = Expr::new(s.doc.with_design_unit(&own, Kind::Length));
+        let one = places.then.iter().all(|next| is_same_length(s, &next.size, &first)) && !gives_back_saved(s, &own, &places);
+        return Ok((own, (!one).then_some(places)));
+    }
+    let own = expr(&serde_json::json!({ "length": given }), "length").ok_or_else(|| bad(cmd, format!("`{at}` {}", expr_problem(Some(given)))))?;
+    check_expr(s, &own, Kind::Length, cmd, at)?;
+    Ok((own, None))
+}
+
+/// Whether `timeline.redefine` is running and its feature has a size that varies from `own` to the
+/// sizes at `places`: the edit gives back what is saved.
+fn gives_back_saved(s: &Session, own: &Expr, places: &SizePlaces) -> bool {
+    let Some(old) = s.redefining.and_then(|id| s.doc.feature(id)) else { return false };
+    let is_saved = |was: &Expr, at: &SizePlaces| {
+        is_same_length(s, own, was)
+            && at.then.len() == places.then.len()
+            && places.then.iter().zip(&at.then).all(|(now, was)| is_same_length(s, &now.size, &was.size))
+    };
+    match &old.kind {
+        FeatureKind::Thicken { thickness, varying: Some(at), .. } => is_saved(thickness, at),
+        FeatureKind::SurfaceOffset { distance, face_distances, varying, .. } => {
+            varying.iter().any(|v| is_saved(v.face.and_then(|pick| face_distances.get(pick)).unwrap_or(distance), &v.places))
+        }
+        _ => false,
+    }
 }
 
 /// Surface Offset's `corners` (#32027): `"extended"` (the default: faces across a sharp edge move
@@ -1860,14 +1981,16 @@ fn keep_places_on_first_sheet(
     let first = bodies.first().or_else(|| sheets.first());
     let named = |sheet: &String| bodies.is_empty().then(|| BodyName::from(sheet));
     if modelled {
-        let saved_on = s.redefining.and_then(|id| s.doc.feature(id)).and_then(|old| solidcraft_doc::sheet_of_places(&old.kind));
-        let Some(on) = saved_on else { return Ok((places, first.and_then(named))) };
+        let old = s.redefining.and_then(|id| s.doc.feature(id)).map(|old| &old.kind);
+        let Some((old, on)) = old.and_then(|old| Some((old, solidcraft_doc::sheet_of_places(old)?))) else {
+            return Ok((places, first.and_then(named)));
+        };
         // Features give their sheets anew each time: the places' own is kept while it is one of them.
         let stays = bodies.first().map_or_else(|| sheets.iter().any(|sheet| on == sheet), |first| on == first);
         if stays {
             return Ok((places, bodies.is_empty().then(|| on.clone())));
         }
-        places.move_by(&frame(on).ok_or_else(|| solidcraft_doc::sheet_of_places_gone(on))?);
+        places.move_by(&frame(on).ok_or_else(|| solidcraft_doc::sheet_of_places_gone(old, on))?);
     }
     let Some(first) = first else { return Ok((places, None)) };
     if let Some(into) = frame(first).and_then(|frame| solidcraft_doc::mat_inverse(&frame)) {
@@ -1876,20 +1999,13 @@ fn keep_places_on_first_sheet(
     Ok((places, named(first)))
 }
 
-/// Surface Thicken's `thickness` (#34045): one length, or one that varies between two places
-/// ([`varying_size`]). Whether it stays on one side of zero over the sheet is the kernel's to check.
-fn thicken_thickness(s: &Session, p: &Value, cmd: &str) -> Result<(Expr, Option<solidcraft_doc::SizePlaces>)> {
-    if let Some(Value::Object(varying)) = p.get("thickness") {
-        // the places can be anywhere, so one size at each is one thickness, saved as one; a length
-        // is the same however it is written, both read in the design's units
-        let (thickness, places) = varying_size(s, varying, "thickness", solidcraft_doc::VARYING_THICKNESS_PLACES, cmd)?;
-        let first = Expr::new(s.doc.with_design_unit(&thickness, Kind::Length));
-        let one = places.then.iter().all(|next| is_stored_length(s, Some(&Value::from(next.size.as_str())), &first));
-        return Ok((thickness, (!one).then_some(places)));
+/// Surface Thicken's `thickness` (#34045, [`one_or_varying`]). Whether it stays on one side of zero
+/// over the sheet is the kernel's to check.
+fn thicken_thickness(s: &Session, p: &Value, cmd: &str) -> Result<(Expr, Option<SizePlaces>)> {
+    match p.get("thickness") {
+        None | Some(Value::Null) => Err(bad(cmd, "`thickness` is required")),
+        Some(given) => one_or_varying(s, given, "thickness", solidcraft_doc::VARYING_THICKNESS_PLACES, cmd),
     }
-    let thickness = required_expr(p, "thickness", cmd, "`thickness` is required")?;
-    check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
-    Ok((thickness, None))
 }
 
 fn extend(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2225,6 +2341,24 @@ mod tests {
 
     fn area(s: &Session, name: &str) -> f64 {
         solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().area
+    }
+
+    /// The design `name` that a release saved, opened: in a window, which shows the file's own model
+    /// while the design is built, or without one. Each feature builds, and no body of the file's
+    /// model is kept in the design in place of what its features build, nor said to differ.
+    fn opened_as_designed(name: &str, windowed: bool) -> (Session, Value) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name);
+        let mut s = Session::default();
+        if windowed {
+            s.open_stale = Some(Box::new(|_| {}));
+        }
+        let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let rebuilt = s.settle_recheck(true).join(" ");
+        let said = opened["warnings"].to_string();
+        assert!(!said.contains("came out differently") && rebuilt.is_empty(), "windowed: {windowed}: {opened} {rebuilt}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "windowed: {windowed}: {:?}", s.model.results);
+        assert!(!s.doc.features.iter().any(|f| f.name.contains("Saved Model")), "windowed: {windowed}: {:?}", s.doc.features);
+        (s, opened)
     }
 
     #[test]
@@ -10423,6 +10557,1583 @@ mod tests {
         assert_eq!(shells(&old, "Joined"), 2);
     }
 
+    /// Offset Surface at a distance per face (#34044), the issue's L: lines (0,0)-(20,0)-(20,20)
+    /// extruded 10, face 1 (on y = 0, facing -y) by 2 and face 2 (on x = 20, facing +x) by 4.
+    /// Face 1 lies on y = -2, face 2 on x = 24, joined where those planes meet: 24 × 10 + 22 × 10
+    /// = 460 mm², one shell. The list is saved (`face_distances`, `distance` its first) and
+    /// survives undo, redo and reopening; a parameter in one entry follows a change (w = 4 → 6:
+    /// 260 + 220 = 480); the same distance in every entry is the single distance's offset, bit for
+    /// bit, and saves no list; a feature with one distance saves none either, as before. A list
+    /// of the wrong length or an entry that isn't a length is refused, and so are two faces that
+    /// meet smoothly at different distances, by name. A redefine with one distance, the window's
+    /// (the first, unchanged), keeps the list; a new one moves every face by it.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_surface_takes_a_distance_per_face() {
+        let l = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+        };
+        let faces = json!([[10, 0, 5], [20, 10, 5]]);
+        let bbox = |s: &Session, name: &str| solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().bbox;
+        let shells = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().body.shell_count();
+        let mut s = Session::default();
+        l(&mut s);
+        run(&mut s, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        assert!((area(&s, "O") - 460.0).abs() < 1e-9, "{}", area(&s, "O"));
+        let b = bbox(&s, "O");
+        assert!((b.min.y + 2.0).abs() < 1e-9 && (b.max.x - 24.0).abs() < 1e-9, "{b:?}");
+        assert_eq!(shells(&s, "O"), 1);
+        let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let off = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "Off").unwrap().clone();
+        assert_eq!((off["distance"].clone(), off["face_distances"].clone()), (json!("2"), json!(["2", "4"])), "{off}");
+        // undo, redo, reopen
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.world_state().unwrap().body("O").is_none());
+        run(&mut s, "edit.redo", json!({}));
+        assert!((area(&s, "O") - 460.0).abs() < 1e-9);
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "O") - 460.0).abs() < 1e-9 && shells(&cold, "O") == 1);
+
+        // a parameter in one entry follows a change
+        let mut p = Session::default();
+        l(&mut p);
+        run(&mut p, "parameters.add", json!({"name": "w", "expression": "4 mm"}));
+        run(&mut p, "surface.offset", json!({"body": "L", "faces": faces, "distance": ["2 mm", "w"], "body_name": "O"}));
+        assert!((area(&p, "O") - 460.0).abs() < 1e-9, "{}", area(&p, "O"));
+        run(&mut p, "parameters.change", json!({"name": "w", "expression": "6 mm"}));
+        assert!((area(&p, "O") - 480.0).abs() < 1e-9, "{}", area(&p, "O"));
+        assert!((bbox(&p, "O").max.x - 26.0).abs() < 1e-9);
+
+        // one distance in every entry is that distance's offset, bit for bit
+        let mut e = Session::default();
+        l(&mut e);
+        run(&mut e, "surface.offset", json!({"body": "L", "faces": faces, "distance": [3, "3 mm"], "body_name": "Each"}));
+        run(&mut e, "surface.offset", json!({"body": "L", "faces": faces, "distance": 3, "body_name": "One", "name": "One"}));
+        let st = e.world_state().unwrap();
+        let record = |name: &str| format!("{:?}", st.body(name).unwrap().body.record());
+        assert_eq!(record("Each"), record("One"));
+        let saved: Value = serde_json::from_str(&e.doc.to_json()).unwrap();
+        let one = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "One").unwrap().clone();
+        assert!(one.get("face_distances").is_none(), "a single distance saves no list: {one}");
+        run(&mut e, "surface.offset", json!({"body": "L", "faces": faces, "distance": ["3", "3"], "body_name": "Same", "name": "Same"}));
+        let saved: Value = serde_json::from_str(&e.doc.to_json()).unwrap();
+        let same = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "Same").unwrap().clone();
+        assert!(same.get("face_distances").is_none(), "one expression in every entry saves none: {same}");
+
+        // refused: the wrong length, an entry that isn't a length, nothing added
+        let before = s.doc.features.len();
+        for (distance, says) in [
+            (json!([2]), "`distance` lists 1 distances for 2 picked faces"),
+            (json!([2, 4, 6]), "`distance` lists 3 distances for 2 picked faces"),
+            (json!([2, "nope"]), "distance[1]"),
+            (json!([2, null]), "distance"),
+        ] {
+            let err = s.execute("surface.offset", &json!({"body": "L", "faces": faces, "distance": distance})).unwrap_err().to_string();
+            assert!(err.contains(says), "{distance}: {err}");
+        }
+        // two picks on one face at different distances: refused, naming the face
+        let err = s.execute("surface.offset", &json!({"body": "L", "faces": [[10, 0, 5], [5, 0, 5]], "distance": [2, 3]})).unwrap_err().to_string();
+        assert!(err.contains("is given two distances, 2 mm and 3 mm"), "{err}");
+        assert_eq!(s.doc.features.len(), before);
+
+        // faces meeting smoothly at different distances never meet: refused, naming them
+        let mut t = Session::default();
+        run(&mut t, "sketch.create", json!({"plane": "XY", "name": "T"}));
+        // a line along +x into an arc tangent to it (centre (0, 10), from (0, 0) to (10, 10))
+        let a = run(&mut t, "sketch.line", json!({"points": [[-20, 0], [0, 0]]}))["created"]["curves"][0].clone();
+        let b = run(&mut t, "sketch.arc.center_point", json!({"center": [0, 10], "start": [0, 0], "end": [10, 10]}))["created"]["curves"][0].clone();
+        run(&mut t, "sketch.finish", json!({}));
+        run(&mut t, "surface.extrude", json!({"sketch": "T", "curves": [a, b], "distance": 10, "body_name": "Tan"}));
+        let on_arc = [10.0 / 2f64.sqrt(), 10.0 - 10.0 / 2f64.sqrt(), 5.0];
+        let err = t.execute("surface.offset", &json!({"body": "Tan", "faces": [[-10, 0, 5], on_arc], "distance": [2, 4]})).unwrap_err().to_string();
+        assert!(err.contains("meet smoothly") && err.contains("never meet"), "{err}");
+        run(
+            &mut t,
+            "surface.offset",
+            json!({"body": "Tan", "faces": [[-10, 0, 5], on_arc], "distance": [2, 4], "corners": "apart", "body_name": "Apart"}),
+        );
+        assert_eq!(shells(&t, "Apart"), 2);
+        // 3.3 and 1.1*3, which differ by rounding alone (3.3000000000000003), are one distance: one sheet
+        // of 20 × 10 and a quarter cylinder r 13.3, 200 + 66.5π; so are they for two picks on one chain
+        for (name, chain) in [("Rounded", false), ("Chained", true)] {
+            let params = json!({"body": "Tan", "faces": [[-10, 0, 5], on_arc], "distance": ["3.3", "1.1*3"], "chain": chain, "body_name": name});
+            run(&mut t, "surface.offset", params);
+            assert!((area(&t, name) - 200.0 - 66.5 * std::f64::consts::PI).abs() < 1e-6 && shells(&t, name) == 1, "{}", area(&t, name));
+        }
+        // with `chain` each of those picks is both faces, which can't take two distances, joined
+        // or apart: refused by name, never moved by one after the other
+        for corners in ["extended", "apart"] {
+            let params = json!({"body": "Tan", "faces": [[-10, 0, 5], on_arc], "distance": [2, 4], "chain": true, "corners": corners});
+            let err = t.execute("surface.offset", &params).unwrap_err().to_string();
+            assert!(err.contains("is given two distances, 2 mm and 4 mm"), "{corners}: {err}");
+        }
+
+        // a redefine with the window's one distance, the first, keeps the list; a new one is for all
+        let params = |d: Value| json!({"body": "L", "faces": faces, "distance": d, "body_name": "O"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params(json!("2"))}));
+        assert!((area(&s, "O") - 460.0).abs() < 1e-9, "{}", area(&s, "O"));
+        run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params(json!(3))}));
+        // both faces by 3: 23 × 10 twice
+        assert!((area(&s, "O") - 460.0).abs() < 1e-9 && (bbox(&s, "O").min.y + 3.0).abs() < 1e-9, "{:?}", bbox(&s, "O"));
+
+        // an edit of `distance` alone moves every face by it, dropping the list; the same
+        // distance changes nothing
+        let mut c = Session::default();
+        l(&mut c);
+        run(&mut c, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        run(&mut c, "timeline.edit", json!({"feature": "Off", "set": {"distance": "2"}}));
+        assert!((bbox(&c, "O").max.x - 24.0).abs() < 1e-9, "unchanged: {:?}", bbox(&c, "O"));
+        run(&mut c, "timeline.edit", json!({"feature": "Off", "set": {"distance": "0.2 cm"}}));
+        assert!((area(&c, "O") - 460.0).abs() < 1e-9 && (bbox(&c, "O").max.x - 24.0).abs() < 1e-9, "the same length: {:?}", bbox(&c, "O"));
+        run(&mut c, "timeline.edit", json!({"feature": "Off", "set": {"distance": 1}}));
+        let b = bbox(&c, "O");
+        assert!((area(&c, "O") - 420.0).abs() < 1e-9 && (b.min.y + 1.0).abs() < 1e-9 && (b.max.x - 21.0).abs() < 1e-9, "{b:?}");
+    }
+
+    /// `surface-offset-each-changed-0.69.2.sc`: two open L's (lines of 20 and 20, extruded 10), each
+    /// with its two faces offset by 2 and 4 in one feature, opened by the 0.69.2 release CLI, which
+    /// reads only the first distance, and saved after it changed the distance of `Changed` to 5.
+    /// That edit moved both faces by 5: `Changed` opens as 10 · (25 + 25) = 500 with a warning and
+    /// its list gone, not as 10 · (24 + 22) = 460. `Kept` it left alone: 460, its list kept and
+    /// nothing said of it; the model in the file is 0.69.2's, which has it 10 · (22 + 22) = 440, and
+    /// isn't kept as saved.
+    #[test]
+    fn a_surface_offset_whose_distance_0_69_2_changed_drops_its_list() {
+        for windowed in [false, true] {
+            let (s, opened) = opened_as_designed("surface-offset-each-changed-0.69.2.sc", windowed);
+            let said = opened["warnings"].to_string();
+            assert!(said.contains("Changed: changed in an older SolidCraft") && said.contains("(2 mm, 4 mm)"), "{opened}");
+            assert!(!said.contains("Kept: changed"), "{opened}");
+            let cold = Session::new((*s.doc).clone());
+            for shown in [&s, &cold] {
+                for (body, want) in [("Changed", 500.0), ("Kept", 460.0)] {
+                    assert!((area(shown, body) - want).abs() < 1e-9, "{body}, windowed: {windowed}: {}", area(shown, body));
+                }
+            }
+            let saved: Value = serde_json::from_str(&cold.doc.to_json()).unwrap();
+            let feature = |name: &str| saved["features"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap();
+            let changed = feature("Changed");
+            assert_eq!(changed["distance"], "5");
+            assert!(changed.get("face_distances").is_none() && changed.get("distances_saved_with").is_none(), "{changed}");
+            let kept = feature("Kept");
+            assert_eq!((&kept["face_distances"], &kept["distances_saved_with"]["distance"]), (&json!(["2", "4"]), &json!("2")), "{kept}");
+        }
+    }
+
+    /// `surface-offset-settings-changed-0.69.2.sc`: three sheets of a line of 20 and the quarter arc
+    /// r 10 that goes on from it smoothly, extruded 10, each with its two faces offset by 2 and 4,
+    /// apart, in one feature: opened by the 0.69.2 release CLI, which reads only the first
+    /// distance, and saved after a redefine of two. `Chain` it made take each pick's whole smooth
+    /// chain, which is both faces at both distances, and `Corners` it made join its faces, which
+    /// smooth ones at two distances can't be: with their own distances put back both are refused.
+    /// That build showed them at 2, so here they are 10 · (20 + 12 · π/2) = 200 + 60π, with a
+    /// warning and their lists gone. `Kept` it left alone: 10 · (20 + 14 · π/2) = 200 + 70π, where
+    /// the model it saved has 200 + 60π.
+    #[test]
+    fn a_surface_offset_whose_settings_0_69_2_changed_still_builds() {
+        let pi = std::f64::consts::PI;
+        let [cold, _] = [false, true].map(|windowed| {
+            let (s, opened) = opened_as_designed("surface-offset-settings-changed-0.69.2.sc", windowed);
+            let said = opened["warnings"].to_string();
+            for name in ["Chain", "Corners"] {
+                assert!(said.contains(&format!("{name}: changed in an older SolidCraft")), "{name}: {opened}");
+            }
+            assert!(said.contains("(2 mm, 4 mm)") && !said.contains("Kept: changed"), "{opened}");
+            let cold = Session::new((*s.doc).clone());
+            for shown in [&s, &cold] {
+                for (body, want) in [("Chain", 200.0 + 60.0 * pi), ("Corners", 200.0 + 60.0 * pi), ("Kept", 200.0 + 70.0 * pi)] {
+                    assert!((area(shown, body) - want).abs() < 1e-6, "{body}, windowed: {windowed}: {}", area(shown, body));
+                }
+            }
+            cold
+        });
+        let mut saved: Value = serde_json::from_str(&cold.doc.to_json()).unwrap();
+        for f in saved["features"].as_array_mut().unwrap() {
+            if f["name"] == "Kept" {
+                assert_eq!(f["distances_saved_with"]["settings"], json!({"corners": "apart"}), "{f}");
+            } else if f["type"] == "surface_offset" {
+                assert!(f.get("face_distances").is_none() && f.get("distances_saved_with").is_none(), "{f}");
+                f["face_distances"] = json!(["2", "4"]);
+            }
+        }
+        let put_back = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        for (name, why) in [("Chain", "is given two distances, 2 mm and 4 mm"), ("Corners", "meet smoothly")] {
+            let id = put_back.doc.find_feature(name).unwrap().id;
+            let error = put_back.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone());
+            assert!(error.as_ref().is_some_and(|e| e.contains(why)), "{name}: {error:?}");
+        }
+    }
+
+    /// `surface-offset-each-units-0.74.0.sc`: a design in inches with the L of
+    /// `offset_surface_takes_a_distance_per_face`, 10 · (40 + d1 + d2) at d1 and d2, offset three times,
+    /// and a 5 × 5 mm box `d5 + 10 mm` long. The 0.74.0 release CLI, which reads only the first distance,
+    /// changed its units to millimetres and saved it.
+    /// - `Quarter`, 2 mm and `1/4`: that was 6.35 mm and is 0.25 mm in the new units (422.5 mm²). Its list
+    ///   is dropped, with a warning, and both faces are moved by 2 mm as in that release: 440 mm².
+    /// - `First`, 1 mm and 3 mm (440 mm²), and `Second`, 2 mm and 6 mm (480 mm²), say their units and
+    ///   stay. That release saved the names of their distance and tolerance alone. `Second` is the
+    ///   earlier one in the timeline and would now get d4 and d5, the lowest free names, and the box be
+    ///   6 + 10 mm long (400 mm³). Each has its own back: 3 + 10 mm, 325 mm³.
+    #[test]
+    fn distances_per_face_keep_their_size_and_name_after_0_74_0_changed_the_units() {
+        for windowed in [false, true] {
+            let (s, opened) = opened_as_designed("surface-offset-each-units-0.74.0.sc", windowed);
+            for (name, want) in [("Quarter", 440.0), ("First", 440.0), ("Second", 480.0)] {
+                assert!((area(&s, name) - want).abs() < 1e-9, "{name}: {} for {want}", area(&s, name));
+            }
+            assert!((volume(&s, "Box") - 325.0).abs() < 1e-9, "{}", volume(&s, "Box"));
+            let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            let saved: Value = serde_json::from_reader(archive.by_name("document.json").unwrap()).unwrap();
+            for (name, names) in
+                [("Quarter", json!(["d10"])), ("First", json!(["d2", "d3", "d4", "d5"])), ("Second", json!(["d6", "d7", "d8", "d9"]))]
+            {
+                let f = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap();
+                assert_eq!(f["param_names"], names, "{f}");
+                let kept = name != "Quarter";
+                assert_eq!((f.get("face_distances").is_some(), f.get("distances_saved_with").is_some()), (kept, kept), "{f}");
+                let warned = opened["warnings"].to_string().contains(&format!("{name}: changed in an older SolidCraft"));
+                assert_eq!(warned, !kept, "{name}: {opened}");
+            }
+        }
+    }
+
+    /// `surface-offset-each-name-taken-0.74.0.sc`: the L of `offset_surface_takes_a_distance_per_face`
+    /// offset four times by 1 mm and b, 10 · (41 + b), and boxes with a 5 mm wide section. The 0.74.0
+    /// release CLI, which reads only the first distance, added `Taker`, 30 × 5 × 5 mm, and gave its 5 mm width
+    /// the free name d4, which was the name of `Named`'s 10 mm.
+    /// - `Named` keeps its 10 mm (510 mm²) under another name; `Own`, 3 mm, is as it was (440).
+    /// - `Direct`, `d4 / 2`, and `Through`, a parameter that is `d4 / 2`, were 5 mm (460) and would be 2.5
+    ///   (435). They are dropped, with a warning each: both faces move by 1 mm as in that release, 420.
+    /// - `Box`, `d4 + 5 mm` long, was 15 mm and is 10 there and here (250 mm³), and a warning says so.
+    #[test]
+    fn distances_per_face_that_read_a_name_0_74_0_gave_away_are_dropped() {
+        let (s, opened) = opened_as_designed("surface-offset-each-name-taken-0.74.0.sc", false);
+        let said = opened["warnings"].to_string();
+        for (name, want, dropped) in [("Named", 510.0, false), ("Direct", 420.0, true), ("Through", 420.0, true), ("Own", 440.0, false)] {
+            assert!((area(&s, name) - want).abs() < 1e-9, "{name}: {} for {want}", area(&s, name));
+            assert_eq!(said.contains(&format!("{name}: depends on `d4`, which was a size of Named ")), dropped, "{name}: {opened}");
+        }
+        assert!((volume(&s, "Box") - 250.0).abs() < 1e-9, "{}", volume(&s, "Box"));
+        assert!(said.contains("Named: an older SolidCraft gave `d4`") && said.contains("read now by parameter w, Box: check"), "{opened}");
+        let names = |name: &str| s.doc.features.iter().find(|f| f.name == name).unwrap().param_names.clone();
+        assert_eq!(names("Taker"), ["d3", "d4", "d6"]);
+        assert_eq!(names("Own"), ["d11", "d12", "d13"]);
+    }
+
+    /// The model saved with a distance per face says so, also in its format, which an older build
+    /// (one that moves every face by the first) then doesn't read: it would keep these sheets as
+    /// bodies of its own. Without the mark it is such a build's, and is not adopted. One distance
+    /// is saved as before.
+    #[test]
+    fn a_saved_model_says_that_its_faces_have_distances_of_their_own() {
+        let whole = "solidcraft-model-cache/10";
+        let own = format!("{whole}+own-distances");
+        for (distance, format) in [(json!([2, 4]), own.as_str()), (json!(2), whole)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+            run(&mut s, "surface.offset", json!({"body": "L", "faces": [[10, 0, 5], [20, 10, 5]], "distance": distance}));
+            let mut saved = s.model.saved(&s.doc).unwrap();
+            assert!(solidcraft_doc::Model::adopt(&s.doc, &saved).is_ok(), "{distance}");
+            let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
+            assert_eq!(manifest["format"], format, "{distance}");
+            saved.records.as_object_mut().unwrap().remove("own_distances");
+            assert_eq!(saved.reads_own_distances(&s.doc), format == whole, "{distance}");
+            assert_eq!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_ok(), format == whole, "{distance}");
+        }
+    }
+
+    /// A Surface Offset's distances per face as parameters (#34044, #35565 review), on the L of
+    /// `offset_surface_takes_a_distance_per_face`: face 1 at d1 lies on y = -d1 and runs to
+    /// x = 20 + d2, face 2 at d2 on x = 20 + d2 from y = -d1, so the joined sheet has area
+    /// 10 · ((20 + d2) + (20 + d1)) = 10 · (40 + d1 + d2). `distance` is the first of
+    /// `face_distances`, so the feature's `Distance` parameter and its first `Face distance` are
+    /// one value: changing either moves face 1 and keeps them equal ([2, 4] → 460; `Distance` 5
+    /// → [5, 4], 490; first face distance 1 → [1, 4], 450); the second moves face 2 alone ([1, 6],
+    /// 470). Both in one change agree (3: [3, 6], 490) or are refused. A `timeline.edit` of the
+    /// list alone takes `distance` with it ([5, 6]: 510); one naming both must agree. A parameter
+    /// import naming both takes one value (4: [4, 6], 500) and refuses two in either row order.
+    /// A feature reading the first face distance is driven by `Distance` too. In a design in
+    /// centimetres a redefine keeping the one distance keeps [2, 4] millimetres, and so does one
+    /// with the picks reordered: each distance, and its parameter's name, stays with its face.
+    #[test]
+    fn offset_surface_distances_per_face_follow_their_parameters() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+        let faces = json!([[10, 0, 5], [20, 10, 5]]);
+        run(&mut s, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        let bbox = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("O").unwrap().body).unwrap().bbox;
+        // the sheet at [d1, d2], and `distance` still the first of the list
+        let at = |s: &Session, d1: f64, d2: f64| {
+            let want = 10.0 * (40.0 + d1 + d2);
+            assert!((area(s, "O") - want).abs() < 1e-9, "[{d1}, {d2}]: area {} for {want}", area(s, "O"));
+            let b = bbox(s);
+            assert!((b.min.y + d1).abs() < 1e-9 && (b.max.x - 20.0 - d2).abs() < 1e-9, "[{d1}, {d2}]: {b:?}");
+            let f = s.doc.features.iter().find(|f| f.name == "Off").unwrap();
+            let solidcraft_doc::FeatureKind::SurfaceOffset { distance, face_distances, .. } = &f.kind else { panic!("an offset") };
+            assert_eq!(face_distances.len(), 2);
+            assert_eq!(Some(distance), face_distances.first(), "`distance` is the first of the list");
+        };
+        at(&s, 2.0, 4.0);
+        let names = s.doc.features.iter().find(|f| f.name == "Off").unwrap().param_names.clone();
+        let [distance, first, second] = [0, 1, 2].map(|k| names[k].clone());
+        assert!(!distance.is_empty() && !first.is_empty() && !second.is_empty(), "{names:?}");
+        run(&mut s, "parameters.change", json!({"name": distance, "expression": "5 mm"}));
+        at(&s, 5.0, 4.0);
+        run(&mut s, "parameters.change", json!({"name": first, "expression": "1 mm"}));
+        at(&s, 1.0, 4.0);
+        run(&mut s, "parameters.change", json!({"name": second, "expression": "6 mm"}));
+        at(&s, 1.0, 6.0);
+        run(&mut s, "parameters.change", json!({"changes": {distance.clone(): "3 mm", first.clone(): "3 mm"}}));
+        at(&s, 3.0, 6.0);
+        let err = s.execute("parameters.change", &json!({"changes": {distance.clone(): "2 mm", first.clone(): "7 mm"}})).unwrap_err().to_string();
+        assert!(err.contains("are one distance of `Off`"), "{err}");
+        at(&s, 3.0, 6.0);
+        // undo takes a parameter change back with its pair
+        run(&mut s, "edit.undo", json!({}));
+        at(&s, 1.0, 6.0);
+
+        // `timeline.edit` of the list alone: `distance` follows its first entry
+        run(&mut s, "timeline.edit", json!({"feature": "Off", "set": {"face_distances": [5, 6]}}));
+        at(&s, 5.0, 6.0);
+        let err = s.execute("timeline.edit", &json!({"feature": "Off", "set": {"distance": 1, "face_distances": [2, 6]}})).unwrap_err().to_string();
+        assert!(err.contains("`distance` is the first of `face_distances`"), "{err}");
+        run(&mut s, "timeline.edit", json!({"feature": "Off", "set": {"distance": 2, "face_distances": [2, 6]}}));
+        at(&s, 2.0, 6.0);
+
+        // an import naming both: one value is taken ([4, 6]), two are refused whichever row comes
+        // first, the design left as it was
+        let rows = |a: (&str, &str), b: (&str, &str)| json!([{"name": a.0, "expression": a.1}, {"name": b.0, "expression": b.1}]).to_string();
+        run(&mut s, "parameters.import", json!({"text": rows((distance.as_str(), "4 mm"), (first.as_str(), "4 mm"))}));
+        at(&s, 4.0, 6.0);
+        // spaces round an expression change nothing
+        run(&mut s, "parameters.import", json!({"text": rows((distance.as_str(), "4 mm"), (first.as_str(), " 4 mm "))}));
+        at(&s, 4.0, 6.0);
+        for text in [rows((distance.as_str(), "1 mm"), (first.as_str(), "7 mm")), rows((first.as_str(), "7 mm"), (distance.as_str(), "1 mm"))] {
+            let err = s.execute("parameters.import", &json!({"text": text})).unwrap_err().to_string();
+            assert!(err.contains("are one distance of `Off`"), "{text}: {err}");
+            at(&s, 4.0, 6.0);
+        }
+
+        // a feature reading only the first face distance is driven by `Distance` as well: the
+        // two are one value
+        run(&mut s, "solid.box", json!({"length": format!("{first} + 1"), "width": 5, "height": 5, "corner": [0, 50, 0]}));
+        for name in [&distance, &first] {
+            let users = run(&mut s, "parameters.users", json!({"name": name}));
+            let drives: Vec<&str> = users["drives"].as_array().unwrap().iter().filter_map(|d| d["name"].as_str()).collect();
+            assert!(drives.len() == 2 && drives.contains(&"Off"), "{name}: the offset and the box: {users}");
+        }
+
+        // a design in centimetres: the stored bare distances are millimetres, and a redefine
+        // that keeps the window's one distance (2 mm, which is 0.2 there) keeps them so ([2, 4],
+        // 460), never 2 cm and 4 cm
+        let mut c = Session::default();
+        run(&mut c, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut c, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+        run(&mut c, "sketch.finish", json!({}));
+        run(&mut c, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+        run(&mut c, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        run(&mut c, "document.units", json!({"units": "cm"}));
+        at(&c, 2.0, 4.0);
+        for kept in [json!("2 mm"), json!("0.2"), json!("0.2 cm")] {
+            let params = json!({"body": "L", "faces": faces, "distance": kept, "body_name": "O"});
+            run(&mut c, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+            at(&c, 2.0, 4.0);
+        }
+        // the same two picks in the other order: each face keeps its own distance (460), and so do
+        // the parameters' names, so a box as long as face 2's distance stays 4 mm long; `Distance`
+        // is the first pick's, now face 2's
+        let names = c.doc.features.iter().find(|f| f.name == "Off").unwrap().param_names.clone();
+        run(&mut c, "solid.box", json!({"length": names[2], "width": "5 mm", "height": "5 mm", "corner": [0, 50, 0], "body_name": "Follows"}));
+        let swapped = json!([[20, 10, 5], [10, 0, 5]]);
+        let params = json!({"body": "L", "faces": swapped, "distance": "2 mm", "body_name": "O"});
+        run(&mut c, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        at(&c, 2.0, 4.0);
+        let after = c.doc.features.iter().find(|f| f.name == "Off").unwrap();
+        assert_eq!(after.param_names, [names[0].clone(), names[2].clone(), names[1].clone()], "each name goes with its face");
+        let solidcraft_doc::FeatureKind::SurfaceOffset { distance, .. } = &after.kind else { panic!("an offset") };
+        assert_eq!(distance.as_str(), "4 mm");
+        assert!((volume(&c, "Follows") - 4.0 * 5.0 * 5.0).abs() < 1e-9, "{}", volume(&c, "Follows"));
+        // face 1's pick taken away: face 2 alone, 20 × 10 at its 4, keeps its distance's name too,
+        // though one distance is left
+        let params = json!({"body": "L", "faces": [[20, 10, 5]], "distance": "4 mm", "body_name": "O"});
+        run(&mut c, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        assert!((area(&c, "O") - 200.0).abs() < 1e-9 && (bbox(&c).max.x - 24.0).abs() < 1e-9, "{:?}", bbox(&c));
+        assert_eq!(c.doc.features.iter().find(|f| f.name == "Off").unwrap().param_names, [names[0].clone(), names[2].clone()]);
+        assert!((volume(&c, "Follows") - 4.0 * 5.0 * 5.0).abs() < 1e-9, "{}", volume(&c, "Follows"));
+
+        // `timeline.edit` sets fields: other `faces` alone leave the distances and their names in
+        // their places (face 2 at 2, face 1 at 4: 460), and a list given with them takes each name
+        // to its pick (face 1 first again: [4, 2], 460)
+        let mut e = Session::default();
+        run(&mut e, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut e, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+        run(&mut e, "sketch.finish", json!({}));
+        run(&mut e, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+        run(&mut e, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        let names = |s: &Session| s.doc.features.iter().find(|f| f.name == "Off").unwrap().param_names.clone();
+        let made = names(&e);
+        run(&mut e, "timeline.edit", json!({"feature": "Off", "set": {"faces": swapped}}));
+        at(&e, 4.0, 2.0);
+        assert_eq!(names(&e), made);
+        run(&mut e, "timeline.edit", json!({"feature": "Off", "set": {"faces": faces, "face_distances": [4, 2]}}));
+        at(&e, 4.0, 2.0);
+        assert_eq!(names(&e), [made[0].clone(), made[2].clone(), made[1].clone()]);
+    }
+
+    /// Three faces in a row: the lines (0,0)-(20,0)-(20,20)-(0,20) extruded 10, body "U". Face 1
+    /// is on y = 0 facing -y, face 2 on x = 20 facing +x, face 3 on y = 20 facing +y.
+    #[cfg(feature = "solidcore")]
+    fn three_faces(s: &mut Session) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20], [0, 20]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2", "l3"], "distance": 10, "body_name": "U"}));
+    }
+
+    /// Edit Feature of a Surface Offset with a distance per face (#34044): the window gives the
+    /// picks back where they are shown, and one distance, the first pick's. While that box is left
+    /// as it is, each distance stays with the pick it was set on; a new pick takes the box's.
+    /// `three_faces` in a part, at the design's origin and moved and turned a quarter turn, edited
+    /// with the part and with the root active. At d1, d2, d3 the joined sheet has its faces on
+    /// y = -d1, x = 20 + d2 and y = 20 + d3, so its area is
+    /// 10 · ((20 + d2) + (20 + d1 + d3) + (20 + d2)) = 10 · (60 + d1 + 2 d2 + d3):
+    /// - as made, and with nothing changed, at 2, 4, 6: 760;
+    /// - the picks reordered: 760, the box then showing 6;
+    /// - face 1's pick taken away: faces 2 and 3, 10 · ((20 + 6) + (20 + 4)) = 500, from y = 0;
+    /// - face 1 picked again, a new pick, at the box's 6: 10 · (60 + 6 + 8 + 6) = 800;
+    /// - the box changed to 3: every face, 10 · (60 + 12) = 720.
+    ///
+    /// None of these warns: a distance goes only with a pick the user took away, or by a new one.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_surface_distances_stay_with_their_picks_through_an_edit() {
+        const PICKS: [[f64; 3]; 3] = [[10.0, 0.0, 5.0], [20.0, 10.0, 5.0], [10.0, 20.0, 5.0]];
+        for (moved, active) in [(false, "Part"), (true, "Part"), (true, "root")] {
+            let (mut s, frame) = if moved {
+                quarter_turned_part(three_faces, "Part")
+            } else {
+                let mut s = Session::default();
+                run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+                three_faces(&mut s);
+                (s, solidcraft_doc::IDENTITY)
+            };
+            let faces = |order: &[usize]| Value::Array(order.iter().map(|&k| shown_at(&frame, PICKS[k])).collect());
+            run(&mut s, "surface.offset", json!({"body": "U", "faces": faces(&[0, 1, 2]), "distance": [2, 4, 6], "body_name": "O", "name": "Off"}));
+            run(&mut s, "component.activate", json!({"component": active}));
+            // the area, the box's low y, high x and high y in the part's frame, and what is saved
+            let check = |s: &Session, what: &str, want: f64, [y0, x1, y1]: [f64; 3], saved: &[&str]| {
+                let what = format!("moved {moved}, {active} active, {what}");
+                let (got, b) = own_area_and_box(s, "O");
+                assert!((got - want).abs() < 1e-6, "{what}: area {got} for {want}");
+                assert!((b.min.y - y0).abs() < 1e-6 && (b.max.x - x1).abs() < 1e-6 && (b.max.y - y1).abs() < 1e-6, "{what}: {b:?}");
+                let f = s.doc.features.iter().find(|f| f.name == "Off").unwrap();
+                let solidcraft_doc::FeatureKind::SurfaceOffset { distance, face_distances, .. } = &f.kind else { panic!("an offset") };
+                let all: Vec<&str> =
+                    if face_distances.is_empty() { vec![distance.as_str()] } else { face_distances.iter().map(|e| e.as_str()).collect() };
+                assert_eq!(all, saved, "{what}");
+                assert_eq!(distance.as_str(), saved[0], "{what}: `distance` is the first pick's");
+            };
+            check(&s, "made", 760.0, [-2.0, 24.0, 26.0], &["2", "4", "6"]);
+            for (what, order, distance, want, reach, saved) in [
+                ("nothing changed", &[0usize, 1, 2][..], "2", 760.0, [-2.0, 24.0, 26.0], &["2", "4", "6"][..]),
+                ("reordered", &[2, 0, 1], "2", 760.0, [-2.0, 24.0, 26.0], &["6", "2", "4"]),
+                ("one taken away", &[2, 1], "6", 500.0, [0.0, 24.0, 26.0], &["6", "4"]),
+                ("one added", &[2, 1, 0], "6", 800.0, [-6.0, 24.0, 26.0], &["6", "4", "6"]),
+                ("another distance", &[2, 1, 0], "3", 720.0, [-3.0, 23.0, 23.0], &["3"]),
+            ] {
+                let params = json!({"body": "U", "faces": faces(order), "distance": distance, "body_name": "O"});
+                let reply = run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+                check(&s, what, want, reach, saved);
+                assert!(reply.get("warning").is_none(), "{what}: {reply}");
+            }
+        }
+    }
+
+    /// Edit Feature of a Surface Offset with a distance per face, made in the root on a sheet
+    /// (`three_faces`) in a part: its picks are where the sheet was shown from the root, or, made
+    /// before the part was moved, where it is modelled. Each distance stays with its pick either
+    /// way: 760, as `offset_surface_distances_stay_with_their_picks_through_an_edit` derives.
+    /// Moved 20 along y, the part shows face 1's pick (5, 0, 5) where face 3's is saved, at
+    /// (5, 20, 5). That one pick is face 1's, at its 2: a 20 × 10 face on y = 20 - 2 = 18. The
+    /// sheet's place is read from the model before the offset, so removing the sheet afterwards
+    /// changes nothing.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_surface_distances_stay_with_picks_on_a_sheet_in_a_moved_part() {
+        for made_before_the_move in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            three_faces(&mut s);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            let picks = |y: i32| json!([[5, y, 5], [20, y + 10, 5], [5, y + 20, 5]]);
+            let offset = |s: &mut Session, y: i32| {
+                run(s, "surface.offset", json!({"body": "U", "faces": picks(y), "distance": [2, 4, 6], "body_name": "O", "name": "Off"}));
+            };
+            if made_before_the_move {
+                offset(&mut s, 0);
+            }
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [0, 20, 0]}));
+            if !made_before_the_move {
+                offset(&mut s, 20);
+            }
+            let edit = |s: &mut Session, faces: Value| {
+                let params = json!({"body": "U", "faces": faces, "distance": "2", "body_name": "O"});
+                run(s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+            };
+            // edited with the sheet still there, and with it removed after the offset
+            run(&mut s, "solid.remove", json!({"bodies": ["U"]}));
+            for sheet_removed in [true, false] {
+                edit(&mut s, picks(20));
+                assert!((area(&s, "O") - 760.0).abs() < 1e-6, "before {made_before_the_move}, removed {sheet_removed}: {}", area(&s, "O"));
+                if sheet_removed {
+                    run(&mut s, "edit.undo", json!({}));
+                    run(&mut s, "edit.undo", json!({}));
+                }
+            }
+            // back to the picks as they were saved first
+            run(&mut s, "edit.undo", json!({}));
+            edit(&mut s, json!([[5, 20, 5]]));
+            let b = solidcraft_kernel::measure(&s.world_state().unwrap().body("O").unwrap().body).unwrap().bbox;
+            assert!((area(&s, "O") - 200.0).abs() < 1e-6 && (b.min.y - 18.0).abs() < 1e-6, "before {made_before_the_move}: {b:?}");
+        }
+    }
+
+    /// The distance an edit gives is read in the design's units before it is compared with the
+    /// stored one (#34044), as the command reads it. The L of `offset_surface_takes_a_distance_per_face`,
+    /// 10 · (40 + d1 + d2), at 2 and 4 mm (460), the design then in inches: `2` is 2 in = 50.8 mm, a
+    /// new distance for every face (10 · (40 + 101.6) = 1416), not the stored 2 mm; `2 mm` leaves the
+    /// box as it was, and each face its own. So does `2 in` or `2` for a feature made at 2 in, and 4 mm
+    /// on face 2 (10 · (40 + 54.8) = 948).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_redefine_reads_the_distance_in_the_designs_units() {
+        let faces = json!([[10, 0, 5], [20, 10, 5]]);
+        let l = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+        };
+        let edit = |s: &mut Session, distance: &Value| {
+            let params = json!({"body": "L", "faces": faces, "distance": distance, "body_name": "O"});
+            run(s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+            area(s, "O")
+        };
+        // how many distances per face the feature has
+        let each = |s: &Session| match &s.doc.find_feature("Off").unwrap().kind {
+            FeatureKind::SurfaceOffset { face_distances, .. } => face_distances.len(),
+            other => panic!("{other:?}"),
+        };
+        let mut s = Session::default();
+        l(&mut s);
+        run(&mut s, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        run(&mut s, "document.units", json!({"units": "in"}));
+        assert!((edit(&mut s, &json!("2 mm")) - 460.0).abs() < 1e-9, "{}", area(&s, "O"));
+        assert_eq!(each(&s), 2);
+        for two in [json!("2"), json!(2)] {
+            assert!((edit(&mut s, &two) - 1416.0).abs() < 1e-6, "{two}: {}", area(&s, "O"));
+            assert_eq!(each(&s), 0, "{two}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let mut s = Session::default();
+        l(&mut s);
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, "4 mm"], "body_name": "O", "name": "Off"}));
+        for left in [json!("2 in"), json!(2), json!("50.8 mm")] {
+            assert!((edit(&mut s, &left) - 948.0).abs() < 1e-6, "{left}: {}", area(&s, "O"));
+            assert_eq!(each(&s), 2, "{left}");
+        }
+    }
+
+    /// `timeline.add` of a Surface Offset with a distance per face (#34044), 2 and 4 on the L of
+    /// `offset_surface_takes_a_distance_per_face` (460), onto the same L: as `timeline.inspect` has it,
+    /// and as the design's file has it, with what the distances were saved with, it builds the same
+    /// with nothing said. One whose distance an older build made 7 builds as that build showed, both
+    /// faces by 7 (10 · (40 + 14) = 540), and the reply says which distances are dropped.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_distances_are_kept_or_said_to_be_dropped_by_timeline_add() {
+        let l = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+        };
+        // the offset as the design's file has it
+        let in_file = |s: &Session| {
+            let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+            saved["features"].as_array().unwrap().iter().find(|f| f["type"] == "surface_offset").cloned().unwrap()
+        };
+        let mut s = Session::default();
+        l(&mut s);
+        let faces = json!([[10, 0, 5], [20, 10, 5]]);
+        run(&mut s, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        let inspected = run(&mut s, "timeline.inspect", json!({"feature": "Off"}));
+        let as_saved = in_file(&s);
+        assert!(as_saved.get("distances_saved_with").is_some(), "{as_saved}");
+        let mut changed = as_saved.clone();
+        changed["distance"] = json!("7");
+        for (feature, want, dropped) in [(inspected, 460.0, false), (as_saved, 460.0, false), (changed, 540.0, true)] {
+            let mut t = Session::default();
+            l(&mut t);
+            let reply = run(&mut t, "timeline.add", json!({ "feature": feature }));
+            assert!(reply["error"].is_null(), "{reply}");
+            let id = reply["feature"].as_u64().unwrap();
+            let built: f64 =
+                t.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).sum();
+            assert!((built - want).abs() < 1e-9, "{built} for {want}");
+            let said = reply["warning"].as_str().unwrap_or_default();
+            assert_eq!(said.contains("the sizes it had (2 mm, 4 mm) are dropped"), dropped, "{reply}");
+            assert_eq!(said.is_empty(), !dropped, "{reply}");
+            assert_eq!(in_file(&t).get("face_distances").is_none(), dropped);
+        }
+    }
+
+    /// An edit's picks are matched to the saved ones through the placement it picks on (#34044).
+    /// `three_faces` in a part placed twice, the second 5 mm along x, faces 1 and 3 by 2 and 6 from
+    /// (10, 0) and (10, 20). Edited with the root or the first placement active, that one's sheet is
+    /// picked: at (15, 0) and (15, 20), where the second one shows the saved picks, both are new
+    /// picks. They take the box's 2, and the edit says that face 3's 6 is dropped. Picked where
+    /// they were, each keeps its own. With the second placement active it is the other way round.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_edit_matches_its_picks_on_the_placement_it_picks_on() {
+        for (active, kept, new) in [("root", 10, 15), ("first", 10, 15), ("second", 15, 10)] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            three_faces(&mut s);
+            let faces = json!([[10, 0, 5], [10, 20, 5]]);
+            run(&mut s, "surface.offset", json!({"body": "U", "faces": faces, "distance": [2, 6], "body_name": "O", "name": "Off"}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            let second = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [5, 0, 0]}))["occurrence"].clone();
+            let activate = match active {
+                "root" => json!({"component": "root"}),
+                "first" => json!({"component": "Part"}),
+                _ => json!({"component": "Part", "occurrence": second, "path": [second]}),
+            };
+            run(&mut s, "component.activate", activate);
+            for (x, high, own) in [(kept, 26.0, 2), (new, 22.0, 0)] {
+                let params = json!({"body": "U", "faces": [[x, 0, 5], [x, 20, 5]], "distance": "2", "body_name": "O"});
+                let reply = run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+                let (got, b) = own_area_and_box(&s, "O");
+                assert!((got - 400.0).abs() < 1e-6 && (b.min.y + 2.0).abs() < 1e-6 && (b.max.y - high).abs() < 1e-6, "{active}, {x}: {got}, {b:?}");
+                let FeatureKind::SurfaceOffset { face_distances, .. } = &s.doc.find_feature("Off").unwrap().kind else { panic!("an offset") };
+                assert_eq!(face_distances.len(), own, "{active}, {x}");
+                let note = reply["note"].as_str().unwrap_or_default();
+                assert_eq!(note.contains("its own distance, 6 mm, is dropped for 2 mm"), own == 0, "{active}, {x}: {reply}");
+            }
+        }
+    }
+
+    /// A new pick in an edit is read where the sheet is shown, not where the feature's saved picks
+    /// are (#34044). `three_faces` in a part, faces 2 and 3 offset by 4 and 6 from the root, the part
+    /// then moved 20 along y: face 1 is shown at (10, 20), the point where face 3's pick is saved.
+    /// Both picks given just as saved are the saved ones, each at its own distance. (10, 20) alone,
+    /// with the box left at 4, is a new pick and takes 4: a 20 × 10 face on y = 20 - 4 = 16, not
+    /// face 3's 6 (y = 14).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_edit_reads_a_new_pick_where_the_sheet_is_shown() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        three_faces(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let faces = json!([[20, 10, 5], [10, 20, 5]]);
+        run(&mut s, "surface.offset", json!({"body": "U", "faces": faces, "distance": [4, 6], "body_name": "O", "name": "Off"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [0, 20, 0]}));
+        let edit = |s: &mut Session, faces: Value| {
+            let params = json!({"body": "U", "faces": faces, "distance": "4", "body_name": "O"});
+            run(s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        };
+        let saved = s.doc.find_feature("Off").unwrap().kind.clone();
+        edit(&mut s, faces);
+        assert_eq!(s.doc.find_feature("Off").unwrap().kind, saved, "the picks as saved");
+        edit(&mut s, json!([[10, 20, 5]]));
+        let b = solidcraft_kernel::measure(&s.world_state().unwrap().body("O").unwrap().body).unwrap().bbox;
+        assert!((area(&s, "O") - 200.0).abs() < 1e-6 && (b.min.y - 16.0).abs() < 1e-6, "{}, {b:?}", area(&s, "O"));
+        let FeatureKind::SurfaceOffset { distance, .. } = &s.doc.find_feature("Off").unwrap().kind else { panic!("an offset") };
+        assert_eq!(distance.as_str(), "4");
+    }
+
+    /// Picks on one face in an edit of a Surface Offset at 2 on face 1 and 4 on face 2 of
+    /// `three_faces`, the box left at 2. Face 1 lies on y = -2 and runs to x = 20 + d2, face 2 on
+    /// x = 20 + d2 from y = -2, so the area is 10 · ((20 + d2) + (20 + 2)):
+    /// - face 2 picked twice, 460; one of the two taken away, 460 still;
+    /// - face 2 picked at a new point beside its old one: a new pick takes the box's 2, and a face
+    ///   can't have both, so the edit is refused by name and the offset stays as it was;
+    /// - face 2 picked at a new point instead of its old one: the box's 2, 440, with a note
+    ///   that says the face's 4 is dropped. Face 3 picked instead of face 2 says nothing: the user
+    ///   took face 2 away. Faces 1 and 3 at 2, 10 · (20 + 20) = 400.
+    /// - face 2 alone keeps its 4, which the box then shows: 20 × 10 = 200. Picked at another point it
+    ///   goes by the box's 4, so nothing is dropped and nothing is said.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_surface_edit_says_when_a_face_picked_again_loses_its_distance() {
+        let (mut s, frame) = quarter_turned_part(three_faces, "Part");
+        let at = |p: [f64; 3]| shown_at(&frame, p);
+        let [one, two, near_two, three] = [[10.0, 0.0, 5.0], [20.0, 10.0, 5.0], [20.0, 10.5, 5.0], [10.0, 20.0, 5.0]].map(at);
+        run(&mut s, "surface.offset", json!({"body": "U", "faces": [one, two, near_two], "distance": [2, 4, 4], "body_name": "O", "name": "Off"}));
+        let edit = |s: &mut Session, faces: Value| {
+            let params = json!({"body": "U", "faces": faces, "distance": "2", "body_name": "O"});
+            s.execute("timeline.redefine", &json!({"feature": "Off", "command": "surface.offset", "params": params}))
+        };
+        let is = |s: &Session, want: f64| {
+            let (got, _) = own_area_and_box(s, "O");
+            assert!((got - want).abs() < 1e-6, "{got} for {want}");
+        };
+        is(&s, 460.0);
+        let reply = edit(&mut s, json!([one, near_two])).unwrap();
+        assert!(reply.get("note").is_none(), "{reply}");
+        is(&s, 460.0);
+        let err = edit(&mut s, json!([one, near_two, two])).unwrap_err().to_string();
+        assert!(err.contains("is given two distances, 4 mm and 2 mm"), "{err}");
+        is(&s, 460.0);
+        let reply = edit(&mut s, json!([one, three])).unwrap();
+        assert!(reply.get("note").is_none(), "{reply}");
+        is(&s, 400.0);
+        run(&mut s, "edit.undo", json!({}));
+        is(&s, 460.0);
+        let reply = edit(&mut s, json!([one, two])).unwrap();
+        let note = reply["note"].as_str().unwrap_or_default();
+        assert!(note.starts_with("Off: ") && note.contains("its own distance, 4 mm, is dropped for 2 mm"), "{reply}");
+        assert!(reply.get("warning").is_none(), "{reply}");
+        is(&s, 440.0);
+        run(&mut s, "edit.undo", json!({}));
+        let reply = edit(&mut s, json!([near_two])).unwrap();
+        assert!(reply.get("warning").is_none(), "{reply}");
+        is(&s, 200.0);
+        let params = json!({"body": "U", "faces": [two], "distance": "4", "body_name": "O"});
+        let reply = run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        assert!(reply.get("warning").is_none(), "{reply}");
+        is(&s, 200.0);
+        let FeatureKind::SurfaceOffset { distance, .. } = &s.doc.find_feature("Off").unwrap().kind else { panic!("an offset") };
+        assert_eq!(distance.as_str(), "4");
+    }
+
+    /// A flat wall on y = 0 of three faces, x = 0..40, 40..80 and 80..120, 40 high.
+    #[cfg(feature = "solidcore")]
+    fn long_wall(s: &mut Session) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [40, 0], [80, 0], [120, 0]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2", "l3"], "distance": 40, "body_name": "W"}));
+    }
+
+    /// The area of a strip 40 high of [`long_wall`], `run` long, moved by a distance that changes by
+    /// `rise` along it: it leans, 40 · √(run² + rise²).
+    #[cfg(feature = "solidcore")]
+    fn leaning(run: f64, rise: f64) -> f64 {
+        40.0 * cad_geom::det::hypot(run, rise)
+    }
+
+    /// The issue's halfway sheet (#34045): `long_wall` moved by 3 up to x = 40, by 3 falling to 1.5
+    /// from there to x = 80, and by 1.5 past it. The faces agree along both edges they share, so
+    /// they stay one sheet: y = -3 to y = -1.5, of area 40·40 + 40·√(40² + 1.5²) + 40·40. The
+    /// feature saves each pick's own first distance and the places of the one that varies, and
+    /// builds the same after a save and open.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_surface_takes_a_distance_that_varies_across_a_face() {
+        let mut s = Session::default();
+        long_wall(&mut s);
+        let faces = json!([[20, 0, 20], [60, 0, 20], [100, 0, 20]]);
+        let distance = json!([3, along_x(40.0, 3.0, 80.0, 1.5), 1.5]);
+        run(&mut s, "surface.offset", json!({"body": "W", "faces": faces, "distance": distance, "body_name": "O", "name": "Off"}));
+        let check = |s: &Session, what: &str| {
+            let want = 1600.0 + leaning(40.0, 1.5) + 1600.0;
+            assert!((area(s, "O") - want).abs() < 1e-6, "{what}: {} for {want}", area(s, "O"));
+            let b = bbox(s, "O");
+            assert!((b.min.y + 3.0).abs() < 1e-9 && (b.max.y + 1.5).abs() < 1e-9, "{what}: {b:?}");
+            let FeatureKind::SurfaceOffset { distance, face_distances, varying, .. } = &s.doc.find_feature("Off").unwrap().kind else {
+                panic!("{what}: an offset")
+            };
+            assert_eq!((face_distances.len(), Some(distance)), (3, face_distances.first()), "{what}");
+            let [one] = varying.as_slice() else { panic!("{what}: one varies: {varying:?}") };
+            assert_eq!(one.face, Some(1), "{what}");
+            assert_eq!(one.places.points(), [40.0, 80.0].map(|x| cad_values::Vec3::new(x, 0.0, 0.0)), "{what}");
+        };
+        check(&s, "made");
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), "saved and opened");
+    }
+
+    /// One distance that varies goes for every pick (#34045): 1 at x = 0 rising to 4 at x = 120
+    /// leans `long_wall` as a whole, 40·√(120² + 3²), whether its faces are picked one by one, each
+    /// given it, or found by `chain`; it is saved once, for no pick of its own. One length at both
+    /// places is that length, saved as one, and the sheet the one length gives (4800, on y = -2).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn one_varying_offset_distance_goes_for_every_pick() {
+        let all = json!([[20, 0, 20], [60, 0, 20], [100, 0, 20]]);
+        let rising = along_x(0.0, 1.0, 120.0, 4.0);
+        for (faces, distance, chain) in [
+            (all.clone(), rising.clone(), false),
+            (all.clone(), json!([rising, rising, rising]), false),
+            (json!([[60, 0, 20]]), rising.clone(), true),
+        ] {
+            let mut s = Session::default();
+            long_wall(&mut s);
+            run(
+                &mut s,
+                "surface.offset",
+                json!({"body": "W", "faces": faces, "distance": distance, "chain": chain, "body_name": "O", "name": "Off"}),
+            );
+            assert!((area(&s, "O") - leaning(120.0, 3.0)).abs() < 1e-6, "{distance}: {}", area(&s, "O"));
+            let saved = feature_in_file(&s, "Off");
+            assert!(saved.get("face_distances").is_none(), "{saved}");
+            let varying = saved["varying"].as_array().unwrap();
+            assert!(varying.len() == 1 && varying[0].get("face").is_none(), "{saved}");
+        }
+        for distance in [along_x(0.0, 2.0, 120.0, 2.0), json!([2, along_x(0.0, 2.0, 120.0, 2.0), "2 mm"])] {
+            let mut s = Session::default();
+            long_wall(&mut s);
+            run(&mut s, "surface.offset", json!({"body": "W", "faces": all, "distance": distance, "body_name": "O", "name": "Off"}));
+            assert!((area(&s, "O") - 4800.0).abs() < 1e-6 && (bbox(&s, "O").min.y + 2.0).abs() < 1e-9, "{distance}: {:?}", bbox(&s, "O"));
+            assert!(feature_in_file(&s, "Off").get("varying").is_none(), "{distance}: {}", feature_in_file(&s, "Off"));
+        }
+    }
+
+    /// A distance that varies is its own pick's even where every first distance is the same
+    /// (#34045): with `long_wall`'s faces at 2, 2 rising to 4, and 2, moved apart, each pick's
+    /// distance is saved. `timeline.edit` of `faces` alone, which would give the third face
+    /// the ramp of the second, is refused by the count and leaves the offset as it was. An edit in
+    /// the window's way that picks the middle face at another point moves all three by 2, 4800,
+    /// and says that its 2 to 4 is dropped.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_does_not_move_to_another_face() {
+        let mut s = Session::default();
+        long_wall(&mut s);
+        let (faces, distance) = (json!([[20, 0, 20], [60, 0, 20], [100, 0, 20]]), json!([2, along_x(40.0, 2.0, 80.0, 4.0), 2]));
+        let params = json!({"body": "W", "faces": faces, "distance": distance, "corners": "apart", "body_name": "O", "name": "Off"});
+        run(&mut s, "surface.offset", params);
+        let made = 3200.0 + leaning(40.0, 2.0);
+        assert!((area(&s, "O") - made).abs() < 1e-6, "{}", area(&s, "O"));
+        assert_eq!(feature_in_file(&s, "Off")["face_distances"].as_array().map(Vec::len), Some(3));
+        for left in [json!([[60, 0, 20], [100, 0, 20]]), json!([[60, 0, 20]])] {
+            let count = left.as_array().unwrap().len();
+            let e = s.execute("timeline.edit", &json!({"feature": "Off", "set": {"faces": left}})).unwrap_err().to_string();
+            assert!(e.contains(&format!("3 distances for {count} picked faces")), "{e}");
+            assert!((area(&s, "O") - made).abs() < 1e-6, "{}", area(&s, "O"));
+        }
+        for (middle, want, dropped) in [([60, 0, 20], made, false), ([70, 0, 10], 4800.0, true)] {
+            let params = json!({"body": "W", "faces": [[20, 0, 20], middle, [100, 0, 20]], "distance": "2", "body_name": "O"});
+            let reply = run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+            assert!((area(&s, "O") - want).abs() < 1e-6, "{middle:?}: {}", area(&s, "O"));
+            let note = reply["note"].as_str().unwrap_or_default();
+            assert_eq!(note.contains("its own distance, 2 mm to 4 mm, is dropped for 2 mm"), dropped, "{middle:?}: {reply}");
+            assert_eq!(note.contains("another point"), dropped, "{middle:?}: {reply}");
+        }
+    }
+
+    /// A design in inches (#34045): bare sizes are inches, places are millimetres. `long_wall` at 1 in
+    /// at x = 0 rising to 2 in at x = 120 leans by 25.4: 40·√(120² + 25.4²), y = -25.4 to -50.8. An
+    /// edit that gives the box back as the window shows it, 1, keeps it; "1 mm" is another distance.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_is_read_in_the_designs_units() {
+        let mut s = Session::default();
+        long_wall(&mut s);
+        run(&mut s, "document.units", json!({"units": "in"}));
+        let faces = json!([[20, 0, 20], [60, 0, 20], [100, 0, 20]]);
+        let rising = along_x(0.0, 1.0, 120.0, 2.0);
+        run(&mut s, "surface.offset", json!({"body": "W", "faces": faces, "distance": rising, "body_name": "O", "name": "Off"}));
+        for (distance, want, y) in [(None, leaning(120.0, 25.4), 50.8), (Some("1"), leaning(120.0, 25.4), 50.8), (Some("1 mm"), 4800.0, 1.0)] {
+            if let Some(distance) = distance {
+                let params = json!({"body": "W", "faces": faces, "distance": distance, "body_name": "O"});
+                run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+            }
+            assert!((area(&s, "O") - want).abs() < 1e-6, "{distance:?}: {} for {want}", area(&s, "O"));
+            assert!((bbox(&s, "O").min.y + y).abs() < 1e-9, "{distance:?}: {:?}", bbox(&s, "O"));
+        }
+    }
+
+    /// `surface-offset-varying-units-0.74.0.sc`: a design in inches with a 20 × 10 mm sheet offset three
+    /// times by a distance that goes from a at x = 0 to b at x = 20, so that it leans, 10 · √(20² + (b − a)²),
+    /// and a 5 × 5 mm box `d3 + 10 mm` long. The 0.74.0 release CLI, which reads only the first size, changed
+    /// its units to millimetres and saved it.
+    /// - `Quarter`, 2 mm to `1/4`: that was 6.35 mm and is 0.25 mm in the new units. It is dropped, with a
+    ///   warning, and the sheet is moved by 2 mm as in that release: 200 mm².
+    /// - `First`, 1 mm to 3 mm, and `Second`, 2 mm to 6 mm, say their units and stay. That release saved no
+    ///   names for their second sizes, d3 and d5. `Second` is the earlier one in the timeline and would now
+    ///   get d3, the lowest free name, and the box be 6 + 10 mm long (400 mm³). Each has its own back:
+    ///   3 + 10 mm, 325 mm³.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn varying_offset_distances_keep_their_size_and_name_after_0_74_0_changed_the_units() {
+        for windowed in [false, true] {
+            let (s, opened) = opened_as_designed("surface-offset-varying-units-0.74.0.sc", windowed);
+            for (name, rise) in [("Quarter", 0.0), ("First", 2.0), ("Second", 4.0)] {
+                let want = leaning(20.0, rise) / 4.0;
+                assert!((area(&s, name) - want).abs() < 1e-6, "{name}: {} for {want}", area(&s, name));
+            }
+            assert!((volume(&s, "Box") - 325.0).abs() < 1e-6, "{}", volume(&s, "Box"));
+            for (name, names) in [("Quarter", json!(["d6"])), ("First", json!(["d2", "d3"])), ("Second", json!(["d4", "d5"]))] {
+                let f = feature_in_file(&s, name);
+                assert_eq!(f["param_names"], names, "{f}");
+                let warned = opened["warnings"].to_string().contains(&format!("{name}: changed in an older SolidCraft"));
+                assert_eq!((f.get("varying").is_some(), warned), (name != "Quarter", name == "Quarter"), "{name}: {opened}");
+            }
+        }
+    }
+
+    /// `surface-offset-varying-name-taken-0.74.0.sc`: a 20 × 10 mm sheet offset four times by a distance
+    /// from 1 mm at x = 0 to b at x = 20, so that it leans, 10 · √(20² + (b − 1)²), and boxes with a
+    /// 5 × 5 mm section. The 0.74.0 release CLI, which reads only the first size, added `Taker`, 30 mm
+    /// long, and gave it the free name d3, which was the name of `Named`'s 10 mm.
+    /// - `Named` keeps its 10 mm under another name; `Own`, to 3 mm, is as it was.
+    /// - `Direct`, to `d3 / 2`, and `Through`, to a parameter that is `d3 / 2`, went to 5 mm and would go
+    ///   to 15. They are dropped, with a warning each: the sheet is moved by 1 mm as in that release, 200.
+    /// - `Box`, `d3 + 5 mm` long, was 15 mm and is 35 there and here (875 mm³), and a warning says so.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn varying_offset_distances_that_read_a_name_0_74_0_gave_away_are_dropped() {
+        let (s, opened) = opened_as_designed("surface-offset-varying-name-taken-0.74.0.sc", false);
+        let said = opened["warnings"].to_string();
+        for (name, rise, dropped) in [("Named", 9.0, false), ("Direct", 0.0, true), ("Through", 0.0, true), ("Own", 2.0, false)] {
+            let want = leaning(20.0, rise) / 4.0;
+            assert!((area(&s, name) - want).abs() < 1e-6, "{name}: {} for {want}", area(&s, name));
+            assert_eq!(said.contains(&format!("{name}: depends on `d3`, which was a size of Named ")), dropped, "{name}: {opened}");
+        }
+        assert!((volume(&s, "Box") - 875.0).abs() < 1e-6, "{}", volume(&s, "Box"));
+        assert!(said.contains("Named: an older SolidCraft gave `d3`") && said.contains("read now by parameter w, Box: check"), "{opened}");
+        assert_eq!(feature_in_file(&s, "Taker")["param_names"][0], "d3");
+        assert_eq!(feature_in_file(&s, "Own")["param_names"], json!(["d8", "d9"]));
+    }
+
+    /// The model saved with a Surface Offset whose distance varies names that beside the distances
+    /// per face (#34045): a build that reads only those would make every face flat at its first
+    /// size, and its model, which names the one kind, is not adopted.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_saved_model_says_that_its_offset_distances_vary() {
+        let mut s = Session::default();
+        long_wall(&mut s);
+        let distance = json!([along_x(0.0, 1.0, 40.0, 2.0), 2]);
+        run(&mut s, "surface.offset", json!({"body": "W", "faces": [[20, 0, 20], [60, 0, 20]], "distance": distance, "body_name": "O"}));
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        assert_eq!(saved.records["own_distances"], json!(["surface_offset", "surface_offset_varying"]));
+        assert!(solidcraft_doc::Model::adopt(&s.doc, &saved).is_ok());
+        saved.records["own_distances"] = json!(["surface_offset"]);
+        assert!(!saved.reads_own_distances(&s.doc));
+        assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err());
+    }
+
+    /// A varying offset distance that can't be read or built is refused by name and adds nothing
+    /// (#34045): not two sizes at two different places; faces that go on into each other smoothly
+    /// but are 3 and 2 at the edge x = 40 they share (1 apart); two walls square to each other, one
+    /// of them varying, whose offsets are not extended to meet yet; a curved wall.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_that_cannot_be_built_is_refused_by_name() {
+        let refused = |build: &dyn Fn(&mut Session), params: Value, says: &str| {
+            for param_check in [crate::schema::ParamCheck::Off, crate::schema::ParamCheck::Strict] {
+                let mut s = Session { param_check, ..Session::default() };
+                build(&mut s);
+                let before = s.doc.to_json();
+                let e = s.execute("surface.offset", &params).map_or_else(|e| e.to_string(), |v| v.to_string());
+                assert!(e.contains(says), "{params}: {e}");
+                assert_eq!(s.doc.to_json(), before, "{params}");
+            }
+        };
+        let place = |x: f64| json!({"at": [x, 0, 0], "size": 1.0 + x / 40.0});
+        let one = |distance: Value| json!({"body": "W", "faces": [[20, 0, 20]], "distance": distance});
+        refused(&long_wall, one(json!({"sizes": [place(0.0)]})), "needs two places, between which the distance changes");
+        refused(&long_wall, one(json!({"sizes": [place(0.0), place(20.0), place(40.0)]})), "not supported yet: a size that varies between 3 places");
+        refused(&long_wall, one(along_x(5.0, 1.0, 5.0, 3.0)), "both sizes are at [5, 0, 0]");
+        refused(&long_wall, one(json!([{"sizes": [place(0.0)]}])), "`distance[0]`");
+        let two = json!({"body": "W", "faces": [[20, 0, 20], [60, 0, 20]], "distance": [3, along_x(40.0, 2.0, 80.0, 1.0)]});
+        refused(&long_wall, two, "by 1 mm or more");
+        let square = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(s, "sketch.line", json!({"points": [[0, 50], [0, 0], [80, 0]]}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 40, "body_name": "W"}));
+        };
+        let turned = json!({"body": "W", "faces": [[0, 25, 20], [40, 0, 20]], "distance": [1, along_x(0.0, 1.0, 80.0, 3.0)]});
+        refused(&square, turned, "not extended to meet there");
+        let round = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.extrude", json!({"sketch": "S", "curves": ["c1"], "distance": 20, "body_name": "W"}));
+        };
+        let curved = json!({"body": "W", "faces": [[10, 0, 10]], "distance": along_x(-10.0, 1.0, 10.0, 2.0)});
+        refused(&round, curved, "not supported yet: a distance that varies across a curved face");
+    }
+
+    /// Edit Feature of a Surface Offset whose distance varies (#34045), `long_wall` in a part moved
+    /// and turned, the root active: picks and places are given where the wall is shown. Made at
+    /// 3, 3 falling to 1.5, and 1.5. While the box is left at the first distance, 3, every pick
+    /// keeps its own: with the picks as they were or in another order the area stays
+    /// 3200 + 40·√(40² + 1.5²), and the name of the size at x = 80 still sets it: 2.5 there
+    /// and on the third face gives 3200 + 40·√(40² + 0.5²). The middle pick alone is the leaning
+    /// face alone, and then the same face picked at another point goes by the box, flat, and says so;
+    /// so does the same edit of the first two. `timeline.edit` of `faces`, as saved (on the wall, in
+    /// its own frame), keeps the distances in the order of the list, so nothing is dropped. A new box, 5, moves every face by it: 4800, and
+    /// nothing varies.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_stays_with_its_pick_through_an_edit() {
+        let (mut s, frame) = quarter_turned_part(long_wall, "root");
+        let at = |x: f64, z: f64| shown_at(&frame, [x, 0.0, z]);
+        let [one, two, three] = [20.0, 60.0, 100.0].map(|x| at(x, 20.0));
+        let falling = json!({"sizes": [{"at": at(40.0, 0.0), "size": 3}, {"at": at(80.0, 0.0), "size": 1.5}]});
+        run(
+            &mut s,
+            "surface.offset",
+            json!({"body": "W", "faces": [one, two, three], "distance": [3, falling, 1.5], "body_name": "O", "name": "Off"}),
+        );
+        let is = |s: &Session, want: f64, what: &str| {
+            let (got, _) = own_area_and_box(s, "O");
+            assert!((got - want).abs() < 1e-6, "{what}: {got} for {want}");
+        };
+        let edit = |s: &mut Session, faces: Value, distance: Value| {
+            let params = json!({"body": "W", "faces": faces, "distance": distance, "body_name": "O"});
+            run(s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}))
+        };
+        let made = 3200.0 + leaning(40.0, 1.5);
+        is(&s, made, "made");
+        // the inputs are the one distance, each pick's own, and the size at the next place
+        let names = s.doc.find_feature("Off").unwrap().param_names.clone();
+        assert_eq!(names.len(), 5, "{names:?}");
+        let (third, next) = (names[3].clone(), names[4].clone());
+        edit(&mut s, json!([one, two, three]), json!("3"));
+        is(&s, made, "nothing changed");
+        edit(&mut s, json!([one, three, two]), json!("3"));
+        is(&s, made, "in another order");
+        run(&mut s, "parameters.change", json!({"changes": {third: "2.5 mm", next.clone(): "2.5 mm"}}));
+        is(&s, 3200.0 + leaning(40.0, 0.5), "by the names they had");
+        run(&mut s, "edit.undo", json!({}));
+        is(&s, made, "undone");
+        edit(&mut s, json!([two]), json!("3"));
+        is(&s, leaning(40.0, 1.5), "the middle pick alone");
+        assert!(s.doc.find_feature("Off").unwrap().param_names.contains(&next), "the size at x = 80 keeps its name");
+        // the leaning face is the only one left; picked at another point of it, it takes the box's
+        // distance, as a pick of three does, and that is said
+        let other = at(70.0, 10.0);
+        let says = |reply: &Value| reply["note"].as_str().unwrap_or_default().contains("its own distance, 3 mm to 1.5 mm, is dropped for 3 mm");
+        let reply = edit(&mut s, json!([other]), json!("3"));
+        is(&s, 1600.0, "the middle face picked at another point");
+        assert!(says(&reply), "{reply}");
+        run(&mut s, "edit.undo", json!({}));
+        is(&s, leaning(40.0, 1.5), "the middle pick alone, undone");
+        let reply = run(&mut s, "timeline.edit", json!({"feature": "Off", "set": {"faces": [[70, 0, 10]]}}));
+        is(&s, leaning(40.0, 1.5), "the point alone changed by timeline.edit");
+        assert!(!reply.to_string().contains("another point"), "{reply}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        is(&s, made, "all three again");
+        let reply = edit(&mut s, json!([one, two]), json!("3"));
+        is(&s, 1600.0 + leaning(40.0, 1.5), "the first two");
+        assert!(!reply.to_string().contains("another point"), "{reply}");
+        let reply = edit(&mut s, json!([one, other]), json!("3"));
+        is(&s, 3200.0, "the first two, the middle face picked at another point");
+        assert!(says(&reply), "{reply}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        edit(&mut s, json!([one, two, three]), json!("5"));
+        is(&s, 4800.0, "a new distance");
+        assert!(feature_in_file(&s, "Off").get("varying").is_none());
+    }
+
+    /// One size at both places of a distance that varies (#34045), set by its name, keeps its places
+    /// and that name through an edit that changes nothing: `long_wall`'s first two faces at 3 and at
+    /// 1 to 2, whose 2 is made 1. The 5 × 5 box is as long as that size and 10: 275. Set to 2 again,
+    /// it makes the second face lean by 1 and the box 12 long, 300. The same of a Thicken from 1 to 3
+    /// over a 20 × 20 sheet: 400, and 800 at 3 again, the box 13 long, 325.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_size_made_the_same_at_both_places_keeps_its_name_through_an_edit() {
+        let boxed = |s: &mut Session, next: &str| {
+            run(s, "solid.box", json!({"length": format!("{next} + 10 mm"), "width": 5, "height": 5, "corner": [0, 500, 0], "body_name": "Box"}));
+        };
+        let set = |s: &mut Session, name: &str, to: &str| run(s, "parameters.change", json!({"changes": {name: to}}));
+        let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1e-6, "{what}: {got} for {want}");
+
+        let mut s = Session::default();
+        long_wall(&mut s);
+        let faces = json!([[20, 0, 20], [60, 0, 20]]);
+        let distance = json!([3, along_x(40.0, 1.0, 80.0, 2.0)]);
+        run(
+            &mut s,
+            "surface.offset",
+            json!({"body": "W", "faces": faces, "distance": distance, "corners": "apart", "body_name": "O", "name": "Off"}),
+        );
+        let next = s.doc.find_feature("Off").unwrap().param_names.last().unwrap().clone();
+        boxed(&mut s, &next);
+        set(&mut s, &next, "1 mm");
+        let params = json!({"body": "W", "faces": faces, "distance": "3", "body_name": "O"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        assert_eq!(s.doc.find_feature("Off").unwrap().param_names.last(), Some(&next), "{}", feature_in_file(&s, "Off"));
+        near(area(&s, "O"), 3200.0, "one size");
+        near(volume(&s, "Box"), 275.0, "one size");
+        set(&mut s, &next, "2 mm");
+        near(area(&s, "O"), 1600.0 + leaning(40.0, 1.0), "varying again");
+        near(volume(&s, "Box"), 300.0, "varying again");
+
+        let mut s = Session::default();
+        square_sheet_20(&mut s);
+        run(&mut s, "surface.thicken", rising_1_to_3());
+        let next = s.doc.find_feature("Thicken").unwrap().param_names.last().unwrap().clone();
+        boxed(&mut s, &next);
+        set(&mut s, &next, "1 mm");
+        let params = json!({"bodies": ["Sheet"], "thickness": "1", "body_name": "Wedge"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Thicken", "command": "surface.thicken", "params": params}));
+        near(volume(&s, "Wedge"), 400.0, "one thickness");
+        set(&mut s, &next, "3 mm");
+        near(volume(&s, "Wedge"), 800.0, "varying again");
+        near(volume(&s, "Box"), 325.0, "varying again");
+    }
+
+    /// Two sizes 5e-10 mm apart at places 0.000002 mm apart are two (#34045): that rate makes 1 mm
+    /// 1.005 mm 20 mm on, so a feature saves both. 1 mm and 0.1 cm there are one size.
+    #[test]
+    fn two_sizes_that_differ_a_little_are_not_one() {
+        let s = Session::default();
+        for (next, varies) in [(json!(1.0000000005), true), (json!("0.1 cm"), false)] {
+            let given = json!({"sizes": [{"at": [0, 0, 0], "size": 1}, {"at": [0.000002, 0, 0], "size": next}]});
+            let (own, places) = one_or_varying(&s, &given, "distance", VaryingFaceDistance::PLACES, "surface.offset").unwrap();
+            assert_eq!((own.as_str(), places.is_some()), ("1", varies), "{given}");
+        }
+    }
+
+    /// Two picks on one face given the same varying distance from other places (#34045): 1 at x = 0
+    /// to 3 at x = 16 and 3 at x = 16 to 1 at x = 0 are both 1 + x/8, which rises by 5 over
+    /// `long_wall`'s first face. Turned round, 3 at x = 0 to 1 at x = 16, it is another, and refused.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn two_picks_on_one_face_may_give_one_varying_distance() {
+        let mut s = Session::default();
+        long_wall(&mut s);
+        let offset = |second: Value| {
+            let distance = json!([along_x(0.0, 1.0, 16.0, 3.0), second]);
+            json!({"body": "W", "faces": [[10, 0, 20], [30, 0, 20]], "distance": distance, "body_name": "O"})
+        };
+        run(&mut s, "surface.offset", offset(along_x(16.0, 3.0, 0.0, 1.0)));
+        assert!((area(&s, "O") - leaning(40.0, 5.0)).abs() < 1e-6, "{}", area(&s, "O"));
+        let e = s.execute("surface.offset", &offset(along_x(0.0, 3.0, 16.0, 1.0))).unwrap_err().to_string();
+        assert!(e.contains("is given two distances"), "{e}");
+    }
+
+    /// A distance that varies the same for every pick (#34045) goes on to a pick an edit adds, the
+    /// box left at its first size: `long_wall`'s first face, then its first two, at 1 at x = 0
+    /// rising to 4 at x = 120, 2 over 80. `timeline.edit` of `distance` alone moves every face by it.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn one_varying_offset_distance_goes_on_to_a_new_pick() {
+        let mut s = Session::default();
+        long_wall(&mut s);
+        let rising = along_x(0.0, 1.0, 120.0, 4.0);
+        run(&mut s, "surface.offset", json!({"body": "W", "faces": [[20, 0, 20]], "distance": rising, "body_name": "O", "name": "Off"}));
+        assert!((area(&s, "O") - leaning(40.0, 1.0)).abs() < 1e-6, "{}", area(&s, "O"));
+        let params = json!({"body": "W", "faces": [[20, 0, 20], [60, 0, 20]], "distance": "1", "body_name": "O"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        assert!((area(&s, "O") - leaning(80.0, 2.0)).abs() < 1e-6, "{}", area(&s, "O"));
+        // it goes for every pick, so one at another point drops nothing and nothing is said
+        let params = json!({"body": "W", "faces": [[30, 0, 10], [60, 0, 20]], "distance": "1", "body_name": "O"});
+        let reply = run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        assert!((area(&s, "O") - leaning(80.0, 2.0)).abs() < 1e-6, "{}", area(&s, "O"));
+        assert!(!reply.to_string().contains("another point"), "{reply}");
+        run(&mut s, "timeline.edit", json!({"feature": "Off", "set": {"distance": 2}}));
+        assert!((area(&s, "O") - 3200.0).abs() < 1e-6, "{}", area(&s, "O"));
+        assert!(feature_in_file(&s, "Off").get("varying").is_none());
+    }
+
+    /// Edit Feature of a Surface Offset that names no body, made from the root before the wall's part
+    /// was moved and turned, with another body in the root: its saved picks and places are shown where
+    /// the wall is, also when every pick is a new one, so that no pick tells which placement that is.
+    /// `long_wall`'s first face at 1 at x = 0 rising to 4 at x = 120, 1 over 40, picked at another
+    /// point: still 40·√(40² + 1²), from y = -1 to -2 in the part. Its first and third at 2 and 4,
+    /// both picked at other points: the box's 2 for both, 3200 on y = -2, and the edit says that the
+    /// third's 4 is dropped. The picks and the places are then kept on the wall (#41126): the part
+    /// moved and turned again, and the design opened again, the offset is on it as it was.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn an_offset_edit_without_a_body_reads_its_saved_places_where_its_sheet_is_shown() {
+        let picks = [[20.0, 0.0, 20.0], [100.0, 0.0, 20.0]];
+        let others = [[30.0, 0.0, 10.0], [110.0, 0.0, 10.0]];
+        for (count, distance, shown_box, want, [x, y]) in
+            [(1, along_x(0.0, 1.0, 120.0, 4.0), "1", leaning(40.0, 1.0), [40.0, -1.0]), (2, json!([2, 4]), "2", 3200.0, [120.0, -2.0])]
+        {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [500, 500, 0], "body_name": "Box"}));
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            long_wall(&mut s);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "surface.offset", json!({"faces": &picks[..count], "distance": distance, "body_name": "O", "name": "Off"}));
+            assert!((area(&s, "O") - want).abs() < 1e-6, "made: {}", area(&s, "O"));
+            move_part(&mut s, [37.0, -12.0, 5.0], true);
+            let edit = |s: &mut Session| {
+                let faces: Vec<Value> = others[..count].iter().map(|p| shown_at(&part_frame(s), *p)).collect();
+                let params = json!({"faces": faces, "distance": shown_box, "body_name": "O"});
+                run(s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}))
+            };
+            let on_part = |s: &Session, what: &str| made_on_part(s, &format!("{count} picked, {what}"), "O", want, [0.0, -2.0, 0.0], [x, y, 40.0]);
+            let reply = edit(&mut s);
+            on_part(&s, "edited");
+            let note = reply["note"].as_str().unwrap_or_default();
+            assert_eq!(note.contains("its own distance, 4 mm, is dropped for 2 mm"), count == 2, "{reply}");
+            move_part(&mut s, [3.0, 9.0, -2.0], true);
+            on_part(&s, "moved again");
+            on_part(&reopened(&s), "opened again");
+            let reply = edit(&mut s);
+            on_part(&s, "edited again");
+            assert!(!reply.to_string().contains("another point"), "{reply}");
+        }
+    }
+
+    /// `square_sheet_20` in Part, which is then moved 7 mm along x, or turned a quarter about z as
+    /// well; and, made in the root, its offset: by 1 at the edge drawn at x = 0 rising to 3 at the one
+    /// drawn at x = 20, picked and placed where Part shows it. With the offset's id.
+    #[cfg(feature = "solidcore")]
+    fn leaning_on_a_moved_part(turned: bool) -> (Session, u64) {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        square_sheet_20(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        move_part(&mut s, [7.0, 0.0, 0.0], turned);
+        let faces = [shown_at(&part_frame(&s), [10.0, 10.0, 0.0])];
+        let p = json!({"body": "Sheet", "faces": faces, "distance": rising_where_shown(&s, 3), "name": "Off", "body_name": "Lean"});
+        let id = run(&mut s, "surface.offset", p)["feature"].as_u64().unwrap();
+        (s, id)
+    }
+
+    /// Asserts `made` is a 20 × 20 sheet in `frame`, from its origin along x and y, moved along its
+    /// normal by `first` at x = 0 and by `last` at x = 20: of area 20·√(20² + (last − first)²), with
+    /// (x, y, first + x·(last − first)/20) on it near three corners, which a slope the other way or at
+    /// another place hasn't.
+    #[cfg(feature = "solidcore")]
+    fn leans_by(s: &Session, what: &str, made: &str, frame: &solidcraft_doc::Mat, [first, last]: [f64; 2]) {
+        let st = s.world_state().unwrap();
+        let body = st.body(made).unwrap_or_else(|| panic!("{what}: no {made}: {:?}", s.model.results.iter().find_map(|r| r.error.as_ref())));
+        let area = solidcraft_kernel::measure(&body.body).unwrap().area;
+        let want = 20.0 * cad_geom::det::hypot(20.0, last - first);
+        assert!((area - want).abs() < 1e-6, "{what}: area {area}, not {want}");
+        for (x, y) in [(1.0, 1.0), (19.0, 1.0), (1.0, 19.0)] {
+            let at = solidcraft_doc::apply_point(frame, cad_values::Vec3::new(x, y, first + x * (last - first) / 20.0));
+            assert!(body.body.face_at(at, 1e-6).is_some(), "{what}: {at} is not on it");
+        }
+    }
+
+    /// The two places an offset's one varying distance is saved at.
+    #[cfg(feature = "solidcore")]
+    fn saved_offset_places(s: &Session, id: u64) -> Vec<cad_values::Vec3> {
+        let FeatureKind::SurfaceOffset { varying, .. } = &s.doc.feature(id).unwrap().kind else { panic!("an offset") };
+        let [one] = varying.as_slice() else { panic!("one varies: {varying:?}") };
+        one.places.points()
+    }
+
+    /// Whether the offset's places are saved at `first` and `last` along x.
+    #[cfg(feature = "solidcore")]
+    fn places_along_x(s: &Session, id: u64, first: f64, last: f64) -> bool {
+        let want = [first, last].map(|x| cad_values::Vec3::new(x, 0.0, 0.0));
+        let saved = saved_offset_places(s, id);
+        saved.len() == 2 && saved.iter().zip(want).all(|(at, want)| at.dist(want) < 1e-9)
+    }
+
+    /// A varying distance made in the root on a sheet of a moved part stays on the sheet when the part
+    /// moves again, as a varying thickness does: its places are saved as the sheet has them, 0 and 20
+    /// along x. (Kept in the root they would stay at the root's x = 7 and 27 under a sheet moved on.)
+    /// The same in the file opened again; after an edit that changes nothing, and one that gives the
+    /// places where the sheet is shown by then; and undone and redone.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_stays_on_its_sheet_when_the_sheets_part_moves() {
+        for turned in [false, true] {
+            let (mut s, id) = leaning_on_a_moved_part(turned);
+            let what = |when: &str| format!("turned {turned}, {when}");
+            let check = |s: &Session, when: &str| {
+                leans_by(s, &what(when), "Lean", &part_frame(s), [1.0, 3.0]);
+                assert!(places_along_x(s, id, 0.0, 20.0), "{}: {:?}", what(when), saved_offset_places(s, id));
+            };
+            check(&s, "made");
+            for (by, turn) in [([-7.0, 0.0, 0.0], false), ([10.0, 7.0, -4.0], false), ([3.0, 0.0, 0.0], true)] {
+                move_part(&mut s, by, turn);
+                check(&s, "moved");
+                check(&reopened(&s), "opened again");
+                run(&mut s, "edit.undo", json!({}));
+                check(&s, "the move undone");
+                run(&mut s, "edit.redo", json!({}));
+                check(&s, "the move redone");
+                for (distance, when) in [(json!(1), "edited with nothing changed"), (rising_where_shown(&s, 3), "given where it is shown")] {
+                    let faces = [shown_at(&part_frame(&s), [10.0, 10.0, 0.0])];
+                    let params = json!({"body": "Sheet", "faces": faces, "distance": distance, "body_name": "Lean"});
+                    let reply = run(&mut s, "timeline.redefine", json!({"feature": id, "command": "surface.offset", "params": params}));
+                    check(&s, when);
+                    assert!(reply.get("note").is_none(), "{}: {reply}", what(when));
+                }
+            }
+        }
+    }
+
+    /// The places are read where the command says, not by their numbers. An offset made in the root on
+    /// Part's sheet, which is then moved 7 mm along x: its pick and places stay saved as they were given,
+    /// 0 and 20 along x. An edit leaves them there with its one box, or given with `frame: "component"`,
+    /// also with the pick where it is shown. The saved numbers given anew are in the world, x = −7 and 13
+    /// of the sheet: 1.7 + x/10, 1.7 to 3.7 over it. Each is the same when Part moves on. An offset made on
+    /// the moved sheet takes places where it is modelled too, with the root and with Part active.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_is_read_in_the_frame_it_is_given_in() {
+        let framed = |mut distance: Value, frame: &str| {
+            distance["frame"] = json!(frame);
+            distance
+        };
+        let saved = || along_x(0.0, 1.0, 20.0, 3.0);
+        let (own, anew) = (([1.0, 3.0], [0.0, 20.0]), ([1.7, 3.7], [-7.0, 13.0]));
+        for (what, x, distance, (by, places)) in [
+            ("the box alone", 10, json!(1), own),
+            ("as saved, and said so", 10, framed(saved(), "component"), own),
+            ("so in a list", 10, json!([framed(saved(), "component")]), own),
+            ("so with the pick where it is shown", 17, framed(saved(), "component"), own),
+            ("the saved numbers anew", 10, saved(), anew),
+            ("in the world, and said so", 10, framed(saved(), "world"), anew),
+            ("where the sheet is shown", 17, along_x(7.0, 1.0, 27.0, 3.0), own),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            square_sheet_20(&mut s);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            let params = |x: i64, distance: Value| json!({"body": "Sheet", "faces": [[x, 10, 0]], "distance": distance, "body_name": "Lean"});
+            let id = run(&mut s, "surface.offset", params(10, saved()))["feature"].as_u64().unwrap();
+            move_part(&mut s, [7.0, 0.0, 0.0], false);
+            leans_by(&s, what, "Lean", &part_frame(&s), own.0);
+            assert!(places_along_x(&s, id, 0.0, 20.0), "{what}: {:?}", saved_offset_places(&s, id));
+            run(&mut s, "timeline.redefine", json!({"feature": id, "command": "surface.offset", "params": params(x, distance)}));
+            for moved in [false, true] {
+                if moved {
+                    move_part(&mut s, [5.0, -3.0, 2.0], false);
+                }
+                for s in [&s, &reopened(&s)] {
+                    leans_by(s, &format!("{what}, moved on: {moved}"), "Lean", &part_frame(s), by);
+                    assert!(places_along_x(s, id, places[0], places[1]), "{what}: {:?}", saved_offset_places(s, id));
+                }
+            }
+        }
+        for active in ["root", "Part"] {
+            let (mut s, _) = leaning_on_a_moved_part(true);
+            run(&mut s, "component.activate", json!({"component": active}));
+            let faces = [shown_at(&part_frame(&s), [10.0, 10.0, 0.0])];
+            let distance = framed(along_x(0.0, 2.0, 20.0, 5.0), "component");
+            let p = json!({"body": "Sheet", "faces": faces, "distance": distance, "body_name": "Next"});
+            let id = run(&mut s, "surface.offset", p)["feature"].as_u64().unwrap();
+            leans_by(&s, active, "Next", &part_frame(&s), [2.0, 5.0]);
+            assert!(places_along_x(&s, id, 0.0, 20.0), "{active}: {:?}", saved_offset_places(&s, id));
+        }
+    }
+
+    /// The places stay on the sheet when the feature goes to another component, when the sheet does,
+    /// and in a pasted copy: of the feature alone, on the same sheet, and of the sheet with it, on its
+    /// own copy, also once the originals are deleted.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_stays_on_its_sheet_in_another_component_and_pasted() {
+        for turned in [false, true] {
+            let leans = |s: &Session, when: &str, made: &str, frame: &solidcraft_doc::Mat| {
+                leans_by(s, &format!("turned {turned}, {when}"), made, frame, [1.0, 3.0]);
+            };
+            let (mut s, id) = leaning_on_a_moved_part(turned);
+            let part = s.doc.occurrences.first().unwrap().component;
+            let of_part = |f: &&solidcraft_doc::Feature| f.component == part && !matches!(f.kind, FeatureKind::CapturePosition { .. });
+            let sheets: Vec<u64> = s.doc.features.iter().filter(of_part).map(|f| f.id).collect();
+            run(&mut s, "component.move_features", json!({"features": [id], "component": part}));
+            leans(&s, "feature moved into the part", "Lean", &part_frame(&s));
+            move_part(&mut s, [-25.0, 3.0, 0.0], false);
+            leans(&s, "and the part moved", "Lean", &part_frame(&s));
+
+            let (mut s, _) = leaning_on_a_moved_part(turned);
+            run(&mut s, "component.move_features", json!({"features": sheets, "component": 0}));
+            leans(&s, "sheet moved into the root", "Lean", &part_frame(&s));
+
+            let copy = |s: &Session, r: &Value| {
+                assert_eq!(r["errors"].as_array().map_or(0, Vec::len), 0, "{r}");
+                let pasted = r["pasted"].as_array().unwrap().last().unwrap()["id"].as_u64().unwrap();
+                s.model.state().feature_body_names(pasted).first().unwrap().to_string()
+            };
+            let (mut s, id) = leaning_on_a_moved_part(turned);
+            run(&mut s, "timeline.copy", json!({"features": [id]}));
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            let r = run(&mut s, "timeline.paste", json!({}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            let pasted = copy(&s, &r);
+            leans(&s, "pasted into the part", &pasted, &part_frame(&s));
+
+            let all: Vec<u64> = sheets.iter().copied().chain([id]).collect();
+            for deleted in [false, true] {
+                let (mut s, _) = leaning_on_a_moved_part(turned);
+                run(&mut s, "timeline.copy", json!({"features": all}));
+                if deleted {
+                    run(&mut s, "timeline.delete", json!({"features": all}));
+                }
+                let r = run(&mut s, "timeline.paste", json!({"translate": [50, 0, 0]}));
+                let pasted = copy(&s, &r);
+                let on = solidcraft_doc::rigid(cad_values::Vec3::new(50.0, 0.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
+                let frame = solidcraft_doc::mat_mul(&on, &part_frame(&s));
+                leans(&s, &format!("pasted with its sheet, the originals deleted: {deleted}"), &pasted, &frame);
+            }
+        }
+    }
+
+    /// Two 20 × 20 sheets, `Sheet` in Part shown at x 10…30 and `Next` in Other shown at 40…60, both
+    /// drawn at 0…20. `Sheet` is offset by 1 at x = 10 rising to 4 at x = 40, which is the edge of
+    /// `Next`: 1 to 3 over it. Both places are on `Sheet`, at 0 and 30 as drawn: moving Other leaves
+    /// them, and they go with Part, to −10 and 20 when it moves by −20. An edit that picks `Next`
+    /// instead leaves them where they are shown, 1 + (x + 10)/10: 6 to 8 over `Next`, which they then
+    /// go with when Other moves by −10. Back on `Sheet`, at −10…10, they are shown at −20 and 10,
+    /// 1 + (x + 20)/10: 2 to 4 over it.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_is_placed_on_the_sheet_that_is_offset() {
+        let mut s = Session::default();
+        for (part, name) in [("Part", "Sheet"), ("Other", "Next")] {
+            run(&mut s, "component.create", json!({"name": part, "grounded": false}));
+            sheet(&mut s, "XY", name, [0.0, 0.0], [20.0, 20.0]);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let shift = |s: &mut Session, part: &str, x: f64| {
+            run(s, "occurrence.move", json!({"occurrence": part, "space": "world", "translate": [x, 0, 0]}));
+        };
+        shift(&mut s, "Part:1", 10.0);
+        shift(&mut s, "Other:1", 40.0);
+        let p = json!({"body": "Sheet", "faces": [[20, 10, 0]], "distance": along_x(10.0, 1.0, 40.0, 4.0), "body_name": "Lean"});
+        let id = run(&mut s, "surface.offset", p)["feature"].as_u64().unwrap();
+        // as it is where `Sheet` (0) or `Next` (1) is shown, also opened again, and the places saved
+        let holds = |s: &Session, what: &str, on: usize, by: [f64; 2], [first, last]: [f64; 2]| {
+            for s in [s, &reopened(s)] {
+                let part = s.doc.occurrences.get(on).unwrap().component;
+                leans_by(s, what, "Lean", &s.placed_document().component_transform(part), by);
+                assert!(places_along_x(s, id, first, last), "{what}: {:?}", saved_offset_places(s, id));
+            }
+        };
+        let redefine = |s: &mut Session, body: &str, x: f64| {
+            let params = json!({"body": body, "faces": [[x, 10, 0]], "distance": 1, "body_name": "Lean"});
+            run(s, "timeline.redefine", json!({"feature": id, "command": "surface.offset", "params": params}));
+        };
+        holds(&s, "made", 0, [1.0, 3.0], [0.0, 30.0]);
+        redefine(&mut s, "Sheet", 20.0);
+        holds(&s, "edited with nothing changed", 0, [1.0, 3.0], [0.0, 30.0]);
+        for (part, x) in [("Other:1", 20.0), ("Other:1", -20.0), ("Part:1", -20.0)] {
+            shift(&mut s, part, x);
+            holds(&s, &format!("{part} moved by {x}"), 0, [1.0, 3.0], [0.0, 30.0]);
+        }
+        redefine(&mut s, "Next", 50.0);
+        holds(&s, "the other sheet", 1, [6.0, 8.0], [-50.0, -20.0]);
+        shift(&mut s, "Other:1", -10.0);
+        holds(&s, "and its part moved", 1, [6.0, 8.0], [-50.0, -20.0]);
+        redefine(&mut s, "Sheet", 0.0);
+        holds(&s, "the first sheet again", 0, [2.0, 4.0], [-10.0, 20.0]);
+    }
+
+    /// The sheet a varying distance is placed on is suppressed, or its part's one placement is, and an
+    /// edit offsets `Next` instead, at the same x in the root. With the distance left as it is, that is
+    /// refused and nothing changes: the places can't be told without their sheet (read in the root they
+    /// would be 7 off where the part is moved by 7). With it given again, 1 to 3 across `Next`, that
+    /// leans by 1 to 3, also where the part is not moved and the places given are the numbers saved. An
+    /// edit that changes nothing is refused as well; with the sheet brought back it is as it was.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_whose_sheet_is_gone_is_given_again() {
+        for (hidden, x) in [(false, 7.0), (false, 0.0), (true, 7.0)] {
+            let what = format!("placement suppressed {hidden}, moved by {x}");
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            square_sheet_20(&mut s);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            if x != 0.0 {
+                move_part(&mut s, [x, 0.0, 0.0], false);
+            }
+            sheet(&mut s, "XY", "Next", [x, 40.0], [x + 20.0, 60.0]);
+            let maker = s.model.state().body("Sheet").unwrap().feature;
+            let across = along_x(x, 1.0, x + 20.0, 3.0);
+            let p = json!({"body": "Sheet", "faces": [[x + 10.0, 10, 0]], "distance": across, "body_name": "Lean"});
+            let id = run(&mut s, "surface.offset", p)["feature"].as_u64().unwrap();
+            let placement = s.doc.occurrences.first().unwrap().id;
+            let suppress = |s: &mut Session, out: bool| {
+                if hidden {
+                    run(s, "config.activate", json!({"row": if out { "Out" } else { "In" }}));
+                } else {
+                    run(s, "timeline.suppress", json!({"feature": maker, "suppressed": out}));
+                }
+            };
+            if hidden {
+                run(&mut s, "config.configure", json!({"occurrences": [placement]}));
+                for (row, out) in [("In", false), ("Out", true)] {
+                    run(&mut s, "config.row", json!({"name": row, "values": {format!("suppress_occurrence:{placement}"): out}}));
+                }
+            }
+            suppress(&mut s, true);
+            assert!(hidden || s.model.result(id).unwrap().error.is_some(), "{what}: built without its sheet");
+            let edit = |body: &str, y: f64, distance: Value| {
+                let params = json!({"body": body, "faces": [[x + 10.0, y, 0]], "distance": distance, "body_name": "Lean"});
+                json!({"feature": id, "command": "surface.offset", "params": params})
+            };
+            let before = s.doc.to_json();
+            let said = s.execute("timeline.redefine", &edit("Next", 50.0, json!(1))).unwrap_err().to_string();
+            assert!(said.contains("Offset: its varying distance is placed on the sheet `Sheet`, which is not there"), "{what}: {said}");
+            assert!(said.contains("give the distance again"), "{what}: {said}");
+            assert!(s.execute("timeline.redefine", &edit("Sheet", 10.0, json!(1))).is_err(), "{what}: edited with nothing changed");
+            assert_eq!(s.doc.to_json(), before, "{what}: refused, so nothing changes");
+            suppress(&mut s, false);
+            leans_by(&s, &format!("{what}, brought back"), "Lean", &part_frame(&s), [1.0, 3.0]);
+            suppress(&mut s, true);
+            run(&mut s, "timeline.redefine", edit("Next", 50.0, across.clone()));
+            let next = solidcraft_doc::rigid(cad_values::Vec3::new(x, 40.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
+            leans_by(&s, &format!("{what}, given again"), "Lean", &next, [1.0, 3.0]);
+            assert!(places_along_x(&s, id, x, x + 20.0), "{what}: {:?}", saved_offset_places(&s, id));
+        }
+    }
+
+    /// A copy of the part that holds the sheet and its offset, made in the same design as a part of its
+    /// own or in another design: the offset leans by 1 to 3 across the copied sheet and stays so when
+    /// the copy moves.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_is_copied_with_its_part() {
+        for other_design in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            square_sheet_20(&mut s);
+            let p = json!({"body": "Sheet", "faces": [[10, 10, 0]], "distance": along_x(0.0, 1.0, 20.0, 3.0), "body_name": "Lean"});
+            run(&mut s, "surface.offset", p);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            move_part(&mut s, [7.0, 0.0, 0.0], true);
+            leans_by(&s, "the part itself", "Lean", &part_frame(&s), [1.0, 3.0]);
+            let (part, first) = s.doc.occurrences.first().map(|o| (o.component, o.id)).unwrap();
+            let copied = if other_design {
+                s = Session {
+                    foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![first]]).unwrap())),
+                    ..Session::default()
+                };
+                run(&mut s, "component.paste_from_design", json!({"translate": [0, 80, 0]}))["paths"][0][0].as_u64().unwrap()
+            } else {
+                let made = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 80, 0]}))["component"].as_u64().unwrap();
+                s.doc.occurrence_of(made).unwrap().id
+            };
+            let component = s.doc.occurrences.iter().find(|o| o.id == copied).unwrap().component;
+            let offset = s.doc.features.iter().find(|f| f.component == component && matches!(f.kind, FeatureKind::SurfaceOffset { .. })).unwrap().id;
+            for moved in [false, true] {
+                if moved {
+                    run(&mut s, "occurrence.move", json!({"occurrence": copied, "space": "world", "translate": [3, 5, 0]}));
+                }
+                let made = s.model.state().feature_body_names(offset).first().unwrap().to_string();
+                let frame = s.occurrence_placement(&[copied]).unwrap().world;
+                leans_by(&s, &format!("in another design: {other_design}, moved: {moved}"), &made, &frame, [1.0, 3.0]);
+            }
+        }
+    }
+
     /// A positive Offset Surface distance goes outward from the solid on a mirrored body too
     /// (#20236), picked as the issue picks them (no body named): a 10 mm cube on x = 5..15
     /// mirrored in YZ, its copy on x = -15..-5. The mirror uses the copy's faces from their
@@ -13215,6 +14926,47 @@ mod tests {
 
     fn reopened(s: &Session) -> Session {
         Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+    }
+
+    /// A distance per face (#34044) stays with its face when the part moves again after the offset was
+    /// made in the root (#41126). `three_faces` in a part moved and turned, another body in the root:
+    /// faces 1 and 3 by 2 and 6, 20 × 10 each, on y = -2 and y = 20 + 6. Moved and turned again,
+    /// opened again, and edited with the same picks where they are shown by then, it is the same and
+    /// nothing is said. Both faces picked at other points take the box's 2, y = 20 + 2, and the edit
+    /// says that face 3's 6 is dropped, whether it names the sheet or not.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_distance_per_face_stays_with_its_face_when_the_part_moves_again() {
+        for named in [true, false] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [500, 500, 0], "body_name": "Box"}));
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            three_faces(&mut s);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            move_part(&mut s, [37.0, -12.0, 5.0], true);
+            let faces = |s: &Session, x: f64| json!([shown_at(&part_frame(s), [x, 0.0, 5.0]), shown_at(&part_frame(s), [x, 20.0, 5.0])]);
+            let params = json!({"faces": faces(&s, 10.0), "distance": [2, 6], "body_name": "O", "name": "Off"});
+            run(&mut s, "surface.offset", params);
+            let is =
+                |s: &Session, what: &str, y: f64| made_on_part(s, &format!("named {named}, {what}"), "O", 400.0, [0.0, -2.0, 0.0], [20.0, y, 10.0]);
+            is(&s, "made", 26.0);
+            let edit = |s: &mut Session, x: f64| {
+                let mut params = json!({"faces": faces(s, x), "distance": "2", "body_name": "O"});
+                if named {
+                    params["body"] = json!("U");
+                }
+                run(s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}))
+            };
+            move_part(&mut s, [3.0, 9.0, -2.0], true);
+            is(&s, "moved again", 26.0);
+            is(&reopened(&s), "opened again", 26.0);
+            let reply = edit(&mut s, 10.0);
+            is(&s, "edited", 26.0);
+            assert!(reply.get("note").is_none(), "{reply}");
+            let reply = edit(&mut s, 5.0);
+            is(&s, "picked at other points", 22.0);
+            assert!(reply["note"].as_str().unwrap_or_default().contains("its own distance, 6 mm, is dropped for 2 mm"), "{reply}");
+        }
     }
 
     /// #41126: an Offset Surface, Ruled or Untrim made in the root from a sheet of a moved part stays

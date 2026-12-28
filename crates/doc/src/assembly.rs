@@ -872,10 +872,16 @@ impl FeatureKind {
         Some((body, self.source_picks_mut().into_iter().map(|p| *p).collect()))
     }
 
-    /// Every point an Offset Surface, Ruled or Untrim picks on its source body; none for another kind.
+    /// Every point an Offset Surface, Ruled or Untrim picks on its source body, and the places an Offset's
+    /// distance varies between; none for another kind.
     pub fn source_picks_mut(&mut self) -> Vec<&mut Vec3> {
         match self {
-            FeatureKind::SurfaceOffset { faces, .. } => faces.iter_mut().map(|p| &mut p.0).collect(),
+            FeatureKind::SurfaceOffset { faces, varying, .. } => {
+                // the places a distance varies between (#34045) go with the picks it is set on
+                let places =
+                    varying.iter_mut().flat_map(|v| std::iter::once(&mut v.places.at).chain(v.places.then.iter_mut().map(|next| &mut next.at)));
+                faces.iter_mut().map(|p| &mut p.0).chain(places.map(|at| &mut at.0)).collect()
+            }
             FeatureKind::SurfaceRuled { edges, face, far, .. } => {
                 let handles = far.iter_mut().flatten().flatten();
                 edges.iter_mut().chain(handles).map(|p| &mut p.0).chain(face.iter_mut().map(|p| &mut p.0)).collect()

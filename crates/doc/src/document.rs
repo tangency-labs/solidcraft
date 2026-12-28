@@ -1571,6 +1571,27 @@ impl FoldSide {
     }
 }
 
+/// A Surface Offset distance that changes across the faces it moves (#34045): the pick's own
+/// distance at `places.at` and the others at theirs, changing at a constant rate along the line
+/// between them, and on at that rate past them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct VaryingFaceDistance {
+    /// The pick it is for, an index into the feature's `faces`; none, every pick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<usize>,
+    pub places: crate::SizePlaces,
+}
+
+impl VaryingFaceDistance {
+    /// Where the two places a distance is built between go, for a message.
+    pub const PLACES: &str = "between which the distance changes";
+
+    /// The one of `varying` that pick `pick` moves by, if its distance changes.
+    pub fn of(varying: &[VaryingFaceDistance], pick: usize) -> Option<&VaryingFaceDistance> {
+        varying.iter().find(|v| v.face.is_none_or(|face| face == pick))
+    }
+}
+
 /// Unstitch's refusal of both `faces` and `edges`: which comes first is not said (a face picked may
 /// lie in a set of faces an edge cuts off).
 pub const UNSTITCH_FACES_OR_EDGES: &str = "Unstitch takes faces to take out or edges to open, not both";
@@ -4556,11 +4577,33 @@ pub enum FeatureKind {
         body: Option<BodyName>,
         #[walk(length = "Distance")]
         distance: Expr,
+        /// What those distances go with, in the file only ([`crate::SavedWith`]): `None` in an open
+        /// design.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distances_saved_with: Option<crate::SavedWith>,
+        /// What `varying` goes with, in the file only ([`crate::VaryingSavedWith`]): `None` in an
+        /// open design.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        varying_saved_with: Option<crate::VaryingSavedWith>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         chain: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Tolerance")]
         tolerance: Option<Expr>,
+        /// Each pick's own distance (#34044), one per point of `faces` in its order (with
+        /// `chain`, for the pick's whole chain); `distance` is then the first. Empty, every face
+        /// moves by `distance`, as features saved before it do
+        /// (`format/pending/surface-offset-face-distances.rs`).
+        /// After the tolerance: a build that doesn't read these saves the names of the inputs by their
+        /// order, and would give the first of these names to it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[walk(length = |_i: usize, _n: usize| "Face distance")]
+        face_distances: Vec<Expr>,
+        /// Distances that change across their faces (#34045), each between places in the frame of
+        /// `faces`; the distance at the first place is the pick's own one above
+        /// (`format/pending/surface-offset-varying.rs`). After those, for a build that reads them alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        varying: Vec<VaryingFaceDistance>,
         /// A result whose shells close stays a surface body (#21969). New features save it;
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

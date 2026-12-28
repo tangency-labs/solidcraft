@@ -85,9 +85,14 @@ fn flat_sheet_plane(body: &Body) -> Result<Plane> {
     if !body.is_surface() {
         return Err(not_yet("a closed sheet".into()));
     }
-    let plane = body.planar_face(0).ok_or_else(|| not_yet("a curved face (face 0)".into()))?;
+    let flat = |f: usize| {
+        let shape = if body.planar_face(f).is_some() { "a face that is flat only to within its tolerance" } else { "a curved face" };
+        body.exact_plane(f).ok_or_else(|| not_yet(format!("{shape} (face {f})")))
+    };
+    let plane = flat(0)?;
     for f in 1..body.face_count() {
-        let other = body.planar_face(f).ok_or_else(|| not_yet(format!("a curved face (face {f})")))?;
+        let other = flat(f)?;
+        // (two planes within the model's 1e-6 mm are one, as wherever faces are told coplanar)
         if !solidcore_ops::constraint::same_plane(&plane, &other) {
             return Err(not_yet(format!("faces on different planes (faces 0 and {f})")));
         }

@@ -1,6 +1,7 @@
 //! The body-making operations: primitives, extrude and revolve, booleans, blends and offsets
 //! ([`Modelling`]), with their inputs.
 
+use cad_geom::thickness_ramp::ThicknessRamp;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcore_record::brep::history::FaceProv;
@@ -270,6 +271,63 @@ pub enum OffsetCorners {
     Apart,
 }
 
+/// How far Surface Offset moves one picked face along its normal (tangency-labs/solidcraft#34045).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FaceDistance {
+    /// The same signed distance everywhere on the face.
+    Constant(f64),
+    /// `from_distance` at `from` changing at a constant rate to `to_distance` at `to`, along the
+    /// line through them, and on at that rate past them.
+    Varying {
+        /// The first place.
+        from: Vec3,
+        /// The signed distance there.
+        from_distance: f64,
+        /// The second place.
+        to: Vec3,
+        /// The signed distance there.
+        to_distance: f64,
+    },
+}
+
+impl FaceDistance {
+    /// The distances it is given by: one, or the two at its places.
+    #[must_use]
+    pub fn sizes(&self) -> [f64; 2] {
+        match *self {
+            FaceDistance::Constant(d) => [d, d],
+            FaceDistance::Varying { from_distance, to_distance, .. } => [from_distance, to_distance],
+        }
+    }
+
+    /// Whether `other` moves every point of a face as far, however each is given: one that varies
+    /// from other places of its line or the other way round, or by one size at both its places.
+    #[must_use]
+    pub fn same_as(&self, other: &FaceDistance) -> bool {
+        let ramp = |d: &FaceDistance| match *d {
+            FaceDistance::Constant(_) => None,
+            FaceDistance::Varying { from, from_distance, to, to_distance } => ThicknessRamp::new(from, from_distance, to, to_distance),
+        };
+        match (self, other) {
+            (FaceDistance::Constant(one), FaceDistance::Constant(other)) => one == other,
+            (FaceDistance::Constant(one), varying) | (varying, FaceDistance::Constant(one)) => {
+                ramp(varying).is_some() && varying.sizes() == [*one; 2]
+            }
+            (one, other) => ramp(one).zip(ramp(other)).is_some_and(|(one, other)| one.same_as(&other)),
+        }
+    }
+}
+
+impl std::fmt::Display for FaceDistance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mm = crate::fit::trimmed_mm;
+        match *self {
+            FaceDistance::Constant(d) => write!(f, "{} mm", mm(d)),
+            FaceDistance::Varying { from_distance, to_distance, .. } => write!(f, "{} mm to {} mm", mm(from_distance), mm(to_distance)),
+        }
+    }
+}
+
 /// A wall Shell left thicker than asked: a feature of the body whose faces cannot be offset by
 /// the wall stays solid, and is wider than two walls (tangency-labs/solidcraft#36479). Said with
 /// the result, never silently.
@@ -355,6 +413,10 @@ impl OffsetKeptApart {
     /// [`Self::defect`] for a joined offset that stopped on an error of its own, not a stop or a
     /// cancel: [`Self::cause`] holds the error's words.
     pub const JOIN_FAILED: &'static str = "JoinFailed";
+    /// [`Self::defect`] for faces given distances of their own (tangency-labs/solidcraft#34044)
+    /// that do not all move them to one side: a face at zero beside moved ones, or faces moved
+    /// out and in. The joined construction offsets every face of a sheet to one side.
+    pub const SIDES_DIFFER: &'static str = "SidesDiffer";
 }
 
 impl std::fmt::Display for OffsetKeptApart {
@@ -382,6 +444,13 @@ impl std::fmt::Display for OffsetKeptApart {
                 );
             }
             Self::NOTHING_LEFT => return write!(f, "joined, every face's offset would be trimmed away by its neighbours'"),
+            Self::SIDES_DIFFER => {
+                return write!(
+                    f,
+                    "their distances do not all move them to one side (one is 0, or some are negative and some positive), \
+                     and faces are joined only when every one moves to the same side"
+                );
+            }
             Self::JOIN_FAILED => {
                 return match &self.cause {
                     Some(words) => write!(f, "the joined offset could not be made ({words})"),
@@ -751,6 +820,29 @@ pub trait Modelling: Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 1 at x = 0 to 3 at x = 16 is the same distance as 3 at x = 16 to 1 at x = 0, and 2 at both
+    /// places the same as 2; not 3 at x = 0 to 1 at x = 16, nor 2 between two places that are one.
+    #[test]
+    fn a_distance_is_the_same_however_it_is_given() {
+        let along = |a: f64, from_distance: f64, b: f64, to_distance: f64| FaceDistance::Varying {
+            from: Vec3::new(a, 0.0, 0.0),
+            from_distance,
+            to: Vec3::new(b, 0.0, 0.0),
+            to_distance,
+        };
+        let (rising, two) = (along(0.0, 1.0, 16.0, 3.0), FaceDistance::Constant(2.0));
+        for (one, other, same) in [
+            (rising, along(16.0, 3.0, 0.0, 1.0), true),
+            (rising, along(0.0, 3.0, 16.0, 1.0), false),
+            (rising, two, false),
+            (two, along(0.0, 2.0, 16.0, 2.0), true),
+            (two, along(4.0, 2.0, 4.0, 2.0), false),
+            (two, FaceDistance::Constant(3.0), false),
+        ] {
+            assert_eq!((one.same_as(&other), other.same_as(&one)), (same, same), "{one}, {other}");
+        }
+    }
 
     /// The notes for faces the joined offset cannot take as they are (#32959: kept apart, never
     /// refused) say why in the user's words, naming the face or edge, and point at nothing the

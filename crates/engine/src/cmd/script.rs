@@ -317,6 +317,7 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat
         None => None,
         Some(note) => serde_json::from_value(note).map_err(|e| bad(cmd, format!("invalid feature: `distances_saved_with`: {e}")))?,
     };
+    let varying_with = solidcraft_doc::take_varying_note(&mut raw).map_err(|e| bad(cmd, format!("invalid feature: `varying_saved_with`: {e}")))?;
     // A hand-written step may leave out the id and the name: they are then given new ones.
     raw.entry("id").or_insert(json!(0));
     raw.entry("name").or_insert(json!(""));
@@ -354,7 +355,7 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat
         })
         .collect();
     let params = if format.upgrades { std::mem::take(&mut d.params) } else { params.to_vec() };
-    let dropped = saved_with.and_then(|saved_with| solidcraft_doc::settle_recorded(&mut f, saved_with));
+    let dropped = solidcraft_doc::settle_recorded(&mut f, saved_with, varying_with);
     Ok(Some(Recorded { feature: f, params, dropped }))
 }
 

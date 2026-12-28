@@ -301,7 +301,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // when a feature that makes some is suppressed, but the places are nowhere without theirs.
             let placed = match crate::sheet_of_places(&f.kind) {
                 Some(sheet) => Some(source_shown(doc, st, f, sheet).map_err(|why| match why {
-                    DocError::Unknown(_) if !body_features.is_empty() => DocError::Invalid(crate::sheet_of_places_gone(sheet)),
+                    DocError::Unknown(_) if !body_features.is_empty() => DocError::Invalid(crate::sheet_of_places_gone(&f.kind, sheet)),
                     why => why,
                 })?),
                 None => None,
@@ -1710,29 +1710,117 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick, picks_on_bodies, corners } => {
+        FeatureKind::SurfaceOffset {
+            faces,
+            body,
+            distance,
+            face_distances,
+            varying,
+            distances_saved_with: _,
+            varying_saved_with: _,
+            chain,
+            tolerance,
+            stays_surface,
+            shown_pick,
+            picks_on_bodies,
+            corners,
+        } => {
             let d = val(vals, distance, Kind::Length)?;
+            // each pick's own distance (#34044), one per point of `faces`, in its order
+            let own: Vec<f64> = if face_distances.is_empty() {
+                vec![d; faces.len()]
+            } else if face_distances.len() != faces.len() {
+                return Err(DocError::Invalid(format!(
+                    "Offset: {} distances for {} picked faces: give one per face, in the order of the faces",
+                    face_distances.len(),
+                    faces.len()
+                )));
+            } else {
+                let mut each = face_distances.iter().map(|e| val(vals, e, Kind::Length)).collect::<Result<Vec<_>>>()?;
+                make_rounded_ones_equal(&mut each);
+                each
+            };
+            // the picks, and the places a distance varies between, where the body is shown
+            let placed = body.as_ref().filter(|_| *picks_on_bodies).map(|b| source_shown(doc, st, f, b)).transpose()?;
+            // one that changes across the face (#34045): the pick's own at `from`, the next at `to`
+            let mut next = Vec::with_capacity(varying.len());
+            for v in varying {
+                if let Some(pick) = v.face.filter(|pick| *pick >= faces.len()) {
+                    return Err(DocError::Invalid(format!(
+                        "Offset: a distance that varies is for picked face number {}, and {} picked: give the distances again with the faces (`distance` of surface.offset)",
+                        pick.saturating_add(1),
+                        if faces.len() == 1 { "only one is".into() } else { format!("only {} are", faces.len()) }
+                    )));
+                }
+                let (places, size) = v.places.two(crate::VaryingFaceDistance::PLACES).map_err(|e| DocError::Invalid(format!("Offset: {e}")))?;
+                next.push((v.face, places.map(|at| where_shown(placed.as_ref(), at)), val(vals, size, Kind::Length)?));
+            }
+            let every_pick = next.iter().find(|(face, ..)| face.is_none());
+            let of_pick: std::collections::BTreeMap<usize, _> = next.iter().filter_map(|v| Some((v.0?, v))).collect();
+            let each: Vec<kernel::FaceDistance> = own
+                .iter()
+                .enumerate()
+                .map(|(pick, own)| match of_pick.get(&pick).copied().or(every_pick) {
+                    None => kernel::FaceDistance::Constant(*own),
+                    Some((_, [from, to], next)) => kernel::FaceDistance::Varying { from: *from, from_distance: *own, to: *to, to_distance: *next },
+                })
+                .collect();
+            // one for every face, unless some pick has its own
+            let every = if face_distances.is_empty() && of_pick.is_empty() { each.first().copied() } else { None };
             let tol = match tolerance {
                 Some(t) => val(vals, t, Kind::Length)?,
                 None => 0.01,
             };
             // a design saved before `corners` moves each face on its own, as it always did (#32027)
             let corners = corners.unwrap_or(kernel::OffsetCorners::Apart);
-            let placed = body.as_ref().filter(|_| *picks_on_bodies).map(|b| source_shown(doc, st, f, b)).transpose()?;
             let faces: Vec<Vec3> = crate::plain(faces).into_iter().map(|p| where_shown(placed.as_ref(), p)).collect();
             let (made, kept_apart) = from_shown(doc, st, f, *shown_pick, |st| {
                 let i = body_at(st, body, &faces)?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
                 let picks = if *chain { smooth_chain(mb, &faces) } else { faces.clone() };
+                let face_at = |p: Vec3| {
+                    crate::appearance::face_index_at(mb, p).ok_or_else(|| DocError::Invalid(format!("Offset: no face of {} at {p}", mb.name)))
+                };
                 let mut picked: Vec<usize> = Vec::new();
                 for p in &picks {
-                    let fi = crate::appearance::face_index_at(mb, *p)
-                        .ok_or_else(|| DocError::Invalid(format!("Offset: no face of {} at {p}", mb.name)))?;
+                    let fi = face_at(*p)?;
                     if !picked.contains(&fi) {
                         picked.push(fi);
                     }
                 }
-                let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners)?;
+                // each picked face at its pick's distance (with `chain`, the pick's whole chain's);
+                // a face two picks give different distances is refused, naming it
+                let distances: Vec<kernel::FaceDistance> = match every {
+                    Some(every) => vec![every; picked.len()],
+                    None => {
+                        let mut of: std::collections::BTreeMap<usize, kernel::FaceDistance> = std::collections::BTreeMap::new();
+                        for (p, dist) in faces.iter().zip(&each) {
+                            let reach = if *chain { smooth_chain(mb, std::slice::from_ref(p)) } else { vec![*p] };
+                            for q in reach {
+                                let fi = face_at(q)?;
+                                match of.get(&fi) {
+                                    None => {
+                                        of.insert(fi, *dist);
+                                    }
+                                    Some(given) if given.same_as(dist) => {}
+                                    Some(given) => {
+                                        return Err(DocError::Invalid(format!(
+                                            "Offset: the face of {} at {q} is given two distances, {given} and {dist}: give each face one",
+                                            mb.name
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                        picked
+                            .iter()
+                            .map(|fi| {
+                                of.get(fi).copied().ok_or_else(|| DocError::Invalid(format!("Offset: no distance for face {fi} of {}", mb.name)))
+                            })
+                            .collect::<Result<_>>()?
+                    }
+                };
+                let (moved, kept_apart) = kernel::offset_surface_varying(&mb.body, &picked, &distances, tol, corners)?;
                 Ok((Traced::step(moved, &[&mb.traced()]), kept_apart))
             })?;
             // faces extended corners could not join move apart: never silently (#32027)
@@ -4217,6 +4305,22 @@ fn space_connector_points(
         out.push(points);
     }
     Ok(out)
+}
+
+/// Make those of `distances` equal that differ by the rounding of an expression alone (`3.3` and
+/// `1.1*3`, 4e-16 mm apart): two faces that meet smoothly, and two picks on one face, take one distance.
+fn make_rounded_ones_equal(distances: &mut [f64]) {
+    // far below any length a design is made to, far above the rounding of the longest
+    const ROUNDING: f64 = 1e-9;
+    let mut in_order: Vec<&mut f64> = distances.iter_mut().collect();
+    in_order.sort_by(|a, b| a.total_cmp(b));
+    let mut last = f64::NEG_INFINITY;
+    for distance in in_order {
+        if *distance - last <= ROUNDING {
+            *distance = last;
+        }
+        last = *distance;
+    }
 }
 
 /// The frames of a chain given by its points in space, at `stations` stations of even arc
