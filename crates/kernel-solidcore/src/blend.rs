@@ -960,7 +960,7 @@ fn mouths_run_on(body: &Body, pick: Vec3, contact: Reaches, made: &Body) -> Resu
     if !solidcore_ops::may_have_cones(ops).map_err(failed)? {
         return Ok(None);
     }
-    let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
+    let Ok((picked, _)) = crate::blend_smlib::blended_edges(body, &[pick]) else { return Ok(None) };
     let (&[e], Some(after)) = (picked.as_slice(), made.ops_body()) else { return Ok(None) };
     let found = solidcore_ops::carried_faces_ordered(ops, order, e, contact.reach()).map_err(failed)?;
     let found: Vec<_> = found.iter().filter_map(|c| contact.on(c)).collect();
