@@ -111,6 +111,41 @@ fn the_passes_turn_with_the_frame() {
     }
 }
 
+/// W203: the section a weld was made from lays the passes its body's own reading lays, each with
+/// as many faces, and they add up to the weld: the V's area T (GAP + T tan 30°), LEN long.
+#[test]
+fn a_section_known_beforehand_lays_the_same_passes_w203prism() {
+    let (_, _, weld) = vee();
+    let b = 30f64.to_radians().det_tan() * T;
+    let corners = [[-GAP / 2.0, -T], [GAP / 2.0, -T], [GAP / 2.0 + b, 0.0], [-GAP / 2.0 - b, 0.0]].map(|[x, y]| Vec2::new(x, y));
+    let region = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
+    let known = Section::prism(&frame(), &region, [0.0, LEN]).passes(&[], &[1, 2]).unwrap();
+    let read = Section::straight(&weld, &frame()).unwrap().passes(&[], &[1, 2]).unwrap();
+    assert_eq!((known.len(), read.len()), (3, 3));
+    for (k, r) in known.iter().zip(&read) {
+        assert_eq!((k.layer, k.number, k.body.face_count()), (r.layer, r.number, r.body.face_count()));
+        assert!((vol(&k.body) - vol(&r.body)).abs() <= 1e-6 * vol(&r.body), "pass {}: {} read {}", k.number, vol(&k.body), vol(&r.body));
+    }
+    let (sum, whole) = (known.iter().map(|p| vol(&p.body)).sum::<f64>(), T * (GAP + b) * LEN);
+    assert!((sum - whole).abs() <= 1e-6 * whole, "passes {sum}, the V {whole}");
+}
+
+/// W203: a ring's passes from its section alone, no ring made first: a section 4 wide from radius 40
+/// to 48 turned about x holds π (48² - 40²) 4, and each pass runs all the way round.
+#[test]
+fn a_rings_passes_need_no_ring_w203turned() {
+    let corners = [[0.0, 40.0], [4.0, 40.0], [4.0, 48.0], [0.0, 48.0]].map(|[x, y]| Vec2::new(x, y));
+    let region = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
+    let passes = Section::turned(&frame(), &region, Vec2::new(1.0, 0.0)).passes(&[], &[1, 1]).unwrap();
+    assert_eq!(passes.len(), 2);
+    let (sum, whole) = (passes.iter().map(|p| vol(&p.body)).sum::<f64>(), std::f64::consts::PI * (48.0 * 48.0 - 40.0 * 40.0) * 4.0);
+    assert!((sum - whole).abs() <= 1e-6 * whole, "passes {sum}, the ring {whole}");
+    for p in &passes {
+        let b = p.body.exact_bounds().unwrap();
+        assert!((b.min.y + b.max.y).abs() < 1e-6 && (b.min.z + b.max.z).abs() < 1e-6 && b.max.y <= 48.0 + 1e-6, "{b:?}");
+    }
+}
+
 #[test]
 fn layouts_out_of_range_are_refused() {
     let (left, right, weld) = vee();
@@ -210,30 +245,4 @@ fn the_section_s_area_is_the_groove_s() {
     let tan = 30f64.to_radians().det_tan();
     assert!((h - T).abs() < 1e-9 && (w - (GAP + 2.0 * T * tan)).abs() < 1e-9, "{h} {w}");
     assert!((a - (GAP * T + T * T * tan)).abs() < 1e-6, "{a}");
-}
-
-/// The passes worked in the weld's section are the body booleans' passes kept to the weld: as
-/// many, each of the same volume, and together the whole weld.
-#[test]
-fn a_prism_weld_s_passes_are_the_body_booleans_passes_kept_to_it() {
-    let (left, right, weld) = vee();
-    let b = 30f64.to_radians().det_tan() * T;
-    let p = [[-GAP / 2.0, -T], [GAP / 2.0, -T], [GAP / 2.0 + b, 0.0], [-GAP / 2.0 - b, 0.0]].map(|[x, y]| Vec2::new(x, y));
-    let section = Region2 { outer: Loop2 { segs: (0..4).map(|i| Seg2::Line { a: p[i], b: p[(i + 1) % 4] }).collect() }, holes: Vec::new() };
-    let layout = [1, 2, 3];
-    let planar = prism_weld_passes(&weld, &section, [0.0, LEN], &frame(), &[&left, &right], &layout)
-        .unwrap()
-        .unwrap_or_else(|why| panic!("the passes were not worked in the section: {why}"));
-    let kept: Vec<f64> = weld_passes(&weld, &frame(), &[&left, &right], &layout)
-        .unwrap()
-        .iter()
-        .filter_map(|p| solidcraft_kernel::boolean(&p.body, &weld, BoolOp::Intersect).unwrap())
-        .map(|b| vol(&b))
-        .collect();
-    assert_eq!(planar.len(), kept.len());
-    for (p, v) in planar.iter().zip(&kept) {
-        assert!((vol(&p.body) - v).abs() <= 1e-6 * vol(&weld), "pass {}: {} against {v}", p.number, vol(&p.body));
-    }
-    let bodies: Vec<&Body> = planar.iter().map(|p| &p.body).collect();
-    assert!(left_over(&weld, &bodies) <= 1e-9 * vol(&weld), "the passes leave a gap in the weld");
 }

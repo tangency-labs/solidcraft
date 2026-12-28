@@ -1422,6 +1422,24 @@ mod tests {
         }
     }
 
+    /// Halves over a line between the toes of 4 root 2: the middles of the two half-lines are (3, 1)
+    /// and (1, 3), and each arc's middle stands its own sagitta off its own; a flat half is one strip.
+    #[test]
+    fn each_half_of_a_face_stands_its_own_sagitta_off_its_half_w363() {
+        let (w, s) = (Vec3::new(4.0, 0.0, 0.0), Vec3::new(0.0, 4.0, 0.0));
+        let m = Vec3::new(1.0, 1.0, 0.0) / 2.0_f64.sqrt();
+        let off = |p: Vec3, q: [f64; 2]| (p - Vec3::new(q[0], q[1], 0.0)).dot(m);
+        let p = halves(w, s, m, [0.5, -0.3], [1.0; 2], 0.0, 8);
+        assert_eq!((p.len(), p[0], p[8]), (9, w, s));
+        assert!((p[4] - Vec3::new(2.0, 2.0, 0.0)).len() < 1e-12, "{:?}", p[4]);
+        assert!((off(p[2], [3.0, 1.0]) - 0.5).abs() < 1e-12 && (off(p[6], [1.0, 3.0]) + 0.3).abs() < 1e-12, "{p:?}");
+        let p = halves(w, s, m, [0.5, 0.0], [1.0; 2], 0.0, 5);
+        assert_eq!((p.len(), p[5]), (6, s));
+        assert!((p[4] - Vec3::new(2.0, 2.0, 0.0)).len() < 1e-12 && (off(p[2], [3.0, 1.0]) - 0.5).abs() < 1e-12, "{p:?}");
+        let p = halves(w, s, m, [0.0, 0.5], [1.0; 2], 0.0, 5);
+        assert!((p[1] - Vec3::new(2.0, 2.0, 0.0)).len() < 1e-12 && (off(p[3], [1.0, 3.0]) - 0.5).abs() < 1e-12, "{p:?}");
+    }
+
     /// Where a face has to stand prouder it does so everywhere it must, evenly along the root, and
     /// at the root's ends by no more than it must.
     #[test]
@@ -1484,6 +1502,22 @@ mod tests {
         assert!((end_share(End::Taper, 0.5, 0.0) - 0.5_f64.sqrt()).abs() < 1e-12);
         assert!((end_share(End::Round, 0.5, 0.0) - 0.75_f64.sqrt()).abs() < 1e-12);
         assert_eq!(end_share(End::Square, 0.0, 0.07), 1.0);
+    }
+
+    /// W108: a part clear of a point is not read for it; one near it answers as it did.
+    #[test]
+    fn a_part_clear_of_a_point_is_not_read() {
+        let rod = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 50.0).unwrap();
+        let cover = Cover::new(&rod);
+        // 90 mm off the rod's skin
+        let far = Vec3::new(100.0, 0.0, 25.0);
+        assert!(!cover.may_hold(far) && !cover.near(far) && !cover.holds(far));
+        assert!(cover.place.get().is_none(), "read for a point clear of it");
+        // 5 mm under the skin; then 0.2 mm off it, inside the box's spare room
+        let (under, off) = (Vec3::new(5.0, 0.0, 25.0), Vec3::new(10.2, 0.0, 25.0));
+        assert!(cover.may_hold(under) && cover.holds(under));
+        assert!(!cover.may_hold(off) && !cover.holds(off));
+        assert!(cover.place.get().is_some());
     }
 
     #[test]

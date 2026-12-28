@@ -1,5 +1,6 @@
 //! A fillet bead along one root edge, sewn from faces
-//! the kernel holds exactly. Each leg's face is its part's own plane or cylinder up to a toe
+//! the kernel holds exactly. Each leg's face is its part's own plane or cylinder (on a ball, a cone or
+//! a ring: rows ruled between curves on it, at most [`slack`] under it) up to a toe
 //! curve fitted through the sections; the bead's face is ruled between the toe curves (in strips
 //! for a concave or convex face); the ends are flat. A leg that crosses onto the next face of its
 //! part is split there, a bead under another tube stops at that tube's outer skin, and a stretch
@@ -13,11 +14,14 @@
 
 mod corner;
 mod fit;
+mod room;
 mod section;
 mod shell;
 mod stock;
 mod surf;
 
+use cad_geom::Aabb3;
+use cad_geom::about_line::{lean, normal_towards, off_line};
 use cad_geom::det::DetMath;
 use cad_geom::vector::clamped_acos;
 use std::cell::{Cell, RefCell};
@@ -31,7 +35,9 @@ use solidcraft_kernel::{Body, BoolOp, EdgeSpec, FaceSpec, PointClass};
 
 pub use corner::corner;
 use fit::{MOST_PIECES, fair, leg_edge, off_surface};
-use section::{Flaw, Leg, Section, Sig, THIN, Tracer};
+pub use room::slack;
+pub use section::EndShape;
+use section::{Flaw, Leg, Section, Sig, THIN, Tracer, rows_on};
 use stock::Part;
 use surf::Surf;
 
@@ -74,10 +80,19 @@ const SMOOTH: f64 = 0.998_63;
 const ON_BOUND: f64 = 1e-4;
 /// The most notes one bead takes from its curves.
 const MOST_NOTES: usize = 6;
+/// How far a curve on a ball, a cone or a ring may leave it, as a share of the [`slack`] of the rows
+/// ruled between such curves.
+const ROW_CURVE: f64 = 0.1;
 /// A bead that runs on past an end of its root into another part does so for this many times
 /// its larger leg: as far as its section reaches twice over, which takes it wholly into a part
 /// whose skin stands 27 degrees or more off the root.
 const RUN_ON: f64 = 2.0;
+
+/// The strips the root of a penetration is laid in from toe to toe, on any bead whose section is not one arc. It
+/// lies inside the parts, where joins of 15 to 20 degrees do not show; each strip costs as much to sew as one of the face.
+/// shortcut: strips, up to 0.05 mm inside the arc of a 3 with s 5 and 0.11 of a 5 with s 10 (8 strips: 0.11 and 0.24);
+/// upgrade to one face when the sewing takes a patch.
+pub const ROOT_STRIPS: usize = 12;
 
 /// The joint one bead is laid in.
 pub struct Joint<'a> {
@@ -103,8 +118,12 @@ pub struct Joint<'a> {
 pub struct Cover {
     /// (A body's copy is the same body: what the kernel keeps of it is shared.)
     pub body: Body,
+    room: OnceLock<Option<[[f64; 2]; 3]>>,
     place: OnceLock<Place>,
     skin: OnceLock<Result<Body, String>>,
+    /// The closed part as read, and its faces' boxes.
+    skin_place: OnceLock<Place>,
+    skin_boxes: OnceLock<Option<Vec<Aabb3>>>,
 }
 
 /// What is read of a part once: where it is, the faces the whole of it lies under, and each
@@ -114,6 +133,15 @@ struct Place {
     hull: Option<Hull>,
     bounds: Vec<Surf>,
     surfs: Vec<Option<Surf>>,
+}
+
+/// `body` as read: each face's surface and the points along its edges, and from them where it is and
+/// what it lies under.
+fn read_place(body: &Body) -> Place {
+    let faces = 0..body.face_count();
+    let surfs: Vec<Option<Surf>> = faces.clone().map(|f| stock::surface(body, f)).collect();
+    let points: Vec<Vec3> = faces.flat_map(|f| stock::rims(body, f)).flat_map(|rim| rim.points().to_vec()).collect();
+    Place { hull: hull_of(&surfs, &points), bounds: bounds_of(&surfs, &points), surfs }
 }
 
 /// Where a part is, for telling without the kernel that a point is not in it (the kernel takes
@@ -141,7 +169,14 @@ impl Hull {
 
 impl Cover {
     pub fn new(body: &Body) -> Self {
-        Cover { body: body.clone(), place: OnceLock::new(), skin: OnceLock::new() }
+        Cover {
+            body: body.clone(),
+            room: OnceLock::new(),
+            place: OnceLock::new(),
+            skin: OnceLock::new(),
+            skin_place: OnceLock::new(),
+            skin_boxes: OnceLock::new(),
+        }
     }
 
     /// Reads the part and closes its hollow now rather than at the first bead that comes near
@@ -155,14 +190,7 @@ impl Cover {
     /// The part as read, the first time it is asked for: each face's surface and the points
     /// along the part's edges, and from them where the part is and what it lies under.
     fn place(&self) -> &Place {
-        self.place.get_or_init(|| {
-            let part = Part::new(&self.body);
-            let faces = 0..self.body.face_count();
-            let surfs: Vec<Option<Surf>> = faces.clone().map(|f| part.face(f).surf).collect();
-            let points: Vec<Vec3> =
-                faces.flat_map(|f| part.face(f).rims.iter().flat_map(|rim| rim.points().iter().copied()).collect::<Vec<Vec3>>()).collect();
-            Place { hull: hull_of(&surfs, &points), bounds: bounds_of(&surfs, &points), surfs }
-        })
+        self.place.get_or_init(|| read_place(&self.body))
     }
 
     /// The part's faces that the whole part lies under ([`bounds_of`]).
@@ -170,16 +198,28 @@ impl Cover {
         &self.place().bounds
     }
 
+    /// Whether `p` lies in the part's exact box, with room for all that [`Hull::holds`] takes (the
+    /// box of the part's edges and [`HULL_MARGIN`]). A part clear of a point is told so without
+    /// reading its faces: each weld read every face of every part of the model (W108).
+    fn boxed(&self, p: Vec3) -> bool {
+        let room = self.room.get_or_init(|| {
+            let b = self.body.exact_bounds().ok()?;
+            let spare = 2.0 * HULL_MARGIN;
+            Some([[b.min.x - spare, b.max.x + spare], [b.min.y - spare, b.max.y + spare], [b.min.z - spare, b.max.z + spare]])
+        });
+        room.is_none_or(|room| room.iter().zip([p.x, p.y, p.z]).all(|([lo, hi], x)| x >= *lo && x <= *hi))
+    }
+
     /// Whether `p` may lie in the part deeper than [`UNDER`]: by where the part is, and under
     /// every face the whole part lies under.
     fn may_hold(&self, p: Vec3) -> bool {
-        self.hull().is_some_and(|hull| hull.holds(p)) && self.bounds().iter().all(|s| s.off(p) < -UNDER)
+        self.boxed(p) && self.hull().is_some_and(|hull| hull.holds(p)) && self.bounds().iter().all(|s| s.off(p) < -UNDER)
     }
 
     /// Whether `p` may lie in the part or on its skin, by formula: where the part is, and under
     /// every face the whole of it lies under.
     fn near(&self, p: Vec3) -> bool {
-        self.hull().is_some_and(|hull| hull.holds(p)) && self.bounds().iter().all(|s| s.off(p) <= ON_BOUND)
+        self.boxed(p) && self.hull().is_some_and(|hull| hull.holds(p)) && self.bounds().iter().all(|s| s.off(p) <= ON_BOUND)
     }
 
     /// How deep (mm) `p` lies under the nearest of the faces the whole part lies under.
@@ -189,7 +229,7 @@ impl Cover {
 
     /// Whether `p` lies in the part or on its skin, its hollow counted as the part: the kernel
     /// is asked only for a point that may ([`Cover::near`]).
-    fn holds(&self, p: Vec3) -> bool {
+    pub fn holds(&self, p: Vec3) -> bool {
         if !self.near(p) {
             return false;
         }
@@ -347,6 +387,9 @@ pub enum Finish {
     Convex {
         height: f64,
     },
+    /// Two halves, each an arc over its own half of the line between the toes, the wall's first: how
+    /// far the middle of each stands proud, below 0 where it dips.
+    Halves([f64; 2]),
 }
 
 /// A fillet's size: its leg up the wall and its leg along the seat, each as a leg gauge reads
@@ -372,6 +415,14 @@ pub struct Stats {
     pub sections: usize,
     /// The least and greatest angle (degrees) the two faces open to along the bead.
     pub open: [f64; 2],
+    /// The least (mm) a concave face dips by anywhere along the bead but in its shaped ends, below 0 where
+    /// it stands proud; none for any other face.
+    pub dip: Option<f64>,
+    /// The least throat (mm) anywhere along the bead but in its shaped ends and where a leg ends short of its size,
+    /// and the root's point there.
+    pub throat: Option<(f64, Vec3)>,
+    /// Sewn without the penetration asked, whose root did not close with it.
+    pub unfused: bool,
     /// Seconds reading and fitting, sewing, and cutting at covering tubes.
     pub trace: f64,
     pub sew: f64,
@@ -384,6 +435,9 @@ pub struct Bead {
     pub bodies: Vec<Body>,
     pub notices: Vec<String>,
     pub stats: Stats,
+    /// The other parts, by their places in [`Joint::others`], cut out of it whole: nothing of it is
+    /// left in one of them.
+    pub cut: Vec<usize>,
 }
 
 /// Why no bead was built.
@@ -395,7 +449,7 @@ pub enum Refusal {
     Edge,
     /// The root is this short (mm): under the weld tolerance.
     Short(f64),
-    /// The named face ("wall" or "seat") is not a plane or a cylinder.
+    /// The named face ("wall" or "seat") has a form no leg is laid on.
     Face(&'static str),
     /// No stretch of the root carries a bead: why the first one does not.
     Nowhere(String),
@@ -415,7 +469,7 @@ impl std::fmt::Display for Refusal {
             Refusal::Size => write!(f, "each leg must be more than {THIN} mm"),
             Refusal::Edge => write!(f, "the root edge has no curve"),
             Refusal::Short(length) => write!(f, "the root is {length:.3} mm long, too short for a bead (under {SHORT} mm)"),
-            Refusal::Face(which) => write!(f, "the {which} face is not a plane or a cylinder"),
+            Refusal::Face(which) => write!(f, "the {which} face is not flat, round, conical, a ball's or an elbow's"),
             Refusal::Nowhere(why) => write!(f, "no stretch of the root can carry the bead: {why}"),
             Refusal::Unsteady { at: [x, y, z], why } => write!(f, "the sections could not be followed near [{x:.2}, {y:.2}, {z:.2}]: {why}"),
             Refusal::Fit(off) => write!(f, "a curve of the bead stays {off:.2e} mm off its part's surface"),
@@ -466,8 +520,16 @@ impl Sewn {
         let _span = solidcraft_profile::span("weld", "bead cut at the other parts");
         let trimming = Instant::now();
         let mut notices = self.bead.notices.clone();
-        let bodies = trimmed(self.bead.bodies.clone(), others, &self.samples, &self.roots, &mut notices);
-        Bead { bodies, notices, stats: Stats { trim: trimming.elapsed().as_secs_f64(), ..self.bead.stats } }
+        let mut cut = Vec::new();
+        let bodies = trimmed(self.bead.bodies.clone(), others, &self.samples, &self.roots, &mut notices, &mut cut);
+        Bead { bodies, notices, stats: Stats { trim: trimming.elapsed().as_secs_f64(), ..self.bead.stats }, cut }
+    }
+
+    /// The bead as sewn in small cells, by their corners: all of it lies in them but for a dip of at
+    /// most [`slack`] of its smaller leg. For proving it clear of a part, cell by cell. `None` for a
+    /// bead that is not read so.
+    pub fn cells(&self) -> Option<&[Vec<Vec3>]> {
+        self.cells.as_deref()
     }
 }
 
@@ -503,10 +565,55 @@ impl Ends {
     }
 }
 
+/// What one length of a weld (a From/To, an intermittent length) covers of a root.
+#[derive(Clone, Copy, Debug)]
+pub struct Length {
+    /// The stretch it covers, by the root's parameters, the lesser first.
+    pub on: [f64; 2],
+    /// The length's tapered or rounded ends that lie on the stretch or reach onto it from the root beside
+    /// it, at its start and at its end; `None` for a flat end there, square or one the bead goes on from.
+    pub shapes: [Option<EndShape>; 2],
+}
+
+/// How long (mm) a tapered or rounded end is on `joint`'s root, its tip at the root's parameter `t`, where
+/// the root has room for it, and the share of its legs the bead keeps at that tip. `None` where the joint is
+/// all but flush there: a length has no shaped end there.
+pub fn shaped_end(joint: &Joint<'_>, t: f64, legs: [f64; 2], end: End) -> Option<(f64, f64)> {
+    let curve = joint.wall.edge_curve(joint.edge)?;
+    let (wall, seat) = (Part::new(joint.wall).face(joint.wall_face).surf?, Part::new(joint.seat).face(joint.seat_face).surf?);
+    section::shaped_end(&wall, &seat, curve.point(t)?, curve.tangent(t)?, legs, end)
+}
+
 /// [`fillet_sewn`] with its ends as `ends` say: a tapered one four and a half legs long, a rounded
 /// one 1.4, each shorter where the root is. Where the joint runs out to flush the bead keeps its
 /// width to its end, and a square end stops short of the flat. A root that closes has no ends.
 pub fn fillet_sewn_ended(joint: &Joint<'_>, size: Size, ends: &Ends) -> Result<Sewn, Refusal> {
+    sewn_along(joint, size, ends, None)
+}
+
+/// [`fillet_sewn_ended`], or `only` one length of it. A penetration whose root keeps all or a stretch of the bead from
+/// being sewn (round a bend tighter than it reaches in behind the wall) is left out: the bead counts more.
+fn sewn_along(joint: &Joint<'_>, size: Size, ends: &Ends, only: Option<&Length>) -> Result<Sewn, Refusal> {
+    let missing = |sewn: &Result<Sewn, Refusal>| {
+        sewn.as_ref().map_or(f64::INFINITY, |sewn| sewn.bead.stats.length - sewn.bead.stats.covered - sewn.bead.stats.bare)
+    };
+    let sewn = sewn_as(joint, size, ends, only);
+    let left = missing(&sewn);
+    if ends.deep.is_none() || left <= SHORT {
+        return sewn;
+    }
+    let mut bare = sewn_as(joint, size, &Ends { deep: None, ..ends.clone() }, only);
+    if missing(&bare) >= left - SHORT {
+        return sewn;
+    }
+    if let Ok(bare) = &mut bare {
+        bare.bead.stats.unfused = true;
+    }
+    bare
+}
+
+/// [`sewn_along`], as asked.
+fn sewn_as(joint: &Joint<'_>, size: Size, ends: &Ends, only: Option<&Length>) -> Result<Sewn, Refusal> {
     let _span = solidcraft_profile::span("weld", "bead read, fitted and sewn");
     let started = Instant::now();
     if !size.legs.iter().all(|z| z.is_finite() && *z > THIN) {
@@ -544,6 +651,8 @@ pub fn fillet_sewn_ended(joint: &Joint<'_>, size: Size, ends: &Ends) -> Result<S
         seat_face: joint.seat_face,
         legs: size.legs,
         finish: size.finish,
+        deep: ends.deep.filter(|deep| deep.is_finite() && *deep > 0.0),
+        rows: [1; 2],
         strips: Cell::new(strips(&size)),
         count: Cell::new(0),
         bulged: Cell::new(false),
@@ -568,6 +677,7 @@ pub fn fillet_sewn_ended(joint: &Joint<'_>, size: Size, ends: &Ends) -> Result<S
     if tracer.seat.face(joint.seat_face).surf.is_none() {
         return Err(Refusal::Face("seat"));
     }
+    tracer.rows = [rows_on(&tracer.wall, joint.wall_face, &along, size.legs[0]), rows_on(&tracer.seat, joint.seat_face, &along, size.legs[1])];
     tracer.lie_over(&ends.seats);
     let [a, b] = if closed { [a, b] } else { tracer.end_as(ends) };
     if !closed {
@@ -602,11 +712,31 @@ pub fn fillet_sewn_ended(joint: &Joint<'_>, size: Size, ends: &Ends) -> Result<S
     let more = ((past * n as f64 / length).ceil() as usize).min(400);
     let (before, after) = (if tracer.ends[0].is_some() { more } else { 0 }, if tracer.ends[1].is_some() { more } else { 0 });
     let at = |i: usize| a + (b - a) * (i as f64 - before as f64) / n as f64;
-    let read_all = || -> Vec<Result<Section, Flaw>> { (0..=before + n + after).map(|i| tracer.section(at(i))).collect() };
-    let mut read = read_all();
+    let read_all = |tracer: &Tracer<'_>| -> Vec<Result<Section, Flaw>> { (0..=before + n + after).map(|i| tracer.section(at(i))).collect() };
+    let mut read = read_all(&tracer);
+    let mut whole: Vec<(f64, Option<[bool; 2]>)> = read.iter().enumerate().map(|(i, got)| (at(i), whole_legs(got))).collect();
+    if only.is_some() {
+        // (an opening a length starts, ends or lies in: on over it from both its ends)
+        tracer.read_past(&root, &mut whole, (b - a) / n as f64);
+    }
+    let mut over = openings(&whole, closed, |whole, cut| tracer.steps(whole, cut));
+    over.retain(|(_, which)| !(ends.own_edges && *which == 1));
+    if !over.is_empty() {
+        // (where that costs a section the bead stays as it was read; a face that stood proud for the cut leg alone does
+        // not have to any more)
+        let bulged = tracer.bulged.replace(false);
+        *tracer.openings.borrow_mut() = over;
+        let again = read_all(&tracer);
+        if again.iter().zip(&read).all(|(now, before)| now.is_ok() || before.is_err()) {
+            read = again;
+        } else {
+            tracer.openings.borrow_mut().clear();
+            tracer.bulged.set(bulged);
+        }
+    }
     if tracer.bulged.get() && tracer.strips.get() < 2 {
         tracer.strips.set(PROUD_STRIPS);
-        read = read_all();
+        read = read_all(&tracer);
         // Then in no more strips than the face turns for: the sewing and the cuts take their
         // time by the face. A face in fewer strips may have to stand a hair prouder, so what it
         // turns is asked again; where a section is lost, or 16 are needed, the first reading
@@ -615,7 +745,7 @@ pub fn fillet_sewn_ended(joint: &Joint<'_>, size: Size, ends: &Ends) -> Result<S
         let mut n = needs(&read);
         while n < PROUD_STRIPS {
             tracer.strips.set(n);
-            let again = read_all();
+            let again = read_all(&tracer);
             if again.iter().zip(&read).any(|(now, before)| now.is_ok() != before.is_ok()) {
                 n = PROUD_STRIPS;
                 break;
@@ -635,7 +765,7 @@ pub fn fillet_sewn_ended(joint: &Joint<'_>, size: Size, ends: &Ends) -> Result<S
         // costs a section, the face stays as it was read.)
         let need: Vec<f64> = read.iter().map(|got| got.as_ref().map_or(0.0, |s| s.prouder)).collect();
         *tracer.prouder.borrow_mut() = Some(([at(0), at(before + n + after)], section::evened(&need)));
-        let again = read_all();
+        let again = read_all(&tracer);
         if again.iter().zip(&read).all(|(now, before)| now.is_ok() == before.is_ok()) {
             read = again;
         } else {
@@ -728,6 +858,21 @@ pub fn fillet_sewn_ended(joint: &Joint<'_>, size: Size, ends: &Ends) -> Result<S
         // along the root, half a millimetre apart.
         samples.extend(span.iter().flat_map(Section::probes));
         roots.extend(span.iter().filter(|s| !s.beyond).map(|s| s.r));
+        let stops = [span.first().cloned(), span.last().cloned()];
+        // What of its ends lies out of sight in another part is not sewn.
+        let outlines: Vec<Vec<Vec3>> = span.iter().map(|s| s.outline(&tracer)).collect();
+        let kept = if ring { 0..span.len() } else { room::in_sight(&tracer, &span, &outlines, joint.others) };
+        let span: Vec<Section> = span.into_iter().take(kept.end).skip(kept.start).collect();
+        let whole_legs = span.iter().filter(|s| s.shaped.is_none() && !s.beyond && !s.wall.short() && !s.seat.short());
+        stats.throat = stats.throat.into_iter().chain(whole_legs.map(|s| (s.throat(), s.r))).min_by(|a, b| a.0.total_cmp(&b.0));
+        if matches!(size.finish, Finish::Concave { .. }) {
+            let least = span.iter().filter(|s| s.shaped.is_none() && !s.beyond).map(|s| -s.sag).reduce(f64::min);
+            stats.dip = [stats.dip, least].into_iter().flatten().reduce(f64::min);
+        }
+        cells = cells.zip(room::cells(&tracer, &span, slack(size.legs[0].min(size.legs[1])))).map(|(mut all, more)| {
+            all.extend(more);
+            all
+        });
         // The curves' tolerance on a cylinder: well inside the fold above, and two fifths of
         // how far the kernel's check lets an edge stand off its face, which is half of what the
         // sewing takes for a solid of this size (a millionth of it, never under 1e-5 mm: `tol`
@@ -736,7 +881,14 @@ pub fn fillet_sewn_ended(joint: &Joint<'_>, size: Size, ends: &Ends) -> Result<S
         let first = span.first().map_or(Vec3::ZERO, |s| s.r);
         let (lo, hi) = span.iter().flat_map(|s| [s.r, s.wall.toe(), s.seat.toe()]).fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
         let tol = (4e-8 * reach).min(0.2 * (1e-6 * lo.dist(hi)).max(1e-5));
-        match build(&tracer, span, ring, eps, tol, &mut stats) {
+        // (round a bend tighter than it reaches in behind the wall a penetration's root runs back over itself)
+        let folds = span.windows(2).any(|w| {
+            let on = w[1].r - w[0].r;
+            on.len() > MICRO && w[0].root.iter().zip(&w[1].root).any(|(p, q)| lean(*q - *p, on) < 0.0)
+        });
+        let built =
+            if folds { Err(Refusal::Layout("a penetration's root runs back over itself")) } else { build(&tracer, span, ring, eps, tol, &mut stats) };
+        match built {
             Ok(faces) => {
                 stats.trace = started.elapsed().as_secs_f64() - stats.sew;
                 let sewing = Instant::now();
@@ -769,7 +921,8 @@ pub fn fillet_sewn_ended(joint: &Joint<'_>, size: Size, ends: &Ends) -> Result<S
     if bodies.is_empty() {
         return Err(first_refusal.unwrap_or_else(|| Refusal::Nowhere(notices.first().cloned().unwrap_or_default())));
     }
-    Ok(Sewn { bead: Bead { bodies, notices, stats }, samples, roots })
+    let bead = Bead { bodies, notices, stats, cut: Vec::new() };
+    Ok(Sewn { bead, samples, roots, tips, cells })
 }
 
 /// Writes a cut that took the kernel over 100 ms as two bodies, `cut-<ms>ms-<n>-bead.smb` and
@@ -790,12 +943,21 @@ fn save_slow_cut(bead: &Body, tool: &Body, ms: f64) {
 /// How many strips a face of this size is ruled in: one when flat, else enough that the joins
 /// between them turn less than [`JOIN`] on a right-angled joint.
 fn strips(size: &Size) -> usize {
-    let sag = match size.finish {
-        Finish::Flat => return 1,
-        Finish::Concave { depth } => depth,
-        Finish::Convex { height } => height,
-    };
     let long = (size.legs[0] * size.legs[0] + size.legs[1] * size.legs[1]).sqrt();
+    match size.finish {
+        Finish::Flat => 1,
+        Finish::Concave { depth } => arc_strips(depth, long),
+        Finish::Convex { height } => arc_strips(height, long),
+        // (as `section::halves` shares them out: a flat half is one)
+        Finish::Halves(sags) => {
+            let most = sags.map(|sag| arc_strips(sag.abs(), 0.5 * long)).into_iter().fold(1, usize::max);
+            if sags.iter().any(|sag| section::is_flat(*sag)) { 1 + most } else { 2 * most }
+        }
+    }
+}
+
+/// [`strips`] of an arc that stands `sag` off a line `long` between its ends.
+fn arc_strips(sag: f64, long: f64) -> usize {
     let sag = sag.clamp(0.0, 0.45 * long);
     if !(sag > 1e-6) {
         return 1;
@@ -824,6 +986,66 @@ fn edge_of(tracer: &Tracer<'_>, mut good: Section, mut bad: f64) -> Section {
         }
     }
     good
+}
+
+/// The stretch of a root that its bead runs along, whether it closes on itself, and the bead's ends on it: what
+/// [`Tracer::keep_to`] leaves a length of.
+struct WholeRoot {
+    on: [f64; 2],
+    closed: bool,
+    shapes: [Option<EndShape>; 2],
+}
+
+/// Whether a section's wall leg and its seat leg have their size, no sharp edge of their part cutting them short;
+/// `None` for no section.
+fn whole_legs(got: &Result<Section, Flaw>) -> Option<[bool; 2]> {
+    got.as_ref().ok().map(|s| [!s.wall.short(), !s.seat.short()])
+}
+
+/// Where along a root a leg (0 the wall's, 1 the seat's) that a sharp edge of its part cuts short lies over an
+/// opening in that part (a notch, a hole): between two sections of `read` (each at its parameter of the root, rising,
+/// with [`whole_legs`]) that have it whole, round a `closed` root over its start too, and up to the end of an open one.
+/// The bead runs on there at its size, as over any opening under its toe that leaves the joint whole (AlexanderMech, 24 Dec).
+/// At such an end the wall may end by its own shape, at a slant (a cope): its leg runs on only where it is cut short all
+/// at once, `steps` between a place that has it whole and the next that has not.
+/// shortcut: a root cut short all along keeps the cut leg, though it lies over one opening with the roots it goes on
+/// to; upgrade when a tight rounded corner of a post over a notch is asked for.
+fn openings(read: &[(f64, Option<[bool; 2]>)], closed: bool, steps: impl Fn(f64, f64) -> bool) -> Vec<([f64; 2], usize)> {
+    let mut out = Vec::new();
+    for which in 0..2 {
+        let whole: Vec<(f64, Option<bool>)> = read.iter().map(|&(t, is)| (t, is.map(|is| is[which]))).collect();
+        let mut last: Option<(usize, f64)> = None;
+        for (i, &(t, is)) in whole.iter().enumerate() {
+            match (is, last) {
+                (Some(true), before) => {
+                    out.extend(before.filter(|(k, _)| k + 1 < i).map(|(_, from)| ([from, t], which)));
+                    last = Some((i, t));
+                }
+                (Some(false), _) => {}
+                (None, _) => last = None,
+            }
+        }
+        // the sections cut short from the first one on, and up to the last, with the whole one next to them
+        // (from just before the first section to just past the last)
+        let run_out = |sections: &mut dyn Iterator<Item = &(f64, Option<bool>)>| -> Option<[f64; 2]> {
+            let (mut end, mut cut) = (None, None);
+            for &(t, is) in sections {
+                if is? {
+                    let (end, cut): (f64, f64) = (end?, cut?);
+                    return (closed || which == 1 || steps(t, cut)).then_some([t, 2.0 * end - t]);
+                }
+                end.get_or_insert(t);
+                cut = Some(t);
+            }
+            None
+        };
+        // (round a closed root the start itself lies in the opening)
+        if !closed || whole.iter().all(|(_, is)| is.is_some()) {
+            out.extend(run_out(&mut whole.iter()).map(|[first, before]| ([before, first], which)));
+            out.extend(run_out(&mut whole.iter().rev()).map(|[last, past]| ([last, past], which)));
+        }
+    }
+    out
 }
 
 /// Carries `span` on from its last section to `to`, a later section that carries a bead. Where
@@ -942,6 +1164,9 @@ fn collapse(section: &mut Section) {
     if let Some(last) = section.face.last_mut() {
         *last = seat;
     }
+    if let [first, .., last] = section.root.as_mut_slice() {
+        (*first, *last) = (wall, seat);
+    }
 }
 
 /// `section`'s points moved onto those of `onto`, a section at the same place with other faces
@@ -961,6 +1186,8 @@ fn snap(section: &mut Section, onto: &Section) -> bool {
         return false;
     }
     section.face.clone_from(&onto.face);
+    // (the same arc, its toes being the same)
+    section.root.clone_from(&onto.root);
     true
 }
 
@@ -1089,8 +1316,8 @@ fn build(tracer: &Tracer<'_>, span: Vec<Section>, ring: bool, eps: f64, tol: f64
     let mut faces: Vec<FaceSpec> = Vec::new();
     for (j, f) in fitted.iter().enumerate() {
         let (Some(start), Some(end)) = (rings.get(j), rings.get(j + 1)) else { return Err(Refusal::Layout("a ring is missing")) };
-        // Each leg's pieces, on their parts' own surfaces.
-        for (part, wall) in [(&tracer.wall, true), (tracer.seat_of(f.mid.on), false)] {
+        // Each leg's pieces, on their parts' own surfaces; a fused bead has its root in their place.
+        for (part, wall) in [(&tracer.wall, true), (tracer.seat_of(f.mid.on), false)].into_iter().filter(|_| f.mid.root.is_empty()) {
             let leg = |s: &Section| -> Leg { if wall { s.wall.clone() } else { s.seat.clone() } };
             let (at_first, at_mid, at_last) = (leg(&f.first), leg(&f.mid), leg(&f.last));
             for (k, &face) in at_mid.faces.iter().enumerate() {
@@ -1123,6 +1350,12 @@ fn build(tracer: &Tracer<'_>, span: Vec<Section>, ring: bool, eps: f64, tol: f64
                 let (Some(&p), Some(&q)) = (at_mid.pts.get(k), at_mid.pts.get(k + 1)) else {
                     return Err(Refusal::Layout("a leg's point is missing"));
                 };
+                if surf.round() {
+                    let probe = (p + q) * 0.5;
+                    let outward = -surf.normal(probe).ok_or(Refusal::Layout("a leg's face has no normal"))?;
+                    faces.push(shell::ruled(inner, outer, edges, probe, outward).ok_or(Refusal::Layout("a leg's face has no area"))?);
+                    continue;
+                }
                 faces.push(shell::stock_face(&surf, edges, (p + q) * 0.5).ok_or(Refusal::Layout("a leg's face has no area"))?);
             }
         }
@@ -1166,6 +1399,10 @@ type Ring = Vec<(Vec3, Vec3, EdgeSpec)>;
 
 fn ring_of(tracer: &Tracer<'_>, section: &Section, tol: f64) -> Result<Ring, Refusal> {
     let mut out = Ring::new();
+    // (a fused bead has no faces along its legs)
+    if !section.root.is_empty() {
+        return Ok(out);
+    }
     for (part, leg) in [(&tracer.wall, &section.wall), (tracer.seat_of(section.on), &section.seat)] {
         for (k, &face) in leg.faces.iter().enumerate() {
             let (Some(&from), Some(&to)) = (leg.pts.get(k), leg.pts.get(k + 1)) else { return Err(Refusal::Layout("a leg's point is missing")) };
@@ -1181,8 +1418,13 @@ fn ring_of(tracer: &Tracer<'_>, section: &Section, tol: f64) -> Result<Ring, Ref
 }
 
 /// A flat end of the bead at `section`, looking along `outward`: up the wall leg, across the
-/// bead's face, back down the seat leg.
+/// bead's face, back down the seat leg, or back round the root of a fused one.
 fn end_face(ring: &Ring, section: &Section, outward: Vec3) -> Result<FaceSpec, Refusal> {
+    if !section.root.is_empty() {
+        let line = |w: &[Vec3]| EdgeSpec::Line { a: w[0], b: w[1] };
+        let back = section.root.windows(2).rev().map(|w| line(w).reversed());
+        return shell::cap(section.face.windows(2).map(line).chain(back).collect(), outward).ok_or(Refusal::Layout("an end has no area"));
+    }
     let piece = |from: Vec3, to: Vec3| ring.iter().find(|(a, b, _)| *a == from && *b == to).map(|(.., edge)| edge.clone());
     let mut edges = Vec::new();
     for w in section.wall.pts.windows(2) {
@@ -1274,11 +1516,18 @@ fn fit_segment(tracer: &Tracer<'_>, segment: &Segment, eps: f64, tol: f64) -> Re
             let along: Vec<Vec3> = points.iter().filter_map(|row| row.get(q).copied()).collect();
             let rate: Vec<Vec3> = rates.iter().filter_map(|row| row.get(q).copied()).collect();
             // A toe and a curve across the bead's face bound strips; the root and a leg's
-            // points short of its toe bound only faces on the parts' own surfaces.
+            // points short of its toe bound only faces on the parts' own surfaces, but for a leg
+            // in rows: a row is ruled as a strip is.
+            let rounds = on.get(q).is_some_and(|surfs| surfs.iter().any(Surf::round));
             let (wall_toe, seat_toe) = (first.wall.faces.len(), first.wall.faces.len() + first.seat.faces.len());
-            let edge = fair(&along, &rate, q == wall_toe || q >= seat_toe).ok_or(Refusal::Layout("a curve of fewer than two points"))?;
-            for surf in on.get(q).into_iter().flatten() {
-                worst = worst.max(off_surface(&edge, surf));
+            let edge = fair(&along, &rate, rounds || q == wall_toe || q >= seat_toe).ok_or(Refusal::Layout("a curve of fewer than two points"))?;
+            // (of a fused bead only the toes bound a face, and that is on no part)
+            let fused = !first.root.is_empty();
+            for surf in on.get(q).into_iter().flatten().filter(|_| !fused || q == wall_toe || q == seat_toe) {
+                // (no face lies on a ball, a cone or a ring itself, so the sewing asks nothing there)
+                let eased = fused || surf.round();
+                let ease = if eased { (tol / (ROW_CURVE * slack(tracer.legs[0].min(tracer.legs[1])))).min(1.0) } else { 1.0 };
+                worst = worst.max(off_surface(&edge, surf) * ease);
             }
             chains.push(edge);
         }
@@ -1375,8 +1624,15 @@ fn rates_at(tracer: &Tracer<'_>, t: f64, sig: &Sig, eps: f64, side: i32) -> Opti
 
 /// The beads cut off at the outer skin of each of `others` that a point of them lies under:
 /// nothing is kept in another part, in its wall or in its hollow. `samples` are points of the
-/// beads' curves.
-fn trimmed(mut bodies: Vec<Body>, others: &[&Cover], samples: &[Vec3], roots: &[Vec3], notices: &mut Vec<String>) -> Vec<Body> {
+/// beads' curves; `cut_at` takes the places of the parts nothing of them is left in.
+fn trimmed(
+    mut bodies: Vec<Body>,
+    others: &[&Cover],
+    samples: &[Vec3],
+    roots: &[Vec3],
+    notices: &mut Vec<String>,
+    cut_at: &mut Vec<usize>,
+) -> Vec<Body> {
     // Whether a piece a cut leaves is of the bead: a point of the root lies in its box, a hair
     // to spare. (A bead that ran on past its root's end through a thin part comes out on that
     // part's far side: that piece is left out.)
@@ -1431,13 +1687,20 @@ fn trimmed(mut bodies: Vec<Body>, others: &[&Cover], samples: &[Vec3], roots: &[
             }
             Some(out)
         };
-        // The kernel is asked a few points at a time, the deepest first: one deep point tells
+        // Most are told by formula from one of them. The kernel is asked about the rest a few points
+        // at a time, the deepest first: one deep point tells
         // that the bead is cut, and only a bead whose every point may lie in the part is asked
         // about to the last one. (Round 11 asked it about every point of a bead near a part at
         // once: a third of the cutting's time.)
-        let (mut asked, mut enters, mut whole) = (0usize, false, near.len() == samples.len());
+        let told = cover.deep(&near);
+        let open: Vec<Vec3> = near.iter().zip(&told).filter(|(_, told)| told.is_none()).map(|(p, _)| *p).collect();
+        let (mut asked, mut enters) = (0usize, told.contains(&Some(true)));
+        let mut whole = near.len() == samples.len() && !told.contains(&Some(false));
         for batch in [8, 64, usize::MAX] {
-            let Some(points) = near.get(asked..near.len().min(asked.saturating_add(batch))).filter(|points| !points.is_empty()) else { break };
+            if enters && !whole {
+                break;
+            }
+            let Some(points) = open.get(asked..open.len().min(asked.saturating_add(batch))).filter(|points| !points.is_empty()) else { break };
             let Some(found) = deep(points) else {
                 whole = false;
                 break;
@@ -1445,9 +1708,6 @@ fn trimmed(mut bodies: Vec<Body>, others: &[&Cover], samples: &[Vec3], roots: &[
             asked += points.len();
             enters |= found.iter().any(|d| *d);
             whole &= found.iter().all(|d| *d);
-            if enters && !whole {
-                break;
-            }
         }
         if !enters {
             continue;
@@ -1462,6 +1722,7 @@ fn trimmed(mut bodies: Vec<Body>, others: &[&Cover], samples: &[Vec3], roots: &[
     for (i, skin) in cutters {
         let mut kept = Vec::new();
         let mut cut_any = false;
+        let mut everywhere = true;
         for bead in bodies {
             let cutting = Instant::now();
             let made = solidcraft_kernel::boolean(&bead, skin, BoolOp::Cut);
@@ -1480,12 +1741,16 @@ fn trimmed(mut bodies: Vec<Body>, others: &[&Cover], samples: &[Vec3], roots: &[
                 }
                 Ok(None) => notices.push(format!("a stretch lies wholly in part {i} and is left out")),
                 Err(e) => {
+                    everywhere = false;
                     notices.push(format!("not cut at part {i}: {}", e.to_string().lines().next().unwrap_or("")));
                     kept.push(bead);
                 }
             }
         }
         bodies = kept;
+        if everywhere && others.get(i).is_some_and(|cover| cover.fills()) {
+            cut_at.push(i);
+        }
         if cut_any {
             notices.push(format!("cut off at the outer skin of part {i}"));
         }

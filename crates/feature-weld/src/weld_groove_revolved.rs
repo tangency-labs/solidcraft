@@ -130,6 +130,36 @@ impl RevolvedGrooveWeld {
 /// [`GrooveRefusal::Fill`]
 /// with the size that builds. The errors of the kernel calls otherwise.
 pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result<RevolvedGrooveWeld> {
+    let filled = revolved_groove_fill(picks, options)?;
+    Ok(RevolvedGrooveWeld { body: filled.turned()?, section: filled.section, turn: filled.turn, fill: filled.fill, zone: filled.zone })
+}
+
+/// A groove round an axis filled in its section, not turned yet: [`RevolvedGrooveWeld`]'s fields.
+#[derive(Debug)]
+pub(crate) struct RevolvedFill {
+    pub section: Plane,
+    pub turn: Vec2,
+    pub fill: ChannelFill,
+    zone: f64,
+}
+
+impl RevolvedFill {
+    /// The weld's body: the fill turned a whole turn about the axis.
+    pub fn turned(&self) -> Result<Body> {
+        let mut made = revolve(&self.section, std::slice::from_ref(&self.fill.region), Vec2::new(0.0, 0.0), self.turn, TAU)?;
+        match (made.pop(), made.is_empty()) {
+            (Some(body), true) => Ok(body),
+            _ => Err(GrooveRefusal::Invalid("the turned fill is not one body").into()),
+        }
+    }
+}
+
+/// [`revolved_groove_weld`] before its fill is turned: turning it is most of a round groove's time,
+/// and a weld laid in passes turns each of them, never the whole.
+///
+/// # Errors
+/// As [`revolved_groove_weld`].
+pub(crate) fn revolved_groove_fill(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result<RevolvedFill> {
     let parts = [JointPart::Left, JointPart::Right];
     let chains = [chain(picks[0], parts[0])?, chain(picks[1], parts[1])?];
     // every face of the joint: left part first, groove faces from the toe, then the outer face
@@ -281,12 +311,7 @@ pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) 
             Err(refusal) => return Err(GrooveRefusal::Fill { why: refusal.why, fit: refusal.fit }.into()),
         }
     };
-    let mut made = revolve(&section, std::slice::from_ref(&fill.region), Vec2::new(0.0, 0.0), turn, TAU)?;
-    let body = match (made.pop(), made.is_empty()) {
-        (Some(body), true) => body,
-        _ => return Err(GrooveRefusal::Invalid("the turned fill is not one body").into()),
-    };
-    Ok(RevolvedGrooveWeld { body, section, turn, fill, zone })
+    Ok(RevolvedFill { section, turn, fill, zone })
 }
 
 /// A point of the first toe edge of `pick` (its middle: on the toe's circle).

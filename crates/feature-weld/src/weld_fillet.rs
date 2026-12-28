@@ -709,6 +709,13 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
     let flat = std::cell::Cell::new(false);
     let mut bodies = groups.iter().map(|(shapes, spans, along)| {
         let within = if along.is_empty() { within.clone() } else { stretches_within(along, &within) };
+        if let [Run { edge, faces: Some([f, g]), .. }] = runs.as_slice()
+            && along.is_empty()
+            && let Some(ends) = edge_ends(weld.part, *edge)
+            && let Some(body) = laid_directly(weld, &[weld.part], [(0, *f), (0, *g)], ends, spans, *shapes)
+        {
+            return Ok((body, Vec::new()));
+        }
         convex_or_flat(face, &flat, |face| bead::weld(weld.part, &runs, face, spans, &within, *shapes, &weld.corner)).map_err(bead_refusal)
     });
     let (body, corners) = bodies.next().ok_or(FilletRefusal::AllSectionsSkipped)??;
@@ -1226,6 +1233,10 @@ fn edge_pieces(part: &Body, edges: &[usize]) -> Result<Vec<JointRead>> {
 /// builds, so a query that fails tells nothing (the kernel's cancel arrives as a failure too, and
 /// the weld is built by then).
 fn hole_notices(parts: &[&Body], placed: &[Placed], joints: &[usize], face: BeadFace, spans: &[[f64; 2]], notices: &mut Vec<FilletNotice>) {
+    // (a hole anywhere in a part, a tube's open end, has the kernel find every joint again)
+    if !placed.iter().any(|p| hole_near(parts, p)) {
+        return;
+    }
     let Ok(holes) = bead::holes_under(parts, placed, face, spans) else {
         return;
     };
@@ -2034,8 +2045,25 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
     let flat = std::cell::Cell::new(false);
     for (shapes, group, along) in &groups {
         let _span = solidcraft_profile::span("weld", "fillet_bead_among");
-        let among = |face: BeadFace| bead::weld_among(&parts, &joints, face, group, *shapes, &stops, along, &weld.corner);
-        let (body, at, read) = convex_or_flat(face, &flat, among).map_err(|e| among_refusal(e, !stops.is_empty(), &angles))?;
+        let among = |face: BeadFace| {
+            or_a_hair_less(|by| bead::weld_among(&parts, &legs_less(&joints, by), face, group, *shapes, &stops, along, &weld.corner))
+        };
+        // the one joint's faces and ends, where it is one stretch
+        let straight = match (joints.as_slice(), reads.as_slice()) {
+            (
+                [Placed::Meet(Meet { parts: [a, b], faces: [f, g], .. }) | Placed::Between(Between { parts: [a, b], faces: [f, g], .. })],
+                [(1, _, ends, _)],
+            ) => Some(([(*a, *f), (*b, *g)], *ends)),
+            ([Placed::Run { part, run }], _) => run.faces.zip(edge_ends(parts[*part], run.edge)).map(|(on, ends)| (on.map(|f| (*part, f)), ends)),
+            _ => None,
+        };
+        let direct = straight.filter(|_| along.is_empty()).and_then(|(on, ends)| laid_directly(weld, &parts, on, ends, group, *shapes));
+        match direct {
+            Some(body) => Ok((body, Vec::new(), Vec::new())),
+            None => convex_or_flat(face, &flat, among).map_err(|e| among_refusal(e, !stops.is_empty(), &angles)),
+        }
+    })?;
+    for (body, at, read) in made {
         // the first body's corners: the one `body` below
         if bodies.is_empty() {
             corners = read;

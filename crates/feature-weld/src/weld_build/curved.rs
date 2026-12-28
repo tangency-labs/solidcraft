@@ -527,14 +527,30 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
         if stopped(task) {
             return None;
         }
-        let bead = sewn.trimmed(&others(&r.root, &joint.joint.covers));
+        let covers = &joint.joint.covers;
+        let bead = sewn.trimmed(&others(root, covers));
+        // which parts nothing of it lies in: apart from it by their boxes, cut out of it, or proved
+        // clear of it; every other part is left to `out_of_parts`
+        let mut place = 0;
+        let clear: Option<Vec<bool>> = covers
+            .iter()
+            .enumerate()
+            .map(|(k, cover)| {
+                let (at, other) = (place, cuts(root, k, cover.body.is_mesh()));
+                place += usize::from(other);
+                let clear = bead.bodies.iter().all(|b| !super::boxes_cross(b, &cover.body))
+                    || (other && bead.cut.contains(&at))
+                    || sewn.cells().zip(under.get(k)?.as_ref()).is_some_and(|(cells, under)| under.clear_of(cells, slack));
+                Some(clear)
+            })
+            .collect();
         // (The kernel's check of each bead is not made here: on Test_Frame's upper joint it was 4
         // to 11 s of work beside 14 to 19 s of cuts, only to name beads that are shown anyway.)
-        Some(bead)
+        Some((bead, clear?))
     });
     if std::env::var_os("PG_FRAME_TRACE").is_some() {
         let all = started.elapsed().as_secs_f64();
-        let each = || cut.iter().flatten().flatten().map(|bead| bead.stats.trim);
+        let each = || cut.iter().flatten().flatten().map(|(bead, _)| bead.stats.trim);
         solidcraft_geom::note!(
             "WAIT   in that: cut in {all:.3} s; {:.3} s of cuts on all threads together, the slowest {:.3} s",
             each().sum::<f64>(),
@@ -549,8 +565,9 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
 
     let (mut bodies, mut uncut): (Vec<Body>, Vec<String>) = (Vec::new(), Vec::new());
     let mut left_in_hollow = false;
-    for ((_, r, sewn), cut) in beads {
-        let Some(bead) = cut.flatten() else {
+    let mut clear_of = vec![true; parts.len()];
+    for ((_, name, _, sewn), cut) in beads {
+        let Some((bead, clear)) = cut.flatten() else {
             // the cut stopped: the bead as it was shown
             clear_of.fill(false);
             uncut.push(name.to_owned());
@@ -561,10 +578,12 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
             uncut.push(format!("{name} ({why})"));
         }
         left_in_hollow |= bead.notices.iter().any(|n| n.starts_with(HOLLOW_LEFT));
+        clear_of.iter_mut().zip(clear).for_each(|(all, one)| *all &= one);
         bodies.extend(bead.bodies);
     }
     let joining = web_time::Instant::now();
     let bodies = joined(bodies);
+    super::keep_clear(&bodies, parts, &clear_of);
     if std::env::var_os("PG_FRAME_TRACE").is_some() {
         solidcraft_geom::note!("WAIT   in that: joined into {} bodies in {:.3} s", bodies.len(), joining.elapsed().as_secs_f64());
     }
@@ -689,12 +708,20 @@ pub(super) fn joined(bodies: Vec<Body>) -> Vec<Body> {
 /// round while any does; a piece the kernel unites with none stays a body of its own.
 pub(super) fn one_by_one(pieces: &[Body]) -> Vec<Body> {
     let mut out: Vec<Body> = pieces.to_vec();
+    // which body each is, a union a new one: two bodies the kernel did not unite are not asked
+    // about again round after round (its answer to the same two is the same)
+    let mut which: Vec<usize> = (0..out.len()).collect();
+    let mut next = out.len();
+    let mut asked = std::collections::BTreeSet::new();
     let mut joined_any = true;
     while joined_any && out.len() > 1 {
         joined_any = false;
         let mut i = 1;
         while i < out.len() {
             let into = (0..i).find_map(|j| {
+                if !asked.insert((which[j], which[i])) {
+                    return None;
+                }
                 let (Ok(a), Ok(b)) = (out[j].exact_bounds(), out[i].exact_bounds()) else { return None };
                 let apart = a.min.x > b.max.x + TOUCH
                     || b.min.x > a.max.x + TOUCH
@@ -711,6 +738,9 @@ pub(super) fn one_by_one(pieces: &[Body]) -> Vec<Body> {
             if let Some((j, whole)) = into {
                 out[j] = whole;
                 out.remove(i);
+                which[j] = next;
+                which.remove(i);
+                next += 1;
                 joined_any = true;
             } else {
                 i += 1;

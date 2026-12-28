@@ -786,6 +786,13 @@ pub fn weld_stand_in_for(task: &WeldTask, settings: &WeldSettings, world: &Model
     task.draft_beads(settings, &parts).map(|(beads, _)| beads).or_else(|| weld_stand_in(settings, world))
 }
 
+/// `ask`, the Weld panel's questions about one weld on the model `world` and its build, with what
+/// they read of the parts kept between them ([`solidcraft_doc::weld_build::asked_once`]).
+pub fn asked_once<R>(world: &ModelState, ask: impl FnOnce() -> R) -> R {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::asked_once(&parts, ask)
+}
+
 /// Whether a fillet weld of `settings` runs closed round its joint on the model `world` (a ring
 /// round a stud, a rod or a tube, or edges picked all the way round, W127): all around by itself,
 /// with no ends. False for another weld type. For a thread of its own, like the preview.

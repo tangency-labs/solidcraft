@@ -60,6 +60,16 @@ impl<'a> Touch<'a> {
     /// What [`Body::face_and_dist_at`] answers: the nearest face within `reach` of `p`, and how
     /// far it is.
     pub(crate) fn near(&self, p: Vec3, reach: f64) -> Option<(f64, usize)> {
+        // (no face is nearer than the part's box: a part clear of the point is not read, on a frame
+        // nearly all of them, W108)
+        let room = reach + SPARE;
+        let clear = self.body.exact_bounds().is_ok_and(|b| {
+            let d = (p - b.min).min(b.max - p);
+            d.x < -room || d.y < -room || d.z < -room
+        });
+        if clear {
+            return None;
+        }
         self.told(p, reach).unwrap_or_else(|| self.body.face_and_dist_at(p, reach))
     }
 

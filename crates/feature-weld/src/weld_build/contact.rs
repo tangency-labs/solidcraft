@@ -66,6 +66,7 @@ impl WeldTask {
     /// What can be shown before the weld is built, and what to say about it: a joint's curved beads
     /// before their cuts (kept, so that the build cuts these). `None` for every other weld.
     pub fn draft_beads(&self, s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(Vec<Body>, Vec<String>)> {
+        let _asking = super::Asking::start(parts);
         if !self.current() || !(self.edit.curved || curved::chosen(s, parts)) {
             return None;
         }

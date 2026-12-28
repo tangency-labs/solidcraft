@@ -984,15 +984,17 @@ fn boxes_cross(a: &Body, b: &Body) -> bool {
         && depth(x.min.z, x.max.z, y.min.z, y.max.z) > TOUCH
 }
 
+/// What `a` and `b` share; `None` where they only touch or the kernel cannot say.
+fn shared_body(a: &Body, b: &Body) -> Option<Body> {
+    if !boxes_cross(a, b) {
+        return None;
+    }
+    solidcraft_kernel::boolean(a, b, BoolOp::Intersect).ok().flatten()
+}
+
 /// The volume `a` and `b` share; 0 where they only touch or the kernel cannot say.
 fn shared_volume(a: &Body, b: &Body) -> f64 {
-    if !boxes_cross(a, b) {
-        return 0.0;
-    }
-    match solidcraft_kernel::boolean(a, b, BoolOp::Intersect) {
-        Ok(Some(common)) => common.volume_at(1e-9).unwrap_or(0.0),
-        _ => 0.0,
-    }
+    shared_body(a, b).and_then(|common| common.volume_at(1e-9)).unwrap_or(0.0)
 }
 
 /// `beads` with what runs inside a part cut away: a run carried through a web or a gusset
@@ -1005,6 +1007,10 @@ fn out_of_parts(beads: Vec<Body>, parts: &[(&str, &Body)]) -> Vec<Body> {
     for (_, part) in parts {
         let mut next = Vec::with_capacity(pieces.len());
         for piece in pieces {
+            if known_clear(&piece, part) {
+                next.push(piece);
+                continue;
+            }
             // (a bead clear of the part's box shares nothing with it: its volume, an exact
             // integration, is not measured; item 20)
             if !boxes_cross(&piece, part) {
@@ -2737,6 +2743,11 @@ fn other_side_added(built: &mut BuiltWeld, far: Result<BuiltWeld>, cut: bool) {
         let mut left = Some(body);
         for near in built.bodies.iter().filter(|_| cut) {
             let Some(whole) = left.take() else { break };
+            // (beads whose boxes only touch, or stand apart, share nothing to cut)
+            if boxes_beyond(&whole, near, -1e-6) {
+                left = Some(whole);
+                continue;
+            }
             left = match solidcraft_kernel::boolean(&whole, near, BoolOp::Cut) {
                 Ok(cut) => cut,
                 Err(_) => Some(whole),
@@ -2820,6 +2831,33 @@ impl Drop for Asking {
             });
         }
     }
+}
+
+/// `ask`, several questions about welds on `parts`, with what they read of the parts kept between
+/// them ([`Asked`]): the Weld panel asks half a dozen for one click, and each read the picked joint
+/// again (0.1 to 0.2 s a time on Test_Frame, W108).
+pub fn asked_once<R>(parts: &[(&str, &Body)], ask: impl FnOnce() -> R) -> R {
+    let _asking = Asking::start(parts);
+    ask()
+}
+
+/// Keeps that nothing of `bodies` lies in those of `parts` that `clear` marks: their builder cut each
+/// bead off there, or read it clear. [`out_of_parts`] then makes no intersection and measures no
+/// volume to find that out (W205).
+fn keep_clear(bodies: &[Body], parts: &[(&str, &Body)], clear: &[bool]) {
+    ASKED.with(|asked| {
+        let mut asked = asked.borrow_mut();
+        let Some(open) = asked.last_mut().filter(|a| a.parts == parts_key(parts)) else { return };
+        for bead in bodies {
+            let of = parts.iter().zip(clear).filter(|(_, clear)| **clear);
+            open.clear.extend(of.map(|((_, part), _)| (bead.clone(), Body::clone(part))));
+        }
+    });
+}
+
+/// Whether nothing of `bead` lies in `part`, as its builder kept it ([`keep_clear`]).
+fn known_clear(bead: &Body, part: &Body) -> bool {
+    ASKED.with(|asked| asked.borrow().last().is_some_and(|a| a.clear.iter().any(|(b, p)| b.same_shape(bead) && p.same_shape(part))))
 }
 
 /// The answer `make` works out, kept in the open [`Asked`] for `parts` (`get` reads it, `put`
@@ -2946,6 +2984,10 @@ fn passes_of(
         *frame
     };
     let asked = s.passes_shown && !s.passes.is_empty();
+    // (nothing lays this weld in passes: its section is not read to find that out)
+    if !asked && s.pass_height.is_none() && pass_limits(s.process.as_deref(), s.position.as_deref(), leg.is_some()).is_none() {
+        return Ok(None);
+    }
     let section = match section(&frame) {
         Ok(section) => section,
         Err(_) if asked || s.pass_height.is_some() || pass_limits(s.process.as_deref(), s.position.as_deref(), leg.is_some()).is_some() => {
@@ -4306,9 +4348,10 @@ fn corner_as_faces_made(q: [f64; 3], parts: &[(&str, &Body)]) -> Option<[[f64; 3
         // an inside corner: each face runs on from the edge the way the other one looks
         // (stepped along each face itself, so a corner far from square is found as well)
         let (Some(along_f), Some(along_g)) = (vunit(vsub(ng, vscale(nf, dot(nf, ng)))), vunit(vsub(nf, vscale(ng, dot(nf, ng))))) else { continue };
-        let a = on_face(body, f, vadd(q, vscale(along_f, OFF_JOINT)), 0.05);
-        let b = on_face(body, g, vadd(q, vscale(along_g, OFF_JOINT)), 0.05);
-        if let (Some((a, _)), Some((b, _))) = (a, b) {
+        // (most edges are outside corners: the first face says so, the second is not asked)
+        if let Some((a, _)) = on_face(body, f, vadd(q, vscale(along_f, OFF_JOINT)), 0.05)
+            && let Some((b, _)) = on_face(body, g, vadd(q, vscale(along_g, OFF_JOINT)), 0.05)
+        {
             return Some([a, b]);
         }
     }
@@ -5071,7 +5114,47 @@ fn fillet_side(
                 };
                 quick_fillet(pick, parts, fitted, face, run_out).map(|body| (body, k))
             };
-            let made: Vec<Option<(Body, f64)>> = quick_picks.iter().map(quick).collect();
+            let mut made: Vec<Option<(Body, f64)>> = quick_picks.iter().map(quick).collect();
+            // the angle and size notices of each joint made (EN 1993-1-8 4.3.2.1, ISO 9692-1), as the
+            // general builder tells them
+            let good = quick_picks.iter().zip(&made).filter_map(|(pick, made)| Some((pick, made.as_ref()?)));
+            let told: Vec<Option<direct::Told>> =
+                good.enumerate().map(|(i, (pick, (bead, k)))| direct::told(s, parts, pick, bead, scaled(*k), face, level, i + 1)).collect();
+            // picks that name no joint at all, beside ones that built (a tube's outer edges picked
+            // with its foot's): left out here, as the general builder leaves them out, one at a time and
+            // reading every joint before them again each time (31 % of a frame's reopening, W202)
+            // (not beside a joint that is not read here)
+            let mut gone = 0;
+            if !far && order.len() > 1 && made.iter().any(Option::is_some) && made.iter().any(Option::is_none) && told.iter().all(Option::is_some) {
+                let among: Vec<&Body> = order.iter().map(|&i| parts[i].1).collect();
+                let joins: Vec<bool> =
+                    quick_picks.iter().zip(&made).map(|(pick, made)| made.is_some() || !crate::weld_fillet::names_no_joint(pick, &among)).collect();
+                gone = joins.iter().filter(|joins| !**joins).count();
+                for list in [&mut picks, &mut quick_picks] {
+                    let mut keep = joins.iter().copied();
+                    list.retain(|_| keep.next().unwrap_or(true));
+                }
+                let mut keep = joins.iter().copied();
+                made.retain(|_| keep.next().unwrap_or(true));
+                skipped += gone;
+                unread += gone;
+            }
+            let mut told_direct: Vec<WeldNotice> = Vec::new();
+            if gone > 0 {
+                // (what that builder told of such a weld besides: where it stops, and its path, without
+                // which the Weld panel offers no From/To)
+                told_direct.extend(told.iter().flatten().filter_map(|told| told.stops.clone()).map(WeldNotice::Fillet));
+            }
+            // (a bead that stops at an opening is not as long as its path)
+            let gaps: Vec<WeldNotice> = told.iter().flatten().filter_map(|told| told.gap.clone()).map(WeldNotice::Fillet).collect();
+            if gone > 0 || !gaps.is_empty() {
+                told_direct.push(WeldNotice::PathLength { length: told.iter().flatten().map(|told| told.length).sum() });
+            }
+            told_direct.extend(gaps);
+            told_direct.extend(told.into_iter().flatten().flat_map(|told| told.notices).map(WeldNotice::Fillet));
+            joints_asked.clone_from(&quick_picks);
+            undone = quick_picks.iter().zip(&made).filter(|(_, made)| made.is_none()).map(|(pick, _)| *pick).collect();
+            quick_share = made.iter().flatten().map(|(_, k)| *k).fold(1.0, f64::min);
             // a concave face taking a joint's throat below its legs' (#24180 W21), told as the
             // general builder tells it (the faces' angle: 180° less the angle of their normals)
             let (family, own) = (Family::of_weld(&s.symbol_standard, s.quality.as_deref()), s.tolerances.get(Deviation::Concavity.key()).copied());
@@ -5134,7 +5217,7 @@ fn fillet_side(
                 // builder for all of them, one bead joining the runs (Alexander 9 Dec: runs that
                 // meet are one bead); the prisms kept to fall back on, the picks that made none
                 // told as left out
-                quick_left = Some(made.iter().filter(|m| m.is_none()).count());
+                quick_left = Some(unread + made.iter().filter(|m| m.is_none()).count());
                 quick_bodies = made.into_iter().flatten().map(|(body, _)| body).collect();
             } else if (made.iter().all(Option::is_some) || (!far && made.iter().any(Option::is_some))) && !meet {
                 let holed = {
@@ -5148,6 +5231,7 @@ fn fillet_side(
                 quick_bodies = done.into_iter().filter_map(|(_, made)| made.map(|(body, _)| body)).collect();
                 let mut notices = short;
                 notices.extend(holed);
+                notices.extend(told_direct);
                 if share < 1.0 {
                     notices.push(WeldNotice::SizeReduced { share });
                 }
@@ -5792,45 +5876,122 @@ fn run_length([a, b]: [[f64; 3]; 2]) -> f64 {
     dot(d, d).sqrt()
 }
 
-/// `bodies` cut across the straight run `ends` at the fractions `[s, e]` of it: what lies between.
-fn cut_to(bodies: Vec<Body>, ends: [[f64; 3]; 2], [s, e]: [f64; 2]) -> Result<Vec<Body>> {
-    let d = vsub(ends[1], ends[0]);
-    let Some(dir) = vunit(d) else { return Ok(bodies) };
-    let across = |t: f64| {
-        Plane::from_normal(Vec3::from(vadd(ends[0], vscale(d, t))), Vec3::from(dir))
-            .ok_or(WeldBuildRefusal::NotBuiltYet("a From/To across a run with no direction"))
+/// A bead that is one section carried straight from one square end to the other
+/// ([`StraightBead::of`]): each length of it is that section carried over the length, where cutting
+/// a length out of the bead is two booleans.
+struct StraightBead {
+    /// The section's plane, square to the bead's run.
+    plane: Plane,
+    section: Vec<Region2>,
+    /// How far along the run (from the model's origin) the plane lies, and the bead's two ends.
+    at: f64,
+    ends: [f64; 2],
+}
+
+impl StraightBead {
+    /// `body` as a straight bead along the unit `dir`: each of its faces flat and square to `dir` at
+    /// one of its ends, or proved straight along `dir` ([`Body::face_straying`]) from the one end to
+    /// the other, one line or arc of the section each. `None` for any other (a shaped end, a notch,
+    /// a bend): the kernel cuts that one.
+    fn of(body: &Body, dir: [f64; 3]) -> Option<Self> {
+        let zone = crate::weld_groove::zone_tolerance().ok()?;
+        let edges = body.edge_faces_and_points();
+        let along = |p: &Vec3| dot([p.x, p.y, p.z], dir);
+        let (lo, hi) =
+            edges.iter().flat_map(|(_, pts)| pts.iter().map(along)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| (lo.min(t), hi.max(t)));
+        // which ends each face has an edge at, and whether it has one that runs from end to end
+        let mut seen = vec![[false; 3]; body.face_count()];
+        for (fs, pts) in &edges {
+            let at = |end: f64| !pts.is_empty() && pts.iter().all(|p| (along(p) - end).abs() <= zone);
+            let run = matches!(pts[..], [p, q] if (along(&p) - along(&q)).abs() >= hi - lo - 2.0 * zone);
+            let which = if at(lo) {
+                0
+            } else if at(hi) {
+                1
+            } else if run {
+                2
+            } else {
+                return None;
+            };
+            for &f in fs {
+                seen.get_mut(f as usize)?[which] = true;
+            }
+        }
+        let mut sides = 0;
+        for (f, seen) in seen.iter().enumerate() {
+            let square = || body.face_plane_normal(f).ok().flatten().is_some_and(|n| dot(n.value, dir).abs() > 1.0 - 1e-9);
+            let straight = || body.face_straying(f, dir).ok().flatten().is_some_and(|by| by <= zone);
+            if matches!(seen, [true, false, false] | [false, true, false]) {
+                if !square() {
+                    return None;
+                }
+            } else if straight() {
+                sides += 1;
+            } else {
+                return None;
+            }
+        }
+        let p = edges.iter().find_map(|(_, pts)| pts.first())?;
+        let at = (lo + hi) / 2.0;
+        let plane = Plane::from_normal(Vec3::from(vadd([p.x, p.y, p.z], vscale(dir, at - along(p)))), Vec3::from(dir))?;
+        let section = solidcraft_kernel::plane_section_regions(body, &plane, 1e-6).ok()?;
+        // (a section read back in more pieces than the bead has sides would give it more faces)
+        let pieces: usize = section.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).map(|l| l.segs.len()).sum();
+        (pieces == sides && sides > 0).then_some(Self { plane, section, at, ends: [lo, hi] })
+    }
+
+    /// The bead from `from` to `to` along its run, held to its ends; `whole` where that is all of it,
+    /// `None` where nothing of it lies between.
+    fn between(&self, whole: &Body, from: f64, to: f64) -> Result<Option<Body>> {
+        // (as the kernel's cut takes a bead that ends on the plane: whole, or none of it)
+        const HAIR: f64 = 1e-6;
+        let [lo, hi] = self.ends;
+        if from <= lo + HAIR && to >= hi - HAIR {
+            return Ok(Some(whole.clone()));
+        }
+        let (from, to) = (from.max(lo), to.min(hi));
+        if to - from <= HAIR {
+            return Ok(None);
+        }
+        Ok(Some(extrude_planar_regions(&self.plane, &self.section, from - self.at, to - self.at)?))
+    }
+}
+
+/// What of `bodies` lies between the planes square to the unit `dir` through the two points of each
+/// of `spans` (none: no plane that end), one length after another.
+fn lengths_between(bodies: &[Body], dir: [f64; 3], spans: &[[Option<[f64; 3]>; 2]]) -> Result<Vec<Body>> {
+    let across = |p: [f64; 3]| {
+        Plane::from_normal(Vec3::from(p), Vec3::from(dir)).ok_or(WeldBuildRefusal::NotBuiltYet("a From/To across a run with no direction"))
     };
+    let straight: Vec<Option<StraightBead>> = bodies.iter().map(|b| StraightBead::of(b, dir)).collect();
     let mut out = Vec::new();
-    for body in bodies {
-        let mut kept = Some(body);
-        if s > 0.0 {
-            kept = match kept {
-                Some(b) => solidcraft_kernel::half_space(&b, &across(s)?, true)?.0,
-                None => None,
-            };
+    for &[from, to] in spans {
+        for (body, straight) in bodies.iter().zip(&straight) {
+            if let Some(bead) = straight {
+                let level = |p: Option<[f64; 3]>, none: f64| p.map_or(none, |p| dot(p, dir));
+                out.extend(bead.between(body, level(from, f64::NEG_INFINITY), level(to, f64::INFINITY))?);
+                continue;
+            }
+            let mut kept = Some(body.clone());
+            for (end, after) in [(from, true), (to, false)] {
+                if let (Some(b), Some(p)) = (&kept, end) {
+                    kept = solidcraft_kernel::half_space(b, &across(p)?, after)?.0;
+                }
+            }
+            out.extend(kept);
         }
-        if e < 1.0 {
-            kept = match kept {
-                Some(b) => solidcraft_kernel::half_space(&b, &across(e)?, false)?.0,
-                None => None,
-            };
-        }
-        out.extend(kept);
     }
     Ok(out)
 }
 
-/// `bodies` cut across the straight run `ends` to each of `spans` ([`cut_to`]): intermittent
-/// lengths, each a piece of its own.
+/// `bodies` cut across the straight run `ends` to each of `spans`, fractions `[s, e]` of it:
+/// intermittent lengths, each a piece of its own.
 fn cut_to_spans(bodies: Vec<Body>, ends: [[f64; 3]; 2], spans: &[[f64; 2]]) -> Result<Vec<Body>> {
-    if let [one] = spans {
-        return cut_to(bodies, ends, *one);
-    }
-    let mut out = Vec::new();
-    for &span in spans {
-        out.extend(cut_to(bodies.clone(), ends, span)?);
-    }
-    Ok(out)
+    let d = vsub(ends[1], ends[0]);
+    let Some(dir) = vunit(d) else { return Ok(spans.iter().flat_map(|_| bodies.iter().cloned()).collect()) };
+    let at = |t: f64| vadd(ends[0], vscale(d, t));
+    let spans: Vec<[Option<[f64; 3]>; 2]> = spans.iter().map(|&[s, e]| [(s > 0.0).then(|| at(s)), (e < 1.0).then(|| at(e))]).collect();
+    lengths_between(&bodies, dir, &spans)
 }
 
 /// The straight run a bead built whole lies along: its longest straight edge's line, from end to
@@ -6477,8 +6638,6 @@ fn quick_fillet(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, fa
     let (pair, on) = joint_faces(pick, parts)?;
     drop(joint_span);
     let body = |i: usize| parts[on[i].0].1;
-    // whether a point lies on part `i` of the joint
-    let touches = |i: usize, p: [f64; 3]| body(i).face_within(p.into(), TOUCH).ok().flatten().is_some();
     // a concave face dips towards the root: a throat's legs are that much longer (as the
     // kernel's bead sizes them)
     let dip = match face {
@@ -7400,7 +7559,6 @@ const STRETCH_GONE: WeldBuildRefusal = WeldBuildRefusal::Picks("the two parts no
 // shortcut: the groove is built whole and cut, so a stretch's ends are square; upgrade when the
 // groove builder takes a stretch (`groove_weld_over` counts mm from its own joint's start)
 fn butt_to_stretch(s: &WeldSettings, parts: &[(&str, &Body)], built: BuiltWeld) -> Result<BuiltWeld> {
-    use solidcraft_geom::PlaneGeom as _;
     if s.stretch.is_none() {
         return Ok(built);
     }
@@ -7410,18 +7568,8 @@ fn butt_to_stretch(s: &WeldSettings, parts: &[(&str, &Body)], built: BuiltWeld) 
     };
     let joint = crate::weld_joints::joint_of(s, [parts[a].1, parts[b].1], DEFAULT_REACH_MM)?.ok_or(STRETCH_GONE)?;
     let [p, q] = joint.path;
-    let d = vsub(q, p);
-    // each end's plane facing the other end: the side kept
-    let (Some(start), Some(end)) = (Plane::from_normal(Vec3::from(p), Vec3::from(d)), Plane::from_normal(Vec3::from(q), Vec3::from(vscale(d, -1.0))))
-    else {
-        return Err(STRETCH_GONE);
-    };
-    let mut bodies = Vec::new();
-    for body in &built.bodies {
-        if let Some(kept) = solidcraft_kernel::half_space(body, &start, true)?.0 {
-            bodies.extend(solidcraft_kernel::half_space(&kept, &end, true)?.0);
-        }
-    }
+    let dir = vunit(vsub(q, p)).ok_or(STRETCH_GONE)?;
+    let bodies = lengths_between(&built.bodies, dir, &[[Some(p), Some(q)]])?;
     if bodies.is_empty() {
         return Err(STRETCH_GONE);
     }
@@ -8215,17 +8363,128 @@ pub(crate) fn within_gap(s: &WeldSettings, pair: [&Body; 2], what: &'static str)
 // between two samples, read farther apart than they are (rims facing each other, a pipe butt's,
 // read true); measure edge to edge if a joint so placed is ever refused
 fn apart(a: &Body, b: &Body) -> f64 {
-    let points = |body: &Body| -> Vec<Vec3> {
-        body.edge_faces_and_points()
-            .into_iter()
-            .flat_map(|(_, pts)| {
-                let n = pts.len();
-                if n <= EDGE_SAMPLES { pts } else { (0..EDGE_SAMPLES).filter_map(|k| pts.get(k * (n - 1) / (EDGE_SAMPLES - 1)).copied()).collect() }
-            })
-            .collect()
+    let points = |body: &Body| -> Vec<Vec3> { body.edge_faces_and_points().iter().flat_map(|(_, pts)| edge_samples(pts)).collect() };
+    least_distance(a, &points(b), least_distance(b, &points(a), f64::INFINITY))
+}
+
+/// The points of an edge a plate is measured at: a straight edge's two ends, [`EDGE_SAMPLES`] spread
+/// along a curved one.
+fn edge_samples(pts: &[Vec3]) -> Vec<Vec3> {
+    let n = pts.len();
+    if n <= EDGE_SAMPLES { pts.to_vec() } else { (0..EDGE_SAMPLES).filter_map(|k| pts.get(k * (n - 1) / (EDGE_SAMPLES - 1)).copied()).collect() }
+}
+
+/// Up to this many points are measured from a part in one kernel pass, all of them; of more, the
+/// ones that decide go first, [`MEASURED_AT_ONCE`] a pass (each took about 0.3 ms to search for).
+const MEASURED_ALL: usize = 64;
+const MEASURED_AT_ONCE: usize = 16;
+
+/// The least of `so_far` and the distances of `points` from `body`: the points nearest its box first,
+/// until its box is farther from the next than the least found.
+fn least_distance(body: &Body, points: &[Vec3], so_far: f64) -> f64 {
+    let least = |points: &[Vec3], so_far: f64| distances(body, points).into_iter().fold(so_far, f64::min);
+    let Ok(bounds) = body.exact_bounds() else { return least(points, so_far) };
+    if points.len() <= MEASURED_ALL {
+        return least(points, so_far);
+    }
+    let mut near: Vec<(f64, Vec3)> = points.iter().map(|&p| (bounds.distance_to(p), p)).collect();
+    near.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut found = so_far;
+    for batch in near.chunks(MEASURED_AT_ONCE) {
+        if batch.first().is_none_or(|(at_least, _)| *at_least >= found) {
+            break;
+        }
+        found = least(&batch.iter().map(|(_, p)| *p).collect::<Vec<_>>(), found);
+    }
+    found
+}
+
+/// The farthest any of `points` is from `body` (0 for none that is measured): the points farthest
+/// from its own edges' points first, until the next is nearer to one of those than the farthest found.
+fn farthest_distance(body: &Body, points: &[Vec3]) -> f64 {
+    let on_body: Vec<[f64; 3]> = body.edge_faces_and_points().iter().flat_map(|(_, pts)| edge_samples(pts)).map(|p| [p.x, p.y, p.z]).collect();
+    let at_most = |p: &Vec3| {
+        let to = |q: &[f64; 3]| vsub([p.x, p.y, p.z], *q);
+        on_body.iter().map(|q| dot(to(q), to(q))).fold(f64::INFINITY, f64::min).sqrt()
     };
-    let least = |from: &Body, to: &Body| to.nearest_distances(&points(from)).into_iter().fold(f64::INFINITY, f64::min);
-    least(a, b).min(least(b, a))
+    let mut far: Vec<(f64, Vec3)> = points.iter().map(|p| (at_most(p), *p)).collect();
+    far.sort_by(|x, y| y.0.total_cmp(&x.0));
+    let mut found: f64 = 0.0;
+    for batch in far.chunks(MEASURED_AT_ONCE) {
+        if batch.first().is_none_or(|(at_most, _)| *at_most <= found) {
+            break;
+        }
+        let batch: Vec<Vec3> = batch.iter().map(|(_, p)| *p).collect();
+        found = distances(body, &batch).into_iter().filter(|d| d.is_finite()).fold(found, f64::max);
+    }
+    found
+}
+
+/// A plate's edges with their points `picked`, each point with its distance from the plate `other`,
+/// and the farthest any of them or of `middles` is. Of a plate with many points only those of the
+/// faces that may be groove faces by the other plate's box are measured, the rest left infinite: not
+/// the two `sides`, nor a face no point of which lies within [`GROOVE_REACH`] of that box, nor one
+/// reaching the plate's far end ([`far_margin`]), which [`read_plate`] passes over the same.
+fn plate_distances(
+    other: &Body,
+    adjacency: &[(Vec<u32>, Vec<Vec3>)],
+    picked: &[Vec<Vec3>],
+    sides: &[usize],
+    middles: &[Vec3],
+) -> (Vec<Vec<([f64; 3], f64)>>, f64) {
+    let every: Vec<Vec3> = picked.iter().flatten().chain(middles).copied().collect();
+    let with = |asked: &[bool], read: Vec<f64>| -> Vec<Vec<([f64; 3], f64)>> {
+        let mut read = read.into_iter();
+        let mut next = |asked: bool| if asked { read.next().unwrap_or(f64::INFINITY) } else { f64::INFINITY };
+        picked.iter().zip(asked).map(|(pts, &asked)| pts.iter().map(|v| ([v.x, v.y, v.z], next(asked))).collect()).collect()
+    };
+    let bounds = other.exact_bounds().ok().filter(|_| every.len() > MEASURED_ALL);
+    let Some(bounds) = bounds else {
+        let read = distances(other, &every);
+        let far = read.iter().copied().filter(|d| d.is_finite()).fold(0.0, f64::max);
+        return (with(&vec![true; picked.len()], read), far);
+    };
+    let far = farthest_distance(other, &every);
+    // each face's nearest and farthest point from the other plate's box: no farther than from it
+    let mut reach: std::collections::BTreeMap<u32, (f64, f64)> = std::collections::BTreeMap::new();
+    for ((fs, _), pts) in adjacency.iter().zip(picked) {
+        for d in pts.iter().map(|&p| bounds.distance_to(p)) {
+            for &f in fs {
+                let (lo, hi) = reach.entry(f).or_insert((f64::INFINITY, f64::NEG_INFINITY));
+                (*lo, *hi) = (lo.min(d), hi.max(d));
+            }
+        }
+    }
+    let may_be = |f: &u32| !sides.contains(&(*f as usize)) && reach.get(f).is_some_and(|&(lo, hi)| lo <= GROOVE_REACH && hi < far - far_margin(far));
+    let asked: Vec<bool> = adjacency.iter().map(|(fs, _)| fs.iter().any(may_be)).collect();
+    let points: Vec<Vec3> = picked.iter().zip(&asked).filter(|(_, asked)| **asked).flat_map(|(pts, _)| pts.iter().copied()).collect();
+    (with(&asked, distances(other, &points)), far)
+}
+
+/// How near its far end (`far` from the other plate) a plate's face reaches to be no groove face.
+fn far_margin(far: f64) -> f64 {
+    (0.02 * far).max(0.5)
+}
+
+/// How far apart the parts `pair` are where a walk from each corner of the first ends that goes to
+/// the nearest point of the one part and of the other in turn: never less than they are, and as far
+/// as they are between bars. It stops at `enough`. Slow, for parts about to be refused.
+/// shortcut: from the ends of the first part's edges, the nearest of them alone; walk from more if
+/// a part with hollows is ever refused with too large a gap.
+fn walked_apart(pair: [&Body; 2], enough: f64) -> f64 {
+    let ends: Vec<Vec3> = pair[0].edge_faces_and_points().iter().flat_map(|(_, pts)| pts.first().copied()).collect();
+    let nearest = ends.iter().zip(distances(pair[1], &ends)).min_by(|x, y| x.1.total_cmp(&y.1));
+    let Some((from, mut gap)) = nearest.map(|(p, d)| ([p.x, p.y, p.z], d)) else { return f64::INFINITY };
+    let mut at = from;
+    for step in 0..200 {
+        let Some((d, to)) = nearest_point(pair[(step + 1) % 2], at) else { break };
+        let closer = gap - d;
+        (gap, at) = (gap.min(d), to);
+        if gap <= enough || (step > 1 && closer.abs() < 1e-6) {
+            break;
+        }
+    }
+    gap
 }
 
 /// A plate's thickness: straight through it from its largest face. `None` where it cannot be
@@ -11050,47 +11309,33 @@ fn read_plate_afresh(body: &Body, other: &Body) -> Option<PlateRead> {
     // shortcut: a curved edge is read at EDGE_SAMPLES points spread along it, so a dip in its
     // distance between two of them is missed; read every point if a groove is misread on a
     // tightly curved edge
-    let picked: Vec<Vec<Vec3>> = adjacency
-        .iter()
-        .map(|(_, pts)| {
-            let n = pts.len();
-            if n <= EDGE_SAMPLES {
-                pts.clone()
-            } else {
-                (0..EDGE_SAMPLES).filter_map(|k| pts.get(k * (n - 1) / (EDGE_SAMPLES - 1)).copied()).collect()
-            }
-        })
+    let picked: Vec<Vec<Vec3>> = adjacency.iter().map(|(_, pts)| edge_samples(pts)).collect();
+    let places: Vec<Vec<[f64; 3]>> = (0..count)
+        .map(|f| adjacency.iter().zip(&picked).filter(|((fs, _), _)| has(fs, f)).flat_map(|(_, m)| m.iter().map(|v| [v.x, v.y, v.z])).collect())
         .collect();
-    let mut distances = other.nearest_distances(&picked.concat()).into_iter();
-    let measured: Vec<Vec<([f64; 3], f64)>> =
-        picked.iter().map(|pts| pts.iter().map(|v| ([v.x, v.y, v.z], distances.next().unwrap_or(f64::INFINITY))).collect()).collect();
-    let points_of = |f: usize| -> Vec<([f64; 3], f64)> {
-        adjacency.iter().zip(&measured).filter(|((fs, _), _)| has(fs, f)).flat_map(|(_, m)| m.iter().copied()).collect()
-    };
-    let points: Vec<Vec<([f64; 3], f64)>> = (0..count).map(points_of).collect();
     let middle = |f: usize| -> Option<[f64; 3]> {
-        let pts = points.get(f)?;
+        let pts = places.get(f)?;
         if pts.is_empty() {
             return None;
         }
         let k = pts.len() as f64;
-        Some(pts.iter().fold([0.0; 3], |s, (p, _)| [s[0] + p[0] / k, s[1] + p[1] / k, s[2] + p[2] / k]))
+        Some(pts.iter().fold([0.0; 3], |s, p| [s[0] + p[0] / k, s[1] + p[1] / k, s[2] + p[2] / k]))
     };
     // a point of a face and its normal there: at the middle of its edges' points, else (a ring
     // wider than the reach round its middle) at the first of them
     let at_face = |f: usize| -> Option<([f64; 3], [f64; 3])> {
-        middle(f).and_then(|m| on_face(body, f, m, GROOVE_REACH)).or_else(|| {
-            let (p, _) = points.get(f)?.first()?;
-            on_face(body, f, *p, TOUCH)
-        })
+        middle(f).and_then(|m| on_face(body, f, m, GROOVE_REACH)).or_else(|| on_face(body, f, *places.get(f)?.first()?, TOUCH))
     };
     let sides = two_largest(body);
     // how far the plate reaches from the other one: its far end, or the middle of a side where
     // it reaches farther (a disc in a ring has no edge at its middle: its bevel's toe would be
     // its far end, BR11)
     let middles: Vec<Vec3> = sides.iter().filter_map(|&f| at_face(f).map(|(v, _)| Vec3::from(v))).collect();
-    let far = points.iter().flatten().map(|(_, d)| *d).chain(other.nearest_distances(&middles)).filter(|d| d.is_finite()).fold(0.0, f64::max);
-    let margin = (0.02 * far).max(0.5);
+    let (measured, far) = plate_distances(other, &adjacency, &picked, &sides, &middles);
+    let points: Vec<Vec<([f64; 3], f64)>> = (0..count)
+        .map(|f| adjacency.iter().zip(&measured).filter(|((fs, _), _)| has(fs, f)).flat_map(|(_, m)| m.iter().copied()).collect())
+        .collect();
+    let margin = far_margin(far);
     // 1: a groove face; 2: a face lying against the other plate (a closed root), no groove face
     // itself but the groove faces above and below it are joined through it; 0: neither
     let candidate = |f: usize| -> Option<([f64; 3], [f64; 3])> {
