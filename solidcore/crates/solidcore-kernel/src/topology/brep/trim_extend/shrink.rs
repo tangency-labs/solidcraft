@@ -1435,12 +1435,13 @@ fn run_end(k: &Kernel, g: &Ground, round: &[Use], m: &Moved, at: usize) -> Resul
         let to = found.as_ref().map_or(far, |c| c.on_neighbour);
         // a neighbour the run goes on smoothly into is met, or passed, only where it bends the way
         // the run moves: up to the cut, or all of it
-        if passed == 0 && along <= SMOOTH {
-            if bends_along(k, u, before, to, (v, first), along, g.tol)? != Some(true) {
-                return Err(unsupported(
-                    "it runs on smoothly into the edge next to it, which never meets the moved edge: pick that edge too",
-                ));
-            }
+        if passed == 0
+            && along <= SMOOTH
+            && bends_along(k, u, before, to, (v, first), along, g.tol)? != Some(true)
+        {
+            return Err(unsupported(
+                "it runs on smoothly into the edge next to it, which never meets the moved edge: pick that edge too",
+            ));
         }
         let judged = m.straight && beside && step.is_some();
         if judged && dips(k, u, before, to, (v, first), passed > 0, g.tol)? {

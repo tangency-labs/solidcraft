@@ -2152,7 +2152,7 @@ fn a_dip_between_the_points_read_is_told() {
     let ivl = c.natural_interval();
     let down = |y: f64| (Point3::new(0.0, y, 0.0), -Vec3::Y);
     for (from, past) in [(-0.561, true), (-0.562, false), (-0.2, true)] {
-        let got = heights::rises_past(&k, &c, &ivl, down(from), 1e-5).unwrap();
+        let got = rises_past(&k, &c, &ivl, down(from), 1e-5).unwrap();
         assert_eq!(got, past, "{from}");
     }
     let (lo, hi) = (ivl.min(), ivl.max());
@@ -2166,7 +2166,7 @@ fn a_dip_between_the_points_read_is_told() {
         ([at(0.3), at(0.7)], 0.0, false, false),
         ([at(0.3), at(0.7)], 0.0, true, true),
     ] {
-        let got = heights::comes_back(&k, &c, over, down(from), later, 1e-5).unwrap();
+        let got = comes_back(&k, &c, over, down(from), later, 1e-5).unwrap();
         assert_eq!(got, back, "{over:?} {later}");
     }
 }
