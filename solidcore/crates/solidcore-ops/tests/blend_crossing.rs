@@ -3065,5 +3065,5 @@ fn a_rib_with_two_radii_and_a_low_frame_are_never_built_too_low() {
     .map(|at| edge_at(&part, at));
     // the rib's section between the mitres, summed along x from the outer face, with the top
     // edges kept: 24061.0003 (rolled past they leave 24055.7828, which was built)
-    right_or_refused(&part, &edges, &[1.23], 24061.000_261, "frame");
+    right_or_refused(&part, &edges, &[1.23], 24_061.000_261, "frame");
 }
