@@ -6109,6 +6109,7 @@ impl OffsetFacesExecutive {
             // edge lies past the end of the next round's surface (it rolls onto that round, no
             // flat left between): that cylinder carried on to the edge first, then the exact
             // removal again.
+            let mut not_carried = None;
             if let (false, &[alone], &[blend]) = (applied, &group[..], &faces[..]) {
                 let mut removal =
                     FilletRemoval::new(blend, crate::topology::face::p2::tolerance(b, blend)?);
@@ -6132,7 +6133,7 @@ impl OffsetFacesExecutive {
                         continue;
                     }
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Err(_) => {}
+                    Err(e) => not_carried = Some(e),
                 }
             }
             if !applied {
@@ -6140,7 +6141,8 @@ impl OffsetFacesExecutive {
                     OffsetFacesRefusal::Unsupported,
                     &format!("{what} could not be taken off{together}"),
                     None,
-                    refused,
+                    // (the defeature's own refusal where it gave one)
+                    refused.or(not_carried),
                 ));
             }
             // the extended faces were split where the blends had been: join them again. Every
