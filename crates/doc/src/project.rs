@@ -1977,7 +1977,7 @@ struct FirstHits {
     /// The pieces the projection meets first.
     seen: Vec<ExactPiece>,
     /// Pieces another part of the body hides that run on, end to end and on the same side of the
-    /// face, from a kept one ([`running_on`]): the same curve, cut only where it starts or where the
+    /// face, from one in sight ([`running_on`]): the same curve, cut only where it starts or where the
     /// face's surface closes on itself.
     hidden: Vec<ExactPiece>,
     /// A piece on a side of the face that is seen elsewhere was left out: another face of the body
@@ -2001,8 +2001,10 @@ enum Sight {
 /// `seen`, end to end (within `tol`) and on the same side of the face, straight or by way of each
 /// other. Judged by their middles, a circle that starts where a bore's own outer wall hides it was
 /// kept as far as its start alone, while the same circle drawn from another point was kept whole
-/// (#41363). A piece past the face's outline is on its other side and stays out. The last value is
-/// [`FirstHits::part_hidden`].
+/// (#41363). A piece past the face's outline is on its other side and stays out. Only a piece nothing
+/// stands in front of on the exact faces starts a run: the mesh alone also lets through a bore's far
+/// wall, from a source nearer the tube's end face than the near wall, and the whole hidden far half
+/// ran on from 0.05 mm of it. The last value is [`FirstHits::part_hidden`].
 fn running_on(
     target: &crate::ModelBody,
     face: u32,
@@ -2024,8 +2026,15 @@ fn running_on(
         let Ok(eval) = solidcraft_kernel::record_eval().curve(&piece.0) else { return Ok(None) };
         Ok(eval.point(piece.1[0]).zip(eval.point(piece.1[1])).map(|(a, b)| (side, [a, b])))
     };
-    let seen: Vec<(bool, [Vec3; 2])> = seen.iter().map(&lies).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
-    let mut kept = seen.clone();
+    let slack = 4.0 * target.display_tol();
+    let mut in_sight = Vec::with_capacity(seen.len());
+    for piece in seen {
+        let hidden = asked(crate::kernel::projection_hidden(&target.body, face as usize, source, piece, dir, slack).map(Some))?;
+        if hidden == Some(false) {
+            in_sight.extend(lies(piece)?);
+        }
+    }
+    let mut kept = in_sight.clone();
     let mut left = Vec::with_capacity(hidden.len());
     let mut unread = Vec::new();
     for piece in hidden {
@@ -2042,9 +2051,8 @@ fn running_on(
         kept.push(at);
     }
     // (a piece whose side the kernel cannot tell is left out as well, and said so)
-    let on_a_seen_side = left.iter().filter(|(_, (side, _))| seen.iter().any(|(s, _)| s == side)).map(|(piece, _)| piece);
+    let on_a_seen_side = left.iter().filter(|(_, (side, _))| in_sight.iter().any(|(s, _)| s == side)).map(|(piece, _)| piece);
     for piece in on_a_seen_side.chain(&unread) {
-        let slack = 4.0 * target.display_tol();
         if asked(crate::kernel::projection_behind_another_face(&target.body, face as usize, source, piece, dir, slack).map(Some))? == Some(true) {
             return Ok((run_on, true));
         }

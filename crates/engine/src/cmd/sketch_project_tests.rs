@@ -4571,6 +4571,44 @@ fn project_to_surface_keeps_a_curve_whole_that_a_wall_hides_in_part() {
     }
 }
 
+/// #41363: circles over a bore's top edge that start close under it, on a plane just off the near wall
+/// inside the tube's material. The far wall hides behind the near one, and nothing of its half may run
+/// on from the start of the circle: it made these 75.1, 55.9 and 97.8 mm long. The near half is one
+/// curve of the length worked out by hand, and no curve goes over to the far wall. (The mesh takes the
+/// far wall's piece between the circle's start and the edge for one in sight: up to 0.7 mm, a curve of
+/// its own, as without this change.) In the thin tube the outer wall hides one end of the near half,
+/// which runs on: 24.8 mm were kept before.
+#[test]
+fn a_circle_over_a_bore_s_top_edge_never_goes_on_to_the_far_wall() {
+    for (tube, circle, y, by_hand) in [
+        ([70.0, 20.0], [-11.350325, 49.949555, 10.756869], 20.1, 37.486),
+        ([70.0, 20.0], [-11.232423, 49.318415, 7.234423], 20.1, 27.954),
+        ([102.4905, 29.283], [-19.133348, 49.73001, 13.659498], 29.483, 48.880),
+        ([25.0, 20.0], [11.350325, 49.949555, 10.756869], 20.1, 37.486),
+    ] {
+        let mut s = Session::default();
+        let made = circle_projected_into_a_tube(&mut s, tube, circle, y);
+        let what = format!("tube {tube:?}, circle {circle:?}: {made}");
+        assert!((length_in_the_tube(tube[1], circle) - by_hand).abs() < 1e-2, "{what}");
+        let lengths = wire_lengths(&s);
+        let st = s.model.state();
+        let wires = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch.wires;
+        let (mut near, mut far) = (Vec::new(), 0.0);
+        for (wire, length) in wires.iter().zip(&lengths) {
+            if wire.pts.iter().all(|p| p.y > -0.07) {
+                near.push(*length);
+            } else {
+                assert!(wire.pts.iter().all(|p| p.y < 0.07), "{what}: one curve on both walls");
+                far += length;
+            }
+        }
+        assert_eq!(near.len(), 1, "{what}: {near:?}, far {far}");
+        assert!((near[0] - by_hand).abs() < 0.15, "{what}: {near:?} against {by_hand}");
+        assert!(far < 0.7, "{what}: {far} on the far wall");
+        assert!(made.get("part_hidden").is_none(), "{what}");
+    }
+}
+
 /// #41363: a plate 60 x 20 x 10 with a hole x 25..35 through it, and a line along its middle at z = 40
 /// from x = 5 to 55, which lands as two pieces of 20 mm. A bridge over x 40..50 hides the middle of one
 /// of them: it is left out, as before, and the command names the link. Without the bridge both are
