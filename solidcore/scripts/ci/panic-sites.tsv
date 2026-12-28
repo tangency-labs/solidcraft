@@ -3,6 +3,8 @@
 # SolidError (checked arithmetic, .get(), a length check) and drop its row. `proven` marks
 # a site that cannot panic, with the reason; it is exempt from the ratchet.
 file	fn	pattern	n	status	code	reason
+crates/solidcore-blend/src/blend/weld_bead.rs	CornerBead::ends	with_capacity	1	proven	Vec::with_capacity(2 * self.joints.len())	twice the length of a collection already in memory
+crates/solidcore-blend/src/blend/weld_bead.rs	side_cuts	with_capacity	1	proven	Vec::with_capacity(joints.len())	the length of a collection already in memory
 crates/solidcore-cadir/src/lib.rs	Model::region_tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
 crates/solidcore-cadir/src/lib.rs	tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
 crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	1	proven	chunks_exact(unknowns)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
