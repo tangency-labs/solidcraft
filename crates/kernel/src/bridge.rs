@@ -764,6 +764,9 @@ enum Leave<'a> {
     Across(Vec3),
     /// Along each station's own direction, projected as [`Leave::Along`]'s.
     Each(&'a [Vec3]),
+    /// Square to the chain in the tangent plane: out of the face past its boundary (`true`) or back over
+    /// it, the same all along the chain whichever way it bends. Only where every edge's run is known.
+    Past(bool),
 }
 
 /// The support surface's frames along `chain` (a chain of edges of `body`'s face `face`), for a
@@ -812,6 +815,7 @@ fn frames_on(body: &Body, faces: &[usize], runs: &[Option<bool>], stations: &[St
         Leave::Along(direction) | Leave::Across(direction) => vec![unit(direction)?; stations.len()],
         Leave::Each(directions) if directions.len() == stations.len() => directions.iter().copied().map(unit).collect::<Result<_>>()?,
         Leave::Each(_) => return Err(KernelError::Failed("bridge: a station has no leave direction".into())),
+        Leave::Past(_) => vec![Vec3::ZERO; stations.len()],
     };
     let projected = |direction: Vec3, n: Vec3| -> Result<Vec3> {
         (direction - n * direction.dot(n))
@@ -826,7 +830,7 @@ fn frames_on(body: &Body, faces: &[usize], runs: &[Option<bool>], stations: &[St
     'stations: for (station, &direction) in stations.iter().zip(&directions) {
         let Station { p, edge, .. } = station;
         let tangent = match leave {
-            Leave::Along(_) | Leave::Each(_) => None,
+            Leave::Along(_) | Leave::Each(_) | Leave::Past(_) => None,
             Leave::Across(_) => Some(line.tangent(station)?),
         };
         let along = |n: Vec3| -> Result<Vec3> {
@@ -858,7 +862,14 @@ fn frames_on(body: &Body, faces: &[usize], runs: &[Option<bool>], stations: &[St
                 let tangent = line.tangent(&line.on_edge(station, e)?).ok()?;
                 Some(if forward { tangent } else { -tangent })
             });
-            match support.station(*p, &along, run, walk, true) {
+            // The face lies on the left of its boundary, seen from the surface's normal.
+            let past = |n: Vec3| -> Result<Vec3> {
+                let out = run.and_then(|run| run.cross(n).normalized());
+                let out = out.ok_or_else(|| KernelError::Invalid("the chain has no side beyond the support surface there".to_string()))?;
+                Ok(if matches!(leave, Leave::Past(false)) { -out } else { out })
+            };
+            let away: &dyn Fn(Vec3) -> Result<Vec3> = if matches!(leave, Leave::Past(_)) { &past } else { &along };
+            match support.station(*p, away, run, walk, true) {
                 Ok((frame, _)) => {
                     out.push(frame);
                     continue 'stations;
@@ -1351,10 +1362,20 @@ fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool) -> Result<f64> {
 /// Which face of `body` the blend continues from along each edge of a chain (one per edge, in
 /// chain order, by its index in the body): of the faces each edge bounds, the one whose
 /// tangent plane holds as much of `leave` as possible there. A chain may run along several faces
-/// (a tube's rim along the halves of its wall).
-fn support_faces(body: &Body, chain: &Chain, leave: Vec3, size: f64) -> Result<Vec<usize>> {
+/// (a tube's rim along the halves of its wall). The only face of an edge is taken wherever `leave`
+/// points, unless the blend is to leave `along` it. `leave` is `None` where the two chains stand round
+/// one middle.
+fn support_faces(body: &Body, chain: &Chain, leave: Option<Vec3>, along: bool, size: f64) -> Result<Vec<usize>> {
+    let none = || {
+        KernelError::Invalid("the direction towards the other boundary lies in no face at the picked edges: give `align` points to leave by".into())
+    };
     let mut out = Vec::with_capacity(chain.len());
     for &(e, _) in chain {
+        if let Some(face) = only_face_beside(body, e)?.filter(|_| !along) {
+            out.push(face);
+            continue;
+        }
+        let leave = leave.ok_or_else(none)?;
         let (c, [t0, t1]) = edge_curve(body, e)?;
         let mid = curve_point(&c, 0.5 * (t0 + t1)).ok_or_else(|| KernelError::Failed("bridge: an edge has no point".into()))?;
         let mut best: Option<(f64, usize)> = None;
@@ -1369,13 +1390,19 @@ fn support_faces(body: &Body, chain: &Chain, leave: Vec3, size: f64) -> Result<V
         }
         let (score, face) = best.ok_or_else(|| KernelError::Invalid("no face of the body holds a picked edge".into()))?;
         if score < 0.2 {
-            return Err(KernelError::Invalid(
-                "the direction towards the other boundary lies in no face at the picked edges: give `align` points to leave by".into(),
-            ));
+            return Err(none());
         }
         out.push(face);
     }
     Ok(out)
+}
+
+/// The face on the one side of edge `e` that has a face, `None` where the edge has none or more than one.
+fn only_face_beside(body: &Body, e: usize) -> Result<Option<usize>> {
+    match edge_faces(body, e)?.as_slice() {
+        &[face] if boundary_runs_along(body, face, e).is_some() => Ok(Some(face)),
+        _ => Ok(None),
+    }
 }
 
 /// Where the second chain's stations start, and which way they run, so that they pair with the
@@ -1476,8 +1503,8 @@ const MOST_STATIONS: usize = 401;
 /// A blend surface between two picked edge chains of two bodies: the surfaces the blend leaves
 /// and arrives at are the faces the chains bound (along each edge, the best-facing one), and each
 /// side repeats that surface up to its requested continuity. Each side leaves its face square to
-/// the chain, on the side towards the other chain, so the blend carries the face on past its edge
-/// and its ends meet faces that run square to the chains without a corner. Two closed chains blend
+/// the chain, all along on the one side that leads towards the other chain, so the blend carries the face on
+/// past its edge and its ends meet faces that run square to the chains without a corner. Two closed chains blend
 /// station to station from their seams — `seam` (a point on each chain) when given, otherwise the
 /// pairing that keeps the blend from twisting; a closed chain does not blend to an open one.
 /// `align` sets the direction each side leaves in instead (points in world space, projected into
@@ -1514,29 +1541,44 @@ pub fn blend_between(
     }
     let (mid_a, mid_b) = (line_a.middle()?, line_b.middle()?);
     let (leave_a, leave_b) = match align {
-        Some([p, q]) => (
-            (p - mid_a).normalized().ok_or_else(|| KernelError::Invalid("`align` must not sit on the boundary".into()))?,
-            (q - mid_b).normalized().ok_or_else(|| KernelError::Invalid("`align` must not sit on the boundary".into()))?,
-        ),
-        None => (
-            (mid_b - mid_a).normalized().ok_or_else(|| KernelError::Invalid("the two boundaries coincide: there is nothing to blend".into()))?,
-            (mid_a - mid_b).normalized().ok_or_else(|| KernelError::Invalid("the two boundaries coincide: there is nothing to blend".into()))?,
-        ),
+        Some([p, q]) => {
+            let to = |p: Vec3, mid: Vec3| {
+                (p - mid).normalized().ok_or_else(|| KernelError::Invalid("`align` must not sit on the boundary".into())).map(Some)
+            };
+            (to(p, mid_a)?, to(q, mid_b)?)
+        }
+        None => ((mid_b - mid_a).normalized(), (mid_a - mid_b).normalized()),
     };
-    let faces_a = support_faces(a, &chain_a, leave_a, a.size())?;
-    let faces_b = support_faces(b, &chain_b, leave_b, b.size())?;
+    let faces_a = support_faces(a, &chain_a, leave_a, align.is_some(), a.size())?;
+    let faces_b = support_faces(b, &chain_b, leave_b, align.is_some(), b.size())?;
     let (start_a, backwards_a) = seam.map_or((0.0, false), |[p, _]| line_a.start_at_seam(p));
-    let leave = |direction: Vec3| if align.is_some() { Leave::Along(direction) } else { Leave::Across(direction) };
     // At a knot along a boundary each side is read on the span its own face kept.
     let runs = |body: &Body, faces: &[usize], chain: &Chain| -> Vec<Option<bool>> {
         chain.iter().zip(faces).map(|(&(e, _), &face)| boundary_runs_along(body, face, e)).collect()
     };
     let (runs_a, runs_b) = (runs(a, &faces_a, &chain_a), runs(b, &faces_b, &chain_b));
+    // One side of a chain leaves it, towards the stations it is joined to.
+    let leaving =
+        |(body, faces, runs, line): (&Body, &[usize], &[Option<bool>], &ChainLine), direction: Option<Vec3>, from: &[Station], to: &[Station]| {
+            match direction {
+                Some(direction) if align.is_some() => frames_on(body, faces, runs, from, line, Leave::Along(direction)),
+                _ if runs.iter().all(Option::is_some) => {
+                    // The side is chosen once for the whole chain. One direction from middle to middle
+                    // points into the face on part of a rim that bends round, and the blend folded there.
+                    let past = frames_on(body, faces, runs, from, line, Leave::Past(true))?;
+                    let towards: f64 = past.iter().zip(to).map(|(f, q)| f.leave.dot(q.p - f.p)).sum();
+                    if towards < 0.0 { frames_on(body, faces, runs, from, line, Leave::Past(false)) } else { Ok(past) }
+                }
+                // Along a seam the face lies on both sides: each station has only the direction to go by.
+                Some(direction) => frames_on(body, faces, runs, from, line, Leave::Across(direction)),
+                None => Err(KernelError::Invalid("the two boundaries stand round one point: give `align` points to leave by".into())),
+            }
+        };
     let through = |samples: usize| -> Result<(Body, f64)> {
         let stations_a = line_a.stations(samples, start_a, backwards_a)?;
         let stations_b = pair_with(&stations_a, &line_b, seam.map(|[_, q]| q))?;
-        let frames_a = frames_on(a, &faces_a, &runs_a, &stations_a, &line_a, leave(leave_a))?;
-        let frames_b = frames_on(b, &faces_b, &runs_b, &stations_b, &line_b, leave(leave_b))?;
+        let frames_a = leaving((a, &faces_a, &runs_a, &line_a), leave_a, &stations_a, &stations_b)?;
+        let frames_b = leaving((b, &faces_b, &runs_b, &line_b), leave_b, &stations_b, &stations_a)?;
         let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed)?;
         let gap = boundary_gap(&made, &line_a, false)?.max(boundary_gap(&made, &line_b, true)?);
         Ok((made, gap))
