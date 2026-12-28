@@ -37,6 +37,9 @@
 //!
 //! [`faces_through_others`] asks the same of a few faces, sheets included: it intersects them with
 //! the rest of the body face by face, so it also finds a crossing that no edge runs through.
+//!
+//! [`first_self_crossing`] also looks within each face for a transverse intersection of two
+//! different parts of its surface, keeping both parameter points inside the face's trims.
 
 use std::cell::Cell;
 
@@ -552,7 +555,15 @@ fn meeting_point(
         Err(_) => return Ok(None),
     };
     for curve in &curves {
-        let at = crossing_on(k, b, (f, g), curve, LOOKS, own_normal_inside)?;
+        let at = crossing_on(
+            k,
+            b,
+            (f, g),
+            curve,
+            LOOKS,
+            min_crossing_sin(),
+            own_normal_inside,
+        )?;
         if at.is_some() {
             return Ok(at);
         }
@@ -726,6 +737,32 @@ const CURVE_POINTS: [f64; 3] = [0.5, 0.21, 0.83];
 ///
 /// A cancellation; those of reading the topology and of copying the body; a face not of `b`.
 pub fn faces_through_others(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<FacesThrough> {
+    faces_through_others_at_sine(k, b, faces, min_crossing_sin())
+}
+
+/// A transverse crossing of a finished loft, including a wall through its own cap or itself.
+/// Unlike the diagnostic query's two-degree threshold, any turn above the kernel's angular
+/// zero counts: a strength just above the cap-crossing limit must not get a two-degree grace.
+/// This searches for witnesses on the exact trimmed surfaces, never on a mesh or cutting grid.
+/// No witness is not a certificate of disjointness; unread intersections remain undecided.
+///
+/// # Errors
+///
+/// Cancellation, topology or copying failures, as in [`faces_through_others`].
+pub fn first_loft_crossing(k: &Kernel, b: &Brep) -> Result<Option<FaceCrossing>> {
+    let found = faces_through_others_at_sine(k, b, b.face_list(), crate::math::EFF_ZERO_RAD)?;
+    match found.crossings.into_iter().next() {
+        Some(crossing) => Ok(Some(crossing)),
+        None => first_self_crossing(k, b, b.face_list()),
+    }
+}
+
+fn faces_through_others_at_sine(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    minimum_sine: f64,
+) -> Result<FacesThrough> {
     let mut out = FacesThrough::default();
     let mut all = Vec::new();
     for &f in b.face_list() {
@@ -759,7 +796,7 @@ pub fn faces_through_others(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Fa
                 None => copy.insert(b.clone_for_trial_keeping_definitions()?),
             };
             let tol = tol.max(fp2::tolerance(b, *g)?);
-            match pair_crossings(k, copy, [f, *g], tol) {
+            match pair_crossings(k, copy, [f, *g], tol, minimum_sine) {
                 Ok(points) => out
                     .crossings
                     .extend(points.into_iter().map(|at| FaceCrossing {
@@ -775,6 +812,144 @@ pub fn faces_through_others(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Fa
     Ok(out)
 }
 
+/// A transverse crossing within one of `faces`: two parameter points inside the same trimmed
+/// face with the same position and different tangent planes. The returned crossing names that
+/// face twice. Nothing is written on `b`.
+///
+/// This is a positive witness search, not a certificate that a face is free of intersections.
+/// The surface intersector searches for crossing curves; its paired UV curves seed a local
+/// root solve. Only a root inside both trims with transverse normals is reported. The trivial
+/// equal-parameter solution, a closed surface's seam, and tangent contact are not crossings.
+/// The absence of a witness, including an intersection curve whose tested points fall outside
+/// the trims, establishes nothing about the untested parts of the face.
+///
+/// # Errors
+///
+/// Cancellation, topology or copying failures. A failed surface intersection, refinement or
+/// trim classification gives no witness, never a crossing or a certificate of no crossing.
+pub fn first_self_crossing(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Option<FaceCrossing>> {
+    use crate::intersect::surface_intersector::p5::do_intersection;
+    use crate::surface::surface::p2::TsectCurveType;
+
+    let mut copy: Option<Brep> = None;
+    for &f in faces {
+        k.check_cancelled(OP)?;
+        // A plane has a unique point at each pair of parameters and cannot cross itself.
+        if face_plane(b, f)?.is_some() {
+            continue;
+        }
+        let Some(surface) = fp2::surface(b, f)? else {
+            continue;
+        };
+        let surface = surface.clone_for_evaluation_keeping_definition()?;
+        let domain = fp2::uv_domain(b, f)?;
+        let tol = fp2::tolerance(b, f)?;
+        // Both arguments must be the same surface object: pointer equality enables the
+        // intersector's self-intersection mode, which removes the surface's own closure.
+        let met = match do_intersection(
+            k,
+            &surface,
+            &domain,
+            &surface,
+            &domain,
+            [false, false],
+            Some(tol),
+            Some(MIN_CROSSING_ANGLE_DEG.to_radians()),
+        ) {
+            Ok(met) => met,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => continue,
+        };
+        for (i, curve) in met.curves_3d.iter().enumerate() {
+            if !matches!(
+                met.curve_types.get(i),
+                Some(TsectCurveType::Crossing | TsectCurveType::NearTangent)
+            ) {
+                continue;
+            }
+            let (Some(a), Some(c)) = (
+                met.surface1_uv_curves.get(i).and_then(Option::as_ref),
+                met.surface2_uv_curves.get(i).and_then(Option::as_ref),
+            ) else {
+                continue;
+            };
+            let copy = match &mut copy {
+                Some(c) => c,
+                None => copy.insert(b.clone_for_trial_keeping_definitions()?),
+            };
+            match self_crossing_on(k, copy, f, &surface, &domain, [a, c], curve, tol) {
+                Ok(Some(at)) => {
+                    return Ok(Some(FaceCrossing {
+                        face: f,
+                        through: f,
+                        at,
+                    }))
+                }
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(None) | Err(_) => {}
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Refine the two UV preimages of an intersection curve and retain an interior transverse root.
+fn self_crossing_on(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    surface: &crate::surface::surface::Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+    uv_curves: [&Curve; 2],
+    curve: &Curve,
+    tol: f64,
+) -> Result<Option<Point3>> {
+    use crate::geom::vector2d::Point2;
+    use crate::query::api_queries::face_classify_uv;
+    use crate::surface::surface::p11::LocalSurfaceIntersectOptions;
+
+    let interval = curve.natural_interval();
+    for part in CURVE_POINTS {
+        k.check_cancelled(OP)?;
+        let t = interval.evaluate(part);
+        let [a, c] = uv_curves;
+        let (a, c) = (a.evaluate_point(k, t)?, c.evaluate_point(k, t)?);
+        let Some(root) = surface.local_surface_intersect(
+            k,
+            domain,
+            surface,
+            domain,
+            tol,
+            Point2::new(a.x, a.y),
+            Point2::new(c.x, c.y),
+            &LocalSurfaceIntersectOptions::default(),
+        )?
+        else {
+            continue;
+        };
+        if !(0.0..=tol).contains(&root.deviation)
+            || !domain.contains_point(root.uv, 0.0)
+            || !domain.contains_point(root.other_uv, 0.0)
+            || face_classify_uv(k, b, f, root.uv)? != PointClassType::Face
+            || face_classify_uv(k, b, f, root.other_uv)? != PointClassType::Face
+        {
+            continue;
+        }
+        let n = surface.evaluate_normal(k, root.uv, Side::Left, Side::Left)?;
+        let m = surface.evaluate_normal(k, root.other_uv, Side::Left, Side::Left)?;
+        let (nl, ml) = (n.length(), m.length());
+        if nl > 0.0
+            && ml > 0.0
+            && nl.is_finite()
+            && ml.is_finite()
+            && (n / nl).cross(m / ml).length() > crate::math::EFF_ZERO_RAD
+        {
+            return surface.evaluate_point(k, root.uv).map(Some);
+        }
+    }
+    Ok(None)
+}
+
 /// Whether box `x` stays on one side of `plane`, but for `reach`: what it holds may touch a face
 /// in the plane, and does not pass through it.
 fn on_one_side(plane: Option<&(Point3, Vec3)>, x: &Extent3d, reach: f64) -> bool {
@@ -785,7 +960,13 @@ fn on_one_side(plane: Option<&(Point3, Vec3)>, x: &Extent3d, reach: f64) -> bool
 }
 
 /// A point of each curve in which faces `pair` of `b` cross.
-fn pair_crossings(k: &Kernel, b: &mut Brep, pair: [FaceId; 2], tol: f64) -> Result<Vec<Point3>> {
+fn pair_crossings(
+    k: &Kernel,
+    b: &mut Brep,
+    pair: [FaceId; 2],
+    tol: f64,
+    minimum_sine: f64,
+) -> Result<Vec<Point3>> {
     use crate::intersect::api_intersectors::{intersect_faces, FaceBodies};
     let [f, g] = pair;
     let curves = match intersect_faces(k, FaceBodies::One(b), f, g, false) {
@@ -808,6 +989,7 @@ fn pair_crossings(k: &Kernel, b: &mut Brep, pair: [FaceId; 2], tol: f64) -> Resu
             (f, g),
             curve,
             CURVE_POINTS,
+            minimum_sine,
             |k, b, f, p| normal_inside(k, b, f, p, tol),
         )?);
     }
@@ -815,7 +997,7 @@ fn pair_crossings(k: &Kernel, b: &mut Brep, pair: [FaceId; 2], tol: f64) -> Resu
 }
 
 /// The first point at `parts` of `curve`, in which faces `f` and `g` of `b` meet, that `inside`
-/// finds in both, their normals there more than [`MIN_CROSSING_ANGLE_DEG`] apart: the faces cross
+/// finds in both, their normals there crossing by more than `minimum_sine`: the faces cross
 /// there. `inside` gives a face's unit normal at a point inside it.
 fn crossing_on(
     k: &Kernel,
@@ -823,6 +1005,7 @@ fn crossing_on(
     (f, g): (FaceId, FaceId),
     curve: &Curve,
     parts: [f64; 3],
+    minimum_sine: f64,
     inside: impl Fn(&Kernel, &mut Brep, FaceId, Point3) -> Result<Option<Vec3>>,
 ) -> Result<Option<Point3>> {
     let along = curve.natural_interval();
@@ -834,7 +1017,7 @@ fn crossing_on(
         let (Some(n), Some(m)) = (inside(k, b, f, p)?, inside(k, b, g, p)?) else {
             continue;
         };
-        if n.cross(m).length() > min_crossing_sin() {
+        if n.cross(m).length() > minimum_sine {
             return Ok(Some(p));
         }
     }
@@ -866,12 +1049,90 @@ fn normal_inside(
 
 #[cfg(test)]
 mod tests {
-    use super::{faces_run_into, faces_through_others, first_crossing};
+    use super::{faces_run_into, faces_through_others, first_crossing, first_self_crossing};
     use crate::boolean::apart::finish_side_by_side_tail;
     use crate::boolean::merge::p3::combine_brep;
     use crate::kernel::Kernel;
     use crate::math::Vec3;
     use crate::primitive::api_primitives::create_box;
+
+    /// The cubic ribbon (x, y, z) = (t^3 - t, t^2, 2v), -2 <= t <= 2 and
+    /// 0 <= v <= 1, crosses itself on x = 0, y = 1 at the two interior parameters
+    /// t = -1 and t = 1. Their tangents (2, -2) and (2, 2) are perpendicular.
+    /// With t = 4u - 2 its exact cubic Bezier controls are
+    /// (-6, 4), (26/3, -4/3), (-26/3, -4/3), (6, 4).
+    #[test]
+    fn a_face_crossing_itself_has_two_interior_parameter_points() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::surface::surface::Surface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+
+        let rows = [
+            (-6.0, 4.0),
+            (26.0 / 3.0, -4.0 / 3.0),
+            (-26.0 / 3.0, -4.0 / 3.0),
+            (6.0, 4.0),
+        ]
+        .into_iter()
+        .map(|(x, y)| vec![CPoint::new(x, y, 0.0, 1.0), CPoint::new(x, y, 2.0, 1.0)])
+        .collect();
+        let net = NlSurface::new(
+            rows,
+            3,
+            1,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let keys = |f| arena_identity(CacheObject::Face(f));
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &keys,
+        };
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let face =
+            create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
+        let crossing = first_self_crossing(&k, &b, &[face])
+            .unwrap()
+            .expect("the two interior parts of the ribbon cross");
+        assert_eq!((crossing.face, crossing.through), (face, face));
+        assert!(crossing.at.x.abs() < 1e-6 && (crossing.at.y - 1.0).abs() < 1e-6);
+        assert!(crossing.at.z > 0.0 && crossing.at.z < 2.0);
+
+        let solid = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        assert_eq!(
+            first_self_crossing(&k, &solid, solid.face_list()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_stopped_self_crossing_check_stays_stopped() {
+        use crate::kernel::CancelToken;
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let stop = CancelToken::new();
+        stop.cancel();
+        k.set_cancel_token(stop);
+        assert!(first_self_crossing(&k, &b, b.face_list())
+            .unwrap_err()
+            .is_cancelled());
+    }
 
     /// A face quadratic in U and linear in V with an interior V knot at 0.5, its 3 x 3 net flat
     /// at z = 0 but for the middle point at z = 2, reaches z = 1 at (0.5, 0.5) (the quadratic
