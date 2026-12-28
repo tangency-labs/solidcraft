@@ -121,6 +121,13 @@ pub fn held_in_domain(uv: &mut BSplineCurve, domain: &Extent2d) -> Result<()> {
 /// where a point of the edge has no foot on the round or the distance is not proved at
 /// [`MOST`] intervals. The trim is held in the round's domain ([`held_in_domain`]).
 ///
+/// The curve is one smooth cubic first. Where the edge or the round has a knot that is not
+/// smooth ([`joints`]), the feet turn there faster than such a cubic does, and its distance
+/// from them only falls with the square of the step: two rounds that share an arc, one with
+/// the arc in one rational span and the other in two, stood 0.002 mm apart at [`MOST`]
+/// intervals on a round of 3 m, and were not proved (#41438). The trim is then made of a cubic
+/// for each stretch between those knots, whose distance falls with the fourth power.
+///
 /// # Errors
 ///
 /// Those of the evaluations, the drop, the fit and the enclosure; cancellation.
@@ -131,34 +138,62 @@ pub fn lifted_trim(
     tol: f64,
 ) -> Result<Option<Curve>> {
     let ivl = curve.natural_interval();
+    let (t0, t1) = (ivl.min(), ivl.max());
     let domain = surface.natural_uv_domain_with_nurb(k)?;
-    let from = curve.evaluate_point(k, ivl.min())?;
+    let from = curve.evaluate_point(k, t0)?;
     let dropped = surface.drop_point::<NoObject>(k, from, &domain, &DropPointOptions::default())?;
     if !dropped.success || dropped.gap > tol {
         return Ok(None);
     }
-    proved_through_feet(k, surface, curve, tol, |params| {
-        let mut feet = Vec::new();
-        let mut guess = dropped.result_uv;
-        for &t in params {
-            let Some(foot) = foot_on_surface(k, surface, curve.evaluate_point(k, t)?, guess)?
-            else {
-                return Ok(None);
-            };
-            guess = foot;
-            feet.push(Point3::new(foot.x, foot.y, 0.0));
-        }
-        // a foot at an end of the edge on a pole of the round takes the free parameter the
-        // trim arrives at it with
-        let count = params.len().saturating_sub(1);
-        for (end, near, next) in [
-            (0, 1, 2),
-            (count, count.saturating_sub(1), count.saturating_sub(2)),
-        ] {
-            on_pole_as_arrived(k, surface, &domain, &mut feet, [end, near, next], tol)?;
-        }
-        Ok(Some(feet))
-    })
+    let start = dropped.result_uv;
+    let lifted = |ends: &[f64]| {
+        proved_through_feet(k, surface, curve, &domain, ends, tol, |params| {
+            lifted_feet(k, surface, curve, &domain, start, params, tol)
+        })
+    };
+    if let Some(uv) = lifted(&[t0, t1])? {
+        return Ok(Some(uv));
+    }
+    let mut ends = joints(k, surface, curve, start)?;
+    if ends.is_empty() {
+        return Ok(None);
+    }
+    ends.insert(0, t0);
+    ends.push(t1);
+    lifted(&ends)
+}
+
+/// The feet on `surface` of the points of `curve` at `params`, which increase from its start to
+/// its end, each found from the one before and the first from `start`: [`lifted_trim`]'s points.
+/// `None` where a point has no foot.
+fn lifted_feet(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    domain: &Extent2d,
+    start: Point2,
+    params: &[f64],
+    tol: f64,
+) -> Result<Option<Vec<Point3>>> {
+    let mut feet = Vec::new();
+    let mut guess = start;
+    for &t in params {
+        let Some(foot) = foot_on_surface(k, surface, curve.evaluate_point(k, t)?, guess)? else {
+            return Ok(None);
+        };
+        guess = foot;
+        feet.push(Point3::new(foot.x, foot.y, 0.0));
+    }
+    // a foot at an end of the edge on a pole of the round takes the free parameter the
+    // trim arrives at it with
+    let last = feet.len().saturating_sub(1);
+    for (end, near, next) in [
+        (0, 1, 2),
+        (last, last.saturating_sub(1), last.saturating_sub(2)),
+    ] {
+        on_pole_as_arrived(k, surface, domain, &mut feet, [end, near, next], tol)?;
+    }
+    Ok(Some(feet))
 }
 
 /// The trim that runs where `line`, a curve in the parameters of `surface`, runs, at the
@@ -180,7 +215,10 @@ pub fn paced_trim(
     curve: &Curve,
     tol: f64,
 ) -> Result<Option<Curve>> {
-    proved_through_feet(k, surface, curve, tol, |params| {
+    let ivl = curve.natural_interval();
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let ends = [ivl.min(), ivl.max()];
+    proved_through_feet(k, surface, curve, &domain, &ends, tol, |params| {
         let Some(pace) = pace_along(k, surface, line, curve, params)? else {
             return Ok(None);
         };
@@ -301,10 +339,12 @@ fn nearest_along(
     Ok(None)
 }
 
-/// The trim of the edge `curve` through the points `feet` gives for even steps of the edge's
-/// parameters (its ends exact), cut from 8 intervals to at most [`MOST`] until its distance
-/// from the edge is proved within `tol` ([`proved_trim_gap`]), held in the surface's domain
-/// ([`held_in_domain`]). `None` where `feet` has none or the distance is not proved.
+/// The trim of the edge `curve` through the points `feet` gives for the edge's parameters it is
+/// asked at: a cubic for each stretch between the parameters `ends` (increasing, the edge's own
+/// two among them), joined end to end, each stretch cut into 8 even steps (its ends exact) and
+/// twice as many, up to [`MOST`] in all, until its distance from the edge is proved within `tol`
+/// ([`proved_trim_gap`]). Held in the surface's `domain` ([`held_in_domain`]). `None` where `feet`
+/// has none or the distance is not proved.
 ///
 /// # Errors
 ///
@@ -313,47 +353,148 @@ fn proved_through_feet(
     k: &Kernel,
     surface: &Surface,
     curve: &Curve,
+    domain: &Extent2d,
+    ends: &[f64],
     tol: f64,
     mut feet: impl FnMut(&[f64]) -> Result<Option<Vec<Point3>>>,
 ) -> Result<Option<Curve>> {
     let ivl = curve.natural_interval();
-    let (t0, t1) = (ivl.min(), ivl.max());
-    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let stretches = ends.len().saturating_sub(1);
     let mut count: usize = 8;
-    loop {
+    while count.saturating_mul(stretches) <= MOST {
         k.check_cancelled(OP)?;
-        let params: Vec<f64> = (0..=count)
-            .map(|ii| {
-                if ii == count {
-                    t1
+        let mut params = Vec::new();
+        for (index, pair) in ends.windows(2).enumerate() {
+            let &[a, b] = pair else { continue };
+            // (a stretch starts at the point the one before it ended at)
+            for ii in usize::from(index > 0)..=count {
+                params.push(if ii == count {
+                    b
                 } else {
-                    t0 + (t1 - t0) * (ii as f64 / count as f64)
-                }
-            })
-            .collect();
-        let Some(points) = feet(&params)? else {
+                    a + (b - a) * (ii as f64 / count as f64)
+                });
+            }
+        }
+        let Some(feet) = feet(&params)? else {
             return Ok(None);
         };
-        let mut fitted = BSplineCurve::create_interpolating_curve_with_params(
-            ParamMethod::ChordLength,
-            2,
-            3,
-            &points,
-            &[],
-            None,
-            false,
-            Some(&params),
-        )?;
-        held_in_domain(&mut fitted, &domain)?;
+        let mut cubics = Vec::new();
+        for index in 0..stretches {
+            let through = index * count..=(index + 1) * count;
+            let (Some(points), Some(at)) = (feet.get(through.clone()), params.get(through)) else {
+                return Ok(None);
+            };
+            cubics.push(BSplineCurve::create_interpolating_curve_with_params(
+                ParamMethod::ChordLength,
+                2,
+                3,
+                points,
+                &[],
+                None,
+                false,
+                Some(at),
+            )?);
+        }
+        let mut fitted = if cubics.len() > 1 {
+            BSplineCurve::create_by_joining(&mut cubics, None)?
+        } else {
+            let Some(only) = cubics.pop() else {
+                return Ok(None);
+            };
+            only
+        };
+        held_in_domain(&mut fitted, domain)?;
         let uv = Curve::from(fitted);
         if proved_trim_gap(k, surface, &uv, curve, ivl, tol)?.is_some() {
             return Ok(Some(uv));
         }
-        if count >= MOST {
-            return Ok(None);
-        }
         count *= 2;
     }
+    Ok(None)
+}
+
+/// The parameters strictly inside the edge `curve`, in order, where its feet on `surface` are
+/// not smooth: the curve's own knots where it is not twice differentiable, and the parameters
+/// at which the feet cross such a knot of the surface. A crossing is looked for between
+/// neighbouring feet of 8 even steps from the foot `start`, and halved down to the
+/// parameters' rounding: its error moves the trim by about its square.
+fn joints(k: &Kernel, surface: &Surface, curve: &Curve, start: Point2) -> Result<Vec<f64>> {
+    // the inner knots a curve of `degree` is less than twice differentiable at
+    let turning = |(knots, multiplicities): (Vec<f64>, Vec<usize>), degree: usize| -> Vec<f64> {
+        let inner = knots.len().saturating_sub(1);
+        knots
+            .into_iter()
+            .zip(multiplicities)
+            .enumerate()
+            .filter(|&(i, (_, times))| i > 0 && i < inner && times + 1 >= degree)
+            .map(|(_, (knot, _))| knot)
+            .collect()
+    };
+    let ivl = curve.natural_interval();
+    let (t0, t1) = (ivl.min(), ivl.max());
+    // (a kind of curve or surface that gives no knots has none to part the trim at)
+    let mut found = match (curve.knots(k, None), curve.degree()) {
+        (Ok(knots), Ok(degree)) => turning(knots, degree),
+        _ => Vec::new(),
+    };
+    let foot = |t: f64, guess: Point2| -> Result<Option<Point2>> {
+        foot_on_surface(k, surface, curve.evaluate_point(k, t)?, guess)
+    };
+    for param in [SurfParamType::U, SurfParamType::V] {
+        let along = |p: Point2| {
+            if param == SurfParamType::U {
+                p.x
+            } else {
+                p.y
+            }
+        };
+        let knots = match (
+            surface.knots_with_nurb(k, param, None),
+            surface.degree_with_nurb(k, param),
+        ) {
+            (Ok(knots), Ok(degree)) => turning(knots, degree),
+            _ => Vec::new(),
+        };
+        if knots.is_empty() {
+            continue;
+        }
+        let mut before = (t0, start);
+        for ii in 1..=8_u32 {
+            let t = t0 + (t1 - t0) * (f64::from(ii) / 8.0);
+            let Some(here) = foot(t, before.1)? else {
+                break;
+            };
+            for &knot in &knots {
+                let past = |p: Point2| along(p) > knot;
+                if past(before.1) == past(here) {
+                    continue;
+                }
+                let (mut lo, mut hi) = (before, (t, here));
+                loop {
+                    let mid = 0.5 * (lo.0 + hi.0);
+                    if hi.0 - lo.0 <= 1e-12 * (t1 - t0) || mid <= lo.0 || mid >= hi.0 {
+                        break;
+                    }
+                    let Some(at) = foot(mid, lo.1)? else {
+                        break;
+                    };
+                    if past(at) == past(lo.1) {
+                        lo = (mid, at);
+                    } else {
+                        hi = (mid, at);
+                    }
+                }
+                found.push(0.5 * (lo.0 + hi.0));
+            }
+            before = (t, here);
+        }
+    }
+    // (one joint where the edge's knot and the surface's are met together, none at an end)
+    let near = 1e-9 * (t1 - t0);
+    found.retain(|&t| t - t0 > near && t1 - t > near);
+    found.sort_by(f64::total_cmp);
+    found.dedup_by(|a, b| *a - *b <= near);
+    Ok(found)
 }
 
 /// Where `feet[end]` lies on a pole of `surface` (a side of `domain` the surface collapses
@@ -417,6 +558,7 @@ mod tests {
     use crate::curve::curve::CurveKind;
     use crate::curve::line::Line;
     use crate::geom::axis2_placement::Axis2Placement;
+    use crate::math::det;
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::crv_basic::Curve as NlCurve;
     use crate::nurbs::math::CPoint;
@@ -586,6 +728,106 @@ mod tests {
         assert!(lifted_trim(&k, &surface, &across(1e-3), tol)
             .unwrap()
             .is_none());
+    }
+
+    /// An arc from angle 0 about the z axis, of radius `r` and `spans` rational quadratic
+    /// spans of `span` radians each, their knots evenly spaced over [0, 1]: its control
+    /// points in the plane, with their weights.
+    fn arc_net(r: f64, spans: usize, span: f64) -> (Vec<[f64; 3]>, Vec<f64>) {
+        let w = det::cos(span / 2.0);
+        let points = (0..=2 * spans)
+            .map(|i| {
+                let angle = span / 2.0 * i as f64;
+                let (r, w) = if i % 2 == 0 { (r, 1.0) } else { (r / w, w) };
+                [r * det::cos(angle), r * det::sin(angle), w]
+            })
+            .collect();
+        let mut knots = vec![0.0; 3];
+        for i in 1..spans {
+            knots.extend([i as f64 / spans as f64; 2]);
+        }
+        knots.extend([1.0; 3]);
+        (points, knots)
+    }
+
+    /// The angle an arc of [`arc_net`] stands at, at `t`: with `s` the place in its span,
+    /// the span's point is `z^2 / |z|^2` for `z = (1 - s) + s e^(i span / 2)`.
+    fn arc_angle(spans: usize, span: f64, t: f64) -> f64 {
+        let whole = (t * spans as f64).floor().min(spans as f64 - 1.0);
+        let s = t * spans as f64 - whole;
+        let (sin, cos) = det::sin_cos(span / 2.0);
+        whole * span + 2.0 * det::atan2(s * sin, 1.0 - s + s * cos)
+    }
+
+    /// The parameter an arc of [`arc_net`] stands at `angle` at: [`arc_angle`]'s inverse.
+    fn arc_parameter(spans: usize, span: f64, angle: f64) -> f64 {
+        let whole = (angle / span).floor().min(spans as f64 - 1.0);
+        let tan = det::tan((angle - whole * span) / 2.0);
+        let (sin, cos) = det::sin_cos(span / 2.0);
+        (whole + tan / (sin + tan * (1.0 - cos))) / spans as f64
+    }
+
+    /// #41438: two rounds share an arc, in one rational span on one and in two on the other
+    /// (a round kept as its definition beside one built exactly). The two stand at the same
+    /// points at the ends and the middle, and elsewhere at one parameter they are up to 0.03 of
+    /// the radius apart. The trim is proved within the tolerance at every size, and is the
+    /// parameter at which the round stands at the edge's angle. The feet turn at the round's
+    /// joint or the edge's own; one cubic through them all is 0.002 mm off at 3 m and more.
+    #[test]
+    fn an_arc_lifts_onto_a_round_that_has_it_in_other_spans_at_every_size() {
+        let k = Kernel::default();
+        let tol = 4e-5;
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let sixth = std::f64::consts::FRAC_PI_3;
+        for r in [3.0, 3000.0, 15_000.0] {
+            // the edge's spans and their angle, and the round's
+            for (edge_spans, edge_span, spans, span) in [
+                (1, 2.0 * sixth, 2, sixth),
+                (2, sixth, 1, 2.0 * sixth),
+                // the round's joint is met off the edge's middle
+                (1, 2.0 * sixth, 2, 1.25 * sixth),
+            ] {
+                let (points, knots) = arc_net(r, edge_spans, edge_span);
+                let pw = points
+                    .iter()
+                    .map(|&[x, y, w]| CPoint::new(x * w, y * w, 6.0 * r * w, w))
+                    .collect();
+                let edge = Curve::from(BSplineCurve::from_nurb(
+                    NlCurve::new(pw, 2, knots).unwrap(),
+                    3,
+                    false,
+                ));
+                let (points, knots) = arc_net(r, spans, span);
+                // the upright cylinder from the edge's height up, by its length
+                let rows = [6.0 * r, 7.0 * r]
+                    .iter()
+                    .map(|&z| {
+                        points
+                            .iter()
+                            .map(|&[x, y, w]| CPoint::new(x * w, y * w, z * w, w))
+                            .collect()
+                    })
+                    .collect();
+                let net = NlSurface::new(rows, 1, 2, vec![0.0, 0.0, r, r], knots).unwrap();
+                let round = Surface::from(BSplineSurface::from_nurb(net, false));
+                let what = format!("r {r}, {edge_spans} span(s) on {spans} of {span}");
+                let trim = lifted_trim(&k, &round, &edge, tol)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("no trim: {what}"));
+                let gap = proved_trim_gap(&k, &round, &trim, &edge, ivl, tol).unwrap();
+                assert!(gap.is_some_and(|g| g <= tol), "{gap:?}: {what}");
+                for i in 0..=64 {
+                    let t = f64::from(i) / 64.0;
+                    let uv = trim.evaluate_point(&k, t).unwrap();
+                    let v = arc_parameter(spans, span, arc_angle(edge_spans, edge_span, t));
+                    // (the round turns by at least a radian over its parameter)
+                    assert!(
+                        uv.x.abs() <= tol && (uv.y - v).abs() * r <= tol,
+                        "{uv:?} for v {v} at {t}: {what}"
+                    );
+                }
+            }
+        }
     }
 
     /// Two edges that run along a straight trim at another pace, `w(t) = 0.7 t + 0.3 t^2` of
