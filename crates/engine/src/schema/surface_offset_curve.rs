@@ -59,8 +59,11 @@ impl JsonSchema for OffsetFrom {
 /// the face, measured along the face (each point is that far along the straightest path on the
 /// face that leaves the source square to it), as a linked 3D curve that follows the face and the
 /// source. On a plane it is the ordinary offset; on a cylinder, cone or extrusion it is the offset
-/// in the face unrolled flat, exactly. Where the offset would leave the face it stops at the
-/// face's edge. One undo step.
+/// in the face unrolled flat, exactly. Across an edge where the face meets another face of its
+/// body smoothly the offset runs on along that face, and from an edge the source runs on along
+/// the edges continuing it tangentially round those faces (#34046); it stops at a crease, a
+/// corner or the faces' outline. With `across_smooth_edges` false it stops at the edge of the face
+/// picked. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = required)]
 pub struct OffsetCurveParams {
@@ -91,6 +94,12 @@ pub struct OffsetCurveParams {
     /// Default: false. Refused from an edge, whose offset always goes into the face.
     #[serde(default)]
     pub flip: Option<bool>,
+    /// Whether the offset runs on across smooth edges onto the faces joined to the one picked.
+    /// False cuts it at the edge of the face picked, and offsets the picked edge alone. Default:
+    /// true for a new offset; with `link`, what that offset has. An offset saved by a version
+    /// before this option has false: it stays cut until this is given as true.
+    #[serde(default)]
+    pub across_smooth_edges: Option<bool>,
     /// The id of an offset curve's link in the active sketch: change that offset curve to these
     /// values (one undo step; the link and its 3D curves keep their ids) instead of adding one.
     /// With the same `face` point and the same sketch curve it also stays on the side it is on.
@@ -120,9 +129,21 @@ pub struct OffsetCurveResult {
     /// The largest distance (mm) found between the curve (a cubic B-spline through the exact
     /// offset points) and the true offset, measured between the points it was made through.
     pub deviation: f64,
-    /// True when the face's boundary cut the offset short (it would have left the face), false
-    /// when the offset runs the source's whole length.
+    /// True when the face's boundary (with the faces joined to it smoothly, their outline) cut
+    /// the offset short, false when the offset runs the source's whole length.
     pub clipped: bool,
+    /// Where the offset stopped short, [x, y, z] in mm in the sketch's model space: from an edge,
+    /// the ends of its tangent chain onto the faces joined smoothly (an edge with none to run on
+    /// to: its own ends) where a crease, a corner or a branch stopped it; and the ends of the
+    /// offset where its geodesics left the faces or their outline cut it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_at: Vec<[f64; 3]>,
+    /// Why the offset does not run on across a smooth edge where it would, when that failed rather
+    /// than ended (a fold, too many faces, a fit past the tolerance): it stays on one face, is cut
+    /// short there, or leaves a piece out. Each says the reason.
+    /// Of an edit, last: the 3D curves the link had and has no longer, by their ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds
     /// it): `{points, curves, constraints, dimensions}`, and `wires` when there are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]

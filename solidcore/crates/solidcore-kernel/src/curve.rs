@@ -32,6 +32,7 @@ pub mod curve_cache;
 pub mod ellipse;
 pub mod fit_projection;
 pub mod from_parameters;
+pub mod geodesic_across;
 pub mod geodesic_offset;
 pub mod hermite_curve;
 pub mod hyperbola;
