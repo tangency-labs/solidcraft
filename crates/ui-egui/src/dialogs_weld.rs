@@ -792,6 +792,8 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             && let Some(beads) = quick
         {
             app.session.show_weld_draft(&beads);
+            // (the hole these fill is told with the exact build)
+            state.panel.plug_size = None;
             show_beads(state, beads, None);
         }
     }

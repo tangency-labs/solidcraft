@@ -270,13 +270,12 @@ fn round_diameter(t: &Body, hole: &Hole, tol: f64) -> Result<Option<f64>> {
     let same = |r: f64| (r - first.radius).abs() <= tol;
     let walls = hole.faces.iter().all(|&f| solidcraft_kernel::exact_cylinder_face(t, f).is_some_and(|c| c.internal && same(c.radius)));
     let rim = hole.bottom_loop.iter().all(|&e| solidcraft_kernel::edge_circle(t, e).is_some_and(|c| same(c.radius)));
-    // (the rim of a hole drilled a little aslant reads as a circle too: the axis says it)
-    let axis = [first.axis.x, first.axis.y, first.axis.z];
-    let square = [axis, axis.map(|v| -v)].iter().any(|&a| solidcraft_kernel::same_direction(a, hole.up));
-    if hole.standing || !(walls && rim && square) {
+    if hole.standing || !(walls && rim) {
         return Ok(None);
     }
-    let faces: Vec<(&Body, usize)> = hole.faces.iter().map(|&f| (t, f)).collect();
+    // (the rim of a hole drilled a little aslant reads as a circle too: the faying face has to be
+    // square to the walls' axis)
+    let faces: Vec<(&Body, usize)> = hole.faces.iter().chain([&hole.bottom]).map(|&f| (t, f)).collect();
     let one_axis = matches!(solidcraft_kernel::common_axis(&faces)?, solidcraft_kernel::CommonAxis::About { .. });
     Ok(one_axis.then_some(2.0 * first.radius))
 }

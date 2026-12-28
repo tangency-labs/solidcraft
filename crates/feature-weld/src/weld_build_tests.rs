@@ -6180,7 +6180,7 @@ fn a_plug_weld_s_symbol_size_is_the_diameter_of_its_round_hole() {
 
 /// A hole that is not one straight round hole gives a plug weld's symbol no size, though the weld
 /// builds: a square slot, one with round ends, a countersunk and a counterbored hole, one drilled
-/// aslant (by 0.03 degrees too, whose rim reads as a circle) and one that goes on through the next
+/// aslant (a little too, where its rim reads as a circle) and one that goes on through the next
 /// plate.
 #[test]
 fn a_plug_weld_s_symbol_has_no_size_where_its_hole_is_not_straight_and_round() {
@@ -6195,7 +6195,7 @@ fn a_plug_weld_s_symbol_has_no_size_where_its_hole_is_not_straight_and_round() {
     let sink = [l([0.0, 4.0], [6.0, 4.0]), l([6.0, 4.0], [11.0, 9.0]), l([11.0, 9.0], [0.0, 9.0]), l([0.0, 9.0], [0.0, 4.0])];
     let sink = profiles::revolve_curves(&sink, [0.0; 3], UP, TAU, true, None).unwrap();
     let slant = solidcraft_kernel::cylinder([-3.0, 0.0, -6.0].into(), [0.3, 0.0, 1.0].into(), 6.0, 24.0).unwrap();
-    let nearly = solidcraft_kernel::cylinder([0.0, 0.0, -6.0].into(), [0.0005, 0.0, 1.0].into(), 6.0, 24.0).unwrap();
+    let nearly = |by: f64| solidcraft_kernel::cylinder([0.0, 0.0, -6.0].into(), [by, 0.0, 1.0].into(), 6.0, 24.0).unwrap();
     let base = block([-30.0, -30.0, -5.0], [30.0, 30.0, 0.0]);
     let holes = [
         ("a square slot", cut(&plate(), &square)),
@@ -6203,7 +6203,8 @@ fn a_plug_weld_s_symbol_has_no_size_where_its_hole_is_not_straight_and_round() {
         ("a countersunk hole", cut(&straight, &sink)),
         ("a counterbored hole", cut(&straight, &round(0.0, 5.0, 10.0, 4.0))),
         ("a slanting hole", cut(&plate(), &slant)),
-        ("a hole a little aslant", cut(&plate(), &nearly)),
+        ("a hole 0.004 mm aslant through the plate", cut(&plate(), &nearly(0.0005))),
+        ("a hole 0.0008 mm aslant through the plate", cut(&plate(), &nearly(0.0001))),
     ];
     let along = |top: &Body, z: f64| {
         let hit = top.face_hits_by_ray([0.0, 0.0, z], [0.0, 1.0, 0.0]).unwrap()[0];
@@ -6242,9 +6243,10 @@ fn a_plug_weld_s_sides_and_holes_share_one_size_or_have_none() {
     }
     let tol = profiles::zone_tolerance().unwrap();
     let [a, b, c] = [12.0, 12.0 + 0.8 * tol, 12.0 + 1.6 * tol];
-    assert!(super::one_size(&[a, b]) && super::one_size(&[b, c]));
+    let one = |all: &[f64]| super::one_size(all.iter().copied().map(Some));
+    assert_eq!([one(&[a, b]), one(&[b, a]), one(&[b, c])], [Some(a), Some(a), Some(b)], "the smallest, in either order");
     for all in [[a, b, c], [a, c, b], [b, a, c]] {
-        assert!(!super::one_size(&all), "{all:?}");
+        assert_eq!(one(&all), None, "{all:?}");
     }
 }
 

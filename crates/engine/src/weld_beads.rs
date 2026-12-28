@@ -988,18 +988,19 @@ impl Session {
     /// The hole diameter each plug weld's symbol shows under AWS A2.4, by weld id
     /// ([`solidcraft_doc::weld_build::plug_size`]), as its beads were last built in this session:
     /// read from what their builder told, so the symbol says the hole the bead in the view fills,
-    /// and nothing is measured here. A weld that does not build now, is not built yet or is
-    /// suppressed has none.
+    /// and nothing is measured here. A weld that does not build now, is not built yet, is
+    /// suppressed or is bodies now has none.
     pub fn weld_plug_sizes(&self) -> BTreeMap<u64, f64> {
         if self.doc.welds.is_empty() {
             return BTreeMap::new();
         }
+        let converted = self.converted_welds();
         let Ok(held) = self.weld_beads.lock() else { return BTreeMap::new() };
         let size = |weld: &solidcraft_doc::weld::WeldRecord| {
             let built = held.built.get(&weld.id).filter(|b| b.beads.is_ok() && b.failed.is_none())?;
             let size = solidcraft_doc::weld_build::plug_size(&built.notices)?;
             let same = built.settings == weld.settings || shape_of(&built.settings) == shape_of(&weld.settings);
-            (same && !weld.suppressed && !held.early.contains(&weld.id)).then_some((weld.id, size))
+            (same && !weld.suppressed && !converted.contains(&weld.id) && !held.early.contains(&weld.id)).then_some((weld.id, size))
         };
         self.doc.welds.iter().filter_map(size).collect()
     }

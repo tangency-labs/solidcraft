@@ -1243,16 +1243,8 @@ fn the_panel_shows_a_plug_s_hole_diameter_and_does_not_send_it() {
     let weld = json!({"weld_type": "plug", "face": "flat", "picks": pick, "symbol_standard": "aws_a2_4_2020"});
     let id = h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap();
     edit(&mut h.app, id);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    loop {
-        h.frame();
-        let Some(Kind::Weld(state)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the Weld panel is open") };
-        if state.panel.plug_size.is_some() {
-            break;
-        }
-        assert!(std::time::Instant::now() < until, "the preview tells the hole's diameter");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    // (a test's preview is built in the frame that asks for it)
+    h.frames(3);
     let Some(Kind::Weld(state)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!() };
     for (standard, size) in [("iso2553_2019_a", json!(null)), ("aws_a2_4_2020", json!({"kind": "nominal", "mm": 12.0}))] {
         state.panel.symbol_standard = standard.into();

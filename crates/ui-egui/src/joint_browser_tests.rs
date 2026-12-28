@@ -2427,7 +2427,11 @@ fn an_aws_plug_welds_symbol_is_sized_by_the_hole_where_its_part_stands() {
     crate::open_meshing::shown_world(&h.app);
     let bead = h.app.session.weld_beads()[0].body.exact_bounds().unwrap();
     assert!((bead.max.x - bead.min.x - 12.0).abs() < 1e-6 && (bead.min.x - 34.0).abs() < 1e-6, "the 12 mm hole is filled: {bead:?}");
-    assert_eq!(crate::model_weld_symbols::caption(&crate::model_weld_symbols::worked(&h.app)[0], |_| true), "W1 12 ⊓");
+    let caption = |h: &Harness| crate::model_weld_symbols::caption(&crate::model_weld_symbols::worked(&h.app)[0], |_| true);
+    assert_eq!(caption(&h), "W1 12 ⊓");
+    let id = h.app.session.doc.welds[0].id;
+    h.app.run("weld.to_bodies", json!({"ids": [id]})).unwrap();
+    assert_eq!(caption(&h), "W1 ⊓", "bodies now: no bead to tell its hole");
 }
 
 /// Each weld's id and where its symbol stands, as the view works them out now.

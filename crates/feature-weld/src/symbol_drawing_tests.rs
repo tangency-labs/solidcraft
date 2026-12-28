@@ -786,7 +786,9 @@ fn an_aws_plug_sign_takes_its_hole_s_diameter_on_its_left() {
     let sign = lines(&d).iter().filter(|(a, b)| a.y < 0.0 || b.y < 0.0).flat_map(|(a, b)| [a.x, b.x]).fold(f64::INFINITY, f64::min);
     assert_eq!(size.text, "12.7");
     assert!(size.baseline.x + size.width_mm < sign, "left of the sign at {sign}: {size:?}");
-    assert_eq!(n.clone().with_plug_size(aws, None), n);
+    for none in [None, Some(MAX_DIMENSION_MM + 1.0)] {
+        assert_eq!(n.clone().with_plug_size(aws, none), n);
+    }
     for c in [a(IdentificationLine::Below), Convention::Iso2553_2019B] {
         assert_eq!(n.clone().with_plug_size(c, Some(12.7)), n);
     }

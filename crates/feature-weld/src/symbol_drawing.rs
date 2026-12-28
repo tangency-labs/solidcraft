@@ -331,13 +331,14 @@ impl Weld {
 
     /// A plug weld's symbol sized by `d`, the diameter of the hole it fills
     /// ([`crate::weld_build::plug_size`]), to the left of the sign as AWS A2.4 writes it. Kept as it
-    /// is under ISO 2553, for other kinds, where the sign has a size of its own, and with no `d`.
+    /// is under ISO 2553, for other kinds, where the sign has a size of its own, and with no `d` or
+    /// one a symbol cannot carry ([`MAX_DIMENSION_MM`]).
     #[must_use]
     pub fn with_plug_size(mut self, convention: Convention, d: Option<f64>) -> Self {
         if convention == Convention::AwsA2_4_2020 {
             for side in [&mut self.arrow_side, &mut self.other_side].into_iter().flatten() {
                 if side.kind == Kind::Plug && side.size.is_none() {
-                    side.size = d.map(Size::Nominal);
+                    side.size = d.filter(|d| dimension(*d).is_ok()).map(Size::Nominal);
                 }
             }
         }

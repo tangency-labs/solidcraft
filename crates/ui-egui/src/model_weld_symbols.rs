@@ -86,8 +86,10 @@ struct Stand {
 
 thread_local! {
     /// The welds as last worked out, keyed by the design and the model they were worked out on
-    /// (held weakly so that no other takes their place in memory) and the plug welds' hole diameters.
-    static WORKED: RefCell<Option<Worked>> = const { RefCell::new(None) };
+    /// (held weakly so that no other takes their place in memory).
+    static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
+    /// Those welds with their plugs sized ([`worked`]): what they were sized from, and the result.
+    static PLUGS_SIZED: RefCell<Option<PlugsSized>> = const { RefCell::new(None) };
     /// Each weld's tie as last found, by weld id, with what it was found from.
     static TIES: RefCell<BTreeMap<u64, Tied>> = const { RefCell::new(BTreeMap::new()) };
     /// How many times the kernel was asked for a tie, for tests.
@@ -97,8 +99,8 @@ thread_local! {
     static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
 }
 
-/// What [`worked`] keeps: the welds and what they were worked out from.
-type Worked = (Weak<Document>, Weak<ModelState>, BTreeMap<u64, f64>, Arc<Vec<Shown>>);
+/// The welds of [`unsized_worked`], the hole diameter of each plug weld, and the welds so sized.
+type PlugsSized = (Arc<Vec<Shown>>, BTreeMap<u64, f64>, Arc<Vec<Shown>>);
 
 /// One symbol as it was drawn last (screen).
 #[derive(Clone, Copy)]
@@ -155,15 +157,31 @@ pub(crate) fn convention(record: &WeldRecord) -> weld::Convention {
     }
 }
 
-/// The welds with a symbol, each where it stands with the model now.
+/// The welds with a symbol, each where it stands with the model now, a plug weld's under AWS sized by
+/// the hole its bead fills. Beads built off the window thread land with no change of the design or
+/// the model: only the sizes are written again then, nothing else worked out.
 pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
+    let welds = unsized_worked(app);
+    let plugs = app.session.weld_plug_sizes();
+    if plugs.is_empty() {
+        return welds;
+    }
+    let same = |(w, p, _): &&PlugsSized| Arc::ptr_eq(w, &welds) && *p == plugs;
+    if let Some(hit) = PLUGS_SIZED.with(|c| c.borrow().as_ref().filter(same).map(|(.., sized)| sized.clone())) {
+        return hit;
+    }
+    let size = |w: &Shown| Shown { symbol: w.symbol.clone().with_plug_size(w.convention, plugs.get(&w.id).copied()), ..w.clone() };
+    let sized: Arc<Vec<Shown>> = Arc::new(welds.iter().map(size).collect());
+    PLUGS_SIZED.with(|c| *c.borrow_mut() = Some((welds, plugs, sized.clone())));
+    sized
+}
+
+/// [`worked`] before the plug welds are sized, kept while the design and the model stay as they are.
+fn unsized_worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let doc = &app.session.doc;
     let state = app.session.model.state();
     let key = (Arc::downgrade(doc), Arc::downgrade(&state));
-    // (beads built off the window thread land with no change of the design or the model)
-    let plugs = app.session.weld_plug_sizes();
-    let same = |(d, s, p, _): &&Worked| d.ptr_eq(&key.0) && s.ptr_eq(&key.1) && *p == plugs;
-    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(same).map(|(.., w)| w.clone())) {
+    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
         return hit;
     }
     let shown: Vec<Shown> = doc
@@ -182,9 +200,6 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             } else {
                 symbol
             };
-            // a plug weld's under AWS: sized by the hole its bead fills
-            let convention = convention(record);
-            let symbol = symbol.with_plug_size(convention, plugs.get(&record.id).copied());
             let placement = record.symbol_place.unwrap_or_default();
             let stand = |tie: Tie| Stand { at: tie.resolve(&placement), tie };
             // The tie is found from the parts its picks name, so a change to any other leaves it;
@@ -201,7 +216,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
                 id: record.id,
                 name,
                 symbol,
-                convention,
+                convention: convention(record),
                 place,
                 weld_type: record.settings.weld_type.clone(),
                 suppressed: record.suppressed,
@@ -215,7 +230,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let live: BTreeSet<u64> = shown.iter().map(|w| w.id).collect();
     TIES.with(|c| c.borrow_mut().retain(|id, _| live.contains(id)));
     let shown = Arc::new(shown);
-    WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, plugs, shown.clone())));
+    WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, shown.clone())));
     shown
 }
 

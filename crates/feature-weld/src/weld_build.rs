@@ -9218,8 +9218,7 @@ fn plug(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     for site in sites {
         diameters.push(one(site, &mut built)?);
     }
-    let round: Option<Vec<f64>> = diameters.into_iter().collect();
-    built.notices.push(WeldNotice::PlugHole { diameter: round.filter(|d| one_size(d)).and_then(|d| d.first().copied()) });
+    built.notices.push(WeldNotice::PlugHole { diameter: one_size(diameters) });
     Ok(built)
 }
 
@@ -9276,27 +9275,22 @@ fn plug_sites(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Vec<(usize, u
 /// where a side's holes have no one diameter, where two sides' differ, and where the other side is
 /// not built. Never the weld's `h`: that is how far its face stands out or dips.
 pub fn plug_size(notices: &[WeldNotice]) -> Option<f64> {
-    let mut size: Option<f64> = None;
-    for notice in notices {
-        match notice {
-            WeldNotice::OtherSideNotBuilt { .. } => return None,
-            WeldNotice::PlugHole { diameter } => {
-                let d = (*diameter)?;
-                if size.is_some_and(|other| !one_size(&[other, d])) {
-                    return None;
-                }
-                size = Some(d);
-            }
-            _ => {}
-        }
+    if notices.iter().any(|n| matches!(n, WeldNotice::OtherSideNotBuilt { .. })) {
+        return None;
     }
-    size
+    one_size(notices.iter().filter_map(|n| match n {
+        WeldNotice::PlugHole { diameter } => Some(*diameter),
+        _ => None,
+    }))
 }
 
-/// Whether `diameters` are one size: all within the zone tolerance of each other.
-fn one_size(diameters: &[f64]) -> bool {
-    let (least, most) = diameters.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), d| (a.min(*d), b.max(*d)));
-    solidcraft_kernel::profiles::zone_tolerance().is_ok_and(|tol| most - least <= tol)
+/// The one size `diameters` are, the smallest of them: none where one of them is none, where they
+/// are not all within the zone tolerance of each other, and of no diameters.
+fn one_size(diameters: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
+    let all: Vec<f64> = diameters.into_iter().collect::<Option<_>>()?;
+    let least = all.iter().copied().reduce(f64::min)?;
+    let most = all.iter().copied().reduce(f64::max)?;
+    (most - least <= solidcraft_kernel::profiles::zone_tolerance().ok()?).then_some(least)
 }
 
 /// A plug through a stack of plates (guide PL19): where the floor under the hole of `top` whose
