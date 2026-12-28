@@ -44,6 +44,7 @@ pub mod one_sided;
 pub mod planar;
 pub mod shadow;
 pub mod traced;
+pub mod tumbled;
 pub mod turned;
 
 use crate::eval::geometry::{Curve, Frame, Surface};
@@ -110,6 +111,18 @@ pub enum Refusal {
     /// are shown to bound it (pieces of it meet tangentially, or are shorter than the joining
     /// tolerance).
     Region,
+    /// A body that is not a closed convex polyhedron, where only one is swept under a general
+    /// motion.
+    NotConvex,
+    /// A corner on its face's characteristic at the motion's start or end, touching it without
+    /// crossing, or two corners of one face crossing it at once: a doubt, refused.
+    Grazing,
+    /// A flat face whose characteristic bends one way along part of it and the other along the
+    /// rest: its sheet has a cusp.
+    Cusp,
+    /// An envelope not proved to be the swept volume's boundary, as where a body comes back
+    /// through where it has been.
+    Unproved,
     /// A section given in a plane whose axes are not finite unit vectors square to each other,
     /// a corner that is not finite, or a tolerance that is not finite and positive.
     Section,
@@ -157,6 +170,18 @@ impl Refusal {
             Refusal::CurveKind => "swept volume: an edge without a NURBS form",
             Refusal::Region => {
                 "swept volume: no loops put together are shown to bound the region the section sweeps"
+            }
+            Refusal::NotConvex => {
+                "swept volume: under a general motion only a convex polyhedron is swept yet"
+            }
+            Refusal::Grazing => {
+                "swept volume: a corner meets its face's characteristic at the motion's end, touches it without crossing, or two corners cross it at once"
+            }
+            Refusal::Cusp => {
+                "swept volume: a face's envelope bends both ways along one line, which is not built yet"
+            }
+            Refusal::Unproved => {
+                "swept volume: the envelope is not proved to be the swept volume's boundary; a body that comes back through where it has been is not swept yet"
             }
             Refusal::Section => {
                 "swept volume: the section's plane needs finite unit axes square to each other, finite corners and a finite positive tolerance"
