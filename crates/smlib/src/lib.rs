@@ -239,9 +239,11 @@ impl Error {
     }
 
     /// An operation the kernel failed naming no size or input to change
-    /// ([`solidcore_ops::Error::is_failed_operation`]).
+    /// ([`solidcore_ops::Error::is_failed_operation`]), or a blend it gave up proving
+    /// ([`solidcore_ops::Error::BlendNotCertified`], which next under the largest size that fits
+    /// says no more than such a failure): a caller looks for a size that builds (#40839).
     pub fn is_failed_operation(&self) -> bool {
-        self.stands_for(solidcore_ops::Error::is_failed_operation)
+        self.stands_for(|e| e.is_failed_operation() || matches!(e, solidcore_ops::Error::BlendNotCertified { .. }))
     }
 }
 

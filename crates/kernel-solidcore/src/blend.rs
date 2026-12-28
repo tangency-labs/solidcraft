@@ -6199,6 +6199,9 @@ mod tests {
             }
         }
         assert!(!KernelError::Failed("SMLib chamfer: operation: the blend failed (status 1001): x".into()).wrapper_operation_failed());
+        // a blend the kernel gave up proving names no size either: a caller looks for one (#40839)
+        let unproved = solidcraft_smlib::Error::Refused(solidcore_ops::Error::BlendNotCertified { halvings: 3520, stations: 4179 });
+        assert!(crate::smlib_error(CALL, unproved).wrapper_operation_failed());
     }
 
     /// The integral of `f` over `[0, b]` (Simpson).
