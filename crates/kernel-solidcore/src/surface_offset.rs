@@ -76,8 +76,9 @@ pub fn offset_surface_each(
 const MAX_CROSSING_PAIRS: usize = 64;
 
 /// Two faces of `body` whose offsets in `moved` ([`offset_surface_with`]'s or
-/// [`offset_surface_each`]'s result over `body`) cross each other (#40106), by whatever distances. Neighbours are joined where their offsets meet, but nothing trims
-/// two faces that share no corner, so a sheet moved too far passes through itself.
+/// [`offset_surface_each`]'s result over `body`) cross each other (#40106), by whatever distances.
+/// Neighbours are joined where their offsets meet, but nothing trims two faces that share no
+/// corner, so a sheet moved too far passes through itself.
 ///
 /// Faces that share a corner of `body` (neighbours across an edge among them) are not compared:
 /// the offset joins them, or says it moved them apart, and their offsets may meet at that corner.
