@@ -2064,37 +2064,45 @@ impl MovedBy<'_> {
     /// Whether the face named `face` was beside the fillet's round named `round` when that was made,
     /// and the round rested on its edge: so the round can't follow the face. A face that came to the
     /// round later ends it, wherever it goes.
-    fn rested_first(self, face: &str, round: &str) -> bool {
+    fn rested_first(self, face: &str, round: &str) -> Result<bool> {
         match crate::cut_later::first_there(self.doc, self.f, face, round) {
-            crate::cut_later::First::Face => true,
-            crate::cut_later::First::Round => false,
+            crate::cut_later::First::Face => Ok(true),
+            crate::cut_later::First::Round => Ok(false),
             crate::cut_later::First::AsOf { fillet, face, round } => self.rested_as_of(fillet, &face, &round),
         }
     }
 
     /// Whether the feature `fillet` left a round named `round` resting on an edge of the face named
-    /// `face`. `true` too where that can't be looked up: no result of the feature here (a component
-    /// built ahead of the others has none, and one that fails there is built again in its turn), or
-    /// no round of that name in it. The move is refused then rather than leave the round behind.
-    fn rested_as_of(self, fillet: u64, face: &str, round: &str) -> bool {
-        let Some(then) = self.history.results.iter().find(|r| r.id == fillet && !r.skipped && r.error.is_none()) else { return true };
-        let mut found = false;
+    /// `face`. `true` too where that can't be told, so the move is refused rather than leave the round
+    /// behind: no result of the feature here (a component built ahead of the others has none, and one
+    /// that fails there is built again in its turn), no such round or face in it, a face with no
+    /// point to pick it by, or no answer from the kernel. A face that was on another body than the
+    /// round came to it later. Work that was stopped is an error, not an answer.
+    fn rested_as_of(self, fillet: u64, face: &str, round: &str) -> Result<bool> {
+        let Some(then) = self.history.results.iter().find(|r| r.id == fillet && !r.skipped && r.error.is_none()) else { return Ok(true) };
+        let (mut round_there, mut face_there) = (false, false);
         for mb in &then.state.bodies {
             let names = crate::naming::face_names(mb);
             let is = |f: usize, name: &str| names.get(f).is_some_and(|n| crate::piece_names::strip_qualifiers(n) == name);
+            let faces: Vec<usize> = (0..names.len()).filter(|&f| is(f, face)).collect();
+            face_there |= !faces.is_empty();
             if !(0..names.len()).any(|f| is(f, round)) {
                 continue;
             }
-            found = true;
-            let held = (0..names.len()).filter(|&f| is(f, face)).filter_map(|f| crate::naming::face_pick(mb, f)).any(|at| {
-                let left = kernel::rounds_left_on_edges(&mb.body, &[at], None).unwrap_or_default();
-                left.iter().any(|&(r, holds)| is(r, round) && holds.is_some_and(|by| is(by, face)))
-            });
-            if held {
-                return true;
+            round_there = true;
+            for f in faces {
+                let Some(at) = crate::naming::face_pick(mb, f) else { return Ok(true) };
+                let left = match kernel::rounds_left_on_edges(&mb.body, &[at], None) {
+                    Ok(left) => left,
+                    Err(e) if work_stopped(&e) => return Err(e.into()),
+                    Err(_) => return Ok(true),
+                };
+                if left.iter().any(|&(r, holds)| is(r, round) && holds.is_some_and(|by| is(by, face))) {
+                    return Ok(true);
+                }
             }
         }
-        !found
+        Ok(!(round_there && face_there))
     }
 }
 
@@ -2122,8 +2130,12 @@ fn refuse_round_left_on_edge(
     motion: Option<(Vec3, Vec3, Vec3, f64)>,
 ) -> Result<()> {
     let MovedBy { doc, f, .. } = by;
-    // (a question that fails refuses nothing: the move itself says what is wrong)
-    let left = kernel::rounds_left_on_edges(step.map_or(&mb.body, |step| &step.body), faces, motion).unwrap_or_default();
+    let left = match kernel::rounds_left_on_edges(step.map_or(&mb.body, |step| &step.body), faces, motion) {
+        Ok(left) => left,
+        Err(e) if work_stopped(&e) => return Err(e.into()),
+        // (a question that fails refuses nothing: the move itself says what is wrong)
+        Err(_) => return Ok(()),
+    };
     if left.is_empty() {
         return Ok(());
     }
@@ -2163,19 +2175,34 @@ fn refuse_round_left_on_edge(
                     && made.origins.iter().all(|origin| matches!(origin, solidcraft_kernel::history::FaceOrigin::Edge { .. }))
             })
     };
-    let stays_behind = |round: usize, holds: Option<usize>| {
+    let stays_behind = |round: usize, holds: Option<usize>| -> Result<bool> {
         if just_made(round) {
-            return holds.is_none_or(|face| was(face).into_iter().any(|before| moves == 1 || stayed(face, before)));
+            return Ok(holds.is_none_or(|face| was(face).into_iter().any(|before| moves == 1 || stayed(face, before))));
         }
-        named(round)
-            .into_iter()
-            .filter(|round| crate::naming::blend_sides(round).is_some() || crate::cut_later::copied_round(doc, round))
-            .any(|round| holds.is_none_or(|face| named(face).into_iter().any(|face| by.rested_first(face, round))))
+        for round in named(round) {
+            if crate::naming::blend_sides(round).is_none() && !crate::cut_later::copied_round(doc, round) {
+                continue;
+            }
+            let Some(face) = holds else { return Ok(true) };
+            for face in named(face) {
+                if by.rested_first(face, round)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     };
-    if left.iter().any(|&(round, holds)| stays_behind(round, holds)) {
-        return Err(DocError::Invalid(ROUND_LEFT_ON_EDGE.into()));
+    for &(round, holds) in &left {
+        if stays_behind(round, holds)? {
+            return Err(DocError::Invalid(ROUND_LEFT_ON_EDGE.into()));
+        }
     }
     Ok(())
+}
+
+/// Whether the kernel gave no answer because the work was stopped (Cancel, or out of fuel).
+fn work_stopped(e: &kernel::KernelError) -> bool {
+    matches!(e, kernel::KernelError::Stopped(_)) || kernel::watch::cancelled() || crate::progress::cancelled()
 }
 
 /// Why such a move is refused, and what to do instead.
