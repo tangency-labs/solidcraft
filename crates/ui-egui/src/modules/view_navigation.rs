@@ -26,6 +26,8 @@ pub(crate) const SHEET_ZOOM: &str = "sheet_zoom";
 pub(crate) const LINE_WIDTH: &str = "line_width";
 pub(crate) const SELECTION_MODE: &str = "selection_mode";
 pub(crate) const ISOLATE: &str = "isolate";
+/// The standard views and the design's saved ones (#42875).
+pub(crate) const VIEWS: &str = "views";
 
 /// An Isolate is in effect, so the Isolate slot is on and a click brings the rest back (#8120).
 pub(crate) fn isolating(app: &SolveApp) -> bool {
@@ -199,6 +201,8 @@ struct ViewState {
     can_isolate: bool,
     isolate_others: solidcraft_engine::schema::view_navigation::IsolateShow,
     isolate_pick: bool,
+    /// The names of the design's saved views, while the bar has the Views button.
+    saved_views: Vec<String>,
 }
 
 impl ViewState {
@@ -253,6 +257,11 @@ impl ViewState {
             can_isolate: prefs.navigation_bar.slots.iter().any(|id| id == ISOLATE) && can_isolate(app),
             isolate_others: prefs.isolate_others,
             isolate_pick: prefs.isolate_others_pick,
+            saved_views: if prefs.navigation_bar.slots.iter().any(|id| id == VIEWS) {
+                app.session.doc.named_views.iter().map(|view| view.name.clone()).collect()
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -307,7 +316,7 @@ impl ViewNavigation {
             };
             let kind = match slot.id {
                 "separator" => NodeKind::Separator,
-                SHEET_ZOOM | SELECTION_MODE | crate::navigation_slots::DRAG_SCOPE | "visual_style" | "display" => {
+                SHEET_ZOOM | SELECTION_MODE | VIEWS | crate::navigation_slots::DRAG_SCOPE | "visual_style" | "display" => {
                     menus::slot_menu(app, state, slot, &id)?
                 }
                 _ => {
@@ -355,6 +364,10 @@ fn run(app: &mut SolveApp, target: &ActionRef) {
         ActionRef::Ui(UiAction::ViewNavigation(action)) => match action {
             NavigationAction::LookAtSelection => crate::viewport::look_at_selection(app),
             NavigationAction::SetProjection { perspective } => set_projection(app, *perspective),
+            NavigationAction::StandardView { view } => app.animate_view(view),
+            // By its own camera, also when it is called as a standard view is.
+            NavigationAction::SavedView { name } => crate::browser::restore_saved_view(app, name),
+            NavigationAction::SaveView => drop(crate::browser::save_view(app, None)),
             NavigationAction::ToggleLineWidth => drawing_sheet_page::toggle_line_width(app),
             NavigationAction::SheetFit => drawing_sheet_page::fit(app),
             NavigationAction::SheetActualSize => drawing_sheet_page::set_navigation_zoom(app, 1.0),

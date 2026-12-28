@@ -1,0 +1,47 @@
+{
+  "en": {
+    "prefs.browser_hide_standard_views": "Hide the standard views (Top, Front, Right, Home)",
+    "navbar.views": "Views",
+    "navbar.description.views": "Opens a list of the standard views and the views saved in the design, and saves the current view."
+  },
+  "ar": {
+    "prefs.browser_hide_standard_views": "إخفاء العروض القياسية (علوي، أمامي، أيمن، رئيسي)",
+    "navbar.views": "العروض",
+    "navbar.description.views": "يفتح قائمة بالعروض القياسية والعروض المحفوظة في التصميم، ويحفظ العرض الحالي."
+  },
+  "he": {
+    "prefs.browser_hide_standard_views": "הסתרת התצוגות הסטנדרטיות (עליונה, קדמית, ימנית, בית)",
+    "navbar.views": "תצוגות",
+    "navbar.description.views": "פותח רשימה של התצוגות הסטנדרטיות ושל התצוגות השמורות בתכנון, ושומר את התצוגה הנוכחית."
+  },
+  "ja": {
+    "prefs.browser_hide_standard_views": "標準ビュー（上面、正面、右側面、ホーム）を隠す",
+    "navbar.views": "ビュー",
+    "navbar.description.views": "標準ビューとデザインに保存したビューの一覧を開きます。現在のビューも保存できます。"
+  },
+  "vi": {
+    "prefs.browser_hide_standard_views": "Ẩn các góc nhìn chuẩn (Trên, Trước, Phải, Home)",
+    "navbar.views": "Góc nhìn",
+    "navbar.description.views": "Mở danh sách các góc nhìn chuẩn và các góc nhìn đã lưu trong thiết kế, và lưu góc nhìn hiện tại."
+  },
+  "zh": {
+    "prefs.browser_hide_standard_views": "隐藏标准视图（俯视、前视、右视、主视图）",
+    "navbar.views": "视图",
+    "navbar.description.views": "打开标准视图和设计中已保存视图的列表，并可保存当前视图。"
+  },
+  "de": {
+    "prefs.browser_hide_standard_views": "Standardansichten ausblenden (Oben, Vorne, Rechts, Start)",
+    "navbar.views": "Ansichten",
+    "navbar.description.views": "Öffnet eine Liste der Standardansichten und der im Entwurf gespeicherten Ansichten und speichert die aktuelle Ansicht."
+  },
+  "ko": {
+    "prefs.browser_hide_standard_views": "표준 뷰 숨기기(위, 앞, 오른쪽, 홈)",
+    "navbar.views": "뷰",
+    "navbar.description.views": "표준 뷰와 디자인에 저장된 뷰의 목록을 열고 현재 뷰를 저장합니다."
+  },
+  "pl": {
+    "prefs.browser_hide_standard_views": "Ukryj widoki standardowe (z góry, z przodu, z prawej, główny)",
+    "navbar.views": "Widoki",
+    "navbar.description.views": "Otwiera listę widoków standardowych i widoków zapisanych w projekcie oraz zapisuje bieżący widok."
+  }
+}

@@ -117,6 +117,21 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
             rows.row("translucent", later)?;
             rows.value_tip(app, slot.label)?;
         }
+        VIEWS => {
+            for (view, label, id, icon) in crate::browser::VIEW_CHOICES {
+                let mut a = action(label, icon, navigation(NavigationAction::StandardView { view: view.into() }));
+                a.shortcut = crate::keymap::display_for(app, id);
+                rows.row(view, a)?;
+            }
+            rows.separator()?;
+            // By place: a name can hold anything.
+            for (index, name) in state.saved_views.iter().enumerate() {
+                let mut a = action(slot.label, "camera", navigation(NavigationAction::SavedView { name: name.clone() }));
+                a.label = Text::User(name.clone());
+                rows.row(&format!("saved:{index}"), a)?;
+            }
+            rows.row("save", action("cmd.view_save", "perspective", navigation(NavigationAction::SaveView)))?;
+        }
         "display" => display(app, state, &mut rows)?,
         SHEET_ZOOM => {
             let percent = f64::from(state.sheet_percent.unwrap_or(100.0));

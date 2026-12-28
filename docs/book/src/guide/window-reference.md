@@ -367,6 +367,16 @@ top right while a dialog or a sketch is open, and moves the axis view down below
 With a dialog open they do what its OK and Cancel do (the check is grey whenever OK is); in a
 sketch without a dialog they are Finish Sketch and Cancel Sketch.
 
+### Standard and saved views
+
+**Views** is a button you can add to the navigation bar (right-click the bar, **Customize**). It lists
+Front, Back, Left, Right, Top, Bottom, Isometric and Home, then the views saved in the design, and
+**New Named View** saves the one on the screen. To have the same list at the pointer, give **Restore
+Named View** a key in Keyboard Shortcuts.
+
+**Hide the standard views** in the Browser's ⋯ menu leaves only the saved views under Named Views; the
+folder is not there while the design has none.
+
 ### View angles
 
 **View angles** in the navigation bar's View menu (or Preferences › Graphics, or the

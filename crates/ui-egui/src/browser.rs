@@ -2340,6 +2340,7 @@ pub(crate) fn menu_toggles(app: &SolveApp) -> Vec<(&'static str, &'static str, b
         ("hide-sketches-folder", "prefs.browser_hide_sketches_folder", app.preferences.browser_hide_sketches_folder),
         ("hide-construction-folder", "prefs.browser_hide_construction_folder", app.preferences.browser_hide_construction_folder),
         ("hide-features-folder", "prefs.browser_hide_features_folder", app.preferences.browser_hide_features_folder),
+        ("hide-standard-views", "prefs.browser_hide_standard_views", app.preferences.browser_hide_standard_views),
         ("history-without-folder", "prefs.browser_history_without_folder", app.preferences.browser_history_without_folder),
         ("fold-other-components", "prefs.browser_fold_other_components", app.preferences.browser_fold_other_components),
         ("open-to-pick", "prefs.browser_open_to_pick", app.preferences.browser_open_to_pick),
@@ -2363,6 +2364,7 @@ pub(crate) fn menu_action(app: &mut SolveApp, action: &str) -> Result<(), String
         "hide-sketches-folder" => "browser_hide_sketches_folder",
         "hide-construction-folder" => "browser_hide_construction_folder",
         "hide-features-folder" => "browser_hide_features_folder",
+        "hide-standard-views" => "browser_hide_standard_views",
         "history-without-folder" => "browser_history_without_folder",
         "fold-other-components" => "browser_fold_other_components",
         "open-to-pick" => "browser_open_to_pick",
@@ -3886,13 +3888,31 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
     }
 }
 
+/// Every standard view as the Views menus list it ([`crate::context_menu::Target::RestoreView`], the navigation bar's
+/// Views button): (view, label id, command, icon).
+pub(crate) const VIEW_CHOICES: [(&str, &str, &str, &str); 8] = [
+    ("front", "cmd.view_front", "view.front", "view_front"),
+    ("back", "cmd.view_back", "view.back", "view_back"),
+    ("left", "cmd.view_left", "view.left", "view_left"),
+    ("right", "cmd.view_right", "view.right", "view_right"),
+    ("top", "cmd.view_top", "view.top", "view_top"),
+    ("bottom", "cmd.view_bottom", "view.bottom", "view_bottom"),
+    ("iso", "cmd.view_isometric", "view.isometric", "view_iso"),
+    ("home", "cmd.view_home", "view.home", "home"),
+];
+
 /// The standard views listed under Named Views: (label, view).
 pub const STANDARD_VIEWS: [(&str, &str); 4] = [("Top", "top"), ("Front", "front"), ("Right", "right"), ("Home", "home")];
 
 /// Named Views: the standard views, then the design's saved cameras. A double-click restores
-/// one (animated); a slower second click renames a saved view.
+/// one (animated); a slower second click renames a saved view. With "Hide the standard views" on (#42875) the folder
+/// holds the saved ones alone, and is not drawn while there are none.
 fn named_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
     let key = "namedviews";
+    let saved_only = app.preferences.browser_hide_standard_views;
+    if saved_only && app.session.doc.named_views.is_empty() {
+        return;
+    }
     let open = is_open(app, key, false);
     let r = node_row(
         rows,
@@ -3908,7 +3928,7 @@ fn named_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
     if !open {
         return;
     }
-    for (label, view) in STANDARD_VIEWS {
+    for (label, view) in STANDARD_VIEWS.into_iter().filter(|_| !saved_only) {
         let view_key = format!("stdview:{view}");
         let r = node_row(rows, Spec { key: &view_key, ..Default::default() }, Row { depth: depth + 1, icon: "home", label, ..Default::default() });
         if r.double {

@@ -58,6 +58,9 @@ pub struct Action {
 pub enum NavigationAction {
     LookAtSelection,
     SetProjection { perspective: bool },
+    StandardView { view: String },
+    SavedView { name: String },
+    SaveView,
     ToggleLineWidth,
     SheetActualSize,
     SheetFit,

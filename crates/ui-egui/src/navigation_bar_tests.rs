@@ -98,6 +98,50 @@ fn control_view_navigation_sets_the_display_checkbox_and_clicks_it_back() {
     assert_eq!(h.app.ui.tool_cursor, before);
 }
 
+/// #42875: the Views button lists the eight standard views, then the design's saved ones as they come and go, and a
+/// row that saves the view. A saved view turns the camera to its own place, also one called as a standard view is.
+#[test]
+fn the_views_button_lists_the_standard_and_the_saved_views() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    assert!(!NavigationBar::default().slots.iter().any(|id| id == "views"), "not on a new bar");
+    h.app.preferences.navigation_bar.slots = vec!["views".into()];
+    h.settle();
+    let rows = |h: &mut crate::scenario::Harness| {
+        let described = h.call("ui.describe", json!({"module":"navigation"}))["result"]["modules"][0].clone();
+        let menu = &described["root"]["kind"]["group"]["children"][0];
+        assert_eq!(menu["id"], "navigation/views");
+        let rows = menu["kind"]["menu"]["children"].as_array().unwrap().iter().filter(|row| row["kind"]["action"].is_object());
+        rows.map(|row| row["id"].as_str().unwrap().trim_start_matches("navigation/views/").to_owned()).collect::<Vec<_>>()
+    };
+    let standard = ["front", "back", "left", "right", "top", "bottom", "iso", "home"];
+    assert_eq!(rows(&mut h), [&standard[..], &["save"]].concat());
+    let pick = |h: &mut crate::scenario::Harness, row: &str| {
+        let instance = h.call("ui.describe", json!({"module":"navigation"}))["result"]["modules"][0]["instance"].clone();
+        let intent = json!({"instance":instance, "node":format!("navigation/views/{row}"), "act":"activate", "phase":"commit"});
+        let reply = h.call_queued("ui.intent", intent).0;
+        assert_eq!(reply["result"]["results"][0]["outcome"], "handled", "{row}: {reply}");
+        h.app.cam_anim.take().map_or(h.app.cam, |anim| anim.to)
+    };
+    for row in &standard[..7] {
+        let mut expected = h.app.cam;
+        expected.set_view(solidcraft_viewport::StandardView::parse(row).unwrap());
+        let to = pick(&mut h, row);
+        assert!((to.yaw - expected.yaw).abs() < 1e-9 && (to.pitch - expected.pitch).abs() < 1e-9, "{row}: {to:?}");
+    }
+
+    let mut camera = h.app.cam;
+    (camera.yaw, camera.pitch) = (0.7, 0.3);
+    h.app.run("view.save", json!({"name": "Top", "camera": camera})).unwrap();
+    assert_eq!(rows(&mut h), [&standard[..], &["saved:0", "save"]].concat(), "the menu follows the design");
+    let to = pick(&mut h, "saved:0");
+    assert!((to.yaw - 0.7).abs() < 1e-9 && (to.pitch - 0.3).abs() < 1e-9, "its own camera: {to:?}");
+    pick(&mut h, "save");
+    assert_eq!(h.app.session.doc.named_views.len(), 2, "the view on the screen is saved");
+    h.app.run("view.delete", json!({"view": "Top"})).unwrap();
+    assert_eq!(rows(&mut h), [&standard[..], &["saved:0", "save"]].concat());
+}
+
 #[test]
 fn control_view_navigation_describes_isolate_as_disabled_without_a_selection() {
     let mut h = crate::scenario::Harness::new();

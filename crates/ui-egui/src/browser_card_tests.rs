@@ -3247,6 +3247,28 @@ fn the_hide_folder_options_are_rows_of_the_browser_menu() {
     assert!(!h.app.preferences.browser_hide_features_folder, "a second click turns it off");
 }
 
+/// "Hide the standard views" (#42875): Named Views holds the saved views alone, and is not there while there are none.
+#[test]
+fn the_standard_views_hide_when_the_preference_is_on() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.tree.expanded.insert("namedviews".into());
+    h.settle();
+    let shown = |names: [&str; 6]| names.map(|name| handle_at(&format!("row:{name}")).is_some());
+    let rows = ["Named Views", "Top", "Front", "Right", "Home", "Photo"];
+    assert_eq!(shown(rows), [true, true, true, true, true, false], "off by default");
+    crate::browser::menu_action(&mut h.app, "hide-standard-views").unwrap();
+    assert!(h.app.preferences.browser_hide_standard_views, "a click in the menu turns it on");
+    h.settle();
+    assert_eq!(shown(rows), [false; 6], "nothing saved: no folder");
+    h.app.run("view.save", json!({"name": "Photo", "camera": h.app.cam})).unwrap();
+    h.settle();
+    assert_eq!(shown(rows), [true, false, false, false, false, true], "the saved view alone");
+    crate::browser::menu_action(&mut h.app, "hide-standard-views").unwrap();
+    h.settle();
+    assert_eq!(shown(rows), [true; 6], "back as it was");
+}
+
 /// "Hide the Features folder": the History panel lists the features, so the Browser leaves its
 /// Features folder out, except while searching.
 #[test]

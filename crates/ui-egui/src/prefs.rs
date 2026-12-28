@@ -8586,6 +8586,7 @@ mod tests {
             ("browser_hide_construction_folder", json!(true), PAGE_LAYOUT),
             ("browser_hide_features_folder", json!(true), PAGE_LAYOUT),
             ("browser_hide_sketches_folder", json!(true), PAGE_LAYOUT),
+            ("browser_hide_standard_views", json!(true), PAGE_LAYOUT),
             ("browser_history_without_folder", json!(true), PAGE_LAYOUT),
             ("browser_indent_guides", json!(true), PAGE_LAYOUT),
             ("browser_color_tabs", json!(true), PAGE_LAYOUT),

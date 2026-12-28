@@ -97,6 +97,8 @@ pub(crate) const CATALOGUE: &[Slot] = &[
     slot!("fit", Action, "fit", Some("view.fit")),
     slot!("look_at", Action, "lookat", Some("view.normal_to"), orbit: true, pick: true),
     slot!("home", Action, "home", Some("view.home")),
+    // The standard views and the design's saved ones (#42875). Never on a new bar.
+    slot!("views", Menu, "camera", Some("view.apply"), orbit: true, pick: false),
     // On a drawing sheet the bar view places this beside Home. Icon only. One click switches
     // paper width and true-size width. Hidden off a sheet.
     slot!("line_width", Toggle, "line", None),

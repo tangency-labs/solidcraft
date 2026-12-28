@@ -227,7 +227,9 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.restoreView" => {
-            if let Some(v) = p.get("view").and_then(Value::as_str) {
+            if let Some(v) = p.get("standard").and_then(Value::as_str) {
+                app.animate_view(v);
+            } else if let Some(v) = p.get("view").and_then(Value::as_str) {
                 if p.get("saved").and_then(Value::as_bool) == Some(true) {
                     crate::browser::restore_saved_view(app, v);
                 } else {
