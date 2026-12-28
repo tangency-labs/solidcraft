@@ -3279,6 +3279,18 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::dialogs_weld::edit(app, id);
             }
         }
+        "ui.weldLike" => {
+            if let Some(id) = p.get("weld").and_then(Value::as_u64) {
+                crate::dialogs_weld::like(app, id);
+            }
+        }
+        // from the weld the menu was opened on, also where several are picked (W66)
+        "weld.next" | "weld.previous" => {
+            if let Some(id) = p.get("weld").and_then(Value::as_u64) {
+                app.tree.selected_weld = Some(id);
+            }
+            app.start(&item.id);
+        }
         // a weld folder listed by type and size, or by the user's groups again (W41)
         "ui.weldsByKind" => {
             if let Some(folder) = p.get("folder").and_then(Value::as_str)

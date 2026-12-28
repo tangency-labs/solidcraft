@@ -30,7 +30,11 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         &|p, rect, ink| paint_preset_glyph(p, rect, id, ink),
                         width,
                     )
-                    .backing_on_hover_text(tr!(app, "ui.graphics_preset_help"));
+                    .backing_on_hover_text(format!(
+                        "{}\n{}",
+                        tr!(app, "ui.graphics_preset_help"),
+                        tr!(app, "ui.graphics_preset_welds")
+                    ));
                     crate::scenario::publish_target(&format!("view:graphics_preset:{id}"), response.rect);
                     if id == "performance" {
                         crate::scenario::publish_target("view:graphics_preset", response.rect);

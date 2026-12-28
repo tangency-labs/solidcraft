@@ -1726,6 +1726,9 @@ weld.create .sections[]<WeldSectionParams>.start LengthExpr
 weld.create .size[] LengthExpr
 weld.create .spans<WeldSpansParams>.length_mm LengthExpr
 weld.create .spans<WeldSpansParams>.pitch_mm LengthExpr
+weld.like .picks[][]<WeldPickParams>.edge Point3
+weld.like .picks[][]<WeldPickParams>.face Point3
+weld.like .picks[][]<WeldPickParams>.point Point3
 weld.size_up_to .target<WeldPickParams>.edge Point3
 weld.size_up_to .target<WeldPickParams>.face Point3
 weld.size_up_to .target<WeldPickParams>.point Point3

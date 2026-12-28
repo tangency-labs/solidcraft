@@ -1267,7 +1267,8 @@ fn icon_name(kind: NoticeKind) -> &'static str {
 /// The rare things, closed until asked for. Only the types with something there have the section.
 fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     // (a root gap does not change the bead: never kept; the gap is the gap between the plates as modelled)
-    if !state.floating {
+    // (nothing picked yet: the gap copied from a floating groove waits for its sketch, W61)
+    if !state.floating && !state.pick_list().is_empty() {
         state.root_gap.clear();
     }
     // what is inside, said on the closed row (English for now). Density is not in the panel (7 Dec,

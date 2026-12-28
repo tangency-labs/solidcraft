@@ -2970,6 +2970,9 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     p.side = if s.both_sides { 0 } else { usize::from(s.side == "other") };
     p.spots_grouped = s.spots_grouped;
     p.load_projection(s.projection);
+    // (a tack weld laid by count or points, or a spot's look, was opened as the first choice)
+    p.tack_mode = ["pitch", "count", "points"].iter().position(|m| *m == s.tack_mode).unwrap_or(0);
+    p.spot_look = ["marks", "ball", "marks_ball", "marks_pin", "pin", "dent"].iter().position(|l| *l == s.spot_look).unwrap_or(0);
     if let Some(depth) = s.nugget_depth {
         p.nugget_depth = format!("{}", (depth * 1e8).round() / 1e6);
     }

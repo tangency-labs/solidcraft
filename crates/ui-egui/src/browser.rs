@@ -4424,15 +4424,24 @@ pub(crate) fn delete_selected_weld(app: &mut SolveApp) -> bool {
     true
 }
 
-/// A weld's menu in the Welds folder: Edit for the weld clicked, the rest for every picked weld
+/// A weld's menu in the Welds folder: Weld Like This for the weld clicked, the rest for
+/// every picked weld
 /// when it is one of them ([`welds_acted_on`]).
 pub fn weld_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let ids = welds_acted_on(app, id);
     let welds: Vec<&solidcraft_engine::doc::weld::WeldRecord> = app.session.doc.welds.iter().filter(|w| ids.contains(&w.id)).collect();
     let suppressed = !welds.is_empty() && welds.iter().all(|w| w.suppressed);
     let deleted: Vec<u64> = welds.iter().filter(|w| w.symbol_deleted).map(|w| w.id).collect();
+    let step = |command: &str, label: &str| {
+        let key = crate::keymap::display_for(app, command).unwrap_or_default();
+        Item::action(command, label, "weld").key(&key).with(json!({ "weld": id })).on_if(app.session.doc.welds.len() > 1)
+    };
     let mut items = vec![
         Item::action("ui.weldEdit", "Edit Weld", "weld").with(json!({ "weld": id })),
+        Item::action("ui.weldLike", tr!("cmd.weld.like"), "weld").with(json!({ "weld": id })),
+        Item::sep(),
+        step("weld.next", tr!("cmd.weld.next")),
+        step("weld.previous", tr!("cmd.weld.previous")),
         Item::sep(),
         Item::action("weld.suppress", if suppressed { "Unsuppress" } else { "Suppress" }, "suppress")
             .with(json!({ "ids": ids, "suppressed": !suppressed })),

@@ -8705,6 +8705,15 @@ pub fn selection_bounds(app: &SolveApp) -> Option<solidcraft_engine::geom::Aabb3
     (!b.is_empty()).then_some(b)
 }
 
+/// The box around weld `id`'s beads where they are drawn, or around the shown bodies it was converted
+/// to. None while none of them is shown.
+pub(crate) fn weld_bounds(app: &SolveApp, id: u64) -> Option<solidcraft_engine::geom::Aabb3> {
+    let st = crate::open_meshing::shown_world(app);
+    let made_of_it = |feature: u64| app.session.doc.weld_bodies.iter().any(|b| b.weld == id && b.feature == feature);
+    let bodies = st.bodies.iter().filter(|b| made_of_it(b.feature) && app.body_visible(&b.name)).map(|b| b.name.clone());
+    bounds_of(app, app.session.weld_bead_names(&[id]).into_iter().chain(bodies).map(|name| Sel::Body { name }))
+}
+
 /// The box around the geometry a feature made (its bodies, or its faces on bodies later features
 /// changed), also where a dialog's preview stands in for it: a pattern of the feature previews
 /// the body the feature is on. None when the feature made nothing.
@@ -21501,30 +21510,43 @@ mod tests {
     /// 3MF) drawn offscreen at 3600 × 2190 px (divided by `SOLIDCRAFT_BENCH_DIV`) with 4× MSAA
     /// while the camera turns, each frame waited for: the placements' own triangles (`merged`, as
     /// before instancing) and as instances. Prints the median frame time of each.
+    /// With `SOLIDCRAFT_BENCH_DESIGN` (a design with welds) instead: that design with its weld beads
+    /// plain, with the lines across them, with their process's texture and with both.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     #[ignore = "manual: SOLIDCRAFT_BENCH_MESH=part.stl cargo test --release -p solidcraft-ui-egui --lib -- --ignored instanced_scene_gpu_benchmark --nocapture"]
     fn instanced_scene_gpu_benchmark() {
         use egui_wgpu::wgpu;
-        let Some(path) = std::env::var_os("SOLIDCRAFT_BENCH_MESH") else { return };
+        let design = std::env::var_os("SOLIDCRAFT_BENCH_DESIGN");
+        let Some(path) = design.clone().or_else(|| std::env::var_os("SOLIDCRAFT_BENCH_MESH")) else { return };
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.ui.ground_shadow = false;
         app.set_origin_shown(false);
-        let component = app.run("file.insert_mesh", json!({"path": path.to_string_lossy()})).unwrap()["component"].clone();
-        app.run("component.activate", json!({"component":"root"})).unwrap();
-        let size = crate::open_meshing::session_world(&app.session).bodies[0].mesh_bounds().size();
-        let step = size.x.max(size.y) * 1.3;
-        for k in 1..25 {
-            app.run("occurrence.copy", json!({"component":component,"translate":[f64::from(k % 5) * step, f64::from(k / 5) * step, 0.0]})).unwrap();
+        if design.is_some() {
+            app.run("doc.open", json!({"path": path.to_string_lossy()})).unwrap();
+            // (a weld with no process has no texture to draw)
+            for weld in &mut app.session.doc_mut().welds {
+                weld.settings.process.get_or_insert_with(|| "135".into());
+            }
+        } else {
+            let component = app.run("file.insert_mesh", json!({"path": path.to_string_lossy()})).unwrap()["component"].clone();
+            app.run("component.activate", json!({"component":"root"})).unwrap();
+            let size = crate::open_meshing::session_world(&app.session).bodies[0].mesh_bounds().size();
+            let step = size.x.max(size.y) * 1.3;
+            for k in 1..25 {
+                let at = [f64::from(k % 5) * step, f64::from(k / 5) * step, 0.0];
+                app.run("occurrence.copy", json!({"component":component,"translate":at})).unwrap();
+            }
+            // `SOLIDCRAFT_BENCH_OPACITY=0.5`: every placement see-through.
+            if let Some(opacity) = std::env::var("SOLIDCRAFT_BENCH_OPACITY").ok().and_then(|v| v.parse::<f64>().ok()) {
+                app.run("appearance.assign", json!({"components": [component.to_string()], "color": "#b4b8bc", "opacity": opacity})).unwrap();
+            }
         }
-        // `SOLIDCRAFT_BENCH_OPACITY=0.5`: every placement see-through.
-        if let Some(opacity) = std::env::var("SOLIDCRAFT_BENCH_OPACITY").ok().and_then(|v| v.parse::<f64>().ok()) {
-            app.run("appearance.assign", json!({"components": [component.to_string()], "color": "#b4b8bc", "opacity": opacity})).unwrap();
-        }
-        let Some((_, device, queue)) = crate::gpu::offscreen_device() else {
+        let Some((adapter, device, queue)) = crate::gpu::offscreen_device() else {
             eprintln!("skipping: no GPU adapter");
             return;
         };
+        eprintln!("drawn on {}", adapter.get_info().name);
         let scale: u32 = std::env::var("SOLIDCRAFT_BENCH_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
         let (w, h, samples) = (3600u32 / scale, 2190u32 / scale, 4u32);
         let depth = solidcraft_viewport_gpu::depth_format(&device, true);
@@ -21605,7 +21627,27 @@ mod tests {
         if std::env::var_os("SOLIDCRAFT_BENCH_PNG_ONLY").is_some() {
             return;
         }
-        for (label, scene) in [("own triangles", scene.clone().merged()), ("instanced", scene), ("instanced, levels of detail", lod)] {
+        let mut scenes = Vec::new();
+        if design.is_some() {
+            for (label, lines, textures) in [
+                ("plain beads", false, false),
+                ("beads with lines", true, false),
+                ("beads with textures", false, true),
+                ("beads with both", true, true),
+            ] {
+                (app.preferences.weld_section_lines, app.preferences.process_textures) = (lines, textures);
+                // Nothing kept from the look before: each build does the same work but for the beads' look.
+                (app.viewport.bead_meshes, app.viewport.bead_strips) = Default::default();
+                app.viewport.blocks.lock().unwrap().clear();
+                let t = std::time::Instant::now();
+                let scene = build_scene(&app);
+                eprintln!("{label}: scene built in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+                scenes.push((label, scene));
+            }
+        } else {
+            scenes.extend([("own triangles", scene.clone().merged()), ("instanced", scene), ("instanced, levels of detail", lod)]);
+        }
+        for (label, scene) in scenes {
             let mut renderer =
                 crate::gpu::Renderer::new(&device, GpuTarget { format, depth: Some(depth), samples, tess: false, oit: false, edges: false }, None);
             let slot: SceneSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(scene)));

@@ -1002,6 +1002,41 @@ impl WeldSettings {
         Some((arrow, WeldSettings { face2: self.face2.clone(), different_halves: self.different_halves, ..other }))
     }
 
+    /// These settings for a new weld on another joint, at `picks` or along `path` (Weld Like
+    /// This, #24180 W61): all but what says where this weld lies on its own joint (its picks and
+    /// their chain, its stretch and run, From/To and its limits, the lengths and corners set one by one). What
+    /// only a sketch path takes stays behind on parts, and both sides and all around on a path,
+    /// as the Weld panel has them.
+    pub fn on_another_joint(&self, picks: BTreeMap<String, Vec<WeldPick>>, path: Option<WeldPath>) -> Self {
+        let mut new = Self {
+            picks,
+            // (a layer on part of a face, laid nowhere yet, is one on parts)
+            path: path.filter(|path| !(self.layer_within() && path.names_nothing())),
+            tangent_chain: false,
+            corners_at: Vec::new(),
+            corners_from: Vec::new(),
+            corner_sides: Vec::new(),
+            stretch: None,
+            contact: None,
+            extent: None,
+            limits: None,
+            sections: Vec::new(),
+            depths: Vec::new(),
+            // (its own symbol shows what is built there)
+            symbol_by_hand: None,
+            ..self.clone()
+        };
+        if new.path.is_some() {
+            (new.both_sides, new.all_around, new.other_side) = (false, false, None);
+        } else if self.path.is_some() {
+            (new.angle, new.root_gap, new.root_face, new.root_radius, new.flip_up) = (None, None, None, None, false);
+            if new.weld_type == "butt" {
+                new.size.remove("t");
+            }
+        }
+        new
+    }
+
     /// The sign on the symbol of what lies in the root.
     pub fn root_sign(&self) -> Option<crate::symbol_drawing::RootSign> {
         use crate::symbol_drawing::RootSign;
