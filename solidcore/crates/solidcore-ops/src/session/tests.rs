@@ -1574,6 +1574,117 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     assert_eq!(runs.take(), [false]);
 }
 
+/// tangency-labs/solidcraft#40612: two flat faces along a thin strip are taken as one patch only where
+/// no answer before stands, and after the tries without the splits at the tolerance and with a flat
+/// face and a cylinder's apart; not in a later try, nor in the one with a vertex for two crossings.
+///
+/// Each attempt does real operations, which leave the three doubts: two walls, one with a
+/// corner 1.5e-5 inside the other's side (#40612), a pocket whose wall stops 0.00002 short of a
+/// block's side (#27209) and a box whose side stops 3e-7 inside a bore (#41541). Its answer is the
+/// test's: which try it was, told from the readings.
+#[test]
+fn a_thin_strip_is_one_patch_only_where_no_try_before_stands() {
+    use crate::boolean::boolean;
+    use crate::prism::extrude_planar_regions;
+    use crate::sweep::{revolve, Curve};
+    use crate::BooleanOp;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Try {
+        First,
+        Unsplit,
+        Apart,
+        OnePatch,
+    }
+    use Try::{Apart, First, OnePatch, Unsplit};
+    all_fixes();
+    let prism = |outline: [[f64; 2]; 4], from: f64, to: f64| {
+        let region = Region2 {
+            outer: Loop2::polygon(&outline.map(|[x, y]| Vec2 { x, y })),
+            holes: vec![],
+        };
+        extrude_planar_regions(&Plane::XY, &[region], from, to).unwrap()
+    };
+    let rectangle =
+        |[x0, x1]: [f64; 2], [y0, y1]: [f64; 2]| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let below = prism(rectangle([-50.0, 50.0], [-4.0, 0.0]), 0.0, 40.0);
+    let above = [[0.0, -1.5e-5], [4.0, 0.0], [4.0, 60.0], [0.0, 60.0]];
+    let above = prism(above, 0.0, 40.0);
+    let block = prism(rectangle([0.0, 4.5], [0.0, 6.0]), 0.0, 2.8);
+    let pocket = [
+        [0.45, 1.8],
+        [3.375, 1.8],
+        [3.375, 5.999_972_395],
+        [0.45, 5.999_98],
+    ];
+    let pocket = prism(pocket, 1.12, 2.8);
+    // (the tube's seam a hair beside the line the box's side is nearest along)
+    let (sn, cs) = solidcore::math::det::sin_cos(0.001_42);
+    let on = |r: f64, z: f64| [-r * sn, r * cs, z];
+    let ring = [
+        on(25.689, 0.0),
+        on(31.067, 0.0),
+        on(31.067, 67.123),
+        on(25.689, 67.123),
+    ];
+    let ring: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: ring[i],
+            end: ring[(i + 1) % 4],
+        })
+        .collect();
+    let full = std::f64::consts::TAU;
+    let tube = revolve(&ring, [0.0; 3], [0.0, 0.0, 1.0], full, true).unwrap();
+    let bar = rectangle([-11.532, 13.161], [21.71, 25.689 - 3.04e-7]);
+    let bar = prism(bar, 24.978, 40.613);
+
+    let tries = |stands_by: Option<Try>| {
+        let mut ran = Vec::new();
+        let answer = settling_splits(
+            || {
+                for (a, b, op) in [
+                    (&below, &above, BooleanOp::Union),
+                    (&block, &pocket, BooleanOp::Subtract),
+                    (&tube, &bar, BooleanOp::Union),
+                    (&tube, &bar, BooleanOp::Subtract),
+                ] {
+                    let _ = boolean(a.copy().unwrap(), b.copy().unwrap(), op);
+                }
+                let made = CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    let shown = format!("{c:?}");
+                    let on = |reading: &str| shown.contains(&format!("{reading}: true"));
+                    match (c.is_strict(), on("all_over"), on("one_patch")) {
+                        (false, false, false) => First,
+                        (true, false, false) => Unsplit,
+                        (false, true, false) => Apart,
+                        (false, false, true) => OnePatch,
+                        other => panic!("no such try: {other:?}"),
+                    }
+                });
+                // (each is done by more than one reading of the contacts)
+                if ran.last() != Some(&made) {
+                    ran.push(made);
+                }
+                made
+            },
+            |made| Some(*made) == stands_by,
+            |_| true,
+        );
+        (answer, ran)
+    };
+    assert_eq!(tries(Some(First)), (First, vec![First]));
+    assert_eq!(tries(Some(Unsplit)), (Unsplit, vec![First, Unsplit]));
+    assert_eq!(tries(Some(Apart)), (Apart, vec![First, Unsplit, Apart]));
+    let every = vec![First, Unsplit, Apart, OnePatch];
+    assert_eq!(tries(Some(OnePatch)), (OnePatch, every.clone()));
+    assert_eq!(tries(None), (First, every));
+    let later = trying_again(|| tries(Some(OnePatch)));
+    assert_eq!(later, (First, vec![First, Unsplit]));
+    let shared = holding_grazes(Grazes::shared(), || tries(Some(OnePatch)));
+    assert_eq!(shared, (First, vec![First, Unsplit, Apart]));
+}
+
 /// Where no answer stands, a ball is read three more ways, each once: a point beside a pole is
 /// taken as on it there from the start, and is not first tried as off it again.
 #[test]
