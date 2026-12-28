@@ -299,6 +299,9 @@ impl Annotations {
         for plane in &self.planes {
             require(plane.id != 0 && ids.insert(plane.id), || format!("annotation plane {} repeats an id", plane.id))?;
             check_name(&plane.name)?;
+            require(plane.sketch.plane_placement.as_ref().is_none_or(crate::is_placement), || {
+                format!("where the part of annotation plane {} stood is not a placement", plane.id)
+            })?;
             match &plane.on {
                 PlaneSource::Plane { .. } => {}
                 PlaneSource::Face { face, plane: at, offset_mm } => {
@@ -425,6 +428,36 @@ impl Document {
         match &plane.on {
             PlaneSource::Plane { plane: at } => self.resolve_plane_in(vals, at, 0, plane.component, Some(st)),
             PlaneSource::Face { plane: at, offset_mm, .. } => Ok(at.offset(*offset_mm)),
+        }
+    }
+
+    /// The plane that the sketch of annotation plane `plane` is on, in the frame of the plane's component, which it is
+    /// projected in: [`Self::annotation_plane_frame`], and of a plane on a face, that one as the component had it when
+    /// the plane was put there. It stays so when the part is moved or turned afterwards.
+    pub fn annotation_sketch_plane(
+        &self,
+        vals: &BTreeMap<String, crate::expr::Value>,
+        st: &crate::ModelState,
+        plane: &AnnotationPlane,
+    ) -> Result<Plane> {
+        let frame = self.annotation_plane_frame(vals, st, plane)?;
+        let (PlaneSource::Face { .. }, Some(stood)) = (&plane.on, &plane.sketch.plane_placement) else { return Ok(frame) };
+        crate::mat_inverse(stood)
+            .and_then(|into| crate::map_plane(&into, &frame))
+            .ok_or_else(|| DocError::Invalid(format!("where the part of annotation plane {} stood is not a placement", plane.name)))
+    }
+
+    /// Where component `component` stands in the design as `face`, on it or inside it, is placed: at the placement that
+    /// the face's path goes through, else at its first.
+    pub fn annotated_part_placement(&self, component: u64, face: &ModelFace) -> Result<crate::Mat> {
+        if component == 0 {
+            return Ok(crate::IDENTITY);
+        }
+        let path = if face.path.is_empty() { self.first_path(self.body_component(&face.body, face.origin_feature)) } else { face.path.clone() };
+        let of_component = |id: &u64| self.occurrences.iter().any(|o| o.id == *id && o.component == component);
+        match path.iter().position(of_component).and_then(|end| path.get(..=end)) {
+            Some(path) => self.placement_frame(path),
+            None => Ok(self.component_transform(component)),
         }
     }
 

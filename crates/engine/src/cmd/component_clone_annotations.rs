@@ -151,25 +151,30 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
     for plane in &source.annotations.planes {
         let Some(component) = maps.new_component(plane.component) else { continue };
         let on = match &plane.on {
-            PlaneSource::Plane { plane } => maps.plane(&scratch.doc, plane).ok().map(|plane| PlaneSource::Plane { plane }),
-            PlaneSource::Face { face, plane, offset_mm } => maps.face(&scratch.doc, &places, face).and_then(|(face, motion)| {
-                Some(PlaneSource::Face { face, plane: solidcraft_doc::map_plane(&motion, plane)?, offset_mm: *offset_mm })
+            PlaneSource::Plane { plane } => maps.plane(&scratch.doc, plane).ok().map(|plane| (PlaneSource::Plane { plane }, None)),
+            PlaneSource::Face { face, plane: at, offset_mm } => maps.face(&scratch.doc, &places, face).and_then(|(face, motion)| {
+                // The part of the copy's plane stood as far from the original's as the plane is.
+                let stood = solidcraft_doc::mat_mul(&motion, plane.sketch.plane_placement.as_ref().unwrap_or(&solidcraft_doc::IDENTITY));
+                let stood = Some(stood).filter(|stood| !solidcraft_doc::is_identity(stood));
+                Some((PlaneSource::Face { face, plane: solidcraft_doc::map_plane(&motion, at)?, offset_mm: *offset_mm }, stood))
             }),
         };
-        let Some(on) = on else {
+        let Some((on, stood)) = on else {
             left.push(stays(&format!("annotation plane {}, with what is on it,", plane.name)));
             continue;
         };
         if scratch.doc.annotations.planes.len() >= MAX_PLANES {
             return Err(bad(CMD, format!("a design has at most {MAX_PLANES} annotation planes")));
         }
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        sketch.plane_placement = stood;
         // Each field by name: another kind of record on a plane has ids and faces to map here too.
         let mut copy = AnnotationPlane {
             id: scratch.doc_mut().allocate_id()?,
             component,
             name: plane.name.clone(),
             on,
-            sketch: solidcraft_sketch::Sketch::new(),
+            sketch,
             frames: Vec::new(),
             datums: Vec::new(),
             hidden: plane.hidden,
