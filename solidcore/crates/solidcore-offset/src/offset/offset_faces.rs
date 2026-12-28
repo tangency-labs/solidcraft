@@ -9099,6 +9099,7 @@ mod tests {
             corner_on: None,
             at: None,
             chamfer: false,
+            held: false,
             at_corner: false,
         }];
         let tol = b.tolerance();
@@ -9149,6 +9150,7 @@ mod tests {
             corner_on: None,
             at: None,
             chamfer: false,
+            held: false,
             at_corner: false,
         }];
         let mut ex = OffsetFacesExecutive::new();
@@ -9214,6 +9216,7 @@ mod tests {
             corner_on: None,
             at: None,
             chamfer: false,
+            held: false,
             at_corner: false,
         }];
         let e = OffsetFacesExecutive::new()
@@ -9271,6 +9274,7 @@ mod tests {
             corner_on: None,
             at: None,
             chamfer: false,
+            held: false,
             at_corner: false,
         }];
         let mut ex = OffsetFacesExecutive::new();
