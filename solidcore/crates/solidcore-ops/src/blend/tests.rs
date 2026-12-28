@@ -74,7 +74,7 @@ fn round_once(body: &Body, rim: &[usize]) -> Result<Blended> {
 }
 
 /// Of two refusals beside a ball's pole the one returned comes with its own words: the first's,
-/// or the second's where its largest fit is larger.
+/// or the second's where its largest fit is larger and builds.
 #[test]
 fn a_refusal_beside_a_ball_s_pole_keeps_its_own_words() {
     let (body, rim) = ball_with_a_leaning_bore();
@@ -87,20 +87,29 @@ fn a_refusal_beside_a_ball_s_pole_keeps_its_own_words() {
         builds: false,
         below: None,
     };
-    for (second, words) in [(too_large(0.2), "first"), (too_large(0.9), "second")] {
+    for (size, builds, words) in [
+        (0.2, true, "first"),
+        (0.9, true, "second"),
+        (0.9, false, "first"),
+    ] {
+        let second = too_large(size);
         let runs = std::cell::Cell::new(0);
         let asked = SecondRun::Edges(&body, &rim, picked_ends(&body, &rim));
-        let made = or_with_poles_off(&asked, || {
-            runs.set(runs.get() + 1);
-            if runs.get() == 1 {
-                assert!(round_once(&body, &rim).is_err());
-                crate::session::failure_back((None, Some("first".into())));
-                Err::<(), _>(too_large(0.5))
-            } else {
-                crate::session::failure_back((None, Some("second".into())));
-                Err(second.clone())
-            }
-        });
+        let made = or_with_poles_off(
+            &asked,
+            |at| Ok(builds && at == size),
+            || {
+                runs.set(runs.get() + 1);
+                if runs.get() == 1 {
+                    assert!(round_once(&body, &rim).is_err());
+                    crate::session::failure_back((None, Some("first".into())));
+                    Err::<(), _>(too_large(0.5))
+                } else {
+                    crate::session::failure_back((None, Some("second".into())));
+                    Err(second.clone())
+                }
+            },
+        );
         assert_eq!(runs.get(), 2, "a pole beside the rim");
         let first = words == "first";
         assert_eq!(made, Err(if first { too_large(0.5) } else { second }));
@@ -115,13 +124,17 @@ fn a_body_changed_before_the_second_run_beside_a_pole_is_left_alone() {
     let (body, rim) = ball_with_a_leaning_bore();
     let runs = std::cell::Cell::new(0);
     let asked = SecondRun::Edges(&body, &rim, picked_ends(&body, &rim));
-    let made = or_with_poles_off(&asked, || {
-        runs.set(runs.get() + 1);
-        let made = round_once(&body, &rim);
-        body.transform(&crate::affine::translation([1.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        made
-    });
+    let made = or_with_poles_off(
+        &asked,
+        |_| Ok(false),
+        || {
+            runs.set(runs.get() + 1);
+            let made = round_once(&body, &rim);
+            body.transform(&crate::affine::translation([1.0, 0.0, 0.0]).unwrap())
+                .unwrap();
+            made
+        },
+    );
     assert_eq!(made.err(), Some(Error::ChangedMeanwhile));
     assert_eq!(runs.get(), 1);
 }
