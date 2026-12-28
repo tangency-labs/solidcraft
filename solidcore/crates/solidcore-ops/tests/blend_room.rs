@@ -228,7 +228,16 @@ fn a_variable_round_whose_balls_fold_is_refused_by_each_call() {
     let before = wedge().to_record().unwrap().0;
     let steep = [0.0, 0.0, 0.0, 0.0, 0.02, 0.04, 1.0, 1.0, 1.0, 1.0];
     for (call, b, refused) in each_call(3, &steep, &[1.0, 1.0, 4.0, 4.0, 4.0, 4.0]) {
-        assert_eq!(refused, Err(Error::NoRoom), "{call}");
+        assert!(
+            matches!(
+                refused,
+                Err(Error::NoRoomBecause {
+                    why: RoomReason::BallsFold,
+                    ..
+                })
+            ),
+            "{call}: {refused:?}"
+        );
         assert_eq!(b.to_record().unwrap().0, before, "{call}");
     }
 }
@@ -4978,7 +4987,16 @@ fn a_strip_with_opposite_spans_picked_is_refused_whole() {
     let mut edges = [edge_at(&b, [0.2, 20., 5.]), edge_at(&b, [0., 19.8, 15.])];
     for _ in 0..2 {
         let refused = blend(&b, Blend::Round, &edges, &[1., 1.], &[], Corners::Filled);
-        assert!(matches!(refused, Err(Error::NoRoom)), "{refused:?}");
+        assert!(
+            matches!(
+                refused,
+                Err(Error::NoRoomBecause {
+                    why: RoomReason::RunsIntoMaterial,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         assert_eq!(b.volume(1e-12).unwrap(), before);
         edges.reverse();
@@ -6348,6 +6366,77 @@ fn a_blend_ending_on_a_notch_s_round_wall_follows_it_below_the_notch_s_floor() {
                     "{label}: took off {got}, not {want}"
                 );
             }
+        }
+    }
+}
+
+/// Found in review of SolidCraft #39628: a blend ending on a conical notch shallower than itself
+/// follows the cone past the notch's floor, whichever way the notch narrows. On one that narrows
+/// downwards the wall was not continued below the floor: the blend ended flat, or ran on past the
+/// notch. A bar with a notch about `(at, 0)` of radius `top` at its top, `taper` narrower per
+/// length down. As on a round wall, but the cone's radius `a` at depth `u` is `top - taper u`, so
+/// the blend takes off `int_0^r (at h(y) - int_0^h(y) sqrt(a(u)^2 - y^2) du) dy`. The inner
+/// integral is `(F(top) - F(top - taper h)) / taper` with
+/// `F(a) = (a sqrt(a^2 - y^2) - y^2 ln(a + sqrt(a^2 - y^2))) / 2`; the outer one is Simpson's in
+/// `t`, `y = r t^2`.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_blend_ending_on_a_conical_notch_follows_it_below_the_notch_s_floor() {
+    let taken = |r: f64, kind: Blend, at: f64, top: f64, taper: f64| {
+        let f = |t: f64| {
+            let y = r * t * t;
+            let h = if kind == Blend::Round {
+                r - r * t * (2.0 - t * t).sqrt()
+            } else {
+                r - y
+            };
+            let area = |a: f64| {
+                let x = (a * a - y * y).sqrt();
+                (a * x - y * y * (a + x).ln()) / 2.0
+            };
+            (at * h - (area(top) - area(top - taper * h)) / taper) * 2.0 * r * t
+        };
+        let n = 2000;
+        let step = 1.0 / f64::from(n);
+        let inner: f64 = (1..n)
+            .map(|i| f(f64::from(i) * step) * if i % 2 == 1 { 4.0 } else { 2.0 })
+            .sum();
+        (f(0.0) + inner + f(1.0)) * step / 3.0
+    };
+    all_fixes();
+    for kind in [Blend::Round, Blend::Chamfer] {
+        for ([length, side], at, top, depth, taper, r) in [
+            ([30.0, 10.0], 22.0, 4.285, 1.1, 0.394, 1.23),
+            ([47.5, 17.5], 40.0, 5.0, 2.5, 0.1, 3.0),
+            ([47.5, 17.5], 40.0, 5.0, 2.5, 0.394, 3.0),
+            ([47.5, 17.5], 40.0, 5.0, 1.0, 0.394, 3.0),
+            ([47.5, 17.5], 40.0, 5.0, 2.5, -0.394, 3.0),
+        ] {
+            let label = format!("{kind:?} {r}, notch {top} by {depth}, taper {taper}");
+            // a millimetre of the tool stands above the top
+            let notch = make_cone(
+                [at, 0.0, side - depth],
+                top - taper * depth,
+                top + taper,
+                depth + 1.0,
+            )
+            .unwrap();
+            let bar = make_box([0.0; 3], [length, side, side]).unwrap();
+            let b = boolean::boolean(bar, notch, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let before = b.volume(1e-12).unwrap();
+            let e = edge_at(&b, [at / 4.0, 0.0, side]);
+            blend(&b, kind, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            let got = before - b.volume(1e-12).unwrap();
+            let want = taken(r, kind, at, top, taper);
+            assert!(
+                (got - want).abs() < 1e-6 * want,
+                "{label}: took off {got}, not {want}"
+            );
         }
     }
 }

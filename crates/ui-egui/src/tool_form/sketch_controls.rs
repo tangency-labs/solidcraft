@@ -306,6 +306,11 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Op
                 }
             });
         }
+        Control::FullWidthSegments { selected, options, targets } => {
+            ui.scope(|ui| {
+                ui_kit::segmented(ui, selected, options, ui_kit::Segments { targets, compact: true, proportional: true, ..Default::default() });
+            });
+        }
     }
     false
 }

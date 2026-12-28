@@ -369,6 +369,12 @@ impl SolveApp {
                 _ => {}
             }
         }
+        // An action without parameters is started, and New Design started so opens a tab of its own.
+        for step in &mut found {
+            if step["command"] == "file.new" && step["params"].is_null() {
+                step["params"] = serde_json::json!({"new_tab": true});
+            }
+        }
         found
     }
 

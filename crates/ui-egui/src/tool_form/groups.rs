@@ -5,6 +5,16 @@ use egui::{Align, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 use solidcraft_theme::Tokens;
 
 pub(crate) fn stack(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let mut add = Some(add);
+    stack_dyn(ui, &mut |ui| {
+        if let Some(f) = add.take() {
+            f(ui);
+        }
+    });
+}
+
+#[inline(never)]
+fn stack_dyn(ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)) {
     let t = Tokens::get();
     kit::scope(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(t.space_6, 0.0);
@@ -21,6 +31,16 @@ pub(crate) fn region(ui: &mut Ui, rect: Rect, key: impl egui::AsIdSalt) -> Ui {
 }
 
 pub(crate) fn block(ui: &mut Ui, key: &str, title_label: &str, first: bool, add: impl FnOnce(&mut Ui)) -> Rect {
+    let mut add = Some(add);
+    block_dyn(ui, key, title_label, first, &mut |ui| {
+        if let Some(f) = add.take() {
+            f(ui);
+        }
+    })
+}
+
+#[inline(never)]
+fn block_dyn(ui: &mut Ui, key: &str, title_label: &str, first: bool, add: &mut dyn FnMut(&mut Ui)) -> Rect {
     let t = Tokens::get();
     let top = ui.cursor().top();
     t.secondary_hline(ui.painter(), ui.max_rect().x_range(), top, t.dialog_rule);

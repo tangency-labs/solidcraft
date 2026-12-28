@@ -201,7 +201,8 @@ pub(crate) struct Field {
     pub(crate) edited: bool,
     prefilled: bool,
     pub(crate) grant_read: bool,
-    /// Actual folder interaction, separate from stored values protected as edits.
+    /// The person picked or typed this folder in the window: stored, prefilled and scripted values
+    /// count as edits, never as this.
     folder_chosen: bool,
     controls: Option<Map<String, Value>>,
     hook: Option<solidcraft_engine::plugin::dialog::FieldPatch>,
@@ -2492,7 +2493,8 @@ fn retain_edits(fields: &mut [(Field, Input)], previous: &[(Field, Input)]) {
         if let Some(value) = retained {
             *input = value;
             field.edited = old.edited;
-            field.folder_chosen = old.folder_chosen;
+            // Only a folder field asks for a choice, so only one can hand it on.
+            field.folder_chosen = old.folder_chosen && old.grant_read;
         }
     }
 }
@@ -4063,17 +4065,15 @@ fn body(
                         }
                     });
                     let after = crate::tool_form::adapter::active_phase(ui.ctx());
-                    let from_intent = phase != after;
                     let changed = *input != before;
-                    field.edited |= if from_intent { after == Some(crate::ui_intent::Phase::Commit) } else { row_edited || changed };
-                    if matches!(field.kind, Kind::Text { directory: true, .. }) {
-                        // Consent belongs to the path the person chose. Set intents may
-                        // replace or restore the path, but only the row can grant consent here.
-                        if from_intent {
-                            field.folder_chosen &= !changed;
-                        } else {
-                            field.folder_chosen |= row_edited;
-                        }
+                    if phase != after {
+                        // A value set from outside keeps the person's choice only while the path stays the same.
+                        field.edited |= after == Some(crate::ui_intent::Phase::Commit);
+                        field.folder_chosen &= !changed;
+                    } else if row_edited || changed {
+                        field.edited = true;
+                        // The folder the field names now is the person's pick only if they put it there.
+                        field.folder_chosen = !app.scripted_input;
                     }
                     if matches!(input, Input::Selection(_)) {
                         picks += 1;

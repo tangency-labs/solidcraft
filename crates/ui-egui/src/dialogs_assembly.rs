@@ -437,6 +437,22 @@ impl JointForm {
         }
     }
 
+    /// Apply made this joint and the window stays open for the next one (#42511): the type, how the
+    /// parts are picked and the Options stay. The name, Flip, the alignments, the position, the
+    /// limits and what was found for them belong to the pair of parts just joined.
+    pub(crate) fn start_next(&mut self, doc: &solidcraft_engine::doc::Document) {
+        let mut next = JointForm {
+            kind: self.kind,
+            between_faces: self.between_faces,
+            preview_alignment_on_hover: self.preview_alignment_on_hover,
+            capture_position: self.capture_position,
+            primary_order: self.primary_order,
+            ..JointForm::new(self.as_built, doc)
+        };
+        next.fit_limits(doc);
+        *self = next;
+    }
+
     fn select_kind(&mut self, kind: usize, doc: &solidcraft_engine::doc::Document) {
         if self.kind == kind {
             return;
@@ -1134,6 +1150,27 @@ fn nearest_pick(own: &[&solidcraft_engine::doc::ModelBody], p: Vec3, edges: bool
         }
     }
     best.map(|(_, sel)| sel)
+}
+
+/// The Joint, As-built Joint or Edit Joint window is open.
+pub(crate) fn joint_window_open(app: &SolveApp) -> bool {
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::Joint(_))))
+}
+
+/// A right-click in the 3D view while the Joint window is open: a menu to hide or isolate the part
+/// under the pointer, or beside the parts to show everything again (#40808). False when no such
+/// window is open, or when a right-click confirms the dialog's input instead (Preferences).
+pub(crate) fn open_part_menu(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
+    use crate::viewport::Hit;
+    if app.preferences.right_click_confirms || !joint_window_open(app) {
+        return false;
+    }
+    let body = crate::viewport::pick(app, proj, at).into_iter().find_map(|hit| match hit {
+        Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. } | Hit::CutFace { body, .. } if !body.is_empty() => Some(body),
+        _ => None,
+    });
+    crate::context_menu::open_for(app, at, crate::context_menu::Target::JointPart { body });
+    true
 }
 
 /// The Edit Joint dialog for a joint (by id). Its two sides show as the Joint dialog's do, each
@@ -5527,7 +5564,23 @@ pub fn browser_routes(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     }
 }
 
-/// The Joints folder at the top of the Browser: a row per joint (double-click edits, the menu
+/// When another subassembly starts to be edited in place, open the rows down to it if it has joints
+/// of its own: its Joints row starts open while it is edited ([`assembly_joints`]), so they are in
+/// view without a search for them. Only once, so a row closed by hand stays closed.
+fn show_edited_joints(app: &mut SolveApp) {
+    let edited = edited_assembly(&app.session);
+    if app.tree.edited_assembly.as_ref() == edited.as_ref().map(|(path, _)| path) {
+        return;
+    }
+    if let Some((path, component)) = &edited
+        && !owned_joints(&app.session.doc, path, *component).is_empty()
+    {
+        crate::browser::open_placements(app, path);
+    }
+    app.tree.edited_assembly = edited.map(|(path, _)| path);
+}
+
+/// The Joints folder at the top of the Browser: a row per joint of the design itself (double-click edits, the menu
 /// edits, drives, suppresses or deletes). Returns the joint whose row is under the pointer.
 pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, depth: usize) -> Option<u64> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
@@ -5545,18 +5598,13 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     if joints.is_empty() && origins.is_empty() {
         return None;
     }
-    // Otherwise it lists the joints of the assembly being edited: the design's own, or while a
-    // subassembly is edited in place, that subassembly's. Each subassembly lists its own joints
-    // in its own row. The row stays while any joint has a glyph, for its eye, which hides them all.
+    // Otherwise it lists the design's own joints, whichever component is active (#42091). Each
+    // subassembly lists its own in its own row, which is brought into view when it is edited. The
+    // row stays while any joint has a glyph, for its eye, which hides them all.
     if !searching {
         let doc = app.session.doc.clone();
-        match edited_assembly(&app.session) {
-            Some((path, component)) => {
-                let owned: HashSet<u64> = owned_joints(&doc, &path, component).into_iter().map(|j| j.id).collect();
-                joints.retain(|j| owned.contains(&j.0));
-            }
-            None => joints.retain(|j| design_owns_joint(&doc, j.0)),
-        }
+        joints.retain(|j| design_owns_joint(&doc, j.0));
+        show_edited_joints(app);
     }
     // Drawn like every other browser node (its fold, eye and rows publish `fold:Joints`,
     // `eye:Joints`, `row:<name>`). The folder's eye is its own: hiding it hides every joint's
@@ -5884,7 +5932,7 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
         let label = tr!("browser.joints_in", assembly = &assembly).to_string();
         // The design's folder keeps the key it always had, so whether it is open carries over.
         let group_key = if owner == 0 { format!("{key}/joints") } else { format!("{key}/joints-in:{owner}") };
-        if let Some(joint) = joint_group(app, rows, &list, &group_key, "joint_folder", &label, depth) {
+        if let Some(joint) = joint_group(app, rows, &list, &group_key, "joint_folder", &label, depth, false) {
             hovered = Some(joint);
         }
     }
@@ -5895,7 +5943,8 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
 /// Origin: the joints between the parts inside it, which no part outside it takes part in. A
 /// flexible occurrence of a linked subassembly lists the linked design's joints it has for
 /// itself; a subassembly made in this design lists its joints at each of its placements. It
-/// shows the joint icon alone, as the design's own Joints row does, and starts closed.
+/// shows the joint icon alone, as the design's own Joints row does, and starts closed, or open
+/// while the subassembly is the one edited in place.
 /// `component` is what the placement places. Returns the joint whose row is under the pointer.
 pub fn assembly_joints(
     app: &mut SolveApp,
@@ -5909,11 +5958,12 @@ pub fn assembly_joints(
         return None;
     }
     let joints = owned_joints(&app.session.doc, path, component);
-    joint_group(app, rows, &joints, &format!("{key}/own-joints"), "joint", "Joints", depth)
+    let edited = app.tree.edited_assembly.as_deref() == Some(path);
+    joint_group(app, rows, &joints, &format!("{key}/own-joints"), "joint", "Joints", depth, edited)
 }
 
-/// A closed-at-first group row of `joints` under `key` with `icon` and `label`, and a row per
-/// joint when it is open. Nothing is drawn for no joints. Returns the joint whose row is under
+/// A group row of `joints` under `key` with `icon` and `label`, open at first only when
+/// `start_open`, and a row per joint when it is open. Nothing is drawn for no joints. Returns the joint whose row is under
 /// the pointer.
 fn joint_group(
     app: &mut SolveApp,
@@ -5923,12 +5973,13 @@ fn joint_group(
     icon: &str,
     label: &str,
     depth: usize,
+    start_open: bool,
 ) -> Option<u64> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     if joints.is_empty() {
         return None;
     }
-    let open = is_open(app, key, false);
+    let open = is_open(app, key, start_open);
     let folder_shown = !app.session.folder_hidden("c0/joints");
     let hidden = joint_eye_note(folder_shown);
     // A closed group shows the worst state of the joints in it (#27039).
@@ -5949,7 +6000,7 @@ fn joint_group(
         },
     );
     if r.fold || r.clicked {
-        toggle(app, key, false);
+        toggle(app, key, start_open);
     }
     if !open {
         return None;
