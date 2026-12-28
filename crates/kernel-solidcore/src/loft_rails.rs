@@ -496,6 +496,22 @@ fn railed_ending(
         out_along.push(v0);
         let ends: Vec<(&Anchor, &Anchor)> =
             rails.iter().map(|r| r.anchors.get(i).zip(r.anchors.get(i + 1)).ok_or_else(|| fail("rail"))).collect::<Result<_>>()?;
+        // Between two rails that pass each other the sections would shrink to nothing and turn over.
+        if matches!(fit, RailFit::Scale | RailFit::LeaningWarp) {
+            if let [(a0, a1), (b0, b1)] = ends.as_slice() {
+                solidcore_ops::sweep::railed::check_scale_rail_span([[a0.g, a1.g], [b0.g, b1.g]], n, closed)
+                    .map_err(|e| match e {
+                        solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. } => KernelError::Stopped(format!("loft rails: {e}")),
+                        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("loft rails: {m}")),
+                        solidcore_ops::Error::Refused { .. } => KernelError::Invalid(format!(
+                            "the two guide rails pass each other round the sections between sections {} and {}: each has to end on its own side of the other",
+                            i + 1,
+                            i + 2
+                        )),
+                        _ => fail(&e.to_string()),
+                    })?;
+            }
+        }
         let start: Vec<(usize, f64)> = ends.iter().map(|(a0, _)| a0.at).collect();
         // The plain loft's station `f` of the way through the span, each guided point of it with
         // its rail's point and its wire parameter, and the station's plane's normal, walking each

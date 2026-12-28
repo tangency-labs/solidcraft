@@ -6,10 +6,12 @@
     clippy::indexing_slicing
 )]
 
+use solidcore::curve::arc::ArcDefinition;
 use solidcore::curve::curve::Curve;
 use solidcore::curve::hermite_curve::HermiteCurve;
 use solidcore::error::sweep::SweepFailure;
 use solidcore::error::{Reason, SolidError};
+use solidcore::mass::integrator::properties::{brep_area, brep_volume_default};
 use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
@@ -18,6 +20,248 @@ use solidcore::surface::surface::SurfaceKind;
 use solidcore::sweep::loft_rails::{loft_rails, RailLoftOptions, RailSection, RailedLoft};
 use solidcore::sweep::stations::RailFit;
 use solidcore::Kernel;
+
+/// The issue's 20 by 20 square, with four separate section curves.
+fn scale_square(z: f64) -> Vec<Curve> {
+    let corners = [
+        Point3::new(-10.0, -10.0, z),
+        Point3::new(10.0, -10.0, z),
+        Point3::new(10.0, 10.0, z),
+        Point3::new(-10.0, 10.0, z),
+    ];
+    corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&a, &b)| line(a, b))
+        .collect()
+}
+
+fn scale_sections<'a>(lower: &'a [Curve], upper: &'a [Curve]) -> [RailSection<'a>; 2] {
+    [
+        RailSection {
+            origin: Point3::ZERO,
+            normal: Vec3::Z,
+            curves: lower.iter().collect(),
+        },
+        RailSection {
+            origin: Point3::new(0.0, 0.0, 40.0),
+            normal: Vec3::Z,
+            curves: upper.iter().collect(),
+        },
+    ]
+}
+
+#[test]
+fn square_scale_rails_that_pass_are_refused_for_sheets_and_solids() {
+    let mut k = Kernel::default();
+    let (lower, upper) = (scale_square(0.0), scale_square(40.0));
+    let sections = scale_sections(&lower, &upper);
+    let fixed = line(
+        Point3::new(10.0, -10.0, 0.0),
+        Point3::new(10.0, -10.0, 40.0),
+    );
+    let start = Point3::new(-10.0, -10.0, 0.0);
+    let end = Point3::new(10.0, 0.0, 40.0);
+    // The guided parameters are 1.5 f and 1: at f = 2/3 their source chord is zero.
+    // The straight rail targets there are (10/3, -10/3) and (10, -10), still apart.
+    // A cubic guide has the same affine guided parameters, irrespective of its interior.
+    let curved = spline(
+        3,
+        &[
+            start,
+            Point3::new(2.0, -10.0, 12.0),
+            Point3::new(18.0, 5.0, 28.0),
+            end,
+        ],
+        &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    );
+    for passing in [line(start, end), curved] {
+        for cap in [false, true] {
+            let opts = RailLoftOptions {
+                closed: true,
+                cap,
+                ..RailLoftOptions::new(1e-6)
+            };
+            match loft_rails(&mut k, &sections, &[&passing, &fixed], &opts) {
+                Err(e) => assert!(
+                    e.to_string()
+                        .contains("guide rails pass each other round the sections"),
+                    "{e}"
+                ),
+                Ok(_) => panic!("passing rails built, cap = {cap}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn two_circles_with_a_scale_rail_past_the_other_are_refused() {
+    let mut k = Kernel::default();
+    let circle = |z| {
+        Curve::arc(
+            &k,
+            &ArcDefinition {
+                centre: Point3::new(0.0, 0.0, z),
+                axis: Vec3::Z,
+                reference: Vec3::X,
+                radius: 10.0,
+                start: 0.0,
+                end: std::f64::consts::TAU,
+            },
+        )
+        .unwrap()
+    };
+    let (lower, upper) = ([circle(0.0)], [circle(40.0)]);
+    let sections = scale_sections(&lower, &upper);
+    let angle = 100.0 * std::f64::consts::PI / 180.0;
+    let passing = line(
+        Point3::new(10.0, 0.0, 0.0),
+        Point3::new(10.0 * det::cos(angle), 10.0 * det::sin(angle), 40.0),
+    );
+    let fixed = line(Point3::new(0.0, 10.0, 0.0), Point3::new(0.0, 10.0, 40.0));
+    // The guided point runs continuously from 0 to 100 degrees in the circle's rational
+    // parameter, past the fixed 90-degree point. The exact meeting fraction need not be 0.9.
+    for cap in [false, true] {
+        let opts = RailLoftOptions {
+            closed: true,
+            cap,
+            ..RailLoftOptions::new(1e-6)
+        };
+        match loft_rails(&mut k, &sections, &[&passing, &fixed], &opts) {
+            Err(e) => assert!(
+                e.to_string()
+                    .contains("guide rails pass each other round the sections"),
+                "{e}"
+            ),
+            Ok(_) => panic!("passing circle rails built, cap = {cap}"),
+        }
+    }
+}
+
+#[test]
+fn scale_rails_on_their_own_side_keep_the_square_prism() {
+    let mut k = Kernel::default();
+    let (lower, upper) = (scale_square(0.0), scale_square(40.0));
+    let sections = scale_sections(&lower, &upper);
+    let fixed = line(
+        Point3::new(10.0, -10.0, 0.0),
+        Point3::new(10.0, -10.0, 40.0),
+    );
+    // Corner-to-corner, corner-to-middle, and a close approach still short of passing.
+    // Both guided points and targets lie at the same affine places on the bottom side:
+    // every map is the identity. Wall area = 4*20*40 = 3200; volume = 20*20*40 = 16000.
+    for x in [-10.0, 0.0, 9.99] {
+        let moving = line(Point3::new(-10.0, -10.0, 0.0), Point3::new(x, -10.0, 40.0));
+        for cap in [false, true] {
+            let opts = RailLoftOptions {
+                closed: true,
+                cap,
+                ..RailLoftOptions::new(1e-6)
+            };
+            let mut made = loft_rails(&mut k, &sections, &[&moving, &fixed], &opts).unwrap();
+            let value = if cap {
+                brep_volume_default(&k, &mut made.skin.brep, 1e-9).unwrap()
+            } else {
+                brep_area(&k, &mut made.skin.brep, 1e-9).unwrap()
+            };
+            let want = if cap { 16000.0 } else { 3200.0 };
+            assert!(
+                (value - want).abs() < 1e-6,
+                "x = {x}, cap = {cap}: {value} vs {want}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_genuine_quarter_turn_scale_loft_still_builds() {
+    let mut k = Kernel::default();
+    let triangle = |z, quarter| {
+        let points = [(-10.0, -5.0), (10.0, -5.0), (0.0, 10.0)].map(|(x, y)| {
+            if quarter {
+                Point3::new(-y, x, z)
+            } else {
+                Point3::new(x, y, z)
+            }
+        });
+        points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .map(|(&a, &b)| line(a, b))
+            .collect::<Vec<_>>()
+    };
+    let (lower, upper) = (triangle(0.0, false), triangle(40.0, true));
+    let sections = scale_sections(&lower, &upper);
+    let a = line(Point3::new(-10.0, -5.0, 0.0), Point3::new(5.0, -10.0, 40.0));
+    let b = line(Point3::new(10.0, -5.0, 0.0), Point3::new(5.0, 10.0, 40.0));
+    let opts = RailLoftOptions {
+        closed: true,
+        cap: true,
+        ..RailLoftOptions::new(1e-6)
+    };
+    let mut made = loft_rails(&mut k, &sections, &[&a, &b], &opts).unwrap();
+    // Every vertex follows ((1-f) + i f) times its initial position, genuinely turning
+    // through pi/2 with positive scale. Area = 150*((1-f)^2 + f^2), so volume =
+    // 150*40*integral_0^1 ((1-f)^2 + f^2) df = 4000 mm^3.
+    let got = brep_volume_default(&k, &mut made.skin.brep, 1e-9).unwrap();
+    assert!((got - 4000.0).abs() < 1e-6, "{got} vs 4000");
+}
+
+#[test]
+fn positive_scale_growth_without_passing_is_kept() {
+    let mut k = Kernel::default();
+    let (lower, upper) = (scale_square(0.0), scale_square(40.0));
+    let sections = scale_sections(&lower, &upper);
+    let rail = |x| {
+        spline(
+            2,
+            &[
+                Point3::new(x, -10.0, 0.0),
+                Point3::new(3.0 * x, -30.0, 20.0),
+                Point3::new(x, -10.0, 40.0),
+            ],
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+    };
+    let (a, b) = (rail(-10.0), rail(10.0));
+    let opts = RailLoftOptions {
+        closed: true,
+        cap: true,
+        ..RailLoftOptions::new(1e-6)
+    };
+    let mut made = loft_rails(&mut k, &sections, &[&a, &b], &opts).unwrap();
+    // z = 40 f; the similarity's scale is 1 + 4 f(1-f), always positive.
+    // Volume = 16000 integral_0^1 (1 + 4 f(1-f))^2 df = 16000 * 43/15.
+    let want = 16000.0 * 43.0 / 15.0;
+    let got = brep_volume_default(&k, &mut made.skin.brep, 1e-9).unwrap();
+    // At most 160 mm of perimeter over 40 mm of height, perturbed by the 1e-6 mm
+    // rail certificate: twice perimeter*height*tolerance is below 0.02 mm^3.
+    assert!((got - want).abs() < 0.02, "{got} vs {want}");
+}
+
+#[test]
+fn a_cancelled_scale_loft_is_stopped_before_refusing_rails() {
+    let mut k = Kernel::default();
+    let (lower, upper) = (scale_square(0.0), scale_square(40.0));
+    let sections = scale_sections(&lower, &upper);
+    let a = line(Point3::new(-10.0, -10.0, 0.0), Point3::new(10.0, 0.0, 40.0));
+    let b = line(
+        Point3::new(10.0, -10.0, 0.0),
+        Point3::new(10.0, -10.0, 40.0),
+    );
+    let token = solidcore::kernel::CancelToken::new();
+    token.cancel();
+    k.set_cancel_token(token);
+    let opts = RailLoftOptions {
+        closed: true,
+        cap: true,
+        ..RailLoftOptions::new(1e-6)
+    };
+    assert!(matches!(
+        loft_rails(&mut k, &sections, &[&a, &b], &opts),
+        Err(SolidError::Cancelled { .. })
+    ));
+}
 
 /// A B-spline curve of `degree` through the control points `points` with the full knots
 /// `knots`.

@@ -274,6 +274,29 @@ fn rails_the_loft_cannot_follow_are_refused() {
     }
 }
 
+/// The public sheet and solid entry points must both reach solidcore's span predicate, before
+/// the finite station list misses the singular guided chord at two-thirds of the height.
+#[test]
+fn public_scale_lofts_name_rails_passing_round_sections() {
+    let sections = [(at(0.0), square(10.0)), (at(40.0), square(10.0))];
+    let rails = [vec![Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 0.0, 40.0)], vec![Vec3::new(10.0, -10.0, 0.0), Vec3::new(10.0, -10.0, 40.0)]];
+    let sheet: Vec<_> = sections.iter().map(|(plane, shape)| (*plane, shape.segs.clone())).collect();
+    for made in [loft_with_rails(&sections, &rails, RailFit::Scale), loft_sheet_with_rails(&sheet, &rails, RailFit::Scale)] {
+        match made {
+            Err(KernelError::Invalid(m)) => assert!(m.contains("guide rails pass each other round the sections"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn cancelled_span_check_keeps_the_stop() {
+    let token = solidcore_ops::cancel::CancelToken::new();
+    token.cancel();
+    let result = solidcore_ops::cancel::within(&token, || solidcore_ops::sweep::railed::check_scale_rail_span([[0.0, 1.5], [1.0, 1.0]], 4, true));
+    assert!(matches!(result, Err(solidcore_ops::Error::Cancelled)));
+}
+
 /// Six rails around a loft between equal circles, all bulging out to radius 15 halfway up: the
 /// rails' solid of revolution (as one rail makes it), and every rail on the loft.
 #[test]

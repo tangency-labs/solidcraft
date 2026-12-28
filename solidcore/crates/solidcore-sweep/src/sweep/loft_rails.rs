@@ -81,6 +81,9 @@
 //! section at its middle, or two rails meeting
 //! (the station shrinks to nothing, within `1e-6` of the loft's size, SolidCraft's convention);
 //! a tolerance not finite and positive.
+//! Two rails whose guided points pass each other round a section are refused before stations
+//! are made: the scale fit would divide by their vanishing chord, whether or not a station
+//! happened to stand there ([`check_scale_rail_span`]).
 //!
 //! **One profile along two rails ([`sweep_two_rails`]).** The two-rail sweep (Piegl and
 //! Tiller, *The NURBS Book*, 2nd ed., §10.4: a sweep as a skin through placed sections): an open
@@ -1183,6 +1186,74 @@ fn interpolate_g(g0: f64, g1: f64, f: f64, n: usize, closed: bool) -> f64 {
     (g0 + f * d).rem_euclid(n)
 }
 
+/// Refuses two rails whose guided points pass each other in one span of a scale loft.
+/// `ends[r]` is rail `r`'s wire parameter on the first and last sections, each with `curves`
+/// curves. The parameters are those used by the station fit, after section pairing.
+///
+/// In the section plane the similarity takes the chord `a` between the guided points onto
+/// the chord `r` between their rail targets: its complex multiplier is `r / a`. If the guided
+/// parameters meet, `a` vanishes and this fit is singular. Inside a smooth section piece the
+/// chord changes direction by half a turn through that zero; at a corner its one-sided
+/// directions differ, but it still vanishes. A large positive scale with no passing is not
+/// refused here.
+///
+/// The station interpolates *wire parameters*, not distances along the rails. Each lifted
+/// parameter is affine in the span fraction even for curved rails and rational sections.
+/// Their difference therefore meets a multiple of `curves` exactly when its two ends
+/// straddle that multiple (zero alone on an open wire). Compare the lifts as (whole laps,
+/// parameter) pairs: integer comparisons and comparisons of the supplied finite doubles
+/// give an exact predicate, without adding a lap in floating point or sampling the span.
+///
+/// # Errors
+///
+/// `InvalidInput` for a count or parameter outside its range, or when the rails pass each
+/// other round the sections, so their scale fit is singular.
+pub fn check_scale_rail_span(ends: [[f64; 2]; 2], curves: usize, closed: bool) -> Result<()> {
+    if !(1..=MAX_CURVES).contains(&curves) {
+        return Err(invalid("a rail span's section curve count"));
+    }
+    #[allow(clippy::cast_precision_loss)] // at most MAX_CURVES
+    let n = curves as f64;
+    if !ends.iter().flatten().all(|g| (0.0..=n).contains(g)) {
+        return Err(invalid(
+            "a rail span's guided parameter outside its section",
+        ));
+    }
+    let [[a0, a1], [b0, b1]] = ends;
+    // Exactly the shorter-way choice of `interpolate_g`, including its half-lap tie.
+    let lap = |g0: f64, g1: f64| -> i32 {
+        if closed && g1 - g0 > n / 2.0 {
+            -1
+        } else if closed && g1 - g0 < -n / 2.0 {
+            1
+        } else {
+            0
+        }
+    };
+    let lift = |g: f64, lap: i32| {
+        if g == n {
+            (lap + 1, 0.0)
+        } else {
+            (lap, if g == 0.0 { 0.0 } else { g })
+        }
+    };
+    let compare = |a: (i32, f64), b: (i32, f64)| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1));
+    let (al, bl) = (lap(a0, a1), lap(b0, b1));
+    // Each shorter-way lift moves by at most half a lap. The difference starts within
+    // one lap of zero and ends within two, so these are all possible whole-lap crossings.
+    let laps = if closed { -2..=2 } else { 0..=0 };
+    for offset in laps {
+        let start = compare(lift(a0, 0), lift(b0, offset));
+        let end = compare(lift(a1, al), lift(b1, bl + offset));
+        if start.is_eq() || end.is_eq() || start != end {
+            return Err(invalid(
+                "the two guide rails pass each other round the sections: the loft's scale fit would turn over",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The point at wire parameter `g` of a station's curves.
 fn wire_point(curves: &[(Plain, NurbCurve)], g: f64) -> Result<Point3> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // floored, clamped
@@ -1559,6 +1630,16 @@ impl<'a> Loft<'a> {
         }
         loft.normals = normals;
         loft.anchors = loft.anchor_rails(k, &planar_hits)?;
+        if opts.fit == RailFit::Scale {
+            if let [a, b] = loft.anchors.as_slice() {
+                for (a, b) in a.windows(2).zip(b.windows(2)) {
+                    k.check_cancelled(OP)?;
+                    if let ([a0, a1], [b0, b1]) = (a, b) {
+                        check_scale_rail_span([[a0.g, a1.g], [b0.g, b1.g]], n, opts.closed)?;
+                    }
+                }
+            }
+        }
         loft.centred = loft.guided_at_the_middles()?;
         Ok(loft)
     }
@@ -2019,6 +2100,7 @@ pub fn loft_rails_space(
     rails: &[&Curve],
     opts: &RailLoftOptions,
 ) -> Result<RailedLoft> {
+    k.check_cancelled(OP)?;
     let loft = Loft::new(k, sections, rails, opts)?;
     let spans = sections.len() - 1;
     // the sections, with the rails' own hits
@@ -2550,6 +2632,40 @@ fn certify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_rail_passing_is_decided_over_the_whole_span() {
+        for closed in [false, true] {
+            // Square: g_a = 1.5 f, g_b = 1. They meet at f = 2/3, off a dyadic grid.
+            assert!(check_scale_rail_span([[0.0, 1.5], [1.0, 1.0]], 4, closed).is_err());
+            assert!(check_scale_rail_span([[1.0, 1.0], [0.0, 1.5]], 4, closed).is_err());
+            // An arbitrarily small positive gap is not passing. No length/scale cutoff.
+            let before = 1.0 - f64::EPSILON;
+            assert!(check_scale_rail_span([[0.0, before], [1.0, 1.0]], 4, closed).is_ok());
+            // Both points really travel a quarter of the square, keeping their order.
+            assert!(check_scale_rail_span([[0.0, 1.0], [1.0, 2.0]], 4, closed).is_ok());
+        }
+        // A single rational circle has one wire parameter range, not four edges.
+        assert!(check_scale_rail_span([[0.0, 0.3], [0.25, 0.25]], 1, true).is_err());
+        // A crossing through the closed wire's seam: the unwrapped ends exchange order.
+        assert!(check_scale_rail_span([[3.5, 0.5], [0.5, 3.5]], 4, true).is_err());
+        // Both cross the seam together, keeping a positive gap.
+        assert!(check_scale_rail_span([[3.5, 0.5], [3.75, 0.75]], 4, true).is_ok());
+        // The positive gap survives even when adding a lap in doubles would lose it.
+        assert!(check_scale_rail_span([[3.5, 0.0], [3.75, 1e-20]], 4, true).is_ok());
+        assert!(check_scale_rail_span([[0.0, f64::NAN], [1.0, 1.0]], 4, true).is_err());
+        assert!(check_scale_rail_span([[0.0, 0.0], [1.0, 1.0]], 0, true).is_err());
+    }
+
+    #[test]
+    fn a_quarter_turn_similarity_keeps_its_map() {
+        check_scale_rail_span([[0.0, 0.0], [1.0, 1.0]], 4, true).unwrap();
+        let pairs = [(Point3::ZERO, Point3::ZERO), (Vec3::X, Vec3::Y)];
+        let map = station_map(&pairs, &[], Point3::ZERO, Vec3::Z, RailFit::Scale, 1.0).unwrap();
+        // Multiplication by i: (x, y, z) -> (-y, x, z), exactly a quarter turn.
+        let p = Point3::new(2.0, 3.0, 4.0);
+        assert!((map.apply(p) - Point3::new(-3.0, 2.0, 4.0)).length() < 1e-14);
+    }
 
     #[test]
     fn a_relative_tolerance_is_its_fraction_of_the_size_at_least_the_floor() {
