@@ -40131,7 +40131,7 @@ fn new_offsets_on_nets(doc: &Document, st: &ModelState) -> Option<(ModelState, V
             continue;
         }
         // (a body that can't be put on its nets stays as it is: its faces are then taken as they reach)
-        if let Ok((net, _)) = kernel::convert_to_nurbs(&b.body, &faces) {
+        if let Ok((net, _)) = kernel::nets::convert_to_nurbs(&b.body, &faces) {
             changed.push(OnNets { was: std::mem::replace(&mut b.body, net.clone()), net });
         }
     }
