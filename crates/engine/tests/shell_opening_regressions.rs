@@ -440,3 +440,22 @@ fn an_opened_plate_round_a_boss_with_a_rounded_foot_is_clear() {
         assert!((got - want).abs() < 1e-6 * want, "{t} mm: volume {got}, want {want}");
     }
 }
+
+/// #42675: where metal is left over the opening, the Shell says so. A pocket with rounded corners, one of its
+/// walls opened, walls outward: the rounds beside it can't be moved out here so that they end flush, and the
+/// walls of 2 mm run on over the opened one. Direction Inside keeps it clear and says nothing.
+#[test]
+fn metal_left_over_an_opening_is_said() {
+    let said = |direction: &str| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 16}));
+        run(&mut s, "solid.box", json!({"corner": [10, 8, 6], "length": 20, "width": 14, "height": 12, "operation": "cut"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[10, 8, 11], [30, 8, 11], [10, 22, 11], [30, 22, 11]], "radius": 3}));
+        run(&mut s, "solid.shell", json!({"faces": [[20, 8, 11]], "thickness": 2, "direction": direction}));
+        s.model.results.last().unwrap().warning.clone().unwrap_or_default()
+    };
+    let outside = said("outside");
+    assert!(outside.contains("metal stands over the opening near ["), "{outside}");
+    let inside = said("inside");
+    assert!(!inside.contains("over the opening"), "{inside}");
+}
