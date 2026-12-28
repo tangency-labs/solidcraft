@@ -28,10 +28,10 @@ fn holds(s: &mut Session, when: &str, want: [(&str, f64, u64); 2]) {
 fn rounds_that_stop_at_a_slight_bend_saved_by_0_75_0_open_as_saved() {
     let quarter = PI / 4.0;
     let plate = |bend: f64| {
-        let (sin, cos) = bend.to_radians().sin_cos();
+        let (sin, cos) = bend.to_radians().det_sin_cos();
         10.0 * (900.0 + 40.0 * cos * (30.0 - 20.0 * sin)) - (1.0 - quarter) * 30.0
     };
-    let runs_on = |bend: f64| (5.0 / 6.0 - quarter) / bend.to_radians().tan();
+    let runs_on = |bend: f64| (5.0 / 6.0 - quarter) / bend.to_radians().det_tan();
     let saved = [("B3", plate(3.0), 9), ("B8", plate(8.0), 9)];
     let rebuilt = [("B3", plate(3.0) - runs_on(3.0), 8), ("B8", plate(8.0) - runs_on(8.0), 8)];
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-stops-at-a-bend-0.75.0.sc");
