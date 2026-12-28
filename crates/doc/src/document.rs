@@ -954,8 +954,8 @@ impl Extent {
     }
 }
 
-/// A To / From Object that is a construction plane or point, not a body face: see
-/// [`Extent::to_ref`].
+/// A persistent reference that follows construction features when copied. Used for
+/// To / From Object ([`Extent::to_ref`]) and directed walls ([`RibGrowth`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ObjectRef(pub GeoRef);
@@ -1189,6 +1189,16 @@ pub enum ScaleAbout {
     /// A picked vertex, sketch point, construction point, circular edge or face (a flat face's
     /// middle, a hole's or shaft's round end), found by its reference.
     Pick { at: GeoRef },
+}
+
+/// A straight wall's growth, independent of the sketch plane and of its run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RibGrowth {
+    /// Unitless components in the feature's frame. Only their ratio matters.
+    Vector { dir: Dir },
+    /// A picked straight edge, sketch line or axis, resolved again at each rebuild.
+    Reference { line: ObjectRef },
 }
 
 /// Revolve axis.
@@ -3119,6 +3129,9 @@ pub enum FeatureKind {
         /// plane) instead of across the plane from the curves.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         normal: bool,
+        /// A directed straight wall. Absent for the original In plane and Normal modes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        growth: Option<RibGrowth>,
         /// Run the curves' open ends on in their own direction until they meet the body, so the
         /// wall reaches the face beyond them. Ribs saved before this option have none and end
         /// where their curves end (#13019).
@@ -4242,6 +4255,12 @@ pub enum FeatureKind {
         /// Source-scoped refined Form seam. Ordinary Stitch has no seam record.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form_seam: Option<Box<crate::forms::RefinedWeldSeam>>,
+        /// Two sheets that run on into each other across a seam a third ends on are joined there
+        /// where the order they are picked in left them facing opposite ways (#38412). Written for
+        /// every Stitch made since. Missing in older designs, whose sheets are sewn as they were,
+        /// so that what a later feature picked on them is still there.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        faces_one_way: bool,
     },
     /// Surface bodies thickened into solids along their normals (by half each way when
     /// `symmetric`).
@@ -4616,6 +4635,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Tolerance")]
         tolerance: Option<Expr>,
+        /// Two sheets that run on into each other across a seam a third ends on are joined there
+        /// where the order they are picked in left them facing opposite ways (#38412). Written for
+        /// every Midsurface made since. Missing in older designs, whose sheets are sewn as they were,
+        /// so that what a later feature picked on them is still there.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        faces_one_way: bool,
     },
     /// A strip of ruled surface `distance` wide hanging off the chain of `body`'s edges through
     /// `edges`, as a new surface body: along `mode` (`angle` from `direction`, or from the

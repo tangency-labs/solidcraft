@@ -729,6 +729,14 @@ a smooth edge that ends on the round's own edge, at the end's vertex, where the 
 no edge with the end face. Tests: `solidcore-ops/tests/tangent_rollover.rs`, module
 `seam_beside_a_slanted_end`.
 
+**An End at the sharp closing corner of a wall.** The trace runs on past both ends of its edge. Along
+the rim of one wall that closes on itself in a sharp corner it runs round again, so the round and
+its rail pass that corner twice, a whole turn apart and equally near it. An end there is not
+found by its point alone: the rail's two ends are the pair whose section runs beside the edge
+(`rail_ends_on_one_pass`), and the two ends of the end rib lie on one pass of the round
+(`ends_on_one_pass`). Test:
+`a_rim_round_to_a_sharp_corner_of_a_closed_wall_builds_wherever_the_part_stands`.
+
 ![Plan views of the four corner kinds: mitre crease, swept torus, ball sphere patch, setback hole.](generic-blend/corner-events.svg)
 
 *Figure 6. Corner events. Mitre: the rounds run on and are cut on their crossing, a crease on the
@@ -1269,7 +1277,10 @@ between a plane square to its axis and a coaxial cylinder, whose ends are cut by
 (`crate::blend::fillet_outline`). A round that passes the rim within the tolerance, or whose rail
 stays on its wall, a round wider than both its faces (no ball tangent to one face and through
 the other's rim), and every other configuration (a round of several, curved end faces) is trimmed
-at its crease as above. Tests: `round_past_its_wall_on_the_continued_wall.rs`.
+at its crease as above. Tests: `round_past_its_wall_on_the_continued_wall.rs`. A lone round between
+such faces that was asked to keep the edges and moves one all the same, curved end faces included,
+is counted (`solidcore_ops::rounds_rolled_past`), so that a caller can say so. Test: `blend.rs`
+`rounds_rolled_past_counts_a_round_wider_than_both_its_faces`.
 
 A round or chamfer of a whole circular rim between a plane square to its axis and a coaxial
 cylinder, wider than one of the two faces whose far side is a concave coaxial circle (a short

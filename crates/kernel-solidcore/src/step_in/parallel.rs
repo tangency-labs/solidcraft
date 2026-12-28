@@ -53,6 +53,9 @@ pub(super) struct Part {
     pub file_faces: usize,
     /// The file face of each kernel face.
     pub face_origin: Vec<u64>,
+    /// The number each kernel face has in the order the file lists the shells in, where that is
+    /// another one than the body's ([`crate::ImportedBody::face_numbers`]).
+    pub face_numbers: Option<Vec<usize>>,
     /// No B-rep could be made of the whole solid, and this is why: the body is a surface body of
     /// the faces that read ([`surface_part`]).
     pub refused: Option<String>,
@@ -375,7 +378,7 @@ fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
                     tessellated::read(ex, *item, units.units.len).map_err(|msg| Failure { read: true, msg })?;
                 let body = crate::mesh_body(&positions, &triangles).map_err(|e| Failure { read: true, msg: e.to_string() })?;
                 let closed = body.is_closed_mesh();
-                let mut part = Part { body, closed, file_faces: 0, face_origin: Vec::new(), refused: None, split_edges: 0 };
+                let mut part = Part { body, closed, file_faces: 0, face_origin: Vec::new(), face_numbers: None, refused: None, split_edges: 0 };
                 let read: Vec<Note> = left_out.into_iter().map(|why| Note::LeftOut(format!("left out: {why}"))).collect();
                 if let Some(note) = missing_note(&part, &read) {
                     part.body = part.body.with_import_note(note);
@@ -542,6 +545,39 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>, ah
         }
     }
 
+    // What still fails may be a side narrower than twice its edge's gap, which no heal above can take:
+    // they grow no tolerance.
+    if let Some(own) = &latest_check {
+        match crate::tolerance_heal::heal_narrow_sides(&current_body, own) {
+            Ok(Some((body, narrow))) => {
+                let of = |faces: &[usize]| -> Option<(Vec<u64>, Vec<usize>)> {
+                    faces.iter().map(|&f| Some((*current_origin.get(f)?, *current_source.get(f)?))).collect()
+                };
+                let Some((origin, mapped_source)) = of(&narrow.face_source) else {
+                    return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+                        "the narrow side heal of item #{item} named a face the part does not have"
+                    ))));
+                };
+                summaries.push(narrow.summary());
+                current_body = body;
+                current_origin = origin;
+                current_source = mapped_source;
+                latest_check = narrow.check;
+                any_kept = true;
+            }
+            Ok(None) => {}
+            Err(KernelError::Heal(crate::HealFailure::Stopped)) => return Healed::Stopped,
+            Err(e @ KernelError::Internal(_)) => {
+                if !any_kept {
+                    return Healed::CouldNotRun(e);
+                }
+                log::warn!(target: "step", "the narrow side heal of item #{item} failed after earlier heal: {e}");
+            }
+            // the part stands as the heals before left it
+            Err(e) => log::debug!(target: "step", "the narrow side heal of item #{item} could not run: {e}"),
+        }
+    }
+
     if !any_kept {
         return Healed::NotKept;
     }
@@ -550,6 +586,7 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>, ah
         closed: part.closed,
         file_faces: part.file_faces,
         face_origin: current_origin,
+        face_numbers: None,
         refused: part.refused.clone(),
         split_edges: part.split_edges,
     };
@@ -661,22 +698,24 @@ pub(super) fn smlib_part_mode(
 /// turned over (exactly, on the record) and they are turned back on SMLib's body: the body faces
 /// as the file does, and each of its faces is known to be the record's face it was.
 pub(super) fn solid_part(solid: &solidcore_step::topology::Solid) -> std::result::Result<Part, Failure> {
-    record_part_with(&solid.brep, &solid.face_origin, solid.sheet, solid.enclosing_shell_first)
+    record_part_with(&solid.brep, &solid.face_origin, solid.sheet, solid.enclosing_shell_first, &solid.shell_as_listed)
 }
 
 /// [`solid_part`] of a record given as plain data: the record, the file face each of its faces
 /// is, and whether it is a sheet.
 pub(super) fn record_part(record: &solidcore_record::brep::Brep, face_origin: &[u64], sheet: bool) -> std::result::Result<Part, Failure> {
-    record_part_with(record, face_origin, sheet, false)
+    record_part_with(record, face_origin, sheet, false, &[])
 }
 
 /// [`record_part`] of a record whose regions list their enclosing shell first
-/// (`enclosing_first`, [`solidcore_step::topology::Solid::enclosing_shell_first`]).
+/// (`enclosing_first`, [`solidcore_step::topology::Solid::enclosing_shell_first`]), or whose shells
+/// the file lists in another order (`listed`, [`solidcore_step::topology::Solid::shell_as_listed`]).
 fn record_part_with(
     record: &solidcore_record::brep::Brep,
     face_origin: &[u64],
     sheet: bool,
     enclosing_first: bool,
+    listed: &[u32],
 ) -> std::result::Result<Part, Failure> {
     let failed = |e: KernelError| Failure { read: false, msg: e.to_string().trim_start_matches("the operation failed: ").to_string() };
     let r = record;
@@ -730,7 +769,24 @@ fn record_part_with(
     // The file's faces are the record's, however many faces SMLib's body has.
     let file_faces = face_origin.len();
     let face_origin = of_record.iter().map(|f| face_origin.get(*f).copied()).collect::<Option<Vec<u64>>>().ok_or_else(renumbered)?;
-    Ok(Part { body, closed: !sheet, file_faces, face_origin, refused: None, split_edges })
+    Ok(Part { body, closed: !sheet, file_faces, face_origin, face_numbers: numbers_as_listed(&of_record, listed), refused: None, split_edges })
+}
+
+/// The number each face of a body has when its shells are taken in the order the file lists them
+/// (`listed`, for each record face; `of_record` is the record face each of the body's faces is).
+/// A body's faces go shell by shell, so within a shell their order stays. `None` where the body
+/// has the shells in that order.
+fn numbers_as_listed(of_record: &[usize], listed: &[u32]) -> Option<Vec<usize>> {
+    if listed.is_empty() {
+        return None;
+    }
+    let mut order: Vec<(u32, usize)> = of_record.iter().enumerate().map(|(k, f)| Some((*listed.get(*f)?, k))).collect::<Option<_>>()?;
+    order.sort_unstable();
+    let mut numbers = vec![0; order.len()];
+    for (number, (_, k)) in order.into_iter().enumerate() {
+        *numbers.get_mut(k)? = number;
+    }
+    Some(numbers)
 }
 
 fn renumbered() -> Failure {
@@ -977,6 +1033,7 @@ fn stitched_part(pieces: &[(u64, Body)], file_faces: usize, refused: &str) -> cr
             closed: false,
             file_faces,
             face_origin: vec![*face],
+            face_numbers: None,
             refused: Some(refused.to_string()),
             split_edges: 0,
         });
@@ -997,7 +1054,7 @@ fn stitched_part(pieces: &[(u64, Body)], file_faces: usize, refused: &str) -> cr
         .filter(|o| o.len() == body.face_count())
         .ok_or_else(|| KernelError::Failed("a stitched face from no one face".into()))?;
     let closed = !body.is_surface();
-    Ok(Part { body, closed, file_faces, face_origin, refused: Some(refused.to_string()), split_edges: 0 })
+    Ok(Part { body, closed, file_faces, face_origin, face_numbers: None, refused: Some(refused.to_string()), split_edges: 0 })
 }
 
 /// Distinct parts each thread weighing an assembly's parts on its first fill is given at least.
@@ -1084,7 +1141,7 @@ impl Queue {
     }
 
     fn enqueue_plan_index(&mut self, reader: &super::Reader, plan_idx: usize, batch: &mut Vec<QueuedJob>) {
-        let Some(p) = reader.plan.get(plan_idx) else { return };
+        let Some(p) = reader.plan.get(plan_idx).filter(|_| !reader.set_aside.contains(&plan_idx)) else { return };
         if !self.submitted.insert(p.item) || reader.oriented.contains_key(&p.item) || reader.unreadable.contains_key(&p.item) {
             return;
         }
@@ -1119,8 +1176,9 @@ impl Queue {
                 .iter()
                 .enumerate()
                 .skip(self.next)
-                .filter(|(_, p)| {
-                    seen.insert(p.item)
+                .filter(|(idx, p)| {
+                    !reader.set_aside.contains(idx)
+                        && seen.insert(p.item)
                         && !self.submitted.contains(&p.item)
                         && !reader.oriented.contains_key(&p.item)
                         && !reader.unreadable.contains_key(&p.item)
