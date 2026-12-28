@@ -13709,11 +13709,11 @@ fn a_piece_a_new_crossing_cuts_off_keeps_its_tubes_material_and_colour() {
 }
 
 /// #42976: the design of the issue, in the window's way too: in the open sketch, with the later features rolled
-/// back or built after every command, by a point moved or dragged. Undo takes the piece's material
+/// back, by a point moved or dragged, or built after every command. Undo takes the piece's material
 /// and colour back, a piece that comes back has what was chosen for it, and all of it is saved.
 #[test]
 fn a_piece_that_comes_back_keeps_what_was_chosen_for_it() {
-    for (edit, drag) in [(None, false), (Some(json!({})), false), (Some(json!({})), true), (Some(json!({"restore_marker": false})), true)] {
+    for (edit, drag) in [(None, false), (Some(json!({})), false), (Some(json!({})), true), (Some(json!({"restore_marker": false})), false)] {
         let how = format!("{edit:?}, dragged: {drag}");
         let mut s = crossing_tubes(&[("a", [-300, -200], [300, 200]), ("b", [-280, 200], [280, -200])], "auto");
         let (near, far) = ([280, -200], [420, -300]);

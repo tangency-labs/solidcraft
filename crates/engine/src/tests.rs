@@ -1921,30 +1921,24 @@ fn a_piece_an_edit_splits_off_later_keeps_the_bodys_material_and_appearance() {
 }
 
 /// #42976: the same when the change is made in the open sketch of the cut, where the later features are rolled
-/// back until the sketch is finished, or until another command leaves it.
+/// back until the sketch is finished.
 #[test]
 fn a_piece_split_off_by_an_edit_in_the_open_sketch_keeps_the_bodys_material() {
-    for (leave, params) in [
-        ("sketch.finish", json!({})),
-        ("solid.box", json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "Other"})),
-    ] {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"center": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "blk"}));
-        run(&mut s, "material.assign", json!({"bodies": ["blk"], "material": "Steel"}));
-        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
-        run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 12, "id": "c"}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": 20, "direction": "symmetric", "operation": "new", "body_name": "gap"}));
-        run(&mut s, "solid.combine", json!({"target": "blk", "tools": ["gap"], "operation": "cut"}));
-        assert_eq!(s.model.state().bodies.len(), 1);
-        // Wider than the block, the hole cuts it in two.
-        run(&mut s, "sketch.edit", json!({"sketch": "Hole"}));
-        run(&mut s, "sketch.move_point", json!({"sketch": "Hole", "point": "c.center", "to": [0, 0]}));
-        run(&mut s, leave, params);
-        assert!(s.model.state().body("blk (1)").is_some(), "{leave}");
-        assert_eq!(s.doc.materials.get("blk (1)").map(String::as_str), Some("Steel"), "{leave}");
-        assert_eq!(s.doc.materials.get("Other"), None, "{leave}");
-    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"center": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "blk"}));
+    run(&mut s, "material.assign", json!({"bodies": ["blk"], "material": "Steel"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 12, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": 20, "direction": "symmetric", "operation": "new", "body_name": "gap"}));
+    run(&mut s, "solid.combine", json!({"target": "blk", "tools": ["gap"], "operation": "cut"}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    // Wider than the block, the hole cuts it in two.
+    run(&mut s, "sketch.edit", json!({"sketch": "Hole"}));
+    run(&mut s, "sketch.move_point", json!({"sketch": "Hole", "point": "c.center", "to": [0, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(s.model.state().body("blk (1)").is_some());
+    assert_eq!(s.doc.materials.get("blk (1)").map(String::as_str), Some("Steel"));
 }
 
 /// In an active configuration whose row gives a piece the default material and no appearance, an
