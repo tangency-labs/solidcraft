@@ -538,6 +538,10 @@ pub fn box_solid(a: Vec3, b: Vec3) -> Result<Body> {
     if !(s.x > 1e-6 && s.y > 1e-6 && s.z > 1e-6 && s.is_finite() && s.len() < 1e7) {
         return Err(KernelError::Invalid("box needs a positive size in x, y and z".into()));
     }
+    // Within the kernel's tolerance (1e-5 mm) two opposite sides are one: no box is left.
+    if s.x.min(s.y).min(s.z) <= 1e-5 {
+        return Err(KernelError::Invalid("the box is too thin: each side must be longer than 0.00001 mm".into()));
+    }
     let r = Region2 {
         outer: Loop2::polygon(&[Vec2::new(lo.x, lo.y), Vec2::new(hi.x, lo.y), Vec2::new(hi.x, hi.y), Vec2::new(lo.x, hi.y)]),
         holes: vec![],
