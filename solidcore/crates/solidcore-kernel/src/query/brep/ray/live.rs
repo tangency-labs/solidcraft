@@ -36,7 +36,7 @@ use crate::intersect::topology_solver::p1::{TopologyObjects, TopologySolver};
 use crate::intersect::topology_solver::p2::TopologySolveOptions;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3};
-use crate::query::brep::BrepIdentity;
+use crate::query::brep::{BrepIdentity, RayFaces};
 use crate::query::face::p1::Point3dClassifyOptions;
 use crate::query::face::p2::{point_classify_live, PointClassifyOptions};
 use crate::surface::surface::p1::{LentSurfaceCache, SurfaceSolveContext};
@@ -82,23 +82,40 @@ pub fn solve_mutable_brep_point(
 /// cache made by an earlier ray fire, so each face's cache is made once.
 pub fn solve_mutable_brep_point_kept(
     k: &Kernel,
-    mut brep: BrepEdit<'_>,
+    brep: BrepEdit<'_>,
     identity: &BrepIdentity<'_>,
     cache: &BrepCache,
     kept: &KeptFaceCaches,
     point: Point3,
     options: TopologySolveOptions<'_>,
 ) -> Result<SolutionArray<CacheObject>> {
+    solve_with_ray_faces(k, brep, identity, cache, kept, point, options, None)
+}
+
+/// A classifier can also read which faces the ray met, including near ties
+/// that the nearest-hit solve need not keep in its answer.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::query::brep) fn solve_with_ray_faces(
+    k: &Kernel,
+    mut brep: BrepEdit<'_>,
+    identity: &BrepIdentity<'_>,
+    cache: &BrepCache,
+    kept: &KeptFaceCaches,
+    point: Point3,
+    options: TopologySolveOptions<'_>,
+    ray_faces: Option<&RayFaces>,
+) -> Result<SolutionArray<CacheObject>> {
     let key = FaceCacheKey::of(k, &brep);
     let caches = kept.take(&key);
     let built_before: Vec<FaceId> = built_faces(&caches).collect();
-    let objects = LiveBrepObjects::with_face_caches(
+    let mut objects = LiveBrepObjects::with_face_caches(
         brep.reborrow(),
         identity,
         Some(cache),
         caches,
         kept.copies.take(),
     );
+    objects.ray_faces = ray_faces;
     let solved =
         TopologySolver::brep_point_solve(k, &objects, Some(CacheObject::Brep), point, options);
     let (caches, copies) = objects.into_face_caches();
@@ -323,6 +340,7 @@ impl<'a, 'i> LiveBrepObjects<'a, 'i> {
             identity,
             cache,
             copies,
+            ray_faces: None,
         }
     }
 
@@ -342,6 +360,7 @@ pub struct LiveBrepObjects<'a, 'i> {
     identity: &'a BrepIdentity<'i>,
     cache: Option<&'a BrepCache>,
     copies: EvaluationCopies,
+    ray_faces: Option<&'a RayFaces>,
 }
 
 /// The evaluation copies one solve made of the edge curves and face surfaces it read. A solve
@@ -450,6 +469,12 @@ impl LiveBrepObjects<'_, '_> {
 }
 
 impl TopologyObjects<CacheObject> for LiveBrepObjects<'_, '_> {
+    fn ray_face_hit(&self, face: CacheObject, distance: f64) {
+        if let (Some(hits), CacheObject::Face(face)) = (self.ray_faces, face) {
+            hits.record(face, distance);
+        }
+    }
+
     fn brep_cache(&self, brep: CacheObject) -> Result<&BrepCache> {
         if brep != CacheObject::Brep {
             return Err(SolidError::invalid_input(OP, "expected B-rep handle"));

@@ -2412,16 +2412,13 @@ fn ray_fire_with_solver<'e>(
         ray_zone_tol_3d,
         answer_limit,
         split_vote,
-        |_, _| {},
         solve,
     )
 }
 
 /// [`ray_fire`] over the B-rep's box `bbox` and the caller's solve, for the callers that read
 /// the region (the point classification, region nesting): a vertex hit whose votes name more
-/// than one region fails with [`QueryFailure::VertexSectorsDisagree`]. `face_tie` receives the
-/// candidate face and each other face at the same distance, before a boundary or another
-/// region can replace the candidate.
+/// than one region fails with [`QueryFailure::VertexSectorsDisagree`].
 pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     k: &Kernel,
     b: impl Into<BrepEdit<'e>>,
@@ -2430,7 +2427,6 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     direction: Vec3,
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
-    face_tie: impl FnMut(FaceId, FaceId),
     solve: impl FnMut(
         BrepEdit<'_>,
         Point3,
@@ -2446,7 +2442,6 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
         ray_zone_tol_3d,
         answer_limit,
         SplitVertexVote::Refuse,
-        face_tie,
         solve,
     )
 }
@@ -2460,7 +2455,6 @@ fn ray_fire_split_vote<'e>(
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
     split_vote: SplitVertexVote,
-    mut face_tie: impl FnMut(FaceId, FaceId),
     mut solve: impl FnMut(
         BrepEdit<'_>,
         Point3,
@@ -2570,15 +2564,7 @@ fn ray_fire_split_vote<'e>(
             })
             .filter(|this| this.num_variables == best.num_variables)
             .filter_map(|this| match this.objects[0].map(cache_entity) {
-                Some(Ok(EntityRef::Face(f))) if f != face => {
-                    // The edge search band can include real gaps. Two solves of one
-                    // hit can round differently, so use numerical zero for a tie even
-                    // when the query's zone tolerance is zero.
-                    if (this.start.solution_value - best.start.solution_value).abs() <= tol {
-                        face_tie(face, f);
-                    }
-                    Some(f)
-                }
+                Some(Ok(EntityRef::Face(f))) if f != face => Some(f),
                 _ => None,
             })
             .collect();
