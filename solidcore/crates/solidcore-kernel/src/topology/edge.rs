@@ -174,14 +174,15 @@ use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2 as eu2;
 use crate::topology::edgeuse::p3 as eu3;
 use crate::topology::face::p2 as face2;
+use crate::topology::face::p4 as face4;
 use crate::topology::proto_topology::p1::owning_topology;
 #[cfg(test)]
 use crate::topology::topology::Topology;
 use crate::topology::topology::{self as topo};
 use crate::topology::vertexuse as vu1;
 use crate::topology::{
-    Brep, Edge, EdgeId, EdgeuseId, FaceId, FaceuseId, LoopuseId, RegionId, ShellId, VertexId,
-    VertexuseId,
+    Brep, BrepEdit, Edge, EdgeId, EdgeuseId, FaceId, FaceuseId, LoopuseId, RegionId, ShellId,
+    VertexId, VertexuseId,
 };
 
 pub use crate::topology::edgeuse::p1::{
@@ -1011,11 +1012,11 @@ fn sector_at_edge(
         for &eu in cands {
             match radial_sector_classify_at_edge(
                 k,
-                b,
+                (&mut *b).into(),
                 e,
                 param,
                 eu,
-                other.as_deref_mut(),
+                other.as_deref_mut().map(BrepEdit::new),
                 classify_eu,
             ) {
                 Ok(Some(RadialSectorClass::Inside)) => {
@@ -1092,20 +1093,20 @@ pub fn lamina_side_at_edge(
 /// without a shell.
 pub fn find_radial_sector_at_edge(
     k: &Kernel,
-    b: &mut Brep,
+    mut b: BrepEdit<'_>,
     e: EdgeId,
-    mut other: Option<&mut Brep>,
+    mut other: Option<BrepEdit<'_>>,
     classify_eu: EdgeuseId,
     required_orientation: OrientType,
 ) -> Result<Option<EdgeuseId>> {
     let mut cands = Vec::new();
-    for eu in edgeuses(b, e, None, None)? {
-        eu1::shell(b, eu)?.ok_or_else(|| null("FindRadialSector: edge use without shell"))?;
-        if eu1::orientation(b, eu)? == required_orientation {
+    for eu in edgeuses(&b, e, None, None)? {
+        eu1::shell(&b, eu)?.ok_or_else(|| null("FindRadialSector: edge use without shell"))?;
+        if eu1::orientation(&b, eu)? == required_orientation {
             cands.push(eu);
         }
     }
-    if cands.is_empty() || (cands.len() == 1 && is_wire(b, e)?) {
+    if cands.is_empty() || (cands.len() == 1 && is_wire(&b, e)?) {
         return Ok(None);
     }
     // unlike `sector_at_edge`, which stops at the first edge use that reads `Inside`, every
@@ -1118,11 +1119,11 @@ pub fn find_radial_sector_at_edge(
         for &eu in &cands {
             match radial_sector_classify_at_edge(
                 k,
-                b,
+                b.reborrow(),
                 e,
                 param,
                 eu,
-                other.as_deref_mut(),
+                other.as_mut().map(BrepEdit::reborrow),
                 classify_eu,
             ) {
                 Ok(Some(RadialSectorClass::Inside)) => inside.push(eu),
@@ -2183,6 +2184,19 @@ pub fn is_topological_without_growth(k: &Kernel, b: &mut Brep, e: EdgeId) -> Res
     is_topological_with(k, b, e, CoverTolerance::NoGrowth)
 }
 
+/// Not upstream (tangency-labs/solidcraft#41755): whether the two faces of this manifold edge
+/// fold back on each other at it, both running off to the same side of the edge, and lie on one
+/// surface as [`is_topological_without_growth`] asks of two faces side by side: the two sides of
+/// a sliver no thicker than a tenth of the smaller face tolerance. As that test, it may expand
+/// the covering face's surface in place: ask on a trial copy.
+///
+/// # Errors
+///
+/// Those of [`is_topological`] and of the binormals.
+pub fn folds_onto(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
+    Ok(is_topological_with(k, b, e, CoverTolerance::Folded)?.is_topological)
+}
+
 /// How [`is_topological_with`] sizes its cover tolerance from half the smaller face tolerance.
 #[derive(Debug, Clone, Copy)]
 enum CoverTolerance {
@@ -2192,6 +2206,8 @@ enum CoverTolerance {
     /// [`is_topological_without_growth`]: a tenth of the smaller face tolerance (gain 0.2), and
     /// for a plane upstream's gain of 10 over 10000.
     NoGrowth,
+    /// [`folds_onto`]: as [`Self::NoGrowth`], for two faces folded back on each other.
+    Folded,
 }
 
 impl CoverTolerance {
@@ -2200,7 +2216,7 @@ impl CoverTolerance {
     fn approx(self, half_min: f64) -> f64 {
         match self {
             Self::Gain(g) => g * half_min,
-            Self::NoGrowth => 0.2 * half_min,
+            Self::NoGrowth | Self::Folded => 0.2 * half_min,
         }
     }
 
@@ -2208,7 +2224,7 @@ impl CoverTolerance {
     fn plane(self, half_min: f64) -> f64 {
         match self {
             Self::Gain(g) => g * half_min / 10000.0,
-            Self::NoGrowth => 10.0 * half_min / 10000.0,
+            Self::NoGrowth | Self::Folded => 10.0 * half_min / 10000.0,
         }
     }
 }
@@ -2340,7 +2356,25 @@ fn is_topological_with(
         }
     }
 
+    // Not upstream (tangency-labs/solidcraft#41755): two faces that fold back on each other at
+    // the edge are the two sides of a sliver. Merged, they are the one face less the other: right
+    // for a narrow tongue lying on a larger face, but two that cover each other have nothing
+    // left of their boundary, and a hairline crescent of a ball became the whole ball.
+    let folded = match gain {
+        CoverTolerance::Gain(_) => false,
+        CoverTolerance::Folded => folds_back(k, b, e, [eu_a, eu_c])?,
+        CoverTolerance::NoGrowth => {
+            !same_surf
+                && only_meet_each_other(b, [face1, face2_])?
+                && folds_back(k, b, e, [eu_a, eu_c])?
+        }
+    };
+    if folded != matches!(gain, CoverTolerance::Folded) || (folded && same_surf) {
+        return Ok(out);
+    }
+
     // Cheap test 4 - eliminate candidate edges running along seams
+    // (not asked of a fold: nothing is merged across it, so a seam there is no hindrance)
     let mut closed_u = [false; 2];
     let mut closed_v = [false; 2];
     for i in 0..2 {
@@ -2355,7 +2389,7 @@ fn is_topological_with(
         }
     }
 
-    if closed_u.iter().chain(closed_v.iter()).any(|&c| c) {
+    if !folded && closed_u.iter().chain(closed_v.iter()).any(|&c| c) {
         for ii in 0..2usize {
             // skip testing the same surface twice
             if ii == 1 && same_surf {
@@ -2452,7 +2486,7 @@ fn is_topological_with(
         let refit = k
             .caches
             .refit_raising_trims
-            .replace(matches!(gain, CoverTolerance::NoGrowth));
+            .replace(!matches!(gain, CoverTolerance::Gain(_)));
         // the faces whose sweep was a whole turn before the cover (`whole_turn_seam`)
         let whole_before = [face1, face2_].map(|f| {
             b.face(f)
@@ -2487,6 +2521,46 @@ fn is_topological_with(
 
     out.is_topological = true;
     Ok(out)
+}
+
+/// Whether every edge of these two faces lies between them, or has one of them on both its sides:
+/// merged into one face, they keep no boundary.
+///
+/// # Errors
+///
+/// Those of the topology walks.
+fn only_meet_each_other(b: &Brep, pair: [FaceId; 2]) -> Result<bool> {
+    for f in pair {
+        for e in face4::edges(b, f, None, false, None)? {
+            if faces(b, e, None)?.iter().any(|g| !pair.contains(g)) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the faces of the two edge uses of `e` run off to the same side of it at its middle:
+/// their binormals, each pointing into its face, lie within a quarter turn. `false` where one
+/// cannot be read.
+///
+/// # Errors
+///
+/// Those of the edge, and cancellations and unported callees of the binormals.
+fn folds_back(k: &Kernel, b: &mut Brep, e: EdgeId, uses: [EdgeuseId; 2]) -> Result<bool> {
+    let at = b.edge(e)?.interval.mid();
+    let mut into = [Vec3::new(0.0, 0.0, 0.0); 2];
+    for (into, eu) in into.iter_mut().zip(uses) {
+        match eu3::evaluate_binormal(k, b, eu, at, false, &eu3::BinormalOptions::default()) {
+            Ok(read) => *into = read.binormal,
+            Err(err) => {
+                failed(err)?;
+                return Ok(false);
+            }
+        }
+    }
+    let [first, second] = into;
+    Ok(first.dot(second) > 0.0)
 }
 
 /// Not upstream (#23441): where the cover makes the kept face's sweep a whole turn (two faces
@@ -3342,7 +3416,7 @@ fn set_curve_with_identity(
 
     // update the value
     b.edge_mut(e)?.curve = new_curve;
-    b.geometry_owner_keys.insert(EntityRef::Edge(e), this);
+    b.set_geometry_owner_key(EntityRef::Edge(e), Some(this));
 
     // side effect: Add to spatial cache.
     if options.call_notify && has_brep {
@@ -3538,7 +3612,7 @@ fn blend_edgeuse_unless(
         // `SE`: a failing step-off keeps what it wrote into the same locals
         for (eu, ev) in [(cur0, &mut ev0), (cur1, &mut ev1)] {
             shell_step_off_status(eu2::evaluate_binormal_step_off_into(
-                k, b, eu, test_param, step_off, &opts, ev,
+                k, &mut *b, eu, test_param, step_off, &opts, ev,
             ))?;
         }
         let (pnt, fu_normal) = (ev0.point, ev0.face_normal);
@@ -3651,6 +3725,82 @@ pub mod notification_test_support {
 mod tests {
 
     use super::*;
+
+    /// #40977: the sector two blocks meet in along an edge is read without writing to either, so
+    /// a check that lends them copy on write copies neither. Where a UV trim curve is missing the
+    /// reading builds it: that block alone is saved first and put back as it came, and the
+    /// sector is the same one.
+    #[test]
+    fn a_sector_read_saves_a_body_only_where_it_builds_a_trim_curve() {
+        let mut k = Kernel::default();
+        let mut block = |at: f64| {
+            let mut b = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Vec3::new(at, at, 0.0),
+                2.0,
+                2.0,
+                2.0,
+            )
+            .unwrap();
+            let faces: Vec<FaceId> = b.faces().iter().map(|(f, _)| f).collect();
+            for f in faces {
+                crate::topology::trimming_tools::create_uv_trim_curves(&k, &mut b, f).unwrap();
+            }
+            b
+        };
+        let (mut one, mut two) = (block(0.0), block(2.0));
+        // the edge both have at x = y = 2
+        let shared = |b: &Brep| {
+            b.edges()
+                .iter()
+                .find(|(_, e)| {
+                    let c = e.curve.as_ref().unwrap();
+                    [e.interval.min(), e.interval.max()].iter().all(|&t| {
+                        let p = c.evaluate_point(&k, t).unwrap();
+                        (p.x - 2.0).abs() < 1e-12 && (p.y - 2.0).abs() < 1e-12
+                    })
+                })
+                .unwrap()
+                .0
+        };
+        let (e, of) = (shared(&one), shared(&two));
+        let wall = edgeuses(&two, of, None, None).unwrap()[0];
+        let value = |b: &Brep| format!("{:?}", b.snapshot().unwrap());
+        // the sector, and whether each block was written to
+        let read = |one: &mut Brep, two: &mut Brep| {
+            one.with_rollback_on_write(
+                |mut one| {
+                    two.with_rollback_on_write(
+                        |mut two| {
+                            let sector = find_radial_sector_at_edge(
+                                &k,
+                                one.reborrow(),
+                                e,
+                                Some(two.reborrow()),
+                                wall,
+                                OrientType::Same,
+                            )?;
+                            Ok((sector, one.wrote(), two.wrote()))
+                        },
+                        |_| false,
+                    )
+                },
+                |_| false,
+            )
+            .unwrap()
+        };
+        let (sector, wrote_one, wrote_two) = read(&mut one, &mut two);
+        assert!(sector.is_some());
+        assert_eq!((wrote_one, wrote_two), (false, false));
+
+        let faces: Vec<FaceId> = two.faces().iter().map(|(f, _)| f).collect();
+        for f in faces {
+            crate::topology::face::p1::remove_uv_trim_curves(&mut two, f).unwrap();
+        }
+        let before = (value(&one), value(&two));
+        assert_eq!(read(&mut one, &mut two), (sector, false, true));
+        assert_eq!((value(&one), value(&two)), before);
+    }
 
     #[test]
     fn cancellation_status_trimmed_curve_handler_preserves_control_errors() {

@@ -31,7 +31,7 @@ fn a_rounds_definition_survives_save_reopen_and_rebuild() {
     let faces = blends(&record);
     assert!(!faces.is_empty(), "the round is written by its definition");
     for &i in &faces {
-        assert!(matches!(record.faces[i].nurbs, Some(Surface::Spline { .. } | Surface::RationalSpline { .. })), "face {i} has its net");
+        assert!(matches!(record.faces[i].nurbs.as_deref(), Some(Surface::Spline { .. } | Surface::RationalSpline { .. })), "face {i} has its net");
     }
     let reopened = decode_native_body(&encode_native_body(&body).unwrap()).unwrap();
     assert_eq!(brep_record(&reopened).unwrap(), record, "saved and opened, number for number");
