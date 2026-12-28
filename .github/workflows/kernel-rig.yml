@@ -225,7 +225,7 @@ jobs:
           echo "tree=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_OUTPUT"
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # target/ from main's last rig build; scripts/ci/warm_target.py marks what changed since its
       # tree, so Cargo rebuilds only those crates and what depends on them.
       - name: Mount the build directory
@@ -379,7 +379,11 @@ jobs:
       - name: Pack the binaries
         if: needs.plan.outputs.shards != '[]'
         run: |
-          tar -cf "$RUNNER_TEMP/kernel-rig-bin.tar" -C target profiling/solidcraft-cli debug/xtask
+          # What the CLI was built from, beside it: the commit, then the binary's SHA-256. On a pull
+          # request the commit is the merge onto main (merge-main), not the pull request's head.
+          git rev-parse HEAD > target/profiling/solidcraft-cli.commit
+          sha256sum target/profiling/solidcraft-cli | cut -d' ' -f1 >> target/profiling/solidcraft-cli.commit
+          tar -cf "$RUNNER_TEMP/kernel-rig-bin.tar" -C target profiling/solidcraft-cli profiling/solidcraft-cli.commit debug/xtask
           # Main's recorded results for the result-number check, when fetched: target/base/.
           if [ -d "$RUNNER_TEMP/bin/base" ]; then tar -rf "$RUNNER_TEMP/kernel-rig-bin.tar" -C "$RUNNER_TEMP/bin" base; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
