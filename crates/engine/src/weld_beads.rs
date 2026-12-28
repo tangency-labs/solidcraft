@@ -1,6 +1,8 @@
 //! Weld beads in the view: each saved weld's bead bodies, built from its record on the model as
 //! it is now (so they follow moved parts), weld blue. Display only: no timeline feature, no body
-//! of the design, never saved. Hiding a weld (its eye in the Welds folder) is not saved either.
+//! of the design. A save keeps the finished beads beside the model, so opening the design builds
+//! none again ([`Session::beads_to_save`]). One weld hidden (its eye) is saved by its
+//! key ([`Session::weld_bead_key`]); the whole Welds folder hidden is not.
 //! A weld converted to bodies (`weld.to_bodies`) draws none: its bodies are copies, saved as any.
 use crate::Session;
 use cad_geom::det::DetMath;
@@ -215,10 +217,6 @@ pub fn weld_to_fuse(
 /// The beads of the welds, kept while the model and the welds stay as they were.
 #[derive(Default)]
 pub struct WeldBeads {
-    /// Welds whose beads are hidden.
-    hidden: BTreeSet<u64>,
-    /// The Welds folder's eye is closed: no bead is drawn.
-    folder_hidden: bool,
     /// The butt and edge welds the fillets in `built` were last found current beside ([`Built::over`]).
     seams: Vec<WeldSettings>,
     /// The colour of beads without one of their own ([`Session::set_standard_bead_colour`]).
@@ -2537,7 +2535,9 @@ impl Session {
             .filter(|weld| held.put_aside(weld.id).is_none())
             .map(|weld| weld.id)
             .filter(|id| {
-                !held.folder_hidden && !held.hidden.contains(id) && held.built.get(id).is_some_and(|b| b.beads.as_ref().is_ok_and(|v| !v.is_empty()))
+                !self.weld_hidden(*id)
+                    && !self.welds_folder_hidden()
+                    && held.built.get(id).is_some_and(|b| b.beads.as_ref().is_ok_and(|v| !v.is_empty()))
             })
             .collect();
         if live.is_empty() {
@@ -2570,7 +2570,7 @@ impl Session {
         }
         let is_moved = |name: &str| moved.iter().any(|m| m == name);
         let mut carried = Vec::new();
-        for weld in self.doc.welds.iter().filter(|w| !held.hidden.contains(&w.id) && !w.suppressed) {
+        for weld in self.doc.welds.iter().filter(|w| !self.weld_hidden(w.id) && !w.suppressed) {
             let beads = held.drawn(weld.id);
             let picked: BTreeSet<&str> = weld.settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect();
             if beads.is_empty() || !picked.iter().any(|b| is_moved(b)) {
@@ -2797,21 +2797,20 @@ impl Session {
         held.shown = None;
     }
 
-    /// Whether weld `id`'s beads are hidden (its own eye).
-    pub fn weld_hidden(&self, id: u64) -> bool {
-        self.weld_beads.lock().is_ok_and(|held| held.hidden.contains(&id))
+    /// The key `browser.visibility` (`tree_folders`) hides weld `id`'s beads by: its row in the
+    /// Welds folder.
+    pub fn weld_bead_key(id: u64) -> String {
+        format!("c0/welds/{id}")
     }
 
-    /// Hide or show weld `id`'s beads.
-    pub fn set_weld_hidden(&self, id: u64, hidden: bool) {
-        if let Ok(mut held) = self.weld_beads.lock() {
-            if hidden {
-                held.hidden.insert(id);
-            } else {
-                held.hidden.remove(&id);
-            }
-        }
+    /// Whether weld `id`'s beads are hidden (its own eye).
+    pub fn weld_hidden(&self, id: u64) -> bool {
+        self.folder_hidden(&Session::weld_bead_key(id))
     }
+
+    /// The key `browser.visibility` (`tree_folders`) hides every weld's beads by: the Welds folder. Each weld's own eye
+    /// stays as it is.
+    pub const WELDS_FOLDER: &str = "c0/welds";
 
     /// Whether the Welds folder's eye is closed.
     pub fn welds_folder_hidden(&self) -> bool {

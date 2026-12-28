@@ -9,6 +9,7 @@ pub(super) struct StatusLine {
     navigation: NodeId,
     sketch: NodeId,
     feature: NodeId,
+    selection: NodeId,
 }
 
 impl StatusLine {
@@ -20,6 +21,7 @@ impl StatusLine {
             navigation: root.child("navigation")?,
             sketch: root.child("sketch")?,
             feature: root.child("feature")?,
+            selection: root.child("selection")?,
             id,
         })
     }
@@ -85,6 +87,16 @@ impl Module<SolveApp> for StatusLine {
             children.push(Node {
                 id: self.feature.clone(),
                 kind: NodeKind::StatusItem { label: message("operations.feature"), value: editing, severity: Severity::Info },
+                hints: Hints::default(),
+            });
+        }
+        // (last, so what is before it stays where it is as things are selected)
+        if contents.selected > 0 {
+            let args = [("count".into(), Arg::Text(contents.selected.to_string()))].into();
+            let value = Text::Msg { id: MessageId("status.selected".into()), args };
+            children.push(Node {
+                id: self.selection.clone(),
+                kind: NodeKind::StatusItem { label: message("ui.selection"), value, severity: Severity::Info },
                 hints: Hints::default(),
             });
         }

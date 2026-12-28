@@ -1145,12 +1145,14 @@ pub struct BrowserVisibilityParams {
     #[schemars(with = "PlacementPaths")]
     pub paths: Option<PlacementPaths>,
     /// With `paths`, or `items` of bodies, and `visible: true`: show only those and hide
-    /// everything else, other placements as placements. Default: false.
+    /// everything else, other placements as placements. With `tree_folders` of welds' beads: hide the
+    /// other welds' beads and no part. Default: false.
     #[serde(default)]
     pub isolate: Option<bool>,
     /// With `visible: true` and no target: put back what the Isolates since the last Unisolate
     /// hid, leaving changes made since alone; with none in effect, show every body and placement
-    /// (as `folder: bodies`), leaving sketches, construction items and joints as they are.
+    /// (as `folder: bodies`) and every weld's beads, leaving sketches, construction items and joints
+    /// as they are.
     /// Default: false.
     #[serde(default)]
     pub unisolate: Option<bool>,
@@ -1367,6 +1369,8 @@ pub enum Isolated {
     Bodies(Vec<String>),
     /// The placements kept, by occurrence path (`paths`).
     Paths(Vec<Vec<u64>>),
+    /// The welds whose beads were kept, by tree key (`tree_folders`).
+    Welds(Vec<String>),
 }
 
 /// `browser.show_hidden_at` (#24208): a ray in world space, as the view casts it under the

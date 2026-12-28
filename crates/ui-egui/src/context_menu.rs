@@ -658,7 +658,7 @@ fn unisolate_item(app: &SolveApp) -> Item {
 }
 
 /// `browser.isolate`'s key, for the menus' Isolate entries (#3504).
-fn isolate_key(app: &SolveApp) -> String {
+pub(crate) fn isolate_key(app: &SolveApp) -> String {
     crate::keymap::display_for(app, "browser.isolate").unwrap_or_default()
 }
 
@@ -692,6 +692,9 @@ fn add_unisolate(app: &SolveApp, v: &mut Vec<Item>) {
 /// Whether Isolate entry `item` would change nothing: its bodies are exactly the ones shown.
 fn isolates_nothing(app: &SolveApp, item: &Item) -> bool {
     let params = item.params.as_ref();
+    if let Some(welds) = params.and_then(|p| p.get("welds")).and_then(Value::as_array) {
+        return crate::browser::welds_alone(app, &welds.iter().filter_map(Value::as_u64).collect::<Vec<_>>());
+    }
     let bodies: Vec<String> = match item.id.as_str() {
         "ui.isolate" => params
             .and_then(|p| p.get("bodies"))
@@ -1732,7 +1735,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.fit", "Fit", "fit"));
         v.push(act("ui.home", "Home View", "home"));
         v.push(Item::sep());
-        let can_unisolate = !app.session.visibility.hidden_bodies.is_empty() || !app.session.visibility.hidden_occurrences.is_empty();
+        // (a design saved while a weld was isolated opens with the other beads hidden, W64)
+        let can_unisolate = !app.session.visibility.hidden_bodies.is_empty()
+            || !app.session.visibility.hidden_occurrences.is_empty()
+            || app.session.doc.welds.iter().any(|w| app.session.weld_hidden(w.id));
         let anything_hidden =
             can_unisolate || !app.session.visibility.hidden_sketches.is_empty() || !app.session.visibility.hidden_folders.is_empty();
         v.push(act("ui.showAll", "Show All", "eye").on(anything_hidden));
@@ -3272,18 +3278,16 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         // a weld folder listed by type and size, or by the user's groups again (W41)
         "ui.weldsByKind" => {
             if let Some(folder) = p.get("folder").and_then(Value::as_str)
-                && !app.tree.weld_kind_folders.remove(folder)
+                && !crate::browser::regroup_welds(app, folder, p.get("by").and_then(Value::as_str))
             {
                 app.tree.weld_kind_folders.insert(folder.to_string());
+                app.tree.welds_by_status &= folder != "welds";
             }
         }
-        // every weld picked with the one clicked (W87): all shown when any was hidden, else all hidden
-        "ui.weldVisible" => {
-            let ids: Vec<u64> = p.get("welds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
-            let hide = ids.iter().all(|id| !app.session.weld_hidden(*id));
-            for id in ids {
-                app.session.set_weld_hidden(id, hide);
-            }
+        // the Welds folder listed by status (W64), or as before
+        "ui.weldsByStatus" => {
+            app.tree.welds_by_status = !app.tree.welds_by_status;
+            app.tree.weld_kind_folders.remove("welds");
         }
         // welds as bodies (W78); the ones left as they are say why. No weld named is none here, where
         // the command takes every one.
@@ -3464,6 +3468,13 @@ pub fn toggle_visibility(app: &mut SolveApp) {
     use solidcraft_engine::doc::FeatureKind;
     if crate::browser::toggle_picked_folder(app) {
         return;
+    }
+    // Picked welds are the selected thing alone: their symbols when picked by one, else their beads.
+    let welds = crate::browser::selected_welds(app);
+    if !welds.is_empty() {
+        let folder = if app.tree.weld_symbol_picked { "weld_symbols" } else { "welds" };
+        let item = crate::browser::weld_eye_item(app, folder, &welds);
+        return run_item(app, &item, Pos2::ZERO);
     }
     let paths: Vec<Vec<u64>> =
         app.session.selection.iter().filter_map(|s| if let Sel::Occurrence { path } = s { Some(path.clone()) } else { None }).collect();
@@ -3752,6 +3763,21 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         && let Some((plane, id)) = crate::dim_view::plane_dimension_at(at)
     {
         return open_for(app, at, Target::PlaneDimension { plane, id });
+    }
+    // And a weld's symbol, then its bead, which is drawn like a body but is none: the weld's own menu.
+    if app.session.active_sketch.is_none() && app.dialog.is_none() && app.tool.is_none() {
+        if let Some(id) = crate::model_weld_symbols::hit(at) {
+            crate::browser::right_click_weld(app, id, true);
+            return open_for(app, at, Target::WeldSymbol { id });
+        }
+        if let Some(id) = crate::browser::weld_under_pointer(app) {
+            let (before, ink_paths) = (app.session.selection.clone(), picked_ink_paths(app));
+            let in_browser = crate::browser::browser_picks(app);
+            crate::browser::right_click_weld(app, id, false);
+            app.menu.opened = Some((at, held));
+            app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths, in_browser });
+            return open_for(app, at, Target::Weld { id });
+        }
     }
     app.menu.opened = Some((at, held));
     app.menu.picked = None;

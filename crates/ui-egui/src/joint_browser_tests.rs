@@ -1798,9 +1798,8 @@ fn a_hole_welded_shut_has_no_plug_sign_on_the_model_until_a_part_lies_under_it()
 fn a_plug_s_hole_is_read_again_only_when_a_part_changes_w628() {
     let mut h = Harness::new();
     h.app.home.open = false;
-    let plate = |name: &str, x: f64, z: f64| {
-        json!({"length": 40, "width": 40, "height": 8, "corner": [x, -20, z], "operation": "new", "body_name": name})
-    };
+    let plate =
+        |name: &str, x: f64, z: f64| json!({"length": 40, "width": 40, "height": 8, "corner": [x, -20, z], "operation": "new", "body_name": name});
     h.app.run("parameters.add", json!({"name": "d", "expression": "12", "unit": "mm"})).unwrap();
     h.app.run("solid.box", plate("Plate", -20.0, 0.0)).unwrap();
     h.app.run("solid.hole", json!({"position": [0, 0, 8], "direction": [0, 0, -1], "diameter": "d", "targets": ["Plate"]})).unwrap();
@@ -1920,6 +1919,27 @@ fn a_click_on_a_weld_symbol_selects_its_weld_and_a_double_click_edits_it() {
         _ => None,
     };
     assert_eq!(editing, Some(id), "the double-click opened the weld in its panel");
+}
+
+/// W124: a right-click on a weld's symbol in the view opens the symbol's menu, and V there hides the
+/// symbol and not the bead, one undo step.
+#[test]
+fn a_right_click_on_a_weld_symbol_opens_its_menu_and_v_hides_it() {
+    let (mut h, id) = front_spot_weld();
+    let at = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn").center();
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"click": [at.x, at.y], "button": "right"})).unwrap();
+    h.frames(1);
+    assert!(h.app.viewport.context_menu.is_some(), "a menu opened");
+    assert_eq!(h.app.menu.target, Target::WeldSymbol { id });
+    h.step(&json!({"key": "V"})).unwrap();
+    h.frames(2);
+    assert!(crate::model_weld_symbols::drawn_rect(id).is_none(), "V hides the symbol");
+    assert!(!h.app.session.weld_hidden(id), "the bead stays");
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(2);
+    assert!(crate::model_weld_symbols::drawn_rect(id).is_some(), "undone");
 }
 
 /// W17 (#28080): dragging a weld symbol's arrowhead slides it along its joint
@@ -2334,6 +2354,30 @@ fn a_weld_rows_eye_hides_only_its_own_symbol() {
     click(&mut h, "eye:W2");
     h.frames(2);
     assert!(crate::model_weld_symbols::drawn_rect(second).is_some(), "the row's eye shows it again");
+}
+
+/// W64: in the Welds folder listed by type and size, a group's eye hides the beads of its welds alone, one undo step,
+/// and shows them again.
+#[test]
+fn the_eye_of_a_type_and_size_hides_its_welds() {
+    let mut h = Harness::new();
+    h.app.ui.show_browser = true;
+    let ids = plated_base(&mut h, 3, 40.0, false);
+    // the third is another size: a group of its own
+    h.app.session.doc_mut().welds[2].settings.size.insert("a".into(), 5.0);
+    h.app.tree.weld_kind_folders.insert("welds".into());
+    h.frames(3);
+    if crate::scenario::handle_at("eye:Fillet a4").is_none() {
+        click(&mut h, "fold:Welds");
+        h.frames(2);
+    }
+    let hidden = |h: &Harness| ids.iter().map(|id| h.app.session.weld_hidden(*id)).collect::<Vec<_>>();
+    let steps = h.app.session.undo.len();
+    click(&mut h, "eye:Fillet a4");
+    assert_eq!(hidden(&h), [true, true, false]);
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+    click(&mut h, "eye:Fillet a4");
+    assert_eq!(hidden(&h), [false; 3]);
 }
 
 /// `n` plates standing on a base `pitch` mm apart, a fillet weld on each (`holes`: the base is also

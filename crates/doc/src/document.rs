@@ -7797,6 +7797,12 @@ pub struct BeforeIsolate {
     /// The bodies on screen when the first Isolate began (world names). Those hidden now are
     /// what Isolate hid, which the view may show see-through or as edges.
     pub shown_bodies: std::collections::BTreeSet<String>,
+    /// The tree keys of the welds whose beads an Isolate on a weld hid: Unisolate shows them again.
+    pub hidden_welds: Vec<String>,
+    /// The Welds folder's eye was closed when an Isolate on a weld opened it: Unisolate closes it again.
+    pub welds_folder_hidden: bool,
+    /// Only welds are isolated: no part was hidden, and Unisolate leaves the parts as they are.
+    pub only_welds: bool,
 }
 
 impl Visibility {
@@ -7808,7 +7814,7 @@ impl Visibility {
                 hidden_bodies: self.hidden_bodies.clone(),
                 hidden_occurrences: self.hidden_occurrences.clone(),
                 hidden_folders: self.hidden_folders.clone(),
-                shown_bodies: Default::default(),
+                ..Default::default()
             });
         }
     }

@@ -623,11 +623,7 @@ fn weld_rows(
     crate::browser::weld_tree(app, rows, "weld_symbols", &ids, depth + 1, faded, acts, &mut |app, rows, acts, id, place| {
         let Some(w) = welds.iter().find(|w| w.id == id) else { return };
         let row_key = symbol_row_key(id);
-        let hide = crate::model_weld_symbols::hide_key(id);
-        // hidden from its row's eye (`weld.symbol.visibility`, W18) or from the tree's menu (W87)
-        let listed = app.session.visibility.hidden_weld_symbols.contains(&id);
-        let tree_hidden = app.session.folder_hidden(&hide);
-        let visible = !listed && !tree_hidden;
+        let visible = !app.session.visibility.hidden_weld_symbols.contains(&id);
         let aside = app.session.weld_put_aside(id).is_some();
         let label = crate::model_weld_symbols::caption(w, |s| ctx.fonts_mut(|f| f.has_glyphs(&font, s)));
         let emphasis = app.tree.search.hits().and_then(|h| h.span(&label));
@@ -656,23 +652,13 @@ fn weld_rows(
             crate::browser::hover_weld(app, id);
         }
         if r.eye {
-            if visible {
-                let _ = app.run("weld.symbol.visibility", serde_json::json!({"ids": [id], "visible": false}));
-            } else {
-                if listed {
-                    let _ = app.run("weld.symbol.visibility", serde_json::json!({"ids": [id], "visible": true}));
-                }
-                if tree_hidden {
-                    let _ = app.run("browser.visibility", serde_json::json!({"tree_folders": [hide], "visible": true}));
-                }
-            }
+            crate::browser::set_welds_shown(app, "weld_symbols", &[id], !visible);
         } else if r.clicked {
             crate::browser::pick_weld_row(app, id, r.how.as_ref(), symbol_row_key);
+            app.tree.weld_symbol_picked = true;
         }
         if let Some(at) = r.secondary {
-            if !picked.contains(&id) {
-                crate::browser::select_weld(app, id);
-            }
+            crate::browser::right_click_weld(app, id, true);
             menu = Some((at, crate::context_menu::Target::WeldSymbol { id }));
         }
     });

@@ -1285,9 +1285,9 @@ mod weld_tests {
         s.doc_mut().welds[0].settings.plain_texture = true;
         let _ = s.with_weld_beads(world.clone());
         assert!(s.weld_bead_looks().is_empty());
-        s.set_weld_hidden(id, true);
+        s.execute("browser.visibility", &json!({"tree_folders":[Session::weld_bead_key(id)],"visible":false})).unwrap();
         assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &world));
-        s.set_weld_hidden(id, false);
+        s.execute("browser.visibility", &json!({"tree_folders":[Session::weld_bead_key(id)],"visible":true})).unwrap();
         s.set_welds_folder_hidden(true);
         assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &world));
         s.set_welds_folder_hidden(false);
@@ -1375,7 +1375,8 @@ mod weld_tests {
         let legs = s.welds_carried_by(&world, &["Stem".to_string()]);
         assert_eq!(legs.len(), 1, "legs 5 and 6");
         assert!(legs[0].fits(&shift(0.0, 0.0, 0.2)) && !legs[0].fits(&shift(0.0, 0.0, 5.0)), "legs 5 and 6, 0.2 and 5 mm off");
-        s.set_weld_hidden(s.doc.welds[0].id, true);
+        let bead = Session::weld_bead_key(s.doc.welds[0].id);
+        s.execute("browser.visibility", &json!({"tree_folders":[bead],"visible":false})).unwrap();
         assert!(s.welds_carried_by(&world, &["Stem".to_string()]).is_empty(), "a hidden weld is not drawn");
     }
     /// A part whose face changed shape while its vertices stayed (a stem's arc side bent further,

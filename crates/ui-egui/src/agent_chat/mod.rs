@@ -2839,20 +2839,29 @@ pub(crate) fn lit<'a>(
 
 /// How many things the selection is, counting what was clicked (the two halves of a rim are one).
 pub fn selected_count(app: &mut SolveApp) -> usize {
-    // A whole-body selection counts the bodies it covers (they come and go with Hide and Show).
-    if app.session.all_bodies_selected() {
-        return app.session.selected_count().unwrap_or(0);
-    }
-    let doc = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize);
-    if let Some((selection, at, count)) = &app.agent_chat.selected_count
-        && *at == doc
-        && *selection == app.session.selection
-    {
-        return *count;
+    if let Some(count) = known_count(app) {
+        return count;
     }
     let count = context::selection_count(&app.session, &app.session.selection);
+    let doc = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize);
     app.agent_chat.selected_count = Some((app.session.selection.clone(), doc, count));
     count
+}
+
+/// [`selected_count`] where the app is only read: counted anew unless it is known.
+pub(crate) fn count_selected(app: &SolveApp) -> usize {
+    known_count(app).unwrap_or_else(|| context::selection_count(&app.session, &app.session.selection))
+}
+
+/// The count [`selected_count`] last kept, while the selection and the design are what they were.
+fn known_count(app: &SolveApp) -> Option<usize> {
+    // A whole-body selection counts the bodies it covers (they come and go with Hide and Show).
+    if app.session.all_bodies_selected() {
+        return Some(app.session.selected_count().unwrap_or(0));
+    }
+    let doc = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize);
+    let (selection, at, count) = app.agent_chat.selected_count.as_ref()?;
+    (*at == doc && *selection == app.session.selection).then_some(*count)
 }
 
 /// Open the picker for a pill in the next message, which goes at character `at` of the box (its end

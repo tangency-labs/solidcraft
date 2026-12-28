@@ -1211,7 +1211,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let params: WeldDeleteParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let ids = named_welds(s, CMD, params.id.into_iter().chain(params.ids).collect())?;
     s.doc_mut().welds.retain(|w| !ids.contains(&w.id));
-    // The deleted welds' ids leave the hidden list, as a deleted joint's does.
+    // The deleted welds' ids leave the hidden lists, as a deleted joint's does.
     s.visibility.hidden_weld_symbols.retain(|h| !ids.contains(h));
     let beads: Vec<String> = ids.iter().map(|id| Session::weld_bead_key(*id)).collect();
     s.visibility.hidden_folders.retain(|k| !beads.contains(k));
