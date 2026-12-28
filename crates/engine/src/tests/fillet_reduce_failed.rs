@@ -86,10 +86,10 @@ const STEM_EDGE: [f64; 3] = [7.2656364954634585, -8.258966419340224, 1.0];
 const STEM_PLAIN: f64 = 16435.385057;
 const STEM_FILL: f64 = 7.6416;
 
-/// The most this edge takes is 0.502 (more with #40184 repaired). A larger radius fails without being refused as too large, and with
-/// the stem's seam turned out of the way it made a body that only the check at the end of the
-/// feature refused, after "reduce" had taken it. With "reduce" each of them is 0.502 again, as in
-/// 0.75.0, and without it the refusal is the one of 0.75.0.
+/// The most this edge takes is 0.502 (until #40184 is repaired). A larger radius fails without being
+/// refused as too large, and with the stem's seam turned out of the way it made a body that only the
+/// check at the end of the feature refused, after "reduce" had taken it. With "reduce" each of them
+/// is 0.502 again, as in 0.75.0, and without it the refusal is the one of 0.75.0.
 #[test]
 fn a_round_whose_second_try_fails_the_check_is_reduced() {
     assert!((STEM_FILL - 7.725164 * (0.502 * 0.502) / (0.505 * 0.505)).abs() < 0.01);

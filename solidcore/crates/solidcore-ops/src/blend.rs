@@ -4500,9 +4500,8 @@ fn with_end_seams_turned(
 /// # Errors
 /// A copy's; [`Error::Cancelled`].
 fn fails_as_kept(body: &Body, made: &Body, judge: FinishJudge) -> Result<bool> {
-    let fails = |b: &Body| -> Result<bool> {
-        Ok(judged_between_calls(b.copy()?, judge)? == Some(false))
-    };
+    let fails =
+        |b: &Body| -> Result<bool> { Ok(judged_between_calls(b.copy()?, judge)? == Some(false)) };
     Ok(fails(made)? && !fails(body)?)
 }
 
