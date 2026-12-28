@@ -147,3 +147,45 @@ fn a_cut_into_a_bend_relief_saved_by_0_72_0_opens_as_saved_and_stops_at_the_cut_
     let (got, want) = (size(&mut s), size(&mut drawn));
     assert!((got[0] - want[0]).abs() < 1e-6 * want[0] && (got[1] - 58.0).abs() < 1e-6, "rebuilt: {got:?}, not {want:?}");
 }
+
+/// Holes through a bend beside its relief, and the end cut off square through that relief: each takes
+/// what it shares with the sheet, in any order, and nothing comes back past the cut. The holes are one
+/// through the bend, one that also opens into the relief, and three of which the last parts the flange.
+#[test]
+fn holes_through_a_bend_and_a_cut_through_its_relief_take_what_they_share_with_the_sheet() {
+    let hole = |[x, y, r]: [f64; 3]| ("solid.cylinder", json!({"radius": r, "height": 90, "base": [x, y, -30], "axis": "Z"}));
+    let end = ("solid.box", json!({"corner": [58, -60, -60], "length": 200, "width": 160, "height": 120}));
+    let as_op = |(name, params): &(&'static str, Value), op: &str| {
+        let mut params = params.clone();
+        params["operation"] = json!(op);
+        (*name, params)
+    };
+    for holes in [&[[45.0, 0.0, 3.0]][..], &[[55.5, 1.0, 3.0]], &[[33.7, -0.4, 3.5], [38.7, 0.6, 3.7], [34.1, -3.4, 5.5]]] {
+        let mut volumes = Vec::new();
+        for first in 0..=holes.len() {
+            let mut tools: Vec<_> = holes.iter().map(|h| hole(*h)).collect();
+            tools.insert(first, end.clone());
+            let mut s = sheet(3.0);
+            for tool in &tools {
+                let before = volume_of_all(&mut s);
+                let (name, new) = as_op(tool, "new");
+                run(&mut s, name, new);
+                let shared = run(&mut s, "inspect.interference", json!({}));
+                let shared: f64 = shared["interferences"].as_array().unwrap().iter().map(|p| p["volume_mm3"].as_f64().unwrap()).sum();
+                run(&mut s, "edit.undo", json!({}));
+                let (name, cut) = as_op(tool, "cut");
+                run(&mut s, name, cut);
+                let took = before - volume_of_all(&mut s);
+                assert!(shared > 0.0 && (took - shared).abs() < 0.05, "{holes:?}, end cut at {first}: {name} took {took}, not {shared}");
+            }
+            assert!((size(&mut s)[1] - 58.0).abs() < 1e-6, "{holes:?}, end cut at {first}: reach {}", size(&mut s)[1]);
+            volumes.push(volume_of_all(&mut s));
+        }
+        assert!(volumes.iter().all(|v| (v - volumes[0]).abs() < 0.05), "{holes:?}: {volumes:?}");
+    }
+}
+
+/// The volume of every body.
+fn volume_of_all(s: &mut Session) -> f64 {
+    run(s, "inspect.measure", json!({}))["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum()
+}
