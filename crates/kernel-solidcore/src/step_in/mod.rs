@@ -1002,6 +1002,30 @@ impl Reader {
         None
     }
 
+    /// Attach the part and its placement paths only when the context identifies
+    /// one body directly. Shared or unused contexts remain file findings.
+    fn note_uncertainties(&mut self, findings: Vec<solidcore_record::step::uncertainty::Finding>) {
+        if findings.is_empty() {
+            return;
+        }
+        let mut owners: HashMap<u64, BTreeSet<u64>> = findings.iter().filter_map(|f| f.context).map(|id| (id, BTreeSet::new())).collect();
+        for (&rep, (items, context)) in &self.reps {
+            let Some(bodies) = context.and_then(|id| owners.get_mut(&id)) else { continue };
+            for &item in items {
+                if bodies.len() > 1 {
+                    break;
+                }
+                if self.ex.get(item).is_some_and(|e| body_item(rep, e.name())) {
+                    bodies.insert(item);
+                }
+            }
+        }
+        for finding in findings {
+            let item = finding.context.and_then(|id| owners.get(&id)).filter(|bodies| bodies.len() == 1).and_then(|bodies| bodies.first().copied());
+            self.note(IssueKind::File, item, 0, finding.detail);
+        }
+    }
+
     fn units_of(&mut self, rep: u64) -> Units {
         let ctx = self.reps.get(&rep).and_then(|r| r.1);
         // A context's length unit that the file leaves out or cannot be read is said once, when
@@ -3117,9 +3141,17 @@ impl LiveReading {
             Err(e) => return Err(KernelError::Invalid(e)),
         };
         let mut rd = Reader::new(ex.clone(), workers);
+        // Read the original sets, before a single distance is chosen for geometry.
+        let declared = solidcore_record::step::protocol::declared(&ex.schemas);
+        let uncertainty = if matches!(declared.protocol, solidcore_record::step::protocol::Protocol::Ap242(Some(_))) {
+            solidcore_record::step::uncertainty::check(&ex)
+        } else {
+            Vec::new()
+        };
         rd.closed_surface_models = mode.closed_surface_models;
         rd.watch = watch.clone();
         solidcraft_profile::scope("import", "step.index", || rd.index());
+        rd.note_uncertainties(uncertainty);
         // The figures the file states for its parts are about whole parts: a read of one body
         // occurrence does not check them.
         if body_index.is_none() {
@@ -3323,7 +3355,11 @@ impl LiveReading {
         if let Some(first) = ex.duplicates.first() {
             rd.warn(format!("{} entity ids are defined twice (first #{first}); the first definitions were used", ex.duplicates.len()));
         }
-        if let Some(warning) = solidcore_record::step::protocol::declared(&ex.schemas).warning {
+        let schema = solidcore_record::step::protocol::declared(&ex.schemas);
+        if let Some(mut warning) = schema.warning {
+            if matches!(schema.protocol, solidcore_record::step::protocol::Protocol::Ap242(None)) {
+                warning.push_str(". No edition for consistent_uncertainty WR1, so it was not checked");
+            }
             rd.warn(warning);
         }
         // Curves on their own are left out: the import takes solids and surfaces only.

@@ -207,6 +207,10 @@ pub struct ExportStepParams {
     /// and PMI records are the same in each. Default: 1.
     #[serde(default)]
     pub ap242_edition: Option<StepEditionParam>,
+    /// Read the final AP242 file before replacing the destination. Refuse duplicate
+    /// uncertainty names within a context or an inconclusive check. Default: false.
+    #[serde(default)]
+    pub check_uncertainty: Option<bool>,
 }
 
 /// The sketches an exact export writes the curves of.
