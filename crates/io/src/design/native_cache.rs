@@ -11,14 +11,18 @@ const FORMAT: &str = "solidcraft-model-cache/10";
 // Only caches with drafted or separate walls need a reader that understands them. A reader
 // that sees the old format could turn the difference into permanent base features. A design
 // with both names both, so a reader that knows only one of them evaluates it again.
-fn model_format(records: &Value) -> &'static str {
+// So does one with distances that an older reader keeps but doesn't build by (`own_distances`
+// lists the kinds of features that have them, which `SavedModel::reads_own_distances` compares).
+fn model_format(records: &Value) -> String {
     let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
-    match (has("rib_draft_records"), has("rib_new_body_records")) {
+    let walls = match (has("rib_draft_records"), has("rib_new_body_records")) {
         (true, true) => "solidcraft-model-cache/10+rib-draft+rib-new-body",
         (true, false) => "solidcraft-model-cache/10+rib-draft",
         (false, true) => "solidcraft-model-cache/10+rib-new-body",
         (false, false) => FORMAT,
-    }
+    };
+    let distances = if records.get("own_distances").is_some() { "+own-distances" } else { "" };
+    format!("{walls}{distances}")
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
@@ -62,7 +66,7 @@ fn build() -> String {
 /// that source as it was (only the interface or the commands changed) reads the caches of the
 /// build before it; one that changed it (a kernel fix, the codec) evaluates the design again.
 pub(super) fn evaluation() -> String {
-    format!("{}/{}-{}", env!("SOLIDCRAFT_EVALUATION_SOURCE"), std::env::consts::ARCH, std::env::consts::OS)
+    format!("{}/{}-{}", crate::evaluation_source(), std::env::consts::ARCH, std::env::consts::OS)
 }
 
 pub(super) fn identity() -> Value {
@@ -795,7 +799,7 @@ impl Encoded {
             } else {
                 evaluation()
             },
-            format: model_format(records),
+            format: &model_format(records),
             kernel: &kernel,
             model: records,
             payload: digest(&data),
@@ -900,12 +904,11 @@ pub enum CacheStanding {
 fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    if !(is("format", model_format(manifest.get("model")?)) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document)))
-    {
+    let format = model_format(manifest.get("model")?);
+    if !(is("format", &format) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document))) {
         return None;
     }
-    let ours =
-        is("evaluation", &evaluation()) && source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source")));
+    let ours = is("evaluation", &evaluation()) && source_trusted(crate::evaluation_source(), cfg!(any(test, feature = "trust-unknown-source")));
     Some(if ours { CacheStanding::Current } else { CacheStanding::Stale })
 }
 
@@ -1048,7 +1051,7 @@ thread_local! {
 /// build trusts no cache (its source could not be hashed) or its kernel keeps none.
 pub fn import_store_identity() -> Option<String> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
-    if !source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source"))) {
+    if !source_trusted(crate::evaluation_source(), cfg!(any(test, feature = "trust-unknown-source"))) {
         return None;
     }
     Some(json!([FORMAT, PRODUCER, kernel, evaluation()]).to_string())

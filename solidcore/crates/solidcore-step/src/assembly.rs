@@ -1948,7 +1948,7 @@ impl<'t> Assembly<'t> {
             let edge = self.edges.get(e as usize).ok_or("edge reference")?;
             edge_origin.push(edge.origin);
             let (nurbs, interval) = match &edge.form {
-                Some((c, i)) => (Some(c.clone()), *i),
+                Some((c, i)) => (Some(c.clone().into()), *i),
                 None => (None, edge.interval),
             };
             edges.push(Edge {
@@ -1985,7 +1985,7 @@ impl<'t> Assembly<'t> {
                         let curves = fitted.get(l).copied().flatten().ok_or("pcurves")?;
                         let mut out = Vec::with_capacity(es.len());
                         for (&(e, forward), c) in es.iter().zip(curves) {
-                            out.push(OrientedEdge { edge: emap(e)?, forward, pcurve: c.clone() });
+                            out.push(OrientedEdge { edge: emap(e)?, forward, pcurve: c.clone().into() });
                         }
                         loops.push(Loop::Edges { edges: out });
                     }
@@ -1995,7 +1995,7 @@ impl<'t> Assembly<'t> {
             }
             let domain = *domains.get(f as usize).ok_or("face reference")?;
             let nurbs = face_forms.get(f as usize).cloned().flatten();
-            faces.push(Face { nurbs, surface: face.surface.clone(), domain, loops });
+            faces.push(Face { nurbs: nurbs.map(Into::into), surface: face.surface.clone(), domain, loops });
         }
         let mut out_shells = Vec::with_capacity(shells.len());
         for s in &shells {
@@ -2021,7 +2021,7 @@ impl<'t> Assembly<'t> {
                         return Err("radial loop reference");
                     };
                     let oriented = edges.get(u.position as usize).ok_or("radial edge use reference")?;
-                    Ok((face.parameters(), &oriented.pcurve, oriented.forward))
+                    Ok((face.parameters(), &*oriented.pcurve, oriented.forward))
                 })
                 .collect::<Result<Vec<_>, &str>>()?;
             let order = crate::kernel::radial_order(edge.parameters(), edge.interval, &radial_faces)?;
@@ -2060,8 +2060,9 @@ impl<'t> Assembly<'t> {
             // Each shell's side is settled by the kernel's translation-invariant volume estimate
             // where it supports the side the shell's place gives it, and by its interval enclosure
             // otherwise, instead of world-origin `face_flux` quadrature (#23913). A shell whose
-            // sign cannot be certified is left as read, and with it the body where the outer
-            // shell's is not.
+            // sign cannot be certified is left as read (and `sides_known` becomes `false`), while
+            // every other shell is still checked independently so an inconclusive outer shell does
+            // not leave an inside-out void unturned (#35840).
             sides_known = true;
             for shell in 0..brep.shells.len() {
                 let cavity = shell > 0;
@@ -2076,10 +2077,7 @@ impl<'t> Assembly<'t> {
                 };
                 let Ok(positive) = sign else {
                     sides_known = false;
-                    if cavity {
-                        continue;
-                    }
-                    break;
+                    continue;
                 };
                 if positive == cavity {
                     let Some(Shell::Faces { faces, .. }) = brep.shells.get_mut(shell) else { return Err("shell reference".into()) };
@@ -3831,7 +3829,7 @@ fn seat_seam_trims(brep: &mut Brep) -> usize {
                 .loops
                 .iter()
                 .filter_map(|l| match l {
-                    Loop::Edges { edges } => Some(edges.iter().map(|u| u.pcurve.clone()).collect()),
+                    Loop::Edges { edges } => Some(edges.iter().map(|u| (*u.pcurve).clone()).collect()),
                     Loop::Vertex { .. } => None,
                 })
                 .collect();
@@ -3928,14 +3926,14 @@ fn start_patches_off_faces(brep: &mut Brep) -> usize {
                 }
             }
             match &mut face.nurbs {
-                Some(form) => *form = surface,
+                Some(form) => *form = surface.into(),
                 None => face.surface = surface,
             }
             let pcs: Vec<Vec<Curve2>> = face
                 .loops
                 .iter()
                 .filter_map(|l| match l {
-                    Loop::Edges { edges } => Some(edges.iter().map(|u| u.pcurve.clone()).collect()),
+                    Loop::Edges { edges } => Some(edges.iter().map(|u| (*u.pcurve).clone()).collect()),
                     Loop::Vertex { .. } => None,
                 })
                 .collect();
@@ -4597,7 +4595,8 @@ fn control_points(c: &Curve2) -> Vec<[f64; 2]> {
 }
 
 /// Keeps each spline face of `brep` on the piece of its surface between the creases on either
-/// side of it, its box cut to the piece, and returns how many it kept so. A face on one span of a
+/// side of it (the kernel's, and each knot of the degree's multiplicity, [`with_full_knots`]), its
+/// box cut to the piece, and returns how many it kept so. A face on one span of a
 /// spline that turns where the face ends (a corner written with the sides it continues into)
 /// otherwise holds the turn, which is no part of it: the kernel's check refuses a surface creased
 /// in its own domain, and an offset of the face takes its normal at that edge from the span past
@@ -4631,7 +4630,7 @@ pub(crate) fn keep_smooth_pieces(brep: &mut Brep, stated: f64) -> R<usize> {
             .loops
             .iter()
             .map(|l| match l {
-                Loop::Edges { edges } => Some(edges.iter().map(|u| u.pcurve.clone()).collect::<Vec<_>>()),
+                Loop::Edges { edges } => Some(edges.iter().map(|u| (*u.pcurve).clone()).collect::<Vec<_>>()),
                 Loop::Vertex { .. } => None,
             })
             .collect::<Option<Vec<_>>>()
@@ -4639,7 +4638,8 @@ pub(crate) fn keep_smooth_pieces(brep: &mut Brep, stated: f64) -> R<usize> {
             continue;
         };
         let Some(hull) = pcurve_hull(&pcurves) else { continue };
-        let Some(creases) = crate::kernel::spline_creases(&face.surface, face.domain)? else { continue };
+        let Some(mut creases) = crate::kernel::spline_creases(&face.surface, face.domain)? else { continue };
+        with_full_knots(&mut creases, &face.surface);
         let Some(piece) = piece_at_edges(&creases, hull) else { continue };
         if creases.iter().zip(piece).all(|((range, _), p)| *range == p) {
             continue;
@@ -4678,7 +4678,7 @@ pub(crate) fn keep_smooth_pieces(brep: &mut Brep, stated: f64) -> R<usize> {
         for l in &mut face.loops {
             let Loop::Edges { edges } = l else { continue };
             for (u, c) in edges.iter_mut().zip(moved.by_ref()) {
-                u.pcurve = c;
+                u.pcurve = c.into();
             }
         }
         for (e, r) in needs {
@@ -4707,6 +4707,35 @@ fn pcurves_count(loops: &[Loop]) -> usize {
             Loop::Vertex { .. } => 0,
         })
         .sum()
+}
+
+/// `creases` with each inner knot of spline `surface` of its degree's multiplicity or more added, in
+/// u and in v: across such a knot the surface is only continuous whatever its points, so a face of
+/// a file beside it is kept to its own piece however little the surface turns there. The kernel's
+/// creases (`calculate_continuities`) read a turn of up to half a degree there as tangent, the
+/// check's tolerance, and an offset across a turn `a` at distance `d` opens a gap of
+/// `2 |d| sin(a / 2)`. A surface tangent there to its numbers' rounding is cut too, so the cut does
+/// not depend on where the body lies. The knots and degrees are the record's (a full knot vector:
+/// `points + degree + 1` knots); a surface whose counts do not agree adds none.
+pub(crate) fn with_full_knots(creases: &mut solidcore::surface::face_surface::Creases, surface: &BSurface) {
+    let (u_knots, v_knots, [nu, nv]) = match surface {
+        BSurface::Spline { u_knots, v_knots, points } => (u_knots, v_knots, [points.len(), points.first().map_or(0, Vec::len)]),
+        BSurface::RationalSpline { u_knots, v_knots, homogeneous } => {
+            (u_knots, v_knots, [homogeneous.len(), homogeneous.first().map_or(0, Vec::len)])
+        }
+        _ => return,
+    };
+    for (([first, last], at), (knots, count)) in creases.iter_mut().zip([(u_knots, nu), (v_knots, nv)]) {
+        let Some(degree) = knots.len().checked_sub(count + 1).filter(|&p| p > 0) else { continue };
+        for run in knots.chunk_by(|a, b| a == b) {
+            let Some(&t) = run.first() else { continue };
+            if run.len() >= degree && t > *first && t < *last {
+                at.push(t);
+            }
+        }
+        at.sort_by(f64::total_cmp);
+        at.dedup();
+    }
 }
 
 /// The piece `[[u0, u1], [v0, v1]]` of a spline between the creases nearest a face (`creases`,

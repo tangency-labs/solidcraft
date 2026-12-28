@@ -690,6 +690,9 @@ impl Writer {
         if let Some(issue) = &b.repair_issue {
             r["repair_issue"] = serde_json::to_value(issue.as_ref()).ok()?;
         }
+        if let Some(inputs) = &b.mesh_inputs {
+            r["mesh_inputs"] = serde_json::to_value(inputs.as_ref()).ok()?;
+        }
         // The kernel body's own encoding keeps no colour names: the file's names for its paint.
         if let Some(paint) = b.body.paint() {
             let faces: Vec<Json> = paint.faces.iter().filter_map(|f| Some(json!([f.face, f.name.as_ref()?]))).collect();
@@ -863,6 +866,7 @@ impl Writer {
         let mut r = json!({
             "bodies": runs(&bodies), "sketches": runs(&sketches), "body_counter": st.body_counter,
             "reserved_body_names": st.reserved_body_names.iter().collect::<Vec<_>>(),
+            "merged_mirror_pieces": st.merged_mirror_pieces,
             "surface_sheets": surface_sheets, "construct": serde_json::to_value(&st.construct).ok()?,
             "threads": runs(&threads),
             "frame_members": members,
@@ -1163,6 +1167,10 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
                 records["rib_draft_records"] = json!(1);
             }
+            let own_distances = crate::pick_distances::kinds(&doc.features);
+            if !own_distances.is_empty() {
+                records["own_distances"] = json!(own_distances);
+            }
             if has_modelled_tap(doc) {
                 records["tapped_thread_records"] = json!(1);
             }
@@ -1420,6 +1428,10 @@ impl SavedModel {
                 let issue: kernel::ImportIssue = decode(issue).map_err(|_| bad("saved model: repair issue"))?;
                 b.repair_issue = Some(Arc::new(issue));
             }
+            if let Some(inputs) = r.get("mesh_inputs") {
+                let inputs: crate::lineage::MeshInputs = decode(inputs).map_err(|_| bad("saved model: mesh inputs"))?;
+                b.mesh_inputs = Some(Arc::new(inputs));
+            }
             if let Some(names) = r.get("paint_names")
                 && let Some(paint) = b.body.paint()
             {
@@ -1596,7 +1608,18 @@ impl SavedModel {
                 named_faces.insert(*feature, points.clone());
             }
             let mut st = ModelState {
+                merged_mirror_pieces: match s.get("merged_mirror_pieces") {
+                    Some(v) => {
+                        let map: BTreeMap<String, String> = decode(v).map_err(invalid)?;
+                        if map.len() > MAX_ITEMS {
+                            return Err(bad("saved model: merged mirror pieces"));
+                        }
+                        map
+                    }
+                    None => BTreeMap::new(),
+                },
                 first_box_pick: false,
+                exact_box_pick: false,
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
@@ -1831,6 +1854,15 @@ impl SavedModel {
     pub fn supports_rib_draft(&self, doc: &Document) -> bool {
         self.records.get("rib_draft_records").and_then(Json::as_u64) == Some(1)
             || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. }))
+    }
+
+    /// Whether the build that computed this model reads the distances `doc`'s features have beside
+    /// their one ([`crate::SavedWith`]) as this one does: it lists the kinds of features it read them
+    /// of. An older build keeps them in the file and builds by the one distance: its bodies are not
+    /// what the design says, and are neither adopted nor kept as saved.
+    pub fn reads_own_distances(&self, doc: &Document) -> bool {
+        let kinds = crate::pick_distances::kinds(&doc.features);
+        self.records.get("own_distances").map_or(kinds.is_empty(), |read| *read == json!(kinds))
     }
 
     /// Whether this model was saved while the checks of its features or imports still ran
@@ -2157,6 +2189,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("rib_draft_records") {
             records["rib_draft_records"] = version.clone();
         }
+        if let Some(kinds) = self.records.get("own_distances") {
+            records["own_distances"] = kinds.clone();
+        }
         if let Some(version) = self.records.get("move_records") {
             records["move_records"] = version.clone();
         }
@@ -2283,6 +2318,9 @@ impl Model {
         }
         if !saved.supports_rib_draft(doc) {
             return Err(bad("saved model: drafted walls need reevaluation"));
+        }
+        if !saved.reads_own_distances(doc) {
+            return Err(bad("saved model: distances of their own need reevaluation"));
         }
         // A model saved before a modelled tapped hole kept its thread record lists none.
         if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
@@ -2597,7 +2635,7 @@ impl Model {
             && doc.marker.is_none_or(|m| m >= doc.features.len())
             && !has_capture_position
             && !doc.has_driven_params()
-            && !has_unsettled_fold(doc)
+            && !has_unsettled_sheet_feature(doc)
             && skipped_matches_doc
             && final_state_kept(&results)
             && doc_fingerprint_matches(records, doc, &vals, &import_digests, ctx, &results);
@@ -2813,10 +2851,12 @@ fn final_state_kept(results: &[FeatureResult]) -> bool {
     results.get(last_active..).is_some_and(|tail| tail.iter().all(|r| !r.unkept))
 }
 
-/// Whether `doc` holds any legacy sheet fold/jog whose staying side must still be settled from
-/// `model.state_before(f.id)` on open ([`Document::with_fold_sides`]).
-fn has_unsettled_fold(doc: &Document) -> bool {
-    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::SheetFold { stays: None, .. } | FeatureKind::SheetJog { stays: None, .. }))
+/// Whether `doc` holds any legacy sheet feature to settle from `model.state_before(f.id)` on open:
+/// a fold's or a jog's staying side ([`Document::with_fold_sides`]), or the sheet a feature that
+/// names no body took ([`Document::with_sheet_bodies`]).
+fn has_unsettled_sheet_feature(doc: &Document) -> bool {
+    let no_side = |k: &FeatureKind| matches!(k, FeatureKind::SheetFold { stays: None, .. } | FeatureKind::SheetJog { stays: None, .. });
+    doc.features.iter().any(|f| f.sheet_by_order || no_side(&f.kind))
 }
 
 /// A failing sketch's lost projections as its record keeps them.
@@ -2892,6 +2932,7 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
+        | FeatureKind::SurfaceConvertToNurbs { .. }
         | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceExtend { .. } => Some(Family::Offset),
