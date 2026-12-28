@@ -20054,10 +20054,14 @@ fn a_branch_s_wall_and_its_run_s_rounded_edge_mean_a_fillet_w143round() {
     let run = rounded_bar(across, [-50.0, -100.0], [50.0, 0.0], 10.0, -100.0, 100.0);
     let branch = block([-45.0, -45.0, 0.0], [45.0, 45.0, 80.0]);
     let s = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
-    let (wall, round) = ([0.0, 45.0, 40.0], [0.0, 40.0 + s, s - 10.0]);
+    let wall = [0.0, 45.0, 40.0];
     let on = |body: &Body, p: [f64; 3]| body.nearest_face(p.into()).unwrap().1;
-    let picks = [("branch", on(&branch, wall), false, wall), ("run", on(&run, round), false, round)];
-    assert_eq!(super::weld_type_for(&[("run", &run), ("branch", &branch)], &picks), Some("fillet"));
+    // W513: 0.2 aside of the foot's edge too, where the round is sqrt(100 - 5.2^2) = 8.5417 over its axis at
+    // z -10: 1.4583 under the foot, and only 0.0137 further than that from its edge
+    for round in [[0.0, 40.0 + s, s - 10.0], [0.0, 45.2, (100.0_f64 - 5.2 * 5.2).sqrt() - 10.0]] {
+        let picks = [("branch", on(&branch, wall), false, wall), ("run", on(&run, round), false, round)];
+        assert_eq!(super::weld_type_for(&[("run", &run), ("branch", &branch)], &picks), Some("fillet"), "{round:?}");
+    }
 }
 
 #[test]
@@ -25829,7 +25833,8 @@ fn a_box_s_vertex_with_a_part_in_it_stays_open_and_is_told_w593() {
 /// groove. The same where the plates touch at the root (shut), with bars 10 thick chamfered 5 at
 /// 45° on their root faces too. Beside a square plate
 /// 12 thick, the 6 mm one bevelled, the strip stops at the thicker plate's side: 3 under the thin
-/// plate's half and 1 to that side.
+/// plate's half and 1 to that side; on each side of a notch 10 deep in the 6 mm plate's wall, z 50 to 70, as
+/// on the whole seam (W513).
 #[test]
 fn both_sides_of_a_groove_with_no_root_face_lays_a_flat_backing_run_on_its_back() {
     let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
@@ -25896,6 +25901,24 @@ fn both_sides_of_a_groove_with_no_root_face_lays_a_flat_backing_run_on_its_back(
             // the strip lies on the undersides
             let (x, y) = (reach_along(&got.bodies[1..], 0), reach_along(&got.bodies[1..], 1));
             assert!(near2(x, [*from, *to]) && near2(y, [-t - 0.2, -t]), "{name}, {what}: x {x:?}, y {y:?}");
+        }
+    }
+    let notch = block([-11.0, -7.0, 50.0], [1.0, 1.0, 70.0]);
+    let left = solidcraft_kernel::boolean(&cut(-1.0, 1.0, 6.0, 0.75 * run), &notch, BoolOp::Cut).unwrap().unwrap();
+    let right = cut(1.0, 1.0, 12.0, 0.0);
+    let (lo, ro) = ([-30.0, 0.0, 20.0], [30.0, 0.0, 20.0]);
+    let tops = vec![face("left", face_at(&left, up, lo), lo), face("right", face_at(&right, up, ro), ro)];
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", tops)], |s| {
+        (s.face, s.both_sides, s.process) = ("flat".into(), true, Some("141".into()));
+    });
+    let got = build_weld(&s, &[("left", &left), ("right", &right)]).unwrap_or_else(|e| panic!("notched: {e}"));
+    // two stretches of 50, on each the bead and its strip
+    let (strips, beads): (Vec<&Body>, Vec<&Body>) = got.bodies.iter().partition(|b| b.exact_bounds().unwrap().max.y < -6.0 + 1e-6);
+    assert_eq!((beads.len(), strips.len()), (2, 2), "{:?}", got.notices);
+    for (what, bodies, section) in [("bead", beads, 12.0 + 0.5625 * bevel), ("strip", strips, 0.2 * 4.0)] {
+        for body in bodies {
+            let volume = body.volume_at(1e-9).unwrap();
+            assert!((volume - 50.0 * section).abs() < 1e-6 * volume, "notched, {what}: {volume}, not {}", 50.0 * section);
         }
     }
 }

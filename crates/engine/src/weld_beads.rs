@@ -65,6 +65,7 @@ fn shape_of(settings: &WeldSettings) -> WeldSettings {
         bead_colour: None,
         plain_texture: false,
         symbol_look: None,
+        symbol_by_hand: None,
         field_weld: false,
         three_sides: false,
         joint_standard: None,

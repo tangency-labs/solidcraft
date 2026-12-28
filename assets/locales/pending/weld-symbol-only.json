@@ -1,0 +1,27 @@
+{
+  "en": {
+    "ui.weld.notice.symbol_only": "On the symbol only: {what}.",
+    "ui.weld.symbol_only": "On the symbol only",
+    "ui.weld.symbol_only.angle": "Included angle (degrees)",
+    "ui.weld.symbol_only.arrow": "Symbol only: arrow side",
+    "ui.weld.symbol_only.as_built": "As built",
+    "ui.weld.symbol_only.back": "Back to as built",
+    "ui.weld.symbol_only.contour": "Contour",
+    "ui.weld.symbol_only.count": "Number of lengths",
+    "ui.weld.symbol_only.gap": "Root gap",
+    "ui.weld.symbol_only.hint": "These change what the symbol says, not the bead. An empty box shows what is built (greyed); a dash (-) leaves the value off the symbol.",
+    "ui.weld.symbol_only.length": "Length",
+    "ui.weld.symbol_only.marks": "Symbol only: marks and tail",
+    "ui.weld.symbol_only.none": "None",
+    "ui.weld.symbol_only.not_shown": "Not shown",
+    "ui.weld.symbol_only.other": "Symbol only: other side",
+    "ui.weld.symbol_only.pitch": "Pitch, centre to centre",
+    "ui.weld.symbol_only.show": "Set values on the symbol alone",
+    "ui.weld.symbol_only.shown": "Shown",
+    "ui.weld.symbol_only.sign": "Sign",
+    "ui.weld.symbol_only.size": "Size",
+    "ui.weld.symbol_only.tail": "Tail",
+    "ui.weld.symbol_only.toes_blended": "Toes blended",
+    "ui.weld.symbol_only.unread": "On the symbol only: \"{text}\" is not a number. Type a number, a dash to leave it off, or nothing for what is built."
+  }
+}

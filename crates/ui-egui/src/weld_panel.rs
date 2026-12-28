@@ -495,6 +495,12 @@ pub struct WeldPanelState {
     pub hollow_joint: bool,
     /// The Symbol section's rows are shown.
     pub symbol_open: bool,
+    /// What is set on the symbol alone, in the symbol editor; the rest of it shows what is built.
+    pub by_hand: solidcraft_feature_weld::weld_symbol_by_hand::SymbolByHand,
+    /// The boxes of [`Self::by_hand`] as typed, by row, and whether they can be read.
+    pub by_hand_drafts: std::collections::BTreeMap<String, (String, bool)>,
+    /// The rows of [`Self::by_hand`] are shown.
+    pub by_hand_open: bool,
     /// Set by a click on the pinned symbol, which only reads the panel: the next pass opens the
     /// Symbol section and gives its size box the keyboard.
     pub symbol_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -694,6 +700,9 @@ impl Default for WeldPanelState {
             mitre_joint: false,
             hollow_joint: false,
             symbol_open: false,
+            by_hand: Default::default(),
+            by_hand_drafts: Default::default(),
+            by_hand_open: false,
             symbol_requested: std::sync::Arc::default(),
             quality: String::new(),
             position: String::new(),
@@ -739,6 +748,18 @@ pub(crate) fn pick_colour(role: usize) -> egui::Color32 {
 }
 
 impl WeldPanelState {
+    /// The symbol says again what is built: nothing is set on it alone.
+    pub fn clear_by_hand(&mut self) {
+        self.by_hand = Default::default();
+        self.by_hand_drafts.clear();
+    }
+
+    /// Whether Layers does something ([`Self::layers_matter`]), read from what the weld built now tells.
+    pub fn layers_told(&mut self) {
+        use solidcraft_engine::doc::weld_build::WeldNotice as Told;
+        self.layers_matter = self.built.iter().any(|n| matches!(n, Told::PassLayout { .. } | Told::OtherSidePasses { .. } | Told::MoreSideBySide));
+    }
+
     /// The list of picks (chips) the weld type shows.
     pub(crate) fn pick_list(&mut self) -> &mut Vec<String> {
         sections::picks(self)
@@ -1504,6 +1525,8 @@ impl WeldPanelState {
             self.skipping = false;
         }
         self.weld_type = weld_type;
+        // (set for the sign of the type before)
+        self.clear_by_hand();
         self.focus_dimension = None;
         self.process_search.clear();
         if let Some(i) = self.type_drafts.iter().position(|draft| draft.kind == weld_type) {

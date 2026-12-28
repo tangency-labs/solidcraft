@@ -185,9 +185,91 @@ pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
 /// [`record`] as it is drawn: with the size and the lengths the preview was built with, where they
 /// are not the ones asked, which the boxes keep (AlexanderMech, 22 Dec); a hole filled shut has no plug's sign (W135). The symbol saved stays
 /// the plug's, so the sign is back once a part lies under the hole.
+/// What is set on the symbol alone is on it.
 pub(crate) fn drawn(state: &WeldPanelState) -> weld::Result<weld::Weld> {
-    let record = record(state)?;
-    Ok(if state.hole_shut { record.as_hole_shut() } else { record })
+    let convention = convention(state)?;
+    let by_hand = state.by_hand.in_corners(convention, || corners(state), state.unit.1);
+    as_built(state).map(|built| by_hand.on_in(&built, convention).0)
+}
+
+/// Whether the spots that are there lie evenly in a row, which one symbol can say (`WeldSettings::spot_row`).
+pub(super) fn spots_in_a_row(state: &WeldPanelState) -> bool {
+    settings(state, false).is_ok_and(|weld| weld.as_built(&state.built, state.unit.1).spot_row().is_some())
+}
+
+/// Whether the studs or round plugs of the weld built lie evenly in a row, which one symbol can say.
+pub(super) fn laid_in_a_row(state: &WeldPanelState) -> bool {
+    use solidcraft_engine::doc::weld_build::WeldNotice as Told;
+    matches!(state.weld_type, WeldType::Stud | WeldType::Plug) && state.built.iter().any(|n| matches!(n, Told::EvenRow { .. }))
+}
+
+/// How many times its throat a fillet's legs are, on the arrow side and on the other.
+fn corners(state: &WeldPanelState) -> [Option<f64>; 2] {
+    let other = if state.both_sides { state.other_leg_per_throat } else { state.leg_per_throat };
+    [Some(state.leg_per_throat), Some(other)]
+}
+
+/// Where the symbol says something else than the weld previewed, by what is set on it alone
+/// (`WeldSettings::symbol_told`), for the user; or that it has none, its standard not being known here.
+pub(crate) fn told(state: &WeldPanelState) -> Option<String> {
+    if let Some(name) = solidcraft_feature_weld::weld_standard_unknown::shown(&state.symbol_standard) {
+        return Some(tr!("ui.weld.notice.standard_unknown", name = &name));
+    }
+    if state.by_hand.is_empty() {
+        return None;
+    }
+    let mut settings = settings(state, true).ok()?;
+    settings.symbol_by_hand = Some(state.by_hand.clone());
+    let settings = settings.by_hand_in_corners(|| corners(state), state.unit.1);
+    settings.symbol_told(&as_built(state).ok()?, state.unit.1).map(|what| tr!("ui.weld.notice.symbol_only", what = &what))
+}
+
+/// How the standard chosen puts a weld on paper: signs, for one that is not known.
+pub(crate) fn layout(state: &WeldPanelState) -> Layout {
+    convention(state).map_or(Layout::Signs, |convention| convention.standard().layout)
+}
+
+/// `shown`, this weld's symbol as its standard shows it, with what the standard writes of its own
+/// (`WeldSettings::written`).
+pub(crate) fn written(state: &WeldPanelState, shown: weld::Weld) -> weld::Result<weld::Weld> {
+    if !layout(state).writes_text() {
+        return Ok(shown);
+    }
+    let settings = solidcraft_engine::doc::weld::WeldSettings { symbol_by_hand: Some(state.by_hand.clone()), ..settings(state, true)? };
+    settings.written(shown, &state.built, state.unit.1)
+}
+
+/// What is set on the symbol alone, as it is sent: nothing for a side that has no sign any more.
+pub(crate) fn by_hand_sent(state: &WeldPanelState) -> SymbolByHand {
+    let mut set = state.by_hand.clone();
+    if let Ok(own) = record(state) {
+        for (side, own) in [(&mut set.arrow_side, &own.arrow_side), (&mut set.other_side, &own.other_side)] {
+            if own.is_none() && !matches!(side.sign, Some(Some(_))) {
+                *side = Default::default();
+            }
+        }
+    }
+    set
+}
+
+/// Refuses a box of the values set on the symbol alone that cannot be read.
+pub(crate) fn by_hand_read(state: &WeldPanelState) -> Result<(), String> {
+    match state.by_hand_drafts.values().find(|(_, read)| !read) {
+        Some((text, _)) => Err(tr!("ui.weld.symbol_only.unread", text = text)),
+        None => Ok(()),
+    }
+}
+
+/// The symbol as the weld previewed is built, before what is set on the symbol alone.
+pub(crate) fn as_built(state: &WeldPanelState) -> weld::Result<weld::Weld> {
+    let settings = settings(state, true)?;
+    // (refused in the symbol's own words)
+    settings.symbol()?;
+    let built = settings.symbol_as_built(None, &state.built, state.unit.1).ok_or(weld::Invalid("no symbol for this weld"))?;
+    let built = settings.symbol_in_corners(built, || corners(state), state.unit.1);
+    let built = if state.stake { built.as_stake(state.stake_size, state.unit.1) } else { built };
+    let built = built.with_hole(state.plug_hole, state.unit.1);
+    Ok(if state.hole_shut { built.as_hole_shut() } else { built })
 }
 
 /// A face's saved name.

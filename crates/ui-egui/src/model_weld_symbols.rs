@@ -482,8 +482,16 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             } else {
                 symbol
             };
-            // a hole with no part under it, filled shut: no plug's sign (W135)
-            let symbol = if holes.get(&record.id) == Some(&true) { symbol.as_hole_shut() } else { symbol };
+            // a plug's hole, as the parts stand now
+            let symbol = match holes.get(&record.id) {
+                Some(sign) => sign(symbol, unit),
+                None => symbol,
+            };
+            // (what is set on the symbol alone comes last)
+            let by_hand = record.settings.by_hand_in_corners(|| corners_of(record, &parts), unit);
+            let symbol = by_hand.symbol_set_by_hand(symbol).shown(convention, unit);
+            // (none where its standard cannot write it: the weld's notices say why)
+            let symbol = by_hand.written(symbol, told, unit).ok()?;
             let placement = record.symbol_place.unwrap_or_default();
             let stand = |tie: Tie| Stand { at: tie.resolve(&placement), tie };
             // a floating weld (T79) is drawn on its sketch path

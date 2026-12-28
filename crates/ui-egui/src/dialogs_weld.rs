@@ -1838,7 +1838,10 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         object.insert("face2".into(), json!(halves.then(|| face_name(p.face2))));
         object.insert("density".into(), json!((!p.density.trim().is_empty()).then_some(&p.density)));
         object.insert("overlap".into(), json!((overlapped && !p.overlap.trim().is_empty() && !no_overlap).then_some(&p.overlap)));
-        object.insert("symbol".into(), json!(crate::weld_panel::symbol::record(p).ok()));
+        // (what is set on the symbol alone, else the weld's own)
+        let set = crate::weld_panel::symbol::by_hand_sent(p);
+        let symbol = if set.is_empty() { json!(crate::weld_panel::symbol::record(p).ok()) } else { json!({"by_hand": set}) };
+        object.insert("symbol".into(), symbol);
     }
     // a text of the symbol's tail: one trimmed line, left out when empty
     fn line(text: &str) -> Option<String> {
@@ -2049,6 +2052,11 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
             _ => &[("l", 5.0), ("e", 40.0)],
         },
     };
+    // the weld's own symbol is weld.create's to make, from the sizes it works out: only what is set on
+    // the symbol alone is sent
+    if p["symbol"].get("by_hand").is_none() {
+        p["symbol"] = Value::Null;
+    }
     if let Some(size) = p.get_mut("size").and_then(Value::as_object_mut) {
         let sized = state.panel.weld_type == WeldType::Fillet && ["a", "z", "z1", "z2"].iter().any(|k| size.contains_key(*k));
         for (key, value) in basic {
@@ -2272,6 +2280,9 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     p.passes_vertical = usize::from(s.passes_vertical);
     // what the Symbol section edits
     p.symbol_standard = s.symbol_standard.clone();
+    p.by_hand = s.symbol_by_hand.clone().unwrap_or_default();
+    p.by_hand_drafts.clear();
+    p.by_hand_open = !p.by_hand.is_empty();
     p.field_weld = s.field_weld;
     p.three_sides = s.three_sides;
     p.all_around = s.all_around;
@@ -2703,7 +2714,8 @@ fn make_all(app: &mut SolveApp, d: &mut Dialog, keep_open: bool) -> bool {
             state.mixed.at = k;
             state.panel = row.1.clone();
         }
-        match request(d).and_then(|p| app.run("weld.create", p)) {
+        let read = crate::weld_panel::symbol::by_hand_read(&row.1);
+        match read.and_then(|()| request(d)).and_then(|p| app.run("weld.create", p)) {
             Ok(created) => {
                 made.extend(created.get("id").and_then(Value::as_u64));
                 listed.extend(every_id(&created));
@@ -2765,6 +2777,7 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
                 if let Kind::Weld(state) = &d.kind {
                     crate::weld_panel::symbol::look(&state.panel)?;
                     crate::weld_panel::symbol::bead_colour(&state.panel)?;
+                    crate::weld_panel::symbol::by_hand_read(&state.panel)?;
                 }
                 app.run("weld.create", p)
             });
@@ -3008,7 +3021,7 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
             host.show([crate::tool_form::Field::warning("weld_why", why)]);
         }
         // what the user is told about the bead drawn: a size made smaller to fit, say
-        for (k, note) in state.notes.iter().enumerate() {
+        for (k, note) in notes(state).iter().enumerate() {
             let id = format!("weld_note_{k}");
             host.show([crate::tool_form::Field::hint(&id, note)]);
         }
@@ -3039,12 +3052,24 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
     collect_for_type(d);
 }
 
+/// What the user is told about the bead previewed, with what it says of the symbol as the symbol is now
+/// ([`solidcraft_feature_weld::weld_symbol_by_hand::SymbolByHand::note`]).
+fn notes(state: &WeldDialog) -> Vec<String> {
+    let set = crate::weld_panel::symbol::by_hand_sent(&state.panel);
+    state.notes.iter().map(|note| set.note(note)).collect()
+}
+
 /// The weld symbol's editor, in its own window while it is open.
 pub(crate) fn symbol_window(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Context) {
     let Kind::Weld(state) = &mut d.kind else { return };
     // what the parts cannot build, as the preview found it
-    let found: Vec<String> = state.why.iter().chain(&state.notes).cloned().collect();
+    let found: Vec<String> = state.why.iter().map(|why| said::told(why, solidcraft_ui_text::locale())).chain(notes(state)).collect();
+    let unread = crate::weld_panel::symbol::by_hand_read(&state.panel).is_err();
     let requested = crate::weld_panel::symbol_window(ctx, &mut state.panel, &found);
+    // OK's refusal of a box goes once the box can be read: emptied, it changes nothing that is sent
+    if unread && crate::weld_panel::symbol::by_hand_read(&state.panel).is_ok() {
+        d.error = None;
+    }
     if requested != crate::weld_panel::WeldPanelEvent::None {
         event(app, d, requested);
     }
@@ -3052,6 +3077,7 @@ pub(crate) fn symbol_window(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Cont
 
 /// The notices the weld panel words of weld `id`, as its beads were last built (the session's
 /// `weld_notices`, #24180 W19): none when it is not built.
+/// With where its symbol says something else than the weld, by what is set on the symbol alone.
 pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> {
     let unknown = id.and_then(|id| app.session.weld_standard_unknown(id)).map(|name| {
         let text = tr!(app, "ui.weld.notice.standard_unknown", name = &name);

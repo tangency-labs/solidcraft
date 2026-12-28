@@ -92,7 +92,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn name(self) -> &'static str {
+    /// Its name in words.
+    pub fn name(self) -> &'static str {
         match self {
             Self::Fillet => "fillet",
             Self::SquareButt => "square butt",
@@ -120,7 +121,7 @@ impl Kind {
     }
 
     /// A groove weld between two edges: the kinds that take a penetration depth.
-    fn is_butt(self) -> bool {
+    pub fn is_butt(self) -> bool {
         matches!(
             self,
             Self::SquareButt
@@ -136,7 +137,7 @@ impl Kind {
     }
 
     /// The kinds that take one plain size (a diameter, a width, a thickness).
-    fn takes_nominal(self) -> bool {
+    pub(crate) fn takes_nominal(self) -> bool {
         matches!(
             self,
             Self::Edge

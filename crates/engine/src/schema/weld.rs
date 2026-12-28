@@ -1658,10 +1658,14 @@ pub struct WeldCreateParams {
     /// one layer is thick. Omitted: rounded on a part, square on a sketch.
     #[serde(default)]
     pub smooth_edges: Option<String>,
-    /// Welding symbol built from the settings; validated using the geometry record's rules.
+    /// What the symbol says whatever the weld is: `by_hand`, values set on the symbol alone, the rest
+    /// following the weld as it is built; or a whole symbol, kept where it differs from the weld's
+    /// own. The bead is the same either way, and the reply's notes tell where symbol and weld differ.
+    /// Omitted: the weld's own symbol (with `replace`, what the weld replaced had set by hand stays);
+    /// null: the weld's own.
     #[serde(default)]
-    #[schemars(with = "Option<SymbolSchema>")]
-    pub symbol: Option<solidcraft_feature_weld::symbol_drawing::Weld>,
+    #[schemars(with = "Option<SymbolGiven>")]
+    pub symbol: Option<serde_json::Value>,
     /// How its symbol looks in the 3D view; a part left out takes the design's default.
     #[serde(default)]
     #[schemars(with = "Option<SymbolLookSchema>")]
@@ -1911,6 +1915,56 @@ pub struct WeldPickSource {
     pub system: Option<String>,
 }
 
+/// A weld's symbol as weld.create takes it.
+#[derive(JsonSchema)]
+#[schemars(untagged)]
+pub enum SymbolGiven {
+    ByHand(SymbolValues),
+    Whole(SymbolSchema),
+}
+/// Values set on the symbol alone.
+#[derive(JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SymbolValues {
+    /// The values set; {} clears them all.
+    pub by_hand: SymbolByHandParams,
+}
+/// What is left out follows the weld as it is built.
+#[derive(JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SymbolByHandParams {
+    pub arrow_side: Option<SymbolSideByHand>,
+    pub other_side: Option<SymbolSideByHand>,
+    /// The all-around circle is there or not.
+    pub all_round: Option<bool>,
+    /// The field weld flag is there or not.
+    pub field: Option<bool>,
+    /// The whole tail; null: none.
+    pub tail: Option<String>,
+}
+/// One side of the symbol. Each value: left out, as the weld is built; null, left off the symbol.
+#[derive(JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SymbolSideByHand {
+    /// fillet, square_butt, single_v_butt, single_bevel_butt, v_broad_root_butt,
+    /// bevel_broad_root_butt, single_u_butt, single_j_butt, flare_v_butt, flare_bevel_butt, edge, plug,
+    /// spot, resistance_spot, seam, resistance_seam, stake, stud, surfacing, backing_run,
+    /// backing_strip or melt_through; null: no sign on this side.
+    pub sign: Option<String>,
+    pub size: Option<SymbolSize>,
+    /// The length, or each length's, mm.
+    pub length_mm: Option<f64>,
+    /// How many lengths, or spots, studs or round plugs in a row, 2 or more; beside a pitch.
+    pub count: Option<u16>,
+    /// Centre to centre, mm; null: continuous.
+    pub pitch_mm: Option<f64>,
+    pub contour: Option<Contour>,
+    /// A groove's root gap, mm.
+    pub gap_mm: Option<f64>,
+    /// A groove's included angle, degrees.
+    pub angle_deg: Option<f64>,
+}
+
 /// Optional manufacturing symbol, independent of bead geometry.
 #[derive(JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1967,6 +2021,7 @@ pub enum Contour {
     Flush,
     Convex,
     Concave,
+    ToesBlended,
 }
 
 /// Identity assigned to the new weld graphic.

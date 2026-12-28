@@ -16,6 +16,10 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::weld::{MAX_WELDS, WeldPick, WeldRecord, WeldSettings};
 use solidcraft_doc::weld_build::CornerMeet;
 use solidcraft_doc::weld_symbol_place::Placement;
+use solidcraft_feature_weld::weld_symbol_by_hand::SymbolByHand;
+
+mod each_joint;
+
 const CREATE: TypedContract<WeldCreateParams> = TypedContract::new();
 const DELETE: TypedContract<WeldDeleteParams> = TypedContract::new();
 const EDIT: TypedContract<WeldEditParams> = TypedContract::new();
@@ -158,6 +162,10 @@ fn keep_unsaid(new: &mut WeldSettings, saved: &WeldSettings, unsaid: impl Fn(&st
     }
     if new.weld_type != saved.weld_type {
         return;
+    }
+    // what is set on its symbol alone stays, until `symbol` says otherwise (null: as built)
+    if unsaid("symbol") {
+        new.symbol_by_hand = saved.symbol_by_hand.clone();
     }
     // the shape of its projections, while it is a projection weld
     if unsaid("projection") && new.process.as_deref().is_some_and(|p| p.starts_with("23")) {
@@ -718,9 +726,19 @@ fn length(s: &Session, cmd: &str, expr: &str) -> Result<f64> {
 
 fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Option<solidcraft_feature_weld::symbol_drawing::Weld>)> {
     let mut raw = p.as_object().cloned().ok_or_else(|| bad(cmd, "parameters must be an object"))?;
-    let symbol = raw
-        .remove("symbol")
-        .filter(|v| !v.is_null())
+    // (the settings' own name for it, taken here for nothing: it was dropped without a word)
+    if raw.remove("symbol_by_hand").is_some_and(|v| !v.is_null()) {
+        return Err(bad(cmd, "`symbol_by_hand`: values set on the symbol alone are given as `symbol: {\"by_hand\": {...}}`"));
+    }
+    let mut given = raw.remove("symbol").filter(|v| !v.is_null());
+    // `{"by_hand": {...}}`: values set on the symbol alone, the rest as built
+    let by_hand = given.as_mut().and_then(Value::as_object_mut).and_then(|symbol| symbol.remove("by_hand"));
+    if by_hand.is_some() && given.take().is_some_and(|rest| rest != serde_json::json!({})) {
+        return Err(bad(cmd, "`symbol`: give `by_hand` alone, or a whole symbol"));
+    }
+    let by_hand: Option<SymbolByHand> =
+        by_hand.filter(|v| !v.is_null()).map(serde_json::from_value).transpose().map_err(|e| bad(cmd, format!("`symbol.by_hand`: {e}")))?;
+    let symbol = given
         .map(serde_json::from_value::<solidcraft_feature_weld::symbol_drawing::Weld>)
         .transpose()
         .map_err(|e| bad(cmd, e.to_string()))?;
@@ -818,6 +836,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     }
     // the default look saves nothing
     settings.symbol_look = settings.symbol_look.filter(|look| !look.is_default());
+    settings.symbol_by_hand = by_hand.filter(|set| !set.is_empty());
     // The form may contain expressions it cannot evaluate locally. Build the same supported
     // symbol after evaluation, retaining null for unsupported types and groove shapes.
     let symbol = symbol.or_else(|| settings.symbol().ok());

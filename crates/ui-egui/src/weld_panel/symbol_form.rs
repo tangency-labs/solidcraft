@@ -5,6 +5,7 @@
 //! (it moves to the message catalogs before the weld tool ships).
 use super::*;
 use solidcraft_feature_weld::symbol_drawing as weld;
+use solidcraft_feature_weld::weld_symbol_by_hand::{SideByHand, SymbolByHand};
 
 /// Keeps a typed text one plain line within the bytes the document takes for it.
 pub(super) fn one_line(text: &mut String, bytes: usize) {
@@ -425,6 +426,227 @@ pub(in crate::weld_panel) fn tail_block(host: &mut impl ToolBody, state: &mut We
     group_titled(host, "symbol_tail", "Tail", |sink| tail(sink, state));
 }
 
+/// The switch that shows the values set on the symbol alone, and the way back to the symbol as built.
+pub(super) fn symbol_only(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    group_titled(host, "symbol_only", tr!("ui.weld.symbol_only"), |sink| {
+        render(sink, [Field::toggle("symbol_only_open", tr!("ui.weld.symbol_only.show"), &mut state.by_hand_open)]);
+        if state.by_hand_open {
+            render(sink, [Field::hint("symbol_only_hint", tr!("ui.weld.symbol_only.hint"))]);
+        }
+        let mut back = false;
+        let set = !state.by_hand.is_empty() || !state.by_hand_drafts.is_empty();
+        render(sink, [Field::action("symbol_only_back", tr!("ui.weld.symbol_only.back"), set, &mut back)]);
+        if back {
+            state.clear_by_hand();
+        }
+    });
+}
+
+/// The values set by hand on one side of the symbol.
+fn by_hand(state: &mut WeldPanelState, other: bool) -> &mut SideByHand {
+    if other { &mut state.by_hand.other_side } else { &mut state.by_hand.arrow_side }
+}
+
+/// A box for a number set on the symbol alone, `set` as it is saved (a `length` in mm), its greyed
+/// text what the symbol says as `built`. Gives what was typed once it changes: nothing, as built; a
+/// dash, left off the symbol. What cannot be read changes nothing and Done refuses it
+/// ([`symbol::by_hand_read`]).
+fn own_value(
+    sink: &mut FieldsSink<'_>,
+    state: &mut WeldPanelState,
+    id: &str,
+    label: &str,
+    set: Option<Option<f64>>,
+    built: Option<f64>,
+    length: bool,
+) -> Option<Option<Option<f64>>> {
+    let number = |v: f64| format!("{}", (v * 1000.0).round() / 1000.0);
+    let mut text = match (state.by_hand_drafts.get(id), set) {
+        (Some((text, _)), _) => text.clone(),
+        (None, None) => String::new(),
+        (None, Some(None)) => "-".to_owned(),
+        (None, Some(Some(v))) if length => state.shown(v),
+        (None, Some(Some(v))) => number(v),
+    };
+    let before = text.clone();
+    let hint = built.map_or_else(|| "-".to_owned(), number);
+    render(sink, [Field::text(id, label, &mut text, &hint)]);
+    if text == before {
+        return None;
+    }
+    let read = match text.trim() {
+        "" => Some(None),
+        "-" => Some(Some(None)),
+        typed if length => state.mm(typed).map(|v| Some(Some(v))),
+        typed => crate::ui_kit::parse_number(typed).map(|v| Some(Some(v))),
+    };
+    state.by_hand_drafts.insert(id.to_owned(), (text, read.is_some()));
+    read
+}
+
+/// What the symbol says on one side whatever the weld is: its sign, then each value that sign takes.
+pub(in crate::weld_panel) fn symbol_only_side(host: &mut impl ToolBody, state: &mut WeldPanelState, other: bool) {
+    let built = symbol::as_built(state).ok();
+    let (key, title) = if other {
+        ("symbol_only_other", tr!("ui.weld.symbol_only.other"))
+    } else {
+        ("symbol_only_arrow", tr!("ui.weld.symbol_only.arrow"))
+    };
+    let Ok(convention) = symbol::convention(state) else { return };
+    let standard = convention.standard();
+    let name = |what: &str| format!("{key}_{what}");
+    group_titled(host, key, title, |sink| {
+        let signs = weld::Kind::SIGNS;
+        let mut names: Vec<&str> = vec![tr!("ui.weld.symbol_only.as_built"), tr!("ui.weld.symbol_only.none")];
+        names.extend(signs.iter().map(|sign| sign.name()));
+        let before = match by_hand(state, other).sign {
+            None => 0,
+            Some(None) => 1,
+            Some(Some(sign)) => 2 + signs.iter().position(|s| *s == sign).unwrap_or(0),
+        };
+        let mut chosen = before;
+        render(sink, [Field::choice(&name("sign"), tr!("ui.weld.symbol_only.sign"), &mut chosen, &names)]);
+        if chosen != before {
+            let sign = match chosen {
+                0 => None,
+                1 => Some(None),
+                n => signs.get(n - 2).map(|sign| Some(*sign)),
+            };
+            // (what was set went with the sign that was there)
+            *by_hand(state, other) = SideByHand { sign, ..SideByHand::default() };
+            state.by_hand_drafts.retain(|id, _| !id.starts_with(key));
+        }
+        let set = by_hand(state, other).clone();
+        // the greyed text: the symbol as built under the sign set, which keeps what it can carry of the weld's
+        let mut signed = SymbolByHand::default();
+        *(if other { &mut signed.other_side } else { &mut signed.arrow_side }) = SideByHand { sign: set.sign, ..SideByHand::default() };
+        let built = built.as_ref().map(|built| signed.on(built).0.shown(convention, state.unit.1));
+        let built = built.and_then(|built| if other { built.other_side } else { built.arrow_side });
+        let Some(kind) = set.sign.unwrap_or(built.as_ref().map(|side| side.kind)) else { return };
+        let own = built.as_ref().filter(|side| side.kind == kind);
+        let unit = state.unit.1;
+
+        let size = own.and_then(|side| side.size);
+        let shape = set.size.flatten().or(size.map(|size| size.map(|v| v * unit))).or_else(|| weld::Size::blank(kind, standard.by_leg));
+        // (no box for a size the standard has no rule for)
+        let shape = shape.filter(|_| !standard.rules.no_size.contains(&kind));
+        for (n, (letter, _)) in shape.iter().flat_map(|shape| shape.parts()).enumerate() {
+            // (nor for a plug's depth of filling)
+            if standard.rules.no_filling && kind == weld::Kind::Plug && letter == "s" {
+                continue;
+            }
+            let label = format!("{} {letter}", tr!("ui.weld.symbol_only.size"));
+            // (0: a plug filled full has no depth)
+            let part = |size: weld::Size| size.parts().get(n).map(|(_, v)| *v).filter(|v| *v > 0.0);
+            let was = set.size.map(|size| size.and_then(part));
+            if let Some(typed) = own_value(sink, state, &name(&format!("size_{n}")), label.trim(), was, size.and_then(part), true) {
+                by_hand(state, other).size = typed.map(|v| shape.zip(v).map(|(shape, v)| shape.with_part(n, v)));
+                // (cleared or left off, both numbers of a size are)
+                if !matches!(typed, Some(Some(_))) {
+                    let sizes = name("size_");
+                    state.by_hand_drafts.retain(|id, _| !id.starts_with(&sizes));
+                }
+            }
+        }
+        let length = own.and_then(|side| side.length_mm);
+        if let Some(typed) = own_value(sink, state, &name("length"), tr!("ui.weld.symbol_only.length"), set.length_mm, length, true) {
+            by_hand(state, other).length_mm = typed;
+        }
+        let row = own.and_then(|side| side.intermittent);
+        // (AWS A2.4 writes no count but the one outside a sign: `Weld::shown`)
+        if standard.lengths.count || kind.counted_outside(convention) {
+            let (id, count) = (name("count"), row.and_then(|row| row.count));
+            let was = set.count.map(|count| count.map(f64::from));
+            if let Some(typed) = own_value(sink, state, &id, tr!("ui.weld.symbol_only.count"), was, count.map(f64::from), false) {
+                let whole = |v: f64| (v.fract() == 0.0 && (2.0..=10_000.0).contains(&v)).then_some(v as u16);
+                match typed {
+                    Some(Some(v)) if whole(v).is_none() => {
+                        if let Some(draft) = state.by_hand_drafts.get_mut(&id) {
+                            draft.1 = false;
+                        }
+                    }
+                    typed => by_hand(state, other).count = typed.map(|v| v.and_then(whole)),
+                }
+            }
+        }
+        let pitch = row.map(|row| row.pitch_mm);
+        if let Some(typed) = own_value(sink, state, &name("pitch"), tr!("ui.weld.symbol_only.pitch"), set.pitch_mm, pitch, true) {
+            by_hand(state, other).pitch_mm = typed;
+        }
+        if kind.is_butt() && !standard.layout.writes_text() {
+            let gap = own.and_then(|side| side.gap_mm);
+            if let Some(typed) = own_value(sink, state, &name("gap"), tr!("ui.weld.symbol_only.gap"), set.gap_mm, gap, true) {
+                by_hand(state, other).gap_mm = typed;
+            }
+            let angle = own.and_then(|side| side.angle_deg);
+            if let Some(typed) = own_value(sink, state, &name("angle"), tr!("ui.weld.symbol_only.angle"), set.angle_deg, angle, false) {
+                by_hand(state, other).angle_deg = typed;
+            }
+        }
+        const CONTOURS: [Option<weld::Contour>; 5] = [
+            None,
+            Some(weld::Contour::Flush),
+            Some(weld::Contour::Convex),
+            Some(weld::Contour::Concave),
+            Some(weld::Contour::ToesBlended),
+        ];
+        let names = [
+            tr!("ui.weld.symbol_only.as_built"),
+            tr!("ui.weld.symbol_only.none"),
+            tr!("ui.weld.face.flat_flush"),
+            tr!("ui.weld.convex"),
+            tr!("ui.weld.concave"),
+            tr!("ui.weld.symbol_only.toes_blended"),
+        ];
+        let before = set.contour.map_or(0, |contour| 1 + CONTOURS.iter().position(|c| *c == contour).unwrap_or(0));
+        let mut chosen = before;
+        render(sink, [Field::choice(&name("contour"), tr!("ui.weld.symbol_only.contour"), &mut chosen, &names)]);
+        if chosen != before {
+            by_hand(state, other).contour = chosen.checked_sub(1).and_then(|n| CONTOURS.get(n)).copied();
+        }
+    });
+}
+
+/// The circle, the flag and the tail the symbol has whatever the weld is.
+pub(super) fn symbol_only_marks(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    let built = symbol::as_built(state).ok().and_then(|built| built.tail).unwrap_or_else(|| "-".to_owned());
+    group_titled(host, "symbol_only_marks", tr!("ui.weld.symbol_only.marks"), |sink| {
+        let names = [tr!("ui.weld.symbol_only.as_built"), tr!("ui.weld.symbol_only.shown"), tr!("ui.weld.symbol_only.not_shown")];
+        for (id, label, mark) in [
+            ("symbol_only_field", tr!("ui.weld.field"), &mut state.by_hand.field),
+            ("symbol_only_all_around", tr!("ui.weld.all_around"), &mut state.by_hand.all_round),
+        ] {
+            let before = mark.map_or(0, |on| if on { 1 } else { 2 });
+            let mut chosen = before;
+            render(sink, [Field::choice(id, label, &mut chosen, &names)]);
+            if chosen != before {
+                *mark = [None, Some(true), Some(false)].get(chosen).copied().flatten();
+            }
+        }
+        if symbol::layout(state).writes_text() {
+            // (it has no tail)
+            return;
+        }
+        const TAIL: &str = "symbol_only_tail";
+        let mut text = match (state.by_hand_drafts.get(TAIL), &state.by_hand.tail) {
+            (Some((text, _)), _) => text.clone(),
+            (None, None) => String::new(),
+            (None, Some(tail)) => tail.clone().unwrap_or_else(|| "-".to_owned()),
+        };
+        let before = text.clone();
+        render(sink, [Field::text(TAIL, tr!("ui.weld.symbol_only.tail"), &mut text, &built)]);
+        one_line(&mut text, weld::MAX_TAIL_BYTES);
+        if text != before {
+            state.by_hand.tail = match text.trim() {
+                "" => None,
+                "-" => Some(None),
+                tail => Some(Some(tail.to_owned())),
+            };
+            state.by_hand_drafts.insert(TAIL.to_owned(), (text, true));
+        }
+    });
+}
+
 /// The top of the editor: the convention the symbol is drawn in.
 pub(in crate::weld_panel) fn top(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     let title = format!("{} · {}", state.number, tr(state.weld_type.info().label));
@@ -452,6 +674,6 @@ pub(super) fn section(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 crate::tool_form::Accessory::WeldSize(SizeSection { sketch, rows: Vec::new(), focus: &mut state.focus_dimension, reveal: false }),
             )],
         );
-        render(sink, [Field::hint("symbol_footer", "Changes apply to the bead and the symbol at once.")]);
+        render(sink, [Field::hint("symbol_footer", "Changes apply to the bead and the symbol at once, but for what is set on the symbol alone.")]);
     });
 }

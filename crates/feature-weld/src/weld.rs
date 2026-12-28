@@ -686,6 +686,11 @@ pub struct WeldSettings {
     /// ([`crate::weld_symbol_place::Look`]). Left out of the file when none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol_look: Option<crate::weld_symbol_place::Look>,
+    /// What its symbol says whatever the weld is, set by hand (AlexanderMech, 22 Dec 2026): the bead and
+    /// the lists do not read it, and what is not set follows the weld as built. Left out of the file
+    /// when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_by_hand: Option<crate::weld_symbol_by_hand::SymbolByHand>,
     /// The stretch of its joint the weld runs along, where another part stands on the joint and
     /// cuts it (T241): its start and end as fractions of the joint's run between the two parts
     /// alone ([`crate::weld_joints::find_joints`]), `0 <= start < end <= 1`. None: the whole run.
@@ -832,6 +837,7 @@ impl Default for WeldSettings {
             bead_colour: None,
             spots_grouped: false,
             symbol_look: None,
+            symbol_by_hand: None,
             stretch: None,
             contact: None,
             other_side: None,
@@ -1078,6 +1084,12 @@ impl WeldSettings {
     /// groove shape has its elementary symbol. The caller retains what a symbol cannot carry in
     /// this settings record; no symbol is invented.
     pub fn symbol(&self) -> crate::symbol_drawing::Result<Weld> {
+        self.own_symbol(1.0).map(|symbol| self.symbol_set_by_hand(symbol))
+    }
+
+    /// [`Self::symbol`] without what is set on it by hand, with the lengths its tail's words give (a tack's) in a unit of `mm_per_unit`
+    /// mm; its dimensions stay in mm.
+    pub(crate) fn own_symbol(&self, mm_per_unit: f64) -> crate::symbol_drawing::Result<Weld> {
         use crate::symbol_drawing::{Contour, Intermittent, Invalid, Kind, Size, WeldSide};
         let standard = self.convention()?.standard();
         // each side its own elementary symbol and sizes (ISO 2553:2019 4.4.2, 4.4.3, 5.4.2, 5.5.1)
@@ -1090,9 +1102,9 @@ impl WeldSettings {
                 .collect();
             let tacks = (!tacks.is_empty()).then(|| tacks.join(", "));
             let symbol = Weld {
-                arrow_side: arrow.symbol()?.arrow_side,
-                other_side: other.symbol()?.other_side,
-                all_round: self.all_around,
+                arrow_side: arrow.own_symbol(mm_per_unit)?.arrow_side,
+                other_side: other.own_symbol(mm_per_unit)?.other_side,
+                all_round: self.circled(),
                 field: self.field_weld,
                 tail: self.symbol_tail(tacks),
             };

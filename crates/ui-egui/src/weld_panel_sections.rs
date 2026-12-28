@@ -1030,10 +1030,18 @@ fn skip_row(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
 
 /// What a weld problem says is listed only when there is one.
 fn notices(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut WeldPanelEvent) {
-    if state.notices.is_empty() {
+    let symbol_only = symbol::told(state);
+    let of_standard = symbol::standard_told(state);
+    if state.notices.is_empty() && symbol_only.is_none() && of_standard.is_empty() {
         return;
     }
     group(host, "notices", |sink| {
+        if let Some(text) = &symbol_only {
+            render(sink, [Field::hint("weld_symbol_only", text)]);
+        }
+        for (n, text) in of_standard.iter().enumerate() {
+            render(sink, [Field::hint(&format!("weld_symbol_standard_{n}"), text)]);
+        }
         // Stable sort retains source order among notices of equal severity.
         let mut order: Vec<_> = state.notices.iter().enumerate().collect();
         order.sort_by_key(|(_, n)| match n.kind {
@@ -1296,6 +1304,18 @@ pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState, fou
                             ui.add_space(between);
                             column(ui, col, |ui| desktop_fields(ui, |host| symbol_form::tail_block(host, state)));
                         });
+                        // what the symbol says whatever the weld is, in the same three columns
+                        ui.add_space(t.space_12);
+                        desktop_fields(ui, |host| symbol_form::symbol_only(host, state));
+                        if state.by_hand_open {
+                            ui.horizontal_top(|ui| {
+                                column(ui, col, |ui| desktop_fields(ui, |host| symbol_form::symbol_only_marks(host, state)));
+                                for other in [false, true] {
+                                    ui.add_space(between);
+                                    column(ui, col, |ui| desktop_fields(ui, |host| symbol_form::symbol_only_side(host, state, other)));
+                                }
+                            });
+                        }
                         ui.add_space(t.space_12);
                         // the symbol as it is drawn, large, and the weld's section beside it
                         ui.horizontal_top(|ui| {

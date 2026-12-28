@@ -907,6 +907,194 @@ fn weld_symbol_spans_use_length_count_and_centre_pitch_only_when_supported() {
     assert_eq!(symbol::record(&state).unwrap().arrow_side.unwrap().intermittent.and_then(|i| i.count), Some(3));
 }
 
+/// A size the preview made smaller is drawn in the symbol, a3 at 47 % as a1.4, while the box and the
+/// symbol saved keep the size asked (AlexanderMech, 22 Dec).
+#[test]
+fn weld_symbol_shows_the_size_built_and_the_panel_the_size_asked() {
+    use solidcraft_feature_weld::symbol_drawing::Size;
+    let mut state = WeldPanelState::default();
+    state.size.a = "3".into();
+    state.built = std::sync::Arc::from([solidcraft_engine::doc::weld_build::WeldNotice::SizeReduced { share: 0.47 }]);
+    let size = |symbol: solidcraft_feature_weld::symbol_drawing::Weld| symbol.arrow_side.unwrap().size;
+    assert_eq!(size(symbol::drawn(&state).unwrap()), Some(Size::Throat(1.4)));
+    assert_eq!(size(symbol::record(&state).unwrap()), Some(Size::Throat(3.0)));
+    assert_eq!(state.size.a, "3");
+}
+
+/// W517: the greyed text of the boxes is what the symbol says under the sign set. An edge sign in place of
+/// the fillet's keeps the weld's 3 lengths of 10 every 40 and cannot carry its throat.
+#[test]
+fn another_sign_greys_the_lengths_it_keeps_from_the_weld_w517() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Element, Field};
+    use solidcraft_feature_weld::symbol_drawing::Kind;
+    /// The greyed text of each box, by its name.
+    #[derive(Default)]
+    struct Host(std::collections::BTreeMap<String, String>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                if let Element::Text { placeholder, .. } = field.element {
+                    self.0.insert(field.id.to_string(), placeholder.to_string());
+                }
+            }
+        }
+    }
+    crate::i18n::install();
+    let mut state = WeldPanelState {
+        spans: true,
+        span_count: "3".into(),
+        span_length: "10".into(),
+        span_by_gap: 0,
+        span_pitch: "40".into(),
+        ..Default::default()
+    };
+    state.by_hand.arrow_side.sign = Some(Some(Kind::Edge));
+    let mut host = Host::default();
+    super::sections::symbol_form::symbol_only_side(&mut host, &mut state, false);
+    let grey = ["size_0", "length", "count", "pitch"].map(|what| host.0.get(&format!("symbol_only_arrow_{what}")).map(String::as_str));
+    assert_eq!(grey, [Some("-"), Some("10"), Some("3"), Some("40")]);
+    let side = symbol::drawn(&state).unwrap().arrow_side.unwrap();
+    assert_eq!((side.kind, side.size, side.length_mm), (Kind::Edge, None, Some(10.0)), "as the symbol is drawn");
+}
+
+/// W596: All around is said to be a mark on the symbol only where no bead is built round the joint.
+#[test]
+fn all_around_is_called_a_mark_only_where_it_is_not_built_w596() {
+    use WeldType::{Butt, Edge, Fillet, Seam, Tack};
+    for (weld_type, mark) in [(Fillet, false), (Tack, false), (Edge, false), (Butt, true), (Seam, true)] {
+        let state = WeldPanelState { weld_type, all_around: true, ..WeldPanelState::default() };
+        let said = super::sections::symbol_form::not_built(&state);
+        assert_eq!(said.iter().any(|said| said.starts_with("All around")), mark, "{weld_type:?}: {said:?}");
+    }
+}
+
+/// W503 (w394): a5 typed for the symbol alone is on the symbol, told beside the a1.4 built, and the weld
+/// keeps its a3; its box emptied, the symbol is as built. Another weld type starts as built.
+#[test]
+fn a_size_typed_for_the_symbol_alone_is_told_and_cleared_w503() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Element, Field};
+    use solidcraft_feature_weld::symbol_drawing::Size;
+    /// Types `1` in the box named `0`.
+    struct Host(&'static str, &'static str, bool);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                if let Element::Text { value, .. } = field.element
+                    && field.id == self.0
+                {
+                    (*value, self.2) = (self.1.to_owned(), true);
+                }
+            }
+        }
+    }
+    crate::i18n::install();
+    let mut state = WeldPanelState::default();
+    state.size.a = "3".into();
+    state.built = std::sync::Arc::from([solidcraft_engine::doc::weld_build::WeldNotice::SizeReduced { share: 0.47 }]);
+    let typed = |state: &mut WeldPanelState, text: &'static str| {
+        let mut host = Host("symbol_only_arrow_size_0", text, false);
+        super::sections::symbol_form::symbol_only_side(&mut host, state, false);
+        assert!(host.2, "the box is there");
+        symbol::drawn(state).unwrap().arrow_side.unwrap().size
+    };
+    assert_eq!(typed(&mut state, "5"), Some(Size::Throat(5.0)));
+    assert!(symbol::told(&state).is_some_and(|told| told.contains("a5") && told.contains("a1.4")));
+    assert_eq!(state.size.a, "3");
+    assert_eq!(typed(&mut state, "wide"), Some(Size::Throat(5.0)));
+    assert!(symbol::by_hand_read(&state).is_err(), "Done refuses what cannot be read");
+    assert_eq!(typed(&mut state, "-"), None, "left off the symbol");
+    assert_eq!(typed(&mut state, ""), Some(Size::Throat(1.4)));
+    assert!(state.by_hand.is_empty() && symbol::told(&state).is_none() && symbol::by_hand_read(&state).is_ok());
+    typed(&mut state, "5");
+    state.pick_type(WeldType::Edge);
+    assert!(state.by_hand.is_empty());
+}
+
+/// Concave is greyed with the builder's reason on a butt weld whose seam has no groove (w451), and only there.
+#[test]
+fn concave_is_greyed_where_the_seam_has_nothing_to_hollow_out_w451() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Control, Element, Field};
+
+    #[derive(Default)]
+    struct Host(Option<(String, String)>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                if let Element::Control(Control::Icons { labels, off, .. }) = field.element
+                    && field.id == "face_profile"
+                {
+                    self.0 = off.map(|(k, why)| (labels[k].to_owned(), why.to_owned()));
+                }
+            }
+        }
+    }
+
+    crate::i18n::install();
+    let greyed = |weld_type: WeldType, why: Option<&'static str>| {
+        let mut state = WeldPanelState { weld_type, no_hollow: why, ..Default::default() };
+        let mut host = Host::default();
+        let _event = show_body(&mut host, &mut state);
+        host.0
+    };
+    assert_eq!(greyed(WeldType::Butt, Some("no groove")), Some(("ui.weld.concave".to_owned(), "no groove".to_owned())));
+    assert_eq!(greyed(WeldType::Butt, None), None);
+    assert_eq!(greyed(WeldType::Fillet, Some("no groove")), None);
+}
+
+/// W25: the switch for a depth that changes along the joint shows on a partial butt weld whose builder can lay it, on
+/// no other; a weld that has such depths keeps it, to take them off. With its first place cleared, which is the
+/// weld's start, the symbol is drawn all the same.
+#[test]
+fn a_depth_along_the_joint_is_offered_where_it_can_be_laid_w025depths() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::Field;
+
+    #[derive(Default)]
+    struct Host(bool);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            self.0 |= fields.iter().any(|field| field.id == "depths");
+        }
+    }
+
+    crate::i18n::install();
+    let mut state = WeldPanelState { weld_type: WeldType::Butt, partial_penetration: true, path_length: Some(100.0), ..Default::default() };
+    state.size.s = "6".into();
+    let shown = |state: &mut WeldPanelState| {
+        let mut host = Host::default();
+        let _event = show_body(&mut host, state);
+        host.0
+    };
+    assert!(!shown(&mut state));
+    state.depth_may_change = true;
+    assert!(shown(&mut state));
+    state.depth_may_change = false;
+    state.depths = vec![["".into(), "6".into()], ["60".into(), "3".into()]];
+    assert!(shown(&mut state));
+    let tail = symbol::record(&state).expect("the empty place is the start").tail;
+    assert!(tail.is_some_and(|tail| tail.contains("see detail")));
+}
+
+/// W127: the all-around circle stays while From/To covers the whole path and goes when it is
+/// shorter (ISO 2553:2019 4.5.2 a: the weld then does not end where it starts).
+#[test]
+fn weld_symbol_all_around_circle_goes_with_a_shorter_from_to() {
+    let mut state = WeldPanelState { all_around: true, path_length: Some(100.0), ..Default::default() };
+    let circle = |state: &WeldPanelState| symbol::record(state).unwrap().all_round;
+    assert!(circle(&state));
+    (state.extent, state.extent_start, state.extent_length) = (true, "0".into(), "100".into());
+    assert!(circle(&state), "the whole path");
+    state.extent_length = "40".into();
+    assert!(!circle(&state), "40 of 100");
+}
+
 /// B9-U3: From/To ticked while the chain of a bent sheet's foot was still being built (38 + a quarter
 /// turn at radius 4 + 38) takes the whole path once that is told; one typed shorter stays.
 #[test]
