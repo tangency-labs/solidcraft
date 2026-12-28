@@ -5353,18 +5353,10 @@ mod tests {
         assert!(!error(&h), "{:?}", h.app.status);
         assert_eq!(h.app.menu.target, Target::RestoreView);
         let labels: Vec<_> = items(&h.app, &Target::RestoreView).iter().map(|i| i.label.clone()).collect();
-        assert_eq!(labels, ["Front View", "Back View", "Left View", "Right View", "Top View", "Bottom View", "Isometric View", "Home View", "Photo"]);
+        assert_eq!(labels, ["Top View", "Front View", "Right View", "Left View", "Back View", "Bottom View", "Isometric View", "Home View", "Photo"]);
         h.call("ui.menuPick", json!({"item":"Photo"}));
         assert!(!error(&h), "{:?}", h.app.status);
         assert!(h.app.viewport.context_menu.is_none());
-        // By a key it opens at the pointer, or in the middle of the view with the pointer elsewhere (#42875).
-        let (middle, pointer) = (h.app.viewport.rect.unwrap().center(), egui::pos2(500.0, 300.0));
-        for (mouse, at) in [(Some(pointer), pointer), (None, middle)] {
-            h.app.viewport.mouse = mouse;
-            h.app.start_at("view.apply", None);
-            assert_eq!(h.app.viewport.context_menu, Some(at));
-            close(&mut h.app);
-        }
         // A view saved under a standard view's name restores its own camera, not the standard one.
         let mut camera = h.app.cam;
         camera.yaw = 0.7;

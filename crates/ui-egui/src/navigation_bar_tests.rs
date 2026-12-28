@@ -114,7 +114,8 @@ fn the_views_button_lists_the_standard_and_the_saved_views() {
         let rows = menu["kind"]["menu"]["children"].as_array().unwrap().iter().filter(|row| row["kind"]["action"].is_object());
         rows.map(|row| row["id"].as_str().unwrap().trim_start_matches("navigation/views/").to_owned()).collect::<Vec<_>>()
     };
-    let standard = ["front", "back", "left", "right", "top", "bottom", "iso", "home"];
+    let standard = ["top", "front", "right", "left", "back", "bottom", "iso", "home"];
+    let saved = crate::modules::view_navigation::saved_view_key;
     assert_eq!(rows(&mut h), [&standard[..], &["save"]].concat());
     let pick = |h: &mut crate::scenario::Harness, row: &str| {
         let instance = h.call("ui.describe", json!({"module":"navigation"}))["result"]["modules"][0]["instance"].clone();
@@ -133,13 +134,22 @@ fn the_views_button_lists_the_standard_and_the_saved_views() {
     let mut camera = h.app.cam;
     (camera.yaw, camera.pitch) = (0.7, 0.3);
     h.app.run("view.save", json!({"name": "Top", "camera": camera})).unwrap();
-    assert_eq!(rows(&mut h), [&standard[..], &["saved:0", "save"]].concat(), "the menu follows the design");
-    let to = pick(&mut h, "saved:0");
+    let top = saved("Top");
+    assert_eq!(rows(&mut h), [&standard[..], &[top.as_str(), "save"]].concat(), "the menu follows the design");
+    let to = pick(&mut h, &top);
     assert!((to.yaw - 0.7).abs() < 1e-9 && (to.pitch - 0.3).abs() < 1e-9, "its own camera: {to:?}");
     pick(&mut h, "save");
     assert_eq!(h.app.session.doc.named_views.len(), 2, "the view on the screen is saved");
+    // Saved again it goes to the end of the list, and its row is still its own.
+    let other = saved(&h.app.session.doc.named_views[1].name);
+    assert_eq!(rows(&mut h), [&standard[..], &[top.as_str(), &other, "save"]].concat());
+    camera.yaw = 0.9;
+    h.app.run("view.save", json!({"name": "Top", "camera": camera})).unwrap();
+    assert_eq!(rows(&mut h), [&standard[..], &[other.as_str(), &top, "save"]].concat());
+    let to = pick(&mut h, &top);
+    assert!((to.yaw - 0.9).abs() < 1e-9, "the row turned to another view: {to:?}");
     h.app.run("view.delete", json!({"view": "Top"})).unwrap();
-    assert_eq!(rows(&mut h), [&standard[..], &["saved:0", "save"]].concat());
+    assert_eq!(rows(&mut h), [&standard[..], &[other.as_str(), "save"]].concat());
 }
 
 #[test]

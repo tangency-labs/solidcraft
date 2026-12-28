@@ -3889,13 +3889,13 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
 }
 
 /// Every standard view as the Views menus list it ([`crate::context_menu::Target::RestoreView`], the navigation bar's
-/// Views button): (view, label id, command, icon).
+/// Views button): (view, label id, command, icon). The four of [`STANDARD_VIEWS`] stand in their order there.
 pub(crate) const VIEW_CHOICES: [(&str, &str, &str, &str); 8] = [
-    ("front", "cmd.view_front", "view.front", "view_front"),
-    ("back", "cmd.view_back", "view.back", "view_back"),
-    ("left", "cmd.view_left", "view.left", "view_left"),
-    ("right", "cmd.view_right", "view.right", "view_right"),
     ("top", "cmd.view_top", "view.top", "view_top"),
+    ("front", "cmd.view_front", "view.front", "view_front"),
+    ("right", "cmd.view_right", "view.right", "view_right"),
+    ("left", "cmd.view_left", "view.left", "view_left"),
+    ("back", "cmd.view_back", "view.back", "view_back"),
     ("bottom", "cmd.view_bottom", "view.bottom", "view_bottom"),
     ("iso", "cmd.view_isometric", "view.isometric", "view_iso"),
     ("home", "cmd.view_home", "view.home", "home"),

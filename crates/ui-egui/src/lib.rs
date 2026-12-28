@@ -3665,9 +3665,7 @@ impl SolveApp {
         if let Some(rect) = opener {
             context_menu::toggle_for(self, rect, rect.left_bottom(), target);
         } else {
-            // Started by a key: the views come up at the pointer, the hand being there already (#42875).
-            let pointer = self.viewport.mouse.filter(|_| target == context_menu::Target::RestoreView);
-            let at = pointer.or_else(|| self.viewport.rect.map(|rect| rect.center())).unwrap_or(egui::pos2(300.0, 200.0));
+            let at = self.viewport.rect.map(|rect| rect.center()).unwrap_or(egui::pos2(300.0, 200.0));
             context_menu::open_for(self, at, target);
         }
     }

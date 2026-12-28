@@ -60,6 +60,12 @@ impl Rows {
     }
 }
 
+/// The row of the saved view `name` (its FNV-1a hash), the same whichever place it has in the list.
+pub(crate) fn saved_view_key(name: &str) -> String {
+    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    format!("saved:{hash:016x}")
+}
+
 fn choice(label: &str, icon: &str, target: ActionRef, on: bool) -> Action {
     Action { checked: Some(on), pressed: on, ..action(label, icon, target) }
 }
@@ -124,11 +130,13 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
                 rows.row(view, a)?;
             }
             rows.separator()?;
-            // By place: a name can hold anything.
-            for (index, name) in state.saved_views.iter().enumerate() {
+            // By a number made of its name, which can hold anything: saving a view again moves it to the
+            // end, and a recorded row has to stay the same view's. A name met twice is restored as the first.
+            let mut listed = std::collections::HashSet::new();
+            for name in state.saved_views.iter().filter(|name| listed.insert(name.as_str())) {
                 let mut a = action(slot.label, "camera", navigation(NavigationAction::SavedView { name: name.clone() }));
                 a.label = Text::User(name.clone());
-                rows.row(&format!("saved:{index}"), a)?;
+                rows.row(&saved_view_key(name), a)?;
             }
             rows.row("save", action("cmd.view_save", "perspective", navigation(NavigationAction::SaveView)))?;
         }

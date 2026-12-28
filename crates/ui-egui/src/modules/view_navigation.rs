@@ -1,5 +1,7 @@
 //! Ordered navigation controls for the active canvas, including their menu choices.
 mod menus;
+#[cfg(test)]
+pub(crate) use menus::saved_view_key;
 
 use crate::navigation::NavCaps;
 use crate::navigation_bar::{self, NavigationBar, Slot};
