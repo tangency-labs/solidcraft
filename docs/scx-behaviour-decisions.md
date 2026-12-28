@@ -1829,3 +1829,12 @@ Each entry says:
 - **Not so:** the faces of the round no longer touch one another (a cut parted it), or the point is nearest to the face that has the name: that one face was picked. The pick of one half has a name of its own and stays that half.
 - **Decided:** this port, 2026-12-28 (picks carry the user's intent).
 - **Tests:** engine `a_pick_saved_on_a_round_of_one_face_is_the_whole_round_however_many_faces_it_has`.
+
+### 216. Where an opening widens behind a thin front, Stop or Run on decides (scx PF11166, D193)
+
+Decided 2026-12-28; not built yet. Where an opening widens behind a thin front, each end of a fillet or
+chamfer follows its own setting, at every size. Stop ends it on the front plane, and a warning names the
+piece of ceiling that stays. Run on follows the opening to the real wall behind, and a warning names the
+edge, the end and the distance. New fillets and chamfers start with Stop. Those saved before keep the rule
+they were made with (`as_before`), whether or not the design has the word. This changes decision 206 at
+these ends only, where Run on was refused.
