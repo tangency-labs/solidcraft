@@ -41273,16 +41273,16 @@ fn eval_feature_kind(
                             // The opened faces pushed out of the way in the cavity give a clean cut, and what every design
                             // saved so far has. The push can also cut a wall beside or across from the opening, or leave
                             // an opening closed that moved along with a wall it joins smoothly: kept if it did neither.
-                            let push = match numbered {
+                            let far_side = match numbered {
                                 Some(w) => w.pushed(&open.iter().map(|q| (crate::appearance::face_index_at(&mb, *q), *q)).collect::<Vec<_>>()),
                                 None => open.clone(),
                             };
                             let pushed = || -> Result<_> {
-                                if push.is_empty() {
+                                if far_side.is_empty() {
                                     return Ok(None);
                                 }
                                 let far = 2.0 * t + 1.0;
-                                let clear = Traced::step(kernel::offset_faces(&cavity.body, &push, far)?, &[&cavity]);
+                                let clear = Traced::step(kernel::offset_faces(&cavity.body, &far_side, far)?, &[&cavity]);
                                 let Some(cut) = kernel::boolean(&outer.body, &clear.body, BoolOp::Cut)? else { return Ok(None) };
                                 let good = if stay.is_ok() {
                                     crate::shell_outward::push_cut_no_wall(&mb.body, &open_whole, &outer.body, &cavity.body, &cut)?
@@ -41291,7 +41291,17 @@ fn eval_feature_kind(
                                 };
                                 Ok(good.then_some((cut, clear)))
                             };
-                            let made = match (pushed(), &stay) {
+                            let mut push = pushed();
+                            // A push the fast work refuses is tried with the proofs before the cavity is cut as it is:
+                            // the opened faces of the two bodies lie on each other there, which takes minutes where
+                            // they are curved (the long side of a sweep).
+                            if stay.is_ok()
+                                && kernel::rigor::certified_retry_follows()
+                                && matches!(&push, Err(e) if !rebuild_stopped(e) && !proofs_cannot_change(&f.kind, e))
+                            {
+                                push = kernel::with_rigor(kernel::rigor::Rigor::Certified, &pushed);
+                            }
+                            let made = match (push, &stay) {
                                 (Err(e), _) if rebuild_stopped(&e) => return Err(e),
                                 // (the pick is on no face of the cavity: proofs change nothing about that, so the refusal is
                                 // of the kind that isn't tried again with them, `proofs_cannot_change`)
@@ -41307,6 +41317,8 @@ fn eval_feature_kind(
                                 }
                                 None => {
                                     stay?;
+                                    #[cfg(test)]
+                                    cost_tests::count(|c| c.level_shell_cuts += 1);
                                     kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
                                         .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?
                                 }
