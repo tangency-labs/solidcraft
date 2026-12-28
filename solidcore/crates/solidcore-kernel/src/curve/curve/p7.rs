@@ -1462,6 +1462,7 @@ mod tests {
     use super::*;
     use crate::curve::curve::p2::CciGlobalSolver;
     use crate::curve::hermite_curve::HermiteCurve;
+    use crate::geom::global_solver::sorted_adds;
     use crate::geom::solution_array::ObjectKind;
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1527,6 +1528,128 @@ mod tests {
         assert!((s.start.parameters[1] - 0.5).abs() < 1e-8);
         assert_eq!(s.objects[0], Some(Obj(0)));
         assert_eq!(s.objects[1], Some(Obj(1)));
+    }
+
+    /// A handle that names a curve, so that solutions are compared over its interval.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Crv(i64);
+
+    impl SolutionObject for Crv {
+        fn kind(&self) -> ObjectKind {
+            ObjectKind::Curve
+        }
+    }
+
+    /// A list long enough for chunks comes out of a solve whole and in order: the zigzag
+    /// through (i, 1, 0) for even i and (i, -1, 0) for odd i, its parameter x, crosses the
+    /// line y = 0 from x = 0 to 401 (parameter x / 401) halfway along each of its 401 spans.
+    #[test]
+    fn a_long_zigzag_crosses_a_line_once_on_each_span() {
+        use crate::nurbs::b_spline_curve::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        let k = Kernel::default();
+        let spans = 401_u32;
+        let points: Vec<Vec3> = (0..=spans)
+            .map(|i| Vec3::new(f64::from(i), if i % 2 == 0 { 1.0 } else { -1.0 }, 0.0))
+            .collect();
+        let knots: Vec<f64> = (0..=spans).map(f64::from).collect();
+        let mut multiplicities = vec![1; knots.len()];
+        multiplicities[0] = 2;
+        multiplicities[spans as usize] = 2;
+        let a = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &points,
+                form: BSplineCurveForm::PolylineForm,
+                knot_multiplicities: &multiplicities,
+                knots: &knots,
+                knot_type: KnotType::UniformKnots,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let length = f64::from(spans);
+        let b = hermite(
+            [0.0, 0.0, 0.0],
+            [length, 0.0, 0.0],
+            [length, 0.0, 0.0],
+            [length, 0.0, 0.0],
+        );
+        let ca = make_curve_cache(&k, &a, Some(Crv(0))).unwrap();
+        let cb = make_curve_cache(&k, &b, Some(Crv(1))).unwrap();
+        let mut gs = CciGlobalSolver::new(
+            ca.tree().unwrap(),
+            cb.tree().unwrap(),
+            a.natural_interval(),
+            b.natural_interval(),
+            false,
+            ProjectionType::Parallel,
+        )
+        .with_curves(&a, &b, &k);
+        let mut sols = SolutionArray::new();
+        let req = SolveRequest {
+            operation: SolverOperation::Intersect,
+            solution_requested: SolutionRequested::All,
+            tolerance_3d: 1e-6,
+            ..SolveRequest::default()
+        };
+        gs.solve_it(&req, &mut sols).unwrap();
+        assert_eq!(sols.len(), spans as usize);
+        for (i, s) in (0..spans).zip(sols.as_slice()) {
+            let x = f64::from(i) + 0.5;
+            assert!((s.start.parameters[0] - x).abs() < 1e-6, "{i}: {s:?}");
+            assert!((s.start.parameters[1] - x / length).abs() < 1e-6, "{i}");
+        }
+    }
+
+    /// Two curves with the interval [0, 1]: solutions 1e-3 apart, then each again within the
+    /// duplicate tolerance of 1e-4 of the interval and past it, are the flat list in chunks.
+    #[test]
+    fn a_chunked_curve_list_is_the_flat_one() {
+        let k = Kernel::default();
+        let (from, to) = ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        let a = hermite(from, to, to, to);
+        let b = hermite(from, to, to, to);
+        let ca = make_curve_cache(&k, &a, Some(Crv(0))).unwrap();
+        let cb = make_curve_cache(&k, &b, Some(Crv(1))).unwrap();
+        let mut gs = CciGlobalSolver::new(
+            ca.tree().unwrap(),
+            cb.tree().unwrap(),
+            a.natural_interval(),
+            b.natural_interval(),
+            false,
+            ProjectionType::Parallel,
+        )
+        .with_curves(&a, &b, &k);
+        gs.base.operation = SolverOperation::Intersect;
+        gs.base.tolerance_3d = 1e-6;
+        let mut adds: Vec<Solution<Crv>> = (0..1000_u32)
+            .map(|i| {
+                let mut s = Solution::new();
+                s.solution_type = SolutionType::SingleValue;
+                s.num_variables = 2;
+                s.num_objects = 2;
+                s.objects[0] = Some(Crv(0));
+                s.objects[1] = Some(Crv(1));
+                s.start.parameters[0] = f64::from(i * 7 % 1000) / 1000.0;
+                s.start.parameters[1] = 0.5;
+                s
+            })
+            .collect();
+        for i in 0..adds.len() {
+            let mut near = adds[i];
+            near.start.parameters[0] += [-1.5e-4, -0.5e-4, 0.5e-4, 1.5e-4][i % 4];
+            adds.push(near);
+        }
+        let key = SortKey::ByAllParameters;
+        let (flat, _) = sorted_adds(&mut gs, false, &adds, key).unwrap();
+        let (chunked, _) = sorted_adds(&mut gs, true, &adds, key).unwrap();
+        // the 500 within the tolerance are dropped, the 500 past it kept
+        assert_eq!(flat.len(), 1500);
+        assert_eq!(chunked, flat);
     }
 
     #[test]
