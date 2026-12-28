@@ -676,8 +676,10 @@ fn meets_clearly(k: &Kernel, b: &Brep, hit: &RayFireResult, ray: Vec3) -> Result
 }
 
 /// Whether two faces leave edge `e` at its parameter `t` within `SECTOR_CLEAR_ANGLE` of each
-/// other: the body, or the space outside it, closes to nothing there. Reads `b` only. An edge
-/// use whose direction into its face cannot be told is passed over.
+/// other, one of them curved: the body, or the space outside it, can close to nothing there. Two
+/// planes part at the same angle all along the edge and never close, so a hit between them reads
+/// right however narrow they are. Reads `b` only. An edge use whose direction into its face cannot
+/// be told is passed over.
 ///
 /// # Errors
 ///
@@ -704,8 +706,19 @@ fn closes_at(k: &Kernel, b: &Brep, e: EdgeId, t: f64) -> Result<bool> {
     let apart = crate::math::det::cos(crate::query::edge::SECTOR_CLEAR_ANGLE);
     Ok(leaving.iter().enumerate().any(|(i, (face, into))| {
         let mut others = leaving.iter().skip(i + 1);
-        others.any(|(other, there)| other != face && into.dot(*there) > apart)
+        others.any(|(other, there)| {
+            other != face
+                && into.dot(*there) > apart
+                && !(on_a_plane(b, *face) && on_a_plane(b, *other))
+        })
     }))
+}
+
+/// Whether `face` lies on a plane.
+fn on_a_plane(b: &Brep, face: FaceId) -> bool {
+    use crate::surface::surface::SurfaceKind;
+    let surface = b.face(face).ok().and_then(|face| face.surface.as_ref());
+    surface.is_some_and(|surface| matches!(surface.kind(), SurfaceKind::Plane(_)))
 }
 
 /// Not upstream (solidcraft#38764): the region `start`, a point outside `b`, lies in, as nearly
