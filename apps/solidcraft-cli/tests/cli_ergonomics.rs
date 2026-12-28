@@ -312,6 +312,28 @@ fn snapshot_refuses_an_out_name_that_is_not_a_png() {
 /// write fails with an error.
 #[cfg(unix)]
 #[test]
+fn render_refuses_an_existing_image_before_rendering_and_names_overwrite() {
+    let dir = Scratch::new("render-existing");
+    let design = parametric_design(&dir);
+    let image = dir.0.join("product.png");
+    std::fs::write(&image, b"an earlier picture").unwrap();
+    let render = || {
+        let mut command = cli();
+        command.env("SOLIDCRAFT_GPU", "cpu").arg("render").arg(&design).arg("--out").arg(&image).args(["--width", "16", "--height", "16"]);
+        command
+    };
+    let refused = render().output().unwrap();
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("already exists: pass --overwrite"), "{message}");
+    assert_eq!(std::fs::read(&image).unwrap(), b"an earlier picture");
+
+    let replaced = render().arg("--overwrite").output().unwrap();
+    assert!(replaced.status.success(), "{}", String::from_utf8_lossy(&replaced.stderr));
+    assert!(std::fs::read(&image).unwrap().starts_with(b"\x89PNG"));
+}
+
+#[test]
 fn an_icon_that_cannot_be_written_in_full_leaves_the_old_file_whole() {
     let dir = Scratch::new("icon-full-disk");
     let out = dir.0.join("icon.png");
