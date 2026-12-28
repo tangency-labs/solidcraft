@@ -273,6 +273,7 @@ crates/doc/src/end_plate_mating.rs:area vector_fn=1
 crates/doc/src/end_plate_mating.rs:non_flat components=4
 crates/doc/src/end_plate_mating.rs:read_end vector_fn=2
 crates/doc/src/end_plate_mating.rs:tolerance_for vector_fn=1
+crates/doc/src/eval.rs:Document::hole_drilled_with length=4
 crates/doc/src/eval.rs:ModelBody::mesh_bounds_in dot=6
 crates/doc/src/eval.rs:ModelBody::sketch_frame dot=2
 crates/doc/src/eval.rs:ModelState::driven_params length=1
@@ -584,9 +585,9 @@ crates/doc/src/project.rs:spline_reaches dot=2
 crates/doc/src/project.rs:stitch_ends dot=1,normalized=1
 crates/doc/src/project.rs:straight_direction cross=1,length=1
 crates/doc/src/project.rs:surface_facing dot=1,normalized=2
+crates/doc/src/project.rs:through_points sqrt=1
 crates/doc/src/project.rs:tilted_circle components=1,cross=2,dot=3,normalized=2
 crates/doc/src/project.rs:translated_sketch_plane vector_fn=1
-crates/doc/src/project.rs:wire_exact_curves sqrt=1
 crates/doc/src/project3d.rs:flat_outline closest_on_triangle=1,cross=1,dot=2,normalized=1,triangles=4
 crates/doc/src/project3d.rs:iso_curve components=4,cross=5,dot=1,normalized=5,triangles=2
 crates/doc/src/project3d.rs:meeting cross=1,normalized=1,unit=4
@@ -830,7 +831,7 @@ crates/engine/src/cmd/canvas_sketch.rs:intersect components=19
 crates/engine/src/cmd/canvas_sketch.rs:seg_dist components=8
 crates/engine/src/cmd/canvas_sketch.rs:segments components=9,sqrt=1,unit=2
 crates/engine/src/cmd/canvas_sketch.rs:simplify_closed components=8,sqrt=1
-crates/engine/src/cmd/clearance.rs:clearance triangles=2
+crates/engine/src/cmd/clearance.rs:clearance_at_rigor triangles=2
 crates/engine/src/cmd/clipboard.rs:paste vector_fn=2
 crates/engine/src/cmd/clipboard_foreign.rs:onto_plane dot=2
 crates/engine/src/cmd/clipboard_foreign.rs:reframe_wires dot=1
@@ -1204,7 +1205,7 @@ crates/engine/src/view.rs:sketch_grid_frame components=1,dot=1
 crates/engine/src/weld_beads.rs:gap_tolerance components=3
 crates/exchange/src/convert/body.rs:body triangles=6
 crates/exchange/src/convert/features.rs:curves components=2
-crates/exchange/src/convert/features.rs:features length=12
+crates/exchange/src/convert/features.rs:features length=11
 crates/exchange/src/convert/features.rs:mirror components=5
 crates/exchange/src/schema/body.rs:Body::tagged_triangles triangles=1
 crates/exchange/src/schema/body.rs:Body::triangle_count triangles=1
@@ -2500,8 +2501,10 @@ crates/io/src/glb.rs:arrays triangles=1
 crates/io/src/glb.rs:export_glb_with unit=1
 crates/io/src/glb.rs:thickness components=3
 crates/io/src/gltf_in.rs:Reader::accessor normalized=1
+crates/io/src/gltf_in.rs:Reader::node_meshes vector_fn=1
 crates/io/src/gltf_in.rs:Reader::primitive triangles=2
 crates/io/src/gltf_in.rs:split_rigid cross=1,dot=1,normalized=2
+crates/io/src/gltf_in.rs:transform_normal vector_fn=2
 crates/io/src/kicad_in.rs:Plate::add_mesh triangles=1
 crates/io/src/kicad_in.rs:Plate::into_meshes triangles=4
 crates/io/src/kicad_in.rs:Plate::is_empty triangles=1
@@ -2668,11 +2671,13 @@ crates/kernel/src/box_pose.rs:aabb_straddles_plane vector_fn=1
 crates/kernel/src/box_pose.rs:canonical_pose_matrix cross=1,dot=2
 crates/kernel/src/bridge.rs:ChainLine::nearest_with_distance dot=1
 crates/kernel/src/bridge.rs:Support::station components=2,cross=1,dot=8,normalized=1
+crates/kernel/src/bridge.rs:SurfaceEval::kept_side cross=2,dot=1,normalized=3
 crates/kernel/src/bridge.rs:blend_between normalized=4
 crates/kernel/src/bridge.rs:bridge_round components=1
 crates/kernel/src/bridge.rs:frames_across cross=1,normalized=1
-crates/kernel/src/bridge.rs:frames_on cross=1,dot=2,normalized=3
+crates/kernel/src/bridge.rs:frames_on cross=1,dot=2,normalized=3,unit=1
 crates/kernel/src/bridge.rs:pair_with dot=1
+crates/kernel/src/bridge.rs:parameter_step dot=5
 crates/kernel/src/bridge.rs:shape components=2,dot=6
 crates/kernel/src/bridge.rs:support_faces cross=1,dot=1,normalized=1
 crates/kernel/src/bridge.rs:third_derivative components=1,dot=6
@@ -2894,6 +2899,7 @@ crates/kernel/src/point_path.rs:polyline_fraction_at components=1,vector_fn=1
 crates/kernel/src/point_path.rs:polyline_point_at components=2
 crates/kernel/src/point_path.rs:project_past_face normalized=1
 crates/kernel/src/point_path.rs:sketch_record_curve cross=1
+crates/kernel/src/point_path.rs:sketch_record_ellipse cross=1
 crates/kernel/src/point_path.rs:whole_on_face dot=1,normalized=1
 crates/kernel/src/polybool.rs:coplanar_groups cross=1,dot=3,normalized=1,triangles=6
 crates/kernel/src/polybool.rs:faceted_boolean_untimed triangles=3
@@ -3080,6 +3086,7 @@ crates/kernel/src/surface_kind.rs:points_round_axis normalized=1
 crates/kernel/src/surface_kind.rs:revolved_face_section dot=1
 crates/kernel/src/surface_kind.rs:rim_circle dot=1
 crates/kernel/src/surface_kind.rs:turns_about normalized=1
+crates/kernel/src/surface_ruled.rs:turns_back components=8,cross=1,dot=2
 crates/kernel/src/surface_trim.rs:extrude_to_next dot=1
 crates/kernel/src/surface_trim.rs:stop_at_bodies dot=2,normalized=1
 crates/kernel/src/surface_trim.rs:stop_extension_along dot=2,normalized=1
@@ -3132,6 +3139,7 @@ crates/math/src/affine.rs:line_covering_box length=1,vector_fn=9
 crates/math/src/affine.rs:linear_determinant vector_fn=1
 crates/math/src/affine.rs:lines_sine_cosine cross=1,dot=1,length=1
 crates/math/src/affine.rs:match_frames dot=1,vector_fn=5
+crates/math/src/affine.rs:normal_matrix cross=3,vector_fn=7
 crates/math/src/affine.rs:quat_dot components=5
 crates/math/src/affine.rs:rotation unit=1
 crates/math/src/affine.rs:similarity_preimage components=2
@@ -3287,6 +3295,7 @@ crates/math/src/plane_geom.rs:slab_depths cross=1,dot=2
 crates/math/src/plate_samples.rs:plate_samples components=8
 crates/math/src/polyline.rs:point_segment_distance dot=1
 crates/math/src/polyline.rs:segment_side cross=1
+crates/math/src/polyline.rs:smooth_runs dot=1,normalized=1
 crates/math/src/profile.rs:ArcMap::rigid cross=1
 crates/math/src/profile.rs:Loop2::centroid cross=1
 crates/math/src/profile.rs:Region2::interior_point components=5
@@ -3307,6 +3316,7 @@ crates/math/src/rigid.rs:Rigid2::onto cross=1,dot=1,normalized=2
 crates/math/src/rigid.rs:Rigid2::vector components=2
 crates/math/src/rigid.rs:Rigid3::angle_to components=2,dot=3
 crates/math/src/rigid.rs:Rigid3::frame cross=1,dot=1,unit=2
+crates/math/src/rigid.rs:Rigid3::seen_apart distance=1
 crates/math/src/rigid.rs:Rigid3::vector components=5
 crates/math/src/rigid_match.rs:Reference::checked vector_fn=2
 crates/math/src/rigid_match.rs:Reference::reversed vector_fn=2
@@ -3328,6 +3338,7 @@ crates/math/src/sheet_tear.rs:plane_along_at components=2
 crates/math/src/sheet_tear.rs:rip_tangent_at cross=2,dot=1,normalized=1
 crates/math/src/simplify.rs:closest_on_triangle cross=6,dot=14
 crates/math/src/sketch.rs:along dot=1
+crates/math/src/sketch.rs:along_segment dot=2
 crates/math/src/sketch.rs:apart_along dot=1
 crates/math/src/sketch.rs:circle_edge_gap_opening dot=1
 crates/math/src/sketch.rs:closed_arc_circle components=5
@@ -3362,6 +3373,11 @@ crates/math/src/sketch.rs:width_across dot=1
 crates/math/src/space_section.rs:points_on_one_line dot=1
 crates/math/src/split_curve.rs:joined_segments dot=1,normalized=1
 crates/math/src/split_curve.rs:runs_on normalized=1
+crates/math/src/spread.rs:Spread::of_inertia components=2
+crates/math/src/spread.rs:Spread::seen_from dot=1
+crates/math/src/spread.rs:Spread::size components=2
+crates/math/src/spread.rs:root dot=1
+crates/math/src/spread.rs:row components=2
 crates/math/src/stepped_lines.rs:ahead vector_fn=1
 crates/math/src/stepped_lines.rs:cut_strips components=2
 crates/math/src/stepped_lines.rs:line_changes components=1,vector_fn=2
@@ -3693,6 +3709,7 @@ crates/sketch/src/freeform_offset/trim.rs:samples cross=1,dot=1
 crates/sketch/src/freeform_offset/trim.rs:segment_crossing cross=3
 crates/sketch/src/group.rs:Sketch::capture dot=2
 crates/sketch/src/group.rs:Sketch::direction_on_axis components=3,dot=1
+crates/sketch/src/group.rs:Sketch::sync_group_patterns components=1
 crates/sketch/src/link.rs:Sketch::keep_saved_arc_split normalized=1
 crates/sketch/src/link.rs:Sketch::saved_arcs dot=1,normalized=1
 crates/sketch/src/link.rs:Sketch::saved_halves normalized=1
@@ -3764,6 +3781,7 @@ crates/sketch/src/profiles.rs:overlapping cross=1,normalized=1
 crates/sketch/src/profiles.rs:refine_crossing cross=3
 crates/sketch/src/profiles.rs:same_seg cross=1
 crates/sketch/src/profiles.rs:side_of cross=1
+crates/sketch/src/profiles.rs:try_merge_piece components=3
 crates/sketch/src/profiles.rs:turns_are_clear components=1
 crates/sketch/src/profiles.rs:with_slivers_between length=1
 crates/sketch/src/profiles3d.rs:add_cycle_planes cross=1
@@ -3798,6 +3816,7 @@ crates/sketch/src/solver.rs:distance_opening_slope components=2,dot=1,normalized
 crates/sketch/src/solver.rs:keep_sides_at_zero components=2
 crates/sketch/src/solver.rs:keep_symmetry_lengths cross=1,normalized=1
 crates/sketch/src/solver.rs:leaves dot=1
+crates/sketch/src/solver.rs:level_sides length=2
 crates/sketch/src/solver.rs:line_dist cross=1
 crates/sketch/src/solver.rs:measure components=2,cross=1,dot=1
 crates/sketch/src/solver.rs:mirror_arc dot=1,normalized=1
