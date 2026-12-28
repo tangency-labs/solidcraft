@@ -337,12 +337,13 @@ fn taper_input(s: &mut Session, name: &str, input: &mut String) -> Result<()> {
         return Ok(());
     }
     // A named taper defined inline has a model parameter that refers to its user parameter.
-    let mut targets = Vec::new();
+    let mut updates = Vec::new();
     for feature in &s.doc.features {
         let FeatureKind::Sketch { sketch, .. } = &feature.kind else { continue };
         if expression.is_none() && sketch.diametral_tapers.is_empty() {
             continue;
         }
+        let mut updated = None;
         for (i, c) in sketch.constraints.iter().enumerate() {
             let ConstraintKind::Angle { a, b, .. } = c.kind else { continue };
             let Some(param) = c.param.as_deref() else { continue };
@@ -353,28 +354,29 @@ fn taper_input(s: &mut Session, name: &str, input: &mut String) -> Result<()> {
             if param != name && s.doc.param(param).is_none_or(|p| p.expr != name) {
                 continue;
             }
-            // Once authored, preserve the reference even if the line type has since changed.
-            let angle = if marked { None } else { Some(super::sketch::taper_angle(sketch, a, b)?.0) };
-            targets.push((feature.id, i, angle));
-        }
-    }
-    if targets.is_empty() {
-        return Ok(());
-    }
-    for (id, i, angle) in targets {
-        let sk = s.doc_mut().sketch_mut(id)?;
-        let c = sk.constraints.get_mut(i).ok_or_else(|| bad("parameters.change", "missing taper dimension"))?;
-        if expression.is_some() {
-            if let Some(angle) = angle {
-                c.kind = angle;
+            let sk = updated.get_or_insert_with(|| sketch.clone());
+            if expression.is_some() {
+                // Once authored, preserve the reference even if the line type has since changed.
+                if !marked {
+                    let target = sk.constraints.get_mut(i).ok_or_else(|| bad("parameters.change", "missing taper dimension"))?;
+                    target.kind = super::sketch::taper_angle(sketch, a, b)?.0;
+                }
+                sk.diametral_tapers.insert(c.id.clone());
+            } else {
+                sk.diametral_tapers.remove(&c.id);
             }
-            sk.diametral_tapers.insert(c.id.clone());
-        } else {
-            sk.diametral_tapers.remove(&c.id);
+        }
+        if let Some(sk) = updated {
+            updates.push((feature.id, sk));
         }
     }
-    if let Some(expression) = expression {
-        *input = expression;
+    if !updates.is_empty() {
+        for (id, sk) in updates {
+            sketch_store::write(s.doc_mut(), id, sk)?;
+        }
+        if let Some(expression) = expression {
+            *input = expression;
+        }
     }
     Ok(())
 }
