@@ -8648,6 +8648,67 @@ fn a_stadium_with_sliver_sides_rounds_its_rim_and_keeps_its_flat_sides() {
     }
 }
 
+/// A pad whose front wall is an arc of a few hundredths of a degree, thousands of millimetres in
+/// radius, its top edge rounded, is read back from its record by a kernel that did not make it, as
+/// a saved design is opened. So short an arc fixes its centre to about 1e-5 mm, so the torus read
+/// off the round and the one read off its wall have centres and radii that far apart, and the read
+/// was refused for it ("the definition of face 6 does not certify its net within 0"). Where the
+/// round is, the two are within 1e-9 of each other.
+///
+/// The volume: the pad's box and the arc's segment, `chord^3 / 12 R` high of its square, less
+/// the round's section along the chord. Each leaves out the arc's angle squared, under 1e-6.
+#[test]
+fn a_round_along_an_arc_of_hundredths_of_a_degree_reads_back_elsewhere() {
+    all_fixes();
+    let (depth, tall, r) = (9.3, 7.4, 0.27);
+    for (sweep, chord) in [(0.021_f64, 6.2), (0.026, 3.7), (0.037, 11.3)] {
+        let half = 0.5 * sweep.to_radians();
+        let radius = 0.5 * chord / det::sin(half);
+        for k in 0..6 {
+            let (x, y) = (1.3 + 0.7 * f64::from(k), 2.9 - 1.1 * f64::from(k));
+            let centre = [x - radius, y, 0.0];
+            let reach = radius * det::cos(half);
+            let corner = |side: f64| [centre[0] + reach, y + side * 0.5 * chord, 0.0];
+            let back = |side: f64| [centre[0] + reach - depth, y + side * 0.5 * chord, 0.0];
+            let line = |start, end| Curve::Line { start, end };
+            let profile = [
+                Curve::Arc {
+                    center: centre,
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius,
+                    start: -half,
+                    end: half,
+                },
+                line(corner(1.0), back(1.0)),
+                line(back(1.0), back(-1.0)),
+                line(back(-1.0), corner(-1.0)),
+            ];
+            let up = [0.0, 0.0, 1.0];
+            let b = extrude(&profile, up, tall, 0.0, DraftCorner::default(), true).unwrap();
+            let front = edge_at(&b, [x, y, tall]);
+            blend(&b, Blend::Round, &[front], &[r], &[], Corners::Filled).unwrap();
+            let record = b.to_record().unwrap().0;
+            let read = std::thread::scope(|threads| {
+                let read = threads.spawn(|| {
+                    all_fixes();
+                    let read = Body::from_record(&record, true)?.0;
+                    let valid = read.check(CheckLevel::All)?.is_valid();
+                    Ok::<_, Error>((valid, volume(&read)))
+                });
+                read.join().unwrap()
+            });
+            let what = format!("{sweep} degrees at {x}");
+            let (valid, v) = read.unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(valid, "{what}");
+            let segment = chord * chord * chord / (12.0 * radius);
+            let section = r * r * (1.0 - PI / 4.0);
+            let want = (chord * depth + segment) * tall - section * chord;
+            assert!(rel(v, want) < 1e-9, "{what}: {v} for {want}");
+        }
+    }
+}
+
 /// A plate with a through slot 1.8 wide: its small end arc (radius 0.9) and the straight
 /// next to it, both on the top face, take a 1 mm chamfer together. SolidCraft #22092: the
 /// chamfer is wider than the slot is half-wide and the bands meet on the arc's tangent

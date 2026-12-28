@@ -47,6 +47,7 @@ use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::knots::Side;
 use crate::surface::implicit::{
     check_exact_net, lies_on, AnalyticSupport, ClassSurface, ExactNetCheck, Implicit, LeaderMap,
@@ -233,6 +234,101 @@ pub fn revolved_circle_torus(net: &Surface) -> Result<Option<(Point3, Vec3, f64,
         }) => Some((centre, axis, major, minor)),
         _ => None,
     })
+}
+
+/// The control points of `form`, whose hull holds its surface; `None` where a weight is not
+/// positive, which leaves no hull, or a point is not a number.
+fn hull(form: &BSplineSurface) -> Option<Vec<Vec3>> {
+    let mut points = Vec::new();
+    for c in form.gw_nurb()?.cpts().into_iter().flatten() {
+        #[allow(clippy::float_cmp)] // the "no weight" marker, as stored
+        let w = if c.w == crate::nurbs::math::NOW {
+            1.0
+        } else {
+            c.w
+        };
+        if !(w.is_finite() && w > 0.0) {
+            return None;
+        }
+        let point = Vec3::new(c.x, c.y, c.z) * (1.0 / w);
+        if !point.length().is_finite() {
+            return None;
+        }
+        points.push(point);
+    }
+    Some(points)
+}
+
+/// A torus as [`tori_apart_over`] reads it: its centre, unit axis, and major and minor radii.
+type Ring = (Vec3, Vec3, f64, f64);
+
+/// How far at most a point of the torus `a` in the hull of `points` lies from the torus `b`;
+/// `None` where this shows no bound (a hull that reaches round the axis, or a torus that is not
+/// a ring).
+///
+/// Two tori that agree over a short arc can have centres far apart: an arc of radius R and
+/// length L fixes its centre to about its points' rounding times `(R / L)^2`, and the radius
+/// moves with it. So the centres and radii are not compared; the tori are, where the points are.
+///
+/// At a point `X` let `rho` be the distance from a torus's axis and `h` the height over its
+/// centre. Then `X` is `|(rho - R, h)| - r` from the torus, which is 0 for `a`, so by the
+/// triangle inequality it is at most `|(d_rho - d_R, d_h)| + |d_r|` from `b`, `d` the change
+/// from `a` to `b`. `d_h` is affine in `X`. With `e` the direction from `a`'s axis to the first
+/// point, `t` square to it and to the axis, and `A`, `B`, `C` the radial vector's parts along
+/// `e`, `t` and `a`'s axis (affine in `X`, and `C = 0` for `a`), `rho^2 = A^2 + B^2 + C^2` gives
+///
+/// `d_rho - d_A = (d_A (A_a + A_b - rho_a - rho_b) + d_B (B_a + B_b) + C_b^2) / (rho_a + rho_b)`
+///
+/// where `0 <= rho - A <= (B^2 + C^2) / 2A` for `A > 0`. The large parts cancel in `d_A - d_R`,
+/// which is affine too. An affine function's size over the hull is largest at one of the points,
+/// and every other term is a product of such sizes over the least `A`: nothing is sampled. Each
+/// affine value is a few operations on terms no longer than `size`, so `64 EPSILON size` holds
+/// their rounding.
+fn tori_apart_over(points: &[Vec3], a: Ring, b: Ring) -> Option<f64> {
+    let (ca, za, major_a, minor_a) = a;
+    let (cb, zb, major_b, minor_b) = b;
+    if !(major_a > minor_a && major_b > minor_b) {
+        return None;
+    }
+    // (a torus is the same about its axis turned over)
+    let zb = if zb.dot(za) < 0.0 { -zb } else { zb };
+    let from = |x: Vec3, c: Vec3, z: Vec3| {
+        let h = (x - c).dot(z);
+        (h, (x - c) - z * h)
+    };
+    let e = from(*points.first()?, ca, za).1.unitize().ok()?;
+    let t = za.cross(e);
+    let (mut least_a, mut least_b) = (f64::INFINITY, f64::INFINITY);
+    let (mut side_a, mut side_b, mut lean) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut d_h, mut d_a, mut d_b, mut d_out) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let mut reach = 0.0_f64;
+    for &x in points {
+        let ((height_a, w_a), (height_b, w_b)) = (from(x, ca, za), from(x, cb, zb));
+        let (out_a, out_b) = (w_a.dot(e), w_b.dot(e));
+        let (across_a, across_b) = (w_a.dot(t), w_b.dot(t));
+        least_a = least_a.min(out_a);
+        least_b = least_b.min(out_b);
+        side_a = side_a.max(across_a.abs());
+        side_b = side_b.max(across_b.abs());
+        lean = lean.max(w_b.dot(za).abs());
+        d_h = d_h.max((height_b - height_a).abs());
+        d_a = d_a.max((out_b - out_a).abs());
+        d_b = d_b.max((across_b - across_a).abs());
+        d_out = d_out.max(((out_b - out_a) - (major_b - major_a)).abs());
+        reach = reach.max(x.length());
+    }
+    // (still infinite where no value was a number: `min` drops those)
+    let reaches_round = |least: f64| !(least > 0.0 && least.is_finite());
+    if reaches_round(least_a) || reaches_round(least_b) {
+        return None;
+    }
+    let past =
+        side_a * side_a / (2.0 * least_a) + (side_b * side_b + lean * lean) / (2.0 * least_b);
+    let curved = (d_a * past + d_b * (side_a + side_b) + lean * lean) / (least_a + least_b);
+    let size = reach + ca.length() + cb.length() + major_a + minor_a + major_b + minor_b;
+    let apart =
+        det::hypot(d_out + curved, d_h) + (minor_b - minor_a).abs() + 64.0 * f64::EPSILON * size;
+    apart.is_finite().then_some(apart)
 }
 
 /// The exact class of a round whose net is its definition.
@@ -590,8 +686,9 @@ impl ExactRound {
     /// A round of the circle class: the torus `net` is ([`own_torus`]: its revolution's
     /// axis and generating circle, or its torus label), proved to hold its form to rounding
     /// ([`lies_on`]),
-    /// and how far that torus is from the class's torus derived from the supports
-    /// ([`class_surface`]): returned, refused past the tolerance the class was read within.
+    /// and how far that torus is, where the net lies, from the class's torus derived from the
+    /// supports ([`class_surface`]): returned, refused past the tolerance the class was read
+    /// within.
     ///
     /// The class is read within the body's tolerance. Supports only that close to it (a plane
     /// 1e-13 off square to a cylinder's axis, read from a record) have no torus touching both
@@ -639,10 +736,14 @@ impl ExactRound {
         };
         // every point of the net's torus moves to the class's torus by at most: the turn of
         // its axis (an angle, over the torus's reach from its centre), the move of its
-        // centre, and the change of its radii
+        // centre, and the change of its radii. The net's own points may move by far less
+        // ([`tori_apart_over`]): over a short arc the centre and the radius are off together
         let turn = det::atan2(d.cross(axis).length(), d.dot(axis).abs());
-        let distance =
+        let whole =
             turn * (big_r + r) + (c - centre).length() + (big_r - major).abs() + (r - minor).abs();
+        let distance = hull(&form)
+            .and_then(|net| tori_apart_over(&net, (c, d, big_r, r), (centre, axis, major, minor)))
+            .map_or(whole, |over_net| over_net.min(whole));
         let within = matches!(
             distance.partial_cmp(&self.inputs.tol),
             Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
@@ -702,23 +803,8 @@ impl ExactRound {
         if !lies_on(&form, &own)? {
             return Err(refused("the net is off its own surface"));
         }
-        // the net's control points (it lies in their hull), homogeneous where rational
-        let nurb = form
-            .gw_nurb()
-            .ok_or_else(|| refused("the net has no NURBS form to check"))?;
-        let mut points = Vec::new();
-        for c in nurb.cpts().into_iter().flatten() {
-            #[allow(clippy::float_cmp)] // the "no weight" marker, as stored
-            let w = if c.w == crate::nurbs::math::NOW {
-                1.0
-            } else {
-                c.w
-            };
-            if !(w.is_finite() && w > 0.0) {
-                return Err(refused("the net's weights are not positive"));
-            }
-            points.push(Vec3::new(c.x, c.y, c.z) * (1.0 / w));
-        }
+        let points =
+            hull(&form).ok_or_else(|| refused("the net's weights or points give no hull"))?;
         let distance = match (class, own) {
             (
                 Implicit::Cone {
@@ -848,6 +934,61 @@ mod tests {
     use crate::surface::procedural_blend::chamfer::ChamferSize;
     use crate::surface::procedural_blend::convert::{exact_rebuild, exact_to_record};
     use crate::surface::procedural_blend::record::ChamferSizeRecord;
+
+    /// [`tori_apart_over`] against distances taken point by point: over the arc of 6 mm the
+    /// points show, a torus of radius 17,000 is within 1e-8 of one 7e-5 wider about a centre 7e-5
+    /// farther off, though the two are 1.4e-4 apart by their centres and radii. It never says less
+    /// than the points do: not for a torus moved, turned, wider or thicker where the points are
+    /// too. Round the axis it says nothing.
+    #[test]
+    fn two_tori_are_as_far_apart_as_they_are_where_the_points_are() {
+        let (ring, tube) = (17_000.0, 0.27);
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let at = |turn: f64, v: f64| {
+            let rho = ring + tube * det::cos(v);
+            let (y, x) = (rho * det::sin(turn), rho * det::cos(turn));
+            Vec3::new(x - ring + 1.3, y + 2.9, tube * det::sin(v))
+        };
+        let (half, quarter) = (3.0 / ring, std::f64::consts::FRAC_PI_2);
+        let a = (Vec3::new(1.3 - ring, 2.9, 0.0), axis, ring, tube);
+        // the control points: the arcs' ends, and where their tangents meet
+        let mut points = Vec::new();
+        for (rho, h) in [(ring + tube, 0.0), (ring + tube, tube), (ring, tube)] {
+            for (turn, by) in [(-half, 1.0), (0.0, 1.0 / det::cos(half)), (half, 1.0)] {
+                let (x, y) = (rho * by * det::cos(turn), rho * by * det::sin(turn));
+                points.push(Vec3::new(x - ring + 1.3, y + 2.9, h));
+            }
+        }
+        let tilted = |by: f64| Vec3::new(det::sin(by), 0.0, det::cos(by));
+        let off = 7e-5;
+        let [out, across, up] =
+            [[off, 0.0, 0.0], [0.0, off, 0.0], [0.0, 0.0, off]].map(|[x, y, z]| Vec3::new(x, y, z));
+        for (b, most) in [
+            ((a.0 - out, axis, ring + off, tube), 1e-8),
+            ((a.0 - out, axis * -1.0, ring + off, tube), 1e-8),
+            ((a.0, axis, ring + off, tube), 1.01 * off),
+            ((a.0 + up, axis, ring, tube), 1.01 * off),
+            ((a.0 + across, axis, ring, tube), 0.01 * off),
+            ((a.0, axis, ring, tube + off), 1.01 * off),
+            ((a.0, tilted(1e-9), ring, tube), 1.8e-5),
+        ] {
+            let said = tori_apart_over(&points, a, b).unwrap();
+            let (c, z, major, minor) = b;
+            let mut seen = 0.0_f64;
+            for i in -8..=8 {
+                for j in 0..=8 {
+                    let x = at(half * f64::from(i) / 8.0, quarter * f64::from(j) / 8.0);
+                    let h = (x - c).dot(z);
+                    let rho = (x - c - z * h).length();
+                    seen = seen.max((det::hypot(rho - major, h) - minor).abs());
+                }
+            }
+            assert!(seen <= said, "{b:?}: {said:e} said, {seen:e} seen");
+            assert!(said <= most, "{b:?}: {said:e} said, {most:e} at most");
+        }
+        points.push(Vec3::new(1.3 - 2.0 * ring, 2.9, 0.0));
+        assert_eq!(tori_apart_over(&points, a, a), None);
+    }
 
     /// check-once: a face keeping an exact round (here a chamfer's chord between two planes) has
     /// a content digest, so the body check keeps it clean: the same for its copy, another for
