@@ -538,9 +538,7 @@ fn perpendicular_sections_with_a_guide_can_have_nonplanar_interior_wires() {
     let mut made = loft_rails(&mut k, &sections, &[&rail], &opts).unwrap();
     assert!(made.bounds.iter().all(|&b| b <= 1e-6));
     assert!(solidcore::topology::brep::is_outward_solid(&mut k, &mut made.skin.brep).unwrap());
-    let volume =
-        solidcore::mass::integrator::properties::brep_volume_default(&k, &mut made.skin.brep, 1e-9)
-            .unwrap();
+    let volume = brep_volume_default(&k, &mut made.skin.brep, 1e-9).unwrap();
     assert!((volume - 700.0).abs() < 1e-6, "volume {volume} vs 700");
 }
 
@@ -1688,9 +1686,7 @@ fn a_half_frustum_along_two_straight_rails_is_exact() {
     };
     let mut made = loft_rails(&mut k, &sections, &[&top, &rim], &opts).unwrap();
     assert!(made.bounds.iter().all(|b| *b <= 1e-6), "{:?}", made.bounds);
-    let volume =
-        solidcore::mass::integrator::properties::brep_volume_default(&k, &mut made.skin.brep, 1e-9)
-            .unwrap();
+    let volume = brep_volume_default(&k, &mut made.skin.brep, 1e-9).unwrap();
     let want = 875.0 * std::f64::consts::PI;
     assert!(
         (volume - want).abs() <= 1e-12 * want,
