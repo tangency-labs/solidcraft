@@ -29,6 +29,8 @@ pub enum Kind {
     Aheaded,
     Gear,
     GearPreviewed,
+    Motion,
+    Simulated,
 }
 impl Kind {
     fn byte(self) -> u8 {
@@ -47,6 +49,8 @@ impl Kind {
             Self::Aheaded => 11,
             Self::Gear => 12,
             Self::GearPreviewed => 13,
+            Self::Motion => 14,
+            Self::Simulated => 15,
         }
     }
 
@@ -54,7 +58,8 @@ impl Kind {
         match self {
             Self::Ready | Self::Failed => 0,
             Self::Mesh | Self::Meshed => mesh_wire::LIMIT,
-            Self::Ahead => solidcraft_engine::browser_ahead::MAX_REQUEST,
+            Self::Ahead | Self::Motion => solidcraft_engine::browser_ahead::MAX_REQUEST,
+            Self::Simulated => 128 << 20,
             Self::Aheaded => solidcraft_engine::browser_ahead::MAX_REPLY,
             Self::Check | Self::Checked => BrowserCheck::MAX_PAYLOAD,
             Self::Transform => BrowserTransform::MAX_REQUEST,
@@ -104,6 +109,8 @@ pub fn read(bytes: &[u8]) -> Result<(Kind, u64, &[u8]), &'static str> {
         (Some(11), 1.., false) => Kind::Aheaded,
         (Some(12), 1.., false) => Kind::Gear,
         (Some(13), 1.., false) => Kind::GearPreviewed,
+        (Some(14), 1.., false) => Kind::Motion,
+        (Some(15), 1.., false) => Kind::Simulated,
         _ => return Err("invalid Form CAD worker frame"),
     };
     if payload.len() > kind.max_payload() {
@@ -160,6 +167,16 @@ mod tests {
             let mut oversized = bytes;
             oversized.resize(HEADER + limit + 1, 0);
             assert!(read(&oversized).is_err());
+        }
+    }
+
+    #[test]
+    fn motion_frames_require_a_job_and_a_payload() {
+        for kind in [Kind::Motion, Kind::Simulated] {
+            let bytes = frame(kind, 1, b"study").unwrap();
+            assert_eq!(read(&bytes), Ok((kind, 1, b"study".as_slice())));
+            assert!(read(&frame(kind, 0, b"study").unwrap()).is_err());
+            assert!(read(&frame(kind, 1, &[]).unwrap()).is_err());
         }
     }
 

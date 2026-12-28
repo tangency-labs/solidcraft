@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, mpsc};
 
 use serde_json::{Value, json};
-use solidcraft_engine::Session;
 use solidcraft_engine::doc::motion::MotionStudy;
-use solidcraft_engine::doc::{Document, Mat, joints, mat_inverse, mat_mul};
-use solidcraft_engine::schema::motion_simulate::{GroupPose, SimulateResult, SimulationSample};
+use solidcraft_engine::doc::progress::Progress;
+use solidcraft_engine::doc::{Document, Mat, joints};
+use solidcraft_engine::schema::motion_simulate::{DriveSample, GroupPose, SimulateResult};
+use solidcraft_engine::{MotionPlacements, Session};
 
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::{Control, Field};
@@ -26,7 +27,7 @@ pub(super) struct Simulation {
     drive: usize,
     cursor: f64,
     inputs: Option<Inputs>,
-    job: Option<Job>,
+    job: Option<Arc<Job>>,
     result: Option<Answer>,
 }
 
@@ -48,6 +49,7 @@ impl Default for Simulation {
 
 /// The generation covers the study (including edits in the dialog) and the design.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 struct Inputs {
     generation: u64,
     seconds: f64,
@@ -56,24 +58,42 @@ struct Inputs {
 
 type Answer = Result<Arc<Results>, String>;
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Job {
     inputs: Inputs,
-    reply: Arc<Mutex<mpsc::Receiver<Answer>>>,
+    progress: Arc<Progress>,
+    reply: Mutex<mpsc::Receiver<Answer>>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
 }
 
 impl Job {
-    fn start(scratch: Session, study: Value, inputs: Inputs) -> Result<Self, String> {
+    fn start(app: &crate::SolveApp, base: &BTreeMap<u64, Mat>, study: &Value, inputs: Inputs) -> Result<Arc<Self>, String> {
         let (send, receive) = mpsc::channel();
-        let work = move || {
-            let mut scratch = scratch;
-            let _ = send.send(simulate(&mut scratch, &study, inputs).map(Arc::new));
-        };
+        let progress = Arc::new(Progress::default());
+        let job = Arc::new(Self { inputs, progress: progress.clone(), reply: Mutex::new(receive) });
         #[cfg(not(target_arch = "wasm32"))]
-        solidcraft_engine::kernel::kernel_thread("motion simulation").spawn(work).map_err(|e| e.to_string())?;
+        {
+            let mut scratch = app.session.scratch();
+            scratch.pending_moves.clone_from(base);
+            let study = study.clone();
+            solidcraft_engine::kernel::kernel_thread("motion simulation")
+                .spawn(move || {
+                    let result = solidcraft_engine::doc::progress::watch(progress, || simulate(&mut scratch, &study, inputs));
+                    let _ = send.send(result.map(Arc::new));
+                })
+                .map_err(|e| e.to_string())?;
+        }
         #[cfg(target_arch = "wasm32")]
-        work();
-        Ok(Self { inputs, reply: Arc::new(Mutex::new(receive)) })
+        {
+            let host = app.browser_motion.as_ref().ok_or_else(|| tr!("motion.sim_failed").to_owned())?;
+            host.submit(BrowserMotion::new(&app.session.doc, base, study, inputs, send, progress)?)?;
+        }
+        Ok(job)
     }
 
     fn poll(&self) -> Option<Answer> {
@@ -81,6 +101,70 @@ impl Job {
             Some(Ok(answer)) => Some(answer),
             Some(Err(mpsc::TryRecvError::Empty)) => None,
             _ => Some(Err(tr!("motion.sim_failed").to_owned())),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub trait BrowserMotionHost {
+    fn submit(&self, job: BrowserMotion) -> Result<(), String>;
+}
+
+/// The page retains the reply channel and cancellation token. Only the design, pending
+/// placements and study parameters travel to the worker. It has no command dispatcher.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub struct BrowserMotion {
+    request: Vec<u8>,
+    send: mpsc::Sender<Answer>,
+    progress: Arc<Progress>,
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+impl BrowserMotion {
+    fn new(
+        doc: &Document,
+        base: &BTreeMap<u64, Mat>,
+        study: &Value,
+        inputs: Inputs,
+        send: mpsc::Sender<Answer>,
+        progress: Arc<Progress>,
+    ) -> Result<Self, String> {
+        use solidcraft_engine::io::{DesignCompression, write_design_container_with_compression};
+        let design = write_design_container_with_compression(doc, DesignCompression::Fast).map_err(|e| e.to_string())?;
+        let header = serde_json::to_vec(&(base, study, inputs)).map_err(|e| e.to_string())?;
+        let size = u32::try_from(header.len()).map_err(|e| e.to_string())?;
+        let mut request = Vec::with_capacity(4 + header.len() + design.len());
+        request.extend(size.to_le_bytes());
+        request.extend(header);
+        request.extend(design);
+        Ok(Self { request, send, progress })
+    }
+
+    pub fn take_request(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.request)
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.progress.is_cancelled()
+    }
+
+    /// Worker entry point. Domain errors travel back as part of the answer.
+    pub fn run(bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let (size, rest) = bytes.split_first_chunk::<4>().ok_or("missing motion request")?;
+        let (header, design) = rest.split_at_checked(u32::from_le_bytes(*size) as usize).ok_or("truncated motion request")?;
+        let (base, study, inputs): (BTreeMap<u64, Mat>, Value, Inputs) = serde_json::from_slice(header).map_err(|e| e.to_string())?;
+        let (doc, _) = solidcraft_engine::io::read_design_with_model(design).map_err(|e| e.to_string())?;
+        let mut sc = Session::default();
+        sc.doc = Arc::new(doc);
+        sc.refresh();
+        sc.pending_moves = base;
+        serde_json::to_vec(&simulate(&mut sc, &study, inputs)).map_err(|e| e.to_string())
+    }
+
+    pub fn finish(self, reply: Result<&[u8], String>) {
+        if !self.cancelled() {
+            let result = reply.and_then(|bytes| serde_json::from_slice::<Result<Results, String>>(bytes).map_err(|e| e.to_string())?);
+            let _ = self.send.send(result.map(Arc::new));
         }
     }
 }
@@ -169,17 +253,8 @@ fn simulate(sc: &mut Session, study: &Value, inputs: Inputs) -> Result<Results, 
     Results::new(&doc, result, count, &expected)
 }
 
-/// Each moving occurrence keeps its offset from its rigid group's frame, including when
-/// the drive starts away from the original pose. The renderer takes parent-local moves.
 #[derive(Debug)]
-struct Member {
-    id: u64,
-    group: usize,
-    offset: Mat,
-    parent: Option<u64>,
-}
-
-#[derive(Debug)]
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 struct Drive {
     name: String,
     angular: bool,
@@ -189,19 +264,23 @@ struct Drive {
 }
 
 #[derive(Debug)]
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub(super) struct Results {
     intervals: u32,
-    samples: Vec<SimulationSample>,
-    members: Vec<Member>,
-    worlds: BTreeMap<u64, Mat>,
+    samples: Vec<Sample>,
+    bindings: MotionPlacements,
     drives: Vec<Drive>,
     xs: Vec<f64>,
     warnings: Vec<String>,
 }
 
-fn frame(p: &GroupPose) -> Mat {
-    let column = |[x, y, z]: [f64; 3], w| [x, y, z, w];
-    [column(p.x, 0.0), column(p.y, 0.0), column(p.z, 0.0), column(p.origin, 1.0)]
+/// Only the solver data needed for playback crosses back from the browser worker.
+#[derive(Debug)]
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
+struct Sample {
+    time: f64,
+    groups: Vec<GroupPose>,
+    drives: Vec<DriveSample>,
 }
 
 impl Results {
@@ -244,23 +323,7 @@ impl Results {
             drives.push(Drive { name, angular, effort, position, peak });
         }
 
-        let worlds: BTreeMap<_, _> = doc.occurrences.iter().map(|o| o.id).zip(joints::occurrence_worlds(doc)).collect();
-        let mut parents = BTreeMap::new();
-        let mut components = BTreeMap::new();
-        for o in &doc.occurrences {
-            parents.entry(o.component).or_insert(o.id);
-            components.insert(o.id, o.parent);
-        }
-        let mut members = Vec::new();
-        for group in &run.groups {
-            // assembly.mass_properties uses the first occurrence as the group's frame.
-            let origin = group.occurrences.first().and_then(|id| worlds.get(id)).and_then(mat_inverse).ok_or_else(invalid)?;
-            for &id in &group.occurrences {
-                let parent = components.get(&id).ok_or_else(invalid)?;
-                let offset = mat_mul(&origin, worlds.get(&id).ok_or_else(invalid)?);
-                members.push(Member { id, group: group.group, offset, parent: parents.get(parent).copied() });
-            }
-        }
+        let bindings = MotionPlacements::new(doc, &run.groups).ok_or_else(invalid)?;
         let mut warnings = run.warnings;
         warnings.extend(run.param_warnings);
         // A prescribed motion can be clipped at a joint limit without the solver
@@ -270,25 +333,12 @@ impl Results {
             warnings.push(tr!("motion.sim_stop").to_owned());
         }
         let xs = (0..=intervals).map(f64::from).collect();
-        Ok(Self { intervals, samples: run.samples, members, worlds, drives, xs, warnings })
+        let samples = run.samples.into_iter().map(|s| Sample { time: s.time, groups: s.groups, drives: s.drives }).collect();
+        Ok(Self { intervals, samples, bindings, drives, xs, warnings })
     }
 
     pub(super) fn placements(&self, index: usize) -> Option<BTreeMap<u64, Mat>> {
-        let frames: BTreeMap<_, _> = self.samples.get(index)?.groups.iter().map(|p| (p.group, frame(p))).collect();
-        let mut placed = BTreeMap::new();
-        for m in &self.members {
-            placed.insert(m.id, mat_mul(frames.get(&m.group)?, &m.offset));
-        }
-        let mut moves = BTreeMap::new();
-        for m in &self.members {
-            let world = placed.get(&m.id)?;
-            let local = match m.parent {
-                None => *world,
-                Some(id) => mat_mul(&mat_inverse(placed.get(&id).or_else(|| self.worlds.get(&id))?)?, world),
-            };
-            moves.insert(m.id, local);
-        }
-        Some(moves)
+        self.bindings.at(&self.samples.get(index)?.groups)
     }
 }
 
@@ -304,10 +354,27 @@ fn readout(v: f64) -> String {
 }
 
 impl Simulation {
+    pub(super) fn cancel_job(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.progress.cancel();
+        }
+    }
+
+    fn update_inputs(&mut self, current: Option<Inputs>, playing: &mut bool) {
+        if current != self.inputs {
+            self.cancel_job();
+            self.inputs = current;
+            self.result = None;
+            self.drive = 0;
+            self.cursor = 0.0;
+            *playing = false;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn rows(
         &mut self,
-        s: &Session,
+        app: &crate::SolveApp,
         host: &mut impl ToolBody,
         (study, generation): (&Result<Value, String>, u64),
         base: &BTreeMap<u64, Mat>,
@@ -321,13 +388,7 @@ impl Simulation {
         ]);
         let seconds = crate::ui_kit::parse_number(self.duration.trim()).filter(|s| (0.001..=3600.0).contains(s));
         let current = seconds.map(|seconds| Inputs { generation, seconds, gravity: self.gravity });
-        if current != self.inputs {
-            self.inputs = current;
-            self.result = None;
-            self.drive = 0;
-            self.cursor = 0.0;
-            *playing = false;
-        }
+        self.update_inputs(current, playing);
         if let Some(job) = &self.job {
             if let Some(answer) = job.poll() {
                 if Some(job.inputs) == current {
@@ -355,9 +416,7 @@ impl Simulation {
             let mut run = false;
             host.show([Field::action("ms_run", tr!("motion.sim_run"), true, &mut run)]);
             if run {
-                let mut sc = s.scratch();
-                sc.pending_moves.clone_from(base);
-                match Job::start(sc, study.clone(), inputs) {
+                match Job::start(app, base, study, inputs) {
                     Ok(job) => {
                         self.job = Some(job);
                         self.result = None;
@@ -477,6 +536,54 @@ mod tests {
 
     fn key(index: usize, from: f64, to: f64) -> Value {
         json!({"joint":"Axis","index":index,"points":[[0,from],[100,to]],"easings":["ease_in_out"]})
+    }
+
+    #[test]
+    fn browser_motion_round_trips_the_desktop_study_and_rejects_bad_frames() {
+        let (h, study) = stage("slider", json!([key(0, 0.0, 10.0)]));
+        let inputs = Inputs { generation: 1, seconds: 0.5, gravity: true };
+        let mut sc = h.app.session.scratch();
+        let (send, receive) = mpsc::channel();
+        let progress = Arc::new(Progress::default());
+        let mut web = BrowserMotion::new(&sc.doc, &sc.pending_moves, &study, inputs, send.clone(), progress.clone()).unwrap();
+        let bytes = web.take_request();
+        for n in [0, 3, 4, bytes.len() / 2] {
+            assert!(BrowserMotion::run(&bytes[..n]).is_err());
+        }
+        let reply = BrowserMotion::run(&bytes).unwrap();
+        web.finish(Ok(&reply));
+        let result = receive.try_recv().unwrap().unwrap();
+        let desktop = simulate(&mut sc, &study, inputs).unwrap();
+        assert_eq!(result.drives[0].effort, desktop.drives[0].effort);
+        assert_eq!(result.drives[0].position, desktop.drives[0].position);
+        for i in [0, 128, 256] {
+            assert_eq!(result.placements(i), desktop.placements(i));
+        }
+        let cancelled = BrowserMotion::new(&sc.doc, &sc.pending_moves, &study, inputs, send, progress.clone()).unwrap();
+        progress.cancel();
+        cancelled.finish(Ok(&reply));
+        assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn editing_a_running_study_releases_the_slot_and_rejects_late_answers() {
+        let inputs = Inputs { generation: 1, seconds: 1.0, gravity: true };
+        for changed in
+            [Some(Inputs { seconds: 2.0, ..inputs }), Some(Inputs { gravity: false, ..inputs }), Some(Inputs { generation: 2, ..inputs }), None]
+        {
+            let (send, reply) = mpsc::channel();
+            let progress = Arc::new(Progress::default());
+            let job = Arc::new(Job { inputs, progress: progress.clone(), reply: Mutex::new(reply) });
+            let mut sim = Simulation { inputs: Some(inputs), job: Some(job), cursor: 15.0, ..Simulation::default() };
+            let mut playing = true;
+            drop(sim.clone());
+            sim.update_inputs(Some(inputs), &mut playing);
+            assert!(sim.job.is_some() && !progress.is_cancelled());
+            sim.update_inputs(changed, &mut playing);
+            assert!(sim.job.is_none() && progress.is_cancelled());
+            assert!(send.send(Err("late".to_owned())).is_err());
+            assert!(!playing && sim.result.is_none() && sim.cursor == 0.0);
+        }
     }
 
     #[test]

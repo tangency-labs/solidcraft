@@ -31,6 +31,8 @@ mod configuration_rules_ui;
 pub mod plot;
 #[path = "dialogs_motion_simulation.rs"]
 mod simulation;
+#[cfg(target_arch = "wasm32")]
+pub use simulation::{BrowserMotion, BrowserMotionHost};
 
 /// One keyed value of a motion study: a joint's value (index) at steps.
 #[derive(Clone, Debug)]
@@ -1469,6 +1471,14 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
     enter
 }
 
+fn playback_delta(dt: f64, duration: Option<f64>, last: f64, speed: usize) -> f64 {
+    let steps = match duration {
+        Some(seconds) => dt * last / seconds,
+        None => dt.min(0.1) * STEPS_PER_S,
+    };
+    steps * SPEEDS.get(speed).map_or(1.0, |(rate, _)| *rate)
+}
+
 /// The same transport for editable keyframes and sampled simulation results. At 1× a
 /// simulation plays in physical seconds, independent of the number of samples.
 fn playback(host: &mut impl ToolBody, step: &mut f64, playing: &mut bool, looping: &mut bool, speed: &mut usize, total: u32, duration: Option<f64>) {
@@ -1520,9 +1530,8 @@ fn playback(host: &mut impl ToolBody, step: &mut f64, playing: &mut bool, loopin
         host.show([Field::value("ms_step_caption", "Step", &format!("{} / {total}", step.round() as u32))]);
     }
     if *playing {
-        let dt = host.frame_delta_seconds().min(0.1);
-        let fps = duration.map_or(STEPS_PER_S, |seconds| last / seconds) * SPEEDS.get(*speed).map_or(1.0, |(rate, _)| *rate);
-        (*step, *playing) = advance(*step, dt * fps, total, *looping);
+        let delta = playback_delta(host.frame_delta_seconds(), duration, last, *speed);
+        (*step, *playing) = advance(*step, delta, total, *looping);
         host.request_frame_after(std::time::Duration::ZERO);
     }
 }
@@ -1587,6 +1596,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
         sim.active = false;
     }
     if was_simulating != sim.active {
+        sim.cancel_job();
         // The point and two collision picks belong to the keyframe editor. Keep the
         // user's selections, but do not collect new ones while viewing a simulation.
         std::mem::swap(inputs, &mut sim.parked_picks);
@@ -1602,7 +1612,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
     if sim.active {
         let (inputs, generation) = study_params_now(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
         let base = saved.as_ref().unwrap_or(&app.session.pending_moves);
-        let pose = sim.rows(&app.session, host, (&inputs, generation), base, playing, looping, speed);
+        let pose = sim.rows(app, host, (&inputs, generation), base, playing, looping, speed);
         if let Some((index, results)) = pose {
             let at = (index as u64, generation);
             if *shown != Some(at) {
@@ -1948,6 +1958,15 @@ mod tests {
     }
 
     /// Playback runs on, starts over at the end when looping, else stops on the last step.
+    #[test]
+    fn slow_frames_keep_physical_time_and_keyframes_keep_their_cap() {
+        for (speed, &(rate, _)) in SPEEDS.iter().enumerate() {
+            let delta = playback_delta(0.2, Some(2.0), 256.0, speed);
+            assert!((delta - 25.6 * rate).abs() < 1e-10);
+            assert_eq!(playback_delta(0.2, None, 100.0, speed), 0.1 * STEPS_PER_S * rate);
+        }
+    }
+
     #[test]
     fn playback_advances_loops_and_stops() {
         assert_eq!(advance(3.0, 2.0, 10, true), (5.0, true));

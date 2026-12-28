@@ -31,6 +31,8 @@ mod keep;
 mod linked;
 #[cfg(target_arch = "wasm32")]
 mod mesh_loader;
+#[cfg(target_arch = "wasm32")]
+mod motion_worker;
 #[cfg(any(target_arch = "wasm32", test))]
 mod mouse_buttons;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -619,6 +621,7 @@ mod web {
         api: Api,
         form_check_worker: Rc<crate::form_check_worker::FormCheckWorker>,
         ahead_worker: Rc<crate::ahead_worker::AheadWorker>,
+        motion_worker: Rc<crate::motion_worker::MotionWorker>,
         files: Rc<Files>,
         /// When the autosave was last written, or tried (seconds).
         autosaved_at: f64,
@@ -1719,6 +1722,7 @@ mod web {
             self.app.logic(ctx);
             self.form_check_worker.poll(ctx);
             self.ahead_worker.poll();
+            self.motion_worker.poll();
             self.api.poll();
             self.space_mouse.logic(&mut self.app, ctx);
             self.files_tick(ctx);
@@ -2011,10 +2015,12 @@ mod web {
                         solidcraft_ui_egui::gpu::install_cpu_picture_renderer();
                         let (sender, receiver) = std::sync::mpsc::channel();
                         let form_check_worker = Rc::new(crate::form_check_worker::FormCheckWorker::default());
+                        let motion_worker = Rc::new(crate::motion_worker::MotionWorker::new(&cc.egui_ctx));
                         let ahead_worker = Rc::new(crate::ahead_worker::AheadWorker::new(&cc.egui_ctx));
                         let mut app = SolveApp::new(Session::default(), services)
                             .with_control(receiver)
                             .with_browser_form_check(form_check_worker.clone())
+                            .with_browser_motion(motion_worker.clone())
                             .with_browser_ahead(ahead_worker.clone());
                         app.embedded = launch.embed;
                         app.embed_editor = launch.editor;
@@ -2080,6 +2086,7 @@ mod web {
                             api,
                             form_check_worker,
                             ahead_worker,
+                            motion_worker,
                             files,
                             autosaved_at: f64::NEG_INFINITY,
                             autosave_removal_failed_at: None,
