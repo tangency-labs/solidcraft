@@ -8,6 +8,7 @@ pub mod apart;
 pub mod api_brep;
 pub mod band_pieces;
 pub mod edge_history;
+mod gathered;
 pub mod merge;
 pub mod operand_tolerances;
 pub mod screw_edge_run;

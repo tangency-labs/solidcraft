@@ -104,6 +104,23 @@ fn a_loft_between_sections_sharing_an_edge_on_their_planes_common_line_is_a_wedg
     }
 }
 
+/// Two triangles 8 high standing on the X axis, square to each other, their bases 10 and 8 long
+/// (#40869), loft to the solid between them: 96 mm³ by the divergence theorem over the two ruled
+/// walls. It was refused as "not a closed solid", while a second triangle 7 high built.
+#[test]
+fn a_loft_between_triangles_with_bases_of_two_lengths_on_one_line_builds() {
+    let mut s = crate::session();
+    for (name, w, y_dir) in [("Flat", 5, [0, 1, 0]), ("Up", 4, [0, 0, 1])] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": y_dir}, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[-w, 0], [w, 0], [0, 8]], "infer": false, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Flat"}, {"sketch": "Up"}], "operation": "new", "body_name": "Tent"}));
+    let tent = run(&mut s, "inspect.measure", json!({"bodies": ["Tent"]}))["bodies"][0].clone();
+    assert_eq!(tent["closed"], json!(true), "{tent}");
+    assert!((tent["volume_mm3"].as_f64().unwrap() - 96.0).abs() < 1e-7, "{tent}");
+}
+
 /// The line from x = −10 to 10 sketched `y` across on the plane `z` up.
 fn line_section(s: &mut Session, name: &str, y: f64, z: f64) {
     run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
@@ -194,6 +211,26 @@ fn a_loft_whose_walls_cross_by_a_hair_builds() {
     assert_eq!(bar["closed"], json!(true), "{bar}");
     assert!((bar["volume_mm3"].as_f64().unwrap() - 72_893.1).abs() < 0.5, "{bar}");
     run(&mut s, "solid.fillet", json!({"edges": [[0, 10.425, 12.115]], "radius": 0.5}));
+}
+
+/// Three seven-sided sections, corners typed to two decimals, whose short side (0.22, 0.02 and 6
+/// long) is turned round by up to 0.054 mm near x = 10. The walls next to it change places by only
+/// 0.007 mm there, and that is what counts: it builds, as in 0.72.0. The volume, 91 545.1 mm³, is
+/// the integral of the area between the corners' own curves.
+#[test]
+fn a_loft_whose_short_side_turns_further_than_its_walls_cross_builds() {
+    let mut s = Session::default();
+    let ends = [(0.0, [24.95, -0.1], [25.03, 0.1]), (15.750696, [24.98, -0.01], [24.99, 0.01]), (58.96575, [23.91, -2.8], [26.06, 2.8])];
+    for (i, (x, a, b)) in ends.into_iter().enumerate() {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [x, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": format!("S{i}")}));
+        let rest = [[9.09, 21.65], [-9.39, 21.65], [-24.99, 0.0], [-9.72, -21.65], [14.34, -21.65]];
+        run(&mut s, "sketch.line", json!({"points": [a, b, rest[0], rest[1], rest[2], rest[3], rest[4], a]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "S0"}, {"sketch": "S1"}, {"sketch": "S2"}], "body_name": "Bar"}));
+    let bar = run(&mut s, "inspect.measure", json!({"bodies": ["Bar"]}))["bodies"][0].clone();
+    assert_eq!(bar["closed"], json!(true), "{bar}");
+    assert!((bar["volume_mm3"].as_f64().unwrap() - 91_545.1).abs() < 0.5, "{bar}");
 }
 
 /// A slot 16 deep in a plate, its sides along each other and 2.1, 0.1, 0.06 and 10.2 apart at the
@@ -342,6 +379,22 @@ fn a_loft_of_a_groove_typed_as_rounded_numbers_saved_by_0_69_0_says_so_on_open()
     assert!(matches!(volumes.as_slice(), [only] if (only - 93_562.5).abs() < 0.5), "the saved body is shown: {volumes:?}");
 }
 
+/// `loft-groove-floor-typed-0.71.0.sc` was saved by the SolidCraft 0.71.0 release CLI: the turned
+/// plate above with the corners of its three sketches typed to two decimals, so that the groove's
+/// floor turns a little from section to section. Its walls cross as they do there.
+#[test]
+fn a_loft_of_typed_corners_whose_flat_floor_turns_round_saved_by_0_71_0_says_so_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-groove-floor-typed-0.71.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(opened.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("loft walls cross")));
+    let volume = run(&mut opened, "inspect.measure", json!({"bodies": ["A"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 101_624.22).abs() < 0.1, "the saved body is shown: {volume}");
+}
+
 /// `loft-shifted-sections-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
 /// three-section loft of #33625 (4 mm square at z = 1000, R 2 circle at z = 1010, 12 mm square at
 /// z = 1016). 0.69.0 spaced its sections by homogeneous control points, so lying at z = 1000 shrank
@@ -487,6 +540,42 @@ fn a_closed_surface_loft_kept_to_each_side_of_its_middle_section_is_halved() {
         let what = format!("square {square}, ends {ends}");
         let [whole, first, _] = kept_parts(&mut s, &sections, &json!({"continuity": [ends, ends]}), &what);
         assert!((first - whole / 2.0).abs() < 1e-6 * whole, "{what}: {first} is half of {whole}");
+    }
+}
+
+/// Closed sections in one plane, each inside the next, make the flat ring between them (#33031), and
+/// kept between two of the three it is the ring between those two: squares 20, 30 and 60 wide,
+/// 30² − 20² = 500 and 60² − 30² = 2700 of the whole 60² − 20² = 3200. Each has four flat walls,
+/// which lie in one plane and so are measured as one face. The steps are not equal, so a part cut
+/// half way across would show. From the widest in the parts change places, and squares drawn in 3D
+/// sketches give the same.
+#[test]
+fn a_flat_ring_through_three_sections_is_kept_between_two_of_them() {
+    let mut s = crate::session();
+    for (name, r) in [("A", 10.0), ("B", 15.0), ("C", 30.0)] {
+        closed_section(&mut s, name, 5.0, r, true);
+        run(&mut s, "sketch.create3d", json!({"name": format!("{name}3")}));
+        let c = [[-r, -r, 5.0], [r, -r, 5.0], [r, r, 5.0], [-r, r, 5.0]];
+        for k in 0..4 {
+            run(&mut s, "sketch.line3d", json!({"points": [c[k], c[(k + 1) % 4]]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let drawn = |name: &str| json!({"sketch": name, "curves": ["w1", "w2", "w3", "w4"]});
+    for (what, sections, want) in [
+        ("planar sketches", json!([{"sketch": "A"}, {"sketch": "B"}, {"sketch": "C"}]), [500.0, 2700.0]),
+        ("the widest first", json!([{"sketch": "C"}, {"sketch": "B"}, {"sketch": "A"}]), [2700.0, 500.0]),
+        ("3D sketches", json!([drawn("A3"), drawn("B3"), drawn("C3")]), [500.0, 2700.0]),
+    ] {
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let [whole, first, second] = kept_parts(&mut s, &sections, &json!({}), what);
+        for (part, got, want) in [("whole", whole, 3200.0), ("first", first, want[0]), ("second", second, want[1])] {
+            assert!((got - want).abs() < 1e-6 * want, "{what}, {part}: {got} vs {want}");
+        }
+        for body in ["Whole", "First", "Second"] {
+            let m = run(&mut s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0].clone();
+            assert_eq!((&m["face_types"], &m["kernel"]["faces"]), (&json!({"plane": 1}), &json!(4)), "{what}: {body} {m}");
+        }
     }
 }
 
