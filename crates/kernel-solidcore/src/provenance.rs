@@ -153,6 +153,10 @@ mod tests {
         compose(&mut history, 1, &origins);
         let right = face_at(&joined, Vec3::new(40.0, 15.0, 5.0));
         assert_eq!(history.faces[right].origins, vec![FaceOrigin::Profile { segment: 1 }]);
+
+        let bottom = Vec3::new(0.0, 0.0, -5.0);
+        let base_origin = FaceOrigin::Face { operand: 0, face: face_at(&base, bottom) };
+        assert_eq!(history.faces[face_at(&joined, bottom)].origins, vec![base_origin]);
     }
 
     #[test]
