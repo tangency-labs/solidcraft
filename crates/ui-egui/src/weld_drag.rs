@@ -11,7 +11,8 @@ use serde_json::Value;
 use solidcraft_engine::doc::{Document, Mat, ModelState};
 use solidcraft_engine::{DragPreview, Session};
 
-use crate::{SolveApp, weld_wait};
+use crate::SolveApp;
+use crate::weld_wait;
 
 /// How a drag goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

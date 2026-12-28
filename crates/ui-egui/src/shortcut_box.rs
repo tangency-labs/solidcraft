@@ -744,6 +744,7 @@ mod tests {
             ("comment parameter", "parameters.comment"),
             ("activate configuration", "config.activate"),
             ("weld status", "weld.status"),
+            ("list weld library", "weld.library.list"),
         ] {
             assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is a command");
             assert!(!ids(&search(&app, query)).contains(&id), "{query:?} must not offer {id}");

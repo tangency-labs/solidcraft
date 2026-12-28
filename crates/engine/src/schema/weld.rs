@@ -390,8 +390,8 @@ mod tests {
             json!({"ids": ids, "set": {"wps":"x"}, "clear":["wps"]}),
             json!({"ids": ids}),
             json!({"ids": []}),
-            // 8 entries, past the schema's 7 (part 35): one field twice
-            json!({"ids": ids, "clear":["wps","process","position","quality","filler","tail_text","ndt","wps"]}),
+            // 9 entries, past the schema's 8 (part 35): one field twice
+            json!({"ids": ids, "clear":["wps","process","position","quality","filler","tail_text","ndt","treatment","wps"]}),
         ] {
             assert!(s.execute("weld.edit", &wrong).is_err(), "{wrong}");
         }
@@ -404,6 +404,24 @@ mod tests {
         let undo = s.undo.len();
         s.execute("weld.edit", &json!({"ids": [ids[0]], "clear": ["wps"]})).unwrap();
         assert_eq!(s.undo.len(), undo, "no change, no undo step");
+    }
+    /// W39 by weld.edit (#24180 W38): the treatment is set as a whole, stays when another field is
+    /// edited, is refused when it says nothing, and is cleared.
+    #[test]
+    fn weld_edit_sets_and_clears_the_treatment() {
+        let mut s = Session::default();
+        let p = crate::tests::tee_weld(&mut s, 0, json!({}));
+        let id = s.execute("weld.create", &p).unwrap()["id"].as_u64().unwrap();
+        s.execute("weld.edit", &json!({"ids": [id], "set": {"treatment": {"preheat": "min 100 °C", "low_hydrogen": true}}})).unwrap();
+        s.execute("weld.edit", &json!({"ids": [id], "set": {"process": "135"}})).unwrap();
+        let set = solidcraft_doc::weld::WeldTreatment { preheat: Some("min 100 °C".into()), pwht: None, low_hydrogen: true };
+        assert_eq!(s.doc.welds[0].settings.treatment, Some(set.clone()));
+        for wrong in [json!({}), json!({"preheat": " "}), json!({"soak": "1 h"}), json!("min 100 °C")] {
+            assert!(s.execute("weld.edit", &json!({"ids": [id], "set": {"treatment": wrong}})).is_err(), "{wrong}");
+        }
+        assert_eq!(s.doc.welds[0].settings.treatment, Some(set));
+        s.execute("weld.edit", &json!({"ids": [id], "clear": ["treatment"]})).unwrap();
+        assert_eq!(s.doc.welds[0].settings.treatment, None);
     }
     /// W43 (#24180): the design's execution class is set, read, kept when set again (no undo
     /// step), undone, cleared, saved only when set, and an unknown class is refused.

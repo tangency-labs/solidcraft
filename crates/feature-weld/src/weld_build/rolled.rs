@@ -569,6 +569,8 @@ impl Foot {
             return None;
         }
         let Ring { centre, n, y, radius, .. } = self.ring;
+        // (the run and the slits are measured from the ring's own y)
+        let y = if self.full() && self.slits.is_empty() { super::round_from(body, wall.1, n).unwrap_or(y) } else { y };
         let round = Round { centre, n, y, radius, up: 2.0 * TOUCH };
         let faces = [vec![(floor, flat.1)], skins.into_iter().map(|f| (body, f)).collect()];
         Some(if self.full() { round.rows(&self.slits, &faces, placement) } else { round.along(self.run, &faces, placement) })

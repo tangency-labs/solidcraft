@@ -496,7 +496,8 @@ fn tail(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     render(
         sink,
         [
-            Field::text("symbol_filler", "Filler", &mut state.filler, "e.g. ISO 14341-A G 3Si1"),
+            // (a group of ISO 9606-1 Table 3 behind it is compared with the welder's certificate, [`covers_filler`] in feature-weld)
+            Field::text("symbol_filler", "Filler", &mut state.filler, "e.g. ISO 14341-A G 3Si1, or ER70S-6 FM1 with its filler group"),
             Field::text("symbol_wps", "WPS", &mut state.wps, ""),
             Field::text("symbol_note", "Note", &mut state.tail_text, ""),
         ],

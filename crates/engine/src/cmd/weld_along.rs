@@ -998,6 +998,12 @@ pub(super) fn bring(s: &mut Session, part: &Session, comp: u64, copied: &super::
             doc.welds.push(record);
             if nth == 0 {
                 doc.weld_bodies.extend(beads.iter().map(|(feature, touched)| WeldBody { weld: id, feature: *feature, touched: touched.clone() }));
+                // the weld-on part it holds
+                for (of, _) in part.doc.weld_parts.iter().filter(|(_, held)| held.weld == Some(weld.id)) {
+                    if let Some(held) = copied.components.get(of).and_then(|now| doc.weld_parts.get_mut(now)) {
+                        held.weld = Some(id);
+                    }
+                }
             }
             if !solid && !weld.suppressed {
                 keep_side(s, id, part, weld.id, by);

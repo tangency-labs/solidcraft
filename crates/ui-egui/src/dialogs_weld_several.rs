@@ -9,7 +9,7 @@ use crate::tool_form::Field;
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::Document;
-use solidcraft_engine::doc::weld::{POSITIONS, QUALITY_STANDARDS, WeldNdt, WeldSettings};
+use solidcraft_engine::doc::weld::{POSITIONS, QUALITY_STANDARDS, WeldNdt, WeldSettings, WeldTreatment};
 use solidcraft_ui_text::tr_by_id;
 
 mod shape;
@@ -21,6 +21,9 @@ pub(crate) const EDIT: &str = "weld.edit";
 /// The welds named in the form: more would fill it.
 const NAMED: usize = 12;
 
+/// Low hydrogen is asked for, as its row keeps it.
+const ASKED: &str = "yes";
+
 /// What a row is about.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Of {
@@ -30,13 +33,32 @@ enum Of {
     Filler,
     Wps,
     Note,
+    Preheat,
+    Pwht,
+    Hydrogen,
     TestNote,
 }
 
 impl Of {
-    const ALL: [Self; 7] = [Self::Process, Self::Quality, Self::Position, Self::Filler, Self::Wps, Self::Note, Self::TestNote];
+    const ALL: [Self; 10] = [
+        Self::Process,
+        Self::Quality,
+        Self::Position,
+        Self::Filler,
+        Self::Wps,
+        Self::Note,
+        Self::Preheat,
+        Self::Pwht,
+        Self::Hydrogen,
+        Self::TestNote,
+    ];
 
-    /// The field of `weld.edit`, and its label.
+    /// It is one part of a field of `weld.edit`: see `Form::steps`.
+    fn is_part(self) -> bool {
+        matches!(self, Self::Preheat | Self::Pwht | Self::Hydrogen | Self::TestNote)
+    }
+
+    /// The row's id, for a whole field its name in `weld.edit`, and its label.
     fn named(self) -> (&'static str, &'static str) {
         match self {
             Self::Process => ("process", "ui.weld.several.process"),
@@ -45,13 +67,16 @@ impl Of {
             Self::Filler => ("filler", "ui.weld.several.filler"),
             Self::Wps => ("wps", "ui.weld.several.wps"),
             Self::Note => ("tail_text", "ui.weld.several.note"),
-            // (one part of the field: see `Form::steps`)
+            Self::Preheat => ("preheat", "ui.weld.data.preheat"),
+            Self::Pwht => ("pwht", "ui.weld.data.pwht"),
+            Self::Hydrogen => ("low_hydrogen", "ui.weld.data.low_hydrogen"),
             Self::TestNote => ("ndt", "ui.weld.several.test_note"),
         }
     }
 
     /// Its text on a weld; empty: not set.
     fn on(self, weld: &WeldSettings) -> String {
+        let treatment = weld.treatment.as_ref();
         let text = match self {
             Self::Process => &weld.process,
             Self::Quality => &weld.quality,
@@ -59,6 +84,9 @@ impl Of {
             Self::Filler => &weld.filler,
             Self::Wps => &weld.wps,
             Self::Note => &weld.tail_text,
+            Self::Preheat => return treatment.and_then(|t| t.preheat.clone()).unwrap_or_default(),
+            Self::Pwht => return treatment.and_then(|t| t.pwht.clone()).unwrap_or_default(),
+            Self::Hydrogen => return if treatment.is_some_and(|t| t.low_hydrogen) { ASKED.to_owned() } else { String::new() },
             Self::TestNote => return weld.ndt.as_ref().and_then(|ndt| ndt.note.clone()).unwrap_or_default(),
         };
         text.clone().unwrap_or_default()
@@ -184,6 +212,8 @@ pub struct Form {
     /// The processes every one of them can be made with.
     processes: Vec<(&'static str, &'static str)>,
     rows: Vec<Row>,
+    /// One of them has a consumable, or low hydrogen asked for: else that row is not shown.
+    hydrogen: bool,
 }
 
 impl Form {
@@ -200,6 +230,10 @@ impl Form {
             let shared = rest.iter().all(|w| of.on(&w.settings) == text).then_some(text);
             Row { of, now: shared.clone(), shared }
         };
+        let hydrogen = welds.iter().any(|w| {
+            let process = w.settings.process.as_deref().unwrap_or_default();
+            crate::weld_panel::WeldPanelState::has_consumable(process) || !Of::Hydrogen.on(&w.settings).is_empty()
+        });
         let names = welds.iter().take(NAMED).map(|w| w.name()).collect::<Vec<_>>().join(", ");
         let more = welds.len().saturating_sub(NAMED);
         let named = if more > 0 { tr!("ui.weld.several.more", names = &names, count = &more.to_string()) } else { names };
@@ -210,6 +244,7 @@ impl Form {
             named,
             processes,
             rows: Of::ALL.map(row).into(),
+            hydrogen,
         })
     }
 
@@ -237,7 +272,7 @@ impl Form {
         let set: Map<String, Value> = self
             .rows
             .iter()
-            .filter(|row| row.of != Of::TestNote)
+            .filter(|row| !row.of.is_part())
             .filter_map(|row| {
                 let text = row.changed()?;
                 Some((row.of.named().0.to_owned(), json!((!text.is_empty()).then_some(text))))
@@ -256,6 +291,19 @@ impl Form {
         let shape = self.shape.set(doc);
         if !shape.is_empty() && !there.is_empty() {
             steps.push((EDIT, json!({"ids": there, "set": shape})));
+        }
+        let (preheat, pwht, hydrogen) = (self.changed(Of::Preheat), self.changed(Of::Pwht), self.changed(Of::Hydrogen));
+        if preheat.is_some() || pwht.is_some() || hydrogen.is_some() {
+            steps.extend(self.each(doc, "treatment", |weld| {
+                let mut treatment = weld.treatment.clone().unwrap_or_default();
+                for (own, new) in [(&mut treatment.preheat, preheat), (&mut treatment.pwht, pwht)] {
+                    if let Some(text) = new {
+                        *own = (!text.is_empty()).then(|| text.to_owned());
+                    }
+                }
+                treatment.low_hydrogen = hydrogen.map_or(treatment.low_hydrogen, |text| text == ASKED);
+                (treatment != WeldTreatment::default()).then(|| json!(treatment))
+            }));
         }
         if let Some(note) = self.changed(Of::TestNote) {
             steps.extend(self.each(doc, "ndt", |weld| {
@@ -315,6 +363,8 @@ pub fn rows(host: &mut impl ToolBody, form: &mut Form) -> bool {
                 row.choice(host, levels.map(|level| (level.clone(), level)).collect(), true);
             }
             Of::Position => row.choice(host, POSITIONS.iter().map(|name| ((*name).to_owned(), (*name).to_owned())).collect(), true),
+            Of::Hydrogen if !form.hydrogen => {}
+            Of::Hydrogen => row.choice(host, vec![(ASKED.to_owned(), tr!("ui.weld.data.asked").to_owned())], true),
             _ => enter |= row.text(host),
         }
     }

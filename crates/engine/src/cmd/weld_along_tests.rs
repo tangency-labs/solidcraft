@@ -181,6 +181,33 @@ fn a_pattern_of_features_takes_the_weld_along_w969b() {
     assert_eq!(s.doc.welds.len(), 1);
 }
 
+/// Both parts at y = 100 and a copy half a turn about the vertical z on: W1's beads turned are lent to it with no build, and
+/// lie there. A weld with a From/To is built: its start may be the other end there. Four round z all have their weld.
+#[test]
+fn a_copy_turned_about_the_vertical_needs_no_build_w969k() {
+    let mut s = bodies_welded(100);
+    let made = run(&mut s, "solid.pattern.circular", json!({"bodies": ["Plate", "Stem"], "axis": "Z", "count": 2}));
+    assert_eq!(s.doc.welds.len(), 2, "{made}");
+    s.with_weld_beads(s.world_state().unwrap());
+    let (was, now) = (middle(&s, 0), middle(&s, 1));
+    assert!(now.dist(cad_values::Vec3::new(-was.x, -was.y, was.z)) < 0.01, "{was:?} {now:?}");
+    // the copies by their volumes, the plate's 100 x 60 x 8
+    let world = s.world_state().unwrap();
+    let copies = world.bodies.iter().filter(|b| b.name != "Plate" && b.name != "Stem");
+    let (plates, stems): (Vec<_>, Vec<_>) = copies.partition(|b| (b.body.volume_at(1e-9).unwrap() - 48_000.0).abs() < 1.0);
+    let twins = std::collections::BTreeMap::from([("Plate", plates[0].name.as_str()), ("Stem", stems[0].name.as_str())]);
+    s.doc_mut().welds.truncate(1);
+    let by = [[-1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let weld = s.doc.welds[0].clone();
+    assert!(super::upright(&by) && super::the_same_from_either_end(&weld.settings));
+    assert!(s.lend_weld_beads(weld.id, &weld.settings, &by, &twins, &world));
+    let part = solidcraft_doc::weld::WeldSettings { extent: Some([0.0, 20.0]), ..weld.settings };
+    assert!(!super::the_same_from_either_end(&part));
+    // on its side, and mirrored in x = 0
+    assert!(!super::upright(&[[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]));
+    assert!(!super::upright(&[[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]));
+}
+
 /// Only the stem copied, as a body, as the feature that made it and as a component: no weld goes along, as the plate it is
 /// welded to stays alone, and that is said. It was silent.
 #[test]
@@ -382,6 +409,35 @@ fn steps_of(s: &Session) -> Vec<Vec<super::CopiedBody>> {
     super::body_steps(s, &s.doc.features[2], &pairs, &Default::default()).0
 }
 
+/// A fillet mirrored with its bodies, or patterned about the level x axis, is lent its beads: no build. A bevel's arrow side
+/// may hang on which way is up, so it is built.
+#[test]
+fn a_fillet_mirrored_or_turned_about_a_level_axis_needs_no_build_w969l() {
+    for (command, p) in [
+        ("solid.mirror", json!({"bodies": ["Plate", "Stem"], "plane": "XZ"})),
+        ("solid.pattern.circular", json!({"bodies": ["Plate", "Stem"], "axis": "X", "count": 2})),
+    ] {
+        let mut s = bodies_welded(100);
+        let made = run(&mut s, command, p);
+        assert_eq!(s.doc.welds.len(), 2, "{made}");
+        s.with_weld_beads(s.world_state().unwrap());
+        let (was, now) = (middle(&s, 0), middle(&s, 1));
+        // mirrored in y = 0; half a turn about x puts z at -z too
+        let z = if command == "solid.mirror" { was.z } else { -was.z };
+        assert!(now.dist(cad_values::Vec3::new(was.x, -was.y, z)) < 0.01, "{command}: {was:?} {now:?}");
+        let steps = steps_of(&s);
+        let [step] = &steps[..] else { panic!("{command}: {} steps", steps.len()) };
+        assert!(step.iter().all(|c| c.same), "{command}");
+        let (by, world) = (step[0].by, s.world_state().unwrap());
+        s.doc_mut().welds.truncate(1);
+        let weld = s.doc.welds[0].clone();
+        let twins = super::twins(&super::images(&[step.as_slice()]), &by);
+        assert!(super::only_fillets(&weld.settings) && !super::upright(&by), "{command}");
+        assert!(s.lend_weld_beads(weld.id, &weld.settings, &by, &twins, &world), "{command}");
+        assert!(!super::only_fillets(&solidcraft_doc::weld::WeldSettings { weld_type: "butt".into(), ..weld.settings }));
+    }
+}
+
 /// Two plates 10 thick, 2 apart, lying at x 50 to 250, with a V weld open to the top, mirrored in the upright plane x = 0 and
 /// turned half about the vertical; and with an X weld alike on both sides, turned half about the level x axis. Each copy is
 /// lent its beads, and a weld laid there with nothing lent has them in the same places: the side does not change.
@@ -459,6 +515,36 @@ fn lying_plates(mut weld: Value, size: [i32; 3], apart: [i32; 3]) -> Session {
     weld["picks"] = json!({"groove": [{"body": "Plate", "index": index, "face": at}]});
     run(&mut s, "weld.create", weld);
     s
+}
+
+/// Plate and Stem, parts of their own at y = 100, mirrored about y = 0; and as bodies, their features patterned 200 along y.
+/// Nothing says which body is whose copy; their faces do, two parts and their two copies, so the weld is lent its beads.
+#[test]
+fn a_mirrored_component_and_a_pattern_of_features_need_no_build_w969o() {
+    let moved = |y: f64, by: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, by, 0.0, 1.0]];
+    let mirrored = {
+        let mut s = welded(100);
+        run(&mut s, "component.mirror", json!({"components": ["Plate", "Stem"], "plane": "XZ"}));
+        s
+    };
+    let patterned = {
+        let mut s = bodies_welded(0);
+        let features: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+        run(&mut s, "solid.pattern.rectangular", json!({"features": features, "dir1": [0, 1, 0], "count1": 2, "spacing1": 200}));
+        s
+    };
+    for (what, mut s, by) in [("mirrored", mirrored, moved(-1.0, 0.0)), ("patterned", patterned, moved(1.0, 200.0))] {
+        assert_eq!(s.doc.welds.len(), 2, "{what}");
+        let world = s.world_state().unwrap();
+        s.with_weld_beads(world.clone());
+        s.doc_mut().welds.truncate(1);
+        let weld = s.doc.welds[0].clone();
+        let none = std::collections::BTreeMap::new();
+        assert!(!s.lend_weld_beads(weld.id, &weld.settings, &by, &none, &world), "{what}: nothing is known of its parts");
+        let twins = super::all_twins(&s, weld.id, &by, &none, &world).unwrap_or_else(|| panic!("{what}: a part has no copy"));
+        assert_eq!(twins.len(), 2, "{what}: {twins:?}");
+        assert!(s.lend_weld_beads(weld.id, &weld.settings, &by, &twins, &world), "{what}");
+    }
 }
 
 /// A plate 100 x 60 x 8 about the origin with a square hole about (30, 20). Mirrored in x = 0 the hole lies about (-30, 20);
@@ -674,6 +760,39 @@ fn a_tack_at_a_sketch_point_goes_with_its_own_sketch_after_break_link_w933c() {
         assert_eq!((tie.sketch, tie.point.as_str()), (own, "tack"), "{x}: {pick:?}");
         let at = pick.point.unwrap();
         assert!((at[0] - 10.0 - x).abs() < 1e-6 && (at[1] - 20.0).abs() < 1e-6 && tie.at == at, "{x}: {pick:?}");
+    }
+}
+
+/// A spot at a sketch's point x 60 of a linked part of two sheets, placed twice, 100 apart along y, comes along with the
+/// history in both places. The point dragged to x 70: both spots go there.
+#[test]
+fn a_spot_in_each_place_of_a_component_goes_with_its_sketch_point_w969i() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("part.sc");
+    let mut part = Session::default();
+    for (name, z) in [("Low", -2), ("Top", -1)] {
+        run(&mut part, "solid.box", json!({"length": 80, "width": 40, "height": 1, "corner": [0, 0, z], "operation": "new", "body_name": name}));
+    }
+    run(&mut part, "sketch.create", json!({"plane": "XY"}));
+    run(&mut part, "sketch.point", json!({"point": [60, 20], "id": "spot"}));
+    run(&mut part, "sketch.finish", json!({}));
+    run(&mut part, "weld.create", json!({"weld_type": "spot", "size": {"d": 5}, "picks": {"point": [{"point": [60, 20, 0]}]}}));
+    run(&mut part, "file.save", json!({"path": file.to_str().unwrap()}));
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file.to_str().unwrap(), "name": "Part"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 100, 0]}));
+    let told = run(&mut s, "component.break_link", json!({"component": "Part"}));
+    assert_eq!(s.doc.welds.len(), 2, "{told}");
+    let ties: Vec<_> =
+        s.doc.welds.iter().map(|w| w.settings.picks["point"][0].from_edges.as_ref().and_then(|from| from.sketch.clone()).expect("tied")).collect();
+    assert_eq!([ties[0].placed, ties[1].placed], [false, true], "{ties:?}");
+    assert_eq!((ties[0].sketch, ties[0].point.as_str()), (ties[1].sketch, ties[1].point.as_str()));
+    run(&mut s, "sketch.edit", json!({"sketch": ties[0].sketch}));
+    run(&mut s, "sketch.drag", json!({"entity": "spot", "from": [60, 20], "to": [70, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    for (weld, y) in s.doc.welds.iter().zip([20.0, 120.0]) {
+        let at = s.weld_to_edit(weld.id).unwrap().0.picks["point"][0].point.unwrap();
+        assert!((at[0] - 70.0).abs() < 1e-3 && (at[1] - y).abs() < 1e-3, "{at:?}, not at y {y}");
     }
 }
 

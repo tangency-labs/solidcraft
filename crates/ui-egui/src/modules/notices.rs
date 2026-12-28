@@ -167,7 +167,14 @@ impl Notices {
         }
         if let Some(since) = app.computing_since().filter(|_| !(app.preferences.operations_panel && app.operations.rect.is_some())) {
             let seconds = ((frame.now_ms - since) / 1000.0).floor().max(0.0);
-            let text = Text::Msg { id: MessageId("dialog.computing".into()), args: [("seconds".into(), Arg::Text(format!("{seconds:.0}")))].into() };
+            let seconds = ("seconds".to_string(), Arg::Text(format!("{seconds:.0}")));
+            let text = match crate::weld_wait::first(app) {
+                Some((name, weld)) => {
+                    let (name, weld) = (("name".to_string(), Arg::Text(name)), ("weld".to_string(), Arg::Text(weld)));
+                    Text::Msg { id: MessageId("ui.weld.move_waits".into()), args: [name, weld, seconds].into() }
+                }
+                None => Text::Msg { id: MessageId("dialog.computing".into()), args: [seconds].into() },
+            };
             add(&format!("computing:{}:{}", app.session.uid, since.to_bits()), text, Persistent, &|n| {
                 if app.can_cancel_computing() {
                     n.respond("cancel", message("ui.cancel"), None, None);

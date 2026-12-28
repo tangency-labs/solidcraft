@@ -438,6 +438,7 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
     let file_command = id.starts_with("file.")
         || id.starts_with("doc.")
         || matches!(id, "render.export" | "render.start" | "document.close")
+        || matches!(id, "weld.library.set" | "weld.library.delete" | "weld.library.import")
         || crate::library_places::writes(id);
     // The question says which program a send to a slicer would start.
     // An app is named by its `target`: the user added it, and the question says which one starts.

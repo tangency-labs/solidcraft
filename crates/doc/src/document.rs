@@ -7669,6 +7669,10 @@ pub struct Document {
     /// The design's execution class to EN 1090-2 (#24180 W43), for its welds as one weldment.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::weld::deserialize_execution_class")]
     pub weld_execution_class: Option<crate::weld::ExecutionClass>,
+    /// The design's own copies of the welding procedures its welds name by their `wps` (#24180 W38).
+    /// Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld_procedure::deserialize_procedures")]
+    pub weld_procedures: Vec<crate::weld_procedure::KeptProcedure>,
     /// Bend notes (RFC 0025, §4.6): where each shows a sheet-metal bend's note, whose text is
     /// read from the bend. Off until asked for (`sheet.bend_notes.add`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -8255,6 +8259,7 @@ impl Document {
             weld_bodies: Vec::new(),
             weld_symbol_look: None,
             weld_execution_class: None,
+            weld_procedures: Vec::new(),
             bend_notes: Vec::new(),
             visibility: Visibility::default(),
             drawings: Vec::new(),
@@ -8661,6 +8666,7 @@ impl Document {
             welds,
             weld_bodies,
             weld_execution_class,
+            weld_procedures,
             weld_symbol_look,
             bend_notes,
             visibility,
@@ -8691,6 +8697,7 @@ impl Document {
             && *welds == other.welds
             && *weld_bodies == other.weld_bodies
             && *weld_execution_class == other.weld_execution_class
+            && *weld_procedures == other.weld_procedures
             && *weld_symbol_look == other.weld_symbol_look
             && *bend_notes == other.bend_notes
             && *timeline_groups == other.timeline_groups

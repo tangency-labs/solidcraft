@@ -29,7 +29,7 @@ pub type WeldTouches = Arc<Mutex<BTreeMap<u64, BTreeSet<String>>>>;
 impl Document {
     /// The parts weld `record` ties, by body name: those its picks name and those its beads touch.
     /// A suppressed weld builds nothing and ties nothing.
-    fn weld_parts(&self, record: &WeldRecord) -> BTreeSet<String> {
+    pub fn weld_parts(&self, record: &WeldRecord) -> BTreeSet<String> {
         if record.suppressed {
             return BTreeSet::new();
         }

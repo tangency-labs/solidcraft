@@ -1787,7 +1787,7 @@ pub fn process_valid(p: &str) -> bool {
             None => digits(part),
         })
 }
-fn plain(name: &str, text: Option<&str>, max: usize) -> Result<(), String> {
+pub(crate) fn plain(name: &str, text: Option<&str>, max: usize) -> Result<(), String> {
     if text.is_some_and(|t| t.trim().is_empty() || t.len() > max || !solidcraft_geom::plain_text::is_plain_line(t)) {
         return Err(format!("{name} must be one plain line of at most {max} bytes"));
     }

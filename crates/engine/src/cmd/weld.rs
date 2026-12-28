@@ -1432,7 +1432,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 }
 /// `ids` without repeats, each an existing weld's, and at least one: else a refusal, so a command
 /// over several welds changes all of them or none.
-fn named_welds(s: &Session, cmd: &str, mut ids: Vec<u64>) -> Result<Vec<u64>> {
+pub(super) fn named_welds(s: &Session, cmd: &str, mut ids: Vec<u64>) -> Result<Vec<u64>> {
     let mut seen = std::collections::BTreeSet::new();
     ids.retain(|id| seen.insert(*id));
     if ids.is_empty() {
@@ -1738,7 +1738,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(key) = params.clear.iter().find(|k| set.contains_key(k.as_str())) {
         return Err(bad(CMD, format!("`{key}` is both set and cleared")));
     }
-    // each field once: keeps clear within its schema's 7 (part 35)
+    // each field once: keeps clear within its schema's 8 (part 35)
     if let Some((n, key)) = params.clear.iter().enumerate().find(|(n, k)| params.clear[..*n].contains(*k)) {
         return Err(bad(CMD, format!("`{key}` is cleared twice (entry {})", n + 1)));
     }
@@ -1775,8 +1775,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let name = record.name();
         let settings: WeldSettings = serde_json::from_value(raw).map_err(|e| bad(CMD, format!("{name}: {e}")))?;
         settings.as_known().validate().map_err(|e| bad(CMD, format!("{name}: {e}")))?;
-        let built = record.symbol.is_some() && record.symbol == record.settings.as_known().symbol().ok();
-        let symbol = if built { settings.as_known().symbol().ok() } else { record.symbol.clone() };
+        let symbol = symbol_after(record, &settings);
         edited.push((index, settings, symbol));
     }
     let changed: Vec<_> = edited.into_iter().filter(|(i, settings, _)| s.doc.welds[*i].settings != *settings).collect();
@@ -1818,6 +1817,13 @@ fn renumber(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().welds = welds;
     }
     serde_json::to_value(crate::schema::weld::WeldsRenumbered { renumbered, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// The symbol `record` has once it takes `settings`: one that was built from its settings is built
+/// again from the new ones, one the weld was given stays.
+pub(super) fn symbol_after(record: &WeldRecord, settings: &WeldSettings) -> Option<Symbol> {
+    // (one in a symbol standard not known here has its symbol as ISO writes it)
+    let built = record.symbol.is_some() && record.symbol == record.settings.as_known().symbol().ok();
+    if built { settings.as_known().symbol().ok() } else { record.symbol.clone() }
 }
 /// The design's execution class to EN 1090-2 (#24180 W43): set, cleared or read. Setting the class
 /// it already has changes nothing (no undo step).

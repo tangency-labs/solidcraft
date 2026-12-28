@@ -109,7 +109,7 @@ fn the_json_list_holds_each_weld_with_its_sides_and_null_for_what_no_record_hold
         "filler": "ISO 14341-A G 3Si1", "tail_text": null, "root_insert": null, "joint_length_mm": null, "deposited_length_mm": null,
         "passes": [1, 2, 3], "layer_count": 3, "pass_total": 6, "sides": [with("arrow"), with("other")],
         "status": null, "status_reason": null, "density_kg_m3": null, "mass_kg": null, "spots_or_studs": null, "symbol_standard": "iso2553_2019_a",
-        "field_weld": false, "all_around": false, "symbol_look": null, "bead_colour": null, "finishing": null, "symbol_text": null, "three_sides": false, "review": null,
+        "field_weld": false, "all_around": false, "symbol_look": null, "bead_colour": null, "finishing": null, "symbol_text": null, "three_sides": false, "review": null, "treatment": null,
     });
     assert_eq!(welds[1], expected);
     // A continuous weld on one side with nothing else entered: every key is there, and null.
@@ -140,6 +140,9 @@ fn the_csv_list_has_one_row_a_side_in_fixed_columns() {
                   density_kg_m3,mass_kg,symbol_standard,field_weld,all_around,symbol_colour,symbol_line_width_pt,symbol_font,\
                   symbol_font_size_pt,bead_colour,finishing,three_sides";
     let rows = records(text);
+    // (the treatment's columns stand after all others)
+    let others = rows[0].len() - 3;
+    assert_eq!(rows[0][others..], ["preheat", "pwht", "low_hydrogen"]);
     assert_eq!(
         rows[0],
         header.split(',').chain(["spots_or_studs", "symbol_text", "run_sizes_mm", "review"]).chain(["root_insert"]).collect::<Vec<_>>()
@@ -218,6 +221,22 @@ fn a_gost_weld_names_the_text_it_lacks_and_lists_the_text_of_its_symbol() {
     let rows = records(run(&mut s, json!({"format": "csv"}))["text"].as_str().unwrap());
     let column = rows[0].iter().position(|name| name == "symbol_text").unwrap();
     assert_eq!(rows[1][column], "ГОСТ 5264-80-Т1-◺5");
+}
+
+/// W39's treatment in both lists: what the weld holds, and nothing for what it does not.
+#[test]
+fn the_treatment_is_listed() {
+    let mut s = Session::default();
+    let treatment = solidcraft_doc::weld::WeldTreatment { preheat: Some("min 100 °C".into()), pwht: None, low_hydrogen: true };
+    weld(&mut s, 1, 1, WeldSettings { treatment: Some(treatment), ..WeldSettings::default() });
+    weld(&mut s, 2, 2, WeldSettings::default());
+    let list: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
+    assert_eq!(list["welds"][0]["treatment"], json!({"preheat": "min 100 °C", "pwht": null, "low_hydrogen": true}));
+    assert!(list["welds"][1]["treatment"].is_null());
+    let rows = records(run(&mut s, json!({"format": "csv"}))["text"].as_str().unwrap());
+    // the row's last three columns
+    let last = |row: &[String]| row[row.len() - 3..].to_vec();
+    assert_eq!([last(&rows[0]), last(&rows[1]), last(&rows[2])], [["preheat", "pwht", "low_hydrogen"], ["min 100 °C", "", "true"], ["", "", ""]]);
 }
 
 /// Text goes out as entered: other scripts, separators and quotes stay in their field,

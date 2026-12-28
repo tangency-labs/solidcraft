@@ -193,6 +193,19 @@ pub(crate) fn too_early(app: &mut SolveApp, id: &str) -> String {
     why
 }
 
+/// Whether command `id`, which writes a component to a file, comes too early or behind what waits: said before a file is
+/// asked for (W960).
+pub(crate) fn refuses_file(app: &mut SolveApp, id: &str) -> bool {
+    if refuses(app) {
+        return true;
+    }
+    let early = come_too_early(app, &[(id.to_owned(), Value::Null)]);
+    if early {
+        too_early(app, id);
+    }
+    early
+}
+
 /// Whether `id` is a save in the queue.
 pub(crate) fn is_save(id: &str) -> bool {
     [SAVE, SAVE_AS].contains(&id)

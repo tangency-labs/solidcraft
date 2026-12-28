@@ -1,5 +1,6 @@
 {
   "en": {
+    "ui.weld.data.asked": "Asked for",
     "ui.weld.data.hint": "Kept with the weld, in your own words. Not shown on the symbol.",
     "ui.weld.data.low_hydrogen": "Low hydrogen",
     "ui.weld.data.none": "Heat treatment, testing note",

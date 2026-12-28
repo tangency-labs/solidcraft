@@ -76,7 +76,7 @@ fn on_parts(s: &WeldSettings, kind: &'static str, state: &ModelState) -> Option<
     let picks: Vec<(&str, &WeldPick)> = s.picks.iter().flat_map(|(group, picks)| picks.iter().map(move |p| (group.as_str(), p))).collect();
     let clicks: Vec<_> = picks.iter().map(|&(group, pick)| click(group, pick, state)).collect::<Option<_>>()?;
     let mut welds = match s.size.get("d") {
-        Some(&typed) if kind == "stud" => studs_by_size(&parts, &clicks, typed),
+        Some(&typed) if kind == "stud" && s.on_part.is_none() => studs_by_size(&parts, &clicks, typed),
         _ => welds_of_type(&parts, &clicks, kind),
     };
     // all around, a From/To and lengths run on over the openings of one joint, its feet one weld

@@ -136,6 +136,38 @@ fn the_sizes_and_the_finish_of_several_welds_are_set_together_h9() {
     assert!(!seen.iter().any(|(id, ..)| id.starts_with("size_") || id == "face"), "{seen:?}");
 }
 
+/// Of the treatment only the part that is changed reaches the welds: each keeps its own of the others.
+#[test]
+fn one_part_of_the_treatment_is_changed_and_the_others_stay_f038m() {
+    crate::i18n::install();
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    let ids = three(&mut app);
+    for (id, treatment) in [(ids[0], json!({"preheat": "min 100 °C", "pwht": "580 °C 2 h"})), (ids[1], json!({"low_hydrogen": true}))] {
+        app.run(EDIT, json!({"ids": [id], "set": {"treatment": treatment}})).unwrap();
+    }
+    let before = saved(&app);
+    edit(&mut app, ids.to_vec());
+    drawn(&mut app, Hand { types: &[("preheat", "min 150 °C")], ..Hand::default() });
+    done(&mut app).unwrap();
+    let parts = |weld: &WeldSettings| weld.treatment.clone().map(|t| (t.preheat, t.pwht, t.low_hydrogen));
+    let preheat = || Some("min 150 °C".to_owned());
+    let want = [Some((preheat(), Some("580 °C 2 h".to_owned()), false)), Some((preheat(), None, true)), Some((preheat(), None, false))];
+    assert_eq!(saved(&app).iter().map(parts).collect::<Vec<_>>(), want);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(saved(&app), before);
+
+    // low hydrogen off on all of them: the second weld's treatment was nothing else, so it goes
+    edit(&mut app, ids.to_vec());
+    drawn(&mut app, Hand { choose: &[("low_hydrogen", "Not set")], ..Hand::default() });
+    done(&mut app).unwrap();
+    assert_eq!(saved(&app).iter().map(parts).collect::<Vec<_>>(), [parts(&before[0]), None, None]);
+
+    // welds with no consumable (friction, 42) are not asked for it
+    app.run(EDIT, json!({"ids": ids, "set": {"process": "42"}})).unwrap();
+    edit(&mut app, ids.to_vec());
+    assert!(!drawn(&mut app, Hand::default()).iter().any(|(id, ..)| id == "low_hydrogen"));
+}
+
 /// A row they differ in is taken off them all by typing in it and emptying it; one that is refused changes no weld.
 #[test]
 fn a_row_emptied_is_taken_off_and_a_refusal_changes_no_weld_w687() {

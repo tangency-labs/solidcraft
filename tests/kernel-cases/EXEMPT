@@ -895,11 +895,27 @@ weld.edit                         sets the manufacturing data of weld records, n
 weld.execution_class              the design's EN 1090-2 class, a record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_execution_class_is_set_read_undone_cleared_and_saved
 weld.export                       reads the saved weld records and their beads' lengths and mass into a JSON or CSV list, nothing changed: crates/engine/src/cmd/weld_export_tests.rs
 weld.import_points                places a CSV file's spot-weld points and builds each with the weld builders before saving: crates/doc/src/weld_import_place_tests.rs and crates/engine/src/cmd/weld_import_tests.rs
+weld.library.apply                gives welds the manufacturing data of a library procedure, no geometry: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.certificate.check    compares welds with the user's welder certificates, nothing changed: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.certificate.delete   removes a record from the user's weld library, no design changed: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.certificate.list     reads the user's weld library, nothing changed: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.certificate.set      saves a record in the user's weld library, no design changed: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.check                compares welds with the library's procedures, nothing changed: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.delete               removes a record from the user's weld library, no design changed: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.export               writes the user's weld library as JSON, nothing changed: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.import               takes a JSON file into the user's weld library, no design changed: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.list                 reads the user's weld library, nothing changed: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.set                  saves a record in the user's weld library, no design changed: crates/engine/src/cmd/weld_library_tests.rs
 weld.like                         weld.create on another joint with a weld's settings: crates/engine/src/schema/weld.rs::tests::weld_like_takes_the_settings_and_not_the_place
 weld.next                         steps to another weld's record, nothing changed: crates/engine/src/schema/weld.rs::tests::weld_next_and_previous_go_round_the_designs_welds
 weld.previous                     steps to another weld's record, nothing changed: crates/engine/src/schema/weld.rs::tests::weld_next_and_previous_go_round_the_designs_welds
 weld.rename                       a weld record's number or label, no geometry: crates/engine/src/schema/weld.rs::tests::weld_rename_and_renumber
 weld.renumber                     the weld records' numbers, no geometry: crates/engine/src/schema/weld.rs::tests::weld_rename_and_renumber
+weld.procedure.apply              gives welds the manufacturing data of a procedure, no geometry: crates/engine/src/cmd/weld_procedure_tests.rs
+weld.procedure.check              compares welds with the design's procedures, nothing changed: crates/engine/src/cmd/weld_cover_tests.rs
+weld.procedure.delete             removes a procedure's record, no geometry: crates/engine/src/cmd/weld_procedure_tests.rs
+weld.procedure.list               reads the design's procedures, nothing changed: crates/engine/src/cmd/weld_procedure_tests.rs
+weld.procedure.set                saves a procedure's record, no geometry: crates/engine/src/cmd/weld_procedure_tests.rs
 weld.size_up_to                   a fillet's size up to a picked edge, face or vertex, measured on the parts: crates/feature-weld/src/weld_build_tests.rs and crates/engine/src/schema/weld.rs
 weld.status                       reads where each weld stands with its parts, nothing saved: crates/doc/src/weld_follow_tests.rs and crates/engine/src/schema/weld.rs
 weld.suppress                     marks weld records suppressed, no geometry: crates/engine/src/schema/weld.rs::tests::weld_suppress_and_symbol_delete

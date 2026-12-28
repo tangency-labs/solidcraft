@@ -4508,7 +4508,8 @@ fn saved_geometry(s: &Session, design: &Document) -> Option<solidcraft_doc::Save
     if s.active_sketch.is_some() || s.moved_uncaptured() || s.model.state().bodies.is_empty() {
         return None;
     }
-    s.model.saved_if_checked(design).or_else(|| s.model.saved_unchecked(design))
+    let saved = s.model.saved_if_checked(design).or_else(|| s.model.saved_unchecked(design))?;
+    Some(saved.with_weld_beads(s.beads_to_save()))
 }
 
 /// [`saved_geometry`] without waiting for the imports' checks ([`solidcraft_doc::Model::saved_now`]).

@@ -250,6 +250,9 @@ pub mod view_pick;
 pub mod weld;
 pub mod weld_along;
 pub mod weld_import;
+pub mod weld_library;
+pub mod weld_on;
+pub mod weld_procedure;
 pub mod where_used;
 
 pub use check::Contract;

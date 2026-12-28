@@ -246,6 +246,108 @@ its row, and **Renumber Welds** in the Welds folder's menu.
 In the app the treatment and the testing note are in **Define weld**, folded under
 the tail's boxes.
 
+A design can hold the welding procedures its welds are made to, entered as your own documents print
+them (the fields of ISO 15609-1:2019). A weld names one by its `wps`. It holds none until you enter
+one, and the app derives nothing from them and never says a procedure is qualified.
+`weld.procedure.set` enters one, or replaces the one of its number; `weld.procedure.list` gives them,
+each with the welds that name it and the settings in which a weld differs from it (`differs`);
+`weld.procedure.delete` removes the design's copy. None of these changes a weld.
+`weld.procedure.apply` with `number` does: every weld that names the procedure, or the welds in `ids`,
+take its number, process, filler and density, treatment and quality, each where the procedure gives it,
+and the position where it has just one. A weld in one of several processes keeps it; any other takes
+the first. What the procedure leaves out, and `low_hydrogen`, stay the weld's own. A field taken out of
+the procedure later is told as a difference too, on the welds that still have what it gave, and
+applying it takes the value off them; a value the procedure never gave stays. For example (a made-up
+procedure):
+
+```json
+{"procedure": {"number": "WPS-017", "wpqr": "WPQR-9",
+  "cover": {"processes": ["135"], "positions": ["PB"], "thickness_mm": {"min": 3.0, "max": 12.0}},
+  "filler": {"designation": "ISO 14341-A G 3Si1", "form": "wire", "diameter_mm": 1.2},
+  "preheat": "min 100 °C", "interpass": "max 250 °C",
+  "runs": [{"run": "1", "current": "180 to 220 A", "voltage": "22 to 24 V"}]}}
+```
+
+Your own procedures and fillers can be kept in a library in your user profile, for every design. Search
+for **Enter Weld Procedure or Filler**: the form enters one, and changes or deletes one you picked from its
+list. A new number beside an old one is a new entry. By command,
+`weld.library.set` enters one, `weld.library.list` and `weld.library.delete` manage it,
+`weld.library.export` and `weld.library.import` share it as a JSON file
+([weld libraries](formats/weld-library.md)). There is none until you enter something.
+`weld.library.apply` copies a procedure into the design and gives it to its welds, as
+`weld.procedure.apply` does. A procedure changed in the library changes no design: the list says
+`in_design: different` until it is applied again. `another` is a procedure of that number that did not come from your
+library, as another shop's: the design's own counts for its welds. Changes to the library are no undo step.
+
+`weld.procedure.check` compares welds with what the design's procedures cover, and
+`weld.library.check` with those of your library, so you can see which to apply. Each point is `fits`,
+`outside` or `not_checked`, with what the weld has there and, but for the weld type, the clause of
+ISO 15609-1:2019 that asks for it: the process, the weld type, the position, and for each part its
+material, its thickness (a pipe's wall) and a pipe's outside diameter. The thickness is read where the
+weld joins the part: on the flange of a beam it is the flange's. Where that cannot be told for certain,
+as on a flange right over the web or on a beam's sawn end, it is `not_checked`. The procedures come with the best first, a preliminary one marked.
+Only what you typed is compared; the app derives no range. `not_checked` means that the procedure or the
+weld does not say, or that only you can tell: the same process number in another variant, or a material
+that is not listed by its name and may be of the group covered. A part's material is the one you gave it.
+Nothing is changed, and a weld outside its procedure is never refused.
+
+Your library can hold welder certificates too, once you enter one: search for **Enter Welder
+Certificate**, a form as the one above, or use `weld.library.certificate.set`. For a test to ISO 9606-1
+(BS EN ISO 9606-1:2017) the form can propose what it covers: open **Test piece**, enter the weld, process, plate or
+pipe, thickness, diameter, position and filler group, and click **Propose the range**. Each value is told with
+its table. Hold them against the certificate, which counts, and change what differs. A test without filler
+(142, or 311 with no filler group) covers only its own material group (5.6): enter that under **Material
+group** first. A butt weld from 12 mm counts only if it was welded in at least 3 layers (Table 6). Not worked
+out: the filler's covering or core, backing, single or multi-layer, branches under 60°, leftward or rightward
+welding in 311 (5.9), and tests of a butt with a fillet weld or in several processes. The commands are
+`weld.library.certificate.set`,
+`.list` and `.delete`. The fields are the variables of AWS D1.1/D1.1M:2025 Table 6.13, the ranges as the
+certificate prints them. `weld.library.certificate.check` compares welds with them, as
+`weld.library.check` does with procedures, and says which certificates have expired on a day (`on`,
+today in UTC when left out): `valid_until` is the last day a certificate is valid. What a weld does not
+hold (progression, backing, filler group, multiple electrodes) is told as `not_checked`. Nothing is
+blocked, and the app never says a welder is qualified. Once your library holds a certificate, or a procedure or
+filler, the Welds folder's right-click menu has **Welder Certificates**, or **Weld Procedures and Fillers**.
+**Export with Certificates** in the certificate's form writes the saved library, certificates too, to a file
+you pick; no outside program can ask for that. What a certificate says, and the name of a file you
+export your library to, is never written by SolidCraft to the crash journal, the log or a problem report. A
+plugin's own error message is written there as the plugin words it. When one of these commands fails, the
+reason is shown on your screen only.
+
+The Assistant asks before it reads, changes, deletes or exports a certificate, for what it reads goes to the
+company that runs the AI. **Always allow** for an export without certificates does not cover one with them.
+**With the permission Allow everything it does not ask: it can read, change, delete and export certificates,
+a change or deletion cannot be undone, and welder names and certificate numbers are then sent over the
+internet to the company that runs the AI, unless the AI runs on your own computer.** What it was allowed to read stands in its chat, which SolidCraft writes to disk only
+when you export the conversation; an agent program may keep files of its own. For the
+Assistant `.list` leaves names and notes out and says how many (`names_left_out`) unless it is called with
+`names: true`.
+
+**An outside program is never told whose a certificate is:** an MCP client, a script, the command line, a
+plugin. It gets of each certificate its row, what it covers and the day it is valid until, also with
+`names: true`, and the answer says that the rest is left out (`personal_details_left_out`). The row is the
+certificate's place in your library, the same in `.list` and `.check`; deleting one moves those after it up.
+`weld.library.export` with `certificates: true` is refused to such a program. It can enter a certificate, and
+the answer does not repeat it. Once the Assistant's chat has touched certificates, such a program
+gets the chat's state but none of its messages (`assistant_read`, `assistant_wait`), and a picture of the
+window leaves the chat out, until you start a new chat. In the window you still see all of it.
+
+A procedure's note, manufacturer and WPQR number and a weld's label or tail
+go with the design, so name nobody there.
+
+Certificates stay in your user profile, never in a
+design, and are left out of an exported library unless you ask for them (`certificates: true`).
+
+Once the design or your library holds any of these, the Weld panel shows them under the symbol's tail:
+the procedures that cover the weld, to pick one, your fillers, and how many certificates cover it.
+"Show the welders" lists them by the welder's identity until the panel closes. A picture SolidCraft takes of its
+window, for the Assistant, a problem report or a markup, never shows them. The
+design takes its copy of the procedure when the weld is saved, in the same undo step. A weld that is not
+as its procedure says reads "Differs from WPS-017" at the top of the panel, with Apply. That is the
+design's own procedure, or the one it was copied from, once you have changed that in your library. Where
+your library has another procedure of the same number, the design's counts and one line says so;
+`weld.library.apply` gives the design yours. Parts that only the finished bead touches are compared once the weld is saved.
+
 Welds are numbered W1, W2, … in creation order. A weld may carry a `label`
 (at most 16 bytes, unique, never `W<number>`) shown in place of its number;
 renumbering gives W1…Wn in creation order and keeps labels.
@@ -287,7 +389,7 @@ carry the same `id`, and `side_count` says how many rows the weld has.
   in the JSON has its own `passes`, and its CSV row gives all three as they are there.
 - A side whose runs are of several sizes (a bent sheet's thin ends beside its bends) gives the smallest
   as its `size` and names each size with the length laid of it: in JSON `runs`, a list of `size` and
-  `deposited_length_mm`, there for such a side only; in CSV the last column, `run_sizes_mm`, as
+  `deposited_length_mm`, there for such a side only; in CSV the column `run_sizes_mm`, as
   `a1.4 104;a3 100` (the sizes that differ, then the length), empty for any other. The lengths add up
   to the side's `deposited_length_mm`, and are left out where they do not.
 - `status` and `status_reason` are `null` / empty unless `"with_status": true` or `statuses` is
@@ -312,6 +414,8 @@ carry the same `id`, and `side_count` says how many rows the weld has.
   screen points, font, and in JSON alone `tail_lines` and `jogged`), in CSV `symbol_colour`, `symbol_line_width_pt`, `symbol_font` and
   `symbol_font_size_pt`; `bead_colour` is the weld's own bead colour, and `review` the mark set by hand (`weld.review`, or Review Mark in the weld's menu): draft, checked or approved. A colour is `[r, g, b]` in
   JSON and `#RRGGBB` in CSV; what is not set on the weld is `null` / empty.
+- `treatment` is the weld's `preheat`, `pwht` and `low_hydrogen`, in CSV the last three columns; `null`
+  / empty for a weld with none.
 - `finishing` is how its face is finished after welding (`chipping`, `grinding`, `machining`, `polishing`).
 - `three_sides` says the weld is marked as one on three sides of a part, which `gb_t_324_2008` alone has a sign for.
 

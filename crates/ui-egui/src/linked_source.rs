@@ -146,7 +146,7 @@ pub(crate) fn start_with(app: &mut SolveApp, component: u64, occurrence: Option<
 
 /// Ask where the component's design goes, then move its history there and link it.
 pub(crate) fn extract(app: &mut SolveApp, component: u64) {
-    if app.file_picker_busy() || app.file_load_holds() {
+    if app.file_picker_busy() || app.file_load_holds() || crate::weld_wait::refuses_file(app, "component.extract") {
         return;
     }
     let Some(name) = app.session.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()) else { return };
@@ -179,7 +179,7 @@ pub(crate) fn extract(app: &mut SolveApp, component: u64) {
 /// Ask where the component's part file goes (a `.scprt` beside the design), then move its history
 /// there and link it (`component.save_part`): one step of a Linked design.
 pub(crate) fn save_part(app: &mut SolveApp, component: u64) {
-    if app.file_picker_busy() || app.file_load_holds() {
+    if app.file_picker_busy() || app.file_load_holds() || crate::weld_wait::refuses_file(app, "component.save_part") {
         return;
     }
     let Some(name) = app.session.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()) else { return };

@@ -106,6 +106,7 @@ mod one_foot;
 mod other_side;
 mod over_corner;
 mod over_round;
+pub(crate) mod part_size;
 mod partly_off;
 mod pieces;
 pub(crate) mod plate_edge;

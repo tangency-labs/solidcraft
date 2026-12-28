@@ -49,6 +49,9 @@ const BEAD_AND_SYMBOL_COLUMNS: &[&str] = &[
     "three_sides",
 ];
 
+/// The weld's treatment, given its columns after all others; the weld's own values, repeated on the row of each side.
+const TREATMENT_COLUMNS: [&str; 3] = ["preheat", "pwht", "low_hydrogen"];
+
 /// The NDT methods with a CSV column, in column order. The list is the export's own, not
 /// `solidcraft_doc::weld::NDT_METHODS`: the columns of version 1 never move, so a method added to
 /// the records later gets its column after the last one of the row, never among these.
@@ -70,7 +73,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Welds", cr
         "id, number, label, weld_type, process, position, wps, execution_class, quality, ndt, filler, tail_text, root_insert, joint_length_mm, ",
         "deposited_length_mm, passes, layer_count, pass_total, status, status_reason, density_kg_m3, mass_kg, spots_or_studs, symbol_standard, field_weld, ",
         "all_around, symbol_look, three_sides, bead_colour, finishing, review (the user's mark: draft|checked|approved), ",
-        "symbol_text (what gost_2_312_72 writes, but for its signs on the knee and behind the text), and for each side its size and spans, as built where the weld could not be laid as asked ",
+        "symbol_text (what gost_2_312_72 writes, but for its signs on the knee and behind the text), treatment, and for each side its size and spans, as built where the weld could not be laid as asked ",
         "(a side that is not built is not listed; an other side of another weld type has its own weld_type). ",
         "JSON nests the sides in the weld; CSV has one row a side with the weld's values repeated. A value the record does not hold ",
         "is null in JSON and empty in CSV (execution_class where the design has none; status and status_reason ",
@@ -157,6 +160,15 @@ struct Entry {
     three_sides: bool,
     /// The user's review mark (T283): draft, checked or approved.
     review: Option<&'static str>,
+    /// Pre-heat, post-weld heat treatment and low hydrogen, as the user gave them.
+    treatment: Option<Treatment>,
+}
+
+#[derive(Serialize)]
+struct Treatment {
+    preheat: Option<String>,
+    pwht: Option<String>,
+    low_hydrogen: bool,
 }
 
 #[derive(Serialize)]
@@ -324,6 +336,7 @@ fn entry(
         all_around: is.all_around,
         symbol_look: s.symbol_look.clone(),
         bead_colour: s.bead_colour,
+        treatment: s.treatment.as_ref().map(|t| Treatment { preheat: t.preheat.clone(), pwht: t.pwht.clone(), low_hydrogen: t.low_hydrogen }),
         finishing: s.finishing.clone(),
         symbol_text: None,
         three_sides: s.three_sides,
@@ -413,6 +426,7 @@ fn csv(entries: &[Entry]) -> (String, usize) {
     header.extend(BEAD_AND_SYMBOL_COLUMNS.iter().copied().map(String::from));
     header.extend(["spots_or_studs", "symbol_text", "run_sizes_mm", "review"].map(String::from));
     header.push("root_insert".into());
+    header.extend(TREATMENT_COLUMNS.map(String::from));
     let mut out = header.iter().map(|name| quote(name)).collect::<Vec<_>>().join(",");
     out.push('\n');
     let mut rows = 0;
@@ -447,6 +461,12 @@ fn csv(entries: &[Entry]) -> (String, usize) {
             row.push(runs_text(side.runs.as_ref()));
             row.push(weld.review.unwrap_or_default().to_owned());
             row.push(text(&weld.root_insert));
+            let treatment = weld.treatment.as_ref();
+            row.extend([
+                treatment.and_then(|t| t.preheat.clone()).unwrap_or_default(),
+                treatment.and_then(|t| t.pwht.clone()).unwrap_or_default(),
+                treatment.map(|t| t.low_hydrogen.to_string()).unwrap_or_default(),
+            ]);
             out.push_str(&row.iter().map(|field| quote(field)).collect::<Vec<_>>().join(","));
             out.push('\n');
             rows += 1;

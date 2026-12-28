@@ -84,6 +84,34 @@ fn x(h: &Harness, part: u64) -> f64 {
     h.app.session.occurrence_placement(&[part]).unwrap().world[3][0]
 }
 
+/// W588: three moves while a bead is being built, 5, 7 and 30: none is done, the window goes on. An edit that
+/// would come out of turn is refused, a question is answered, and Undo takes back the last move asked for (30).
+/// The bead ready, 5 and 7 are done by themselves, each once: 12, in two undo steps.
+#[test]
+fn moves_wait_for_the_weld_beads_in_order_w588() {
+    let (mut h, part, held) = part_with_beads_held();
+    let steps = h.app.session.undo.len();
+    for by in [5, 7, 30] {
+        assert_eq!(moved(&mut h, part, by), Ok(serde_json::Value::Null));
+    }
+    h.frames(3);
+    assert!(x(&h, part).abs() < 1e-9 && h.app.computing_since().is_some() && h.app.can_cancel_computing());
+
+    assert!(h.app.run("parameters.add", json!({"name": "gap", "expression": "1 mm"})).is_err());
+    assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "said in the status line");
+    h.app.run("doc.info", json!({})).unwrap();
+    assert!(crate::weld_wait::first(&h.app).is_some_and(|(_, weld)| weld == tr!("ui.weld.a_weld")) && crate::weld_wait::reason(&h.app).is_some());
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!((h.app.deferred_queue.len(), h.app.session.undo.len()), (2, steps));
+
+    drop(held);
+    h.frames(4);
+    assert!((x(&h, part) - 12.0).abs() < 1e-9 && !crate::weld_wait::waiting(&h.app), "{}", x(&h, part));
+    assert_eq!(h.app.session.undo.len(), steps + 2);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((x(&h, part) - 5.0).abs() < 1e-9, "nothing waits: Undo is the design's again");
+}
+
 /// W588: a saved design with a move still waiting, closed with Save: it is written and closed once the move is done, 5
 /// in the file. Cancelled meanwhile, or the move refused (its part is gone), it stays open and nothing is written.
 #[test]

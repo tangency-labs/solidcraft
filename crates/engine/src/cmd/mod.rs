@@ -488,6 +488,7 @@ pub(crate) mod weld;
 pub(crate) mod weld_along;
 mod weld_export;
 mod weld_import;
+mod weld_library;
 mod weld_limits;
 mod where_used;
 
@@ -956,6 +957,10 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(weld_along::COMMANDS.iter());
     v.extend(weld_export::COMMANDS.iter());
     v.extend(weld_import::COMMANDS.iter());
+    v.extend(weld_library::COMMANDS.iter());
+    v.extend(weld_certificate::COMMANDS.iter());
+    v.extend(weld_procedure::COMMANDS.iter());
+    v.extend(weld_on::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
     v.extend(where_used::COMMANDS.iter());

@@ -521,6 +521,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 deleted_feature_names: _,
                 user_parameter_groups: _,
                 weld_symbol_look: _,
+                weld_procedures: _,
                 next_id,
                 $($field),*
             } = source.as_ref();
@@ -550,6 +551,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         sheet,
         plastic,
         parts,
+        weld_parts,
         gears,
         links,
         linked_bodies_left_out,

@@ -54,11 +54,11 @@
 //! A traced intersection curve no profile takes (`curve_pieces` refuses it).
 
 use cad_geom::det::DetMath;
-use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use cad_values::Plane;
 use solidcraft_geom::PlaneGeom;
+use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use solidcraft_kernel::api::{Loop2, Plane as Frame, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::curves;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
