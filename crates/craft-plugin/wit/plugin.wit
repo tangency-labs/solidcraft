@@ -107,8 +107,9 @@ interface control {
         elapsed-ms: u64,
         deadline-ms: u64,
     }
-    /// Current effective budgets; elapsed time counts guest execution only.
-    /// Like cancelled, this observation does not consume the host-call budget.
+    /// What the run has used so far; elapsed time counts guest execution only. A run has no fuel,
+    /// host-call or time budget, so each limit is the largest u64.
+    /// Like cancelled, this observation is not counted as a host call.
     usage: func() -> run-usage;
     progress: func(fraction: f32, message: string);
     cancelled: func() -> bool;

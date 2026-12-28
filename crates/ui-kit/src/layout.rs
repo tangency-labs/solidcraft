@@ -1433,8 +1433,8 @@ pub fn line<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 /// A still PNG picture, fitted to the width it has and keeping its proportions. `source` is the
 /// picture's path inside the plugin's package: folders and names of letters, digits, `.`, `_` and
-/// `-`, separated by `/`, ending in `.png`. At most 512 KiB and 1024 pixels on a side. `alt` shows
-/// in its place until the picture is read, and when it can't be.
+/// `-`, separated by `/`, ending in `.png`. Of any size; the app keeps at most 1024 pixels on a side.
+/// `alt` shows in its place until the picture is read, and when it can't be.
 #[crate::plugin]
 pub fn image(ui: &mut Ui, source: &str, alt: &str) -> Response {
     match crate::plugin_ui::package_picture(ui, source) {

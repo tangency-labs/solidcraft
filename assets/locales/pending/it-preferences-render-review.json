@@ -11,7 +11,6 @@
     "pattern.alignment": "Allineamento",
     "pattern.components_placed_once": "Questi posizionamenti vengono fatti una sola volta e non restano nella cronologia. Solo il primo posizionamento di un componente, fuori da ogni sottoassieme, crea una serie che potrai modificare in seguito.",
     "plugin_data.not_loaded": "{count} file dei plugin non sono stati caricati (il primo: {file}: {reason}). Usa Salva con nome per conservare le modifiche; il file originale non verrà sovrascritto.",
-    "plugin_error.fuel_fixed_budget": "La voce di ascolto o di aggancio allo spazio di lavoro di questo plugin ha consumato tutto il carburante ({allowed}). Queste voci hanno un budget fisso che nessuna impostazione può aumentare. Chiedi all'autore del plugin di far fare meno lavoro alla voce.",
     "plugin_import.failed_title": "Importazione non riuscita",
     "plugin_install.file_only": "In questa versione i plugin si installano da un file.",
     "prefs.accent_custom": "Colore di risalto personalizzato",

@@ -2,11 +2,10 @@
 //! The host stages a run's changes and publishes them only on a successful transaction.
 
 use super::{HostError, valid_id};
-use craft_plugin::{MAX_USER_STORAGE_BYTES, Result, check_user_storage};
+use craft_plugin::{Result, check_user_storage};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub type Data = BTreeMap<String, Value>;
@@ -70,11 +69,8 @@ fn load_snapshot(settings: &Path, id: &str) -> Result<(Data, Option<[u8; 32]>, O
     if !file.metadata().map_err(invalid)?.is_file() {
         return Err(invalid("user data must be a regular file"));
     }
-    let mut bytes = Vec::new();
-    file.take(MAX_USER_STORAGE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(invalid)?;
-    if bytes.len() > MAX_USER_STORAGE_BYTES {
-        return Err(HostError::LimitExceeded { limit: "user-storage total bytes (65536)".into() });
-    }
+    let size = file.metadata().map_err(invalid)?.len();
+    let bytes = craft_plugin::read_all(file, size).map_err(invalid)?;
     let data: Data = serde_json::from_slice(&bytes).map_err(invalid)?;
     check_user_storage(&data)?;
     let hash = Sha256::digest(&bytes).into();

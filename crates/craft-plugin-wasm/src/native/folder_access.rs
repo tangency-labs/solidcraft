@@ -1,4 +1,4 @@
-//! Optional folder reads share the import's file count and never expose ambient paths or writes.
+//! Optional folder reads: any number of files, never ambient paths or writes.
 use super::*;
 
 pub(super) fn open(host: &impl PluginHost, manifest: &Manifest) -> Result<BTreeMap<String, Folder>> {
@@ -7,9 +7,6 @@ pub(super) fn open(host: &impl PluginHost, manifest: &Manifest) -> Result<BTreeM
         return Ok(folders);
     }
     let grants = host.granted_input_folders();
-    if grants.len() > 32 {
-        return Err(limit("at most 32 input folders"));
-    }
     for grant in grants {
         if !grant.read || grant.write || folders.contains_key(&grant.name) {
             return Err(HostError::PermissionDenied { permission: "input folders must be distinct read-only grants".into() });
@@ -47,10 +44,8 @@ impl<H: PluginHost> State<H> {
             return Err(HostError::PermissionDenied { permission: format!("folders:{grant}: no approved directory for this entry") });
         };
         let target: PathBuf = Path::new(path).components().collect();
-        if path.len() > 4096
-            || path.contains(['\\', ':'])
+        if path.contains(['\\', ':'])
             || path.chars().any(char::is_control)
-            || target.components().count() > 64
             || target.components().any(|c| !matches!(c, PathComponent::Normal(name) if plain_name(&name.to_string_lossy())))
         {
             return Err(HostError::PermissionDenied {
@@ -61,12 +56,7 @@ impl<H: PluginHost> State<H> {
             return Err(HostError::PermissionDenied { permission: format!("folders:{grant}: {error}") });
         }
         self.host.authorize_input_file_path(&folder.path.join(&target))?;
-        let key = (grant.to_owned(), target.clone());
-        let source_files = self.import.as_ref().map_or(0, |i| i.files.len());
-        if self.folder_files.len().saturating_add(source_files) >= MAX_IMPORT_FILES && !self.folder_files.contains(&key) {
-            return Err(limit("folders: more than 4096 files"));
-        }
-        self.folder_files.insert(key);
+        self.folder_files.insert((grant.to_owned(), target.clone()));
         Ok(target)
     }
 }
@@ -74,8 +64,8 @@ impl<H: PluginHost> State<H> {
 impl<H: PluginHost> folders::Host for State<H> {
     fn read(&mut self, grant: String, path: String, offset: u64, len: u32) -> std::result::Result<Vec<u8>, PluginError> {
         let target = self.folder_path(&grant, &path)?;
-        if len == 0 || len as usize > MAX_IMPORT_CHUNK_BYTES {
-            return Err(self.fail(limit("folders.read chunk (1 byte to 1 MiB)")));
+        if len == 0 {
+            return Err(self.fail(HostError::InvalidInput { field: "folders.read".into(), reason: "read at least 1 byte".into() }));
         }
         let read = (|| -> std::io::Result<Vec<u8>> {
             use std::io::{Seek, SeekFrom};
@@ -89,9 +79,7 @@ impl<H: PluginHost> folders::Host for State<H> {
                 return Err(std::io::Error::other("only regular files are read"));
             }
             file.seek(SeekFrom::Start(offset))?;
-            let mut bytes = Vec::with_capacity(len as usize);
-            file.take(u64::from(len)).read_to_end(&mut bytes)?;
-            Ok(bytes)
+            craft_plugin::read_all(file.take(u64::from(len)), 0)
         })();
         read.map_err(|e| self.fail(HostError::PermissionDenied { permission: format!("folders:{grant}: {e}") }))
     }
@@ -123,10 +111,7 @@ impl<H: PluginHost> folders::Host for State<H> {
         let Ok(listing) = listing else { return Ok(typed) };
         let mut found = None;
         let mut matches = 0;
-        for (scanned, entry) in listing.flatten().enumerate() {
-            if scanned >= MAX_IMPORT_FILES {
-                return Ok(typed);
-            }
+        for entry in listing.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') || name.to_lowercase() != wanted || !entry.file_type().is_ok_and(|t| t.is_file()) {
                 continue;
@@ -138,7 +123,7 @@ impl<H: PluginHost> folders::Host for State<H> {
             found = Some(parent.join(name));
         }
         let Some(found) = found.filter(|_| matches == 1) else { return Ok(typed) };
-        // Recheck the name actually returned, including links and the shared file budget. A typed
+        // Recheck the name actually returned, including links. A typed
         // path that opens the file stays the answer when the folder's spelling is not admitted.
         let found = found.to_string_lossy().replace('\\', "/");
         match self.admit_folder_path(&grant, &found) {

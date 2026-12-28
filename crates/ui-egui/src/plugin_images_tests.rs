@@ -44,7 +44,7 @@ fn only_plain_relative_svg_paths_inside_the_package_are_read() {
     ] {
         assert!(!valid_path(bad), "{bad}");
     }
-    assert!(!valid_path(&format!("{}.svg", "a".repeat(130))));
+    assert!(valid_path(&format!("{}.svg", "a".repeat(130))), "a path of any length");
 }
 
 #[test]
@@ -396,10 +396,10 @@ fn panel_button_package_icons_load_and_missing_or_refused_images_show_label_alon
     assert_eq!(width("bad-icon"), plain_w, "refused package SVG falls back to label alone");
     assert_eq!(width("outside-icon"), plain_w, "outside package SVG falls back to label alone");
 
-    // Panel icons share the 64-image cap with entry icons.
+    // Any number of images, panel icons beside the entries' icons: past the old 64, none is left out.
     let cap_dir = package("panel-cap", &[("z-panel.svg", SEAT)]);
     let mut options = Vec::new();
-    for index in 0..MAX_IMAGES {
+    for index in 0..100 {
         let name = format!("a-{index:02}.svg");
         std::fs::write(cap_dir.join(&name), SEAT).unwrap();
         options.push(json!({"const": index.to_string(), "x-solidcraft-icon": name}));
@@ -419,8 +419,8 @@ fn panel_button_package_icons_load_and_missing_or_refused_images_show_label_alon
         workspaces: Vec::new(),
     };
     let capped = load_all(&cap_dir, "cap", &[cap_entry], &[], Some(&cap_ui));
-    assert_eq!(capped.len(), MAX_IMAGES);
-    assert!(!capped.contains_key("z-panel.svg"), "65th image across entries and panel buttons is omitted");
+    assert_eq!(capped.len(), 101);
+    assert!(capped.contains_key("z-panel.svg"));
 
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(cap_dir);
@@ -435,7 +435,7 @@ fn png(width: u32, height: u32) -> Vec<u8> {
 
 /// A panel's picture comes from inside its package on every system: the path a plugin gives is
 /// refused by its text when Windows would read it as another folder or drive, whatever system
-/// this runs on, and a file too large to be one is not read.
+/// this runs on. A picture of any size inside it is read, and kept at most 1024 pixels on a side.
 #[test]
 fn a_panel_picture_never_leaves_its_package() {
     let root = package("picture", &[]);
@@ -474,13 +474,13 @@ fn a_panel_picture_never_leaves_its_package() {
         assert!(why.contains("not a relative PNG") || why.contains("only .png"), "{outside:?} is refused by its text: {why}");
     }
 
-    let limit = solidcraft_engine::plugin::swatches::IMAGE_MAX_BYTES;
+    // Past the old 512 KiB and 1024 pixels a side.
     let mut large = png(8, 4);
-    large.resize(limit + 1, 0);
+    large.resize(600 * 1024, 0);
     std::fs::write(dir.join("large.png"), large).unwrap();
-    assert!(package_picture(&dir, "large.png").unwrap_err().contains("512 KiB"));
-    std::fs::write(dir.join("wide.png"), png(1025, 1)).unwrap();
-    assert!(package_picture(&dir, "wide.png").unwrap_err().contains("1024"));
+    assert_eq!(package_picture(&dir, "large.png").unwrap().resolution(), [8, 4]);
+    std::fs::write(dir.join("wide.png"), png(2048, 512)).unwrap();
+    assert_eq!(package_picture(&dir, "wide.png").unwrap().resolution(), [1024, 256]);
     std::fs::write(dir.join("text.png"), "not a picture").unwrap();
     assert!(package_picture(&dir, "text.png").is_err());
     #[cfg(unix)]

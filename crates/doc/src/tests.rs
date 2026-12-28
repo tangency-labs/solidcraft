@@ -763,44 +763,24 @@ fn boundary_fill_without_planes_reads_and_saves_as_before() {
 }
 
 #[test]
-fn plugin_data_json_preserves_every_file_at_the_limit() {
-    let mut raw: serde_json::Value = serde_json::from_str(&Document::new("Legacy plugin files").to_json()).unwrap();
-    let files: std::collections::BTreeMap<_, _> = (0..crate::plugin_data::MAX_FILES)
-        .map(|i| (format!("uninstalled-plugin/file-{i:04}.bin"), crate::canvas::base64_encode(&i.to_le_bytes())))
-        .collect();
-    raw["plugin_data"] = serde_json::to_value(&files).unwrap();
-    let opened = Document::from_json(&raw.to_string()).unwrap();
-    assert_eq!(opened.plugin_data.len(), crate::plugin_data::MAX_FILES);
-    for (key, encoded) in files {
-        assert_eq!(opened.plugin_data[&key].as_bytes(), crate::canvas::base64_decode(&encoded).unwrap());
+fn plugin_data_json_opens_any_number_of_files() {
+    let files: std::collections::BTreeMap<_, _> =
+        (0..3000).map(|i: u32| (format!("uninstalled-plugin/file-{i:04}.bin"), crate::canvas::base64_encode(&i.to_le_bytes()))).collect();
+    for newer in [false, true] {
+        let mut raw: serde_json::Value = serde_json::from_str(&Document::new("Legacy plugin files").to_json()).unwrap();
+        raw["plugin_data"] = serde_json::to_value(&files).unwrap();
+        if newer {
+            raw["format"] = serde_json::json!(crate::format::format_string(crate::format::FORMAT + 1));
+        }
+        let opened = Document::from_json(&raw.to_string()).unwrap();
+        assert_eq!(opened.newer_file.is_some(), newer);
+        assert_eq!(opened.plugin_data.len(), files.len(), "past the old 1024 files");
+        assert!(opened.plugin_data.warnings().is_empty());
+        assert!(opened.plugin_data.save_error().is_none());
+        for (key, encoded) in &files {
+            assert_eq!(opened.plugin_data[key].as_bytes(), crate::canvas::base64_decode(encoded).unwrap());
+        }
     }
-}
-
-#[test]
-fn plugin_data_json_opens_excess_files_with_loss_protection() {
-    let mut raw: serde_json::Value = serde_json::from_str(&Document::new("Too many legacy plugin files").to_json()).unwrap();
-    let files: std::collections::BTreeMap<_, _> = (0..=crate::plugin_data::MAX_FILES)
-        .map(|i| (format!("uninstalled-plugin/file-{i:04}.bin"), crate::canvas::base64_encode(&i.to_le_bytes())))
-        .collect();
-    raw["plugin_data"] = serde_json::to_value(files).unwrap();
-    let opened = Document::from_json(&raw.to_string()).unwrap();
-    assert_eq!(opened.plugin_data.len(), crate::plugin_data::MAX_FILES);
-    assert!(opened.plugin_data.warnings().iter().any(|warning| warning.contains("uninstalled-plugin/file-1024.bin")));
-    assert!(opened.plugin_data.save_error().is_some());
-}
-
-#[test]
-fn plugin_data_newer_json_opens_excess_files_with_loss_protection() {
-    let mut raw: serde_json::Value = serde_json::from_str(&Document::new("Newer plugin files").to_json()).unwrap();
-    let files: std::collections::BTreeMap<_, _> = (0..=crate::plugin_data::MAX_FILES)
-        .map(|i| (format!("uninstalled-plugin/file-{i:04}.bin"), crate::canvas::base64_encode(&i.to_le_bytes())))
-        .collect();
-    raw["plugin_data"] = serde_json::to_value(files).unwrap();
-    raw["format"] = serde_json::json!(crate::format::format_string(crate::format::FORMAT + 1));
-    let opened = Document::from_json(&raw.to_string()).unwrap();
-    assert!(opened.newer_file.is_some());
-    assert_eq!(opened.plugin_data.len(), crate::plugin_data::MAX_FILES);
-    assert!(opened.plugin_data.save_error().is_some());
 }
 
 #[test]

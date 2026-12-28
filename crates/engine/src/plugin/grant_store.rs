@@ -4,11 +4,11 @@
 //! user approved (`Grants::package_hash`), so a changed package needs approval again.
 //!
 //! Records are written whole, to a hidden temporary file renamed into place, so another program
-//! reading the store sees the old record or the new one. A record that does not read, is too
-//! large, names no valid plugin id or holds more than an installation can approve is ignored: the
-//! plugin then runs with nothing granted.
+//! reading the store sees the old record or the new one. A record that does not read, names no
+//! valid plugin id or holds what an installation could not approve is ignored: the plugin then
+//! runs with nothing granted. The store holds any number of records, of any size.
 
-use super::{COMMAND_GROUPS, Grants, MAX_APPROVED_FUEL, MAX_MEMORY_MIB, valid_id};
+use super::{COMMAND_GROUPS, Grants, valid_id};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -20,50 +20,38 @@ mod perf_tests;
 
 /// The store's folder name inside the plugins folder. Hidden: plugin discovery skips it.
 pub const FOLDER: &str = ".grants";
-/// The most records read, as many as preferences keep.
-pub const MAX_RECORDS: usize = 256;
-/// The largest record read.
-const MAX_RECORD_BYTES: u64 = 64 << 10;
-/// The most folder entries looked at while reading the store.
-const MAX_ENTRIES: usize = 1024;
 
 /// The store's folder for a plugins folder.
 pub fn folder(plugins: &Path) -> PathBuf {
     plugins.join(FOLDER)
 }
 
-/// Whether `grants` is a record an installation could have made: known command groups, memory
-/// within the Wasm32 limit, fuel within the approval ceiling and at most 32 distinct, usable
-/// absolute folders.
+/// Whether `grants` is a record an installation could have made: known command groups and
+/// distinct, usable absolute folders. Old `fuel` and `memory_mib` approvals are ignored.
 pub fn valid_record(grants: &Grants) -> bool {
     let mut names = BTreeSet::new();
     grants.package_hash.as_deref().is_none_or(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
         && grants.command_groups.len() <= COMMAND_GROUPS.len()
         && grants.command_groups.iter().all(|group| COMMAND_GROUPS.contains(&group.as_str()))
-        && grants.fuel.is_none_or(|fuel| (1..=MAX_APPROVED_FUEL).contains(&fuel))
-        && grants.memory_mib.is_none_or(|memory| (1..=MAX_MEMORY_MIB).contains(&memory))
-        && grants.folders.len() <= 32
         && grants.folders.iter().all(|grant| {
             let path = grant.folder.to_string_lossy();
             valid_id(&grant.name)
                 && names.insert(&grant.name)
                 && (grant.read || grant.write)
                 && grant.folder.is_absolute()
-                && path.len() <= 4096
                 && !path.chars().any(char::is_control)
         })
 }
 
 fn read_record(path: &Path) -> Option<Grants> {
     let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_RECORD_BYTES {
+    if !meta.is_file() {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() as u64 > MAX_RECORD_BYTES {
-        return None;
-    }
-    serde_json::from_slice::<Grants>(&bytes).ok().filter(valid_record)
+    let bytes = craft_plugin::read_file_all(path).ok()?;
+    let mut grants = serde_json::from_slice::<Grants>(&bytes).ok().filter(valid_record)?;
+    (grants.fuel, grants.memory_mib) = (None, None);
+    Some(grants)
 }
 
 /// Whether the active file scope lets this session reach the store of `plugins`. A store outside
@@ -80,10 +68,7 @@ pub fn read_all(plugins: &Path) -> BTreeMap<String, Grants> {
         return records;
     }
     let Ok(entries) = std::fs::read_dir(folder(plugins)) else { return records };
-    for entry in entries.flatten().take(MAX_ENTRIES) {
-        if records.len() >= MAX_RECORDS {
-            break;
-        }
+    for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json")).filter(|id| valid_id(id)) else { continue };
         if let Some(grants) = read_record(&entry.path()) {

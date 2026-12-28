@@ -11,7 +11,6 @@
     "prefs.graphics_page.supersampling_adaptive_tip": "Gain-laginketa ikuspegia geldirik dagoenean bakarrik aplikatzen da, orbitak abiadura osoan jarraitzeko. Desaktibatuta: une oro aplikatzen da.",
     "prefs.mouse_gestures_tip": "Eskuineko botoia sakatuta mantenduz eta erakuslea mugituz, tresna-eraztun bat irekitzen da; mugitu tresna baten gainera hasteko. Mugitzen ez den eskuineko klik batek ohiko menua irekitzen du oraindik.",
     "prefs.plugin_effect_tip": "Plugin-efektu hau aktibatuta dago. Desaktibatuta: efektua gelditzen da; plugina instalatuta geratzen da, eta Pluginak atalean duen txartelak efektua berriro aktibatzen du.",
-    "prefs.plugins_advanced_limits_tip": "Plugin guztiei aplikatzen zaizkien erregai- eta memoria-mugak erakusten ditu. Desaktibatuta: tolestuta geratzen dira.",
     "prefs.privacy.share_tip": "SolidCraft nola erabiltzen den adierazten duten zenbaketa anonimoak bidaltzen ditu, egunean behin. Azpiko oharrak bidaltzen dena zerrendatzen du. Desaktibatuta: ez da ezer bidaltzen.",
     "prefs.reopen_designs_tip": "SolidCraft azkenekoz itxi zenean irekita zeuden diseinuekin hasten da. Desaktibatuta: bakar bat ere ez da berrireki.",
     "prefs.sketch.prefer_free_points_tip": "Bozeto-puntu batzuk elkarren gainean daudenean, klik batek oraindik mugi daitekeen bat hartzen du. Desaktibatuta: lehenengo marraztutakoa hartzen du.",

@@ -2,15 +2,13 @@
 //! Version 2 was a hand-written vocabulary (`column`, `line`, `label`, `button`, `checkbox`,
 //! `slider`); a plugin that declared it keeps working because each of its nodes is the kit call it
 //! always drew. This file is frozen: what version 2 took and what it refused, with its messages,
-//! stay as released. New controls never come here, they are kit functions with `#[plugin]`.
+//! stay as released, but for its size limits, which are gone. New controls never come here, they are kit functions with `#[plugin]`.
 
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
 
-use super::{MAX_DEPTH, MAX_NODES, printable};
-
-pub const MAX_PROPS: usize = 32;
+use super::printable;
 
 /// What a version 2 prop holds.
 #[derive(Clone, Copy)]
@@ -82,8 +80,6 @@ pub enum Refusal {
     NoChildren { control: String },
     DuplicateId { id: String },
     UnknownEntry { id: String, entry: String },
-    TooMany,
-    TooDeep,
 }
 
 impl std::fmt::Display for Refusal {
@@ -98,8 +94,6 @@ impl std::fmt::Display for Refusal {
             Self::NoChildren { control } => write!(f, "ui.no-children: `{control}` holds no other controls"),
             Self::DuplicateId { id } => write!(f, "ui.duplicate-id: `{id}`"),
             Self::UnknownEntry { id, entry } => write!(f, "ui.unknown-entry: `{id}` names `{entry}`, which the plugin doesn't declare"),
-            Self::TooMany => write!(f, "limit-exceeded: at most {MAX_NODES} nodes"),
-            Self::TooDeep => write!(f, "limit-exceeded: at most {MAX_DEPTH} levels"),
         }
     }
 }
@@ -107,23 +101,10 @@ impl std::fmt::Display for Refusal {
 /// Check a whole tree against version 2's vocabulary, before it is rewritten. `entry` says whether
 /// the plugin declares a command entry of that name.
 pub fn check(root: &Value, entry: &dyn Fn(&str) -> bool) -> Result<(), Refusal> {
-    check_node(root, 0, &mut BTreeSet::new(), &mut 0, entry)
+    check_node(root, &mut BTreeSet::new(), entry)
 }
 
-fn check_node<'a>(
-    node: &'a Value,
-    depth: usize,
-    ids: &mut BTreeSet<&'a str>,
-    count: &mut usize,
-    entry: &dyn Fn(&str) -> bool,
-) -> Result<(), Refusal> {
-    if depth >= MAX_DEPTH {
-        return Err(Refusal::TooDeep);
-    }
-    *count += 1;
-    if *count > MAX_NODES {
-        return Err(Refusal::TooMany);
-    }
+fn check_node<'a>(node: &'a Value, ids: &mut BTreeSet<&'a str>, entry: &dyn Fn(&str) -> bool) -> Result<(), Refusal> {
     let object = node.as_object().ok_or(Refusal::NotANode)?;
     let name = object.get("control").and_then(Value::as_str).ok_or(Refusal::NotANode)?;
     let id = object.get("id").and_then(Value::as_str).ok_or(Refusal::NotANode)?;
@@ -131,15 +112,12 @@ fn check_node<'a>(
     if !ids.insert(id) {
         return Err(Refusal::DuplicateId { id: id.into() });
     }
-    if object.len() > MAX_PROPS + 3 {
-        return Err(Refusal::TooMany);
-    }
     for (key, value) in object {
         match key.as_str() {
             "control" | "id" => {}
             "children" if control.children => {
                 for child in value.as_array().ok_or(Refusal::BadValue { id: id.into(), prop: key.clone(), expected: "a list of nodes" })? {
-                    check_node(child, depth + 1, ids, count, entry)?;
+                    check_node(child, ids, entry)?;
                 }
             }
             "children" => return Err(Refusal::NoChildren { control: name.into() }),
@@ -161,13 +139,8 @@ fn check_node<'a>(
     }
 }
 
-/// `{"bind": "/path"}`, with version 2's limit on the path's length.
-fn bound(value: &Value) -> bool {
-    super::bind_path(value).is_some_and(|path| path.len() <= 1024)
-}
-
 fn check_value(control: &str, prop: &Prop, id: &str, value: &Value) -> Result<(), Refusal> {
-    if prop.bindable && bound(value) {
+    if prop.bindable && super::bind_path(value).is_some() {
         return Ok(());
     }
     let (ok, expected) = match prop.kind {

@@ -193,6 +193,72 @@ impl From<solidcraft_format::FormatError> for IoError {
 pub(crate) const DRAWING_NOT_A_DESIGN: &str =
     "this file is a SolidCraft drawing, not a design: give it a .scdwg name and open that (the design it draws opens with it)";
 
+/// The longest name of a part: the ZIP writer wants it and its 30 byte header below 65,535 bytes.
+const MAX_PART_NAME: usize = 65_504;
+
+/// Whether the design file of `doc` can hold `data` as its plugin data once plugin `id` has stored
+/// its file `path`, or why not. Asked when a plugin stores a file, so that the next save never
+/// fails on it. These are the file's own bounds, not a budget: the length of a part's name, and the
+/// number of parts, with the ones the design has beside its plugin data.
+///
+/// # Errors
+/// What the plugin can do instead, in words.
+pub fn plugin_file_fits(
+    doc: &Document,
+    data: &std::collections::BTreeMap<String, solidcraft_doc::blob::Blob>,
+    path: &str,
+    id: &str,
+) -> std::result::Result<(), String> {
+    let longest = MAX_PART_NAME.saturating_sub(solidcraft_doc::plugin_data::PREFIX.len() + id.len() + 1);
+    if path.len() > longest {
+        return Err(format!("the file name is {} bytes long, and a design file cannot hold one over {longest}: use a shorter name", path.len()));
+    }
+    // Fewer files than before, or as many, is always an improvement or no change.
+    if data.len() <= doc.plugin_data.len() {
+        return Ok(());
+    }
+    let free = MAX_ENTRIES.saturating_sub(data.len());
+    if most_other_parts(doc) <= free || other_parts(doc).is_some_and(|parts| parts.saturating_add(OPTIONAL_PARTS) <= free) {
+        return Ok(());
+    }
+    Err(format!("the design has no room for one more file: a design file holds at most {MAX_ENTRIES} parts. Keep several small files in one"))
+}
+
+/// The parts a save may add that a design does not say: the signature, the model cache, the
+/// preview and the thumbnail.
+const OPTIONAL_PARTS: usize = 16;
+
+/// At least as many parts as a save of `doc` writes beside its plugin data. Equal payloads share a
+/// part, so it can be fewer.
+fn most_other_parts(doc: &Document) -> usize {
+    let features = doc.features.iter().map(|feature| match &feature.kind {
+        FeatureKind::Import { .. } => 2,
+        FeatureKind::MeshImport { meshes, .. } => meshes.len(),
+        _ => 0,
+    });
+    // `document.json` and `container.json`, then the parts named here. A drawing has its record.
+    let drawings = doc.drawings.iter().map(|d| 1 + d.images.len() + d.newer_file.iter().flat_map(|file| file.part_names()).count());
+    features
+        .chain(drawings)
+        .sum::<usize>()
+        .saturating_add(doc.canvases.len())
+        .saturating_add(doc.point_clouds.len().saturating_mul(2))
+        .saturating_add(doc.render.resources.len())
+        .saturating_add(doc.render.texture_resources.len())
+        .saturating_add(doc.newer_file.as_ref().map_or(0, |file| file.parts.len()))
+        .saturating_add(doc.markup_images.len())
+        .saturating_add(2 + OPTIONAL_PARTS)
+}
+
+/// The parts of `doc` beside its plugin data, counted by writing them: for a design with so many
+/// payloads that it matters which of them are equal.
+fn other_parts(doc: &Document) -> Option<usize> {
+    let mut bare = doc.clone();
+    bare.plugin_data = Default::default();
+    let bytes = write_design_container(&bare).ok()?;
+    zip::ZipArchive::new(Cursor::new(bytes)).ok().map(|archive| archive.len())
+}
+
 /// Detect the package signature independently of the file name.
 pub fn is_design_container(bytes: &[u8]) -> bool {
     solidcraft_format::container::is_container(bytes)
@@ -490,11 +556,6 @@ fn write_container(
     };
     let doc = saved.as_ref();
     doc.render.validate().map_err(invalid)?;
-    if doc.plugin_data.keys().filter(|key| solidcraft_doc::plugin_data::valid_key(key)).take(solidcraft_doc::plugin_data::MAX_FILES + 1).count()
-        > solidcraft_doc::plugin_data::MAX_FILES
-    {
-        return Err(invalid(format!("plugin data exceeds {} files", solidcraft_doc::plugin_data::MAX_FILES)));
-    }
     // A source that is not a container it can read is not reused; it never fails the save.
     let mut reuse = reuse.and_then(|bytes| PackageReader::new(Cursor::new(bytes)).ok());
     let mut writer = PackageWriter::new();
@@ -2269,7 +2330,7 @@ fn plugin_part(name: &str) -> Option<&str> {
     name.strip_prefix(solidcraft_doc::plugin_data::PREFIX).filter(|key| solidcraft_doc::plugin_data::valid_key(key))
 }
 
-/// Open every supported part that fits and can be read. Missing data is named in the document's
+/// Open every supported part that can be read. Missing data is named in the document's
 /// plugin warnings; the writers refuse a save that would discard it.
 fn hydrate_plugin_data<R: Read + Seek>(doc: &mut Document, reader: &mut PackageReader<R>) {
     for name in reader.part_names() {
@@ -6289,57 +6350,21 @@ mod tests {
     }
 
     #[test]
-    fn plugin_data_container_preserves_every_file_at_the_limit() {
+    fn plugin_data_container_preserves_any_number_of_files() {
         let mut doc = Document::new("Plugin files without an installed plugin");
-        for i in 0..solidcraft_doc::plugin_data::MAX_FILES {
+        for i in 0..3000_u32 {
             doc.plugin_data.insert(format!("uninstalled-plugin/file-{i:04}.bin"), i.to_le_bytes().to_vec().into());
         }
-        assert!(doc.features.is_empty(), "the file limit must not depend on mesh imports");
+        assert!(doc.features.is_empty(), "keeping them must not depend on mesh imports");
         for input in [write_design_container(&doc), write_design_container_as_is(&doc), write_recovery_container(&doc, None)] {
             let opened = crate::read_design(&input.unwrap()).unwrap();
             assert_eq!(opened.plugin_data, doc.plugin_data);
+            assert!(opened.plugin_data.warnings().is_empty());
         }
         let resaved = parts(&write_design_container(&doc).unwrap());
-        assert_eq!(resaved.keys().filter(|name| name.starts_with("plugins/")).count(), solidcraft_doc::plugin_data::MAX_FILES);
+        assert_eq!(resaved.keys().filter(|name| name.starts_with("plugins/")).count(), doc.plugin_data.len(), "past the old 1024 files");
         for (key, encoded) in &doc.plugin_data {
             assert_eq!(resaved[&format!("plugins/{key}")], encoded.as_bytes());
-        }
-    }
-
-    #[test]
-    fn plugin_data_container_opens_excess_files_and_keeps_omissions_in_copies() {
-        let doc = Document::new("Too many opaque plugin files");
-        let mut entries = parts(&write_design_container(&doc).unwrap());
-        for i in 0..=solidcraft_doc::plugin_data::MAX_FILES {
-            entries.insert(format!("plugins/uninstalled-plugin/file-{i:04}.bin"), i.to_le_bytes().to_vec());
-        }
-        let opened = crate::read_design(&package(&entries)).unwrap();
-        assert_eq!(opened.name, doc.name);
-        assert_eq!(opened.plugin_data.len(), solidcraft_doc::plugin_data::MAX_FILES);
-        assert!(opened.plugin_data.warnings().iter().any(|warning| warning.contains("uninstalled-plugin/file-1024.bin")));
-        for result in [write_design_container(&opened), write_design_container_as_is(&opened), write_recovery_container(&opened, None)] {
-            let copy = crate::read_design(&result.unwrap()).unwrap();
-            assert_eq!(copy.plugin_data.len(), opened.plugin_data.len());
-            assert_eq!(copy.plugin_data.warnings(), opened.plugin_data.warnings());
-        }
-    }
-
-    #[test]
-    fn plugin_data_container_writer_refuses_excess_valid_files() {
-        let mut doc = Document::new("Too many opaque plugin files");
-        for i in 0..=solidcraft_doc::plugin_data::MAX_FILES {
-            doc.plugin_data.insert(format!("uninstalled-plugin/file-{i:04}.bin"), i.to_le_bytes().to_vec().into());
-        }
-        assert!(doc.features.is_empty(), "the file limit must not depend on mesh imports");
-        for (kind, result) in [
-            ("checked", write_design_container(&doc)),
-            ("as-is", write_design_container_as_is(&doc)),
-            ("recovery", write_recovery_container(&doc, None)),
-        ] {
-            assert!(
-                matches!(result, Err(IoError::Invalid(message)) if message.contains("plugin")),
-                "{kind} saving must not create a container whose valid plugin files this build cannot reopen without loss"
-            );
         }
     }
 
@@ -6376,11 +6401,11 @@ mod tests {
     }
 
     #[test]
-    fn plugin_data_newer_container_ignores_invalid_base64_when_counting_files() {
+    fn plugin_data_newer_container_names_invalid_base64_beside_replaced_files() {
         let doc = Document::new("Newer plugin files with invalid legacy text");
         let mut raw: Value = serde_json::from_str(&doc.to_json()).unwrap();
         let mut files = Map::new();
-        for i in 0..solidcraft_doc::plugin_data::MAX_FILES {
+        for i in 0..3_u32 {
             files.insert(format!("uninstalled-plugin/file-{i:04}.bin"), json!(solidcraft_doc::canvas::base64_encode(&i.to_le_bytes())));
         }
         files.insert("uninstalled-plugin/invalid.bin".into(), json!("not base64!"));
@@ -6388,11 +6413,11 @@ mod tests {
         raw["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
         let mut entries = parts(&write_design_container(&doc).unwrap());
         entries.insert("document.json".into(), serde_json::to_vec(&raw).unwrap());
-        // The container replaces a decoded key; it does not add a file beyond the limit.
+        // The container replaces a decoded key; it does not add a file.
         entries.insert("plugins/uninstalled-plugin/file-0000.bin".into(), b"replacement bytes".to_vec());
         let opened = crate::read_design(&package(&entries)).unwrap();
         assert!(opened.newer_file.is_some());
-        assert_eq!(opened.plugin_data.len(), solidcraft_doc::plugin_data::MAX_FILES);
+        assert_eq!(opened.plugin_data.len(), 3);
         assert_eq!(opened.plugin_data["uninstalled-plugin/file-0000.bin"].as_bytes(), b"replacement bytes");
         assert!(!opened.plugin_data.contains_key("uninstalled-plugin/invalid.bin"));
         assert!(opened.plugin_data.warnings().iter().any(|warning| warning.contains("uninstalled-plugin/invalid.bin")));
@@ -6401,11 +6426,10 @@ mod tests {
     }
 
     #[test]
-    fn plugin_data_newer_container_opens_legacy_overflow_with_parts() {
+    fn plugin_data_newer_container_opens_every_legacy_file_and_part() {
         let mut raw: Value = serde_json::from_str(&Document::new("Newer plugin files").to_json()).unwrap();
-        let files: std::collections::BTreeMap<_, _> = (0..=solidcraft_doc::plugin_data::MAX_FILES)
-            .map(|i| (format!("uninstalled-plugin/file-{i:04}.bin"), solidcraft_doc::canvas::base64_encode(&i.to_le_bytes())))
-            .collect();
+        let files: std::collections::BTreeMap<_, _> =
+            (0..3000_u32).map(|i| (format!("uninstalled-plugin/file-{i:04}.bin"), solidcraft_doc::canvas::base64_encode(&i.to_le_bytes()))).collect();
         raw["plugin_data"] = serde_json::to_value(files).unwrap();
         raw["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
         let mut entries = parts(&write_design_container(&Document::new("Container shell")).unwrap());
@@ -6413,12 +6437,10 @@ mod tests {
         entries.insert("plugins/uninstalled-plugin/from-container.bin".into(), b"separate part".to_vec());
         let opened = crate::read_design(&package(&entries)).unwrap();
         assert!(opened.newer_file.is_some());
-        assert_eq!(opened.plugin_data.len(), solidcraft_doc::plugin_data::MAX_FILES);
-        let warnings = opened.plugin_data.warnings();
-        assert!(warnings.iter().any(|warning| warning.contains("uninstalled-plugin/file-1024.bin")));
-        assert!(warnings.iter().any(|warning| warning.contains("uninstalled-plugin/from-container.bin")));
+        assert_eq!(opened.plugin_data.len(), 3001);
+        assert!(opened.plugin_data.warnings().is_empty());
         let copied = crate::read_design(&write_design_container(&opened).unwrap()).unwrap();
-        assert_eq!(copied.plugin_data.warnings(), warnings);
+        assert_eq!(copied.plugin_data, opened.plugin_data);
     }
 
     #[test]

@@ -5854,7 +5854,7 @@ fn a_bridge_made_before_the_app_runs_connects_once_it_does() {
 /// #1989: the `cancel` tool sends `control.cancel` on the bridge's own connection, where the
 /// request still running waits, and reports what the app did: stopped, or why it can't be
 /// cancelled (a tool error). A bridge with no connection has nothing to cancel and sends nothing;
-/// headless calls always run to their end, so it refuses there.
+/// headless, one call runs at a time, so it refuses there.
 #[test]
 fn cancel_forwards_to_the_app_and_reports() {
     use std::io::{BufRead, BufReader, Write};
@@ -7951,6 +7951,47 @@ fn plugin_panel_row_action_runs_the_same_entry_over_mcp() {
     backend.session.merge_plugin_panel_data();
     assert_eq!(backend.session.plugin_panels()[0].data.get("/jobs/0/state"), Some(&solidcraft_engine::plugin::ui::UiValue::Text("posted".into())));
     assert!(backend.session.doc.features.is_empty(), "read entry updates panels without editing the design");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A plugin that never ends stops when the client cancels its call, alone or as a step of a script,
+/// and the session goes on; other commands ignore the flag, as before.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_cancelled_headless_call_stops_a_plugin_that_never_ends() {
+    use crate::Backend as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let root = std::env::temp_dir().join(format!("solidcraft-mcp-endless-{}", std::process::id()));
+    let folder = root.join("sample");
+    std::fs::create_dir_all(&folder).unwrap();
+    let manifest = json!({"id":"sample","name":"Sample","version":"1","capabilities":["commands@0.2","user-storage@0.1"],"runtime":{
+        "module":"plugin.wasm","commands":[],"entries":[{"name":"make","effect":"edit","input_schema":{"type":"object"}}]}});
+    let source = include_str!("../../craft-plugin-wasm/src/user_storage_fixture.wat").replace("__CODE__", "(loop $forever br $forever)");
+    std::fs::write(folder.join("plugin.json"), manifest.to_string()).unwrap();
+    std::fs::write(folder.join("plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+    let mut session = app_session();
+    session.plugin_state.plugins_dir = Some(root.clone());
+    let mut backend = Headless::new(session);
+    let inspected = backend.call("engine.execute", json!({"command": "plugin.inspect", "params": {"path": folder}})).unwrap();
+    let endless = json!({"command": "sample.make", "params": {"approval": inspected["approval"]}});
+    let cube = json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}});
+    for (method, params) in [("engine.execute", endless.clone()), ("engine.script", json!({"commands": [endless, cube]}))] {
+        let flag = Arc::new(AtomicBool::new(false));
+        backend.set_cancel_flag(Some(flag.clone()));
+        let client = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let reply = backend.call(method, params);
+        client.join().unwrap();
+        let said = reply.map_or_else(|e| e, |v| v.to_string());
+        assert!(said.contains("cancelled"), "{method}: {said}");
+        assert!(backend.session.doc.features.is_empty(), "{method}: nothing after it ran");
+    }
+    // The flag is still set: a command that is no plugin's runs to its end.
+    backend.call("engine.execute", cube).unwrap();
+    assert_eq!(backend.session.doc.features.len(), 1);
     std::fs::remove_dir_all(root).unwrap();
 }
 

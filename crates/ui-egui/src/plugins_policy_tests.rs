@@ -2,10 +2,10 @@
 //! and the approvals only when they differ; these tests compare it with `apply_policy` as it was
 //! before.
 
-use super::{apply_policy, host_limits};
+use super::apply_policy;
 use crate::prefs::Prefs;
 use solidcraft_engine::Session;
-use solidcraft_engine::plugin::{FileGrant, Grants, HostLimits};
+use solidcraft_engine::plugin::{FileGrant, Grants};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,7 +29,6 @@ fn take() -> usize {
 fn old_apply_policy(session: &mut Session, preferences: &Prefs) {
     count(preferences.disabled_plugins.len());
     session.disabled_plugins.clone_from(&preferences.disabled_plugins);
-    session.plugin_limits = host_limits(preferences);
     count(preferences.plugin_grants.len());
     session.plugin_state.grants.clone_from(&preferences.plugin_grants);
 }
@@ -40,9 +39,9 @@ fn apply(old: bool, session: &mut Session, preferences: &Prefs) {
 }
 
 /// The policy `session` holds, to the byte: the approvals as JSON, which spells each folder out.
-fn policy(session: &Session) -> (Vec<String>, HostLimits, String) {
+fn policy(session: &Session) -> (Vec<String>, String) {
     let grants = serde_json::to_string(&session.plugin_state.grants).unwrap();
-    (session.disabled_plugins.iter().cloned().collect(), session.plugin_limits, grants)
+    (session.disabled_plugins.iter().cloned().collect(), grants)
 }
 
 /// A small fixed-seed generator (xorshift64).
@@ -126,7 +125,7 @@ fn apply_policy_matches_the_old_one_on_random_frames() {
                         prefs.disabled_plugins.insert(id);
                     }
                 }
-                3 => prefs.plugin_max_fuel = 1 + rng.next() % 1000,
+                3 => prefs.plugin_remember_dialog_position = !prefs.plugin_remember_dialog_position,
                 4 => {
                     if let Some(grants) = prefs.plugin_grants.get_mut(&id) {
                         respell(grants);
@@ -173,7 +172,7 @@ fn a_folder_spelt_another_way_is_copied() {
         assert_eq!(respelt.plugin_grants, session.plugin_state.grants, "`Path` compares components");
         take();
         apply(old, &mut session, &respelt);
-        assert_eq!(policy(&session).2, serde_json::to_string(&respelt.plugin_grants).unwrap(), "old path: {old}");
+        assert_eq!(policy(&session).1, serde_json::to_string(&respelt.plugin_grants).unwrap(), "old path: {old}");
         assert_eq!(take(), 1, "old path: {old}");
     }
 }

@@ -255,9 +255,7 @@ fn parse_condition(
     if let Some(fact) = object.get("file") {
         let fact = fact.as_str().ok_or_else(|| invalid(path, "file needs a fact name"))?;
         let property = match fact {
-            "name" => serde_json::json!({"type":"string","maxLength":255}),
-            "extension" => serde_json::json!({"type":"string","maxLength":32}),
-            "format" => serde_json::json!({"type":"string","maxLength":161}),
+            "name" | "extension" | "format" => serde_json::json!({"type":"string"}),
             "size" => serde_json::json!({"type":"integer","minimum":0}),
             _ => return Err(invalid(path, "file fact is name, extension, size or format")),
         };
@@ -350,7 +348,7 @@ pub(crate) fn contains_conditions(schema: &Value, choice_filters: bool) -> bool 
 fn disjoint_branches(a: &Value, b: &Value, objects_only: bool, path: &str, budget: &mut usize, input: Option<&Value>) -> Result<bool> {
     fn domain(property: &Value) -> Option<&[Value]> {
         let values = property.get("const").map(std::slice::from_ref).or_else(|| property.get("enum").and_then(Value::as_array).map(Vec::as_slice))?;
-        (!values.is_empty() && values.len() <= 256 && values.iter().all(|v| !v.is_object() && !v.is_array())).then_some(values)
+        (!values.is_empty() && values.iter().all(|v| !v.is_object() && !v.is_array())).then_some(values)
     }
     let object_branches = a.get("type").and_then(Value::as_str) == Some("object") && b.get("type").and_then(Value::as_str) == Some("object");
     if !(objects_only || object_branches) {
@@ -399,9 +397,9 @@ pub(crate) fn selected_branch<'a>(options: &'a [Value], value: &Value, budget: &
     if options.len() == 1 {
         return Ok(options.first());
     }
-    for (index, option) in options.iter().take(256).enumerate() {
+    for (index, option) in options.iter().enumerate() {
         let mut matches = true;
-        for (other_index, other) in options.iter().take(256).enumerate() {
+        for (other_index, other) in options.iter().enumerate() {
             if index != other_index && !disjoint_branches(option, other, true, "input_schema", budget, Some(value))? {
                 matches = false;
                 break;
@@ -512,11 +510,8 @@ pub fn validate_conditions(schema: &Value) -> Result<()> {
             if let Some(options) = schema.get(key).and_then(Value::as_array) {
                 let location = format!("{path}.{key}");
                 if options.iter().any(|option| contains_conditions(option, false)) {
-                    if key == "allOf" || options.len() > 256 {
-                        return Err(invalid(
-                            &location,
-                            "conditional object rules require a supported oneOf/anyOf composition with at most 256 branches",
-                        ));
+                    if key == "allOf" {
+                        return Err(invalid(&location, "conditional object rules require a supported oneOf/anyOf composition"));
                     }
                     for (i, a) in options.iter().enumerate() {
                         for b in options.iter().skip(i + 1) {

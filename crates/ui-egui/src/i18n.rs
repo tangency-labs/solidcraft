@@ -1201,16 +1201,14 @@ mod tests {
             assert_eq!(Locale::for_language("en").text(id), *english, "{id}: the engine's English is the catalog's");
         }
         let failure = PluginFailure {
-            requested_limits: None,
-            fixed_budget: false,
             messages: Vec::new(),
             plugin: "Dutchman".into(),
             file: Some("cube.f3d".into()),
             exporting: false,
-            error: solidcraft_engine::plugin::HostError::OverCeiling { limit: "memory_mib".into(), requested: 2048, allowed: 128 },
+            error: solidcraft_engine::plugin::HostError::Exhausted { limit: "memory_mib".into(), allowed: 4096 },
         };
         let _scope = scope("de");
-        assert!(failure.text().starts_with("Dutchman konnte cube.f3d nicht öffnen: Es verlangt 2048 MiB Arbeitsspeicher, Plugins dürfen 128 MiB"));
+        assert!(failure.text().starts_with("Dutchman konnte cube.f3d nicht öffnen: Ihm ging der Arbeitsspeicher aus"), "{}", failure.text());
     }
 
     /// A drawing's built-in paper words (#19884): the engine's English is the catalog's, every

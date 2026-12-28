@@ -16,6 +16,8 @@ use super::index::Refusal;
 const MAX_ENTRIES: usize = 20_000;
 /// The most bytes it may unpack to.
 const MAX_BYTES: u64 = 4 << 30;
+/// How much of a file is written between two looks at Cancel.
+const COPY_STEP: u64 = 4 << 20;
 /// Kinds of file a library may not hold: code belongs in a plugin.
 const REFUSED: &[&str] = &[
     "app", "bat", "bin", "cmd", "com", "cpl", "dll", "dylib", "elf", "exe", "jar", "js", "lnk", "mjs", "msi", "pkg", "ps1", "py", "pyc", "pyw", "rb",
@@ -31,12 +33,12 @@ pub fn root() -> Option<PathBuf> {
 /// the zip's single top folder when it has one. An installed copy of the same version is kept.
 pub fn install(zip: &Path, root: &Path, id: &str, version: &str) -> Result<PathBuf, Refusal> {
     let file = std::fs::File::open(zip).map_err(|e| Refusal::Download(e.to_string()))?;
-    install_file(file, root, id, version)
+    install_file(file, root, id, version, &|| false)
 }
 
 /// [`install`] from the open file whose sha256 was checked, so nothing can stand in for it
-/// between the check and the unpacking.
-pub fn install_file(file: std::fs::File, root: &Path, id: &str, version: &str) -> Result<PathBuf, Refusal> {
+/// between the check and the unpacking. Once `cancelled` it stops and leaves nothing.
+pub fn install_file(file: std::fs::File, root: &Path, id: &str, version: &str, cancelled: &dyn Fn() -> bool) -> Result<PathBuf, Refusal> {
     if !super::link::segment(id) || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return Err(Refusal::BadItem(format!("library id {id} {version}")));
     }
@@ -45,6 +47,7 @@ pub fn install_file(file: std::fs::File, root: &Path, id: &str, version: &str) -
         return Ok(shown_folder(&dest));
     }
     let bad = |e: String| Refusal::LibraryContents(e);
+    let stopped = || Refusal::Download("cancelled".into());
     let mut archive = zip::ZipArchive::new(file).map_err(|e| bad(e.to_string()))?;
     if archive.len() > MAX_ENTRIES {
         return Err(bad(format!("{} entries", archive.len())));
@@ -91,8 +94,20 @@ pub fn install_file(file: std::fs::File, root: &Path, id: &str, version: &str) -
             let mut entry = archive.by_index(i).map_err(|e| bad(e.to_string()))?;
             let mut target = std::fs::File::create(&out).map_err(|e| Refusal::Download(e.to_string()))?;
             // The size the entry claims bounds what is read, whatever the compressed data holds.
-            let limit = entry.size();
-            std::io::copy(&mut (&mut entry).take(limit), &mut target).map_err(|e| bad(e.to_string()))?;
+            let mut left = entry.size();
+            while left > 0 {
+                if cancelled() {
+                    return Err(stopped());
+                }
+                let copied = std::io::copy(&mut (&mut entry).take(left.min(COPY_STEP)), &mut target).map_err(|e| bad(e.to_string()))?;
+                if copied == 0 {
+                    break;
+                }
+                left = left.saturating_sub(copied);
+            }
+        }
+        if cancelled() {
+            return Err(stopped());
         }
         std::fs::rename(&staging, &dest).map_err(|e| Refusal::Download(e.to_string()))
     })();

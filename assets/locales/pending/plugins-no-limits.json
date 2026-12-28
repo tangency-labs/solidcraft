@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.plugin_panel_too_deep": "Nested too deep to show here",
+    "ui.screen_too_large": "{title} is {size} pixels, larger than this graphics card can show ({max} a side)"
+  },
+  "ar": {
+    "ui.plugin_panel_too_deep": "متداخل بعمق لا يمكن عرضه هنا",
+    "ui.screen_too_large": "{title} بحجم {size} بكسل، أكبر مما تستطيع بطاقة الرسوميات هذه عرضه ({max} لكل ضلع)"
+  },
+  "de": {
+    "ui.plugin_panel_too_deep": "Zu tief verschachtelt, um es hier zu zeigen",
+    "ui.screen_too_large": "{title} ist {size} Pixel groß, größer als diese Grafikkarte zeigen kann ({max} je Seite)"
+  },
+  "he": {
+    "ui.plugin_panel_too_deep": "מקונן עמוק מכדי להציג כאן",
+    "ui.screen_too_large": "{title} בגודל {size} פיקסלים, גדול ממה שכרטיס המסך הזה יכול להציג ({max} לכל צלע)"
+  },
+  "ja": {
+    "ui.plugin_panel_too_deep": "入れ子が深すぎるため、ここには表示できません",
+    "ui.screen_too_large": "{title} は {size} ピクセルで、このグラフィックカードで表示できる大きさ（1 辺 {max}）を超えています"
+  },
+  "ko": {
+    "ui.plugin_panel_too_deep": "너무 깊이 중첩되어 여기에 표시할 수 없습니다",
+    "ui.screen_too_large": "{title}의 크기는 {size}픽셀로, 이 그래픽 카드가 표시할 수 있는 크기(한 변 {max})보다 큽니다"
+  },
+  "vi": {
+    "ui.plugin_panel_too_deep": "Lồng quá sâu để hiển thị ở đây",
+    "ui.screen_too_large": "{title} có kích thước {size} điểm ảnh, lớn hơn mức card đồ họa này có thể hiển thị ({max} mỗi cạnh)"
+  },
+  "zh": {
+    "ui.plugin_panel_too_deep": "嵌套过深，无法在此显示",
+    "ui.screen_too_large": "{title} 为 {size} 像素，超过了此显卡能显示的大小（每边 {max}）"
+  }
+}

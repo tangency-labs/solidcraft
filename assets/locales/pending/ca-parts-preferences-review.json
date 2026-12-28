@@ -14,7 +14,6 @@
     "pattern.alignment": "Alineació",
     "pattern.components_placed_once": "Aquestes col·locacions es fan una sola vegada i no es desen a la línia de temps. Només la primera col·locació d'un component, fora de qualsevol subconjunt, dona un patró que podràs editar després.",
     "plugin_data.not_loaded": "No s'han carregat {count} fitxers de complements (el primer: {file}: {reason}). Fes servir Desar com a per conservar els canvis; el fitxer original no se sobreescriurà.",
-    "plugin_error.fuel_fixed_budget": "L'entrada d'escolta o de ganxo d'espai de treball d'aquest complement ha gastat tot el combustible ({allowed}). Aquestes entrades tenen un pressupost fix que cap paràmetre pot augmentar. Demana a l'autor del complement que l'entrada faci menys feina.",
     "plugin_import.failed_title": "La importació ha fallat",
     "plugin_install.file_only": "En aquesta versió els complements s'instal·len des d'un fitxer.",
     "prefs.accent_custom": "Color d'èmfasi personalitzat",

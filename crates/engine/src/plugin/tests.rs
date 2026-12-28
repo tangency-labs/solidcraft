@@ -1,59 +1,3 @@
-/// Sessions made in the engine's own tests start with the time-limit clock stopped, so how busy the machine is
-/// cannot change a result; the tests of the time limit itself set it running. Cargo builds one feature set per build: building a test target beside an app (`--all-targets`
-/// with ui-egui) compiles the `test-support` hooks into the app too. So only test code may stop a
-/// plugin call's time-limit clock: then no build of the app can, because nothing it runs sets it
-/// and a session starts with the clock running. Every place that could stop it is checked here.
-#[test]
-fn only_test_code_can_stop_a_plugin_time_limit_clock() {
-    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            if path.is_dir() && name != "target" && name != "node_modules" {
-                rust_files(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-    }
-    // Defining the hooks: the trait's default (false), the engine's setter and getter, and the
-    // engine host reading its session's flag.
-    let definitions = [
-        ("crates/craft-plugin/src/lib.rs", "fn time_limit_clock_stopped(&self) -> bool {"),
-        ("crates/engine/src/plugin.rs", "pub fn set_time_limit_clock_stopped(&mut self, stopped: bool) {"),
-        ("crates/engine/src/plugin.rs", "pub fn time_limit_clock_stopped(&self) -> bool {"),
-        ("crates/engine/src/plugin.rs", "fn time_limit_clock_stopped(&self) -> bool {"),
-    ];
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut files = Vec::new();
-    for dir in ["crates", "apps"] {
-        rust_files(&root.join(dir), &mut files);
-    }
-    let mut found = 0;
-    let mut outside_tests = Vec::new();
-    for path in files {
-        let relative = path.strip_prefix(&root).unwrap().components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        let lines: Vec<&str> = text.lines().collect();
-        let test_file = relative.ends_with("tests.rs") || relative.contains("/tests/");
-        for (at, line) in lines.iter().enumerate() {
-            let line = line.trim();
-            if !(line.contains("set_time_limit_clock_stopped(") || line.contains("fn time_limit_clock_stopped(")) || line.starts_with("//") {
-                continue;
-            }
-            found += 1;
-            let defined = definitions.iter().any(|(file, definition)| relative == *file && line == *definition);
-            // An item marked `#[cfg(test)]` (comments and blank lines may sit between).
-            let under_cfg_test = lines[..at].iter().map(|l| l.trim()).rev().find(|l| !l.is_empty() && !l.starts_with("//")) == Some("#[cfg(test)]");
-            if !(defined || test_file || under_cfg_test) {
-                outside_tests.push(format!("{relative}:{}: {line}", at + 1));
-            }
-        }
-    }
-    assert!(found > definitions.len(), "the scan found the hooks and their test callers");
-    assert!(outside_tests.is_empty(), "only test code may stop a plugin call's time-limit clock:\n{}", outside_tests.join("\n"));
-}
-
 use super::*;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -86,6 +30,38 @@ fn edit_form_prefill_validates_fields_and_programmatic_open_is_refused() {
     assert!(scripted.to_string().contains("call the entry with params"), "{scripted}");
     assert_eq!(structured_tool_error(&scripted.to_string()), structured_tool_error(&error.to_string()));
     assert_eq!(s.doc, before);
+}
+
+#[test]
+fn a_form_takes_300_fields_and_the_last_of_300_choices() {
+    let s = Session::default();
+    let options: Vec<Value> = (0..300).map(|i| json!({"const": i})).collect();
+    let mut properties: serde_json::Map<String, Value> = (0..299).map(|i| (format!("f{i}"), json!({"type":"number","maximum":10}))).collect();
+    properties.insert("pick".into(), json!({"oneOf":options}));
+    let schema = json!({"type":"object","properties":properties});
+    let mut values: serde_json::Map<String, Value> = (0..299).map(|i| (format!("f{i}"), json!(1))).collect();
+    values.insert("pick".into(), json!(299));
+    assert!(form_errors(&s, &schema, &json!(values)).is_empty(), "{:?}", form_errors(&s, &schema, &json!(values)));
+    values.insert("f298".into(), json!(11));
+    values.insert("pick".into(), json!(300));
+    let errors = form_errors(&s, &schema, &json!(values));
+    assert!(errors.contains_key("pick"), "{errors:?}");
+    assert!(errors.keys().all(|key| key == "pick" || key == "f298"), "{errors:?}");
+}
+
+#[test]
+fn a_form_takes_4097_picks_and_still_finds_the_missing_one_at_the_end() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Block"})).unwrap();
+    let schema = json!({"type":"object","properties":{
+        "picks":{"type":"array","x-solidcraft-selection":{"version":1,"accept":["body"]}}
+    }});
+    let mut picks = vec![json!({"type":"body","name":"Block"}); 4097];
+    let errors = form_errors(&s, &schema, &json!({"picks":picks}));
+    assert!(errors.is_empty(), "{errors:?}");
+    picks[4096] = json!({"type":"body","name":"gone"});
+    let errors = form_errors(&s, &schema, &json!({"picks":picks}));
+    assert!(matches!(errors.get("picks"), Some(crate::schema::plugin::FormFieldError::MissingPick)), "{errors:?}");
 }
 
 #[test]
@@ -276,7 +252,7 @@ fn deferred_forms_are_scoped_to_interactive_plugin_entries_and_rollback() {
 }
 
 #[test]
-fn named_tool_refusals_keep_plugin_file_and_budget_details() {
+fn named_tool_refusals_keep_plugin_and_file_details() {
     let session = Session::default();
     let mut m = manifest();
     m["runtime"]["permissions"] = json!({"files":[{"name":"project","write":true}]});
@@ -291,45 +267,19 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
                 HostError::PermissionDenied { permission: format!("{}write-file", craft_plugin::READ_ENTRY_IMPORT) },
                 json!({"plugin":"sample","entry":"make","refused_import":"write-file"}),
             ),
-            (
-                HostError::OverCeiling { limit: "memory_mib".into(), requested: 2048, allowed: 128 },
-                json!({"plugin":"sample","grant":"memory_mib","approve":tools::APPROVE}),
-            ),
-            (
-                HostError::OverCeiling { limit: "fuel".into(), requested: MAX_APPROVED_FUEL, allowed: 100_000_000_000 },
-                json!({"plugin":"sample","grant":"fuel","approve":tools::APPROVE}),
-            ),
         ] {
-            let failure = PluginFailure {
-                requested_limits: None,
-                fixed_budget: false,
-                messages: Vec::new(),
-                plugin: "Sample".into(),
-                file: file.map(String::from),
-                exporting: false,
-                error,
-            };
+            let failure = PluginFailure { plugin: "Sample".into(), file: file.map(String::from), exporting: false, error, messages: Vec::new() };
             let original = failure.text();
             let explained = explain_named(&session, &manifest, "make", EngineError::PluginFailed(Box::new(failure))).to_string();
             assert!(explained.starts_with(&original), "{explained}");
             assert_eq!(structured_tool_error(&explained), Some(structured), "{explained}");
         }
-        for error in [
-            HostError::Exhausted { limit: "fuel".into(), allowed: 100000 },
-            HostError::OverCeiling { limit: "fuel".into(), requested: MAX_APPROVED_FUEL + 1, allowed: 100_000_000_000 },
-        ] {
+        {
+            let error = HostError::Exhausted { limit: "memory_mib".into(), allowed: 4096 };
             let unchanged = explain_named(&session, &manifest, "make", error.clone().into());
             assert!(matches!(&unchanged, EngineError::Plugin(actual) if actual == &error));
             assert!(structured_tool_error(&unchanged.to_string()).is_none());
-            let failure = PluginFailure {
-                requested_limits: None,
-                fixed_budget: false,
-                messages: Vec::new(),
-                plugin: "Sample".into(),
-                file: file.map(String::from),
-                exporting: false,
-                error,
-            };
+            let failure = PluginFailure { plugin: "Sample".into(), file: file.map(String::from), exporting: false, error, messages: Vec::new() };
             let original = failure.text();
             let unchanged = explain_named(&session, &manifest, "make", EngineError::PluginFailed(Box::new(failure)));
             assert!(matches!(unchanged, EngineError::PluginFailed(_)));
@@ -338,6 +288,20 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
         }
     }
     assert!(matches!(explain_named(&session, &manifest, "make", HostError::Cancelled.into()), EngineError::Plugin(HostError::Cancelled)));
+}
+
+/// Runs `f` under a Cancel pressed `ms` after it starts, as the window cancels a run it no longer
+/// wants (a newer workspace switch, a newer design change, the user's Cancel).
+fn cancelled_after<T>(ms: u64, f: impl FnOnce() -> T) -> T {
+    let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+    let cancel = progress.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        cancel.cancel();
+    });
+    let result = solidcraft_doc::progress::watch(progress, f);
+    canceller.join().unwrap();
+    result
 }
 
 fn manifest() -> Value {
@@ -359,24 +323,9 @@ fn workspace_manifest() -> Value {
 }
 
 #[test]
-fn workspace_hook_budgets_are_capped_without_raising_smaller_limits() {
-    let limits = workspace_hook_limits(&Limits::default(), HostLimits::default());
-    assert_eq!((limits.fuel, limits.memory_mib, limits.deadline_ms), (1_000_000, 32, 1000));
-    let requested = Limits { fuel: 100, memory_mib: 1, deadline_ms: 5, stack_kib: Some(64), ..Limits::default() };
-    let limits = workspace_hook_limits(&requested, HostLimits::default());
-    assert_eq!((limits.fuel, limits.memory_mib, limits.deadline_ms, limits.stack_kib), (100, 1, 5, Some(64)));
-    let limits = workspace_hook_limits(
-        &Limits { stack_kib: Some(1024), ..Limits::default() },
-        HostLimits { max_fuel: 500, max_memory_mib: 2, ..HostLimits::default() },
-    );
-    assert_eq!((limits.fuel, limits.memory_mib, limits.deadline_ms, limits.stack_kib), (500, 2, 1000, Some(256)));
-}
-
-#[test]
 fn workspace_hooks_require_enabled_plugins_and_the_ui_capability() {
     let mut session = Session::default();
     let package = |value: Value| Package {
-        requested_limits: None,
         manifest: parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap(),
         approval: "approved".into(),
         component: vec![],
@@ -397,13 +346,13 @@ fn workspace_hooks_require_enabled_plugins_and_the_ui_capability() {
 }
 
 #[test]
-fn manifest_is_inert_bounded_and_refuses_unknown_capabilities() {
+fn manifest_is_inert_and_refuses_unknown_capabilities() {
     assert!(parse_manifest(br#"{"id":"sample","name":"Sample","version":"1"}"#, "sample").unwrap().runtime.is_none());
     assert!(parse_manifest(&serde_json::to_vec(&manifest()).unwrap(), "sample").is_ok());
     let mut explicit = manifest();
-    explicit["runtime"]["limits"]["fuel"] = json!(100_000_000_000_u64);
-    assert!(parse_manifest(&serde_json::to_vec(&explicit).unwrap(), "sample").is_ok());
-    assert_eq!(Limits::default().fuel, 10_000_000);
+    explicit["runtime"]["limits"]["fuel"] = json!(u64::MAX);
+    explicit["runtime"]["limits"]["memory_mib"] = json!(99999);
+    assert!(parse_manifest(&serde_json::to_vec(&explicit).unwrap(), "sample").is_ok(), "old budgets load and are ignored");
     let old = parse_manifest(br#"{"id":"sample","name":" Sample ","version":" 1 ","description":" Old metadata "}"#, "sample").unwrap();
     assert_eq!((old.name.as_str(), old.version.as_str(), old.description.as_str()), ("Sample", "1", "Old metadata"));
     assert!(old.min_host_version.is_none() && old.optional_capabilities.is_empty() && old.extensions.is_empty());
@@ -413,9 +362,7 @@ fn manifest_is_inert_bounded_and_refuses_unknown_capabilities() {
         |m: &mut Value| m["runtime"]["commands"] = json!(["file.export"]),
         |m: &mut Value| m["runtime"]["commands"] = json!(["plugin.run"]),
         |m: &mut Value| m["runtime"]["entries"] = json!(["make", "make"]),
-        |m: &mut Value| m["runtime"]["limits"]["memory_mib"] = json!(4097),
-        |m: &mut Value| m["runtime"]["limits"]["fuel"] = json!(0),
-        |m: &mut Value| m["runtime"]["limits"]["deadline_ms"] = json!(0),
+        |m: &mut Value| m["runtime"]["limits"]["stack_kib"] = json!(0),
         |m: &mut Value| m["runtime"]["api"] = json!("solidcraft:plugin@1.0.0"),
         |m: &mut Value| m["capabilities"] = json!(["commands@0.3"]),
         |m: &mut Value| m["capabilities"] = json!([]),
@@ -430,8 +377,10 @@ fn manifest_is_inert_bounded_and_refuses_unknown_capabilities() {
         mutate(&mut m);
         assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_err(), "{m}");
     }
-    assert_eq!(MAX_MANIFEST_BYTES, 128 * 1024);
-    assert!(parse_manifest(&vec![b' '; MAX_MANIFEST_BYTES + 1], "sample").is_err());
+    // Not bounded by size: a manifest padded past every old cap is just a manifest.
+    let mut padded = serde_json::to_vec(&manifest()).unwrap();
+    padded.resize(512 * 1024, b' ');
+    assert!(parse_manifest(&padded, "sample").is_ok());
 }
 #[test]
 fn manifest_checks_the_host_version_before_unknown_fields_and_capabilities() {
@@ -541,9 +490,6 @@ fn a_package_saved_with_a_byte_order_mark_loads_and_keeps_its_approval_rules() {
     std::fs::write(dir.join("plugin.wasm"), b"\0asm").unwrap();
     std::fs::write(dir.join("layouts/operations.json"), &layout).unwrap();
     let package = read_package(&dir.to_string_lossy()).unwrap();
-    assert_eq!(package.requested_limits.as_ref(), Some(&m["runtime"]["limits"]));
-    let session = Session::default();
-    assert_eq!(messages::format_limits(&session, &dir.to_string_lossy()), package.requested_limits);
     let zip = solidcraft_io::safe_zip::write(&[
         ("plugin.json", text.as_slice()),
         ("plugin.wasm", b"\0asm"),
@@ -561,7 +507,7 @@ fn a_package_saved_with_a_byte_order_mark_loads_and_keeps_its_approval_rules() {
 }
 
 #[test]
-fn layout_file_refuses_missing_unreadable_invalid_oversized_and_escaping_paths() {
+fn layout_file_refuses_missing_unreadable_invalid_and_escaping_paths() {
     let root = solidcraft_io::vfs::temp_dir().join(format!("sc-layout-file-refusals-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let dir = root.join("sample");
@@ -577,13 +523,7 @@ fn layout_file_refuses_missing_unreadable_invalid_oversized_and_escaping_paths()
     std::fs::create_dir(dir.join("layouts/operations.json")).unwrap();
     assert!(read().unwrap_err().to_string().contains("layouts/operations.json"));
     std::fs::remove_dir(dir.join("layouts/operations.json")).unwrap();
-    for bytes in [
-        b"{".to_vec(),
-        vec![255],
-        b"{}".to_vec(),
-        br#"{"root":2,"nodes":[{"widget":{"text":"hi"}}]}"#.to_vec(),
-        vec![b' '; craft_plugin::ui::MAX_LAYOUT_FILE_BYTES + 1],
-    ] {
+    for bytes in [b"{".to_vec(), vec![255], b"{}".to_vec(), br#"{"root":2,"nodes":[{"widget":{"text":"hi"}}]}"#.to_vec()] {
         std::fs::write(dir.join("layouts/operations.json"), bytes).unwrap();
         assert!(read().unwrap_err().to_string().contains("layouts/operations.json"));
         let zip = solidcraft_io::safe_zip::write(&[
@@ -625,8 +565,10 @@ fn layout_file_refuses_file_and_directory_links() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Layout files have no size limit of their own or together: five files of 2 MiB each, past the
+/// old 256 KiB a file and 1 MiB in all, load and install.
 #[test]
-fn layout_file_budgets_are_separate_from_manifest_and_count_distinct_files() {
+fn layout_files_of_any_size_load_and_install() {
     let mut m = panel_manifest();
     let panel = m["runtime"]["ui"]["panels"][0].clone();
     let mut panels = Vec::new();
@@ -638,38 +580,17 @@ fn layout_file_budgets_are_separate_from_manifest_and_count_distinct_files() {
     }
     m["runtime"]["ui"]["panels"] = json!(panels);
     let mut bytes = serde_json::to_vec(&panel["layout"]).unwrap();
-    bytes.resize(craft_plugin::ui::MAX_LAYOUT_FILE_BYTES, b' ');
-    let parse = |m: &Value| {
-        craft_plugin::parse_manifest_with_layouts(&serde_json::to_vec(m).unwrap(), "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| {
+    bytes.resize(2 * 1024 * 1024, b' ');
+    let parsed =
+        craft_plugin::parse_manifest_with_layouts(&serde_json::to_vec(&m).unwrap(), "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| {
             Ok(bytes.clone())
-        })
-    };
-    let error = parse(&m).unwrap_err().to_string();
-    assert!(error.contains("layouts/4.json") && error.contains("1 MiB"), "{error}");
-    m["runtime"]["ui"]["panels"].as_array_mut().unwrap().pop();
-    assert!(parse(&m).is_ok(), "four 256 KiB files fit the separate 1 MiB budget");
-    let package_files = |m: &Value, count: usize| {
-        let mut files = vec![
-            solidcraft_io::safe_zip::File { path: "plugin.json".into(), bytes: serde_json::to_vec(m).unwrap() },
-            solidcraft_io::safe_zip::File { path: "plugin.wasm".into(), bytes: b"\0asm".to_vec() },
-        ];
-        files.extend((0..count).map(|i| solidcraft_io::safe_zip::File { path: format!("layouts/{i}.json"), bytes: bytes.clone() }));
-        files
-    };
-    assert!(install::from_files(package_files(&m, 4), String::new()).is_ok());
-    let mut fifth = m["runtime"]["ui"]["panels"][0].clone();
-    fifth["id"] = json!("panel-4");
-    fifth["layout"] = json!({"file":"layouts/4.json"});
-    m["runtime"]["ui"]["panels"].as_array_mut().unwrap().push(fifth);
-    let error = install::from_files(package_files(&m, 5), String::new()).unwrap_err().to_string();
-    assert!(error.contains("layouts/4.json") && error.contains("1 MiB"), "{error}");
-    for panel in m["runtime"]["ui"]["panels"].as_array_mut().unwrap() {
-        panel["layout"] = json!({"file":"layouts/shared.json"});
-    }
-    assert!(parse(&m).is_ok());
-    let mut oversized = serde_json::to_vec(&m).unwrap();
-    oversized.resize(MAX_MANIFEST_BYTES + 1, b' ');
-    assert!(craft_plugin::parse_manifest_with_layouts(&oversized, "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| Ok(Vec::new())).is_err());
+        });
+    assert_eq!(parsed.unwrap().runtime.unwrap().ui.unwrap().panels.len(), 5);
+    let text = serde_json::to_vec(&m).unwrap();
+    let names: Vec<String> = (0..5).map(|i| format!("layouts/{i}.json")).collect();
+    let mut files: Vec<(&str, &[u8])> = vec![("plugin.json", &text), ("plugin.wasm", b"\0asm")];
+    files.extend(names.iter().map(|name| (name.as_str(), bytes.as_slice())));
+    assert!(install::unpack(&solidcraft_io::safe_zip::write(&files).unwrap()).is_ok());
 }
 
 fn design_host(session: Session) -> SolidCraftHost {
@@ -973,7 +894,6 @@ fn accepting_a_computation_keeps_sketch_flags_apart_and_a_live_unisolate() {
 
 fn panel_host() -> SolidCraftHost {
     let package = Package {
-        requested_limits: None,
         manifest: parse_manifest(panel_manifest().to_string().as_bytes(), "sample").unwrap(),
         approval: "approved".into(),
         component: Vec::new(),
@@ -1003,12 +923,8 @@ fn panel_host() -> SolidCraftHost {
 fn a_panel_declared_hidden_waits_for_show_panel() {
     let mut manifest = panel_manifest();
     manifest["runtime"]["ui"]["panels"][0]["initially_visible"] = json!(false);
-    let package = Package {
-        requested_limits: None,
-        manifest: parse_manifest(manifest.to_string().as_bytes(), "sample").unwrap(),
-        approval: "approved".into(),
-        component: Vec::new(),
-    };
+    let package =
+        Package { manifest: parse_manifest(manifest.to_string().as_bytes(), "sample").unwrap(), approval: "approved".into(), component: Vec::new() };
     let mut session = Session::default();
     panels::register_package(&mut session, &package).unwrap();
     assert!(!session.plugin_panels()[0].visible);
@@ -1972,79 +1888,26 @@ fn disabled_ids_survive_scratch_and_new_design() {
 }
 
 #[test]
-fn guest_deadline_messages_preserve_the_exact_millisecond_budget() {
-    for allowed in [1, 50, 5000] {
-        let failure = PluginFailure {
-            requested_limits: None,
-            fixed_budget: false,
-            messages: Vec::new(),
+fn running_out_of_memory_or_stack_says_so_without_any_setting_to_raise() {
+    let text = |limit: &str, allowed| {
+        PluginFailure {
             plugin: "Sample".into(),
             file: None,
             exporting: false,
-            error: HostError::Exhausted { limit: "deadline_ms".into(), allowed },
-        };
-        let text = failure.text();
-        let budget = if allowed == 5000 { "5,000".into() } else { allowed.to_string() };
-        assert!(text.contains(&format!("all {budget} ms of guest time")), "{text}");
-        assert_eq!(text.contains("Preferences › Plugins › Max plugin guest time (ms)"), allowed < 5000, "{text}");
-        assert!(!text.contains("It asks for"), "{text}");
-    }
-}
-
-/// #39250: a plugin stopped at the most memory any plugin can have is told so. Its own request is
-/// left out, as an importer gets the most whatever it asks for, and so is the advice to raise a
-/// limit. One MiB below, the ordinary advice stands.
-#[test]
-fn a_stop_at_the_most_memory_there_is_asks_for_no_higher_limit() {
-    let most = craft_plugin::MAX_MEMORY_MIB as u64;
-    for requested in [None, Some(2048), Some(most)] {
-        let text = |allowed: u64| {
-            PluginFailure {
-                requested_limits: requested.map(|mib| json!({"memory_mib": mib})),
-                fixed_budget: false,
-                messages: Vec::new(),
-                plugin: "Sample".into(),
-                file: Some("part.f3d".into()),
-                exporting: false,
-                error: HostError::Exhausted { limit: "memory_mib".into(), allowed },
-            }
-            .text()
-        };
-        let stopped = text(most);
-        assert!(stopped.contains("4,096 MiB of memory, the most any plugin can have") && stopped.contains("smaller file"), "{stopped}");
-        assert!(["2,048", "runtime.limits", "Preferences", "approve"].iter().all(|part| !stopped.contains(part)), "{stopped}");
-        let below = text(most - 1);
-        assert!(below.contains("runtime.limits") || below.contains("Preferences"), "{below}");
-    }
-}
-
-#[test]
-fn limit_stop_advice_identifies_the_budget_that_must_change() {
-    for limit in ["fuel", "memory_mib", "deadline_ms"] {
-        for requested in [50, 100, 150] {
-            let failure = PluginFailure {
-                requested_limits: Some(json!({(limit): requested})),
-                fixed_budget: false,
-                messages: Vec::new(),
-                plugin: "Sample".into(),
-                file: None,
-                exporting: false,
-                error: HostError::Exhausted { limit: limit.into(), allowed: 100 },
-            };
-            let text = failure.text();
-            assert_eq!(text.contains("Ask the plugin author"), requested <= 100, "{text}");
-            assert_eq!(text.contains("runtime.limits"), requested <= 100, "{text}");
-            assert_eq!(text.contains("reinstall the plugin and approve the new request"), requested <= 100, "{text}");
-            assert_eq!(text.contains("Preferences"), requested > 100, "{text}");
+            error: HostError::Exhausted { limit: limit.into(), allowed },
+            messages: Vec::new(),
         }
-    }
+        .text()
+    };
+    let memory = text("memory_mib", 4096);
+    assert!(memory.starts_with("Sample: it ran out of memory and was stopped") && memory.contains("4096 MiB"), "{memory}");
+    assert!(!memory.contains("Preferences"), "{memory}");
+    assert!(text("stack_kib", 512).contains("512 KiB stack"));
 }
 
 #[test]
 fn a_failure_message_shows_braces_in_a_file_name_or_reason_as_they_are() {
     let failure = |file: &str, reason: &str| PluginFailure {
-        requested_limits: None,
-        fixed_budget: false,
         messages: Vec::new(),
         plugin: "Sample".into(),
         file: Some(file.into()),
@@ -2188,37 +2051,6 @@ mod native {
         assert!(run(&mut s, "make").is_ok(), "the right name still runs");
     }
 
-    #[test]
-    fn limit_messages_preserve_explicit_requests_and_omit_missing_requests() {
-        let fixture = Fixture::new("(loop $forever br $forever)");
-        let path = fixture.0.join("sample/plugin.json");
-        let mut manifest = manifest();
-        for explicit in [true, false] {
-            if explicit {
-                manifest["runtime"]["limits"]["fuel"] = json!(670_960_576_380_u64);
-            } else {
-                manifest["runtime"].as_object_mut().unwrap().remove("limits");
-            }
-            std::fs::write(&path, manifest.to_string()).unwrap();
-            let package = read_package(&fixture.path()).unwrap();
-            let failure = PluginFailure {
-                requested_limits: package.requested_limits,
-                fixed_budget: false,
-                messages: Vec::new(),
-                plugin: "Sample".into(),
-                file: None,
-                exporting: false,
-                error: HostError::Exhausted { limit: "fuel".into(), allowed: 100_000_000_000 },
-            }
-            .text();
-            assert!(failure.contains("all 100,000,000,000 fuel allowed"), "{failure}");
-            assert_eq!(failure.contains("Preferences › Plugins › Max plugin fuel"), explicit, "{failure}");
-            assert_eq!(failure.contains("It asks for 670,960,576,380"), explicit, "{failure}");
-            assert_eq!(failure.contains("It asks for"), explicit, "{failure}");
-        }
-        std::fs::remove_dir_all(&fixture.0).unwrap();
-    }
-
     /// An entry asks `plugin.preview` whether it runs as a dialog's live preview (#22297): true in
     /// a run of a preview session or with `preview: true`, false otherwise, and with no command
     /// group. The flag stays with that run.
@@ -2257,19 +2089,18 @@ mod native {
         assert!(s.execute("plugin.preview", &json!({"x": 1})).is_err(), "it takes no parameters");
     }
 
-    /// A run the host stops (here: the plugin needs more memory than its limit) is kept as the
-    /// plugin's last failure (#30451). Its next run reads it with `plugin.last_failure`, which needs
+    /// A run that fails (here: the plugin's code stops itself) is kept as the plugin's last
+    /// failure (#30451). Its next run reads it with `plugin.last_failure`, which needs
     /// no command group, and a successful run forgets it.
     #[test]
     fn a_failed_run_is_kept_for_the_plugin_until_a_run_of_it_succeeds() {
-        // 2048 pages are 128 MiB, more than the fixture's 1 MiB: the grow fails and the entry traps.
-        let f = Fixture::new("call $box i32.const 2048 memory.grow i32.const -1 i32.eq if unreachable end");
+        let f = Fixture::new("call $box unreachable");
         let mut s = Session::default();
         let error = f.run(&mut s).unwrap_err().to_string();
         let failure = s.plugin_state.run_failures.get("sample").cloned().expect("the failed run is kept");
         assert_eq!(failure.entry, "make");
         assert_eq!(failure.message, error);
-        assert!(failure.message.contains("needed more than the 1 MiB of memory allowed"), "{}", failure.message);
+        assert!(failure.message.contains("Sample"), "{}", failure.message);
         assert!(failure.at_ms > 0);
         // Outside a plugin run, nobody's failure is answered.
         assert_eq!(s.execute("plugin.last_failure", &json!({})).unwrap()["failure"], Value::Null);
@@ -2779,155 +2610,55 @@ mod native {
         );
         wat::parse_str(source).unwrap()
     }
+    /// A manifest larger than any old cap (64 KiB, then 128 KiB from #28774) is read from
+    /// disk, inspected, approved and run like any other.
     #[test]
-    fn three_hundred_host_commands_need_raised_ceilings_and_current_approval() {
-        let code = "call $box ".repeat(300);
+    fn a_manifest_of_several_mib_is_read_inspected_and_run() {
+        let f = Fixture::new("call $box");
+        let mut m = manifest();
+        m["description"] = json!("A plugin with a great deal to say. ".repeat(100_000));
+        let bytes = serde_json::to_vec(&m).unwrap();
+        assert!(bytes.len() > 3 << 20, "{}", bytes.len());
+        std::fs::write(f.0.join("sample/plugin.json"), &bytes).unwrap();
+        let mut s = Session::default();
+        let reply = f.run(&mut s).unwrap();
+        assert!(reply.get("usage").is_some(), "{reply}");
+        assert_eq!(s.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"], 24.);
+    }
+
+    /// No run has a host-call, fuel, time or memory budget, and no user ceiling stands in the way:
+    /// 300 commands (past the old 256) and 256 MiB of memory (past the old 128 MiB ceiling) run
+    /// under the plain approval, as one undo step.
+    #[test]
+    fn three_hundred_host_commands_and_large_memory_run_without_any_ceiling() {
+        let code = format!("{}i32.const 4096 memory.grow i32.const -1 i32.eq if unreachable end", "call $box ".repeat(300));
         let f = Fixture::new(&code);
-        let memory_mib = 64;
-        // The fixture's bump allocator retains every host reply: give it the declared budget.
-        // A MiB contains 16 Wasm pages of 65536 bytes.
-        std::fs::write(f.0.join("sample/plugin.wasm"), component_with_memory_pages(&code, memory_mib * 16)).unwrap();
+        std::fs::write(f.0.join("sample/plugin.wasm"), component_with_memory_pages(&code, 64 * 16)).unwrap();
         let path = f.0.join("sample/plugin.json");
         let mut m = manifest();
-        m["runtime"]["limits"] = json!({"fuel":10_000_000,"memory_mib":memory_mib,"host_calls":300,"deadline_ms":5000});
+        m["runtime"]["limits"] = json!({"fuel":1,"memory_mib":1,"host_calls":1,"deadline_ms":1});
         std::fs::write(&path, m.to_string()).unwrap();
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
         let before = s.doc.to_json();
         let undo = s.undo.len();
         let inspection = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
-        assert_eq!(inspection["within_host_limits"], false);
-        assert_eq!(inspection["host_limits"]["max_host_calls"], 256);
-        let refusal = f.run(&mut s).unwrap_err();
-        assert_eq!(refusal.host_error(), Some(&HostError::OverCeiling { limit: "host_calls".into(), requested: 300, allowed: 256 }));
-        assert!(refusal.to_string().contains("max_host_calls in the --plugin-limits file"));
-        assert_eq!(s.doc.to_json(), before);
-        assert_eq!(s.undo.len(), undo);
-
-        s.plugin_limits = serde_json::from_value(json!({"max_host_calls":300})).unwrap();
-        m["runtime"]["limits"]["deadline_ms"] = json!(80000);
-        std::fs::write(&path, m.to_string()).unwrap();
-        let requested = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
-        let refusal = f.run(&mut s).unwrap_err();
-        assert_eq!(refusal.host_error(), Some(&HostError::OverCeiling { limit: "deadline_ms".into(), requested: 80000, allowed: 30000 }));
-        assert!(refusal.to_string().contains("max_deadline_ms in the --plugin-limits file"));
-        s.plugin_limits = serde_json::from_value(json!({"max_host_calls":300,"max_deadline_ms":80000})).unwrap();
-        let approved = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
-        assert_eq!(approved["within_host_limits"], true);
-        assert_eq!(approved["approval"], requested["approval"], "the user's ceilings never change the approved package");
-        s.execute("plugin.run", &json!({"path":f.path(),"approval":approved["approval"],"entry":"make"})).unwrap();
+        assert!(inspection.get("host_limits").is_none() && inspection.get("within_host_limits").is_none());
+        let reply = s.execute("plugin.run", &json!({"path":f.path(),"approval":inspection["approval"],"entry":"make"})).unwrap();
         assert_eq!(s.doc.features.len(), 301, "all 300 commands ran");
+        assert_eq!(reply["usage"]["host_calls"].as_u64(), Some(300));
+        assert!(reply["usage"]["memory_peak_bytes"].as_u64().unwrap() > 256 << 20);
+        assert!(reply["usage"].get("fuel_limit").is_none() && reply["usage"].get("deadline_ms").is_none());
         assert_eq!(s.undo.len(), undo + 1);
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc.to_json(), before, "one undo removes the entire plugin edit");
-
-        for (field, requested) in [("host_calls", 301), ("deadline_ms", 80001)] {
-            let mut changed = m.clone();
-            changed["runtime"]["limits"][field] = json!(requested);
-            std::fs::write(&path, changed.to_string()).unwrap();
-            let inspection = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
-            assert_ne!(inspection["approval"], approved["approval"], "{field} is covered by approval");
-            assert!(s.execute("plugin.run", &json!({"path":f.path(),"approval":approved["approval"],"entry":"make"})).is_err());
-            assert_eq!(s.doc.to_json(), before);
-        }
-
-        // A plugin that keeps its default call request is stopped on call 257 and discards
-        // its earlier successful native commands, even when it ignores the host's refusal.
-        m["runtime"]["limits"].as_object_mut().unwrap().remove("host_calls");
+        // The approval still pins the exact manifest, old budget fields and all.
+        m["runtime"]["limits"]["host_calls"] = json!(2);
         std::fs::write(&path, m.to_string()).unwrap();
-        let refusal = f.run(&mut s).unwrap_err();
-        assert_eq!(refusal.host_error(), Some(&HostError::Exhausted { limit: "host_calls".into(), allowed: 256 }));
-        assert!(refusal.to_string().contains("runtime.limits.host_calls"));
+        assert!(s.execute("plugin.run", &json!({"path":f.path(),"approval":inspection["approval"],"entry":"make"})).is_err());
         assert_eq!(s.doc.to_json(), before);
-        assert_eq!(s.undo.len(), undo);
-    }
-    #[test]
-    fn larger_declared_budgets_need_user_ceilings_and_exact_content_approval() {
-        let f = Fixture::new("call $box i32.const 2048 memory.grow i32.const -1 i32.eq if unreachable end");
-        let path = f.0.join("sample/plugin.json");
-        let mut m = manifest();
-        m["runtime"]["limits"] = json!({"fuel":200_000_000_000_u64,"memory_mib":256,"deadline_ms":5000});
-        std::fs::write(&path, m.to_string()).unwrap();
-        let mut s = Session::default();
-        let inspection = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
-        assert_eq!(inspection["within_host_limits"], false);
-        assert_eq!(inspection["host_limits"]["max_memory_mib"], 128);
-        let refusal = "Sample: it asks for 200000000000 fuel, and plugins may use 100000000000. Install the plugin again and allow its fuel request, or raise Max plugin fuel in Preferences › Plugins (in solidcraft-cli, max_fuel in the --plugin-limits file).";
-        assert_eq!(inspection["limits_error"], refusal);
-        let before = s.doc.to_json();
-        let error = f.run(&mut s).unwrap_err();
-        assert_eq!(error.to_string(), refusal);
-        assert_eq!(error.host_error(), Some(&HostError::OverCeiling { limit: "fuel".into(), requested: 200_000_000_000, allowed: 100_000_000_000 }));
-        assert_eq!(s.doc.to_json(), before);
-        assert!(s.undo.is_empty());
-        s.plugin_limits = HostLimits { max_fuel: 200_000_000_000, max_memory_mib: 256, ..Default::default() };
-        let approved = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
-        assert_eq!(approved["within_host_limits"], true);
-        assert_eq!(approved["approval"], inspection["approval"], "approval pins the exact request; a ceiling change never changes its budget");
-        f.run(&mut s).unwrap();
-        assert_eq!(s.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"], 24.);
-        assert_eq!(s.undo.len(), 1);
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.doc.to_json(), before);
-        // Even the largest u64 budget reaches Wasmtime exactly; a new request needs new approval.
-        m["runtime"]["limits"]["fuel"] = json!(u64::MAX);
-        std::fs::write(&path, m.to_string()).unwrap();
-        s.plugin_limits.max_fuel = u64::MAX;
-        assert!(s.execute("plugin.run", &json!({"path":f.path(),"approval":approved["approval"],"entry":"make"})).is_err());
-        assert_eq!(s.doc.to_json(), before);
-        f.run(&mut s).unwrap();
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.doc.to_json(), before);
-        // Reducing the host policy blocks a previously reviewed package.
-        s.plugin_limits = HostLimits::default();
-        assert!(f.run(&mut s).is_err());
-        assert_eq!(s.doc.to_json(), before);
-    }
-    #[test]
-    fn approved_fuel_runs_without_changing_other_plugins_default_limit() {
-        let f = Fixture::new("call $box");
-        let path = f.0.join("sample/plugin.json");
-        let mut m = manifest();
-        let fuel = 10_000_000_000_000_u64;
-        m["runtime"]["limits"]["fuel"] = json!(fuel);
-        std::fs::write(&path, m.to_string()).unwrap();
-        let mut s = Session::default();
-        let installed = f.install(&mut s, json!({"fuel":fuel}));
-        let inspection = s.execute("plugin.inspect", &json!({"path":installed})).unwrap();
-        assert_eq!(inspection["within_host_limits"], true);
-        s.execute("plugin.run", &json!({"path":installed,"approval":inspection["approval"],"entry":"make"})).unwrap();
-        assert_eq!(s.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"], 24.);
-        m["runtime"]["limits"]["fuel"] = json!(fuel - 1);
-        std::fs::write(Path::new(&installed).join("plugin.json"), m.to_string()).unwrap();
-        let changed = s.execute("plugin.inspect", &json!({"path":installed})).unwrap();
-        assert_eq!(changed["within_host_limits"], false);
-        assert!(s.execute("plugin.run", &json!({"path":installed,"approval":changed["approval"],"entry":"make"})).is_err());
-        // An omitted limits object still uses the manifest's default fuel under Max plugin fuel.
-        m["runtime"].as_object_mut().unwrap().remove("limits");
-        std::fs::write(&path, m.to_string()).unwrap();
-        let installed = f.install(&mut s, json!({}));
-        let approval = read_package(&installed).unwrap().approval;
-        assert_eq!(host_limits_for(&s, "sample", &approval).max_fuel, HostLimits::default().max_fuel);
-        s.execute("plugin.run", &json!({"path":installed,"approval":approval,"entry":"make"})).unwrap();
     }
 
-    #[test]
-    fn a_plugin_prepared_under_an_old_host_policy_is_not_adopted() {
-        for command in ["plugin.run", "PLUGIN.RUN"] {
-            let f = Fixture::new("call $box");
-            let mut s = Session::default();
-            let i = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
-            let params = json!({"path":f.path(),"approval":i["approval"],"entry":"make"});
-            let prepared = s.scratch().compute_commands(&[(command.into(), params)], None).unwrap();
-            assert!(prepared.is_current(&s));
-            s.plugin_limits.max_memory_mib = 512;
-            assert!(!prepared.is_current(&s));
-            let before = s.doc.to_json();
-            assert!(s.accept_commands(prepared).is_err());
-            assert_eq!(s.doc.to_json(), before);
-            assert!(s.undo.is_empty());
-        }
-    }
     #[test]
     fn worker_settings_publish_only_on_current_acceptance_and_conflicts_reject_the_design() {
         let f = Fixture::new("");
@@ -3039,20 +2770,22 @@ mod native {
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
         assert_eq!(reopened.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"], 72.);
     }
-    /// A finished run says what it used of its budgets, so an author sees the headroom before a
-    /// heavier input fails (#26189). Until then only a run that trapped reported its fuel.
+    /// A finished run says what it used (#26189): fuel, host calls, memory and guest time. There
+    /// are no budgets to set them beside.
     #[test]
-    fn a_finished_run_reports_what_it_used_of_each_budget() {
+    fn a_finished_run_reports_what_it_used() {
         let mut s = Session::default();
         let one = Fixture::new("call $box").run(&mut s).unwrap()["usage"].clone();
         let two = Fixture::new("call $box call $box").run(&mut s).unwrap()["usage"].clone();
         let figure = |usage: &Value, name: &str| usage[name].as_u64().unwrap_or_else(|| panic!("no {name} in {usage}"));
         for usage in [&one, &two] {
-            assert_eq!((figure(usage, "fuel_limit"), figure(usage, "host_calls_limit")), (100_000, 256), "the manifest's budgets: {usage}");
-            assert!(figure(usage, "fuel_consumed") > 0 && figure(usage, "fuel_consumed") < 100_000, "{usage}");
-            // The fixture's memory is one 64 KiB page, of the 1 MiB the manifest asks for.
-            assert_eq!((figure(usage, "memory_peak_bytes"), figure(usage, "memory_limit_bytes")), (65_536, 1_048_576), "{usage}");
-            assert!(figure(usage, "running_ms") < 5000 && figure(usage, "deadline_ms") == 5000, "{usage}");
+            assert!(figure(usage, "fuel_consumed") > 0, "{usage}");
+            // The fixture's memory is one 64 KiB page.
+            assert_eq!(figure(usage, "memory_peak_bytes"), 65_536, "{usage}");
+            figure(usage, "running_ms");
+            for gone in ["fuel_limit", "host_calls_limit", "memory_limit_bytes", "deadline_ms"] {
+                assert!(usage.get(gone).is_none(), "{gone}: {usage}");
+            }
         }
         // A plugin whose memory starts at three pages reports three pages.
         let fixture = Fixture::new("call $box");
@@ -3114,9 +2847,6 @@ mod native {
         let fixture = Fixture::new("call $box");
         let mut manifest = workspace_manifest();
         manifest["runtime"]["commands"] = json!([command]);
-        // Ordinary commands may have generous limits; hooks always narrow them without
-        // invalidating approvals for the exact manifest and component on disk.
-        manifest["runtime"]["limits"] = json!({"fuel":200_000_000_000_u64,"memory_mib":256,"deadline_ms":5000});
         manifest["runtime"]["ui"]["panels"] = json!([{"id":"jobs","title":"Jobs","zones":["bottom"],"layout":{"root":0,"nodes":[{"widget":{"table":{
             "bind":"/jobs","row_id":"id","columns":[{"key":"state","label":"state","unit":null}],"select":"single","on_select":"make","on_edit":"make"
         }}}]}}]);
@@ -3161,102 +2891,37 @@ mod native {
         }
     }
 
+    /// A workspace hook and a design listener have no fuel, memory or time budget: one that never
+    /// ends stops when it is cancelled, and is not recorded as the plugin's failure.
     #[test]
-    fn a_fixed_budget_entry_that_runs_out_of_fuel_does_not_advise_the_preference() {
-        // A listener and a workspace hook each have a fuel budget of 1,000,000 that no preference or
-        // install approval raises, so the message must not send the user to Max plugin fuel.
-        let fixed = |text: &str, what: &str| {
-            assert!(text.contains("1,000,000"), "{what}: {text}");
-            assert!(text.contains("fixed budget"), "{what}: {text}");
-            assert!(!text.contains("Preferences"), "{what}: {text}");
-            assert!(!text.contains("Max plugin fuel"), "{what}: {text}");
-            assert!(!text.contains("when you install it"), "{what}: {text}");
-        };
+    fn a_runaway_hook_or_listener_stops_on_cancel_and_is_not_a_plugin_failure() {
         let f = workspace_fixture_running("document.inspect", "{}", "(loop $forever br $forever)");
         let mut session = Session::default();
-        let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
-        fixed(&error.to_string(), "workspace hook");
+        let before = session.doc.clone();
+        let error = cancelled_after(200, || run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true)).unwrap_err();
+        assert!(matches!(error, EngineError::Plugin(HostError::Cancelled)), "{error:?}");
+        assert!(std::sync::Arc::ptr_eq(&session.doc, &before));
 
         let f = Fixture::new("(loop $forever br $forever)");
         let mut m = manifest();
         m["capabilities"] = json!(["commands@0.2", "design@0.1"]);
         m["runtime"]["commands"] = json!([]);
-        m["runtime"]["limits"] = json!({"fuel":200_000_000_000_u64,"memory_mib":64,"deadline_ms":5000});
         m["runtime"]["entries"] = json!([{"name":"refresh","effect":"read","input_schema":{"type":"object"}}]);
         m["runtime"]["listeners"] = json!([{"entry":"refresh","on":["design.changed"]}]);
         std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
         let mut s = Session::default();
         f.install(&mut s, json!({}));
         let token = s.design_token();
-        design_changed(&mut s, Some(token));
-        fixed(&s.plugin_state.listener_failures["sample"], "listener");
+        cancelled_after(200, || design_changed(&mut s, Some(token)));
+        assert!(!s.plugin_state.listener_failures.contains_key("sample"), "{:?}", s.plugin_state.listener_failures);
     }
 
-    /// The fuel a workspace hook's stop names depends on what bound its budget: the preference, the
-    /// manifest's own request, or the 1,000,000 cap that neither of them raises.
-    fn workspace_hook_fuel_stop(max_fuel: Option<u64>, request: Option<u64>) -> (crate::EngineError, String) {
-        let f = workspace_fixture_running("document.inspect", "{}", "(loop $forever br $forever)");
-        if let Some(request) = request {
-            let path = f.0.join("sample/plugin.json");
-            let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            m["runtime"]["limits"]["fuel"] = json!(request);
-            std::fs::write(path, m.to_string()).unwrap();
-        }
+    /// A hook may grow its memory past the old 32 MiB hook budget.
+    #[test]
+    fn workspace_hooks_have_no_memory_cap() {
+        let f = workspace_fixture_running("document.inspect", "{}", "i32.const 1000 memory.grow i32.const -1 i32.eq if unreachable end call $box");
         let mut session = Session::default();
-        if let Some(max_fuel) = max_fuel {
-            session.plugin_limits.max_fuel = max_fuel;
-        }
-        let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
-        let text = error.to_string();
-        (error, text)
-    }
-
-    #[test]
-    fn a_hook_stopped_by_a_lowered_preference_still_advises_raising_it() {
-        let (_, text) = workspace_hook_fuel_stop(Some(500_000), None);
-        assert!(text.contains("all 500,000 fuel"), "{text}");
-        assert!(text.contains("Max plugin fuel"), "{text}");
-        assert!(!text.contains("fixed budget"), "{text}");
-    }
-
-    #[test]
-    fn a_hook_stopped_by_a_small_manifest_request_advises_raising_the_request() {
-        let (_, text) = workspace_hook_fuel_stop(None, Some(200_000));
-        assert!(text.contains("all 200,000 fuel"), "{text}");
-        assert!(text.contains("raise runtime.limits"), "{text}");
-        assert!(!text.contains("fixed budget"), "{text}");
-    }
-
-    #[test]
-    fn a_fixed_budget_fuel_stop_stays_a_plugin_failure() {
-        // Callers and the usage counter tell plugin failures apart by the variant and its host error.
-        let (error, text) = workspace_hook_fuel_stop(None, None);
-        assert!(text.contains("fixed budget"), "{text}");
-        assert!(matches!(error, crate::EngineError::PluginFailed(_)), "{error:?}");
-        assert!(matches!(error.host_error(), Some(HostError::Exhausted { limit, allowed: 1_000_000 }) if limit == "fuel"), "{error:?}");
-    }
-
-    #[test]
-    fn workspace_hooks_stop_at_the_fuel_and_memory_caps() {
-        for (code, diagnostic) in [("(loop $forever br $forever)", "1,000,000 fuel"), ("i32.const 10000 memory.grow drop", "32 MiB")] {
-            let f = workspace_fixture_running("document.inspect", "{}", code);
-            let mut session = Session::default();
-            let before = session.doc.clone();
-            let token = session.design_token();
-            let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
-            assert!(error.to_string().contains(diagnostic), "{code}: {error}");
-            assert!(std::sync::Arc::ptr_eq(&session.doc, &before));
-            assert_eq!(session.design_token(), token);
-        }
-    }
-
-    #[test]
-    fn workspace_hooks_run_under_the_one_second_deadline() {
-        // The fuel cap ends any guest loop in milliseconds, so the deadline is checked where it is
-        // set: a package asking for minutes still gets one second, and a smaller ask is kept.
-        let long = Limits { fuel: u64::MAX, memory_mib: 256, deadline_ms: 600_000, stack_kib: None, ..Limits::default() };
-        assert_eq!(workspace_hook_limits(&long, HostLimits::default()).deadline_ms, 1000);
-        assert_eq!(workspace_hook_limits(&Limits { deadline_ms: 50, ..long }, HostLimits::default()).deadline_ms, 50);
+        run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap();
     }
 
     #[test]
@@ -3322,7 +2987,7 @@ mod native {
         let mut session = Session::default();
         session.plugin_state.grants.insert("sample".into(), Grants { package_hash: Some(package.approval.clone()), ..Default::default() });
         let state = session.plugin_state.clone();
-        assert!(run_workspace_hook(&mut session, package, "manufacture", true).is_err());
+        assert!(cancelled_after(200, || run_workspace_hook(&mut session, package, "manufacture", true)).is_err());
         assert_eq!(session.plugin_state, state);
     }
 
@@ -3380,15 +3045,12 @@ mod native {
     }
 
     #[test]
-    fn traps_fuel_memory_and_denied_calls_leave_design_and_history_untouched() {
+    fn traps_runaways_memory_and_denied_calls_leave_design_and_history_untouched() {
         for (code, diagnostic) in [
             ("call $box unreachable", "trap=UnreachableCodeReached"),
             ("call $box i32.const 8 i32.const 1 i32.store", "entry result is not JSON"),
-            (
-                "call $box (loop $forever br $forever)",
-                "Sample: This plugin used all 100,000 fuel allowed. It asks for 100,000. Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
-            ),
-            ("call $box i32.const 10000 memory.grow drop", "Sample: This plugin needed more than the 1 MiB of memory allowed. It asks for 1."),
+            ("call $box (loop $forever br $forever)", "cancel"),
+            ("call $box i32.const 70000 memory.grow drop", "Sample: it ran out of memory and was stopped"),
             ("call $box i32.const -1 i32.load drop", "trap=MemoryOutOfBounds"),
             ("call $box i32.const 1 i32.const 0 i32.div_u drop", "trap=IntegerDivisionByZero"),
             ("call $box i32.const 2048 i32.const 11 i32.const 1024 i32.const 33 i32.const 0 call $run", "not granted"),
@@ -3403,9 +3065,15 @@ mod native {
             s.execute("edit.undo", &json!({})).unwrap();
             let before = s.doc.to_json();
             let history = (s.undo.len(), s.redo.len());
-            let message = f.run(&mut s).unwrap_err().to_string();
-            assert!(message.contains(diagnostic), "{code}: {message}");
-            assert!(message.starts_with("Sample"), "a plugin's failure names it first: {message}");
+            // No fuel or time budget: the one that never ends stops on the user's Cancel.
+            let mut run = || f.run(&mut s).unwrap_err();
+            let error = if code.contains("$forever") { cancelled_after(200, run) } else { run() };
+            if code.contains("$forever") {
+                assert!(error.to_string().contains("was cancelled; nothing was applied"), "{error}");
+            }
+            let message = error.to_string();
+            assert!(message.contains(diagnostic) || code.contains("$forever"), "{code}: {message}");
+            assert!(message.starts_with("Sample") || code.contains("$forever"), "a plugin's failure names it first: {message}");
             assert_eq!(s.doc.to_json(), before, "{code}");
             assert_eq!((s.undo.len(), s.redo.len()), history, "{code}");
             assert_eq!(s.active_sketch, None);
@@ -3442,7 +3110,7 @@ mod native {
         let mut lines: Vec<_> = (1..=5).map(|n| line(format!("step {n}"))).collect();
         lines.push(line("é".repeat(250)));
         let error = messages::with_log(HostError::Trap { reason: "wasm `unreachable`".into() }, lines);
-        let crate::EngineError::PluginFailed(failure) = messages::named_with_limits("Gears", None, false, None)(error) else { panic!() };
+        let crate::EngineError::PluginFailed(failure) = messages::named("Gears", None, false)(error) else { panic!() };
         assert_eq!(failure.plugin, "Gears");
         assert_eq!(failure.messages.len(), 6, "the failure keeps every line");
         let text = failure.text();
@@ -3724,17 +3392,11 @@ mod native {
     }
 
     #[test]
-    fn plugin_run_dialog_hook_timeout_is_typed_and_never_runs_the_entry() {
+    fn plugin_run_dialog_hook_that_never_ends_stops_on_cancel_and_never_runs_the_entry() {
         let f = dialog_fixture("(loop $forever br $forever)");
-        let path = f.0.join("sample/plugin.json");
-        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        manifest["runtime"]["limits"]["deadline_ms"] = json!(1);
-        std::fs::write(path, manifest.to_string()).unwrap();
-        // The wall clock, as in the app: this test is about the time limit.
         let mut s = Session::default();
-        s.plugin_state.set_time_limit_clock_stopped(false);
-        let error = f.run(&mut s).unwrap_err();
-        assert!(matches!(error.host_error(), Some(HostError::Exhausted { limit, .. }) if limit == "deadline_ms"), "{error}");
+        let error = cancelled_after(200, || f.run(&mut s)).unwrap_err();
+        assert!(error.to_string().contains("was cancelled; nothing was applied"), "{error}");
         assert!(s.undo.is_empty());
     }
 
@@ -3872,24 +3534,16 @@ mod native {
     }
 
     #[test]
-    fn listener_panel_cache_is_shared_and_bounded() {
+    fn listener_panel_cache_is_shared_and_has_no_size_limit() {
         let mut s = Session::default();
-        let oversized = Value::String("x".repeat(MAX_JSON_BYTES));
-        assert!(matches!(events::listener_panel_data(&mut s, "sample", "oversized", oversized), Err(HostError::LimitExceeded { .. })));
-        assert!(s.plugin_state.listener_data.is_empty());
-        for index in 0..16 {
-            let data = Value::String("x".repeat(MAX_JSON_BYTES - 128));
+        // Past the old 1 MiB a reply and 16 MiB in all.
+        for index in 0..20 {
+            let data = Value::String("x".repeat(1024 * 1024));
             events::listener_panel_data(&mut s, "sample", &format!("refresh{index}"), data).unwrap();
         }
+        assert_eq!(s.plugin_state.listener_data.len(), 20);
         let scratch = s.scratch();
         assert!(std::sync::Arc::ptr_eq(&s.plugin_state.listener_data, &scratch.plugin_state.listener_data), "scratch copies share cache payloads");
-        let error = events::listener_panel_data(&mut s, "sample", "extra", Value::String("x".repeat(4096))).unwrap_err();
-        assert!(matches!(error, HostError::LimitExceeded { .. }), "{error}");
-        assert_eq!(s.plugin_state.listener_data.len(), 16);
-        assert!(
-            std::sync::Arc::ptr_eq(&s.plugin_state.listener_data, &scratch.plugin_state.listener_data),
-            "refusal does not copy or change the cache"
-        );
     }
 
     #[test]
@@ -4848,9 +4502,6 @@ mod native {
             (|m: &mut Value| m["id"] = json!("Sample"), "id"),
             (|m: &mut Value| m["capabilities"] = json!(["commands@0.3"]), "capabilities"),
             (|m: &mut Value| m["runtime"]["commands"] = json!(["file.export"]), "runtime.commands"),
-            (|m: &mut Value| m["runtime"]["limits"]["deadline_ms"] = json!(60_000), "runtime.limits.deadline_ms"),
-            (|m: &mut Value| m["runtime"]["limits"]["fuel"] = json!(10_000_000_000_001_u64), "runtime.limits.fuel"),
-            (|m: &mut Value| m["runtime"]["limits"]["host_calls"] = json!(300), "runtime.limits.host_calls"),
             (|m: &mut Value| m["runtime"]["module"] = json!("missing.wasm"), "runtime.module"),
             (|m: &mut Value| m["surprise"] = json!(true), "manifest"),
         ] {
@@ -4861,14 +4512,11 @@ mod native {
             assert_eq!(fields(&reply).first(), Some(&("error".to_string(), field.to_string())), "{reply}");
             assert!(reply["problems"].as_array().unwrap().iter().all(|p| !p["fix"].as_str().unwrap().is_empty()), "{reply}");
         }
-        // Memory over the ceiling installs once the user approves it: a warning.
+        // Old budgets of any size are no problem at all: they are ignored.
         let mut m = manifest();
-        m["runtime"]["limits"]["memory_mib"] = json!(512);
+        m["runtime"]["limits"] = json!({"fuel":u64::MAX,"memory_mib":99999,"host_calls":300,"deadline_ms":60_000});
         let reply = check(&mut s, &zip(&m, &component));
-        assert_eq!((reply["ok"].as_bool(), fields(&reply)), (Some(true), vec![("warning".to_string(), "runtime.limits.memory_mib".to_string())]));
-        m["runtime"]["limits"] = json!({"fuel":10_000_000_000_000_u64,"memory_mib":64,"deadline_ms":5000});
-        let reply = check(&mut s, &zip(&m, &component));
-        assert_eq!((reply["ok"].as_bool(), fields(&reply)), (Some(true), vec![("warning".to_string(), "runtime.limits.fuel".to_string())]));
+        assert_eq!((reply["ok"].as_bool(), fields(&reply)), (Some(true), vec![]));
         // An entry with no host UI is reported as declared; naming a slot as well is refused.
         let mut m = manifest();
         m["runtime"]["entries"] = json!([{"name":"make","effect":"edit","host_ui":false}]);
@@ -4953,7 +4601,7 @@ mod native {
                 &command
             };
             std::fs::write(f.0.join("sample/plugin.wasm"), component).unwrap();
-            let large = vec![b' '; images::MAX_BYTES + 1];
+            let large = vec![b' '; 64 * 1024 + 1];
             let files = [
                 ("valid.svg", valid.as_slice()),
                 ("invalid.svg", invalid.as_slice()),
@@ -5030,7 +4678,8 @@ mod native {
                 m["runtime"].as_object_mut().unwrap().remove("ribbon_groups");
                 std::fs::remove_file(f.0.join("sample/relative.svg")).unwrap();
             }
-            let options: Vec<_> = (0..=images::MAX_IMAGES)
+            // Any number of images: past the old 64, none is left out.
+            let options: Vec<_> = (0..100)
                 .map(|index| {
                     let name = format!("option-{index:02}.svg");
                     std::fs::write(f.0.join("sample").join(&name), valid).unwrap();
@@ -5041,8 +4690,7 @@ mod native {
             std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
             let crowded = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
             assert_eq!(crowded["ok"], true);
-            assert_eq!(crowded["problems"].as_array().unwrap().len(), 1, "only images after the limit are left out");
-            assert_eq!(crowded["problems"][0]["field"], "runtime.entries.make.input_schema.properties.choice.oneOf.64.x-solidcraft-icon");
+            assert_eq!(crowded["problems"], json!([]), "no image is left out");
             actual.push(crowded["problems"].clone());
             if kind == "command" {
                 command_problems = actual;
@@ -5059,7 +4707,7 @@ mod native {
         let invalid = br#"<svg viewBox="0 0 64 64"><rect width="64" height="64"/></svg>"#;
         let colour = br##"<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="8" fill="#ff00ff"/></svg>"##;
         let small = br#"<svg viewBox="0 0 32 32"></svg>"#;
-        let large = vec![b' '; images::MAX_BYTES + 1];
+        let large = vec![b' '; 100_000];
         let f = Fixture::new("unreachable");
         let mut s = Session::default();
         let (package, version) = API.split_once('@').unwrap();
@@ -5149,8 +4797,8 @@ mod native {
         let after = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
         assert_eq!(before, after, "panel icons are excluded from the approval hash like entry icons");
 
-        // Panel icons share the 64-image cap with entry icons.
-        let options: Vec<_> = (0..images::MAX_IMAGES)
+        // Any number of images, panel icons beside the entries' icons: past the old 64, none is left out.
+        let options: Vec<_> = (0..100)
             .map(|index| {
                 let name = format!("a-{index:02}.svg");
                 std::fs::write(f.0.join("sample").join(&name), valid).unwrap();
@@ -5164,10 +4812,7 @@ mod native {
         std::fs::write(f.0.join("sample/plugin.json"), crowded_manifest.to_string()).unwrap();
         let crowded = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
         assert_eq!(crowded["ok"], true);
-        let problems = crowded["problems"].as_array().unwrap();
-        assert_eq!(problems.len(), 1, "{crowded}");
-        assert_eq!(problems[0]["field"], "runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon");
-        assert!(problems[0]["problem"].as_str().unwrap().contains("more than 64 images"), "{crowded}");
+        assert_eq!(crowded["problems"], json!([]), "no image is left out");
     }
 
     #[test]
@@ -5501,13 +5146,11 @@ mod native {
         let f = Fixture::new("call $box (loop br 0)");
         let mut m = manifest();
         m["runtime"]["entries"] = json!([{"name":"make","job":true}]);
-        m["runtime"]["limits"]["fuel"] = json!(u64::MAX / 2);
         std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
         let mut s = Session::default();
-        s.plugin_limits.max_fuel = u64::MAX;
         let before = s.doc.to_json();
-        // Cancelled from the operations panel (its watch), it stops and nothing of it lands. The
-        // job's own deadline is tested in the runtime crate.
+        // A job has no time limit: cancelled from the operations panel (its watch), it stops and
+        // nothing of it lands.
         let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
         let stop = progress.clone();
         let canceller = std::thread::spawn(move || {
@@ -5710,7 +5353,7 @@ fn evaluated_mesh_transfer_is_bounded_and_does_not_edit_the_design() {
 }
 
 #[test]
-fn evaluated_mesh_transfer_refuses_an_oversized_input_without_truncation() {
+fn evaluated_mesh_transfer_has_no_size_budget_and_never_truncates() {
     let mut doc = solidcraft_doc::Document::default();
     doc.add_feature(
         solidcraft_doc::FeatureKind::MeshImport {
@@ -5730,7 +5373,9 @@ fn evaluated_mesh_transfer_refuses_an_oversized_input_without_truncation() {
     doc.features.last_mut().unwrap().body_names = vec!["Many".into()];
     let mut s = Session::new(doc);
     let before = s.doc.to_json();
-    assert!(s.execute("model.mesh", &json!({"body":"Many"})).unwrap_err().to_string().contains("transfer budget"));
+    // Past the old 8192-vertex transfer budget, every point arrives.
+    let mesh = s.execute("model.mesh", &json!({"body":"Many"})).unwrap();
+    assert_eq!(mesh["positions"].as_array().unwrap().len(), 8193);
     assert_eq!(s.doc.to_json(), before);
 }
 
@@ -5814,50 +5459,94 @@ fn shared_corners_count_both_zeros_as_one_point_and_never_share_what_is_not_fini
     assert!(crate::cmd::plugin_shared_corners(corners.into_iter(), &[[0, 1, 5]]).is_err(), "a corner it does not have");
 }
 
+/// A copy the computer has no memory for fails the plugin's call as `exhausted`; it used to end the app.
 #[test]
-fn evaluated_mesh_transfer_past_the_triangle_budget_names_its_count() {
-    // 16385 triangles over 3002 distinct points: only the triangle limit is passed
+fn copies_too_large_for_the_memory_fail_the_call() {
+    /// Says it holds more corners than any memory can.
+    struct Endless;
+    impl Iterator for Endless {
+        type Item = [f64; 3];
+        fn next(&mut self) -> Option<[f64; 3]> {
+            None
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (usize::MAX, Some(usize::MAX))
+        }
+    }
+    impl ExactSizeIterator for Endless {}
+    let error = crate::cmd::plugin_shared_corners(Endless, &[]).unwrap_err();
+    assert!(matches!(error.host_error(), Some(HostError::Exhausted { limit, .. }) if limit == "memory_mib"), "{error}");
+    let error = storage::buffer(usize::MAX).unwrap_err();
+    assert!(matches!(error.host_error(), Some(HostError::Exhausted { limit, .. }) if limit == "memory_mib"), "{error}");
+    assert!(storage::buffer(5).unwrap().capacity() >= 5);
+}
+
+/// What a plugin stores must fit in the design's file: a file it cannot hold is refused as the
+/// plugin stores it, and the design is saved and opened as before.
+#[test]
+fn stored_files_always_fit_in_the_saved_design() {
+    let caller = storage::StorageCaller { id: "gears".into(), name: "Gears".into(), version: "1".into(), data_format: 1 };
+    let mut s = Session::default();
+    s.plugin_state.storage_caller = Some(caller);
+    let reopened = |s: &Session| solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap().plugin_data;
+
+    let error = storage::write_blob(&mut s, &"n".repeat(70_000), &[1], false, false).unwrap_err().to_string();
+    assert!(error.contains("use a shorter name"), "{error}");
+    assert!(s.doc.plugin_data.is_empty());
+    // The longest name the file can hold, with `plugins/gears/blobs/` before it.
+    let longest = "n".repeat(65_504 - "plugins/gears/blobs/".len());
+    storage::write_blob(&mut s, &longest, &[1], false, false).unwrap();
+    assert!(storage::write_blob(&mut s, &format!("{longest}n"), &[1], false, false).is_err());
+    assert_eq!(reopened(&s), s.doc.plugin_data);
+
+    // A design nearly full of files: the plugin adds more until one is refused.
+    for i in 0..65_500 {
+        s.doc_mut().plugin_data.insert(format!("gears/blobs/f{i}"), (&[1_u8]).into());
+    }
+    let mut refused = None;
+    for i in 0..100 {
+        if let Err(error) = storage::write_blob(&mut s, &format!("g{i}"), &[2], false, false) {
+            refused = Some((i, error.to_string()));
+            break;
+        }
+    }
+    let (at, why) = refused.expect("a design file holds no more than 65,534 parts");
+    assert!(at > 0 && why.contains("no room for one more file"), "{at}: {why}");
+    // A file it has can still change, go away and make room for another.
+    storage::write_blob(&mut s, "f1", &[3, 4], false, false).unwrap();
+    storage::write_blob(&mut s, "f1", &[5], true, false).unwrap();
+    s.execute("storage.delete_blob", &json!({"name":"f2"})).unwrap();
+    storage::write_blob(&mut s, "instead", &[6], false, false).unwrap();
+    assert_eq!(reopened(&s), s.doc.plugin_data);
+}
+
+#[test]
+fn evaluated_mesh_transfer_past_the_old_triangle_budget_arrives_whole() {
+    // 16385 triangles over 3002 distinct points: past the old 16384-triangle budget
     let mut s = strip_of_unshared_triangles(16385, 3000);
     let before = s.doc.to_json();
-    let message = s.execute("model.mesh", &json!({"body":"Strip"})).unwrap_err().to_string();
-    assert!(message.contains("transfer budget: 16385 triangles, at most 16384"), "{message}");
+    let mesh = s.execute("model.mesh", &json!({"body":"Strip"})).unwrap();
+    assert_eq!(mesh["triangles"].as_array().unwrap().len(), 16385);
     assert_eq!(s.doc.to_json(), before);
 }
 
 #[test]
-fn evaluated_mesh_transfer_past_the_vertex_budget_after_sharing_is_refused() {
-    // 8200 triangles over 8202 distinct points: past the vertex limit even shared
+fn evaluated_mesh_transfer_past_the_old_vertex_budget_arrives_shared() {
+    // 8200 triangles over 8202 distinct points: past the old 8192-vertex budget even shared
     let mut s = strip_of_unshared_triangles(8200, 8200);
     let before = s.doc.to_json();
-    let message = s.execute("model.mesh", &json!({"body":"Strip"})).unwrap_err().to_string();
-    assert!(message.contains("transfer budget: more than 8192 distinct vertices"), "{message}");
+    let mesh = s.execute("model.mesh", &json!({"body":"Strip"})).unwrap();
+    assert_eq!(mesh["positions"].as_array().unwrap().len(), 8202);
     assert_eq!(s.doc.to_json(), before);
 }
 
 #[test]
-fn host_resource_policy_is_exact_user_state_and_never_design_data() {
-    let defaults = HostLimits::default();
-    assert_eq!((defaults.max_fuel, defaults.max_memory_mib), (100_000_000_000, 128));
-    assert_eq!(serde_json::to_value(defaults).unwrap()["max_host_calls"], 256);
-    assert_eq!(serde_json::to_value(defaults).unwrap()["max_deadline_ms"], 30000);
-    let request = Limits::default();
-    assert_eq!((request.fuel, request.memory_mib, request.deadline_ms), (10_000_000, 64, 5000));
-    assert_eq!(serde_json::to_value(&request).unwrap()["host_calls"], 256);
-    assert!(defaults.check(&request).is_ok());
-    for limits in
-        [HostLimits { max_fuel: 0, ..defaults }, HostLimits { max_memory_mib: 0, ..defaults }, HostLimits { max_memory_mib: 4097, ..defaults }]
-    {
-        assert!(limits.validate().is_err());
-    }
+fn old_resource_budgets_in_a_manifest_are_ignored_and_never_design_data() {
     let mut m = manifest();
-    m["runtime"]["limits"] = json!({"fuel":u64::MAX,"memory_mib":4096,"deadline_ms":30000});
+    m["runtime"]["limits"] = json!({"fuel":u64::MAX,"memory_mib":4096,"deadline_ms":30000,"host_calls":1});
     assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_ok());
-    let policy = HostLimits { max_fuel: u64::MAX, max_memory_mib: 4096, ..Default::default() };
-    assert_eq!(serde_json::from_str::<HostLimits>(&serde_json::to_string(&policy).unwrap()).unwrap(), policy);
-    let mut s = Session { plugin_limits: policy, ..Default::default() };
-    assert_eq!(s.scratch().plugin_limits, policy);
+    let mut s = Session::default();
     s.execute("file.new", &json!({})).unwrap();
-    assert_eq!(s.plugin_limits, policy);
     assert!(!s.doc.to_json().contains("max_fuel"));
     assert!(command_group("plugin.configure") == Some("plugin") && catalog_command("plugin.configure").is_none());
 }
@@ -6068,8 +5757,7 @@ mod importers {
     }
 
     /// Owner: opening a file the user picked is never stopped by an arbitrary limit. The fixture's
-    /// W works through about 100 million fuel, past the manifest's 50 million and its 1 ms, and
-    /// still opens, on a stopped clock (a test's) and on the running one (the app's).
+    /// W works through about 100 million fuel, past the manifest's old 50 million and its 1 ms.
     #[test]
     fn an_importer_opening_a_file_runs_past_its_manifests_fuel_and_time_limits() {
         let (mut s, root) = installed("clock", &[("smp", &["smp"], false)]);
@@ -6078,13 +5766,10 @@ mod importers {
         std::fs::write(root.join("plugins/smp/plugin.json"), m.to_string()).unwrap();
         let mut work = b"W".to_vec();
         work.extend(design());
-        for stopped in [true, false] {
-            s.plugin_state.set_time_limit_clock_stopped(stopped);
-            let error = s.execute("doc.open", &json!({"path": put(&root, "work.smp", &work)})).unwrap_err();
-            // It ran to the end: what it wrote (a W before the design) is what SolidCraft refuses.
-            assert!(error.host_error().is_none_or(|e| !matches!(e, HostError::Exhausted { .. })), "{stopped}: {error}");
-            assert!(error.to_string().contains("a design SolidCraft can't read"), "{stopped}: {error}");
-        }
+        let error = s.execute("doc.open", &json!({"path": put(&root, "work.smp", &work)})).unwrap_err();
+        // It ran to the end: what it wrote (a W before the design) is what SolidCraft refuses.
+        assert!(error.host_error().is_none_or(|e| !matches!(e, HostError::Exhausted { .. })), "{error}");
+        assert!(error.to_string().contains("a design SolidCraft can't read"), "{error}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -6999,9 +6684,10 @@ mod importers {
         assert_eq!(dialog.file.format, "smp.convert");
         assert_eq!(dialog.file.generation, 7);
         assert!(file_facts(&root.join("files").to_string_lossy(), "smp.convert", 7).is_err(), "directories are not files");
-        assert!(file_facts(&file, &"x".repeat(162), 7).is_err(), "format facts are bounded");
+        // No length limit on a format or an extension.
+        assert_eq!(file_facts(&file, &"x".repeat(162), 7).unwrap().format.len(), 162);
         let long_extension = put(&root, &format!("part.{}", "a".repeat(33)), b"header");
-        assert!(file_facts(&long_extension, "smp.convert", 7).is_err(), "extension facts are bounded");
+        assert_eq!(file_facts(&long_extension, "smp.convert", 7).unwrap().extension.len(), 33);
         assert!(!dialog.hook);
         assert!(craft_plugin::check_input(&dialog.schema, &json!({})).is_err());
         assert!(import_dialog(&session, &folder, "replaced", "convert", &file, 8, &json!({})).is_err());
@@ -7088,23 +6774,15 @@ mod importers {
     }
 
     #[test]
-    fn importer_deadline_keeps_its_existing_ceiling_and_can_be_raised() {
+    fn an_importer_asking_for_any_deadline_imports() {
         let (mut s, root) = installed("deadline-ceiling", &[("smp", &["smp"], false)]);
         let path = root.join("plugins/smp");
         let mut m = importer_manifest("smp", &["smp"], false);
-        m["runtime"]["limits"]["deadline_ms"] = json!(600000);
-        std::fs::write(path.join("plugin.json"), m.to_string()).unwrap();
-        assert_eq!(s.execute("plugin.inspect", &json!({"path":path})).unwrap()["within_host_limits"], true);
-        assert_eq!(s.execute("plugin.check", &json!({"path":path})).unwrap()["ok"], true);
-        assert!(s.execute("file.import", &json!({"path":put(&root,"legacy.smp",&design())})).is_ok());
-
+        // Past the old 600000 ms importer ceiling, with no user setting raised.
         m["runtime"]["limits"]["deadline_ms"] = json!(800000);
         std::fs::write(path.join("plugin.json"), m.to_string()).unwrap();
-        let error = s.execute("file.import", &json!({"path":put(&root,"larger.smp",&design())})).unwrap_err();
-        assert_eq!(error.host_error(), Some(&HostError::OverCeiling { limit: "deadline_ms".into(), requested: 800000, allowed: 600000 }));
-        s.plugin_limits = serde_json::from_value(json!({"max_deadline_ms":800000})).unwrap();
-        assert_eq!(s.execute("plugin.inspect", &json!({"path":path})).unwrap()["within_host_limits"], true);
-        assert!(s.execute("file.import", &json!({"path":put(&root,"approved.smp",&design())})).is_ok());
+        assert_eq!(s.execute("plugin.check", &json!({"path":path})).unwrap()["ok"], true);
+        assert!(s.execute("file.import", &json!({"path":put(&root,"larger.smp",&design())})).is_ok());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -7118,16 +6796,13 @@ mod importers {
         // An importer built before 0.2 could only say invalid-input: still named, without the jargon.
         let error = s.execute("doc.open", &json!({"path": put(&root, "broken.smp", b"I")})).unwrap_err();
         assert_eq!(error.to_string(), "Sample Importer could not open broken.smp: the model has no solids");
-        // More memory than plugins may use: both numbers, and the two ways to allow it.
+        // An importer asking for more memory than the old 128 MiB ceiling opens the file: there is
+        // no ceiling to refuse it.
         let path = root.join("plugins/smp/plugin.json");
         let mut m = importer_manifest("smp", &["smp"], false);
         m["runtime"]["limits"]["memory_mib"] = json!(2048);
         std::fs::write(&path, m.to_string()).unwrap();
-        let error = s.execute("doc.open", &json!({"path": put(&root, "big.smp", &design())})).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Sample Importer could not open big.smp: it asks for 2048 MiB of memory, and plugins may use 128 MiB. Install the plugin again and allow its memory request, or raise Max plugin memory (MiB) in Preferences › Plugins (in solidcraft-cli, max_memory_mib in the --plugin-limits file)."
-        );
+        s.execute("doc.open", &json!({"path": put(&root, "big.smp", &design())})).unwrap();
         // Opening a file has no time limit (Cancel stops it), so there is no time-limit message to
         // check here: see an_importer_opening_a_file_runs_past_its_manifests_fuel_and_time_limits.
         std::fs::remove_dir_all(root).unwrap();
@@ -7462,9 +7137,9 @@ mod exporters {
                 assert!(files(&root).is_empty());
             }
         }
-        let names: Vec<String> = (0..10_001).map(|i| format!("part{i}")).collect();
-        let entries: Vec<(&str, &[u8])> = names.iter().map(|name| (name.as_str(), &b""[..])).collect();
-        let many = zip(&entries);
+        // An archive has no entry or size limit, but one whose entries say they are larger than their
+        // data is refused, typed, before anything is written; a claimed size the computer cannot
+        // hold would be refused the same way rather than allocated.
         let mut oversized = zip(&[("part", b"x")]);
         let central = oversized.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
         oversized[central + 24..central + 28].copy_from_slice(&((256u32 << 20) + 1).to_le_bytes());
@@ -7473,11 +7148,11 @@ mod exporters {
         for central in headers {
             total[central + 24..central + 28].copy_from_slice(&((128u32 << 20) + 1).to_le_bytes());
         }
-        for bytes in [many, oversized, total] {
+        for bytes in [oversized, total] {
             install_archive(&root, &bytes);
             for target in ["sheets", "sheets.zip"] {
                 let failure = s.execute("file.export", &json!({"path":at(&root,target),"format":"smp.zip"})).unwrap_err();
-                assert!(matches!(failure, EngineError::PluginFailed(ref f) if matches!(f.error, HostError::LimitExceeded { .. })), "{failure:?}");
+                assert!(matches!(failure, EngineError::PluginFailed(ref f) if matches!(f.error, HostError::InvalidInput { .. })), "{failure:?}");
                 assert!(files(&root).is_empty());
             }
         }
@@ -7603,7 +7278,9 @@ mod exporters {
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
         for code in ["unreachable", "(loop $forever br $forever)", "call $box"] {
             std::fs::write(&component_path, wat::parse_str(source.replace("__HOOK_CODE__", code)).unwrap()).unwrap();
-            assert!(s.execute("file.export", &json!({"path":path})).is_err(), "{code}");
+            // An export has no time limit: the hook that never ends stops on the user's Cancel.
+            let mut export = || s.execute("file.export", &json!({"path":path}));
+            assert!(if code.contains("$forever") { cancelled_after(200, export) } else { export() }.is_err(), "{code}");
             assert_eq!(std::fs::read(&path).unwrap(), b"original");
         }
     }
@@ -7612,14 +7289,14 @@ mod exporters {
     fn an_export_that_errors_traps_or_runs_away_leaves_the_folder_as_it_was() {
         let (mut s, root) = installed("failures");
         std::fs::write(at(&root, "keep.bad"), b"original").unwrap();
-        for (slot, says) in [("error", "refused this design"), ("trap", "UnreachableCodeReached"), ("loop", "fuel")] {
+        for (slot, says) in [("error", "refused this design"), ("trap", "UnreachableCodeReached"), ("loop", "cancelled")] {
             for name in ["keep.bad", "new.bad"] {
-                let failure = s.execute("file.export", &json!({"path": at(&root, name), "format": format!("smp.{slot}")})).unwrap_err().to_string();
+                // An export has no time limit: the one that never ends stops on the user's Cancel.
+                let mut export = || s.execute("file.export", &json!({"path": at(&root, name), "format": format!("smp.{slot}")}));
+                let failure = if slot == "loop" { cancelled_after(200, export) } else { export() }.unwrap_err().to_string();
                 assert!(failure.contains(says), "{slot}: {failure}");
-                assert!(failure.starts_with(&format!("Sample Exporter could not export {name}:")), "{failure}");
-                if slot == "loop" {
-                    assert!(failure.contains("runtime.limits"), "{failure}");
-                    assert!(!failure.contains("Preferences"), "{failure}");
+                if slot != "loop" {
+                    assert!(failure.starts_with(&format!("Sample Exporter could not export {name}:")), "{failure}");
                 }
             }
         }
@@ -7686,11 +7363,10 @@ mod install_zip {
         m["version"] = json!(version);
         zip(&[("gears-0.1.0/plugin.json", &serde_json::to_vec(&m).unwrap()[..]), ("gears-0.1.0/plugin.wasm", b"\0asm"), ("__MACOSX/._x", b"")])
     }
-    /// #29468: a file over the 80 MiB a package may be is first told whether it is a plugin
-    /// package at all, from the `.zip`'s list of entries, without reading it whole. A large `.zip`
-    /// with no plugin.json, as an app's download is, and a file that is not a `.zip` are "not a
-    /// SolidCraft plugin package"; only a package with a plugin.json is "too large". Install and
-    /// Check give the same answer.
+    /// #29468: a file over 80 MiB is first told whether it is a plugin package at all, from the
+    /// `.zip`'s list of entries, without reading it whole. A large `.zip` with no plugin.json, as an
+    /// app's download is, and a file that is not a `.zip` are "not a SolidCraft plugin package"; a
+    /// package with a plugin.json is read, whatever its size. Install and Check give the same answer.
     #[test]
     fn an_oversized_file_says_whether_it_is_a_plugin_package() {
         use std::io::Write as _;
@@ -7699,22 +7375,22 @@ mod install_zip {
         std::fs::create_dir_all(&root).unwrap();
         let mut s = Session::default();
         s.plugin_state.plugins_dir = Some(root.join("plugins"));
-        let limit = crate::plugin::install::MAX_ZIP_BYTES;
-        // An app's .zip: one stored entry just past the limit, and no plugin.json.
+        let large = crate::plugin::install::LOOK_FIRST_BYTES;
+        // An app's .zip: one stored entry just past that size, and no plugin.json.
         let app = root.join("SolidCraft-app.zip");
         {
             let mut zip = zip::ZipWriter::new(std::fs::File::create(&app).unwrap());
             let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
             zip.start_file("SolidCraft/solidcraft.bin", stored).unwrap();
             let chunk = vec![0u8; 1 << 20];
-            for _ in 0..=(limit >> 20) {
+            for _ in 0..=(large >> 20) {
                 zip.write_all(&chunk).unwrap();
             }
             zip.finish().unwrap();
         }
-        // Not a .zip at all: zeros past the limit (sparse where the file system allows).
+        // Not a .zip at all: zeros past that size (sparse where the file system allows).
         let data = root.join("data.zip");
-        std::fs::File::create(&data).unwrap().set_len(limit as u64 + 1).unwrap();
+        std::fs::File::create(&data).unwrap().set_len(large + 1).unwrap();
         for (path, says) in [(&app, "the .zip has no plugin.json"), (&data, "it is not a .zip file")] {
             let path = path.to_string_lossy();
             let expected = format!("{path} is not a SolidCraft plugin package: {says}");
@@ -7725,12 +7401,24 @@ mod install_zip {
             assert_eq!(checked["problems"][0]["problem"], expected, "{checked}");
         }
         assert!(!root.join("plugins").exists(), "nothing was installed");
-        // A package with a plugin.json is told its size against the limit.
+        // A package with a plugin.json is read, past that size too.
         let package = root.join("gears.zip");
-        std::fs::write(&package, zip(&[("gears/plugin.json", &manifest_bytes("gears", json!(["commands@0.1"]))[..])])).unwrap();
-        let path = package.to_string_lossy();
-        let message = crate::plugin::install::oversized(&path, limit as u64 + 1);
-        assert_eq!(message, format!("{path} is too large for a plugin package: 81 MiB, where a package may be at most 80 MiB"));
+        {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&package).unwrap());
+            let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("gears/plugin.json", stored).unwrap();
+            zip.write_all(&manifest_bytes("gears", json!(["commands@0.1"]))).unwrap();
+            zip.start_file("gears/data.bin", stored).unwrap();
+            let chunk = vec![0u8; 1 << 20];
+            for _ in 0..=(large >> 20) {
+                zip.write_all(&chunk).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let mut read = crate::plugin::install::open_zip(&package.to_string_lossy()).unwrap();
+        let size = std::io::Seek::seek(&mut read, std::io::SeekFrom::End(0)).unwrap();
+        assert_eq!(size, std::fs::metadata(&package).unwrap().len());
+        assert!(size > large);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -7748,9 +7436,8 @@ mod install_zip {
         }
         let big = root.join("plugins/big");
         std::fs::create_dir_all(&big).unwrap();
-        std::fs::write(big.join("plugin.json"), vec![b' '; MAX_MANIFEST_BYTES + 1]).unwrap();
         let message = s.execute("plugin.inspect", &json!({"path": big.to_string_lossy()})).unwrap_err().to_string();
-        assert!(message.contains("big") && message.contains("plugin.json") && message.contains("too large"), "{message}");
+        assert!(message.contains("could not read") && message.contains("big") && message.contains("plugin.json"), "{message}");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -7828,6 +7515,128 @@ mod install_zip {
         let path = root.join("zips").join(name);
         std::fs::write(&path, bytes).unwrap();
         path.to_string_lossy().into_owned()
+    }
+
+    /// Every file of a package with its bytes, as a changed copy of it starts from.
+    fn contents(package: &crate::plugin::install::Unpacked) -> Vec<(String, Vec<u8>)> {
+        package.files().iter().map(|file| (file.path.clone(), package.bytes(&file.path, 1).unwrap())).collect()
+    }
+    fn zip_of(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+        zip(&files.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect::<Vec<_>>())
+    }
+
+    /// The review of a package whose files unpack to far more than the free memory: only the
+    /// manifest is read, so it shows what it always shows. Approved, the files stream to the disk,
+    /// and where the disk has no room for them nothing is written.
+    #[test]
+    fn a_package_that_unpacks_to_more_than_the_free_memory_is_reviewed_and_streams_to_the_disk() {
+        const MB: usize = 1 << 20;
+        let (mut s, root) = session("expands");
+        let text = manifest_bytes("gears", json!(["commands@0.1"]));
+        let small = put(&root, "small.zip", &zip(&[("plugin.json", &text), ("plugin.wasm", b"\0asm")]));
+        let zeros = vec![0u8; 12 * MB];
+        let large = zip(&[("plugin.json", &text), ("plugin.wasm", &zeros), ("data.bin", &zeros)]);
+        assert!(large.len() < MB, "the archive itself is small: {}", large.len());
+        let path = put(&root, "large.zip", &large);
+        let review = |s: &mut Session, path: &str| s.execute("plugin.install", &json!({"path": path, "dry_run": true})).unwrap();
+        let mut ordinary = review(&mut s, &small);
+        let dry = solidcraft_kernel::with_available_memory_for_test(Some(4 * MB as u64), || review(&mut s, &path));
+        for key in ["approval", "archive"] {
+            assert_ne!(dry[key], ordinary[key], "{key}");
+            ordinary[key] = dry[key].clone();
+        }
+        assert_eq!(dry, ordinary);
+        assert!(!root.join("plugins").exists(), "a review writes nothing");
+
+        let approved = json!({"path": path, "approval": dry["approval"], "archive": dry["archive"]});
+        let full = solidcraft_io::disk_space::with_free_disk_for_test(Some(20 * MB as u64), || s.execute("plugin.install", &approved)).unwrap_err();
+        assert!(full.to_string().contains("on the disk, and 20 MB is free"), "{full}");
+        assert!(!root.join("plugins").exists(), "nothing is written when it cannot fit");
+        assert!(s.plugin_state.grants.is_empty() && s.plugin_state.packages.is_empty());
+
+        solidcraft_kernel::with_available_memory_for_test(Some(4 * MB as u64), || s.execute("plugin.install", &approved)).unwrap();
+        assert_eq!(std::fs::read(root.join("plugins/gears/data.bin")).unwrap(), zeros);
+        assert_eq!(std::fs::read(root.join("plugins/gears/plugin.json")).unwrap(), text);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The one file a review has whole in memory is the manifest (with its layouts): too large for
+    /// the free memory, it is refused with both sizes before it is unpacked.
+    #[test]
+    fn a_manifest_larger_than_the_free_memory_is_refused_with_both_sizes() {
+        let (mut s, root) = session("large-manifest");
+        let mut text = manifest_bytes("gears", json!(["commands@0.1"]));
+        text.resize(1 << 20, b' ');
+        let path = put(&root, "gears.zip", &zip(&[("plugin.json", &text), ("plugin.wasm", b"\0asm")]));
+        let params = json!({"path": path, "dry_run": true});
+        let error =
+            solidcraft_kernel::with_available_memory_for_test(Some(100 << 20), || s.execute("plugin.install", &params)).unwrap_err().to_string();
+        assert!(error.contains("`plugin.json` needs up to 128 MB of memory, and 100 MB is free"), "{error}");
+        s.execute("plugin.install", &params).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An entry that delivers another size than it states: the component stops the review, any
+    /// other file the installation, which leaves nothing behind.
+    #[test]
+    fn a_file_larger_than_it_claims_is_refused_and_leaves_nothing() {
+        let text = manifest_bytes("gears", json!(["commands@0.1"]));
+        let lying = |entry: usize| {
+            let mut bytes = zip(&[("plugin.json", &text), ("plugin.wasm", &[7u8; 4096]), ("data.bin", &[7u8; 4096])]);
+            let central = bytes.windows(4).enumerate().filter_map(|(i, w)| (w == b"PK\x01\x02").then_some(i)).nth(entry).unwrap();
+            bytes[central + 24..central + 28].copy_from_slice(&10u32.to_le_bytes());
+            bytes
+        };
+        let (mut s, root) = session("lying");
+        let path = put(&root, "component.zip", &lying(1));
+        let error = s.execute("plugin.install", &json!({"path": path, "dry_run": true})).unwrap_err().to_string();
+        assert!(error.contains("plugin.wasm: File is larger than its declared uncompressed size"), "{error}");
+        let path = put(&root, "data.zip", &lying(2));
+        let dry = s.execute("plugin.install", &json!({"path": path, "dry_run": true})).unwrap();
+        let error =
+            s.execute("plugin.install", &json!({"path": path, "approval": dry["approval"], "archive": dry["archive"]})).unwrap_err().to_string();
+        assert!(error.contains("data.bin: File is larger than its declared uncompressed size"), "{error}");
+        assert_eq!(std::fs::read_dir(root.join("plugins")).unwrap().count(), 0, "no partial folder");
+        assert!(s.plugin_state.grants.is_empty() && s.plugin_state.packages.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Cancelled, a review and an installation stop, and nothing is installed.
+    #[test]
+    fn a_cancelled_install_stops_and_leaves_nothing() {
+        use solidcraft_doc::progress::{Progress, watch};
+        let (mut s, root) = session("cancelled");
+        let path = put(&root, "gears.zip", &gears("0.1.0"));
+        let dry = s.execute("plugin.install", &json!({"path": path, "dry_run": true})).unwrap();
+        for params in [json!({"path": path, "dry_run": true}), json!({"path": path, "approval": dry["approval"], "archive": dry["archive"]})] {
+            let progress = std::sync::Arc::new(Progress::default());
+            progress.cancel();
+            let error = watch(progress, || s.execute("plugin.install", &params)).unwrap_err().to_string();
+            assert!(error.contains("cancelled"), "{error}");
+        }
+        assert!(!root.join("plugins/gears").exists() && s.plugin_state.packages.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The archive is hashed again once it is unpacked: one written to while it was read is not
+    /// what the user approved.
+    #[test]
+    fn an_archive_changed_while_it_is_installed_is_refused() {
+        use std::io::{Seek as _, Write as _};
+        let (_, root) = session("changed-while-installing");
+        let bytes = gears("0.1.0");
+        let path = put(&root, "gears.zip", &bytes);
+        let plugin = crate::plugin::install::open(Box::new(std::fs::File::open(&path).unwrap())).unwrap();
+        // The time of an entry in the list of entries: no file's bytes differ, the archive does.
+        let central = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(std::io::SeekFrom::Start(central as u64 + 12)).unwrap();
+        file.write_all(&[bytes[central + 12] ^ 1]).unwrap();
+        drop(file);
+        let error = crate::plugin::install::install(&plugin, &root.join("plugins"), false).unwrap_err();
+        assert_eq!(error, InstallError::Changed);
+        assert_eq!(std::fs::read_dir(root.join("plugins")).unwrap().count(), 0, "no partial folder");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A package of a plugin that does not ask for themes is reviewed and installed as it always was:
@@ -7919,7 +7728,7 @@ mod install_zip {
                 download_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 assert_eq!(url, asset);
                 assert!(progress(archive.len() as u64, Some(archive.len() as u64)));
-                assert!(!progress(crate::plugin::install::MAX_ZIP_BYTES as u64 + 1, None));
+                assert!(progress(u64::MAX, None), "a plugin download of any size goes on until cancelled");
                 std::fs::write(to, &archive).map_err(|e| FetchError::Failed(e.to_string()))
             }),
         });
@@ -8156,9 +7965,9 @@ mod install_zip {
         let url = "https://github.com/maker/gears";
         let dry = s.execute("plugin.install", &json!({"url":url,"dry_run":true})).unwrap();
         let original = unpack(&original).unwrap();
-        let mut files: Vec<_> = original.files.iter().map(|file| (file.path.as_str(), file.bytes.as_slice())).collect();
-        files.push(("extra.txt", b"changed after review"));
-        let changed = zip(&files);
+        let mut files = contents(&original);
+        files.push(("extra.txt".into(), b"changed after review".to_vec()));
+        let changed = zip_of(&files);
         let _ = stub_fetch(&mut s, release_metadata(&changed), changed);
         let error = s.execute("plugin.install", &json!({"url":url,"approval":dry["approval"],"archive":dry["archive"]})).unwrap_err();
         assert!(matches!(error.host_error(), Some(HostError::InvalidInput { field, .. }) if field == "archive"), "{error}");
@@ -8325,12 +8134,21 @@ mod install_zip {
 ",
             &[("stars.png", b"png")],
         ))
+        .unwrap()
+        .check_contents()
         .unwrap_err();
         assert!(broken.to_string().contains("dusk.wgsl: line ") && broken.to_string().contains("vec4<f32>"), "{broken}");
         let bound = b"@group(0) @binding(7) var<storage, read_write> out: array<u32>;
 fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
 ";
-        assert!(unpack(&sky(bound, &[("stars.png", b"png")])).unwrap_err().to_string().contains("resource `out`"));
+        assert!(unpack(&sky(bound, &[("stars.png", b"png")])).unwrap().check_contents().unwrap_err().to_string().contains("resource `out`"));
+        // Installing makes that check itself, before the plugin's folder appears.
+        let (mut s, root) = session("broken-shader");
+        let path = put(&root, "sky.zip", &sky(bound, &[("stars.png", b"png")]));
+        let error = s.execute("plugin.install", &json!({"path": path})).unwrap_err().to_string();
+        assert!(error.contains("resource `out`"), "{error}");
+        assert_eq!(std::fs::read_dir(root.join("plugins")).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
         let text = serde_json::to_vec(&json!({"id": "sky", "name": "Sky", "version": "1", "capabilities": ["shaders@0.1"],
             "shaders": [{"id": "dusk", "name": "Dusk", "kind": "background", "source": "dusk.wgsl"}]}))
         .unwrap();
@@ -8387,10 +8205,9 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         let dry = s.execute("plugin.install", &json!({"path":path,"dry_run":true})).unwrap();
         assert!(dry["approval"].as_str().is_some_and(|hash| !hash.is_empty()));
         // The same manifest with different component bytes must also invalidate the review.
-        let mut replacement = unpack(&std::fs::read(&path).unwrap()).unwrap();
-        replacement.files.iter_mut().find(|file| file.path == "plugin.wasm").unwrap().bytes = b"replaced component".to_vec();
-        let files: Vec<_> = replacement.files.iter().map(|file| (file.path.as_str(), file.bytes.as_slice())).collect();
-        std::fs::write(&path, zip(&files)).unwrap();
+        let mut files = contents(&unpack(&std::fs::read(&path).unwrap()).unwrap());
+        files.iter_mut().find(|(path, _)| path == "plugin.wasm").unwrap().1 = b"replaced component".to_vec();
+        std::fs::write(&path, zip_of(&files)).unwrap();
         let approve = json!({"command_groups":["file"],"folders":[{"name":"project","path":root,"read":true,"write":false}]});
         let error = s.execute("plugin.install", &json!({"path":path,"approval":dry["approval"],"approve":approve})).unwrap_err();
         assert!(matches!(error.host_error(), Some(HostError::InvalidInput { field, .. }) if field == "approval"));
@@ -8597,88 +8414,23 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Plugins have no fuel or memory limit, so there is nothing to approve: an install that still
+    /// approves fuel or memory, as older callers do, installs and records neither; a manifest asking
+    /// for any amount installs without approval.
     #[test]
-    fn approved_memory_raises_the_ceiling_for_that_exact_package_only() {
-        let (mut s, root) = session("memory");
+    fn old_fuel_and_memory_approvals_install_and_grant_nothing() {
+        let (mut s, root) = session("budgets");
         let mut m = manifest();
-        m["runtime"]["limits"]["memory_mib"] = json!(1024);
-        let path = put(&root, "memory.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"inert bytes")]));
+        m["runtime"]["limits"] = json!({"fuel":u64::MAX,"memory_mib":99999,"deadline_ms":1});
+        let path = put(&root, "budgets.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"inert bytes")]));
         let dry = s.execute("plugin.install", &json!({"path":path,"dry_run":true})).unwrap();
-        assert_eq!((dry["limits"]["memory_mib"].as_u64(), dry["host_limits"]["max_memory_mib"].as_u64()), (Some(1024), Some(128)));
-        for wrong in [json!(512), json!(2048), json!(0), json!(-1), json!("1024")] {
-            assert!(s.execute("plugin.install", &json!({"path":path,"approve":{"memory_mib":wrong}})).is_err(), "{wrong}");
-            assert!(s.plugin_state.grants.is_empty() && !root.join("plugins").exists());
-        }
-        s.execute("plugin.install", &json!({"path":path,"approve":{"memory_mib":1024}})).unwrap();
-        let approval = read_package(&root.join("plugins/sample").to_string_lossy()).unwrap().approval;
-        assert_eq!(s.plugin_state.grants["sample"].memory_mib, Some(1024));
-        assert_eq!(host_limits_for(&s, "sample", &approval).max_memory_mib, 1024);
-        assert_eq!(host_limits_for(&s, "sample", "another package").max_memory_mib, 128);
-        assert_eq!(s.plugin_limits.max_memory_mib, 128, "the user's ceiling for other plugins is unchanged");
-        let inspected = s.execute("plugin.inspect", &json!({"path":root.join("plugins/sample")})).unwrap();
-        assert_eq!(inspected["within_host_limits"], true);
-        // Reinstalling without approving memory takes the grant away.
-        s.execute("plugin.install", &json!({"path":path,"replace":true})).unwrap();
-        assert_eq!(host_limits_for(&s, "sample", &approval).max_memory_mib, 128);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn approved_fuel_is_stored_for_the_exact_package_and_replacement_asks_again() {
-        let (mut s, root) = session("fuel");
-        let fuel = 10_000_000_000_000_u64;
-        let mut m = manifest();
-        m["runtime"]["limits"]["fuel"] = json!(fuel);
-        let path = put(&root, "fuel.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"inert bytes")]));
-        let dry = s.execute("plugin.install", &json!({"path":path,"dry_run":true})).unwrap();
-        assert_eq!(dry["limits"]["fuel"], fuel);
-        assert_eq!(dry["host_limits"]["max_fuel"], 100_000_000_000_u64);
-        assert!(s.plugin_state.grants.is_empty());
-        for wrong in [json!(fuel - 1), json!(fuel + 1), json!(0), json!(-1), json!("10000000000000")] {
-            assert!(s.execute("plugin.install", &json!({"path":path,"approve":{"fuel":wrong}})).is_err(), "{wrong}");
-            assert!(!root.join("plugins").exists());
-        }
+        assert!(dry.get("host_limits").is_none(), "{dry}");
         s.plugin_state.stored = Some(Default::default());
-        s.execute("plugin.install", &json!({"path":path,"approval":dry["approval"],"approve":{"fuel":fuel}})).unwrap();
-        let installed = root.join("plugins/sample");
-        let approval = read_package(&installed.to_string_lossy()).unwrap().approval;
-        assert_eq!(serde_json::to_value(&s.plugin_state.grants["sample"]).unwrap()["fuel"], fuel);
-        assert_eq!(host_limits_for(&s, "sample", &approval).max_fuel, fuel);
-        assert_eq!(host_limits_for(&s, "other", &approval).max_fuel, s.plugin_limits.max_fuel);
-        assert_eq!(s.plugin_limits.max_fuel, 100_000_000_000);
-        let mut later = Session::default();
-        later.plugin_state.plugins_dir = Some(root.join("plugins"));
-        later.plugin_state.stored = Some(Default::default());
-        later.plugin_state.refresh_stored();
-        assert_eq!(later.execute("plugin.grants", &json!({})).unwrap()["grants"][0]["fuel"], fuel);
-        assert_eq!(host_limits_for(&later, "sample", &approval).max_fuel, fuel);
-        m["runtime"]["limits"]["fuel"] = json!(fuel - 1);
-        std::fs::write(installed.join("plugin.json"), m.to_string()).unwrap();
-        let changed = read_package(&installed.to_string_lossy()).unwrap().approval;
-        assert_ne!(approval, changed);
-        assert_eq!(host_limits_for(&later, "sample", &changed).max_fuel, later.plugin_limits.max_fuel);
-        assert_eq!(later.execute("plugin.grants", &json!({})).unwrap()["grants"][0]["status"], "changed");
-        s.execute("plugin.install", &json!({"path":path,"replace":true})).unwrap();
-        assert_eq!(host_limits_for(&s, "sample", &approval).max_fuel, s.plugin_limits.max_fuel);
-        s.execute("plugin.revoke", &json!({"id":"sample"})).unwrap();
-        assert!(s.execute("plugin.grants", &json!({})).unwrap()["grants"].as_array().unwrap().is_empty());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn fuel_above_the_hard_ceiling_is_refused_before_installation() {
-        let (mut s, root) = session("fuel-hard-ceiling");
-        let mut m = manifest();
-        let ceiling = 10_000_000_000_000_u64;
-        m["runtime"]["limits"]["fuel"] = json!(ceiling + 1);
-        let path = put(&root, "fuel.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"inert bytes")]));
-        s.plugin_limits.max_fuel = u64::MAX;
-        for args in [json!({"path":path,"dry_run":true}), json!({"path":path,"approve":{"fuel":ceiling + 1}})] {
-            let error = s.execute("plugin.install", &args).unwrap_err();
-            assert_eq!(error.host_error(), Some(&HostError::OverCeiling { limit: "fuel".into(), requested: ceiling + 1, allowed: ceiling }));
-            assert!(error.to_string().contains(&(ceiling + 1).to_string()) && error.to_string().contains(&ceiling.to_string()));
-            assert!(!root.join("plugins").exists() && s.plugin_state.grants.is_empty());
-        }
+        s.execute("plugin.install", &json!({"path":path,"approval":dry["approval"],"approve":{"fuel":7,"memory_mib":2048}})).unwrap();
+        let grants = &s.plugin_state.grants["sample"];
+        assert_eq!((grants.fuel, grants.memory_mib), (None, None));
+        let stored = s.execute("plugin.grants", &json!({})).unwrap();
+        assert!(stored["grants"][0].get("fuel").is_none() && stored["grants"][0].get("memory_mib").is_none(), "{stored}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -8763,25 +8515,26 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
     }
 
     #[test]
-    fn unsafe_oversized_and_incomplete_zips_are_refused_before_anything_is_written() {
+    fn unsafe_lying_and_incomplete_zips_are_refused_before_anything_is_written() {
         let good_bytes = manifest_bytes("gears", json!(["commands@0.1"]));
         let good: &[u8] = &good_bytes;
         let slip = unpack(&zip(&[("plugin.json", good), ("plugin.wasm", b"x"), ("../evil", b"x")])).unwrap_err();
         assert!(matches!(slip, InstallError::Archive(safe_zip::Error::UnsafeEntry { .. })), "{slip}");
         let absolute = unpack(&zip(&[("/plugin.json", good)])).unwrap_err();
         assert!(matches!(absolute, InstallError::Archive(safe_zip::Error::UnsafeEntry { .. })), "{absolute}");
-        let huge = vec![0u8; craft_plugin::MAX_IMPORTER_COMPONENT_BYTES + 1];
-        let bomb = unpack(&zip(&[("plugin.json", good), ("plugin.wasm", &huge[..])])).unwrap_err();
-        assert!(matches!(bomb, InstallError::Archive(safe_zip::Error::EntryTooLarge { .. })), "{bomb}");
-        // A command plugin's component stays within 16 MiB; only an importer's may be larger.
-        let big = vec![0u8; MAX_COMPONENT_BYTES + 1];
-        let command = unpack(&zip(&[("plugin.json", good), ("plugin.wasm", &big[..])])).unwrap_err();
-        assert!(matches!(command, InstallError::Manifest(HostError::LimitExceeded { .. })), "{command}");
-        let chunk = vec![0u8; 15 << 20];
-        let many: Vec<String> = (0..6).map(|i| format!("data/{i}.bin")).collect();
-        let mut files: Vec<(&str, &[u8])> = vec![("plugin.json", good), ("plugin.wasm", b"x")];
+        // No size or entry limit: a 100 MiB component (past the old 16 MiB and 64 MiB) and 100 MiB
+        // more of data files (past the old 80 MiB archive) unpack.
+        let big = vec![0u8; 100 << 20];
+        let chunk = vec![0u8; 20 << 20];
+        let many: Vec<String> = (0..5).map(|i| format!("data/{i}.bin")).collect();
+        let mut files: Vec<(&str, &[u8])> = vec![("plugin.json", good), ("plugin.wasm", &big[..])];
         files.extend(many.iter().map(|n| (n.as_str(), chunk.as_slice())));
-        assert_eq!(unpack(&zip(&files)).unwrap_err(), InstallError::Archive(safe_zip::Error::TooLarge { limit: 80 << 20 }));
+        assert_eq!(unpack(&zip(&files)).unwrap().files().len(), 7);
+        // A bomb that claims more than it holds is refused, typed, before its claim is allocated.
+        let mut bomb = zip(&[("plugin.json", good), ("plugin.wasm", b"x")]);
+        let central = bomb.windows(4).enumerate().filter_map(|(i, w)| (w == b"PK\x01\x02").then_some(i)).next_back().unwrap();
+        bomb[central + 24..central + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(unpack(&bomb).unwrap_err(), InstallError::Archive(safe_zip::Error::NotAZip(_) | safe_zip::Error::OutOfMemory { .. })));
         assert_eq!(unpack(&zip(&[("plugin.wasm", b"x")])).unwrap_err(), InstallError::MissingManifest);
         assert_eq!(unpack(&zip(&[("plugin.json", good)])).unwrap_err(), InstallError::MissingModule("plugin.wasm".into()));
         // GitHub's "Source code" archive of a release: one folder with the manifest and the
@@ -8899,16 +8652,7 @@ fn user_storage_stale_commits_conflict_without_losing_keys_and_can_be_retried() 
         let error = second.commit_transaction().unwrap_err();
         assert_eq!(error, HostError::UserStorageConflict { plugin: "gears".into() });
         assert_eq!(serde_json::to_value(&error).unwrap(), json!({"kind":"user_storage_conflict", "plugin":"gears"}));
-        let message = PluginFailure {
-            requested_limits: None,
-            fixed_budget: false,
-            plugin: "Gears".into(),
-            file: None,
-            exporting: false,
-            error,
-            messages: Vec::new(),
-        }
-        .text();
+        let message = PluginFailure { plugin: "Gears".into(), file: None, exporting: false, error, messages: Vec::new() }.text();
         assert!(message.starts_with("Gears:"), "{message}");
         assert!(message.contains("Retry the plugin run"), "{message}");
         assert!(std::sync::Arc::ptr_eq(&original, &second.session.doc));
@@ -8951,27 +8695,25 @@ fn user_storage_serialises_publication_and_refuses_a_deleted_snapshot() {
 }
 
 #[test]
-fn user_storage_bounds_hostile_files_and_keys_before_writing() {
+fn user_storage_refuses_hostile_keys_and_files_and_has_no_size_limit() {
     let root = std::env::temp_dir().join(format!("solidcraft-user-storage-limits-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let mut host = user_storage_host(&root, "gears");
     host.begin_transaction().unwrap();
-    for key in ["", "bad\nkey", &"x".repeat(129)] {
+    for key in ["", "bad\nkey"] {
         assert!(matches!(host.user_storage_set(key, &json!(1)), Err(HostError::InvalidInput { .. })));
     }
-    for n in 0..craft_plugin::MAX_USER_STORAGE_KEYS {
+    // Any number of keys, of any length, and values of any size: past the old 128 keys, 128-byte
+    // keys and 64 KiB in all.
+    for n in 0..1000 {
         host.user_storage_set(&format!("k{n}"), &json!(null)).unwrap();
     }
-    assert_eq!(host.user_storage_set("overflow", &json!(1)).unwrap_err(), HostError::LimitExceeded { limit: "user-storage keys (128)".into() });
-    assert_eq!(
-        host.user_storage_set("k0", &json!("x".repeat(craft_plugin::MAX_USER_STORAGE_BYTES))).unwrap_err(),
-        HostError::LimitExceeded { limit: "user-storage total bytes (65536)".into() }
-    );
+    host.user_storage_set(&"x".repeat(1000), &json!(1)).unwrap();
+    host.user_storage_set("k0", &json!("x".repeat(1024 * 1024))).unwrap();
     host.commit_transaction().unwrap();
     host.publish_committed().unwrap();
     let path = root.join("plugin-user-data/gears.json");
-    std::fs::write(&path, vec![b' '; craft_plugin::MAX_USER_STORAGE_BYTES + 1]).unwrap();
-    assert!(matches!(user_storage::load(&root, "gears"), Err(HostError::LimitExceeded { .. })));
+    assert_eq!(user_storage::load(&root, "gears").unwrap().len(), 1001);
     std::fs::write(&path, b"invalid JSON").unwrap();
     assert!(matches!(user_storage::load(&root, "gears"), Err(HostError::InvalidInput { .. })));
     #[cfg(unix)]
@@ -8990,7 +8732,7 @@ fn user_storage_bounds_hostile_files_and_keys_before_writing() {
 /// The `storage.*` commands as a running plugin sees them: its own data only, files in parts, a
 /// merge patch, and the size limits.
 #[test]
-fn storage_commands_reach_only_the_running_plugins_data_within_its_limits() {
+fn storage_commands_reach_only_the_running_plugins_data() {
     let mut s = Session::default();
     let other = br#"{"kept":true}"#;
     s.doc_mut().plugin_data.insert("other-tool/data.json".into(), other.into());
@@ -9024,11 +8766,10 @@ fn storage_commands_reach_only_the_running_plugins_data_within_its_limits() {
     }
     assert_eq!(s.execute("storage.delete_blob", &json!({"name":"paths/op3.bin"})).unwrap()["deleted"], true);
     assert_eq!(s.execute("storage.delete_blob", &json!({"name":"paths/op3.bin"})).unwrap()["deleted"], false);
-    // Over the main document's limit, nothing changes.
-    let before = s.doc.plugin_data.clone();
-    let big = "x".repeat(storage::MAX_DOCUMENT_BYTES);
-    assert!(s.execute("storage.set", &json!({"document":big})).unwrap_err().to_string().contains("16 MiB"));
-    assert_eq!(s.doc.plugin_data, before);
+    // A main document of any size: past the old 16 MiB.
+    let big = "x".repeat(20 << 20);
+    s.execute("storage.set", &json!({"document":big})).unwrap();
+    assert_eq!(s.execute("storage.get", &json!({})).unwrap()["document"].as_str().map(str::len), Some(20 << 20));
     // Outside a plugin's run, reads name the plugin and writes are refused.
     s.plugin_state.storage_caller = None;
     assert!(s.execute("storage.get", &json!({})).is_err());
@@ -9037,7 +8778,7 @@ fn storage_commands_reach_only_the_running_plugins_data_within_its_limits() {
 }
 
 #[test]
-fn storage_large_main_document_reads_in_bounded_parts() {
+fn storage_large_main_document_reads_in_parts_of_any_size() {
     let mut s = Session::default();
     s.plugin_state.storage_caller = Some(storage::StorageCaller { id: "gears".into(), name: "Gears".into(), version: "1".into(), data_format: 1 });
     assert_eq!(storage::read_document(&s, None, 0, 10).unwrap(), (Vec::new(), 0));
@@ -9050,8 +8791,8 @@ fn storage_large_main_document_reads_in_bounded_parts() {
     assert!(serde_json::to_vec(&expected).unwrap().len() > 1 << 20);
     let mut joined = Vec::new();
     loop {
-        let (part, bytes) = storage::read_document(&s, None, joined.len() as u64, storage::MAX_READ_BYTES).unwrap();
-        assert!(!part.is_empty() && part.len() <= storage::MAX_READ_BYTES as usize);
+        let (part, bytes) = storage::read_document(&s, None, joined.len() as u64, 300 * 1024).unwrap();
+        assert!(!part.is_empty() && part.len() <= 300 * 1024);
         joined.extend_from_slice(&part);
         if joined.len() as u64 == bytes {
             break;
@@ -9060,9 +8801,9 @@ fn storage_large_main_document_reads_in_bounded_parts() {
     assert_eq!(serde_json::from_slice::<Value>(&joined).unwrap(), expected);
     assert_eq!(storage::read_document(&s, None, 0, 5).unwrap().0, joined[..5]);
     assert!(storage::read_document(&s, None, u64::MAX, 5).unwrap().0.is_empty());
-    for len in [0, storage::MAX_READ_BYTES + 1] {
-        assert!(storage::read_document(&s, None, 0, len).is_err());
-    }
+    assert!(storage::read_document(&s, None, 0, 0).is_err());
+    // A read of any length: past the old 1 MiB, the whole document at once.
+    assert_eq!(storage::read_document(&s, None, 0, u32::MAX).unwrap().0, joined);
     assert!(storage::read_document(&s, Some("other-tool"), 0, 5).is_err());
     // The command takes no offset or length any more: its reply is the data itself.
     assert!(s.execute("storage.get", &json!({"offset":0})).is_err());
@@ -9091,65 +8832,24 @@ fn storage_append_preserves_bytes_when_changing_categories() {
     storage::write_blob(&mut s, "tool.bin", &[1, 2, 3], true, false).unwrap();
     for (cache, next, expected) in [(false, 4, vec![1, 2, 3, 4]), (true, 5, vec![1, 2, 3, 4, 5])] {
         storage::write_blob(&mut s, "tool.bin", &[next], cache, true).unwrap();
-        let read = storage::read_blob(&s, None, "tool.bin", 0, storage::MAX_READ_BYTES).unwrap();
+        let read = storage::read_blob(&s, None, "tool.bin", 0, u32::MAX).unwrap();
         assert_eq!((read.data, read.cache), (expected, cache));
         assert_eq!(s.doc.plugin_data.len(), 2);
     }
 }
 
+/// A design keeps any number of plugin data files, of any size: past the old 1024 files and 256 MiB.
 #[test]
-fn storage_category_replacement_uses_final_file_and_byte_counts() {
+fn storage_has_no_file_count_or_size_limit() {
     let mut s = Session::default();
     s.plugin_state.storage_caller = Some(storage::StorageCaller { id: "gears".into(), name: "Gears".into(), version: "1".into(), data_format: 1 });
-    storage::write_blob(&mut s, "tool.bin", &[1, 2, 3], false, false).unwrap();
-    for i in 0..solidcraft_doc::plugin_data::MAX_FILES - 2 {
+    for i in 0..2000 {
         s.doc_mut().plugin_data.insert(format!("filler/blobs/{i}"), Default::default());
     }
-    storage::write_blob(&mut s, "tool.bin", &[4], true, false).unwrap();
-    assert_eq!(s.doc.plugin_data.len(), solidcraft_doc::plugin_data::MAX_FILES);
-    assert_eq!(storage::blob(&s.doc, "gears", "cache/tool.bin"), Some(&[4][..]));
-    let before = s.doc.plugin_data.clone();
-    assert!(storage::write_blob(&mut s, "new.bin", &[], false, false).is_err());
-    assert_eq!(s.doc.plugin_data, before);
-
-    s.doc_mut().plugin_data.retain(|key, _| key.starts_with("gears/"));
-    let meta_bytes = storage::blob(&s.doc, "gears", "meta.json").unwrap().len() as u64;
-    fill_storage_bytes(&mut s, storage::MAX_TOTAL_BYTES - meta_bytes - 1);
-    // The final total is exactly the limit even though the destination is new.
-    storage::write_blob(&mut s, "tool.bin", &[5], false, false).unwrap();
-    let before = s.doc.plugin_data.clone();
-    assert!(storage::write_blob(&mut s, "tool.bin", &[6, 7], true, false).is_err());
-    assert_eq!(s.doc.plugin_data, before);
-    assert_eq!(storage::blob(&s.doc, "gears", "blobs/tool.bin"), Some(&[5][..]));
-}
-
-#[test]
-fn storage_total_counts_metadata_creation_growth_and_shrinkage_before_mutation() {
-    let mut s = Session::default();
-    let mut caller = storage::StorageCaller { id: "gears".into(), name: "Gears".into(), version: "1".into(), data_format: 1 };
-    fill_storage_bytes(&mut s, storage::MAX_TOTAL_BYTES - 1);
-    let before = s.doc.plugin_data.clone();
-    assert!(storage::put(&mut s, &caller, "blobs/tool.bin", Some(&[1])).is_err());
-    assert_eq!(s.doc.plugin_data, before);
-
-    s.doc_mut().plugin_data.clear();
-    storage::put(&mut s, &caller, "blobs/tool.bin", Some(&[1])).unwrap();
-    let meta_bytes = storage::blob(&s.doc, "gears", "meta.json").unwrap().len() as u64;
-    fill_storage_bytes(&mut s, storage::MAX_TOTAL_BYTES - meta_bytes - 1);
-    let before = s.doc.plugin_data.clone();
-    caller.name.push('s');
-    assert!(storage::put(&mut s, &caller, "blobs/tool.bin", Some(&[1])).is_err());
-    assert_eq!(s.doc.plugin_data, before);
-    // Even deleting a payload must account for a metadata increase larger than that payload.
-    caller.name.push('s');
-    assert!(storage::put(&mut s, &caller, "blobs/tool.bin", None).is_err());
-    assert_eq!(s.doc.plugin_data, before);
-    // A shrinking payload can pay for a growing metadata record.
-    caller.name.pop();
-    storage::put(&mut s, &caller, "blobs/tool.bin", None).unwrap();
-    // A shrinking metadata record can pay for a growing payload.
-    caller.name = "Gears".into();
-    storage::put(&mut s, &caller, "blobs/tool.bin", Some(&[2])).unwrap();
+    storage::write_blob(&mut s, "tool.bin", &[1, 2, 3], false, false).unwrap();
+    fill_storage_bytes(&mut s, 300 << 20);
+    storage::write_blob(&mut s, "more.bin", &[4], true, false).unwrap();
+    assert_eq!(storage::blob(&s.doc, "gears", "cache/more.bin"), Some(&[4][..]));
 }
 
 /// The grant store the desktop app, the command line and headless MCP share.
@@ -9190,7 +8890,15 @@ mod stored_grants {
             std::fs::write(dir.join(name), bytes).unwrap();
         }
         std::fs::create_dir(dir.join("folder.json")).unwrap();
-        assert_eq!(grant_store::read_all(&plugins), BTreeMap::from([("good".to_string(), approved(&["file"]))]));
+        // Old fuel and memory approvals are read and ignored: such a record grants nothing.
+        let empty = Grants::default();
+        let expected = BTreeMap::from([
+            ("good".to_string(), approved(&["file"])),
+            ("fuel".to_string(), empty.clone()),
+            ("memory".to_string(), empty.clone()),
+            ("zero-fuel".to_string(), empty),
+        ]);
+        assert_eq!(grant_store::read_all(&plugins), expected);
         assert!(grant_store::write(&plugins, "../evil", &approved(&[])).is_err() && grant_store::delete(&plugins, "../evil").is_err());
         assert!(grant_store::write(&plugins, "bad", &approved(&["everything"])).is_err());
         assert!(!plugins.join("evil.json").exists() && !dir.join("bad.json").exists());
@@ -9268,7 +8976,7 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
         "sample",
     )
     .unwrap();
-    let package = Package { requested_limits: None, manifest, approval: "reviewed".into(), component: Vec::new() };
+    let package = Package { manifest, approval: "reviewed".into(), component: Vec::new() };
     let mut s = Session::default();
     let params = json!({"use_library":true,"library":library});
     assert!(folders::for_entry(&s, &package, "make", &params, None).is_err(), "a field value grants nothing");
@@ -9571,23 +9279,17 @@ fn listener_panel_authority_refuses_other_panels_and_design_edits() {
     assert!(host.session.plugin_panels()[0].data.get("/value").is_none());
 }
 
+/// Panel data has no retained limit across plugins: past the old 16 MiB in all.
 #[test]
-fn panel_retained_data_limit_includes_pending_updates_across_plugins() {
+fn panel_data_is_retained_whatever_its_size_across_plugins() {
     let mut session = panel_host().session;
     let package = session.plugin_state.panels["sample"].clone();
-    for index in 0..18 {
+    for index in 0..20 {
         let id = format!("panel{index}");
         session.plugin_state.panels.insert(id.clone(), package.clone());
         session.plugin_state.ui_caller = Some(id.clone());
-        let before = session.plugin_state.panels.clone();
-        let result =
-            panels::set_data(Some(&mut session), "jobs", &[ui::Datum { path: "/payload".into(), value: ui::UiValue::Text("x".repeat(950_000)) }]);
-        if index == 17 {
-            assert!(matches!(result, Err(HostError::LimitExceeded { .. })));
-            assert_eq!(session.plugin_state.panels, before, "oversized pending data is never retained");
-        } else {
-            result.unwrap();
-        }
+        panels::set_data(Some(&mut session), "jobs", &[ui::Datum { path: "/payload".into(), value: ui::UiValue::Text("x".repeat(1_000_000)) }])
+            .unwrap();
     }
 }
 

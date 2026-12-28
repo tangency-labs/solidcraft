@@ -103,8 +103,8 @@ fn background(px: ScPixel) -> vec4<f32> {
 }
 ```
 
-The texture's `name` is the name the shader uses. The host loads the picture, scales it down to at
-most 8192 pixels on a side (or the graphics card's limit), and builds its mipmaps.
+The texture's `name` is the name the shader uses. The host loads the picture, scales it down only when it is larger
+than the graphics card's largest texture, and builds its mipmaps.
 
 ## The manifest
 
@@ -114,19 +114,19 @@ pictures or state grid, as before). Each entry of `shaders`:
 | Field | Required | Meaning |
 |---|---|---|
 | `id` | yes | Lowercase letters, digits and `-`, unique in the plugin. The preference names it `<plugin-id>/<id>`. |
-| `name` | yes | What people pick it by, 1 to 80 characters. |
+| `name` | yes | What people pick it by. |
 | `kind` | yes | `"background"`, or `"tint"` ([Tints](#tints), 0.2). |
 | `source` | yes | A `.wgsl` file name in the plugin's folder (lowercase, no folders). |
 | `textures` | no | Up to 4 pictures: `{"name": "<wgsl name>", "file": "<file>.png"}` or `.jpg`, and/or `"choose": "<label>"` for a picture the person picks (see below). |
 | `animated` | no | `true`: redrawn about 30 times a second while shown (10 behind another window), with `sc.time` running. `false` (the default): drawn again only when the view turns or resizes or the theme changes; `sc.time` is 0. |
 | `settings` | no | 0.2: up to 4 sliders on the plugin's card, `{"id", "name", "min", "max", "default"}`; the shader reads their values, in order, as `sc.settings.x` to `.w`. |
-| `state` | no | 0.2, backgrounds: `{"width": w, "height": h}`, 1 to 1024 texels a side: a grid the shader keeps from frame to frame. Needs `animated: true`, and then a `fn state` (below). |
+| `state` | no | 0.2, backgrounds: `{"width": w, "height": h}`, at least 1 texel a side and no larger than the graphics card's largest texture: a grid the shader keeps from frame to frame. Needs `animated: true`, and then a `fn state` (below). |
 
-A plugin declares at most 8 shaders. A plugin with shaders and no `runtime` is fine.
+A plugin may declare any number of shaders. A plugin with shaders and no `runtime` is fine.
 
 ### Pictures the person chooses
 
-A texture with `choose` is picked by the person, not only shipped. The label (1 to 40 printable
+A texture with `choose` is picked by the person, not only shipped. The label (printable
 characters) is shown on the plugin's card under the background's switch, with the picked file's
 name (or "Default") and Choose… and Clear buttons:
 
@@ -137,8 +137,7 @@ name (or "Default") and Choose… and Clear buttons:
 `file` is optional for a chosen texture: it is the picture used until the person picks one, and
 a chosen picture that cannot be read or decoded falls back to it, with one status line naming it. A texture needs `file`,
 `choose`, or both. The pictures are kept in the preferences as `background_shader_pictures`
-(`"plugin/shader/<texture name>"` to an absolute path, at most 64 entries, paths of at most 1024
-characters), and `ui.prefs` sets them the same way, except from a request whose file access is
+(`"plugin/shader/<texture name>"` to an absolute path), and `ui.prefs` sets them the same way, except from a request whose file access is
 confined: the picture is read again on later frames, so such a request can only remove pictures.
 A picture belongs to the texture's name, so reordering the textures in an update keeps each
 picture with its texture. Choosing a picture loads the background again. Removing a plugin, or
@@ -194,7 +193,7 @@ starting with `sc` and `Sc` belong to the host.
 
 The host refuses a shader, at install and at draw time, that:
 
-- is over 64 KiB, or is not UTF-8 WGSL that parses and validates;
+- is not UTF-8 WGSL that parses and validates;
 - has no `fn background`;
 - declares an entry point (`@vertex`, `@fragment`, `@compute`): the host supplies them;
 - declares a binding or a `uniform`, `storage` or `workgroup` variable: it reads only `sc`, the two
@@ -217,8 +216,8 @@ SolidCraft turns the background off before it restarts and says so when it start
 run. `textureSample` needs every neighbouring pixel to take the same path, which WGSL's uniformity
 rules check and refuse there.
 
-**Pictures.** `.png` or `.jpg`, at most 16 MiB each, 4 per shader; scaled down to 8192 pixels on a
-side.
+**Pictures.** `.png` or `.jpg`, any size, 4 per shader; scaled down only when larger than the
+graphics card's largest texture.
 
 **When it fails.** A shader that this graphics card will not compile, a picture that does not
 decode, or a plugin that is removed or turned off leaves the theme's background, writes one line in

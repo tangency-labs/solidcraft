@@ -6,7 +6,6 @@
       "description": "The value at a slash path in the panel's data.",
       "properties": {
         "bind": {
-          "maxLength": 1024,
           "pattern": "^/",
           "type": "string"
         }
@@ -42,7 +41,6 @@
         "label": {
           "anyOf": [
             {
-              "maxLength": 4096,
               "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
               "type": "string"
             },
@@ -86,7 +84,6 @@
         "label": {
           "anyOf": [
             {
-              "maxLength": 4096,
               "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
               "type": "string"
             },
@@ -176,7 +173,6 @@
         "text": {
           "anyOf": [
             {
-              "maxLength": 4096,
               "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
               "type": "string"
             },
@@ -254,7 +250,6 @@
         "label": {
           "anyOf": [
             {
-              "maxLength": 4096,
               "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
               "type": "string"
             },

@@ -21,33 +21,26 @@ fn requested(manifest: &Manifest) -> Grants {
             .iter()
             .map(|g| FileGrant { name: g.name.clone(), folder: PathBuf::new(), read: g.read, write: g.write })
             .collect(),
-        fuel: Some(rt.limits.fuel),
-        memory_mib: Some(rt.limits.memory_mib),
+        fuel: None,
+        memory_mib: None,
         input_folder: rt.permissions.input_folder,
     })
 }
 pub fn validate_grants(manifest: &Manifest, grants: &Grants) -> Result<()> {
     let asked = requested(manifest);
     let deny = || HostError::PermissionDenied { permission: "approval contains an unrequested, duplicate, invalid or excessive grant".into() };
-    if grants.command_groups.len() > 4 || grants.folders.len() > 32 || !grants.command_groups.is_subset(&asked.command_groups) {
+    if !grants.command_groups.is_subset(&asked.command_groups) {
         return Err(deny().into());
     }
     if grants.input_folder && !asked.input_folder {
         return Err(deny().into());
     }
-    // Fuel, like memory, approves exactly the manifest request within a fixed host ceiling.
-    if grants.fuel.is_some_and(|fuel| asked.fuel != Some(fuel) || !(1..=MAX_APPROVED_FUEL).contains(&fuel)) {
-        return Err(deny().into());
-    }
-    // Memory is approved as the manifest asks for it: no more, and never past the Wasm32 limit.
-    if grants.memory_mib.is_some_and(|memory| asked.memory_mib != Some(memory) || !(1..=MAX_MEMORY_MIB).contains(&memory)) {
-        return Err(deny().into());
-    }
+    // `fuel` and `memory_mib` approvals from before plugins had no limits are accepted and
+    // ignored: there is nothing left to approve.
     let mut names = BTreeSet::new();
     for grant in &grants.folders {
         if !names.insert(&grant.name)
             || !grant.folder.is_absolute()
-            || grant.folder.to_string_lossy().len() > 4096
             || grant.folder.to_string_lossy().chars().any(char::is_control)
             || (!grant.read && !grant.write)
             || !asked.folders.iter().any(|r| r.name == grant.name && (!grant.read || r.read) && (!grant.write || r.write))
@@ -72,9 +65,6 @@ pub fn store_grants(s: &mut Session, package: &install::Unpacked, mut grants: Gr
         return Err(invalid("invalid plugin id"));
     }
     validate_grants(manifest, &grants)?;
-    if !s.plugin_state.grants.contains_key(&manifest.id) && s.plugin_state.grants.len() >= 256 {
-        return Err(invalid("at most 256 stored plugin grants"));
-    }
     grants.folders.sort_by(|a, b| a.name.cmp(&b.name));
     grants.package_hash = Some(package.approval.clone());
     s.plugin_state.grants.insert(manifest.id.clone(), grants);
@@ -87,14 +77,9 @@ pub(super) fn check_remove_tree(root: &Path) -> Result<()> {
         return Ok(());
     }
     let mut pending = vec![root.to_path_buf()];
-    let mut entries = 0;
     while let Some(dir) = pending.pop() {
         check(&dir)?;
         for entry in std::fs::read_dir(dir).map_err(io)? {
-            entries += 1;
-            if entries > MAX_FILES {
-                return Err(invalid("installed package has too many entries"));
-            }
             let path = entry.map_err(io)?.path();
             check(&path)?;
             if std::fs::symlink_metadata(&path).map_err(io)?.is_dir() {

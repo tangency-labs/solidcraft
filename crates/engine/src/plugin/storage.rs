@@ -13,14 +13,9 @@ use crate::schema::plugin_storage::{BlobInfo, DataStatus, StorageData, StoredPlu
 use crate::{EngineError, Result, Session};
 use craft_plugin::HostError;
 
-/// The largest main document a plugin keeps in one design, written out.
-pub const MAX_DOCUMENT_BYTES: usize = 16 << 20;
-/// The most bytes of files one plugin keeps in one design.
-pub const MAX_BLOB_BYTES: u64 = 256 << 20;
-/// The most bytes of plugin data, all plugins together, in one design: the design file's own limit.
-pub const MAX_TOTAL_BYTES: u64 = 256 << 20;
-/// The most bytes one read of a file or of the main document returns (`get-blob`, `get-document`).
-pub const MAX_READ_BYTES: u32 = 1 << 20;
+// A plugin keeps as many files, and as much data, in a design as it needs, and a read returns as
+// much as it asks for. A design that grows past the design file limit is still saved in full;
+// the app says so, as for any design (see `solidcraft_io::limits`).
 
 /// The plugin whose run is under way, set by the host for that run alone (never from a design or a
 /// caller's parameters). Only it changes data, and only its own.
@@ -35,9 +30,6 @@ pub struct StorageCaller {
 
 fn denied(permission: impl Into<String>) -> EngineError {
     HostError::PermissionDenied { permission: permission.into() }.into()
-}
-fn limit(what: impl Into<String>) -> EngineError {
-    HostError::LimitExceeded { limit: what.into() }.into()
 }
 
 /// The plugin a read is for: the caller's own inside a plugin's run, else the one named.
@@ -135,6 +127,8 @@ pub(crate) fn put_replacing(s: &mut Session, caller: &StorageCaller, path: &str,
     }
     match bytes {
         Some(bytes) => {
+            // The copy the design keeps is made only when there is memory for it.
+            drop(buffer(bytes.len())?);
             data.insert(key, bytes.into());
         }
         None => {
@@ -142,27 +136,17 @@ pub(crate) fn put_replacing(s: &mut Session, caller: &StorageCaller, path: &str,
         }
     }
     data.insert(meta_key, meta.into());
-    if data.len() > plugin_data::MAX_FILES {
-        return Err(limit(format!("a design keeps at most {} files of plugin data", plugin_data::MAX_FILES)));
-    }
-    let total: u64 = data.values().map(|bytes| bytes.len() as u64).sum();
-    if total > MAX_TOTAL_BYTES {
-        return Err(limit("plugin data in one design is at most 256 MiB, all plugins together"));
-    }
-    let own: u64 = blobs(&data, &caller.id).iter().map(|blob| blob.bytes).sum();
-    if own > MAX_BLOB_BYTES {
-        return Err(limit("a plugin keeps at most 256 MiB of files in one design"));
+    if bytes.is_some() {
+        // What a design file cannot hold is said to the plugin now, not to the user at the next save.
+        solidcraft_io::plugin_file_fits(&s.doc, &data, path, &caller.id).map_err(|why| crate::params::bad("storage", why))?;
     }
     s.doc_mut().plugin_data = data;
     Ok(())
 }
 
-/// Writes the caller's main document, after checking its size.
+/// Writes the caller's main document, any size.
 pub(crate) fn put_document(s: &mut Session, caller: &StorageCaller, document: &Value) -> Result<u64> {
     let bytes = serde_json::to_vec(document).map_err(|e| crate::params::bad("storage.set", e.to_string()))?;
-    if bytes.len() > MAX_DOCUMENT_BYTES {
-        return Err(limit("a plugin's main document is at most 16 MiB"));
-    }
     put(s, caller, DATA, Some(&bytes))?;
     Ok(bytes.len() as u64)
 }
@@ -204,28 +188,43 @@ pub struct BlobBytes {
 }
 
 /// `len` bytes of `bytes` from `offset`; none past the end.
-fn part_of(bytes: &[u8], offset: u64, len: u32) -> Vec<u8> {
+fn part_of(bytes: &[u8], offset: u64, len: u32) -> Result<Vec<u8>> {
     let start = usize::try_from(offset).unwrap_or(usize::MAX).min(bytes.len());
     let end = start.saturating_add(len as usize).min(bytes.len());
-    bytes.get(start..end).unwrap_or_default().to_vec()
+    let part = bytes.get(start..end).unwrap_or_default();
+    let mut out = buffer(part.len())?;
+    out.extend_from_slice(part);
+    Ok(out)
+}
+
+/// An empty buffer with room for `len` bytes. Memory the computer cannot give fails the plugin's
+/// call, never the app.
+pub(crate) fn buffer(len: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| out_of_memory())?;
+    Ok(out)
+}
+
+/// What a plugin's call gets when the computer has no memory left for what it asked.
+pub(crate) fn out_of_memory() -> HostError {
+    HostError::Exhausted { limit: "memory_mib".into(), allowed: craft_plugin::MAX_MEMORY_MIB as u64 }
 }
 
 fn check_len(cmd: &str, len: u32) -> Result<()> {
-    if (1..=MAX_READ_BYTES).contains(&len) { Ok(()) } else { Err(crate::params::bad(cmd, format!("`len` must be 1 to {MAX_READ_BYTES}"))) }
+    if len >= 1 { Ok(()) } else { Err(crate::params::bad(cmd, "`len` must be at least 1")) }
 }
 
 /// Writes the running plugin's file `name` from its bytes, as they are (the `storage` interface's
 /// `put-blob`): a cache file when `cache`; `append` adds them to its end. One name is one file, so
-/// writing it as the other kind moves it, checked with every limit before anything changes. The
-/// file's size.
+/// writing it as the other kind moves it. A file the design could not be saved with, or that there
+/// is no memory for, changes nothing. The file's size.
 pub(crate) fn write_blob(s: &mut Session, name: &str, data: &[u8], cache: bool, append: bool) -> Result<u64> {
     let caller = writer(s)?;
     let path = format!("{}{name}", if cache { CACHE } else { BLOBS });
-    let mut bytes = if append {
-        blob_path(&s.doc, &caller.id, name).and_then(|(path, _)| blob(&s.doc, &caller.id, &path)).map(<[u8]>::to_vec).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let kept =
+        if append { blob_path(&s.doc, &caller.id, name).and_then(|(path, _)| blob(&s.doc, &caller.id, &path)) } else { None }.unwrap_or_default();
+    let mut bytes = buffer(kept.len().saturating_add(data.len()))?;
+    bytes.extend_from_slice(kept);
     bytes.extend_from_slice(data);
     let other = format!("{}{name}", if cache { BLOBS } else { CACHE });
     put_replacing(s, &caller, &path, Some(&bytes), Some(&other))?;
@@ -239,7 +238,7 @@ pub(crate) fn read_blob(s: &Session, plugin: Option<&str>, name: &str, offset: u
     check_len(CMD, len)?;
     let (path, cache) = blob_path(&s.doc, &id, name).ok_or_else(|| crate::params::bad(CMD, format!("{id} keeps no file named {name}")))?;
     let bytes = blob(&s.doc, &id, &path).unwrap_or_default();
-    Ok(BlobBytes { data: part_of(bytes, offset, len), cache, bytes: bytes.len() as u64 })
+    Ok(BlobBytes { data: part_of(bytes, offset, len)?, cache, bytes: bytes.len() as u64 })
 }
 
 /// Up to `len` bytes of a plugin's main document, its saved JSON, from `offset`, and its whole
@@ -249,7 +248,7 @@ pub(crate) fn read_document(s: &Session, plugin: Option<&str>, offset: u64, len:
     let id = reader(s, CMD, plugin)?;
     check_len(CMD, len)?;
     let bytes = blob(&s.doc, &id, DATA).unwrap_or_default();
-    Ok((part_of(bytes, offset, len), bytes.len() as u64))
+    Ok((part_of(bytes, offset, len)?, bytes.len() as u64))
 }
 
 /// The bytes of one of a plugin's files, by its full name (`blobs/<name>` or `cache/<name>`).
@@ -262,7 +261,7 @@ pub fn blob<'a>(doc: &'a Document, id: &str, path: &str) -> Option<&'a [u8]> {
 #[cfg(not(target_arch = "wasm32"))]
 fn installed(s: &Session, id: &str) -> Option<craft_plugin::Manifest> {
     let dir = s.plugin_state.packages.get(id).map(std::path::PathBuf::from).or_else(|| s.plugin_state.plugins_dir().map(|dir| dir.join(id)))?;
-    let bytes = solidcraft_io::vfs::read(&dir.join("plugin.json").to_string_lossy(), super::MAX_MANIFEST_BYTES).ok()?;
+    let bytes = solidcraft_io::vfs::read(&dir.join("plugin.json").to_string_lossy(), usize::MAX).ok()?;
     super::parse_package_manifest(&bytes, id, &dir).ok()
 }
 #[cfg(target_arch = "wasm32")]

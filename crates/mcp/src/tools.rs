@@ -927,7 +927,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              though a stopped export may still write its file. One already applying on the window thread can't be \
              cancelled: the error says so, and it will still finish. With `connection` (and `id`) from `running`, \
              cancels that request of another client of the same app instead (one a lost session left running). \
-             Headless calls always run to their end, so there is nothing to cancel.",
+             Headless, one call runs at a time, so there is nothing for it to cancel.",
             object(
                 json!({
                     "connection": {"type": "integer", "description": "Another client's connection, from `running`"},

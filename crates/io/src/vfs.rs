@@ -49,8 +49,23 @@ mod imp {
         if !f.metadata()?.is_file() {
             return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
         }
-        let mut out = Vec::with_capacity(meta.len().min(16 << 20) as usize);
-        std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, max as u64 + 1), &mut out)?;
+        // Memory is reserved fallibly, so a file larger than the computer can hold (a caller may
+        // pass `usize::MAX`: no cap) is an error, never an abort.
+        let oom = || Error::new(ErrorKind::OutOfMemory, "not enough memory to read the file");
+        let mut out = Vec::new();
+        out.try_reserve_exact(usize::try_from(meta.len()).unwrap_or(usize::MAX).min(max)).map_err(|_| oom())?;
+        let mut reader = std::io::Read::take(&mut f, (max as u64).saturating_add(1));
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let read = match std::io::Read::read(&mut reader, &mut chunk) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            out.try_reserve(read).map_err(|_| oom())?;
+            out.extend_from_slice(chunk.get(..read).unwrap_or_default());
+        }
         if out.len() > max {
             // The file grew or was replaced. The buffer only holds max + 1 bytes.
             let size = f.metadata()?.len().max(out.len() as u64);
@@ -88,13 +103,21 @@ mod imp {
     /// `f` with the regular file at `path` open for reading, whatever its size: for reading part
     /// of a file too large to [`read`], such as a `.zip`'s list of entries.
     pub fn with_reader<T>(path: &str, f: impl FnOnce(&mut dyn ReadSeek) -> T) -> Result<T> {
+        open(path).map(|mut file| f(&mut file))
+    }
+    /// The regular file at `path` open for reading, for a caller that keeps it open.
+    pub fn open(path: &str) -> Result<Box<dyn ReadSeek + Send>> {
         check(path)?;
         touched();
-        let mut file = std::fs::File::open(path)?;
+        // Before opening, which waits on a FIFO; the handle decides, as in [`read`].
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+        }
+        let file = std::fs::File::open(path)?;
         if !file.metadata()?.is_file() {
             return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
         }
-        Ok(f(&mut file))
+        Ok(Box::new(file))
     }
     /// The file's modification time and size (`None`: not there, or the platform keeps no times).
     pub fn stamp(path: &str) -> Option<(std::time::SystemTime, u64)> {
@@ -291,6 +314,10 @@ mod imp {
     pub fn with_reader<T>(path: &str, f: impl FnOnce(&mut dyn ReadSeek) -> T) -> Result<T> {
         let bytes = FILES.with(|f| f.borrow().get(path).cloned()).ok_or_else(|| missing(path))?;
         Ok(f(&mut std::io::Cursor::new(bytes.as_slice())))
+    }
+    /// The file's bytes open for reading, to match the native signature.
+    pub fn open(path: &str) -> Result<Box<dyn ReadSeek + Send>> {
+        Ok(Box::new(std::io::Cursor::new(read(path, usize::MAX)?)))
     }
     /// Browser storage keeps no modification times.
     pub fn stamp(_path: &str) -> Option<(std::time::SystemTime, u64)> {

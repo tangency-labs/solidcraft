@@ -1675,7 +1675,6 @@ fn start(app: &mut SolveApp) {
     }
 
     scratch.disabled_plugins = app.session.disabled_plugins.clone();
-    scratch.plugin_limits = app.session.plugin_limits;
     scratch.libraries = std::sync::Arc::clone(&app.session.libraries);
     crate::print_face_ui::sync(&mut scratch, &app.preferences);
     if insert {
@@ -3703,8 +3702,6 @@ mod tests {
                 field: "file".into(),
                 reason: "none of the assembly's parts could be found or read".into(),
             },
-            requested_limits: None,
-            fixed_budget: false,
             messages: Vec::new(),
         };
         let failure = LoadFailure::from(solidcraft_engine::EngineError::PluginFailed(Box::new(failure)));

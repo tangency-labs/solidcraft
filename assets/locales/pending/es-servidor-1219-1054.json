@@ -11,7 +11,6 @@
     "prefs.graphics_page.supersampling_adaptive_tip": "El supermuestreo se aplica solo mientras la vista está quieta, de modo que la órbita va a toda velocidad. Desactivado: se aplica siempre.",
     "prefs.mouse_gestures_tip": "Mantener pulsado el botón derecho y mover el puntero abre un anillo de herramientas; muévete sobre una herramienta para iniciarla. Un clic derecho sin movimiento sigue abriendo el menú habitual.",
     "prefs.plugin_effect_tip": "Este efecto del plugin está activado. Desactivado: el efecto se detiene; el plugin sigue instalado y su tarjeta en Plugins vuelve a activar el efecto.",
-    "prefs.plugins_advanced_limits_tip": "Muestra los límites de combustible y de memoria que se aplican a todos los plugins. Desactivado: quedan plegados.",
     "prefs.privacy.share_tip": "Envía recuentos anónimos de cómo se usa SolidCraft, una vez al día. La nota de abajo enumera lo que se envía. Desactivado: no se envía nada.",
     "prefs.reopen_designs_tip": "SolidCraft arranca con los diseños que estaban abiertos al cerrarlo por última vez. Desactivado: no se reabre ninguno.",
     "prefs.sketch.prefer_free_points_tip": "Donde varios puntos de boceto están uno encima de otro, un clic toma uno que todavía se puede mover. Desactivado: toma el que se dibujó primero.",

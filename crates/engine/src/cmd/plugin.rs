@@ -28,13 +28,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("plugin, entry, params: open the normal form through ui.start; scripts and MCP receive interactive_required; call the entry with params instead"),
     CommandSpec::new("plugin.grants", "Plugin Approvals", checked!("plugin.grants", grants)).icon("inspect").noundo().doc_only()
         .contract(&TypedContract::<GrantsParams>::new()).output(output_schema_for::<GrantsResult>)
-        .params("What the user approved for each plugin (command groups, folders, memory, input_folder), the package each approval is bound to and its status: current, changed (install and approve again), not_installed or unreadable; runs no plugin code"),
+        .params("What the user approved for each plugin (command groups, folders, input_folder), the package each approval is bound to and its status: current, changed (install and approve again), not_installed or unreadable; runs no plugin code"),
     CommandSpec::new("plugin.inspect", "Inspect Plugin", checked!("plugin.inspect", inspect)).icon("inspect").noundo().doc_only()
         .contract(&TypedContract::<InspectParams>::new()).output(output_schema_for::<InspectResult>)
         .params("path: plugin package folder; returns inert manifest and approval hash covering manifest and component; runs no plugin code"),
     CommandSpec::new("plugin.install", "Install Plugin", checked!("plugin.install", install)).icon("import").noundo().doc_only()
         .contract(&TypedContract::<InstallParams>::new()).output(output_schema_for::<InstallResult>)
-        .params("path?: plugin .zip, url?: owner/repo[@ref], or an HTTPS repository or release URL on github.com (exactly one of path/url; the Mac App Store build refuses url with unsupported_capability install_from_url); URL installs require both hashes from a reviewed dry run; repository?: GitHub owner/repo to preserve for an update installed from a local path; approval?: exact hash from a reviewed dry run (mismatch refuses installation), archive?: exact .zip hash from that dry run (any changed file refuses installation), replace?: bool (required to replace an installed plugin of the same id), dry_run?: bool, approve?: {command_groups, folders: [{name, path, read, write}], fuel?: exactly the manifest's limits.fuel, at most 10000000000000, memory_mib?: exactly the manifest's limits.memory_mib, allowed above the user's ceiling for this package, input_folder?: bool, only for an importer that asks for it}; validates requested approvals and checks the .zip (one plugin, safe paths, size caps, manifest) and unpacks it into the plugins folder; runs no plugin code"),
+        .params("path?: plugin .zip, url?: owner/repo[@ref], or an HTTPS repository or release URL on github.com (exactly one of path/url; the Mac App Store build refuses url with unsupported_capability install_from_url); URL installs require both hashes from a reviewed dry run; repository?: GitHub owner/repo to preserve for an update installed from a local path; approval?: exact hash from a reviewed dry run (mismatch refuses installation), archive?: exact .zip hash from that dry run (any changed file refuses installation), replace?: bool (required to replace an installed plugin of the same id), dry_run?: bool, approve?: {command_groups, folders: [{name, path, read, write}], fuel?/memory_mib?: accepted and ignored (plugins have no fuel or memory limit), input_folder?: bool, only for an importer that asks for it}; validates requested approvals and checks the .zip (one plugin, safe paths, manifest) and unpacks it into the plugins folder; runs no plugin code"),
     CommandSpec::new("plugin.last_failure", "Plugin Last Failure", checked!("plugin.last_failure", last_failure)).icon("inspect").noundo().read_only()
         .contract(&TypedContract::<LastFailureParams>::new()).output(output_schema_for::<LastFailureResult>)
         .params("No parameters. For a plugin's own code: its last failed run ({entry, at_ms, message}) until a run of it succeeds, so it can say in its panel what went wrong last time (a memory or time limit, a refused permission); null when there is none, and outside a plugin run. Needs no command group"),
@@ -78,37 +78,16 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let package = plugin::read_package(&p.path)?;
     s.plugin_state.refresh_stored();
     s.plugin_state.packages.insert(package.manifest.id.clone(), p.path.clone());
-    let limits = plugin::host_limits_for(s, &package.manifest.id, &package.approval);
-    let limits_error = package
-        .manifest
-        .runtime
-        .as_ref()
-        .and_then(|r| if r.is_importer() { limits.check_importer(&r.limits) } else { limits.check(&r.limits) }.err())
-        .map(|error| {
-            plugin::PluginFailure {
-                requested_limits: package.requested_limits.clone(),
-                fixed_budget: false,
-                messages: Vec::new(),
-                plugin: package.manifest.name.clone(),
-                file: None,
-                exporting: false,
-                error,
-            }
-            .text()
-        });
     serde_json::to_value(InspectResult {
         granted_capabilities: package.manifest.granted_capabilities(),
         manifest: package.manifest,
         approval: package.approval,
-        host_limits: limits,
-        within_host_limits: limits_error.is_none(),
-        limits_error,
         param_warnings: vec![],
     })
     .map_err(|e| bad("plugin.inspect", e.to_string()))
 }
 fn install(s: &mut Session, p: &Value) -> Result<Value> {
-    use plugin::install::{InstallError, read_zip, unpack};
+    use plugin::install::{InstallError, open, open_zip};
     // Serde also accepts sequences for structs; approvals must use the declared object shape.
     if !p.is_object() {
         return Err(bad("plugin.install", "parameters must be an object"));
@@ -132,33 +111,41 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         }
         .into());
     }
-    let (zip, source): (Vec<u8>, Option<(plugin::github::Source, String)>) = match (p.path.as_deref(), p.url.as_deref()) {
-        (Some(path), None) => (read_zip(path).map_err(crate::EngineError::Other)?, None),
-        (None, Some(_)) if !plugin::install::NETWORK_INSTALLS => return Err(plugin::install::network_install_refused().into()),
-        (None, Some(url)) => {
-            let source = plugin::github::Source::parse(url)?;
-            if !p.dry_run && (p.approval.as_ref().is_none_or(String::is_empty) || p.archive.as_ref().is_none_or(String::is_empty)) {
-                return Err(craft_plugin::HostError::InvalidInput {
-                    field: "approval".into(),
-                    reason: "URL installation needs approval and archive from a reviewed dry_run".into(),
+    // A downloaded `.zip` stays on the disk while it is read; dropping this removes it.
+    #[cfg(not(target_arch = "wasm32"))]
+    let fetched;
+    let (zip, source): (Box<dyn solidcraft_io::vfs::ReadSeek + Send>, Option<(plugin::github::Source, String)>) =
+        match (p.path.as_deref(), p.url.as_deref()) {
+            (Some(path), None) => (open_zip(path).map_err(crate::EngineError::Other)?, None),
+            (None, Some(_)) if !plugin::install::NETWORK_INSTALLS => return Err(plugin::install::network_install_refused().into()),
+            (None, Some(url)) => {
+                let source = plugin::github::Source::parse(url)?;
+                if !p.dry_run && (p.approval.as_ref().is_none_or(String::is_empty) || p.archive.as_ref().is_none_or(String::is_empty)) {
+                    return Err(craft_plugin::HostError::InvalidInput {
+                        field: "approval".into(),
+                        reason: "URL installation needs approval and archive from a reviewed dry_run".into(),
+                    }
+                    .into());
                 }
-                .into());
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let client = s.plugin_state.http.clone().unwrap_or_default();
+                    let (package, offer) = plugin::github::package(&source, &client.get, &client.download).map_err(crate::EngineError::Other)?;
+                    fetched = package;
+                    let zip = std::fs::File::open(fetched.path()).map_err(|e| crate::EngineError::Other(e.to_string()))?;
+                    (Box::new(zip), Some((source, offer.version)))
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = source;
+                    return Err(failed(InstallError::NoPluginsFolder));
+                }
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let client = s.plugin_state.http.clone().unwrap_or_default();
-                let (zip, offer) = plugin::github::package(&source, &client.get, &client.download).map_err(crate::EngineError::Other)?;
-                (zip, Some((source, offer.version)))
+            _ => {
+                return Err(craft_plugin::HostError::InvalidInput { field: "url".into(), reason: "provide exactly one of path or url".into() }.into());
             }
-            #[cfg(target_arch = "wasm32")]
-            {
-                let _ = source;
-                return Err(failed(InstallError::NoPluginsFolder));
-            }
-        }
-        _ => return Err(craft_plugin::HostError::InvalidInput { field: "url".into(), reason: "provide exactly one of path or url".into() }.into()),
-    };
-    let mut plugin = unpack(&zip).map_err(failed)?;
+        };
+    let mut plugin = open(zip).map_err(failed)?;
     if let Some((_, version)) = &source
         && plugin.manifest.version.strip_prefix('v').unwrap_or(&plugin.manifest.version) != version
     {
@@ -217,6 +204,8 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         // Its entries resolve at once, as an inspected package's do.
         s.plugin_state.packages.insert(manifest.id.clone(), folder.to_string_lossy().into_owned());
     }
+    // Nothing is decoded before the user approved the package; installed, its pictures are checked.
+    let param_warnings = if installed { plugin.swatch_warnings() } else { plugin.review_warnings() };
     let runtime = manifest.runtime.as_ref();
     let keys = |kind: craft_plugin::shader::ShaderKind| -> Vec<String> {
         manifest.shaders.iter().filter(|shader| shader.kind == kind).map(|shader| format!("{}/{}", manifest.id, shader.id)).collect()
@@ -239,7 +228,6 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         extensions: manifest.extensions.clone(),
         permissions: runtime.map(|r| r.permissions.clone()).unwrap_or_default(),
         limits: runtime.map(|r| r.limits.clone()),
-        host_limits: s.plugin_limits,
         commands: runtime.map(|r| r.commands.iter().cloned().collect()).unwrap_or_default(),
         entries: runtime.map(|r| r.entries.iter().map(|e| format!("{}.{}", manifest.id, e.name)).collect()).unwrap_or_default(),
         entry_points: runtime.map(|r| r.entries.clone()).unwrap_or_default(),
@@ -257,7 +245,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         replaces,
         installed,
         folder: folder.to_string_lossy().into_owned(),
-        param_warnings: plugin.swatch_warnings(),
+        param_warnings,
     })
     .map_err(|e| bad("plugin.install", e.to_string()))
 }
@@ -356,36 +344,29 @@ fn mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let state = s.model.state();
     let body = state.body(&p.body).ok_or_else(|| bad("model.mesh", "unknown body"))?;
     let mesh = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(p.tolerance))?;
-    // (sharing never changes the triangle count, so a body over that limit is refused before any
-    // array of its corners is built)
-    if mesh.triangles.len() > MESH_MAX_TRIANGLES {
-        return Err(bad(
-            "model.mesh",
-            format!("mesh exceeds the plugin transfer budget: {} triangles, at most {MESH_MAX_TRIANGLES}", mesh.triangles.len()),
-        ));
-    }
     let (positions, triangles) = shared_corners(mesh.positions.iter().map(|v| [v.x, v.y, v.z]), &mesh.triangles)?;
     let component = body.component;
     let result = MeshResult { body: p.body, component, frame: "component-local-mm".into(), positions, triangles, param_warnings: vec![] };
     serde_json::to_value(result).map_err(|e| bad("model.mesh", e.to_string()))
 }
 
-/// The most distinct vertices `model.mesh` hands a plugin.
-const MESH_MAX_VERTICES: usize = 8192;
-/// The most triangles `model.mesh` hands a plugin.
-const MESH_MAX_TRIANGLES: usize = 16384;
-
 /// `positions` and `triangles` with each vertex at exactly the position of an earlier one replaced
 /// by that one, in first-seen order. A mesh body comes with three corners of its own per triangle;
-/// shared, a corner counts once against the transfer budget. Positions are compared exactly (`-0`
-/// and `0` are the same point), so no vertex moves and no triangle changes shape; a vertex that is
-/// not finite is never shared. Refused as soon as more than [`MESH_MAX_VERTICES`] distinct vertices
-/// are seen, so what is built stays within the budget.
+/// shared, a corner is sent once. Positions are compared exactly (`-0` and `0` are the same point),
+/// so no vertex moves and no triangle changes shape; a vertex that is not finite is never shared.
+/// A mesh of any size is handed over.
 pub(crate) fn shared_corners(positions: impl ExactSizeIterator<Item = [f64; 3]>, triangles: &[[u32; 3]]) -> Result<(Vec<[f64; 3]>, Vec<[u32; 3]>)> {
     let corners = positions.len();
-    let mut first: std::collections::HashMap<[u64; 3], u32> = std::collections::HashMap::with_capacity(corners.min(MESH_MAX_VERTICES));
-    let mut shared: Vec<[f64; 3]> = Vec::with_capacity(corners.min(MESH_MAX_VERTICES));
-    let mut remap: Vec<u32> = Vec::with_capacity(corners);
+    // Memory the computer cannot give for a large mesh fails this call, never the app.
+    let no_room = |_| crate::plugin::storage::out_of_memory();
+    let mut first: std::collections::HashMap<[u64; 3], u32> = std::collections::HashMap::new();
+    first.try_reserve(corners).map_err(no_room)?;
+    let mut shared: Vec<[f64; 3]> = Vec::new();
+    shared.try_reserve_exact(corners).map_err(no_room)?;
+    let mut remap: Vec<u32> = Vec::new();
+    remap.try_reserve_exact(corners).map_err(no_room)?;
+    let mut out: Vec<[u32; 3]> = Vec::new();
+    out.try_reserve_exact(triangles.len()).map_err(no_room)?;
     for p in positions {
         let next = u32::try_from(shared.len()).map_err(|_| bad("model.mesh", "mesh has too many vertices"))?;
         let index = if p.iter().all(|c| c.is_finite()) {
@@ -395,27 +376,18 @@ pub(crate) fn shared_corners(positions: impl ExactSizeIterator<Item = [f64; 3]>,
             next
         };
         if index == next {
-            if shared.len() == MESH_MAX_VERTICES {
-                return Err(bad(
-                    "model.mesh",
-                    format!("mesh exceeds the plugin transfer budget: more than {MESH_MAX_VERTICES} distinct vertices (of {corners} corners)"),
-                ));
-            }
             shared.push(p);
         }
         remap.push(index);
     }
-    let triangles = triangles
-        .iter()
-        .map(|t| {
-            let corner = |i: u32| usize::try_from(i).ok().and_then(|i| remap.get(i).copied());
-            match (corner(t[0]), corner(t[1]), corner(t[2])) {
-                (Some(a), Some(b), Some(c)) => Ok([a, b, c]),
-                _ => Err(bad("model.mesh", "mesh triangle names a vertex it does not have")),
-            }
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok((shared, triangles))
+    for t in triangles {
+        let corner = |i: u32| usize::try_from(i).ok().and_then(|i| remap.get(i).copied());
+        let (Some(a), Some(b), Some(c)) = (corner(t[0]), corner(t[1]), corner(t[2])) else {
+            return Err(bad("model.mesh", "mesh triangle names a vertex it does not have"));
+        };
+        out.push([a, b, c]);
+    }
+    Ok((shared, out))
 }
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -424,7 +396,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
     if let Some(root) = s.plugin_state.plugins_dir()
         && let Ok(folders) = std::fs::read_dir(root)
     {
-        for folder in folders.flatten().take(1024) {
+        for folder in folders.flatten() {
             let path = folder.path().to_string_lossy().into_owned();
             if let Ok(package) = plugin::with_installed(s, &path, || plugin::read_package(&path)) {
                 s.plugin_state.register_discovered(package.manifest.id, path);
@@ -494,8 +466,6 @@ fn grants(s: &mut Session, _p: &Value) -> Result<Value> {
                 package_hash: grants.package_hash.clone(),
                 command_groups: grants.command_groups.clone(),
                 folders: grants.folders.clone(),
-                fuel: grants.fuel,
-                memory_mib: grants.memory_mib,
                 input_folder: grants.input_folder,
             }
         })
@@ -594,7 +564,7 @@ fn precompile(s: &mut Session, p: &Value) -> Result<Value> {
         let root = s.plugin_state.plugins_dir().ok_or_else(|| bad("plugin.precompile", "no plugins folder configured"))?;
         let folders = std::fs::read_dir(root).map_err(|_| bad("plugin.precompile", "unknown installed plugin"))?;
         let mut found = None;
-        for folder in folders.flatten().take(1024) {
+        for folder in folders.flatten() {
             let path = folder.path().to_string_lossy().into_owned();
             if !plugin::is_installed_folder(s, &path) {
                 continue;

@@ -2547,6 +2547,64 @@ fn design_notifications_run_on_the_command_worker_and_return_panel_data() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A listener has no time limit. Switching its plugin off, or taking its approval back, ends one
+/// that never finishes, and leaves no failure behind.
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn switching_a_plugin_off_or_revoking_it_ends_its_endless_listener() {
+    let root = plugin_package_for_worker_test("endless-listener");
+    let dir = root.join("sample");
+    let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+    let endless = include_str!("plugin_fixture.wat")
+        .replace("PLUGIN_PACKAGE", package)
+        .replace("PLUGIN_VERSION", version)
+        .replace("i32.const 0\n    )\n    (data", "(loop $forever br $forever)\n      i32.const 0\n    )\n    (data");
+    std::fs::write(dir.join("plugin.wasm"), wat::parse_str(endless).unwrap()).unwrap();
+    let manifest = json!({
+        "id":"sample","name":"Worker sample","version":"1","capabilities":["commands@0.1","design@0.1"],
+        "runtime":{"module":"plugin.wasm","entries":[{"name":"refresh","effect":"read"}],"commands":[],
+            "listeners":[{"entry":"refresh","on":["design.changed"]}]}
+    });
+    std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+    for revoke in [false, true] {
+        let mut h = Harness::new();
+        let inspected = h.app.session.execute("plugin.inspect", &json!({"path":dir})).unwrap();
+        let grants = solidcraft_engine::plugin::Grants { package_hash: Some(inspected["approval"].as_str().unwrap().into()), ..Default::default() };
+        h.app.preferences.plugin_grants.insert("sample".into(), grants);
+        h.app.now = 1.0;
+        crate::plugin_events::observe(&mut h.app);
+        h.app.now = 1.11;
+        crate::plugin_events::tick(&mut h.app, &h.ctx);
+        let listener = crate::plugin_events::progress(&h.app).expect("the listener runs");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        h.app.now = 1.12;
+        crate::plugin_events::tick(&mut h.app, &h.ctx);
+        assert!(crate::plugin_events::progress(&h.app).is_some_and(|p| std::sync::Arc::ptr_eq(&p, &listener)) && !listener.is_cancelled());
+
+        if revoke {
+            h.app.preferences.plugin_grants.remove("sample");
+        } else {
+            h.app.preferences.disabled_plugins.insert("sample".into());
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::plugin_events::progress(&h.app).is_some_and(|p| std::sync::Arc::ptr_eq(&p, &listener)) {
+            assert!(std::time::Instant::now() < until, "revoke {revoke}: the listener still runs");
+            crate::plugin_events::tick(&mut h.app, &h.ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(listener.is_cancelled(), "revoke {revoke}");
+        assert!(h.app.session.plugin_state.listener_failures.is_empty(), "{:?}", h.app.session.plugin_state.listener_failures);
+        // The change is asked again of the plugins that still listen: none here, so it comes to rest.
+        for step in 1..=5 {
+            h.app.now = 2.0 + f64::from(step);
+            crate::plugin_events::tick(&mut h.app, &h.ctx);
+            crate::plugin_events::drain(&mut h.app).unwrap();
+        }
+        assert!(h.app.plugins.events.take_due(100.0).is_none(), "revoke {revoke}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// A listener's time limit is the wall clock in the app, so a busy machine counts against it. In
 /// these tests the harness stops that clock, and the stopped clock goes with the call to the
 /// worker that runs it: the worker's session reads it, and a listener with a 1 ms limit returns its
@@ -2582,12 +2640,6 @@ fn a_busy_machine_cannot_stop_a_test_listener_on_the_command_worker() {
     h.app.now = 1.0;
     crate::plugin_events::observe(&mut h.app);
     h.app.now = 1.11;
-    let mut worker_clock_stopped = None;
-    crate::plugin_events::tick_with_spawner_for_test(&mut h.app, &h.ctx, |scratch, _| {
-        worker_clock_stopped = Some(scratch.plugin_state.time_limit_clock_stopped());
-        None
-    });
-    assert_eq!(worker_clock_stopped, Some(true), "the listener's worker reads the harness's stopped clock");
     h.app.now = 1.22;
     crate::plugin_events::tick(&mut h.app, &h.ctx);
     crate::plugin_events::drain(&mut h.app).unwrap();
@@ -2638,7 +2690,7 @@ fn plugin_execution_is_off_thread_even_with_agent_off_thread_disabled() {
 #[test]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn a_plugin_result_is_discarded_after_design_or_selection_changes() {
-    for context in ["document", "expected_design", "selection", "plugin_limits", "plugin_grants"] {
+    for context in ["document", "expected_design", "selection", "plugin_grants"] {
         let (mut h, tx) = agent_harness();
         h.app.preferences.language = if context == "selection" { "ja" } else { "en" }.into();
         h.app.run("solid.box", json!({"length":1,"width":1,"height":1,"corner":[200,200,200]})).unwrap();
@@ -2676,8 +2728,6 @@ fn a_plugin_result_is_discarded_after_design_or_selection_changes() {
         assert!(h.app.agent_computing().is_some());
         if matches!(context, "document" | "expected_design") {
             h.app.run("solid.box", json!({"length":2,"width":2,"height":2,"corner":[100,100,100]})).unwrap();
-        } else if context == "plugin_limits" {
-            crate::prefs::set(&mut h.app, &json!({"plugin_max_memory_mib":512})).unwrap();
         } else if context == "plugin_grants" {
             crate::prefs::set(&mut h.app, &json!({"plugin_grants":{}})).unwrap();
             assert!(!h.app.session.plugin_state.grants.contains_key("sample"));
@@ -3983,18 +4033,17 @@ fn design_notifications_coalesce_changes_during_a_running_listener() {
 }
 
 #[test]
-fn listener_panel_adoption_budgets_the_panels_still_open_at_completion() {
+fn listener_panel_adoption_takes_only_the_panels_still_open_at_completion() {
     use solidcraft_engine::plugin::{PanelPackage, ui};
     fn package(panels: usize) -> PanelPackage {
         let mut data = std::collections::BTreeMap::new();
         for index in 0..panels {
             let mut panel = ui::PanelData::default();
             panel.set_data(&[ui::Datum { path: "/text".into(), value: ui::UiValue::Text("x".repeat(900 * 1024)) }]).unwrap();
-            // Leave updates pending: those bytes count before the next rendering frame.
             data.insert(format!("panel{index}"), panel);
         }
         PanelPackage {
-            name: "Budget test".into(),
+            name: "Adoption test".into(),
             approval: "approved".into(),
             declarations: ui::Declarations::default(),
             data,
@@ -4019,9 +4068,11 @@ fn listener_panel_adoption_budgets_the_panels_still_open_at_completion() {
     assert_eq!(candidate.plugin_state.panels, result.panels, "all-open results are adopted unchanged");
     let before = h.app.session.plugin_state.panels.clone();
     let remaining = ["b", "c"].into_iter().map(String::from).collect();
-    assert!(crate::plugin_events::panel_candidate(&h.app, &result, &remaining).is_none(), "keeping A's live data would exceed 16 MiB");
-    assert_eq!(h.app.session.plugin_state.panels, before, "rejected candidates publish nothing");
-    // A worker retried with A closed must keep its eight live panels in its budget.
+    // A closed meanwhile: its live data stays beside C's new data, more than the old 16 MiB in all.
+    let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &remaining).unwrap();
+    assert_eq!(candidate.plugin_state.panels["a"], before["a"], "A keeps its eight live panels");
+    assert_eq!(candidate.plugin_state.panels["c"], result.panels["c"], "C's new data is taken");
+    assert_eq!(h.app.session.plugin_state.panels, before, "a candidate publishes nothing by itself");
     result.panels = before.clone();
     let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &remaining).unwrap();
     assert_eq!(candidate.plugin_state.panels, before);

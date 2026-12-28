@@ -14,7 +14,7 @@ theme's `name`. A plugin with themes needs no runtime.
 | `id` | yes | Lowercase letters, digits and `-`, unique in the plugin. The preference names it `plugin:<plugin-id>/<id>`. |
 | `source` | yes | A `.json` file name in the plugin's folder (lowercase, no folders). |
 
-A plugin declares at most 8 themes. Each theme file is at most 64 KiB.
+A plugin may declare any number of themes, and a theme file may be any size.
 
 ```json
 {

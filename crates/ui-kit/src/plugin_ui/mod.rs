@@ -25,9 +25,6 @@ mod tests;
 
 /// The plugin UI version a kit tree has. Version 2 trees go through [`legacy`].
 pub const VERSION: u32 = 3;
-pub const MAX_NODES: usize = 512;
-pub const MAX_DEPTH: usize = 16;
-pub const MAX_TEXT: usize = 4096;
 
 /// Every kit function a plugin may call: the ones marked `#[plugin]`.
 pub static KIT: &[&Export] = &[
@@ -119,8 +116,6 @@ pub enum Refusal {
         id: String,
         entry: String,
     },
-    TooMany,
-    TooDeep,
     /// A version 2 tree outside version 2's own vocabulary.
     Version2(legacy::Refusal),
 }
@@ -136,8 +131,6 @@ impl std::fmt::Display for Refusal {
             Self::NoChildren { control } => write!(f, "ui.no-children: `{control}` holds no other controls"),
             Self::DuplicateId { id } => write!(f, "ui.duplicate-id: `{id}`"),
             Self::UnknownEntry { id, entry } => write!(f, "ui.unknown-entry: `{id}` names `{entry}`, which the plugin doesn't declare"),
-            Self::TooMany => write!(f, "limit-exceeded: at most {MAX_NODES} nodes"),
-            Self::TooDeep => write!(f, "limit-exceeded: at most {MAX_DEPTH} levels"),
             Self::Version2(refusal) => refusal.fmt(f),
         }
     }
@@ -146,24 +139,10 @@ impl std::fmt::Display for Refusal {
 /// Props every node may have, whatever its control.
 const NODE_KEYS: &[&str] = &["control", "id", "children", "enabled"];
 
-/// Check a tree's size: at most [`MAX_NODES`] nodes and [`MAX_DEPTH`] levels. It is the tree as the
-/// plugin wrote it, before [`legacy`] rewrites it, so the rows added there never make a panel too
-/// large. Everything that walks a tree does so after this.
-fn check_size(node: &Value, depth: usize, count: &mut usize) -> Result<(), Refusal> {
-    if depth >= MAX_DEPTH {
-        return Err(Refusal::TooDeep);
-    }
-    *count += 1;
-    if *count > MAX_NODES {
-        return Err(Refusal::TooMany);
-    }
-    let children = node.get("children").and_then(Value::as_array);
-    children.into_iter().flatten().try_for_each(|child| check_size(child, depth + 1, count))
-}
-
 /// Check a tree's shape before it is drawn: each control is a kit function, each prop one of its
 /// parameters, every required parameter given and every `on_*` a declared entry. The values
-/// themselves are read by the kit's own types as the node is drawn.
+/// themselves are read by the kit's own types as the node is drawn. A tree has any
+/// number of nodes, props and text; it is as deep as the JSON parser read it.
 fn check(root: &Value, entry: &dyn Fn(&str) -> bool) -> Result<(), Refusal> {
     check_node(root, &mut std::collections::BTreeSet::new(), entry)
 }
@@ -212,9 +191,9 @@ fn bind_path(value: &Value) -> Option<&str> {
     object.get("bind")?.as_str().filter(|path| path.starts_with('/'))
 }
 
-/// Text a node may show: at most [`MAX_TEXT`] characters, none of them control characters.
+/// Text a node may show: any length, no control characters.
 pub fn printable(text: &str) -> bool {
-    text.chars().count() <= MAX_TEXT && !text.chars().any(char::is_control)
+    !text.chars().any(char::is_control)
 }
 
 /// Resolve a literal or bound flag. An absent prop uses the default; an unresolved
@@ -560,7 +539,6 @@ pub fn checked<'a>(root: &'a Value, version: u32, prefix: &str, entry: &dyn Fn(&
         legacy::check(root, entry).map_err(Refusal::Version2)?;
         Cow::Owned(legacy::upgrade(root, prefix))
     } else {
-        check_size(root, 0, &mut 0)?;
         Cow::Borrowed(root)
     };
     check(&root, entry)?;

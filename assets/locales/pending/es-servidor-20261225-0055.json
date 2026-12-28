@@ -24,7 +24,6 @@
     "forms.scale_snap.increment": "Incremento de escala",
     "forms.scale_snap.invalid": "Introduce un incremento de escala finito entre 0.001 y 100.",
     "hole.points_from_sketches": "Estos puntos proceden de {count} bocetos ({sketches}). Cada boceto tiene su propia operación Agujero y pueden taladrar desde lados distintos.",
-    "plugin_error.memory_most_stopped": "Este complemento necesitó más de {allowed} MiB de memoria, el máximo que puede tener cualquier complemento, así que ningún ajuste o solicitud puede aumentarlo. Prueba con un archivo más pequeño u otro complemento, o díselo al autor del complemento.",
     "prefs.accept_failed_features": "Permitir aceptar operaciones con error",
     "prefs.accept_failed_features_tip": "Aceptar en la ventana de una operación la conserva aunque falle al construirse. Sigue en la línea de tiempo con su error y el diseño se guarda con ella, así que puedes informar del fallo o arreglarlo más tarde.",
     "sheet.library.number_without_unit": "Estos suman un número sin unidad, así que su tamaño cambia con la unidad del diseño: {values}. Escribe la unidad después del número, por ejemplo Thickness + 0.02 in.",

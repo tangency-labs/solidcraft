@@ -69,17 +69,15 @@ fn removed(theme: &str, plugins: &[crate::plugins::Plugin]) -> bool {
     !plugins.iter().any(|plugin| plugin.id == id)
 }
 
-/// A theme file's text, read whole if it is within its size limit.
+/// A theme file's text, read whole, whatever its size.
 fn read(folder: &str, source: &str) -> Result<String, String> {
     let path = std::path::Path::new(folder).join(source);
     let meta = std::fs::metadata(&path).map_err(|e| format!("{source}: {e}"))?;
     if !meta.is_file() {
         return Err(format!("{source}: not a file"));
     }
-    if meta.len() > solidcraft_engine::plugin::theme::MAX_THEME_BYTES as u64 {
-        return Err(format!("{source}: larger than {} KiB", solidcraft_engine::plugin::theme::MAX_THEME_BYTES / 1024));
-    }
-    std::fs::read_to_string(&path).map_err(|e| format!("{source}: {e}"))
+    let bytes = solidcraft_engine::plugin::read_file_all(&path).map_err(|e| format!("{source}: {e}"))?;
+    String::from_utf8(bytes).map_err(|e| format!("{source}: {e}"))
 }
 
 /// A plugin's theme name, read from its file, or its id when the file doesn't say.

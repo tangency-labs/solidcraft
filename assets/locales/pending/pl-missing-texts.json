@@ -482,7 +482,6 @@
     "pattern.alignment": "Wyrównanie",
     "pattern.components_placed_once": "Te położenia są umieszczone jednorazowo i nie są zapisywane na osi czasu. Wzorzec, który można później edytować, daje tylko pierwsze położenie komponentu poza jakimkolwiek podzłożeniem.",
     "plugin_data.not_loaded": "Niewczytane pliki wtyczek: {count} (pierwszy: {file}: {reason}). Użyj Zapisz jako, aby zachować zmiany; oryginalny plik nie zostanie nadpisany.",
-    "plugin_error.fuel_fixed_budget": "Nasłuch lub wpis haka przestrzeni roboczej tej wtyczki zużył całe paliwo ({allowed}). Te wpisy mają stały budżet, którego żadne ustawienie nie podniesie. Poproś autora wtyczki, aby wpis wykonywał mniej pracy.",
     "plugin_import.failed_title": "Import nie powiódł się",
     "plugin_install.file_only": "W tej wersji wtyczki instaluje się z pliku.",
     "prefs.accent_custom": "Własny kolor akcentu",

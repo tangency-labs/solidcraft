@@ -26,10 +26,6 @@ pub fn form_errors(session: &Session, schema: &Value, params: &Value) -> BTreeMa
         }
     };
     let properties = schema.get("properties").and_then(Value::as_object);
-    if values.len() > 256 || properties.is_some_and(|p| p.len() > 256) {
-        errors.insert("params".into(), invalid("at most 256 form fields".into()));
-        return errors;
-    }
     // Applicable root alternatives can constrain fields absent from root properties. Keep
     // their errors alongside the individual field checks, using the top-level field key.
     if let Err(error) = check_input(schema, params) {
@@ -42,7 +38,7 @@ pub fn form_errors(session: &Session, schema: &Value, params: &Value) -> BTreeMa
         errors.insert(key.into(), invalid(error.to_string()));
     }
     if let Some(required) = schema.get("required").and_then(Value::as_array) {
-        for key in required.iter().filter_map(Value::as_str).take(256) {
+        for key in required.iter().filter_map(Value::as_str) {
             if !values.contains_key(key) && rules.fields.get(key).is_none_or(|r| r.visible(&controls)) {
                 errors.insert(key.into(), invalid("is required".into()));
             }
@@ -99,13 +95,7 @@ pub fn form_errors(session: &Session, schema: &Value, params: &Value) -> BTreeMa
         }
         // Schema validation resolved the applicable alternatives above. Array values contain
         // picks even when the array type is declared inside oneOf/anyOf.
-        if !value.is_array() {
-            continue;
-        }
-        let Some(items) = value.as_array().filter(|items| items.len() <= 4096) else {
-            errors.insert(key.clone(), invalid("at most 4096 picks".into()));
-            continue;
-        };
+        let Some(items) = value.as_array() else { continue };
         for item in items {
             if solidcraft_doc::progress::cancelled() {
                 errors.insert("params".into(), invalid("validation cancelled".into()));
@@ -188,9 +178,6 @@ impl SolidCraftHost {
         };
         if !entries.iter().any(|e| e.name == entry && e.kind == EntryKind::Command) {
             return Err(HostError::InvalidInput { field: "entry".into(), reason: "unknown command entry in this plugin".into() });
-        }
-        if self.forms.len() >= 8 {
-            return Err(HostError::LimitExceeded { limit: "at most 8 form requests".into() });
         }
         self.forms.push(FormRequest { plugin: plugin.clone(), entry: entry.into(), params: params.clone() });
         Ok(())

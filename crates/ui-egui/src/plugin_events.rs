@@ -1,6 +1,6 @@
 //! Design and linked-file invalidations delivered beside the window on the command worker.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, mpsc};
 
 use solidcraft_engine::plugin::{AppState, DesignToken, LinkChange};
@@ -15,6 +15,23 @@ struct Job {
     link_snapshot: Arc<BTreeMap<u64, LinkChange>>,
     panels: BTreeMap<String, solidcraft_engine::plugin::PanelPackage>,
     done: mpsc::Receiver<AppState>,
+    /// The listeners' Cancel. A listener has no time limit: a newer design change supersedes the
+    /// run (its result would be stale), and so does taking from a plugin what it started with
+    /// ([`withdrawn`]), so the run is cancelled, which stops its plugin code.
+    progress: Arc<solidcraft_engine::doc::progress::Progress>,
+    /// The plugins that were open, switched off and approved when the run started.
+    open: BTreeSet<String>,
+    disabled: BTreeSet<String>,
+    grants: BTreeMap<String, solidcraft_engine::plugin::Grants>,
+    withdrawn: bool,
+}
+
+/// Whether a plugin that `job` started with has been closed or switched off since, or its approval
+/// taken back or changed.
+fn withdrawn(app: &SolveApp, job: &Job) -> bool {
+    !app.preferences.disabled_plugins.is_subset(&job.disabled)
+        || job.grants.iter().any(|(id, grants)| app.preferences.plugin_grants.get(id) != Some(grants))
+        || !job.open.is_subset(&open_plugins(app))
 }
 
 #[derive(Clone)]
@@ -159,7 +176,8 @@ fn completed(app: &mut SolveApp, job: Job, mut state: AppState) {
         return;
     }
     let token = Some(app.session.design_token());
-    if job.notification.token != token {
+    // A cancelled run says nothing about the listeners that may still run: they are asked again.
+    if job.withdrawn || job.notification.token != token {
         // A modelling edit also supersedes a links-only result. Carry its links to the
         // latest token without replacing the edit's pending design invalidation.
         observe(app);
@@ -230,8 +248,13 @@ pub(crate) fn panel_candidate(app: &SolveApp, state: &AppState, open: &std::coll
                 && !app.preferences.disabled_plugins.contains(id)
         })
     });
-    solidcraft_engine::plugin::check_retained_data(&candidate).ok()?;
     Some(candidate)
+}
+
+/// The running listeners' Cancel, which outlives the run.
+#[cfg(test)]
+pub(crate) fn progress(app: &SolveApp) -> Option<Arc<solidcraft_engine::doc::progress::Progress>> {
+    app.plugins.events.job.as_ref().map(|job| job.progress.clone())
 }
 
 #[cfg(test)]
@@ -255,7 +278,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// [`tick`], on a platform with worker `threads` or (the web) without.
 pub(crate) fn tick_on(app: &mut SolveApp, ctx: &egui::Context, threads: bool) {
-    tick_with_spawner(app, ctx, |mut scratch, notification| {
+    tick_with_spawner(app, ctx, |mut scratch, notification, progress| {
         let run = move || {
             let links: Vec<_> = notification.links.into_values().collect();
             solidcraft_engine::plugin::design_notifications(&mut scratch, notification.token, notification.design_changed, &links);
@@ -267,7 +290,6 @@ pub(crate) fn tick_on(app: &mut SolveApp, ctx: &egui::Context, threads: bool) {
         if !threads {
             return Some(answered(run()));
         }
-        let progress = Arc::new(solidcraft_engine::doc::progress::Progress::default());
         crate::control_job::spawn(None, progress, run)
     });
 }
@@ -285,20 +307,26 @@ pub(crate) fn tick_with_spawner_for_test(
     ctx: &egui::Context,
     spawn: impl FnOnce(solidcraft_engine::Session, Option<DesignToken>) -> Option<mpsc::Receiver<AppState>>,
 ) {
-    tick_with_spawner(app, ctx, |scratch, notification| spawn(scratch, notification.token));
+    tick_with_spawner(app, ctx, |scratch, notification, _| spawn(scratch, notification.token));
 }
 
 fn tick_with_spawner(
     app: &mut SolveApp,
     ctx: &egui::Context,
-    spawn: impl FnOnce(solidcraft_engine::Session, Notification) -> Option<mpsc::Receiver<AppState>>,
+    spawn: impl FnOnce(solidcraft_engine::Session, Notification, Arc<solidcraft_engine::doc::progress::Progress>) -> Option<mpsc::Receiver<AppState>>,
 ) {
+    // A newer change waiting, or another design, supersedes the listeners still running. So does
+    // closing a plugin, switching it off or taking its approval back.
+    let withdrawn = app.plugins.events.job.as_ref().is_some_and(|job| withdrawn(app, job));
+    if let Some(job) = &mut app.plugins.events.job
+        && (withdrawn || app.plugins.events.pending.is_some() || job.uid != app.session.uid)
+    {
+        job.withdrawn |= withdrawn;
+        job.progress.cancel();
+    }
     // Preferences can change during this frame, and another tab may hold an older policy.
     // Only synchronize when needed: the frame's normal policy refresh already ran in logic.
-    if app.session.disabled_plugins != app.preferences.disabled_plugins
-        || app.session.plugin_state.grants != app.preferences.plugin_grants
-        || app.session.plugin_limits != crate::plugins::host_limits(&app.preferences)
-    {
+    if app.session.disabled_plugins != app.preferences.disabled_plugins || app.session.plugin_state.grants != app.preferences.plugin_grants {
         crate::plugins::sync_policy(app);
     }
     if let Some(job) = app.plugins.events.job.take() {
@@ -328,15 +356,22 @@ fn tick_with_spawner(
             // The worker replaces outputs only for invoked listeners and prunes caches of
             // packages without current approval. Other event subscriptions keep their data.
             let mut scratch = app.session.scratch();
-            scratch.plugin_state.listener_open_plugins = Some(open_plugins(app));
+            let open = open_plugins(app);
+            scratch.plugin_state.listener_open_plugins = Some(open.clone());
             let retry = notification.clone();
-            if let Some(done) = spawn(scratch, notification) {
+            let progress = Arc::new(solidcraft_engine::doc::progress::Progress::default());
+            if let Some(done) = spawn(scratch, notification, progress.clone()) {
                 app.plugins.events.job = Some(Job {
                     uid: app.session.uid,
                     notification: retry,
                     link_snapshot: app.session.plugin_state.link_changes.clone(),
                     panels: app.session.plugin_state.panels.clone(),
                     done,
+                    progress,
+                    open,
+                    disabled: app.preferences.disabled_plugins.clone(),
+                    grants: app.preferences.plugin_grants.clone(),
+                    withdrawn: false,
                 });
             } else {
                 app.plugins.events.retry(retry, app.now);

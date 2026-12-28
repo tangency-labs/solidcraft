@@ -41,34 +41,39 @@ fn swatches_validate_package_paths_sizes_types_and_images_without_refusing_the_m
     let wide = encoded(257, 1, image::ImageFormat::Png);
     let mut oversized_png = png.clone();
     oversized_png.resize(65537, 0);
-    let report = swatches::check(entries, |path| {
-        Ok(match path {
-            "oak.png" => png.clone(),
-            "walnut.jpg" => jpg.clone(),
-            "large.png" => oversized_png.clone(),
-            "wide.png" => wide.clone(),
-            _ => b"bad image".to_vec(),
-        })
-    });
-    assert_eq!(report.images.len(), 2);
+    let report = swatches::check(
+        entries,
+        |path| {
+            Ok(match path {
+                "oak.png" => png.clone(),
+                "walnut.jpg" => jpg.clone(),
+                "large.png" => oversized_png.clone(),
+                "wide.png" => wide.clone(),
+                _ => b"bad image".to_vec(),
+            })
+        },
+        || None,
+    );
+    // Swatches have no file size or pixel limit: a file past the old 64 KiB, and a picture past the
+    // old 256 pixels a side, are read; a large one is only kept at 256 pixels on its longer side.
+    assert_eq!(report.images.len(), 4, "{:?}", report.warnings);
     assert_eq!(report.images["oak.png"].size, [128, 128]);
     assert_eq!(&report.images["oak.png"].rgba[..4], &[137, 61, 23, 255]);
-    assert_eq!(report.warnings.len(), 8, "{:?}", report.warnings);
-    assert!(swatches::decode("wrong.png", b"GIF89a").is_err());
-    assert!(swatches::decode("wrong.jpg", &png).is_err());
-    assert!(swatches::decode("tall.png", &encoded(1, 257, image::ImageFormat::Png)).is_err());
-    assert!(swatches::decode("walnut.jpeg", &jpg).is_ok());
-    let mut exact_limit = png.clone();
-    exact_limit.resize(65536, 0);
-    assert!(swatches::decode("oak.png", &exact_limit).is_ok(), "64 KiB inclusive");
-    exact_limit.push(0);
-    assert!(swatches::decode("oak.png", &exact_limit).is_err(), "a valid image one byte over the limit is omitted");
+    assert_eq!(report.images["large.png"].size, [128, 128]);
+    assert_eq!(report.images["wide.png"].size, [256, 1]);
+    // The escaping paths, the URL, the GIF, the bad bytes and the number are still omitted.
+    assert_eq!(report.warnings.len(), 6, "{:?}", report.warnings);
+    assert!(swatches::decode("wrong.png", b"GIF89a", None).is_err());
+    assert!(swatches::decode("wrong.jpg", &png, None).is_err());
+    assert_eq!(swatches::decode("tall.png", &encoded(1, 257, image::ImageFormat::Png), None).unwrap().size, [1, 256]);
+    assert!(swatches::decode("walnut.jpeg", &jpg, None).is_ok());
     assert!(check_input(&entries[0].input_schema, &json!({"finish":"0"})).is_ok());
 }
 
-/// Synthetic pixels only: a part picture may be larger than a swatch, but not without limit.
+/// Synthetic pixels only: a part picture may be any size; only escaping paths and bad bytes are
+/// omitted.
 #[test]
-fn option_images_allow_larger_files_and_refuse_oversized_or_escaping_ones() {
+fn option_images_allow_any_size_and_refuse_only_escaping_or_bad_ones() {
     let mut value = manifest();
     let options: Vec<_> = ["parts/elbow.png", "../outside.png", "/abs.png", "huge.png", "wide.png", "heavy.png"]
         .iter()
@@ -88,24 +93,29 @@ fn option_images_allow_larger_files_and_refuse_oversized_or_escaping_ones() {
     let wide = encoded(1025, 4);
     let mut heavy = encoded(8, 8);
     heavy.resize(512 * 1024 + 1, 0);
-    let report = swatches::check(entries, |path| {
-        Ok(match path {
-            "parts/elbow.png" => big.clone(),
-            "wide.png" => wide.clone(),
-            "heavy.png" => heavy.clone(),
-            _ => b"bad image".to_vec(),
-        })
-    });
-    assert_eq!(report.pictures.len(), 1, "{:?}", report.warnings);
+    let report = swatches::check(
+        entries,
+        |path| {
+            Ok(match path {
+                "parts/elbow.png" => big.clone(),
+                "wide.png" => wide.clone(),
+                "heavy.png" => heavy.clone(),
+                _ => b"bad image".to_vec(),
+            })
+        },
+        || None,
+    );
+    assert_eq!(report.pictures.len(), 3, "{:?}", report.warnings);
     assert!(report.images.is_empty(), "a picture is not a swatch");
     assert_eq!(report.pictures["parts/elbow.png"].size, [512, 512], "kept at most 512 pixels on a side");
-    assert_eq!(report.warnings.len(), 5, "{:?}", report.warnings);
-    assert!(swatches::decode("big.png", &big).is_err(), "the same file is too big for a swatch");
-    assert!(swatches::decode_image("big.png", &big).is_ok());
-    assert!(swatches::decode_image("wide.png", &wide).is_err());
+    assert_eq!(report.pictures["wide.png"].size, [512, 1], "past the old 1024 pixels: read, kept at 512");
+    assert_eq!(report.pictures["heavy.png"].size, [8, 8], "past the old 512 KiB: read");
+    assert_eq!(report.warnings.len(), 3, "{:?}", report.warnings);
+    assert_eq!(swatches::decode("big.png", &big, None).unwrap().size, [256, 256], "a swatch of it is kept at 256");
+    assert!(swatches::decode_image("big.png", &big, None).is_ok());
 }
 
-/// Synthetic pixels only: one file named as a swatch and as a picture is judged by each limit.
+/// Synthetic pixels only: one file named as a swatch and as a picture is kept at each size.
 #[test]
 fn a_file_named_as_swatch_and_picture_keeps_a_result_for_each_annotation() {
     let mut value = manifest();
@@ -118,15 +128,14 @@ fn a_file_named_as_swatch_and_picture_keeps_a_result_for_each_annotation() {
     let mut out = std::io::Cursor::new(Vec::new());
     pixels.write_to(&mut out, image::ImageFormat::Png).unwrap();
     let big = out.into_inner();
-    let report = swatches::check(entries, |_| Ok(big.clone()));
-    assert!(report.images.is_empty(), "too large for a swatch");
-    assert_eq!(report.pictures["big.png"].size, [512, 512], "valid under the picture limits");
-    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
-    assert!(report.warnings[0].starts_with(swatches::KEY));
+    let report = swatches::check(entries, |_| Ok(big.clone()), || None);
+    assert_eq!(report.images["big.png"].size, [256, 256], "kept at the swatch size");
+    assert_eq!(report.pictures["big.png"].size, [512, 512], "kept at the picture size");
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 }
 
 #[test]
-fn artwork_files_stay_inside_the_package_up_to_the_picture_size() {
+fn artwork_files_stay_inside_the_package_whatever_their_size() {
     let root = std::env::temp_dir().join(format!("solidcraft-image-paths-{}", std::process::id()));
     std::fs::create_dir_all(root.join("package")).unwrap();
     let dir = root.join("package");
@@ -134,8 +143,8 @@ fn artwork_files_stay_inside_the_package_up_to_the_picture_size() {
     std::fs::write(dir.join("ok.png"), vec![0; 100 * 1024]).unwrap();
     std::fs::write(dir.join("large.png"), vec![0; 512 * 1024 + 1]).unwrap();
     assert!(swatches::read_artwork(&dir, "ok.png").is_ok());
-    assert!(swatches::read_file(&dir, "ok.png").is_err(), "over the swatch size");
-    assert!(swatches::read_artwork(&dir, "large.png").is_err());
+    assert!(swatches::read_file(&dir, "ok.png").is_ok(), "past the old 64 KiB swatch size");
+    assert_eq!(swatches::read_artwork(&dir, "large.png").unwrap().len(), 512 * 1024 + 1, "past the old 512 KiB picture size");
     assert!(swatches::read_artwork(&dir, "../outside.png").is_err());
     #[cfg(unix)]
     {
@@ -153,7 +162,7 @@ fn swatch_files_stay_inside_the_resolved_package() {
     let dir = root.join("package");
     assert!(swatches::read_file(&dir, "../outside.png").is_err());
     std::fs::write(dir.join("large.png"), vec![0; 65537]).unwrap();
-    assert!(swatches::read_file(&dir, "large.png").is_err());
+    assert!(swatches::read_file(&dir, "large.png").is_ok(), "no size limit");
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(root.join("outside.png"), dir.join("linked.png")).unwrap();
@@ -309,10 +318,8 @@ fn entry_images_share_bounded_paths_and_sources() {
     }
     let mut svg = b"<svg viewBox=\"0 0 64 64\"></svg>".to_vec();
     assert!(images::source(&svg).is_ok());
-    svg.resize(images::MAX_BYTES, b' ');
-    assert!(images::source(&svg).is_ok(), "the size limit is inclusive");
-    svg.push(b' ');
-    assert!(images::source(&svg).is_err());
+    svg.resize(1024 * 1024, b' ');
+    assert!(images::source(&svg).is_ok(), "past the old 64 KiB image limit");
     assert!(images::source(b"<svg viewBox='0 0 32 32'></svg>").is_err());
     assert!(images::source(&[0xff]).is_err());
 }
@@ -368,7 +375,7 @@ fn ribbon_group_separators_parse_between_entries_and_are_not_entries() {
         (json!(["-", "make"]), "a separator `-` goes between two entry names"),
         (json!(["make", "-"]), "a separator `-` goes between two entry names"),
         (json!(["make", "-", "-", "inspect"]), "a separator `-` goes between two entry names"),
-        (json!(["-"]), "1..32 distinct entry names"),
+        (json!(["-"]), "requires distinct entry names"),
     ] {
         value["runtime"]["ribbon_groups"] = json!([{"label":"Gears","entries":entries}]);
         let error = parse(&value).unwrap_err();
@@ -383,7 +390,7 @@ fn ribbon_group_separators_parse_between_entries_and_are_not_entries() {
 fn ribbon_groups_refuse_unknown_entries_empty_groups_and_duplicates() {
     for (groups, field, message) in [
         (json!([{"label":"Gears","entries":["missing"]}]), "0.entries", "unknown entry `missing`"),
-        (json!([{"label":"Gears","entries":[]}]), "0.entries", "1..32 distinct entry names"),
+        (json!([{"label":"Gears","entries":[]}]), "0.entries", "requires distinct entry names"),
         (json!([{"label":"Gears","entries":["make","make"]}]), "0.entries", "entry `make` is listed twice"),
         (json!([{"label":"Gears","entries":["make"]},{"label":"More","entries":["make"]}]), "1.entries", "entry `make` is listed twice"),
         (json!([{"label":"Gears","entries":["make"]},{"label":" Gears ","entries":["inspect"]}]), "1.label", "ribbon group `Gears` is listed twice"),
@@ -405,7 +412,6 @@ fn ribbon_groups_refuse_hostile_labels_icons_and_malformed_fields() {
         json!({"label":"","entries":["make"]}),
         json!({"label":"   ","entries":["make"]}),
         json!({"label":"Gears\n","entries":["make"]}),
-        json!({"label":"x".repeat(81),"entries":["make"]}),
         json!({"label":"Gears","icon":"../gears.svg","entries":["make"]}),
         json!({"label":"Gears","icon":"/gears.svg","entries":["make"]}),
         json!({"label":"Gears","icon":"https://example.org/gears.svg","entries":["make"]}),
@@ -420,9 +426,13 @@ fn ribbon_groups_refuse_hostile_labels_icons_and_malformed_fields() {
         value["runtime"]["ribbon_groups"] = json!([group]);
         assert!(matches!(parse(&value), Err(HostError::InvalidManifest { .. })), "{value}");
     }
+    // Any number of groups, with any number of entries: past the old 32 of each.
     let mut value = manifest();
-    value["runtime"]["ribbon_groups"] = json!(vec![json!({"label":"Gears","entries":["make"]}); 33]);
-    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field == "runtime.ribbon_groups"));
+    let entries: Vec<String> = (0..100).map(|i| format!("e{i}")).collect();
+    value["runtime"]["entries"] = json!(entries);
+    value["runtime"]["ribbon_groups"] =
+        json!(entries.chunks(2).enumerate().map(|(i, pair)| json!({"label":format!("Group {i}"),"entries":pair})).collect::<Vec<_>>());
+    assert_eq!(parse(&value).unwrap().runtime.unwrap().ribbon_groups.len(), 50);
 }
 
 #[test]
@@ -620,28 +630,28 @@ fn stale_revision_is_a_typed_error_naming_both_tokens() {
 
 #[test]
 fn design_tokens_bound_hostile_document_identities() {
-    for identity in [String::new(), "x".repeat(129), "line\nbreak".into(), "tab\t".into(), "nul\0".into(), "delete\u{7f}".into(), "café".into()] {
+    for identity in [String::new(), "line\nbreak".into(), "tab\t".into(), "nul\0".into(), "delete\u{7f}".into(), "café".into()] {
         let wire = json!({"document_id":identity,"revision":"0123456789abcdef0123456789abcdef:7"});
         assert!(serde_json::from_value::<DesignToken>(wire).is_err(), "{identity:?}");
     }
-    for identity in ["design-one".to_string(), "x".repeat(128), " !~".into()] {
+    for identity in ["design-one".to_string(), "x".repeat(10_000), " !~".into()] {
         let wire = json!({"document_id":identity,"revision":"0123456789abcdef0123456789abcdef:7"});
         let token: DesignToken = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(serde_json::to_value(token).unwrap(), wire);
     }
     let schema = schemars::schema_for!(DesignToken).to_value();
     assert_eq!(schema["properties"]["document_id"]["minLength"], 1);
-    assert_eq!(schema["properties"]["document_id"]["maxLength"], 128);
+    assert!(schema["properties"]["document_id"].get("maxLength").is_none());
 }
 
 #[test]
 fn design_tokens_bound_hostile_revisions() {
-    for revision in [String::new(), "x".repeat(129), "line\nbreak".into(), "tab\t".into(), "nul\0".into(), "delete\u{7f}".into(), "café".into()] {
+    for revision in [String::new(), "line\nbreak".into(), "tab\t".into(), "nul\0".into(), "delete\u{7f}".into(), "café".into()] {
         let wire = json!({"document_id":"design-one","revision":revision});
         assert!(serde_json::from_value::<DesignToken>(wire).is_err(), "{revision:?}");
     }
     assert!(serde_json::from_value::<DesignToken>(json!({"document_id":"design-one","revision":7})).is_err());
-    for revision in ["0123456789abcdef0123456789abcdef:7".to_string(), "x".repeat(128), " !~".into()] {
+    for revision in ["0123456789abcdef0123456789abcdef:7".to_string(), "x".repeat(10_000), " !~".into()] {
         let wire = json!({"document_id":"design-one","revision":revision});
         let token: DesignToken = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(serde_json::to_value(token).unwrap(), wire);
@@ -649,7 +659,7 @@ fn design_tokens_bound_hostile_revisions() {
     let schema = schemars::schema_for!(DesignToken).to_value();
     assert_eq!(schema["properties"]["revision"]["type"], "string");
     assert_eq!(schema["properties"]["revision"]["minLength"], 1);
-    assert_eq!(schema["properties"]["revision"]["maxLength"], 128);
+    assert!(schema["properties"]["revision"].get("maxLength").is_none());
 }
 
 #[test]
@@ -689,8 +699,12 @@ fn command_submit_label_is_optional_and_validated() {
     assert_eq!(parse(&value).unwrap().runtime.unwrap().entries[0].submit_label(), None);
     value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-submit-label"] = json!("Create Sign");
     assert_eq!(parse(&value).unwrap().runtime.unwrap().entries[0].submit_label(), Some("Create Sign"));
+    // A label of any length.
+    let long = "x".repeat(1000);
+    value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-submit-label"] = json!(long);
+    assert_eq!(parse(&value).unwrap().runtime.unwrap().entries[0].submit_label(), Some(long.as_str()));
 
-    for label in [json!("  "), json!("Create\nSign"), json!(true), json!("x".repeat(61))] {
+    for label in [json!("  "), json!("Create\nSign"), json!(true)] {
         value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-submit-label"] = label;
         assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. })
             if field == "runtime.entries.make.input_schema.x-solidcraft-submit-label"));
@@ -743,16 +757,14 @@ fn hostile_manifest_fields_return_errors() {
     for change in [
         |value: &mut Value| value["runtime"]["module"] = json!("../plugin.wasm"),
         |value: &mut Value| value["runtime"]["entries"] = json!(["make", "make"]),
-        |value: &mut Value| value["runtime"]["limits"] = json!({"fuel":0,"memory_mib":64,"deadline_ms":1}),
-        |value: &mut Value| value["runtime"]["limits"] = json!({"fuel":1,"memory_mib":4097,"deadline_ms":1}),
-        |value: &mut Value| value["runtime"]["limits"] = json!({"fuel":1,"memory_mib":1,"deadline_ms":0}),
+        |value: &mut Value| value["runtime"]["limits"] = json!({"stack_kib":0}),
+        |value: &mut Value| value["runtime"]["limits"] = json!({"budget":1}),
         |value: &mut Value| value["runtime"]["entries"] = json!([{"name":"make","input_schema":true}]),
     ] {
         let mut value = manifest();
         change(&mut value);
         assert!(matches!(parse(&value), Err(HostError::InvalidManifest { .. })));
     }
-    assert!(matches!(parse_manifest(&vec![b' '; MAX_MANIFEST_BYTES + 1], "sample"), Err(HostError::LimitExceeded { .. })));
     assert!(parse_manifest(br#"{}"#, "sample").is_err());
 }
 
@@ -774,10 +786,12 @@ fn a_refused_entry_list_names_the_entry_and_the_rule() {
     let (_, reason) = refusal(json!(["make", "make"]));
     assert!(reason.contains("\"make\" is declared more than once"), "{reason}");
     let (_, reason) = refusal(json!([]));
-    assert!(reason.contains("declares 0 entries"), "{reason}");
-    let many: Vec<String> = (0..33).map(|i| format!("e{i}")).collect();
-    let (_, reason) = refusal(json!(many));
-    assert!(reason.contains("declares 33 entries"), "{reason}");
+    assert!(reason.contains("declares no entries"), "{reason}");
+    // Any number of entries: past the old 32.
+    let many: Vec<String> = (0..1000).map(|i| format!("e{i}")).collect();
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!(many);
+    assert_eq!(parse(&value).unwrap().runtime.unwrap().entries.len(), 1000);
     // A hostile name is quoted and cut short, never echoed raw.
     let (_, reason) = refusal(json!([format!("bad\nname{}", "x".repeat(500))]));
     assert!(reason.contains("\\n") && !reason.contains('\n') && reason.len() < 400, "{reason}");
@@ -786,56 +800,50 @@ fn a_refused_entry_list_names_the_entry_and_the_rule() {
     assert!(reason.contains(&format!("\"{}\"… (65 characters)", "a".repeat(64))), "{reason}");
 }
 
+/// Plugins have no manifest size limit (#28722, then the owner: "make plugin manifests as big as
+/// they need to be"). The old caps were 16 KiB, then 64 KiB, then 128 KiB (#28774): a manifest of
+/// several MiB, with many entries, long descriptions and long names, loads whole.
 #[test]
-fn larger_manifests_fit_without_removing_input_descriptions() {
-    let serialized = serde_json::to_vec(&manifest()).unwrap();
-    assert!(serialized.len() < 16 * 1024);
-    assert_eq!(MAX_MANIFEST_BYTES, 128 * 1024);
-
-    // Whitespace pads a real manifest to exact byte boundaries without changing its
-    // meaning. The old 16 KiB and 64 KiB caps no longer reject a valid manifest.
-    for len in [16 * 1024 + 1, 64 * 1024 + 1, 128 * 1024] {
-        let mut bytes = serialized.clone();
-        bytes.resize(len, b' ');
-        let parsed = parse_manifest(&bytes, "sample").unwrap();
-        assert_eq!(parsed.id, "sample");
-    }
-
-    let mut too_large = serialized;
-    too_large.resize(MAX_MANIFEST_BYTES + 1, b' ');
-    assert!(matches!(parse_manifest(&too_large, "sample"), Err(HostError::LimitExceeded { limit }) if limit.contains("128 KiB")));
+fn a_manifest_larger_than_any_old_cap_loads() {
+    let help = "Explains the field at length. ".repeat(40);
+    let entries: Vec<Value> = (0..400)
+        .map(|i| {
+            let fields: serde_json::Map<String, Value> = (0..20)
+                .map(|f| (format!("field_{f}"), json!({"type":"number","title":format!("Field {f} of entry {i}"),"description":help})))
+                .collect();
+            json!({"name":format!("entry-{i}"),"input_schema":{"type":"object","properties":fields}})
+        })
+        .collect();
+    let mut value = manifest();
+    value["name"] = json!("A plugin name much longer than eighty characters, which no rule shortens any more at all");
+    value["description"] = json!("d".repeat(10_000));
+    value["runtime"]["entries"] = json!(entries);
+    value["runtime"]["commands"] = json!((0..300).map(|i| format!("app.command_{i}")).collect::<Vec<_>>());
+    let bytes = serde_json::to_vec(&value).unwrap();
+    assert!(bytes.len() > 8 * 1024 * 1024, "larger than every old cap (64 KiB, 128 KiB, 256 KiB): {} bytes", bytes.len());
+    let parsed = parse_manifest(&bytes, "sample").unwrap();
+    let runtime = parsed.runtime.unwrap();
+    assert_eq!(runtime.entries.len(), 400);
+    assert_eq!(runtime.commands.len(), 300);
+    assert_eq!(parsed.description.len(), 10_000);
+    // Whitespace past the old 64 KiB cap is just whitespace.
+    let mut padded = serde_json::to_vec(&manifest()).unwrap();
+    padded.resize(64 * 1024 + 1, b' ');
+    assert_eq!(parse_manifest(&padded, "sample").unwrap().id, "sample");
 }
 
+/// `runtime.limits` from older manifests still loads; its budgets are not limits any more.
 #[test]
-fn call_and_deadline_requests_are_host_policy() {
+fn old_runtime_limits_load_and_set_no_budget() {
     let mut value = manifest();
-    value["runtime"]["limits"] = json!({"fuel":1000000,"memory_mib":64,"host_calls":300,"deadline_ms":80000});
-    let requested = parse(&value).unwrap().runtime.unwrap().limits;
-    assert_eq!((requested.host_calls, requested.deadline_ms), (300, 80000));
-    let defaults = HostLimits::default();
-    assert_eq!((defaults.max_host_calls, defaults.max_deadline_ms), (256, 30000));
-    assert_eq!(parse(&manifest()).unwrap().runtime.unwrap().limits.host_calls, 256);
-    assert_eq!(defaults.check(&requested), Err(HostError::OverCeiling { limit: "host_calls".into(), requested: 300, allowed: 256 }));
-    let raised_calls = HostLimits { max_host_calls: 300, ..defaults };
-    assert_eq!(raised_calls.check(&requested), Err(HostError::OverCeiling { limit: "deadline_ms".into(), requested: 80000, allowed: 30000 }));
-    assert!(HostLimits { max_deadline_ms: 80000, ..raised_calls }.check(&requested).is_ok());
-    // Importers keep their existing native-import count and ten-minute ceiling.
-    assert!(defaults.check_importer(&Limits { deadline_ms: 600000, host_calls: 1 << 20, ..Limits::default() }).is_ok());
-    assert_eq!(
-        defaults.check_importer(&Limits { deadline_ms: 600001, ..Limits::default() }),
-        Err(HostError::OverCeiling { limit: "deadline_ms".into(), requested: 600001, allowed: 600000 })
-    );
-    let maximum = Limits { fuel: u64::MAX, deadline_ms: u64::MAX, host_calls: u64::MAX, ..Limits::default() };
-    assert!(HostLimits { max_fuel: u64::MAX, max_host_calls: u64::MAX, max_deadline_ms: u64::MAX, ..defaults }.check(&maximum).is_ok());
-    for field in ["host_calls", "deadline_ms"] {
-        for invalid in [json!(0), json!(-1), json!(1.5)] {
-            value["runtime"]["limits"][field] = invalid;
-            assert!(parse(&value).is_err(), "{field}");
-            value["runtime"]["limits"][field] = json!(80000);
-        }
-    }
-    assert!(HostLimits { max_host_calls: 0, ..defaults }.validate().is_err());
-    assert!(HostLimits { max_deadline_ms: 0, ..defaults }.validate().is_err());
+    value["runtime"]["limits"] = json!({"fuel":1,"memory_mib":99999,"host_calls":1,"deadline_ms":1,"stack_kib":4096});
+    let limits = parse(&value).unwrap().runtime.unwrap().limits;
+    assert_eq!((limits.fuel, limits.memory_mib, limits.host_calls, limits.deadline_ms), (Some(1), Some(99999), Some(1), Some(1)));
+    assert_eq!(limits.stack_kib, Some(4096));
+    value["runtime"]["limits"] = json!({});
+    assert!(parse(&value).is_ok(), "no field is required");
+    value["runtime"]["limits"] = json!({"stack_kib":0});
+    assert!(parse(&value).is_err(), "a stack has some size");
 }
 
 #[test]
@@ -932,7 +940,7 @@ fn dialog_layout_annotations_are_checked_at_load() {
         |root: Value, extra: Value, key: &str| matches!(with(root, extra), Err(HostError::InvalidManifest { field, .. }) if field.ends_with(key));
     assert!(refused(json!({"x-solidcraft-sections":"tabs"}), json!({}), "x-solidcraft-sections"));
     assert!(refused(json!({}), json!({"x-solidcraft-section":7}), "x-solidcraft-section"));
-    assert!(refused(json!({}), json!({"x-solidcraft-section":"x".repeat(81)}), "x-solidcraft-section"));
+    assert!(with(json!({}), json!({"x-solidcraft-section":"x".repeat(1000)})).is_ok(), "a heading of any length");
     assert!(refused(
         json!({"x-solidcraft-sections":"collapsible"}),
         json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":"false"}),
@@ -974,35 +982,14 @@ fn dialog_layout_annotations_are_checked_at_load() {
 }
 
 #[test]
-fn host_limits_have_typed_failures() {
-    let limits = HostLimits::default();
-    assert!(limits.check(&Limits::default()).is_ok());
-    let fuel = limits.check(&Limits { fuel: limits.max_fuel + 1, ..Limits::default() }).unwrap_err();
-    assert_eq!(fuel, HostError::OverCeiling { limit: "fuel".into(), requested: limits.max_fuel + 1, allowed: limits.max_fuel });
-    assert!(fuel.to_string().contains("allow its fuel request when you install it"));
-    // Approved per-package fuel reaches HostLimits::check just as approved memory does.
-    let approved = HostLimits { max_fuel: MAX_APPROVED_FUEL, ..limits };
-    assert!(approved.check(&Limits { fuel: MAX_APPROVED_FUEL, ..Limits::default() }).is_ok());
-    let hard = HostError::OverCeiling { limit: "fuel".into(), requested: MAX_APPROVED_FUEL + 1, allowed: MAX_APPROVED_FUEL };
-    assert!(hard.to_string().contains("hard host ceiling of 10000000000000"));
-    // A refusal gives both numbers and what to change.
-    let memory = limits.check(&Limits { memory_mib: 2048, ..Limits::default() }).unwrap_err();
-    assert_eq!(memory, HostError::OverCeiling { limit: "memory_mib".into(), requested: 2048, allowed: 128 });
-    assert_eq!(
-        memory.to_string(),
-        "asks for 2048 MiB of memory, more than the 128 MiB plugins may use; allow its memory request when you install it, or raise the memory ceiling for plugins"
-    );
-    assert_eq!(serde_json::to_value(&memory).unwrap(), json!({"kind":"over_ceiling","limit":"memory_mib","requested":2048,"allowed":128}));
-    assert!(HostLimits { max_fuel: 0, ..limits }.validate().is_err());
-    // A budget the plugin ran into names it, with the number.
+fn running_out_of_memory_or_stack_is_a_typed_failure() {
     let stopped = |limit: &str, allowed| HostError::Exhausted { limit: limit.into(), allowed }.to_string();
-    assert_eq!(stopped("fuel", 1000), "used all 1000 fuel it asks for and was stopped");
-    assert_eq!(stopped("memory_mib", 64), "needed more than the 64 MiB of memory it asks for and was stopped");
-    assert_eq!(
-        stopped("deadline_ms", 5000),
-        "ran longer than its time limit of 5000 ms and was stopped; raise runtime.limits.deadline_ms and, if needed, Max plugin guest time (ms) in Preferences > Plugins (max_deadline_ms in --plugin-limits)"
-    );
     assert_eq!(stopped("memory_mib", 4096), "needed more than 4 GiB of memory, the most a 32-bit WebAssembly plugin can address, and was stopped");
+    assert_eq!(stopped("stack_kib", 512), "ran out of its 512 KiB stack and was stopped; raise runtime.limits.stack_kib");
+    assert_eq!(
+        serde_json::to_value(HostError::Exhausted { limit: "memory_mib".into(), allowed: 4096 }).unwrap(),
+        json!({"kind":"exhausted","limit":"memory_mib","allowed":4096})
+    );
     assert_eq!(HostError::Unsupported { reason: "no solids".into() }.to_string(), "not supported: no solids");
 }
 
@@ -1097,13 +1084,17 @@ fn panel_layouts_are_bounded_trees_with_declared_actions() {
         value["runtime"]["ui"]["panels"][0]["layout"] = malformed;
         assert!(parse(&value).is_err(), "{value}");
     }
+    // Any number of widgets and panels: past the old 512 widgets and 8 panels.
     let mut large = valid.clone();
-    large["runtime"]["ui"]["panels"][0]["layout"]["nodes"] = json!(vec![json!({"widget":{"text":"x"}}); ui::MAX_WIDGETS + 1]);
-    assert!(matches!(parse(&large), Err(HostError::LimitExceeded { .. })));
-    let mut too_many = valid.clone();
-    let panel = too_many["runtime"]["ui"]["panels"][0].clone();
-    too_many["runtime"]["ui"]["panels"] = json!(
-        (0..=ui::MAX_PANELS)
+    let children: Vec<u32> = (1..=2000).collect();
+    let mut nodes = vec![json!({"widget":{"group":children}})];
+    nodes.extend((0..2000).map(|i| json!({"widget":{"text":format!("line {i}")}})));
+    large["runtime"]["ui"]["panels"][0]["layout"] = json!({"root":0,"nodes":nodes});
+    parse(&large).unwrap();
+    let mut many = valid.clone();
+    let panel = many["runtime"]["ui"]["panels"][0].clone();
+    many["runtime"]["ui"]["panels"] = json!(
+        (0..50)
             .map(|index| {
                 let mut panel = panel.clone();
                 panel["id"] = json!(format!("panel-{index}"));
@@ -1111,7 +1102,7 @@ fn panel_layouts_are_bounded_trees_with_declared_actions() {
             })
             .collect::<Vec<_>>()
     );
-    assert!(matches!(parse(&too_many), Err(HostError::LimitExceeded { .. })));
+    assert_eq!(parse(&many).unwrap().runtime.unwrap().ui.unwrap().panels.len(), 50);
     let mut bad_zones = valid.clone();
     bad_zones["runtime"]["ui"]["panels"][0]["zones"] = json!(["left", "left"]);
     assert!(parse(&bad_zones).is_err());
@@ -1200,13 +1191,14 @@ fn a_controls_panel_is_a_bounded_tree_whose_events_name_declared_entries() {
         value["runtime"]["ui"]["ui_version"] = json!(3);
         assert_eq!(parse(&value).is_ok(), version_3, "{value}");
     }
+    // Past the old 16 levels and 512 nodes; as deep as the JSON parser reads.
     let mut deep = json!({"control": "label", "id": "leaf", "text": "x"});
-    for level in 0..ui::CONTROLS_MAX_DEPTH {
+    for level in 0..40 {
         deep = json!({"control": "column", "id": format!("c{level}"), "children": [deep]});
     }
-    assert!(matches!(parse(&root(deep)), Err(HostError::LimitExceeded { .. })));
-    let many: Vec<Value> = (0..ui::MAX_WIDGETS).map(|index| json!({"control": "label", "id": format!("l{index}"), "text": "x"})).collect();
-    assert!(matches!(parse(&root(json!({"control": "column", "id": "all", "children": many}))), Err(HostError::LimitExceeded { .. })));
+    parse(&root(deep)).unwrap();
+    let many: Vec<Value> = (0..5000).map(|index| json!({"control": "label", "id": format!("l{index}"), "text": "x".repeat(5000)})).collect();
+    parse(&root(json!({"control": "column", "id": "all", "children": many}))).unwrap();
     let mut two = valid.clone();
     let tree = two["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0].clone();
     two["runtime"]["ui"]["panels"][0]["layout"] = json!({"root": 0, "nodes": [{"widget": {"group": [1, 2]}}, tree.clone(), tree]});
@@ -1240,7 +1232,7 @@ fn panel_row_actions_preserve_opaque_ids_with_slashes() {
         let mut wrong_binding = event.clone();
         wrong_binding.path = "/jobs/0".into();
         assert!(declarations.action_command("sample", 0, &wrong_binding).is_err());
-        for row in ["".to_owned(), "setup/\nop1".to_owned(), "x".repeat(1025)] {
+        for row in ["".to_owned(), "setup/\nop1".to_owned()] {
             let mut hostile = event.clone();
             hostile.row = Some(row);
             assert!(declarations.action_command("sample", 0, &hostile).is_err());
@@ -1264,8 +1256,11 @@ fn panel_data_updates_are_atomic_and_merged_once_per_frame() {
     let original = data.clone();
     assert!(data.set_data(&[datum("/tools/2/dia", ui::UiValue::Number(3.0)), datum("bad", ui::UiValue::Flag(true))]).is_err());
     assert!(data.set_data(&[datum("/tools/2/dia", ui::UiValue::Number(f64::NAN))]).is_err());
-    assert!(data.set_data(&[datum("/oversize", ui::UiValue::Text("x".repeat(ui::MAX_PANEL_BYTES)))]).is_err());
     assert_eq!(data, original);
+    // Panel data has no size limit: past the old 1 MiB.
+    let mut big = data.clone();
+    big.set_data(&[datum("/big", ui::UiValue::Text("x".repeat(4 * 1024 * 1024)))]).unwrap();
+    assert!(big.merge_frame());
     assert!(!data.merge_frame());
     data.clear_data();
     assert_eq!(data.get("/tools/2/dia"), Some(&ui::UiValue::Number(2.0)));
@@ -1293,7 +1288,7 @@ fn panel_frame_adoption_keeps_the_same_logical_state() {
 }
 
 #[test]
-fn chart_data_point_limits_reject_whole_updates() {
+fn charts_take_any_number_of_points() {
     let layout = ui::Layout {
         root: 0,
         nodes: vec![ui::Node {
@@ -1304,11 +1299,11 @@ fn chart_data_point_limits_reject_whole_updates() {
         }],
     };
     let mut data = ui::PanelData::default();
-    let updates: Vec<_> = (0..=ui::MAX_CHART_POINTS).map(|index| ui::Datum { path: format!("/x/{index}"), value: ui::UiValue::None }).collect();
-    assert!(matches!(data.set_data_for(&layout,&updates),Err(HostError::LimitExceeded {limit}) if limit.contains("20000")));
-    assert_eq!(data, ui::PanelData::default());
-    data.set_data_for(&layout, &updates[..ui::MAX_CHART_POINTS]).unwrap();
+    // Past the old 20000 points.
+    let updates: Vec<_> = (0..50_000).map(|index| ui::Datum { path: format!("/x/{index}"), value: ui::UiValue::None }).collect();
+    data.set_data_for(&layout, &updates).unwrap();
     assert!(data.merge_frame());
+    assert_eq!(data.rows("/x").len(), 50_000);
 }
 
 #[test]
@@ -1515,16 +1510,10 @@ fn optional_capabilities_are_bounded_well_formed_and_never_duplicate_required_na
         value["optional_capabilities"] = optional;
         assert!(matches!(parse(&value), Err(HostError::InvalidManifest { .. })));
     }
+    // Any number of optional capabilities: past the old 16.
     let mut value = manifest();
-    value["optional_capabilities"] = json!((0..16).map(|index| format!("future-{index}@0.1")).collect::<Vec<_>>());
+    value["optional_capabilities"] = json!((0..100).map(|index| format!("future-{index}@0.1")).collect::<Vec<_>>());
     assert_eq!(parse(&value).unwrap().granted_capabilities(), ["commands@0.1"]);
-    value["optional_capabilities"].as_array_mut().unwrap().push(json!("future-16@0.1"));
-    assert!(
-        matches!(parse(&value), Err(HostError::InvalidManifest { field, reason }) if field == "optional_capabilities" && reason.contains("at most 16"))
-    );
-    value["optional_capabilities"] = json!([]);
-    value["capabilities"] = json!((0..17).map(|index| format!("future-{index}@0.1")).collect::<Vec<_>>());
-    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, reason }) if field == "capabilities" && reason.contains("at most 16")));
 }
 
 #[test]
@@ -1565,7 +1554,6 @@ fn importer() -> Value {
 fn an_importer_claims_extensions_needs_formats_and_never_mixes_with_commands() {
     let runtime = parse(&importer()).unwrap().runtime.unwrap();
     assert!(runtime.is_importer());
-    assert_eq!(runtime.max_component_bytes(), MAX_IMPORTER_COMPONENT_BYTES);
     assert_eq!(runtime.importer_for(Path::new("/x/Bracket.F3D")).map(|e| e.name.as_str()), Some("convert"));
     assert!(runtime.importer_for(Path::new("bracket.step")).is_none());
     let refused = |change: &dyn Fn(&mut Value), field: &str| {
@@ -1602,7 +1590,7 @@ fn an_importer_claims_extensions_needs_formats_and_never_mixes_with_commands() {
     }
     refused(&|v| v["runtime"]["entries"].as_array_mut().unwrap().push(json!({"name":"make"})), "runtime.entries");
     refused(&|v| v["runtime"]["commands"] = json!(["app.make"]), "runtime.commands");
-    refused(&|v| v["runtime"]["limits"]["stack_kib"] = json!(1 << 20), "stack_kib");
+    refused(&|v| v["runtime"]["limits"]["stack_kib"] = json!(0), "stack_kib");
     // An importer may also check its result; a command may not ask to.
     let mut evaluating = importer();
     evaluating["capabilities"] = json!(["evaluate@0.1", "formats@0.1"]);
@@ -1646,7 +1634,6 @@ fn import_and_export_slots_match_hyphenated_extensions() {
 fn an_export_slot_claims_extensions_reads_the_design_and_asks_for_no_files() {
     let runtime = parse(&exporter()).unwrap().runtime.unwrap();
     assert!(runtime.is_exporter() && !runtime.is_importer());
-    assert_eq!(runtime.max_component_bytes(), MAX_IMPORTER_COMPONENT_BYTES);
     let slot = &runtime.entries[0];
     assert_eq!((slot.label.as_str(), slot.effect, slot.needs_plugin_data), ("Sample mesh", Effect::Read, true));
     assert!(slot.writes(Path::new("/x/Part.SMP")) && !slot.claims(Path::new("/x/part.smp")));
@@ -1715,21 +1702,14 @@ fn user_storage_is_additive_and_needs_a_command_or_importer_runtime_but_no_desig
 }
 
 #[test]
-fn user_storage_budgets_include_json_overhead_and_keys_use_utf8_bytes() {
-    // {"k":""} is eight bytes; allow exactly 64 KiB, refuse one more byte.
-    let exact = BTreeMap::from([("k".into(), json!("x".repeat(MAX_USER_STORAGE_BYTES - 8)))]);
-    assert_eq!(serde_json::to_vec(&exact).unwrap().len(), MAX_USER_STORAGE_BYTES);
-    check_user_storage(&exact).unwrap();
-    let larger = BTreeMap::from([("k".into(), json!("x".repeat(MAX_USER_STORAGE_BYTES - 7)))]);
-    assert_eq!(check_user_storage(&larger).unwrap_err(), HostError::LimitExceeded { limit: "user-storage total bytes (65536)".into() });
-    let mut keys: BTreeMap<_, _> = (0..MAX_USER_STORAGE_KEYS).map(|i| (format!("k{i}"), json!(null))).collect();
+fn user_storage_has_no_size_or_key_limit() {
+    // Past the old 64 KiB and 128 keys, and keys past the old 128 bytes.
+    let big = BTreeMap::from([("k".into(), json!("x".repeat(4 * 1024 * 1024)))]);
+    check_user_storage(&big).unwrap();
+    let keys: BTreeMap<_, _> = (0..10_000).map(|i| (format!("k{i}"), json!(null))).collect();
     check_user_storage(&keys).unwrap();
-    keys.insert("k0".into(), json!({"replacement":true}));
-    check_user_storage(&keys).unwrap();
-    keys.insert("one-more".into(), json!(null));
-    assert_eq!(check_user_storage(&keys).unwrap_err(), HostError::LimitExceeded { limit: "user-storage keys (128)".into() });
-    check_user_storage_key(&"é".repeat(64)).unwrap();
-    assert!(check_user_storage_key(&"é".repeat(65)).is_err());
+    check_user_storage_key(&"é".repeat(1000)).unwrap();
+    assert!(check_user_storage_key("").is_err());
     assert!(check_user_storage_key("bad\nkey").is_err());
 }
 
@@ -1781,7 +1761,9 @@ fn a_plugin_that_keeps_design_data_names_storage_and_its_data_format() {
         "runtime.data_format",
     );
     refused(&|v| v["runtime"]["data_format"] = json!(0), "runtime.data_format");
-    refused(&|v| v["runtime"]["data_format"] = json!(MAX_DATA_FORMAT + 1), "runtime.data_format");
+    let mut largest = keeps.clone();
+    largest["runtime"]["data_format"] = json!(u32::MAX);
+    assert_eq!(parse(&largest).unwrap().runtime.unwrap().data_format, Some(u32::MAX), "no upper bound");
     refused(&|v| v["capabilities"] = json!(["commands@0.1"]), "runtime.data_format");
     // An importer keeps nothing in the open design.
     let mut importing = importer();
@@ -1800,7 +1782,7 @@ fn empty_item() -> LossItem {
 }
 
 #[test]
-fn a_loss_report_is_bounded_printable_text() {
+fn a_loss_report_is_printable_text_of_any_length() {
     let report: LossReport = serde_json::from_value(json!({"summary":"12 of 14 features","items":[
         {"severity":"degraded","subject":"Fillet3","message":"kept as geometry"},
         {"severity":"info","title":"Parts of the file kept as they are","code":"f3d/source.unindexed-records-retained","message":"14 records"}],
@@ -1808,8 +1790,9 @@ fn a_loss_report_is_bounded_printable_text() {
     .unwrap();
     report.validate().unwrap();
     assert_eq!(report.items[1].title, "Parts of the file kept as they are");
-    let long_title = json!({"items":[{"severity":"info","title":"t".repeat(121),"message":"x"}]});
-    assert!(serde_json::from_value::<LossReport>(long_title).unwrap().validate().is_err());
+    // Any length: past the old 120-character title.
+    let long_title = json!({"items":[{"severity":"info","title":"t".repeat(10_000),"message":"x"}]});
+    serde_json::from_value::<LossReport>(long_title).unwrap().validate().unwrap();
     assert!(serde_json::from_value::<LossReport>(json!({"items":[{"severity":"lost","message":"x"}]})).is_err());
     let control = LossReport { summary: "bad\nline".into(), ..LossReport::default() };
     assert!(matches!(control.validate(), Err(HostError::InvalidInput { field, .. }) if field == "loss_report.summary"));
@@ -1868,17 +1851,19 @@ fn dialog_hook_lists_titled_choices_for_an_annotated_string() {
     let update = dialog::apply(&schema, &json!({}), &BTreeSet::new(), Some(r#"{"tool":{"choices":[],"default":"T2"}}"#), true).unwrap();
     assert!(update.warning.is_none(), "{:?}", update.warning);
     assert_eq!(update.values["tool"], "T2");
-    let long = (0..=dialog::MAX_LISTED_CHOICES).map(|i| json!(format!("T{i}"))).collect::<Vec<_>>();
+    // As many choices as the hook lists, with titles of any length.
+    let many = (0..5000).map(|i| json!({"const": format!("T{i}"), "title": "t".repeat(1000)})).collect::<Vec<_>>();
+    let reply = json!({"tool":{"choices":many}}).to_string();
+    let update = dialog::apply(&schema, &json!({}), &BTreeSet::new(), Some(&reply), true).unwrap();
+    assert!(update.warning.is_none(), "{:?}", update.warning);
     for patch in [
         json!({"tool":{"choices":[{"const":"T2","title":"T2"},{"const":"T2","title":"again"}]}}),
         json!({"tool":{"choices":[{"const":2,"title":"T2"}]}}),
         json!({"tool":{"choices":[{"const":"T2","title":"T2","icon":"x.png"}]}}),
         json!({"tool":{"choices":[{"const":"T2","title":"line\nbreak"}]}}),
         json!({"tool":{"choices":[{"const":"T2","title":"  "}]}}),
-        json!({"tool":{"choices":[{"const":"T2","title":"t".repeat(dialog::MAX_CHOICE_TITLE_CHARS + 1)}]}}),
         json!({"tool":{"choices":[{"const":"too long a value"}]}}),
         json!({"tool":{"choices":[null]}}),
-        json!({"tool":{"choices":long}}),
         json!({"tool":{"choices":["T2"],"default":"T5"}}),
         json!({"size":{"choices":[{"const":"large","title":"Large"}]}}),
     ] {
@@ -1968,6 +1953,57 @@ fn conditional_inputs_hide_required_fields_and_reject_filtered_choices() {
     assert!(
         matches!(check_input(&schema, &json!({"storage":"drawers","size":"small"})), Err(HostError::InvalidInput { field, .. }) if field == "params.size")
     );
+}
+
+/// As many choices as a plugin offers can be picked, the last one too. Only choices with
+/// conditions of their own have a bound, and a manifest past it is refused as it is read.
+#[test]
+fn the_last_of_300_choices_can_be_picked() {
+    let options = |when: bool| -> Vec<Value> {
+        (0..300)
+            .map(|i| {
+                let mut option = json!({"const": format!("c{i}")});
+                if when {
+                    option["x-solidcraft-when"] = json!({"field":"on","eq":true});
+                }
+                option
+            })
+            .collect()
+    };
+    for (key, when) in [("oneOf", false), ("anyOf", false), ("oneOf", true)] {
+        let schema = json!({"type":"object","properties":{"on":{"type":"boolean"},"pick":{"type":"string",key:options(when)}}});
+        let last = json!({"on":true,"pick":"c299"});
+        assert_eq!(check_input(&schema, &last), Ok(()), "{key} {when}");
+        assert_eq!(prepare_input(&schema, &last).unwrap(), last, "{key} {when}");
+        let error = check_input(&schema, &json!({"on":true,"pick":"c300"})).unwrap_err();
+        assert!(matches!(error, HostError::InvalidInput { field, .. } if field == "params.pick"), "{key} {when}");
+    }
+    let branches = |count: usize| -> Value {
+        let options: Vec<Value> = (0..count)
+            .map(|i| {
+                json!({"type":"object","required":["kind"],"properties":{
+                    "kind":{"const":i},"mode":{"type":"boolean"},"depth":{"type":"number","x-solidcraft-visible-when":{"field":"mode","eq":true}}
+                }})
+            })
+            .collect();
+        json!({"type":"object","additionalProperties":true,"oneOf":options})
+    };
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":branches(150)}]);
+    let read = parse_manifest(value.to_string().as_bytes(), "sample").unwrap();
+    let schema = &read.runtime.unwrap().entries[0].input_schema;
+    assert_eq!(check_input(schema, &json!({"kind":149,"mode":true,"depth":2})), Ok(()));
+    value["runtime"]["entries"][0]["input_schema"] = branches(2000);
+    let error = parse_manifest(value.to_string().as_bytes(), "sample").unwrap_err().to_string();
+    assert!(error.contains("too large"), "{error}");
+    // A branch may be chosen by any of 300 values.
+    let kinds: Vec<u32> = (0..300).collect();
+    let by_list = json!({"type":"object","additionalProperties":true,"oneOf":[
+        {"type":"object","required":["kind"],"properties":{"kind":{"enum":kinds},"mode":{"type":"boolean"},
+            "depth":{"type":"number","x-solidcraft-visible-when":{"field":"mode","eq":true}}}},
+        {"type":"object","required":["kind"],"properties":{"kind":{"const":"other"}}}
+    ]});
+    assert_eq!(check_input(&by_list, &json!({"kind":299,"mode":true,"depth":2})), Ok(()));
 }
 
 #[test]
@@ -2327,7 +2363,6 @@ fn workspace_declarations_validate_and_round_trip() {
     assert_eq!(declarations.workspaces[0].on_exit.as_deref(), Some("leave"));
     let encoded = serde_json::to_value(&declarations).unwrap();
     assert_eq!(serde_json::from_value::<ui::Declarations>(encoded).unwrap(), declarations);
-    assert_eq!(ui::WORKSPACE_HOOK_DEADLINE_MS, 1000);
 }
 
 #[test]
@@ -2381,28 +2416,27 @@ fn workspace_panel_placements_require_allowed_zones_and_unique_ids() {
 }
 
 #[test]
-fn workspace_ribbon_limits_allow_boundaries_and_refuse_excess() {
+fn workspace_ribbons_take_any_number_of_tabs_and_entries() {
+    // Past the old 6 tabs and 60 entries.
     let mut value = workspace_manifest();
-    let tabs = (0..6).map(|i| json!({"name":format!("Tab {i}"), "groups":[{"name":"Tools", "entries":vec!["make"; 10]}]})).collect::<Vec<_>>();
+    let tabs = (0..20).map(|i| json!({"name":format!("Tab {i}"), "groups":[{"name":"Tools", "entries":vec!["make"; 30]}]})).collect::<Vec<_>>();
     value["runtime"]["ui"]["workspaces"][0]["ribbon"] = json!(tabs);
     assert!(parse(&value).is_ok());
-    value["runtime"]["ui"]["workspaces"][0]["ribbon"][0]["groups"][0]["entries"] = json!(vec!["make"; 11]);
-    assert!(parse(&value).is_err());
-    value["runtime"]["ui"]["workspaces"][0]["ribbon"][0]["groups"][0]["entries"] = json!(vec!["make"; 10]);
-    value["runtime"]["ui"]["workspaces"][0]["ribbon"].as_array_mut().unwrap().push(json!({"name":"Extra", "groups":[]}));
-    assert!(parse(&value).is_err());
+    value["runtime"]["ui"]["workspaces"][0]["ribbon"][0]["groups"][0]["entries"] = json!(["undeclared"]);
+    assert!(parse(&value).is_err(), "an entry must still be declared");
 }
 
 #[test]
-fn workspace_count_limit_allows_the_boundary_and_refuses_excess() {
+fn a_plugin_declares_any_number_of_workspaces() {
+    // Past the old 2.
     let mut value = workspace_manifest();
-    let mut workspace = value["runtime"]["ui"]["workspaces"][0].clone();
-    workspace["id"] = json!("inspection");
-    value["runtime"]["ui"]["workspaces"].as_array_mut().unwrap().push(workspace.clone());
-    assert!(parse(&value).is_ok());
-    workspace["id"] = json!("extra");
-    value["runtime"]["ui"]["workspaces"].as_array_mut().unwrap().push(workspace);
-    assert!(matches!(parse(&value), Err(HostError::LimitExceeded { .. })));
+    let workspace = value["runtime"]["ui"]["workspaces"][0].clone();
+    for id in ["inspection", "extra", "another"] {
+        let mut more = workspace.clone();
+        more["id"] = json!(id);
+        value["runtime"]["ui"]["workspaces"].as_array_mut().unwrap().push(more);
+    }
+    assert_eq!(parse(&value).unwrap().runtime.unwrap().ui.unwrap().workspaces.len(), 4);
 }
 
 #[test]
@@ -2508,7 +2542,6 @@ fn dialog_field_updates_are_bounded_and_preserve_types_conditions_and_directory_
         json!({"part":{"oneOf":[{"const":"plate","x-solidcraft-when":{"all":[]}}]}}),
         json!({"part":{"enum":[]}}),
         json!({"part":{"enum":[4]}}),
-        json!({"part":{"description":"x".repeat(dialog::MAX_UPDATE_BYTES)}}),
     ] {
         assert!(dialog::apply_update(&schema, &json!({"fields":fields})).is_err());
     }
@@ -2544,8 +2577,9 @@ fn folder_read_annotations_are_explicit_bounded_and_only_on_top_level_directorie
         assert!(matches!(parse(&value), Err(HostError::InvalidManifest { .. })), "{property}");
     }
     assert!(directory_read_fields(&json!({"type":"object","oneOf":[schema]})).is_err());
-    let properties: serde_json::Map<_, _> = (0..33).map(|i| (format!("folder{i}"), directory.clone())).collect();
-    assert!(directory_read_fields(&json!({"type":"object","properties":properties})).is_err());
+    // Any number of folder grants: past the old 32.
+    let properties: serde_json::Map<_, _> = (0..100).map(|i| (format!("folder{i}"), directory.clone())).collect();
+    assert_eq!(directory_read_fields(&json!({"type":"object","properties":properties})).unwrap().len(), 100);
     assert!(directory_read_fields(&json!({"type":"object","properties":{"old":{"type":"string","format":"directory"}}})).unwrap().is_empty());
 }
 
@@ -2662,8 +2696,9 @@ fn theme_manifests_are_checked() {
     for source in ["../x.json", "x.wgsl", "Big.json", "dir/x.json", "x.JSON", "-x.json"] {
         assert!(parse(&themed(json!([{"id":"a","source":source}]), json!(["themes@0.1"]))).is_err(), "{source}");
     }
-    let many: Vec<Value> = (0..9).map(|i| json!({"id": format!("t{i}"), "source": format!("t{i}.json")})).collect();
-    assert!(parse(&themed(json!(many), json!(["themes@0.1"]))).is_err());
+    // Any number of themes: past the old 8.
+    let many: Vec<Value> = (0..20).map(|i| json!({"id": format!("t{i}"), "source": format!("t{i}.json")})).collect();
+    assert_eq!(parse(&themed(json!(many), json!(["themes@0.1"]))).unwrap().themes.len(), 20);
     assert!(matches!(parse(&themed(json!([]), json!(["themes@0.1"]))), Err(HostError::InvalidManifest { field, .. }) if field == "themes"));
 }
 
@@ -2675,8 +2710,9 @@ fn theme_files_must_be_theme_json() {
     assert!(theme::check_file("night", br#"{"format":"solidcraft-theme/1"}"#).is_err());
     assert!(theme::check_file("night", br#"["solidcraft-theme/1"]"#).is_err());
     assert!(theme::check_file("night", b"not json").is_err());
-    let big = format!(r#"{{"format":"solidcraft-theme/1","name":"N","pad":"{}"}}"#, "x".repeat(theme::MAX_THEME_BYTES));
-    assert!(matches!(theme::check_file("night", big.as_bytes()), Err(HostError::LimitExceeded { .. })));
+    // Past the old 64 KiB.
+    let big = format!(r#"{{"format":"solidcraft-theme/1","name":"N","pad":"{}"}}"#, "x".repeat(1024 * 1024));
+    theme::check_file("night", big.as_bytes()).unwrap();
 }
 
 #[test]
@@ -2721,7 +2757,6 @@ fn a_screen_plugin_declares_its_size_rate_and_file_and_nothing_else() {
     assert_eq!((screen.width, screen.height, screen.rate_hz), (320, 200, 35));
     assert!((screen.display_aspect() - 4.0 / 3.0).abs() < 1e-6);
     assert_eq!(screen.frame_bytes(), 320 * 200 * 4);
-    assert_eq!(runtime.max_component_bytes(), MAX_IMPORTER_COMPONENT_BYTES, "a screen may carry its own data");
 
     let refused = |edit: &dyn Fn(&mut Value)| {
         let mut value = screen_manifest();
@@ -2731,8 +2766,15 @@ fn a_screen_plugin_declares_its_size_rate_and_file_and_nothing_else() {
     refused(&|v| v["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]));
     refused(&|v| v["runtime"]["commands"] = json!(["app.make"]));
     refused(&|v| v["runtime"]["permissions"] = json!({"command_groups":["file"]}));
-    refused(&|v| v["runtime"]["screen"]["rate_hz"] = json!(61));
-    refused(&|v| v["runtime"]["screen"]["width"] = json!(1025));
+    refused(&|v| v["runtime"]["screen"]["rate_hz"] = json!(0));
+    refused(&|v| v["runtime"]["screen"]["width"] = json!(0));
+    // No size, rate or scale limit: past the old 60 Hz and 1024 pixels a side.
+    let mut big = screen_manifest();
+    big["runtime"]["screen"]["rate_hz"] = json!(240);
+    big["runtime"]["screen"]["width"] = json!(4096);
+    big["runtime"]["screen"]["height"] = json!(2160);
+    let screen = parse(&big).unwrap().runtime.unwrap().screen.unwrap();
+    assert_eq!((screen.width, screen.height, screen.rate_hz), (4096, 2160, 240));
     refused(&|v| v["runtime"]["screen"]["file"]["extensions"] = json!([".wad"]));
     refused(&|v| v["capabilities"] = json!(["commands@0.2"]));
     let mut value = screen_manifest();
@@ -2760,7 +2802,7 @@ fn a_screen_names_its_own_screen_shader_and_one_without_frames_is_drawn_by_it() 
     };
     refused(&|v| v["runtime"]["screen"]["shader"] = json!("other"));
     refused(&|v| v["shaders"][0]["kind"] = json!("background"));
-    refused(&|v| v["runtime"]["screen"]["scale"] = json!(4));
+    refused(&|v| v["runtime"]["screen"]["scale"] = json!(0));
     refused(&|v| v["capabilities"] = json!(["screen@0.1", "shaders@0.1"]));
     let mut unscaled = value.clone();
     unscaled["runtime"]["screen"].as_object_mut().unwrap().remove("shader");
@@ -2816,9 +2858,8 @@ fn panel_toolbar_enabled_flags_validate_and_round_trip() {
 }
 
 #[test]
-fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
-    let long_svg = format!("icons/{}.svg", "a".repeat(118));
-    assert_eq!(long_svg.len(), 128);
+fn panel_icons_collect_svg_paths_of_any_length() {
+    let long_svg = format!("icons/{}.svg", "a".repeat(1000));
     let mut value = manifest();
     value["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
     value["runtime"]["entries"] = json!(["make"]);
@@ -2853,21 +2894,21 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
 }
 
 #[test]
-fn entry_review_metadata_is_optional_bounded_and_round_trips() {
+fn entry_review_metadata_is_optional_of_any_length_and_round_trips() {
     let mut value = manifest();
     let legacy = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
     assert!(legacy.title.is_none());
     assert!(legacy.description.is_none());
-    for (field, cap) in [("title", 80), ("description", 240)] {
+    for (field, length) in [("title", 1000), ("description", 10_000)] {
         value["runtime"]["entries"] = json!([{"name":"make"}]);
-        value["runtime"]["entries"][0][field] = json!("é".repeat(cap));
+        value["runtime"]["entries"][0][field] = json!("é".repeat(length));
         let entry = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
         let encoded = serde_json::to_value(&entry).unwrap();
-        assert_eq!(encoded[field], "é".repeat(cap));
+        assert_eq!(encoded[field], "é".repeat(length));
         let decoded: Entry = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.title, entry.title);
         assert_eq!(decoded.description, entry.description);
-        for bad in ["a".repeat(cap + 1), "bad\u{0000}text".into(), "bad\ntext".into()] {
+        for bad in ["bad\u{0000}text", "bad\ntext"] {
             value["runtime"]["entries"][0][field] = json!(bad);
             assert!(parse(&value).is_err(), "{field}");
         }

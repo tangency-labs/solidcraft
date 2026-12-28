@@ -32,10 +32,8 @@ validates slash paths and typed values, then forwards `set-data`, `clear-data` a
 and merges successful data updates once per frame. Existing command and importer
 worlds, including the frozen 0.1 interfaces, retain their original behavior.
 
-The caller owns approval and must enforce `HostLimits::check` before calling `run`.
-Use `HostLimits::check_importer` before `run_import` to retain the importer's separate defaults.
-The runtime validates the runtime declaration and applies its requested budgets; it does
-not obtain user consent or install packages.
+The caller owns approval. The runtime validates the runtime declaration; it does not obtain
+user consent or install packages.
 
 ## Sandbox and targets
 
@@ -58,24 +56,23 @@ Requests for `net` and reserved socket, HTTP and fetch imports are refused.
 The additive `user-storage` interface requires `user-storage@0.1` in a command plugin's
 manifest. It delegates JSON get/set/remove/list calls to the host for the calling plugin
 alone. A `read` entry cannot set or remove settings, even when the capability is present.
-Keys and JSON inputs (at most 1 MiB before parsing) are checked before delegation; the host applies the
-shared map budgets (128 keys and 64 KiB), persistence and commit/rollback policy. Existing
+Keys and JSON inputs are checked before delegation; the host applies persistence and
+commit/rollback policy. Settings have no size or key-count limit. Existing
 0.1 and 0.2 components continue linking without importing the new interface.
 
-Fuel, epoch interruption and store limits bound guest execution. Defaults are
-10,000,000 fuel, 64 MiB memory, 256 host calls and 5000 ms of guest compute.
-Call and deadline budgets come from the manifest and are checked against user host ceilings
-by the caller. One linear memory is allowed; memory64 is
-disabled. Components are capped at 16 MiB and JSON parameters/results at 1 MiB each.
-`RuntimeOptions` defaults to a 512 KiB stack and accepts 64 KiB..64 MiB.
-Compilation and app-native host work are outside guest fuel and deadline accounting.
-Instantiation and guest execution share the guest compute deadline; native host work pauses
-that deadline. Native commands keep their existing limits and cancellation behavior.
+A run has no fuel, memory, time or host-call budget: it goes on until it finishes or the host
+cancels it (`PluginHost::is_cancelled`, checked on every epoch tick). Fuel is metered only to
+report what a run used. Every run may use all a 32-bit plugin can address (4096 MiB); a run whose
+memory cannot grow fails with `HostError::Exhausted` for `memory_mib`, never aborting the app.
+One linear memory is allowed; memory64 is disabled. Components and JSON parameters and results
+have no size limit. `RuntimeOptions` defaults to a 512 KiB stack; a manifest's `stack_kib`
+replaces it, at most 1024 KiB for a command, which runs on its caller's thread.
+Native commands keep their existing limits and cancellation behaviour.
 A refused host call discards the transaction even if the guest catches its error.
 
 ## Validation
 
 From the repository root, `cargo test -p craft-plugin-wasm` exercises original synthetic
-components, transactions, traps, limits, file scope and staged writes on supported native
+components, transactions, traps, memory, file scope and staged writes on supported native
 targets. `cargo xtask shared` also checks isolated shared-crate builds and tests.
-See [the runtime reference](../../docs/plugin-runtime.md) for full limits and app policy.
+See [the runtime reference](../../docs/plugin-runtime.md) for app policy.

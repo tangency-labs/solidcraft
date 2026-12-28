@@ -741,7 +741,6 @@ enum Work {
         prepared: Receiver<Result<solidcraft_engine::ComputedCommands, PluginRunError>>,
         disabled: std::collections::BTreeSet<String>,
         grants: std::collections::BTreeMap<String, solidcraft_engine::plugin::Grants>,
-        limits: solidcraft_engine::plugin::HostLimits,
         level: Option<solidcraft_engine::schema::ParamCheck>,
         /// What the plugin reports as it runs (`control.progress`): its step and how far, in per cent.
         progress: Arc<Progress>,
@@ -2001,7 +2000,6 @@ impl SolveApp {
                     prepared,
                     disabled: self.preferences.disabled_plugins.clone(),
                     grants: self.preferences.plugin_grants.clone(),
-                    limits: self.session.plugin_limits,
                     level,
                     progress: reported,
                     names,
@@ -2411,7 +2409,7 @@ impl SolveApp {
             self.finish_break_link_job(ctx, job, target, true);
             return;
         }
-        if let Work::Plugin { prepared, disabled, grants, limits, level, .. } = &job.work {
+        if let Work::Plugin { prepared, disabled, grants, level, .. } = &job.work {
             if !job.req.ticket.back() {
                 let _ = job.req.reply.send(stopped_reply(&job.label, true));
                 return;
@@ -2423,7 +2421,6 @@ impl SolveApp {
                 || self.file_picker.is_some()
                 || disabled != &self.preferences.disabled_plugins
                 || grants != &self.preferences.plugin_grants
-                || *limits != crate::plugins::host_limits(&self.preferences)
             {
                 Err(tr!(self, "ui.plugin_context_changed").to_string())
             } else {
@@ -2863,7 +2860,7 @@ impl SolveApp {
                     );
                     continue;
                 }
-                if let Work::Plugin { prepared, disabled, grants, limits, level, .. } = &job.work {
+                if let Work::Plugin { prepared, disabled, grants, level, .. } = &job.work {
                     if !job.req.ticket.back() {
                         let _ = job.req.reply.send(stopped_reply(&job.label, true));
                         continue;
@@ -2871,10 +2868,7 @@ impl SolveApp {
                     let locale = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
                     let mut stale_revision = None;
                     let mut plugin_refusal = None;
-                    let result = if disabled != &bg.preferences.disabled_plugins
-                        || grants != &bg.preferences.plugin_grants
-                        || *limits != crate::plugins::host_limits(bg.preferences)
-                    {
+                    let result = if disabled != &bg.preferences.disabled_plugins || grants != &bg.preferences.plugin_grants {
                         Err(locale.text("ui.plugin_context_changed").to_string())
                     } else {
                         prepared
@@ -3633,7 +3627,6 @@ fn offload_background_chat_control(
                 prepared,
                 disabled: bg.preferences.disabled_plugins.clone(),
                 grants: bg.preferences.plugin_grants.clone(),
-                limits: slot.session.plugin_limits,
                 level,
                 progress: reported,
                 names,

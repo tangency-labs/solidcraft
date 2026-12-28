@@ -26,7 +26,6 @@ pub const KEYS: &[(&str, &str)] = &[("5247b5af3f50dbc4", "11a01a9b2e249ae4fd1d70
 
 /// The largest file each kind downloads.
 const MAX_DESIGN: u64 = 100 << 20;
-const MAX_PACKAGE: u64 = 100 << 20;
 const MAX_LIBRARY: u64 = crate::update::install::MAX_PACKAGE;
 
 /// Why a link opens nothing.
@@ -383,7 +382,8 @@ pub fn resolve(index: &Index, link: &Link, app: &semver::Version) -> Result<Reso
     }
     let limit = match link.kind {
         Kind::Model => MAX_DESIGN,
-        Kind::Plugin => MAX_PACKAGE,
+        // A plugin may be any size (its download is cancellable like any other).
+        Kind::Plugin => u64::MAX,
         Kind::Part => MAX_LIBRARY,
     };
     if file.size == 0 || file.size > limit {

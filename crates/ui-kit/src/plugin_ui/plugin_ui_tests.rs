@@ -113,6 +113,57 @@ fn a_tree_outside_the_kit_is_refused_by_name() {
         Refusal::NoChildren { control: "button".into() }
     );
     assert_eq!(refused(json!({"control": "line", "id": "a", "children": [{"control": "line", "id": "a"}]})), Refusal::DuplicateId { id: "a".into() });
+    // No depth, node or text limit: past the old 16 levels, 512 nodes and 4096 characters.
+    let mut deep = json!({"control": "text", "id": "leaf", "text": "x", "style": {"note": "x"}});
+    for level in 0..40 {
+        deep = json!({"control": "column", "id": format!("c{level}"), "children": [deep]});
+    }
+    assert_eq!(check(&deep, &|_| true), Ok(()));
+    let many: Vec<Value> =
+        (0..2000).map(|index| json!({"control": "text", "id": format!("l{index}"), "text": "x".repeat(5000), "style": {"note": "x"}})).collect();
+    assert_eq!(check(&json!({"control": "column", "id": "all", "children": many}), &|_| true), Ok(()));
+}
+
+/// A panel as deep as the JSON reader takes is drawn to its innermost node, by every control that
+/// holds others and in both UI versions; one level more is refused as the text is read. The thread
+/// has the window thread's stack (8 MiB, set by the apps' build scripts).
+#[test]
+fn a_panel_nested_as_deep_as_json_is_read_is_drawn_whole() {
+    let nested = |head: &str, levels: usize| {
+        let open: String = (0..levels).map(|level| format!(r#"{{{head}, "id": "n{level}", "children": ["#)).collect();
+        format!(r#"{open}{{"control": "button", "id": "leaf", "label": "Go"}}{}"#, "]}".repeat(levels))
+    };
+    let draws = move || {
+        for (version, head) in [
+            (2, r#""control": "column""#),
+            (2, r#""control": "line""#),
+            (VERSION, r#""control": "column""#),
+            (VERSION, r#""control": "line""#),
+            (VERSION, r#""control": "row", "text": "Row""#),
+            (VERSION, r#""control": "section", "title": "Section", "default_open": true"#),
+        ] {
+            let read = |levels| serde_json::from_str::<Value>(&nested(head, levels));
+            let deepest = (1..1000).take_while(|levels| read(*levels).is_ok()).last().unwrap();
+            assert!(deepest > 16, "{head}: past the old limit, {deepest}");
+            assert!(read(deepest + 1).unwrap_err().to_string().contains("recursion limit"), "{head}");
+            let mut tree = read(deepest).unwrap();
+            if version == VERSION {
+                let mut leaf = &mut tree;
+                while leaf.get("children").is_some() {
+                    leaf = &mut leaf["children"][0];
+                }
+                leaf["options"] = json!("normal");
+            }
+            let (ctx, prefix) = (context(), format!("plugin-panel:deep{version}:{}", head.len()));
+            for _ in 0..2 {
+                let mut drawn = None;
+                frame(&ctx, Vec::new(), |ui| drawn = Some(draw(ui, &tree, version, &host(&prefix, &data), &declared)));
+                assert_eq!(drawn, Some(Ok(Vec::new())), "{head}");
+            }
+            assert!(solidcraft_ui_registry::rect_of(&format!("{prefix}:leaf")).is_some(), "{head}: the innermost node is drawn");
+        }
+    };
+    std::thread::Builder::new().stack_size(8 << 20).spawn(draws).unwrap().join().unwrap();
 }
 
 #[test]
@@ -499,8 +550,6 @@ fn a_version_2_tree_outside_its_vocabulary_is_still_refused() {
         (json!({"control": "slider", "id": "a"}), "ui.missing-prop: `a` needs `label`"),
         (label("text", json!(3)), "ui.bad-value: `a.text` must be text"),
         (label("text", Value::Null), "ui.bad-value: `a.text` must be text"),
-        (label("text", json!("x".repeat(MAX_TEXT + 1))), "ui.bad-value: `a.text` must be text"),
-        (label("text", json!({"bind": format!("/{}", "x".repeat(1024))})), "ui.bad-value: `a.text` must be text"),
         (label("role", Value::Null), "ui.bad-value: `a.role` must be one of its choices"),
         (label("role", bound()), "ui.bad-value: `a.role` must be one of its choices"),
         (label("children", json!([])), "ui.no-children: `label` holds no other controls"),
@@ -521,9 +570,7 @@ fn a_version_2_tree_outside_its_vocabulary_is_still_refused() {
     for (node, said) in rows {
         assert_eq!(version_2_says(&node), said, "{node}");
     }
-    let mut crowded = json!({"control": "column", "id": "a"});
-    (0..=legacy::MAX_PROPS + 1).for_each(|index| crowded[format!("p{index}")] = json!(1));
-    assert_eq!(version_2_says(&crowded), format!("limit-exceeded: at most {MAX_NODES} nodes"));
+    assert_eq!(version_2_says(&label("text", json!({"bind": format!("/{}", "x".repeat(5000))}))), "", "a path of any length");
 
     // A slider's row never takes a plugin's id: `depth` and `depth-row` are both the plugin's.
     let both = json!({"control": "column", "id": "c", "children": [
@@ -553,43 +600,25 @@ fn drawn(tree: &Value, version: u32) -> Result<usize, Refusal> {
     result.map(|_| solidcraft_ui_registry::rects("plugin-panel:size:main:").len())
 }
 
-/// The limits count the nodes a plugin wrote, as version 2 always did. Each version 2 slider is
-/// drawn in a row of its own, which is not one of them: a panel that drew in 0.69.1 still draws.
+/// A panel has any number of nodes, levels and characters, in both versions: past the old 512 nodes,
+/// 16 levels and 4096 characters.
 #[test]
-fn the_size_limits_count_the_tree_the_plugin_wrote() {
+fn a_panel_of_any_size_draws() {
     let label = |index: usize| json!({"control": "label", "id": format!("n{index}"), "text": "x"});
     let slider = |index: usize| json!({"control": "slider", "id": format!("n{index}"), "label": "x", "value": 0.5});
     let button = |index: usize| json!({"control": "button", "id": format!("n{index}"), "label": "x", "options": "normal"});
-    // With the column that holds them: 512 nodes at most.
-    for count in [255, 256, 510, 511] {
+    for count in [511, 512, 1500] {
         assert_eq!(drawn(&column_of(count, label), 2), Ok(count), "{count} labels");
         assert_eq!(drawn(&column_of(count, slider), 2), Ok(count), "{count} sliders");
+        assert_eq!(drawn(&column_of(count, button), VERSION), Ok(count), "{count} kit buttons");
     }
-    for count in [512, 513] {
-        assert_eq!(drawn(&column_of(count, label), 2), Err(Refusal::Version2(legacy::Refusal::TooMany)), "{count} labels");
-        assert_eq!(drawn(&column_of(count, slider), 2), Err(Refusal::Version2(legacy::Refusal::TooMany)), "{count} sliders");
-        assert_eq!(drawn(&column_of(count, button), VERSION), Err(Refusal::TooMany), "{count} kit buttons");
-    }
-    assert_eq!(drawn(&column_of(511, button), VERSION), Ok(511));
-    for level in [MAX_DEPTH - 1, MAX_DEPTH] {
+    for level in [16, 17, 40] {
         assert_eq!(drawn(&on_level(label(0), level), 2), Ok(1), "a label on level {level}");
         assert_eq!(drawn(&on_level(slider(0), level), 2), Ok(1), "a slider on level {level}");
         assert_eq!(drawn(&on_level(button(0), level), VERSION), Ok(1), "a kit button on level {level}");
     }
-    for leaf in [label(0), slider(0)] {
-        assert_eq!(drawn(&on_level(leaf, MAX_DEPTH + 1), 2), Err(Refusal::Version2(legacy::Refusal::TooDeep)));
-    }
-    assert_eq!(drawn(&on_level(button(0), MAX_DEPTH + 1), VERSION), Err(Refusal::TooDeep));
-}
-
-/// Text is limited to 4096 characters in both versions, as it was.
-#[test]
-fn a_text_of_the_longest_length_still_draws() {
-    let label = |length: usize| json!({"control": "label", "id": "a", "text": "x".repeat(length)});
-    for length in [MAX_TEXT - 1, MAX_TEXT] {
-        assert_eq!(drawn(&label(length), 2), Ok(1), "{length} characters");
-    }
-    assert!(matches!(drawn(&label(MAX_TEXT + 1), 2), Err(Refusal::Version2(legacy::Refusal::BadValue { .. }))));
+    let long = json!({"control": "label", "id": "a", "text": "x".repeat(20_000)});
+    assert_eq!(drawn(&long, 2), Ok(1));
 }
 
 /// A screen reader steps a slider that doesn't have the keyboard: the change is sent, as version 2

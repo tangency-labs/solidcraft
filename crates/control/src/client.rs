@@ -5,7 +5,7 @@
 //! not running from one that went away during a call ([`CallError`]). What a request means, and
 //! anything an app adds to its parameters, is the caller's.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,9 +15,6 @@ use serde_json::{Value, json};
 
 use crate::Effect;
 use crate::auth::App;
-
-/// Longest reply line accepted from the app.
-pub const MAX_REPLY: u64 = 64 << 20;
 
 /// How long a reply may take: kernel operations (booleans, fillets) on big parts can take a while.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(300);
@@ -474,8 +471,8 @@ impl Connection {
         msg.to_string()
     }
 
-    /// One request line out and one reply line back, at most [`MAX_REPLY`] long, connecting
-    /// first when not connected. Any failure closes the connection (a timed-out read leaves a
+    /// One request line out and one reply line back, any length (a plugin's result is as large as
+    /// it needs), connecting first when not connected. Any failure closes the connection (a timed-out read leaves a
     /// late reply on the stream).
     fn roundtrip(&mut self, line: &str) -> std::io::Result<String> {
         self.roundtrip_inner(line, WaitMode::Single)
@@ -513,8 +510,8 @@ impl Connection {
                 extended = true;
             }
             let Some((reader, _)) = self.conn.as_mut() else { break Err(std::io::Error::other("not connected")) };
-            let left = MAX_REPLY.saturating_sub(u64::try_from(reply.len()).unwrap_or(MAX_REPLY));
-            match reader.by_ref().take(left).read_until(b'\n', &mut reply) {
+            // What arrived before a timeout stays in `reply`, and the next read goes on from it.
+            match read_line_bytes(reader, &mut reply) {
                 Ok(n) if n == 0 || !reply.ends_with(b"\n") => {
                     break Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed"));
                 }
@@ -1034,6 +1031,44 @@ impl ReadProgressTracker {
 #[cfg(test)]
 #[path = "client_tests.rs"]
 mod tests;
+
+/// Read up to and including the next newline, or to the end of the stream, whatever the length,
+/// after what `line` already holds, and return how many bytes that took. Its memory is reserved
+/// fallibly, so a reply larger than this computer can hold is an error for this request rather than
+/// an abort. When the read fails (a timeout), `line` keeps what arrived before.
+fn read_line_bytes(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<usize> {
+    let before = line.len();
+    loop {
+        let (done, used) = {
+            let available = match reader.fill_buf() {
+                Ok(available) => available,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if available.is_empty() {
+                break;
+            }
+            let newline = available.iter().position(|b| *b == b'\n');
+            let len = newline.map_or(available.len(), |at| at + 1);
+            line.try_reserve(len).map_err(|_| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "not enough memory for the app's reply"))?;
+            line.extend_from_slice(available.get(..len).unwrap_or_default());
+            (newline.is_some(), len)
+        };
+        reader.consume(used);
+        if done {
+            break;
+        }
+    }
+    Ok(line.len() - before)
+}
+
+/// One reply line, whatever its length ([`read_line_bytes`]).
+pub fn read_reply(reader: &mut impl BufRead, reply: &mut String) -> std::io::Result<usize> {
+    let mut bytes = Vec::new();
+    let n = read_line_bytes(reader, &mut bytes)?;
+    *reply = String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(n)
+}
 
 #[cfg(test)]
 mod read_progress_tracker_tests {

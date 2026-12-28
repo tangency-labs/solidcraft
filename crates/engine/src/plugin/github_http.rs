@@ -2,9 +2,6 @@
 
 use super::github::FetchError;
 
-/// Maximum size of a desktop update package (one GiB).
-pub const MAX_PACKAGE: u64 = 1 << 30;
-
 /// Proxy settings read from the macOS system configuration, before the process starts.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -161,7 +158,8 @@ pub fn get(url: &str) -> Result<Vec<u8>, FetchError> {
 }
 
 /// HTTPS download of an update package to `to` (docs/updates.md), reporting progress; stops when
-/// `progress` returns false. The caller verifies the file.
+/// `progress` returns false, which is where a caller puts its own size check (the desktop updater)
+/// or its Cancel (a plugin, which may be any size). The caller verifies the file.
 pub fn download(url: &str, to: &std::path::Path, progress: &dyn Fn(u64, Option<u64>) -> bool) -> Result<(), FetchError> {
     use std::io::{Read, Write};
     let fail = |e: String| FetchError::Failed(e);
@@ -170,7 +168,7 @@ pub fn download(url: &str, to: &std::path::Path, progress: &dyn Fn(u64, Option<u
     if !progress(0, total) {
         return Err(fail("cancelled".into()));
     }
-    let mut body = response.body_mut().with_config().limit(MAX_PACKAGE).reader();
+    let mut body = response.body_mut().with_config().limit(u64::MAX).reader();
     let mut file = std::fs::File::create(to).map_err(|e| fail(format!("{}: {e}", to.display())))?;
     let mut buf = vec![0u8; 1 << 16];
     let mut done = 0u64;

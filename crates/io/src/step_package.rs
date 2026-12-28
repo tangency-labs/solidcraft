@@ -216,6 +216,15 @@ mod tests {
         assert!(is_packed(&gz(STEP)) && is_packed(&zipped(&[])) && !is_packed(STEP) && !is_packed(b""));
     }
 
+    /// The free memory a computer names is an estimate (it may swap): it never refuses a packed file.
+    #[test]
+    fn a_packed_file_opens_whatever_memory_is_said_to_be_free() {
+        solidcraft_kernel::with_available_memory_for_test(Some(1), || {
+            assert_eq!(unpack(&zipped(&[("part.stp", STEP)]), LIMIT).unwrap(), STEP);
+            assert_eq!(unpack(&gz(STEP), LIMIT).unwrap(), STEP);
+        });
+    }
+
     /// The one STEP file is found by its name or its contents, wherever it is in the archive, and
     /// what macOS adds beside it is no second one.
     #[test]

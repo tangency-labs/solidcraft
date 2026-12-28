@@ -412,7 +412,6 @@
     "parts_library.card_size": "Velikost karty",
     "pattern.components_placed_once": "Tato umístění se umístí jednou a neuchovávají se na časové ose. Pole, které lze později upravit, vznikne jen z prvního umístění komponenty mimo jakoukoli podsestavu.",
     "plugin_data.not_loaded": "{count} souborů pluginů se nenačetlo (první: {file}: {reason}). Změny uložte pomocí Uložit jako; původní soubor se nepřepíše.",
-    "plugin_error.fuel_fixed_budget": "Posluchač nebo záznam háku pracovního prostoru tohoto pluginu spotřeboval všech {allowed} jednotek paliva. Tyto záznamy mají pevný limit, který žádné nastavení nezvýší. Požádejte autora pluginu, aby záznam dělal méně práce.",
     "plugin_import.failed_title": "Import selhal",
     "plugin_install.file_only": "V této verzi instalujte pluginy ze souboru.",
     "prefs.browser_hide_features_folder": "Skrýt složku Prvky",

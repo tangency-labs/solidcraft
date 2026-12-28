@@ -201,28 +201,20 @@ fn release(json: &[u8], repo: &str, id: Option<&str>) -> Result<Offer, FetchErro
     Ok(Offer { version, url: url.clone(), sha256: Some(sha256), repo: repo.to_string() })
 }
 
-/// The updater and installer use the same bounded download and digest check.
+/// The updater and installer use the same download and digest check. A plugin archive may be any
+/// size; the download stops when the caller's work is cancelled.
 pub fn fetch(download: &HttpDownload, offer: &Offer, path: PathBuf) -> Result<PathBuf, String> {
     let fetched = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .map_err(|e| e.to_string())
-        .and_then(|()| {
-            download(&offer.url, &path, &|done, total| {
-                done <= super::install::MAX_ZIP_BYTES as u64 && total.is_none_or(|n| n <= super::install::MAX_ZIP_BYTES as u64)
-            })
-            .map_err(|e| e.to_string())
-        })
+        .and_then(|()| download(&offer.url, &path, &|_, _| !solidcraft_doc::progress::cancelled()).map_err(|e| e.to_string()))
         .and_then(|()| {
             use sha2::Digest;
             use std::io::Read;
-            let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-            if file.metadata().map_err(|e| e.to_string())?.len() > super::install::MAX_ZIP_BYTES as u64 {
-                return Err("the plugin archive exceeds 80 MiB".into());
-            }
+            let mut reader = std::fs::File::open(&path).map_err(|e| e.to_string())?;
             let mut hash = sha2::Sha256::new();
             let mut bytes = [0u8; 65536];
-            let mut reader = file.take(super::install::MAX_ZIP_BYTES as u64 + 1);
             loop {
                 let n = reader.read(&mut bytes).map_err(|e| e.to_string())?;
                 if n == 0 {
@@ -245,24 +237,32 @@ pub fn fetch(download: &HttpDownload, offer: &Offer, path: PathBuf) -> Result<Pa
     }
 }
 
+/// A downloaded package in a temporary folder of its own, removed with this.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Fetched(PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Fetched {
+    pub fn path(&self) -> PathBuf {
+        self.0.join("package.zip")
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Fetched {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Fetch into a unique temporary directory. Tests supply these same HTTP boundaries without a network.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn package(source: &Source, get: &HttpGet, download: &HttpDownload) -> Result<(Vec<u8>, Offer), String> {
+pub fn package(source: &Source, get: &HttpGet, download: &HttpDownload) -> Result<(Fetched, Offer), String> {
     let offer = package_release(&get(&source.release_url()).map_err(|e| e.to_string())?, &source.repository).map_err(|e| e.to_string())?;
     let stamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
     let staging = std::env::temp_dir().join(format!("solidcraft-plugin-{}-{stamp}", std::process::id()));
     std::fs::create_dir(&staging).map_err(|e| e.to_string())?;
-    let result = fetch(download, &offer, staging.join("package.zip")).and_then(|path| {
-        use std::io::Read;
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)
-            .and_then(|file| file.take(super::install::MAX_ZIP_BYTES as u64 + 1).read_to_end(&mut bytes))
-            .map_err(|e| e.to_string())?;
-        if bytes.len() > super::install::MAX_ZIP_BYTES {
-            return Err("the plugin archive exceeds 80 MiB".into());
-        }
-        Ok((bytes, offer))
-    });
-    let _ = std::fs::remove_dir_all(staging);
-    result
+    let fetched = Fetched(staging);
+    fetch(download, &offer, fetched.path())?;
+    Ok((fetched, offer))
 }

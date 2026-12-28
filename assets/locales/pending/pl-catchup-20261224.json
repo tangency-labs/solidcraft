@@ -431,7 +431,6 @@
     "prefs.mouse_gestures_tip": "Przytrzymanie prawego przycisku i ruch wskaźnika otwiera pierścień narzędzi; najedź na narzędzie, aby je uruchomić. Kliknięcie prawym przyciskiem bez ruchu nadal otwiera zwykłe menu.",
     "prefs.plugin_effect": "{kind}: {name} ({plugin})",
     "prefs.plugin_effect_tip": "Ten efekt wtyczki jest włączony. Wyłączone: efekt przestaje działać; wtyczka pozostaje zainstalowana, a jej karta w sekcji Wtyczki włącza efekt ponownie.",
-    "prefs.plugins_advanced_limits_tip": "Pokazuje limity paliwa i pamięci, które dotyczą wszystkich wtyczek. Wyłączone: pozostają zwinięte.",
     "prefs.privacy.share_tip": "Wysyła raz dziennie anonimowe liczniki użycia SolidCraft. Uwaga poniżej wymienia, co jest wysyłane. Wyłączone: nic nie jest wysyłane.",
     "prefs.process_textures": "Pokaż teksturę procesu na ściegach spoin",
     "prefs.process_textures_help": "Zmarszczki i kolory procesu każdej spoiny, rysowane na jej ściegu. Kształt pozostaje ten sam.",

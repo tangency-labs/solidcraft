@@ -1205,7 +1205,8 @@ for it and cancels nothing on the other connection.
 Standard MCP `notifications/cancelled` notifications are also handled out-of-band while a request
 is running: when `params.requestId` matches the in-flight request, a bridged server sends
 `control.cancel` immediately on a side channel (and aborts any active `control.pending` wait), and a
-local `batch` stops cleanly before the next step (rolling back when `rollback: true`). Notifications
+local `batch` stops cleanly before the next step (rolling back when `rollback: true`). A local call
+that runs or installs a plugin stops the plugin itself, which has no time limit. Notifications
 whose `requestId` does not match an active or queued request are ignored.
 
 ## Workflow patterns

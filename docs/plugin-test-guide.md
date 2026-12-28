@@ -70,7 +70,7 @@ sample in its isolated plugin folder.
 Neither launcher replaces your normal SolidCraft settings or installed plugins.
 
 The test GUI retains its settings under `results/gui-profile` between launches.
-The English starter profile is copied only on first launch, so changes to plugin ceilings persist.
+The English starter profile is copied only on first launch, so changes to plugin settings persist.
 Use one test GUI at a time with this profile.
 Automatic AI-app registration and update checking are off in this isolated profile.
 
@@ -89,7 +89,7 @@ native box in the GUI. A saved result can be evaluated without the component ins
 ## Inspect and run another package
 
 `plugin.inspect` reads its static manifest and component bytes without executing
-plugin code. Review the package, its command grants and limits before passing its
+plugin code. Review the package and its command grants before passing its
 returned `approval` hash to `plugin.run`. The hash identifies exact content; it is
 not a publisher signature or proof that a package is safe.
 
@@ -126,29 +126,28 @@ Preferences > Plugins lists inert package metadata. Listing or enabling a packag
 never executes it. The CLI/MCP and standalone desktop command are the execution
 entry points; this version has no dedicated plugin action panel or installer.
 Desktop plugin calls compute on a worker. Stop, a changed design/selection/context,
-or changed disabled-plugin preferences or resource ceilings prevent the pending result from
+or changed disabled-plugin preferences prevent the pending result from
 being adopted. The CLI is a separate process and does not inherit the GUI's plugin settings.
 
 Guest code receives no WASI filesystem, network or process imports. Its exact
 manifest grants are intersected with host policy. Commands run on a scratch design
-under an empty file scope; a refused call, trap, invalid result or exceeded budget
+under an empty file scope; a refused call, trap, invalid result or running out of memory
 discards the transaction, including errors caught by the guest. A successful edit
 is committed as one undo step.
 
 The optional `model.mesh` grant returns an evaluated body's component-local vertices
-and triangle indices, corners at the same point shared, up to 8192 vertices and 16384 triangles, subject also to a
-1 MiB result cap. It contains no reconstruction or conversion algorithm. The bundled
+and triangle indices, corners at the same point shared, with no vertex, triangle or size limit. It contains no reconstruction or conversion algorithm. The bundled
 box sample does not request that grant.
 
 The API identifier is the package declaration in the
 [shared WIT](../crates/craft-plugin/wit/plugin.wit). `craft-plugin` defines the app-independent
 manifest and `PluginHost` trait; `craft-plugin-wasm` supplies the native runtime. The SolidCraft
-engine supplies its command schemas and transaction implementation. Defaults are 10 million fuel,
-64 MiB guest memory and a 5000 ms execution deadline. Component compilation and native
-CAD work are outside the guest execution budget. Browser execution, automatic
+engine supplies its command schemas and transaction implementation. A plugin has no fuel, memory, time or
+host-call budget: a run goes on until it finishes or you cancel it, and may use up to 4096 MiB,
+all a 32-bit plugin can address. Browser execution, automatic
 updates, custom panels, persistent guest storage and plugin-defined parametric
 feature types are not implemented. See [the runtime reference](plugin-runtime.md)
-for exact limits and supported commands.
+for supported commands.
 
 A design may carry plugin data under `plugins/<plugin-id>/` in its container. Opening and saving
 such a design with no plugin installed keeps that data byte for byte; nothing in this version
@@ -162,62 +161,12 @@ permission enables wall time; without it the clock returns a fixed epoch. Networ
 requests are refused, and components importing sockets, HTTP or fetch are refused before
 instantiation, even when the import is unused.
 
-## Explicitly allow a larger plugin budget
+## Old budget settings
 
-The box sample uses the unchanged invocation defaults; it needs no settings changes. Use the
-following steps only for a separate package whose reviewed manifest requests a larger budget.
-The original command host ceilings are 100,000,000,000 fuel, 128 MiB, 256 host calls and
-30000 ms of guest compute. Raising a ceiling does
-not change the sample's request or run any plugin.
-
-For the desktop:
-
-1. Inspect the package with `plugin.inspect` and read `manifest.runtime.limits`, `host_limits`,
-   `within_host_limits` and any `limits_error`. This step does not execute code.
-2. Open **Preferences > Plugins**. Set **Max plugin fuel**, **Max plugin memory (MiB)**,
-   **Max plugin host calls** and **Max plugin guest time (ms)** high enough for the reviewed
-   request. For example, 200,000,000,000 fuel, 256 MiB, 1588 calls and 5000 ms fit the
-   ceilings in the startup file below.
-3. Choose **Apply** to accept the fields and keep the dialog open, or **OK** to accept and
-   close it. Enter also accepts the fields. Invalid or incomplete values keep the dialog open.
-   **Cancel** restores changes since the last Apply; **Restore defaults** resets this page.
-4. Inspect the package again to check `within_host_limits: true`. Review its exact manifest,
-   code and grants, then invoke `plugin.run` with that inspection's `approval`. A host ceiling
-   is not a substitute for approval of external code. The package still uses only its declared
-   budget. If the manifest changes, inspect and approve the new content again.
-
-For a standalone CLI:
-
-1. Open Notepad, paste the JSON below, and save it as `plugin-limits.json` in your extracted
-   test package folder. In the Save dialog choose **All files**, so the name does not gain
-   `.txt`; select **UTF-8** encoding.
-
-   ```json
-   {"max_fuel": 200000000000, "max_memory_mib": 512, "max_host_calls": 2000, "max_deadline_ms": 120000}
-   ```
-
-2. Open a terminal in that folder and include `--plugin-limits plugin-limits.json` in each
-   command that should use these ceilings, for example:
-
-   ```text
-   bin\solidcraft-cli.exe --plugin-limits plugin-limits.json run inspect-plugin.json --results
-   ```
-
-   Here `inspect-plugin.json` is the inspection script for the package you are reviewing,
-   following **Inspect and run another package** above. Keep its package path and reviewed
-   approval hash in the run script; use the same startup flag for that run command. Missing
-   settings keys use the original ceilings; omitting the flag uses all original ceilings.
-3. Headless MCP uses the same flag with `mcp --headless`. For a connected desktop, change the
-   desktop preferences instead; the CLI refuses to override a connected application's policy.
-
-Fuel, host calls and deadline milliseconds accept positive integers through 18446744073709551615.
-Memory accepts 1..4096 MiB because
-this runtime uses Wasm32. These are guest limits; component compilation, native CAD work and
-other SolidCraft memory are separate. Choose values suitable for available machine resources.
-The guest compute deadline pauses during native host work. Command plugins still request
-256 calls and 5000 ms when the manifest omits limits; larger host ceilings do not increase
-those requests. Importers retain their 600000 ms default ceiling, or a raised
-`max_deadline_ms` when larger. See [budgets and limits](plugin-runtime.md#budgets-and-limits).
+Plugins have no budgets, so there is nothing to raise. Preferences > Plugins has no limit
+fields. A manifest's `runtime.limits` may still name `fuel`, `memory_mib`, `deadline_ms` or
+`host_calls`; it loads and those values are ignored. `--plugin-limits FILE` is accepted and
+ignored, so old scripts still run. See [No budgets](plugin-runtime.md#no-budgets).
 
 ## Build from source
 

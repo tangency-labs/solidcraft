@@ -280,11 +280,6 @@ impl Harness {
             cam_mark: None,
             started_ms: crate::now_ms(),
         };
-        // In this crate's tests a plugin call's time limit reads a stopped clock, also on the worker
-        // that runs a listener: a busy machine must not stop a test's plugin. Fuel and memory still
-        // do. No test here is about the time limit; the engine's and the runtime's tests are.
-        #[cfg(test)]
-        h.app.session.plugin_state.set_time_limit_clock_stopped(true);
         // Test-owned plugins folder, empty until a test fills it: never the plugins the developer
         // has installed, which would join every test's Plugins menu, ribbon and panels. A test
         // with plugins of its own names their folder (`use_plugins_dir`).

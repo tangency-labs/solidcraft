@@ -118,6 +118,10 @@ enum Cancel {
     MotionStudy,
     /// Check Drawing checking beside the window.
     DrawingCheck,
+    /// A plugin package being downloaded, read or installed.
+    PluginPackage,
+    /// A Workshop item being downloaded.
+    WorkshopDownload,
     /// Opening a feature's editor.
     FeatureEdit,
     /// An agent's command.
@@ -267,6 +271,18 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             queued: check.queued(),
             cancel: Some(Cancel::DrawingCheck),
             ..Row::new(crate::drawing_check_job::key(check), command_name("drawing.check"))
+        });
+    }
+    if let Some((key, command, cancelling, can_stop)) = crate::plugins::operation(app) {
+        rows.push(Row { cancelling, cancel: can_stop.then_some(Cancel::PluginPackage), ..Row::new(key, command_name(command)) });
+    }
+    if let Some(download) = crate::workshop::operation(app) {
+        rows.push(Row {
+            steps: Some(download.steps),
+            percent: true,
+            cancelling: download.cancelling,
+            cancel: Some(Cancel::WorkshopDownload),
+            ..Row::new(download.key.into(), tr!(app, "workshop.downloading", name = &download.label))
         });
     }
     if let Some(saving) = &app.saving {
@@ -542,6 +558,18 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         // when the analysis is run again.
         Cancel::Thickness => {
             if !crate::thickness_job::cancel(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        // It stops at its next check and installs nothing; its own end says so.
+        Cancel::PluginPackage => {
+            if !crate::plugins::cancel_job(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        // It stops at its next check and keeps nothing.
+        Cancel::WorkshopDownload => {
+            if !crate::workshop::cancel_download(app) {
                 return Err(format!("no operation `{}` is under way", row.key));
             }
         }

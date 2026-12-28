@@ -100,15 +100,15 @@ sample a few pixels past the edge, and frost more towards the rim.
 | Field | Required | Meaning |
 |---|---|---|
 | `id` | yes | Lowercase letters, digits and `-`, unique in the plugin. The preference names it `<plugin-id>/<id>`. |
-| `name` | yes | The switch's label on the card, 1 to 80 characters. |
+| `name` | yes | The switch's label on the card. |
 | `kind` | yes | `"panel"`. |
 | `source` | yes | A `.wgsl` file name in the plugin's folder (lowercase, no folders). |
 | `blur` | no | The blur radius of `sc_blurred`, 1 to 60 pixels. Default 12. |
-| `settings` | no | Up to 4 settings, shown as sliders on the card: `{"id", "name", "min", "max", "default"}`. `id` is lowercase letters, digits and `-`, unique in the shader; `name` is 1 to 40 characters; `min` < `max`, and `default` lies between them. |
+| `settings` | no | Up to 4 settings, shown as sliders on the card: `{"id", "name", "min", "max", "default"}`. `id` is lowercase letters, digits and `-`, unique in the shader; `name` is printable text; `min` < `max`, and `default` lies between them. |
 | `textures` | no | Up to 4 pictures: `{"name": "<wgsl name>", "file": "<file>.png"}` or `.jpg`. |
 | `animated` | no | `true`: redrawn about 30 times a second while shown, with `sc.time` running. `false` (the default): `sc.time` is 0. |
 
-A plugin declares at most 8 shaders in all. A plugin with shaders and no `runtime` is fine.
+A plugin may declare any number of shaders. A plugin with shaders and no `runtime` is fine.
 
 ## What a shader can use
 
@@ -174,7 +174,7 @@ starting with `sc` and `Sc` belong to the host.
 
 The host refuses a shader, at install and at draw time, that:
 
-- is over 64 KiB, or is not UTF-8 WGSL that parses and validates;
+- is not UTF-8 WGSL that parses and validates;
 - has no `fn panel(px: ScPanel) -> vec4<f32>`;
 - declares an entry point (`@vertex`, `@fragment`, `@compute`): the host supplies them;
 - declares a binding or a `uniform`, `storage` or `workgroup` variable: it reads only what the

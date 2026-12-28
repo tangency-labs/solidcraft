@@ -83,9 +83,9 @@ ruzstd = { workspace = true }
 # MIT OR Apache-2.0.
 unicode-normalization = { workspace = true, default-features = false }
 
-# A plain fsync where a network share refuses Apple's full flush (src/safe_write.rs); already in
-# the tree through tempfile.
-[target.'cfg(target_vendor = "apple")'.dependencies]
+# A plain fsync where a network share refuses Apple's full flush (src/safe_write.rs), and the free
+# space of a folder's disk (src/disk_space.rs); already in the tree through tempfile.
+[target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, default-features = false, features = ["std", "fs"] }
 
 # The computer's name for a design's lock file (src/design_lock.rs; the browser keeps no lock files).
@@ -98,13 +98,15 @@ same-file = { workspace = true }
 # MIT-licensed process lookup, safe API.
 sysinfo = { workspace = true }
 
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-trash = { workspace = true }
-
+[target.'cfg(windows)'.dependencies]
+# The free space of a folder's disk (src/disk_space.rs).
+sysinfo = { workspace = true, features = ["disk"] }
 # How many names a backup has before it is written in place (src/safe_write.rs), safe API; already
 # in the tree through same-file.
-[target.'cfg(windows)'.dependencies]
 winapi-util = { workspace = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+trash = { workspace = true }
 
 [dev-dependencies]
 solidcraft-sketch = { workspace = true }

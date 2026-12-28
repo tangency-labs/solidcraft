@@ -19,20 +19,16 @@ use crate::blob::Blob;
 
 /// The container folder plugin data lives in.
 pub const PREFIX: &str = "plugins/";
-/// At most this many valid plugin files are loaded or saved; omissions warn and protect the source.
-pub const MAX_FILES: usize = 1024;
 
-/// A plugin data key, `<plugin-id>/<path>`: a plugin id (1–64 lowercase letters, digits and
-/// inner hyphens), then a relative path of plain names (letters, digits, `.`, `_`, `-`; none
-/// starting with `.`), 255 bytes at most. Keys are never paths on disk.
+/// A plugin data key, `<plugin-id>/<path>`: a plugin id (lowercase letters, digits and inner
+/// hyphens), then a relative path of plain names (letters, digits, `.`, `_`, `-`; none starting
+/// with `.`). Keys are never paths on disk. How long one may be, and how many a design holds, is what
+/// its file can say (`solidcraft_io::plugin_file_fits`).
 pub fn valid_key(key: &str) -> bool {
     let Some((id, path)) = key.split_once('/') else { return false };
-    let id_ok = (1..=64).contains(&id.len())
-        && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        && !id.starts_with('-')
-        && !id.ends_with('-');
+    let id_ok =
+        !id.is_empty() && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') && !id.starts_with('-') && !id.ends_with('-');
     id_ok
-        && key.len() <= 255
         && path.split('/').all(|name| {
             !name.is_empty() && !name.starts_with('.') && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
         })
@@ -134,14 +130,9 @@ impl<'a> IntoIterator for &'a Files {
 
 impl Files {
     /// Read a supported file without refusing the design. A container part can replace a legacy
-    /// entry, including one whose legacy text could not be read. No excess part is decompressed.
+    /// entry, including one whose legacy text could not be read.
     pub fn read_file(&mut self, key: &str, read: impl FnOnce() -> Result<Blob, String>) {
         if !valid_key(key) {
-            return;
-        }
-        if self.files.len() >= MAX_FILES && !self.files.contains_key(key) {
-            self.unread.insert(key.into(), format!("the design exceeds the {MAX_FILES}-file plugin data limit"));
-            self.unbound.insert(key.into());
             return;
         }
         match read() {
@@ -268,7 +259,7 @@ impl Files {
 }
 
 /// Read legacy base64 without making plugin data a reason to refuse the design. Unsupported
-/// names remain ignored; damaged supported values and excess files are reported by `Files`.
+/// names remain ignored; damaged supported values are reported by `Files`.
 pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Files, D::Error> {
     let raw = serde_json::Value::deserialize(deserializer)?;
     let mut out = Files::default();

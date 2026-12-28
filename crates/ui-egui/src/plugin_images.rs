@@ -6,7 +6,7 @@
 //! the dropdown. Each names an `.svg` file inside the package by a relative path.
 //!
 //! The file is read once, when the plugins are listed, from the package folder only: no network,
-//! no path outside the folder, no link, at most 64 KiB. It must be an icon in the app's own SVG
+//! no path outside the folder, no link. It must be an icon in the app's own SVG
 //! subset (`solidcraft_ui_kit::icons`), the check the built-in icons pass: a 64 by 64 view box,
 //! absolute paths, circles, groups, masks and clips, and colours that name the icon palette's
 //! roles (or `currentColor`), so it is drawn in the theme's colours like the app's icons. Text,
@@ -26,26 +26,20 @@ pub(crate) use images::{KEY, referenced, valid_path};
 /// The icon every plugin entry has when it names none of its own.
 pub(crate) const GENERIC: &str = "prefs_plugins";
 
-/// The largest image file read.
-const MAX_BYTES: u64 = images::MAX_BYTES as u64;
-
-/// The most images one package may name.
-const MAX_IMAGES: usize = images::MAX_IMAGES;
-
 /// The most pictures of plugin panels kept at once, for all panels.
 const MAX_PANEL_PICTURES: usize = 64;
 
 /// A PNG picture of the package at `dir` for its kit `image` controls, decoded. The path comes
 /// from the plugin's tree or its data, so it is checked as other package artwork is, the same on
 /// every system ([`solidcraft_engine::plugin::swatches::read_artwork`]): plain names separated by
-/// `/` (no `..`, `\\`, drive or root), no link, inside the package, at most 512 KiB, and at most
-/// 1024 pixels on a side.
+/// `/` (no `..`, `\\`, drive or root), no link, inside the package. Of any size; it is
+/// kept at most 1024 pixels on a side.
 fn package_picture(dir: &Path, rel: &str) -> Result<egui::ColorImage, String> {
     use solidcraft_engine::plugin::swatches;
     if !rel.ends_with(".png") {
         return Err("only .png files are allowed".into());
     }
-    let image = swatches::decode_image(rel, &swatches::read_artwork(dir, rel)?)?;
+    let image = swatches::decode_panel_picture(rel, &swatches::read_artwork(dir, rel)?, solidcraft_kernel::available_memory_bytes())?;
     Ok(egui::ColorImage::from_rgba_unmultiplied(image.size, &image.rgba))
 }
 
@@ -144,11 +138,8 @@ pub(crate) fn load_all(
     }
     named.sort();
     named.dedup();
-    for rel in named.iter().skip(MAX_IMAGES) {
-        log::warn!("plugin {plugin_id}: image {rel}: the package names more than {MAX_IMAGES} images");
-    }
     let mut images = BTreeMap::new();
-    for rel in named.into_iter().take(MAX_IMAGES) {
+    for rel in named {
         match read(dir, plugin_id, &rel) {
             Ok(name) => {
                 images.insert(rel, name);
@@ -193,7 +184,11 @@ impl Swatch {
 }
 
 pub(crate) fn read_swatches(dir: &Path, entries: &[solidcraft_engine::plugin::Entry]) -> Artwork {
-    let report = solidcraft_engine::plugin::swatches::check(entries, |rel| solidcraft_engine::plugin::swatches::read_artwork(dir, rel));
+    let report = solidcraft_engine::plugin::swatches::check(
+        entries,
+        |rel| solidcraft_engine::plugin::swatches::read_artwork(dir, rel),
+        solidcraft_kernel::available_memory_bytes,
+    );
     for warning in report.warnings {
         log::warn!("plugin {}: {warning}", dir.display());
     }
@@ -246,10 +241,10 @@ fn read(dir: &Path, plugin_id: &str, rel: &str) -> Result<String, String> {
         }
     }
     let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
-        return Err(format!("not a file of at most {} KiB", MAX_BYTES / 1024));
+    if !meta.is_file() {
+        return Err("not a file".into());
     }
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let bytes = solidcraft_engine::plugin::read_file_all(&path).map_err(|e| e.to_string())?;
     let src = images::source(&bytes)?;
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     src.hash(&mut hash);
