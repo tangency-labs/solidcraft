@@ -703,6 +703,7 @@ fn call_with_copy(
             let measure = match p["measure"].as_str() {
                 None => Measure::AllAlong,
                 Some("middle") => Measure::AtMiddle,
+                Some("target") => Measure::ToTarget,
                 Some(m) => {
                     return Err(Stop::Unsupported(format!(
                         "extend_sheet: measure {m} not ported"

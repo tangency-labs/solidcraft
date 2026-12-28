@@ -290,6 +290,62 @@ fn a_slanted_rim_crosses_the_seam_away_from_its_own_end() {
     assert!((11.0 - l).abs() < 1e-3, "{l}");
 }
 
+/// The same cylinder cut at 45 degrees, by z = 22 - x (the seam at the cut's lowest point, square to
+/// it) and by z = 22 + y (steepest across the seam). Unrolled the rim is a cosine of amplitude 10
+/// over s / 10, its tightest bend a radius of 10 at its highest and its lowest point. So pulled back
+/// 5 it is its parallel 5 below, and leaves 2 pi 10 22 less 5 times its length: the ellipse of
+/// semiaxes 10 and 10 sqrt(2), the integral of sqrt(100 + 100 cos^2 t) over a turn. Pulled back 11
+/// it folds over itself at its highest point, 1 above the bottom at its lowest: refused as that,
+/// the longest 10 to a hundredth of it (a fold smaller than the stations tell is not seen), and
+/// that one builds.
+#[test]
+fn a_steeply_slanted_rim_is_pulled_back_until_it_folds() {
+    let mut k = Kernel::default();
+    let round: f64 = (0..64)
+        .map(|i| {
+            let c = det::cos(f64::from(i) * PI / 32.0);
+            (100.0 + 100.0 * c * c).sqrt()
+        })
+        .sum::<f64>()
+        * (PI / 32.0);
+    let from_seam = [12.0, 12.0, 22.0, 32.0, 32.0, 32.0, 22.0, 12.0, 12.0];
+    let across_seam = [22.0, 32.0, 32.0, 32.0, 22.0, 12.0, 12.0, 12.0, 22.0];
+    for (heights, z, [x, y]) in [
+        (from_seam, 12.0, [-10.0, 0.0]),
+        (across_seam, 22.0, [0.0, 10.0]),
+    ] {
+        let surface = round_surface(&k, 10.0, 10.0, 40.0);
+        let cut = face_on(
+            &mut k,
+            surface,
+            vec![
+                (circle(0.0, 10.0), OrientType::Same),
+                (line([10.0, 0.0, 0.0], [10.0, 0.0, z]), OrientType::Same),
+                (round_at(heights), OrientType::Opposite),
+                (line([10.0, 0.0, z], [10.0, 0.0, 0.0]), OrientType::Same),
+            ],
+        );
+        let rim = edge_at(&k, &cut.0, [x, y, 32.0]);
+        let (out, a) = left(&mut k, &cut, &[rim], 5.0);
+        let want = 440.0 * PI - round * 5.0;
+        assert!((a - want).abs() < 1e-5 * want, "{z}: {a} against {want}");
+        // its highest and lowest points move straight down the cylinder
+        edge_at(&k, &out, [x, y, 27.0]);
+        edge_at(&k, &out, [-x, -y, 7.0]);
+        let l = match shrink_trim(&mut k, &cut.0, cut.1, &[rim], 11.0) {
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::Folds,
+                distance: Some(l),
+                ..
+            }) => l,
+            other => panic!("{z}: {other:?}"),
+        };
+        assert!((l - 10.0).abs() < 0.1, "{z}: {l}");
+        let named = shrink_trim(&mut k, &cut.0, cut.1, &[rim], l);
+        assert!(named.is_ok(), "{z}: {l} does not build: {:?}", named.err());
+    }
+}
+
 /// The whole cylinder of radius 10, 20 high, with a hole 60 to 120 degrees round and z from 4 to
 /// 10, 10 pi / 3 by 6. Its top pulled back 5 keeps the hole: 300 pi less 20 pi. By 12 it crosses
 /// the hole and by 17 it passes it whole: refused, the longest 10 (down to the hole's top).
