@@ -28,7 +28,7 @@ pub use solidcore::prism::measure::FaceRun;
 pub use solidcore::prism::measure::StraightBy;
 use solidcore::query::api_queries::{
     self as q, brep_bounding_box, brep_is_manifold_solid, brep_material_census,
-    edge_face_gap_samples, edge_trim_gap_bound, face_internal_point, face_normal_at_edge,
+    edge_face_gap_samples, edge_trim_gap_bound, face_normal_at_edge,
 };
 use solidcore::query::brep::{BrepClassifier, BrepQuery, LazyBrep, LiveBrepObjects, Ray};
 use solidcore::query::circle_edge;
@@ -3229,10 +3229,15 @@ impl Body {
     /// # Errors
     /// [`Error::Argument`] for an index past the faces; the errors of the session.
     pub fn face_run(&self, order: &Order, face: usize, zone: f64) -> Result<FaceRun> {
+        self.face_run_with(order, face, zone, false)
+    }
+
+    /// [`Body::face_run`]; with `nets`, a flat B-spline face gives its plane as well.
+    fn face_run_with(&self, order: &Order, face: usize, zone: f64, nets: bool) -> Result<FaceRun> {
         let f = order::face(order, face)?;
         read_body("face_run", self, |k, b| {
             Ok(Ok::<FaceRun, Error>(solidcore::prism::measure::face_run(
-                k, b, f, zone,
+                k, b, f, zone, nets,
             )))
         })?
     }
@@ -3421,7 +3426,8 @@ impl Body {
     }
 
     /// An interior point of record face `face` (`SmFace::CalculateAnInternalPoint`): on the
-    /// face's surface and inside its trims. The line classifications run on the body in place
+    /// face's surface and inside its trims, also on a small piece of a large face
+    /// ([`face_p2::internal_point_or_in_outline`]). The line classifications run on the body in place
     /// so lazy UV trim curves and caches stay on it (rolled back on error, refusal, cancel or
     /// panic).
     ///
@@ -3433,7 +3439,7 @@ impl Body {
     pub fn face_internal_point(&self, order: &Order, face: usize) -> Result<[f64; 3]> {
         let f = order::face(order, face)?;
         with_body("face_internal_point", self, |k, b| {
-            let p = array(face_internal_point(k, b, f)?);
+            let p = array(face_p2::internal_point_or_in_outline(k, b, f)?);
             if !p.iter().all(|x| x.is_finite()) {
                 return Ok(Err(Error::Status(crate::error::INVALID_INPUT)));
             }
@@ -3454,7 +3460,7 @@ impl Body {
             let mut out = Vec::new();
             for &f in &order.faces {
                 k.check_cancelled("face_internal_points")?;
-                let p = array(face_internal_point(k, b, f)?);
+                let p = array(face_p2::internal_point_or_in_outline(k, b, f)?);
                 if !p.iter().all(|x| x.is_finite()) {
                     return Ok(Err(Error::Status(crate::error::INVALID_INPUT)));
                 }
@@ -4124,8 +4130,8 @@ pub enum Straight {
         /// Which faces gave it.
         by: StraightBy,
     },
-    /// The faces give no direction: no two planes among them are proved apart, and none is a
-    /// cylinder.
+    /// The faces give no direction: no two planes among them are proved apart (two that could
+    /// be parallel within the zone tolerance are not), and none is a cylinder.
     Undetermined,
     /// Face `face` (an index into the faces passed) strays across the first direction tried by
     /// more than the zone tolerance, and no other candidate proves every face straight: no
@@ -4170,17 +4176,41 @@ pub enum Straight {
 /// [`Straight::NotStraight`]; so is it when the first face to stray has no band and a candidate
 /// is inside every band, since the bands then prove no refusal.
 ///
+/// Only when that gives no direction are the B-spline faces that are flat read by their planes too,
+/// and the search made once more: a direction it finds is the answer, and what it does not find
+/// changes nothing (a net's plane proves no refusal, its rows may still prove it straight).
+///
 /// # Errors
 /// [`Error::Argument`] for an index past a body's faces; the errors of the session and the zone
 /// tolerance.
 pub fn straight_direction(faces: &[(&Body, &Order, usize)]) -> Result<Straight> {
     let zone = crate::sweep::zone_tolerance()?;
-    let mut runs = Vec::with_capacity(faces.len());
-    for &(body, order, face) in faces {
-        runs.push(body.face_run(order, face, zone)?);
+    let runs = |nets: bool| {
+        faces
+            .iter()
+            .map(|&(body, order, face)| body.face_run_with(order, face, zone, nets))
+            .collect::<Result<Vec<_>>>()
+    };
+    let labelled = runs(false)?;
+    let first = straight_among(faces, &labelled, zone)?;
+    if matches!(first, Straight::Along { .. }) || !labelled.contains(&FaceRun::Other) {
+        return Ok(first);
     }
+    match straight_among(faces, &runs(true)?, zone)? {
+        along @ Straight::Along { .. } => Ok(along),
+        _ => Ok(first),
+    }
+}
+
+/// [`straight_direction`] by the candidates `runs` (one for each of `faces`) give, each tried on
+/// every face.
+fn straight_among(
+    faces: &[(&Body, &Order, usize)],
+    runs: &[FaceRun],
+    zone: f64,
+) -> Result<Straight> {
     let mut first = None;
-    let candidates = solidcore::prism::measure::straight_candidates(&runs);
+    let candidates = solidcore::prism::measure::straight_candidates(runs);
     for &(d, by) in &candidates.directions {
         let d = array(d);
         let mut failed = None;
@@ -4212,7 +4242,7 @@ pub fn straight_direction(faces: &[(&Body, &Order, usize)]) -> Result<Straight> 
             && candidates
                 .directions
                 .iter()
-                .any(|&(d, _)| solidcore::prism::measure::inside(d, &runs))
+                .any(|&(d, _)| solidcore::prism::measure::inside(d, runs))
         {
             return Ok(Straight::Undecided);
         }

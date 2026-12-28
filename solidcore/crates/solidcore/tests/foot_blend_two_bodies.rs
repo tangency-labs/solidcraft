@@ -472,6 +472,30 @@ fn the_hole_under_the_strip_is_found_on_its_side() {
     assert!(state(&k, &web, &base) == before, "a part changed");
 }
 
+/// The joint between a web's side and its base is the web's foot (x = 45, z = 10, y from 0 to 100)
+/// and nothing else, though the base's edges at y = 0 and y = 100 and the web's upright edges each
+/// touch the other face at an end; a web standing 1 above the base has none.
+#[test]
+fn a_tee_has_one_joint_and_a_web_above_its_base_none() {
+    use solidcore::blend::weld_bead::joints_found_between;
+    let mut k = kernel();
+    let (web, side, base, top) = tee(&mut k);
+    let found = joints_found_between(&k, &web, side, &base, top).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let joint = found.first().unwrap();
+    assert!(joint.cut_short.is_none(), "{joint:?}");
+    let over = joint.curve.natural_interval();
+    let mut ends = [over.min(), over.max()].map(|t| joint.curve.evaluate_point(&k, t).unwrap());
+    ends.sort_by(|p, q| p.y.total_cmp(&q.y));
+    for (end, y) in ends.iter().zip([0.0, 100.0]) {
+        assert!(end.distance(Point3::new(45.0, y, 10.0)) <= ZONE, "{ends:?}");
+    }
+    let above = block(&mut k, [45.0, 0.0, 11.0], [10.0, 100.0, 50.0]);
+    let side = face_at(&k, &above, [45.0, 50.0, 11.0], [45.0, 0.0, 36.0]);
+    let found = joints_found_between(&k, &above, side, &base, top).unwrap();
+    assert!(found.is_empty(), "{found:?}");
+}
+
 /// A round hole through the base on the joint (radius 5 about x = 45, y = 50) cuts it: the web's
 /// foot lies on the base from y = 0 to 45 and from 55 to 100, two stretches. A hole that cuts the
 /// joint is a gap, not a hole under the toe (one hole, one notice: the ruling on #29090): each
@@ -838,6 +862,55 @@ fn an_edge_of_a_curved_face_beyond_the_root_is_not_on_the_strip() {
     let blend = FootBlend::of_faces(&k, &rod, side, &plate, top, &joint).unwrap();
     blend
         .toes_on_bodies(&k, [&rod, &plate], [LEG, LEG], &[])
+        .unwrap();
+}
+
+/// A web sunk 3 into the base, both 100 long: the web's lower edge runs beside the joint, 3 behind
+/// the root, with the joint's own ends, inside the reach of the legs of 6 but not on the strip.
+/// The bead is built with square and with tapered ends. By hand: 18 mm2 over 100 is 1800 mm3; a
+/// taper is as long as the bead is high, 6 / sqrt 2, and keeps a third of its length's section,
+/// so two leave 18 (100 - 4/3 x 6 / sqrt 2) = 1698.18 mm3.
+#[test]
+fn an_edge_beside_the_joint_behind_the_root_is_not_on_the_strip() {
+    use solidcore::blend::foot_blend::BeadEnd;
+    use solidcore::blend::weld_bead::{beads_among, BeadJoint};
+    use solidcore::surface::procedural_blend::chamfer::ChamferSize;
+    let mut k = kernel();
+    let mut base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let mut web = block(&mut k, [45.0, 0.0, 7.0], [10.0, 100.0, 53.0]);
+    let side = face_at(&k, &web, [45.0, 50.0, 7.0], [45.0, 0.0, 35.0]);
+    let top = face_at(&k, &base, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    let tapered = 18.0 * (100.0 - 4.0 / 3.0 * LEG / 2.0_f64.sqrt());
+    for (end, want) in [(BeadEnd::Square, 1800.0), (BeadEnd::Taper, tapered)] {
+        let joints = [BeadJoint::Faces {
+            bodies: [0, 1],
+            faces: [side, top],
+            joint: Box::new(joint.clone()),
+        }];
+        let sizes = [ChamferSize::Distances([LEG, LEG])];
+        let mut parts = [&mut web, &mut base];
+        let mut body =
+            beads_among(&mut k, &mut parts, &joints, &sizes, 0.0, &[], [end; 2]).unwrap();
+        let v = volume(&k, &mut body, ACCURACY);
+        assert!((v - want).abs() <= 1e-5 * want, "{end:?}: {v} not {want}");
+    }
+}
+
+/// A plate 6 thick lapped on a longer one, legs 6: the toe lies on the upper plate's own top edge,
+/// 6 from the root, which runs beside the joint with the joint's ends. The strip ends at that edge,
+/// so it is on the face.
+#[test]
+fn a_leg_as_long_as_the_face_is_high_is_proved_on_it() {
+    let mut k = kernel();
+    let lower = block(&mut k, [0.0; 3], [100.0, 50.0, 10.0]);
+    let upper = block(&mut k, [0.0, 40.0, 10.0], [100.0, 50.0, LEG]);
+    let front = face_at(&k, &upper, [50.0, 40.0, 10.0], [0.0, 40.0, 13.0]);
+    let top = face_at(&k, &lower, [50.0, 0.0, 10.0], [0.0, 25.0, 10.0]);
+    let joint = line([0.0, 40.0, 10.0], [100.0, 40.0, 10.0]);
+    let blend = FootBlend::of_faces(&k, &upper, front, &lower, top, &joint).unwrap();
+    blend
+        .toes_on_bodies(&k, [&upper, &lower], [LEG, LEG], &[])
         .unwrap();
 }
 

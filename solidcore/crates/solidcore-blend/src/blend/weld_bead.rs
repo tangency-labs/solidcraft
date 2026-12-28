@@ -917,9 +917,9 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// square to the floor within that tolerance, an inside corner below 90 degrees with a wall
 /// that is neither a plane nor the outside of a cylinder (T29), two beads that share both
 /// faces without running on, and a bead no longer than the bound on its part behind the
-/// other's wall (with the beads it runs on into smoothly along material that runs on: the bound
-/// is a plane's, so a bead against a cylinder can be refused although its cut would leave some
-/// of it); [`WeldGap::HalvesDifferAtCorner`] at the corner for an outside pair to mitre of
+/// other's wall (with the beads it runs on into smoothly along material that runs on) that reaches
+/// a gap, or runs on into no other bead and keeps nothing the parts build out of the cut at its
+/// other end; [`WeldGap::HalvesDifferAtCorner`] at the corner for an outside pair to mitre of
 /// two halves with different halves on the floor (their faces named in other orders); the same
 /// naming the edge for a concave bead on a
 /// face where the arc's bound is not proved ([`WeldGap::ConcaveNotProved`]: any face but a
@@ -3234,7 +3234,8 @@ pub fn stretches_within_angle(
 ///
 /// Those of [`joints_found_between`]'s stretches; those of reading the faces' edges, their intervals and their points; any error trimming an
 /// edge's curve to the edge's interval (as the kernel's own trimmed edge curves take it: a curve
-/// that does not trim to its edge's interval is a fault of the part, not a missing joint); any
+/// that does not trim to its edge's interval is a fault of the part, not a missing joint), but for
+/// a straight edge told from its ends to lie off a flat face, which is skipped untrimmed; any
 /// error of [`FootBlend::of_faces`] but its native invalid input (the statement that the edge is
 /// not a joint); native invalid input for joints that overlap only in part; those of the closest
 /// points read for that. An edge with no curve and one that is not a joint are skipped.
@@ -3310,6 +3311,30 @@ pub fn joints_found_between(
     // stretch along a joint found whole (a web past both ends of a plate's edge) is that joint
     let mut wholes = Vec::new();
     let mut cuts = Vec::new();
+    // a straight edge against a flat face that is no joint, whole or in part, told from its two
+    // ends without a copy of either part: both off the face's plane on one side, or one off it
+    // and the edge climbing by a quarter of its length or more, so that it lies within the
+    // face's tolerance `t` of the plane for `2 t / (1 / 4)`, the four margins of `2 t` a stretch
+    // has to be longer than ([`stretches_on`])
+    let faces_tol = crate::topology::face::p2::tolerance(a, f)?
+        .max(crate::topology::face::p2::tolerance(b, g)?);
+    let off = tol.max(faces_tol) + crate::blend::foot_blend::WELD_FIT_TOLERANCE;
+    let clear = |curve: &Curve, interval: Extent1d, other: &Brep, face: FaceId| -> Result<bool> {
+        let Some(surface) = other.face(face)?.surface.as_ref() else {
+            return Ok(false);
+        };
+        let (SurfaceKind::Plane(plane), CurveKind::Line(_)) = (surface.kind(), curve.kind()) else {
+            return Ok(false);
+        };
+        let start = curve.evaluate_point(k, interval.min())?;
+        let end = curve.evaluate_point(k, interval.max())?;
+        let (at, normal, _) = plane.is_planar();
+        let (from, to) = ((start - at).dot(normal), (end - at).dot(normal));
+        let one_side = from * to > 0.0 && from.abs().min(to.abs()) > off;
+        let climbs =
+            from.abs().max(to.abs()) > off && (from - to).abs() >= 0.25 * start.distance(end);
+        Ok(one_side || climbs)
+    };
     for (on, face, (other, other_face)) in [(a, f, (b, g)), (b, g, (a, f))] {
         for e in crate::topology::face::p4::edges(on, face, None, false, None)? {
             k.check_cancelled(OP)?;
@@ -3448,6 +3473,9 @@ fn stretches_on(
     let domain = surface.natural_uv_domain_with_nurb(k)?;
     let tol = copy.face(face)?.tolerance.max(copy.tolerance());
     let mut on = |t: f64| -> Result<bool> {
+        if gone.iter().any(|&[from, to]| from < t && t < to) {
+            return Ok(false);
+        }
         let p = curve.evaluate_point(k, t)?;
         let Some(uv) = dropped(k, &surface, &domain, p, None)? else {
             return Ok(false);
@@ -3755,11 +3783,13 @@ struct WallCut {
     ahead: bool,
 }
 
-/// A cylinder: a point of its axis, its unit axis and its radius.
+/// A cylinder: a point of its axis, its unit axis, the unit direction from the axis to its
+/// surface's seam (its frame's x, square to the axis) and its radius.
 #[derive(Debug, Clone, Copy)]
 struct Rod {
     origin: Point3,
     axis: Vec3,
+    x: Vec3,
     radius: f64,
 }
 
@@ -3775,6 +3805,9 @@ impl Rod {
         }
         let place = cone.rev().position();
         let axis = place.z_axis().unitize().ok()?;
+        // the frame's x, kept square to the axis (unchanged where it already is)
+        let x = place.x_axis();
+        let x = (x - axis * x.dot(axis)).unitize().ok()?;
         let radius = cone.radius(0.0);
         (radius.is_finite() && radius > 0.0).then(|| Self {
             origin: place.origin(),
@@ -3835,7 +3868,9 @@ impl WallCut {
     ///
     /// Those of the frame.
     fn inside(o: Point3, rod: Rod, reach: f64) -> Result<Self> {
-        let [x, y] = square_to(rod.axis)?;
+        // on the rod's own frame: the block's cylinder is the wall's surface with its seam and
+        // its parametrization, so the points they share come out as the same numbers
+        let (x, y) = (rod.x, rod.axis.cross(rod.x).unitize()?);
         Ok(Self {
             o,
             n: rod.axis,
@@ -3863,6 +3898,76 @@ impl WallCut {
             && (!self.ahead || d.dot(self.x) >= -slack)
             && d.dot(self.y).abs() <= side
     }
+
+    /// How far `p` lies out of the cut, at least: in front of the wall's plane (along `-n`),
+    /// or outside the wall's cylinder (its distance from the axis less the radius); zero or
+    /// less for a point the cut may take. The block lies within that half-space or cylinder,
+    /// so a point this far out of them is at least this far from the block.
+    fn clear_of(&self, p: Point3) -> f64 {
+        match self.rod {
+            Some(rod) => rod.off_axis(p).length() - rod.radius,
+            None => (self.o - p).dot(self.n),
+        }
+    }
+}
+
+/// Whether a bead keeps material out of a cut at an inside corner below 90 degrees: one of
+/// `points`, points of the bead itself, lies out of the cut ([`WallCut::clear_of`]) by a size
+/// the parts build, [`is_radius_supported`] at `resolution` (eight times the tolerance, the
+/// least leg a bead takes). The bead's root leaves the corner in front of the other's wall, so
+/// a sliver along it always remains; one no wider than that is no material the kernel builds
+/// (a bead of such a leg is refused as below the resolution), and counts as nothing.
+fn keeps_material(cut: &WallCut, points: &[Point3], resolution: f64) -> bool {
+    points
+        .iter()
+        .any(|&p| is_radius_supported(cut.clear_of(p), resolution))
+}
+
+/// Whether the bead of joint `out.0` keeps material out of `cut` at its end `out` (its start
+/// for `out.1`), where a run of cut beads stops with no bead to run on into ([`corner_beads`]):
+/// read only at a free end (no other joint's end meets it there: what joins on past a corner is
+/// another bead, and stays refused), from the end's station, its root and its two feet, against
+/// the parts' resolution or the kernel's zone tolerance, the larger (the bead is swept at the
+/// zone tolerance) ([`keeps_material`]).
+///
+/// # Errors
+///
+/// Native invalid input for a size that is not two legs; the defect of a joint index with no
+/// joint or no size; those of the joint's foot blend and station.
+fn keeps_material_at(
+    k: &Kernel,
+    parts: &[&mut Brep],
+    joints: &[BeadJoint],
+    sizes: &[ChamferSize],
+    corners: &[Corner],
+    out: EndOf,
+    cut: &WallCut,
+) -> Result<bool> {
+    let met = corners
+        .iter()
+        .any(|c| c.ends.contains(&out) && c.ends.iter().any(|e| e.0 != out.0));
+    if met {
+        return Ok(false);
+    }
+    let (Some(joint), Some(size)) = (joints.get(out.0), sizes.get(out.0)) else {
+        return Err(defect("a run of cut beads named a joint with no joint or no size, though its indices come from the joints given"));
+    };
+    let ChamferSize::Distances(legs) = *size else {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a weld bead's size is its two legs",
+        ));
+    };
+    let blend = joint.blend(k, parts)?;
+    let t = if out.1 {
+        blend.interval().min()
+    } else {
+        blend.interval().max()
+    };
+    let station = blend.station(k, t, legs, None)?;
+    let resolution = joint.resolution(parts)?.max(k.context.this_zone_tol_3d());
+    let [one, two] = station.feet;
+    Ok(keeps_material(cut, &[station.root, one, two], resolution))
 }
 
 /// A bead's end profile at a corner: the root, and the section's control points from the
@@ -3960,7 +4065,9 @@ fn turned_gap(a: &Profile, b: &Profile) -> Option<f64> {
 ///   (the bead is cut at that cylinder itself, T29), each square to the floor in the same
 ///   way (the cut's block is sized for a square wall), and each bead, with the beads it runs
 ///   on into smoothly (a tube's foot split by its seam), longer than its part behind the
-///   other's wall, the cut placed on each of them.
+///   other's wall, the cut placed on each of them; or, with no bead to run on into, keeping
+///   material out of the cut at its free other end, more than the parts build
+///   ([`keeps_material_at`]).
 ///
 /// Everything else at a corner is refused ([`WeldGap::BeadsMeetAtVertex`] at the corner's
 /// site). A face is a part's face: beads on different parts share a floor only on the same
@@ -4410,9 +4517,10 @@ fn corner_beads(
     // runs on into smoothly from its other end until their lengths together pass its part
     // behind the wall (`lead / sine`), along material that runs on: a bead whose span stops
     // short of its other end (a weld in spans) has a gap there, past which nothing of this
-    // part is. A run no longer than that bound (it may lie wholly behind the wall) is refused;
-    // the bound is a plane's, so it can refuse a bead against a cylinder whose cut would leave
-    // some of it (decided from the cut itself: a tracker task)
+    // part is. A run no longer than that bound with no bead to run on into is decided from the
+    // cut itself (the bound is a plane's: a curved bead shorter than it can come out in front
+    // of the wall): it is built where its last bead keeps material out of the cut at its free
+    // other end ([`keeps_material_at`]), and refused otherwise, as across a gap
     let whole = |i: usize| {
         spans_of(spans, i).len() == 1 && reaching(i, true).is_some() && reaching(i, false).is_some()
     };
@@ -4440,6 +4548,13 @@ fn corner_beads(
                 }
             });
             let Some((into, lj)) = next else {
+                // the cut is on every bead of the run: does it leave the last one any material
+                // at that bead's other end, a free end, square ends asked
+                if ends == [BeadEnd::Square; 2]
+                    && keeps_material_at(k, parts, joints, sizes, corners, out, &cut)?
+                {
+                    break;
+                }
                 return Err(not_built_at(site));
             };
             seen.push(into.0);
@@ -4767,7 +4882,9 @@ fn kept_with_gaps<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{kept_with_gaps, overlap_in_part, turned_gap, Profile};
+    use super::{
+        keeps_material, kept_with_gaps, overlap_in_part, turned_gap, Profile, Rod, WallCut,
+    };
 
     /// A gap is told only between stretches that are kept: an end facing a stretch that is no
     /// joint is where the bead stops (`CodeRabbit` on #29090).
@@ -4796,6 +4913,36 @@ mod tests {
             points: points.to_vec(),
             weights: weights.to_vec(),
         }
+    }
+
+    /// A short bead's refusal is decided from what the cut leaves: a plane cut through the
+    /// origin, its block behind `y = 0` (the normal `+y` into the wall), and points of a bead
+    /// against parts of tolerance 1e-5, whose least size is 8 x 1e-5 = 8e-5. A point 1 mm in
+    /// front keeps material; one 4e-5 in front is a sliver that counts as nothing, and one on or
+    /// behind the plane is cut; one 9e-5 in front among them keeps material. Against a rod of
+    /// radius 10 the same, read from the cylinder.
+    #[test]
+    fn a_bead_keeps_material_out_of_a_cut_only_past_the_least_size_built() {
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let plane = WallCut::new(o, Vec3::new(0.0, 1.0, 0.0), 10.0).unwrap();
+        // a point `front` in front of the wall: on the side away from its normal
+        let at = |front: f64| Point3::new(3.0, -front, 0.0);
+        assert!(keeps_material(&plane, &[at(1.0)], 1e-5));
+        assert!(!keeps_material(&plane, &[at(4e-5)], 1e-5));
+        assert!(!keeps_material(&plane, &[at(-1.0), at(0.0)], 1e-5));
+        assert!(keeps_material(&plane, &[at(-1.0), at(9e-5)], 1e-5));
+        assert!(!keeps_material(&plane, &[], 1e-5));
+        let rod = Rod {
+            origin: o,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            radius: 10.0,
+        };
+        let cylinder = WallCut::inside(Point3::new(10.0, 0.0, 0.0), rod, 10.0).unwrap();
+        let out = |r: f64| Point3::new(r, 0.0, 2.0);
+        assert!(keeps_material(&cylinder, &[out(11.0)], 1e-5));
+        assert!(!keeps_material(&cylinder, &[out(10.0 + 4e-5)], 1e-5));
+        assert!(!keeps_material(&cylinder, &[out(9.0)], 1e-5));
     }
 
     /// A square wrap: the floor `z = 0`, the first bead's floor foot along `x` turned a quarter

@@ -406,7 +406,8 @@ rolling-ball blend, which it leaves unchanged.
   none: its faces close on the tip's point), stitched and oriented. A closed joint is built in four segments, so no face runs a full turn; of a stitch
   on one, the span that ends at the joint's end and the span that starts at its start meet at
   the seam and are one piece, with no caps and no shaped ends there
-  (`FootBlend::meets_across_seam`). A strip on a
+  (`FootBlend::meets_across_seam`). The strips' root edge is the joint's own curve, not a fit
+  through the stations, so another bead that ends on the joint meets it there. A strip on a
   periodic support takes its parameters on one side of the support's seam. The part is only read:
   its file is the same, byte for byte, whether the bead is built or refused.
 
@@ -464,8 +465,8 @@ ends lie within the weld's fit tolerance of each other (ends linked through othe
 within it of each other are refused at the point, whatever the joints' order), a face is a part's
 face (two beads share a floor on the same face of the same part), and the corners are built and
 refused as below. Known limits there, as for the two-body bead: a bead between two parts is not
-checked for faces beyond its toes, and its strips are proved over the whole joint at the full
-legs, not narrowed to its spans, shaped ends or wall cuts (stricter than needed, never looser).
+checked for faces beyond its toes, and its strips are proved over its spans under its ends' leg
+laws, not narrowed to its wall cuts (stricter than needed, never looser).
 Where two beads share a face at the vertex (the floor of two walls), the second bead's direction
 away from the vertex on the first one's side of that face makes an inside corner, on the other
 side an outside one: a sign, decided at zero, as the smooth case below is taken out first.
@@ -488,9 +489,13 @@ side an outside one: a sign, decided at zero, as the smooth case below is taken 
   deep and twice that wide each way. Where the bead runs on smoothly into the next (a tube's foot
   split by its seam) the next is cut as well, from the bead's other end on, until their lengths
   together pass that part, along material that runs on (a weld in spans has a gap at a bead's
-  other end, and stops there). A run no longer than that part may lie wholly behind the wall and
-  is refused; the bound is a plane's, so a short bead against a cylinder can be refused although
-  its cut would leave some of it. Only the toes inside the block are excused from the toe check:
+  other end, and stops there). A run no longer than that part with no bead to run on into is
+  decided from the cut itself, as the bound is a plane's: the bead's root leaves the corner in
+  front of the wall, so a sliver along it always remains, and the last bead is built where a
+  point of it at its other end (its root or a foot there, a free end, square ends asked) lies
+  out of the cut by at least the least size the parts build (eight times the parts' tolerance
+  or the kernel's zone tolerance, the larger, as for a leg). Otherwise, or where the run reaches
+  a gap, it is refused. Only the toes inside the block are excused from the toe check:
   just what the cut removes, a face met farther along the toe's normal still counts. Each wall
   must be a plane or a cylinder holding its material inside, square to the floor where its bead
   meets it, to the weld's fit tolerance as at an outside corner: the block's size is a square
@@ -538,7 +543,8 @@ plane there, a wall leaning away from its bead, a wall leaning out while either 
 flat, and for a mitre different legs or a wall off square to the floor; below 90 degrees, a
 wall off square to the floor or neither a plane nor a cylinder; two beads that share both faces
 without running on; two that share no face and leave the vertex the same way; and a bead no
-longer than the bound on its part behind the other's wall.
+longer than the bound on its part behind the other's wall that reaches a gap, or runs on into
+no other bead and keeps nothing the parts build out of the cut at its other end.
 
 **Refusals.** Every refusal is typed, with a size that builds where one is proved:
 
