@@ -112,7 +112,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("inspect").noundo().read_only().contract(&DATUM_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("datum: id → the saved record, its references, its status, the frames that name its letters. Read-only."),
     CommandSpec::new(DATUM_SYSTEM_LIST, "List Model Datum Systems", crate::checked!("annotation.datum_system.list", datum_system_list))
-        .icon("list").noundo().read_only().contract(&DATUM_SYSTEM_LIST_CONTRACT).output(output_schema_for::<DatumSystemListResult>)
+        .icon("list").noundo().read_only().doc_only().contract(&DATUM_SYSTEM_LIST_CONTRACT).output(output_schema_for::<DatumSystemListResult>)
         .params("component?: id (default all) → systems: [{component, datums, frames}] in use on the model. Each datum reference gives letters, material (none|maximum|least), status and the datum id when resolved, in the frame's order. unresolved lists each frame with missing or ambiguous letters separately. Read-only."),
     CommandSpec::new(STANDARD, "Set Annotation Standard", crate::checked!("annotation.standard", standard))
         .icon("edit").doc_only().contract(&STANDARD_CONTRACT).output(output_schema_for::<StandardResult>)

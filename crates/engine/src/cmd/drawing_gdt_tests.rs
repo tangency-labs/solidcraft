@@ -2492,6 +2492,29 @@ fn datum_systems(s: &mut Session, params: Value) -> Value {
 }
 
 #[test]
+fn datum_systems_read_saved_frames_without_evaluating_a_stale_model() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch = s.active_sketch.unwrap();
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40., 20., 0.]);
+    let frame = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), "parallelism", 0.1, &["A"]);
+    let saved = datum_systems(&mut s, json!({}));
+    assert_eq!(saved["systems"][0]["frames"], json!([frame]));
+
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.drag", json!({"entity": format!("{line}.end"), "from": [40, 0], "to": [45, 3], "live": true}));
+    assert!(s.model.is_stale());
+    let evaluations = s.evaluation_count();
+    assert_eq!(datum_systems(&mut s, json!({})), saved);
+    assert!(s.model.is_stale(), "listing saved frames must leave the live drag alone");
+    assert_eq!(s.evaluation_count(), evaluations);
+}
+
+#[test]
 fn datum_systems_share_across_planes_but_keep_order_and_each_material_modifier() {
     let mut s = model_fixture();
     let front = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
