@@ -227,6 +227,11 @@ pub fn two_sided(direction: usize) -> bool {
     direction == TWO_SIDES || direction == TWO_SIDES_REVERSED
 }
 
+/// Help replaces the clipped label tooltip. Keep the full label available.
+fn extrude_tip(label: &str, help: &str) -> String {
+    format!("{}\n{help}", solidcraft_ui_text::tr_label(label))
+}
+
 /// Whether the Extrude window offers (and sends) a taper for `direction`: every direction but a
 /// thin wall on two sides or symmetric, or a symmetric extrude with Symmetric Offset
 /// (`symmetric_offset`), which the build does not draft yet.
@@ -2529,6 +2534,7 @@ impl Dialog {
                 *at = None;
             }
         }
+        crate::hole_refs::stand_on_round_edge(s, &mut d);
         // Ordinary Extrude cannot use open curves. Keep the opening selection for Thin when
         // it identifies one sketch and there is no explicit profile or face pick.
         if let Kind::Extrude { thin, smart, .. } = &mut d.kind
@@ -15918,6 +15924,12 @@ fn saved_path_pick(s: &Session, st: &solidcraft_engine::doc::ModelState, compone
     }
 }
 
+/// The saved edge of a path as its command reads it: its point where the feature's `component` is
+/// shown, and its name.
+fn saved_path(s: &Session, component: u64, at: Vec3, name: &Option<String>) -> Value {
+    json!({"type": "edge", "at": pt3(solidcraft_engine::doc::apply_point(&feature_frame(s, component), at)), "name": name})
+}
+
 /// A dialog that edits an existing feature, filled from it. The timeline is rolled back to just
 /// before the feature, so its references show on the geometry they refer to.
 pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
@@ -17514,7 +17526,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
                 solidcraft_engine::doc::construct::GeoRef::Edge { at, name } => {
                     // Preserve the saved named reference until a replacement is picked.
-                    d.extra.insert("path".into(), json!({"type":"edge","at":pt3(*at),"name":name}));
+                    d.extra.insert("path".into(), saved_path(s, f.component, *at, name));
                     (saved_path_pick(s, &st, f.component, *at, name), None)
                 }
                 _ => return None,
@@ -17534,7 +17546,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
                 solidcraft_engine::doc::construct::GeoRef::Edge { at, name } => {
                     // Preserve the saved named reference until a replacement is picked.
-                    d.extra.insert("path".into(), json!({"type":"edge","at":pt3(*at),"name":name}));
+                    d.extra.insert("path".into(), saved_path(s, f.component, *at, name));
                     saved_path_pick(s, &st, f.component, *at, name)
                 }
                 _ => return None,
@@ -18069,7 +18081,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .or_else(|| crate::dialogs_frame::trim_for_feature(app, other))
                 .or_else(|| crate::dialogs_gusset::for_feature(app, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_frame_plate::for_feature(app, other, f.component, &feature_frame(s, f.component)))
-                .or_else(|| crate::dialogs_surface::for_feature(app, other, &feature_frame(s, f.component), &f.face_names))?;
+                .or_else(|| {
+                    let kind = crate::dialogs_surface::with_picks_now(s, other, &f.edge_names);
+                    crate::dialogs_surface::for_feature(app, &kind, &feature_frame(s, f.component), &f.face_names)
+                })?;
             let mut d = Dialog::new(kind, inputs);
             d.extra = extra;
             // A path along a body's edges shows the edges the feature's stored names find (#35212).

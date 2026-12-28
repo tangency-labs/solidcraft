@@ -95,8 +95,8 @@ come along when a design is inserted into another or pasted there; a built-in ma
 values this design gives it, if any.
 An open surface has no collision unless `box`, `sphere` or `cylinder` is
 chosen for it, and a warning says so. A cylindrical, planar or ball joint is written without its saved
-drive and dynamics, with a warning. With bodies chosen, or a placement that is not rigid, no physics is written, and a
-warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
+drive and dynamics, with a warning. With bodies chosen, a placement that is not rigid, or copies of a
+flexible subassembly in different poses, no physics is written, and a warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
 bodies (base colour, roughness, metallic, and a normal map the file can show as the renderer does) go
 into the package, on each body's mesh; a `.usda` or `.usdc` file is written without them, with a warning.
 With `images: true` and a `.usdz` path, each picture shown on the model (a decal or a placed image) goes

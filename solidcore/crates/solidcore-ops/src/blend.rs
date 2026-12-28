@@ -583,7 +583,7 @@ fn size_ok(x: f64) -> bool {
 
 /// The entity of `list` that record index `i` names, each once in `out`. The kernel's own
 /// order until the record's canonical order (the conversion's `Order`) takes its place.
-fn each_once<T: Copy + PartialEq>(list: &[T], indices: &[usize]) -> Result<Vec<T>> {
+pub(crate) fn each_once<T: Copy + PartialEq>(list: &[T], indices: &[usize]) -> Result<Vec<T>> {
     let mut out: Vec<T> = Vec::new();
     for &i in indices {
         let x = list.get(i).copied().ok_or(Error::Argument)?;
@@ -4744,6 +4744,7 @@ fn blend_impl_tried(
         Err(e) => Err(e),
         Ok(None) => held_or_one_offset(
             body,
+            !options.square_wall_runs,
             || build(body, order, sizes),
             || round_the_rim(body, order, sizes),
         ),
@@ -5046,7 +5047,12 @@ fn blend_impl_tried(
         // only so is one that builds. How narrow it came out is not noted: the copy is dropped
         let verified = with_estimated_sizes(|| {
             not_noting_narrow_rims(|| {
-                held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each), || Ok(None))
+                held_or_one_offset(
+                    &copy,
+                    false,
+                    || build(&copy, mapped.as_ref(), &each),
+                    || Ok(None),
+                )
             })
         });
         tried.end(&verified);
@@ -14857,7 +14863,7 @@ fn chamfer_sides_impl_in(
         )
     };
     match in_turn {
-        InTurn::No => held_or_one_offset(body, once, || {
+        InTurn::No => held_or_one_offset(body, true, once, || {
             let sizes = apex_cone::Sizes::Sides {
                 along,
                 distance,
@@ -14889,15 +14895,29 @@ fn chamfer_sides_impl_in(
 /// the same proofs (solidcraft#41144). Where that is refused too,
 /// `round_the_rim`: where the chamfer's two ends run into each other, no blend that ends on them
 /// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). Where that
-/// gives nothing or fails, the rest goes as if neither had run. [`with_rim_chamfers`] leaves out
-/// `round_the_rim` or all the others.
+/// gives nothing or fails, `attempt` runs with each ball's trace ended at the edge's end
+/// (`with_traces_ending_at_the_edge`, solidcraft#41907): one that ran on past it into a cylinder's
+/// axis must not cost the chamfer its setback either, nor must an end found on the other edge the
+/// two faces meet along. Then so with the seams cleared, where one was met. Where neither happened
+/// in the runs before ([`watching_traces_past_the_edge`]) these are left out, as they would only be
+/// refused again. They are left out too for a size only tried to see what fits
+/// ([`with_estimated_sizes`]): two runs more for each size would make a refusal wait for its answer,
+/// and a size named is still one that builds. And they are left out where this is not `first_asked`:
+/// the same chamfer asked again after a refusal, to be cut off by an open run of walls
+/// ([`BlendOptions::square_wall_runs`]), at which they were refused before. Where they are refused,
+/// the rest goes as if none of these had run. [`with_rim_chamfers`] leaves out `round_the_rim` or
+/// all the others.
+///
+/// [`watching_traces_past_the_edge`]: solidcore::blend::fillet_executive::session::watching_traces_past_the_edge
 fn held_or_one_offset<T>(
     body: &Body,
+    first_asked: bool,
     attempt: impl Fn() -> Result<T>,
     round_the_rim: impl Fn() -> Result<Option<T>>,
 ) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
-        noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
+        noting_narrow_rims, open_chains_held_stationwise, watching_traces_past_the_edge,
+        with_open_chains_one_offset, with_traces_ending_at_the_edge,
     };
     let before = open_chains_held_stationwise();
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
@@ -14913,7 +14933,8 @@ fn held_or_one_offset<T>(
     if matches!(rim_chamfers, RimChamfers::Only | RimChamfers::Asked) {
         return round_the_rim()?.ok_or(Error::Unsupported("no chamfer round the whole rim"));
     }
-    let (first, seam_to_clear) = watching_seams_to_clear(&attempt);
+    let ((first, seam_to_clear), mut past_the_edge) =
+        watching_traces_past_the_edge(|| watching_seams_to_clear(&attempt));
     let refused = match first {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -14923,7 +14944,11 @@ fn held_or_one_offset<T>(
         Err(e) => e,
     };
     if seam_to_clear {
-        match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
+        let (cleared, past) = watching_traces_past_the_edge(|| {
+            crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt))
+        });
+        past_the_edge |= past;
+        match cleared {
             Ok(built) => return Ok(built),
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e);
@@ -14946,6 +14971,40 @@ fn held_or_one_offset<T>(
         Ok(None) | Err(_) => {
             crate::session::note_back(note);
             crate::session::code_back(code);
+        }
+    }
+    // (solidcraft#41907) the setback held, with each trace ended at the edge's end; then so with the
+    // seams cleared
+    if past_the_edge && first_asked && !estimated_sizes() {
+        let mut seams = seam_to_clear;
+        for clear in [false, true] {
+            if clear && !seams {
+                break;
+            }
+            let (held, seam) = watching_seams_to_clear(|| {
+                crate::attempts::run("ops.blend.chamfer_traces_ending_at_the_edge", || {
+                    crate::body::expecting_unchanged(body, edits, || {
+                        with_traces_ending_at_the_edge(|| {
+                            if clear {
+                                with_seams_cleared(&attempt)
+                            } else {
+                                attempt()
+                            }
+                        })
+                    })
+                })
+            });
+            seams |= seam;
+            match held {
+                Ok(built) => return Ok(built),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e);
+                }
+                Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::code_back(code);
+                }
+            }
         }
     }
     match refused {
