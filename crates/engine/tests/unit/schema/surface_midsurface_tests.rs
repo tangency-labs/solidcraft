@@ -1304,6 +1304,62 @@ fn a_floor_beside_a_wall_that_thickens_is_covered_once() {
     }
 }
 
+/// The same with root fillets along the wall's feet (#34068): the floor steps with the wall behind
+/// them as it does beside a sharp corner. A floor 100 x 60 x 3 (sheet at z = 1.5) and a wall 2 thick
+/// and 20 high, 4 thick from y = 19.97 to 47.88: the floor's 6000 mm² once and 60 x 21.5 = 1290 of
+/// wall. Before, its two sides lay over each other by the 1 mm the halfway plane steps, 32.09 mm².
+///
+/// On a floor 100 x 60 x 4 (z = 2) a wall 3 thick and 12 high is 6 thick from y = 45.2 on, where its
+/// span needs a decision and is not built. There the floor ends at x = 47 on one side and on the thin
+/// length's halfway plane, x = 51.5, on the other: 6000 - 14.8 x 4.5 mm², and 45.2 x 14 of wall. It
+/// thickens as the sharp one does: 0.4 of the area, less the 0.4 x 0.4 the two share along 45.2.
+#[test]
+fn a_floor_beside_a_wall_that_thickens_is_covered_once_behind_root_fillets() {
+    let box_at = |corner: Value, width: f64, thick: i32, height: i32| json!({"corner": corner, "length": thick, "width": width, "height": height, "operation": "join", "targets": ["P"]});
+    let first = (
+        3,
+        [box_at(json!([50, 0, 3]), 60.0, 2, 20), box_at(json!([48, 19.97, 3]), 27.91, 2, 20)],
+        json!([[50, 10, 3], [52, 10, 3], [48, 34, 3], [52, 34, 3], [50, 54, 3], [52, 54, 3]]),
+        0.5,
+        7_290.0,
+        None,
+    );
+    let second = (
+        4,
+        [box_at(json!([50, 0, 4]), 60.0, 3, 12), box_at(json!([47, 45.2, 4]), 14.8, 3, 12)],
+        json!([[50, 22.6, 4], [53, 22.6, 4], [47, 52.6, 4], [53, 52.6, 4]]),
+        2.0,
+        6_566.2,
+        Some(0.4 * 6_566.2 - 0.16 * 45.2),
+    );
+    for (floor, walls, edges, radius, area, thickened) in [first, second] {
+        for filleted in [false, true] {
+            let mut commands = vec![("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": floor, "body_name": "P"}))];
+            commands.extend(walls.iter().map(|wall| ("solid.box", wall.clone())));
+            if filleted {
+                commands.push(("solid.fillet", json!({"body": "P", "radius": radius, "edges": edges})));
+            }
+            let mut s = design(&commands);
+            let p = json!({"body": "P", "body_name": "Mid", "max_thickness": 9});
+            let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+            let measured = |s: &Session, name: &str| {
+                let state = s.model.state();
+                let body = &state.body(name).unwrap_or_else(|| panic!("no {name}: {reply}")).body;
+                assert_eq!(solidcraft_kernel::failing_check(body), Ok(solidcraft_kernel::Checked::Passed), "{name}, filleted {filleted}");
+                solidcraft_kernel::measure(body).unwrap_or_else(|e| panic!("{e}"))
+            };
+            let made = measured(&s, "Mid").area;
+            assert!((made - area).abs() < 1e-6, "filleted {filleted}: {made} against {area}, {reply}");
+            if let Some(volume) = thickened {
+                let p = json!({"bodies": ["Mid"], "thickness": 0.4, "body_name": "Thick"});
+                s.execute("surface.thicken", &p).unwrap_or_else(|e| panic!("filleted {filleted}: {e}"));
+                let made = measured(&s, "Thick").volume;
+                assert!((made - volume).abs() < 1e-6, "filleted {filleted}: {made} against {volume}");
+            }
+        }
+    }
+}
+
 /// The midsurface of body `P` built unstitched with `extra` parameters: the areas of its level
 /// sheets (each face lying in a plane of constant z), smallest first, the area of all its upright
 /// ones together, and the reply's warning. Every body passes the kernel's check.

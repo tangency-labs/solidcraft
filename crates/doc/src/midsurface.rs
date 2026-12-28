@@ -251,6 +251,15 @@ struct BridgedEdge {
 }
 
 impl BridgedEdge {
+    /// The face the fillet joins `face` to, `None` where it is not one of its two.
+    fn other(&self, face: usize) -> Option<usize> {
+        match self.faces {
+            [a, b] if a == face => Some(b),
+            [a, b] if b == face => Some(a),
+            _ => None,
+        }
+    }
+
     /// The ends of the solid edge between `faces`, one at a corner of the bridged fillet carried on to
     /// the sharp corner: the edge a wall's face has with the face the fillet ends on stops where the
     /// fillet starts, and the wall's sheet runs on to the sharp corner along the same line.
@@ -3279,6 +3288,16 @@ fn neighbours(q: &Query, f: usize) -> Vec<usize> {
     out
 }
 
+/// [`neighbours`] of face `f` of `pair`, and the faces its bridged root fillets join it to: with the
+/// fillet gone, the two meet at the sharp corner behind it.
+fn neighbours_past_fillets(q: &Query, pair: &Pair, f: usize) -> Vec<usize> {
+    let mut out = neighbours(q, f);
+    out.extend(pair.bridged.iter().filter_map(|be| be.other(f)));
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// A straight bore through a flat pair at a slant ([`slanted_bores`]), read in the first face's
 /// frame.
 struct Bore {
@@ -4861,7 +4880,7 @@ struct Steps {
 /// cover the floor once. Walls whose stretches overlap on different lines compete: no step.
 fn steps_beside(q: &Query, pairs: &[Pair], on: &HashMap<usize, Vec<usize>>, i: usize, matching: f64) -> Result<Vec<Steps>> {
     let Some(p) = pairs.get(i).filter(|p| p.round.is_none()) else { return Ok(Vec::new()) };
-    let mut beside: Vec<usize> = p.faces.iter().flat_map(|f| neighbours(q, *f)).filter(|g| !p.faces.contains(g)).collect();
+    let mut beside: Vec<usize> = p.faces.iter().flat_map(|f| neighbours_past_fillets(q, p, *f)).filter(|g| !p.faces.contains(g)).collect();
     beside.sort_unstable();
     beside.dedup();
     // Only a face several walls share has lines that can step: most have one wall, or none.
@@ -4891,7 +4910,8 @@ fn steps_beside(q: &Query, pairs: &[Pair], on: &HashMap<usize, Vec<usize>>, i: u
                 continue;
             }
             // A mate runs along the wall's other face: the sheet across the wall.
-            let across = wall.faces.iter().filter(|h| **h != g).any(|h| neighbours(q, *h).iter().any(|f| mates.iter().any(|m| m.faces.contains(f))));
+            let faces_mate = |f: &usize| mates.iter().any(|m| m.faces.contains(f));
+            let across = wall.faces.iter().filter(|h| **h != g).any(|h| neighbours_past_fillets(q, wall, *h).iter().any(faces_mate));
             if !across {
                 continue;
             }
@@ -4979,10 +4999,16 @@ fn moved_past_a_cut(
     let Some(p) = pairs.get(i) else { return Ok(false) };
     let place = |at: [f64; 3]| distance_along(at, step.point, step.along);
     for f in p.faces {
-        for e in face_edges(q, f) {
-            let Some(walls) = q.edge_faces(e).iter().find(|g| **g != f).and_then(|g| on.get(g)) else { continue };
-            let Some((p0, p1)) = q.edge_interval(e).and_then(|[t0, t1]| Some((q.edge_at(e, t0)?.0, q.edge_at(e, t1)?.0))) else { continue };
-            let seen = match (ms::onto_plane(&p.mid, array(p0)), ms::onto_plane(&p.mid, array(p1))) {
+        let solid = face_edges(q, f).into_iter().filter_map(|e| {
+            let g = q.edge_faces(e).into_iter().find(|g| *g != f)?;
+            let [t0, t1] = q.edge_interval(e)?;
+            Some((g, [array(q.edge_at(e, t0)?.0), array(q.edge_at(e, t1)?.0)]))
+        });
+        // The sharp edge behind a bridged root fillet is an edge of the sheet as those are.
+        let sharp = p.bridged.iter().filter_map(|be| Some((be.other(f)?, be.ends)));
+        for (g, [p0, p1]) in solid.chain(sharp) {
+            let Some(walls) = on.get(&g) else { continue };
+            let seen = match (ms::onto_plane(&p.mid, p0), ms::onto_plane(&p.mid, p1)) {
                 (Ok(s0), Ok(s1)) => [s0, s1],
                 (Err(e), _) | (_, Err(e)) if stops(&e) => return Err(ops_error("an edge seen on a halfway plane", e)),
                 _ => continue,
