@@ -230,13 +230,14 @@ pub(super) fn prefetch_imports(
         }
         // An import's change is held for its feature outside the other changes
         // ([`EvalCache::imports`]); the main loop finds it there, so look where it looks: a live
-        // preview also takes the change of a mode that checks ([`checked_contexts`]).
+        // preview also takes the change of a mode that checks ([`checked_contexts`]), unless it is
+        // kept with an error: the timeline refuses that one and reads the file.
         let depth = depth_before(f.id);
-        let held = |shared: u64| {
+        let held = |shared: u64, checked: bool| {
             let reads_key = import_reads_key(doc, vals, f, shared, import_digests, depth);
-            cache_guard.as_ref().is_some_and(|m| m.peek_change(reads_key).is_some())
+            cache_guard.as_ref().and_then(|m| m.peek_change(reads_key)).is_some_and(|c| !checked || c.error.is_none())
         };
-        if held(shared_ctx) || checked_contexts(validation).any(|mode| held(shared_ctx ^ mode)) {
+        if held(shared_ctx, false) || checked_contexts(validation).any(|mode| held(shared_ctx ^ mode, true)) {
             continue;
         }
         let (bucket_key, payload) = match records {
