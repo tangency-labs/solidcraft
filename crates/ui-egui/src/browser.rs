@@ -44,7 +44,8 @@ pub(crate) fn rows_start_open(app: &SolveApp) -> bool {
 /// Whether the Browser follows the 3D view: a body or placement picked there opens the Browser
 /// down to its row (#3005), and the rows above what is selected or under the pointer are marked
 /// (#3009). It always does: "Browser rows start closed" only decides how rows are first drawn,
-/// and no longer stops picks from revealing their row (#25420).
+/// and no longer stops picks from revealing their row (#25420). `browser_open_to_pick` off keeps
+/// the marks and leaves the rows ([`reveal_pick`]).
 fn follows_view(_app: &SolveApp) -> bool {
     true
 }
@@ -159,8 +160,13 @@ pub(crate) fn reveal_joint(app: &mut SolveApp, id: u64) {
     set_open(app, &format!("{}/own-joints", occurrence_key(&path)), true, true);
 }
 
-/// Open the rows of the placements down to the one at `path`, itself included.
+/// Open the rows of the placements down to the one at `path`, itself included, and the groups they are in.
 pub(crate) fn open_placements(app: &mut SolveApp, path: &[u64]) {
+    let mut groups = Vec::new();
+    open_component_group_ancestors(app, path, rows_start_open(app), &mut groups);
+    for (key, start_open) in groups {
+        set_open(app, &key, start_open, true);
+    }
     for depth in 1..=path.len() {
         set_open(app, &occurrence_key(&path[..depth]), true, true);
     }
@@ -1778,10 +1784,11 @@ pub(crate) fn picked_body(sel: &Sel) -> Option<&str> {
 /// A pick in the viewport, while the Browser is shown and follows the 3D view ([`follows_view`]):
 /// the Browser finds the body or component placement of the last item picked, as Find in Browser
 /// does (#3005). A search stays (#1413): an item it found opens in it, and one it didn't leaves
-/// the tree as it is.
+/// the tree as it is. With "Open rows to what is picked in the view" off, the rows stay as they are
+/// (#42105): the closed row that holds the pick is marked, and Find in Browser opens it.
 pub(crate) fn reveal_pick(app: &mut SolveApp) {
     sync_reveals(app);
-    if !follows_view(app) || !panel_open(app) {
+    if !app.preferences.browser_open_to_pick || !follows_view(app) || !panel_open(app) {
         return;
     }
     match app.session.selection.last() {
@@ -2332,7 +2339,7 @@ pub(crate) fn magnifier(app: &mut SolveApp) {
 }
 
 /// The Browser's view options, as on/off rows of its panel's ⋯ menu: (action id, label id, on).
-/// Each is a saved setting, off by default.
+/// Each is a saved setting; all but the last are off by default.
 pub(crate) fn menu_toggles(app: &SolveApp) -> Vec<(&'static str, &'static str, bool)> {
     vec![
         ("hide-sketches-folder", "prefs.browser_hide_sketches_folder", app.preferences.browser_hide_sketches_folder),
@@ -2340,6 +2347,7 @@ pub(crate) fn menu_toggles(app: &SolveApp) -> Vec<(&'static str, &'static str, b
         ("hide-features-folder", "prefs.browser_hide_features_folder", app.preferences.browser_hide_features_folder),
         ("history-without-folder", "prefs.browser_history_without_folder", app.preferences.browser_history_without_folder),
         ("fold-other-components", "prefs.browser_fold_other_components", app.preferences.browser_fold_other_components),
+        ("open-to-pick", "prefs.browser_open_to_pick", app.preferences.browser_open_to_pick),
     ]
 }
 
@@ -2362,6 +2370,7 @@ pub(crate) fn menu_action(app: &mut SolveApp, action: &str) -> Result<(), String
         "hide-features-folder" => "browser_hide_features_folder",
         "history-without-folder" => "browser_history_without_folder",
         "fold-other-components" => "browser_fold_other_components",
+        "open-to-pick" => "browser_open_to_pick",
         _ => {
             magnifier(app);
             return Ok(());
