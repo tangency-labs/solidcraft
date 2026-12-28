@@ -338,6 +338,8 @@ struct KeptHeal {
 struct KeptBody {
     source_item: u64,
     face_origin: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    face_numbers: Option<Vec<usize>>,
     name: String,
     common_face_name: Option<String>,
     color: Option<[f32; 3]>,
@@ -450,6 +452,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
         bodies.push(KeptBody {
             source_item: b.source_item,
             face_origin: b.face_origin.clone(),
+            face_numbers: b.face_numbers.clone(),
             name: b.name.clone(),
             common_face_name: b.common_face_name.clone(),
             color: b.color,
@@ -594,6 +597,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
         bodies.push(ImportedBody {
             source_item: b.source_item,
             face_origin: b.face_origin,
+            face_numbers: b.face_numbers,
             name: b.name,
             common_face_name: b.common_face_name,
             body,
@@ -724,6 +728,7 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
         bodies.push(ImportedBody {
             source_item: b.source_item,
             face_origin: b.face_origin,
+            face_numbers: b.face_numbers,
             name: b.name,
             common_face_name: b.common_face_name,
             body,

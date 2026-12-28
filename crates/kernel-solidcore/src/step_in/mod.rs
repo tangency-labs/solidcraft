@@ -1993,6 +1993,7 @@ impl Reader {
                         file_faces,
                         source_item: item,
                         face_origin,
+                        face_numbers: part.face_numbers.clone(),
                         refused: part.refused.clone(),
                         hidden: self.invisible.contains(&item),
                         layer: self.layers.get(&item).cloned(),
