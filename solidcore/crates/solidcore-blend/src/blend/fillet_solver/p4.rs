@@ -1761,7 +1761,7 @@ fn c2_sort_points(
         // `c2_insert_index` uses `EFF_ZERO_SQRT * d_scale` in curve-parameter units,
         // which on large or arc-length-parameterized edges can exceed `approx_tol_3d`
         // in 3D and drop a distinct corner rail crossing (#40547). Confirm in 3D along
-        // `st.curve` before dropping, and at the ends keep the outermost point.
+        // `st.edge_curve` before dropping; true duplicates keep the first point as on `main`.
         let new_place = match c2_insert_or_collide(&proj_params, t, d_scale) {
             C2Insert::At(index) => Some(index),
             C2Insert::Near(kk) => {
@@ -1774,15 +1774,6 @@ fn c2_sort_points(
                 if dist_3d >= dedup_tol {
                     Some(proj_params.partition_point(|&q| q < t))
                 } else {
-                    if (kk == 0 && t < p) || (kk + 1 == proj_params.len() && t > p) {
-                        if let (Some(p_slot), Some(r_slot)) =
-                            (proj_params.get_mut(kk), st.tsect_pnts.get_mut(kk))
-                        {
-                            *p_slot = t;
-                            st.store.get_mut(cx.fillets, r)?.curve_parameter = -BIG_DOUBLE;
-                            *r_slot = r;
-                        }
-                    }
                     None
                 }
             }
@@ -2340,8 +2331,8 @@ mod tests_c2 {
             all: refs.clone(),
         };
         c2_sort_points(&mut fs, &mut cx, &mut st, 1, &pass).unwrap();
-        // Outer true duplicate (refs[2]) replaces refs[1]; inner crossing (refs[0]) is kept.
-        assert_eq!(st.tsect_pnts, vec![refs[2], refs[0], refs[3]]);
+        // True duplicate (refs[2]) is dropped keeping refs[1]; distinct inner crossing (refs[0]) is kept.
+        assert_eq!(st.tsect_pnts, vec![refs[1], refs[0], refs[3]]);
 
         // Arrival-order regressions: when multiple distinct crossings occupy the same parameter
         // window, exact and tolerance-close duplicates of a later crossing must be deduplicated
