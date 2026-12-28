@@ -387,6 +387,15 @@ impl Cut {
     }
 }
 
+/// Where a chamfer of `size` ends on the curves of supports `wedge` apart that bend towards the
+/// other face by `kappa` (as [`offsets`]), in the section's coordinates. `None` where it has no
+/// ends there.
+pub(crate) fn ends(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Option<[V; 2]> {
+    let [a, b] = supports(wedge, kappa);
+    let (fa, fb) = feet(&a, &b, wedge, size).ok()?;
+    Some([a.point(fa), b.point(fb)])
+}
+
 /// The chamfer of `size` between supports of wedge `wedge` that bend towards the other face by
 /// `kappa` (as [`offsets`]), as the line between its two ends. A chamfer can have its ends on both
 /// faces and still have no offsets: the normals at its ends meet past the centre of a face, or
