@@ -186,6 +186,7 @@ impl Brep {
                 Measure::AllAlong => json!({"edge": edge, "distance": distance, "how": how}),
                 Measure::AllAlongItsSide => json!({"edge": edge, "distance": distance, "how": how, "measure": "side"}),
                 Measure::AtMiddle => json!({"edge": edge, "distance": distance, "how": how, "measure": "middle"}),
+                Measure::ToTarget => json!({"edge": edge, "distance": distance, "how": how, "measure": "target"}),
             };
             if let (false, Some(params)) = (keep.corners.is_empty(), params.as_object_mut()) {
                 params.insert("kept".into(), trace::picks(self, trace::PickKind::NearestEdge, keep.corners, tolerance));

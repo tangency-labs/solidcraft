@@ -5533,7 +5533,8 @@ thread_local! {
 }
 
 /// Whether [`with_estimated_sizes`] is running on this thread.
-fn estimated_sizes() -> bool {
+#[must_use]
+pub fn estimated_sizes() -> bool {
     ESTIMATED_SIZES.with(std::cell::Cell::get)
 }
 
@@ -12265,6 +12266,59 @@ fn kernel_carried_face(
         other_turns: None,
         turn: None,
     }
+}
+
+/// A hole near a picked edge ([`open_holes_ordered`]), its faces by index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenHole {
+    /// Its faces: walls, steps and floor.
+    pub faces: Vec<usize>,
+    /// The middle of its opening nearest to the edge.
+    pub at: [f64; 3],
+}
+
+/// The holes near `body`'s edges `picked` that a concave blend of them could cover or be stopped by
+/// ([`solidcore::blend::open_holes::open_holes`]), wherever they come out: the faces and edges indexed
+/// by `order`. `reach`: the blend's radius or larger distance.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the edges or a `reach` not finite, positive and at most
+/// [`MAX_SIZE`]; the kernel's refusals; those of [`Body::copy_with_order`].
+pub fn open_holes_ordered(
+    body: &Body,
+    order: &crate::Order,
+    picked: &[usize],
+    reach: f64,
+) -> Result<Vec<OpenHole>> {
+    if !size_ok(reach) {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("open_holes", &copy, |k, b| {
+        let edges: Option<Vec<_>> = picked
+            .iter()
+            .map(|&e| mapped.edges.get(e).copied())
+            .collect();
+        let Some(edges) = edges else {
+            return Ok(Err(Error::Argument));
+        };
+        let found = solidcore::blend::open_holes::open_holes(k, b, &edges, reach)?;
+        Ok(found
+            .iter()
+            .map(|hole| {
+                let faces: Option<Vec<usize>> = hole
+                    .faces
+                    .iter()
+                    .map(|f| mapped.faces.iter().position(|g| g == f))
+                    .collect();
+                Some(OpenHole {
+                    faces: faces?,
+                    at: [hole.at.x, hole.at.y, hole.at.z],
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Error::Exception))
+    })?
 }
 
 /// What stands up on `body`'s face `c` (the kernel's [`solidcore::blend::carried_face::raised`]),

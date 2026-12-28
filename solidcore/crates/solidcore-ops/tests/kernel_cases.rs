@@ -723,6 +723,7 @@ fn call_with_copy(
                 Some("middle") => Measure::AtMiddle,
                 // a side extended after another of the same face
                 Some("side") => Measure::AllAlongItsSide,
+                Some("target") => Measure::ToTarget,
                 Some(m) => {
                     return Err(Stop::Unsupported(format!(
                         "extend_sheet: measure {m} not ported"
