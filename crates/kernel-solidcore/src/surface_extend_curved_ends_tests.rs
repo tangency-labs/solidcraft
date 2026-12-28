@@ -213,18 +213,27 @@ fn a_side_that_ends_on_its_neighbour_on_a_cylinder_is_cut_all_along_or_refused()
 /// it ends on the wall over x = 0, at the other the side over x = 10 is carried on, and the plane cuts it all
 /// along. It adds ∫ (4 + `slope` x) ds over x 0…10, and the plane takes 2 off the sheet over x −10…0. With
 /// x = 20 sin t and ds = 20 dt that is 40 · (π / 6) + `slope` · 400 (1 − cos(π / 6)).
+///
+/// The wall ends at z = 10, 6 below the corner: the moved side runs past its end once it is
+/// 6 cos(atan `slope`) away. At 0.2 that is 5.883, and the plane under the side's far end, 6 below it where
+/// the side climbs by 0.2 cos(π / 6), needs 5.909: no length does both, so it is refused.
 #[test]
 fn a_slanted_side_at_an_inside_corner_of_a_cylinder_extends_up_to_a_plane() {
-    for slope in [0.2, -0.2] {
+    let up_to = slanted(12.0, 0.0);
+    let step = |slope: f64| {
         let mut outline = stepped();
         outline[2] = line([0.0, 16.0], [10.0, 16.0 + 10.0 * slope]);
         outline[3] = line([10.0, 16.0 + 10.0 * slope], [10.0, 30.0]);
-        let sheet = cylinder(outline);
-        let pick = on_cylinder(5.0, 16.0 + 5.0 * slope);
-        let out = extended(&sheet, &[pick], ExtendMode::Natural, ExtendLimit::UpTo(&slanted(12.0, 0.0)));
+        (cylinder(outline), on_cylinder(5.0, 16.0 + 5.0 * slope))
+    };
+    for slope in [0.1, -0.1, -0.2] {
+        let (sheet, pick) = step(slope);
+        let out = extended(&sheet, &[pick], ExtendMode::Natural, ExtendLimit::UpTo(&up_to));
         assert_gained(&out, &sheet, 40.0 * PI / 6.0 + slope * 400.0 * (1.0 - (PI / 6.0).det_cos()));
         assert!((measure(&out).unwrap().bbox.min.z - 12.0).abs() < 1e-6);
     }
+    let (sheet, pick) = step(0.2);
+    assert_refused(&sheet, pick, ExtendLimit::UpTo(&up_to));
 }
 
 /// The point of the cylinder of radius 100 about z over (x, z).
