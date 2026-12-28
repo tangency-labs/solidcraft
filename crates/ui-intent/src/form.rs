@@ -1,6 +1,7 @@
 //! Semantic tool forms. Hosts read stable field identities and edit only their bound draft
 //! values. A button records an intent. The tool controller handles that intent after rendering.
 //! Sections contain ordinary fields, including when a host elects to collapse the section.
+pub mod registration;
 pub mod weld;
 
 use std::ops::RangeInclusive;
@@ -394,6 +395,8 @@ pub struct PickOutcome {
     /// The host presented the pick (a collapsed group presents none of its fields).
     pub shown: bool,
     pub activate: bool,
+    /// `activate` or `clear` came from the keyboard, which stays on the pick field.
+    pub by_keyboard: bool,
     pub chip_hovered: bool,
     pub clear: bool,
     pub toggle: bool,
