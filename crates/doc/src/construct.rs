@@ -628,7 +628,7 @@ pub fn lies_on_mesh(b: &ModelBody, at: Vec3) -> bool {
 pub(crate) fn pattern_reference_edge(st: &ModelState, at: Vec3, name: Option<&str>) -> Result<(Vec3, Vec3)> {
     let (body, edge) = if let Some(name) = name {
         bodies(st)
-            .filter_map(|b| crate::naming::locate_edge(b, name, at).ok().map(|hit| (b, hit)))
+            .filter_map(|b| crate::name_lookup::locate_line_edge(b, name, at).ok().map(|hit| (b, hit)))
             .min_by(|(_, a), (_, b)| a.point.dist(at).total_cmp(&b.point.dist(at)))
             .map(|(body, hit)| (body, hit.edge))
             .ok_or_else(|| DocError::reselect(name))?
@@ -690,7 +690,22 @@ fn supporting_edge<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> R
 }
 
 fn named_edge<'a>(st: &'a ModelState, at: Vec3, name: &str) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
-    let mut candidates: Vec<_> = bodies(st).filter_map(|body| crate::name_lookup::locate_edge(body, name, at).ok().map(|hit| (body, hit))).collect();
+    named_edge_by(st, at, name, crate::name_lookup::locate_edge)
+}
+
+/// [`named_edge`] for a reference that uses only the line a straight edge lies on, such as a
+/// Coil's axis: a piece of the edge across a later cut still does.
+fn named_line_edge<'a>(st: &'a ModelState, at: Vec3, name: &str) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
+    named_edge_by(st, at, name, crate::name_lookup::locate_line_edge)
+}
+
+fn named_edge_by<'a>(
+    st: &'a ModelState,
+    at: Vec3,
+    name: &str,
+    locate: fn(&ModelBody, &str, Vec3) -> std::result::Result<crate::name_lookup::EdgeHit, String>,
+) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
+    let mut candidates: Vec<_> = bodies(st).filter_map(|body| locate(body, name, at).ok().map(|hit| (body, hit))).collect();
     candidates.sort_by(|(_, a), (_, b)| a.point.dist(at).total_cmp(&b.point.dist(at)));
     let mut named = candidates.into_iter();
     let nearest = named.next()?;
@@ -719,7 +734,8 @@ fn placed_edge<'a>(
     let body = st.body(body).filter(|body| !body.body.is_mesh()).ok_or_else(|| DocError::reselect(name))?;
     let frame = doc.path_transform(doc.model_body_component(body), path).ok_or_else(|| DocError::reselect(name))?;
     let frame = doc.model_body_offset(body).map_or(frame, |offset| crate::mat_mul(&frame, offset));
-    let hit = crate::name_lookup::locate_edge(body, name, at).map_err(|_| DocError::reselect(name))?;
+    // Every caller takes an axis from it, so a straight edge's line is enough.
+    let hit = crate::name_lookup::locate_line_edge(body, name, at).map_err(|_| DocError::reselect(name))?;
     Ok((body, frame, hit))
 }
 
@@ -1287,7 +1303,7 @@ pub fn coil_model_axis(st: &ModelState, geo: &GeoRef) -> Result<(Vec3, Vec3)> {
         return Ok((centre, normal));
     }
     let GeoRef::Edge { at, name: Some(name) } = geo else { return model_axis(st, geo) };
-    let (body, hit) = named_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
+    let (body, hit) = named_line_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
     oriented_axis(line_of_edge(body, hit.edge)?)
 }
 
@@ -1329,7 +1345,7 @@ fn coil_end_face_on(st: &ModelState, at: Vec3, name: &Option<String>, body: &Opt
 pub fn coil_model_diameter(st: &ModelState, geo: &GeoRef) -> Result<Option<f64>> {
     match geo {
         GeoRef::Edge { at, name: Some(name) } => {
-            let (body, hit) = named_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
+            let (body, hit) = named_line_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
             Ok(kernel::edge_circle(&body.body, hit.edge).map(|c| 2.0 * c.radius))
         }
         GeoRef::Edge { at, name } => {
@@ -1596,7 +1612,7 @@ pub fn straight_line(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelS
     let ctx = Ctx { doc, vals, st, depth: 0, component: 0 };
     let (p, d) = match g {
         GeoRef::Edge { at, name } => {
-            let (b, i, _) = edge_pick(st, *at, name)?;
+            let (b, i) = supporting_edge(st, *at, name)?;
             kernel::datum::edge_line(&b.body, i).map_err(|e| worded(Asked::AxisEdge, e))?
         }
         GeoRef::Face { .. } => return Err(bad("pick a straight edge, line or axis")),
@@ -2360,7 +2376,9 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
                 .map(|(b, ..)| b)
                 .or_else(|_| {
                     let (body, edge) = supporting_edge(ctx.st, *at, name)?;
-                    kernel::datum::edge_circle(&body.body, edge)?;
+                    if kernel::datum::edge_line(&body.body, edge).is_err() {
+                        kernel::datum::edge_circle(&body.body, edge)?;
+                    }
                     Ok::<_, DocError>(body)
                 })
                 .map(|b| vec![b.definition_name().to_string()])
@@ -2401,7 +2419,7 @@ pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
         AxisDef::ThroughFace { face } => line(ctx, face),
         AxisDef::Edge { edge } => match edge {
             GeoRef::Edge { at, name } => {
-                let (b, i, _) = edge_pick(ctx.st, *at, name)?;
+                let (b, i) = supporting_edge(ctx.st, *at, name)?;
                 kernel::datum::edge_line(&b.body, i).map_err(|e| worded(Asked::AxisEdge, e))
             }
             _ => line(ctx, edge),
@@ -2957,7 +2975,7 @@ impl GeoRef {
         match self {
             GeoRef::Edge { at, name } => match name.as_deref() {
                 Some(n) => {
-                    let (body, hit) = named_edge(st, *at, n)?;
+                    let (body, hit) = named_line_edge(st, *at, n)?;
                     (hit.edge < body.body.edge_count()).then(|| ModelAxisPick::Edge { body: body.name.clone(), index: hit.edge, point: hit.point })
                 }
                 None => {

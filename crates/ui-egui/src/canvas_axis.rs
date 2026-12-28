@@ -162,7 +162,23 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
                 let Some(v) = values.iter_mut().find(|v| v.key == key) else { continue };
                 let before = v.text.clone();
                 let full = std::f64::consts::TAU;
-                let end = rotation_handle(ui, painter, proj, centre, e1, e2, axis, radius, angle, 1.0, 0.0, (-full, full), name, &mut v.text);
+                let end = rotation_handle(
+                    ui,
+                    painter,
+                    proj,
+                    centre,
+                    e1,
+                    e2,
+                    axis,
+                    radius,
+                    angle,
+                    1.0,
+                    0.0,
+                    (-full, full),
+                    name,
+                    crate::dialogs_move::Increments::Automatic,
+                    &mut v.text,
+                );
                 handles.extend(end.map(|end| egui::Rect::from_center_size(end, vec2(28.0, 28.0))));
                 let handle = egui::Id::unique(("sc_rotator", name));
                 boxes.push(Beside { key, at: box_at(ui.ctx(), proj, opened, key, end), dragged: v.text != before, handle });
