@@ -354,6 +354,7 @@ pub(super) fn follow_visibility(s: &mut Session, old_path: &[u64], new_path: &[u
         *paths = std::mem::take(paths).into_iter().map(|path| rebased(&path, old_path, new_path).unwrap_or(path)).collect();
     }
     let mut opacity = (*s.visibility.opacity).clone();
+    s.visibility.placement_orders.move_placements(|path| rebased(path, old_path, new_path));
     opacity.move_placements(|path| rebased(path, old_path, new_path));
     if opacity != *s.visibility.opacity {
         s.visibility.opacity = opacity.into();

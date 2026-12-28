@@ -2987,10 +2987,11 @@ fn component_level(
     let prefix = node.key.as_str();
     let top = node.component_top_order.as_slice();
     let holder = folder.map(|g| g.id);
-    for row in node.display_rows(folder) {
+    let manual = folder.map_or(&node.component_rows, |g| &g.rows);
+    for (row, slot) in node.display_rows(folder).zip(manual) {
         let group = match row {
             cache::ComponentRow::Placement(child_path) => {
-                occurrence_rows(app, rows, parent_comp, child_path, depth, holder, top, acts, cache);
+                occurrence_rows(app, rows, parent_comp, child_path, depth, holder, top, slot, acts, cache);
                 continue;
             }
             cache::ComponentRow::Group(g) => g,
@@ -3178,6 +3179,7 @@ fn occurrence_rows(
     depth: usize,
     holder: Option<ObjectId>,
     top: &[BrowserEntry],
+    slot: &cache::ComponentRow,
     acts: &mut Actions,
     cache: &mut cache::Cache,
 ) {
@@ -3187,7 +3189,7 @@ fn occurrence_rows(
         && app.tree.search.hits().is_none_or(|h| h.lists(&path))
         && (rows.next_visible() || is_open(app, &placement.key, true)))
     .then(|| set_tab_color(rows, component_tab_color(app, cache, placement.component)));
-    occurrence_rows_inner(app, rows, parent_comp, &path, depth, holder, top, acts, cache, &mut placement);
+    occurrence_rows_inner(app, rows, parent_comp, &path, depth, holder, top, slot, acts, cache, &mut placement);
     if let Some(prev) = prev {
         set_tab_color(rows, prev);
     }
@@ -3277,6 +3279,7 @@ fn occurrence_rows_inner(
     depth: usize,
     holder: Option<ObjectId>,
     top: &[BrowserEntry],
+    slot: &cache::ComponentRow,
     acts: &mut Actions,
     cache: &mut cache::Cache,
     placement: &mut cache::Node,
@@ -3495,7 +3498,9 @@ fn occurrence_rows_inner(
     }
     if let Some((d, zone, source)) = r.dropped_as::<ItemDrag>() {
         if d.folder == "components" {
-            let before = BrowserEntry::item(&occurrence.to_string());
+            // A folder dropped above this row belongs before its visible slot.
+            // Keep the underlying manual order for the other placements and copies.
+            let before = BrowserEntry::item(&placement_order::drop_target(slot, occurrence).to_string());
             acts.drop_from(
                 source,
                 match (zone, holder) {

@@ -94,3 +94,11 @@ impl View {
         })
     }
 }
+
+/// The item occupying the target slot in the manual order of this folder.
+pub(super) fn drop_target(slot: &ComponentRow, occurrence: u64) -> u64 {
+    match slot {
+        ComponentRow::Placement(path) => path.last().copied().unwrap_or(occurrence),
+        ComponentRow::Group(_) => occurrence,
+    }
+}

@@ -2115,7 +2115,7 @@ impl Session {
             && opacity.placements().next().is_none()
             && disabled.is_empty()
             && copies.is_empty()
-            && orders.is_empty()
+            && !orders.has_tracked_paths()
         {
             return;
         }

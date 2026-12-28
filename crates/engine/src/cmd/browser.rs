@@ -9759,6 +9759,67 @@ mod tests {
     }
 
     #[test]
+    fn browser_name_order_live_changes_win_even_after_returning_to_the_same_direction() {
+        use solidcraft_doc::placement_order::{Order, Orders};
+        for initial in [Order::Ascending, Order::Manual] {
+            for also_edit_another in [false, true] {
+                let mut start = Orders::default();
+                start.set(vec![1], initial);
+                let mut worker = start.clone();
+                worker.set(vec![1], Order::Descending);
+                worker.set(vec![2], Order::Ascending);
+                let mut live = start.clone();
+                live.set(vec![1], Order::Descending);
+                live.set(vec![1], initial);
+                assert_eq!(live, start);
+                assert_eq!(serde_json::to_value(&live).unwrap(), serde_json::to_value(&start).unwrap());
+                if also_edit_another {
+                    live.set(vec![3], Order::Descending);
+                }
+                live.merge(&start, worker);
+                assert_eq!(live.get(&[1]), initial);
+                assert_eq!(live.get(&[2]), Order::Ascending);
+            }
+        }
+    }
+
+    #[test]
+    fn browser_name_order_undo_restores_only_the_returning_assembly() {
+        use solidcraft_doc::placement_order::Order;
+        let (mut s, mut parent, _) = placed_twice();
+        parent.pop();
+        let component = s.occurrence_placement(&parent).unwrap().component;
+        run(&mut s, "browser.name_order", json!({"path":parent,"direction":"ascending"}));
+        run(&mut s, "browser.name_order", json!({"path":[],"direction":"descending"}));
+        run(&mut s, "component.delete", json!({"component":component}));
+        assert_eq!(s.visibility.placement_orders.get(&parent), Order::Manual);
+        run(&mut s, "browser.name_order", json!({"path":[],"direction":"manual"}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility.placement_orders.get(&parent), Order::Ascending);
+        assert_eq!(s.visibility.placement_orders.get(&[]), Order::Manual);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.visibility.placement_orders.get(&parent), Order::Manual);
+        assert_eq!(s.visibility.placement_orders.get(&[]), Order::Manual);
+    }
+
+    #[test]
+    fn browser_name_order_follows_a_reparented_branch() {
+        use solidcraft_doc::placement_order::Order;
+        let (mut s, path, _) = placed_twice();
+        let (outer, child) = (path[0], path[1]);
+        let target = run(&mut s, "component.create", json!({"name":"Holder"}));
+        let into = target["occurrence"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component":0}));
+        run(&mut s, "browser.name_order", json!({"path":[outer],"direction":"ascending"}));
+        run(&mut s, "browser.name_order", json!({"path":path,"direction":"descending"}));
+        run(&mut s, "occurrence.reparent", json!({"occurrence":outer,"parent":target["component"]}));
+        assert_eq!(s.visibility.placement_orders.get(&[into, outer]), Order::Ascending);
+        assert_eq!(s.visibility.placement_orders.get(&[into, outer, child]), Order::Descending);
+        assert_eq!(s.visibility.placement_orders.get(&[outer]), Order::Manual);
+        assert_eq!(s.visibility.placement_orders.get(&path), Order::Manual);
+    }
+
+    #[test]
     fn browser_name_order_survives_save_without_changing_the_model_or_undo() {
         use solidcraft_doc::placement_order::Order;
         let (mut s, mut parent, other) = placed_twice();

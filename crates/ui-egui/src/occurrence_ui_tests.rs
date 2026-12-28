@@ -674,6 +674,26 @@ fn placement_name_order_keeps_groups_and_equal_names_in_place_without_resorting(
 }
 
 #[test]
+fn placement_name_order_folder_drops_use_the_visible_slot() {
+    use super::cache::ComponentRow;
+    use super::placement_order::{View, drop_target};
+    use solidcraft_engine::doc::BrowserEntry;
+    use solidcraft_engine::doc::ids::ObjectId;
+    use solidcraft_engine::doc::placement_order::Order;
+    let rows = [ComponentRow::Placement(vec![1, 11]), ComponentRow::Placement(vec![1, 12])];
+    let item = |id: u64| BrowserEntry::item(&id.to_string());
+    let group = BrowserEntry::Group(ObjectId::numbered(8));
+    let mut view = View::default();
+    view.prepare(&rows, Order::Ascending, |id| Some(if id == 11 { "Washer" } else { "Bolt" }.to_owned()));
+    let (ComponentRow::Placement(visible), slot) = view.rows(&rows, None).zip(&rows).next().unwrap() else { unreachable!() };
+    assert_eq!(visible, &[1, 12]);
+    let anchor = item(drop_target(slot, visible[1]));
+    let manual = [item(11), item(12), group.clone()];
+    let moved = super::order_before(&manual, std::slice::from_ref(&group), Some(&anchor));
+    assert_eq!(moved, [group, item(11), item(12)]);
+}
+
+#[test]
 fn placement_name_order_sorts_each_folder_without_moving_parts_between_folders() {
     use super::cache::{ComponentGroup, ComponentRow, Node};
 

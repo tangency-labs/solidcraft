@@ -14,16 +14,27 @@ pub enum Order {
 
 /// Share the index between snapshots. A choice stores neither the child list
 /// nor the children's names, so renames and new placements need no migration.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Orders(Arc<BTreeMap<Vec<u64>, Order>>);
+#[derive(Clone, Debug, Default)]
+pub struct Orders {
+    values: Arc<BTreeMap<Vec<u64>, Order>>,
+    // A change back to the same order, including Manual, still supersedes a worker.
+    // The counters live only in this session and do not make the design dirty.
+    revisions: Arc<BTreeMap<Vec<u64>, u64>>,
+}
+
+impl PartialEq for Orders {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
 
 impl Orders {
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.values.is_empty()
     }
 
     pub fn get(&self, path: &[u64]) -> Order {
-        self.0.get(path).copied().unwrap_or_default()
+        self.values.get(path).copied().unwrap_or_default()
     }
 
     /// Refuse paths beyond the design limits without changing an existing choice.
@@ -34,21 +45,50 @@ impl Orders {
         if self.get(&path) == order {
             return true;
         }
+        if order != Order::Manual && self.values.len() > crate::MAX_PLACEMENTS && !self.values.contains_key(&path) {
+            return false;
+        }
+        let revision = Arc::make_mut(&mut self.revisions).entry(path.clone()).or_default();
+        *revision = revision.wrapping_add(1);
         if order == Order::Manual {
-            Arc::make_mut(&mut self.0).remove(&path);
+            Arc::make_mut(&mut self.values).remove(&path);
         } else {
-            if self.0.len() > crate::MAX_PLACEMENTS && !self.0.contains_key(&path) {
-                return false;
-            }
-            Arc::make_mut(&mut self.0).insert(path, order);
+            Arc::make_mut(&mut self.values).insert(path, order);
         }
         true
     }
 
+    pub fn has_tracked_paths(&self) -> bool {
+        !self.revisions.is_empty()
+    }
+
     pub fn retain(&mut self, keep: impl Fn(&Vec<u64>) -> bool) {
-        let gone: Vec<_> = self.0.keys().filter(|path| !path.is_empty() && !keep(path)).cloned().collect();
+        let gone: Vec<_> = self.revisions.keys().filter(|path| !path.is_empty() && !keep(path)).cloned().collect();
         for path in gone {
-            Arc::make_mut(&mut self.0).remove(&path);
+            Arc::make_mut(&mut self.values).remove(&path);
+            Arc::make_mut(&mut self.revisions).remove(&path);
+        }
+    }
+
+    /// Transfer choices for a moved placement and the entire branch below it.
+    pub fn move_placements(&mut self, moved: impl Fn(&[u64]) -> Option<Vec<u64>>) {
+        let changes: Vec<_> = self.values.iter().filter_map(|(path, &order)| moved(path).map(|new| (path.clone(), new, order))).collect();
+        for (path, new, order) in changes {
+            Arc::make_mut(&mut self.values).remove(&path);
+            Arc::make_mut(&mut self.revisions).remove(&path);
+            self.set(new, order);
+        }
+    }
+
+    /// A returning placement gets its old choice. An existing one can have been reset to Manual.
+    pub fn restore_returning(&mut self, snapshot: &Self, existed: impl Fn(&[u64]) -> bool) {
+        if Arc::ptr_eq(&self.values, &snapshot.values) {
+            return;
+        }
+        for (path, &order) in snapshot.values.iter() {
+            if !path.is_empty() && !self.values.contains_key(path) && !existed(path) {
+                self.set(path.clone(), order);
+            }
         }
     }
 
@@ -57,13 +97,13 @@ impl Orders {
         if start == &ran {
             return;
         }
-        if self == start {
+        if Arc::ptr_eq(&self.revisions, &start.revisions) && self == start {
             *self = ran;
             return;
         }
-        for path in start.0.keys().chain(ran.0.keys().filter(|path| !start.0.contains_key(*path))) {
+        for path in start.values.keys().chain(ran.values.keys().filter(|path| !start.values.contains_key(*path))) {
             let order = ran.get(path);
-            if order != start.get(path) && self.get(path) == start.get(path) {
+            if order != start.get(path) && self.get(path) == start.get(path) && self.revisions.get(path) == start.revisions.get(path) {
                 self.set(path.clone(), order);
             }
         }
@@ -72,7 +112,7 @@ impl Orders {
 
 impl Serialize for Orders {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter())
+        serializer.collect_seq(self.values.iter())
     }
 }
 
