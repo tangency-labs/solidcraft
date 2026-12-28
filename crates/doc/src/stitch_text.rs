@@ -5,14 +5,18 @@
 //! A body's name can hold any of these words, and backticks. It is written with its backticks doubled
 //! (`quoted`), so its end is known, and what stands before a sentence has an even number of them,
 //! unless the sentence is a name's own words (`outside_names`).
+//!
+//! Up to 0.75.0 a Stitch wrote its result's name with its backticks as they are. So that a saved text is
+//! never read by the new rule, the sentence for a name that holds one says "named" before it now, which
+//! none did then (`stitch_open`); without it every backtick is the name's own.
 
 use std::borrow::Cow;
 
 use cad_values::Vec3;
 
 const OPEN: &str = "Stitch result ";
-/// The same with the start of the name after it.
-const OPEN_NAME: &str = "Stitch result `";
+/// What stands between [`OPEN`] and a name with a backtick in it, [`quoted`].
+const NAMED: &str = "named ";
 const REMAINS: &str = " remains open (boundary edges: ";
 const ONE: &str = " edge lies along an edge that two other faces already share, near ";
 const SEVERAL: &str = " edges each lie along an edge that two other faces already share, the first near ";
@@ -40,16 +44,24 @@ pub(crate) fn unquoted(text: &str) -> Option<(Cow<'_, str>, &str)> {
 }
 
 /// Each place where `words` stand in `text` outside every name [`quoted`] in it: what is before them
-/// and what is after.
+/// and what is after. An odd number of backticks in all tells that some name isn't written so, by
+/// another warning or before they were doubled, and nothing can be told by them: then each place.
 pub(crate) fn outside_names<'a>(text: &'a str, words: &str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let paired = even(text);
     text.match_indices(words)
         .filter_map(move |(at, _)| Some((text.get(..at)?, text.get(at + words.len()..)?)))
-        .filter(|(before, _)| before.matches('`').count().is_multiple_of(2))
+        .filter(move |(before, _)| !paired || even(before))
+}
+
+/// Whether `text` has an even number of backticks.
+fn even(text: &str) -> bool {
+    text.matches('`').count().is_multiple_of(2)
 }
 
 /// What a Stitch says of its result `name` with `open` free edges.
 pub(crate) fn stitch_open(name: &str, open: usize) -> String {
-    format!("{OPEN}{}{REMAINS}{open}).", quoted(name))
+    let named = if name.contains('`') { NAMED } else { "" };
+    format!("{OPEN}{named}{}{REMAINS}{open}).", quoted(name))
 }
 
 /// The sentence for a result left open, found in a text ([`stitch_open_parts`]).
@@ -67,26 +79,32 @@ pub struct StitchOpenParts<'a> {
 /// The first result `text` says remains open, whatever stands around it (a command's name, other
 /// warnings); `None` where it says it of none.
 pub fn stitch_open_parts(text: &str) -> Option<StitchOpenParts<'_>> {
-    // An odd backtick is a name's from before they were doubled.
-    let doubled = text.matches('`').count().is_multiple_of(2);
-    let mut said = outside_names(text, OPEN).filter(|_| doubled);
-    let found = said.find_map(|(before, rest)| {
-        let (body, rest) = unquoted(rest)?;
+    outside_names(text, OPEN).find_map(|(before, rest)| {
+        let (body, rest) = match rest.strip_prefix(NAMED) {
+            Some(rest) => unquoted(rest)?,
+            None => plain_name(rest).map(|(body, rest)| (Cow::Borrowed(body), rest))?,
+        };
         let (count, after) = edge_count(rest.strip_prefix(REMAINS)?)?;
         Some(StitchOpenParts { before, body, count, after })
-    });
-    found.or_else(|| saved_open_parts(text, doubled))
+    })
 }
 
-/// [`stitch_open_parts`] of a text a design was saved with before a name's backticks were doubled.
-/// Where the name ends is not known then: it is read up to the last words that can follow it.
-/// `even`: whether the text has an even number of backticks, as one written now has.
-fn saved_open_parts(text: &str, even: bool) -> Option<StitchOpenParts<'_>> {
-    let (before, name) = if even { outside_names(text, OPEN_NAME).next()? } else { text.split_once(OPEN_NAME)? };
-    let (at, _) = name.rmatch_indices(REMAINS).find(|(at, _)| name.get(..*at).is_some_and(|n| n.ends_with('`')))?;
-    let body = name.get(..at)?.strip_suffix('`').filter(|n| !n.is_empty())?;
-    let (count, after) = edge_count(name.get(at + REMAINS.len()..)?)?;
-    Some(StitchOpenParts { before, body: Cow::Borrowed(body), count, after })
+/// The result's name at the start of `text`, its backticks as they are, and what follows it. It can
+/// hold the very words that end the sentence. So it ends at the first of them after which the
+/// backticks pair up, to the next result or the end: an odd one there is the name's own end. Where
+/// they pair up after none, it ends at the first.
+fn plain_name(text: &str) -> Option<(&str, &str)> {
+    let name = text.strip_prefix('`')?;
+    let next = format!("; {OPEN}");
+    let ends = || {
+        name.match_indices('`').filter_map(|(at, _)| {
+            let (body, rest) = (name.get(..at)?, name.get(at + 1..)?);
+            let (_, after) = edge_count(rest.strip_prefix(REMAINS)?)?;
+            (!body.is_empty()).then_some((body, rest, after))
+        })
+    };
+    let paired = ends().find(|(.., after)| after.split(next.as_str()).next().is_some_and(even));
+    paired.or_else(|| ends().next()).map(|(body, rest, _)| (body, rest))
 }
 
 /// The number of edges at the start of `text`, one at least, and what follows the sentence.
@@ -232,7 +250,7 @@ mod tests {
             assert_eq!((stitch_open_parts(&other), shared_edge_parts(&other)), (None, None), "{other}");
         }
         assert_eq!(stitch_open("A", 10), "Stitch result `A` remains open (boundary edges: 10).");
-        assert_eq!(stitch_open("A`b", 10), "Stitch result `A``b` remains open (boundary edges: 10).");
+        assert_eq!(stitch_open("A`b", 10), "Stitch result named `A``b` remains open (boundary edges: 10).");
         for none in [
             "Stitch result `` remains open (boundary edges: 4).",
             "Stitch result `A` remains open (boundary edges: 0).",
@@ -242,13 +260,28 @@ mod tests {
         }
     }
 
-    /// A text saved before the backticks in a name were doubled still gives the whole name.
+    /// A text saved before the backticks in a name were doubled still gives the whole name, two
+    /// together as two, and so does each of two results in it.
     #[test]
     fn a_name_saved_with_single_backticks_reads_back() {
-        for body in ["A", "A`b", "A`b`c", "Plate` remains open (boundary edges: 2). x", "Plate; Stitch result `Insert"] {
+        for body in ["A", "A`b", "A``b", "`A`", "A`b`c", "Plate` remains open (boundary edges: 2). x", "Plate; Stitch result `Insert"] {
             let text = format!("a warning; Stitch result `{body}` remains open (boundary edges: 14).; after");
             let found = stitch_open_parts(&text).unwrap_or_else(|| panic!("{text}"));
             assert_eq!((found.before, &*found.body, found.count, found.after), ("a warning; ", body, "14", "; after"), "{text}");
+            let text = format!("{text}; Stitch result `C`d` remains open (boundary edges: 9).");
+            let found = stitch_open_parts(&text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((&*found.body, found.count), (body, "14"), "{text}");
+            let next = stitch_open_parts(found.after).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((next.before, &*next.body, next.count, next.after), ("; after; ", "C`d", "9", ""), "{text}");
+        }
+        // Results written now, after a warning that writes a name's one backtick as it is.
+        for body in ["A", "A`b", "A``b", "`"] {
+            let missing = "`Missing`body` is missing and was skipped; ";
+            let text = format!("{missing}{}; {}", stitch_open(body, 14), stitch_open("B`", 9));
+            let found = stitch_open_parts(&text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((found.before, &*found.body, found.count), (missing, body, "14"), "{text}");
+            let next = stitch_open_parts(found.after).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((&*next.body, next.count, next.after), ("B`", "9", ""), "{text}");
         }
         // After another warning whose name has a single backtick.
         let found = stitch_open_parts("Body `C`d` is thin; Stitch result `A` remains open (boundary edges: 14).").unwrap();
