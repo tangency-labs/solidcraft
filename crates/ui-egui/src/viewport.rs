@@ -1055,6 +1055,13 @@ fn count_body_box() {
     BODY_BOX_WALKS.with(|walks| walks.set(walks.get() + 1));
 }
 
+/// How many bodies the last model scene draws from plans of their own, and the shared triangles it
+/// draws its instances from.
+#[cfg(test)]
+pub(crate) fn drawn_from(app: &SolveApp) -> (usize, Vec<std::sync::Arc<crate::gpu::SharedTris>>) {
+    app.viewport.last_scene.lock().unwrap().as_ref().map(|s| (s.planned.len(), s.instanced.iter().map(|m| m.tris.clone()).collect())).unwrap()
+}
+
 /// How many bodies' boxes this thread worked out from their meshes or outlines (tests).
 #[cfg(test)]
 pub(crate) fn body_box_walks() -> usize {
@@ -1071,13 +1078,6 @@ pub(crate) fn thin_box_middles(app: &SolveApp, fresh: bool) -> Vec<(String, cad_
     thin_edges(app, &crate::open_meshing::shown_world(app));
     let cache = app.viewport.thin_edges.lock().unwrap();
     cache.bounds.iter().map(|(name, b, frame)| (name.clone(), solidcraft_engine::doc::apply_point(&frame.0, (b.min + b.max) / 2.0))).collect()
-}
-
-/// The mesh each body of the scene drawn last has its edges from, by its name (tests).
-#[cfg(test)]
-pub(crate) fn edge_meshes(app: &SolveApp) -> std::collections::BTreeMap<String, std::sync::Arc<solidcraft_engine::geom::Mesh>> {
-    let published = app.viewport.published.lock().unwrap();
-    published.iter().flat_map(|p| p.blocks.iter().flatten()).map(|d| (d.name.clone(), d.mesh.clone())).collect()
 }
 
 pub(crate) fn scene_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
@@ -2593,8 +2593,7 @@ const DRAW_DRAG_MIN: f32 = 24.0;
 /// see-through ones (sorted and blended per triangle) are built here. A body seen up close is
 /// drawn from its refined plan ([`crate::display_lod`]).
 ///
-/// A copy of a body placed more than once (a component placed several times, a pattern's
-/// copies) has no plan of its own here: it is drawn as an instance of its definition's triangles
+/// A placed copy of a body (a component's, a pattern's copies) has no plan of its own here: it is drawn as an instance of its definition's triangles
 /// ([`Instances`], [`repeated_copy`]). Evaluated from its own moved plan, every placement of a
 /// part took its own copy of the part's triangles on the GPU, so an assembly placed a few times
 /// ran out of memory.
@@ -2614,27 +2613,6 @@ fn drawn_plan(
         })
         .flatten()
         .filter(|plan| plan.vertex_count() <= solidcraft_viewport_gpu::MAX_BATCH && solidcraft_viewport_gpu::validate_plan(&**plan).is_ok())
-}
-
-/// Make the plans [`body_scene`] is about to ask for one after another on several threads, where
-/// they are only their definition's moved ([`solidcraft_engine::doc::make_moved_displays`]).
-/// `planned`: whether the body at that place of `shown` has one look, so that it is drawn from its
-/// plan ([`plan_class`]); the others may be drawn as instances, which need no plan of their own.
-fn make_moved_displays(app: &SolveApp, shown: &[&solidcraft_engine::doc::ModelBody], planned: impl Fn(usize) -> bool) {
-    if app.ui.visual_style == 2
-        || !app.viewport.gpu.is_some_and(|g| g.tess)
-        || crate::render_workspace::active(app)
-        || matches!(app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { .. }))
-    {
-        return;
-    }
-    let bodies: Vec<_> = shown
-        .iter()
-        .enumerate()
-        .filter(|(i, b)| planned(*i) && !repeated_copy(app, b) && !is_bead(app, &b.name) && refined(app, b).is_none())
-        .map(|(_, b)| *b)
-        .collect();
-    solidcraft_engine::doc::make_moved_displays(&bodies, crate::prefs::drawn_quality(app));
 }
 
 /// The faces an end can be, by body (its place in the world state) ([`member_ends`]), with the
@@ -2682,9 +2660,9 @@ fn member_ends(
     (!ends.is_empty()).then_some(ends)
 }
 
-/// Whether `b` is a copy of a body the session's world places more than once (a component placed
-/// several times, a pattern's copies): drawn as an instance of its definition rather than from a
-/// plan of its own ([`drawn_plan`]). Counted once per world state, over the whole world as opening
+/// Whether `b` is a placed copy of a body (a component's, a pattern's copies): drawn as an
+/// instance of its definition rather than from a plan of its own ([`drawn_plan`]), a part placed
+/// once too (#35177). Worked out once per world state, over the whole world as opening
 /// counts it ([`crate::open_meshing::warm`]): while a design opens the shown world holds only the
 /// copies meshed so far, and a copy shown before its part's other copies was planned here, on the
 /// window's thread.
@@ -3669,8 +3647,6 @@ struct BodyDraw {
     edge_tol: f64,
     /// The simplified edges of the meshes drawn, shared with every other body ([`SimplifiedEdges`]).
     simplified: SimplifiedEdges,
-    /// Its faces are drawn as an instance of shared triangles.
-    instanced: bool,
     /// Its edges are drawn from its instanced mesh's shared edges ([`shared_edges`]), not here.
     edges_shared: bool,
     /// Drawn as its edges alone, whatever the style: what an Isolate hid, shown as wireframe.
@@ -4553,7 +4529,7 @@ fn queue_blocks(app: &SolveApp, published: &mut PublishedBlocks, changed: &[usiz
                 if d.thin != now {
                     // An instance takes the colours of its edges from its placement, and a thread's
                     // markings are the scene's own lines, not a block's: a build.
-                    if d.instanced || world.threads.iter().any(|t| t.body == d.name) {
+                    if d.place.is_some() || world.threads.iter().any(|t| t.body == d.name) {
                         return false;
                     }
                     d.thin = now;
@@ -5182,13 +5158,6 @@ fn body_scene(
         }
         keyed
     };
-    make_moved_displays(app, &shown, |i| {
-        keyed.get(i).is_some_and(|(faded, _, _, _, resolved)| {
-            let solid = |opacity: f64| opacity * resolved.display >= 0.999;
-            let opaque = !faded && solid(resolved.opacity) && resolved.face_looks.values().all(|l| solid(l.opacity));
-            opaque || (resolved.face_looks.is_empty() && app.viewport.gpu.is_some_and(|g| g.oit))
-        })
-    });
     // Each repeated part's faces as its copies in one look draw them, worked out for the first
     // copy: the copies share the part's slots ([`CopyLook`]), so the rest would write the same.
     let mut copy_looks: std::collections::HashMap<(usize, u64, bool, crate::gpu::PaletteIndex, u32), CopyLook> = std::collections::HashMap::new();
@@ -5430,10 +5399,6 @@ fn body_scene(
         }
         // Only the markers ask where pieces of one edge run on, so only they work it out.
         let running_on = if markers { b.running_on() } else { Default::default() };
-        // Its faces come from its plan, so only its edges are read from a mesh here: its definition's,
-        // with its place. A copy moved to it was made anew after every move, and with it the edges'
-        // simpler forms and the faces beside them ([`SimplifiedEdges`]) (#35177).
-        let edges_from = (on_gpu && !crate::render_workspace::active(app)).then(|| shared_mesh(app, b)).flatten().filter(|(_, m)| keeps_distances(m));
         let body = match instanced {
             Some((mesh, place)) => BodyDraw {
                 name,
@@ -5452,7 +5417,6 @@ fn body_scene(
                 motion: slots.motion,
                 edge_tol,
                 simplified: app.viewport.simplified_edges.clone(),
-                instanced: true,
                 edges_shared,
                 wire,
                 no_edges,
@@ -5465,11 +5429,8 @@ fn body_scene(
             None => BodyDraw {
                 name,
                 id,
-                place: edges_from.as_ref().map(|(_, place)| *place).filter(|place| *place != solidcraft_engine::doc::IDENTITY),
-                mesh: match (&bead, edges_from) {
-                    (Some((_, _, mesh)), _) | (None, Some((mesh, _))) => mesh.clone(),
-                    (None, None) => drawn_mesh(app, b),
-                },
+                mesh: bead.as_ref().map_or_else(|| drawn_mesh(app, b), |(_, _, mesh)| mesh.clone()),
+                place: None,
                 face_colors,
                 body_color: slots.body,
                 face_classes,
@@ -5482,7 +5443,6 @@ fn body_scene(
                 motion: slots.motion,
                 edge_tol,
                 simplified: app.viewport.simplified_edges.clone(),
-                instanced: false,
                 edges_shared: false,
                 wire,
                 no_edges,
@@ -23448,7 +23408,6 @@ mod tests {
             motion: crate::gpu::UNMOVED_SLOT,
             edge_tol: tol,
             simplified: simplified.clone(),
-            instanced: false,
             edges_shared: false,
             wire: false,
             no_edges: false,
@@ -23542,7 +23501,6 @@ mod tests {
             motion: crate::gpu::UNMOVED_SLOT,
             edge_tol: 0.0,
             simplified: SimplifiedEdges::default(),
-            instanced: false,
             edges_shared: false,
             wire: false,
             thin: false,

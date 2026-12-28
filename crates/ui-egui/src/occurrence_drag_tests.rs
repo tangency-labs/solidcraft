@@ -949,28 +949,28 @@ fn a_step_of_a_drag_in_assemble_mode_works_out_no_body_box() {
     release(&mut h, c);
 }
 
-/// A part let go is drawn from the mesh it was drawn from before (#35177): on a GPU that makes its
-/// faces from its plan only its edges come from a mesh, its definition's, drawn where the part
-/// stands. Before, the part got a moved copy of the mesh at every new place, and what is worked out
-/// once per mesh, its edges' simpler forms and the faces beside them, was worked out again.
+/// A part let go is drawn from the triangles it was drawn from before (#35177), on a GPU that makes
+/// a body's faces from its plan too: a part placed once is an instance of its shared mesh, as one
+/// placed many times is. Before, it was planned and sent to the GPU again at every new place, as
+/// were its edges, which held the window when a large assembly was picked up and let go.
 #[test]
-fn a_part_let_go_keeps_the_mesh_its_edges_are_drawn_from() {
+fn a_part_placed_once_keeps_its_triangles_where_it_is_let_go() {
     let (mut h, _, free) = two_parts();
     on_a_gpu(&mut h);
     h.app.viewport.gpu = h.app.viewport.gpu.map(|gpu| crate::gpu::GpuTarget { tess: true, ..gpu });
+    run(&mut h, "occurrence.move", json!({"occurrence": free, "translate": [2, 0, 0]}));
     h.frames(3);
-    let before = crate::viewport::edge_meshes(&h.app);
+    let (plans, before) = crate::viewport::drawn_from(&h.app);
+    assert_eq!((plans, before.len()), (1, 1), "the base where it was made from its plan, the placed part from its shared mesh");
     let at = origin(&h, &[free]);
-    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    let (a, b) = (screen(&mut h, Vec3::new(27.0, 5.0, 10.0)), screen(&mut h, Vec3::new(27.0, 35.0, 10.0)));
     press_and_move(&mut h, a, b, Default::default());
     release(&mut h, b);
     h.frames(3);
     assert!(origin(&h, &[free]).dist(at) > 5.0, "the part was moved");
-    let after = crate::viewport::edge_meshes(&h.app);
-    assert_eq!((before.len(), after.len()), (2, 2));
-    for (name, mesh) in &after {
-        assert!(std::sync::Arc::ptr_eq(mesh, &before[name]), "{name}: another mesh at its new place");
-    }
+    let (plans, after) = crate::viewport::drawn_from(&h.app);
+    assert_eq!((plans, after.len()), (1, 1));
+    assert!(std::sync::Arc::ptr_eq(&after[0], &before[0]), "other triangles at its new place");
 }
 
 /// Surface Types switched on while a part is dragged ends the layer built with the old colours

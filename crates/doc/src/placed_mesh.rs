@@ -230,21 +230,6 @@ impl PlacedMesh {
     }
 }
 
-/// Make the display plans `bodies` are drawn from at quality `q` on several threads, for the placed
-/// copies whose definition has its own already: only the copy's move is left to do. A whole
-/// assembly let go stands in a new place, and its bodies' plans were moved there one after another
-/// on the window's thread (#35177). A body that would have to be planned first is left for whoever
-/// asks for it. How many plans were made.
-pub fn make_moved_displays(bodies: &[&ModelBody], q: crate::display_quality::DisplayQuality) -> usize {
-    /// Fewer than this are made sooner than threads start.
-    const WORTH_THREADS: usize = 8;
-    let waiting: Vec<&ModelBody> = bodies.iter().copied().filter(|b| b.moved_display_waits(q)).collect();
-    if waiting.len() < WORTH_THREADS {
-        return 0;
-    }
-    kernel::map_on_threads(&waiting, 16, |b| b.display_plan_at(q).is_some()).iter().filter(|made| matches!(made, Some(true))).count()
-}
-
 /// Whether two bodies mesh to the same triangles: the same shape, split along the same lines.
 pub(super) fn same_triangles(a: &Body, b: &Body) -> bool {
     a.same_shape(b)
@@ -256,14 +241,6 @@ pub(super) fn same_triangles(a: &Body, b: &Body) -> bool {
 }
 
 impl ModelBody {
-    /// Whether this is a placed copy whose own plan at `q` is still to be made, while its
-    /// definition's is there to be moved ([`make_moved_displays`]).
-    fn moved_display_waits(&self, q: crate::display_quality::DisplayQuality) -> bool {
-        let Some(placed) = self.mesh_placement.as_deref() else { return false };
-        let planned = |cells: &[OnceLock<Option<Arc<TessPlan>>>; 4]| cells.get(q.index()).is_some_and(|c| c.get().is_some());
-        planned(&placed.plans) && !planned(&self.plan)
-    }
-
     /// Indexed geometry underlying `mesh_in_place` for a mesh body without authored shading
     /// normals. A rigid occurrence uses the definition's triangles in the definition's frame.
     pub fn flat_mesh_in_place(&self) -> Option<(&[Vec3], &[[u32; 3]])> {
@@ -928,44 +905,6 @@ mod tests {
         let moved = Plane { origin: Vec3::new(30., 0., 5.), ..plane(Vec3::X, Vec3::Z) };
         let b = block.mesh_bounds_in(&moved);
         assert!(b.min.dist(Vec2::new(-30., -5.)) < 1e-9 && b.max.dist(Vec2::new(70., 15.)) < 1e-9, "{b:?}");
-    }
-
-    /// The plans of the copies of planned parts are moved together, once, to what each would be
-    /// alone (#35177); a part nobody planned yet is not planned for its copy, no copy gets a mesh of
-    /// its own, and a plan made already is left as it is.
-    #[test]
-    fn moved_copies_are_made_together_as_each_is_alone() {
-        use crate::display_quality::DisplayQuality;
-        let parts: Vec<ModelBody> = (0..12_u32)
-            .map(|i| ModelBody::new(format!("Part{i}"), kernel::cylinder(Vec3::ZERO, Vec3::Z, 2. + f64::from(i), 8.).unwrap(), 1))
-            .collect();
-        let copies = |at: f64| -> Vec<ModelBody> {
-            let m = crate::rigid(Vec3::new(at, 20., 30.), Vec3::ZERO, Vec3::Z, 0.7);
-            parts
-                .iter()
-                .map(|p| {
-                    let mut copy = ModelBody::new(p.name.clone(), kernel::transform_matrix(&p.body, m).unwrap(), 1);
-                    copy.mesh_placement = Some(Arc::new(PlacedMesh::new(p, &m).unwrap()));
-                    copy
-                })
-                .collect()
-        };
-        for q in [DisplayQuality::Normal, DisplayQuality::Fine] {
-            let (together, alone) = (copies(10.), copies(10.));
-            let all: Vec<&ModelBody> = together.iter().collect();
-            assert_eq!(make_moved_displays(&all, q), 0, "{q:?}: no part is planned yet");
-            assert!(parts.iter().all(|p| !p.plan_mesh_in_place_made(q)), "{q:?}: and none is planned for its copy");
-            for p in parts.iter().skip(1) {
-                p.display_plan_at(q).unwrap();
-            }
-            assert_eq!(make_moved_displays(&all, q), 11, "{q:?}: every copy of a planned part");
-            assert_eq!(make_moved_displays(&all, q), 0, "{q:?}: made once");
-            for (a, b) in together.iter().zip(&alone).skip(1) {
-                assert!(a.plan.get(q.index()).unwrap().get().is_some(), "{q:?}: its plan is made");
-                assert!(a.mesh.get().is_none() && a.plan_mesh.iter().all(|c| c.get().is_none()), "{q:?}: and no mesh");
-                assert_eq!(a.display_plan_at(q).unwrap(), b.display_plan_at(q).unwrap(), "{q:?} {}", a.name);
-            }
-        }
     }
 
     /// A placement hands out its definition's own meshes and its move without making the moved
