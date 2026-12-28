@@ -244,6 +244,71 @@ fn a_step_whose_foot_round_a_hole_cuts_is_not_lowered_onto_it() {
     assert_eq!(b.volume(1e-10).unwrap().to_bits(), was.to_bits());
 }
 
+/// A plate's side that reaches further down on the left and further up on the right, a round of
+/// 2.67 on its top edge on the left and one of 4.52 on its lower edge on the right. The left top
+/// comes down below the level of the right one's upper line. Side by side the two never touch, and
+/// the move leaves the lower one alone: by hand the two boxes, less each round's corner over its own
+/// length. Where the edges lie over each other for 0.5 no part has both, and the move is refused.
+#[test]
+fn a_round_moves_past_the_level_of_one_beside_it_on_the_same_wall() {
+    let (deep, across, end) = (39.843_829, 17.947_631, 39.883_624);
+    let (low, high, right_high, down) = (10.832_756, 22.619_697, 27.036_476, 17.421_264);
+    let (top, foot) = (2.666_929, 4.523_743);
+    for lap in [0.0, 0.5] {
+        let mut b = make_box([0.0; 3], [across, deep, high]).unwrap();
+        for more in [
+            make_box([across, 0.0, 0.0], [end - across, deep, right_high]).unwrap(),
+            make_box([0.0, 0.0, -low], [across - lap, deep, low]).unwrap(),
+        ] {
+            b = boolean(b, more, BooleanOp::Union).unwrap().unwrap();
+        }
+        for (at, r) in [([9.0, 0.0, high], top), ([29.0, 0.0, 0.0], foot)] {
+            let e = common::edge_at(&b, at);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+        }
+        let was = b.volume(1e-10).unwrap();
+        let order = b.to_record().unwrap().1;
+        let f = b.face_at(&order, [9.0, 12.0, high], 1e-3).unwrap().unwrap();
+        let made = offset_faces(&b, &order, &[f], -down);
+        if lap > 0.0 {
+            assert!(made.is_err(), "over each other for {lap}");
+            assert_eq!(b.volume(1e-10).unwrap().to_bits(), was.to_bits());
+            continue;
+        }
+        made.unwrap();
+        let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+        let want = deep * (across * (low + high - down) + (end - across) * right_high)
+            - across * corner(top)
+            - (end - across) * corner(foot);
+        let got = b.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-6, "{got}, not {want}");
+    }
+}
+
+/// Two blocks beside each other, flush in front, 35.344 and 32.238 high, each with a round on its own
+/// top front edge. The taller one comes down by 2.994: the line of its round on the front wall passes
+/// below the other's, and the two still do not touch. By hand the blocks less their corners.
+#[test]
+fn a_block_comes_down_beside_a_lower_one_rounded_on_the_same_wall() {
+    let (deep, wide, high, top) = (40.0, [20.746, 15.526], [35.344, 32.238], [6.548, 6.028]);
+    let mut b = make_box([0.0; 3], [wide[0], deep, high[0]]).unwrap();
+    let low = make_box([wide[0], 0.0, 0.0], [wide[1], deep, high[1]]).unwrap();
+    b = boolean(b, low, BooleanOp::Union).unwrap().unwrap();
+    for (at, r) in [
+        ([10.0, 0.0, high[0]], top[0]),
+        ([28.0, 0.0, high[1]], top[1]),
+    ] {
+        let e = common::edge_at(&b, at);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+    }
+    let got = moved(&b, [10.0, 30.0, high[0]], -2.994)
+        .volume(1e-10)
+        .unwrap();
+    let block = |i: usize, high: f64| wide[i] * (deep * high - (1.0 - PI / 4.0) * top[i] * top[i]);
+    let want = block(0, high[0] - 2.994) + block(1, high[1]);
+    assert!((got - want).abs() < 1e-6, "{got}, not {want}");
+}
+
 /// Two rounds on the edges of one side of a plate, and two in the corners of a step's recess, whose
 /// wall gets too low for both: there is no part with both, and none was built from new. The move is
 /// refused, the part left as it was; it came out with one round cut off by the other.
