@@ -20133,6 +20133,8 @@ fn a_shell_at_least_as_thick_as_the_round_beneath_an_overhang_builds() {
         (true, 1.0, 1.0 + 1e-10, here, false),
         (true, 1.0, 1.0 + 1e-5, here, false),
         (true, 2.0, 2.0 - 1e-6, here, false),
+        (true, 2.0, 2.0002, here, false),
+        (true, 2.0, 1.9998, here, false),
         (true, 2.0, 2.001, here, false),
         (true, 1.0, 2.0, far, false),
         (true, 2.0, 2.0, far, false),
@@ -20169,7 +20171,7 @@ fn a_shell_at_least_as_thick_as_the_round_beneath_an_overhang_builds() {
         shell(&part, &o, openings, -wall).unwrap_or_else(|e| panic!("{case}: {e:?}"));
 
         let kept = usize::from(5.3 - radius > wall);
-        let one_corner = wall - radius < 1e-4;
+        let one_corner = wall - radius < 4e-4;
         let met = if one_corner { 2 } else { 0 };
         let want = if round {
             [18 + kept, 47 + kept - met, 32 - met]
@@ -20241,9 +20243,9 @@ fn a_shell_at_least_as_thick_as_the_round_beneath_an_overhang_builds() {
             let edges_at = |z: f64| -> Vec<usize> {
                 let near = |v: &u32| {
                     let [px, py, pz] = record.vertices[*v as usize].point;
-                    (px - at[0] - x).abs() < 2e-4
-                        && (py - at[1] - wall).abs() < 2e-4
-                        && (pz - at[2] - z).abs() < 2e-4
+                    (px - at[0] - x).abs() < 3e-4
+                        && (py - at[1] - wall).abs() < 3e-4
+                        && (pz - at[2] - z).abs() < 3e-4
                 };
                 let ends_there = |e: &usize| record.edges[*e].vertices.iter().any(near);
                 (0..record.edges.len()).filter(ends_there).collect()

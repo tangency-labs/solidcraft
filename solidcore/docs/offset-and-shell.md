@@ -641,8 +641,9 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   of the ends is the own end of a tangent edge already mated, at the shared corner. A wall thicker
   than the round under an overhang lowers the hollow's ceiling past the round's lower line, which
   stays where it was: the upright edge between the two runs the other way, and its faces stay.
-  Where such ends are one point within the tolerance of the offset (a wall as thick as the round),
-  and the neighbours end the edge nowhere else, it is not mated but squeezed out of both its faces
+  Where such ends are no farther apart than the gap a loop is left with for the merge to close
+  (`close_loop_gaps`; a wall as thick as the round), and the neighbours end the edge nowhere else,
+  it is not mated but squeezed out of both its faces
   (`squeeze_closed_inset_edges`), and four faces meet in that corner. An edge of an open face is
   left out of this: where its ends meet, the opening closes.
 - **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the wall

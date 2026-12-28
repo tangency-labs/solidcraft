@@ -8382,10 +8382,11 @@ impl OffsetGeometryCreation {
         let scaled_zero = EFF_ZERO * (1.0 + trim_ivl.max_dimension());
         let short = trim_ivl.length() <= scaled_zero;
         // Not upstream (tangency-labs/solidcore#3411): two ends given by neighbours' offsets,
-        // one of them a mated neighbour's own, that are one point within the "same point"
-        // tolerance of the search above: the edge closes there
+        // one of them a mated neighbour's own, no farther apart than the gap a loop is left with
+        // for the merge to close (ten times its edges' tolerance, `close_loop_gaps`): the edge
+        // closes there
         if cuts == [true, true] && from_corner != [false, false] {
-            let same_tol = 10.0 * self.this_approx_tol_3d;
+            let same_tol = 10.0 * max2(brep.edge_tolerance(base_edge)?, self.this_approx_tol_3d);
             let curve = curve_of(brep, curve_3d)?;
             if short || curve.is_degenerate(k, same_tol, Some(&trim_ivl))? {
                 let point = curve.evaluate_point(k, trim_ivl.min())?;
