@@ -4716,6 +4716,72 @@ fn a_flange_on_a_wall_that_closes_a_corner_says_why_it_is_refused() {
     assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
 }
 
+/// Two walls from separate features that close a corner (#25042's first recipe: 2 mm sheet, R 2, the
+/// bends started inside the base's edges, so each bend ends where the other starts, R + T = 4 from the
+/// base's corner). Each wall runs on past its bend's end to the mitre: its inner face (2 from the
+/// corner) lies √2 past the wall beside it, half the rule's 2 mm gap off the mitre's plane on each
+/// side, so it ends at 2 + √2 = 3.414214, and the strip past the bend is 2 − √2 = 0.585786 long. The
+/// edge under that strip, on either face of either wall, is no bend's line: the bend ended at 4. It
+/// is an edge of the closed corner, and nothing bends there: laid flat, a flange on it lies in the
+/// corner's notch, which is as long as one bend's allowance, so any leg past its own bend would lie
+/// over the bend of the wall beside. The refusal says that (#24682), as it does for the wall's end,
+/// for equal walls and for a 60 mm wall beside a 30 mm one. Where the bend runs, its line is still
+/// refused as a bend's line. A hem and a path flange (drawn across the first wall's strip) are told
+/// the same there as an edge flange, with the body named and without.
+#[test]
+fn the_edge_under_a_wall_past_its_bends_end_in_a_closed_corner_says_why_it_is_refused() {
+    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first";
+    let mid = 4.0 - (2.0 - 2f64.sqrt()) / 2.0;
+    for beside in [30.0, 60.0] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "AL2", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "active": true}));
+        base(&mut s, 200.0, 100.0);
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[100, 0, 2]], "height": 30, "position": "inside"}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[0, 50, 2]], "height": beside, "position": "inside"}));
+        assert!(no_errors_or_warnings(&s), "{beside}: {:?}", s.model.results);
+        // The strip: the wall's metal from 2 + √2 to 4 above z = 4, and nothing under it.
+        assert!(contains(&s, [mid, 1.0, 4.2]) && !contains(&s, [mid, 1.0, 3.8]) && !contains(&s, [3.3, 1.0, 4.2]), "{beside}");
+        assert!(contains(&s, [1.0, mid, 4.2]) && !contains(&s, [1.0, mid, 3.8]) && !contains(&s, [1.0, 3.3, 4.2]), "{beside}");
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [mid, 0, 4], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [-10, 10]], "ids": ["p1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = volume(&mut s);
+        let body = s.model.state().surface_sheets[0].body.to_string();
+        for pick in [[mid, 0.0, 4.0], [mid, 2.0, 4.0], [0.0, mid, 4.0], [2.0, mid, 4.0]] {
+            let mut asks = vec![
+                ("sheet.flange", json!({"type": "edge", "edges": [pick], "height": 15, "position": "outside"})),
+                ("sheet.hem", json!({"edges": [pick], "length": 8})),
+            ];
+            if pick == [mid, 0.0, 4.0] {
+                asks.push(("sheet.path_flange", json!({"edge": pick, "sketch": "Path", "curves": ["p1"]})));
+            }
+            for (command, ask) in asks {
+                let mut named = ask.clone();
+                named["body"] = json!(body);
+                for ask in [ask, named] {
+                    let e = s.execute(command, &ask).map(|_| ()).unwrap_err().to_string();
+                    assert!(e.contains(why) && !e.contains("bend line"), "{beside}, {command} {ask}: {e}");
+                }
+            }
+        }
+        // Beside the bend, half a millimetre from its end and at its middle, on the walls and on the base.
+        for pick in [
+            [4.5, 0.0, 4.0],
+            [4.5, 2.0, 4.0],
+            [0.0, 4.5, 4.0],
+            [2.0, 4.5, 4.0],
+            [100.0, 0.0, 4.0],
+            [0.0, 50.0, 4.0],
+            [100.0, 4.0, 2.0],
+            [4.0, 50.0, 2.0],
+        ] {
+            let e = s.execute("sheet.flange", &json!({"type": "edge", "edges": [pick], "height": 15, "position": "outside"}));
+            assert!(e.as_ref().is_err_and(|e| e.to_string().contains("that edge is the bend line of a flange")), "{beside}, {pick:?}: {e:?}");
+        }
+        assert_eq!(volume(&mut s), before, "{beside}");
+    }
+}
+
 /// A hole cut in the flat that only just crosses the line a bend starts at folds with the sheet. Its edge in
 /// the bend starts and ends on that line, and rounding took it for one before the bend: about half the holes
 /// 0.02 to 0.3 mm past the line were refused ("no exact pcurve"). At K 0.5 the hole takes its area times the
@@ -5844,6 +5910,28 @@ fn split_body_sheet_keep_name_preserves_the_hole_on_reopen() {
         let sheet = state.surface_sheets.iter().find(|s| s.body == name).unwrap();
         sheet.flat_matches_body().unwrap();
         assert!((sheet.regions.iter().map(|r| r.area()).sum::<f64>() - area).abs() < 1e-6);
+    }
+}
+
+/// #39553: the larger blank keeps the name on the plane's negative side too, and each name has its
+/// own flat pattern: the hole at x = 20 is in the 60 x 60 blank, not in the 40 x 60 one.
+#[test]
+fn split_body_sheet_largest_blank_keeps_the_name_and_its_flat_pattern() {
+    let mut s = Session::default();
+    base(&mut s, 100., 60.);
+    run(&mut s, "solid.hole", json!({"position":[20,30,2.5],"diameter":6}));
+    run(&mut s, "solid.split_body", json!({"body":"Body1","plane":{"origin":[60,0,0],"normal":[1,0,0]}}));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [s, reopened] {
+        assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+        let state = s.model.state();
+        for (name, area) in [("Body1", 3600. - 9. * PI), ("Body1 (1)", 2400.)] {
+            let volume = state.body(name).unwrap().body.volume_at(0.02).unwrap();
+            assert!(rel(volume, area * 2.5) < 1e-4, "{name}: {volume}");
+            let sheet = state.surface_sheets.iter().find(|s| s.body == name).unwrap();
+            sheet.flat_matches_body().unwrap();
+            assert!((sheet.regions.iter().map(|r| r.area()).sum::<f64>() - area).abs() < 1e-6, "{name}");
+        }
     }
 }
 

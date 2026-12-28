@@ -981,6 +981,26 @@ fn draw_form(h: &mut Harness, d: &mut Dialog, command: &str) {
     }
 }
 
+#[test]
+fn extrude_help_keeps_the_full_label_and_explains_the_control() {
+    let mut h = fixture();
+    let mut d = representative(&h, "solid.extrude");
+    if let Kind::Extrude { taper_present, .. } = &mut d.kind {
+        *taper_present = true;
+    }
+    draw_form(&mut h, &mut d, "solid.extrude");
+    let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+    for (label, help) in [
+        ("Extent Type", tr!("ui.extrude_extent_tip")),
+        ("Thin Extrude", tr!("ui.extrude_thin_tip")),
+        ("Reverse Direction", tr!("ui.extrude_reverse_tip")),
+        ("Taper Angle", tr!("ui.extrude_taper_tip")),
+    ] {
+        let expected = format!("{}\n{help}", solidcraft_ui_text::tr_label(label));
+        assert!(nodes.iter().any(|(_, node)| node.description() == Some(expected.as_str())), "{expected}");
+    }
+}
+
 /// A pick box a control shows opens right under that control (Extrude's To Object under its
 /// Extent Type), not in the pick list at the top of the form.
 #[test]
@@ -5562,7 +5582,7 @@ fn coil_reverse_direction_winds_the_coil_down_its_axis() {
     d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
     h.app.dialog = Some(d.clone());
     h.frames(2);
-    h.step(&json!({"expect":{"shown": "Reverse Direction"}})).unwrap();
+    h.step(&json!({"expect":{"shown": "Reverse direction"}})).unwrap();
     let (id, p) = apply_commands(&h.app, &d).unwrap().remove(0);
     h.app.run(&id, p.clone()).unwrap_or_else(|e| panic!("{e}: {p}"));
     let reversed = h.app.session.doc.features.iter().rev().find_map(|f| match &f.kind {
