@@ -7907,7 +7907,8 @@ pub struct Feature {
     pub requested_kept_names: Vec<String>,
     /// Names for the pieces a join that keeps touching bodies apart (`Touching::Separate`) splits
     /// off its targets, past each target's first piece, which keeps the target's name (#30840):
-    /// in the order the join lists them; missing ones are named after the target (`A (1)`). Kept
+    /// in the order the join lists them; missing ones are named after the target (`A (1)`), and
+    /// that name is stored once the session pins body names ([`Feature::split_names_pinned`]). Kept
     /// apart from `body_names`, which hold the names of the bodies a feature makes itself, and
     /// those a primitive made before it was turned into a join.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -8108,6 +8109,29 @@ impl Feature {
             name.as_ref().clone_into(stored);
         }
         Some(names)
+    }
+
+    /// `split_names` with the names the pieces this join splits off have now (`pieces`, in its
+    /// order), so that a piece keeps its name whatever comes and goes before the join (#40993).
+    /// `None` when they are stored so. A numbered name another body has now (`A (1)` for a piece
+    /// shown as `A (2)`) is replaced; any other name stored for a piece was given to it, and stays
+    /// while it waits for the body that has it. So do the names of pieces the join no longer makes.
+    pub fn split_names_pinned(&self, pieces: &[String]) -> Option<Vec<String>> {
+        let numbered_after = |name: &str| {
+            let (base, number) = name.strip_suffix(')')?.rsplit_once(" (")?;
+            (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then(|| base.to_string())
+        };
+        let mut names = self.split_names.clone();
+        if names.len() < pieces.len() {
+            names.resize(pieces.len(), String::new());
+        }
+        for (stored, piece) in names.iter_mut().zip(pieces) {
+            let renumbered = || numbered_after(stored).is_some_and(|base| numbered_after(piece) == Some(base));
+            if stored.trim().is_empty() || *stored != *piece && renumbered() {
+                stored.clone_from(piece);
+            }
+        }
+        (names != self.split_names).then_some(names)
     }
 
     /// Whether the session keeps exactly the names of the bodies the feature makes now, none
@@ -9856,7 +9880,8 @@ impl Document {
         // gone: it stays gone rather than pairing this body, as a saved selection does. The
         // decisions on clashes and the findings of the last saved check do the same (#39281).
         if !(self.assembly.intended_contacts.is_empty() && self.assembly.clash_review.is_empty()) {
-            let sources: std::collections::HashSet<&str> = self.features.iter().flat_map(|f| f.body_names.iter().map(String::as_str)).collect();
+            let sources: std::collections::HashSet<&str> =
+                self.features.iter().flat_map(|f| f.body_names.iter().chain(&f.split_names).map(String::as_str)).collect();
             // Gives `name` its new name; false: its body is gone.
             let follow = |name: &mut String| {
                 if let Some(&new) = renames.get(name.as_str()) {

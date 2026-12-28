@@ -2264,6 +2264,11 @@ impl ModelState {
         self.split_off.get(&feature).map_or(&[], Vec::as_slice)
     }
 
+    /// Whether a join split body `name` off another ([`ModelState::split_off`]).
+    pub(crate) fn was_split_off(&self, name: &str) -> bool {
+        self.split_off.values().flatten().any(|piece| piece == name)
+    }
+
     /// The faces Delete Face `feature` deleted beyond its pick, when it deleted any.
     pub fn grown_faces(&self, feature: u64) -> Option<&GrownFaces> {
         self.grown_pick.get(&feature)
@@ -15653,6 +15658,12 @@ impl Model {
                     for b in st.bodies.iter_mut().filter(|b| b.name == old) {
                         b.name = new.to_string();
                         b.names = b.names.renamed(old, new);
+                    }
+                    // The pieces split off it, which keep their own names, say so by its new one.
+                    for b in &mut st.bodies {
+                        for from in b.split_from.iter_mut().chain(b.separated_from.as_mut().map(|(from, _)| from)).filter(|from| *from == old) {
+                            *from = new.to_string();
+                        }
                     }
                     for t in st.threads.iter_mut().chain(st.modelled_threads.values_mut().flatten()).filter(|t| t.body == old) {
                         t.body = new.to_string();
