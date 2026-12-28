@@ -17839,7 +17839,8 @@ fn a_hem_clear_of_an_edge_bend_or_on_a_folds_flat_does_not_warn() {
 /// them where it comes down past 20 mm. Each tool that folds metal off an edge was silent there. It
 /// builds what was asked, as before, and says where the metal runs through: in an end wall (its y
 /// within the 0.6 mm at either end), below its top. The same metal kept short of the end walls, or
-/// turned away from them, says nothing.
+/// turned away from them, says nothing. Nor does a flange turned down through them: it is notched
+/// at both (#41347), and nothing crosses.
 #[test]
 fn metal_folded_down_through_another_wall_says_where() {
     let tray = |more: &[(&str, Value)]| {
@@ -17861,7 +17862,7 @@ fn metal_folded_down_through_another_wall_says_where() {
             run(&mut s, id, p.clone());
         }
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{more:?}: {:?}", s.model.results);
-        s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default()
+        s
     };
     let inward = ("sheet.flange", json!({"edges": [[0.6, 150, 25]], "height": 10}));
     let down = |height: f64, flip: bool| ("sheet.flange", json!({"edges": [[10, 150, 24.4]], "height": height, "angle": "45 deg", "flip": flip}));
@@ -17876,7 +17877,7 @@ fn metal_folded_down_through_another_wall_says_where() {
         ]
     };
     let cases = [
-        ("a 10 mm flange turned down 45 degrees", vec![inward.clone(), down(10.0, false)], true),
+        ("a 10 mm flange turned down 45 degrees", vec![inward.clone(), down(10.0, false)], false),
         ("a 4 mm one", vec![inward.clone(), down(4.0, false)], false),
         ("one turned up", vec![inward.clone(), down(10.0, true)], false),
         ("a 10 mm hem on the inside", vec![hem(10.0, false)], true),
@@ -17886,8 +17887,12 @@ fn metal_folded_down_through_another_wall_says_where() {
         ("a path 3 mm down", path(21.4), false),
     ];
     for (what, steps, through) in cases {
-        let said = tray(&steps);
+        let mut s = tray(&steps);
+        let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
         assert_eq!(said.contains(solidcraft_doc::RUNS_THROUGH), through, "{what}: {said:?}");
+        if what == "a 10 mm flange turned down 45 degrees" {
+            assert_eq!(face_crossings(&mut s), 0, "{what}");
+        }
         if through {
             let at = said.split_once("near (").and_then(|(_, rest)| rest.split_once(')')).map(|(at, _)| at).unwrap_or_default();
             let at: Vec<f64> = at.split(", ").filter_map(|x| x.parse().ok()).collect();
@@ -19507,7 +19512,10 @@ fn lip_notch(y: f64) -> f64 {
 /// the web, and is as it was where it doesn't reach them.
 ///
 /// The flange's metal is x 78.5 to 80, y from -17.5 to h - 17.5, z 0 to 70 - g: each mm of height
-/// adds 1.5 (70 - g) mm³. At h = 17.5 it touches the lip's inner face (y = 0), which is no crossing.
+/// adds 1.5 (70 - g) mm³. The inside of the lip's bend curves back past the lip's inner face (y = 0):
+/// at the flange's top, 1.5 - g over the bend's centre, it stands at y = -0.066, which the flange
+/// reaches at h = 17.434. At 17.4 it is clear of both; at 17.5 it crosses the bend and only touches
+/// the lip, and keeps the gap from the two.
 #[test]
 fn an_inside_flange_on_a_contour_flanges_wall_keeps_clear_of_its_lip() {
     let build = |h: f64, position: &str| {
@@ -19520,7 +19528,9 @@ fn an_inside_flange_on_a_contour_flanges_wall_keeps_clear_of_its_lip() {
     let per_mm = LIP_T * (70.0 - LIP_GAP);
     let low = build(10.0, "inside");
     let (volume_10, area_10) = (exact_volume(&low), blank_area(&low));
-    for (h, notch) in [(14.0, 0.0), (17.0, 0.0), (17.5, 0.0), (18.5, lip_notch(1.0)), (20.0, lip_notch(2.5)), (25.0, lip_notch(7.5))] {
+    for (h, notch) in
+        [(14.0, 0.0), (17.0, 0.0), (17.4, 0.0), (17.5, lip_notch(0.0)), (18.5, lip_notch(1.0)), (20.0, lip_notch(2.5)), (25.0, lip_notch(7.5))]
+    {
         let s = build(h, "inside");
         let want = volume_10 + (h - 10.0) * per_mm - LIP_T * notch;
         let got = exact_volume(&s);

@@ -118,8 +118,6 @@ impl SurfaceSheet {
         // are the corner's to settle.
         let beside = |i: usize| i == p || i == f || touches(i, p) || touches(i, f);
         // The boxes first: nearly every flange reaches nothing, and is done here.
-        let walls: Vec<usize> =
-            (0..self.sheet.panels.len()).filter(|&i| flat(i) && !beside(i)).filter(|&i| folded.panel_box(i, t).is_some_and(|b| near(&b))).collect();
         let bends: Vec<usize> = (0..folded.dev.zones.len())
             .filter(|&z| {
                 folded.dev.zones.get(z).is_some_and(|zone| {
@@ -128,6 +126,11 @@ impl SurfaceSheet {
                 })
             })
             .collect();
+        let reaches = |i: usize| folded.panel_box(i, t).is_some_and(|b| near(&b));
+        // A wall that only touches the flange, or stands just off it, counts too where the bend it
+        // runs on from is reached: a notch round the bend keeps its gap from the wall as well.
+        let runs_on = |i: usize| bends.iter().filter_map(|&z| folded.dev.zones.get(z)).any(|zone| zone.panels.contains(&i));
+        let walls: Vec<usize> = (0..self.sheet.panels.len()).filter(|&i| flat(i) && !beside(i)).filter(|&i| reaches(i) || runs_on(i)).collect();
         if walls.is_empty() && bends.is_empty() {
             return none;
         }
@@ -144,7 +147,9 @@ impl SurfaceSheet {
         for &i in &walls {
             let Some(place) = folded.place(i) else { continue };
             let Some((n, from, to)) = panel_band(&view, &place, t) else {
-                leaning.push(i);
+                if reaches(i) {
+                    leaning.push(i);
+                }
                 continue;
             };
             for own in metal_of(i) {
