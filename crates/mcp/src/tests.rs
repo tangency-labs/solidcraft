@@ -12579,6 +12579,22 @@ fn run_script_readonly_failure_and_dry_run_do_not_restore_checkpoint() {
     let m = crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "inspect.measure", "params": {}})).unwrap();
     assert_eq!(m["body_count"], 0, "{m}");
 
+    // A check that only reads is no undone step, whether it is declared read-only or not (#41688).
+    let change = "solid.box({ length: 10, width: 10, height: 10 });";
+    for (source, commands) in [
+        (format!("{change}\ninspect.interference({{}});"), 1),
+        (format!("{change}\ninspect.clearance({{}});"), 1),
+        (format!("{change}\ninspect.center_of_mass({{}});"), 1),
+        ("inspect.interference({});".to_owned(), 0),
+    ] {
+        let (is_error, r) = run(&mut spy, json!({"dry_run": true, "source": source}));
+        assert!(!is_error, "{source}: {r}");
+        assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(commands), Some(1)), "{source}: {r}");
+        assert_eq!(r["undone"], commands, "{source}: {r}");
+        let m = crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "inspect.measure", "params": {}})).unwrap();
+        assert_eq!(m["body_count"], 0, "{source}: {m}");
+    }
+
     // Non-undoable mutating commands (edit.undo, sketch.edit) still count as requiring rollback even with commands == 0.
     crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}))
         .unwrap();
@@ -12787,6 +12803,16 @@ fn run_script_failed_non_read_command_restores_checkpoint() {
     let (is_error, r) = run(&mut spy, json!({"source": "sketch.edit({ sketch: 'missing' });"}));
     assert!(is_error, "{r}");
     assert!(ran_command(&spy.calls, "sketch.edit"), "expected sketch.edit to execute: {:?}", spy.calls);
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
+    assert_eq!(spy.headless.session.active_sketch, None);
+
+    // Nor does a check before it, which is no undone step, make it say the design went back (#41688).
+    spy.no_undo = false;
+    crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "sketch.edit", "params": {"sketch": "Active"}})).unwrap();
+    assert_eq!(spy.headless.session.active_sketch, Some(active));
+    spy.no_undo = true;
+    let (is_error, r) = run(&mut spy, json!({"source": "inspect.interference({});\nsketch.edit({ sketch: 'missing' });"}));
+    assert!(is_error && ran_command(&spy.calls, "sketch.edit"), "{r}");
     assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
     assert_eq!(spy.headless.session.active_sketch, None);
 }

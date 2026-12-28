@@ -2113,7 +2113,11 @@ fn sheet_to_object(
         extrude_within_reach([start, far])?;
         let long = sheet_walls(ss, chains, start.min(far), start.max(far), whole_curves)?;
         let last = tries_left == 0 || reach >= limit;
-        let kept = match kernel::trim_keep(&long, &tool, kernel::TrimKeep::Regions(&keep)) {
+        // Every wall has to be cut short of its far corners: a face as wide as one wall alone is
+        // continued to the others.
+        let far_plane = plane.offset(far);
+        let off: Vec<Vec3> = chains.iter().flatten().flat_map(|s| [s.start(), s.end()]).map(|p| far_plane.to_world(p)).collect();
+        let kept = match kernel::trim_keep(&long, &tool, kernel::TrimKeep::CutOff { at: &keep, off: &off }) {
             Ok(kept) => kept,
             Err(_) if !last => {
                 reach = (reach * SHEET_REACH_GROWTH).min(limit);

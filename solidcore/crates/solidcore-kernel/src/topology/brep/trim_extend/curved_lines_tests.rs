@@ -238,7 +238,7 @@ fn a_near_miss_is_no_meeting() {
     let way = tangent.get(1).expect("a tangent").unitize().expect("unit");
     for (off, meets) in [(5e-4, false), (-5e-4, true)] {
         let foot = end + way * off;
-        let line = super::super::segment(foot + Vec3::Z * 2.0, foot - Vec3::Z * 2.0);
+        let line = segment(foot + Vec3::Z * 2.0, foot - Vec3::Z * 2.0);
         let line = line.expect("a line").curve;
         let span = line.natural_interval();
         let near = (foot, ivl.max(), span.evaluate(0.5));
