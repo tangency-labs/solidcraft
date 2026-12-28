@@ -2647,6 +2647,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             name: s.doc.name.clone(),
             features: s.doc.features.len(),
             errors: s.model.results.iter().filter(|r| r.error.is_some()).count(),
+            warnings: made.warnings,
             param_warnings: Vec::new(),
         }));
     }
@@ -3429,6 +3430,8 @@ struct DrawingInserted {
     texts: usize,
     #[serde(default)]
     info: Value,
+    #[serde(default)]
+    warnings: Vec<String>,
 }
 
 /// What `pointcloud.insert` replies, as far as `doc.open` passes it on.

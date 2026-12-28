@@ -2308,6 +2308,22 @@ mod tests {
         let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n";
         assert!(s.execute("sketch.insert_dxf", &json!({"text": dxf, "flip_x": true})).is_err());
         assert!(s.execute("sketch.insert_dxf", &json!({"text": dxf, "flip_y": true})).is_err());
+
+        // `doc.open` forwards the single-axis text warning for both flips and omits it when both flips are on.
+        let dir = std::env::temp_dir().join(format!("solidcraft-svg-flip-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("flipped.svg");
+        std::fs::write(&path, svg).unwrap();
+        for (fx, fy, want_warn) in [(true, false, true), (false, true, true), (true, true, false)] {
+            let mut opened = Session::default();
+            let r = opened.execute("doc.open", &json!({"path": path.to_string_lossy(), "svg_placement": {"flip_x": fx, "flip_y": fy}})).unwrap();
+            let has_warn = r
+                .get("warnings")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|t| t.contains("without mirroring"))));
+            assert_eq!(has_warn, want_warn, "doc.open flip=({fx},{fy}): {r}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A degree-9 SPLINE (solidcraft#5269) with fewer control points than its degree needs still

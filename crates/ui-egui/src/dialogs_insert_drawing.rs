@@ -541,6 +541,27 @@ pub fn placed_seg(seg: Seg2, place: &Place) -> Seg2 {
     )
 }
 
+/// Place a text glyph point relative to its link `anchor`: a single-axis flip mirrors `anchor`
+/// while keeping the letters scaled and turned without mirroring their shapes, matching
+/// `sketch.insert_svg`.
+pub fn placed_text_point(q: Vec2, anchor: Vec2, p: &Place) -> Vec2 {
+    let Some(m) = placement(p) else { return q };
+    if p.flip_x == p.flip_y {
+        return placed(q, p);
+    }
+    m.apply(q) + (placed(anchor, p) - m.apply(anchor))
+}
+
+/// Place a text glyph segment relative to its link `anchor`, matching [`placed_text_point`].
+pub fn placed_text_seg(seg: Seg2, anchor: Vec2, p: &Place) -> Seg2 {
+    let Some(m) = placement(p) else { return seg };
+    if p.flip_x == p.flip_y {
+        return placed_seg(seg, p);
+    }
+    let shift = placed(anchor, p) - m.apply(anchor);
+    seg.similar(&m).mapped(|q| q + shift, solidcraft_engine::geom::ArcMap::turn(0.0, false))
+}
+
 /// The command the live preview runs: the drawing as it is drawn, its middle at the sketch's
 /// origin, whatever the window's position, size and angle are. The preview is then computed once
 /// and moved for each value ([`placed`]) instead of reading, adding and evaluating the whole
@@ -1430,6 +1451,51 @@ mod tests {
                 }
                 other => panic!("expected arc, got {other:?}"),
             }
+        }
+
+        // Off-axis text anchor mirrors on single-axis flips while keeping glyph offsets unmirrored.
+        let text_svg = svg_text_file(
+            "flip-text.svg",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="20mm" viewBox="0 0 40 20"><rect x="0" y="0" width="40" height="20"/><text x="30" y="5" font-size="6">Hi</text></svg>"#,
+        );
+        let mut s = solidcraft_engine::Session::default();
+        let preview_r = s.execute("sketch.insert_svg", &json!({"path": text_svg, "align": "center", "at": [0, 0]})).unwrap();
+        let preview_sk = preview_r["sketch"].as_u64().unwrap();
+        let preview_anchor = {
+            let st = s.model.state();
+            let sk = &st.sketch(preview_sk).unwrap().sketch;
+            sk.links
+                .iter()
+                .find_map(|l| match l.source {
+                    solidcraft_engine::sketch::LinkSource::Text { at, .. } => Some(at),
+                    _ => None,
+                })
+                .expect("preview text link")
+        };
+        let glyph_offset = cad_values::Vec2::new(3.0, 2.0);
+        for (fx, fy) in [(true, false), (false, true), (true, true)] {
+            let p = Place { path: text_svg.clone(), flip_x: fx, flip_y: fy, ..base.clone() };
+            s.execute("sketch.finish", &json!({})).unwrap();
+            let conf_r = s.execute("sketch.insert_svg", &commands(&p).unwrap()[0].1).unwrap();
+            let conf_sk = conf_r["sketch"].as_u64().unwrap();
+            let (conf_anchor, conf_angle) = {
+                let st = s.model.state();
+                let sk = &st.sketch(conf_sk).unwrap().sketch;
+                sk.links
+                    .iter()
+                    .find_map(|l| match l.source {
+                        solidcraft_engine::sketch::LinkSource::Text { at, angle, .. } => Some((at, angle)),
+                        _ => None,
+                    })
+                    .expect("confirmed text link")
+            };
+            let prev_at = placed_text_point(preview_anchor, preview_anchor, &p);
+            assert!(prev_at.dist(conf_anchor) < 1e-6, "flip=({fx},{fy}): preview anchor {prev_at:?} vs confirmed {conf_anchor:?}");
+            let prev_tip = placed_text_point(preview_anchor + glyph_offset, preview_anchor, &p);
+            let (sin, cos) = conf_angle.det_sin_cos();
+            let want_tip = conf_anchor
+                + cad_values::Vec2::new(glyph_offset.x * cos - glyph_offset.y * sin, glyph_offset.x * sin + glyph_offset.y * cos) * p.scale;
+            assert!(prev_tip.dist(want_tip) < 1e-6, "flip=({fx},{fy}): preview tip {prev_tip:?} vs confirmed {want_tip:?}");
         }
 
         h.step(&json!({"key": "Escape"})).unwrap();
