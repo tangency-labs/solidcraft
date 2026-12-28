@@ -8,6 +8,8 @@ under [Missing from scx](#missing-from-scx); SolidCraft's own share of the work 
 
 ## How it is wired
 
+The plan for landing it in SolidCraft is in [scx-landing-plan.md](scx-landing-plan.md).
+
 scx is an adapter behind SolidCraft's kernel interface, as `docs/design/kernel-layer.md` lays out.
 It is not a switch inside solidcore's wrapper. The pieces:
 
