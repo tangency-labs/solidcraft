@@ -54,15 +54,15 @@ fn a_slot_is_filled_beside_a_piece_that_lies_on_the_moved_one() {
 
 /// #41357: the same with a second box whose end lies only partly beside the slot, (0, 0.929, 0) to
 /// (6.263, 5.739, 5.635) on (6.263, 0, 0) to (13.742, 6.588, 9.459), the slot 2.197 deep from z 3.038 to
-/// 4.544. The slot's ceiling moved down 0.25 came out as an open body without a volume, and nothing
-/// said so. It is the solid with 2.197 x 7.479 x 0.25 more, or the move is refused and the part stays.
+/// 4.544. The slot's ceiling moved down 0.25 came out as an open body without a volume in 0.73.0, and
+/// nothing said so. It is the solid with 2.197 x 7.479 x 0.25 more.
 #[test]
 fn a_face_moved_beside_a_piece_that_lies_on_part_of_it_leaves_no_open_body() {
     let start = 7.479 * 6.588 * 9.459 + 6.263 * 4.81 * 5.635 - 7.479 * 2.197 * 1.506;
     let mut s = slotted("two-boxes-touching-in-part-one-body.step", [6.263, 0.0, 3.038], [7.979, 2.197, 1.506]);
     assert!(rel(part(&mut s).0, start) < 1e-9, "the slot: {}", part(&mut s).0);
-    let moved = s.execute("solid.transform_face", &json!({"body": "part", "face": [11.3025, 1.1095, 4.544], "translate": [0, 0, -0.25]}));
-    let want = if moved.is_ok() { start + 2.197 * 7.479 * 0.25 } else { start };
+    run(&mut s, "solid.transform_face", json!({"body": "part", "face": [11.3025, 1.1095, 4.544], "translate": [0, 0, -0.25]}));
+    let want = start + 2.197 * 7.479 * 0.25;
     let (got, closed, _) = part(&mut s);
-    assert!(closed && rel(got, want) < 1e-9, "{got} not {want}, closed {closed}: {moved:?}");
+    assert!(closed && rel(got, want) < 1e-9, "{got} not {want}, closed {closed}");
 }

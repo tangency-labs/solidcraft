@@ -1,1 +1,0 @@
-offset: a flat face moved on a body whose pieces lie on each other gives a solid or is refused, where the body could come out open without a message (#41357)
