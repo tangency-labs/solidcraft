@@ -2275,7 +2275,7 @@ impl FilletSolver {
                 arc_center,
                 ANALYTIC_TOL,
                 SolutionRequested::Single,
-                &GlobalPointSolveOptions::<crate::topology::ObjectHandle>::default(),
+                &GlobalPointSolveOptions::<ObjectHandle>::default(),
             )?;
             let [near] = sols.as_slice() else {
                 return Err(fail(SolverFailure::NoSingleCurveFoot { count: sols.len() }));
@@ -3829,7 +3829,7 @@ impl FilletSolver {
                     corner_pnt,
                     EFF_ZERO_SQRT,
                     SolutionRequested::Single,
-                    &GlobalPointSolveOptions::<crate::topology::ObjectHandle>::default(),
+                    &GlobalPointSolveOptions::<ObjectHandle>::default(),
                 )?;
                 let sol = sols.get(0).ok_or_else(|| {
                     SolidError::blend_solver(OP_C, SolverFailure::CornerDoesNotDropOnSideCurve)
