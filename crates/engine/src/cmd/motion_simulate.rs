@@ -59,7 +59,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Simulate Motion",
          damping? (N·m·s/rad or N·s/mm), rest? (deg or mm)} | {type: spring, a: {occurrence, point?}, b: {occurrence, point?}, stiffness (N/mm), damping? (N·s/mm), \
          free_length (mm), preload? (N)} | {type: load, occurrence, point?, force? [N], torque? [N·m]}] (points are world mm at the start, default the centre of \
          mass, or the world origin on the ground: occurrence 0 or a grounded one); \
-         require_closure?: bool (reject poses with separated joints; default true for drives starting at the assembly pose, false for diagnostic replays); \
+         require_closure?: bool (reject separated joints even between samples; default true for drives starting at the assembly pose, false for diagnostic replays); \
          use_joint_dynamics?: bool (default false: apply the damping of joint.dynamics; its friction is not simulated); \
          end_stops?: {stiffness? (N/mm or N·m/rad: compliant end-stops), damping? (N·s/mm or N·m·s/rad), \
          limits?: [{joint, index?, bound?: min|max, stiffness?, damping?}]} (a joint value's saved limits are rigid stops by default; with a \
@@ -364,19 +364,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if keep && !(samples * per_sample as f64 <= MAX_OUTPUT as f64) {
         return Err(bad(CMD, format!("the run would return more than {MAX_OUTPUT} numbers: take a longer output_interval")));
     }
-    let traj = dyn_::simulate(&model, &settings).map_err(|e| {
-        let unsolvable =
-            matches!(e, dyn_::DynamicsError::Diverged { .. } | dyn_::DynamicsError::StepTooSmall { .. } | dyn_::DynamicsError::Singular { .. });
-        bad(CMD, if unsolvable { format!("{e}{}", inputs::drive_hint(&map, &inputs)) } else { e.to_string() })
-    })?;
-    // A finite trajectory can still be mechanically impossible. Preserve
-    // diagnostic poses and the warning for replays from another pose.
-    let torn = inputs::torn_warning(&map, &inputs, &traj.samples);
-    if params.require_closure.unwrap_or(!inputs.drives.is_empty() && !inputs.repositioned)
-        && let Some(message) = &torn
-    {
-        return Err(bad(CMD, format!("the motion diverged: {message}")));
-    }
+    let (traj, torn) = inputs::solve(&model, &settings, &map, &inputs, params.require_closure)?;
     let first = traj.samples.first().ok_or_else(|| bad(CMD, "the simulation returned no samples"))?;
     let mut ball_near = BTreeMap::new();
     let samples = if keep {

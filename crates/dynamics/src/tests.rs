@@ -970,6 +970,72 @@ fn rk4_lands_on_the_last_drive_key_before_projecting_velocity() {
 }
 
 #[test]
+fn a_driven_rotor_dissipates_nothing_after_its_last_key() {
+    // At 1 rad/s the damper takes 3 µJ in one second. A hold adds no work,
+    // whether the last drive key is reported or falls between output times.
+    let at = Coord::new(0, 0);
+    for end in [0.0, 1.0] {
+        let start = end - 1.0;
+        for motion in [
+            Profile::Table { points: vec![(start, 0.0), (end, 1.0)] },
+            Profile::Eased { points: vec![(start, 0.0), (end, 1.0)], blends: vec![[0.0, 3.0, -2.0]] },
+        ] {
+            let table = matches!(motion, Profile::Table { .. });
+            let mut model = rotors(&[(500.0, Vec3::ZERO)]);
+            model.forces.push(Force::JointSpring { at, stiffness: 0.0, damping: 3.0, rest: 0.0 });
+            model.drives.push(Drive { at, motion });
+            for interval in [0.5, 0.75] {
+                for settings in [Settings::rk4(1.5, 0.1, interval), Settings::adaptive(1.5, interval, 1e-9, 1e-9)] {
+                    let traj = ok(simulate(&model, &settings));
+                    let last = traj.samples.last().unwrap();
+                    let expected = if table { 3.0 * end } else { 3.6 * end };
+                    let tolerance = if table || end == 0.0 { 1e-9 } else { 0.001 };
+                    assert!((last.energy.dissipated - expected).abs() < tolerance, "{end} {table} {interval} {:?}", last.energy);
+                    for s in &traj.samples {
+                        let body = s.bodies.first().unwrap();
+                        if s.time == end {
+                            assert!((body.angular_velocity.z - if table { 1.0 } else { 0.0 }).abs() < 1e-9);
+                            if !table {
+                                assert!((body.angular_acceleration.z + 6.0).abs() < 1e-8);
+                            }
+                        } else if s.time > end {
+                            assert!(body.angular_velocity.z.abs() < 1e-9);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn monitor_sees_internal_key_separation_and_can_cancel_before_the_next_sample() {
+    // Two coupled shafts return to zero together, but only one is ordered
+    // through a quarter turn at the intermediate key.
+    let mut model = rotors(&[(500.0, Vec3::ZERO), (500.0, Vec3::X)]);
+    let driver = Coord::new(0, 0);
+    let follower = Coord::new(1, 0);
+    model.links.push(Link { driver, follower, ratio: 1.0, offset: Some(0.0) });
+    model.drives.push(Drive { at: driver, motion: Profile::Constant { value: 0.0 } });
+    model.drives.push(Drive {
+        at: follower,
+        motion: Profile::Eased { points: vec![(0.0, 0.0), (0.5, TAU / 4.0), (1.0, 0.0)], blends: vec![[0.0, 3.0, -2.0]; 2] },
+    });
+    let settings = Settings::rk4(1.0, 0.01, 1.0);
+    let mut seen = Vec::new();
+    let traj = ok(simulate_monitored(&model, &settings, &mut |t, error| {
+        seen.push((t, error));
+        true
+    }));
+    assert_eq!(seen.len(), traj.stats.steps + 1);
+    assert_eq!(traj.samples.len(), 2);
+    assert!(traj.stats.max_constraint_error < 1e-6);
+    assert!(seen.iter().any(|&(t, error)| t == 0.5 && error > 0.01));
+    let cancelled = simulate_monitored(&model, &settings, &mut |_, error| error <= 0.01);
+    assert!(matches!(cancelled, Err(DynamicsError::Cancelled)));
+}
+
+#[test]
 fn final_sample_is_unique_and_keeps_real_partial_intervals() {
     let model = rotors(&[(500.0, Vec3::ZERO)]);
     for (duration, count) in [(0.23, 8), (0.23000001, 9)] {

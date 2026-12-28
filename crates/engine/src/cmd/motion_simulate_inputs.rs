@@ -508,7 +508,7 @@ fn drive_names(map: &Mapping, inputs: &Inputs) -> String {
 
 /// What to add to a failed run's message when drives were in it: a drive that asks a closed loop
 /// for more than it can reach makes the equations unsolvable. Empty without drives.
-pub(super) fn drive_hint(map: &Mapping, inputs: &Inputs) -> String {
+fn drive_hint(map: &Mapping, inputs: &Inputs) -> String {
     if inputs.drives.is_empty() {
         return String::new();
     }
@@ -518,11 +518,40 @@ pub(super) fn drive_hint(map: &Mapping, inputs: &Inputs) -> String {
     )
 }
 
-/// A warning when the joints came apart in the run, so its later poses are no real motion: the
-/// time it began, how far they came apart, and the drives that were in the run.
-pub(super) fn torn_warning(map: &Mapping, inputs: &Inputs, samples: &[dyn_::Sample]) -> Option<String> {
-    let first = samples.iter().find(|s| s.constraint_error > TORN_TOLERANCE)?;
-    let worst = samples.iter().map(|s| s.constraint_error).fold(0.0, f64::max);
+/// Both callers must check closure before computing or exporting anything.
+/// Observe accepted steps, not just output frames: a drive can leave the
+/// feasible region and come back between two frames.
+pub(super) fn solve(
+    model: &Model,
+    settings: &dyn_::Settings,
+    map: &Mapping,
+    inputs: &Inputs,
+    require_closure: Option<bool>,
+) -> Result<(dyn_::Trajectory, Option<String>)> {
+    let strict = require_closure.unwrap_or(!inputs.drives.is_empty() && !inputs.repositioned);
+    let mut first = None;
+    let mut worst = 0.0_f64;
+    let progress = solidcraft_doc::progress::current();
+    let result = dyn_::simulate_monitored(model, settings, &mut |t, error| {
+        if error > TORN_TOLERANCE {
+            first.get_or_insert(t);
+            worst = worst.max(error);
+        }
+        !(strict && first.is_some() || progress.as_ref().is_some_and(|p| p.is_cancelled()))
+    });
+    let torn = first.map(|time| torn_warning(map, inputs, time, worst));
+    if strict && let Some(message) = &torn {
+        return Err(bad(CMD, format!("the motion diverged: {message}")));
+    }
+    let traj = result.map_err(|e| {
+        let unsolvable =
+            matches!(e, dyn_::DynamicsError::Diverged { .. } | dyn_::DynamicsError::StepTooSmall { .. } | dyn_::DynamicsError::Singular { .. });
+        bad(CMD, if unsolvable { format!("{e}{}", drive_hint(map, inputs)) } else { e.to_string() })
+    })?;
+    Ok((traj, torn))
+}
+
+fn torn_warning(map: &Mapping, inputs: &Inputs, first: f64, worst: f64) -> String {
     let by = if inputs.drives.is_empty() {
         String::new()
     } else {
@@ -531,8 +560,5 @@ pub(super) fn torn_warning(map: &Mapping, inputs: &Inputs, samples: &[dyn_::Samp
             drive_names(map, inputs)
         )
     };
-    Some(format!(
-        "the joints came apart from t = {:.4} s, by up to {worst:.3} mm or rad, so the poses after that are not a real motion{by}",
-        first.time
-    ))
+    format!("the joints came apart from t = {first:.4} s, by up to {worst:.3} mm or rad, so the poses after that are not a real motion{by}")
 }

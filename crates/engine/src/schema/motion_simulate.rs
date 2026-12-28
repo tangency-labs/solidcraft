@@ -37,7 +37,7 @@ pub struct SimulateParams {
     /// Apply the damping of `joint.dynamics` as a damper on each joint value (default false: joint
     /// dynamics are ignored; friction is not simulated).
     pub use_joint_dynamics: Option<bool>,
-    /// Reject a trajectory when its joints come apart. Defaults to true
+    /// Reject joint separation at any accepted step, including between output samples. Defaults to true
     /// for drives starting at the assembly pose. Set true for load plots,
     /// even when the first key repositions a joint.
     pub require_closure: Option<bool>,
