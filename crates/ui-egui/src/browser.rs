@@ -44,7 +44,8 @@ pub(crate) fn rows_start_open(app: &SolveApp) -> bool {
 /// Whether the Browser follows the 3D view: a body or placement picked there opens the Browser
 /// down to its row (#3005), and the rows above what is selected or under the pointer are marked
 /// (#3009). It always does: "Browser rows start closed" only decides how rows are first drawn,
-/// and no longer stops picks from revealing their row (#25420).
+/// and no longer stops picks from revealing their row (#25420). `browser_open_to_pick` off keeps
+/// the marks and leaves the rows ([`reveal_pick`]).
 fn follows_view(_app: &SolveApp) -> bool {
     true
 }
@@ -147,26 +148,23 @@ pub(crate) fn reveal_sketch(app: &mut SolveApp, id: u64) {
 }
 
 /// Show the Browser and open the Joints folder that lists joint `id`: the design's own, or the
-/// one of the subassembly that holds both its parts, with the placements above it. While a
-/// subassembly is edited in place the top Joints row lists its joints, not the design's: a joint
-/// of the design is then shown in the "Joints in <design>" folder of a placement it attaches.
+/// one of the subassembly that holds both its parts, with the placements above it.
 pub(crate) fn reveal_joint(app: &mut SolveApp, id: u64) {
     let doc = app.session.doc.clone();
-    let (path, at_a, at_b) = doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.attaches(&doc)).unwrap_or_default();
+    let path = doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.owner_path(&doc)).unwrap_or_default();
     reveal_joints(app);
     if path.is_empty() {
-        if crate::dialogs_assembly::edited_assembly(&app.session).is_some()
-            && let Some(at) = at_a.or(at_b)
-        {
-            set_open(app, &occurrence_key(&[at]), true, true);
-            set_open(app, &format!("{}/joints", occurrence_key(&[at])), true, true);
-        }
         return;
     }
+    open_placements(app, &path);
+    set_open(app, &format!("{}/own-joints", occurrence_key(&path)), true, true);
+}
+
+/// Open the rows of the placements down to the one at `path`, itself included.
+pub(crate) fn open_placements(app: &mut SolveApp, path: &[u64]) {
     for depth in 1..=path.len() {
         set_open(app, &occurrence_key(&path[..depth]), true, true);
     }
-    set_open(app, &format!("{}/own-joints", occurrence_key(&path)), true, true);
 }
 
 /// Show the Browser and open the root Joints folder.
@@ -472,6 +470,9 @@ pub struct TreeState {
     picked_named: Option<crate::context_menu::RenameWhat>,
     /// Canvases picked in the tree.
     pub picked_canvases: Vec<ObjectId>,
+    /// The placement path of the subassembly being edited in place when the Joints row was last
+    /// drawn: its own Joints row starts open while it is ([`crate::dialogs_assembly::assembly_joints`]).
+    pub edited_assembly: Option<Vec<u64>>,
     /// Joints picked in the tree (a hidden one shows highlighted while it is picked).
     pub picked_joints: Vec<u64>,
     /// Motion links picked in the tree, as `joint.list` numbers them (#6825).
@@ -1778,10 +1779,11 @@ pub(crate) fn picked_body(sel: &Sel) -> Option<&str> {
 /// A pick in the viewport, while the Browser is shown and follows the 3D view ([`follows_view`]):
 /// the Browser finds the body or component placement of the last item picked, as Find in Browser
 /// does (#3005). A search stays (#1413): an item it found opens in it, and one it didn't leaves
-/// the tree as it is.
+/// the tree as it is. With "Open rows to what is picked in the view" off, the rows stay as they are
+/// (#42105): the closed row that holds the pick is marked, and Find in Browser opens it.
 pub(crate) fn reveal_pick(app: &mut SolveApp) {
     sync_reveals(app);
-    if !follows_view(app) || !panel_open(app) {
+    if !app.preferences.browser_open_to_pick || !follows_view(app) || !panel_open(app) {
         return;
     }
     match app.session.selection.last() {
@@ -2332,7 +2334,7 @@ pub(crate) fn magnifier(app: &mut SolveApp) {
 }
 
 /// The Browser's view options, as on/off rows of its panel's ⋯ menu: (action id, label id, on).
-/// Each is a saved setting, off by default.
+/// Each is a saved setting; all but the last are off by default.
 pub(crate) fn menu_toggles(app: &SolveApp) -> Vec<(&'static str, &'static str, bool)> {
     vec![
         ("hide-sketches-folder", "prefs.browser_hide_sketches_folder", app.preferences.browser_hide_sketches_folder),
@@ -2340,6 +2342,7 @@ pub(crate) fn menu_toggles(app: &SolveApp) -> Vec<(&'static str, &'static str, b
         ("hide-features-folder", "prefs.browser_hide_features_folder", app.preferences.browser_hide_features_folder),
         ("history-without-folder", "prefs.browser_history_without_folder", app.preferences.browser_history_without_folder),
         ("fold-other-components", "prefs.browser_fold_other_components", app.preferences.browser_fold_other_components),
+        ("open-to-pick", "prefs.browser_open_to_pick", app.preferences.browser_open_to_pick),
     ]
 }
 
@@ -2362,6 +2365,7 @@ pub(crate) fn menu_action(app: &mut SolveApp, action: &str) -> Result<(), String
         "hide-features-folder" => "browser_hide_features_folder",
         "history-without-folder" => "browser_history_without_folder",
         "fold-other-components" => "browser_fold_other_components",
+        "open-to-pick" => "browser_open_to_pick",
         _ => {
             magnifier(app);
             return Ok(());
@@ -2766,6 +2770,7 @@ fn component_rows_inner(
     // A search never matches the design itself: it is the matches' parent, dimmed.
     let searching = app.tree.search.on();
     let colour_bar = component_colour_bar(app, id);
+    let design = (id == 0).then(|| crate::i18n::tr_design_name(name));
     let row = Row {
         depth,
         fold: Some(open),
@@ -2773,6 +2778,7 @@ fn component_rows_inner(
         icon: "component",
         label: name,
         name: true,
+        shown: design.as_deref(),
         rename: true,
         selected: app.tree.picked_components.contains(&id),
         dim: faded || searching,
