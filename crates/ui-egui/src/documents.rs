@@ -728,6 +728,11 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     }
     let shared_chat = app.preferences.agent_shared_session;
     let reveals = crate::browser::take_reveals(app);
+    // A playing filter stops with its tab, unwritten: on the way back it would jump on by the
+    // whole time away.
+    if !presenting && let Some(card) = app.tree.cloud_panel.as_mut() {
+        card.play = None;
+    }
     let picks = crate::browser::take_picks(app);
     let stand_up = crate::stand_up::take_offer(app, presenting);
     let mut shared_follow_held = Vec::new();
