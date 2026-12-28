@@ -380,6 +380,75 @@ pub enum CornerEnds {
     Corner,
 }
 
+/// One whole operation's treatment of already-mated contact edges (#39221).
+/// The ordinary attempt makes no extra imprint or contact transfer. Only a refused
+/// operation that met such an edge may retry with the contact step. Clones share
+/// the observation, including the kernels used by workers.
+#[derive(Clone, Debug, Default)]
+pub struct MatedContacts {
+    step: ContactEdgeStep,
+    met: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ContactEdgeStep {
+    #[default]
+    Untracked,
+    Ordinary,
+    Imprint,
+}
+
+impl MatedContacts {
+    /// A fresh ordinary attempt, observing only contacts met by that operation.
+    #[must_use]
+    pub fn ordinary() -> Self {
+        Self {
+            step: ContactEdgeStep::Ordinary,
+            ..Self::default()
+        }
+    }
+
+    /// Whether a caller already owns the whole operation's attempt selection.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.step != ContactEdgeStep::Untracked
+    }
+
+    /// A second attempt of an ordinary operation that encountered a contact edge.
+    /// An untracked operation or one that met no contact cannot enable imprinting.
+    #[must_use]
+    pub fn retry(&self) -> Self {
+        if self.step == ContactEdgeStep::Ordinary && self.met() {
+            Self {
+                step: ContactEdgeStep::Imprint,
+                met: Arc::clone(&self.met),
+            }
+        } else {
+            self.clone()
+        }
+    }
+
+    /// Whether this is the second attempt, with contact transfers and imprints.
+    #[must_use]
+    pub fn imprints(&self) -> bool {
+        self.step == ContactEdgeStep::Imprint
+    }
+
+    /// Notes a mated contact edge encountered by the ordinary algorithm. This
+    /// observation changes no topology and proves nothing about a retry's result.
+    pub(crate) fn note(&self) {
+        if self.step == ContactEdgeStep::Ordinary {
+            self.met.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether this operation met such a contact edge.
+    #[must_use]
+    pub fn met(&self) -> bool {
+        self.met.load(Ordering::Relaxed)
+    }
+}
+
 /// The [`ContactReading`], [`NodeEnds`], [`PoleReadings`], [`HookTurns`] and [`CornerEnds`] an
 /// operation's intersections use, and what was in doubt: which readings
 /// [`ContactReading::Measured`] and [`CornerEnds::Measured`] gave, whether [`NodeEnds::Straight`]
@@ -389,6 +458,7 @@ pub enum CornerEnds {
 #[derive(Clone, Debug, Default)]
 #[allow(clippy::struct_excessive_bools)] // independent readings, not exclusive states
 pub struct ContactReadings {
+    mated_contacts: MatedContacts,
     reading: ContactReading,
     /// ([`Self::crossing_short_lines`])
     short_lines: bool,
@@ -684,6 +754,21 @@ impl AddedCrossings {
 }
 
 impl ContactReadings {
+    /// These readings with the whole operation's contact-edge attempt and record.
+    #[must_use]
+    pub fn with_mated_contacts(self, mated_contacts: MatedContacts) -> Self {
+        Self {
+            mated_contacts,
+            ..self
+        }
+    }
+
+    /// The contact-edge attempt and the shared record of edges it encountered.
+    #[must_use]
+    pub const fn mated_contacts(&self) -> &MatedContacts {
+        &self.mated_contacts
+    }
+
     const CROSSING: u8 = 1;
     const CORNER: u8 = 2;
 
@@ -5079,6 +5164,27 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Untracked calls do not record contacts, and a retry needs an ordinary
+    /// attempt's observation. Cloning or starting that retry never changes the
+    /// original attempt's step. Without these guards an unused/default attempt
+    /// could enable contact edits in a first Boolean.
+    #[test]
+    fn contact_imprints_need_an_observed_ordinary_attempt() {
+        let untracked = MatedContacts::default();
+        untracked.note();
+        assert!(!untracked.met());
+        assert!(!untracked.retry().imprints());
+        let ordinary = MatedContacts::ordinary();
+        assert!(!ordinary.retry().imprints());
+        ordinary.clone().note();
+        assert!(ordinary.met());
+        let retry = ordinary.retry();
+        assert!(retry.imprints());
+        assert!(!ordinary.imprints());
+        assert!(!MatedContacts::default().imprints());
+        assert!(!MatedContacts::ordinary().met());
+    }
 
     #[test]
     fn all_turns_every_flag_on_and_default_none() {
