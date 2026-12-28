@@ -1,0 +1,1 @@
+boolean: a cut or join with a wall that bends back within one span of its spline is made, instead of refused for a gap between an edge and its own wall (#42820)
