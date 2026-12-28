@@ -1297,6 +1297,7 @@ impl SurfPtGlobalSolver<'_> {
             // Not upstream (#42820): nor does a small net show every minimum. A patch of few control
             // points can come back beside itself inside a single cell.
             if sol.start.solution_value > loose_tol
+                && !k.caches.net_minima_only.get()
                 && self.small_net_reaches(sol.start.solution_value - loose_tol)?
             {
                 if let Some(nearer) = self.nearer_by_tree(k, surface_obj, &sol)? {
