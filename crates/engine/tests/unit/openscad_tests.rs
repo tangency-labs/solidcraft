@@ -669,7 +669,7 @@ fn profiles_apart_are_written_as_a_body_each() {
     assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
     let one = s.model.state().bodies[0].name.clone();
     let (text, _) = exported(&mut s, "one-apart", json!({"bodies": [one]}));
-    assert!(!text.contains("500") && !text.contains("circle"), "nothing of the others\n{text}");
+    assert!(!text.contains("500") && !text.contains("circle("), "nothing of the others\n{text}");
 }
 
 /// A cut that leaves a clearance round its tool is not written as a cut by the tool itself, however

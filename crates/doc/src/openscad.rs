@@ -907,7 +907,8 @@ impl Writer<'_> {
             everywhere.insert(0, (0, Vec::new(), crate::IDENTITY));
         }
         for body in &st.bodies {
-            let shape = self.now.get(&body.name).map(|(_, shape)| shape);
+            // A sheet's facets close no volume, so they would be no solid there either.
+            let shape = self.now.get(&body.name).filter(|_| body.is_closed()).map(|(_, shape)| shape);
             let component = self.doc.model_body_component(body);
             for (_, path, m) in everywhere.iter().filter(|(c, ..)| *c == component) {
                 let name = self.doc.world_body_name(st, &body.name, component, path);
