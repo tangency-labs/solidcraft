@@ -1062,11 +1062,12 @@ pub(crate) fn drawn_from(app: &SolveApp) -> (usize, Vec<std::sync::Arc<crate::gp
     app.viewport.last_scene.lock().unwrap().as_ref().map(|s| (s.planned.len(), s.instanced.iter().map(|m| m.tris.clone()).collect())).unwrap()
 }
 
-/// The shared triangles the parts that are being dragged are drawn from, or `None` when no layer
-/// of their own draws them: [`drawn_from`] does not see that layer.
+/// The shared triangles the parts that are being dragged are drawn from, and how many of those bring
+/// shared edges; `None` when no layer of their own draws them: [`drawn_from`] does not see that layer.
 #[cfg(test)]
-pub(crate) fn dragged_from(app: &SolveApp) -> Option<Vec<std::sync::Arc<crate::gpu::SharedTris>>> {
-    app.viewport.moving_slot.lock().unwrap().as_ref().map(|s| s.instanced.iter().map(|m| m.tris.clone()).collect())
+pub(crate) fn dragged_from(app: &SolveApp) -> Option<(Vec<std::sync::Arc<crate::gpu::SharedTris>>, usize)> {
+    let slot = app.viewport.moving_slot.lock().unwrap();
+    slot.as_ref().map(|s| (s.instanced.iter().map(|m| m.tris.clone()).collect(), s.instanced.iter().filter(|m| m.edges.is_some()).count()))
 }
 
 /// How many bodies' boxes this thread worked out from their meshes or outlines (tests).
@@ -4103,7 +4104,7 @@ impl Instances {
         if !lod_eligible && matches!(look, crate::gpu::InstanceLook::Glass | crate::gpu::InstanceLook::Faded) && !oit {
             return None;
         }
-        self.add_placement(&mesh, &m, true, b.is_closed(), col, edge, look, true, Some(b), motion)?;
+        self.add_placement(&mesh, &m, true, b.is_closed(), col, edge, look, Some(&mesh), Some(b), motion)?;
         Some((mesh, m))
     }
 
@@ -4135,8 +4136,11 @@ impl Instances {
             .map(|(key, (_, parts))| (*key, parts.clone()))?;
         self.parts_used.insert(key);
         let closed = b.is_closed();
-        for part in parts.iter().filter(|part| !part.tri_face.is_empty()) {
-            self.add_placement(part, &m, false, closed, col, edge, crate::gpu::InstanceLook::Faded, false, None, motion)?;
+        for (n, part) in parts.iter().filter(|part| !part.tri_face.is_empty()).enumerate() {
+            // The whole mesh's edges go with the first part, from the edges it shares: built here
+            // for each body, they held the window at each pick-up as the triangles did.
+            let edges_of = (n == 0).then_some(&mesh);
+            self.add_placement(part, &m, false, closed, col, edge, crate::gpu::InstanceLook::Faded, edges_of, None, motion)?;
         }
         Some((mesh, m))
     }
@@ -4184,7 +4188,7 @@ impl Instances {
         for (part, (col, look)) in parts.iter().zip(looks) {
             if !part.triangles.is_empty() {
                 // Levels of detail would merge triangles across faces of different looks.
-                self.add_placement(part, &m, false, closed, *col, edge, *look, false, None, motion)?;
+                self.add_placement(part, &m, false, closed, *col, edge, *look, None, None, motion)?;
             }
         }
         Some((mesh, m))
@@ -4192,8 +4196,8 @@ impl Instances {
 
     /// One placement `m` of `mesh` in colour `col` with edges in `edge`, drawn `look` and moved by
     /// the motion in slot `motion`, among the instances (its triangles made, or kept from the last
-    /// scene, the first time; with its levels of detail when `levels`; its edges shared too, with
-    /// `shared_edges_too`, where the renderer draws them).
+    /// scene, the first time; with its levels of detail when `levels`; the shared edges of
+    /// `edges_of` with it, where the renderer draws them).
     #[allow(clippy::too_many_arguments)]
     fn add_placement(
         &mut self,
@@ -4204,7 +4208,7 @@ impl Instances {
         col: crate::gpu::PaletteIndex,
         edge: (crate::gpu::PaletteIndex, crate::gpu::PaletteIndex),
         look: crate::gpu::InstanceLook,
-        shared_edges_too: bool,
+        edges_of: Option<&std::sync::Arc<solidcraft_engine::geom::Mesh>>,
         body: Option<&solidcraft_engine::doc::ModelBody>,
         motion: u32,
     ) -> Option<()> {
@@ -4238,7 +4242,7 @@ impl Instances {
                 {
                     c.insert(key, (mesh.clone(), e));
                 }
-                let edges = if shared_edges_too { self.edges.as_ref().map(|cache| shared_edges(cache, &mesh)) } else { None };
+                let edges = self.edges.as_ref().zip(edges_of).map(|(cache, mesh)| shared_edges(cache, mesh));
                 self.meshes
                     .push((mesh.clone(), crate::gpu::InstancedMesh { key: key as u64, tris, instances: Vec::new(), look, levels, closed, edges }));
                 self.by_mesh.insert((key, look), self.meshes.len() - 1);
@@ -4294,9 +4298,11 @@ impl Instances {
             }
             let used: std::collections::HashSet<usize> = kept.keys().copied().collect();
             self.lods.retain(&used);
-            // The edges of parts no longer shown go too.
+            // The edges of parts no longer shown go too. A part shown in several looks keeps its
+            // mesh's for the next time it is dragged.
+            let in_looks: std::collections::HashSet<usize> = self.parts_used.iter().map(|(mesh, _)| *mesh).collect();
             if let Ok(mut c) = app.viewport.instanced_edges.lock() {
-                c.retain(|key, _| used.contains(key));
+                c.retain(|key, _| used.contains(key) || in_looks.contains(key));
             }
         }
         if let Ok(mut k) = app.viewport.instanced_tris.lock() {
@@ -5454,8 +5460,7 @@ fn body_scene(
         } else {
             None
         };
-        let in_parts = faded_parts.is_some();
-        let instanced = if drawn_alone || in_parts {
+        let instanced = if drawn_alone || faded_parts.is_some() {
             faded_parts
         } else if face_looks.is_empty() {
             instances.place(b, slots.instance, edge_colours, look, oit, slots.motion)
@@ -5466,7 +5471,7 @@ fn body_scene(
         };
         // An instance's edges are drawn from its mesh's shared edges where the renderer can (a
         // body with face looks keeps its own: its parts are a look's faces each).
-        let edges_shared = instanced.is_some() && !in_parts && face_looks.is_empty() && instances.edges.is_some();
+        let edges_shared = instanced.is_some() && face_looks.is_empty() && instances.edges.is_some();
         let name = b.name.clone();
         let id = crate::display_lod::body_id(b).0;
         // Drawn from its own triangles or plan, its faces painted or not: in its face slots, which

@@ -981,7 +981,7 @@ fn a_part_placed_once_keeps_its_triangles_where_it_is_let_go() {
 fn a_part_with_a_painted_face_packs_no_triangles_when_it_is_picked_up_and_let_go() {
     let (mut h, _, free) = two_parts();
     on_a_gpu(&mut h);
-    h.app.viewport.gpu = h.app.viewport.gpu.map(|gpu| crate::gpu::GpuTarget { oit: true, ..gpu });
+    h.app.viewport.gpu = h.app.viewport.gpu.map(|gpu| crate::gpu::GpuTarget { oit: true, edges: true, ..gpu });
     run(&mut h, "occurrence.move", json!({"occurrence": free, "translate": [2, 0, 0]}));
     let name = h.app.session.world_state().expect("world").bodies.get(1).expect("the free part's body").name.clone();
     run(&mut h, "appearance.assign", json!({"body": name, "faces": [[27, 5, 10]], "appearance": "ABS - Red"}));
@@ -995,8 +995,9 @@ fn a_part_with_a_painted_face_packs_no_triangles_when_it_is_picked_up_and_let_go
     let at = origin(&h, &[free]);
     let (a, b) = (screen(&mut h, Vec3::new(27.0, 5.0, 10.0)), screen(&mut h, Vec3::new(27.0, 35.0, 10.0)));
     press_and_move(&mut h, a, b, Default::default());
-    let held = crate::viewport::dragged_from(&h.app).expect("the dragged part has a layer of its own");
+    let (held, with_edges) = crate::viewport::dragged_from(&h.app).expect("the dragged part has a layer of its own");
     assert!(!held.is_empty() && made_before(&held, &before), "triangles packed when the part was picked up");
+    assert_eq!(with_edges, 1, "its edges are the mesh's shared ones, once");
     release(&mut h, b);
     h.frames(3);
     assert!(origin(&h, &[free]).dist(at) > 5.0, "the part was moved");
