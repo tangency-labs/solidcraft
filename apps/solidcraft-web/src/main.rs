@@ -1036,7 +1036,7 @@ mod web {
                         continue;
                     }
                     if now || keep::due(time, first, t.last_change) {
-                        match solidcraft_engine::recovery::capture_bytes(s) {
+                        match files::recovery_copy(files, s) {
                             Ok(bytes) => {
                                 let entry = keep::Entry {
                                     id,
