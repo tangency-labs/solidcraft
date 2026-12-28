@@ -1027,7 +1027,7 @@ fn tools_or_features_required(schema: &mut Schema) {
 pub enum ScaleAboutParam {
     /// The bodies' centre.
     Centre(ScaleCentre),
-    /// A vertex, face, edge, sketch or construction point.
+    /// A vertex, face, edge, middle of an edge, sketch or construction point.
     Pick(GeoRefParam),
 }
 
@@ -1081,8 +1081,8 @@ pub struct ScaleParams {
     pub origin: Option<Point3>,
     /// What stays where it is, found again each time the design updates: `"centre"` (the centre
     /// of the bodies' box as the features before the Scale leave them) or a reference (a vertex,
-    /// a sketch or construction point, a circular edge's centre, a flat face's middle or a round
-    /// face's end), which follows the model. Not with `origin`.
+    /// a sketch or construction point, a circular edge's centre, the middle of an edge, a flat
+    /// face's middle or a round face's end), which follows the model. Not with `origin`.
     #[serde(default)]
     pub about: Option<ScaleAboutParam>,
     // Not `FeatureCommon`: a scale makes no body, so `body_name` and `body_names` would do nothing.
