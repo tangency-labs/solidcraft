@@ -5565,6 +5565,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // So do those with an end drawn on a round wall, which touched it along one line
         // (#29931).
         "rib-end-on-wall-29931".hash(&mut h);
+        // Exact body bounds, containment, and face rays replace display-mesh probes in both
+        // growth directions (including webs). Rebuild cached tools made with mesh crossings.
+        "rib-exact-body-probes".hash(&mut h);
         if matches!(&f.kind, FeatureKind::Rib { normal: false, depth: None, .. }) {
             // Recompute the wall at its actual tips when it starts on a corner.
             "rib-plate-corner-22902".hash(&mut h);
