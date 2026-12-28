@@ -1816,6 +1816,11 @@ struct PieceBound {
 }
 
 impl PieceBound {
+    /// All of the bound: at the ends and between them, its slack included.
+    fn whole(&self) -> f64 {
+        (Ivl::from(self.ends) + Ivl::from(self.with_slack)).hi
+    }
+
     /// A piece of no slack (`with_slack` the term itself).
     fn exact(ends: f64, term: f64) -> Self {
         Self {
@@ -7497,12 +7502,11 @@ fn surface_piece(
     centre: bool,
     limit: f64,
 ) -> Result<Option<PieceBound>> {
-    let whole = |p: &PieceBound| (Ivl::from(p.ends) + Ivl::from(p.with_slack)).hi;
     let snapped = s.onto_knot_lines_within(feet)?;
     let mut moved = None;
     if snapped != feet {
         match surface_piece_between(cn, range, s, snapped, piece, centre) {
-            Ok(Some(p)) if whole(&p) <= limit => return Ok(Some(p)),
+            Ok(Some(p)) if p.whole() <= limit => return Ok(Some(p)),
             Ok(p) => moved = p,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(_) => {}
@@ -7510,10 +7514,21 @@ fn surface_piece(
     }
     let kept = surface_piece_between(cn, range, s, feet, piece, centre)?;
     Ok(match (moved, kept) {
-        (Some(m), Some(k)) if whole(&k) <= whole(&m) => Some(k),
-        (Some(m), _) => Some(m),
-        (None, k) => k,
+        (Some(moved), Some(kept)) => Some(closer_piece(moved, kept, limit)),
+        (moved, kept) => moved.or(kept),
     })
+}
+
+/// Which of two bounds of one piece the caller goes on with: the smaller, but never the one from the
+/// `moved` ends where those alone are past `limit`. The caller refuses a piece on its ends before it
+/// cuts it, so the `kept` ends, which may close once the piece is cut, would never be tried (#35649
+/// review). Pinned by `moved_ends_past_the_limit_do_not_decide_a_piece`.
+fn closer_piece(moved: PieceBound, kept: PieceBound, limit: f64) -> PieceBound {
+    if moved.ends > limit || kept.whole() <= moved.whole() {
+        kept
+    } else {
+        moved
+    }
 }
 
 /// (#35649 review) What a piece may stand off the target ([`surface_piece`]'s `limit`): `limit`
@@ -17569,6 +17584,27 @@ mod tests {
         )
         .unwrap();
         assert!(g.is_some_and(|g| g <= 1.0e-5), "{g:?}");
+    }
+
+    /// (#35649 review) A piece whose ends moved onto a knot line have the smaller bound in all, but at
+    /// the ends alone it is past the limit: the ends as they were go on, and the piece can be cut.
+    /// Within the limit at the ends the smaller bound still wins, on either side.
+    #[test]
+    fn moved_ends_past_the_limit_do_not_decide_a_piece() {
+        let limit = 1e-5;
+        let kept = || PieceBound::exact(1e-7, 1e-2);
+        assert_eq!(
+            closer_piece(PieceBound::exact(1e-3, 0.0), kept(), limit).ends,
+            1e-7
+        );
+        assert_eq!(
+            closer_piece(PieceBound::exact(5e-6, 1e-4), kept(), limit).ends,
+            5e-6
+        );
+        assert_eq!(
+            closer_piece(PieceBound::exact(5e-6, 1e-1), kept(), limit).ends,
+            1e-7
+        );
     }
 
     /// (#35649 review) The snap's budget leaves the target's own rounding to the end check: it

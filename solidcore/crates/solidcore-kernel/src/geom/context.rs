@@ -508,6 +508,14 @@ impl HeldEdit {
         }
     }
 
+    /// The nearest edit that still runs, `edit` or one around it, also where one inside that was
+    /// refused already: calls made from now on wait for it (#35649 review).
+    fn running(edit: &Arc<Self>) -> Option<Arc<Self>> {
+        std::iter::successors(Some(edit), |at| at.outer.get())
+            .find(|at| at.kept.get().is_none())
+            .cloned()
+    }
+
     /// Puts `around` around `inner` and everything around that, unless one holds the other already.
     fn put_around(inner: &Arc<Self>, around: &Arc<Self>) {
         let holds = |edit: &Arc<Self>, outer: &Arc<Self>| {
@@ -1608,7 +1616,8 @@ impl Context {
         self.metadata_relay = lease.relay;
         self.late_notifications.extend(lease.late);
         if let Some(WaitsFor { edit, since }) = lease.pending_edit {
-            if let Standing::Open(open) = HeldEdit::standing(&edit) {
+            // Pinned by `calls_after_a_refused_inner_trials_lease_wait_for_the_outer_trial`.
+            if let Some(open) = HeldEdit::running(&edit) {
                 if let Some(here) = &self.pending_edit {
                     HeldEdit::put_around(&here.edit, &open);
                 } else {
@@ -2760,6 +2769,37 @@ mod tests {
                     "{place}, outer kept {outer_kept}"
                 );
             }
+        }
+    }
+
+    /// (solidcraft#35649 review) The lease of an inner trial that was refused goes to another context
+    /// while the outer trial still runs. The refused trial's call is dropped, and a call made there
+    /// before the outer trial ends waits for it: told after the outer's own where that was kept, never
+    /// where it was refused.
+    #[test]
+    fn calls_after_a_refused_inner_trials_lease_wait_for_the_outer_trial() {
+        for outer_kept in [true, false] {
+            let mut k = Kernel::default();
+            let mut other = Kernel::default();
+            let log = Arc::new(Mutex::new(Vec::new()));
+            k.context
+                .set_user_notify_callback(Some(Box::new(RelayLog(log.clone()))));
+            let outer = |k: &mut Kernel| {
+                relay_event(&mut k.context, 1);
+                let inner = |k: &mut Kernel| {
+                    relay_event(&mut k.context, 2);
+                    k.context.take_notify_lease().unwrap()
+                };
+                let lease = Context::with_notifications_kept_if(k, inner, |_| false);
+                other.context.restore_notify_lease(lease).unwrap();
+                relay_event(&mut other.context, 3);
+                assert!(log.lock().unwrap().is_empty(), "the outer trial still runs");
+            };
+            Context::with_notifications_kept_if(&mut k, outer, |()| outer_kept);
+            relay_event(&mut other.context, 4);
+            let want: &[u64] = if outer_kept { &[1, 3, 4] } else { &[4] };
+            let want: Vec<ObjectKey> = want.iter().copied().map(ObjectKey).collect();
+            assert_eq!(*log.lock().unwrap(), want, "outer kept {outer_kept}");
         }
     }
 

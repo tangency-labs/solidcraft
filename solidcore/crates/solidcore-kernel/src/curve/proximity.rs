@@ -2582,13 +2582,12 @@ mod tests {
         ));
         let along = line.natural_interval();
         let along = ([along.min(), along.max()], true);
-        let pieces_at = |second_from: [f64; 2], knot: f64| {
+        let two_pieces = |second_from: [f64; 2]| {
             let points = [[0.0, 0.0], [0.0, 1.0], second_from, [1.0, 10.0]];
             let points = points.map(|[x, y]| CPoint::new(x, y, 0.0, 1.0));
-            let knots = [0.0, 0.0, 0.5, knot, 1.0, 1.0];
+            let knots = [0.0, 0.0, 0.5, 0.5, 1.0, 1.0];
             Curve::from(BSplineCurve::from_data(3, 3, 5, 1, &points, &knots).unwrap())
         };
-        let two_pieces = |second_from: [f64; 2]| pieces_at(second_from, 0.5);
         let jumps = two_pieces([1.0, 0.0]);
         let whole = ([0.0, 1.0], true);
         assert_eq!(line.leaving_sine(&k, along, &jumps, whole).unwrap(), None);
@@ -2603,7 +2602,18 @@ mod tests {
 
         // (#35649 review) no jump, but a stretch of 1e-15 of the range from (0, 1) down to (1, 0),
         // between two knots read as one: it was in no cone, and the angle came out as for the jump
-        let falls = pieces_at([1.0, 0.0], 0.5 + 1e-15);
+        // (its net is made as it stands: `from_data` would read the two knots as one, a jump)
+        let points = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 10.0]];
+        let points = points.map(|[x, y]| CPoint::new(x, y, 0.0, 1.0));
+        let knots = vec![0.0, 0.0, 0.5, 0.5 + 1e-15, 1.0, 1.0];
+        let net = crate::nurbs::crv_basic::Curve::new(points.to_vec(), 1, knots.clone()).unwrap();
+        let falls = Curve::from(BSplineCurve::from_nurb(net, 3, false));
+        let Some(Form::Spline(stored, _)) = form(&falls) else {
+            panic!("a spline");
+        };
+        assert_eq!(stored.nurb_ref().unwrap().knots(), knots, "two knots");
+        assert!(connected_over(&falls, 0.0, 1.0).unwrap(), "no jump");
+        assert!(!reads_stored_knots(&falls).unwrap());
         assert_eq!(line.leaving_sine(&k, along, &falls, whole).unwrap(), None);
         assert_eq!(falls.leaving_sine(&k, whole, &line, along).unwrap(), None);
     }

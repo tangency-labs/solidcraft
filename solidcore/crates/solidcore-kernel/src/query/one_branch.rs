@@ -212,13 +212,17 @@ fn first_partials(net: &NetSurface, [u, v]: Box2) -> Result<Option<(Tangents, f6
     let Some((whole, slack)) = first(u, v)? else {
         return Ok(None);
     };
+    // (before the knots are read: a box of many simple knots has no line to find)
+    if slack <= 0.0 {
+        return Ok(Some((whole, 0.0)));
+    }
     // (a box that ends on a line reaches the piece beyond)
     let with_end = |d: Ivl| Ivl {
         lo: d.lo,
         hi: round_up(d.hi),
     };
     let (across_u, across_v) = net.low_lines(with_end(u), with_end(v));
-    if slack <= 0.0 || across_u.is_empty() && across_v.is_empty() {
+    if across_u.is_empty() && across_v.is_empty() {
         return Ok(Some((whole, 0.0)));
     }
     let cut = |d: Ivl, lines: Vec<f64>| {
