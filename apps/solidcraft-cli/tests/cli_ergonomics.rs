@@ -306,11 +306,6 @@ fn snapshot_refuses_an_out_name_that_is_not_a_png() {
     assert_eq!(reply["bytes"], bytes.len());
 }
 
-/// A picture that cannot be written in full (a full disk) leaves the file that was there whole:
-/// it is written beside it and moved into place, as every export is, not truncated first. The
-/// size limit of `ulimit -f` stands in for the full disk; the signal it raises is ignored so the
-/// write fails with an error.
-#[cfg(unix)]
 #[test]
 fn render_refuses_an_existing_image_before_rendering_and_names_overwrite() {
     let dir = Scratch::new("render-existing");
@@ -333,6 +328,11 @@ fn render_refuses_an_existing_image_before_rendering_and_names_overwrite() {
     assert!(std::fs::read(&image).unwrap().starts_with(b"\x89PNG"));
 }
 
+/// A picture that cannot be written in full (a full disk) leaves the file that was there whole:
+/// it is written beside it and moved into place, as every export is, not truncated first. The
+/// size limit of `ulimit -f` stands in for the full disk; the signal it raises is ignored so the
+/// write fails with an error.
+#[cfg(unix)]
 #[test]
 fn an_icon_that_cannot_be_written_in_full_leaves_the_old_file_whole() {
     let dir = Scratch::new("icon-full-disk");
