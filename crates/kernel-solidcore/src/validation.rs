@@ -104,6 +104,15 @@ pub(crate) fn within<R>(scope: Option<Arc<Scope>>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Run `f`, the read of a file, leaving no check of its bodies to the end of the feature that reads
+/// it. A read is kept by its text alone (`crate::step_in`) and says itself what is wrong with a
+/// part, so it has to come out the same for whoever reads the file first: the command that inserts
+/// it, outside any feature, or the timeline in a later rebuild (#41932).
+pub(crate) fn reading<R>(f: impl FnOnce() -> R) -> R {
+    let leaves_checks = CURRENT.with(|c| c.borrow().as_deref().is_some_and(|s| s.record || s.mode == Validation::EachFeature));
+    if leaves_checks { within(None, f) } else { f() }
+}
+
 /// What a step does with SMLib's check of its result ([`step`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -1425,17 +1434,15 @@ enum Kept {
     /// A step's result, taken with its operands: a clone of the body, which shares its record and
     /// the SMLib form made from it ([`check_imported`]).
     Step { what: String, body: Box<Body>, operands: Vec<Operand>, cut_target: Option<usize> },
-    /// A copy of the body's SMLib form, made when the check was detached.
-    Copy(Box<Result<solidcraft_smlib::Brep>>),
+    /// A native body without a pending step. Look up its report under the worker's stop token.
+    Native(Box<Body>),
     /// A result valid by construction ([`Unchecked::proved`]): its SMLib form made, and the
     /// step's check ([`Kept::Step`]) run only where SMLib's import refuses its record.
     Proved(Box<Kept>),
 }
 
-/// [`check_kept`] of `body`, detached from it: the step's result and operands are taken now, or
-/// the body's SMLib form is copied now, so the check can run on another thread beside the
-/// operations after it ([`KeptCheck::run`]). A step's check checks its own copy of the SMLib form
-/// those operations share ([`check_imported`]): whichever asks first imports the record, once.
+/// Detach the body and any pending step's operands now. The worker shares the body's record
+/// and check report with later operations, copying the SMLib form only if a check is needed.
 pub fn detach_kept(body: &Body) -> KeptCheck {
     let stop = solidcraft_smlib::stop::current();
     if body.is_mesh() {
@@ -1449,7 +1456,7 @@ pub fn detach_kept(body: &Body) -> KeptCheck {
     if body.held_body().is_some() {
         return KeptCheck(Kept::Step { what: "SMLib".to_string(), body: Box::new(body.clone()), operands: Vec::new(), cut_target: None }, stop);
     }
-    KeptCheck(Kept::Copy(Box::new(body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))))), stop)
+    KeptCheck(Kept::Native(Box::new(body.clone())), stop)
 }
 
 impl KeptCheck {
@@ -1470,13 +1477,13 @@ impl Kept {
                 Kept::Step { ref body, .. } if body.smlib().is_ok() => Ok(()),
                 step => step.run(),
             },
-            Kept::Copy(copy) => verdict(
-                "SMLib",
-                None,
-                (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error("SMLib: check", e)),
-                &[],
-                None,
-            ),
+            Kept::Native(body) => {
+                let check = known_or_checked(&body, || {
+                    let copy = body.smlib()?.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))?;
+                    copy.check_owned(CheckLevel::All).map_err(|e| crate::smlib_error("SMLib: check", e))
+                });
+                verdict("SMLib", None, check, &[], None)
+            }
         }
     }
 }
@@ -1624,6 +1631,28 @@ mod tests {
             k.check = Some(solidcraft_smlib::CheckReport { failures: 1, text: "SmFace::Test #34 Face has partially Coincident Edges: known".into() })
         });
         assert!(matches!(check_imported("SMLib", &other), Ok(DecodedCheck::Refused(t)) if t.contains("known")));
+    }
+
+    #[test]
+    fn detached_whole_body_checks_share_reports_with_clones_and_honor_cancellation() {
+        let body = crate::cylinder(solidcore_record::Vec3::new(0.0, 0.0, 0.0), solidcore_record::Vec3::Z, 3.0, 10.0).unwrap();
+        let body = Body::from_record(body.record().clone()).unwrap();
+        let clone = body.clone();
+        assert!(known_check(&body).is_none());
+        detach_kept(&clone).run().unwrap();
+        assert!(known_check(&body).is_some_and(|report| report.is_valid()));
+
+        let stop = solidcraft_smlib::stop::Stop::new();
+        let detached = stop.within(|| detach_kept(&body));
+        stop.stop();
+        assert!(detached.run().unwrap_err().to_string().contains("cancelled"));
+        assert!(known_check(&body).is_some_and(|report| report.is_valid()));
+
+        // A fresh check of this cylinder would pass. A refusal proves the worker read the shared report.
+        know(&body, |k| {
+            k.check = Some(solidcraft_smlib::CheckReport { failures: 1, text: "SmFace::Test #34 Face has partially Coincident Edges: known".into() })
+        });
+        assert!(detach_kept(&clone).run().unwrap_err().to_string().contains("known"));
     }
 
     /// A check that fails only warning tests of a curve keeps the body; a face test failed
@@ -2459,7 +2488,8 @@ mod tests {
                     oe.pcurve = Curve2::Spline {
                         knots: vec![t0, t0, t0, tm, tm, t1, t1, t1],
                         points: vec![uv(at(0.0)), uv(at(0.5)), uv(at(0.5)), uv(at(0.5)), uv(at(1.0))],
-                    };
+                    }
+                    .into();
                 }
             }
         }
@@ -2547,7 +2577,7 @@ mod tests {
             let Loop::Edges { edges } = l else { continue };
             for oe in edges {
                 let ([t0, t1], points) = trims[&oe.edge].clone();
-                oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points };
+                oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points }.into();
             }
         }
         Body::from_record(rec).unwrap()

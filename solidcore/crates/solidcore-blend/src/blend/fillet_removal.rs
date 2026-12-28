@@ -97,6 +97,17 @@
 //!   made at its face's size (an extruded side, or a plane imported from a STEP file) would
 //!   stop the trace at the old corner, a new edge of no length (WR-606 did it in exact-only
 //!   mode alone).
+//! - **The analytic domain is the net's (not upstream).** Upstream sets a grown face's analytic
+//!   domain to the face's, though a net that runs past the face stays as it is: a cylinder
+//!   then evaluates at other heights than its net, and a trim made on it later lies apart from
+//!   its edge.
+//! - **Doubled ends taken out (not upstream).** At a corner of more than three edges the end
+//!   edge stays, now where the end and tangent faces meet, and can lie on the end face's next
+//!   edge: the upright edge of a wall that ends at the plate's own side, which the round cut in
+//!   two there. The end face would run up one and back down the other, which its check refuses
+//!   as (partially) coincident edges. The two are folded into one where they are proved to lie
+//!   on each other (`fold_doubled_end`, by the heal's
+//!   [`fold_face_hairpin`]).
 //! - **Failures.** Where upstream returns `SM_ERR` because the face and its neighbours are
 //!   not a fillet it removes, or because the removal would continue a face or an edge past
 //!   its geometry, the port refuses with a typed cause
@@ -124,6 +135,7 @@ use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::NotifyOperation;
 use crate::geom::tol;
 use crate::geom::vector2d::{Point2, Vec2};
+use crate::heal::coincident_edges::fold_face_hairpin;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -155,6 +167,14 @@ const OP: &str = "blend::fillet_removal";
 #[track_caller]
 fn refused(reason: R) -> SolidError {
     SolidError::blend(OP, BlendFailure::RemovalRefused(reason))
+}
+
+/// [`refused`], keeping `cause`, the error of the stage the refusal comes from.
+#[track_caller]
+fn refused_for(reason: R, cause: SolidError) -> SolidError {
+    Failure::new(OP, BlendFailure::RemovalRefused(reason))
+        .caused_by(cause)
+        .into_error()
 }
 
 /// The removal stops, for `stop` ([`BlendFailure::RemovalStopped`], with the stop's kind
@@ -2099,9 +2119,92 @@ impl FilletRemoval {
             }
         }
 
+        // Not upstream: the kept end edge, now along the tangent face, can lie on the end face's
+        // next edge at the corner of more than three edges (the end of a wall that stands on the
+        // edge of a plate: the round's end cut the wall's upright edge there in two).
+        for which_end in 0..2 {
+            let kept = match [self.corner(which_end, 0)?, self.corner(which_end, 1)?] {
+                [c0, c1] if c0.no_side_edge() && !c1.no_side_edge() => c0.vertex,
+                [c0, c1] if c1.no_side_edge() && !c0.no_side_edge() => c1.vertex,
+                _ => continue,
+            };
+            let end_face = self.end_face(which_end)?;
+            let end_edge = self.end_edge(which_end)?;
+            let Some(tip) = kept else {
+                continue;
+            };
+            // (the cap above may have gone with its edge)
+            if b.face(end_face).is_ok() && b.edge(end_edge).is_ok() {
+                fold_doubled_end(k, b, end_face, end_edge, tip)?;
+            }
+        }
+
         // And that should do it.
         Ok(())
     }
+}
+
+/// Not upstream: takes out the stretch along which the loop of the end face `f` runs up to `tip`
+/// on one edge and back on another, `end_edge` one of the two: the faces across them then meet
+/// at one edge, and `f` ends at the sharp corner. The vertex `tip` goes too where only the two
+/// pieces of one edge are left at it. The B-rep stays as it is where the two edges are not
+/// proved to lie on each other.
+fn fold_doubled_end(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    end_edge: EdgeId,
+    tip: VertexId,
+) -> Result<()> {
+    let mut beside = Vec::new();
+    for e in vertex::edges(b, tip, None)? {
+        if e != end_edge && edge::faces(b, e, None)?.contains(&f) {
+            beside.push(e);
+        }
+    }
+    let [other] = beside[..] else {
+        return Ok(());
+    };
+    let (Some(corner), Some(far)) = (
+        edge::other_vertex(b, end_edge, Some(tip))?,
+        edge::other_vertex(b, other, Some(tip))?,
+    ) else {
+        return Ok(());
+    };
+    let folded = b.with_rollback_untouched(
+        |b| {
+            // The sharp corner on the old one: one vertex, the old one, in its place.
+            if corner != far {
+                let (old, new) = (b.vertex(far)?, b.vertex(corner)?);
+                let widest = old.tolerance.max(new.tolerance);
+                if old.point.distance(new.point) <= widest {
+                    crate::topology::brep::p5::glue_vertices(k, b, Some(far), Some(corner), None)?;
+                    vertex::set_tolerance(b, far, widest, true, true)?;
+                }
+            }
+            with_kernel_callbacks(k, b, |k, b, env| fold_face_hairpin(k, b, env, f))
+        },
+        |r| matches!(r, Ok(true)),
+    );
+    match folded {
+        Ok(true) => {}
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok(false) | Err(_) => return Ok(()),
+    }
+    b.refresh_cached_topology();
+    if b.vertex(tip).is_ok() && vertex::edges(b, tip, None)?.len() == 2 {
+        let edges = b.edge_list().to_vec();
+        let mut ends = b.vertex_list().to_vec();
+        ends.retain(|&v| v != tip);
+        crate::topology::brep::p5::remove_topological_edges_and_vertices(
+            k,
+            b,
+            Some(&edges),
+            Some(&ends),
+        )?;
+        b.refresh_cached_topology();
+    }
+    Ok(())
 }
 
 /// Not upstream: the other edge of face `f` when its one loop is edge `e` and that edge, the
@@ -2478,7 +2581,14 @@ fn grow_face(k: &Kernel, b: &mut Brep, f: FaceId, domain: &Extent2d) -> Result<(
     ] {
         ignore_status(expand_boundary_span(k, f, surface, param, dir))?;
     }
-    ignore_status(update_analytical_domain(k, surface, domain))
+    // (not upstream: the net grows but never shrinks, and can run past the face: a cylindrical
+    // wall cut at a plate's top keeps its net down to the plate's bottom. The analytic domain
+    // is the whole net's, or the surface would evaluate at other heights than its net does)
+    let mut spanned = *domain;
+    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        spanned = spanned.union(&surface.natural_uv_domain_with_nurb(k)?);
+    }
+    ignore_status(update_analytical_domain(k, surface, &spanned))
 }
 
 /// `SmBSplineSurface::ExpandBoundarySpan` on a surface's `SmBSplineSurface` part, its

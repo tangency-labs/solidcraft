@@ -29,6 +29,7 @@ annotation.plane.edit             model annotations: no geometry, tested in crat
 annotation.plane.list             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.standard               model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.zone                   model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.zone.check             model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 appearance.assign                 appearance only: colours and textures
 appearance.chain                  appearance only: colours and textures
 appearance.copy                   appearance only: colours and textures
@@ -46,6 +47,9 @@ assemble.finish                   Assemble mode: no geometry, tested in crates/e
 assembly.bom                      a bill of materials report
 assembly.bom.item.set             the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
 assembly.bom.renumber             the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
+assembly.clash_review.list        saved decisions on clashes and the comparison of two checks: no geometry of its own, tested in crates/engine/src/cmd/clearance_tests.rs
+assembly.clash_review.save_check  saved decisions on clashes and the comparison of two checks: no geometry of its own, tested in crates/engine/src/cmd/clearance_tests.rs
+assembly.clash_review.set         saved decisions on clashes and the comparison of two checks: no geometry of its own, tested in crates/engine/src/cmd/clearance_tests.rs
 assembly.constraint.create        assembly placement: tested in joints_relations_tests.rs
 assembly.constraint.edit          assembly placement: tested in joints_relations_tests.rs
 assembly.drag_scope               the window's choice of what a drag moves: no geometry, tested in crates/engine/src/cmd/drag_scope.rs and crates/ui-egui/src/joint_drag.rs
@@ -123,9 +127,12 @@ construct.plane                   builds with the first construct.plane.* method
 construct.plane.square_to_line    a plane through a point, square to a line: plane_through_point_square_to_line_* (crates/engine/tests/unit/construct_tests.rs)
 construct.point                   builds with the first construct.point.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
 construct.point.average           the point at the average of two or more points: tested in crates/engine/tests/unit/construct_tests.rs
+design_notes.add                  the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
 design_notes.clear                the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
+design_notes.delete               the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
 design_notes.list                 the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
 design_notes.record               the assistant's design notes: no geometry, tested in crates/ui-egui/src/agent_chat/tests.rs
+design_notes.update               the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
 diagnostics.crash_report          crash reports
 diagnostics.crash_reports         crash reports
 diagnostics.crash_reports.clear   crash reports
@@ -740,6 +747,7 @@ sketch.insert_dxf                 2D sketch only (the sketch solver and engine t
 sketch.insert_svg                 2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.inspect                    2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.line.midpoint              2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.line.segment_kind          2D sketch only (lines or arcs in the window's Line tool); no kernel operation
 sketch.link_visibility            projection links: engine tests in crates/engine/src/cmd/sketch_link_manage_tests.rs
 sketch.loose_ends                 2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.loose_ends.tie             2D sketch only (the sketch solver and engine tests); no kernel operation
@@ -810,6 +818,7 @@ storage.list                      plugins: a plugin's own data in the design, no
 storage.patch                     plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
 storage.set                       plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
 surface.chamfer                   tested in the engine: crates/engine/src/cmd/surface.rs (surface_chamfer_* tests); the trim, sewing and chamfer are existing kernel operations with their own cases
+surface.convert_to_nurbs          tested in the engine: crates/engine/src/cmd/net_edits_tests.rs (closed-form areas and volumes) and solidcore-ops crates/solidcore-ops/src/surface_cvs/convert_tests.rs (edges on the new surface, areas)
 surface.edit_face                 tested in the engine: crates/engine/src/cmd/edit_face_tests.rs and in solidcore: solidcore/crates/solidcore-ops/tests/face_cvs.rs; the offset field over the face's own net is kernel::nets::field_face
 surface.fillet                    tested in the engine: crates/engine/src/cmd/surface.rs (surface_fillet_* tests); the trim, sewing and fillet are existing kernel operations with their own cases
 surface.from_net                  crates/engine/src/cmd/net_edits_tests.rs and solidcore/crates/solidcore/tests/kernel_cases/surfaces/32924-from-net-*.json (rational quarter cylinder 100π, sphere octant with a pole 50π, a 64 × 64 bicubic, a net of no area refused)

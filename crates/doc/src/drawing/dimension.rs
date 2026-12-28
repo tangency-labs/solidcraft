@@ -1858,7 +1858,9 @@ impl Document {
     /// are, and says so when `body` is the name of a feature rather than of a body.
     fn no_exact_body(&self, bodies: &[ModelBody], body: &str) -> DocError {
         if bodies.iter().any(|b| b.name == body) {
-            return DocError::Invalid(format!("body `{body}` is a mesh body, which has no exact faces to measure"));
+            return DocError::Invalid(format!(
+                "body `{body}` is a mesh body, which has no exact faces to measure; use Convert Mesh to make it a solid first"
+            ));
         }
         const SHOWN: usize = 8;
         let mut names: Vec<String> = bodies.iter().filter(|b| !b.body.is_mesh()).map(|b| format!("`{}`", b.name)).collect();
@@ -2234,12 +2236,13 @@ impl Document {
     /// kernel finds the face in, out of the material, and the middle its area's centroid, never its
     /// mesh. What a tolerance zone is described on (#36626). A blend or a revolution the kernel finds
     /// flat is flat too. `None` for a face that isn't; an error says why it isn't found as one face.
+    /// [`FlatFace::exact`] says whether it is surely the face the name was given to.
     pub fn flat_face(&self, model: &Model, face: &ModelFace) -> std::result::Result<Option<FlatFace>, Status> {
         let mut lookup = Lookup::new(self, model);
         let (body, own_place) = lookup.body(&face.body, face.origin_feature, &face.path)?;
         let state = Arc::clone(&lookup.state);
         let b = state.bodies.get(body).ok_or_else(|| Status::lost("its body no longer exists"))?;
-        let (found, _) = faces_named(b, &face.name);
+        let (found, exact) = faces_named(b, &face.name);
         let index = match *found.as_slice() {
             [index] => index,
             [] => return Err(lookup.lost_face(body, &face.name)),
@@ -2266,7 +2269,9 @@ impl Document {
         Ok(Some(FlatFace {
             middle: apply_point(&frame, plane.to_world(plane.to_local(centroid))),
             normal: apply_vector(&frame, plane.normal()),
+            exact,
             part: (body, face.path.clone(), index),
+            own: (plane, frame),
         }))
     }
 
@@ -2859,8 +2864,13 @@ pub struct FlatFace {
     pub middle: Vec3,
     /// Its unit normal, out of the material.
     pub normal: Vec3,
+    /// Its name was found by exact history. Otherwise it may be another face: one named from
+    /// geometry, or the piece that is left of a split face when the one named is gone.
+    pub exact: bool,
     /// Which face it is: its body, the occurrences that place it, and its index.
-    part: (usize, Vec<u64>, usize),
+    pub(crate) part: (usize, Vec<u64>, usize),
+    /// Its plane in the body's own frame, and where that frame is in the design's.
+    pub(crate) own: (Plane, Mat),
 }
 
 impl FlatFace {
@@ -3211,7 +3221,7 @@ fn own_ends(b: &ModelBody, edge: usize) -> Option<[Vec3; 2]> {
 
 /// How a reference stands when what it names isn't found, by the features that made it: suppressed
 /// or rolled back, failed, or else lost, and why.
-fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
+pub(crate) fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
     let results = || model.results.iter().filter(|r| makers.iter().any(|m| m.0 == r.id));
     if results().any(|r| r.skipped) {
         return Status::Suppressed;
@@ -5352,12 +5362,16 @@ impl<'a> Picker<'a> {
     }
 
     /// The one body called `body` that the path places here, for a pick of its `what` (edge or
-    /// face) by index.
+    /// face) by index. A mesh body placed here is refused as one, with the way out (#41170).
     fn named(&mut self, body: &str, what: &str) -> Result<usize> {
         let named: Vec<usize> = (0..self.state.bodies.len()).filter(|i| self.state.bodies.get(*i).is_some_and(|b| b.name == *body)).collect();
-        let placed: Vec<usize> = named.into_iter().filter(|i| self.placed(*i).is_some()).collect();
+        let placed: Vec<usize> = named.iter().copied().filter(|i| self.placed(*i).is_some()).collect();
+        let mesh_here = |i: &usize| self.state.bodies.get(*i).is_some_and(|b| b.body.is_mesh() && self.doc.body_frame_at(b, self.path).is_ok());
         match placed.as_slice() {
             [b] => Ok(*b),
+            [] if named.iter().any(mesh_here) => Err(DocError::Invalid(format!(
+                "`{body}` is a mesh body, which has no edges or faces to pick; use Convert Mesh to make it a solid first"
+            ))),
             [] => Err(DocError::Invalid(format!("no body `{body}` with edges is placed here"))),
             _ => Err(DocError::Invalid(format!("more than one body is called `{body}`: give a point on the {what}"))),
         }
