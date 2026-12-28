@@ -810,7 +810,7 @@ pub fn nearest_point(points: &[Point3], p: Point3) -> Result<(usize, f64)> {
 /// sorted once along the axis they spread most on, so only those near a place along it are measured.
 ///
 /// # Errors
-/// `invalid_input` for a coordinate not finite.
+/// `invalid_input` for a coordinate or a `within` not finite.
 pub fn nearest_points_within(
     points: &[Point3],
     at: &[Point3],
@@ -819,6 +819,9 @@ pub fn nearest_points_within(
     const OP: &str = "geom::datum::nearest_points_within";
     check_finite(points, OP)?;
     check_finite(at, OP)?;
+    if !within.is_finite() {
+        return Err(SolidError::invalid_input(OP, "a distance not finite"));
+    }
     let along: [fn(&Point3) -> f64; 3] = [|p| p.x, |p| p.y, |p| p.z];
     let spread = |axis: &fn(&Point3) -> f64| {
         let ends = points
