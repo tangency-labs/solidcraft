@@ -32,7 +32,7 @@ use solidcore_kernel::curve::curve::CurveKind;
 use solidcore_kernel::curve::ellipse::Ellipse;
 use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::{
-    EntityRef, ErrorKind, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
+    ignored, EntityRef, ErrorKind, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
 };
 use solidcore_kernel::geom::axis2_placement::Axis2Placement;
 use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
@@ -660,14 +660,29 @@ fn offset_torus(
 /// Resolves the true base surface and cumulative signed displacement for a non-analytic
 /// surface, honoring kept [`OffsetDefinition`](solidcore_kernel::surface::offset_definition::OffsetDefinition)
 /// chains so a repeated offset certifies against the original definition `S` rather than its
-/// approximate net `B`. Refuses procedural blends/sweeps that cannot be certified from their net.
-fn resolve_general_base(surface: &Surface, signed_surf_d: f64) -> Result<(Surface, f64)> {
+/// approximate net `B`. A base that goes on past the net (what an offset face was cut back from,
+/// solidcraft#40841) is cut to the net's own extent: the wall is the face's, and a fold of the
+/// base beyond the face must not refuse it. Refuses procedural blends/sweeps that cannot be
+/// certified from their net.
+fn resolve_general_base(
+    k: &Kernel,
+    surface: &Surface,
+    signed_surf_d: f64,
+) -> Result<(Surface, f64)> {
     if let Some(def) = surface.offset_definition() {
         // Follow the definition's exact base when it is a bare B-spline.
         if matches!(def.base().kind(), SurfaceKind::BSpline(_))
             && def.base().procedural_definition().is_none()
         {
-            return Ok((def.base().clone(), def.distance() + signed_surf_d));
+            let mut base = def.base().clone();
+            let mut used = surface.natural_uv_domain_with_nurb(k)?;
+            if def.at_the_bases_parameters() && def.reaches_past(k, &used)? {
+                let mut cut = base.clone();
+                if ignored(cut.trim_with_domain(k, &mut used))?.is_some() {
+                    base = cut;
+                }
+            }
+            return Ok((base, def.distance() + signed_surf_d));
         }
         return Err(failed(OffsetFailure::OffsetBaseKindUnsupported {
             surface_type: surface.type_code(),
@@ -1073,7 +1088,7 @@ pub fn build_offset_sheets(
             if let Some(exact) = revolved_exact {
                 exact
             } else {
-                let (def_base, total_d) = resolve_general_base(&surface, signed_surf_d)?;
+                let (def_base, total_d) = resolve_general_base(k, &surface, signed_surf_d)?;
                 let (base, base_bound) = certify_general_offset(k, face, &def_base, total_d, tol)?;
                 // Extend the base surface BEFORE certifying so `extended_surface` preserves a
                 // proved `OffsetDefinition` rather than stripping its certificate. An unmoved

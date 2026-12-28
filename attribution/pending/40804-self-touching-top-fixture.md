@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/offset-self-touching-top-twice-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated ring with an arc top and two Offset Faces (issue #40804), saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |
