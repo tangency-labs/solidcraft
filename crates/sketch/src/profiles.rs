@@ -3383,9 +3383,37 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     // self-loop (such as a micro-step between MERGE_TOL and tol): left in the graph, its two
     // half-edges break the face walk around the enclosing loop. Longer self-loops (a full
     // circle cut at one point, or a lone piece > tol bridged only by ENDPOINT_JOIN_TOL) stay.
+    // But not what a cut leaves of a line or arc between the corner its end was joined into and
+    // that end, a hair past it, where a side drawn twice leaves that corner: the piece leaves the
+    // corner on one side of the two and comes back on the other, and the walk that takes it runs
+    // the areas on both sides into one.
+    let left_over = |e: &Edge| {
+        e.u == e.v
+            && e.cut
+            && e.analytic
+            && match e.seg {
+                Seg2::Line { a, b } => a.dist(b) <= 2.0 * ENDPOINT_JOIN_TOL,
+                Seg2::Arc { radius, sweep, .. } => radius * sweep.abs() <= 2.0 * ENDPOINT_JOIN_TOL,
+                _ => false,
+            }
+    };
+    let mut leaving: std::collections::HashMap<usize, Vec<Seg2>> = edges.iter().filter(|e| left_over(e)).map(|e| (e.u, Vec::new())).collect();
+    if !leaving.is_empty() {
+        for e in edges.iter().filter(|e| e.u != e.v) {
+            for end in [e.u, e.v] {
+                if let Some(there) = leaving.get_mut(&end) {
+                    there.push(e.seg);
+                }
+            }
+        }
+        leaving.retain(|_, there| there.iter().enumerate().any(|(i, x)| there.iter().skip(i + 1).any(|y| share_a_stretch(x, y, tol))));
+    }
     edges.retain(|e| {
         if e.u != e.v {
             return true;
+        }
+        if left_over(e) && leaving.contains_key(&e.u) {
+            return false;
         }
         match e.seg {
             Seg2::Line { a, b } => a.dist(b) > tol,
@@ -6011,6 +6039,48 @@ mod tests {
             }
         }
         assert!(lost.is_empty(), "{} lost their area:\n{}", lost.len(), lost.join("\n"));
+    }
+
+    /// One more line leaves the corner of a side drawn twice, from the end of the longer of the two,
+    /// and closes an area on the side's other side: both areas are found, also with the side longer
+    /// at both its ends. A rectangle of 5 x 12 with a triangle 1.5 high on its side of 12, and a
+    /// sketch whose areas the same outline without the second line gives.
+    #[test]
+    fn a_third_line_at_the_corner_of_a_side_drawn_twice_keeps_both_areas() {
+        let (w, h) = (5.0, 12.0);
+        let (tip, corner, far) = ((-1.5, 8.0), (w, h), (w, 0.0));
+        let mut cases = Vec::new();
+        for off in [1.2e-5, 2e-5, 3e-5, 5e-5, 9e-5] {
+            for top in [h, h + off] {
+                let (low, high) = ((0.0, -off), (0.0, top));
+                let twice = [(low, high), ((0.0, 0.0), (0.0, h))];
+                let rest = [((0.0, h), corner), (corner, far), (far, (0.0, 0.0)), (low, tip), (tip, high)];
+                cases.push((format!("by {off:e} to {top}"), [&twice[..], &rest].concat(), [9.0, 60.0]));
+                cases.push((format!("last, by {off:e} to {top}"), [&rest[..], &twice].concat(), [9.0, 60.0]));
+            }
+        }
+        let (a, b, c) = ((-18.891820887, 28.774744967), (-18.89183349, 28.77477074), (11.109972142, -32.579984091));
+        let (d, e, o) = ((-1.134897189, 34.403471521), (17.305607856, 29.755718461), (0.0, 0.0));
+        cases.push(("one more".into(), vec![(d, a), (o, c), (e, d), (b, c), (a, c), (c, e), (b, o)], [147.904, 1070.416]));
+        let mut lost = Vec::new();
+        for (name, lines, areas) in &cases {
+            for turn in [0.0, 0.3, 1.1, 2.1, 4.0] {
+                let mut sk = Sketch::new();
+                for &(from, to) in lines {
+                    let [a, b] = [from, to].map(|(x, y): (f64, f64)| {
+                        let d = Vec2::from_angle(turn);
+                        sk.add_point(Vec2::new(x * d.x - y * d.y, x * d.y + y * d.x), None).unwrap()
+                    });
+                    sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+                }
+                let mut found: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+                found.sort_by(f64::total_cmp);
+                if found.len() != 2 || found.iter().zip(areas).any(|(f, a)| (f - a).abs() > 0.02) {
+                    lost.push(format!("{name}, turned {turn}: {found:?}"));
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{} lost an area:\n{}", lost.len(), lost.join("\n"));
     }
 
     /// Reference O(L^2) `assemble` matching the original nested-loop nesting logic verbatim.
