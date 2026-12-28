@@ -27963,12 +27963,16 @@ fn a_flat_face_moved_in_takes_the_fillet_in_its_corner_along() {
 
 /// solidcraft#42585: a flat face moved straight in takes the fillet in its inside corner along where
 /// a notch, a slot or a hole cuts through it, as it does moved out
-/// ([`a_flat_face_moved_out_takes_the_cut_fillet_in_its_corner_along`], whose part this is): the flat
-/// and the pieces of fillet move as one, the cut's walls shrink and its floor stays. The part loses
-/// `d` times the top outside the boss and the cut, the boss growing down with the move, while `d`
-/// stays short of the cut's depth; half of that for the slot, whose top is two faces of which one
-/// moves. A pad standing on the flat grows down too: its 2 x 2 is not taken. These moves were
-/// refused. In the issue's rib, a notch through the fillet's foot that ends inside the rib (x from 2
+/// ([`a_flat_face_moved_out_takes_the_cut_fillet_in_its_corner_along`], whose part this is): the
+/// part as modelled has the cut's walls shorter and its floor where it was. It loses `d` times the
+/// top outside the boss and the cut, the boss growing down with the move, while `d` stays short of
+/// the cut's depth; half of that for the slot, whose top is two faces of which one moves. A pad
+/// standing on the flat grows down too: its 2 x 2 is not taken. Beside the boss's seam, a slot from
+/// its side can leave a scrap of fillet that is read as no fillet
+/// ([`a_flat_face_moved_out_takes_a_fillet_along_that_a_seam_and_a_slot_part`], whose part that is):
+/// the fillet cannot come off, and the flat and the pieces of fillet move as one. Those moves were
+/// refused; the flat loses the top outside the boss and the slot, which takes `sqrt(16 - y^2) -
+/// near` of the slot at each y where that is above 0. In the issue's rib, a notch through the fillet's foot that ends inside the rib (x from 2
 /// to 8, y from -1 to 3, z from 4 to 6) leaves the fillet two pieces, which come off and go back:
 /// the part loses what the notch takes of the floor, the rib and 2 of the fillet's 10, `12 + 6 (1 -
 /// d) + 2 (1 - pi/4) r^2` with the wall moved `d` in, `10 (1 - d) + 8 + 2 (1 - pi/4) r^2` with the
@@ -27976,6 +27980,16 @@ fn a_flat_face_moved_in_takes_the_fillet_in_its_corner_along() {
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_flat_face_moved_in_takes_the_cut_fillet_in_its_corner_along() {
+    // the cut, the pad, a point of the flat that moves, the area of the flat taken (the top outside
+    // the boss and the cut, its share that moves) and the moves
+    type Cut<'a> = (
+        &'a str,
+        &'a dyn Fn() -> Body,
+        bool,
+        [f64; 3],
+        f64,
+        &'a [f64],
+    );
     all_fixes();
     let join = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
     let boss = |pad: bool| {
@@ -27999,16 +28013,6 @@ fn a_flat_face_moved_in_takes_the_cut_fillet_in_its_corner_along() {
     let lens = 16.0 * det::acos((far * far + 15.0) / (8.0 * far))
         + det::acos((far * far - 15.0) / (2.0 * far))
         - 0.5 * ((5.0 - far) * (far + 3.0) * (far - 3.0) * (far + 5.0)).sqrt();
-    // the cut, the pad, a point of the flat that moves, the area of the flat taken (the top outside
-    // the boss and the cut, its share that moves) and the moves
-    type Cut<'a> = (
-        &'a str,
-        &'a dyn Fn() -> Body,
-        bool,
-        [f64; 3],
-        f64,
-        &'a [f64],
-    );
     let top = |under: f64, off: f64| 1_200.0 - 16.0 * PI - (under - off);
     let cuts: [Cut<'_>; 4] = [
         (
@@ -28044,6 +28048,35 @@ fn a_flat_face_moved_in_takes_the_cut_fillet_in_its_corner_along() {
             &[0.5],
         ),
     ];
+    // the slot over x from `near` to `near + 4` and |y| < `width / 2`, 1 deep, beside the seam of a
+    // boss from z = -3
+    for (near, width) in [(3.0, 6.0), (3.5, 4.4), (3.9, 5.2)] {
+        for d in [0.25, 0.75] {
+            let what = format!("a slot {width} wide from {near}, moved {d} in");
+            let half = 0.5 * width;
+            let block = make_box([-20.0, -15.0, -20.0], [40.0, 30.0, 20.0]).unwrap();
+            let pin = make_cylinder([0.0, 0.0, -3.0], 4.0, 11.0).unwrap();
+            let whole = join(block, pin, crate::BooleanOp::Union);
+            let foot = edge_at(&whole, [0.0, 4.0, 0.0]);
+            blend(&whole, Blend::Round, &[foot], &[1.0], &[], Corners::Filled).unwrap();
+            let slot = make_box([near, -half, -1.0], [4.0, width, 40.0]).unwrap();
+            let part = join(whole, slot, crate::BooleanOp::Subtract);
+            let t = half.min((16.0 - near * near).sqrt());
+            let inside = t * (16.0 - t * t).sqrt() + 16.0 * det::asin(t / 4.0) - 2.0 * near * t;
+            let flat = 1_200.0 - 16.0 * PI - (4.0 * width - inside);
+            let (before, faces) = (volume(&part), part.counts().unwrap()[0]);
+            let o = order(&part);
+            let f = through(&part, &o, [-17.0, -11.0, 0.0]);
+            let up = [0.0, 0.0, 1.0];
+            let moved = transform_face(&part, &o, f, [0.0, 0.0, -d], [0.0; 3], up, 0.0)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(moved, "{what}");
+            part.check_solid().unwrap();
+            let (got, want) = (volume(&part), before - d * flat);
+            assert!(rel(got, want) < 1e-9, "{what}: {got} not {want}");
+            assert_eq!(part.counts().unwrap()[0], faces, "{what}");
+        }
+    }
     for (what, cut, pad, on, flat, moves) in cuts {
         for &d in moves {
             let part = join(boss(pad), cut(), crate::BooleanOp::Subtract);
