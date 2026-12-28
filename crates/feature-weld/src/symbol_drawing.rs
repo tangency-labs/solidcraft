@@ -331,18 +331,25 @@ impl Weld {
 
     /// A plug weld's symbol sized by `d`, the diameter of the hole it fills
     /// ([`crate::weld_build::plug_size`]), to the left of the sign as AWS A2.4 writes it. Kept as it
-    /// is under ISO 2553, for other kinds, where the sign has a size of its own, and with no `d` or
+    /// is under ISO 2553, for other kinds, on a side (arrow, other) not in `sides`, those the weld has
+    /// a plug on, where the sign has a size of its own, and with no `d` or
     /// one a symbol cannot carry ([`MAX_DIMENSION_MM`]).
     #[must_use]
-    pub fn with_plug_size(mut self, convention: Convention, d: Option<f64>) -> Self {
+    pub fn with_plug_size(mut self, convention: Convention, d: Option<f64>, sides: [bool; 2]) -> Self {
         if convention == Convention::AwsA2_4_2020 {
-            for side in [&mut self.arrow_side, &mut self.other_side].into_iter().flatten() {
+            for (side, has) in [&mut self.arrow_side, &mut self.other_side].into_iter().zip(sides) {
+                let Some(side) = side.as_mut().filter(|_| has) else { continue };
                 if side.kind == Kind::Plug && side.size.is_none() {
                     side.size = d.filter(|d| dimension(*d).is_ok()).map(Size::Nominal);
                 }
             }
         }
         self
+    }
+
+    /// The sides (arrow, other) with a plug's sign.
+    pub fn plug_sides(&self) -> [bool; 2] {
+        [&self.arrow_side, &self.other_side].map(|side| side.as_ref().is_some_and(|side| side.kind == Kind::Plug))
     }
 
     /// Write a groove's root gap and included angles ([the arrow side's, the other side's]; the

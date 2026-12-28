@@ -63,8 +63,8 @@ told by the build of the weld's bead and is not part of the saved record, so it 
 hole when the bead is built again. The arrow stays where the weld was picked, as for every
 plug weld. A saved symbol with a size of its own shows that size; editing that weld in
 the Weld panel replaces its symbol. A weld converted to bodies has no bead and shows no
-diameter. Slots, countersunk, counterbored and slanting holes, and a hole filled through
-several plates, show no size. Depth of filling, countersink angle and pitch are not drawn,
+diameter. Slots, countersunk, counterbored and slanting holes, a hole in a plate whose contact
+face is stored as a spline surface, and a hole filled through several plates, show no size. Depth of filling, countersink angle and pitch are not drawn,
 and the ISO 2553 plug symbol carries no size yet.
 
 ISO A's two reference lines have equal extents. Identical double-sided welds omit the dashed

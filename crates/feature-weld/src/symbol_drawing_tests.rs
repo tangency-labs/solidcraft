@@ -778,7 +778,7 @@ fn an_aws_plug_sign_takes_its_hole_s_diameter_on_its_left() {
     let plug = |size: Option<Size>| WeldSide { kind: Kind::Plug, size, length_mm: None, ..fillet(5.0) };
     let n = Weld { arrow_side: Some(plug(None)), other_side: Some(fillet(5.0)), all_round: false, field: false, tail: None };
     let aws = Convention::AwsA2_4_2020;
-    let sized = n.clone().with_plug_size(aws, Some(12.7));
+    let sized = n.clone().with_plug_size(aws, Some(12.7), [true; 2]);
     assert_eq!(sized.other_side, n.other_side, "a fillet keeps its own size");
     let one = Weld { other_side: None, ..sized };
     let d = draw(&one, aws);
@@ -787,13 +787,14 @@ fn an_aws_plug_sign_takes_its_hole_s_diameter_on_its_left() {
     assert_eq!(size.text, "12.7");
     assert!(size.baseline.x + size.width_mm < sign, "left of the sign at {sign}: {size:?}");
     for none in [None, Some(MAX_DIMENSION_MM + 1.0)] {
-        assert_eq!(n.clone().with_plug_size(aws, none), n);
+        assert_eq!(n.clone().with_plug_size(aws, none, [true; 2]), n);
     }
     for c in [a(IdentificationLine::Below), Convention::Iso2553_2019B] {
-        assert_eq!(n.clone().with_plug_size(c, Some(12.7)), n);
+        assert_eq!(n.clone().with_plug_size(c, Some(12.7), [true; 2]), n);
     }
+    assert_eq!(n.clone().with_plug_size(aws, Some(12.7), [false, true]), n, "the weld has no plug on that side");
     let given = Weld { arrow_side: Some(plug(Some(Size::Nominal(10.0)))), ..n };
-    assert_eq!(given.clone().with_plug_size(aws, Some(12.7)), given);
+    assert_eq!(given.clone().with_plug_size(aws, Some(12.7), [true; 2]), given);
 }
 
 /// ISO 2553:2019 Table 1 No. 22: a stake weld is a narrow triangle standing on its point on the

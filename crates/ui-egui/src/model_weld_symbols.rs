@@ -62,6 +62,8 @@ pub(crate) struct Shown {
     /// W<number>, or the weld's label.
     pub(crate) name: String,
     symbol: weld::Weld,
+    /// The sides (arrow, other) the weld itself has a plug on, whatever symbol it was given.
+    plug_sides: [bool; 2],
     convention: weld::Convention,
     /// Where it stands now; None: its joint is no longer found between its parts.
     place: Option<Stand>,
@@ -170,15 +172,16 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     if let Some(hit) = PLUGS_SIZED.with(|c| c.borrow().as_ref().filter(same).map(|(.., sized)| sized.clone())) {
         return hit;
     }
-    let size = |w: &Shown| Shown { symbol: w.symbol.clone().with_plug_size(w.convention, plugs.get(&w.id).copied()), ..w.clone() };
+    let size = |w: &Shown| Shown { symbol: w.symbol.clone().with_plug_size(w.convention, plugs.get(&w.id).copied(), w.plug_sides), ..w.clone() };
     let sized: Arc<Vec<Shown>> = Arc::new(welds.iter().map(size).collect());
     PLUGS_SIZED.with(|c| *c.borrow_mut() = Some((welds, plugs, sized.clone())));
     sized
 }
 
-/// The hole diameter of each plug weld whose bead is up to date, by weld id.
+/// The hole diameter of each plug weld whose bead is up to date, by weld id. None while a motion
+/// study shows its parts with parameters of its own: its holes are not the design's.
 fn plug_sizes(app: &SolveApp) -> BTreeMap<u64, f64> {
-    if app.session.doc.welds.is_empty() {
+    if app.session.doc.welds.is_empty() || crate::dialogs_motion::preview_world(app).is_some() {
         return BTreeMap::new();
     }
     app.session.weld_plug_sizes(&crate::open_meshing::still_world(app))
@@ -224,6 +227,11 @@ fn unsized_worked(app: &SolveApp) -> Arc<Vec<Shown>> {
                 id: record.id,
                 name,
                 symbol,
+                plug_sides: if record.settings.weld_type == "plug" || record.settings.other_side.as_ref().is_some_and(|o| o.weld_type == "plug") {
+                    record.settings.symbol().map_or([false; 2], |own| own.plug_sides())
+                } else {
+                    [false; 2]
+                },
                 convention: convention(record),
                 place,
                 weld_type: record.settings.weld_type.clone(),
@@ -449,7 +457,8 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             // stands: a plug picked on another hole has none here until Done
             let saved = plug_sizes(app).get(&id).and_then(|d| format_number(*d).ok());
             let size = state.panel.plug_size.filter(|d| saved.is_some() && format_number(*d).ok() == saved);
-            let symbol = symbol.with_plug_size(crate::weld_panel::symbol::convention(&state.panel), size);
+            let sides = symbol.plug_sides();
+            let symbol = symbol.with_plug_size(crate::weld_panel::symbol::convention(&state.panel), size, sides);
             // a colour still being typed shows the saved one
             let look = crate::weld_panel::symbol::look(&state.panel).unwrap_or_else(|_| state.panel.symbol_look.clone());
             (id, symbol, crate::weld_panel::symbol::convention(&state.panel), look)

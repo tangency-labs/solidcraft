@@ -148,7 +148,9 @@ pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
 /// The symbol as it is drawn: [`record`], a plug weld's sized by its hole as the parts have it now.
 /// That size is not in the symbol Done saves, so the symbol follows the hole.
 pub(crate) fn shown(state: &WeldPanelState) -> weld::Result<weld::Weld> {
-    Ok(record(state)?.with_plug_size(convention(state), state.plug_size))
+    let symbol = record(state)?;
+    let sides = symbol.plug_sides();
+    Ok(symbol.with_plug_size(convention(state), state.plug_size, sides))
 }
 /// A face's saved name.
 pub(crate) fn face_name(face: Face) -> &'static str {

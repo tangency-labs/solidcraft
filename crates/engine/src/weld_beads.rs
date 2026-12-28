@@ -246,6 +246,8 @@ struct Built {
     /// design's own picture, never the world they were built on, and comparing every body of it
     /// for every weld at every frame held the window thread (pg-merge, 17 Dec).
     seen: Vec<Weak<ModelState>>,
+    /// The last world found not to be [`untouched`], likewise.
+    stale: Weak<ModelState>,
     /// The parts of `model` the beads touch besides the picked ones ([`touched`]); the design ties
     /// them ([`solidcraft_doc::Document::weld_touches`]).
     touches: BTreeSet<String>,
@@ -314,12 +316,18 @@ fn untouched(built: &Built, now: &Arc<ModelState>) -> bool {
     changed.iter().all(|c| clear(&c.body, region))
 }
 
-/// [`untouched`], with the worlds it said yes of remembered in `built`.
+/// [`untouched`], its answers remembered in `built`: both the view and the symbols ask at every frame.
 fn current_on(built: &mut Built, model: &Arc<ModelState>) -> bool {
     if built.seen.iter().any(|w| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, model))) {
         return true;
     }
+    if built.stale.upgrade().is_some_and(|w| Arc::ptr_eq(&w, model)) {
+        return false;
+    }
     let now = untouched(built, model);
+    if !now {
+        built.stale = Arc::downgrade(model);
+    }
     if now && !Arc::ptr_eq(&built.model, model) {
         // the few worlds the view draws in turn; a dropped one is let go
         built.seen.retain(|w| w.strong_count() > 0);
@@ -389,6 +397,7 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
         course,
         region: Some(region),
         seen: Vec::new(),
+        stale: Weak::new(),
         touches: built.touches.clone(),
     })
 }
@@ -914,7 +923,19 @@ fn keep_rebuilt(
     let course = course(&weld.settings, model);
     held.built.insert(
         weld.id,
-        Built { model: model.clone(), settings: weld.settings, name: weld.name, beads, notices, course, region, failed, seen: Vec::new(), touches },
+        Built {
+            model: model.clone(),
+            settings: weld.settings,
+            name: weld.name,
+            beads,
+            notices,
+            course,
+            region,
+            failed,
+            seen: Vec::new(),
+            stale: Weak::new(),
+            touches,
+        },
     );
 }
 
@@ -979,7 +1000,19 @@ impl Session {
             }
             held.built.insert(
                 id,
-                Built { model, settings: weld.settings.clone(), name, beads, notices, course, region, failed: None, seen: Vec::new(), touches },
+                Built {
+                    model,
+                    settings: weld.settings.clone(),
+                    name,
+                    beads,
+                    notices,
+                    course,
+                    region,
+                    failed: None,
+                    seen: Vec::new(),
+                    stale: Weak::new(),
+                    touches,
+                },
             );
             held.shown = None;
         }
@@ -1021,10 +1054,8 @@ impl Session {
                 }
             }
         }
-        if self.doc.weld_bodies.iter().any(|b| sizes.contains_key(&b.weld)) {
-            for id in self.converted_welds() {
-                sizes.remove(&id);
-            }
+        for id in self.converted_among(|id| sizes.contains_key(&id)) {
+            sizes.remove(&id);
         }
         sizes
     }
@@ -1212,6 +1243,7 @@ impl Session {
                     region: None,
                     failed: None,
                     seen: Vec::new(),
+                    stale: Weak::new(),
                     touches,
                 },
             );
@@ -1497,7 +1529,12 @@ impl Session {
     /// The welds that are bodies of the model now (`weld.to_bodies`, #24180 W78): a feature made
     /// from them builds, and its body was not deleted since. Their own beads are not drawn.
     pub fn converted_welds(&self) -> BTreeSet<u64> {
-        if self.doc.weld_bodies.is_empty() {
+        self.converted_among(|_| true)
+    }
+
+    /// [`Session::converted_welds`] of the welds `asked` for, by id.
+    fn converted_among(&self, asked: impl Fn(u64) -> bool) -> BTreeSet<u64> {
+        if !self.doc.weld_bodies.iter().any(|b| asked(b.weld)) {
             return BTreeSet::new();
         }
         let built = |id: u64| self.model.result(id).filter(|r| !r.skipped && r.error.is_none());
@@ -1520,7 +1557,7 @@ impl Session {
             let from = at.get(&feature).copied().unwrap_or(usize::MAX);
             made.state.bodies.iter().any(|b| b.feature == feature && !removes.iter().any(|&(i, name)| i > from && name == b.name))
         };
-        self.doc.weld_bodies.iter().filter(|b| stands(b.feature)).map(|b| b.weld).collect()
+        self.doc.weld_bodies.iter().filter(|b| asked(b.weld) && stands(b.feature)).map(|b| b.weld).collect()
     }
 
     /// The weld whose bead body `name` of the model is, converted (`weld.to_bodies`), while the
