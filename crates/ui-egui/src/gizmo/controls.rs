@@ -1,6 +1,7 @@
 //! Captured spatial controls. The host supplies a declaration and owns
 //! the edit transaction. Motion, selection and navigation own admission.
 use super::{Change, Drag, Handle, Proj, Style, Triad, interact, mm_per_px, view_plane_basis};
+use crate::input_sources::{Phase, Pointers, Source};
 use cad_geom::{affine, det, displacement::Pair, vector};
 use cad_values::Vec3;
 use egui::{Context, Id, Painter, Pos2, Response, Stroke, Ui};
@@ -60,6 +61,7 @@ type Declaration = (ManipulationSet, NodeId, Candidate);
 pub(crate) struct Controls<'a> {
     pub epoch: u64,
     pub declare: &'a dyn Fn(Handle, [Vec3; 2]) -> Option<Declaration>,
+    pub pointers: &'a Pointers,
 }
 
 /// Convert the reducer's accepted absolute values to the displacement
@@ -88,8 +90,10 @@ struct Capture {
     handle: Handle,
     basis: [Vec3; 2],
     initial: Candidate,
+    last: (Change, Candidate),
     solver: Resolver,
     head: Option<(Pos2, egui::Vec2, f64)>,
+    contact: Option<(Source, i64)>,
 }
 
 impl Capture {
@@ -119,10 +123,15 @@ impl Capture {
         let (set, operation, initial) = (controls.declare)(handle, basis)?;
         let sample = if head.is_some() { Sample::Point(xyz(t.center)) } else { ray(proj, from) };
         let solver = Resolver::begin(&set, &operation, initial, sample).ok()?;
-        Some(Self { epoch: controls.epoch, proj: *proj, triad: *t, handle, basis, initial, solver, head })
+        let last = (change(handle, basis, initial, initial)?, initial);
+        let contact = grabbed(controls.pointers, from);
+        Some(Self { epoch: controls.epoch, proj: *proj, triad: *t, handle, basis, initial, last, solver, head, contact })
     }
 
-    fn sample(&mut self, point: Pos2, step: f64) -> Option<(Change, Candidate)> {
+    fn sample(&mut self, point: Pos2, step: f64) -> (Change, Candidate) {
+        if !point.is_finite() {
+            return self.last;
+        }
         let sample = match self.head {
             Some((from, dir, scale)) => {
                 let px = solidcraft_kernel::form_maths::pixel_component((point - from).into(), dir.into());
@@ -132,8 +141,12 @@ impl Capture {
         };
         let step = if matches!(self.handle, Handle::Ring(_)) { 5f64.to_radians() } else { step };
         let snap = if crate::tool_modifiers::manipulator_free() { Snap::Free } else { Snap::Step(step) };
-        let next = self.solver.resolve(sample, snap).ok()?;
-        Some((change(self.handle, self.basis, self.initial, next)?, next))
+        if let Ok(next) = self.solver.resolve(sample, snap)
+            && let Some(delta) = change(self.handle, self.basis, self.initial, next)
+        {
+            self.last = (delta, next);
+        }
+        self.last
     }
 
     fn valid(&self, t: &Triad, epoch: u64) -> bool {
@@ -172,10 +185,30 @@ pub(crate) fn take_cancel(ctx: &Context, id: Id) -> bool {
     ctx.data_mut(|d| d.remove_temp::<bool>(id.with("cancelled")).unwrap_or_default())
 }
 
-fn position(response: &Response, started: bool) -> Option<(Pos2, bool)> {
+fn grabbed(pointers: &Pointers, from: Pos2) -> Option<(Source, i64)> {
+    pointers
+        .frame()
+        .events
+        .iter()
+        .find(|e| e.phase == Phase::Down && e.is_primary && e.on_canvas && e.sample.pos == from)
+        .map(|e| (e.source, e.id))
+        .or_else(|| pointers.contacts().iter().find(|c| c.on_canvas && c.start == from).map(|c| (c.source, c.id)))
+}
+
+fn position(response: &Response, started: bool, pointers: &Pointers, contact: Option<(Source, i64)>) -> Option<(Pos2, bool)> {
     let ctx = &response.ctx;
-    if !ctx.input(|i| i.focused) {
+    let frame = pointers.frame();
+    if !response.enabled() || !ctx.input(|i| i.focused) || frame.lost || frame.dropped != 0 {
         return None;
+    }
+    // A native cancellation may be accompanied by a synthetic egui Up.
+    for event in frame.events.iter().filter(|e| Some((e.source, e.id)) == contact) {
+        if event.phase == Phase::Cancel {
+            return None;
+        }
+        if event.phase == Phase::Up && event.button.is_none_or(|button| button == 0) {
+            break;
+        }
     }
     if let Some(point) = edge(ctx, false) {
         return Some((point, true));
@@ -218,14 +251,13 @@ pub(crate) fn show_controls(
             Capture::begin(&controls, proj, t, handle, from, &shapes)?
         }
     };
-    let Some((at, done)) = position(&r, started) else {
+    let Some((at, done)) = position(&r, started, controls.pointers, capture.contact) else {
         lost(ctx, id);
         return None;
     };
-    let Some((change, next)) = capture.sample(at, step) else {
-        lost(ctx, id);
-        return None;
-    };
+    // Keep reporting the cached value through geometric misses, including Up.
+    // The host uses this feedback to distinguish a live grip from a vanished one.
+    let (change, next) = capture.sample(at, step);
     crate::tool_modifiers::set_manipulator_dragging(true);
     if let Change::Translate(delta) = change {
         let origin = xyz(capture.triad.center);
@@ -260,10 +292,14 @@ struct Rotation {
     last: f64,
     projected: bool,
     grab: (Pos2, Sample),
+    contact: Option<(Source, i64)>,
 }
 
 impl Dial {
     fn point(&self, proj: &Proj, at: Pos2, last: f64, projected: bool) -> Option<Sample> {
+        if !at.is_finite() {
+            return None;
+        }
         if !projected {
             return Some(ray(proj, at));
         }
@@ -277,7 +313,13 @@ impl Dial {
 
     /// The caller paints and admits the grip; retain its projected branch
     /// through edge-on views and count turns in the common angular resolver.
-    pub(crate) fn sample(&self, proj: &Proj, response: &Response, declare: impl FnOnce() -> Option<Declaration>) -> Option<(Candidate, bool, bool)> {
+    pub(crate) fn sample(
+        &self,
+        proj: &Proj,
+        response: &Response,
+        pointers: &Pointers,
+        declare: impl FnOnce() -> Option<Declaration>,
+    ) -> Option<(Candidate, bool, bool)> {
         let ctx = &response.ctx;
         let id = response.id;
         let saved = ctx.data(|d| d.get_temp::<Rotation>(id));
@@ -297,10 +339,10 @@ impl Dial {
                 let projected = affine::direction_cosine(xyz(self.axis), xyz(proj.ray(from).1))?.abs() <= 0.05;
                 let sample = self.point(proj, from, last, projected)?;
                 let solver = Resolver::begin(&set, &operation, Candidate::Turn(last), sample).ok()?;
-                Rotation { dial: *self, proj: *proj, solver, last, projected, grab: (from, sample) }
+                Rotation { dial: *self, proj: *proj, solver, last, projected, grab: (from, sample), contact: grabbed(pointers, from) }
             }
         };
-        let Some((at, done)) = position(response, started) else {
+        let Some((at, done)) = position(response, started, pointers, state.contact) else {
             lost(ctx, id);
             return None;
         };
@@ -308,15 +350,14 @@ impl Dial {
         // Reuse the original branch of an edge-on projection on return.
         // The resolver distinguishes a true return from a complete winding.
         let point = if at == state.grab.0 { Some(state.grab.1) } else { state.dial.point(&state.proj, at, state.last, state.projected) };
-        let Some(Candidate::Turn(angle)) = point.and_then(|sample| state.solver.resolve_dial(sample, snap).ok()) else {
-            lost(ctx, id);
-            return None;
-        };
+        if let Some(Candidate::Turn(angle)) = point.and_then(|sample| state.solver.resolve_dial(sample, snap).ok()) {
+            state.last = angle;
+        }
+        let angle = state.last;
         crate::tool_modifiers::set_manipulator_dragging(true);
         if done {
             cancel(ctx, id)
         } else {
-            state.last = angle;
             ctx.data_mut(|d| d.insert_temp(id, state));
         }
         Some((Candidate::Turn(angle), started, done))

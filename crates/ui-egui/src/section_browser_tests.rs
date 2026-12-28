@@ -1385,3 +1385,41 @@ fn the_dialogs_delete_takes_a_saved_sections_cut_off_the_model() {
     assert_eq!(h.app.session.section.len(), 1, "one plane, the dialog's");
     assert!(!h.app.session.doc.saved_sections.iter().any(|x| x.name == "Cut A"), "the deleted section is not saved back");
 }
+
+#[test]
+fn section_keeps_its_pivot_grip_without_translation_arrows() {
+    use solidcraft_kernel::api::Vec3;
+    for view in [Vec3::Z, Vec3::new(1.0, -1.0, 1.0)] {
+        check_section_pivot(view);
+    }
+}
+
+fn check_section_pivot(view: solidcraft_kernel::api::Vec3) {
+    let mut h = harness();
+    h.app.preferences.viewport_section_status = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.cam = h.app.cam.looking_from(view);
+    h.app.cam.target = solidcraft_kernel::api::Vec3::ZERO;
+    h.app.cam.distance = 220.0;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
+    h.app.start("inspect.section");
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let triad = crate::dialogs::section_triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(!crate::gizmo::supports(&proj, &triad, crate::gizmo::Handle::Ball));
+    let grip = crate::scenario::handle_at("move_ball").unwrap();
+    assert!(grip.distance(proj.to_screen(triad.center).unwrap()) < 1.0);
+    assert!(crate::gizmo::contains_pointer(&proj, &triad, grip));
+    let arrow = crate::scenario::handle_at("arrow").unwrap();
+    assert_eq!(grip.distance(arrow) < crate::gizmo::HIT_TOLERANCE, view == solidcraft_kernel::api::Vec3::Z);
+    let angles = section_angles(&h);
+    let offset = section_dialog(&h).0;
+    h.step(&json!({"drag":[{"handle":"move_ball"},{"world":[10.,5.,0.]}],"steps":12})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.extra.contains_key("pivot"), "pivot not grabbed from {view:?}");
+    assert!(!d.extra.contains_key("pivot_grab"));
+    let moved = crate::dialogs::section_triad(&h.app, d).unwrap().center;
+    assert!(moved.x > 0.0 && moved.y > 0.0 && moved.z.abs() < 1e-8, "from {view:?}: {moved:?}");
+    assert_eq!(section_angles(&h), angles);
+    assert_eq!(section_dialog(&h).0, offset);
+}
