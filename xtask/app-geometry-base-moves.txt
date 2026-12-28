@@ -5,38 +5,20 @@
 # crates have it at `main` (a hand-port of solidcore's cad-geom into crates/math is the port's,
 # not main's). Each baseline move rewrites this file: set the three commits, run
 # `cargo xtask app-geometry --print-moves`, and give each site its reason. Sorted.
-base 5ccdd963a6
-previous 1b9e1b5490
-main 1551075095
-crates/kernel/services/src/form_offset.rs:bound_aims c37 main's solidcore-forms offset (#40710): a cage's points moved so the wall comes out as thick as asked (PF10643)
-crates/kernel/services/src/form_offset.rs:face_areas c37 main's solidcore-forms offset (#40710): a cage's points moved so the wall comes out as thick as asked (PF10643)
-crates/kernel/services/src/form_offset.rs:offset_aims c37 main's solidcore-forms offset (#40710): a cage's points moved so the wall comes out as thick as asked (PF10643)
-crates/kernel/src/body.rs:Body::touching_faces c37 main's #41893 (kernel-solidcore body.rs): whether two exact normals face each other; the contact itself is scx_bodyq::flush_contact's
-crates/kernel/src/body.rs:points_across c37 main's #41893: points on a display mesh's triangles to ask scx at
-crates/kernel/src/build.rs:PathSeg::with_plane_crossings c37 main's #35968 (cad-geom path.rs): the side of a rail's plane crossing; scx has no such helper by name (PF10643)
-crates/kernel/src/feature_simplify.rs:FaceChains::assemble c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:FaceChains::face_normal c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:FaceChains::is_planar c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:FaceChains::new c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:FaceChains::rebuild_planar c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:FaceChains::rebuild_ruled_wall c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:add c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:cross c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:dot c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:inside c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:loops_clear c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:norm c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:orient c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:point_segment c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:point_segment_2d c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:ring_area c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:sub c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:thin_mesh_to_fit c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/feature_simplify.rs:triangle_distance c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
-crates/kernel/src/loft_rails.rs:passes c37 main's #35968 (kernel-solidcore loft_rails.rs): whether a rail passes a section's plane (PF10643)
-crates/kernel/src/loft_shape.rs:off_section c37 split out of rail_off_section, which has the rest: the same maths
-crates/kernel/src/surfaces.rs:missing_part c37 main's #41938: middles of display triangles, moved onto scx's exact face before anything is asked
-crates/math/src/plane_geom.rs:gaps_beside_segment c37 main's cad-geom plane_geom.rs: the free space beside a segment; scx has none by name (PF10643)
-crates/math/src/sketch.rs:crossing_along c37 main's cad-geom sketch.rs (#39483): scx has none by name (PF10643)
-crates/math/src/sketch.rs:loop_with_lines_moved c37 main's cad-geom sketch.rs (#39483): to move into scx, PF10963
-crates/math/src/sketch.rs:side_lines c37 main's cad-geom sketch.rs (#39483): scx has none by name (PF10643)
+base b97cd00482
+previous 5ccdd963a6
+main a892a8b7ea
+crates/engine/src/cmd/clearance.rs:clearance_at_rigor c38 the body of `clearance`, split off to run at the design's rigor (decision 193): the same lines
+crates/kernel/src/bridge.rs:SurfaceEval::kept_side c38 main's kernel-solidcore matchsurf.rs kept_side: which side of a knot a face keeps; the spline itself is read by scx
+crates/kernel/src/bridge.rs:parameter_step c38 main's step in u, v along a tangent, used by kept_side
+crates/kernel/src/point_path.rs:sketch_record_ellipse c38 main's #40200 (kernel-api brep_values.rs): a sketch ellipse as scx's own curve; only the plane's normal is worked out here
+crates/kernel/src/surface_ruled.rs:turns_back c38 main's #41874: a ruled strip that turns back is refused; reads scx's enclosures (PF10915)
+crates/math/src/affine.rs:normal_matrix c38 main's cad-geom affine.rs: scx's base crates have none (PF10918)
+crates/math/src/polyline.rs:smooth_runs c38 main's cad-geom polyline.rs: scx's base crates have none (PF10918)
+crates/math/src/rigid.rs:Rigid3::seen_apart c38 main's cad-geom rigid.rs: scx's base crates have none (PF10918)
+crates/math/src/sketch.rs:along_segment c38 main's cad-geom sketch.rs: scx's base crates have none (PF10918)
+crates/math/src/spread.rs:Spread::of_inertia c38 main's cad-geom spread.rs (#40765): how a solid's material lies, the eigenvalues from scx (PF10918)
+crates/math/src/spread.rs:Spread::seen_from c38 main's cad-geom spread.rs (#40765): how a solid's material lies, the eigenvalues from scx (PF10918)
+crates/math/src/spread.rs:Spread::size c38 main's cad-geom spread.rs (#40765): how a solid's material lies, the eigenvalues from scx (PF10918)
+crates/math/src/spread.rs:root c38 main's cad-geom spread.rs (#40765): how a solid's material lies, the eigenvalues from scx (PF10918)
+crates/math/src/spread.rs:row c38 main's cad-geom spread.rs (#40765): how a solid's material lies, the eigenvalues from scx (PF10918)
