@@ -1,0 +1,1 @@
+make: a frame member anchored at the centroid of a profile with a conic edge stands on its exact centroid, which even steps of a heavy conic's parameter missed (#42082)

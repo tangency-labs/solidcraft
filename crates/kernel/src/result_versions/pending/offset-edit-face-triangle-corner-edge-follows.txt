@@ -1,0 +1,1 @@
+offset: Edit Face with Convert to freeform on an open body takes along the edge standing on a flat triangle's corner where two net points meet, which kept its old end (#39640)
