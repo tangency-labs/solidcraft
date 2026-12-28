@@ -303,6 +303,18 @@ impl std::fmt::Display for ThickWall {
     }
 }
 
+/// Two faces Surface Offset moved through each other (tangency-labs/solidcraft#40106): they share no
+/// edge, so nothing trims their offsets where they cross, and the new sheet passes through itself.
+/// Said with the result, which is built as asked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OffsetsCross {
+    /// The two faces whose offsets cross, by index in the face order of the body they were picked
+    /// on, ascending.
+    pub faces: [usize; 2],
+    /// A point where the offsets cross.
+    pub at: Vec3,
+}
+
 /// Picked faces Surface Offset moved apart though [`OffsetCorners::Extended`] asked them
 /// joined (tangency-labs/solidcraft#32027): the joined offset could not be made of them (it
 /// could not be closed, would leave a face out, or the faces cannot be joined as they are: they

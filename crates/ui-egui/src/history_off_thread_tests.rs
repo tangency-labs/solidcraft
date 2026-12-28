@@ -4051,7 +4051,7 @@ fn compute_all_is_built_beside_the_window_and_not_again_on_it() {
 /// their relative paths, both picked in the Browser, and the two linked components. Every
 /// command computes off the window thread.
 fn two_linked_plates(tag: &str) -> (Harness, [u64; 2], std::path::PathBuf) {
-    let folder = std::env::temp_dir().join(format!("solidcraft-break-link-{tag}-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("solidcraft-break-links-off-thread-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(folder.join("parts")).unwrap();
     let mut h = Harness::new();
