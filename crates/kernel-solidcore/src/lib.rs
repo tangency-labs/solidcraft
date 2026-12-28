@@ -186,6 +186,7 @@ mod matchsurf;
 mod measure;
 mod memory;
 mod mesh_cache;
+mod mesh_centres;
 mod mesh_export;
 mod meshbody;
 #[cfg(test)]
@@ -549,7 +550,7 @@ pub use iso::MAX_ISO_COUNT;
 pub use iso::iso_curves;
 pub use iso::iso_grid;
 pub use loft_blend::closed_loft;
-pub use loft_blend::loft_blend;
+pub use loft_blend::{loft_blend, loft_blend_strips};
 pub use loft_centerline::loft_along_centerline;
 pub use loft_centerline::loft_rail_runs_through_middles;
 pub use loft_centerline::loft_sheet_along_centerline;
@@ -728,7 +729,9 @@ pub use rigor::with_rigor;
 pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
 pub use solidcraft_kernel_api::OffsetCorners;
 pub use solidcraft_kernel_api::OffsetKeptApart;
+pub use solidcraft_kernel_api::OffsetsCross;
 pub use solidcraft_kernel_api::op_values::ClosedLoftSection;
+pub use solidcraft_kernel_api::{FurtherSide, OtherThere, ShortSides};
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
@@ -886,7 +889,7 @@ pub use surface_kind::terminals;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
 pub use surface_kind::weld_section_ends;
-pub use surface_offset::{offset_surface, offset_surface_with};
+pub use surface_offset::{offset_surface, offset_surface_with, offsets_that_cross};
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
 pub use surface_ruled::RuledCorners;
