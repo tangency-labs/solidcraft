@@ -13561,6 +13561,78 @@ fn box_under_overhang() -> Body {
         .unwrap()
 }
 
+/// Two bars of 18 x 5 along x, the second turned 25° about x and moved 14.25 along y, with an arm
+/// lofted between their ends at x = 20 and x = 35: a part where a loft's
+/// slightly twisted sides meet a flat end face.
+#[allow(clippy::disallowed_methods)] // the test's own part, not ops computing geometry
+fn bars_with_a_twisted_arm() -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let (s, c) = 25f64.to_radians().sin_cos();
+    let section = |x: f64, turned: bool| -> Vec<Curve> {
+        let p = [[0.0, 0.0], [18.0, 0.0], [18.0, 5.0], [0.0, 5.0]].map(|[y, z]| {
+            if turned {
+                [x, y * c - z * s + 14.25, y * s + z * c]
+            } else {
+                [x, y, z]
+            }
+        });
+        (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect()
+    };
+    let part = |from: Vec<Curve>, to: Vec<Curve>| {
+        solidcore_ops::sweep::loft(&[from, to], 1, true).unwrap()
+    };
+    let mut body = part(section(0.0, false), section(20.0, false));
+    for tool in [
+        part(section(35.0, true), section(70.0, true)),
+        part(section(20.0, false), section(35.0, true)),
+    ] {
+        body = boolean(body, tool, BooleanOp::Union).unwrap().unwrap();
+    }
+    body
+}
+
+/// Two rounds in one blend whose edges are opposite each other at a corner of four, on
+/// [`bars_with_a_twisted_arm`]: the bottom's and the side's edge at x = 20, which end at one
+/// corner and share no face. Rounded together they were refused at every radius, where each was
+/// built alone, and both one after the other.
+///
+/// The material the two take off, worked out apart from the kernel: for each edge the ball's
+/// centre for each place along it is solved from its distance r to the bar's flat wall and to the
+/// arm's bilinear one; the space between the two walls and the envelope of those balls, cut by
+/// the part's other two walls, is summed over a grid of 3000 x 6000 columns. A grid of
+/// 1500 x 3000 gives the same to 1 in 10,000. The bottom's walls meet flat at the corner, so its
+/// round has no depth there for the other one to share.
+#[test]
+fn rounds_on_opposite_edges_of_a_twisted_corner_build_together() {
+    all_fixes();
+    let (bottom, side) = ([20.0, 9.0, 0.0], [20.0, 0.0, 2.5]);
+    for (r, want) in [
+        (0.5, 0.005_213 + 0.020_653),
+        (2.0, 0.079_336 + 0.330_336),
+        (6.0, 0.633_335 + 2.978_625),
+    ] {
+        for picks in [[bottom, side], [side, bottom]] {
+            let b = bars_with_a_twisted_arm();
+            let before = b.volume(1e-10).unwrap();
+            let edges = picks.map(|at| edge_at(&b, at));
+            blend(&b, Blend::Round, &edges, &[r; 2], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{picks:?} r {r}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{picks:?} r {r}: {}", report.text);
+            let taken = before - b.volume(1e-10).unwrap();
+            assert!(
+                (taken - want).abs() < 1e-3 * want,
+                "{picks:?} r {r}: taken {taken:.6}, {want:.6}"
+            );
+        }
+    }
+}
+
 /// A round of r, or a chamfer of 2, on the concave edge E between the box's side y = -25 and
 /// the block's tapered side T above it, alone (solidcore#3330). The air between them is a
 /// wedge of 180° - 52°, so a round's rails lie t = r tan 26° from E and its section is the
