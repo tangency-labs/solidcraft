@@ -22,7 +22,7 @@ use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve2};
 use solidcraft_geom::bspline::{HPoint, SplineError};
 use solidcraft_geom::fill_general::{Across, MAX_FILL_POINTS, Station};
-use solidcraft_geom::fill_iso::{IsoEdge, IsoFill, IsoSpec};
+use solidcraft_geom::fill_iso::{IsoEdge, IsoFill, IsoSpec, PlainFill};
 use solidcraft_geom::fill_matched::{MatchedFill, MatchedSpec};
 use solidcraft_geom::prelude::*;
 
@@ -271,17 +271,55 @@ fn general_fill(
         beside.push(if order == Continuity::G0 { None } else { Some(Beside::new(record, p.edge, p.forward, order, size)?) });
     }
     let mut across = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Option<Across>>, String> {
+        // The fill asks this again for every finer space it tries, so a cancelled one stops there.
+        if crate::watch::stopped() {
+            return Err("cancelled".into());
+        }
         match beside.get(k) {
             None => Err("no such edge".into()),
             Some(None) => Ok(vec![None; ts.len()]),
             Some(Some(side)) => ts.iter().map(|t| side.across(record, *t).map_err(|e| e.to_string())).collect(),
         }
     };
-    let spec =
-        IsoSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), crown, corner_turn: CORNER_TURN_DEG.to_radians(), points };
-    let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
-    let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
-    refuse_flat_corners(&made)?;
+    let spec = IsoSpec {
+        tol: face_tolerance(body),
+        angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(),
+        crown,
+        corner_turn: CORNER_TURN_DEG.to_radians(),
+        points,
+        refused: None,
+    };
+    let mut filled = |spec: &IsoSpec| {
+        solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, spec)
+            .map_err(|e| if crate::watch::stopped() { crate::watch::cancelled_error("patch") } else { spline_error(e) })
+    };
+    let mut fill = filled(&spec)?;
+    let sheet = |fill: &IsoFill| {
+        let made = quilt_body(body, record, &pieces, fill, face_tolerance(body))?;
+        refuse_flat_corners(&made).map(|()| made)
+    };
+    let mut made = sheet(&fill);
+    // A fill weighed another way that does not sew to the body is no better, where the plain one
+    // does: the shared edges are then off one of the faces they join.
+    if let Some(plain) = fill.plain.take() {
+        let sews = |made: &Body| crate::validation::validating(crate::Validation::EachStep, || crate::surfaces::stitch(&[body, made], 0.0)).0.is_ok();
+        if !made.as_ref().is_ok_and(sews) {
+            let plain = match plain {
+                PlainFill::Made(plain) => Some(*plain),
+                PlainFill::Refused { folds_only } => filled(&IsoSpec { refused: Some(folds_only), ..spec }).ok(),
+            };
+            if let Some(plain) = plain
+                && let Ok(other) = sheet(&plain)
+                && (made.is_err() || sews(&other))
+            {
+                (fill, made) = (plain, Ok(other));
+            }
+        }
+        if crate::watch::stopped() {
+            return Err(crate::watch::cancelled_error("patch"));
+        }
+    }
+    let made = made?;
     let a = fill.achieved;
     let report = PatchReport {
         general: true,
@@ -2008,6 +2046,38 @@ mod tests {
             let (want, got) = (measure(&solid).unwrap().volume, measure(&closed).unwrap().volume);
             eprintln!("rim cut at {tilt:?}: {edges} intersection curves, planar face, volume {got} against {want}");
             assert!((got - want).abs() < want * 1e-6, "{got} vs {want}");
+        }
+    }
+
+    /// A cancelled patch stops at the next space it tries and says so, not that the loop can't be
+    /// filled.
+    #[test]
+    fn a_cancelled_patch_stops_and_says_so() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CancelAt {
+            polls: AtomicUsize,
+            limit: usize,
+        }
+        impl crate::watch::Watch for CancelAt {
+            fn cancelled(&self) -> bool {
+                self.polls.fetch_add(1, Ordering::Relaxed) >= self.limit
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let (_, open, rim) = cup(&regular(5, 0.3), Vec2::ZERO);
+        let tangent = super::PatchSpec { continuity: super::Continuity::G1, ..super::PatchSpec::default() };
+        let polled = |limit: usize| {
+            let watch = Arc::new(CancelAt { polls: AtomicUsize::new(0), limit });
+            let made = crate::watch::watching(watch.clone(), || super::patch_edges_with(&open, &rim, &tangent));
+            (made, watch.polls.load(Ordering::Relaxed))
+        };
+        let (made, total) = polled(usize::MAX);
+        made.unwrap();
+        assert!(total >= 5, "asked {total} times, less than once for each edge");
+        for limit in [0, total / 2, total - 1] {
+            let e = polled(limit).0.unwrap_err().to_string();
+            assert!(e.contains("cancelled"), "cancelled at {limit} of {total}: {e}");
         }
     }
 

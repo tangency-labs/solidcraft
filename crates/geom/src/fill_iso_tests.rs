@@ -51,7 +51,7 @@ const ALPHA: f64 = 0.5;
 const BETA: f64 = 0.35;
 
 fn spec() -> IsoSpec<'static> {
-    IsoSpec { tol: 1e-6, angle_tol: 0.05f64.to_radians(), crown: 0.0, corner_turn: 1f64.to_radians(), points: &[] }
+    IsoSpec { tol: 1e-6, angle_tol: 0.05f64.to_radians(), crown: 0.0, corner_turn: 1f64.to_radians(), points: &[], refused: None }
 }
 
 /// The arc of the circle about `frame`'s z of radius `r` from angle `a0` to `a1`, on its NURBS
@@ -632,7 +632,7 @@ fn a_zero_unknown_g0_patch_measures_guides_before_accepting_the_initial_surface(
     let quilt = Quilt::new(&edges, &sides, false, &[Vec::new(), Vec::new()], 1).unwrap();
     assert_eq!(quilt.unknowns, 0);
     let points = [Vec3::new(5.0, 5.0, 3.0)];
-    let (quilt, report, _) = solve(quilt, &[], &IsoSpec { points: &points, ..spec() }, 1.0).unwrap();
+    let (quilt, report, _) = solve(quilt, &[], &IsoSpec { points: &points, ..spec() }, 1.0, (Weigh::Sum, &std::cell::Cell::new(0.0)), false).unwrap();
     assert!((report.point_deviation - 1.0).abs() < 1e-10, "an unsolved guide cannot be reported as zero error");
     assert!((quilt.patches[0].eval(0.5, 0.5, 0, 0).unwrap().z - 2.0).abs() < 1e-10);
     let fill = iso_fill(&edges, &mut |_, ts| Ok(vec![None; ts.len()]), &IsoSpec { points: &points, ..spec() }).unwrap();

@@ -569,6 +569,17 @@ pub fn bezier_segment(ctrl: &[HPoint], a: f64, b: f64) -> SplineResult<Vec<HPoin
     Ok(subdivide(&left, a / b).1)
 }
 
+/// The sine of the angle between the tangent planes two sides have where they meet, each given by
+/// its derivatives in u and v there; `None` where one has no normal.
+pub fn joint_turn(before: [Vec3; 2], after: [Vec3; 2]) -> Option<f64> {
+    use cad_geom::vec_geom::Vec3Geom as _;
+    let normal = |[du, dv]: [Vec3; 2]| du.cross(dv).normalized();
+    Some(normal(before)?.cross(normal(after)?).len())
+}
+
+/// Most times [`NurbsSurface::with_a_gentle_net`] halves the spans.
+const GENTLER_ROUNDS: usize = 3;
+
 /// A rational tensor-product B-spline (NURBS) surface. Control point `(i, j)` (i along u, j
 /// along v) is `ctrl[j·count_u + i]`; the domain is `[knots_u[p], knots_u[n]] × …`.
 #[derive(Clone, Debug, PartialEq)]
@@ -777,6 +788,58 @@ impl NurbsSurface {
         NurbsSurface::from_homogeneous(self.degree, knots, ctrl)
     }
 
+    /// Whether the control net doubles back on itself ([`crate::form_fill::net_doubles_back`]).
+    pub fn doubles_back(&self) -> bool {
+        let net: Vec<[f64; 3]> = self.ctrl.iter().filter_map(|h| h.project()).map(|p| [p.x, p.y, p.z]).collect();
+        net.len() == self.ctrl.len() && crate::form_fill::net_doubles_back(&net, self.count[0])
+    }
+
+    /// The sharpest curvature (one over the least radius) of the surface at the middles and near the
+    /// ends of its spans; where it has no normal it has none.
+    pub fn sharpest_curvature(&self) -> f64 {
+        use cad_geom::vec_geom::Vec3Geom as _;
+        let eval = nurbs_surface(self);
+        let domain = self.domain();
+        let at = |d: usize| -> Vec<f64> {
+            let [low, high] = domain[d];
+            let inside = |w: &&[f64]| w[0] < w[1] && w[0] >= low && w[1] <= high;
+            self.knots[d].windows(2).filter(inside).flat_map(|w| [0.05, 0.5, 0.95].map(|x| w[0] + x * (w[1] - w[0]))).collect()
+        };
+        let (us, vs) = (at(0), at(1));
+        let sharpest = |u: f64, v: f64| -> Option<f64> {
+            let jet = eval.jet(u, v)?;
+            let a = jet.du.normalized()?;
+            let b = jet.normal()?.cross(a);
+            let (aa, ab, bb) = (jet.curvature(a, a)?, jet.curvature(a, b)?, jet.curvature(b, b)?);
+            // The larger principal curvature: the mean one and the half difference about it.
+            Some(0.5 * (aa + bb).abs() + (0.25 * (aa - bb) * (aa - bb) + ab * ab).sqrt())
+        };
+        us.iter().flat_map(|u| vs.iter().map(move |v| (*u, *v))).filter_map(|(u, v)| sharpest(u, v)).fold(0.0, f64::max)
+    }
+
+    /// The same surface on a net that doesn't double back, where halving its spans (exact knot
+    /// insertion, at most [`GENTLER_ROUNDS`] times) gives one: a steep smooth bump on few control
+    /// points turns the net at its top by nearly half a turn, and less on the finer nets, which
+    /// lie closer to the surface. A net that doubles back for a fold of the surface keeps doing
+    /// so, and the surface is then returned as it is.
+    pub fn with_a_gentle_net(self) -> SplineResult<NurbsSurface> {
+        let mut finer = self.clone();
+        for _ in 0..GENTLER_ROUNDS {
+            if !finer.doubles_back() {
+                return Ok(finer);
+            }
+            for dir in [Dir::S, Dir::T] {
+                let knots = &finer.knots[dir.pick(0, 1)];
+                let [low, high] = finer.domain()[dir.pick(0, 1)];
+                let middles: Vec<f64> = knots.windows(2).filter(|w| w[0] < w[1] && w[0] >= low && w[1] <= high).map(|w| 0.5 * (w[0] + w[1])).collect();
+                for x in middles {
+                    finer = finer.insert_knot(dir, x)?;
+                }
+            }
+        }
+        Ok(if finer.doubles_back() { self } else { finer })
+    }
+
     /// Restrict a tensor rectangle to a unit chart. Its corners are ordered
     /// origin, U end, opposite, V end, allowing axis swaps and reversals.
     /// Knot insertion in homogeneous coordinates preserves the rational skin.
@@ -897,6 +960,67 @@ fn restrict_row(p: usize, knots: &[f64], ctrl: &[HPoint], range: [f64; 2]) -> Sp
 pub(crate) mod tests {
     use super::*;
     use cad_geom::vec_geom::Vec3Geom as _;
+
+    /// Two planes through the x axis, one of them leaning by 3 in 5 (sine 0.6), at any speed; in
+    /// one plane there is no turn, and a side whose derivatives run along one line has no normal.
+    #[test]
+    fn a_joint_turns_by_the_sine_between_its_tangent_planes() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let flat = [x, Vec3::new(0.0, 1.0, 0.0)];
+        let lean = [x * 7.0, Vec3::new(0.0, 8.0, 6.0)];
+        assert!((joint_turn(flat, lean).unwrap() - 0.6).abs() < 1e-15);
+        assert_eq!(joint_turn(flat, [x * 3.0, Vec3::new(2.0, 5.0, 0.0)]), Some(0.0));
+        assert_eq!(joint_turn(flat, [x, x * 2.0]), None);
+    }
+
+    /// A quarter of a cylinder of radius 4 bends by 1/4 about its axis and not along it; the
+    /// paraboloid `z = x^2 + y^2 / 4` most at its lowest point, the middle of its one span: by 2.
+    #[test]
+    fn the_sharpest_curvature_is_the_larger_principal_one() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let arc = [(4.0, 0.0), (4.0, 4.0), (0.0, 4.0)];
+        let points: Vec<Vec3> = [0.0, 7.0].iter().flat_map(|z| arc.map(|(x, y)| Vec3::new(x, y, *z))).collect();
+        let quarter = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let weights = [1.0, half, 1.0, 1.0, half, 1.0];
+        let cylinder = NurbsSurface::new([2, 1], [quarter.clone(), vec![0.0, 0.0, 1.0, 1.0]], &points, &weights).unwrap();
+        assert!((cylinder.sharpest_curvature() - 0.25).abs() < 1e-12, "{}", cylinder.sharpest_curvature());
+        // x and y from -1 to 1: the net's heights are 1, -1, 1 for a square.
+        let square = [1.0, -1.0, 1.0];
+        let points: Vec<Vec3> = (0..9)
+            .map(|i| Vec3::new((i % 3) as f64 - 1.0, (i / 3) as f64 - 1.0, square[i % 3] + 0.25 * square[i / 3]))
+            .collect();
+        let bowl = NurbsSurface::new([2, 2], [quarter.clone(), quarter], &points, &[1.0; 9]).unwrap();
+        assert!((bowl.sharpest_curvature() - 2.0).abs() < 1e-12, "{}", bowl.sharpest_curvature());
+    }
+
+    /// A cubic net of 5 by 5 points a unit apart, its middle one raised by 60: the lines through
+    /// it turn there by `180 - 2 atan(1 / 60)` = 178.1 degrees, though the surface is a height
+    /// over the plane and never folds. The finer net is the same surface. A flat net is kept.
+    #[test]
+    fn a_steep_bump_gets_a_net_that_does_not_double_back() {
+        let bump = |height: f64| {
+            let points: Vec<Vec3> = (0..25)
+                .map(|i| {
+                    let (x, y) = (f64::from(i % 5), f64::from(i / 5));
+                    if i == 12 { Vec3::new(x, y, height) } else { Vec3::new(x, y, 0.0) }
+                })
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+            NurbsSurface::new([3, 3], [knots.clone(), knots], &points, &[1.0; 25]).unwrap()
+        };
+        let steep = bump(60.0);
+        assert!(steep.doubles_back());
+        let fine = steep.clone().with_a_gentle_net().unwrap();
+        assert!(!fine.doubles_back() && fine.count()[0] > 5);
+        for i in 0..=20 {
+            for j in 0..=20 {
+                let (u, v) = (f64::from(i) / 20.0, f64::from(j) / 20.0);
+                assert!(steep.eval(u, v).unwrap().dist(fine.eval(u, v).unwrap()) < 1e-12);
+            }
+        }
+        let flat = bump(0.0);
+        assert_eq!(flat.clone().with_a_gentle_net().unwrap(), flat);
+    }
 
     /// A small deterministic generator for test data.
     pub(crate) struct Lcg(pub(crate) u64);
