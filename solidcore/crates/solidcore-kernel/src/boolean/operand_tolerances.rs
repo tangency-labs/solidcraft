@@ -504,6 +504,12 @@ pub(super) fn tighten_grown_corners(k: &mut Kernel, a: &mut Brep, b: &mut Brep) 
     Ok(true)
 }
 
+/// Whether features `clearance` apart are resolved at the zone tolerance `zone` already, so
+/// that [`tighten_for_clearance`] leaves an operand of that tolerance alone.
+pub(super) fn clearance_is_enough(clearance: f64, zone: f64) -> bool {
+    zone_tolerance(FEATURE_MARGIN * clearance) >= zone
+}
+
 /// Both operands must validate at their resulting zones before either is changed.
 /// An operand already within the clearance budget keeps its tolerances.
 fn tighten_for_clearance(k: &mut Kernel, a: &mut Brep, b: &mut Brep, clearance: f64) -> Result<()> {
@@ -544,7 +550,7 @@ fn valid_when_tightened(k: &mut Kernel, body: &Brep, zone: Option<f64>) -> Resul
 /// The share of a body's shortest edge its tolerance may reach: solidcore-step reads a part
 /// at this share of its shortest edge where the file's stated tolerance cannot tell its
 /// features apart (`FEATURE_MARGIN` there), and the same holds for a boolean's result.
-const FEATURE_MARGIN: f64 = 0.25;
+pub(super) const FEATURE_MARGIN: f64 = 0.25;
 
 /// The shortest distance between the two vertices of an edge of `b` (a closed edge aside);
 /// infinite for a body with none.
@@ -569,6 +575,10 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 /// on the whole body's tolerance where the two are far apart ([`tightened_to_finer`]), where
 /// distinct boundaries require a finer imprint ([`tighten_for_clearance`]), then at a vertex
 /// whose tolerance holds a whole edge of the other body ([`squeezed_into_balls`]).
+///
+/// A group of separate bodies is gathered without this where [`super::gathered`] shows that it
+/// would change nothing. A rule added here that looks past the reach of the tolerances must be
+/// added there too; test builds check each skipped call.
 ///
 /// # Errors
 /// Those of the topology walks, tolerance checks and squeezes.
