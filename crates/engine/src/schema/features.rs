@@ -1495,6 +1495,15 @@ pub struct FilletParams {
     pub turn: Option<FilletTurnParam>,
     #[serde(default)]
     pub overflow: Option<FilletOverflowParam>,
+    /// The feature, by id or name, that the fillet goes right after in the timeline. The edges
+    /// are picked on the bodies as they were right after it, and the history marker stays after
+    /// the same features. Not past the history marker. Default: at the history marker.
+    #[serde(default)]
+    pub after: Option<IdOrName>,
+    /// With `after`: make the fillet even when a later feature that worked fails; the reply's
+    /// `broken` lists them. Default: false, the fillet is refused.
+    #[serde(default)]
+    pub allow_errors: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1606,6 +1615,14 @@ pub struct ChamferParams {
     pub tangent_chain: Option<bool>,
     #[serde(default)]
     pub corner: Option<ChamferCornerParam>,
+    /// The feature, by id or name, that the chamfer goes right after in the timeline, as
+    /// `solid.fillet`'s `after`.
+    #[serde(default)]
+    pub after: Option<IdOrName>,
+    /// With `after`: make the chamfer even when a later feature that worked fails, as
+    /// `solid.fillet`'s `allow_errors`.
+    #[serde(default)]
+    pub allow_errors: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -2951,6 +2968,10 @@ pub struct FeatureResult {
     /// (at least 0.001 mm) is also named in `warning`. Left out by every other feature.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub picks: Vec<PickedEdge>,
+    /// A fillet or chamfer made with `after` and `allow_errors: true`: the later features it
+    /// broke; empty when it broke none. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken: Option<Vec<super::edit::BrokenFeature>>,
 }
 
 /// Where one edge pick of a fillet or chamfer landed.

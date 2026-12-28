@@ -278,6 +278,8 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<FilletParams>(),
         &[
+            "after",
+            "allow_errors",
             "body",
             "body_name",
             "body_names",
@@ -307,7 +309,22 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<ChamferParams>(),
-        &["angle", "body", "body_name", "body_names", "corner", "distance", "distance2", "edges", "flip", "name", "participants", "tangent_chain"],
+        &[
+            "after",
+            "allow_errors",
+            "angle",
+            "body",
+            "body_name",
+            "body_names",
+            "corner",
+            "distance",
+            "distance2",
+            "edges",
+            "flip",
+            "name",
+            "participants",
+            "tangent_chain",
+        ],
     );
 }
 
@@ -1100,6 +1117,7 @@ fn feature_result_serializes_like_the_old_reply() {
             notice: None,
             note: None,
             picks: vec![],
+            broken: None,
         };
         assert_eq!(serde_json::to_value(&new).ok(), Some(old));
     }
