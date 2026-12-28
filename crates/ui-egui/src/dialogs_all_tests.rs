@@ -981,6 +981,26 @@ fn draw_form(h: &mut Harness, d: &mut Dialog, command: &str) {
     }
 }
 
+#[test]
+fn extrude_help_keeps_the_full_label_and_explains_the_control() {
+    let mut h = fixture();
+    let mut d = representative(&h, "solid.extrude");
+    if let Kind::Extrude { taper_present, .. } = &mut d.kind {
+        *taper_present = true;
+    }
+    draw_form(&mut h, &mut d, "solid.extrude");
+    let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+    for (label, help) in [
+        ("Extent Type", tr!("ui.extrude_extent_tip")),
+        ("Thin Extrude", tr!("ui.extrude_thin_tip")),
+        ("Reverse Direction", tr!("ui.extrude_reverse_tip")),
+        ("Taper Angle", tr!("ui.extrude_taper_tip")),
+    ] {
+        let expected = format!("{}\n{help}", solidcraft_ui_text::tr_label(label));
+        assert!(nodes.iter().any(|(_, node)| node.description() == Some(expected.as_str())), "{expected}");
+    }
+}
+
 /// A pick box a control shows opens right under that control (Extrude's To Object under its
 /// Extent Type), not in the pick list at the top of the form.
 #[test]
@@ -3135,6 +3155,60 @@ fn surface_extend_editor_from_the_root_keeps_its_picks_on_a_moved_sheet() {
         }
         assert_eq!(shown(&mut h), before, "{target}: OK without a change moved the extension");
     }
+}
+
+/// The window filled its Edges with the point picked before a parameter raised the sheet (#38231),
+/// which lay on no edge or on another one. It shows the edge the extension follows, so OK without
+/// a change leaves the sheet as it was.
+#[test]
+fn surface_extend_editor_keeps_the_edge_a_parameter_moved() {
+    for rise in ["8 mm", "10 mm", "20 mm"] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "z0", "expression": "0 mm"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": "z0", "name": "S"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 20, "body_name": "Sheet"})).unwrap();
+        let id = h.app.run("surface.extend", json!({"body": "Sheet", "edges": [[20, 0, 20]], "distance": 5})).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("parameters.change", json!({"name": "z0", "expression": rise})).unwrap();
+        let shown = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["bodies"][0]["bbox"].clone();
+        let before = shown(&mut h);
+        h.app.edit_feature(id);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("{rise}: edit extend: {e}"));
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in commands {
+            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{rise}: {name} {sent}: {e:?}"));
+        }
+        assert_eq!(shown(&mut h), before, "{rise}: OK without a change moved the extension");
+    }
+}
+
+/// Made higher than wide, the sheet gives its top edge's number to the right-hand edge, and the
+/// extension warns of it (#37158). The window shows the edge the extension uses, through its middle
+/// (100, 0, 70). OK takes the edge shown as picked, as picking it again would: the sheet, extended
+/// by 10 mm to x = 110, stays, and the warning goes.
+#[test]
+fn surface_extend_editor_takes_the_edge_it_shows_as_picked() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name": "H", "expression": "60 mm"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [100, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": "H", "body_name": "Sheet"})).unwrap();
+    let id = h.app.run("surface.extend", json!({"body": "Sheet", "edges": [[50, 0, 60]], "distance": 10})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("parameters.change", json!({"name": "H", "expression": "140 mm"})).unwrap();
+    let warning = |h: &Harness| h.app.session.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warning(&h).contains("[50, 0, 60] (now the edge through [100, 0, 70])"), "{}", warning(&h));
+    h.app.edit_feature(id);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    for (name, sent) in commands {
+        h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+    }
+    let measured = h.app.run("inspect.measure", json!({})).unwrap();
+    let max = |axis: usize| measured["bodies"][0]["bbox"]["max"][axis].as_f64().unwrap();
+    assert!((max(0) - 110.0).abs() < 1e-6 && (max(2) - 140.0).abs() < 1e-6, "{measured}");
+    assert_eq!(warning(&h), "");
 }
 
 /// Edit Feature of a Draft in a turned component sends its pull direction in the same world

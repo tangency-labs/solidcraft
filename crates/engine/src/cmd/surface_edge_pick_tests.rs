@@ -744,3 +744,54 @@ fn a_saved_point_on_another_edge_takes_that_edge_in_a_redefine() {
     assert_bounds(&mut s, "Top", [0.0, 0.0, 3.0, 10.0, 6.0, 3.0]);
     assert_eq!(feet(&s), [3.0; 4]);
 }
+
+/// The sheet's right-hand edge is extended by 10 mm, picked at its middle (100, 0, 30). The sheet moved up by
+/// half its height has its lower right corner there, which the foot shares (#38231). The right-hand edge goes on
+/// being extended, to x = 110, and nothing is said: the box carries the pick to (100, 0, 60), on that edge.
+/// Redefined with the saved point, it stays that edge with its name and place. Redefined with the edge's
+/// middle, which its window shows, it is the same edge with a place in the sheet from z = 30.
+#[test]
+fn a_pick_whose_edge_has_its_corner_there_now_keeps_the_edge_and_its_place() {
+    let mut s = Session::default();
+    upright(&mut s);
+    run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[100, 0, 30]], "distance": "10 mm"}));
+    let picked = kept(&s, "Extend1");
+    assert_eq!((picked.0.len(), picked.1.len()), (1, 1));
+    set(&mut s, "z0", "30 mm");
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 30.0, 110.0, 0.0, 90.0]);
+    assert_eq!(said(&mut s, "Extend1"), "");
+    let params = |z: f64| json!({"body": "Sheet", "edges": [[100, 0, z]], "distance": "5 mm"});
+    redefine(&mut s, "Extend1", "surface.extend", &params(30.0));
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 30.0, 105.0, 0.0, 90.0]);
+    assert_eq!(kept(&s, "Extend1"), picked);
+    redefine(&mut s, "Extend1", "surface.extend", &params(60.0));
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 30.0, 105.0, 0.0, 90.0]);
+    assert_eq!(kept(&s, "Extend1").1, picked.1);
+    assert!((kept(&s, "Extend1").0[0].min.z - 30.0).abs() < 1e-6);
+    assert_eq!(said(&mut s, "Extend1"), "");
+}
+
+/// Narrowed to 50 mm, the top edge's number is the right-hand edge's, and the pick lies on the corner of both.
+/// Redefined with the saved point, an extension (5 mm, to x = 55) and a boundary surface (from z = 0) keep to
+/// the edge they use, and still say that it may be another.
+#[test]
+fn a_saved_point_at_a_corner_of_the_edge_used_keeps_the_warning_in_a_redefine() {
+    let warned = "may be on a different edge than was picked: [50, 0, 60]; check it, or pick it again";
+    let mut s = extended();
+    let picked = kept(&s, "Extend1");
+    set(&mut s, "W", "50 mm");
+    assert_eq!(said(&mut s, "Extend1"), warned);
+    redefine(&mut s, "Extend1", "surface.extend", &json!({"body": "Sheet", "edges": [[50, 0, 60]], "distance": "5 mm"}));
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 55.0, 0.0, 60.0]);
+    assert_eq!(kept(&s, "Extend1"), picked);
+    assert_eq!(said(&mut s, "Extend1"), warned);
+    let (mut s, params) = spanned();
+    let picked = kept(&s, "Span");
+    set(&mut s, "W", "50 mm");
+    assert_bounds(&mut s, "Strip", [0.0, 0.0, 0.0, 100.0, 30.0, 200.0]);
+    assert_eq!(said(&mut s, "Span"), warned);
+    redefine(&mut s, "Span", "surface.boundary", &params);
+    assert_bounds(&mut s, "Strip", [0.0, 0.0, 0.0, 100.0, 30.0, 200.0]);
+    assert_eq!(kept(&s, "Span"), picked);
+    assert_eq!(said(&mut s, "Span"), warned);
+}

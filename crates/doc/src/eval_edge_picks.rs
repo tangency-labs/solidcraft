@@ -15,7 +15,7 @@ use solidcraft_geom::Aabb3;
 
 use super::surface::seam_point;
 use super::*;
-use crate::name_lookup::{EdgeHit, clear_of_ends, locate_edge, lookup_stopped, pick_reach};
+use crate::name_lookup::{EdgeHit, clear_of_ends, locate_edge, lookup_stopped, off_corners, pick_reach};
 use crate::naming::{edge_name_index, edge_names_at};
 use crate::piece_names::strip_edge_number;
 use crate::{BodyName, Position};
@@ -240,8 +240,8 @@ fn widest(size: Vec3) -> usize {
 
 /// Points on the edges picked at `picks`, where the edges are now (#33103). A pick whose edge
 /// was named when it was picked is that edge wherever a change before the feature has moved it:
-/// the pick itself while it still lies on the edge, else the edge's middle. A pick with no name,
-/// or whose name finds no edge of `bodies` now, is the point it was, and the edge nearest that, as
+/// the pick itself while it still lies on the edge and off its corners, else the edge's middle
+/// ([`off_corners`]). A pick with no name, or whose name finds no edge of `bodies` now, is the point it was, and the edge nearest that, as
 /// before names were kept. Every named pick that may not be the edge it was goes into `doubts`,
 /// and changes no point.
 ///
@@ -263,7 +263,7 @@ pub(super) fn followed(bodies: &[&ModelBody], held: Held, picks: &[Position], do
                     go_on()?;
                     doubts.may_be_another(p, &hit);
                 }
-                hit.point
+                off_corners(b.b, &hit, p)
             }
             None => {
                 let still_there = |b: &PickBody| place.is_some_and(|r| b.unchanged_at(p, r)) || b.has_piece_at(p, name, place);
@@ -276,6 +276,15 @@ pub(super) fn followed(bodies: &[&ModelBody], held: Held, picks: &[Position], do
         });
     }
     Ok(out)
+}
+
+/// The picks of an extension of `sheet`, the model before it, where their edges are now
+/// (`names`, its [`Feature::edge_names`]), as evaluating it finds them ([`followed`]): what its Edit
+/// window shows. The picks as they are when the lookup was stopped.
+pub fn extend_picks_now(sheet: &ModelBody, names: &[String], picks: &[Position]) -> Vec<Position> {
+    // The places only tell what to warn of, which the feature's result says.
+    let found = followed(&[sheet], Held { names, refs: &[] }, picks, &mut Doubts::default());
+    found.map_or_else(|_| picks.to_vec(), |now| now.into_iter().map(Position).collect())
 }
 
 /// `Err` when the evaluation is being stopped.
@@ -323,16 +332,16 @@ impl<'a> Redefined<'a> {
 
     /// `fresh`, what [`kept_at`] keeps of `picks` on `bodies`, the feature's picks from its pick `first`
     /// on, given on `body`: with the place and the name the feature had, together, for each pick sent
-    /// as it was saved while its name still finds the edge that lies there. The edge is the one
-    /// `fresh` names either way.
+    /// as it was saved while it still lies on the edge its name finds. At a corner of that edge `fresh`
+    /// may name the one beside it, which the feature doesn't use (#38231).
     pub(super) fn keep(&self, bodies: &[&ModelBody], body: Option<&BodyName>, first: usize, picks: &[Position], fresh: &mut [(EdgeRef, String)]) {
-        let edge = |name: &str, p: Vec3| bodies.iter().enumerate().find_map(|(b, on)| locate_edge(on, name, p).ok().map(|hit| (b, hit.edge)));
+        let lies_on = |name: &str, p: Vec3| bodies.iter().find_map(|b| locate_edge(b, name, p).ok()).is_some_and(|hit| hit.on_point);
         for (k, (p, slot)) in picks.iter().map(|p| p.0).zip(fresh).enumerate() {
             let sent_again =
                 |i: &usize| self.was.get(*i).is_some_and(|(on, at)| at.dist(p) < 1e-9 && (on.is_none() || body.is_none() || *on == body));
             let same_slot = Some(first.saturating_add(k)).filter(sent_again);
             let Some(had) = same_slot.or_else(|| (0..self.was.len()).find(sent_again)).and_then(|i| self.old.edge_pick(i)) else { continue };
-            if !slot.1.is_empty() && (had.1 == slot.1 || edge(&had.1, p).is_some_and(|was| edge(&slot.1, p) == Some(was))) {
+            if !slot.1.is_empty() && (had.1 == slot.1 || lies_on(&had.1, p)) {
                 *slot = had;
             }
         }
