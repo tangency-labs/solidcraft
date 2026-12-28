@@ -2435,6 +2435,35 @@ fn an_aws_plug_welds_symbol_is_sized_by_the_hole_where_its_part_stands() {
     assert_eq!(caption(&h), "W1 ⊓", "bodies now: no bead to tell its hole");
 }
 
+/// Its plates moved together until an 8 mm hole is where its 12 mm hole was picked, a plug weld's
+/// symbol says 12 at the 12 mm hole: the arrow is on that hole's wall, 6 from its axis.
+#[test]
+fn an_aws_plug_welds_symbol_stands_at_the_hole_it_sizes_after_a_move() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 60, "width": 60, "height": 5, "body_name": "Base"})).unwrap();
+    let plate = json!({"length": 60, "width": 60, "height": 8, "corner": [0, 0, 5], "operation": "new", "body_name": "Plate"});
+    h.app.run("solid.box", plate).unwrap();
+    for (x, d) in [(20, 12), (40, 8)] {
+        let hole = json!({"position": [x, 30, 13], "direction": [0, 0, -1], "diameter": d, "depth": 8, "targets": ["Plate"]});
+        h.app.run("solid.hole", hole).unwrap();
+    }
+    let wall = h.app.session.model.state().body("Plate").unwrap().body.face_hits_by_ray([20.0, 30.0, 9.0], [1.0, 0.0, 0.0]).unwrap()[0];
+    let pick = json!({"hole": [{"face": wall.point, "body": "Plate", "index": wall.face}]});
+    h.app.run("weld.create", json!({"weld_type": "plug", "face": "flat", "picks": pick, "symbol_standard": "aws_a2_4_2020"})).unwrap();
+    let from_axis = |h: &Harness, x: f64| {
+        let arrow = places(h)[0].1.expect("it stands somewhere").arrow;
+        ((arrow[0] - x) * (arrow[0] - x) + (arrow[1] - 30.0) * (arrow[1] - 30.0)).sqrt()
+    };
+    assert!((from_axis(&h, 20.0) - 6.0).abs() < 1e-6, "{}", from_axis(&h, 20.0));
+    // the 8 mm hole's axis is now at x = 20, the 12 mm one's at x = 0
+    h.app.run("solid.move", json!({"bodies": ["Base", "Plate"], "translate": [-20, 0, 0]})).unwrap();
+    crate::open_meshing::shown_world(&h.app);
+    let caption = crate::model_weld_symbols::caption(&crate::model_weld_symbols::worked(&h.app)[0], |_| true);
+    assert_eq!(caption, "W1 12 ⊓");
+    assert!((from_axis(&h, 0.0) - 6.0).abs() < 1e-6, "{}", from_axis(&h, 0.0));
+}
+
 /// Each weld's id and where its symbol stands, as the view works them out now.
 fn places(h: &Harness) -> Vec<(u64, Option<Resolved>)> {
     crate::model_weld_symbols::worked(&h.app).iter().map(|w| (w.id, w.place())).collect()

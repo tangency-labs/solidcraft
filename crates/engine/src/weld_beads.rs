@@ -314,10 +314,21 @@ fn untouched(built: &Built, now: &Arc<ModelState>) -> bool {
     changed.iter().all(|c| clear(&c.body, region))
 }
 
-/// Whether the parts `built`'s weld is picked on are on `now` as its beads were built on them.
-fn on_same_parts(built: &Built, now: &Arc<ModelState>) -> bool {
-    let same = |name: &str| built.model.body(name).zip(now.body(name)).is_some_and(|(a, b)| a.body.same_shape(&b.body));
-    Arc::ptr_eq(&built.model, now) || built.settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).all(same)
+/// [`untouched`], remembered: a world already found so is not compared again.
+fn still_holds(built: &mut Built, now: &Arc<ModelState>) -> bool {
+    if built.seen.iter().any(|w| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, now))) {
+        return true;
+    }
+    let holds = untouched(built, now);
+    if holds && !Arc::ptr_eq(&built.model, now) {
+        // the few worlds the view draws in turn; a dropped one is let go
+        built.seen.retain(|w| w.strong_count() > 0);
+        if built.seen.len() >= SEEN_WORLDS {
+            built.seen.remove(0);
+        }
+        built.seen.push(Arc::downgrade(now));
+    }
+    holds
 }
 
 /// The bodies that changed from `before` to `now` (moved, edited, added, removed): each as it is
@@ -995,28 +1006,26 @@ impl Session {
     /// ([`solidcraft_doc::weld_build::plug_size`]), as its beads were last built: read from what
     /// their builder told, so the symbol says the hole the bead in the view fills, and nothing is
     /// measured here. A weld that does not build now, is suppressed or is bodies now has none, nor
-    /// one whose picked parts are others than its beads were built on (changed since, or built for a
-    /// scratch copy of this session, which shares the beads) until its beads are built again.
+    /// one whose beads the view would build again on `world` (a part near them changed since, or
+    /// they were built for a scratch copy of this session, which shares the beads) until it has.
     pub fn weld_plug_sizes(&self, world: &Arc<ModelState>) -> BTreeMap<u64, f64> {
         let mut sizes = BTreeMap::new();
         let aws = |w: &&solidcraft_doc::weld::WeldRecord| w.settings.symbol_standard == "aws_a2_4_2020" && !w.suppressed;
         if !self.doc.welds.iter().any(|w| aws(&w)) {
             return sizes;
         }
-        let Ok(held) = self.weld_beads.lock() else { return sizes };
+        let Ok(mut held) = self.weld_beads.lock() else { return sizes };
+        let held = &mut *held;
         for weld in self.doc.welds.iter().filter(aws) {
-            let Some(built) = held.built.get(&weld.id).filter(|b| b.beads.is_ok() && b.failed.is_none()) else { continue };
+            let Some(built) = held.built.get_mut(&weld.id).filter(|b| b.beads.is_ok() && b.failed.is_none()) else { continue };
             let Some(size) = solidcraft_doc::weld_build::plug_size(&built.notices) else { continue };
             let same = built.settings == weld.settings || shape_of(&built.settings) == shape_of(&weld.settings);
-            if same && !held.early.contains(&weld.id) && on_same_parts(built, world) {
+            if same && !held.early.contains(&weld.id) && still_holds(built, world) {
                 sizes.insert(weld.id, size);
             }
         }
-        drop(held);
-        if !sizes.is_empty() {
-            for id in self.converted_welds() {
-                sizes.remove(&id);
-            }
+        for id in self.converted_among(|id| sizes.contains_key(&id)) {
+            sizes.remove(&id);
         }
         sizes
     }
@@ -1312,21 +1321,8 @@ impl Session {
                     }
                     rebuilt = true;
                 }
-                let current = held.built.get_mut(&weld.id).filter(|b| b.settings == weld.settings && b.name == name).is_some_and(|b| {
-                    if b.seen.iter().any(|w| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &model))) {
-                        return true;
-                    }
-                    let now = untouched(b, &model);
-                    if now && !Arc::ptr_eq(&b.model, &model) {
-                        // the few worlds the view draws in turn; a dropped one is let go
-                        b.seen.retain(|w| w.strong_count() > 0);
-                        if b.seen.len() >= SEEN_WORLDS {
-                            b.seen.remove(0);
-                        }
-                        b.seen.push(Arc::downgrade(&model));
-                    }
-                    now
-                });
+                let current =
+                    held.built.get_mut(&weld.id).filter(|b| b.settings == weld.settings && b.name == name).is_some_and(|b| still_holds(b, &model));
                 let kept = held.built.get(&weld.id).filter(|b| b.settings == weld.settings && b.name == name);
                 // a weldment moved as one carries its beads, built again only when a part changed
                 if !current && let Some(carried) = kept.and_then(|b| carry(b, &model, standard)) {
@@ -1502,7 +1498,12 @@ impl Session {
     /// The welds that are bodies of the model now (`weld.to_bodies`, #24180 W78): a feature made
     /// from them builds, and its body was not deleted since. Their own beads are not drawn.
     pub fn converted_welds(&self) -> BTreeSet<u64> {
-        if self.doc.weld_bodies.is_empty() {
+        self.converted_among(|_| true)
+    }
+
+    /// Those of [`Self::converted_welds`] that `asked` takes; the others are not looked up.
+    fn converted_among(&self, asked: impl Fn(u64) -> bool) -> BTreeSet<u64> {
+        if !self.doc.weld_bodies.iter().any(|b| asked(b.weld)) {
             return BTreeSet::new();
         }
         let built = |id: u64| self.model.result(id).filter(|r| !r.skipped && r.error.is_none());
@@ -1525,7 +1526,7 @@ impl Session {
             let from = at.get(&feature).copied().unwrap_or(usize::MAX);
             made.state.bodies.iter().any(|b| b.feature == feature && !removes.iter().any(|&(i, name)| i > from && name == b.name))
         };
-        self.doc.weld_bodies.iter().filter(|b| stands(b.feature)).map(|b| b.weld).collect()
+        self.doc.weld_bodies.iter().filter(|b| asked(b.weld) && stands(b.feature)).map(|b| b.weld).collect()
     }
 
     /// The weld whose bead body `name` of the model is, converted (`weld.to_bodies`), while the

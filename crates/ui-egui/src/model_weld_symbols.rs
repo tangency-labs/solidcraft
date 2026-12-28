@@ -207,8 +207,15 @@ fn unsized_worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             // the plate beside it among them (its broken arrow line).
             let named: BTreeSet<&str> = record.settings.picks.values().flatten().filter_map(|pick| pick.body.as_deref()).collect();
             let read: Vec<(&str, &Body)> = if named.len() < 2 { parts } else { parts.into_iter().filter(|(n, _)| named.contains(n)).collect() };
+            // a plug's arrow stands on the hole its picks' names find now, the one its bead fills and
+            // its size tells: the plate moved, another hole can be where it was picked
+            let followed = (record.settings.weld_type == "plug").then(|| {
+                let bodies: Vec<_> = state.bodies.iter().collect();
+                solidcraft_engine::doc::weld_follow::follow_picks(&record.settings, &bodies).ok()
+            });
+            let followed = followed.flatten().map(|settings| WeldRecord { settings, ..record.clone() });
             // a floating weld (T79) is drawn on its sketch path
-            let place = tie_of(record, &read).or_else(|| float_tie(&record.settings, &state)).map(stand);
+            let place = tie_of(followed.as_ref().unwrap_or(record), &read).or_else(|| float_tie(&record.settings, &state)).map(stand);
             let spots = spot_ties(&record.settings).into_iter().map(stand).collect();
             let name = record.label.clone().unwrap_or_else(|| format!("W{}", record.number));
             let look = record.settings.symbol_look.clone().unwrap_or_default();

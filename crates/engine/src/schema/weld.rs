@@ -383,6 +383,41 @@ mod tests {
         let drawn = symbol.draw(Convention::AwsA2_4_2020, Style::default(), round, |t, h| t.len() as f64 * h * 0.6).unwrap();
         assert!(drawn.text.iter().any(|t| t.text == "4.2"), "{:?}", drawn.text.iter().map(|t| &t.text).collect::<Vec<_>>());
     }
+    /// A plug weld picked on the lower plate through a 12 mm hole of the upper one. A scratch copy
+    /// shares the session's beads: with the hole made 14 there and `weld.status` asked, the copy's
+    /// bead is no size for the session's own symbol, though the plate picked is the same in both.
+    #[test]
+    fn an_aws_plug_size_is_never_one_built_for_a_scratch_copy() {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("weld.standard", json!({"standard":"aws_a2_4_2020"})),
+            ("parameters.add", json!({"name":"hole_d","expression":"12 mm","unit":"mm"})),
+            ("solid.box", json!({"length":60,"width":60,"height":5,"body_name":"Base"})),
+            ("solid.box", json!({"length":60,"width":60,"height":8,"corner":[0,0,5],"operation":"new","body_name":"Plate"})),
+            ("solid.hole", json!({"position":[30,30,13],"direction":[0,0,-1],"diameter":"hole_d","depth":8,"targets":["Plate"]})),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        }
+        let hit = s.model.state().body("Base").unwrap().body.face_hits_by_ray([30.0, 30.0, 40.0], [0.0, 0.0, -1.0]).unwrap()[0];
+        let pick = json!({"hole":[{"face":hit.point,"body":"Base","index":hit.face}]});
+        let id = s.execute("weld.create", &json!({"weld_type":"plug","face":"flat","picks":pick})).unwrap()["id"].as_u64().unwrap();
+        let sizes = |s: &Session| {
+            let world = s.world_state().unwrap();
+            // (read from the hole's cylinder: to a millionth)
+            s.weld_plug_sizes(&world).get(&id).map(|d| (d * 1e6).round() / 1e6)
+        };
+        let shown = |s: &Session| {
+            let _ = s.with_weld_beads(s.world_state().unwrap());
+            sizes(s)
+        };
+        assert_eq!(shown(&s), Some(12.0));
+        let mut copy = s.scratch();
+        copy.execute("parameters.change", &json!({"name":"hole_d","expression":"14 mm"})).unwrap();
+        copy.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(sizes(&copy), Some(14.0), "the copy's own");
+        assert_eq!(sizes(&s), None, "none until the session's bead is built again");
+        assert_eq!(shown(&s), Some(12.0));
+    }
     /// W55 (#24180): the design's weld sequence is set, read in order, kept when set again (no
     /// undo step), undone, left by a deleted weld, cleared and saved only when set; an unknown or
     /// repeated weld is refused.
