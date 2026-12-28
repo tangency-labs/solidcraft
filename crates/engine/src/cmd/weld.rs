@@ -877,40 +877,29 @@ impl WeldMetals {
         Ok(name)
     }
 }
-/// The body names of a design that are not a new body's to take: those its features keep or were
-/// asked for, of bodies shown or not, those it reserves, and those it notes something of a body
-/// under (a material, a look, a mass, a place, a browser group, a saved selection: the ones
-/// [`solidcraft_doc::Document::rename_body_keys`] moves to a body's new name), now or in a
-/// configuration.
-fn body_names_held(doc: &solidcraft_doc::Document) -> std::collections::HashSet<String> {
-    use solidcraft_doc::config::Column;
-    // (a kept name is read without the spaces around it)
-    let mut held: std::collections::HashSet<String> = super::component_link::stored_body_names(doc).iter().map(|n| n.trim().to_string()).collect();
-    held.extend(doc.features.iter().flat_map(|f| f.requested_body_names.iter().chain(&f.requested_kept_names)).map(|n| n.trim().to_string()));
-    let grouped = doc.browser_groups.iter().filter(|g| g.folder == "bodies").flat_map(|g| &g.items);
-    let ordered = doc.browser_order.iter().filter(|(folder, _)| folder.ends_with("/bodies")).flat_map(|(_, items)| items);
-    held.extend(grouped.chain(ordered).filter_map(|entry| entry.as_item()).map(str::to_string));
-    held.extend(doc.named_selections.iter().flat_map(|selection| &selection.items).filter_map(|item| {
-        let key = match item.get("type")?.as_str()? {
-            "body" => "name",
-            "face" | "edge" => "body",
-            _ => return None,
-        };
-        Some(item.get(key)?.as_str()?.to_string())
-    }));
-    held.extend(doc.appearances.bodies.keys().chain(doc.appearances.faces.iter().map(|f| &f.body)).cloned());
-    held.extend(doc.materials.keys().chain(doc.file_materials.keys()).chain(doc.plastic.assigned.keys()).cloned());
-    held.extend(doc.body_masses.keys().chain(&doc.massless_bodies).chain(doc.collision_shapes.keys()).cloned());
-    held.extend(doc.body_components.keys().chain(doc.body_offsets.keys()).chain(&doc.reserved_body_names).cloned());
-    held.extend(doc.print_faces.keys().chain(doc.identification.bodies.keys()).cloned());
-    held.extend(doc.edgeless_bodies.iter().chain(&doc.triangle_edge_bodies).cloned());
-    held.extend(doc.plugin_screens.values().map(|screen| screen.body.clone()));
-    held.extend(doc.configs.columns.iter().filter_map(|column| match column {
-        Column::Material(body) | Column::Appearance(body) => Some(body.clone()),
-        Column::FaceAppearance(target) => Some(target.body.clone()),
-        _ => None,
-    }));
-    held
+/// The names a converted bead does not take: every text saved in the design `s` is of, read without
+/// the spaces around it, and the hidden bodies. A design keeps body names in many places (a feature
+/// not built now, a material, a look, a weld's picks, an intended contact, a Browser group), and a
+/// body that takes a name kept in one of them gets what was meant for another body. Reading them
+/// all needs no list of those places; a text that is no body's name only costs a number.
+fn names_in_design(s: &Session) -> serde_json::Result<std::collections::HashSet<String>> {
+    fn read(value: Value, held: &mut std::collections::HashSet<String>) {
+        match value {
+            Value::String(text) => {
+                held.insert(text.trim().to_string());
+            }
+            Value::Array(items) => items.into_iter().for_each(|item| read(item, held)),
+            Value::Object(fields) => fields.into_iter().for_each(|(key, value)| {
+                held.insert(key.trim().to_string());
+                read(value, held);
+            }),
+            _ => {}
+        }
+    }
+    // (the identification colours are saved by feature, not under the names they are kept by here)
+    let mut held = s.visibility.hidden_bodies.iter().chain(s.doc.identification.bodies.keys()).cloned().collect();
+    read(serde_json::to_value(&*s.doc)?, &mut held);
+    Ok(held)
 }
 /// W78: the beads of welds as ordinary bodies, a base feature each holding a copy; one undo step.
 /// The welds stay, their own beads not drawn while the bodies are there
@@ -920,20 +909,20 @@ fn body_names_held(doc: &solidcraft_doc::Document) -> std::collections::HashSet<
 fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.to_bodies";
     let params: WeldToBodiesParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
-    // (a design just opened can hold the numbers its expressions gave before its last change)
-    s.follow_weld_expressions();
     let asked = if params.ids.is_empty() { s.doc.welds.iter().map(|w| w.id).collect() } else { params.ids };
     let ids = named_welds(s, CMD, asked)?;
-    let world = s.world_state()?;
-    // builds what is still shown by a stand-in, so the bodies are the beads themselves
-    let _ = s.with_weld_beads(world.clone());
-    let already = s.converted_welds();
     let mut scratch = s.scratch();
+    // (a design just opened can hold the numbers its expressions gave before its last change)
+    scratch.follow_weld_expressions();
+    let world = scratch.world_state()?;
+    // builds what is still shown by a stand-in, so the bodies are the beads themselves
+    let _ = scratch.with_weld_beads(world.clone());
+    let already = scratch.converted_welds();
     let (mut made, mut skipped) = (Vec::new(), Vec::new());
-    let (mut held, mut metals) = (body_names_held(&s.doc), WeldMetals::new(&s.doc));
+    let (mut held, mut metals) = (names_in_design(s).map_err(|e| bad(CMD, e.to_string()))?, WeldMetals::new(&s.doc));
     held.extend(world.bodies.iter().chain(&s.model.state().bodies).map(|b| b.name.clone()));
     for id in ids {
-        let Some(weld) = s.doc.welds.iter().find(|w| w.id == id) else { continue };
+        let Some(weld) = scratch.doc.welds.iter().find(|w| w.id == id).cloned() else { continue };
         let bases = if weld.suppressed {
             Err("it is suppressed".to_string())
         } else if already.contains(&id) {
@@ -941,7 +930,7 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         } else if let Some(why) = solidcraft_doc::weld_follow::hidden_in_flat(&weld.settings, &s.doc.features, s.doc.marker) {
             Err(why)
         } else {
-            s.built_weld_beads(id).and_then(|beads| {
+            scratch.built_weld_beads(id).and_then(|beads| {
                 let base = |b: &solidcraft_doc::ModelBody| bead_base(b).map(|kind| (b.name.clone(), kind)).map_err(|e| e.to_string());
                 beads.iter().map(base).collect::<std::result::Result<Vec<_>, String>>()
             })

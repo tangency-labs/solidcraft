@@ -875,8 +875,22 @@ mod weld_tests {
         s.doc_mut().browser_order.insert("0/bodies".into(), vec![item(12)]);
         let selection = json!({"name":"Kept","items":[{"type":"face","body":format!("{name} (13)")}]});
         s.doc_mut().named_selections.push(serde_json::from_value(selection).unwrap());
-        assert_eq!(first(&mut s), format!("{name} (14)"));
+        // in the picks of another weld, in an intended contact, of a hidden body and of an offcut once
+        // asked for, each of a body that is gone
+        let mut other = s.doc.welds[0].clone();
+        (other.id, other.suppressed) = (other.id + 1, true);
+        other.settings.picks.values_mut().flatten().for_each(|pick| pick.body = Some(format!("{name} (14)")));
+        s.doc_mut().welds.push(other);
+        let contact = json!({"a":{"body":format!("{name} (15)")},"b":{"body":"Base0"},"reason":"press fit"});
+        s.doc_mut().assembly.intended_contacts.push(serde_json::from_value(contact).unwrap());
+        s.visibility.hidden_bodies.push(format!("{name} (16)"));
+        s.doc_mut().features[at].requested_kept_names = vec![format!("{name} (17)")];
+        assert_eq!(first(&mut s), format!("{name} (18)"));
+        // refused, the design stays as it was, also a density its expression would change now
         let mut s = welded();
+        s.execute("parameters.add", &json!({"name":"rho","expression":"7850"})).unwrap();
+        s.doc_mut().welds[0].settings.density = Some(2700.0);
+        s.doc_mut().welds[0].settings.expressions.insert("density".into(), "rho".into());
         let every = std::iter::once(name.clone()).chain((2..100_002).map(|k| format!("{name} ({k})")));
         s.doc_mut().materials.extend(every.map(|n| (n, "Steel".to_string())));
         let before = s.doc.clone();
