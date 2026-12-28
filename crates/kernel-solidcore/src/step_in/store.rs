@@ -73,8 +73,9 @@ pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, closed_sur
 /// The bytes' format: a reader of another one finds nothing.
 /// 3: bodies keep their exact mass properties and tight bounding box.
 /// 4: bodies keep the material the file states, so an import kept before that is read again.
-/// 5: keep all layer memberships and the independent hiding instruction.
-const MAGIC: &[u8; 8] = b"SCSTEPI5";
+/// 6: keep all layer memberships and the independent hiding instruction.
+/// Version 5 is already used by the alternative-shape reader.
+const MAGIC: &[u8; 8] = b"SCSTEPI6";
 
 fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, closed_surface_models: bool, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());

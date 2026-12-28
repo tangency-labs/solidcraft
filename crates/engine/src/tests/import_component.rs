@@ -255,6 +255,130 @@ fn step_layer_memberships_survive_an_edit_save_and_export() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn step_layer_memberships_empty_rules_and_placement_eyes() {
+    let dir = temp_dir("layer-placements");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let names = s.placed_body_names();
+    let (definition, mut worlds) = body_names(&s)
+        .into_iter()
+        .find_map(|body| {
+            let placed: Vec<_> = names.iter().filter(|((name, _), _)| name == &body).map(|(_, name)| name.clone()).collect();
+            (placed.len() == 3).then_some((body, placed))
+        })
+        .expect("one pin in each arm and one in the base");
+    worlds.sort();
+    let empty = run(&mut s, "file.step_layers", json!({"body": definition}));
+    assert_eq!(empty["layers"], json!([]));
+    assert_eq!(empty["hidden"], false);
+    assert!(s.execute("file.step_layers", &json!({"body": definition, "remove_layer": 987})).is_err());
+    run(&mut s, "file.step_layers", json!({"body": definition, "direct_hidden": false}));
+    assert!(!s.doc.step_presentations.contains_key(&definition));
+    run(&mut s, "browser.visibility", json!({"visible": false, "items": [worlds[1]]}));
+    assert!(!s.body_visible(&worlds[1]) && s.body_visible(&worlds[0]) && s.body_visible(&worlds[2]));
+    run(&mut s, "file.step_layers", json!({"body": definition, "direct_hidden": true}));
+    assert!(worlds.iter().all(|world| !s.body_visible(world)));
+    let design = dir.join("placed.sc");
+    run(&mut s, "file.save_as", json!({"path": design}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": design}));
+    let hidden = run(&mut reopened, "file.step_layers", json!({"body": definition}));
+    assert_eq!(hidden["direct_hidden"], true);
+    run(&mut reopened, "file.step_layers", json!({"body": definition, "direct_hidden": false}));
+    for (i, world) in worlds.iter().enumerate() {
+        assert_eq!(reopened.body_visible(world), i != 1, "{world}");
+    }
+    // The same placement mapping applies when the file hides the definition.
+    let text = std::fs::read_to_string(&path).unwrap();
+    let solids = text
+        .lines()
+        .filter(|line| line.contains("MANIFOLD_SOLID_BREP("))
+        .map(|line| line.split_once('=').unwrap().0.trim())
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(!solids.is_empty());
+    let (data, end) = text.rsplit_once("ENDSEC;").unwrap();
+    std::fs::write(&path, format!("{data}#99001=PRESENTATION_LAYER_ASSIGNMENT('All','',({solids}));\n#99002=INVISIBILITY((#99001));\nENDSEC;{end}"))
+        .unwrap();
+    let mut imported = Session::default();
+    run(&mut imported, "file.insert_step", json!({"path": path}));
+    assert!(worlds.iter().all(|world| !imported.body_visible(world)));
+    run(&mut imported, "file.step_layers", json!({"body": definition, "remove_layer": 99001}));
+    assert!(worlds.iter().all(|world| imported.body_visible(world)));
+
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Local"}));
+    assert!(s.execute("file.step_layers", &json!({"body": "Local"})).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn step_layer_memberships_copy_link_and_normalize_only_the_folder() {
+    let dir = temp_dir("layer-copy");
+    let path = dir.join("block.step");
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let text = solidcraft_kernel::step_export(&[&block], "Block").unwrap();
+    let item = text.lines().find(|line| line.contains("MANIFOLD_SOLID_BREP(")).unwrap().split_once('=').unwrap().0.trim();
+    let (data, end) = text.rsplit_once("ENDSEC;").unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "{data}#9001=PRESENTATION_LAYER_ASSIGNMENT('Frame / Rails','',({item}));\n\
+        #9002=PRESENTATION_LAYER_ASSIGNMENT('Other','',({item}));\n\
+        #9003=STYLED_ITEM('',(),{item});\n#9004=INVISIBILITY((#9003));\nENDSEC;{end}"
+        ),
+    )
+    .unwrap();
+    let mut s = Session::default();
+    let imported = run(&mut s, "file.insert_step", json!({"path": path}));
+    let name = body_names(&s).remove(0);
+    let original = run(&mut s, "file.step_layers", json!({"body": name}));
+    assert_eq!(original["layers"][0]["name"], "Frame / Rails");
+    let folder = |s: &Session, name: &str| s.doc.model_body_folder(s.model.state().body(name).unwrap());
+    assert_eq!(folder(&s, &name).as_deref(), Some("Frame/Rails"));
+    // A previous reader updates the feature on rename but passes through
+    // unknown presentation data under the old name.
+    let mut legacy = (*s.doc).clone();
+    let slot = legacy.step_presentations[&name].slot.unwrap();
+    let feature = imported["feature"].as_u64().unwrap();
+    legacy.feature_mut(feature).unwrap().body_names[slot] = "Renamed".into();
+    let restored: solidcraft_doc::Document = serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(restored.step_presentations["Renamed"], s.doc.step_presentations[&name]);
+    assert!(!restored.step_presentations.contains_key(&name));
+
+    let design = dir.join("original.sc");
+    run(&mut s, "file.save_as", json!({"path": design}));
+    run(&mut s, "component.paste_new", json!({"component": imported["component"], "translate": [20, 0, 0]}));
+    let copied = body_names(&s).into_iter().find(|n| n != &name).unwrap();
+    let copy = run(&mut s, "file.step_layers", json!({"body": copied}));
+    assert_ne!(copy["feature"], original["feature"]);
+    assert_eq!(copy["layers"], original["layers"]);
+    assert_eq!(copy["direct_hidden"], true);
+    run(&mut s, "file.step_layers", json!({"body": name, "remove_layer": 9001}));
+    assert_eq!(folder(&s, &name).as_deref(), Some("Other"));
+    assert_eq!(run(&mut s, "file.step_layers", json!({"body": copied})), copy);
+
+    let mut linked = Session::default();
+    run(&mut linked, "component.insert_design", json!({"path": design}));
+    let linked_name = body_names(&linked).remove(0);
+    let rules = run(&mut linked, "file.step_layers", json!({"body": linked_name}));
+    assert_eq!(rules["layers"], original["layers"]);
+    assert_eq!(rules["direct_hidden"], true);
+    let linked_design = dir.join("linked.sc");
+    run(&mut linked, "file.save_as", json!({"path": linked_design}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": linked_design}));
+    assert_eq!(run(&mut reopened, "file.step_layers", json!({"body": linked_name})), rules);
+    let out = dir.join("linked.step");
+    run(&mut reopened, "file.export", json!({"path": out}));
+    let text = std::fs::read_to_string(out).unwrap();
+    assert!(text.contains("PRESENTATION_LAYER_ASSIGNMENT('Frame / Rails',"));
+    assert!(text.contains("PRESENTATION_LAYER_ASSIGNMENT('Other',"));
+    assert!(text.contains("INVISIBILITY("));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Body folders go out as STEP layers and come back as folders: a body in a nested folder is on
 /// the layer its path names (`Frame/Rails`), and inserting the file puts each body into that
 /// folder of the import's component, nested as it was; a body in no folder is on no layer and

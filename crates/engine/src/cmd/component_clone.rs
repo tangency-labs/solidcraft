@@ -1738,7 +1738,20 @@ fn build_to(
             scratch.doc_mut().identification.features.insert(*new, color);
         }
     }
+    let mut hidden_imports = Vec::new();
     for (old, new) in &bodies {
+        if let Some(entry) = source.step_presentations.get(old)
+            && let Some(&source) = features.get(&entry.scoped.source)
+            && !frozen.contains(old)
+        {
+            let mut entry = entry.clone();
+            entry.scoped.source = source;
+            entry.hidden_before.clear();
+            if entry.scoped.rules.hidden() {
+                hidden_imports.push(new.clone());
+            }
+            scratch.doc_mut().step_presentations.insert(new.clone(), entry);
+        }
         if let Some(tint) = source.identification_body(old) {
             scratch.doc_mut().identification.bodies.insert(new.clone(), tint);
         }
@@ -2286,6 +2299,9 @@ fn build_to(
     notices.dedup();
     seed_cloned_capture_bases(&mut scratch, source, &occurrences, &cloned_feature_ids, into.map(|_| root_occurrence))?;
     scratch.refresh();
+    if !hidden_imports.is_empty() {
+        super::file::import::hide_definitions(&mut scratch, hidden_imports);
+    }
     super::clipboard::name_pieces_by_target(&mut scratch, &splits);
     if !pending_anchor_rebinds.is_empty() || !cloned_config_sources.is_empty() {
         let mut dirty_since_refresh = false;

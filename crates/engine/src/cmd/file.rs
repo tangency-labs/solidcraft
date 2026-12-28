@@ -496,14 +496,24 @@ fn step_layers(s: &mut Session, p: &Value) -> Result<Value> {
     if remove_layer.is_some() && direct_hidden.is_some() {
         return Err(bad(cmd, "change one membership or the direct hiding instruction at a time"));
     }
-    let mut scoped = s.doc.step_presentations.get(&body).cloned().ok_or_else(|| bad(cmd, format!("no imported STEP rules for body {body}")))?;
-    let feature = scoped.source;
     let state = s.model.state();
-    let owner = state
-        .bodies
-        .iter()
-        .find(|b| b.name == body && b.feature == feature)
-        .ok_or_else(|| bad(cmd, format!("STEP import {feature} no longer owns body {body}")))?;
+    let owner = state.body(&body).ok_or_else(|| bad(cmd, format!("no definition body {body}")))?;
+    let feature = owner.feature;
+    let Some(f) = s.doc.feature(feature) else { return Err(bad(cmd, format!("no feature for body {body}"))) };
+    let mut entry = match s.doc.step_presentations.get(&body) {
+        Some(entry) if entry.scoped.source == feature => entry.clone(),
+        Some(_) => return Err(bad(cmd, format!("STEP rules no longer belong to body {body}"))),
+        None if matches!(&f.kind, solidcraft_doc::FeatureKind::Import { step, records, .. }
+            if !step.is_empty() || records.as_ref().is_some_and(|r| !r.native)) =>
+        {
+            let scoped = solidcraft_kernel::api::import::ScopedPresentation { source: feature, rules: Default::default() };
+            let slot = f.body_names.iter().position(|name| name == &body);
+            solidcraft_doc::StepBodyPresentation { scoped, slot, hidden_before: Default::default() }
+        }
+        None => return Err(bad(cmd, format!("body {body} is not a STEP import"))),
+    };
+    let scoped = &mut entry.scoped;
+    let was_direct = scoped.rules.direct_hidden;
     let old_folder = scoped.rules.folder().map(str::to_owned);
     let was_hidden = scoped.rules.hidden();
     if let Some(id) = remove_layer
@@ -515,9 +525,12 @@ fn step_layers(s: &mut Session, p: &Value) -> Result<Value> {
         scoped.rules.direct_hidden = hidden;
     }
     let hidden = scoped.rules.hidden();
-    if remove_layer.is_some() || direct_hidden.is_some() {
+    let direct_hidden = scoped.rules.direct_hidden;
+    if remove_layer.is_some() || direct_hidden != was_direct {
         // Only move the projection if the user has not moved it independently.
-        if old_folder.as_deref() != scoped.rules.folder() && old_folder == s.doc.model_body_folder(owner) {
+        let path = |label: Option<&str>| label.into_iter().flat_map(import::folder_parts).collect::<Vec<_>>();
+        let old_path = path(old_folder.as_deref());
+        if old_path != path(scoped.rules.folder()) && old_path == s.doc.model_body_group_path(owner) {
             let component = s.doc.model_body_component(owner);
             for group in s.doc_mut().browser_groups.iter_mut().filter(|g| g.folder == "bodies" && g.component == component) {
                 group.items.retain(|entry| !entry.is_item(&body));
@@ -527,17 +540,33 @@ fn step_layers(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if hidden != was_hidden {
-            s.visibility.hidden_bodies.retain(|name| name != &body);
+            // Preserve eyes the user had already closed, independently per
+            // placement. Paths survive a change of the world display name.
+            let placements = s.placed_body_names();
+            let eyes: std::collections::HashSet<_> = s.visibility.hidden_bodies.iter().cloned().collect();
+            let mut change = std::collections::BTreeSet::new();
+            for ((definition, path), world) in placements {
+                if definition != body {
+                    continue;
+                }
+                if hidden && eyes.contains(&world) {
+                    entry.hidden_before.insert(path);
+                } else if hidden || !entry.hidden_before.contains(&path) {
+                    change.insert(world);
+                }
+            }
             if hidden {
-                s.visibility.hidden_bodies.push(body.clone());
+                s.visibility.hidden_bodies.extend(change);
+            } else {
+                s.visibility.hidden_bodies.retain(|name| !change.contains(name));
+                entry.hidden_before.clear();
             }
         }
-        s.doc_mut().step_presentations.insert(body.clone(), scoped.clone());
+        s.doc_mut().step_presentations.insert(body.clone(), entry.clone());
         s.refresh_display();
     }
-    let layers = scoped.rules.layers.iter().map(|l| StepLayer { id: l.id, name: l.name.clone(), hidden: l.hidden }).collect();
-    serde_json::to_value(StepLayersResult { body, feature, layers, direct_hidden: scoped.rules.direct_hidden, hidden })
-        .map_err(|e| EngineError::Other(e.to_string()))
+    let layers = entry.scoped.rules.layers.iter().map(|l| StepLayer { id: l.id, name: l.name.clone(), hidden: l.hidden }).collect();
+    serde_json::to_value(StepLayersResult { body, feature, layers, direct_hidden, hidden }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 const CLEAR_IMPORT_CACHE_CONTRACT: crate::schema::TypedContract<crate::schema::file::ImportCacheClearParams> = crate::schema::TypedContract::new();

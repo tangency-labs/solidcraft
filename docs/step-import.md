@@ -13,10 +13,15 @@ On STEP import, the first named presentation layer of a body supplies its Browse
 folder. A body can belong to several layers, including layers with the same name.
 The design keeps those assignments by import and STEP entity number. An invisible
 layer hides its members. A separate instruction can also hide a body directly.
+Large layers do not count against the assembly placement limit. If expanding
+linked representations exceeds the parser's parameter budget, import warns
+about the omitted rules and continues with the geometry.
 
 Use `file.step_layers` with the definition body's name to inspect its assignments.
 Use the returned layer ID to remove one membership, or change the direct rule in
-a separate call. An edit applies to all placements of that definition.
+a separate call. An edit applies to all placements of that definition. A STEP
+body with no assignments returns an empty list. Inspecting it leaves its folder
+available for export.
 
 ```json
 {"command": "file.step_layers", "params": {"body": "Bracket"}}
@@ -27,9 +32,15 @@ a separate call. An edit applies to all placements of that definition.
 The reply gives the import feature, each layer's ID, name and hidden state,
 `direct_hidden` and the resulting `hidden` state. Removing the last hidden layer
 reveals a body only if the direct rule is clear. The Browser eye and isolation
-remain display controls. Editing a folder does not change imported STEP rules.
+remain display controls. If a placement was already hidden with its eye when
+you set the direct rule, clearing the rule leaves that placement hidden.
+Editing a folder does not change imported STEP rules. The folder uses trimmed
+path segments while STEP export keeps the layer label.
 
-Saving the design keeps the edited rules. Both flat and assembly STEP exports
+Saving the design keeps the edited rules. Paste New copies the rules to the new
+definition. Insert Design inherits them with the linked body's other properties.
+When two source imports use the same layer number, a link assigns distinct local
+numbers. Query the linked body before editing it. Both flat and assembly STEP exports
 write them for the bodies included in the export. New STEP entity numbers are local
 to that export. Bodies without stored rules, including those in older designs,
 still use the current Browser folder. This covers body assignments, not face

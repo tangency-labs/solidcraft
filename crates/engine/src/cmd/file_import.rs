@@ -840,26 +840,27 @@ pub(crate) fn add_into_component(
     }
     // The file's invisible bodies start hidden; they are still in the model, so Show brings
     // them back like any other body.
-    hidden_names.retain(|name| s.model.state().bodies.iter().any(|b| &b.name == name));
     if !hidden_names.is_empty() {
-        for name in hidden_names {
-            if !s.visibility.hidden_bodies.contains(&name) {
-                s.visibility.hidden_bodies.push(name);
-            }
-        }
-        s.refresh_display();
+        hide_definitions(s, hidden_names);
     }
     let layered: Vec<(&str, &str)> = built_names.iter().zip(layers).filter_map(|(name, layer)| Some((name.as_deref()?, layer.as_deref()?))).collect();
     put_in_folders(s, id, &layered)?;
     if let Some(imp) = imp {
         // Use the very same slots as the import, including skipped placements.
         // Placed copies read their definition's assignments at export time.
-        for (name, body) in built_names.iter().zip(&imp.bodies) {
+        let owner = s.doc.feature(id);
+        let mut entries = Vec::new();
+        for (slot, (name, body)) in built_names.iter().zip(&imp.bodies).enumerate() {
             let Some(name) = name else { continue };
             if !body.presentation.layers.is_empty() || body.presentation.direct_hidden {
                 let scoped = solidcraft_kernel::api::import::ScopedPresentation { source: id, rules: body.presentation.clone() };
-                s.doc_mut().step_presentations.insert(name.clone(), scoped);
+                let slot = (owner.and_then(|f| f.body_names.get(slot)) == Some(name)).then_some(slot);
+                let entry = solidcraft_doc::StepBodyPresentation { scoped, slot, hidden_before: Default::default() };
+                entries.push((name.clone(), entry));
             }
+        }
+        if !entries.is_empty() {
+            s.doc_mut().step_presentations.extend(entries);
         }
     }
     let stated: Vec<(&str, &solidcraft_kernel::FileMaterial)> =
@@ -867,6 +868,25 @@ pub(crate) fn add_into_component(
     assign_materials(s, id, &stated);
     let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
     Ok((id, Placed { component: top, occurrence: top_occ, name, components: comps.len(), slot_components: comps, rigid_group }))
+}
+
+/// The view stores world names, including a distinct name per placement.
+pub(crate) fn hide_definitions(s: &mut Session, names: Vec<String>) {
+    let names: std::collections::HashSet<_> = names.into_iter().collect();
+    let mut add: BTreeSet<_> =
+        s.placed_body_names().into_iter().filter_map(|((definition, _), world)| names.contains(&definition).then_some(world)).collect();
+    for body in &s.model.state().bodies {
+        if names.contains(&body.name) {
+            add.insert(body.name.clone());
+        }
+    }
+    for name in &s.visibility.hidden_bodies {
+        add.remove(name);
+    }
+    if !add.is_empty() {
+        s.visibility.hidden_bodies.extend(add);
+        s.refresh_display();
+    }
 }
 
 /// Give each of the feature's bodies named in `stated` the physical material its file states
@@ -975,6 +995,12 @@ fn seed_component_metadata(doc: &mut Document, component: u64, meta: &StepMetada
     c.metadata = metadata;
 }
 
+/// The Browser limits both the path depth and each group's label. This
+/// projection never replaces the label kept for STEP export.
+pub(super) fn folder_parts(layer: &str) -> impl Iterator<Item = String> + '_ {
+    layer.split('/').map(str::trim).filter(|p| !p.is_empty()).take(solidcraft_doc::MAX_GROUP_NESTING).map(|p| p.chars().take(128).collect())
+}
+
 /// Put each of the feature's bodies named in `layered` into the group its layer names in its
 /// component's Bodies folder, so a file's layers come in as folders; `/` in a layer's name nests
 /// groups (`Frame/Rails`), as a nested folder is exported. A group of that name already there,
@@ -993,8 +1019,7 @@ pub(super) fn put_in_folders(s: &mut Session, feature: u64, layered: &[(&str, &s
         .collect();
     for (name, component, layer) in placed {
         let mut parent = None;
-        for part in layer.split('/').map(str::trim).filter(|p| !p.is_empty()).take(solidcraft_doc::MAX_GROUP_NESTING) {
-            let part: String = part.chars().take(128).collect();
+        for part in folder_parts(layer) {
             let found = s
                 .doc
                 .browser_groups

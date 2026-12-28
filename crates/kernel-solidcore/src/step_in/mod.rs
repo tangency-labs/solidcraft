@@ -575,7 +575,7 @@ impl Reader {
 
     /// Indexes what the read needs from the file's entities, in id order, and counts its solid
     /// items for progress.
-    fn index(&mut self) -> Result<()> {
+    fn index(&mut self) {
         let ex = self.ex.clone();
         let ex = &*ex;
         let mut pds: HashMap<u64, u64> = HashMap::new(); // PDS → definition
@@ -692,20 +692,10 @@ impl Reader {
                 _ => {}
             }
         }
-        // Resolve the direct rules separately. In particular a body hidden both
-        // ways must stay hidden when its membership of the hidden layer ends.
-        let mut hidden = std::mem::take(&mut self.invisible_targets);
-        let mut budget = MAX_VISITS;
-        for (id, name, items) in layer_targets {
-            let layer = Arc::new(solidcraft_kernel_api::import::StepLayer { id, name: name.into(), hidden: hidden.remove(&id) });
-            let members = self.presentation_items(items.iter().filter_map(Param::as_ref_id), &mut budget)?;
-            for item in members {
-                Arc::make_mut(&mut self.presentation.entry(item).or_default().layers).push(layer.clone());
-            }
-        }
-        for item in self.presentation_items(hidden, &mut budget)? {
-            self.presentation.entry(item).or_default().direct_hidden = true;
-        }
+        self.solid_items = solid_items;
+        self.shown_exactly = tessellated::shown_exactly(ex, &faced, item_reps.keys().copied()).into_iter().collect();
+        self.unreadable.extend(self.shown_exactly.keys().map(|item| (*item, None)));
+        self.index_presentations(layer_targets, solidcore_step::p21::MAX_PARAMS);
         // A property's value is the text of its representation's descriptive item; its product
         // is the definition its `PRODUCT_DEFINITION_SHAPE` (or `SHAPE_ASPECT`) names.
         for (property, (name, description, definition)) in property_defs {
@@ -790,33 +780,67 @@ impl Reader {
                 self.once = once;
             }
         }
-        Ok(())
     }
 
-    /// The same item can be reached directly, through a style and through linked
-    /// representations. Count it once per assignment and bound the expanded graph.
-    fn presentation_items(&self, targets: impl IntoIterator<Item = u64>, budget: &mut usize) -> Result<HashSet<u64>> {
-        let mut queue: Vec<_> = targets.into_iter().map(|t| self.styled_items.get(&t).copied().unwrap_or(t)).collect();
+    /// Stop at a complete assignment if a dense representation graph would
+    /// consume the work budget. Missing styling must not reject the geometry.
+    fn index_presentations(&mut self, layer_targets: Vec<(u64, &str, &[Param])>, mut budget: usize) {
+        // Resolve the direct rules separately. In particular a body hidden both
+        // ways must stay hidden when its membership of the hidden layer ends.
+        let mut hidden = std::mem::take(&mut self.invisible_targets);
+        // Explicit references are already bounded by the Part 21 parser. Only
+        // repeated expansion through representations can multiply that work.
+        for (id, name, items) in layer_targets {
+            let layer = Arc::new(solidcraft_kernel_api::import::StepLayer { id, name: name.into(), hidden: hidden.remove(&id) });
+            let Some(members) = self.presentation_items(items.iter().filter_map(Param::as_ref_id), &mut budget) else {
+                self.warn(format!("STEP layer #{id} and subsequent layers omitted: too many representation references"));
+                break;
+            };
+            for item in members {
+                Arc::make_mut(&mut self.presentation.entry(item).or_default().layers).push(layer.clone());
+            }
+        }
+        let Some(direct) = self.presentation_items(hidden, &mut budget) else {
+            self.warn("STEP direct visibility omitted: too many representation references");
+            return;
+        };
+        for item in direct {
+            self.presentation.entry(item).or_default().direct_hidden = true;
+        }
+    }
+
+    /// Only keep possible body items, once per assignment. Charge every expanded
+    /// edge, even if a different path already reached the same item.
+    fn presentation_items(&self, targets: impl IntoIterator<Item = u64>, budget: &mut usize) -> Option<HashSet<u64>> {
+        let mut queue = Vec::new();
         let mut seen = HashSet::new();
         let mut members = HashSet::new();
+        let unstyle = |t| self.styled_items.get(&t).copied().unwrap_or(t);
+        let mut add = |item| {
+            if self.ex.get(item).is_some_and(|e| body_item(UNLISTED, e.name())) {
+                members.insert(item);
+            }
+        };
+        for target in targets.into_iter().map(unstyle) {
+            if self.reps.contains_key(&target) {
+                queue.push(target);
+            } else {
+                add(target);
+            }
+        }
         while let Some(target) = queue.pop() {
             if !seen.insert(target) {
                 continue;
             }
-            if let Some((items, _)) = self.reps.get(&target) {
-                members.extend(items.iter().copied());
-                if let Some(links) = self.rep_links.get(&target) {
-                    queue.extend(links.iter().copied());
-                }
-            } else {
-                members.insert(target);
+            let Some((items, _)) = self.reps.get(&target) else { continue };
+            let links = self.rep_links.get(&target).map(Vec::as_slice).unwrap_or_default();
+            *budget = budget.checked_sub(items.len() + links.len())?;
+            for &item in items {
+                add(unstyle(item));
             }
-            if members.len() > *budget {
-                return Err(KernelError::Invalid(format!("STEP presentation exceeds {MAX_VISITS} resolved memberships")));
-            }
+            queue.extend(links.iter().copied());
         }
-        *budget -= members.len();
-        Ok(members)
+        Some(members)
     }
 
     /// SURFACE_STYLE_TRANSPARENT under a style list, on `side` (0 = opaque, 1 = invisible).
@@ -2651,7 +2675,7 @@ impl LiveReading {
         let mut rd = Reader::new(ex.clone(), workers);
         rd.closed_surface_models = closed_surface_models;
         rd.watch = watch.clone();
-        solidcraft_profile::scope("import", "step.index", || rd.index())?;
+        solidcraft_profile::scope("import", "step.index", || rd.index());
         // The figures the file states for its parts are about whole parts: a read of one body
         // occurrence does not check them.
         if body_index.is_none() {

@@ -2857,7 +2857,7 @@ fn parallel_import_does_not_prepare_past_body_budget_with_duplicates_or_mapped_i
         step_import_with_workers(&format!("{HEAD}{}#60=SHAPE_REPRESENTATION('',(#101),$);\n{TAIL}", cube_entities()), 1).unwrap().bodies.remove(0);
     for workers in [1, 8] {
         let mut reader = Reader::new(ex.clone(), workers);
-        reader.index().unwrap();
+        reader.index();
         reader.bodies = vec![seed.clone(); MAX_BODIES - 2];
         reader.node_items.insert(2000);
         let mut out = Vec::new();
@@ -5270,7 +5270,7 @@ fn repeated_items_are_shared_and_one_use_items_are_not() {
     let flat = step_export(&[&a, &b], "test").unwrap();
     let ex = std::sync::Arc::new(p21::parse(&flat).unwrap());
     let mut rd = Reader::new(ex.clone(), 1);
-    rd.index().unwrap();
+    rd.index();
     assert_eq!(rd.once.len(), 2, "each solid of a flat file is converted once");
     let imp = step_import(&flat).unwrap();
     assert_eq!(imp.bodies.len(), 2);
@@ -5281,7 +5281,7 @@ fn repeated_items_are_shared_and_one_use_items_are_not() {
     let assembly = two_instance_assembly();
     let ex = std::sync::Arc::new(p21::parse(&assembly).unwrap());
     let mut rd = Reader::new(ex.clone(), 1);
-    rd.index().unwrap();
+    rd.index();
     assert!(rd.once.is_empty(), "an assembly may convert an item again for the second instance");
     let imp = step_import(&assembly).unwrap();
     assert_eq!(imp.bodies.len(), 2);
@@ -9342,6 +9342,44 @@ fn an_invisibility_record_hides_its_styled_item_and_representation() {
     assert!(!shown.bodies[0].hidden);
 }
 
+/// Two ordinary layers on the same large representation exceed the occurrence
+/// count in references, but there is just one imported body.
+#[test]
+fn step_layer_memberships_do_not_count_points_as_occurrences() {
+    use std::fmt::Write as _;
+    let mut t = String::from(HEAD);
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    let mut items = String::from("#101");
+    for id in 1000..51_000 {
+        writeln!(t, "#{id}=CARTESIAN_POINT('',(0.,0.,0.));").unwrap();
+        write!(items, ",#{id}").unwrap();
+    }
+    writeln!(t, "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',({items}),#20);").unwrap();
+    t += "#80=PRESENTATION_LAYER_ASSIGNMENT('First','',(#60));\n";
+    t += "#81=PRESENTATION_LAYER_ASSIGNMENT('Second','',(#60));\n";
+    t += TAIL;
+    let read = step_import(&t).unwrap();
+    assert_eq!(read.bodies.len(), 1);
+    assert_eq!(read.bodies[0].presentation.layers.len(), 2);
+}
+
+#[test]
+fn step_layer_memberships_warn_at_a_complete_assignment_on_expansion_limit() {
+    let text =
+        format!("{HEAD}{}#60=SHAPE_REPRESENTATION('',(#101),$);\n#80=PRESENTATION_LAYER_ASSIGNMENT('Layer','',(#60));\n{TAIL}", cube_entities());
+    let ex = std::sync::Arc::new(p21::parse(&text).unwrap());
+    let mut reader = Reader::new(ex.clone(), 1);
+    reader.index();
+    reader.presentation.clear();
+    let items = ex.get(80).unwrap().params()[2].as_list().unwrap();
+    reader.index_presentations(vec![(80, "Layer", items), (81, "Other", items)], 1);
+    assert_eq!(reader.presentation[&101].layers.len(), 1);
+    assert_eq!(reader.presentation[&101].layers[0].id, 80);
+    assert!(reader.warnings.keys().any(|message| message.contains("layer #81")));
+    assert_eq!(reader.solid_items, 1);
+}
+
 /// A single assignment can reach the same body through its representation,
 /// a styled item and the body itself. Two assignments with the same label are distinct.
 #[test]
@@ -12296,7 +12334,7 @@ fn repeated_mapped_placements_count_toward_the_discovery_limit() {
     let text = mapped_cube_row(MAPPED_CUBE_PRODUCT);
     let ex = Arc::new(p21::parse(&text).unwrap());
     let mut reader = Reader::new(ex, 1);
-    reader.index().unwrap();
+    reader.index();
     // The row lists five items, then visits the two items of the cube four times.
     // The four visits cost four more. The repeated placement still needs work.
     let mut work = MAX_CLOSURE_WORK - 16;
@@ -15164,7 +15202,7 @@ fn index_counts_the_solid_items_in_its_walk() {
     let meshes = ex.entities.values().filter(|&e| tessellated::is_item(e)).count();
     assert!(meshes > 0 && expected > meshes, "{expected} items, {meshes} tessellated");
     let mut rd = Reader::new(ex.clone(), 1);
-    rd.index().unwrap();
+    rd.index();
     assert_eq!(rd.solid_items, expected);
     let reading = LiveReading::with_selection_mode(&text, 1, true, None, None, None).unwrap();
     assert_eq!(reading.rd.solid_items, expected);
@@ -15183,7 +15221,7 @@ fn index_walks_the_entities_in_id_order() {
     let text = format!("{HEAD}{}{}#5=CARTESIAN_POINT('',(0.,0.,0.));\n{TAIL}", style(90, "0.,1.,0."), style(70, "1.,0.,0."));
     let ex = std::sync::Arc::new(p21::parse(&text).unwrap());
     let mut rd = Reader::new(ex, 1);
-    rd.index().unwrap();
+    rd.index();
     assert_eq!(rd.styled_items.len(), 2);
     assert_eq!(rd.colors.get(&5), Some(&[1.0, 0.0, 0.0]));
 }

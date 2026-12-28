@@ -1684,6 +1684,10 @@ struct SourceProperties {
     /// Names of the browser body groups from the top of the body's component folder down to the
     /// group holding it (empty when ungrouped), carried into the linked component (#26207).
     folder: Vec<String>,
+    /// Like the folder, presentation belongs to the source definition, not to
+    /// the geometry record (which may be shared or split into several lumps).
+    #[serde(default)]
+    step_rules: Option<solidcraft_kernel::api::import::StepPresentation>,
     /// The design leaves this body out of the mass (`body.mass`), so the link does too (#37781).
     massless: bool,
     /// The mass the design gives this body with `body.mass` (kg).
@@ -3781,6 +3785,11 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
         }
         shown_hidden = Some(part.design_hidden());
     }
+    // One link feature can contain bodies from several different imports.
+    // Allocate a fresh local number only where two source assignments clash.
+    let mut layer_owners = std::collections::BTreeMap::new();
+    let mut aliases = std::collections::BTreeMap::new();
+    let mut next_id = 1u64;
     let mut properties: Vec<SourceProperties> = sources
         .iter()
         .zip(&faces)
@@ -3815,7 +3824,37 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             let folder = part.doc.model_body_group_path(source);
             let massless = !part.doc.adds_mass(key);
             let mass = part.doc.body_mass(key);
-            SourceProperties { material, definition, contact, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, massless, mass }
+            let step_rules = part.doc.step_presentations.get(key).filter(|p| p.scoped.source == source.feature).map(|p| {
+                let mut rules = p.scoped.rules.clone();
+                for layer in std::sync::Arc::make_mut(&mut rules.layers) {
+                    let owner = (source.feature, layer.id);
+                    if *layer_owners.entry(layer.id).or_insert(owner) != owner {
+                        let id = aliases.entry(owner).or_insert_with(|| {
+                            while layer_owners.contains_key(&next_id) {
+                                next_id += 1;
+                            }
+                            layer_owners.insert(next_id, owner);
+                            next_id
+                        });
+                        std::sync::Arc::make_mut(layer).id = *id;
+                    }
+                }
+                rules
+            });
+            SourceProperties {
+                material,
+                definition,
+                contact,
+                appearance,
+                faces,
+                threads: Vec::new(),
+                hidden,
+                hidden_at,
+                folder,
+                step_rules,
+                massless,
+                mass,
+            }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -4612,6 +4651,8 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
     }
     let mut appearance_changes: Vec<(String, Option<solidcraft_doc::appearance::Look>)> = Vec::new();
     let mut mass_changes: Vec<(&str, solidcraft_doc::MassChoice)> = Vec::new();
+    let import_index =
+        sources.iter().any(|source| source.step_rules.is_some()).then(|| s.doc.features.iter().position(|f| f.id == link.feature)).flatten();
     for (name, slot) in &body_slots {
         let slot = *slot;
         let Some(source) = sources.get(slot) else { continue };
@@ -4626,6 +4667,21 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
             None => !s.doc.materials.contains_key(name),
         };
         let mut next = old.cloned().unwrap_or_default();
+        let current = s.doc.step_presentations.get(name).filter(|p| p.scoped.source == link.feature);
+        let local = current.map(|p| &p.scoped.rules);
+        // Keep local edits, including an explicit removal of the final layer.
+        if local == next.step_rules.as_ref() && local != source.step_rules.as_ref() {
+            if let Some(rules) = &source.step_rules {
+                let scoped = solidcraft_kernel::api::import::ScopedPresentation { source: link.feature, rules: rules.clone() };
+                let slot = (import_index.and_then(|i| s.doc.features[i].body_names.get(slot)) == Some(name)).then_some(slot);
+                let entry = solidcraft_doc::StepBodyPresentation { scoped, slot, hidden_before: Default::default() };
+                s.doc_mut().step_presentations.insert(name.clone(), entry);
+            } else {
+                s.doc_mut().step_presentations.remove(name);
+            }
+            changed = true;
+        }
+        next.step_rules.clone_from(&source.step_rules);
         if may_change_material {
             let previous = old_material.map(|old| old.material.as_str());
             let material = match reusable_material(&s.doc, source, previous) {
