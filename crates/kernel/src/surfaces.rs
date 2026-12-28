@@ -3342,6 +3342,20 @@ fn lofted_sheet(
     capless_sheet(made, &bases, &counts, sides.as_deref())
 }
 
+/// The sheet through closed flat sections, in order, through their own curves
+/// (`scx_make::loft::loft_uncapped`); `joins` as in [`loft_sheet_with_rails_joined`].
+pub(crate) fn loft_closed_sheet(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>]) -> Result<Body> {
+    if !sheet_sections_closed(sections)? {
+        return Err(invalid("the loft sections must all be closed"));
+    }
+    let given = scx_sections(sections, Some(joins), true)?;
+    let how = loft_how(&LoftShape::default())?;
+    let made = with_cx(|cx| scx_make::loft::loft_uncapped(&given, &how, cx)).map_err(|e| sheet_loft_error(e, sections.len()))?;
+    let counts: Vec<usize> = sections.iter().map(|(_, c)| c.len()).collect();
+    let sides = sections.first().map(|(plane, segs)| first_section_sides(plane, segs, true));
+    capless_sheet(made, &section_bases(counts.iter().copied()), &counts, sides.as_deref())
+}
+
 /// The walls of a closed sections' solid loft, its caps left out: each face from the section
 /// segments it runs over.
 fn capless_sheet(made: scx_make::Made<scx_make::loft::LoftFaces>, bases: &[usize], counts: &[usize], sides: Option<&[Side]>) -> Result<Body> {

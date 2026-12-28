@@ -186,6 +186,7 @@ crates/engine/src/cmd/sketch_project_tests.rs::project_to_surface_lands_a_fitted
 crates/engine/src/cmd/sketch_project_tests.rs::projected_curve_pieces_keep_no_joint_they_run_through_smoothly unknown a curve projected onto a sphere has no closed form, so both kernels fit it, and the fit's kind is not a...
 crates/engine/src/cmd/surface.rs::a_certified_spline_shell_saved_by_0_69_0_opens_the_same unknown main also reads from the record that an offset wall is stored by its definition; the port has no record
 crates/engine/src/cmd/surface.rs::a_large_patch_saved_by_0_64_0_is_made_again_and_thickens D97 a vertex splits the trimmed edge: the same sheet, opened as rebuilt
+crates/engine/src/cmd/surface.rs::a_square_lofts_to_a_round_edge_the_same_however_it_is_drawn D216 the loft is through the square's own sides, so its corners are exact and nothing...
 crates/engine/src/cmd/surface.rs::extend_at_the_middle_only_says_why_the_offset_is_too_far unknown scx's reason is the true one (ruling 2026-12-23): 20 mm towards a centre 10 mm away folds over itself
 crates/engine/src/cmd/surface.rs::extend_both_sloping_tops_of_two_whole_box_flat_walls D124 each top moves exactly the 5 typed, so the walls end at different heights and the crease has a step
 crates/engine/src/cmd/surface.rs::extend_refuses_a_face_that_must_move_on_with_a_second_pick D124 no edge moves on past the 5 typed, so nothing refuses; areas and step derived

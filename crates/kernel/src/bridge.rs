@@ -551,27 +551,36 @@ struct ChainLine {
 
 impl ChainLine {
     fn of(body: &Body, chain: &Chain) -> Result<ChainLine> {
+        let mut curves = Vec::with_capacity(chain.len());
+        for &(e, forward) in chain {
+            let (c, [t0, t1]) = edge_curve(body, e)?;
+            curves.push((c, if forward { [t0, t1] } else { [t1, t0] }));
+        }
+        Self::along(curves, closes(body, chain))
+    }
+
+    /// The chain of `curves`, each over its interval the way the chain runs, that closes.
+    fn round(curves: Vec<(Curve, [f64; 2])>) -> Result<ChainLine> {
+        Self::along(curves, true)
+    }
+
+    fn along(curves: Vec<(Curve, [f64; 2])>, closed: bool) -> Result<ChainLine> {
         /// Samples per edge used for the length table.
         const PER_EDGE: usize = 64;
-        let mut samples: Vec<Sample> = Vec::with_capacity(chain.len() * (PER_EDGE + 1) + 1);
-        let mut curves = Vec::with_capacity(chain.len());
+        let mut samples: Vec<Sample> = Vec::with_capacity(curves.len() * (PER_EDGE + 1) + 1);
         let push = |samples: &mut Vec<Sample>, p: Vec3, edge: usize, t: f64| {
             let s = samples.last().map_or(0.0, |last| last.s + last.p.dist(p));
             samples.push(Sample { p, s, edge, t });
         };
         let fail = || KernelError::Failed("bridge: an edge has no point".into());
-        for (i, &(e, forward)) in chain.iter().enumerate() {
-            let (c, [t0, t1]) = edge_curve(body, e)?;
-            let (a, z) = if forward { (t0, t1) } else { (t1, t0) };
+        for (i, (c, [a, z])) in curves.iter().enumerate() {
             for k in 0..=PER_EDGE {
                 // The segment that starts at this point: along this edge, or the zero-length join
                 // to the next edge.
                 let t = a + (z - a) * k as f64 / PER_EDGE as f64;
-                push(&mut samples, curve_point(&c, t).ok_or_else(fail)?, i, t);
+                push(&mut samples, curve_point(c, t).ok_or_else(fail)?, i, t);
             }
-            curves.push((c, [a, z]));
         }
-        let closed = closes(body, chain);
         if closed && let (Some(first), Some(last)) = (samples.first().copied(), samples.last().copied()) {
             push(&mut samples, first.p, last.edge, last.t);
         }
@@ -1364,18 +1373,15 @@ fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool) -> Result<f64> {
 /// tangent plane holds as much of `leave` as possible there. A chain may run along several faces
 /// (a tube's rim along the halves of its wall). The only face of an edge is taken wherever `leave`
 /// points, unless the blend is to leave `along` it. `leave` is `None` where the two chains stand round
-/// one middle.
-fn support_faces(body: &Body, chain: &Chain, leave: Option<Vec3>, along: bool, size: f64) -> Result<Vec<usize>> {
-    let none = || {
-        KernelError::Invalid("the direction towards the other boundary lies in no face at the picked edges: give `align` points to leave by".into())
-    };
+/// one middle. `None` where `leave` lies in no face beside an edge.
+fn support_faces(body: &Body, chain: &Chain, leave: Option<Vec3>, along: bool, size: f64) -> Result<Option<Vec<usize>>> {
     let mut out = Vec::with_capacity(chain.len());
     for &(e, _) in chain {
         if let Some(face) = only_face_beside(body, e)?.filter(|_| !along) {
             out.push(face);
             continue;
         }
-        let leave = leave.ok_or_else(none)?;
+        let Some(leave) = leave else { return Ok(None) };
         let (c, [t0, t1]) = edge_curve(body, e)?;
         let mid = curve_point(&c, 0.5 * (t0 + t1)).ok_or_else(|| KernelError::Failed("bridge: an edge has no point".into()))?;
         let mut best: Option<(f64, usize)> = None;
@@ -1390,11 +1396,11 @@ fn support_faces(body: &Body, chain: &Chain, leave: Option<Vec3>, along: bool, s
         }
         let (score, face) = best.ok_or_else(|| KernelError::Invalid("no face of the body holds a picked edge".into()))?;
         if score < 0.2 {
-            return Err(none());
+            return Ok(None);
         }
         out.push(face);
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// The face on the one side of edge `e` that has a face, `None` where the edge has none or more than one.
@@ -1408,8 +1414,8 @@ fn only_face_beside(body: &Body, e: usize) -> Result<Option<usize>> {
 /// Where the second chain's stations start, and which way they run, so that they pair with the
 /// first chain's `a` station by station. An open chain runs from the end `seam` (a point on it)
 /// is nearer, or else the way that puts its ends nearer their partners. A closed chain runs round
-/// the same way as the first (by their area vectors; the nearer pairing when they stand almost
-/// at right angles), from `seam` when given, or else from the start that puts each station
+/// the same way as the first (by their area vectors, along the way from one to the other where that
+/// is longer than they are wide; the nearer pairing when they stand almost at right angles), from `seam` when given, or else from the start that puts each station
 /// closest to its partner: two rims whose seams sit apart would otherwise give a twisted blend.
 fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<Station>> {
     let count = a.len();
@@ -1443,7 +1449,18 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<
     let ring = |pts: &[Station]| crate::plane_fit::loop_area(&pts.iter().take(pts.len().saturating_sub(1)).map(|s| s.p).collect::<Vec<_>>());
     let (area_a, area_b) = (ring(a), ring(&line.stations(count, 0.0, false)?));
     let agree = area_a.dot(area_b);
-    let (backwards, nearest_start) = if agree.abs() > 0.2 * area_a.len() * area_b.len() {
+    // Two loops further apart than they are wide are the ends of a tube, which leaves the one and
+    // reaches the other the same way round, however far it bends between them.
+    let spread = |pts: &[Station], mid: Vec3| pts.iter().map(|s| s.p.dist(mid)).fold(0.0, f64::max);
+    let mean = |pts: &[Station]| pts.iter().fold(Vec3::ZERO, |m, s| m + s.p) * (1.0 / pts.len().max(1) as f64);
+    let there = line.stations(count, 0.0, false)?;
+    let (mid_a, mid_b) = (mean(a), mean(&there));
+    let way = mid_b - mid_a;
+    let through = |area: Vec3| area.dot(way) / (area.len() * way.len()).max(1e-300);
+    let (out, back) = (through(area_a), through(area_b));
+    let (backwards, nearest_start) = if way.len() > spread(a, mid_a) + spread(&there, mid_b) && out.abs().min(back.abs()) > 0.1 {
+        (out * back < 0.0, None)
+    } else if agree.abs() > 0.2 * area_a.len() * area_b.len() {
         (agree < 0.0, None)
     } else {
         let (start, backwards) = best_of(&coarse, &[false, true])?;
@@ -1549,8 +1566,11 @@ pub fn blend_between(
         }
         None => ((mid_b - mid_a).normalized(), (mid_a - mid_b).normalized()),
     };
-    let faces_a = support_faces(a, &chain_a, leave_a, align.is_some(), a.size())?;
-    let faces_b = support_faces(b, &chain_b, leave_b, align.is_some(), b.size())?;
+    let none = || {
+        KernelError::Invalid("the direction towards the other boundary lies in no face at the picked edges: give `align` points to leave by".into())
+    };
+    let faces_a = support_faces(a, &chain_a, leave_a, align.is_some(), a.size())?.ok_or_else(none)?;
+    let faces_b = support_faces(b, &chain_b, leave_b, align.is_some(), b.size())?.ok_or_else(none)?;
     let (start_a, backwards_a) = seam.map_or((0.0, false), |[p, _]| line_a.start_at_seam(p));
     // At a knot along a boundary each side is read on the span its own face kept.
     let runs = |body: &Body, faces: &[usize], chain: &Chain| -> Vec<Option<bool>> {
@@ -1608,6 +1628,9 @@ pub fn blend_between(
     let out = crate::surfaces::stitch(&[a, b, &blend], gap * 1.05 + 1e-9)?;
     Ok((out, gap))
 }
+
+#[path = "closed_loft.rs"]
+pub(crate) mod closed_loft;
 
 #[cfg(test)]
 #[path = "bridge_tests.rs"]
