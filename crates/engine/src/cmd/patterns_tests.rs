@@ -1862,9 +1862,40 @@ fn pattern_on_path_keeps_its_end_when_the_body_changes_size() {
     }
 }
 
+/// The picked edge moves too, so the window shows its middle as the pick, not the point saved: its
+/// markers stand on the copies for that one, and OK sends it back and turns nothing round (#41620).
+#[test]
+fn the_markers_of_a_pattern_on_path_whose_edge_moved_stand_on_its_copies() {
+    let mut s = Session::default();
+    for (name, value) in [("L", "50 mm"), ("W", "40 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value}));
+    }
+    run(&mut s, "solid.box", json!({"length": "L", "width": "W", "height": 8, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [200, 30, 0], "body_name": "Peg"}));
+    let params = |p: [f64; 3]| json!({"bodies": ["Peg"], "path_body": "Block", "path_edges": [p], "count": 3, "spacing": 6});
+    let id = run(&mut s, "solid.pattern.path", params([50.0, 28.0, 8.0]))["feature"].as_u64().unwrap();
+    for (name, value) in [("L", "70 mm"), ("W", "64 mm")] {
+        run(&mut s, "parameters.change", json!({"name": name, "expression": value}));
+    }
+    let shown = solidcraft_doc::edge_path_points(&s.doc, &s.model.state_before(id), s.doc.feature(id).unwrap())[0];
+    assert!((shown.x - 70.0).abs() < 1e-6, "{shown:?}");
+    let shown = params([shown.x, shown.y, shown.z]);
+    let info = s.pattern_marker_info_for_edit("solid.pattern.path", &shown, Some(id)).unwrap();
+    let mut at: Vec<f64> = info.markers.iter().map(|m| m.positions[0].y - 1.5).collect();
+    at.sort_by(f64::total_cmp);
+    assert!(at.len() == 2 && (at[0] - 18.0).abs() < 1e-6 && (at[1] - 24.0).abs() < 1e-6, "{at:?}");
+    for edited in [false, true] {
+        if edited {
+            run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.pattern.path", "params": shown.clone()}));
+        }
+        let at: Vec<f64> = body_boxes(&mut s)[1..].iter().map(|b| b[0][1]).collect();
+        assert!(at.len() == 3 && at.iter().zip([18.0, 24.0, 30.0]).all(|(a, b)| (a - b).abs() < 1e-6), "edited {edited}: {at:?}");
+    }
+}
+
 /// Where the corner a Pattern on Path started at is gone, the end it starts from is a guess again, and
-/// the pattern says so (#41620): an upright edge at the path's start is rounded, then the block is made
-/// wider. With `flip` the copies run from the other end, and that one is kept too.
+/// the pattern says so (#41620): the upright edge at the path's start is rounded. With `flip` the copies
+/// run from the other end, and that one is kept too when the block is made wider.
 #[test]
 fn pattern_on_path_says_that_its_corner_is_gone_and_keeps_a_flipped_end() {
     let start = |flip: bool| {
