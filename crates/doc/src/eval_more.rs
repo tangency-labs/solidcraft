@@ -254,8 +254,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             Ok(())
         }
         FeatureKind::Remove { bodies, body_features } => {
-            let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+            let resolved_bodies = bodies_to_remove(doc, st, f, bodies, body_features, warning)?;
             if resolved_bodies.is_empty() {
+                if f.added_by_open.is_some() {
+                    return Ok(());
+                }
                 return Err(DocError::Invalid("no bodies to remove".into()));
             }
             for n in &resolved_bodies {
@@ -507,13 +510,19 @@ pub(super) fn round_rib_roots(vals: &BTreeMap<String, Value>, st: &mut ModelStat
     Ok(())
 }
 
-/// The body the Remove feature `f` takes away only for the next feature to bring it in as it was
-/// saved: opening a design adds the two for a body this version builds differently (the engine's
-/// `kept_as_saved` knows them the same way). `None` for any other Remove, `body.remove_history`'s
-/// included, whose body has no sheet metal features any more.
+/// The body the Remove feature `f` takes away only for a base feature to bring it in as it was
+/// saved, the next one or, where several such Remove features stand together, the one as far after
+/// the last of them as `f` is before it. Opening a design adds the two for a body this version
+/// builds differently (the engine's `kept_as_saved` knows them the same way). `None` for any other
+/// Remove, `body.remove_history`'s included, whose body has no sheet metal features any more.
 pub(super) fn rebuilt_of_saved_body<'a>(doc: &'a Document, f: &'a Feature) -> Option<&'a str> {
     let FeatureKind::Remove { bodies, .. } = &f.kind else { return None };
-    let base = doc.features.get(doc.feature_index(f.id)? + 1).filter(|g| !g.suppressed)?;
+    let next = doc.feature_index(f.id)? + 1;
+    let between = doc.features.iter().skip(next).take_while(|g| matches!(g.kind, FeatureKind::Remove { .. })).count();
+    if !doc.features.iter().skip(next + between).take(between).all(|g| matches!(g.kind, FeatureKind::Import { .. })) {
+        return None;
+    }
+    let base = doc.features.get(next + 2 * between).filter(|g| !g.suppressed)?;
     let FeatureKind::Import { file, step, components, records, body_index: None, .. } = &base.kind else { return None };
     let [body] = base.body_names.as_slice() else { return None };
     if !components.is_empty() || (records.is_none() && step.is_empty()) {
@@ -527,7 +536,16 @@ pub(super) fn rebuilt_of_saved_body<'a>(doc: &'a Document, f: &'a Feature) -> Op
         return None;
     }
     let names = || bodies.iter().map(|b| b.0.as_str());
-    let only = || names().next().filter(|_| called && bodies.len() == 1);
+    // Not where a Remove feature further up takes that body: `f` is then another body's, whose base
+    // feature is gone.
+    let others = || {
+        let above = doc.features.iter().take(next.saturating_sub(1)).rev();
+        above
+            .map_while(|g| if let FeatureKind::Remove { bodies, .. } = &g.kind { Some(bodies) } else { None })
+            .flatten()
+            .any(|b| b.0 == *body || b.0 == *file)
+    };
+    let only = || names().next().filter(|_| called && bodies.len() == 1 && between == 0 && !others());
     names().find(|b| b == body).or_else(|| names().find(|b| b == file)).or_else(only)
 }
 
@@ -1774,8 +1792,7 @@ fn surface_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&St
 /// Why nothing bends on the edge of sheet `sk` at `p`, where it closes a corner: the edge is there
 /// to see, but the wall beside it takes the room (#24682).
 fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
-    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first";
-    sk.closes_corner_at(p).then(|| DocError::Invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) {why}", p.x, p.y, p.z)))
+    sk.closes_corner_at(p).then(|| crate::sheet_surface_features::no_room_in_corner(p))
 }
 
 /// The free edge of sheet `sk` along the edge of its body (as `st` has it) that the model's edge
@@ -1849,6 +1866,11 @@ fn converted_face_names(mb: &ModelBody, plain: Option<&(ModelBody, crate::lineag
         .collect()
 }
 
+/// Whether one of `b`'s faces is a cone.
+fn has_cone(b: &Body) -> bool {
+    (0..b.face_count()).any(|f| matches!(solidcraft_kernel::face_surface(b, f), Some(solidcraft_kernel::FaceSurface::Cone { .. })))
+}
+
 /// Converts the body `body` to sheet metal from its surfaces (#6748), its `faces` as Convert or
 /// Recognize chooses them, the faces at `engrave` engravings of Convert's panels, and the model
 /// keeps the sheet. The sheet is the rule's: its thickness and bends are, whatever the body's.
@@ -1877,19 +1899,6 @@ fn convert_to_sheet(
     let to_world = doc.model_body_offset(&mb).map(|offset| crate::mat_mul(&placement, offset)).unwrap_or(placement);
     let plain = crate::sheet_plain_threads::plain_threads(&mb);
     let source = plain.as_ref().map_or(&mb, |(p, _)| p);
-    let conversion = crate::sheet_surface_convert::convert_surfaces_checked(
-        source,
-        &values,
-        &picks,
-        faces,
-        engrave,
-        direction == "outside",
-        &to_world,
-        f.require_sheet_faces,
-    )?;
-    for note in &conversion.notes {
-        append_warning(warning, note.clone());
-    }
     // Converting, the sheet is a body of its own, whether the body converted is kept or not: the
     // name the feature keeps for it, else the body's. Recognizing, the body becomes the sheet.
     let sheet_name = match keep_body {
@@ -1901,32 +1910,59 @@ fn convert_to_sheet(
         None => mb.name.clone(),
     };
     let names = converted_face_names(&mb, plain.as_ref());
-    let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &conversion, f.id, &names)?;
-    // Recognizing, a shell's or a plate's recesses are the sheet's, from either face: read where
-    // the body has its own thickness, and kept, each as deep from its face, at the rule's.
-    // Converting, the body has none of its own: only the engravings the user picked are kept,
-    // and the conversion has them already.
-    let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(1.0);
-    let bend_radius = |j: usize| match conversion.sheet.joints.get(j).map(|joint| &joint.kind) {
-        Some(solidcraft_feature_sheet_metal::JointKind::Bend(bend)) => Some(bend.radius),
-        _ => None,
+    let made = |conversion: &crate::SurfaceConversion| -> Result<(crate::SurfaceSheet, Body)> {
+        let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, conversion, f.id, &names)?;
+        // Recognizing, a shell's or a plate's recesses are the sheet's, from either face: read where
+        // the body has its own thickness, and kept, each as deep from its face, at the rule's.
+        // Converting, the body has none of its own: only the engravings the user picked are kept,
+        // and the conversion has them already.
+        let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(1.0);
+        let bend_radius = |j: usize| match conversion.sheet.joints.get(j).map(|joint| &joint.kind) {
+            Some(solidcraft_feature_sheet_metal::JointKind::Bend(bend)) => Some(bend.radius),
+            _ => None,
+        };
+        let as_ruled =
+            |own: f64| same(own, sheet.thickness) && conversion.modelled_radii.iter().all(|(j, r)| bend_radius(*j).is_some_and(|b| same(*r, b)));
+        Ok(match conversion.own_thickness {
+            None => (sheet, solid),
+            Some(own) if as_ruled(own) => crate::sheet_surface_cuts::engraved(&sheet, &solid, &source.body)?,
+            Some(own) => {
+                let mut as_modelled = sheet.as_modelled(own, &conversion.modelled_radii);
+                let built = as_modelled.build()?;
+                let (read, _) = crate::sheet_surface_cuts::engraved(&as_modelled, &built, &source.body)?;
+                let mut sheet = sheet;
+                sheet.recesses = read.recesses;
+                sheet.countersinks = read.countersinks;
+                let solid = if sheet.recesses.is_empty() && sheet.countersinks.is_empty() { solid } else { sheet.build()? };
+                (sheet, solid)
+            }
+        })
     };
-    let as_ruled =
-        |own: f64| same(own, sheet.thickness) && conversion.modelled_radii.iter().all(|(j, r)| bend_radius(*j).is_some_and(|b| same(*r, b)));
-    let (sheet, solid) = match conversion.own_thickness {
-        None => (sheet, solid),
-        Some(own) if as_ruled(own) => crate::sheet_surface_cuts::engraved(&sheet, &solid, &source.body)?,
-        Some(own) => {
-            let mut as_modelled = sheet.as_modelled(own, &conversion.modelled_radii);
-            let built = as_modelled.build()?;
-            let (read, _) = crate::sheet_surface_cuts::engraved(&as_modelled, &built, &source.body)?;
-            let mut sheet = sheet;
-            sheet.recesses = read.recesses;
-            sheet.countersinks = read.countersinks;
-            let solid = if sheet.recesses.is_empty() && sheet.countersinks.is_empty() { solid } else { sheet.build()? };
-            (sheet, solid)
+    let require_all = f.require_sheet_faces;
+    let read = crate::sheet_surface_convert::convert_surfaces_checked(
+        source,
+        &values,
+        &picks,
+        faces,
+        engrave,
+        direction == "outside",
+        &to_world,
+        require_all,
+    )
+    .and_then(|conversion| made(&conversion).map(|sheet| (conversion, sheet)));
+    let (conversion, (sheet, solid)) = match read {
+        // A body recognized that can't be made with the countersinks on its surface is made with
+        // holes as wide as they open, and says so.
+        Err(e) if keep_body.is_none() && !e.to_string().to_ascii_lowercase().contains("cancel") && has_cone(&source.body) => {
+            let conversion = crate::sheet_surface_convert::recognize_without_countersinks(source, &values, &picks, faces, &to_world, require_all)?;
+            let sheet = made(&conversion)?;
+            (conversion, sheet)
         }
+        read => read?,
     };
+    for note in &conversion.notes {
+        append_warning(warning, note.clone());
+    }
     // A rule gap wider than the body's flanges stand apart at a corner cuts them back: say where,
     // and by how much.
     if keep_body.is_none()

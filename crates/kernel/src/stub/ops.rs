@@ -1597,6 +1597,29 @@ pub fn mutual_trim_noted(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimK
     refused("mutual trim")
 }
 
+/// One step of a trim of several surfaces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mutual_trim_part(
+    _part: &Body,
+    _sheet: &Body,
+    _tool: &Body,
+    _keep: TrimKeep,
+    _keep_tool: TrimKeep,
+    _extend: bool,
+) -> Result<(Body, bool, [bool; 2])> {
+    refused("mutual trim")
+}
+
+/// Two surfaces, the one that stops short of the other extended to meet it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extended_to_meet(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep) -> Result<([Option<Body>; 2], [bool; 2])> {
+    refused("mutual trim")
+}
+
 /// Why Split Body by a face leaves the body whole where the face's surface can't be continued:
 /// never asked in the stub build.
 ///
@@ -1857,6 +1880,14 @@ pub fn whole_edge(_b: &Body, _edge: usize) -> Vec<usize> {
 /// # Errors
 /// Always, in the stub build.
 pub fn offset_faces(_b: &Body, _at: &[Vec3], _distance: f64) -> Result<Body> {
+    refused("offset faces")
+}
+
+/// The faces of `b` at indices `faces` moved `distance` along their normals.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_faces_numbered(_b: &Body, _faces: &[usize], _distance: f64) -> Result<Option<Body>> {
     refused("offset faces")
 }
 
