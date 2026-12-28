@@ -428,7 +428,7 @@ enum Search {
 
 fn distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest, search: Search) -> Result<BodyDistance> {
     let slack = 2.0 * (a.chord + b.chord);
-    let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false };
+    let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false, unproved: 0.0 };
     if a.body.is_mesh() || b.body.is_mesh() {
         return Ok(mesh);
     }
@@ -463,7 +463,7 @@ fn distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest, sear
                     for Pair { distance, on_a, on_b } in std::iter::once(settled).chain(more) {
                         // Whether a point is on its face is the dear part: asked only of a nearer pair.
                         if best.is_none_or(|bd| distance < bd.distance) && holds(a, xa, on_a)? && holds(b, xb, on_b)? {
-                            best = Some(BodyDistance { distance, from: on_a, to: on_b, exact: true });
+                            best = Some(BodyDistance { distance, from: on_a, to: on_b, exact: true, unproved: 0.0 });
                             if distance <= contact_tol {
                                 break 'search;
                             }
@@ -701,12 +701,17 @@ pub fn edges_closest(a: &Body, edges: &[usize], b: &Body, to: Members) -> Result
         let curve = ops_a.edge_curve(order_a, edge).map_err(|e| failed(&e))?;
         let c = ops_b.closest_to_curve(order_b, faces, to_edges, &curve).map_err(|e| failed(&e))?;
         let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest points".into()))?;
-        let found = BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true };
-        if best.is_none_or(|bd| found.distance < bd.distance) {
-            best = Some(found);
-        }
+        let found = BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: c.unproved };
+        best = Some(best.map_or(found, |bd| nearer(bd, found)));
     }
     Ok(best)
+}
+
+/// The nearer of two found distances, with how much less the least of both could still be.
+fn nearer(best: BodyDistance, found: BodyDistance) -> BodyDistance {
+    let least = (found.distance - found.unproved).min(best.distance - best.unproved);
+    let near = if found.distance < best.distance { found } else { best };
+    BodyDistance { unproved: near.distance - least, ..near }
 }
 
 /// The closest points between trimmed faces of two B-rep bodies, including their exact
@@ -721,7 +726,7 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
     let (Some(form_a), Some(form_b)) = (exact_body(a)?, exact_body(b)?) else { return Ok(None) };
     let ((ops_a, order_a), (ops_b, order_b)) = (&*form_a, &*form_b);
     let c = ops_a.closest_faces(order_a, faces, ops_b, order_b, to).map_err(|e| failed(&e))?;
-    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
+    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
 }
 
 impl Body {
@@ -791,14 +796,14 @@ pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistan
     // is made.
     if let Some(given) = b.held_closest_to_point(p, to) {
         let found = given?.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
-        return Ok(Some(BodyDistance { distance: found.1, from: p, to: found.0, exact: true }));
+        return Ok(Some(BodyDistance { distance: found.1, from: p, to: found.0, exact: true, unproved: 0.0 }));
     }
     let Some(form_b) = exact_body(b)? else { return Ok(None) };
     let (ops_b, order_b) = &*form_b;
     let (faces, edges) = members(to);
     let c = ops_b.closest_to_point(order_b, faces, edges, [p.x, p.y, p.z]).map_err(|e| failed(&e))?;
     let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
-    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
+    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
 }
 
 /// The point of `b` farthest from `p`, on its exact vertices, edges and trimmed faces; `from` is
@@ -812,7 +817,7 @@ pub fn point_farthest(p: Vec3, b: &Body) -> Result<Option<BodyDistance>> {
     let Some(form) = exact_body(b)? else { return Ok(None) };
     let (ops, _) = &*form;
     let found = ops.farthest_from_point([p.x, p.y, p.z]).map_err(|e| failed(&e))?;
-    Ok(found.map(|c| BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
+    Ok(found.map(|c| BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
 }
 
 /// For each of `points`, its distance to every face of `b`, in face order, as [`point_closest`]
@@ -849,7 +854,7 @@ pub fn segment_closest(start: Vec3, end: Vec3, body: &Body, to: Members) -> Resu
     let (faces, edges) = members(to);
     let c = ops.closest_to_segment(order, faces, edges, start.into(), end.into()).map_err(|e| failed(&e))?;
     let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest points".into()))?;
-    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
+    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
 }
 
 /// The wire body of `path`, one edge for each of its pieces, with its edges' order.
@@ -871,9 +876,8 @@ fn nearest_of_path(
         let curve = wire.edge_curve(&order, edge).map_err(|e| failed(&e))?;
         let c = solve(&curve).map_err(|e| failed(&e))?;
         let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest points".into()))?;
-        if best.is_none_or(|b| c.distance < b.distance) {
-            best = Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true });
-        }
+        let found = BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: c.unproved };
+        best = Some(best.map_or(found, |b| nearer(b, found)));
     }
     best.ok_or_else(|| KernelError::Invalid("measure: the curve has no pieces".into()))
 }
@@ -914,7 +918,7 @@ pub fn path_point_closest(path: &[crate::PathSeg], p: Vec3) -> Result<BodyDistan
     let edges: Vec<usize> = (0..path.len()).collect();
     let c = wire.closest_to_point(&order, &[], &edges, p.into()).map_err(|e| failed(&e))?;
     let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
-    Ok(BodyDistance { distance: c.distance, from: Vec3::from(c.to), to: p, exact: true })
+    Ok(BodyDistance { distance: c.distance, from: Vec3::from(c.to), to: p, exact: true, unproved: 0.0 })
 }
 
 /// Certified non-boolean test for whether two solid B-rep bodies share no interior volume

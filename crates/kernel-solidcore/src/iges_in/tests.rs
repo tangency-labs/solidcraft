@@ -1280,7 +1280,7 @@ fn a_ruled_net_runs_u_along_its_curves_and_v_across() {
     let b = Curve::Line { start: [0.0, 20.0, 5.0], end: [20.0, 20.0, 5.0] };
     let made = solidcore_ops::surface::ruled(&a, &b, false).unwrap();
     let face = &made.faces[0];
-    let net = Net::of_record(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap();
+    let net = Net::of_record(face.nurbs.as_deref().unwrap_or(&face.surface)).unwrap();
     let ((u0, u1), (v0, v1)) = (net.u_range(), net.v_range());
     let near = |p: V3, q: V3| norm(sub(p, q)) < 1e-9;
     assert!(near(net.point(u0, v0).unwrap(), [0.0; 3]));
