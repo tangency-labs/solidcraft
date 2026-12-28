@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::Session;
-use cad_geom::vec_geom::Vec3Geom;
 use serde_json::json;
+use solidcraft_geom::prelude::*;
 
 fn run(s: &mut Session, c: &str, p: Value) -> Value {
     s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"))
