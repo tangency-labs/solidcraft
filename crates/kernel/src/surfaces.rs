@@ -1927,11 +1927,12 @@ fn thicken_as_built(body: &Body, thickness: f64, symmetric: bool) -> Result<Body
             if !symmetric || walls.material_region_count() >= sheets.count {
                 return Ok(walls);
             }
-            return match mitred_walls(body, thickness, &walls) {
+            let corner = open_corner(body, &sheets, thickness)?;
+            return match mitred_walls(body, &sheets, corner.map(|c| c.gap), thickness, &walls) {
                 Ok(Some(whole)) => Ok(whole),
                 Err(e) if crate::watch::stopped() => Err(e),
                 Ok(None) | Err(_) => {
-                    if let Some(at) = open_corner(body, &sheets, thickness)? {
+                    if let Some(OpenCorner { at, .. }) = corner {
                         let words = crate::validation::warned_at(
                             format!(
                                 "thicken: the sheets don't touch along the edge at ({:.3}, {:.3}, {:.3}), so each was thickened on its own and \
@@ -1950,10 +1951,20 @@ fn thicken_as_built(body: &Body, thickness: f64, symmetric: bool) -> Result<Body
     thicken_whole(body, thickness, symmetric)
 }
 
-/// The middle of a free edge of one of the `sheets` of `body` that runs beside a free edge of another
-/// within half the `thickness`, where the two sheets meet at an angle: their centred walls, each
-/// made on its own, end at that edge and leave a notch along the outside of the corner.
-fn open_corner(body: &Body, sheets: &Pieces, thickness: f64) -> Result<Option<Vec3>> {
+/// Where sheets of one body meet at an angle without touching ([`open_corner`]).
+#[derive(Clone, Copy, Debug)]
+struct OpenCorner {
+    /// The middle of the first such edge.
+    at: Vec3,
+    /// How far apart (mm) the sheets are there: the widest of the gaps between such edges, measured
+    /// from the middle of each.
+    gap: f64,
+}
+
+/// The free edges of one of the `sheets` of `body` that run beside a free edge of another within half
+/// the `thickness`, where the two sheets meet at an angle: their centred walls, each made on its own,
+/// end at those edges and leave a notch along the outside of the corner. `None` where there are none.
+fn open_corner(body: &Body, sheets: &Pieces, thickness: f64) -> Result<Option<OpenCorner>> {
     // An edge of one face is free; the face says which sheet it bounds.
     let free: Vec<(usize, usize)> = (0..body.edge_count())
         .filter_map(|e| match body.topology().edge_faces(e).as_slice() {
@@ -1962,6 +1973,7 @@ fn open_corner(body: &Body, sheets: &Pieces, thickness: f64) -> Result<Option<Ve
         })
         .collect();
     let reach = thickness.abs() / 2.0;
+    let mut found: Option<OpenCorner> = None;
     for &(edge, face) in &free {
         let Some(at) = crate::curvature_comb::edge_middle(body, edge)? else { continue };
         let others = free.iter().filter(|(_, f)| sheets.piece_of(*f) != sheets.piece_of(face));
@@ -1970,11 +1982,48 @@ fn open_corner(body: &Body, sheets: &Pieces, thickness: f64) -> Result<Option<Ve
             let Some(near) = near.filter(|d| d.distance <= reach) else { continue };
             let normals = body.face_normal_at(face, at)?.zip(body.face_normal_at(beside, near.to)?);
             if normals.is_some_and(|(a, b)| !crate::point_path::directions_parallel(a, b, 1e-3)) {
-                return Ok(Some(at));
+                let first = found.map_or(at, |c| c.at);
+                found = Some(OpenCorner { at: first, gap: found.map_or(0.0, |c| c.gap).max(near.distance) });
             }
         }
     }
-    Ok(None)
+    Ok(found)
+}
+
+/// The `sheets` of `body` stitched across the `gap` measured at its open corners, a surface with its
+/// history over `body`. The gap comes from the sheets themselves, so nothing further apart than the
+/// corners are is joined; the resolution is added since scx proves each distance from above. `None`
+/// where that joins none of them, or only by turning a sheet over against the one beside it: a wall
+/// goes to the sides the sheets have.
+fn joined_across(body: &Body, sheets: &Pieces, gap: f64) -> Result<Option<Body>> {
+    let parts = sheet_groups(sheets)?.iter().map(|picked| taken(body, picked)).collect::<Result<Vec<_>>>()?;
+    let sewn = stitch_as_surface(&parts.iter().collect::<Vec<_>>(), gap + body.scx()?.resolution().zone().mm(), true)?;
+    let history = sewn.history().cloned().and_then(|mut h| {
+        let inner = parts.iter().map(Body::history).collect::<Option<Vec<_>>>()?;
+        h.substitute_all(&inner).ok()?;
+        h.renumber(&vec![Some(0); parts.len()], 1).ok()?;
+        Some(h)
+    });
+    let sewn = sewn.with_checked_history(history, &[(body.face_count(), body.edge_count())]);
+    let now = Pieces::of(&sewn, &[]);
+    let Some(history) = sewn.history().filter(|_| now.count < sheets.count) else { return Ok(None) };
+    let facings = sheet_facings(body, &sewn);
+    if !facings.unavailable.is_empty() {
+        return Ok(None);
+    }
+    // A joined sheet may be turned over whole: half each way, that is the same wall.
+    let mut turned: Vec<Option<bool>> = vec![None; now.count];
+    for (face, made) in history.faces.iter().enumerate() {
+        let Some(of_sheet) = now.piece_of(face).and_then(|p| turned.get_mut(p)) else { return Ok(None) };
+        for origin in &made.origins {
+            let FaceOrigin::Face { operand: 0, face: source } = origin else { return Ok(None) };
+            let over = facings.turned.iter().any(|(f, _)| f == source);
+            if *of_sheet.get_or_insert(over) != over {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(sewn))
 }
 
 /// Every sheet of `body` thickened together by scx.
@@ -1989,9 +2038,19 @@ fn thicken_whole(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
 /// Thickening together can fill the notches left by the union, but also lose a wall
 /// (#40614) or fill a cavity. Preserve the union's separate solids and cavities, and
 /// require both skins of every face, even when the total volume looks right. `None` where the
-/// sheets thickened together are not that wall.
-fn mitred_walls(body: &Body, thickness: f64, walls: &Body) -> Result<Option<Body>> {
-    let whole = thicken_whole(body, thickness, true)?;
+/// sheets thickened together are not that wall. Sheets that stand a `gap` apart at their corners are
+/// stitched across it first ([`joined_across`]): scx thickens one sheet at a time.
+fn mitred_walls(body: &Body, sheets: &Pieces, gap: Option<f64>, thickness: f64, walls: &Body) -> Result<Option<Body>> {
+    let whole = match gap {
+        None => thicken_whole(body, thickness, true)?,
+        Some(gap) => {
+            let Some(joined) = joined_across(body, sheets, gap)? else { return Ok(None) };
+            let whole = thicken_whole(&joined, thickness, true)?;
+            // The wall's history over `body`, through the sheets joined.
+            let history = whole.history().cloned().zip(joined.history()).and_then(|(mut h, inner)| h.substitute(0, inner).ok().map(|()| h));
+            whole.with_checked_history(history, &[(body.face_count(), body.edge_count())])
+        }
+    };
     if whole.is_surface() || whole.material_region_count() != walls.material_region_count() || whole.shell_count() != walls.shell_count() {
         return Ok(None);
     }
@@ -2011,15 +2070,21 @@ fn mitred_walls(body: &Body, thickness: f64, walls: &Body) -> Result<Option<Body
     Ok((crate::validation::failing_check(&whole)? == crate::validation::Checked::Passed).then_some(whole))
 }
 
-/// A sheet continues across an edge shared by two faces. Stitch can put several sheets in
-/// one shell at a shared vertex. Thickening them together can turn one wall inside out, so
-/// thicken each sheet on its own and unite the walls where they overlap.
-fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool) -> Result<Body> {
+/// The faces of each of the `sheets`, as [`taken`] takes them.
+fn sheet_groups(sheets: &Pieces) -> Result<Vec<Vec<(usize, bool)>>> {
     let mut groups = vec![Vec::new(); sheets.count];
     for (f, piece) in sheets.piece.iter().enumerate() {
         let group = piece.and_then(|i| groups.get_mut(i)).ok_or_else(|| invalid("thicken: a face has no sheet"))?;
         group.push((f, false));
     }
+    Ok(groups)
+}
+
+/// A sheet continues across an edge shared by two faces. Stitch can put several sheets in
+/// one shell at a shared vertex. Thickening them together can turn one wall inside out, so
+/// thicken each sheet on its own and unite the walls where they overlap.
+fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool) -> Result<Body> {
+    let groups = sheet_groups(sheets)?;
     let over_body = [(body.face_count(), body.edge_count())];
     let mut made: Option<Body> = None;
     for picked in &groups {
@@ -4953,23 +5018,32 @@ mod tests {
         check_open_walls(&stitch(&[&a, &apart], 1e-5).unwrap(), 1.0, true, (legs - (0.5 - g) * (0.5 - g)) * 18.5, (10, 1, 1));
     }
 
-    /// Where the sheets were thickened each on its own across an open seam, the feature says that the corner
-    /// has a notch; a corner that is filled, and sheets that stand apart or run on in one plane, say nothing.
+    /// Two sheets that meet at an angle are thickened as one across the gap between them, whatever it
+    /// is up to half the thickness: the corner is filled and nothing is said. Where one faces the other
+    /// way they are thickened each on its own, and the feature says that the corner has a notch. Sheets
+    /// that stand apart or run on in one plane say nothing.
     #[test]
     fn thicken_across_an_open_corner_says_that_it_left_a_notch() {
-        let g = 0.0001;
         let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
-        let a = open_rectangle(x * g, x, z, 31.0, 18.5);
-        let b = open_rectangle(y * g, z, y, 18.5, 25.0);
         let said = |sheets: &[&Body]| {
             crate::validation::take_feature_notices();
             let wall = thicken(&stitch(sheets, 1e-5).unwrap(), 1.0, true).unwrap();
             (measure(&wall).unwrap().volume, crate::validation::take_feature_notices().iter().any(|n| n.contains("left with a notch")))
         };
-        // Filled, the wall is the two legs to the corner by the height; the notch is a quarter of its square.
-        let (volume, notch) = said(&[&a, &b]);
-        let filled = (56.0 + 2.0 * g) * 18.5;
-        assert_eq!(notch, volume < filled - 1.0, "{volume} of {filled}");
+        let legs = |g: f64| (open_rectangle(x * g, x, z, 31.0, 18.5), open_rectangle(y * g, z, y, 18.5, 25.0));
+        for g in [0.0001, 0.01, 0.1] {
+            // Filled, the wall is the two legs to the corner by the height.
+            let (a, b) = legs(g);
+            let (volume, notch) = said(&[&a, &b]);
+            let filled = (56.0 + 2.0 * g) * 18.5;
+            assert!(rel(volume, filled) < 1e-9 && !notch, "{g}: {volume} of {filled}, said: {notch}");
+        }
+        let g = 0.0001;
+        let (a, _) = legs(g);
+        // The two walls overlap in a square of side 0.5 - g: a notch is left, and said.
+        let (volume, notch) = said(&[&a, &open_rectangle(y * g, y, z, 25.0, 18.5)]);
+        let open = (56.0 - (0.5 - g) * (0.5 - g)) * 18.5;
+        assert!(rel(volume, open) < 1e-9 && notch, "{volume} of {open}, said: {notch}");
         let away = open_rectangle(Vec3::new(0.0, 3.0, 0.0), z, y, 18.5, 25.0);
         assert!(!said(&[&a, &away]).1, "3 mm from the corner");
         let on = open_rectangle(x * (31.0 + 2.0 * g), x, z, 10.0, 18.5);
