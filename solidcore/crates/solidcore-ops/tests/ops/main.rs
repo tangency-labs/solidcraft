@@ -25,6 +25,8 @@ mod blend;
 mod blend_chamfer_corner;
 #[path = "../blend_crossing.rs"]
 mod blend_crossing;
+#[path = "../blend_end_past_the_part.rs"]
+mod blend_end_past_the_part;
 #[path = "../blend_hollow.rs"]
 mod blend_hollow;
 #[path = "../blend_overflow_first.rs"]
@@ -131,8 +133,6 @@ mod measure;
 mod normal_drop;
 #[path = "../offset_bent_sheet.rs"]
 mod offset_bent_sheet;
-#[path = "../offset_crease_at_corner.rs"]
-mod offset_crease_at_corner;
 #[path = "../offset_history.rs"]
 mod offset_history;
 #[path = "../offset_keeps_rounds.rs"]

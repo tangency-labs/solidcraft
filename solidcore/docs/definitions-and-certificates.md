@@ -131,10 +131,14 @@ record can carry them) have no torus that touches both exactly, and the round th
 tangent to the supports as they are, lies on a torus of its own. Its definition is that torus: the
 torus of the net's own form (`own_torus`: a revolution's axis and generating arc, or a torus's
 label), which the form is proved to lie on (`lies_on`), at bound 0; and the distance from it to the
-class's torus derived from the supports, stated (`ExactRound::supports_distance`: the axes' angle
-times the reach, the centres' distance and the radii's differences) and refused past the tolerance
-the class was read within. Supports exactly of the class give a distance at rounding. The supports
-are never moved to fit.
+class's torus derived from the supports, stated (`ExactRound::supports_distance`) and refused past the
+tolerance the class was read within. That distance is taken where the net is, over its control
+points' hull (`tori_apart_over`): an arc of radius R and length L fixes its centre only to its points'
+rounding times (R / L)², so on a wall of a few hundredths of a degree the two tori's centres and radii
+are 1e-5 mm and more apart while the tori are within 1e-9 of each other along the round. Where the hull
+reaches round the axis, it is the axes' angle times the reach, the centres' distance and the radii's
+differences. Supports exactly of the class give a distance at rounding. The supports are never moved
+to fit.
 
 ### 3.4 The blend definition
 
@@ -283,6 +287,7 @@ written as the operations it counts:
 | `eval::sphere` (`Coefficient::finish`) | γ_(8 + 8·degree + terms) | a Bernstein coefficient of \|H − CW\|² − R²W² |
 | `blend::fillet_section::recertify::precision_floor` | G (D + γ_K M), K = 2(n + 1) + 6 | the net's rows from the stations |
 | `surface::procedural_sweep::ProceduralSweep::floor` | G γ_(2(p+3)+24) (A + (R + λ)Θ + R) | the sweep's net and evaluation |
+| `surface::surface::p8` (`revolved_rounding`) | γ_64 (Σ over the two surfaces of (1 + \|slope\|) · farthest corner from its own origin + \|radius\|) | a distance across an axis, a height or a radius read in the bound on how far two cones or spheres part, and the distance between two axes |
 | `surface::implicit::lies_on` | γ_K, K = 4d(p + 1)(q + 1) + 16 | an implicit equation's Bernstein coefficient |
 | `surface::implicit::side_bounds` | the patches' points widened by `off_surface_bound`'s γ_(8L+16) A (and γ W_max in the weights), then rounded interval arithmetic: the move to the placement's frame and every Bernstein coefficient of W^d F, each binomial weight an exact integer | \|F\| over a Bézier patch of a net of a sphere, cone or torus, the certified line solve's side test dividing it by F's other factor |
 | `query::tangent_edge` (`node_error`, `lebesgue`, `piece_bound`, `acute_piece_bound`, `obtuse_bound`) | δ = (γ_4 π + 4u + γ_3(\|m\|/h + 1)) (1 + γ_4): the angle, its cosine (libm, 2 ulps) and the mapped node; Λ ×(1 + 16u); the atan/atan2/acos results ×(1 + 8u) | the Chebyshev nodes' rounding (the Markov term ΛδD²) and the tangency angle bound |
@@ -695,7 +700,8 @@ A reviewer checks each of these on a change that touches a definition, a net or 
    yet: its feet are solved again, and its arcs' weights come from trigonometric functions).
 9. **A record rebuilds bit for bit.** Written, read back and rebuilt, a definition evaluates as the
    one written; evaluation is a pure function of the definition, and the station memo keys a
-   definition by its identity (`DefinitionIdentity`), so two threads agree with one bit for bit.
+   definition by its identity (`DefinitionIdentity`), and the one kernels share by its content, so
+   two threads agree with one bit for bit.
 10. **Motions move the definition.** A transform moves S with B and adds its rounding to ε;
     a motion a definition cannot follow (`KeptDefinition::follows`: a sweep under a non-uniform
     scale) drops it rather than keep a wrong one.

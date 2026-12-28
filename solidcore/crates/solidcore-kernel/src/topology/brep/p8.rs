@@ -93,6 +93,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::primitive::primitive_creation::p2::net_on_a_line;
 use crate::query::face::p1 as qf1;
 use crate::query::face::p2 as qf2;
 use crate::surface::surface::p4::NoObject;
@@ -459,13 +460,18 @@ pub fn create_faces_from_surface(
     continuity: ContinuityType,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<Vec<FaceId>> {
-    create_faces_from_surface_within(k, b, surface, uv_domain, continuity, None, &[], fenv)
+    create_faces_from_surface_within(k, b, surface, uv_domain, continuity, None, &[], None, fenv)
 }
 
 /// Not upstream: [`create_faces_from_surface`] with, for `Some(angle_deg)`, the surface's
 /// tangent directions at the given section `vertices` in V taken as one only where they
 /// differ by no more than `angle_deg` degrees. Other knots retain the ordinary continuity
 /// rule, including every knot in U (across sections).
+///
+/// With `Some(d)` for `leave_out_lines`, a piece within `d` of one straight line gets no face
+/// (`net_on_a_line`): it has no area. Where every piece is such a line none is left out, and the
+/// surface is taken as it is with `None`: refused, or, where one of its directions vanishes at a
+/// point the degeneracy test samples, made a face of no area, which the full check refuses.
 ///
 /// # Errors
 ///
@@ -478,6 +484,7 @@ pub fn create_faces_from_surface_within(
     continuity: ContinuityType,
     angle_deg: Option<f64>,
     vertices: &[f64],
+    leave_out_lines: Option<f64>,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<Vec<FaceId>> {
     let _ = uv_domain; // SM_REF1(crUVDomain)
@@ -534,14 +541,20 @@ pub fn create_faces_from_surface_within(
 
         // A pole can be internal to an otherwise G1 patch. Keep that collapsed
         // rail on a face boundary, even when the profile's seam is elsewhere.
+        let mut parts = Vec::new();
         for srf in sub_patches {
-            for part in split_pole_lines(k, srf, b.tolerance())? {
-                let dom = part.natural_uv_domain_with_nurb(k)?;
-                let region = b.infinite_region();
-                let made =
-                    create_face_in_region_from_surface(k, b, region, Some(part), &dom, fenv)?;
-                new_faces.push(made.face);
+            parts.extend(split_pole_lines(k, srf, b.tolerance())?);
+        }
+        if let Some(d) = leave_out_lines {
+            if !parts.iter().all(|part| net_on_a_line(part, d)) {
+                parts.retain(|part| !net_on_a_line(part, d));
             }
+        }
+        for part in parts {
+            let dom = part.natural_uv_domain_with_nurb(k)?;
+            let region = b.infinite_region();
+            let made = create_face_in_region_from_surface(k, b, region, Some(part), &dom, fenv)?;
+            new_faces.push(made.face);
         }
         Ok(())
     })?;
