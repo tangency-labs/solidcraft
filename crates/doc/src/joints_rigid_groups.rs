@@ -68,12 +68,35 @@ impl Document {
         // `a` is held in the component `b` is a placement of, or the other way round, or both are held.
         let group = if of_b.contains(&a) { self.rigid_group_holding(b) } else { self.rigid_group_holding(a) }?;
         let name = |id: u64| self.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone());
-        let holder = self.components.iter().find(|c| c.id == group.component).map_or(group.name.as_str(), |c| c.name.as_str());
+        let holder = |g: &RigidGroup| self.components.iter().find(|c| c.id == g.component).map_or_else(|| g.name.clone(), |c| c.name.clone());
+        let (first, held_in) = (self.rigid_groups_inside(group), holder(group));
+        let how = if first.is_empty() {
+            format!("right-click {held_in} in the Browser and choose Placement > Unlock Contents (component.unlock) first")
+        } else {
+            let order: Vec<String> = first.into_iter().chain([group]).map(holder).collect();
+            format!(
+                "right-click each of these in the Browser, in this order, and choose Placement > Unlock Contents (component.unlock) first: {}",
+                order.join(", ")
+            )
+        };
         Some(format!(
-            "{} and {} are locked together in {holder} by a rigid group, so no joint moves them against each other: right-click {holder} in the Browser and choose Placement > Unlock Contents (component.unlock) first",
+            "{} and {} are locked together in {held_in} by a rigid group, so no joint moves them against each other: {how}",
             name(a),
             name(b)
         ))
+    }
+
+    /// The other rigid groups that hold something inside `group`'s component (an assembly imported
+    /// into an import), innermost first: `component.unlock` refuses `group`'s while one is left.
+    fn rigid_groups_inside(&self, group: &RigidGroup) -> Vec<&RigidGroup> {
+        let holds_inside = |g: &RigidGroup| {
+            let mut held = self.occurrences.iter().filter(|o| o.parent != 0 && g.members.contains(&o.id));
+            held.any(|o| self.component_within(o.parent, group.component))
+        };
+        let mut inside: Vec<&RigidGroup> = self.assembly.rigid_groups.iter().filter(|g| g.id != group.id && holds_inside(g)).collect();
+        let all = inside.clone();
+        inside.sort_by_cached_key(|g| std::cmp::Reverse(all.iter().filter(|other| self.component_within(g.component, other.component)).count()));
+        inside
     }
 
     /// The occurrences a rigid group holds that are still in the design.
