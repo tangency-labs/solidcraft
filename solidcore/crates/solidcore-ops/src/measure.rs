@@ -3835,6 +3835,36 @@ impl Body {
         })?
     }
 
+    /// [`Body::face_internal_point`] of each of the record faces `faces`, in their order, under
+    /// one lock and one rollback snapshot of the body. A face the kernel can give no point of is
+    /// `None`, and the others are still answered.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces; a cancel, or the work budget spent (the
+    /// body is rolled back).
+    pub fn face_internal_points_of(
+        &self,
+        order: &Order,
+        faces: &[usize],
+    ) -> Result<Vec<Option<[f64; 3]>>> {
+        let ids = faces
+            .iter()
+            .map(|&face| order::face(order, face))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("face_internal_points_of", self, |k, b| {
+            let mut out = Vec::new();
+            for &f in &ids {
+                k.check_cancelled("face_internal_points_of")?;
+                out.push(match face_internal_point(k, b, f) {
+                    Ok(p) => Some(array(p)).filter(|p| p.iter().all(|x| x.is_finite())),
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => None,
+                });
+            }
+            Ok(Ok(out))
+        })?
+    }
+
     /// Points strictly inside this solid's material, at most one under each face, from at most
     /// `max` faces spread over its face list (the kernel's
     /// [`solidcore::query::api_queries::material_points`]). They lie in the walls of a hollow
