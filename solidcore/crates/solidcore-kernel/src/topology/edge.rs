@@ -179,6 +179,7 @@ use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2 as eu2;
 use crate::topology::edgeuse::p3 as eu3;
 use crate::topology::face::p2 as face2;
+use crate::topology::face::p4 as face4;
 use crate::topology::proto_topology::p1::owning_topology;
 #[cfg(test)]
 use crate::topology::topology::Topology;
@@ -2300,6 +2301,19 @@ fn curve_lies_on_seam(
     Ok(true)
 }
 
+/// Not upstream (tangency-labs/solidcraft#41755): whether the two faces of this manifold edge
+/// fold back on each other at it, both running off to the same side of the edge, and lie on one
+/// surface as [`is_topological_without_growth`] asks of two faces side by side: the two sides of
+/// a sliver no thicker than a tenth of the smaller face tolerance. As that test, it may expand
+/// the covering face's surface in place: ask on a trial copy.
+///
+/// # Errors
+///
+/// Those of [`is_topological`] and of the binormals.
+pub fn folds_onto(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
+    Ok(is_topological_with(k, b, e, CoverTolerance::Folded, AlongSeam::Trims)?.is_topological)
+}
+
 /// How [`is_topological_with`] sizes its cover tolerance from half the smaller face tolerance.
 #[derive(Debug, Clone, Copy)]
 enum CoverTolerance {
@@ -2309,6 +2323,8 @@ enum CoverTolerance {
     /// [`is_topological_without_growth`]: a tenth of the smaller face tolerance (gain 0.2), and
     /// for a plane upstream's gain of 10 over 10000.
     NoGrowth,
+    /// [`folds_onto`]: as [`Self::NoGrowth`], for two faces folded back on each other.
+    Folded,
 }
 
 impl CoverTolerance {
@@ -2317,7 +2333,7 @@ impl CoverTolerance {
     fn approx(self, half_min: f64) -> f64 {
         match self {
             Self::Gain(g) => g * half_min,
-            Self::NoGrowth => 0.2 * half_min,
+            Self::NoGrowth | Self::Folded => 0.2 * half_min,
         }
     }
 
@@ -2325,7 +2341,7 @@ impl CoverTolerance {
     fn plane(self, half_min: f64) -> f64 {
         match self {
             Self::Gain(g) => g * half_min / 10000.0,
-            Self::NoGrowth => 10.0 * half_min / 10000.0,
+            Self::NoGrowth | Self::Folded => 10.0 * half_min / 10000.0,
         }
     }
 }
@@ -2458,7 +2474,25 @@ fn is_topological_with(
         }
     }
 
+    // Not upstream (tangency-labs/solidcraft#41755): two faces that fold back on each other at
+    // the edge are the two sides of a sliver. Merged, they are the one face less the other: right
+    // for a narrow tongue lying on a larger face, but two that cover each other have nothing
+    // left of their boundary, and a hairline crescent of a ball became the whole ball.
+    let folded = match gain {
+        CoverTolerance::Gain(_) => false,
+        CoverTolerance::Folded => folds_back(k, b, e, [eu_a, eu_c])?,
+        CoverTolerance::NoGrowth => {
+            !same_surf
+                && only_meet_each_other(b, [face1, face2_])?
+                && folds_back(k, b, e, [eu_a, eu_c])?
+        }
+    };
+    if folded != matches!(gain, CoverTolerance::Folded) || (folded && same_surf) {
+        return Ok(out);
+    }
+
     // Cheap test 4 - eliminate candidate edges running along seams
+    // (not asked of a fold: nothing is merged across it, so a seam there is no hindrance)
     let mut closed_u = [false; 2];
     let mut closed_v = [false; 2];
     for i in 0..2 {
@@ -2496,7 +2530,7 @@ fn is_topological_with(
                 }
             }
         }
-    } else if closed_u.iter().chain(closed_v.iter()).any(|&c| c) {
+    } else if !folded && closed_u.iter().chain(closed_v.iter()).any(|&c| c) {
         for ii in 0..2usize {
             // skip testing the same surface twice
             if ii == 1 && same_surf {
@@ -2593,7 +2627,7 @@ fn is_topological_with(
         let refit = k
             .caches
             .refit_raising_trims
-            .replace(matches!(gain, CoverTolerance::NoGrowth));
+            .replace(!matches!(gain, CoverTolerance::Gain(_)));
         // the faces whose sweep was a whole turn before the cover (`whole_turn_seam`)
         let whole_before = [face1, face2_].map(|f| {
             b.face(f)
@@ -2628,6 +2662,46 @@ fn is_topological_with(
 
     out.is_topological = true;
     Ok(out)
+}
+
+/// Whether every edge of these two faces lies between them, or has one of them on both its sides:
+/// merged into one face, they keep no boundary.
+///
+/// # Errors
+///
+/// Those of the topology walks.
+fn only_meet_each_other(b: &Brep, pair: [FaceId; 2]) -> Result<bool> {
+    for f in pair {
+        for e in face4::edges(b, f, None, false, None)? {
+            if faces(b, e, None)?.iter().any(|g| !pair.contains(g)) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the faces of the two edge uses of `e` run off to the same side of it at its middle:
+/// their binormals, each pointing into its face, lie within a quarter turn. `false` where one
+/// cannot be read.
+///
+/// # Errors
+///
+/// Those of the edge, and cancellations and unported callees of the binormals.
+fn folds_back(k: &Kernel, b: &mut Brep, e: EdgeId, uses: [EdgeuseId; 2]) -> Result<bool> {
+    let at = b.edge(e)?.interval.mid();
+    let mut into = [Vec3::new(0.0, 0.0, 0.0); 2];
+    for (into, eu) in into.iter_mut().zip(uses) {
+        match eu3::evaluate_binormal(k, b, eu, at, false, &eu3::BinormalOptions::default()) {
+            Ok(read) => *into = read.binormal,
+            Err(err) => {
+                failed(err)?;
+                return Ok(false);
+            }
+        }
+    }
+    let [first, second] = into;
+    Ok(first.dot(second) > 0.0)
 }
 
 /// Not upstream (#23441): where the cover makes the kept face's sweep a whole turn (two faces

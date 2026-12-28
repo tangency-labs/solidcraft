@@ -163,6 +163,10 @@ pub enum Error {
     Record(import::Unsupported),
     /// solidcore reported an error (the call, then its message).
     Solidcore(String),
+    /// A union left one of its solids open to the outside
+    /// ([`solidcore_ops::Error::SolidLeaks`]): the call, then solidcore's message, and whether
+    /// a union of copies places a face elsewhere, so that it can still help.
+    SolidLeaks { by_rule: bool, words: String },
     /// A refusal solidcore-ops types, carried as it is: the app words it from its fields
     /// (an offset refused with its reason, [`solidcore_ops::Error::OffsetRefused`]; a fillet or
     /// chamfer failed with the kernel's statement of why, [`solidcore_ops::Error::BlendFailed`]).
@@ -205,10 +209,9 @@ impl Error {
         matches!(self, Error::Solidcore(msg) if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use"))
     }
 
-    /// Whether a union left one of its solids open to the outside
-    /// (`BooleanFailure::SolidLeaks`), for which it is tried once more in reverse order.
+    /// Whether a union left one of its solids open to the outside, for which it is tried again.
     pub(crate) fn is_solid_leak(&self) -> bool {
-        matches!(self, Error::Solidcore(msg) if msg.contains("boolean::merge::p4::manifold_boolean") && msg.contains("merged into the outside"))
+        matches!(self, Error::SolidLeaks { .. })
     }
 
     /// Whether `holds` is true of the solidcore-ops error this one stands for: the refusal it
@@ -379,7 +382,7 @@ impl std::fmt::Display for Error {
             Error::BlendsNotFollowed { exact: false, why } => write!(f, "SMLib cannot do this yet: {why}"),
             Error::Exception => write!(f, "SMLib raised an internal exception"),
             Error::Record(u) => write!(f, "{u}"),
-            Error::Solidcore(e) => write!(f, "solidcore: {e}"),
+            Error::Solidcore(e) | Error::SolidLeaks { words: e, .. } => write!(f, "solidcore: {e}"),
             Error::Refused(e) => write!(f, "{e}"),
             Error::Rejected { operation, reason } => write!(f, "SMLib rejected the input: {reason} ({operation})"),
             // (#26460) a refusal with no kernel detail is said alone, with no separator after it

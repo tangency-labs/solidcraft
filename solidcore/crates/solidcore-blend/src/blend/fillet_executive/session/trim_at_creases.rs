@@ -82,9 +82,10 @@ use crate::blend::fillet_geom::p1::{
     FilletEdgeType, FilletErrorType, FilletGeomId, FilletSurfaceStorage,
 };
 use crate::blend::fillet_overflow::{
-    continued_cone_covering, creases, creases_with_surface, distance_to_surface, edge_curve,
-    edge_on_continued_wall, edge_on_surface, extend, in_material, make_extension_face, plane_of,
-    shallow_bore_creases, ContinuedWall, ExtendOutcome, Extension, Rail,
+    cone_at_heights_of, continued_cone_covering, creases, creases_with_surface,
+    distance_to_surface, edge_curve, edge_on_continued_wall, edge_on_surface, extend, in_material,
+    make_extension_face, plane_of, shallow_bore_creases, ContinuedWall, ExtendOutcome, Extension,
+    Rail,
 };
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -435,6 +436,48 @@ fn crease_meets(
     Ok(found.map(|(_, p)| p))
 }
 
+/// Whether edge `e` of `sheet` runs along one of `creases` (its ends and its middle within `tol`):
+/// an edge the sheet was split at (not upstream, #39694). It lies on the crease's face, and only
+/// comes near another: a round that a wall cuts just before its rail has its crease a hair off the
+/// face it rolls on (by the square of what is left of it over twice its radius), nearer than the
+/// distance a rail is taken to be on its face at. Taken for a rail there, it would lay a second
+/// face, thin as that hair, over the wall's foot.
+///
+/// # Errors
+/// Those of the edge's lookups, the evaluation and the drop.
+fn runs_along_a_crease(
+    k: &Kernel,
+    sheet: &Brep,
+    e: EdgeId,
+    creases: &[Curve],
+    tol: f64,
+) -> Result<bool> {
+    if creases.is_empty() {
+        return Ok(false);
+    }
+    let curve = edge_curve(k, sheet, e)?;
+    let ivl = curve.natural_interval();
+    let at = [
+        curve.evaluate_point(k, ivl.min())?,
+        curve.evaluate_point(k, ivl.evaluate(0.5))?,
+        curve.evaluate_point(k, ivl.max())?,
+    ];
+    for c in creases {
+        let domain = c.natural_interval();
+        let mut along = true;
+        for p in at {
+            along = matches!(drop_on(k, c, &domain, p)?, Some((_, dist)) if dist <= tol);
+            if !along {
+                break;
+            }
+        }
+        if along {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The piece of `curve` that runs from `from` to `to` (each dropped onto it), reversed
 /// when they run against its parameter. `None` when either does not drop onto it, or
 /// both drop to one parameter (no piece between them).
@@ -528,7 +571,7 @@ fn coordinate_scale(p: Point3) -> f64 {
 /// the reading at the face builds. So [`FilletSession::trim_at_creases`] reads at the face first,
 /// and on the whole surface only where that trim is refused and a face was read away from the rail.
 #[derive(Default)]
-#[allow(clippy::struct_excessive_bools)] // two choices, and what each met
+#[allow(clippy::struct_excessive_bools)] // three choices, and what each met
 struct RailReading {
     /// On the face's whole surface, not at the nearest point of the face.
     whole_surface: bool,
@@ -539,6 +582,10 @@ struct RailReading {
     near_lines: bool,
     /// Such a rail was met.
     met_near: bool,
+    /// An edge the sheet was split at is on no face it only runs beside (#39694).
+    off_beside: bool,
+    /// Such an edge was met.
+    met_beside: bool,
 }
 
 /// An enclosed bound on the distance from every point of `crease` to the line through
@@ -2781,13 +2828,15 @@ impl SessionObjects<'_> {
                         } else {
                             // not the fork's: an end face that is not planar but continues as
                             // itself (a cylinder, cone, sphere or torus) cuts the fillet by its
-                            // surface continued past the fillet's corners
+                            // surface continued past the fillet's corners, a cone as deep as
+                            // they lie
                             let mut corners = Vec::new();
                             for &f in &sheet_faces {
                                 for v in face::p4::vertices(&sheet, f, None, false, None)? {
                                     corners.push(vertex::point(&sheet, v)?);
                                 }
                             }
+                            corners.extend(cone_at_heights_of(k, target, end_face, &corners)?);
                             let surface =
                                 continued_surface(k, target, end_face, &corners, solver_tol)?;
                             continued = surface.exact;
@@ -3348,12 +3397,16 @@ impl FilletSession<'_> {
         //   rim is such a wall and takes no such line.
         // - With a face read away from the rail (solidcraft#38216): with every face read at the
         //   rail ([`RailReading::whole_surface`]).
+        // - With an edge met that the sheet was split at beside a face (#39694): with it off that
+        //   face ([`RailReading::off_beside`]). Last, as a round that runs just over a face's rim
+        //   has such an edge too, and is sewn to that face.
         let mut reading = RailReading {
             near_lines: true,
             ..RailReading::default()
         };
         let mut start = Some(sheet);
         let mut first = None;
+        let (mut away, mut beside) = (false, false);
         let trimmed = loop {
             let sheet = if let Some(sheet) = start.take() {
                 sheet
@@ -3387,31 +3440,40 @@ impl FilletSession<'_> {
                 Err(e) if !e.is_unported_or_cancelled() => e,
                 made => break made,
             };
-            if reading.near_lines && reading.met_near {
+            if reading.near_lines && reading.met_near && !reading.off_beside {
+                beside |= reading.met_beside;
                 reading = RailReading::default();
                 continue;
             }
-            if let Some((e, error, records, attributes, said)) = first.take() {
+            if first.is_none() {
+                first = Some((
+                    refused,
+                    self.executive.error.clone(),
+                    self.objects.notification_records.clone(),
+                    self.objects.attributes.clone(),
+                    (note.take(), site.take()),
+                ));
+            }
+            away |= reading.away && !reading.whole_surface && !reading.off_beside;
+            beside |= reading.met_beside && !reading.off_beside;
+            if std::mem::take(&mut away) {
+                reading = RailReading {
+                    whole_surface: true,
+                    ..RailReading::default()
+                };
+            } else if std::mem::take(&mut beside) {
+                reading = RailReading {
+                    near_lines: true,
+                    off_beside: true,
+                    ..RailReading::default()
+                };
+            } else if let Some((e, error, records, attributes, said)) = first.take() {
                 self.executive.error = error;
                 self.objects.notification_records = records;
                 self.objects.attributes = attributes;
                 (note, site) = said;
                 break Err(e);
             }
-            if !reading.away {
-                break Err(refused);
-            }
-            first = Some((
-                refused,
-                self.executive.error.clone(),
-                self.objects.notification_records.clone(),
-                self.objects.attributes.clone(),
-                (note.take(), site.take()),
-            ));
-            reading = RailReading {
-                whole_surface: true,
-                ..RailReading::default()
-            };
         };
         if let Some(refused) = note.take() {
             self.note_refusal(refused);
@@ -3627,6 +3689,8 @@ impl FilletSession<'_> {
         let mut edge_creases: Vec<Curve> = Vec::new();
         // #17633: each such crease with the face it crosses
         let mut face_creases: Vec<(FaceId, Curve)> = Vec::new();
+        // #39694: the creases the sheet is split along
+        let mut split_creases: Vec<Curve> = Vec::new();
         let mut continued_walls: BTreeMap<FaceId, BTreeSet<EdgeId>> = BTreeMap::new();
         let mut continued_wall_geoms: BTreeMap<FaceId, ContinuedWall> = BTreeMap::new();
         let mut all_obstacle_walls: BTreeSet<FaceId> = BTreeSet::new();
@@ -3938,6 +4002,9 @@ impl FilletSession<'_> {
                         &mut meet_splits,
                     )?;
                 }
+                for c in pieces.iter().skip(before) {
+                    split_creases.push(c.copy(k)?);
+                }
                 if pieces.len() > before {
                     // A face past a cliff meets the face the rail leaves (one the blend
                     // rolls on) at a sharp edge. One that runs on from it tangentially (a
@@ -4150,6 +4217,23 @@ impl FilletSession<'_> {
             }
             lamina_edges = kept_lamina;
         }
+        // #39694: the faces each edge the sheet was split at runs beside, not on
+        let mut runs_beside: BTreeSet<(EdgeId, FaceId)> = BTreeSet::new();
+        for &e in &lamina_edges {
+            if !runs_along_a_crease(k, &sheet, e, &split_creases, tol)? {
+                continue;
+            }
+            for &f in &target_faces {
+                if edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?
+                    && !edge_on_surface(k, &sheet, e, self.objects.target, f, tol)?
+                {
+                    reading.met_beside = true;
+                    if reading.off_beside {
+                        runs_beside.insert((e, f));
+                    }
+                }
+            }
+        }
         // #18646: a rail on a face of its own blended edge extends only that edge's faces.
         // Matching another face's surface does not make that face a support of this round,
         // whether the faces share a surface or merely meet along the rail. Creases and
@@ -4166,6 +4250,9 @@ impl FilletSession<'_> {
         for &e in &lamina_edges {
             let mut on = Vec::new();
             for &f in &target_faces {
+                if runs_beside.contains(&(e, f)) {
+                    continue;
+                }
                 let on_wall = match continued_wall_geoms.get(&f) {
                     Some(wall) => edge_on_continued_wall(k, &sheet, e, wall, on_tol)?,
                     None => edge_lies_along_face(
@@ -4407,7 +4494,10 @@ impl FilletSession<'_> {
         for &f in &target_faces {
             let mut on = Vec::new();
             for &e in &lamina_edges {
-                let on_wall = if only_near.contains(&(e, f)) || extended_to.contains(&(e, f)) {
+                let on_wall = if only_near.contains(&(e, f))
+                    || extended_to.contains(&(e, f))
+                    || runs_beside.contains(&(e, f))
+                {
                     false
                 } else if let Some((wall, _)) = end_walls.get(&f) {
                     edge_on_continued_wall(k, &sheet, e, wall, on_tol)?
@@ -4619,7 +4709,11 @@ impl FilletSession<'_> {
                 along_one = best <= on_tol;
                 worst = smos_max(worst, best);
             }
-            if along_one {
+            // #39694: nor to an edge farther off than `tol` where the sheet was split beside it: the
+            // split's own imprint is its edge there, and a wider sewing would close up the hair
+            // between the two
+            let split_beside = runs_beside.iter().any(|&(edge, _)| edge == e);
+            if along_one && !(split_beside && worst > tol) {
                 sew_tol = smos_max(sew_tol, smos_min(on_tol, 2.0 * worst));
             }
         }
