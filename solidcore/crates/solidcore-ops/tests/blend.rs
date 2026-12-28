@@ -18904,6 +18904,164 @@ fn two_parts_of_a_turn_read_as_one_split_wall_only_on_one_cylinder() {
     );
 }
 
+/// The issue's sphere `rho^2 + z^2 = 100`, cut below `z = -6` and bored to `rho = 6`.
+/// The optional counterbore is `rho = 7` below `z = -5`, leaving a step below both contacts.
+/// Its extra removed volume is `pi (7^2 - 6^2) (-5 - (-6)) = 13 pi`.
+fn trimmed_bored_ball_for_chamfer(stepped: bool) -> Body {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    let ball = make_sphere([0.0; 3], 10.0).unwrap();
+    let floor = make_box([-20.0; 3], [40.0, 40.0, 14.0]).unwrap();
+    let cut = boolean(ball, floor, BooleanOp::Subtract).unwrap().unwrap();
+    let bore = make_cylinder([0.0, 0.0, -20.0], 6.0, 40.0).unwrap();
+    let body = boolean(cut, bore, BooleanOp::Subtract).unwrap().unwrap();
+    if stepped {
+        let counterbore = make_cylinder([0.0, 0.0, -20.0], 7.0, 15.0).unwrap();
+        boolean(body, counterbore, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    } else {
+        body
+    }
+}
+
+/// The meridian contacts measured from `E = (6, 8)` are `P = (6, p)`, `p = 8 - down_bore`,
+/// and Q the rotation of E down by `2 asin(on_ball / 20)`. Write `Q = (q, h)`.
+/// Integrating the sphere's zone, less the bore and the cone, gives
+/// `V/pi = 100(h+6) - (h^3+216)/3 - 36(p+6) - (h-p)(36+6q+q^2)/3`.
+/// At equal size 12, `Q = (234/25, -88/25)`, `P = (6, -4)` and this reduces to
+/// `168328/1875`, so the volume is `282.036...` cubic millimetres. The reflected
+/// offset crossing gives `1001672 pi / 1875 = 1678.317...` instead.
+/// At Q the sphere tangent towards E is `t = (44/125, 117/125)`. Although the opposite
+/// offset is positive (`51/11`), `(P-Q) dot t = -204/125` points into the lower sphere.
+/// Deleting that piece would take the floor too and is rightly refused as cutting the part.
+/// The original edge gives the correct side: `(E-Q) dot t = 48/5 > 0`.
+fn trimmed_bored_ball_chamfer_volume(on_ball: f64, down_bore: f64) -> f64 {
+    let turn = 2.0 * det::asin(on_ball / 20.0);
+    let (sin, cos) = det::sin_cos(turn);
+    let (q, h) = (6.0 * cos + 8.0 * sin, 8.0 * cos - 6.0 * sin);
+    let p = 8.0 - down_bore;
+    PI * (100.0 * (h + 6.0)
+        - (h.powi(3) + 216.0) / 3.0
+        - 36.0 * (p + 6.0)
+        - (h - p) * (36.0 + 6.0 * q + q * q) / 3.0)
+}
+
+/// Contact distances select one of two offset crossings. The 4 mm neighbour already works;
+/// 7.99 mm lies just below their meeting at 8 mm. The 12 mm case used the reflected contacts
+/// and fails the volume derived in [`trimmed_bored_ball_chamfer_volume`]. With correct contacts
+/// but the old trim-side rule it instead refuses after selecting the lower sphere to delete.
+#[test]
+fn a_large_bored_ball_rim_chamfer_uses_the_component_at_its_contact_distances() {
+    all_fixes();
+    for d in [4.0, 7.99, 12.0] {
+        let body = trimmed_bored_ball_for_chamfer(false);
+        assert!(rel(volume(&body), PI * 1960.0 / 3.0) < 1e-9);
+        let rim = edge_at(&body, [0.0, 6.0, 8.0]);
+        blend(&body, Blend::Chamfer, &[rim], &[d], &[], Corners::Filled).unwrap();
+        let want = trimmed_bored_ball_chamfer_volume(d, d);
+        let got = volume(&body);
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        assert!(body.is_manifold_solid().unwrap());
+        assert_eq!(body.solid_count().unwrap(), 1);
+        assert!(rel(got, want) < 1e-9, "distance {d}: {got}, not {want}");
+    }
+}
+
+/// The same zone-minus-bore-minus-frustum integral as
+/// [`trimmed_bored_ball_chamfer_volume`] applies at 10.9 and 13 mm: both sphere contacts
+/// lie below the equator and both bore contacts above the floor. Increasing the distance
+/// removes more material. The 4 mm neighbour still has its contacts above the equator and
+/// must keep its old volume. The old trim-side rule refuses at 10.9 mm, before the monotonic
+/// comparison; the reflected-component result instead increases from 10.9 to 13 mm.
+#[test]
+fn a_bored_ball_chamfer_removes_more_as_its_contacts_pass_the_equator() {
+    all_fixes();
+    let mut previous = PI * 1960.0 / 3.0;
+    for d in [4.0, 10.9, 13.0] {
+        let body = trimmed_bored_ball_for_chamfer(false);
+        let rim = edge_at(&body, [0.0, 6.0, 8.0]);
+        blend(&body, Blend::Chamfer, &[rim], &[d], &[], Corners::Filled).unwrap();
+        let want = trimmed_bored_ball_chamfer_volume(d, d);
+        let got = volume(&body);
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        assert!(body.is_manifold_solid().unwrap());
+        assert_eq!(body.solid_count().unwrap(), 1);
+        assert!(rel(got, want) < 1e-9, "distance {d}: {got}, not {want}");
+        assert!(got < previous, "distance {d}: {got} >= {previous}");
+        previous = got;
+    }
+}
+
+/// Mirroring exchanges the upper and lower rims; turning removes any world-axis rule.
+/// Choosing the first distance on either face must keep the same Q and P. The unequal large
+/// case has Q below the equator and P at -3.8; its reflected crossing gives the wrong volume
+/// without contact-based initialization. The expected value uses the same zone/frustum
+/// integral as [`trimmed_bored_ball_chamfer_volume`], with the distances kept separate.
+/// With the correct component but the old trim-side rule the mirrored large case is refused:
+/// `(P-Q) dot t = -903/625`, while the projection towards E is still `48/5`.
+#[test]
+fn a_large_bored_ball_chamfer_keeps_its_component_when_turned_mirrored_or_swapped() {
+    use solidcore_ops::affine::{apply_point, reflection, rotation};
+
+    all_fixes();
+    let placements = [
+        reflection([0.0; 3], [0.0, 0.0, 1.0]).unwrap(),
+        rotation([0.0; 3], [0.36, 0.48, 0.8], 0.7).unwrap(),
+    ];
+    for map in placements {
+        for swap in [false, true] {
+            for (on_ball, down_bore) in [(4.0, 4.0), (12.0, 11.8)] {
+                let body = trimmed_bored_ball_for_chamfer(false);
+                body.transform(&map).unwrap();
+                let rim = edge_at(&body, apply_point(&map, [0.0, 6.0, 8.0]));
+                let (first, second, sense) = if swap {
+                    (down_bore, on_ball, -1.0)
+                } else {
+                    (on_ball, down_bore, 1.0)
+                };
+                chamfer_sides_facing(
+                    &body,
+                    &[rim],
+                    first,
+                    ChamferSecond::Distance(second),
+                    apply_point(&map, [0.0, 0.0, sense]),
+                )
+                .unwrap();
+                let want = trimmed_bored_ball_chamfer_volume(on_ball, down_bore);
+                let got = volume(&body);
+                assert!(body.check(CheckLevel::All).unwrap().is_valid());
+                assert!(body.is_manifold_solid().unwrap());
+                assert!(rel(got, want) < 1e-9, "swapped {swap}: {got}, not {want}");
+            }
+        }
+    }
+}
+
+/// The lower counterbore and its step remove exactly `13 pi` below both contacts, hence
+/// [`trimmed_bored_ball_chamfer_volume`] less that amount. The 12 mm case selected the
+/// reflected component before the fix; the 4 mm case guards the working neighbour.
+/// Correcting the contacts alone still refuses the large case: the old trim-side rule tries
+/// to delete the floor and step, although both lie below P and Q and must survive.
+#[test]
+fn a_large_bored_ball_rim_chamfer_keeps_its_component_above_a_bore_step() {
+    all_fixes();
+    for d in [4.0, 12.0] {
+        let body = trimmed_bored_ball_for_chamfer(true);
+        let rim = edge_at(&body, [0.0, 6.0, 8.0]);
+        blend(&body, Blend::Chamfer, &[rim], &[d], &[], Corners::Filled).unwrap();
+        let want = trimmed_bored_ball_chamfer_volume(d, d) - 13.0 * PI;
+        let got = volume(&body);
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        assert!(body.is_manifold_solid().unwrap());
+        assert!(
+            rel(got, want) < 1e-9,
+            "distance {d}, stepped bore: {got}, not {want}"
+        );
+    }
+}
+
 /// The volume and area of a ball of radius 5 about the origin with a bore of radius 2 along z,
 /// its upper rim E = (2, sqrt 21) chamfered `on_ball` on the ball and `down_bore` down the
 /// bore, each the straight line from the edge to its foot in the plane through the axis. In

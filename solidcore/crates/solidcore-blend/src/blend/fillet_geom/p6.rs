@@ -106,6 +106,9 @@
 //!   chord lies in its section's plane) the face's binormal decides as before, and where
 //!   neither does no piece is deleted, as upstream. A rail with no candidate piece at all
 //!   (its edge uses on none of the faces the main rail names) deletes none, as upstream.
+//!   For a chamfer with a nonpositive opposite offset, or on the other exact offset
+//!   crossing on its original support, the chord towards the selected edge decides instead:
+//!   the chord to the other rail can point into the retained piece there.
 //!   [`chosen_piece`] holds the choice.
 //! - **Statuses.** `SER`/`NER` failures are errors (`SM_ERR`, `SM_ERR_NULL_POINTER`);
 //!   ignored upstream statuses (curve and surface copies, `SetMinMax`, `Unitize`,
@@ -3486,13 +3489,28 @@ impl FilletBrep {
                 // this one ([`fillet_side_at_rail`]); where the chord has no side, the
                 // fillet face's binormal as before ([`chosen_piece`]).
                 let inside = chosen_piece(&pieces, fillet_eval.binormal, || {
-                    // On an acute edge the chord may point into the retained face. Its
-                    // projection towards the piece to remove has the sign of the opposite
-                    // offset (see fillet_side_at_rail). The selected edge bounds that piece.
+                    // On the local crossing the chord's projection towards the piece to
+                    // remove has the sign of the opposite offset. On the other crossing,
+                    // the support normals have reversed their relative orientation, so a
+                    // positive opposite offset can also point into the retained piece.
+                    // The original edge bounds the piece to remove in both cases. Use that
+                    // witness only on the original support (or its splits), not on a face
+                    // reached by rollover, whose section has its own other-rail chord.
                     if let Some(chamfer) = fs.chamfer {
                         let [r0, r1] = chamfer.offsets()?;
                         let opposite = if ii == 0 { r1 } else { r0 };
-                        if opposite <= 0.0 {
+                        let remote_support = if fs.chamfer_section_feet.is_some() {
+                            if let Some(seed_use) = fs.edgeuse(ii)? {
+                                eu1::face(target, seed_use)?.is_some_and(|f| {
+                                    Some(f) == orig_face || splt_faces.contains(&f)
+                                })
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if opposite <= 0.0 || remote_support {
                             let seed_use = fs.edgeuse(ii)?.ok_or_else(|| {
                                 invalid(OP_TRIM, "a chamfer rail has no selected edge use")
                             })?;
