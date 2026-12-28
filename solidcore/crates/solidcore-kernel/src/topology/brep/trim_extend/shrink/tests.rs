@@ -1783,8 +1783,10 @@ fn a_side_between_rounds_grown_then_pulled_back_is_the_sheet_again() {
 /// The edge y = 10 (x 20 to 10) runs smoothly into (10 - 10t, 10 - 2t^2 + 10t^3), which dips to
 /// 0.012 below y = 10 and then rises to (0, 18): 100 + 100 + 10 (10/4 - 2/3). Pulled back 0.01 it
 /// meets the dip at t = 0.1, (9, 9.99), and takes 0.1 + 10 (0.001 + 0.001/4 - 0.002/3) away;
-/// by 0.1 it passes under the dip, 0.032 / 2.7 deep (at t = 2/15): too far. Curves within the body's
-/// tolerance meet, so the dip still is met up to that much past its bottom.
+/// by 0.1 it passes under the dip, 0.011852 deep (at t = 2/15): too far. A longest distance named
+/// may pass the dip by the sheet's tolerance, 1e-5, within which the two curves still meet; none is
+/// where the search comes to distances whose first crossing is not found
+/// ([`the_first_crossing_of_a_dip_is_cut_or_refused`]).
 #[test]
 fn a_smooth_neighbour_met_in_a_shallow_dip_is_cut_there() {
     let mut k = Kernel::default();
@@ -1809,12 +1811,65 @@ fn a_smooth_neighbour_met_in_a_shallow_dip_is_cut_there() {
     let e = edge_at(&k, &s.0, [15.0, 10.0, 0.0]);
     match shrink_trim(&mut k, &s.0, s.1, &[e], 0.1) {
         Err(SolidError::ExtendRefused {
-            distance: Some(l), ..
-        }) => {
-            let (deep, tol) = (0.032 / 2.7, s.0.tolerance());
-            assert!(l <= deep + tol && deep - l <= short_of(tol, 0.1), "{l}");
-        }
+            refusal: ExtendRefusal::PastFarSide,
+            distance,
+            ..
+        }) => assert!(
+            distance.is_none_or(|l| l < 0.011_852 + 1e-5 && l > 0.0118),
+            "{distance:?}"
+        ),
         other => panic!("{other:?}"),
+    }
+}
+
+/// The sheet of [`a_smooth_neighbour_met_in_a_shallow_dip_is_cut_there`], pulled back by
+/// d = 2a^2 - 10a^3: the line y = 10 - d crosses the cubic at t = a, and, 2t^2 - 10t^3 - d being
+/// -(t - a)(10t^2 + (10a - 2)t + a(10a - 2)), again on the dip's far side at the positive root of
+/// that quadratic. The sheet is cut at the first: 10d and 10(da - 2a^3/3 + 10a^4/4) are taken away.
+/// Where the intersection gives the second alone it is refused as that, not cut there and not as
+/// too far. From a = 0.1 on both are found.
+#[test]
+fn the_first_crossing_of_a_dip_is_cut_or_refused() {
+    let mut k = Kernel::default();
+    for mirrored in [false, true] {
+        let s = beside_a_cubic(&mut k, [0.0, -2.0, 10.0], mirrored);
+        let at = [if mirrored { -15.0 } else { 15.0 }, 10.0];
+        let e = edge_at(&k, &s.0, [at[0], at[1], 0.0]);
+        let tol = s.0.tolerance();
+        let loops = loops_of(&k, &s.0, s.1).unwrap();
+        let cubic = loops[0]
+            .iter()
+            .find(|u| !is_straight(&u.curve, tol).unwrap())
+            .unwrap();
+        for (a, second) in [
+            (0.05, (1.5 + 5.25_f64.sqrt()) / 20.0),
+            (0.09, (1.1 + 5.17_f64.sqrt()) / 20.0),
+            (0.1, (1.0 + 5.0_f64.sqrt()) / 20.0),
+            (0.12, (0.8 + 4.48_f64.sqrt()) / 20.0),
+        ] {
+            let d = 2.0 * a * a - 10.0 * a * a * a;
+            let line = flat([-60.0, 10.0 - d], [60.0, 10.0 - d]);
+            let found = meetings(&k, &cubic.curve, &line, tol).unwrap();
+            let x = |t: f64| (10.0 - 10.0 * t) * if mirrored { -1.0 } else { 1.0 };
+            let has = |t: f64| found.iter().any(|m| (m.0.x - x(t)).abs() < 1e-6);
+            assert!(has(second), "{a} {mirrored}: {found:?}");
+            assert!(has(a) || a < 0.1, "{a} {mirrored}: {found:?}");
+            let gone = 10.0 * d + 10.0 * (d * a - 2.0 * a.powi(3) / 3.0 + 2.5 * a.powi(4));
+            match shrink_trim(&mut k, &s.0, s.1, &[e], d) {
+                Ok(mut out) => {
+                    let left = area(&k, &mut out.brep, out.face);
+                    let want = 200.0 + 55.0 / 3.0 - gone;
+                    assert!(
+                        (left - want).abs() < 1e-6,
+                        "{a} {mirrored}: {left} not {want}"
+                    );
+                }
+                Err(SolidError::Unsupported { reason, .. }) => {
+                    assert!(reason == NOT_MET && !has(a), "{a} {mirrored}: {reason}");
+                }
+                Err(e) => panic!("{a} {mirrored}: {e:?}"),
+            }
+        }
     }
 }
 
