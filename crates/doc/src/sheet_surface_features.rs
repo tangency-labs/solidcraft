@@ -4274,10 +4274,22 @@ impl SurfaceSheet {
         Ok(None)
     }
 
+    /// Whether one of the sheet's cuts across joints (see [`Cut`]) left the free edge `e`: just
+    /// past its middle, in the flat `dev`, the cut takes the material.
+    fn on_a_cut(&self, dev: &Development, e: &FreeEdge) -> bool {
+        let at = |panel: usize| dev.placements.get(panel).copied().flatten();
+        let (Some(place), Ok((a, b, d))) = (at(e.panel), straight(e)) else { return false };
+        // The panel's material lies on the edge's left.
+        let past = place.point(a.lerp(b, 0.5) - d.perp() * CUT_REACH);
+        self.sheet.cuts.iter().any(|c| at(c.panel).is_some_and(|x| c.region.contains(x.inverse().point(past))))
+    }
+
     /// Gives back from the sheet's cuts across joints (see [`Cut`]) what the panels and bends
     /// added since `before` cover in the flat, and what `panels`, whose outlines took the cuts in
     /// (see [`SurfaceSheet::take_cuts_into_panel_at`]), gained since then. `panels` is empty where
-    /// an earlier flange had the outline take them in: the bend on it is still new. A flange on an edge
+    /// an earlier flange had the outline take them in: then it goes by the edges the flanges are on,
+    /// `edges`, and a sheet with none of them on a cut (see [`SurfaceSheet::on_a_cut`]) stays as it
+    /// is. A fold across slanted edges leaves cuts too, beside its bend. A flange on an edge
     /// such a cut left lies flat where the cut took the material: the cut takes what was there
     /// when it was made, not what is added on its edge later, as a tab over it fills it (see
     /// `tab_on`). Refused where what it would give back lies on the flat of a panel or a bend
@@ -4285,13 +4297,16 @@ impl SurfaceSheet {
     /// A stopgap: it rewrites `Sheet.cuts` from the built flat, and it goes when cuts across a
     /// tangent line move onto the panels' outlines (#34174, step 2), so don't build anything new
     /// on it.
-    pub fn give_back_cuts(&mut self, before: &SurfaceSheet, panels: &[usize]) -> Result<()> {
+    pub fn give_back_cuts(&mut self, before: &SurfaceSheet, panels: &[usize], edges: &[FreeEdge]) -> Result<()> {
         if self.sheet.cuts.is_empty() {
             return Ok(());
         }
         let (n0, j0) = (before.sheet.panels.len(), before.sheet.joints.len());
-        let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let old = before.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+        if panels.is_empty() && !edges.iter().any(|e| before.on_a_cut(&old, e)) {
+            return Ok(());
+        }
+        let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         // What is new, in the flat: the new panels and bends, and the strips the panels that
         // took the cuts in gained.
         let placed = |d: &Development, i: usize| d.panels.get(i).cloned().flatten().map(|f| f.region);
@@ -5011,6 +5026,9 @@ const ON_LAP: f64 = 1e-6;
 /// sag of the chords the end was measured on (1e-4 mm), so that the zone holds the curve's bulge.
 /// What lies past the curve is cut off again.
 const CURVE_REACH: f64 = 1e-3;
+
+/// How far (mm) past an edge a point is taken to ask whether a cut left the edge.
+const CUT_REACH: f64 = 1e-6;
 
 /// How wide (mm) a piece the planar booleans leave must be to be one: where two of their edges
 /// coincide they leave slivers of no width, about their tolerance (1e-9 mm) across.
