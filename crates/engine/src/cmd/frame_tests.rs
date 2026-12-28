@@ -2884,6 +2884,41 @@ fn cross_member_frame(s: &mut Session) {
     run(s, "sketch.finish", json!({}));
 }
 
+/// Two or more tubes that meet at (300, 0), the first line's (`a`) `offset` from it: their boxes and overlap.
+fn offset_corner(corner: &str, size: f64, offset: [f64; 2], lines: &[(&str, [f64; 2], [f64; 2])]) -> (Vec<([f64; 3], [f64; 3], f64)>, f64) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+    for (id, a, b) in lines {
+        run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let others: Vec<&str> = lines.iter().skip(1).map(|l| l.0).collect();
+    let profile = json!({"kind": "rect_tube", "width": size, "height": size, "wall": 3, "outer_radius": 0});
+    let groups = json!([{"lines": ["a"], "offset": offset}, {"lines": others}]);
+    run(&mut s, "frame.member", json!({"sketch": "F", "profile": profile, "corner": corner, "groups": groups}));
+    let boxes = bodies(&mut s).into_iter().map(|b| (b.2, b.3, b.1)).collect();
+    (boxes, overlap_all(&mut s))
+}
+
+/// #41021: a tube offset so far that a piece of the other sticks out past it is still what that one ends at in an
+/// Auto corner, as in a Butt one, a third tube there too.
+#[test]
+fn an_auto_corner_cuts_to_a_tube_offset_from_its_line() {
+    let ell = [("a", [0.0, 0.0], [300.0, 0.0]), ("b", [300.0, 0.0], [300.0, 300.0])];
+    for (size, off) in [(40.0, 0.0), (40.0, 25.0), (40.0, 60.0), (40.0, 100.0), (40.0, 200.0), (50.0, 30.0), (60.0, 40.0)] {
+        let (auto, over) = offset_corner("auto", size, [off, 0.0], &ell);
+        let (butt, _) = offset_corner("butt", size, [off, 0.0], &ell);
+        assert!(over.abs() < 1e-3, "{size} {off}: {over}");
+        assert!(auto.len() == 2 && (auto[1].0[1] - (off + size / 2.0)).abs() < 1e-6, "{size} {off}: {auto:?}");
+        for (a, b) in auto.iter().zip(&butt) {
+            assert!(near3(a.0, b.0) && near3(a.1, b.1) && (a.2 - b.2).abs() < 1e-3, "{size} {off}: {a:?} vs {b:?}");
+        }
+    }
+    let three = [ell[0], ell[1], ("c", [300.0, 0.0], [500.0, -200.0])];
+    let (tubes, over) = offset_corner("auto", 40.0, [25.0, 0.0], &three);
+    assert!(over.abs() < 1e-3 && (tubes[1].0[1] - 45.0).abs() < 1e-6, "{over} {tubes:?}");
+}
+
 #[test]
 fn auto_fits_a_t_junction() {
     let mut s = Session::default();
