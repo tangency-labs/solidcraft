@@ -864,7 +864,11 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
                 });
             }
         }
-        if !straight {
+        if straight {
+            let mut c = segment(w0, w1)?;
+            c.from = Some(e);
+            new_outer.push(c);
+        } else {
             let mut c = run.run.curve;
             let mut ivl = Extent1d::from_raw(t0.min(t1), t0.max(t1));
             c.trim(k, &mut ivl, TrimMode::Silent)?;
@@ -881,10 +885,6 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
                 run_on.push(new_outer.len());
                 new_outer.push(segment(end, w1)?);
             }
-        } else {
-            let mut c = segment(w0, w1)?;
-            c.from = Some(e);
-            new_outer.push(c);
         }
         // the edge after the picked one
         if carried_after {

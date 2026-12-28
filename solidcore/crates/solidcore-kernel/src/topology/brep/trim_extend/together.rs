@@ -38,8 +38,8 @@ struct Out {
 
 /// An edge of the outer loop: moved, or kept.
 enum Part {
-    Moved(Out),
-    Kept(Use),
+    Moved(Box<Out>),
+    Kept(Box<Use>),
 }
 
 /// How the loop runs from one edge into the next.
@@ -76,8 +76,8 @@ struct Frame {
 #[derive(Default)]
 struct Run {
     curves: Vec<(NewCurve, bool)>,
-    run_on: Vec<usize>,
-    /// The edge each of `run_on` carries on.
+    carrying: Vec<usize>,
+    /// The edge each of `carrying` carries on.
     of: Vec<EdgeId>,
 }
 
@@ -121,9 +121,9 @@ pub(super) fn grown(
     let mut parts = Vec::new();
     for u in outer {
         parts.push(if picks.contains(&u.edge) {
-            Part::Moved(out(k, u, &by)?)
+            Part::Moved(Box::new(out(k, u, &by)?))
         } else {
-            Part::Kept(u)
+            Part::Kept(Box::new(u))
         });
     }
 
@@ -180,7 +180,7 @@ pub(super) fn grown(
     let outline = Outline {
         curves: run.curves.into_iter().map(|(c, _)| c).collect(),
         corners,
-        run_on: run.run_on,
+        run_on: run.carrying,
     };
     let g = widened(k, &surface, &plane, loops, outline, distance, tol)?;
     Ok((g, run.of))
@@ -338,7 +338,7 @@ fn push_moved(
     let mut span = Extent1d::from_raw(start.t.min(end.t), start.t.max(end.t));
     curve.trim(k, &mut span, TrimMode::Silent)?;
     if let Some(from) = start.carried_from {
-        to.run_on.push(to.curves.len());
+        to.carrying.push(to.curves.len());
         to.of.push(m.was.edge);
         to.curves.push((segment(w0, from)?, true));
     }
@@ -349,7 +349,7 @@ fn push_moved(
     };
     to.curves.push((moved, true));
     if let Some(from) = end.carried_from {
-        to.run_on.push(to.curves.len());
+        to.carrying.push(to.curves.len());
         to.of.push(m.was.edge);
         to.curves.push((segment(from, w1)?, true));
     }
