@@ -450,6 +450,20 @@ mod tests {
         }
     }
 
+    /// #43256: a long wall leaning far over a short one, its offset passing over the end of the short
+    /// one's without crossing it: the part beside that end was cut out of it, and the wall stayed in
+    /// two pieces. The faces move apart instead, each as long as it was, and the note says why.
+    #[test]
+    fn a_wall_that_passes_the_end_of_another_moves_the_faces_apart_saying_so() {
+        let at = |x: f64, long: f64, lean: f64| (x + long * lean.to_radians().det_sin(), long * lean.to_radians().det_cos());
+        let sheet = extruded(&[vec![at(25.0, 66.0, -70.0), (25.0, 0.0), (-25.0, 0.0), at(-25.0, 20.0, 60.0)]]);
+        let (out, notes) = offset_surface_with(&sheet, &[0, 1, 2], 3.75, 0.01, OffsetCorners::Extended).unwrap();
+        let [note] = notes.as_slice() else { panic!("{notes:?}") };
+        assert!(note.to_string().contains("out past that face"), "{note}");
+        let got = measure(&out).unwrap().area;
+        assert!(rel(got, 40.0 * (66.0 + 50.0 + 20.0)) < 1e-9 && out.face_count() == 3, "{got}");
+    }
+
     /// #43256: where a whole face lies past the crossing (the longer wall bends off again above it),
     /// what belongs to the offset is not decided: the four faces move apart, each as long as it was,
     /// and the note says why.

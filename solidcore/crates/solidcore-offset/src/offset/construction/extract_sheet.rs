@@ -881,8 +881,8 @@ fn loose_pieces(
         .filter(|(f, _)| !loose.contains(f))
         .map(|(_, p)| p.source)
         .collect();
-    let undecided = loose.iter().filter_map(|f| kept.get(f)).map(|p| p.source);
-    if let Some(face) = undecided.into_iter().find(|f| !stays.contains(f)) {
+    let mut sources = loose.iter().filter_map(|f| kept.get(f)).map(|p| p.source);
+    if let Some(face) = sources.find(|f| !stays.contains(f)) {
         return Err(failed(OffsetFailure::SheetNotJoined {
             defect: RUNS_PAST,
             stage: EXTRACTION,
