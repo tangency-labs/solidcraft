@@ -593,7 +593,7 @@ pub fn step_side(
             };
             let r = at - target.0;
             let stays = (r - (target.1 * r.dot(target.1))).length() <= zone;
-            Ok(to.or(stays.then_some(at)))
+            Ok(to.or_else(|| stays.then_some(at)))
         };
         // Where the part's ends are cut on the side (nowhere at the side's own corners), and where
         // they go.
