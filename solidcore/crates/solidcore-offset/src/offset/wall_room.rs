@@ -1298,6 +1298,8 @@ pub fn face_offset_room_of_proved(
 /// little of its chart the grid finds no point, or one beside an edge from which no climb gets
 /// away (tangency-labs/solidcraft#39955). Not where the body ends before the wall does
 /// ([`reaches_past`]): most moves refused are of that kind, and no point shows room there.
+/// Where neither search shows room, the answer says what the two reached together
+/// ([`not_shown_by_either`]).
 fn wall_room(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1310,9 +1312,34 @@ fn wall_room(
     let found = wall_room_from(k, b, open, wall, proved, planar_face_offset, false, margin)?;
     match (planar_face_offset, &found) {
         (Some(face), WallRoom::NotShown { needs, .. }) if reaches_past(k, b, face, *needs)? => {
-            wall_room_from(k, b, open, wall, true, planar_face_offset, true, margin)
+            let again = wall_room_from(k, b, open, wall, true, planar_face_offset, true, margin)?;
+            Ok(not_shown_by_either(found, again))
         }
         _ => Ok(found),
+    }
+}
+
+/// `second`, the answer of a second search from other points, with what `first` had reached when
+/// neither shows room: the greater depth, and unproved when either search was.
+fn not_shown_by_either(first: WallRoom, second: WallRoom) -> WallRoom {
+    match (first, second) {
+        (
+            WallRoom::NotShown {
+                deepest: before,
+                unproved: unproved_before,
+                ..
+            },
+            WallRoom::NotShown {
+                needs,
+                deepest,
+                unproved,
+            },
+        ) => WallRoom::NotShown {
+            needs,
+            deepest: before.into_iter().chain(deepest).reduce(f64::max),
+            unproved: unproved_before || unproved,
+        },
+        (_, second) => second,
     }
 }
 
@@ -2261,6 +2288,34 @@ mod tests {
         assert!(clearance <= exact + 1e-12, "{clearance} {exact}");
         let r = shell_wall_room(&mut k, &mut b, &open, 10.5).unwrap();
         assert!(matches!(r, WallRoom::NotShown { .. }), "{r:?}");
+    }
+
+    /// Two searches that show no room answer with the greater depth of the two, in either order,
+    /// and as unproved when one of them was. Room the second one shows stands as it is.
+    #[test]
+    fn two_searches_without_room_keep_what_either_reached() {
+        let short_of = |deepest, unproved| WallRoom::NotShown {
+            needs: 3.0,
+            deepest,
+            unproved,
+        };
+        for (first, second, both) in [
+            ((Some(2.0), false), (Some(1.0), false), (Some(2.0), false)),
+            ((Some(1.0), false), (Some(2.0), false), (Some(2.0), false)),
+            ((Some(3.5), true), (Some(1.0), false), (Some(3.5), true)),
+            ((Some(1.0), false), (Some(3.5), true), (Some(3.5), true)),
+            ((Some(2.0), false), (None, false), (Some(2.0), false)),
+            ((None, true), (None, false), (None, true)),
+        ] {
+            let of = |(deepest, unproved)| short_of(deepest, unproved);
+            assert_eq!(not_shown_by_either(of(first), of(second)), of(both));
+        }
+        let shown = WallRoom::Room {
+            centre: Point3::ZERO,
+            clearance: 4.0,
+            gap: 0.0,
+        };
+        assert_eq!(not_shown_by_either(short_of(Some(5.0), true), shown), shown);
     }
 
     /// The deepest point of a body that has no room for the wall: `needs` is the wall and five
