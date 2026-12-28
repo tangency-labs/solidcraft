@@ -970,6 +970,8 @@ pub(super) fn stable_profiles(s: &Session, kind: &mut FeatureKind, exact: bool) 
     for (sketch, sel) in kind.profile_sels_mut() {
         let Some(ss) = st.sketch(sketch) else { continue };
         stable_one(s, sketch, ss, sel, exact)?;
+        // Once the whole pick is known: an outline that is picked too is not beside it (#41528).
+        solidcraft_doc::keep_outlines_beside(ss, sel);
     }
     Ok(())
 }
@@ -1058,13 +1060,13 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
                 }
             }
             let count = normalized.len();
-            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new(), holes: Vec::new() };
+            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
             let found = solidcraft_doc::profile_selection_indices(ss, &selection)?;
             // The side of each curve the named profiles lie on, so the pick still names them
             // when a change makes a twin bounded by the same curves (#23291). Offset roles are
             // renamed by their offset, so loops with them keep their curves alone.
             if found.len() == count
-                && let ProfileSel::Curves { loops, sides, holes } = &mut selection
+                && let ProfileSel::Curves { loops, sides, holes, .. } = &mut selection
             {
                 *sides = solidcraft_doc::picked_sides(ss, &found, loops, &dynamic_loops);
                 *holes = solidcraft_doc::picked_holes(ss, &found);
@@ -1121,7 +1123,7 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
                         .ok_or_else(|| EngineError::Other(format!("offset association `{id}` changed during profile capture")))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() }
+            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new(), beside: Vec::new() }
         }
         captured => captured,
     };
@@ -1351,7 +1353,7 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
             for x in a {
                 loops.push(curve_entry_ids(cmd, x)?);
             }
-            Ok(ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() })
+            Ok(ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new(), beside: Vec::new() })
         }
         _ => Err(bad(cmd, "`profiles` must be \"all\" or a list")),
     }
@@ -1806,6 +1808,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
     // ... and makes one wall of each smooth run of free-form section segments (#33294).
     let section_whole_sides = section_face_order;
+    let continuous_pipe_seat = matches!(&kind, FeatureKind::FrameTrim { to, .. }
+        if to.iter().filter(|t| matches!(t, solidcraft_doc::frame::TrimTarget::Member { side: None, .. })).nth(1).is_some());
     // A Tab and Slot made now keeps its plates' face history (#26957).
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
     let one_piece = solidcraft_doc::offset_face_names_one_piece(&s.model.state(), &kind, &face_names);
@@ -1816,6 +1820,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
         f.section_whole_sides = section_whole_sides;
+        f.continuous_pipe_seat = continuous_pipe_seat;
         f.sheet_walls = sheet_walls;
         f.plate_face_history = plate_face_history;
         // A cut, a join or a split made now gives a body's name to its largest piece (#29302, #37253, #39553).
@@ -2874,11 +2879,14 @@ fn resolve_mixed_picks(s: &Session, sketch: u64, picks: Vec<MixedPick>, cmd: &st
                 }
                 let found = solidcraft_doc::profile_selection_indices(
                     ss,
-                    &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new(), holes: Vec::new() },
+                    &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() },
                 )
                 .map_err(|e| bad(cmd, e.to_string()))?;
                 match found.as_slice() {
-                    [one] => (*one, ProfileSel::Curves { loops: vec![ids], sides: Vec::new(), holes: solidcraft_doc::picked_holes(ss, &[*one]) }),
+                    [one] => {
+                        let holes = solidcraft_doc::picked_holes(ss, &[*one]);
+                        (*one, ProfileSel::Curves { loops: vec![ids], sides: Vec::new(), holes, beside: Vec::new() })
+                    }
                     _ => return Err(bad(cmd, format!("the curves {} do not bound one profile of {}", ids.join(", "), ss.name))),
                 }
             }

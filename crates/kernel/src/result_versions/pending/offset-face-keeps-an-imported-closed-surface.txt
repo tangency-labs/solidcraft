@@ -1,0 +1,1 @@
+offset: Offset Face, Transform Face and Draft on a surface body that closes on itself, read from a STEP file, leave a surface body; it became a solid (#40402)
