@@ -874,8 +874,23 @@ impl ModelBody {
     }
 
     /// [`kernel::measure`] of the body (volume, area, centre of mass, box and topology), worked
-    /// out once: snapshots and passed-through copies of this geometry share it.
+    /// out once: snapshots and passed-through copies of this geometry share it. A closed surface
+    /// body whose record holds material the kernel refuses to weigh, as one turned inside out by
+    /// Reverse Normal, is measured as the surface it is: its area, and no volume (#40402).
     pub fn measure(&self) -> kernel::Result<kernel::BodyMeasure> {
+        self.measure_record().or_else(|refused| {
+            if !self.is_closed_sheet() || self.body.is_surface() {
+                return Err(refused);
+            }
+            let surface = self.exchange_body()?;
+            let m = kernel::measure(&surface)?;
+            let _ = self.measured.set((self.body.clone(), m.clone()));
+            Ok(m)
+        })
+    }
+
+    /// [`ModelBody::measure`] of the body's record as it stands.
+    fn measure_record(&self) -> kernel::Result<kernel::BodyMeasure> {
         if let Some((body, m)) = self.measured.get()
             && body.same(&self.body)
         {
@@ -2262,6 +2277,11 @@ impl ModelState {
     /// `split_names` name them (#30840); empty when it split none off.
     pub fn split_off(&self, feature: u64) -> &[String] {
         self.split_off.get(&feature).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether a join split body `name` off another ([`ModelState::split_off`]).
+    pub(crate) fn was_split_off(&self, name: &str) -> bool {
+        self.split_off.values().flatten().any(|piece| piece == name)
     }
 
     /// The faces Delete Face `feature` deleted beyond its pick, when it deleted any.
@@ -5565,6 +5585,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // So do those with an end drawn on a round wall, which touched it along one line
         // (#29931).
         "rib-end-on-wall-29931".hash(&mut h);
+        // Exact body bounds, containment, and face rays replace display-mesh probes in both
+        // growth directions (including webs). Rebuild cached tools made with mesh crossings.
+        "rib-exact-body-probes".hash(&mut h);
         if matches!(&f.kind, FeatureKind::Rib { normal: false, depth: None, .. }) {
             // Recompute the wall at its actual tips when it starts on a corner.
             "rib-plate-corner-22902".hash(&mut h);
@@ -5767,6 +5790,23 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Which bodies those are is the model's to say, not the document's, so every hole is
         // rebuilt; a pattern or mirror of one follows it in the chain.
         "hole-run-on-cut-31891".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Hole { .. })
+        && doc.features.iter().any(|g| {
+            matches!(
+                g.kind,
+                FeatureKind::SheetBase { .. }
+                    | FeatureKind::SheetContour { .. }
+                    | FeatureKind::SheetConvert { .. }
+                    | FeatureKind::SheetRecognize { .. }
+                    | FeatureKind::SheetSurfaceConvert { .. }
+            )
+        })
+    {
+        // Saved holes drilled along a sheet left a wedge of it at a rim not square to them
+        // (#41520): the holes of a design with sheet metal in it rebuild once, with the features
+        // after them, so a design that comes out differently says so.
+        "sheet-hole-along-slanted-rim-41520".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Scale { .. }) && doc.features.iter().any(|x| matches!(x.kind, FeatureKind::SheetPerforate { .. })) {
         // Saved scales predating a perforated sheet keeping the scale for its holes rebuild once:
@@ -6160,6 +6200,14 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         && hardware.length.as_ref().is_some_and(|e| !expr::is_literal(e))
     {
         "press-in-hardware-length-in-design-unit-30852".hash(&mut h);
+    }
+    // A line, circle or arc tangent to a free-form curve touched it only as nearly as samples of the
+    // curve tell, before #39671: a saved sketch with such a tangent is solved once more, so an older
+    // design shows its saved model first and says what came out differently.
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind
+        && solidcraft_sketch::tangent_read_from_gap(sketch)
+    {
+        "tangent-to-exact-freeform-curve-39671".hash(&mut h);
     }
     // Reference-edge distances, reference-circle offsets (Hole, Cylinder, Cone) and `Hole.at`
     // coordinates written as non-literal expressions (`3/8`, `1 - w`) read bare numbers in the
@@ -6959,8 +7007,10 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         least_face_piece_order,
         name_kept_by,
         section_face_order,
+        section_whole_sides,
         pattern_names_in_order,
         pattern_names_by_place,
+        inactive_pattern_pieces: _,
         made_component,
         link_faces,
         link_threads,
@@ -7005,6 +7055,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *least_face_piece_order == b.least_face_piece_order
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
+        && *section_whole_sides == b.section_whole_sides
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
         && *made_component == b.made_component
@@ -7034,6 +7085,7 @@ fn import_json(f: &Feature, step: &Arc<str>, digest: u64, of_records: Option<u64
     import_fingerprint_tests::count_written();
     let mut g = f.clone();
     g.requested_body_names.clear();
+    g.inactive_pattern_pieces = None;
     if let FeatureKind::Import { step: text, records: kept, .. } = &mut g.kind {
         *kept = None;
         *text = match of_records {
@@ -7052,7 +7104,7 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     // How an older feature finds its sheet is left out too: the result a design was saved with
     // holds, and the mark goes only where it changes nothing (`Document::with_sheet_bodies`).
     let definition;
-    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() && !f.sheet_by_order {
+    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() && !f.sheet_by_order && f.inactive_pattern_pieces.is_none() {
         f
     } else {
         definition = {
@@ -7060,6 +7112,7 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
             feature.requested_body_names.clear();
             feature.requested_kept_names.clear();
             feature.sheet_by_order = false;
+            feature.inactive_pattern_pieces = None;
             feature
         };
         &definition
@@ -7486,6 +7539,13 @@ fn chain_fingerprint(
     // A Move with Copy of a body with threads gives the copy its threads (#41594), which no result
     // number covers: a saved one rebuilds once. One in a model without threads keeps its key.
     let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| move_copies_threads(f, st)) { fp ^ move_copy_threads_salt() } else { fp };
+    // A fixed unfold with connected coplanar panels now holds the picked panel (#42974).
+    // Its changed key also rebuilds everything after it through the fingerprint chain.
+    let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_has_competing_anchors(doc, f, st)) {
+        fp ^ more::unfold_held_salt()
+    } else {
+        fp
+    };
     // A SheetUnfold (unfold or refold) on a sheet with flat cuts rebuilds once (#35449).
     if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_on_cut_sheet(f, st)) { fp ^ refold_cut_salt() } else { fp }
 }
@@ -9222,6 +9282,66 @@ fn fixed_plane(plane: &PlaneRef) -> bool {
 }
 
 impl Feature {
+    /// A boolean with no individual targets picked can change any body in its scope.
+    /// Tool bodies (e.g. the sheets of a Thicken) do not select its targets.
+    pub fn has_implicit_boolean_targets(&self) -> bool {
+        if !self.kind.target_features().is_empty() || !self.participant_features.is_empty() {
+            return false;
+        }
+        let (op, targets) = match &self.kind {
+            FeatureKind::Thicken { operation, targets, .. } => (*operation, crate::plain(targets)),
+            FeatureKind::BoundaryFill { operation, .. } => (*operation, Vec::new()),
+            FeatureKind::Emboss { face: None, deboss, targets, .. } => {
+                (if *deboss { Operation::Cut } else { Operation::Join }, crate::plain(targets))
+            }
+            _ => feature_op(self),
+        };
+        let scope = if targets.is_empty() { &self.participants } else { &targets };
+        op != Operation::NewBody && (scope.is_empty() || matches!(scope.as_slice(), [name] if name == "*" || name.starts_with(crate::PART_SCOPE)))
+    }
+
+    /// A geometric modifier whose target body is inferred from picked faces or edges rather than
+    /// named on the feature (such as a multi-body Fillet or Chamfer with `body: None`).
+    pub fn has_unscoped_modifier_targets(&self) -> bool {
+        if !self.kind.target_features().is_empty() || !self.participant_features.is_empty() {
+            return false;
+        }
+        let scoped =
+            !self.participants.is_empty() && !matches!(self.participants.as_slice(), [name] if name == "*" || name.starts_with(crate::PART_SCOPE));
+        if scoped {
+            return false;
+        }
+        matches!(
+            &self.kind,
+            FeatureKind::Fillet { body: None, .. }
+                | FeatureKind::Chamfer { body: None, .. }
+                | FeatureKind::VertexChamfer { body: None, .. }
+                | FeatureKind::Dogbone { body: None, .. }
+                | FeatureKind::Shell { body: None, .. }
+                | FeatureKind::Dome { body: None, .. }
+                | FeatureKind::Draft { body: None, .. }
+                | FeatureKind::PartingDraft { body: None, .. }
+                | FeatureKind::SplitFace { body: None, .. }
+                | FeatureKind::OffsetFace { body: None, .. }
+                | FeatureKind::DeleteFace { body: None, .. }
+                | FeatureKind::ReplaceFace { body: None, .. }
+                | FeatureKind::SheetFlange { body: None, .. }
+                | FeatureKind::SheetCornerJoin { body: None, .. }
+                | FeatureKind::SheetHem { body: None, .. }
+                | FeatureKind::SheetPerforate { body: None, .. }
+                | FeatureKind::SheetFold { body: None, .. }
+                | FeatureKind::SheetPath { body: None, .. }
+                | FeatureKind::SheetJog { body: None, .. }
+                | FeatureKind::SheetTab { body: None, .. }
+                | FeatureKind::SheetBead { body: None, .. }
+                | FeatureKind::SheetUnfold { body: None, .. }
+                | FeatureKind::Boss { body: None, .. }
+                | FeatureKind::Lip { body: None, .. }
+                | FeatureKind::SnapFit { body: None, .. }
+                | FeatureKind::Rest { body: None, .. }
+        )
+    }
+
     /// What this feature reads of `st`, when that is known to be all it reads: a primitive or a
     /// coil (or a rectangular or circular pattern of them) on the bodies it names or its
     /// component's bodies, a move or pattern of named bodies, a sketch on a plane given by
@@ -15646,6 +15766,12 @@ impl Model {
                         b.name = new.to_string();
                         b.names = b.names.renamed(old, new);
                     }
+                    // The pieces split off it, which keep their own names, say so by its new one.
+                    for b in &mut st.bodies {
+                        for from in b.split_from.iter_mut().chain(b.separated_from.as_mut().map(|(from, _)| from)).filter(|from| *from == old) {
+                            *from = new.to_string();
+                        }
+                    }
                     for t in st.threads.iter_mut().chain(st.modelled_threads.values_mut().flatten()).filter(|t| t.body == old) {
                         t.body = new.to_string();
                     }
@@ -16247,8 +16373,8 @@ fn loft_sections_to_point(
         return Err(DocError::Invalid("a loft's point section must be its first or last section, and only one".into()));
     }
     // the profiles from the one farthest from the point on, then the point
-    let ordered: Vec<&crate::LoftSection> =
-        if sections.first().is_some_and(|s| s.point.is_some()) { sections.iter().rev().collect() } else { sections.iter().collect() };
+    let point_first = sections.first().is_some_and(|s| s.point.is_some());
+    let ordered: Vec<&crate::LoftSection> = if point_first { sections.iter().rev().collect() } else { sections.iter().collect() };
     let Some((pt, profiles)) = ordered.split_last() else { return Err(DocError::Invalid("a loft to a point needs a profile".into())) };
     if pt.tip == crate::LoftTip::Tangent {
         return Err(DocError::Invalid("not supported yet: a tangent tip on a loft of three or more sections".into()));
@@ -16281,7 +16407,7 @@ fn loft_sections_to_point(
     let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
     let planes: Vec<_> = secs.iter().map(|(p, _)| rail_plane(p)).collect();
     let body = along_rails(doc, st, rails, f.component, start, &planes, |rails| {
-        Ok(kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit))?)
+        Ok(kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit), point_first)?)
     })?;
     Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
 }
@@ -28680,7 +28806,9 @@ pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result
         });
     }
     for contour in &path.contours {
-        for region in select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new(), holes: Vec::new() })? {
+        for region in
+            select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() })?
+        {
             found.paths.push(region.outer.segs.iter().map(|seg| kernel::PathSeg::of_sketch(&ss.plane, seg)).collect());
             found.regions.push((ss.plane, region));
         }
@@ -32271,9 +32399,12 @@ fn new_surface_test<'a>(old: &'a Body, new: &'a Body, hints: &'a [Option<usize>]
 /// the change by itself (#35894): a slot in line with an earlier one has its walls in the earlier
 /// slot's planes, but where there was material before ([`a_tool_face_lies_off`]).
 fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
-    if before.is_empty() || st.bodies.len() != before.len() {
-        return false;
-    }
+    CutLeft::new(before, st).all_unchanged()
+}
+
+/// Whether a cut left body `b` with the same material as `old`, the body before the cut
+/// ([`cut_left_bodies_unchanged`]).
+fn cut_left_body_unchanged(old: &Body, b: &ModelBody) -> bool {
     // Equal to rounding only: a body the cut rebuilt without removing anything has the same exact
     // volume (the faces it split add up to the faces they were), while a cut can remove very
     // little of a large body (a 0.005 mm wall between two pockets in a 1 m cube is 5e-10 of it).
@@ -32285,14 +32416,144 @@ fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
             _ => false,
         }
     };
-    st.bodies.iter().zip(before).all(|(b, old)| {
-        old.same(&b.body)
-            || (!b.body.is_mesh()
-                && !old.is_mesh()
-                && !has_a_new_surface(old, &b.body, &own_face_hints(b))
-                && ((old.shell_count() == 1 && b.body.shell_count() == 1 && b.body.face_count() >= old.face_count() && no_face_from_tools(b))
-                    || !a_tool_face_lies_off(old, b) && same_volume(old, &b.body)))
-    })
+    old.same(&b.body)
+        || (!b.body.is_mesh()
+            && !old.is_mesh()
+            && !has_a_new_surface(old, &b.body, &own_face_hints(b))
+            && ((old.shell_count() == 1 && b.body.shell_count() == 1 && b.body.face_count() >= old.face_count() && no_face_from_tools(b))
+                || !a_tool_face_lies_off(old, b) && same_volume(old, &b.body)))
+}
+
+/// The bodies before a cut against the bodies after it, each body's answer of
+/// [`cut_left_body_unchanged`] asked once: the whole cut and its named targets ask about the
+/// same bodies.
+struct CutLeft<'a> {
+    before: &'a [Body],
+    st: &'a ModelState,
+    asked: Vec<Option<bool>>,
+}
+
+impl<'a> CutLeft<'a> {
+    fn new(before: &'a [Body], st: &'a ModelState) -> Self {
+        Self { before, st, asked: vec![None; before.len()] }
+    }
+
+    /// Whether the body at `i` both before and after the cut lost nothing.
+    fn unchanged_at(&mut self, i: usize) -> bool {
+        let (Some(old), Some(b), Some(slot)) = (self.before.get(i), self.st.bodies.get(i), self.asked.get_mut(i)) else { return false };
+        *slot.get_or_insert_with(|| cut_left_body_unchanged(old, b))
+    }
+
+    /// Whether every body lost nothing: the same bodies, each unchanged.
+    fn all_unchanged(&mut self) -> bool {
+        !self.before.is_empty() && self.st.bodies.len() == self.before.len() && (0..self.before.len()).all(|i| self.unchanged_at(i))
+    }
+
+    /// The bodies named in `targets` that lost nothing, in the order named. A target the cut
+    /// split, or one not found once before and once after it, is not counted as unchanged.
+    fn targets_unchanged(&mut self, before_names: &[String], targets: &[String]) -> Vec<String> {
+        let mut kept: Vec<String> = Vec::new();
+        for name in targets.iter().filter(|t| *t != "*") {
+            if kept.contains(name) {
+                continue;
+            }
+            fn once(mut found: impl Iterator<Item = usize>) -> Option<usize> {
+                let first = found.next()?;
+                found.next().is_none().then_some(first)
+            }
+            let was = once(before_names.iter().enumerate().filter(|(_, n)| *n == name).map(|(i, _)| i));
+            let now = once(self.st.bodies.iter().enumerate().filter(|(_, b)| b.name == *name).map(|(i, _)| i));
+            let unchanged = match (was, now) {
+                (Some(i), Some(j)) if i == j && self.st.bodies.len() == self.before.len() => self.unchanged_at(i),
+                (Some(i), Some(j)) => match (self.before.get(i), self.st.bodies.get(j)) {
+                    (Some(old), Some(b)) => cut_left_body_unchanged(old, b),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if unchanged {
+                kept.push(name.clone());
+            }
+        }
+        kept
+    }
+}
+
+/// The warning for a cut that removes nothing from the named targets `kept` while it changes
+/// another body.
+fn cut_targets_unchanged_note(kept: &[String], check: &str) -> String {
+    let names: Vec<String> = kept.iter().map(|n| format!("`{n}`")).collect();
+    let names = match names.as_slice() {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => names.concat(),
+    };
+    format!("the cut removes no material from {names}; {check}")
+}
+
+#[cfg(test)]
+mod cut_left_tests {
+    use super::*;
+
+    /// Two 10 mm cubes, `A` at the origin and `B` 20 mm along X, and a 4 mm square under `B`
+    /// cut 10 mm up, through `B` only, with `targets` as its Target Bodies.
+    fn two_boxes_cut(targets: &[&str]) -> (Model, u64) {
+        let mut doc = Document::new("two boxes");
+        for (name, x) in [("A", 0.0), ("B", 20.0)] {
+            let kind = FeatureKind::Box {
+                corner: crate::point_expr(Vec3::new(x, 0.0, 0.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            };
+            let id = doc.add_feature(kind, None).unwrap();
+            doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+        }
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let p = [(23.0, 3.0), (27.0, 3.0), (27.0, 7.0), (23.0, 7.0)].map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap());
+        for k in 0..4 {
+            sk.add_line_pts(p[k], p[(k + 1) % 4], None).unwrap();
+        }
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        let kind = FeatureKind::Extrude {
+            target_features: Vec::new(),
+            thin: None,
+            sketch: crate::SketchId(sketch),
+            profiles: ProfileSel::All,
+            extent: serde_json::from_value(serde_json::json!({"distance": "10"})).unwrap(),
+            operation: Operation::Cut,
+            targets: targets.iter().map(|&t| t.into()).collect(),
+        };
+        let cut = doc.add_feature(kind, Some("Cut")).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        (model, cut)
+    }
+
+    fn volume(model: &Model, body: &str) -> f64 {
+        kernel::measure(&model.state().body(body).unwrap().body).unwrap().volume
+    }
+
+    /// A cut that takes 160 mm³ from `B` and nothing from `A`, both named, names `A` only. A
+    /// cut that names `A` alone still says it removes no material at all.
+    #[test]
+    fn a_named_target_the_cut_misses_is_named() {
+        let (model, cut) = two_boxes_cut(&["A", "B"]);
+        let result = model.result(cut).unwrap();
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert!((volume(&model, "A") - 1000.0).abs() < 1e-6, "{}", volume(&model, "A"));
+        assert!((volume(&model, "B") - 840.0).abs() < 1e-6, "{}", volume(&model, "B"));
+        let warning = result.warning.as_deref().unwrap_or_default();
+        assert!(warning.contains("the cut removes no material from `A`;"), "{warning}");
+        assert!(!warning.contains("`B`"), "{warning}");
+
+        let (model, cut) = two_boxes_cut(&["A"]);
+        let warning = model.result(cut).unwrap().warning.clone().unwrap_or_default();
+        assert!(warning.contains("the cut removes no material; check where"), "{warning}");
+        assert!(!warning.contains("from `A`"), "{warning}");
+    }
 }
 
 /// What a blind hole says when its depth runs past the far side of the body it cuts: it is a
@@ -41278,15 +41539,26 @@ fn eval_feature_kind(
             let before: Option<Vec<Body>> =
                 matches!(operation, Operation::Cut | Operation::Join).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
             let mesh = if *operation == Operation::Cut { mesh_left_alone(st, f, targets, &tools) } else { None };
+            let before_names: Vec<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
+            // A cut that changes one named target and misses another says which it missed: the
+            // other body's change does not stand for every target.
             let unchanged = |st: &ModelState, warning: &mut Option<String>| {
-                if before.as_deref().is_some_and(|before| cut_left_bodies_unchanged(before, st)) {
+                const CHECK: &str = "check where its profile lies, the direction and the distance";
+                let Some(before) = before.as_deref() else { return };
+                let mut left = CutLeft::new(before, st);
+                if left.all_unchanged() {
                     if *operation == Operation::Join {
-                        append_warning(warning, join_adds_nothing_note(st, "check where its profile lies, the direction and the distance"));
+                        append_warning(warning, join_adds_nothing_note(st, CHECK));
                     } else {
-                        append_warning(warning, "the cut removes no material; check where its profile lies, the direction and the distance".into());
+                        append_warning(warning, format!("the cut removes no material; {CHECK}"));
                         if let Some(why) = &mesh {
                             append_warning(warning, why.clone());
                         }
+                    }
+                } else if *operation == Operation::Cut {
+                    let kept = left.targets_unchanged(&before_names, targets);
+                    if !kept.is_empty() {
+                        append_warning(warning, cut_targets_unchanged_note(&kept, CHECK));
                     }
                 }
             };
