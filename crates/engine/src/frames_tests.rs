@@ -105,6 +105,48 @@ fn world_picks_map_into_the_component() {
     assert!(near(lo, Vec3::new(100.0, 0.0, 0.0)), "{lo:?}");
 }
 
+/// An Emboss's more target faces (#21423) are world picks mapped into the moved component as its
+/// first face is, so each square goes on the face it lies over.
+#[test]
+fn emboss_more_faces_map_into_the_component() {
+    let mut s = moved_part();
+    let v0 = volume(&mut s);
+    let lean = std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [65, -3, 12], "x_dir": [1, 0, 0], "y_dir": [0, lean, lean]}, "name": "Lean"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, 4], "p1": [1, 6]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, -6], "p1": [1, -4]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.emboss", json!({"sketch": "Lean", "depth": 1, "face": [65, 10, 10], "faces": [[65, 0, 5]], "direction": "normal_to_face"}));
+    let v1 = volume(&mut s);
+    assert!((v1 - v0 - 8.0).abs() < 1e-6, "{}", v1 - v0);
+}
+
+/// An edit that sends an Emboss's face picks again (#21423) names them in the frame of the moved
+/// component its body is in, as making it did.
+#[test]
+fn emboss_faces_sent_again_by_an_edit_are_named_in_the_moved_component() {
+    let mut s = moved_part();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let v0 = volume(&mut s);
+    let lean = std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [65, -3, 12], "x_dir": [1, 0, 0], "y_dir": [0, lean, lean]}, "name": "Lean"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, 4], "p1": [1, 6]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, -6], "p1": [1, -4]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.emboss",
+        json!({"sketch": "Lean", "depth": 1, "face": [65, 10, 10], "faces": [[65, 0, 5]], "direction": "normal_to_face", "name": "Marks"}),
+    );
+    let more = run(&mut s, "timeline.inspect", json!({"feature": "Marks"}))["definition"]["more_faces"].clone();
+    assert_eq!(more.as_array().map(Vec::len), Some(1), "{more}");
+    run(&mut s, "timeline.edit", json!({"feature": "Marks", "set": {"more_faces": more}}));
+    assert!(s.model.results.iter().all(|f| f.error.is_none()), "{:?}", s.model.results);
+    // Both 2 x 2 squares, raised 1.
+    let v1 = volume(&mut s);
+    assert!((v1 - v0 - 8.0).abs() < 1e-6, "{}", v1 - v0);
+}
+
 /// (b) A box given both `corner` and `center`, in the world, in a component that is moved or
 /// turned a quarter: the two are compared in one frame, so the box is made where asked when
 /// they agree, and refused when they do not.

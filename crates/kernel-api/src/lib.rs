@@ -153,7 +153,8 @@ pub use query::{
     TouchingFace, TrimmedFace, WallLimits, WallRelation, WallSide,
 };
 pub use refusals::{
-    CallError, CheckFailure, Checked, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, NotChecked, OffsetCause, RepairRefusal,
+    CallError, CheckFailure, Checked, DomeRefusal, DomeShape, EmbossRefusal, FailedTest, HealFailure, LipRefusal, NotChecked, OffsetCause,
+    RepairRefusal,
 };
 pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, Regions, SectionRegion};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
