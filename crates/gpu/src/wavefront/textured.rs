@@ -125,7 +125,7 @@ pub(super) fn certify_dielectric_metallic(maps: &RuntimeTextures, scene: &Produc
 
 fn atlas_layout(gpu: &Device, maps: &RuntimeTextures, count: usize, policy: AtlasPolicy) -> Result<(bool, crate::path::textures::AtlasPlan)> {
     let cap = policy.packed_bytes();
-    let limit = cap.min(gpu.geometry_binding_limit());
+    let limit = cap.min(gpu.map_binding_limit());
     let float = crate::path::textures::atlas_plan(maps, count, false);
     if float.packed_bytes() <= limit {
         return Ok((false, float));

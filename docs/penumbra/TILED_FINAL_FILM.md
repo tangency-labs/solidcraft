@@ -79,11 +79,15 @@ See [machine-readable evidence](../../tools/penumbra/evidence/tiled-final-film.j
 
 ## Dense geometry capacity
 
-Tiled Final admits up to 1,250,000 triangles, subject to a negotiated storage
-binding of up to 256 MiB and a 2 GiB work estimate. A shared, physical
-host-memory ledger and the packed-buffer checks still apply. The normal host
-and older 750,000-triangle benchmark retain their existing caps.
+Tiled Final checks each geometry binding against the negotiated device limits.
+Each triangle needs 144 bytes in the packed triangle buffer and at most two
+32-byte nodes in a separate BVH buffer. The 2 GiB work estimate includes
+geometry, preparation, film and encoding. The shared host ledger and the
+packed-buffer checks still apply. Negotiating a binding does not reserve
+physical VRAM. The ordinary host and older 750,000-triangle benchmark retain
+their existing caps.
 
+The following results were recorded with the previous fixed triangle limit.
 On Radeon RX 9070 XT, the synthetic 511-body / 1,250,000-triangle fixture
 completed at 7680×4320, 2× supersampling, 2 spp (8 subpixel paths per
 output pixel), with decoded PNG and a matching full-window linear RGBA EXR.

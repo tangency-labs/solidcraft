@@ -5,7 +5,7 @@ use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     ProductMesh, ProductScene,
     job::{
-        CancelToken, ImageRequest, JobId, JobOptions, Phase,
+        CancelToken, ErrorCode, ImageRequest, JobId, JobOptions, Phase,
         textures::{BaseColorMode, PlanarFrame, RuntimeTextures, TextureBinding, TextureMap},
     },
     texture_input::MapRole,
@@ -138,14 +138,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let rejected =
         host.prepare_submission(fixture(TRIANGLES), mapped, opts, None, CancelToken::default()).err().ok_or("105 bindings should refuse")?;
     assert!(rejected.to_string().contains("at most 104 body bindings"), "{rejected:?}");
-    const FINAL_MAX: usize = 1_250_000;
+    const DENSE_TRIANGLES: usize = 1_250_002;
     let mut high_res = r.clone();
     high_res.width = 7680;
     high_res.height = 4320;
     let high_opts = JobOptions { supersampling: 2, ..opts };
-    let mut dense = fixture(FINAL_MAX);
+    let mut dense = fixture(DENSE_TRIANGLES);
     let count = match host.admit(&dense, &high_res, high_opts) {
-        Ok(_) => FINAL_MAX,
+        Ok(_) => DENSE_TRIANGLES,
         Err(e) if e.to_string().contains("exceed the device binding envelope:") => {
             println!("Portable adapter correctly refused high-tier geometry: {e}");
             dense = fixture(800_000);
@@ -153,6 +153,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Err(e) => return Err(e.into()),
     };
+    // Five instances exceed the work budget even at the fallback tier.
+    // Reuse the mesh storage so the negative control needs no large allocation.
+    let mut over = dense.clone();
+    for _ in 1..5 {
+        over.meshes.extend_from_slice(&dense.meshes);
+    }
+    let refused = host.admit(&over, &r, opts).err().ok_or("oversized geometry was admitted")?;
+    assert_eq!(refused.code, ErrorCode::LimitExceeded);
+    assert!(refused.message.contains("device binding envelope") || refused.message.contains("work exceeds its"), "{refused:?}");
+    drop(over);
     let upper = host.prepare_submission(dense.clone(), high_res.clone(), high_opts, None, CancelToken::default())?;
     let high = upper.admission();
     assert_eq!(high.triangles, count as u64);
@@ -173,9 +183,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     fs::write(output.join("dense.exr"), frame.linear_exr().ok_or("missing dense EXR")?)?;
     drop(frame);
     drop(j);
-    let over =
-        host.prepare_submission(fixture(FINAL_MAX + 2), r, opts, None, CancelToken::default()).err().ok_or("tiled geometry ceiling disappeared")?;
-    assert!(over.to_string().contains("1250002 triangles > 1250000"), "{over:?}");
     println!("8K 2x preflight: {} triangles; {} B planned work", high.triangles, high.estimated_total_bytes);
     println!("exact instance count {BODIES}; geometry {}", a.triangles);
     println!("peak admitted work bytes: {}", a.estimated_total_bytes);
