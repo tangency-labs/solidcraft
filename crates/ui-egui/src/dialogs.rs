@@ -913,8 +913,9 @@ pub struct HoleOpts {
     pub head_filled: Option<(usize, String)>,
     /// Edit Hole's record of the near recess (#36051): the bolt size, head and recess diameter it
     /// opened with, and whether the head sized that recess, which an OK with all three unchanged
-    /// keeps. None in a new hole, and for a hole whose record does not say.
-    pub recess_record: Option<(String, usize, String, bool)>,
+    /// keeps. None in a new hole, and for a hole whose record does not say. Boxed, as
+    /// [`HoleOpts::custom_rows`] is.
+    pub recess_record: Option<Box<(String, usize, String, bool)>>,
     /// Custom nominal diameter and pitch being edited, separate from the saved designation.
     pub custom_thread: Option<Box<crate::dialogs_thread::HoleThreadDraft>>,
     /// The Custom series' rows of the tapped thread (its profile, diameter, pitch and a V's angle),
@@ -16703,8 +16704,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 if let (Some(c), Some((_, text))) = (clearance, solidcraft_engine::doc::hole_recess_text(&f, false))
                     && (c.head_diameter.is_some() || allowance.is_some())
                 {
-                    opts.recess_record =
-                        Some((opts.clearance_size.trim().to_string(), opts.head, text.to_string(), c.head_diameter.as_deref() == Some(text)));
+                    let sized = c.head_diameter.as_deref() == Some(text);
+                    opts.recess_record = Some(Box::new((opts.clearance_size.trim().to_string(), opts.head, text.to_string(), sized)));
                 }
             }
             d.kind = k;

@@ -835,9 +835,9 @@ mod tests {
         let eval = |e: &str, _: ValueKind| e.trim().trim_end_matches(" mm").parse::<f64>().ok();
         let doc = solidcraft_engine::doc::Document::new("preview");
         let mm = |v: Option<f64>| v.map(|v| (v * 1e6).round() / 1e6);
-        opts.recess_record = Some(("M3".into(), socket, "6.5 mm".into(), false));
+        opts.recess_record = Some(Box::new(("M3".into(), socket, "6.5 mm".into(), false)));
         assert_eq!(mm(recess_diameter(&doc, &opts, 1, "6.5 mm", &eval)), Some(6.5), "typed at the head's size");
-        opts.recess_record = Some(("M3".into(), socket, "6.1 mm".into(), true));
+        opts.recess_record = Some(Box::new(("M3".into(), socket, "6.1 mm".into(), true)));
         assert_eq!(mm(recess_diameter(&doc, &opts, 1, "6.1 mm", &eval)), Some(6.3), "the head's, with another gap");
         opts.clearance_size = "M4".into();
         assert_eq!(mm(recess_diameter(&doc, &opts, 1, "6.1 mm", &eval)), Some(6.1), "a new size: the head's text decides");

@@ -403,7 +403,7 @@ impl Preset {
             // And the head sized them, where it did.
             if clearance.head_sized && opts.head != 0 {
                 let recess = if self.style == Style::Countersink { &self.cs_diameter } else { &self.cb_diameter };
-                opts.recess_record = Some((opts.clearance_size.trim().to_string(), opts.head, recess.trim().to_string(), true));
+                opts.recess_record = Some(Box::new((opts.clearance_size.trim().to_string(), opts.head, recess.trim().to_string(), true)));
             }
         }
         opts.thread_full_depth = self.thread_options.full_length;
