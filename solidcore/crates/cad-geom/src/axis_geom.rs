@@ -1,6 +1,6 @@
 //! An axis (a line through a point along a direction) and what is seen about it: whether a
-//! direction is square to it, the way it runs in a plane, how far a run of points turns round it
-//! and reaches along it, whether a direction at a point points to it, and how wide a cone about
+//! direction is square to it, the way it runs in a plane, the plane two directions hold, how far a
+//! run of points turns round it and reaches along it, whether a direction at a point points to it, and how wide a cone about
 //! it is within a box.
 //!
 //! Each function writes its formula out operation for operation, so a caller that had the same
@@ -27,6 +27,36 @@ pub fn is_square_to(a: Vec3, b: Vec3, slack: f64) -> bool {
 #[must_use]
 pub fn direction_in_plane(plane: &Plane, direction: Vec3) -> Option<Vec2> {
     Vec2::new(direction.dot(plane.x), direction.dot(plane.y)).normalized()
+}
+
+/// The unit direction square to the unit `normal` that `direction` runs along, seen along the
+/// normal: `direction` less its part along `normal`, normalised ([`Vec3Geom::normalized`]). `None`
+/// where nothing finite is left of it.
+#[must_use]
+pub fn direction_square_to(direction: Vec3, normal: Vec3) -> Option<Vec3> {
+    (direction - normal * direction.dot(normal))
+        .normalized()
+        .filter(|d| d.is_finite())
+}
+
+/// The sine of the angle between the directions `a` and `b` (of any length but zero): 0 where they
+/// run alike or against each other, 1 where they are square. `None` for one of no length.
+#[must_use]
+pub fn sine_between(a: Vec3, b: Vec3) -> Option<f64> {
+    Some(a.normalized()?.cross(b.normalized()?).len()).filter(|s| s.is_finite())
+}
+
+/// The unit normal of the plane that holds the directions `a` and `b` (of any length but zero), on
+/// the side of `a × b`. `None` for a direction of no length, or where the sine of the angle between
+/// the two is `least_sine` or less: they hold no plane.
+#[must_use]
+pub fn normal_holding(a: Vec3, b: Vec3, least_sine: f64) -> Option<Vec3> {
+    let n = a.normalized()?.cross(b.normalized()?);
+    if n.len() > least_sine {
+        n.normalized()
+    } else {
+        None
+    }
 }
 
 /// Signed turn in radians from one direction to another as viewed along the axis.
@@ -137,6 +167,44 @@ mod tests {
         assert!(is_square_to(x, Vec3::new(1e-10, 1.0, 0.0), 1e-9));
         assert!(!is_square_to(x, Vec3::new(1e-8, 1.0, 0.0), 1e-9));
         assert!(!is_square_to(x, x, 1e-9));
+    }
+
+    /// (3, 4, 5) seen along z runs along (3, 4, 0)/5; a direction along the normal leaves nothing.
+    #[test]
+    fn a_direction_loses_its_part_along_the_normal() {
+        let laid = direction_square_to(Vec3::new(3.0, 4.0, 5.0), Vec3::Z).unwrap();
+        assert!(laid.dist(Vec3::new(0.6, 0.8, 0.0)) < 1e-15);
+        assert_eq!(direction_square_to(Vec3::Z * 7.0, Vec3::Z), None);
+        assert_eq!(direction_square_to(Vec3::X * f64::NAN, Vec3::Z), None);
+    }
+
+    /// 2x against 3(cos t, sin t, 0): sin t, and the same against its opposite.
+    #[test]
+    fn the_sine_between_directions_is_read_at_any_length() {
+        for (cos, sin) in [(1.0, 0.0), (0.8, 0.6), (0.0, 1.0), (-0.6, 0.8)] {
+            let b = Vec3::new(cos, sin, 0.0) * 3.0;
+            for b in [b, -b] {
+                assert!((sine_between(Vec3::X * 2.0, b).unwrap() - sin).abs() < 1e-15);
+            }
+        }
+        assert_eq!(sine_between(Vec3::ZERO, Vec3::X), None);
+        assert_eq!(sine_between(Vec3::X * f64::NAN, Vec3::X), None);
+    }
+
+    /// 2x and 3(cos t, sin t, 0) hold the plane square to z, turned over with the two swapped, as
+    /// long as sin t is above the least.
+    #[test]
+    fn two_directions_hold_a_plane_unless_they_run_alike() {
+        let at = |sine: f64| Vec3::new((1.0 - sine * sine).sqrt(), sine, 0.0) * 3.0;
+        for sine in [1.0, 0.5, 2e-3] {
+            let n = normal_holding(Vec3::X * 2.0, at(sine), 1e-3).unwrap();
+            assert!(n.dist(Vec3::Z) < 1e-12, "{sine}: {n:?}");
+            let turned = normal_holding(at(sine), Vec3::X * 2.0, 1e-3).unwrap();
+            assert!(turned.dist(-Vec3::Z) < 1e-12, "{sine}: {turned:?}");
+        }
+        assert_eq!(normal_holding(Vec3::X * 2.0, at(5e-4), 1e-3), None);
+        assert_eq!(normal_holding(Vec3::X, -Vec3::X, 1e-3), None);
+        assert_eq!(normal_holding(Vec3::ZERO, Vec3::X, 1e-3), None);
     }
 
     #[test]

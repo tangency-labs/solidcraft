@@ -28,7 +28,10 @@
 //! it, and its warning names the trim and why: never refused where it built before, never lost
 //! without a word (#34302).
 
+use cad_geom::axis_geom::{direction_square_to, normal_holding, sine_between};
 use cad_geom::det::DetMath;
+use cad_geom::facing::opposed;
+use cad_geom::values::UnitVec3;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -185,10 +188,11 @@ pub fn match_surface_to_curve(body: &Body, faces: &[Vec3], curve: crate::CurveSo
     if !body.is_surface() {
         return Err(KernelError::Invalid("match rebuilds a surface body: this one is closed".into()));
     }
-    if let CurveMeets::Surface(surface) = meets {
-        surface.require_brep("match")?;
-    }
-    if matches!(meets, CurveMeets::Direction(d) if d.normalized().is_none_or(|d| !d.is_finite())) {
+    let supports = match meets {
+        CurveMeets::Surface(surface, picked) => Some(Supports::read(surface, picked)?),
+        CurveMeets::Position | CurveMeets::Direction(_) => None,
+    };
+    if matches!(meets, CurveMeets::Direction(d) if UnitVec3::new(d).is_none_or(|d| !d.vec().is_finite())) {
         return Err(KernelError::Invalid("the direction the match meets the curve in has no length".into()));
     }
     let record = body.record();
@@ -198,12 +202,12 @@ pub fn match_surface_to_curve(body: &Body, faces: &[Vec3], curve: crate::CurveSo
     let sides = Sides::read(body, face, &original, &line.polyline())?;
     // The rebuilt face keeps the sense it had: a curve has none of its own to give it.
     let normal = original.normal_near(sides.mid_near).map(|(n, _)| n);
-    let opposes = |m: Vec3| normal.is_some_and(|n| m.dot(n) < 0.0);
-    let leave = (sides.mid_far - sides.mid_near)
-        .normalized()
+    let opposes = |m: Vec3| normal.is_some_and(|n| opposed(m, n));
+    let leave = UnitVec3::new(sides.mid_far - sides.mid_near)
+        .map(UnitVec3::vec)
         .filter(|l| l.is_finite())
         .ok_or_else(|| KernelError::Invalid("the far boundary sits on the target curve: there is nothing to match".into()))?;
-    let near = CurveEnd { line: &line, side: sides.near, meets };
+    let near = CurveEnd { line: &line, side: sides.near, meets, supports };
     let seam = Seam { near: Near::Curve(&near), leave, order: Continuity::G1, original: &original, mid: sides.mid_near, opposes: &opposes };
     let (sheet, warning) = sides.carry(body, face, &original, &seam)?;
     let history = rebuilt_history(&[body], face, &sheet);
@@ -225,50 +229,155 @@ struct CurveEnd<'a> {
     line: &'a bridge::CurveLine,
     side: Side,
     meets: CurveMeets<'a>,
+    /// The faces of the surface it meets, where it meets one.
+    supports: Option<Supports<'a>>,
 }
 
 impl CurveEnd<'_> {
     /// The stations along the curve and along the kept side `far`, paired one to one
     /// ([`bridge::CurveLine::frames`]).
     fn frames(&self, seam: &Seam<'_>, far: (&Body, usize, &Chain)) -> Result<[Vec<Frame>; 2]> {
-        self.line.frames(far, seam.leave, |p, tangent, towards| self.leaves(seam.original, p, tangent, towards))
+        self.line.frames(far, seam.leave, |stations| self.leaves(seam.original, stations))
     }
 
-    /// The unit direction the rebuilt face leaves the curve in at its point `p`, where the curve
-    /// runs along `tangent` and the kept side lies `towards`: into the original face as that face
-    /// ran from the side that moves, or `towards` laid in the tangent plane the match is given.
-    fn leaves(&self, original: &Patch, p: Vec3, tangent: Vec3, towards: Vec3) -> Result<Vec3> {
-        let normal = match self.meets {
-            CurveMeets::Position => {
-                let uv = original.parameters(p).ok_or_else(|| KernelError::Failed("match: the face has no point nearest the curve".into()))?;
-                let (along, at) = if self.side.is_u() { (original.ranges[1], uv[1]) } else { (original.ranges[0], uv[0]) };
-                let span = along.1 - along.0;
-                let t = if span.abs() > 0.0 { ((at - along.0) / span).clamp(0.0, 1.0) } else { 0.0 };
-                // The way the parameter grows: into the face from the side it starts at.
-                let (_, tangent, ..) = original.seam_shape(self.side, t)?;
-                return Ok(if matches!(self.side, Side::U0 | Side::V0) { tangent } else { tangent * -1.0 });
-            }
-            CurveMeets::Direction(d) => tangent
-                .normalized()
-                .zip(d.normalized())
-                .map(|(t, d)| t.cross(d))
-                .filter(|n| n.len() > ALONG_CURVE)
-                .and_then(|n| n.normalized())
-                .ok_or_else(|| KernelError::Invalid("the direction given runs along the target curve: the two hold no tangent plane there".into()))?,
-            CurveMeets::Surface(surface) => {
-                let r = surface.record();
-                let reach = surface.size() * 1e-6 + 1e-6;
-                (0..r.faces.len())
-                    .filter_map(|f| Patch::of(r, f).ok().and_then(|x| x.normal_near(p)))
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-                    .filter(|(_, d)| *d <= reach)
-                    .map(|(n, _)| n)
-                    .ok_or_else(|| KernelError::Invalid("the target curve does not lie on the surface it is to be met along".into()))?
+    /// The unit direction the rebuilt face leaves the curve in at each of `stations`: into the
+    /// original face as that face ran from the side that moves, or the way across laid in the
+    /// tangent plane the match is given.
+    fn leaves(&self, original: &Patch, stations: &[bridge::CurveStation]) -> Result<Vec<Vec3>> {
+        let normals = match (self.meets, &self.supports) {
+            (CurveMeets::Direction(d), _) => stations
+                .iter()
+                .map(|s| {
+                    normal_holding(s.tangent, d, ALONG_CURVE).ok_or_else(|| {
+                        KernelError::Invalid("the direction given runs along the target curve: the two hold no tangent plane there".into())
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            (CurveMeets::Surface(..), Some(supports)) => supports.normals(stations)?,
+            (CurveMeets::Position | CurveMeets::Surface(..), _) => return stations.iter().map(|s| self.left(original, s.p)).collect(),
+        };
+        stations
+            .iter()
+            .zip(normals)
+            .map(|(s, normal)| {
+                direction_square_to(s.towards, normal).ok_or_else(|| {
+                    KernelError::Invalid(
+                        "the face would leave the target curve square to the tangent plane it is given: there is no direction there".into(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// The unit direction the original face leaves the side that moves in, beside `p`.
+    fn left(&self, original: &Patch, p: Vec3) -> Result<Vec3> {
+        let uv = original.parameters(p).ok_or_else(|| KernelError::Failed("match: the face has no point nearest the curve".into()))?;
+        let (along, at) = if self.side.is_u() { (original.ranges[1], uv[1]) } else { (original.ranges[0], uv[0]) };
+        let span = along.1 - along.0;
+        let t = if span.abs() > 0.0 { ((at - along.0) / span).clamp(0.0, 1.0) } else { 0.0 };
+        // The way the parameter grows: into the face from the side it starts at.
+        let (_, tangent, ..) = original.seam_shape(self.side, t)?;
+        Ok(if matches!(self.side, Side::U0 | Side::V0) { tangent } else { tangent * -1.0 })
+    }
+}
+
+/// The faces of a surface a curve may lie on, each read once for all the curve's stations.
+struct Supports<'a> {
+    surface: &'a Body,
+    faces: Vec<(usize, Patch)>,
+}
+
+impl Supports<'_> {
+    /// Every face of `surface` that can be read, or the one at `picked` alone.
+    fn read(surface: &Body, picked: Option<Vec3>) -> Result<Supports<'_>> {
+        surface.require_brep("match")?;
+        let r = surface.record();
+        let only = match picked {
+            None => None,
+            Some(p) if !p.is_finite() => return Err(KernelError::Invalid("the point on the face to be tangent to is not finite".into())),
+            Some(p) => {
+                // As trimmed: a face's surface runs on past it.
+                let at: Vec<(usize, [f64; 3])> = (0..r.faces.len()).map(|f| (f, p.into())).collect();
+                let near = surface.closest_on_faces(&at)?.into_iter().enumerate().filter_map(|(f, c)| Some((f, c?.distance)));
+                let reach = surface.size() * 0.05 + 1e-6;
+                Some(
+                    near.min_by(|a, b| a.1.total_cmp(&b.1))
+                        .filter(|(_, d)| *d <= reach)
+                        .map(|(f, _)| f)
+                        .ok_or_else(|| KernelError::Invalid(format!("no face of the surface to be tangent to passes through {p}")))?,
+                )
             }
         };
-        (towards - normal * towards.dot(normal)).normalized().filter(|l| l.is_finite()).ok_or_else(|| {
-            KernelError::Invalid("the face would leave the target curve square to the tangent plane it is given: there is no direction there".into())
-        })
+        let faces = (0..r.faces.len()).filter(|f| only.is_none_or(|x| x == *f)).filter_map(|f| Some((f, Patch::of(r, f).ok()?))).collect();
+        Ok(Supports { surface, faces })
+    }
+
+    /// The normal of the surface at each of `stations`, all of them on it. Where the curve runs
+    /// along an edge, the faces beside it hold it alike: the curve keeps to the face whose tangent
+    /// planes hold the ways across best over the whole of it, and passes to another only as
+    /// smoothly as that one carries it on, or where the face ends.
+    fn normals(&self, stations: &[bridge::CurveStation]) -> Result<Vec<Vec3>> {
+        let reach = self.surface.size() * 1e-6 + 1e-6;
+        let off = || KernelError::Invalid("the target curve does not lie on the surface it is to be met along".into());
+        // At each face and station the surface's normal and how much of the way across its tangent
+        // plane holds; `None` where the station is not on the face, as trimmed.
+        let mut held: Vec<Vec<Option<(Vec3, f64)>>> = Vec::new();
+        for (face, patch) in &self.faces {
+            let near: Vec<Option<(Vec3, f64)>> = stations
+                .iter()
+                .map(|s| {
+                    let (n, _) = patch.normal_near(s.p).filter(|(_, d)| *d <= reach)?;
+                    Some((n, sine_between(s.towards, n)?))
+                })
+                .collect();
+            let there: Vec<(usize, [f64; 3])> = stations.iter().zip(&near).filter(|(_, n)| n.is_some()).map(|(s, _)| (*face, s.p.into())).collect();
+            if there.is_empty() {
+                continue;
+            }
+            let mut within = self.surface.closest_on_faces(&there)?.into_iter().map(|c| c.is_some_and(|c| c.distance <= reach));
+            held.push(near.into_iter().map(|n| n.filter(|_| within.next().unwrap_or(false))).collect());
+        }
+        // The best way through the faces: what each holds summed over the stations, less, for each
+        // change of face, the kink of its normal weighed against the whole of the curve.
+        let kink = stations.len() as f64;
+        let mut best: Vec<Option<f64>> = held.iter().map(|_| Some(0.0)).collect();
+        let mut came: Vec<Vec<usize>> = Vec::new();
+        for i in 0..stations.len() {
+            let mut next: Vec<Option<f64>> = Vec::new();
+            let mut from: Vec<usize> = Vec::new();
+            for (f, at) in held.iter().enumerate() {
+                let here = at.get(i).copied().flatten();
+                let way = here.and_then(|(n, score)| {
+                    let mut way: Option<(f64, usize)> = None;
+                    for (g, (total, before)) in best.iter().zip(&held).enumerate() {
+                        let Some(total) = *total else { continue };
+                        let turned = match i.checked_sub(1).and_then(|i| before.get(i).copied().flatten()) {
+                            Some((m, _)) if g != f => sine_between(m, n)?,
+                            _ => 0.0,
+                        };
+                        let total = total + score - kink * turned;
+                        // Where two are as good, the face the curve is on already.
+                        if way.is_none_or(|(w, _)| total > w + 1e-9 || (g == f && total >= w - 1e-9)) {
+                            way = Some((total, g));
+                        }
+                    }
+                    way
+                });
+                next.push(way.map(|(total, _)| total));
+                from.push(way.map_or(f, |(_, g)| g));
+            }
+            best = next;
+            came.push(from);
+        }
+        let last = best.iter().enumerate().filter_map(|(f, total)| Some((f, (*total)?))).reduce(|a, b| if b.1 > a.1 + 1e-9 { b } else { a });
+        let (mut face, _) = last.ok_or_else(off)?;
+        let mut out: Vec<Vec3> = Vec::new();
+        for (i, from) in came.iter().enumerate().rev() {
+            out.push(held.get(face).and_then(|at| at.get(i).copied().flatten()).map(|(n, _)| n).ok_or_else(off)?);
+            face = from.get(face).copied().ok_or_else(off)?;
+        }
+        out.reverse();
+        Ok(out)
     }
 }
 

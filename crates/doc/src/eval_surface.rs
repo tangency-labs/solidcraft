@@ -991,6 +991,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     }
                     kernel::match_surface(&mb.body, &picked, &tb.body, &crate::plain(edges), *order)?
                 }
+                (None, Some(_)) if !edges.is_empty() => {
+                    return Err(DocError::Invalid("a match to a sketch's curves takes no edges of a body: its `edges` must be empty".into()));
+                }
                 (None, Some(curve)) => match_to_curve(doc, st, f, &mb, &picked, curve, *order)?,
                 _ => return Err(DocError::Invalid("a match needs a target: a body's edges or a sketch's curves, one of them".into())),
             };
@@ -2501,13 +2504,19 @@ fn match_to_curve(
     };
     let surface = match &curve.surface {
         Some(name) if *name == mb.name => return Err(DocError::Invalid("the surface to be tangent to must be another body".into())),
-        Some(name) => Some(shown(st.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?)?.0),
+        Some(name) => Some(shown(st.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?)?),
+        None if curve.surface_face.is_some() => {
+            return Err(DocError::Invalid("a face to be tangent to needs the surface it is on".into()));
+        }
         None => None,
     };
     let meets = match (&curve.direction, &surface) {
         (Some(_), Some(_)) => return Err(DocError::Invalid("give a direction or a surface to be tangent to, not both".into())),
         (Some(d), None) => kernel::CurveMeets::Direction(d.0),
-        (None, Some(surface)) => kernel::CurveMeets::Surface(surface),
+        (None, Some((surface, placed))) => {
+            let face = curve.surface_face.map(|p| placed.as_ref().map_or(p.0, |m| crate::apply_point(m, p.0)));
+            kernel::CurveMeets::Surface(surface, face)
+        }
         (None, None) => kernel::CurveMeets::Position,
     };
     let (sheet, placed) = shown(mb)?;

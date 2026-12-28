@@ -81,10 +81,12 @@ pub struct MatchCurveTarget {
     pub curves: Vec<String>,
     pub direction: Option<Vec3>,
     pub surface: Option<String>,
+    /// A point on the face of `surface` to be tangent to.
+    pub surface_face: Option<Vec3>,
 }
 
 impl MatchTarget {
-    /// A body's name, or `{sketch, curves, direction?, surface?}`; the refusal's words otherwise.
+    /// A body's name, or `{sketch, curves, direction?, surface?, surface_face?}`; the refusal's words otherwise.
     /// The command's handler and its contract both read a target here.
     pub fn read(v: &Value) -> Result<MatchTarget, String> {
         let given = match v {
@@ -92,8 +94,8 @@ impl MatchTarget {
             Value::Object(given) => given,
             _ => return Err("`target` is required".into()),
         };
-        if let Some(key) = given.keys().find(|k| !["sketch", "curves", "direction", "surface"].contains(&k.as_str())) {
-            return Err(format!("`target` has no `{key}`: a curve target is {{sketch, curves, direction?, surface?}}"));
+        if let Some(key) = given.keys().find(|k| !["sketch", "curves", "direction", "surface", "surface_face"].contains(&k.as_str())) {
+            return Err(format!("`target` has no `{key}`: a curve target is {{sketch, curves, direction?, surface?, surface_face?}}"));
         }
         let key = |k: &str| given.get(k).filter(|v| !v.is_null());
         let sketch = key("sketch").ok_or("`target.sketch` must be a sketch id or name")?.clone();
@@ -117,7 +119,12 @@ impl MatchTarget {
         if direction.is_some() && surface.is_some() {
             return Err("give `target.direction` or `target.surface`, not both".into());
         }
-        Ok(MatchTarget::Curve(MatchCurveTarget { sketch, curves, direction, surface }))
+        let surface_face = match key("surface_face") {
+            None => None,
+            Some(_) if surface.is_none() => return Err("`target.surface_face` needs `target.surface`, the body the face is on".into()),
+            Some(p) => Some(params::vec3(p).ok_or("`target.surface_face` must be a point [x, y, z] on the surface")?),
+        };
+        Ok(MatchTarget::Curve(MatchCurveTarget { sketch, curves, direction, surface, surface_face }))
     }
 }
 
@@ -131,6 +138,7 @@ impl JsonSchema for MatchTarget {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let sketch = generator.subschema_for::<IdOrName>();
         let direction = generator.subschema_for::<Option<Point3>>();
+        let surface_face = direction.clone();
         json_schema!({
             "description": "What the seam must meet: a body, by name (with `edges`), or a sketch's curves.",
             "anyOf": [
@@ -151,6 +159,10 @@ impl JsonSchema for MatchTarget {
                         "surface": {
                             "description": "The face meets the curves tangent to this body's surface, which they lie on.",
                             "type": ["string", "null"]
+                        },
+                        "surface_face": {
+                            "description": "A point on the face of `surface` to be tangent to. By default the one face, all along the curves, that the rebuilt face runs on from best.",
+                            "anyOf": [surface_face]
                         }
                     },
                     "required": ["sketch", "curves"],

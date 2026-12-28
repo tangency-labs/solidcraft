@@ -4158,17 +4158,30 @@ fn match_surface_dialog_takes_sketch_curves() {
     d.inputs[1].items = vec![Sel::Body { name: "Slant".into() }];
     let (_, tangent) = apply_commands(&app, &d).unwrap().remove(0);
     assert_eq!(tangent["target"]["surface"], json!("Slant"), "{tangent}");
+    assert!(tangent["target"].get("surface_face").is_none(), "{tangent}");
+    d.inputs[1].items = vec![crate::dialogs::face_sel(&app.session, Vec3::new(30.0, 10.0, -5.0)).unwrap()];
+    let (_, on_face) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(on_face["target"]["surface"], json!("Slant"), "{on_face}");
+    assert!(on_face["target"]["surface_face"].is_array(), "{on_face}");
     d.inputs[2].items.push(crate::dialogs::edge_sel(&app.session, Vec3::new(20.0, 10.0, 0.0)).unwrap());
     assert!(apply_commands(&app, &d).is_err(), "curves and edges together");
 
     let mut by_direction = alone.clone();
     by_direction["target"]["direction"] = json!([1, 0, -1]);
-    for (params, shown) in [(alone, 0), (tangent, 1), (by_direction, 0)] {
+    for (params, shown) in [(alone, 0), (tangent, 1), (on_face, 1), (by_direction, 0)] {
         let mut app = app_with(design.clone());
         app.session.execute("surface.match", &params).unwrap();
         let feature = app.session.doc.features.last().unwrap().clone();
         let d = crate::dialogs::for_feature(&app, feature.id, None).unwrap();
         assert_eq!((d.inputs[1].items.len(), d.inputs[2].items.len()), (shown, 1), "{params}");
+        let picked = params["target"].get("surface_face").is_some();
+        assert_eq!(matches!(d.inputs[1].items.as_slice(), [Sel::Face { .. }]), picked, "{params}");
+        // Edges in place of the curves: the order is one a body's edges take, not the curves' g0.
+        let mut edges = crate::dialogs::for_feature(&app, feature.id, None).unwrap();
+        edges.inputs[1].items = vec![Sel::Body { name: "Slant".into() }];
+        edges.inputs[2].items = vec![crate::dialogs::edge_sel(&app.session, Vec3::new(35.0, 10.0, -10.0)).unwrap()];
+        let (_, to_edges) = apply_commands(&app, &edges).unwrap().remove(0);
+        assert_eq!((&to_edges["target"], &to_edges["order"]), (&json!("Slant"), &json!("g2")), "{to_edges}");
         let (command, again) = apply_commands(&app, &d).unwrap().remove(0);
         app.session.execute(&command, &again).unwrap();
         assert_eq!(app.session.doc.feature(feature.id).unwrap().kind, feature.kind, "{params}");

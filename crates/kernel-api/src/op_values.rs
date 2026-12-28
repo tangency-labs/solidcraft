@@ -1289,8 +1289,9 @@ pub enum CurveMeets<'a, B> {
     /// In the tangent plane of the curve and this direction (any length), as if the curve were
     /// extruded along it.
     Direction(Vec3),
-    /// In the tangent plane of this body's surface, which the curve lies on.
-    Surface(&'a B),
+    /// In the tangent plane of this body's surface, which the curve lies on: of its face at the
+    /// point given, or else of the one that holds the way the face leaves best.
+    Surface(&'a B, Option<Vec3>),
 }
 
 // By hand: a derive would ask the body itself to be `Copy`.

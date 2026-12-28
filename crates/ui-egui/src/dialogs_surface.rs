@@ -1979,7 +1979,11 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                         target["direction"] = direction.clone();
                     }
                 } else {
-                    target["surface"] = json!(body_and_faces(items(inputs, 1))?.0);
+                    let (surface, faces) = body_and_faces(items(inputs, 1))?;
+                    target["surface"] = json!(surface);
+                    if let Some(face) = faces.first() {
+                        target["surface_face"] = face.clone();
+                    }
                 }
                 json!({"body": body, "faces": faces, "target": target})
             } else {
@@ -2754,7 +2758,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             let mut fill = vec![source];
             if let FeatureKind::SurfaceMatch { target, edges, curve, .. } = kind {
                 let met = target.as_ref().or(curve.as_ref().and_then(|c| c.surface.as_ref()));
-                fill.push(met.map(|name| Sel::Body { name: name.to_string() }).into_iter().collect());
+                fill.push(match curve.as_ref().and_then(|c| c.surface.as_ref().zip(c.surface_face)) {
+                    Some((surface, p)) => vec![crate::dialogs::face_sel_on(s, Some(surface.as_ref()), p.0)?],
+                    None => met.map(|name| Sel::Body { name: name.to_string() }).into_iter().collect(),
+                });
                 fill.push(match curve {
                     Some(c) => c.curves.iter().map(|id| crate::selection::curve_pick(id, c.sketch.0, s.active_sketch)).collect(),
                     None => {
@@ -2767,7 +2774,12 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     kept.insert(MATCH_DIRECTION.into(), pt(solidcraft_engine::doc::apply_vector(frame, d.0)));
                 }
             }
-            (Surf::simple_restore(kind)?, fill)
+            let mut k = Surf::simple_restore(kind)?;
+            // The order curves set (g0) is none to offer once edges take their place.
+            if let (Surf::Match { order }, FeatureKind::SurfaceMatch { curve: Some(_), .. }) = (&mut k, kind) {
+                *order = Continuity::G2;
+            }
+            (k, fill)
         }
         FeatureKind::SurfaceFillet { a, b, picks_on_bodies, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies, .. } => {
             // Each face comes back at its saved point, on its own body: the point is also the

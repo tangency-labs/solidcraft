@@ -5770,6 +5770,9 @@ pub struct MatchCurve {
     pub direction: Option<Dir>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<BodyName>,
+    /// The face of `surface` it is tangent to; without it, the one it runs on from best.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_face: Option<FacePick>,
 }
 
 /// What of the tool body cuts in a Split Body by a face (#9305).
