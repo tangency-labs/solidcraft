@@ -37,13 +37,22 @@ fn known(bodies: &[ModelBody]) -> HashMap<String, (u64, BodyOrigin)> {
     known
 }
 
-/// Whether the bodies `lineage` is made of, through every stage, all come from `origin`.
-fn all_from(lineage: &Lineage, origin: BodyOrigin, named: &impl Fn(&str) -> Option<BodyOrigin>) -> bool {
-    lineage.operands.iter().all(|operand| match operand.as_ref() {
-        Operand::Stage(stage) => all_from(&stage.lineage, origin, named),
-        Operand::Body(name) | Operand::Copy { body: name, .. } => named(name) == Some(origin),
-        _ => true,
-    })
+/// The one origin of the bodies a joined piece is made of, `of` giving each operand's: none where
+/// they differ or one of the model's bodies has none. A body a copied tool was only trimmed against
+/// (a cope) counts where nothing else says.
+fn agreed(lineage: &Lineage, of: &impl Fn(&Operand) -> Option<BodyOrigin>) -> Option<BodyOrigin> {
+    let (trimmed_by, made_of): (Vec<&Operand>, Vec<&Operand>) =
+        lineage.operands_held().into_iter().partition(|operand| matches!(operand, Operand::Historical(_)));
+    if made_of.iter().any(|operand| matches!(operand, Operand::Body(_) | Operand::Copy { .. }) && of(operand).is_none()) {
+        return None;
+    }
+    let found = |operands: Vec<&Operand>| operands.into_iter().filter_map(of).collect::<Vec<_>>();
+    let mut origins = found(made_of);
+    if origins.is_empty() {
+        origins = found(trimmed_by);
+    }
+    let first = *origins.first()?;
+    origins.iter().all(|origin| *origin == first).then_some(first)
 }
 
 /// Gives the bodies of `after`, the state step `f` made from `before`, their origins. A plate has
@@ -90,7 +99,7 @@ pub(crate) fn note(after: &mut ModelState, before: &ModelState, doc: &Document, 
             }),
             _ => None,
         };
-        b.origin = lineage.own_sources().into_iter().find_map(of).filter(|origin| !joins || all_from(&lineage, *origin, &named));
+        b.origin = if joins { agreed(&lineage, &of) } else { lineage.own_sources().into_iter().find_map(of) };
     }
 }
 

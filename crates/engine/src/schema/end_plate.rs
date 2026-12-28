@@ -150,7 +150,8 @@ pub struct EndPlateParams {
     /// Default inward: the member is cut back by the plates' thickness.
     #[serde(default)]
     pub direction: Option<Direction>,
-    /// The material of the plates, by name (`material.list`); `member` (the default): each plate has its own member's. `null`:
+    /// The material of the plates, by name (`material.list`); `member` (the default): each plate has its own member's;
+    /// a material of that name is given as `{"named": "member"}`. `null`:
     /// not set, they weigh as the default. A redefine that leaves it out keeps the feature's.
     #[serde(default, deserialize_with = "step_material")]
     #[schemars(schema_with = "step_material_schema")]

@@ -10950,11 +10950,42 @@ impl Document {
             return None;
         }
         *budget -= 1;
-        self.resolved_copied_material(current, root, creators, visited, budget).or_else(|| {
-            self.step_material(current, creators, |member| self.resolve_seed_material(member, root, creators, visited, budget).map(|(_, m)| m))
-        })
+        match self.resolved_copied_material(current, root, creators, visited, budget) {
+            Ok(Some(copied)) => Some(copied),
+            Ok(None) => {
+                self.step_material(current, creators, |member| self.resolve_seed_material(member, root, creators, visited, budget).map(|(_, m)| m))
+            }
+            Err(SeedsDisagree) => None,
+        }
     }
 
+    /// The Frame Member or Endplate Connector that made `body`, or what it is a copy of, as the
+    /// timeline tells: a body a later step joined into another has no origin noted any more.
+    fn step_that_made(&self, body: &str, creators: &BodyCreators<'_>) -> Option<u64> {
+        let mut at = body;
+        for _ in 0..self.features.len() {
+            if let Some(origin) = self.body_origins.get(at) {
+                return Some(origin.step);
+            }
+            let Some((f, _)) = creators.find(at) else {
+                // A Frame Member has its members' names in its own settings.
+                let names_it = |f: &&Feature| match &f.kind {
+                    FeatureKind::FrameMember { body_name, names, .. } => body_name.as_deref() == Some(at) || names.values().any(|n| n == at),
+                    _ => false,
+                };
+                return self.lineage_features().iter().rev().find(names_it).map(|f| f.id);
+            };
+            if crate::body_origin::gives_origins(&f.kind) {
+                return Some(f.id);
+            }
+            let CopyMaterialSources::Single(seed) = creators.copy_material_sources(at) else { return None };
+            at = seed;
+        }
+        None
+    }
+
+    /// The material of `current`'s copy seeds, `None` where they give none. A joined piece that
+    /// comes from one step is made of that step's seeds, so only those count.
     fn resolved_copied_material<'a>(
         &'a self,
         current: &str,
@@ -10962,21 +10993,27 @@ impl Document {
         creators: &BodyCreators<'a>,
         visited: &mut Vec<&'a str>,
         budget: &mut usize,
-    ) -> Option<(MaterialSource<'a>, &'a str)> {
+    ) -> std::result::Result<Option<(MaterialSource<'a>, &'a str)>, SeedsDisagree> {
         match creators.copy_material_sources(current) {
-            CopyMaterialSources::None => None,
-            CopyMaterialSources::Single(seed) => self.resolve_seed_material(seed, root, creators, visited, budget),
+            CopyMaterialSources::None => Ok(None),
+            CopyMaterialSources::Single(seed) => Ok(self.resolve_seed_material(seed, root, creators, visited, budget)),
             CopyMaterialSources::Unanimous(seeds) => {
+                let origin = self.body_origins.get(current);
+                let of_another = |seed: &str| match (origin, self.body_origins.get(seed)) {
+                    (None, _) => false,
+                    (Some(origin), Some(seed)) => seed != origin,
+                    (Some(origin), None) => self.step_that_made(seed, creators).is_some_and(|step| step != origin.step),
+                };
                 let mut unanimous: Option<(MaterialSource<'a>, &'a str)> = None;
-                for seed in seeds {
-                    let mat = self.resolve_seed_material(seed.0.as_str(), root, creators, visited, budget)?;
+                for seed in seeds.iter().filter(|seed| !of_another(&seed.0)) {
+                    let Some(mat) = self.resolve_seed_material(seed.0.as_str(), root, creators, visited, budget) else { return Ok(None) };
                     match unanimous {
                         None => unanimous = Some(mat),
-                        Some(first) if !mat.1.eq_ignore_ascii_case(first.1) => return None,
+                        Some(first) if !mat.1.eq_ignore_ascii_case(first.1) => return Err(SeedsDisagree),
                         Some(_) => {}
                     }
                 }
-                unanimous
+                Ok(unanimous)
             }
         }
     }
@@ -12791,6 +12828,9 @@ fn linked_radius(c: &solidcraft_sketch::Curve) -> Option<f64> {
         _ => None,
     }
 }
+
+/// The seeds of a joined copy have different materials, so it has none of theirs.
+struct SeedsDisagree;
 
 pub(crate) enum CopyMaterialSources<'a> {
     None,

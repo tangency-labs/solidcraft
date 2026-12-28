@@ -10,11 +10,22 @@ use crate::{Result, Session};
 /// How a connector's plates are told to have their members' material.
 pub(super) const MEMBER: &str = "member";
 
+/// The name in `{"named": name}`, which is a material's whatever it is called: `member` too.
+pub(crate) fn as_named(v: &Value) -> Option<&str> {
+    v.as_object().filter(|o| o.len() == 1)?.get("named")?.as_str()
+}
+
 /// The setting `p` asks for: `None` when it is left out, `Some(None)` for not set. A library entry
 /// is copied into the design here; a command that fails after leaves the design as it was.
 fn given(s: &mut Session, cmd: &str, p: &Value, kind: &FeatureKind) -> Result<Option<Option<FeatureMaterial>>> {
     let entry = super::library_copy::entry_param(cmd, p)?;
     let connector = matches!(kind, FeatureKind::FrameEndPlate { .. });
+    let named = |s: &Session, name: &str| {
+        s.doc.material_name(name).ok_or_else(|| {
+            let shown = super::materials::cut_name(name, super::materials::NAME_BYTES);
+            bad(cmd, format!("unknown material `{shown}` (see material.list)"))
+        })
+    };
     let name = match (p.get("material"), entry) {
         (None, None) => return Ok(None),
         (None | Some(Value::Null), Some(id)) => super::library_copy::material(s, cmd, id)?.0,
@@ -24,13 +35,13 @@ fn given(s: &mut Session, cmd: &str, p: &Value, kind: &FeatureKind) -> Result<Op
             if connector {
                 return Ok(Some(Some(FeatureMaterial::Member)));
             }
-            return Err(bad(cmd, "`member` is for an Endplate Connector's plates; a material of that name can't be chosen by name here"));
+            return Err(bad(cmd, "`member` is for an Endplate Connector's plates; give a material of that name as {\"named\": \"member\"}"));
         }
-        (Some(Value::String(name)), None) => s.doc.material_name(name).ok_or_else(|| {
-            let shown = super::materials::cut_name(name, super::materials::NAME_BYTES);
-            bad(cmd, format!("unknown material `{shown}` (see material.list)"))
-        })?,
-        (Some(_), None) => return Err(bad(cmd, "`material` must be a material name, or null for none")),
+        (Some(Value::String(name)), None) => named(s, name)?,
+        (Some(v), None) => {
+            let name = as_named(v).ok_or_else(|| bad(cmd, "`material` must be a material name, or null for none"))?;
+            named(s, name)?
+        }
     };
     Ok(Some((name != DEFAULT_MATERIAL).then_some(FeatureMaterial::Named(name))))
 }

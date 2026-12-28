@@ -686,6 +686,7 @@ A body's material is the first of these that is there:
   Connector's is `"member"`.
 - `null` is not set. An edit (`timeline.redefine`) that leaves `material` and `entry` out keeps the
   feature's; one that gives `null` clears it.
+- A material called `member` is given as `{"named": "member"}`, which works for any name.
 - `material.assign` with `follow: true` takes a body's own material away, so that it has its frame's,
   connector's or source body's again. It is refused for a body that comes from none.
 - `material.delete` counts the features that use a material; with `replace` they get the new one.

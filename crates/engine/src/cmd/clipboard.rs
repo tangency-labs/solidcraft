@@ -955,6 +955,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     for t in &mut turned {
         t.original.clone_expressions(&parameters);
     }
+    // A material renamed or deleted since the copy comes back with the frame that was copied with it.
+    if let Some(copied) = s.clipboard_doc.clone() {
+        let missing = |f: &solidcraft_doc::Feature| f.material.as_ref().and_then(|m| m.named()).is_some_and(|m| s.doc.material_name(m).is_none());
+        let steps: Vec<u64> = made.iter().map(|m| m.id).filter(|id| s.doc.feature(*id).is_some_and(missing)).collect();
+        super::component_clone::bring_materials(s, &copied, &[], &steps)?;
+    }
     s.refresh();
     keep_axes_with_profiles(s, &turned);
     // After that: a pasted revolve has the pieces of its copy only with its axis in place.

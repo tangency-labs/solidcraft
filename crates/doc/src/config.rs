@@ -438,9 +438,10 @@ impl Document {
     }
 
     /// The material a body's column holds: its own, else for a body of a Frame Member or Endplate
-    /// Connector the one in force. A copy without its own says `Default`, as it always has.
+    /// Connector the one in force. A copy without its own says `Default`, as it always has, unless
+    /// its step has a material ([`Self::default_cell_is_kept`]).
     fn column_material(&self, body: &str) -> String {
-        let in_force = || self.body_origins.contains_key(body).then(|| self.body_material(body));
+        let in_force = || (self.body_origins.contains_key(body) && self.default_cell_is_kept(body)).then(|| self.body_material(body));
         self.materials.get(body).cloned().or_else(in_force).unwrap_or_else(|| DEFAULT_MATERIAL.into())
     }
 
@@ -581,7 +582,7 @@ impl Document {
                         next.materials.insert(body.clone(), material);
                     }
                     // Without an entry it would follow its frame, not be the default.
-                    None if self.keeps_default(body) => {
+                    None if self.default_cell_is_kept(body) => {
                         next.materials.insert(body.clone(), DEFAULT_MATERIAL.into());
                     }
                     None => {

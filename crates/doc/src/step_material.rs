@@ -61,6 +61,14 @@ impl Document {
             || self.features.iter().any(|f| crate::body_origin::gives_origins(&f.kind)) && !self.has_copy_material_lineage(body)
     }
 
+    /// Whether a configuration's `Default` for `body` says it is the default. A copy of a tube or plate
+    /// whose step has no material says it for having none of its own, as in every design saved before
+    /// steps had one: it has its source's.
+    pub(crate) fn default_cell_is_kept(&self, body: &str) -> bool {
+        let of_step = || self.body_origins.get(body).and_then(|origin| self.feature(origin.step)).is_some_and(|f| f.material.is_some());
+        self.keeps_default(body) && (!self.has_copy_material_lineage(body) || of_step())
+    }
+
     /// Gives `body` an entry of its own for the material in force, before the history it has it from
     /// goes.
     pub fn keep_material_in_force(&mut self, body: &str) {

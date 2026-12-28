@@ -778,3 +778,82 @@ fn undoing_a_new_frame_takes_its_library_material_too() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc, before);
 }
+
+/// A configuration saved before steps had a material says `Default` for a copy with none of its own:
+/// the copy still has its tube's. Where the frame has a material, `Default` is that.
+#[test]
+fn an_older_default_cell_on_a_copied_tube_leaves_it_following() {
+    for (of_frame, of_tube, want) in [(Value::Null, Some(S275), S275), (json!(S355), None, solidcraft_doc::DEFAULT_MATERIAL)] {
+        let (mut s, _) = frame(of_frame);
+        if let Some(material) = of_tube {
+            run(&mut s, "material.assign", json!({"bodies": ["T"], "material": material}));
+        }
+        run(&mut s, "solid.move", json!({"bodies": ["T"], "translate": [0, 500, 0], "copy": true}));
+        let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "T").unwrap();
+        run(&mut s, "config.configure", json!({"materials": [copy]}));
+        let column = s.doc.configs.columns[0].clone();
+        let key = s.doc.config_key(&column);
+        run(&mut s, "config.row", json!({"name": "Old", "values": {key: "Default"}}));
+        run(&mut s, "config.activate", json!({"row": "Old"}));
+        assert_eq!(materials(&mut s)[&copy], want);
+        assert_eq!(s.doc.config_current(&column).as_deref(), Some("Default"), "the row is as it says");
+    }
+}
+
+/// Copied, then its material renamed or deleted: the paste has what was copied, its material too.
+#[test]
+fn a_pasted_frame_brings_back_a_material_the_design_no_longer_has() {
+    for (command, params) in
+        [("material.edit", json!({"material": S355, "name": "Renamed"})), ("material.delete", json!({"material": S355, "replace": S275}))]
+    {
+        let (mut s, id) = frame(json!(S355));
+        run(&mut s, "timeline.copy", json!({"features": ["Frame path", id]}));
+        run(&mut s, command, params);
+        let pasted = run(&mut s, "timeline.paste", json!({"translate": [0, 1000, 0]}));
+        assert_eq!(pasted["errors"], json!([]), "{pasted}");
+        let new = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "T").unwrap();
+        assert!((mass(&mut s, &new) - 36.53).abs() < 0.01, "{command}: {}", mass(&mut s, &new));
+        assert_eq!(materials(&mut s)[&new], S355, "{command}");
+    }
+}
+
+/// `{"named": ...}` names a material whatever it is called: one called `member` can't be told from a
+/// connector following its members otherwise.
+#[test]
+fn a_material_called_member_is_given_as_named() {
+    let (mut s, id) = frame(json!(S355));
+    run(&mut s, "material.create", json!({"name": "Member", "density_g_cm3": 2.0}));
+    let called = Some(FeatureMaterial::Named("Member".into()));
+    let faces = vec![end(&s, "T", 0.0)];
+    let ep = connector(&mut s, faces, json!({"material": {"named": "member"}}));
+    assert_eq!(s.doc.feature(ep).unwrap().material, called);
+    set_frame(&mut s, id, json!({"named": "Member"}));
+    assert_eq!(s.doc.feature(id).unwrap().material, called);
+    all_are(&mut s, 2, "Member");
+    set_frame(&mut s, id, json!({"named": S275}));
+    assert_eq!(s.doc.feature(id).unwrap().material, Some(FeatureMaterial::Named(S275.into())));
+    for wrong in [json!({}), json!({"named": 5}), json!({"named": null}), json!({"name": S355}), json!({"named": S355, "more": 1})] {
+        let e = refused(&mut s, "frame.member", member("Frame", "T", json!({"material": wrong})));
+        assert!(e.contains("`material`"), "{e}");
+    }
+    let e = refused(&mut s, "frame.member", member("Frame", "T", json!({"material": {"named": "Unobtainium"}})));
+    assert!(e.contains("unknown material"), "{e}");
+}
+
+/// Two frames' tubes copied and joined where they touch nothing: each piece is made of what its own
+/// tube was, also with the tubes the join used up gone from the model.
+#[test]
+fn a_joined_pattern_of_two_frames_keeps_each_ones_material() {
+    let (mut s, _) = frame(json!(S355));
+    add_frame(&mut s, "Second", "B", 1000, json!({"material": S355}));
+    run(&mut s, "material.assign", json!({"bodies": ["B"], "material": S275}));
+    let row = json!({"bodies": ["T", "B"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 3000, "join": true});
+    run(&mut s, "solid.pattern.rectangular", row);
+    let mut rows: Vec<(i64, String)> = Vec::new();
+    for b in run(&mut s, "inspect.measure", json!({}))["bodies"].as_array().unwrap() {
+        let y = |end: &str| b["bbox"][end][1].as_f64().unwrap();
+        rows.push((((y("min") + y("max")) / 2.0).round() as i64, b["material"].as_str().unwrap().into()));
+    }
+    rows.sort();
+    assert_eq!(rows, [(0, S355), (1000, S275), (3000, S355), (4000, S275)].map(|(y, m)| (y, m.to_string())));
+}

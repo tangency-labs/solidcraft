@@ -549,7 +549,7 @@ mod socket_reach;
 mod solid_sweep;
 mod split_files;
 pub mod state;
-mod step_material;
+pub(crate) mod step_material;
 mod surface;
 mod surface_analysis;
 pub use surface_analysis::ThicknessJob;

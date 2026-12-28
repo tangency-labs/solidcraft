@@ -224,3 +224,56 @@ fn a_steps_material_is_saved_with_it() {
         assert!(back.body_origins.is_empty());
     }
 }
+
+/// The bodies of `doc` by the y of their middle, with the material of each.
+fn by_y(doc: &Document, st: &crate::ModelState) -> Vec<(i64, String)> {
+    let middle = |b: &crate::ModelBody| {
+        let bounds = b.body.exact_bounds().unwrap();
+        ((bounds.min.y + bounds.max.y) / 2.0).round() as i64
+    };
+    let mut rows: Vec<_> = st.bodies.iter().map(|b| (middle(b), doc.body_material(&b.name))).collect();
+    rows.sort();
+    rows
+}
+
+/// Joined copies that touch nothing stay tubes of their own frames, whichever way they were picked.
+#[test]
+fn the_separate_pieces_of_a_joined_pattern_have_their_own_frames_material() {
+    for of_steps in [true, false] {
+        let mut doc = steels();
+        let a = tube(&mut doc, "T", LINE, named(S355));
+        let b = tube(&mut doc, "B", [[0.0, 1000.0], [2500.0, 1000.0]], named(S275));
+        let (features, bodies) = if of_steps { (json!([a, b]), json!([])) } else { (json!([]), json!(["T", "B"])) };
+        let row = json!({"type": "rectangular", "dir1": [0, 1, 0], "count1": "2", "spacing1": "3000"});
+        step(&mut doc, json!({"type": "pattern", "features": features, "bodies": bodies, "pattern": row, "join": true}));
+        let st = noted(&mut doc);
+        let want = [(0, S355), (1000, S275), (3000, S355), (4000, S275)].map(|(y, m)| (y, m.to_string()));
+        assert_eq!(by_y(&doc, &st), want, "of the steps: {of_steps}");
+        // The second tube's own goes with its copies when it is what was copied, and no further.
+        doc.materials.insert("B".into(), "Steel".into());
+        let second = if of_steps { S275 } else { "Steel" };
+        let want = [(0, S355), (1000, second), (3000, S355), (4000, second)].map(|(y, m)| (y, m.to_string()));
+        assert_eq!(by_y(&doc, &st), want, "of the steps: {of_steps}, the second of steel");
+    }
+}
+
+/// Two tubes of one frame that were given different steels: a piece joined from them can't say which
+/// it is, so it is not given the frame's.
+#[test]
+fn a_joined_piece_of_disagreeing_tubes_does_not_fall_back_to_the_frame() {
+    for (own, want) in [(S275, crate::DEFAULT_MATERIAL), (S355, S355)] {
+        let mut doc = steels();
+        tube(&mut doc, "T", LINE, named(S355));
+        let copy = step(&mut doc, json!({"type": "move", "bodies": ["T"], "translate": ["0", "1000", "0"], "copy": true}));
+        doc.feature_mut(copy).unwrap().body_names = vec!["U".into()];
+        let row = json!({"type": "rectangular", "dir1": [0, 1, 0], "count1": "2", "spacing1": "3000"});
+        step(&mut doc, json!({"type": "pattern", "features": [], "bodies": ["T", "U"], "pattern": row, "join": true}));
+        noted(&mut doc);
+        doc.materials.insert("U".into(), own.into());
+        let names: Vec<String> = doc.features.last().unwrap().body_names.clone();
+        assert!(!names.is_empty());
+        for name in names {
+            assert_eq!(doc.body_material(&name), want, "{name}, the other tube of {own}");
+        }
+    }
+}

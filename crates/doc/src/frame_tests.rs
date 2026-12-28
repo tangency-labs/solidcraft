@@ -1479,10 +1479,13 @@ fn each_body_knows_the_step_it_came_from() {
     let row = json!({"type": "rectangular", "dir1": [1, 0, 0], "count1": "2", "spacing1": "100"});
     add_step(&mut doc, json!({"type": "pattern", "features": [second], "pattern": row}));
     check_origins("the coped frame patterned", &doc, &[("T", own), ("B", of_second), ("B (2)", of_second)]);
+    let crate::FeatureKind::Pattern { join, .. } = &mut doc.features.last_mut().unwrap().kind else { panic!() };
+    *join = true;
+    check_origins("the coped frame patterned and joined", &doc, &[("T", own), ("B", of_second), ("B (2)", of_second)]);
 }
 
-/// A joined Pattern over tubes of two frames whose copies touch across them makes one body, with
-/// the first's name and step; the pieces past the first, made of both, can't say which.
+/// A joined Pattern over tubes of two frames: the first piece keeps the first's name and step, a
+/// piece made of one frame's tubes alone is that frame's, and one made of both can't say which.
 #[test]
 fn a_body_made_from_two_frames_has_no_origin() {
     let (mut doc, id) = one_tube();
@@ -1491,13 +1494,14 @@ fn a_body_made_from_two_frames_has_no_origin() {
     add_step(&mut doc, serde_json::json!({"type": "pattern", "features": [], "bodies": ["T", "B"], "pattern": row, "join": true}));
     let st = evaluated(&doc).state();
     for (name, origin) in origins(&st) {
-        let want = match name.as_str() {
-            "T" => Some((id, None)),
-            "B" => Some((second, None)),
-            _ => None,
-        };
-        assert_eq!(origin, want, "{name}: {:?}", origins(&st));
+        // The tube's copy reaches over the second; that one's copy stands past both.
+        let want = if name == "T" { id } else { second };
+        assert_eq!(origin, Some((want, None)), "{name}: {:?}", origins(&st));
     }
+    let (mut doc, id) = one_tube();
+    tube_along(&mut doc, "B", [[500.0, 0.0], [900.0, 0.0]], serde_json::json!({"corner": "none"}));
+    add_step(&mut doc, serde_json::json!({"type": "pattern", "features": [], "bodies": ["T", "B"], "pattern": copies_along_y(2, 300), "join": true}));
+    check_origins("copies made of both", &doc, &[("T", Some((id, None))), ("T (2)", None)]);
     // A cut takes the two in one: the piece comes off one body, but that body was made of both.
     let joined = serde_json::json!({"type": "combine", "target": "T", "tools": ["B"], "operation": "join"});
     let (mut doc, id) = one_tube();

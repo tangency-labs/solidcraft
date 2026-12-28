@@ -306,6 +306,36 @@ impl Lineage {
             .collect()
     }
 
+    /// The operands the faces of the body this is the lineage of came from, through every stage: of
+    /// one lump of a whole, only what that lump is made of.
+    pub(crate) fn operands_held(&self) -> Vec<&Operand> {
+        let mut held: Vec<&Operand> = Vec::new();
+        let mut open: Vec<(&Lineage, usize)> = (0..self.history.faces.len()).map(|face| (self, face)).collect();
+        let mut seen = std::collections::HashSet::new();
+        while let Some((lineage, face)) = open.pop() {
+            if !seen.insert((std::ptr::from_ref(lineage), face)) {
+                continue;
+            }
+            for origin in lineage.history.faces.get(face).map(|f| f.origins.as_slice()).unwrap_or_default() {
+                let (operand, faces) = match *origin {
+                    FaceOrigin::Face { operand, face } | FaceOrigin::Offset { operand, face } => (operand, Some(face)),
+                    // Which faces the edge is between is not said: any of them.
+                    FaceOrigin::Edge { operand, .. } => (operand, None),
+                    FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => continue,
+                };
+                match lineage.operands.get(operand).map(Arc::as_ref) {
+                    Some(Operand::Stage(stage)) => match faces {
+                        Some(face) => open.push((&stage.lineage, face)),
+                        None => open.extend((0..stage.lineage.history.faces.len()).map(|face| (&stage.lineage, face))),
+                    },
+                    Some(operand) if !held.iter().any(|h| std::ptr::eq(*h, operand)) => held.push(operand),
+                    _ => {}
+                }
+            }
+        }
+        held
+    }
+
     /// The names (without piece qualifiers) of the faces of the bodies `names` of the model `before`
     /// the feature that the body this is the lineage of holds, in whole or in part. Read from the
     /// history alone, through every stage: a pattern has one for each copy. `named` gives a body's
