@@ -51,7 +51,7 @@ impl<'a> CommandRow<'a> {
             .inner;
         solidcraft_ui_registry::publish_target(&format!("search:command:{}", self.command), response.rect);
         if let Some(why) = super::super::text::reason(super::super::text::availability(self.node)) {
-            response.backing_on_disabled_hover_text(why)
+            response.backing_on_hover_text(why)
         } else if let Some(help) = &self.node.hints.help {
             response.backing_on_hover_text(resolve(help))
         } else {

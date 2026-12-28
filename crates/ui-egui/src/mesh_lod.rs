@@ -1,5 +1,5 @@
 //! Levels of detail for every mesh drawn as instances: coarser copies of a shared mesh
-//! ([`solidcraft_engine::geom::simplify`]), made once per mesh off the window thread, so a
+//! ([`solidcraft_engine::geom::simplify`]), made once per mesh (on the web, one small repeated mesh per idle frame), so a
 //! placement small on screen is drawn from far fewer triangles ([`crate::gpu::LOD_PX`] decides
 //! which). Until a mesh's levels are made it is drawn in full; when they are, the viewport fills
 //! them into the scene it drew, without building it again ([`MeshLods::generation`]).
@@ -100,8 +100,44 @@ impl MeshLods {
         if let Some((_, levels)) = state.by_mesh.get(&key).filter(|(held, _)| Arc::ptr_eq(held, mesh)) {
             return levels.clone();
         }
-        queue(&mut state, &self.0, key, mesh, body);
+        // A single-threaded browser cannot spawn a native worker. Wait until the
+        // scene has counted the placements before deciding which meshes to queue.
+        if !cfg!(target_arch = "wasm32") {
+            queue(&mut state, &self.0, key, mesh, body);
+        }
         None
+    }
+
+    /// Bound each web step by both input arrays. A part over the limit keeps its
+    /// complete triangles. An already queued mesh can appear under several looks.
+    pub(crate) fn queue_repeated(&self, mesh: &Arc<Mesh>, copies: usize) -> bool {
+        if copies < 8 || !(64..=4096).contains(&mesh.triangle_count()) || mesh.positions.len() > 12_288 {
+            return false;
+        }
+        let key = Arc::as_ptr(mesh) as usize;
+        let Ok(mut state) = self.0.lock() else { return false };
+        if let Some((_, levels)) = state.by_mesh.get(&key) {
+            return levels.is_none();
+        }
+        state.by_mesh.insert(key, (mesh.clone(), None));
+        state.queue.push_back(Job { key, source: mesh.clone(), indexed: None, cost: work_cost(mesh.positions.len(), mesh.triangle_count()) });
+        true
+    }
+
+    /// As in display refinement, take at most one job per web frame. Do not hold the
+    /// cache lock during simplification. Publish the levels as a group to avoid a
+    /// separate scene upload for each part.
+    pub(crate) fn step_repeated(&self) {
+        let Some(job) = self.0.lock().ok().and_then(|mut s| s.queue.pop_front()) else { return };
+        let levels = Arc::new(make(&job.source, None));
+        if let Ok(mut state) = self.0.lock() {
+            if let Some(slot) = state.by_mesh.get_mut(&job.key) {
+                slot.1 = Some(levels);
+            }
+            if state.queue.is_empty() {
+                state.generation = state.generation.wrapping_add(1);
+            }
+        }
     }
 
     /// Changes whenever a mesh's levels are made.
@@ -111,7 +147,7 @@ impl MeshLods {
 
     /// Levels are being made (keep frames coming to pick them up).
     pub(crate) fn busy(&self) -> bool {
-        self.0.lock().is_ok_and(|s| s.making > 0)
+        self.0.lock().is_ok_and(|s| s.making > 0 || !s.queue.is_empty())
     }
 
     /// Let go of meshes not in `used` (by address); only jobs already running stay.
@@ -127,7 +163,7 @@ impl MeshLods {
                 keep
             });
             by_mesh.retain(|k, (_, levels)| levels.is_none() || used.contains(k));
-            if head_removed {
+            if head_removed && !cfg!(target_arch = "wasm32") {
                 start_worker(&mut state, &self.0);
             }
         }

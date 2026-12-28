@@ -4,6 +4,8 @@
 //! the two blends are one result: the same volume and the same faces. A pin that is a true cone,
 //! and a ball, keep main's refusal: the seam is turned on cylinders only.
 //! A round of a bore's rim that builds with the seam where it is keeps that result (#20532).
+//! And the round at the foot of a pipe that touches the circle between a tank and its dome, however
+//! the seams lie (SolidCraft #41861).
 #![allow(
     clippy::disallowed_methods, // closed-form placements, not ops geometry
     clippy::unwrap_used,
@@ -17,12 +19,13 @@ mod common;
 use common::*;
 
 use solidcore::blend::chain_seams::seam_turns_off_chain;
+use solidcore::math::det;
 use solidcore::topology::edge;
-use solidcore_ops::affine::{rotation, then, translation};
+use solidcore_ops::affine::{rotation, scaling, then, translation};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::{
-    blend, make_box, make_cone, make_cylinder, make_sphere, Blend, Body, BooleanOp, CheckLevel,
-    Corners, Error, FitKind,
+    blend, make_box, make_cone, make_cylinder, make_sphere, make_torus, Blend, Body, BooleanOp,
+    CheckLevel, Corners, Error, FitKind,
 };
 
 /// The pin's seam ruling the subjects are built with (any off the gap's middle), in degrees from
@@ -591,6 +594,204 @@ fn round_of_a_hole_through_a_sphere_beside_its_seam_refuses_as_on_main() {
     );
 }
 
+/// What a blend takes off the plate (round a pocket) or puts on it (round a boss) along the rim
+/// of one round form at the plate's top where another, its axis `apart` from the first's, cuts
+/// the rim: at each distance to `deep` from the top, the disc the blend opens to (radius `cut`)
+/// less the form's own (radius `wall`), both without the other form's disc (radius `other`).
+fn along_cut_rim(
+    apart: f64,
+    deep: f64,
+    wall: impl Fn(f64) -> f64,
+    cut: impl Fn(f64) -> f64,
+    other: impl Fn(f64) -> f64,
+) -> f64 {
+    let shared = |r: f64, s: f64| {
+        let half = |r: f64, s: f64| {
+            let a = (apart * apart + r * r - s * s) / (2.0 * apart * r);
+            let a = a.clamp(-1.0, 1.0).acos();
+            r * r * (a - 0.5 * (2.0 * a).sin())
+        };
+        half(r, s) + half(s, r)
+    };
+    let free = |r: f64, z: f64| std::f64::consts::PI * r * r - shared(r, other(z));
+    // Simpson in t, the distance deep t^2 (a round's section starts level with the top)
+    let n = 4000;
+    let sum: f64 = (0..=n)
+        .map(|i| {
+            let t = f64::from(i) / f64::from(n);
+            let z = deep * t * t;
+            let weight = match i {
+                0 => 1.0,
+                i if i == n => 1.0,
+                i if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            weight * (free(cut(z), z) - free(wall(z), z)) * 2.0 * deep * t
+        })
+        .sum();
+    sum / (3.0 * f64::from(n))
+}
+
+/// A cylinder about +Z from `base`, its seam 35 degrees from +X.
+fn upright(base: [f64; 3], radius: f64, height: f64) -> Body {
+    let b = seam_at(make_cylinder([0.0; 3], radius, height).unwrap(), 35.0);
+    b.transform(&translation(base).unwrap()).unwrap();
+    b
+}
+
+/// `kind` of `size` on the whole rim, radius `r` about (0, 0) on the top of a 60 x 60 x 20
+/// plate, of the first of `forms`, each in turn cut out of the plate or joined to it: the volume
+/// taken off (cut) or added (joined).
+fn cut_rim_blended(
+    forms: Vec<Body>,
+    op: BooleanOp,
+    kind: Blend,
+    size: f64,
+    r: f64,
+) -> Result<f64, String> {
+    let mut b = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 20.0]).unwrap();
+    for form in forms {
+        b = boolean(b, form, op).unwrap().unwrap();
+    }
+    let before = volume(&b);
+    let (k, brep) = kernel_copy(&b);
+    // the rim's pieces: the edges through its points half way between whole degrees, where no
+    // other edge ends
+    let mut rim = Vec::new();
+    for deg in 0..360 {
+        let (sin, cos) = (f64::from(deg) + 0.5).to_radians().sin_cos();
+        let q = solidcore::Vec3::new(r * cos, r * sin, 20.0);
+        for (i, &e) in brep.edge_list().iter().enumerate() {
+            let near = solidcore::query::api_queries::edge_closest_point(&k, &brep, e, q).unwrap();
+            if near.closest.distance < 1e-6 && !rim.contains(&i) {
+                rim.push(i);
+            }
+        }
+    }
+    let (after, _) = blended_counts(&b, kind, size, &rim)?;
+    Ok(match op {
+        BooleanOp::Subtract => before - after,
+        _ => after - before,
+    })
+}
+
+/// Each of `got` within 1e-3 of its volume, or a list of those that are not.
+fn all_near(got: Vec<(String, Result<f64, String>, f64)>) {
+    let failed: Vec<String> = got
+        .into_iter()
+        .filter(|(_, v, want)| !matches!(v, Ok(v) if (v - want).abs() < 1e-3))
+        .map(|(what, v, want)| format!("{what}: {v:?} for {want}"))
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A ball pocket's own rim, cut by a bore just past one of the two points that split it: the
+/// piece left there is shorter than the blend reaches, and is one edge with the next
+/// (solidcraft#32241).
+#[test]
+fn a_ball_pockets_rim_cut_just_past_its_split_point_blends() {
+    all_fixes();
+    let (ball, bore) = (5.0_f64, 8.0);
+    let mut got = Vec::new();
+    for [x, y] in [
+        [10.0, 7.0],
+        [10.0, -7.0],
+        [-7.0, 10.0],
+        [-10.0, 7.0],
+        [10.0, 6.4],
+    ] {
+        // 3 wide, the chamfer's foot passes behind the bore and closes there
+        for (kind, size) in [
+            (Blend::Chamfer, 2.0),
+            (Blend::Chamfer, 3.0),
+            (Blend::Round, 2.0),
+        ] {
+            let forms = vec![
+                make_sphere([0.0, 0.0, 20.0], ball).unwrap(),
+                upright([x, y, 10.0], bore, 11.0),
+            ];
+            // a chamfer's foot lies `size` from the rim on the ball; a round touches the ball on
+            // the line of their centres
+            let turn = 2.0 * (size / (2.0 * ball)).asin();
+            let centre = ((ball + size).powi(2) - size * size).sqrt();
+            let deep = match kind {
+                Blend::Chamfer => ball * turn.sin(),
+                _ => size * ball / (ball + size),
+            };
+            let want = along_cut_rim(
+                x.hypot(y),
+                deep,
+                |z| (ball * ball - z * z).sqrt(),
+                |z| match kind {
+                    Blend::Chamfer => ball + size - (ball + size - ball * turn.cos()) * z / deep,
+                    _ => centre - (z * (2.0 * size - z)).sqrt(),
+                },
+                |_| bore,
+            );
+            let v = cut_rim_blended(forms, BooleanOp::Subtract, kind, size, ball);
+            got.push((format!("bore at {x}, {y}, {kind:?} {size}"), v, want));
+        }
+    }
+    all_near(got);
+}
+
+/// The rim of a bore or a boss cut by a smaller one, blended just past the smaller one's seam,
+/// by less than the smaller one's rim is long up to it (solidcraft#32239).
+#[test]
+fn a_rim_cut_by_a_smaller_cylinder_blends_past_its_seam() {
+    all_fixes();
+    let mut got = Vec::new();
+    for (op, kind, large, small, apart, sizes) in [
+        (
+            BooleanOp::Subtract,
+            Blend::Chamfer,
+            9.0,
+            4.0,
+            8.0,
+            [1.81, 2.0, 2.31],
+        ),
+        (
+            BooleanOp::Union,
+            Blend::Round,
+            8.0,
+            3.0,
+            6.0,
+            [0.64, 0.8, 1.0],
+        ),
+    ] {
+        for [x, y] in [[apart, 0.0], [0.0, apart], [-apart, 0.0], [0.0, -apart]] {
+            for size in sizes {
+                // this round's foot just touches the smaller boss's, and the trace of it across
+                // that boss's wall ends where they touch: refused on main too (solidcraft#33231)
+                if size == 1.0 && y < 0.0 {
+                    continue;
+                }
+                let (z, h) = match op {
+                    BooleanOp::Subtract => (10.0, 11.0),
+                    _ => (20.0, 10.0),
+                };
+                let forms = vec![
+                    upright([0.0, 0.0, z], large, h),
+                    upright([x, y, z], small, h),
+                ];
+                let want = along_cut_rim(
+                    apart,
+                    size,
+                    |_| large,
+                    |z| match kind {
+                        Blend::Chamfer => large + size - z,
+                        _ => large + size - (z * (2.0 * size - z)).sqrt(),
+                    },
+                    |_| small,
+                );
+                let v = cut_rim_blended(forms, op, kind, size, large);
+                got.push((format!("{small} at {x}, {y}, {kind:?} {size}"), v, want));
+            }
+        }
+    }
+    all_near(got);
+}
+
 /// Rotating the cut around the stock's axis changes its position relative to the seam,
 /// while leaving the volume of the cut and rounded part invariant (#24782).
 #[test]
@@ -1124,6 +1325,440 @@ fn a_round_beside_a_seam_that_ends_on_its_edge_equals_its_twin() {
     }
 }
 
+/// solidcraft#36895: a chamfer on an edge of the slanted flat holds its setback all along it
+/// wherever the cylinder's seam is. The wedge turns along the edge, so one offset for all of it
+/// is another size (0.02 % of the part on the issue's), which is what a seam gave in two places:
+/// - on the edge (11.5 to 36.9 degrees for the +X one), where it is two pieces, which were a
+///   chain of two edges and kept one offset;
+/// - on the wall that stays (180 to 360), where the seam splits the wall's rims: the far piece of
+///   a rim comes back to the flat at its other edge, where a ball of size 0 touches both, and
+///   that was read, or not, as the largest chamfer there is room for.
+///
+/// The stock with its seam at 90 degrees, cut away, has neither, and is its own mirror image.
+#[test]
+fn a_chamfer_on_a_slanted_flat_has_one_size_wherever_the_seam_is() {
+    all_fixes();
+    let edges = [[91.652, 40.0, 50.0], [-91.652, 40.0, 50.0]];
+    let chamfered = |seam: f64, at: [f64; 3], both: bool| {
+        let b = slanted_flat(seam);
+        let mut picks = vec![edge_within(&b, at, 1e-2)];
+        if both {
+            picks.push(edge_within(&b, [80.903, 58.777, 3.057], 1e-2));
+        }
+        blended_counts(&b, Blend::Chamfer, 3.5, &picks)
+            .unwrap_or_else(|e| panic!("seam at {seam}, {at:?}: {e}"))
+            .0
+    };
+    let twin = chamfered(90.0, edges[0], false);
+    let check = |got: f64, what: &str| {
+        // the chamfer takes some 700 of the part's two million
+        assert!(
+            (got - twin).abs() < 1e-3,
+            "{what}: volume {got} against the twin's {twin}"
+        );
+    };
+    for seam in [
+        4.5, 5.0, 5.5, 15.0, 20.0, 28.0, 35.128, 60.0, 150.0, 185.0, 190.0, 205.0, 215.0, 230.0,
+        252.0, 275.0, 295.0, 315.0, 335.0, 350.0, 352.5, 353.0, 353.5,
+    ] {
+        for at in edges {
+            check(
+                chamfered(seam, at, false),
+                &format!("seam at {seam}, {at:?}"),
+            );
+        }
+    }
+    check(
+        chamfered(35.128, edges[0], true),
+        "both pieces of the split edge",
+    );
+}
+
+/// The volume the ball of radius `r` fills at the foot of a pipe of radius `a` along x, its axis
+/// `a` above the circle where the wall of a tank of radius `big` along z runs on into a half ball,
+/// integrated from the closed form of the ball's envelope, not from a body.
+///
+/// The ball's centre keeps `r` from both: at angle `t` from straight down round the pipe's axis
+/// it lies `a + r` from that axis and at the x of the tank `r` larger. In the half plane at `phi`
+/// round the pipe's axis, `rho` from it, the ball's reach toward the tank is the least x of its
+/// near side over all `t`, and the fillet is what lies between the tank and that reach, from the
+/// pipe out to where the two meet (the ball touches the tank). `rho = a + r (1 - cos u)` takes the
+/// reach's upright start at the pipe out of the integrand.
+fn touching_pipe_foot_round(big: f64, a: f64, r: f64) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    /// The least value of `f` between `lo` and `hi` and where it is.
+    fn least(f: &dyn Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> (f64, f64) {
+        let g = 0.5 * (5.0_f64.sqrt() - 1.0);
+        for _ in 0..45 {
+            let (m, n) = (hi - g * (hi - lo), lo + g * (hi - lo));
+            if f(m) < f(n) {
+                hi = n;
+            } else {
+                lo = m;
+            }
+        }
+        let at = 0.5 * (lo + hi);
+        (f(at), at)
+    }
+    // the tank grown by `by`, at `rho` from the pipe's axis at the angle `t` round it
+    let tank = |rho: f64, t: f64, by: f64| {
+        let (y, z) = (rho * det::sin(t), a - rho * det::cos(t));
+        let z = z.max(0.0);
+        ((big + by) * (big + by) - y * y - z * z).sqrt()
+    };
+    let out = a + r;
+    let gap = |phi: f64, rho: f64| {
+        let near = |t: f64| {
+            let off = rho * rho + out * out - 2.0 * rho * out * det::cos(phi - t);
+            if off >= r * r {
+                f64::MAX
+            } else {
+                tank(out, t, r) - (r * r - off).sqrt()
+            }
+        };
+        let half = det::acos(((rho * rho + out * out - r * r) / (2.0 * rho * out)).min(1.0));
+        least(&near, phi - half, phi + half).0 - tank(rho, phi, 0.0)
+    };
+    let (turns, steps) = (120, 32);
+    let mut volume = 0.0;
+    for i in 0..turns {
+        let phi = TAU * f64::from(i) / f64::from(turns);
+        let at = |u: f64| gap(phi, a + r * (1.0 - det::cos(u)));
+        let end = least(&at, 0.05, 1.3 * FRAC_PI_2).1;
+        // Simpson's rule; the integrand is zero at both ends
+        for j in 1..steps {
+            let u = end * f64::from(j) / f64::from(steps);
+            let weight = if j % 2 == 1 { 4.0 } else { 2.0 };
+            let rho = a + r * (1.0 - det::cos(u));
+            volume += weight * at(u) * rho * r * det::sin(u) * end / f64::from(steps) / 3.0 * TAU
+                / f64::from(turns);
+        }
+    }
+    volume
+}
+
+/// SolidCraft #41861: a tank of radius 20 with a half ball on top and a pipe through its side at
+/// the height where its foot, on the ball, just touches the circle at which wall and ball meet.
+/// The Join gives the foot and the circle one vertex there, which no corner of a round takes, so
+/// the round of the foot was refused at every length of the pipe (but one, where the Join left an
+/// edge 0.0004 long), however the tank's and the pipe's seams lay. The ball rolls past the point
+/// onto the wall and back: the round is one closed band, its volume the integral's, whichever
+/// piece of the foot is picked, at the issue's radii and at 2.5 and 10 times the size.
+#[test]
+fn the_foot_of_a_pipe_that_touches_the_circle_under_a_dome_is_rounded() {
+    all_fixes();
+    // the size, the pipe's radius and length, the round's radius, the tank's and the pipe's turns
+    let cases = [
+        (1.0, 5.0, 59.0, 2.0, 0.0, 0.0),
+        (1.0, 5.0, 45.0, 1.0, 0.0, 90.0),
+        (1.0, 4.0, 60.0, 2.0, 0.0, 35.0),
+        (1.0, 5.0, 80.0, 1.0, 35.0, 35.0),
+        (1.0, 4.0, 58.0, 1.0, 180.0, 0.0),
+        (1.0, 5.0, 59.0, 2.0, 180.0, 35.0),
+        (2.5, 5.0, 59.0, 1.0, 0.0, 180.0),
+        (10.0, 5.0, 59.0, 2.0, 90.0, 270.0),
+    ];
+    for (size, a, length, r, tank_turn, pipe_turn) in cases {
+        let (tank_turn, pipe_turn): (f64, f64) = (tank_turn, pipe_turn);
+        let what =
+            format!("size {size}, pipe {a} x {length}, r {r}, turns {tank_turn} {pipe_turn}");
+        let z = [0.0, 0.0, 1.0];
+        let wall = make_cylinder([0.0; 3], 20.0 * size, 30.0 * size).unwrap();
+        let ball = make_sphere([0.0, 0.0, 30.0 * size], 20.0 * size).unwrap();
+        let tank = boolean(wall, ball, BooleanOp::Union).unwrap().unwrap();
+        tank.transform(&rotation([0.0; 3], z, tank_turn.to_radians()).unwrap())
+            .unwrap();
+        let pipe = make_cylinder([0.0; 3], a * size, length * size).unwrap();
+        let along = then(
+            &rotation([0.0; 3], z, pipe_turn.to_radians()).unwrap(),
+            &rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap(),
+        )
+        .unwrap();
+        let placed = then(&along, &translation([0.0, 0.0, (30.0 + a) * size]).unwrap()).unwrap();
+        pipe.transform(&placed).unwrap();
+        let part = boolean(tank, pipe, BooleanOp::Union).unwrap().unwrap();
+        let before = part.volume(1e-8).unwrap();
+        // a point of the foot on the ball, a radian from its highest one, where a seam may end
+        let (y, z) = (a * det::sin(2.0), a - a * det::cos(2.0));
+        let x = (400.0 - y * y - z * z).sqrt();
+        let foot = edge_within(&part, [x * size, y * size, (30.0 + z) * size], 1e-4 * size);
+        blend(
+            &part,
+            Blend::Round,
+            &[foot],
+            &[r * size],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let added = (part.volume(1e-8).unwrap() - before) / (size * size * size);
+        let want = touching_pipe_foot_round(20.0, a, r);
+        assert!(
+            (added - want).abs() < 2e-5 * want,
+            "{what}: {added}, {want}"
+        );
+    }
+}
+
+/// SolidCraft #41861, the same foot with a radius for each of its three pieces: at the two seams'
+/// ends and at the touch the kernel's vertices cut it into pieces between the same two faces. Two
+/// radii there are refused, the part as it was, where the second one was lost without a word (1,
+/// 2 and 1 mm gave the round of 1 mm all the way round). Of one radius the three make one round.
+#[test]
+fn two_radii_on_a_foot_that_touches_the_circle_are_not_made_one() {
+    all_fixes();
+    let (big, a) = (20.0, 5.0);
+    let wall = make_cylinder([0.0; 3], big, 30.0).unwrap();
+    let ball = make_sphere([0.0, 0.0, 30.0], big).unwrap();
+    let tank = boolean(wall, ball, BooleanOp::Union).unwrap().unwrap();
+    let pipe = make_cylinder([0.0; 3], a, 59.0).unwrap();
+    // the pipe's seam to the side, a quarter round from the touch and from the tank's seam
+    let along = then(
+        &rotation([0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_2).unwrap(),
+        &rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap(),
+    )
+    .unwrap();
+    let placed = then(&along, &translation([0.0, 0.0, 30.0 + a]).unwrap()).unwrap();
+    pipe.transform(&placed).unwrap();
+    let part = boolean(tank, pipe, BooleanOp::Union).unwrap().unwrap();
+    let before = part.volume(1e-8).unwrap();
+    // the foot at 45 and 135 degrees round the pipe on both sides, straight down being 0
+    let mut pieces: Vec<usize> = Vec::new();
+    for turn in [45.0_f64, 135.0, 225.0, 315.0] {
+        let (y, z) = (
+            a * det::sin(turn.to_radians()),
+            a - a * det::cos(turn.to_radians()),
+        );
+        let x = (big * big - y * y - z * z).sqrt();
+        let piece = edge_within(&part, [x, y, 30.0 + z], 1e-4);
+        if !pieces.contains(&piece) {
+            pieces.push(piece);
+        }
+    }
+    assert_eq!(pieces.len(), 3);
+    for other in 0..3 {
+        let radii: Vec<f64> = (0..3).map(|i| if i == other { 2.0 } else { 1.0 }).collect();
+        let done = blend(&part, Blend::Round, &pieces, &radii, &[], Corners::Filled);
+        assert!(done.is_err(), "{radii:?}");
+        assert!(
+            (part.volume(1e-8).unwrap() - before).abs() < 1e-6,
+            "{radii:?}"
+        );
+    }
+    blend(
+        &part,
+        Blend::Round,
+        &pieces,
+        &[1.0; 3],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let added = part.volume(1e-8).unwrap() - before;
+    let want = touching_pipe_foot_round(big, a, 1.0);
+    assert!((added - want).abs() < 2e-5 * want, "{added}, {want}");
+}
+
+/// solidcraft#37468: a chamfer of 0.147 on the slanted edge of a cylinder r 20.64, 35.36 tall, with
+/// everything past the plane x = 2.618 - 10.508 z / 35.36 cut off, has one size wherever the seam
+/// is. The section at the edge's lower end does not lie on both faces, so its solve moved off to
+/// another station of the edge, 11 along the rim for a chamfer of 0.147, and the chamfer's end was
+/// looked for from there: it was not found with the seam at -84 to 12 degrees, and the chamfer
+/// was made with one offset for all of the edge, 5 % too large.
+///
+/// To first order it takes `size^2 / 2` times the sine of the angle between the faces, along the
+/// edge: 0.3921. The faces curve in under the chamfer, by some `size / r` of it, 1 %.
+#[test]
+fn a_small_chamfer_on_a_steep_flat_has_one_size_wherever_the_seam_is() {
+    all_fixes();
+    let (r, h, x0) = (20.64_f64, 35.36, 2.618);
+    let slope = 10.508 / h;
+    let part = |seam: f64| {
+        let stock = seam_at(make_cylinder([0.0; 3], r, h).unwrap(), seam);
+        // the half space x >= 0 leant about +Y so that +X is the flat's normal (1, 0, slope), and
+        // moved along that normal onto the flat
+        let tool = make_box([0.0, -50.0, -150.0], [150.0, 100.0, 300.0]).unwrap();
+        let lean = rotation([0.0; 3], [0.0, 1.0, 0.0], -slope.atan()).unwrap();
+        let along = x0 / (1.0 + slope * slope);
+        let onto = translation([along, 0.0, along * slope]).unwrap();
+        tool.transform(&then(&lean, &onto).unwrap()).unwrap();
+        boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let z = 0.37 * h;
+    let x = x0 - slope * z;
+    for seam in [
+        180.0, -88.0, -84.0, -60.0, -40.0, 0.0, 8.0, 12.0, 16.0, 60.0,
+    ] {
+        let b = part(seam);
+        let whole = volume(&b);
+        let picks = [edge_within(&b, [x, (r * r - x * x).sqrt(), z], 1e-2)];
+        let got = blended_counts(&b, Blend::Chamfer, 0.147, &picks)
+            .unwrap_or_else(|e| panic!("seam at {seam}: {e}"));
+        let taken = whole - got.0;
+        assert!(
+            (taken - 0.3921).abs() < 0.004,
+            "seam at {seam}: {taken} taken"
+        );
+    }
+}
+
+/// solidcraft#40887: a tank (a cylinder r 20 up to z = 30, half a ball r 20 on it) with a pipe r 5
+/// along +X at height `h` through the smooth circle where the two meet, joined; the pipe's seam
+/// at `seam` degrees from straight down. The edge round the pipe is in four pieces, split at the
+/// circle (twice), at the ball's seam and at the pipe's.
+fn pipe_through_a_dome_s_circle(h: f64, seam: f64) -> Body {
+    let wall = seam_at(make_cylinder([0.0; 3], 20.0, 30.0).unwrap(), 90.0);
+    let dome = seam_at(make_sphere([0.0, 0.0, 30.0], 20.0).unwrap(), 0.0);
+    let tank = boolean(wall, dome, BooleanOp::Union).unwrap().unwrap();
+    let pipe = seam_at(make_cylinder([0.0; 3], 5.0, 40.0).unwrap(), seam);
+    // +Z to +X, +X to -Z
+    let lay = rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap();
+    let up = translation([0.0, 0.0, h]).unwrap();
+    pipe.transform(&then(&lay, &up).unwrap()).unwrap();
+    boolean(tank, pipe, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// solidcraft#40887: a round of 2 round the pipe of [`pipe_through_a_dome_s_circle`], the pipe's
+/// seam within the round's reach of the circle, so that the seam is moved off the short piece it
+/// leaves. The edge goes all the way round the pipe and leaves no gap for it, but the rounding of
+/// the pieces' ends left one of 2e-12 degrees between two of them: the seam went there, through
+/// the vertex on the circle, and the round was refused ("Corner Edge Computation Failure") or
+/// built, as the rounding fell.
+///
+/// The volume the round adds is the same wherever the seam is. It is the space between the ball
+/// and the two walls, integrated in the planes square to the path of the ball's centre (a point
+/// 22 from the tank's axis or the dome's centre and 7 from the pipe's axis), each plane's area
+/// weighted by its distance from the path's axis of curvature, to 2e-6.
+#[test]
+fn a_round_all_the_way_round_a_pipe_does_not_move_its_seam_onto_a_vertex() {
+    all_fixes();
+    // the circle's vertices are at 154.16, 143.13, 134.43 and 126.87 degrees each way
+    for (h, seam, want) in [
+        (25.5, 145.0, 20.00327),
+        (25.5, -153.0, 20.00327),
+        (26.0, 138.0, 19.70208),
+        (26.0, -144.0, 19.70208),
+        (26.5, -135.0, 19.38722),
+        (27.0, 125.13, 19.06503),
+    ] {
+        let b = pipe_through_a_dome_s_circle(h, seam);
+        let (k, brep) = kernel_copy(&b);
+        let picks: Vec<usize> = brep
+            .edge_list()
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| {
+                let interval = brep.edge(e).unwrap().interval;
+                let curve = edge::curve(&brep, e).unwrap().unwrap();
+                [0.0, 0.3, 0.7, 1.0].into_iter().all(|t| {
+                    let p = curve.evaluate_point(&k, interval.evaluate(t)).unwrap();
+                    (p.y.hypot(p.z - h) - 5.0).abs() < 1e-4 && p.x < 21.0
+                })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(picks.len(), 4, "height {h}, seam {seam}: the edge's pieces");
+        let before = volume(&b);
+        let (after, _) = blended_counts(&b, Blend::Round, 2.0, &picks)
+            .unwrap_or_else(|e| panic!("height {h}, seam {seam}: {e}"));
+        let added = after - before;
+        assert!(
+            (added - want).abs() < 1e-5,
+            "height {h}, seam {seam}: adds {added}, not {want}"
+        );
+    }
+}
+
+/// A ring (a torus of `major` and `minor` radius) with its top cut flat at `flat` and a notch
+/// `width` wide and `depth` deep cut across the flat, its middle at `at` degrees from the ring's
+/// seam.
+fn notched_ring([major, minor, flat]: [f64; 3], [width, depth]: [f64; 2], at: f64) -> Body {
+    let ring = make_torus([0.0; 3], major, minor).unwrap();
+    let wide = 4.0 * (major + minor);
+    let above = make_box([-0.5 * wide, -0.5 * wide, flat], [wide, wide, 20.0]).unwrap();
+    let ring = boolean(ring, above, BooleanOp::Subtract).unwrap().unwrap();
+    let corner = [major - 1.4 * minor, -0.5 * width, flat - depth];
+    let notch = make_box(corner, [2.8 * minor, width, 20.0]).unwrap();
+    let turn = rotation([0.0; 3], [0.0, 0.0, 1.0], at.to_radians()).unwrap();
+    notch.transform(&turn).unwrap();
+    boolean(ring, notch, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// What a round of `r` takes off the outer rim of the flat of [`notched_ring`]. Its section, the
+/// same all round, lies between the flat, the tube's circle and the ball's, whose centre is
+/// `minor - r` from the tube's and `r` under the flat: its area and its moment about the ring's
+/// axis are integrals over the two arcs. Pappus gives the whole ring's volume; the notch, whose
+/// walls are parallel, leaves out `width` times the area (to `width^2 / 24` of its square radius,
+/// under 1e-6 of it here).
+fn round_off_the_rim([major, minor, flat]: [f64; 3], width: f64, r: f64) -> f64 {
+    let up = flat - r;
+    let out = ((minor - r).powi(2) - up * up).sqrt();
+    // the integrals of x dz and x^2 / 2 dz along an arc about (cx, _) from angle `a` to `z`
+    let arc = |cx: f64, rad: f64, a: f64, z: f64| {
+        let at = |t: f64| {
+            let (sin, cos) = t.sin_cos();
+            let square = 0.5 * (t + sin * cos);
+            let cube = sin - sin.powi(3) / 3.0;
+            [
+                rad * (cx * sin + rad * square),
+                0.5 * rad * (cx * cx * sin + 2.0 * cx * rad * square + rad * rad * cube),
+            ]
+        };
+        [at(z)[0] - at(a)[0], at(z)[1] - at(a)[1]]
+    };
+    let touch = up.atan2(out);
+    let tube = arc(0.0, minor, touch, (flat / minor).asin());
+    let ball = arc(out, r, touch, std::f64::consts::FRAC_PI_2);
+    let (area, moment) = (tube[0] - ball[0], tube[1] - ball[1]);
+    std::f64::consts::TAU * (major * area + moment) - width * area
+}
+
+/// solidcraft#40887: the flat rim of a ring with a narrow notch (0.1 to 0.6 degrees) on the ring's
+/// seam or a little past it. The notch is the only gap the rim leaves, and the seam goes into it
+/// where a piece the seam cuts off the rim is too short for the round. Passed over as too narrow,
+/// the seam stayed across the rim 0.0016 from the notch and the round of the larger ring was
+/// refused (`TooLarge`). A notch off the seam gives the same volume.
+#[test]
+fn a_ring_s_seam_goes_into_a_narrow_notch_of_its_rim() {
+    all_fixes();
+    let small = [17.543_f64, 4.704, 3.142272];
+    let large = [29.936, 7.123, 2.306];
+    for (ring, notch, at, r) in [
+        (large, [0.064, 2.146], 0.0525, 1.965),
+        (large, [0.064, 2.146], 100.0, 1.965),
+        (small, [0.091854828, 0.754], 0.15, 1.34),
+        (small, [0.091854828, 0.754], 100.0, 1.34),
+        (small, [0.2, 0.754], 0.0, 1.34),
+    ] {
+        let rim = ring[0] + (ring[1] * ring[1] - ring[2] * ring[2]).sqrt();
+        let b = notched_ring(ring, notch, at);
+        let (k, brep) = kernel_copy(&b);
+        let picks: Vec<usize> = brep
+            .edge_list()
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| {
+                let interval = brep.edge(e).unwrap().interval;
+                let curve = edge::curve(&brep, e).unwrap().unwrap();
+                [0.0, 0.3, 0.7, 1.0].into_iter().all(|t| {
+                    let p = curve.evaluate_point(&k, interval.evaluate(t)).unwrap();
+                    (p.x.hypot(p.y) - rim).abs() < 1e-4 && (p.z - ring[2]).abs() < 1e-4
+                })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let before = volume(&b);
+        let (after, _) = blended_counts(&b, Blend::Round, r, &picks)
+            .unwrap_or_else(|e| panic!("ring {ring:?}, notch {notch:?} at {at}: {e}"));
+        let (off, want) = (before - after, round_off_the_rim(ring, notch[0], r));
+        assert!(
+            (off - want).abs() < 1e-5,
+            "ring {ring:?}, notch {notch:?} at {at}: takes {off} off, not {want}"
+        );
+    }
+}
+
 /// The socket of solidcraft#21939: a 10 x 5 x 10 block at (-5, 0, 0), a channel r 0.9 cut 6 up
 /// from (0, -`d`, 5), its seam at `seam` degrees from +X, and a sphere r 1 about (0, 0, 5) cut.
 /// The channel leaves the face y = 0 at x = +-sqrt(0.81 - d^2) and runs over the socket's top.
@@ -1177,5 +1812,451 @@ fn a_round_ending_beside_a_seam_sliver_equals_its_twin() {
             got.0,
             reference.0
         );
+    }
+}
+
+/// A 60 x 40 x 40 block about the X axis with a bore r 8 along it, its seam at `seam` degrees
+/// from +Y toward +Z, and a hole r `hole` along +Z from the bore's axis at x = 30 out through the
+/// block's top.
+fn crossed_bore(hole: f64, seam: f64) -> Body {
+    let sub = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let block = make_box([0.0, -20.0, -20.0], [60.0, 40.0, 40.0]).unwrap();
+    let bore = seam_at(make_cylinder([0.0; 3], 8.0, 60.0).unwrap(), seam);
+    // x to +Y, y to +Z, z to +X: a rotation
+    bore.transform(&[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let across = seam_at(make_cylinder([0.0; 3], hole, 20.0).unwrap(), 35.128);
+    across
+        .transform(&translation([30.0, 0.0, 0.0]).unwrap())
+        .unwrap();
+    sub(sub(block, bore), across)
+}
+
+/// The angles in degrees from +Y toward +Z of the middles of the seam edges of [`crossed_bore`]'s
+/// bore.
+fn bore_seams(b: &Body) -> Vec<f64> {
+    let (k, mut brep) = kernel_copy(b);
+    let mut at = Vec::new();
+    for e in brep.edge_list().to_vec() {
+        if edge::faces(&brep, e, None).unwrap().len() != 1
+            || !edge::is_seam(&k, &mut brep, e).unwrap()
+        {
+            continue;
+        }
+        let interval = brep.edge(e).unwrap().interval;
+        let m = edge::curve(&brep, e)
+            .unwrap()
+            .unwrap()
+            .evaluate_point(&k, 0.5 * (interval.min() + interval.max()))
+            .unwrap();
+        if (m.y.hypot(m.z) - 8.0).abs() < 1e-6 {
+            at.push(m.z.atan2(m.y).to_degrees());
+        }
+    }
+    at
+}
+
+/// What a round of `size` takes off the mouth of a hole r `hole` that meets a bore r `bore`
+/// square, axis to axis. The ball's centre runs where the two cylinders `size` larger cross. The
+/// volume is the flux of (x, 0, 0), x along the hole, through what bounds it: none through the
+/// hole's wall, and through the round and the strip of the bore under it the integral of x over
+/// the plane square to the hole.
+fn off_crossed_mouth(bore: f64, hole: f64, size: f64) -> f64 {
+    // the round's point at `turn` about the hole and `part` of the way from the hole's wall to
+    // the bore's, as [along the hole, along the bore, across both]
+    let round = |turn: f64, part: f64| -> [f64; 3] {
+        let (sin, cos) = turn.sin_cos();
+        let (z, y) = ((hole + size) * cos, (hole + size) * sin);
+        let x = ((bore + size).powi(2) - y * y).sqrt();
+        let to_hole = [0.0, -cos, -sin];
+        let to_bore = [-x / (bore + size), 0.0, -y / (bore + size)];
+        let between = (to_hole[2] * to_bore[2]).acos();
+        let [a, b] = [(1.0 - part) * between, part * between].map(|t| t.sin() / between.sin());
+        [
+            x + size * (a * to_hole[0] + b * to_bore[0]),
+            z + size * (a * to_hole[1] + b * to_bore[1]),
+            y + size * (a * to_hole[2] + b * to_bore[2]),
+        ]
+    };
+    // the bore's strip under it, between the same two rims
+    let strip = |turn: f64, part: f64| -> [f64; 3] {
+        let ([_, z0, y0], [_, z1, y1]) = (round(turn, 0.0), round(turn, 1.0));
+        let (z, y) = (z0 + part * (z1 - z0), y0 + part * (y1 - y0));
+        [(bore * bore - y * y).sqrt(), z, y]
+    };
+    let flux = |at: &dyn Fn(f64, f64) -> [f64; 3]| {
+        // whole turns by equal steps, the parts by Simpson
+        let (turns, parts, h) = (240, 200, 1e-5);
+        let mut sum = 0.0;
+        for i in 0..turns {
+            let turn = f64::from(i) / f64::from(turns) * std::f64::consts::TAU;
+            for j in 0..=parts {
+                let part = f64::from(j) / f64::from(parts);
+                let weight = match j {
+                    0 => 1.0,
+                    j if j == parts => 1.0,
+                    j if j % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                let slope = |[_, z0, y0]: [f64; 3], [_, z1, y1]: [f64; 3]| {
+                    [(z1 - z0) / (2.0 * h), (y1 - y0) / (2.0 * h)]
+                };
+                let [zt, yt] = slope(at(turn - h, part), at(turn + h, part));
+                let [zp, yp] = slope(at(turn, part - h), at(turn, part + h));
+                sum += weight * at(turn, part)[0] * (zp * yt - yp * zt);
+            }
+        }
+        sum * std::f64::consts::TAU / f64::from(turns) / (3.0 * f64::from(parts))
+    };
+    flux(&round) - flux(&strip)
+}
+
+/// A hole that opens into a crossing bore, its mouth rounded so far that the round's rail on the
+/// bore passes the bore's seam, which the mouth itself does not reach (solidcraft#40888: 3 on a
+/// hole r 6 in a bore r 8 was refused as not a closed solid, 2.95 built). The rail reaches
+/// asin((`hole` + size) / (8 + size)) either side of the hole's axis, 54.9 degrees at 3; the seam
+/// of SolidCraft's cylinders is 35.128 degrees from +Y, 54.872 from it. The pass with the seam
+/// turned away built, and the seam was put back on a face reversed since. The volume is
+/// [`off_crossed_mouth`]'s, and the bore's seam is back on its ruling.
+#[test]
+fn a_mouth_in_a_bore_rounded_past_the_bore_s_seam_builds() {
+    all_fixes();
+    let mut failed = Vec::new();
+    for (hole, size, seam) in [
+        (6.0, 2.95, 35.128),
+        (6.0, 3.0, 35.128),
+        (6.0, 3.0, 38.0),
+        (6.0, 5.0, 35.128),
+        (6.5, 3.0, 35.128),
+    ] {
+        let b = crossed_bore(hole, seam);
+        let before = volume(&b);
+        let at = [30.0, hole, (64.0 - hole * hole).sqrt()];
+        let want = off_crossed_mouth(8.0, hole, size);
+        match blended(&b, Blend::Round, size, at) {
+            Ok((after, _)) if (before - after - want).abs() > 1e-5 => failed.push(format!(
+                "hole {hole}, round {size}, seam {seam}: {} off for {want}",
+                before - after
+            )),
+            Ok(_) => {
+                let back = bore_seams(&b);
+                if back.is_empty() || back.iter().any(|a| (a - seam).abs() > 1e-6) {
+                    failed.push(format!("hole {hole}, round {size}: seam at {back:?}"));
+                }
+            }
+            Err(e) => failed.push(format!("hole {hole}, round {size}, seam {seam}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The chamfer past that seam ([`a_mouth_in_a_bore_rounded_past_the_bore_s_seam_builds`]) is the
+/// one the same part gives with the seam on the bore's far side.
+#[test]
+fn a_mouth_in_a_bore_chamfered_past_the_bore_s_seam_equals_its_twin() {
+    all_fixes();
+    let at = [30.0, 6.0, 28.0_f64.sqrt()];
+    let off = |seam: f64| {
+        let b = crossed_bore(6.0, seam);
+        let before = volume(&b);
+        blended(&b, Blend::Chamfer, 2.0, at).map(|(after, _)| before - after)
+    };
+    let twin = off(-90.0).unwrap_or_else(|e| panic!("the twin (seam at -90) builds: {e}"));
+    let got = off(35.128).unwrap_or_else(|e| panic!("seam at 35.128: {e}"));
+    assert!((got - twin).abs() < 1e-5, "{got} against the twin's {twin}");
+}
+
+/// Part A of solidcraft#41231: a floor 60 x 40 x 20 and a wall 60 x 10 x 50 at its back edge, with
+/// a bore r 10 through both, its centre `off` in front of the wall and its seam at `seam` degrees
+/// from +X. The bore cuts the inside corner in two halves.
+fn bore_beside_a_wall(off: f64, seam: f64) -> Body {
+    let floor = make_box([-30.0, -30.0, 0.0], [60.0, 40.0, 20.0]).unwrap();
+    let wall = make_box([-30.0, 10.0, 0.0], [60.0, 10.0, 50.0]).unwrap();
+    let b = boolean(floor, wall, BooleanOp::Union).unwrap().unwrap();
+    let bore = seam_at(make_cylinder([0.0; 3], 10.0, 60.0).unwrap(), seam);
+    bore.transform(&translation([0.0, 10.0 - off, -5.0]).unwrap())
+        .unwrap();
+    boolean(b, bore, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The volume of [`bore_beside_a_wall`] with the halves of its inside corner rounded at `radii`,
+/// from its cross-sections: the bore takes its circle's part in front of the wall 20 high and the
+/// part under it 50 high, and a round of radius r fills r (1 - cos t) over the floor at
+/// r sin t past the line its ball's centre runs on, from the bore's wall to the end 30 out.
+fn bore_beside_a_wall_volume(off: f64, radii: &[f64]) -> f64 {
+    let half = (100.0 - off * off).sqrt();
+    let under = 100.0 * (off / 10.0).acos() - off * half;
+    let bore = (100.0 * std::f64::consts::PI - under) * 20.0 + under * 50.0;
+    let round = |r: f64| {
+        let n = 400;
+        let step = std::f64::consts::FRAC_PI_2 / f64::from(n);
+        let at = |i: i32| {
+            let (s, c) = (f64::from(i) * step).sin_cos();
+            // the distance from the bore's axis, along Y
+            let y = off - r + r * s;
+            r * (1.0 - c) * (30.0 - (100.0 - y * y).sqrt()) * r * c
+        };
+        // Simpson's rule: the integrand is smooth
+        let inner: f64 = (1..n)
+            .map(|i| at(i) * if i % 2 == 1 { 4.0 } else { 2.0 })
+            .sum();
+        (at(0) + inner + at(n)) * step / 3.0
+    };
+    78_000.0 - bore + radii.iter().map(|&r| round(r)).sum::<f64>()
+}
+
+/// solidcraft#41231, part A: rounds of the inside corner on one side of the bore, and on both, are
+/// the size the part's cross-sections give wherever the bore's seam is. The ball's contact on the
+/// floor ends on the bore's rim up to 34 degrees before the corner; with the seam in that
+/// stretch the rim is in two pieces there, and the round was refused as too large.
+#[test]
+fn a_round_that_ends_on_a_bore_has_one_size_wherever_the_bores_seam_is() {
+    all_fixes();
+    let right = [20.0, 10.0, 20.0];
+    let left = [-20.0, 10.0, 20.0];
+    for (off, seam, sizes) in [
+        (9.0, 35.128, &[3.3][..]),
+        (9.0, 35.128, &[4.0]),
+        (9.0, 55.0, &[4.0]),
+        (9.0, 35.128, &[4.5, 4.5]),
+        (9.0, 140.0, &[4.0, 4.0]),
+        // one size a half
+        (9.0, 35.128, &[4.0, 2.5]),
+        (9.5, 35.128, &[6.0]),
+        (8.5, 35.128, &[2.8]),
+        // clear of the seam: built before too
+        (9.0, 35.128, &[3.2]),
+        (9.0, 270.0, &[4.0, 4.0]),
+    ] {
+        let name = format!("bore {off} off, seam at {seam}, sizes {sizes:?}");
+        let b = bore_beside_a_wall(off, seam);
+        let edges: Vec<usize> = [right, left]
+            .iter()
+            .take(sizes.len())
+            .map(|&p| edge_near(&b, p))
+            .collect();
+        let made = blend(&b, Blend::Round, &edges, sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(made.dropped.iter().all(|gone| !gone), "{name}");
+        assert_eq!(made.dropped.len(), sizes.len(), "{name}");
+        // the part's 10 faces and one for each round
+        assert_eq!(b.counts().unwrap()[0], 10 + sizes.len(), "{name}: faces");
+        b.check_solid().unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{name}");
+        let (got, want) = (volume(&b), bore_beside_a_wall_volume(off, sizes));
+        assert!(rel(got, want) < 1e-8, "{name}: volume {got}, not {want}");
+    }
+}
+
+/// The same rounds on the part a thousand times and a hundredth of its size, and turned and moved
+/// 800 out.
+#[test]
+fn a_round_that_ends_on_a_bore_builds_huge_tiny_and_far_out() {
+    all_fixes();
+    let turned = then(
+        &rotation([0.0; 3], [0.6, 0.48, 0.64], 0.7).unwrap(),
+        &translation([800.0, -560.0, 320.0]).unwrap(),
+    )
+    .unwrap();
+    let scaled = |by: f64| scaling([0.0; 3], by).unwrap();
+    for (name, map, by) in [
+        ("huge", scaled(1000.0), 1000.0),
+        ("tiny", scaled(0.01), 0.01),
+        ("far", turned, 1.0),
+    ] {
+        let b = bore_beside_a_wall(9.0, 35.128);
+        let e = edge_near(&b, [20.0, 10.0, 20.0]);
+        b.transform(&map).unwrap();
+        let (got, _) =
+            blended_edge(&b, Blend::Round, 4.0 * by, e).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let want = bore_beside_a_wall_volume(9.0, &[4.0]);
+        let got = got / (by * by * by);
+        assert!(rel(got, want) < 1e-7, "{name}: volume {got}, not {want}");
+    }
+}
+
+/// A round no seam is in the way of is refused as before, and the part is left as it was: one of
+/// 45 in the corner under the wall's 30 over the floor.
+#[test]
+fn a_round_too_large_beside_a_bore_is_refused_and_leaves_the_body() {
+    all_fixes();
+    let b = bore_beside_a_wall(9.0, 35.128);
+    let (before, counts) = (volume(&b), b.counts().unwrap());
+    let e = edge_near(&b, [20.0, 10.0, 20.0]);
+    let refused = blend(&b, Blend::Round, &[e], &[45.0], &[], Corners::Filled);
+    assert!(
+        matches!(refused, Err(Error::TooLarge { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(b.counts().unwrap(), counts);
+    assert_eq!(volume(&b), before);
+}
+
+/// Part B of solidcraft#41231: a ball r 30 with a pipe r 18 along +X, 70 long, and one r 15, 55
+/// long, leaning `lean` degrees from +Z towards it, its seam at `seam` degrees; with the edges of
+/// the second pipe's foot on the ball.
+fn leaning_pipe(lean: f64, seam: f64) -> (Body, Vec<usize>) {
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let pipe = make_cylinder([0.0; 3], 18.0, 70.0).unwrap();
+    pipe.transform(&rotation([0.0; 3], [0.0, 1.0, 0.0], quarter).unwrap())
+        .unwrap();
+    let ball = make_sphere([0.0; 3], 30.0).unwrap();
+    let b = boolean(ball, pipe, BooleanOp::Union).unwrap().unwrap();
+    let tilt = lean.to_radians();
+    let second = seam_at(make_cylinder([0.0; 3], 15.0, 55.0).unwrap(), seam);
+    second
+        .transform(&rotation([0.0; 3], [0.0, 1.0, 0.0], tilt).unwrap())
+        .unwrap();
+    let b = boolean(b, second, BooleanOp::Union).unwrap().unwrap();
+    let (s, c) = tilt.sin_cos();
+    let up = 675.0_f64.sqrt();
+    let mut edges = Vec::new();
+    for i in 0..72 {
+        let (v, u) = (f64::from(i) * 5.0 + 1.0).to_radians().sin_cos();
+        let p = [up * s + 15.0 * u * c, 15.0 * v, up * c - 15.0 * u * s];
+        // the foot's part on the ball, clear of the first pipe
+        if p[0] > 0.0 && p[1].hypot(p[2]) < 18.1 {
+            continue;
+        }
+        let e = edge_within(&b, p, 1e-5);
+        if !edges.contains(&e) {
+            edges.push(e);
+        }
+    }
+    (b, edges)
+}
+
+/// solidcraft#41231, part B: the round of the leaning pipe's foot is one solid wherever the pipe's
+/// seam is. At 25 degrees the first pipe cuts the foot off, and a seam near an end of what is left
+/// gave a loop turned over, or a refusal as too large; at 22 degrees the foot closes just clear of
+/// the first pipe, and a seam on that side was in the way of the round's passing over it.
+#[test]
+fn a_round_of_a_pipes_foot_beside_another_equals_its_twin() {
+    all_fixes();
+    for (lean, seams) in [(25.0, &[0.0, 10.0, 35.128, 325.0][..]), (22.0, &[0.0])] {
+        let (twin, edges) = leaning_pipe(lean, 180.0);
+        let (want, _) = blended_counts(&twin, Blend::Round, 4.0, &edges)
+            .unwrap_or_else(|e| panic!("lean {lean}: the twin builds: {e}"));
+        for &seam in seams {
+            let (b, edges) = leaning_pipe(lean, seam);
+            let (got, _) = blended_counts(&b, Blend::Round, 4.0, &edges)
+                .unwrap_or_else(|e| panic!("lean {lean}, seam at {seam}: {e}"));
+            assert!(
+                rel(got, want) < 1e-9,
+                "lean {lean}, seam at {seam}: volume {got}, not {want}"
+            );
+        }
+    }
+}
+
+/// Part C of solidcraft#41231: a 60 x 60 x 30 block with its top edge at x = 30 rounded with 4, and
+/// a boss r 10, 45 high, reaching `reach` on to that round, its seam at `seam` degrees; with the
+/// edges of the boss's foot.
+fn boss_on_a_round(reach: f64, seam: f64) -> (Body, Vec<usize>) {
+    let b = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 30.0]).unwrap();
+    let e = edge_near(&b, [30.0, 0.0, 30.0]);
+    blend(&b, Blend::Round, &[e], &[4.0], &[], Corners::Filled).unwrap();
+    let boss = seam_at(make_cylinder([0.0; 3], 10.0, 45.0).unwrap(), seam);
+    boss.transform(&translation([16.0 + reach, 0.0, 0.0]).unwrap())
+        .unwrap();
+    let b = boolean(b, boss, BooleanOp::Union).unwrap().unwrap();
+    let mut edges = Vec::new();
+    for i in 0..120 {
+        let (v, u) = (f64::from(i) * 3.0 + 1.0).to_radians().sin_cos();
+        let x = 16.0 + reach + 10.0 * u;
+        let past = (x - 26.0).max(0.0);
+        let p = [x, 10.0 * v, 26.0 + (16.0 - past * past).sqrt()];
+        let e = edge_within(&b, p, 1e-5);
+        if !edges.contains(&e) {
+            edges.push(e);
+        }
+    }
+    (b, edges)
+}
+
+/// solidcraft#41231, part C: the round of a boss's foot that runs from a block's top on to its
+/// rounded edge is one solid wherever the boss's seam is. With the seam's end on the foot's part on
+/// the rounded edge the round's face could not be made.
+#[test]
+fn a_round_of_a_boss_on_a_rounded_edge_equals_its_twin() {
+    all_fixes();
+    for (reach, size, seams) in [
+        (2.0, 3.0, &[35.128, 55.128][..]),
+        (2.0, 5.0, &[35.128]),
+        (0.25, 3.0, &[35.128]),
+        (1.5, 3.0, &[35.128]),
+    ] {
+        let (twin, edges) = boss_on_a_round(reach, 180.0);
+        let (want, _) = blended_counts(&twin, Blend::Round, size, &edges)
+            .unwrap_or_else(|e| panic!("reach {reach}, size {size}: the twin builds: {e}"));
+        for &seam in seams {
+            let (b, edges) = boss_on_a_round(reach, seam);
+            let (got, _) = blended_counts(&b, Blend::Round, size, &edges)
+                .unwrap_or_else(|e| panic!("reach {reach}, size {size}, seam at {seam}: {e}"));
+            assert!(
+                rel(got, want) < 1e-9,
+                "reach {reach}, size {size}, seam at {seam}: volume {got}, not {want}"
+            );
+        }
+    }
+}
+
+/// A 60 x 40 x 20 floor with a block 30 deep and 10 higher at its back edge, and a boss r 10, 10
+/// higher still, whose axis is 2 behind the block's face, its seam at `seam` degrees: less than
+/// half of its foot is free. With the edges of that arc, from its left end to its right.
+fn boss_in_a_wall(seam: f64) -> (Body, Vec<usize>) {
+    let floor = make_box([-30.0, -30.0, 0.0], [60.0, 40.0, 20.0]).unwrap();
+    let wall = make_box([-30.0, 10.0, 0.0], [60.0, 30.0, 30.0]).unwrap();
+    let b = boolean(floor, wall, BooleanOp::Union).unwrap().unwrap();
+    let boss = seam_at(make_cylinder([0.0; 3], 10.0, 40.0).unwrap(), seam);
+    boss.transform(&translation([0.0, 12.0, 0.0]).unwrap())
+        .unwrap();
+    let b = boolean(b, boss, BooleanOp::Union).unwrap().unwrap();
+    let mut edges = Vec::new();
+    for i in 0..30 {
+        let (s, c) = (195.0 + f64::from(i) * 5.0 + 1.0).to_radians().sin_cos();
+        let e = edge_within(&b, [10.0 * c, 12.0 + 10.0 * s, 20.0], 1e-5);
+        if !edges.contains(&e) {
+            edges.push(e);
+        }
+    }
+    (b, edges)
+}
+
+/// The seam splits that arc, and is in the way of the round's end. Turned into the block, it
+/// leaves the arc in one piece: a round asked with one size for both pieces is the round of the
+/// whole, and one asked with two is refused, whichever of the two pieces' edges is kept for it.
+#[test]
+fn two_sizes_on_the_pieces_of_an_arc_a_seam_splits_are_not_made_one() {
+    all_fixes();
+    let (whole, edge) = boss_in_a_wall(90.0);
+    assert_eq!(edge.len(), 1);
+    let (want, _) = blended_counts(&whole, Blend::Round, 4.0, &edge).unwrap();
+    for seam in [200.0, 230.0, 340.0] {
+        let (b, edges) = boss_in_a_wall(seam);
+        assert_eq!(edges.len(), 2, "seam at {seam}");
+        for sizes in [[4.0, 4.5], [4.5, 4.0], [2.0, 9.0]] {
+            for turned in [false, true] {
+                let mut edges = edges.clone();
+                if turned {
+                    edges.reverse();
+                }
+                let (before, counts) = (volume(&b), b.counts().unwrap());
+                let refused = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled);
+                assert!(
+                    matches!(refused, Err(Error::TooLarge { .. })),
+                    "seam at {seam}, sizes {sizes:?}: {refused:?}"
+                );
+                assert_eq!((volume(&b), b.counts().unwrap()), (before, counts));
+            }
+        }
+        let made = blend(&b, Blend::Round, &edges, &[4.0; 2], &[], Corners::Filled).unwrap();
+        assert_eq!(made.dropped, [false; 2]);
+        assert!(rel(volume(&b), want) < 1e-9, "seam at {seam}");
     }
 }

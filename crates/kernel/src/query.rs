@@ -178,6 +178,18 @@ impl<'a> Query<'a> {
         }
     }
 
+    /// As [`Query::edge_distance`], from `points`, the edge's own [`Query::edge_points`] at `sag`
+    /// taken once by a caller measuring many points from one edge: the same answer, bit for bit.
+    /// A body another kernel holds is asked of that kernel ([`Query::edge_distance`]), its points
+    /// unused.
+    #[must_use]
+    pub fn edge_distance_from(&self, e: usize, points: &[(f64, Vec3)], p: Vec3, sag: f64) -> Option<f64> {
+        match &self.form {
+            Form::Record { form, .. } => kernel().query_edge_distance_from(form, e, points, p),
+            Form::Held { held, .. } => held.edge_distance(e, p, sag),
+        }
+    }
+
     /// The parameters on face `f` of `p`, a point within `accept` mm of its surface.
     #[must_use]
     pub fn face_uv(&self, f: usize, p: Vec3, accept: f64) -> Option<[f64; 2]> {
@@ -193,6 +205,15 @@ impl<'a> Query<'a> {
         match &self.form {
             Form::Record { form, .. } => kernel().query_face_normal(form, f, uv),
             Form::Held { held, .. } => held.face_normal(f, uv),
+        }
+    }
+
+    /// Exact point on face `f`'s parameter surface at `uv`.
+    #[must_use]
+    pub fn face_point(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
+        match &self.form {
+            Form::Record { form, .. } => kernel().query_face_point(form, f, uv),
+            Form::Held { held, .. } => held.face_point(f, uv),
         }
     }
 
@@ -251,6 +272,15 @@ impl<'a> Query<'a> {
         }
     }
 
+    /// Partial wall-segment answer with certified enclosures where available.
+    #[must_use]
+    pub fn ray_known_in_segment(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        match &self.form {
+            Form::Record { form, .. } => kernel().query_ray_known_in_segment(form, o, d, accept, reach),
+            Form::Held { held, .. } => held.ray_known(o, d, accept, reach),
+        }
+    }
+
     /// Whether cylinder face `f`'s parameterisation puts the angle round its axis in `v` and its
     /// axial coordinate in `u`. `None` when `f` is out of range, not a cylinder, or cannot be
     /// read.
@@ -272,6 +302,54 @@ impl<'a> Query<'a> {
             Form::Record { form, .. } => kernel().query_cylinder_axial_extent(form, f, tolerance),
             Form::Held { held, .. } => held.cylinder_axial_extent(f, tolerance),
         }
+    }
+
+    /// Nearest point on the body's analytic faces strictly inside the ball about `center` of
+    /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it.
+    #[must_use]
+    pub fn closest_in_ball_known(&self, center: Vec3, radius: f64, accept: f64) -> (Option<(f64, usize, Vec3)>, Vec<usize>) {
+        match &self.form {
+            Form::Record { form, .. } => kernel().query_closest_in_ball_known(form, center, radius, accept),
+            Form::Held { held, .. } => held.closest_in_ball_known(center, radius, accept),
+        }
+    }
+
+    /// Whether manifold edge `e` meets its two adjacent faces outward (`Some(true)`, convex) or
+    /// inward (`Some(false)`, concave) by more than `min_angle_rad` radians; `None` when it cannot
+    /// be classified.
+    #[must_use]
+    pub fn sharp_edge_side(&self, e: usize, min_angle_rad: f64, accept: f64) -> Option<bool> {
+        match &self.form {
+            Form::Record { form, .. } => kernel().query_sharp_edge_side(form, e, min_angle_rad, accept),
+            Form::Held { held, .. } => held.sharp_edge_side(e, min_angle_rad, accept),
+        }
+    }
+
+    /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
+    /// more than `min_angle_rad` radians.
+    #[must_use]
+    pub fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(usize, [f64; 2])> {
+        match &self.form {
+            Form::Record { form, .. } => kernel().query_sharp_convex_edges(form, min_angle_rad, accept),
+            Form::Held { held, .. } => held.sharp_convex_edges(min_angle_rad, accept),
+        }
+    }
+
+    /// Whether `p` lies within `margin` mm of any edge span `(edge, [t_lo, t_hi])` in `edges`.
+    #[must_use]
+    pub fn point_near_edges(&self, edges: &[(usize, [f64; 2])], p: Vec3, margin: f64) -> bool {
+        match &self.form {
+            Form::Record { form, .. } => kernel().query_point_near_edges(form, edges, p, margin),
+            Form::Held { held, .. } => held.point_near_edges(edges, p, margin),
+        }
+    }
+
+    /// Conformingly subdivide coarse planar or straight-ruling triangles of `source` (decided from
+    /// this query's exact B-rep surfaces) for analysis sampling.
+    #[must_use]
+    #[track_caller]
+    pub fn subdivide_flat_edges(&self, source: &solidcraft_kernel_api::Mesh, max_edge: f64, max_verts: usize) -> Option<solidcraft_kernel_api::Mesh> {
+        kernel().subdivide_flat_edges(source, self.record(), max_edge, max_verts)
     }
 }
 
@@ -405,6 +483,12 @@ mod tests {
             assert_eq!(got.edge_points(e, sag), want.edge_points(e, sag), "edge {e}");
             let p = Vec3::new(5.0, 5.0, 15.0);
             assert_eq!(got.edge_distance(e, p, sag), want.edge_distance(e, p, sag), "edge {e}");
+            // From the edge's points on the record path; asked of the kernel holding it, whatever
+            // points it is given.
+            let distance = want.edge_distance(e, p, sag).map(f64::to_bits);
+            let points = want.edge_points(e, sag).unwrap_or_default();
+            assert_eq!(want.edge_distance_from(e, &points, p, sag).map(f64::to_bits), distance, "edge {e}");
+            assert_eq!(got.edge_distance_from(e, &[], p, sag).map(f64::to_bits), distance, "edge {e}");
         }
         let points = [Vec3::new(5.0, 5.0, 30.0), Vec3::new(8.0, 5.0, 12.0), Vec3::new(0.0, 10.0, 10.0), Vec3::new(50.0, 0.0, 0.0)];
         for p in points {
@@ -415,6 +499,7 @@ mod tests {
                 assert_eq!(got.face_uv(f, p, 1e-6), uv, "face {f} {p:?}");
                 if let Some(uv) = uv {
                     assert_eq!(got.face_normal(f, uv), want.face_normal(f, uv), "face {f}");
+                    assert_eq!(got.face_point(f, uv), want.face_point(f, uv), "face {f}");
                 }
             }
         }
@@ -438,6 +523,18 @@ mod tests {
             bores += usize::from(extent.is_some());
         }
         assert!(bores > 0, "the drilled bore has an axial extent");
+        let center = Vec3::new(5.0, 5.0, 28.0);
+        assert_eq!(got.closest_in_ball_known(center, 5.0, 1e-6), want.closest_in_ball_known(center, 5.0, 1e-6));
+        let sharp = want.sharp_convex_edges(0.1, 1e-6);
+        assert!(!sharp.is_empty(), "the drilled block has sharp convex edges");
+        assert_eq!(got.sharp_convex_edges(0.1, 1e-6), sharp);
+        for e in 0..drilled.edge_count() {
+            assert_eq!(got.sharp_edge_side(e, 0.1, 1e-6), want.sharp_edge_side(e, 0.1, 1e-6), "edge {e}");
+        }
+        assert!(sharp.iter().any(|&(e, _)| want.sharp_edge_side(e, 0.1, 1e-6) == Some(true)));
+        for p in points {
+            assert_eq!(got.point_near_edges(&sharp, p, 1.0), want.point_near_edges(&sharp, p, 1.0), "{p:?}");
+        }
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", solidcraft_kernel_solidcore::record_reads().sites);
         assert_eq!(got.record(), drilled.record(), "its record, made only when asked for");
     }
@@ -558,6 +655,24 @@ mod tests {
             }
             fn cylinder_axial_extent(&self, face: u64, tolerance: f64) -> Option<AxialExtent> {
                 self.0.cylinder_axial_extent(index(face)?, tolerance)
+            }
+            fn face_point(&self, face: u64, uv: [f64; 2]) -> Option<[f64; 3]> {
+                let p = self.0.face_point(index(face)?, uv)?;
+                Some([p.x, p.y, p.z])
+            }
+            fn closest_in_ball_known(&self, center: [f64; 3], radius: f64, accept: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>) {
+                let (closest, untested) = self.0.closest_in_ball_known(Vec3::new(center[0], center[1], center[2]), radius, accept);
+                (closest.map(|(d, f, p)| (d, id(f), [p.x, p.y, p.z])), untested.into_iter().map(id).collect())
+            }
+            fn sharp_edge_side(&self, edge: u64, min_angle_rad: f64, accept: f64) -> Option<bool> {
+                self.0.sharp_edge_side(index(edge)?, min_angle_rad, accept)
+            }
+            fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(u64, [f64; 2])> {
+                self.0.sharp_convex_edges(min_angle_rad, accept).into_iter().map(|(e, span)| (id(e), span)).collect()
+            }
+            fn point_near_edges(&self, edges: &[(u64, [f64; 2])], p: [f64; 3], margin: f64) -> bool {
+                let mapped: Vec<(usize, [f64; 2])> = edges.iter().filter_map(|&(e, span)| Some((index(e)?, span))).collect();
+                !mapped.is_empty() && self.0.point_near_edges(&mapped, Vec3::new(p[0], p[1], p[2]), margin)
             }
         }
         let drilled = drilled_block();

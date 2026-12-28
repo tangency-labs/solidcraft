@@ -1424,3 +1424,615 @@ fn a_circle_origin_named_after_the_face_round_its_hole_still_takes_the_hole() {
     assert!((at[0] - 10.0).abs() < 1e-6 && at[1].abs() < 1e-6 && (at[2] - 5.0).abs() < 1e-6, "the joint is at {at:?}, not on the hole");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// On a cold open (empty in-memory `READS` cache, warm on-disk `READS`), `component.update_links`
+/// hits disk `READS` without evaluating unchanged native leaf `.sc` links (flat, shared, and
+/// structured) or linked `.step` files, and evaluates only the one leaf edited on disk.
+#[test]
+fn cold_open_update_links_skips_unchanged_native_leaf_and_step_links() {
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch("cold-open-leaf-skip");
+    let _disk_guard = super::link_reads_cache::DiskCacheTestGuard::new(dir.join("disk-reads-cache"));
+    let leaves: Vec<PathBuf> = (0..6)
+        .map(|i| {
+            let p = dir.join(format!("leaf_{i}.sc"));
+            save_box(&p, 10.0 + i as f64);
+            p
+        })
+        .collect();
+    let struct_leaf = dir.join("struct_leaf.sc");
+    {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "PartA", "grounded": true}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "PartABox"}));
+        run(&mut s, "file.save", json!({"path": &struct_leaf}));
+    }
+    let step_path = dir.join("bracket.step");
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Bracket"}));
+        run(&mut s, "file.export", json!({"path": &step_path}));
+    }
+
+    let master_path = dir.join("master.sc");
+    {
+        let mut asm = Session::default();
+        for (i, path) in leaves.iter().enumerate() {
+            run(&mut asm, "component.insert_design", json!({"path": path, "name": format!("Leaf{i}"), "translate": [i * 30, 0, 0]}));
+        }
+        run(&mut asm, "component.insert_design", json!({"path": &leaves[0], "name": "Leaf0Shared", "translate": [0, 40, 0]}));
+        run(&mut asm, "component.insert_design", json!({"path": &struct_leaf, "name": "StructLeaf", "structure": true, "translate": [0, 80, 0]}));
+        run(&mut asm, "file.insert_step", json!({"path": &step_path, "name": "Bracket"}));
+        let _ = run(&mut asm, "component.update_links", json!({}));
+        run(&mut asm, "file.save", json!({"path": &master_path}));
+    }
+
+    // Simulate a cold open in a fresh process: empty in-memory `READS` & `DIGESTS`, warm disk `READS`.
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    super::clear_file_digests();
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": &master_path}));
+    let vol_before = total_volume(&mut opened);
+    let evals_before = opened.evaluation_count();
+    let rev_before = opened.revision;
+
+    super::EVALUATED.with(|n| n.replace(0));
+    super::STEP_READS.with(|n| n.replace(0));
+    super::UPDATE_LINKS_REFRESHES.with(|n| n.replace(0));
+    let noop = run(&mut opened, "component.update_links", json!({}));
+    assert_eq!(noop["updated"], json!([]), "{noop}");
+    assert_eq!(noop["failed"], json!([]), "{noop}");
+    assert_eq!(noop["unchanged"].as_array().map(Vec::len), Some(9), "{noop}");
+    assert_eq!(super::EVALUATED.with(Cell::get), 0, "cold open hitting disk READS must evaluate 0 designs");
+    assert_eq!(super::STEP_READS.with(Cell::get), 0, "cold open hitting disk READS must parse 0 STEP files");
+    assert_eq!(super::UPDATE_LINKS_REFRESHES.with(Cell::get), 0, "unchanged cold update must refresh 0 times");
+    assert_eq!(opened.evaluation_count(), evals_before);
+    assert_eq!(opened.revision, rev_before);
+
+    // Edit one shared leaf on disk (`height: 10 -> 25`, +3000 mm^3 per instance = +6000 mm^3)
+    // and clear in-memory `READS` again: only that one leaf is evaluated and both its links update.
+    save_box(&leaves[0], 25.0);
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    super::EVALUATED.with(|n| n.replace(0));
+    super::STEP_READS.with(|n| n.replace(0));
+    super::UPDATE_LINKS_REFRESHES.with(|n| n.replace(0));
+    let one = run(&mut opened, "component.update_links", json!({}));
+    assert_eq!(one["updated"], json!(["Leaf0", "Leaf0Shared"]), "{one}");
+    assert_eq!(one["failed"], json!([]), "{one}");
+    assert_eq!(one["unchanged"].as_array().map(Vec::len), Some(7), "{one}");
+    assert_eq!(super::EVALUATED.with(Cell::get), 1, "only the 1 edited shared leaf must be evaluated");
+    assert_eq!(super::STEP_READS.with(Cell::get), 0);
+    assert_eq!(super::UPDATE_LINKS_REFRESHES.with(Cell::get), 1);
+    let vol_after = total_volume(&mut opened);
+    assert!((vol_after - (vol_before + 6000.0)).abs() < 1e-5, "vol_before={vol_before} vol_after={vol_after}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cold-open disk `READS` has zero false negatives: a same-length direct edit (parameter/material),
+/// a transitive grandchild edit under an untouched subassembly, and `component.set_link_parameters`
+/// on an untouched leaf all invalidate and update properly.
+#[test]
+fn cold_open_update_links_detects_direct_transitive_and_parameter_changes() {
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch("cold-open-invalidation");
+    let _disk_guard = super::link_reads_cache::DiskCacheTestGuard::new(dir.join("disk-reads-cache"));
+    let direct_path = dir.join("direct.sc");
+    let grandchild_path = dir.join("grandchild.sc");
+    let sub_path = dir.join("sub.sc");
+    let param_path = dir.join("param.sc");
+    let master_path = dir.join("master.sc");
+
+    {
+        let mut p = Session::default();
+        run(&mut p, "parameters.add", json!({"name": "H", "expression": "10 mm"}));
+        run(&mut p, "solid.box", json!({"length": 10, "width": 20, "height": "H", "body_name": "DirectBody"}));
+        run(&mut p, "material.assign", json!({"bodies": ["DirectBody"], "material": "Steel"}));
+        run(&mut p, "file.save", json!({"path": &direct_path}));
+    }
+    save_box(&grandchild_path, 10.0);
+    {
+        let mut sub = Session::default();
+        run(&mut sub, "component.insert_design", json!({"path": &grandchild_path, "name": "Grandchild"}));
+        run(&mut sub, "file.save", json!({"path": &sub_path, "linked_bodies": false}));
+    }
+    {
+        let mut p = Session::default();
+        run(&mut p, "parameters.add", json!({"name": "H", "expression": "10 mm"}));
+        run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": "H", "body_name": "ParamBody"}));
+        run(&mut p, "file.save", json!({"path": &param_path}));
+    }
+
+    {
+        let mut asm = Session::default();
+        run(&mut asm, "component.insert_design", json!({"path": &direct_path, "name": "Direct"}));
+        run(&mut asm, "component.insert_design", json!({"path": &sub_path, "name": "Sub", "translate": [40, 0, 0]}));
+        run(
+            &mut asm,
+            "component.insert_design",
+            json!({"path": &param_path, "name": "Param", "parameters": {"H": "12 mm"}, "translate": [80, 0, 0]}),
+        );
+        run(&mut asm, "file.save", json!({"path": &master_path}));
+    }
+
+    // 1. Direct leaf edit with identical string lengths ("10 mm" -> "20 mm", "Steel" -> "Brass").
+    {
+        let mut p = Session::default();
+        run(&mut p, "doc.open", json!({"path": &direct_path}));
+        run(&mut p, "parameters.change", json!({"name": "H", "expression": "20 mm"}));
+        run(&mut p, "material.assign", json!({"bodies": ["DirectBody"], "material": "Brass"}));
+        run(&mut p, "file.save", json!({"path": &direct_path}));
+    }
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": &master_path}));
+    let vol0 = total_volume(&mut opened);
+    let r1 = run(&mut opened, "component.update_links", json!({}));
+    assert_eq!(r1["updated"], json!(["Direct"]), "{r1}");
+    let vol1 = total_volume(&mut opened);
+    assert!((vol1 - (vol0 + 2000.0)).abs() < 1e-5, "direct edit volume mismatch: {vol0} -> {vol1}");
+    assert_eq!(opened.doc.body_material("DirectBody"), "Brass");
+
+    // 2. Transitive grandchild edit while `sub.sc` stays byte-for-byte identical on disk.
+    let sub_bytes_before = std::fs::read(&sub_path).unwrap();
+    save_box(&grandchild_path, 30.0);
+    assert_eq!(std::fs::read(&sub_path).unwrap(), sub_bytes_before, "sub.sc bytes must remain unchanged");
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let r2 = run(&mut opened, "component.update_links", json!({}));
+    assert_eq!(r2["updated"], json!(["Sub"]), "{r2}");
+    let vol2 = total_volume(&mut opened);
+    assert!((vol2 - (vol1 + 4000.0)).abs() < 1e-5, "transitive edit volume mismatch: {vol1} -> {vol2}");
+
+    // 3. `component.set_link_parameters` on an untouched leaf after cold open must rebuild it.
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let r3 = run(&mut opened, "component.set_link_parameters", json!({"component": "Param", "parameters": {"H": "25 mm"}}));
+    assert_eq!(r3["updated"], json!(["Param"]), "{r3}");
+    let vol3 = total_volume(&mut opened);
+    assert!((vol3 - (vol2 + 1300.0)).abs() < 1e-5, "link parameter edit volume mismatch: {vol2} -> {vol3}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Persistent `READS` must re-evaluate when either app/kernel build versions change or a linked
+/// file is re-saved cleanly without model changes (preserving existing re-save semantics).
+#[test]
+fn disk_reads_re_evaluates_on_version_mismatch_and_resaved_file() {
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch("disk-version-and-resave");
+    let _disk_guard = super::link_reads_cache::DiskCacheTestGuard::new(dir.join("disk-reads-cache"));
+    let part_path = dir.join("part.sc");
+    let master_path = dir.join("master.sc");
+    save_box(&part_path, 10.0);
+    {
+        let mut asm = Session::default();
+        run(&mut asm, "component.insert_design", json!({"path": &part_path, "name": "Part"}));
+        run(&mut asm, "file.save", json!({"path": &master_path}));
+    }
+
+    // Warm hit with matching build identity.
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": &master_path}));
+    super::EVALUATED.with(|n| n.replace(0));
+    assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+    assert_eq!(super::EVALUATED.with(Cell::get), 0);
+
+    // 1. App version mismatch invalidates disk `READS` and forces re-evaluation.
+    {
+        let _ver = super::link_reads_cache::TestVersionOverrideGuard::app_version("0.0.0-next");
+        super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        super::EVALUATED.with(|n| n.replace(0));
+        assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+        assert_eq!(super::EVALUATED.with(Cell::get), 1, "app version change must re-evaluate");
+    }
+
+    // 2. Evaluation source identity (`import_store_identity()`) mismatch invalidates disk `READS`.
+    {
+        let _store = super::link_reads_cache::TestVersionOverrideGuard::store_identity(Some("other-eval-source"));
+        super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        super::EVALUATED.with(|n| n.replace(0));
+        assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+        assert_eq!(super::EVALUATED.with(Cell::get), 1, "evaluation identity change must re-evaluate");
+    }
+
+    // 3. Engine source commit mismatch invalidates disk `READS`.
+    {
+        let _commit = super::link_reads_cache::TestVersionOverrideGuard::commit("other-commit");
+        super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        super::EVALUATED.with(|n| n.replace(0));
+        assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+        assert_eq!(super::EVALUATED.with(Cell::get), 1, "source commit change must re-evaluate");
+    }
+
+    // The other build's read took the place of this one's: read once, and this build's is kept again.
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    super::EVALUATED.with(|n| n.replace(0));
+    assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+    assert_eq!(super::EVALUATED.with(Cell::get), 1, "another build's entry must not be used");
+
+    // 4. Missing `import_store_identity()` (untrusted source / no persistent kernel cache) and
+    //    `NO_MODEL_CACHE` neither read nor write on disk.
+    let none_cache_dir = dir.join("none-identity-cache");
+    {
+        let _disk = super::link_reads_cache::DiskCacheTestGuard::new(none_cache_dir.clone());
+        let _store = super::link_reads_cache::TestVersionOverrideGuard::store_identity(None);
+        super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        super::EVALUATED.with(|n| n.replace(0));
+        assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+        assert_eq!(super::EVALUATED.with(Cell::get), 1, "None store identity must skip disk cache");
+    }
+    assert!(super::link_reads_cache::test_cache_file_paths(&none_cache_dir).is_empty(), "None store identity must write nothing on disk");
+
+    let nomc_cache_dir = dir.join("no-model-cache-dir");
+    {
+        let _disk = super::link_reads_cache::DiskCacheTestGuard::new(nomc_cache_dir.clone());
+        let _nomc = super::link_reads_cache::TestVersionOverrideGuard::no_model_cache();
+        super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        super::EVALUATED.with(|n| n.replace(0));
+        assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+        assert_eq!(super::EVALUATED.with(Cell::get), 1, "NO_MODEL_CACHE must skip disk cache");
+    }
+    assert!(super::link_reads_cache::test_cache_file_paths(&nomc_cache_dir).is_empty(), "NO_MODEL_CACHE must write nothing on disk");
+
+    // Nested guards must restore the outer disk cache so the unchanged file still hits disk before re-saving.
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    super::EVALUATED.with(|n| n.replace(0));
+    assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+    assert_eq!(super::EVALUATED.with(Cell::get), 0, "outer disk cache must remain active after nested guards drop");
+
+    // 5. Re-saving the linked file without its model changes its raw bytes and re-evaluates once.
+    {
+        let mut p = Session::default();
+        run(&mut p, "doc.open", json!({"path": &part_path}));
+        run(&mut p, "file.save", json!({"cache": false}));
+    }
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    super::EVALUATED.with(|n| n.replace(0));
+    assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+    assert_eq!(super::EVALUATED.with(Cell::get), 1, "re-saved part must re-evaluate");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_reads_tightens_cache_dir_permissions_to_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch("disk-unix-perms");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cache_dir = dir.join("disk-reads-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _disk_guard = super::link_reads_cache::DiskCacheTestGuard::new(cache_dir.clone());
+    let part_path = dir.join("part.sc");
+    let master_path = dir.join("master.sc");
+    save_box(&part_path, 10.0);
+    {
+        let mut asm = Session::default();
+        run(&mut asm, "component.insert_design", json!({"path": &part_path, "name": "Part"}));
+        run(&mut asm, "file.save", json!({"path": &master_path}));
+    }
+
+    let mode = std::fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "disk READS cache folder must be owner-only (0700), got {mode:o}");
+    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o755, "parent cache folder permissions must remain untouched");
+    let entries = super::link_reads_cache::test_cache_file_paths(&cache_dir);
+    assert!(!entries.is_empty(), "expected cache entry inside tightened dir");
+    for entry in &entries {
+        let mode = std::fs::metadata(entry).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "disk READS cache entry {} must be owner-only (0600), got {mode:o}", entry.display());
+    }
+
+    // Entry written into the tightened cache directory is still read back on cold open.
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": &master_path}));
+    super::EVALUATED.with(|n| n.replace(0));
+    assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+    assert_eq!(super::EVALUATED.with(Cell::get), 0, "persisted entry in 0700 cache dir must be read back");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A design reached through a symlinked folder: the link typed through the symlink and the one the
+/// reopened design leads back to (the folder's real path) are one file, so a cold open evaluates
+/// nothing again (macOS's temporary folder is itself behind a symlink).
+#[cfg(unix)]
+#[test]
+fn disk_reads_hit_for_a_design_under_a_symlinked_folder() {
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch("disk-symlinked-folder");
+    let _disk_guard = super::link_reads_cache::DiskCacheTestGuard::new(dir.join("disk-reads-cache"));
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    let linked = dir.join("linked");
+    std::os::unix::fs::symlink(dir.join("real"), &linked).unwrap();
+    let part_path = linked.join("part.sc");
+    let master_path = linked.join("master.sc");
+    save_box(&part_path, 10.0);
+
+    let mut asm = Session::default();
+    run(&mut asm, "component.insert_design", json!({"path": &part_path, "name": "Part"}));
+    run(&mut asm, "file.save", json!({"path": &master_path}));
+    super::EVALUATED.with(|n| n.replace(0));
+    assert_eq!(run(&mut asm, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+    assert_eq!(super::EVALUATED.with(Cell::get), 0, "the session that inserted the link has read it");
+
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    super::clear_file_digests();
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": &master_path}));
+    super::EVALUATED.with(|n| n.replace(0));
+    assert_eq!(run(&mut opened, "component.update_links", json!({}))["unchanged"], json!(["Part"]));
+    assert_eq!(super::EVALUATED.with(Cell::get), 0, "a cold open finds the read kept on disk");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Corrupted/truncated cache files and unwritable cache folders are ignored cleanly without errors,
+/// and pruning keeps disk `READS` bounded to `READS_SIZE`.
+#[test]
+fn disk_reads_ignores_corrupt_entries_and_bounds_cache_size() {
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch("disk-corrupt-and-bounds");
+    let cache_dir = dir.join("disk-reads-cache");
+    let part_path = dir.join("part.sc");
+    let master_path = dir.join("master.sc");
+    save_box(&part_path, 10.0);
+    {
+        let _disk_guard = super::link_reads_cache::DiskCacheTestGuard::new(cache_dir.clone());
+        let mut asm = Session::default();
+        run(&mut asm, "component.insert_design", json!({"path": &part_path, "name": "Part"}));
+        run(&mut asm, "file.save", json!({"path": &master_path}));
+    }
+
+    // Truncate every cached JSON entry on disk and verify cold open recovers cleanly.
+    let files = super::link_reads_cache::test_cache_file_paths(&cache_dir);
+    assert!(!files.is_empty(), "expected persisted READS file on disk");
+    for f in &files {
+        std::fs::write(f, b"{\"truncated\":").unwrap();
+    }
+    {
+        let _disk_guard = super::link_reads_cache::DiskCacheTestGuard::new(cache_dir.clone());
+        super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": &master_path}));
+        super::EVALUATED.with(|n| n.replace(0));
+        let reply = run(&mut opened, "component.update_links", json!({}));
+        assert_eq!(reply["failed"], json!([]), "{reply}");
+        assert_eq!(reply["unchanged"], json!(["Part"]), "{reply}");
+        assert_eq!(super::EVALUATED.with(Cell::get), 1, "truncated cache entry must fall back to evaluation");
+    }
+
+    // Unwritable cache folder (a regular file masquerading as parent directory) must never fail.
+    let blocker = dir.join("not-a-dir");
+    std::fs::write(&blocker, b"blocker").unwrap();
+    {
+        let _disk_guard = super::link_reads_cache::DiskCacheTestGuard::new(blocker.join("cache"));
+        super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": &master_path}));
+        let reply = run(&mut opened, "component.update_links", json!({}));
+        assert_eq!(reply["failed"], json!([]), "{reply}");
+        assert_eq!(reply["unchanged"], json!(["Part"]), "{reply}");
+    }
+
+    // Pruning respects entry count and total byte bounds.
+    let prune_dir = dir.join("prune");
+    std::fs::create_dir_all(&prune_dir).unwrap();
+    for i in 0..10 {
+        std::fs::write(prune_dir.join(format!("e_{i:02}.json")), vec![b'x'; 64]).unwrap();
+    }
+    super::link_reads_cache::prune_dir(&prune_dir, 4, u64::MAX);
+    assert_eq!(super::link_reads_cache::test_cache_file_paths(&prune_dir).len(), 4);
+    super::link_reads_cache::prune_dir(&prune_dir, 10, 128);
+    assert_eq!(super::link_reads_cache::test_cache_file_paths(&prune_dir).len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On a cold open hitting disk `READS`, inherited properties and consolidated linked materials are
+/// still repaired without re-evaluating the source design.
+#[test]
+fn disk_reads_repairs_inherited_shifted_materials_and_metadata_cold() {
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch("disk-cold-repair-materials");
+    let _disk_guard = super::link_reads_cache::DiskCacheTestGuard::new(dir.join("disk-reads-cache"));
+    let part_path = dir.join("part.sc");
+    let master_path = dir.join("master.sc");
+    {
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+        p.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+            name: "Custom alloy".into(),
+            density: 4.2,
+            origin: None,
+            appearance: None,
+            physical_card: None,
+        });
+        run(&mut p, "material.assign", json!({"bodies": ["Plate"], "material": "Custom alloy"}));
+        run(&mut p, "document.metadata.set", json!({"values": {"part_number": "PN-42", "description": "Cached Bracket"}}));
+        run(&mut p, "file.save", json!({"path": &part_path}));
+    }
+
+    let canonical_material;
+    {
+        let mut asm = Session::default();
+        // Conflicting assembly-local material shifts the inherited link copy name on insert.
+        asm.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+            name: "Custom alloy".into(),
+            density: 7.9,
+            origin: None,
+            appearance: None,
+            physical_card: None,
+        });
+        let _c1 = run(&mut asm, "component.insert_design", json!({"path": &part_path, "name": "BracketA"}))["component"].as_u64().unwrap();
+        let c2 = run(&mut asm, "component.insert_design", json!({"path": &part_path, "name": "BracketB", "translate": [30, 0, 0]}))["component"]
+            .as_u64()
+            .unwrap();
+        canonical_material = asm.doc.body_material("Plate").to_string();
+        assert_ne!(canonical_material, "Custom alloy", "conflict must initially shift inherited material name");
+        // Simulate a shifted duplicate `(linked N)` material copy and missing metadata on BracketB:
+        // a cold `update_links` hitting disk `READS` must still consolidate the shifted copy and
+        // restore missing inherited metadata without re-evaluating the source design.
+        let body_b = asm.model.state().bodies.iter().find(|b| b.feature == asm.doc.links[&c2].feature).unwrap().name.clone();
+        let mut dup = asm.doc.user_material(&canonical_material).unwrap().clone();
+        dup.name = "Custom alloy (linked 101)".into();
+        let dup_fp = solidcraft_doc::LinkedBodyProperties::fingerprint(&dup).unwrap();
+        {
+            let doc = asm.doc_mut();
+            doc.materials.insert(body_b, dup.name.clone());
+            let link_b = doc.links.get_mut(&c2).unwrap();
+            link_b.inherited[0].material.clone_from(&dup.name);
+            link_b.inherited[0].material_fingerprint = Some(dup_fp);
+            link_b.inherited_metadata = Default::default();
+            doc.user_materials.push(dup);
+            if let Some(comp) = doc.components.iter_mut().find(|c| c.id == c2) {
+                comp.metadata = Default::default();
+            }
+        }
+        run(&mut asm, "file.save", json!({"path": &master_path}));
+    }
+
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    super::clear_file_digests();
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": &master_path}));
+    super::EVALUATED.with(|n| n.replace(0));
+    let reply = run(&mut opened, "component.update_links", json!({}));
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    assert_eq!(super::EVALUATED.with(Cell::get), 0, "cold repair must still skip re-evaluating part");
+    let comp_b = opened.doc.components.iter().find(|c| c.name == "BracketB").unwrap();
+    let body_b = opened.model.state().bodies.iter().find(|b| b.feature == opened.doc.links[&comp_b.id].feature).unwrap().name.clone();
+    assert_eq!(opened.doc.body_material(&body_b), canonical_material);
+    assert!(
+        !opened.doc.user_materials.iter().any(|m| m.name == "Custom alloy (linked 101)"),
+        "shifted duplicate linked material copy must be consolidated and pruned"
+    );
+    assert_eq!(comp_b.metadata.part_number(), Some("PN-42"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The images a design gains or changes on the same bodies are taken by Update Links after a
+/// restart too: the read kept on disk, made when another design read the file, says which pictures
+/// the design has. With the same pictures it still spares the design's evaluation.
+#[test]
+fn disk_reads_tell_a_gained_or_changed_picture_on_the_same_bodies() {
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch("disk-pictures");
+    let _disk_guard = super::link_reads_cache::DiskCacheTestGuard::new(dir.join("disk-reads-cache"));
+    let png = |w: u32, h: u32| {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(w.to_be_bytes());
+        b.extend(h.to_be_bytes());
+        b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        crate::tests::image_file(&b)
+    };
+    let file = dir.join("board.sc");
+    let save_board = |picture: Option<String>| {
+        let mut board = Session::default();
+        run(&mut board, "solid.box", json!({"length": 40, "width": 20, "height": 5, "name": "Board"}));
+        if let Some(picture) = picture {
+            run(&mut board, "canvas.decal", json!({"path": picture, "face": [20, 10, 5], "width": 10, "name": "Top"}));
+        }
+        run(&mut board, "file.save", json!({"path": file}));
+    };
+    let restart = || {
+        super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        super::clear_file_digests();
+    };
+    save_board(None);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file}));
+    assert!(s.doc.canvases.is_empty());
+    for (case, w) in [("gained", 20), ("changed", 30)] {
+        save_board(Some(png(w, 10)));
+        // Another design reads the file, so this one finds a read of the same bodies on disk.
+        run(&mut Session::default(), "component.insert_design", json!({"path": file}));
+        restart();
+        let updated = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{case}: {updated}");
+        assert_eq!(s.doc.canvases.iter().map(|c| c.pixels).collect::<Vec<_>>(), [[w, 10]], "{case}");
+    }
+    restart();
+    super::EVALUATED.with(|n| n.replace(0));
+    let again = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(again["updated"], json!([]), "{again}");
+    assert_eq!(super::EVALUATED.with(Cell::get), 0, "the read kept on disk is used for a link with an image");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Named cold-open benchmark: 300 unique filleted leaf `.sc` parts (> old `READS_SIZE = 256`)
+/// saved with embedded bodies in a master assembly, opened cold with empty in-memory `READS` and
+/// `DIGESTS` (warm disk `READS`), followed by `component.update_links {}`.
+///
+/// Run in `--release` on a quiet machine:
+/// `cargo test --release -p solidcraft-engine --lib -- cmd::component_link::reads_tests::bench_cold_open_update_links_unchanged_assembly --exact --ignored --nocapture`
+#[test]
+#[ignore = "bench: cold-open component.update_links on 300 unchanged native leaf links"]
+fn bench_cold_open_update_links_unchanged_assembly() {
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let links = 300usize;
+    let persistent = std::env::var_os("SC_BENCH_UPDATE_LINKS_DIR").map(PathBuf::from);
+    let dir = persistent.clone().unwrap_or_else(|| scratch("bench-cold-update-links"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache_dir = dir.join("disk-reads-cache");
+    let _disk_guard = super::link_reads_cache::DiskCacheTestGuard::new(cache_dir.clone());
+    let master_path = dir.join("master.sc");
+    if !master_path.is_file() {
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "H", "expression": "10 mm"}));
+        run(&mut part, "solid.box", json!({"length": 30, "width": 20, "height": "H", "body_name": "Plate"}));
+        run(&mut part, "solid.cylinder", json!({"diameter": 6, "height": 40, "base": [15, 10, -1], "operation": "cut", "name": "Hole"}));
+        run(&mut part, "solid.fillet", json!({"edges": [[15, 0, 0]], "radius": 1.0, "body": "Plate"}));
+        let mut asm = Session::default();
+        for i in 0..links {
+            let h = format!("{:.1} mm", 10.0 + (i as f64) * 0.1);
+            run(&mut part, "parameters.change", json!({"name": "H", "expression": h}));
+            let part_path = dir.join(format!("part_{i:03}.sc"));
+            run(&mut part, "file.save", json!({"path": &part_path}));
+            run(&mut asm, "component.insert_design", json!({"path": &part_path, "name": format!("Part{i:03}"), "translate": [i * 35, 0, 0]}));
+        }
+        run(&mut asm, "file.save", json!({"path": &master_path}));
+    }
+
+    // Case A: cold process with EMPTY disk READS cache (first update after install/upgrade: must
+    // evaluate 300 parts and persist 300 disk READS entries).
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    super::clear_file_digests();
+    let mut empty_opened = Session::default();
+    run(&mut empty_opened, "doc.open", json!({"path": &master_path}));
+
+    super::EVALUATED.with(|n| n.replace(0));
+    let empty_start = std::time::Instant::now();
+    let empty_reply = run(&mut empty_opened, "component.update_links", json!({}));
+    let empty_ms = empty_start.elapsed().as_secs_f64() * 1e3;
+    let empty_evaluated = super::EVALUATED.with(Cell::get);
+    assert_eq!(empty_reply["updated"], json!([]), "{empty_reply}");
+    assert_eq!(empty_reply["failed"], json!([]), "{empty_reply}");
+    assert_eq!(empty_reply["unchanged"].as_array().map(Vec::len), Some(links), "{empty_reply}");
+    println!("BENCH_COLD_UPDATE_LINKS_EMPTY links={links} ms={empty_ms:.2} evaluated={empty_evaluated}");
+
+    // Case B: cold process with WARM disk READS cache (in-memory READS and DIGESTS cleared again).
+    super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    super::clear_file_digests();
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": &master_path}));
+
+    super::EVALUATED.with(|n| n.replace(0));
+    let start = std::time::Instant::now();
+    let reply = run(&mut opened, "component.update_links", json!({}));
+    let ms = start.elapsed().as_secs_f64() * 1e3;
+    let evaluated = super::EVALUATED.with(Cell::get);
+    assert_eq!(reply["updated"], json!([]), "{reply}");
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    assert_eq!(reply["unchanged"].as_array().map(Vec::len), Some(links), "{reply}");
+    println!("BENCH_COLD_UPDATE_LINKS links={links} ms={ms:.2} evaluated={evaluated}");
+    if persistent.is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

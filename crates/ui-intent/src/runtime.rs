@@ -10,6 +10,7 @@ use crate::{
 #[derive(Debug, PartialEq)]
 pub enum IntentOutcome {
     Handled(Vec<Effect>),
+    Refused(String),
     Stale,
     Unroutable,
     Invalid,
@@ -87,7 +88,7 @@ impl<Cx> Runtime<Cx> {
             let root = module.describe(cx);
             match description_ids(id, &root) {
                 Ok(_) => {
-                    frame.modules.push(Described { module: id.clone(), role: module.role(), instance: module.instance(), root });
+                    frame.modules.push(Described { module: id.clone(), role: module.role(), instance: module.instance_in(cx), root });
                 }
                 Err(errors) => {
                     invalid.push((id.clone(), errors));
@@ -99,7 +100,7 @@ impl<Cx> Runtime<Cx> {
 
     pub fn fill(&self, cx: &Cx, module: &ModuleId, key: &str) -> Option<Node> {
         let provider = self.modules.get(module)?;
-        let epoch = provider.instance();
+        let epoch = provider.instance_in(cx);
         let subtree = provider.fill(cx, key)?;
         self.remember(module, epoch, validate_tree(&subtree, Some(module)).ok()?);
         Some(subtree)
@@ -110,7 +111,7 @@ impl<Cx> Runtime<Cx> {
         let module = self.modules.get(id)?;
         let placement = module.placement(cx);
         if previous.is_none_or(|old| !std::sync::Arc::ptr_eq(old, &placement)) {
-            if placement.module != *module.id() || placement.role != module.role() || placement.instance != module.instance() {
+            if placement.module != *module.id() || placement.role != module.role() || placement.instance != module.instance_in(cx) {
                 return None;
             }
             description_ids(module.id(), &placement.root).ok()?;
@@ -122,7 +123,7 @@ impl<Cx> Runtime<Cx> {
     pub fn rows(&self, cx: &Cx, node: &Node, start: u32, len: u32) -> Option<RowWindow> {
         let NodeKind::Collection(collection) = &node.kind else { return None };
         let module = self.modules.get(node.id.first_segment())?;
-        let epoch = module.instance();
+        let epoch = module.instance_in(cx);
         let window = module.rows(cx, &node.id, start, len)?;
         self.remember(module.id(), epoch, validate_window(&node.id, collection.total_rows, &window, module.id()).ok()?);
         Some(window)
@@ -183,7 +184,7 @@ impl<Cx> Runtime<Cx> {
                 report.unroutable.push(intent);
                 continue;
             };
-            if intent.instance != module.instance() {
+            if intent.instance != module.instance_in(cx) {
                 report.outcomes.insert(post.sequence, IntentOutcome::Stale);
                 report.stale.push(intent);
                 continue;
@@ -226,13 +227,20 @@ impl<Cx> Runtime<Cx> {
                 continue;
             }
             let epoch = intent.instance.clone();
-            let outcome = module.handle(cx, intent);
+            let outcome = module.try_handle(cx, intent);
             // A handler can change any module's description through the shared context.
             targets.clear();
             let id = module.id();
-            if module.instance() != epoch {
+            if module.instance_in(cx) != epoch {
                 self.fetched.get_mut().remove(id);
             }
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(reason) => {
+                    report.outcomes.insert(post.sequence, IntentOutcome::Refused(reason));
+                    continue;
+                }
+            };
             report.handled += 1;
             report.undo.push((id.clone(), outcome.undo));
             for effect in &outcome.effects {

@@ -74,6 +74,32 @@ pub trait TrimmedFace {
     fn boundary_samples(&mut self, samples_per_curve: u16) -> Option<Vec<[f64; 2]>>;
 }
 
+/// A point of a face with the area of the face it stands for (the router's
+/// `Body::area_samples`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AreaSample {
+    /// The face, by its index in the body's faces.
+    pub face: usize,
+    /// The point, on the face's own surface inside its trims, in model coordinates (mm).
+    pub point: [f64; 3],
+    /// The area of the face it stands for (mm²); 0 for a point of the face's trims, read so
+    /// that the edges and vertices are too.
+    pub area: f64,
+}
+
+/// Points on every face of a body, each with the area it stands for (the router's
+/// `Body::area_samples`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AreaSamples {
+    /// The spacing the points were placed at (mm): the one asked for, or coarser, to keep to
+    /// about as many points as asked for at most.
+    pub spacing: f64,
+    /// The points, face by face.
+    pub points: Vec<AreaSample>,
+    /// The faces that gave no point: the kernel could not open, cut or evaluate them.
+    pub unsampled: Vec<usize>,
+}
+
 /// Where a ray meets a face of a body (the router's `Body::face_hits_by_ray`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FaceHit {
@@ -215,6 +241,19 @@ pub struct MembersClosest {
     pub to: [f64; 3],
 }
 
+/// A face of a body of several solids, against the faces of its other solids, on the exact geometry:
+/// two solids of one body that touch have faces that lie on each other, where a point names either.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TouchingFace {
+    /// A point inside the face where no face of another solid lies. `None` where one lies at every
+    /// point tried.
+    pub free: Option<[f64; 3]>,
+    /// A point inside the face: `free`, or else one where another solid's face lies.
+    pub point: Option<[f64; 3]>,
+    /// Whether a face of another solid lies on part of it or all of it.
+    pub touched: bool,
+}
+
 /// A query the kernel refuses, in its words: a view not a finite unit vector, a size not
 /// finite and positive, an edge or face it cannot read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -254,10 +293,15 @@ pub trait Queries: Backend {
     fn query_outline_stretches(&self, query: &Self::Query<'_>, view: Vec3, size: f64) -> Result<Vec<OutlineStretch>, QueryRefused>;
     /// How far `p` is from edge `e`.
     fn query_edge_distance(&self, query: &Self::Query<'_>, e: usize, p: Vec3, sag: f64) -> Option<f64>;
+    /// As [`Queries::query_edge_distance`], from `points`, the edge's own
+    /// [`Queries::query_edge_points`] taken once by a caller measuring many points from one edge.
+    fn query_edge_distance_from(&self, query: &Self::Query<'_>, e: usize, points: &[(f64, Vec3)], p: Vec3) -> Option<f64>;
     /// The parameters on face `f` of `p`, a point within `accept` mm of its surface.
     fn query_face_uv(&self, query: &Self::Query<'_>, f: usize, p: Vec3, accept: f64) -> Option<[f64; 2]>;
     /// Face `f`'s unit normal at its parameters `uv`, out of the material.
     fn query_face_normal(&self, query: &Self::Query<'_>, f: usize, uv: [f64; 2]) -> Option<Vec3>;
+    /// Exact point on face `f`'s parameter surface at `uv`.
+    fn query_face_point(&self, query: &Self::Query<'_>, f: usize, uv: [f64; 2]) -> Option<Vec3>;
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops or
     /// within `accept` mm of one of them.
     fn query_face_contains(&self, query: &Self::Query<'_>, f: usize, p: Vec3, accept: f64) -> bool;
@@ -276,6 +320,39 @@ pub trait Queries: Backend {
     /// exactly, nearest first, and the first face it could not test (and may reach), if any. A
     /// meeting given is certain; the untested face could come before it.
     fn query_ray_known(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>);
+    /// Partial wall-segment answer; backends without certified enclosures retain uncertainty.
+    fn query_ray_known_in_segment(
+        &self,
+        query: &Self::Query<'_>,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.query_ray_known(query, o, d, accept, reach)
+    }
+    /// Nearest point on the body's analytic faces strictly inside the ball about `center` of
+    /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it.
+    fn query_closest_in_ball_known(
+        &self,
+        query: &Self::Query<'_>,
+        center: Vec3,
+        radius: f64,
+        accept: f64,
+    ) -> (Option<(f64, usize, Vec3)>, Vec<usize>);
+    /// Whether manifold edge `edge` meets its two adjacent faces outward (`Some(true)`, convex) or
+    /// inward (`Some(false)`, concave) by more than `min_angle_rad` radians; `None` when it cannot
+    /// be classified.
+    fn query_sharp_edge_side(&self, query: &Self::Query<'_>, edge: usize, min_angle_rad: f64, accept: f64) -> Option<bool>;
+    /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
+    /// more than `min_angle_rad` radians.
+    fn query_sharp_convex_edges(&self, query: &Self::Query<'_>, min_angle_rad: f64, accept: f64) -> Vec<(usize, [f64; 2])>;
+    /// Whether `p` lies within `margin` mm of any edge span `(edge, [t_lo, t_hi])` in `edges`.
+    fn query_point_near_edges(&self, query: &Self::Query<'_>, edges: &[(usize, [f64; 2])], p: Vec3, margin: f64) -> bool;
+    /// Conformingly subdivide coarse planar or straight-ruling triangles of `source` (decided from
+    /// `record`'s exact face surfaces) for analysis sampling so planar faces gain interior vertices
+    /// while keeping `0..source.positions.len()` untouched.
+    fn subdivide_flat_edges(&self, source: &cad_mesh::Mesh, record: &Brep, max_edge: f64, max_verts: usize) -> Option<cad_mesh::Mesh>;
 
     /// Whether cylinder face `f`'s parameterisation puts the angle round its axis in `v` and its
     /// axial coordinate in `u`. `None` when `f` is out of range, not a cylinder, or cannot be

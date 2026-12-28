@@ -11,18 +11,19 @@
 //! keep ([`sheet_face_name`]) are read here too; no sheet names a face so now.
 
 use cad_geom::det::DetMath;
-use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 
+use crate::display_units::DecimalMarker;
 use crate::expr::{self, Kind, Value};
 use crate::{DocError, Document, Result};
 
 #[path = "sheet_face_names.rs"]
 mod face_names;
 pub use crate::sheet_surface_convert::bend_edge_names;
-pub(crate) use face_names::{FOLD_ROLE, FaceNamer, FaceRole, carried, carried_from, fold_cap_roles, ranked};
+pub(crate) use face_names::{FOLD_ROLE, FaceNamer, FaceRole, carried, carried_from, carried_joined, fold_cap_roles, ranked};
 
 /// The most work one sheet's flat may take (see [`FlatWork`]).
 const MAX_FLAT_WORK: usize = 500_000_000;
@@ -366,6 +367,76 @@ impl BendReliefShape {
     pub fn is_rectangular(&self) -> bool {
         *self == BendReliefShape::Rectangular
     }
+}
+
+/// The narrowest bend relief that is cut: a narrower one would leave hairline edges.
+pub const MIN_BEND_RELIEF: f64 = 0.01;
+
+/// The shape of the relief a segment of an edge flange asks for at the junction after it
+/// (`sheet.flange`'s `segments[].relief.shape`). It is not a [`ReliefShape`]: a corner relief has
+/// no `straight` or `obround`, and a junction has no `round`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JunctionShape {
+    /// No relief: the two bends butt, and only stretches that bend to opposite sides are parted.
+    #[default]
+    Notch,
+    /// A notch with straight sides running along the junction and a straight inner end square to
+    /// them.
+    Straight,
+    /// The same rectangle as [`JunctionShape::Straight`]: the junction's frame makes both so.
+    Rectangular,
+    /// A notch with straight sides closed by a half round of half its width, open at the far edge.
+    Obround,
+    /// Nothing cut out: the junction's own zero-width slit, started `depth` deeper into the parent
+    /// panel and made whichever sides the two stretches bend to.
+    Tear,
+}
+
+impl JunctionShape {
+    /// The names a junction relief takes, in the order its refusals list them.
+    pub const NAMES: &[&str] = &["straight", "rectangular", "obround", "tear", "notch"];
+
+    /// The shape named `s` (any case, spaces round it); none for a name a junction does not take.
+    pub fn parse(s: &str) -> Option<JunctionShape> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "notch" => Some(JunctionShape::Notch),
+            "straight" => Some(JunctionShape::Straight),
+            "rectangular" => Some(JunctionShape::Rectangular),
+            "obround" => Some(JunctionShape::Obround),
+            "tear" => Some(JunctionShape::Tear),
+            _ => None,
+        }
+    }
+
+    /// Its name, as `parse` reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            JunctionShape::Notch => "notch",
+            JunctionShape::Straight => "straight",
+            JunctionShape::Rectangular => "rectangular",
+            JunctionShape::Obround => "obround",
+            JunctionShape::Tear => "tear",
+        }
+    }
+
+    /// Whether the relief takes material out of the flat (a notch of some width).
+    pub fn cuts_material(self) -> bool {
+        matches!(self, JunctionShape::Straight | JunctionShape::Rectangular | JunctionShape::Obround)
+    }
+}
+
+/// The bend relief a segment asks for at the junction after it, as the build takes it: `width`
+/// across the junction, centred on it, `depth` before the deeper of the two bend lines out to the
+/// nearer far edge (`sheet.flange`'s `segments[].relief`, with the rule's values where the
+/// segment gave none).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JunctionRelief {
+    /// Its shape.
+    pub shape: JunctionShape,
+    /// How far across the junction the notch is (mm).
+    pub width: f64,
+    /// How far past the deeper bend line the notch reaches into the parent panel (mm).
+    pub depth: f64,
 }
 
 /// How a rule's bend angles read in the DXF bend notes (a rule's `angle_display`). The bend
@@ -801,14 +872,46 @@ impl BendInfo {
     /// inner radius, times `scale` (a drawing's units per mm) with at most `digits` decimals. The
     /// one text a flat pattern's DXF and the folded sheet's bend notes both show.
     pub fn note(&self, display: AngleDisplay, scale: f64, digits: usize) -> String {
-        format!(
-            "B{} {} {}° R{}",
-            self.index,
-            if self.up { "UP" } else { "DOWN" },
-            compact_number(display.of(self.angle_deg), 3),
-            compact_number(self.radius * scale, digits)
-        )
+        self.note_in(display, scale, digits, &BendWords::default())
     }
+
+    /// [`BendInfo::note`] in a drawing's words and with its decimal mark: `B1 NACH OBEN 90° R2,5`.
+    pub fn note_in(&self, display: AngleDisplay, scale: f64, digits: usize, words: &BendWords) -> String {
+        let angle = compact_number(display.of(self.angle_deg), 3);
+        let radius = radius_text(self.radius * scale, digits);
+        let way = if self.up { &words.up } else { &words.down };
+        format!("B{} {way} {}° R{}", self.index, words.marker.written(&angle), words.marker.written(&radius))
+    }
+}
+
+/// The words a bend's note is written with, and its decimal mark: English and a point unless a
+/// drawing gives its own (#22084).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BendWords {
+    pub up: String,
+    pub down: String,
+    pub marker: DecimalMarker,
+}
+
+impl Default for BendWords {
+    fn default() -> Self {
+        BendWords { up: "UP".into(), down: "DOWN".into(), marker: DecimalMarker::Point }
+    }
+}
+
+/// A bend radius as a note shows it: at most `digits` decimals, but never `0` for a radius above
+/// zero: one that would round away (0.4 mm in a metre design) keeps two significant figures.
+fn radius_text(radius: f64, digits: usize) -> String {
+    let text = compact_number(radius, digits);
+    if text != "0" || !radius.is_finite() || radius <= 0.0 {
+        return text;
+    }
+    // 0.0004 shows its first figure at the fourth decimal; a second needs the fifth.
+    let mut decimals = digits;
+    while decimals < 20 && compact_number(radius, decimals) == "0" {
+        decimals += 1;
+    }
+    compact_number(radius, (decimals + 1).min(20))
 }
 
 /// A number as a note shows it: at most `digits` decimals, none when they are zeros (`90`, `2.5`).
@@ -856,8 +959,8 @@ pub fn loop_lies_on(lp: &Loop2, curves: &[Seg2]) -> bool {
 /// holds it: a cut of many holes beside a long text tests each hole against the few curves near
 /// it, not against every curve of the text.
 pub fn letters_among(regions: &[Region2], curves: &[Seg2], max: usize) -> Vec<Region2> {
-    // A curve's box is read off its polyline within a thousandth: grown well past that and the
-    // loop's own tolerance, no curve a point of the region lies on is left out.
+    // A curve's box is its own, to round-off: grown well past that and the loop's own
+    // tolerance, no curve a point of the region lies on is left out.
     let boxes: Vec<Aabb2> = curves.iter().map(|c| c.bounds().inflated(0.01)).collect();
     regions
         .iter()
@@ -918,6 +1021,15 @@ pub fn not_sheet_metal(body: &str) -> String {
     format!("`{body}` is not a sheet metal body; a solid of even thickness becomes one with Recognize Sheet Metal (sheet.recognize)")
 }
 
+/// Why Refold is refused with no unfolded sheet to fold back: it only folds back a sheet that
+/// Unfold laid flat, and this design has none, so the refusal says what Refold is for and what
+/// bends an edge instead (#34334) — someone who wants to bend an edge can take Refold for the
+/// bending tool, the more so where the command's translated title reads as "bend again".
+pub fn no_unfolded_sheet() -> String {
+    "Refold folds back a sheet that Unfold laid flat, and this design has none: to bend an edge, start a sheet with Flange, then add an edge flange"
+        .into()
+}
+
 pub fn sheet_face_name(body: &str, face: &str) -> String {
     format!("sheet:{body}:{face}")
 }
@@ -933,6 +1045,30 @@ pub fn plane_sheet_face(plane: &crate::PlaneRef) -> Option<&str> {
         | crate::PlaneRef::Flipped { base, .. } => plane_sheet_face(base),
         _ => None,
     }
+}
+
+/// Recover an obsolete sheet attachment only when its saved geometry identifies exactly one
+/// current, history-verified face. Panel numbers are not face indices and must never be used
+/// as such. Keeping the saved axes also keeps sketch coordinates unchanged.
+pub(crate) fn recover_face_plane(st: &crate::ModelState, name: &str, picked: &Plane, at: Vec3) -> Option<Plane> {
+    let (body, _) = split_sheet_face_name(name)?;
+    if !at.is_finite() || !st.surface_sheets.iter().any(|sheet| sheet.body == body) {
+        return None;
+    }
+    let mut bodies = st.bodies.iter().filter(|b| b.name == body);
+    let (Some(body), None) = (bodies.next(), bodies.next()) else { return None };
+    if body.body.is_mesh() {
+        return None;
+    }
+    let names = crate::naming::names(body);
+    let tolerance = (body.body.size() * 1e-9).max(1e-7);
+    let mut candidates = (0..body.body.face_count()).filter(|&index| {
+        names.info.get(index).is_some_and(|info| info.verified)
+            && body.body.planar_face(index).is_some_and(|face| picked.matches_oriented_face(face.origin, face.normal(), 1.0 - 1e-9, tolerance))
+            && body.body.point_lies_on_face(index, at, tolerance).ok().flatten().is_some()
+    });
+    let (Some(_), None) = (candidates.next(), candidates.next()) else { return None };
+    Plane::new(picked.origin, picked.x, picked.y)
 }
 
 /// The body and the `<panel>:<side>` of a [`sheet_face_name`].
@@ -951,18 +1087,12 @@ pub fn sheet_edge_names(st: &crate::ModelState, pts: &[Vec3]) -> Vec<String> {
     sheet_edge_names_in(st, pts, |_| true)
 }
 
-/// Persistent names of free sheet edges at `pts`, restricted to `body` when named, else preferring
-/// sheets owned by `owner` before any subcomponent within `owner` (#25467). Sheets outside `owner`
-/// (hidden or inactive sibling/parent components) never match.
+/// Persistent names of the free edges at `pts` of the one sheet a feature on them works on: the
+/// `body` named, else the sheet the first of them is found on (see [`crate::eval::edge_sheet`]).
+/// Empty where that is none, or not one.
 pub fn sheet_edge_names_for(doc: &crate::Document, st: &crate::ModelState, body: &Option<crate::BodyName>, owner: u64, pts: &[Vec3]) -> Vec<String> {
-    if let Some(name) = body {
-        return sheet_edge_names_in(st, pts, |s| &s.body == name);
-    }
-    let exact = sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.model_body_component(b) == owner));
-    if exact.iter().any(|n| !n.is_empty()) {
-        return exact;
-    }
-    sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.component_within(doc.model_body_component(b), owner)))
+    let found = pts.first().and_then(|p| crate::eval::edge_sheet(doc, st, body, *p, owner)).and_then(|i| st.surface_sheets.get(i));
+    sheet_edge_names_in(st, pts, |s| found.is_some_and(|sheet| sheet.body == s.body))
 }
 
 fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&crate::SurfaceSheet) -> bool) -> Vec<String> {
@@ -972,7 +1102,9 @@ fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&c
                 .iter()
                 .filter(|s| !s.unfolded && allowed(s))
                 .find_map(|s| {
-                    s.free_edge_at(*p).ok().flatten()?;
+                    // A free edge of the outline, or one a cut across a joint left inside a
+                    // panel, which the flange takes into the outline (#25042).
+                    (matches!(s.free_edge_at(*p), Ok(Some(_))) || s.clone().take_cuts_into_panel_at(*p).is_some()).then_some(())?;
                     let b = st.body(&s.body)?;
                     crate::naming::edge_names_at(b, std::slice::from_ref(p)).into_iter().next().filter(|n| !n.is_empty())
                 })
@@ -1353,6 +1485,38 @@ mod tests {
 
     /// The included angle is what a bend leaves between its sides: 180° less the bend angle, so a
     /// 90° bend reads the same both ways. The bend's other numbers do not enter.
+    #[test]
+    fn a_bend_note_never_rounds_a_real_radius_to_zero() {
+        let bend = |radius: f64| BendInfo {
+            index: 1,
+            angle_deg: 90.0,
+            radius,
+            up: true,
+            allowance: 0.0,
+            k_factor: None,
+            length: 100.0,
+            start: Vec2::ZERO,
+            end: Vec2::new(100.0, 0.0),
+        };
+        // 0.4 mm in a metre design, 0.004 mm in inches, and radii the decimals already show.
+        for (radius, scale, digits, text) in [
+            (0.4, 0.001, 3, "B1 UP 90° R0.0004"),
+            (0.1, 1.0 / 25.4, 4, "B1 UP 90° R0.0039"),
+            (2.5, 1.0, 3, "B1 UP 90° R2.5"),
+            (1.0, 1.0 / 25.4, 4, "B1 UP 90° R0.0394"),
+            (0.0, 0.001, 3, "B1 UP 90° R0"),
+        ] {
+            assert_eq!(bend(radius).note(AngleDisplay::Bend, scale, digits), text, "radius {radius} scale {scale}");
+        }
+        // The same in a German drawing's words (#22084): each radius has the drawing's decimal mark, a small one's too.
+        let german = BendWords { up: "NACH OBEN".into(), down: "NACH UNTEN".into(), marker: DecimalMarker::Comma };
+        for (radius, scale, digits, text) in
+            [(2.5, 1.0, 3, "B1 NACH OBEN 90° R2,5"), (1.0, 1.0 / 25.4, 4, "B1 NACH OBEN 90° R0,0394"), (0.4, 0.001, 3, "B1 NACH OBEN 90° R0,0004")]
+        {
+            assert_eq!(bend(radius).note_in(AngleDisplay::Bend, scale, digits, &german), text, "radius {radius} scale {scale}");
+        }
+    }
+
     #[test]
     fn the_included_angle_is_180_less_the_bend_angle() {
         // 180 − 58 = 122, 180 − 90 = 90, 180 − 120 = 60.

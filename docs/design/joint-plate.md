@@ -1,6 +1,6 @@
 # Joint Plate: a plate over a tube joint, laid out by a chosen standard (#21885)
 
-Status: design for review. Nothing is built yet. The draft PR #21887 holds the claim.
+Status: being built in the stages of section 9; see the stage PRs. The draft PR #21887 holds the claim.
 
 A throwaway browser prototype of the dialog, with 20 linked cases, is on #21885. It is the
 reference for behaviour described here. Its code is not reused: it is plain JavaScript and
@@ -105,13 +105,13 @@ shape this design are below.
   - the dialog lives in `crates/ui-egui`;
   - nothing below L5 touches egui.
 - **Design format:**
-  - one new file, `crates/doc/src/format/pending/frame-joint-plates.rs`, modelled on
-    `pending/frame-gussets.rs`;
+  - one new file, `crates/doc/src/format/v96/frame-joint-plates.rs`, modelled on
+    `v67/frame-gussets.rs`;
   - older designs need no rewrite, since nothing existing changes.
 - **Lists:**
   - new UI strings go in `assets/locales/pending/joint-plate.json`;
   - attribution rows, if any, in `attribution/pending/joint-plate.md`;
-  - a new command icon follows `assets/AGENTS.md`, `assets/icons/ui/AGENTS.md` and the style guide.
+  - a new command icon follows `assets/AGENTS.md`, `crates/look/icons/AGENTS.md` and the style guide.
 - **WASM:** everything below the apps builds for `wasm32-unknown-unknown`.
 - **Clean room:** no commercial CAD product is used for reference values. Expected values in
   tests are analytic.
@@ -144,30 +144,33 @@ The owner chose A.
 ## 5. What exists to build on
 
 Found by reading the code at `origin/main` 0f7f2396e. XERJ searches confirmed the hole and
-preset hits but were stale on line numbers (its index predates this checkout). The file:line
-references below are from the checkout.
+preset hits but were stale on line numbers (its index predates this checkout). The frame member
+and sibling references below were brought up to `main` b60dc1fabc when stage 2 was ported onto
+it; the rest are from 0f7f2396e.
 
 **Frame members**
 
 | What | Where |
 |---|---|
-| `FeatureKind::FrameMember` | `crates/doc/src/document.rs:1503` |
-| `MemberProfile`, `Profile::RectTube{width,height,wall,outer_radius?,inner_radius?}` | `crates/doc/src/frame.rs:49`, `:383` |
-| `Profile::filled` (default outer radius 2 × wall), `Profile::size`, `Profile::region` | `frame.rs:624`, `:670`, `:696` |
-| Evaluated members (`ModelState.frame_members`) | `crates/doc/src/eval.rs:1118`, lookup `:1776` |
-| Member section (start plane, length, profile, open ends) | `eval_frame::member_section`, `crates/doc/src/eval_frame.rs:2094` |
-| Member segments | `eval_frame.rs:2008` |
-| Face to member | `end_cap::member`, `crates/doc/src/end_cap.rs:48`; `eval_frame.rs:2395` |
+| `FeatureKind::FrameMember` | `crates/doc/src/document.rs:1976` |
+| `MemberProfile`, `Profile::RectTube{width,height,wall,outer_radius?,inner_radius?}` | `crates/doc/src/frame.rs:54`, `:388` |
+| `Profile::filled` (default outer radius 2 × wall), `Profile::size`, `Profile::region` | `frame.rs:679`, `:725`, `:751` |
+| Evaluated members (`ModelState.frame_members`) | `crates/doc/src/eval.rs:1319`, lookup `:2208` |
+| Member section (start plane, length, profile, open ends) | `eval_frame::member_section`, `crates/doc/src/eval_frame.rs:2308` |
+| Member segments | `eval_frame.rs:2206` |
+| Face to member | `end_cap::member`, `crates/doc/src/end_cap.rs:48`; `eval_frame.rs:2609` |
 | Member axis | `end_cap.rs:60` |
 
 **Siblings to model on**
 - Gusset is the closest pattern: two face picks captured with `sketch::face::capture`, member
-  identity kept with the plane, geometry from `solidcore_ops::frame_gusset`, then extruded.
-  - Command: `crates/engine/src/cmd/frame_gusset.rs:12–40`
-  - Feature: `crates/doc/src/gusset.rs:19,38,117,141`
+  identity kept with the plane, geometry through the kernel interface
+  (`solidcraft_kernel::gusset_prepare`: the `Frames` trait in `crates/feature-frames/src/frames_api.rs`,
+  whose solidcore backend calls `solidcore_ops::frame_gusset`), then extruded.
+  - Command: `crates/engine/src/cmd/frame_gusset.rs:11–40`
+  - Feature: `crates/doc/src/gusset.rs:13,20,120,153`
   - Dialog: `crates/ui-egui/src/dialogs_gusset.rs`
 - Mounting Plate is a second example of the same pieces.
-  - Command: `crates/engine/src/cmd/frame.rs:79,130`
+  - Command: `crates/engine/src/cmd/frame.rs:98,149`
   - Feature: `crates/doc/src/frame_plate.rs`
   - Dialog: `crates/ui-egui/src/dialogs_frame_plate.rs`
 
@@ -184,7 +187,7 @@ references below are from the checkout.
 **Welds**
 - No weld feature exists yet.
 - Fillet beads: `solidcore/crates/solidcore-ops/src/bead.rs:22,59`. Not yet called from `crates/`.
-- Spot welds: `crates/doc/src/weld_spot.rs`.
+- Spot welds: `crates/feature-weld/src/weld_spot.rs`.
 - Open work: #15131 (weld tool, PR #21664), #18500 (groove welds), #17916 (beads meeting at a
   vertex).
 
@@ -493,7 +496,12 @@ on rule values and lengths, not coordinates.
 
 **What evaluation does:**
 1. Resolves the members from `ModelState.frame_members`.
-2. Calls the layout geometry.
+2. Calls the layout through `crates/feature-frames`, as Gusset does: doc calls
+   `solidcraft_feature_frames::frames_route::joint_plate_joint` and `joint_plate_layout`, which
+   run the recipe in `solidcraft_feature_frames::ops::frame_joint_plate` (the plate's choices in
+   `solidcraft_feature_frames::joint_plate`, its geometry in `cad_geom::plate_layout`, the packers'
+   hole subtraction through `solidcraft_kernel::planar_regions_boolean`). The values cross as
+   `solidcraft_feature_frames::joint_plate_data`.
 3. Builds the plate bodies by extruding the region with holes, adding the bevels and chamfers on
    the edges.
 4. Builds the packer bodies.

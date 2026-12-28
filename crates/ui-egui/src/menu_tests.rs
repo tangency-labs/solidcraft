@@ -171,10 +171,15 @@ fn a_sketch_curve_in_the_viewport_offers_the_sketch_menu() {
     };
     app.run("select.set", json!({"items": [{"type": "external_sketch_curve", "sketch": sketch, "id": curve}]})).unwrap();
     let items = context_menu::items(&app, &Target::Viewport);
-    // Item for item the browser row's menu, with the viewport's Clear Selection after it.
+    // Item for item the browser row's menu, with Normal to Selection for the picked curve after
+    // Look At, and the viewport's Clear Selection at the end.
     let row = context_menu::items(&app, &Target::Sketch { id: sketch });
     let labels = |v: &[Item]| v.iter().map(|i| i.label.clone()).collect::<Vec<_>>();
-    assert_eq!(labels(&items), [labels(&row), vec![String::new(), "Clear Selection".to_string()]].concat());
+    let mut expected = labels(&row);
+    let look_at = expected.iter().position(|label| label == "Look At").expect("the sketch's menu has Look At");
+    expected.insert(look_at + 1, "Normal to Selection".to_string());
+    expected.extend([String::new(), "Clear Selection".to_string()]);
+    assert_eq!(labels(&items), expected);
     let edit = find(&items, "Edit Sketch");
     assert_eq!(edit.id, "ui.editSketch");
     assert_eq!(edit.params, Some(json!({"sketch": sketch})));
@@ -256,6 +261,50 @@ fn a_profile_menu_with_two_sketches_selected_follows_the_profile_under_the_point
     assert_eq!(edit_params(&app), Some(json!({"sketch": second})));
     let redefine = find(&context_menu::items(&app, &Target::Viewport), "Redefine Sketch Plane");
     assert_eq!(redefine.params, Some(json!({"sketch": second})));
+}
+
+#[test]
+fn edit_sketch_in_place_follows_edit_sketch_and_requires_one_built_sketch() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let mut sketches = Vec::new();
+    for name in ["Base", "Guide"] {
+        sketches.push(app.run("sketch.create", json!({"plane":"XY","name":name})).unwrap()["sketch"].as_u64().unwrap());
+        app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+    }
+    let id = sketches[0];
+    app.run("select.set", json!({"items":[{"type":"profile","sketch":id,"index":0}]})).unwrap();
+    for target in [Target::Sketch { id }, Target::Timeline { feature: id }, Target::Viewport] {
+        let items = context_menu::items(&app, &target);
+        let edit = items.iter().position(|item| item.label == "Edit Sketch").unwrap();
+        assert_eq!(items[edit + 1].label, "Edit Sketch in Place");
+        assert_eq!(items[edit + 1].params, Some(json!({"sketch":id})));
+        assert!(items[edit + 1].enabled);
+    }
+    app.run("select.set", json!({"items":[{"type":"feature","id":id},{"type":"feature","id":sketches[1]}]})).unwrap();
+    for target in [Target::Sketch { id }, Target::Timeline { feature: id }] {
+        assert!(!find(&context_menu::items(&app, &target), "Edit Sketch in Place").enabled);
+    }
+    app.run("select.clear", json!({})).unwrap();
+    app.run("solid.extrude", json!({"sketch":"Guide","distance":10})).unwrap();
+    app.edit_sketch(sketches[1]);
+    assert_eq!(app.session.doc.marker, Some(2));
+    for target in [Target::Sketch { id }, Target::Timeline { feature: id }] {
+        let items = context_menu::items(&app, &target);
+        assert!(!find(&items, "Edit Sketch in Place").enabled);
+        assert!(find(&items, "Edit Sketch").enabled);
+    }
+    // A stale menu action must not finish Guide and restore its marker either.
+    app.open_sketch(id, None, None, crate::SketchOpen::InPlace);
+    assert_eq!(app.session.active_sketch, Some(sketches[1]));
+    assert_eq!(app.session.doc.marker, Some(2));
+    app.finish_sketch();
+    assert_eq!(app.session.doc.marker, None);
+    assert!(find(&context_menu::items(&app, &Target::Sketch { id }), "Edit Sketch in Place").enabled);
+    app.run("timeline.roll_to", json!({"position":0})).unwrap();
+    let items = context_menu::items(&app, &Target::Timeline { feature: id });
+    assert!(!find(&items, "Edit Sketch in Place").enabled);
+    assert!(find(&items, "Edit Sketch").enabled);
 }
 
 #[test]
@@ -1205,6 +1254,7 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     let n = app.session.undo.len();
     let root = Target::Component { id: 0 };
     assert!(context_menu::entries(&app, &root).iter().any(|i| i.label == "Expand All" && i.id == "browser.expand_all"));
+    assert!(context_menu::entries(&app, &root).iter().any(|i| i.label == "Expand All Visible" && i.id == "browser.expand_visible"));
     act(&mut app, &root, "Collapse All");
     assert!(app.tree.collapsed.contains("c0/bodies"), "{:?}", app.tree.collapsed);
     assert!(!app.tree.collapsed.contains("c0"), "the design row stays open: {:?}", app.tree.collapsed);
@@ -1212,6 +1262,11 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     act(&mut app, &root, "Expand All");
     assert!(!app.tree.collapsed.contains("c0/bodies"), "{:?}", app.tree.collapsed);
     assert!(app.tree.expanded.contains("origin") && app.tree.expanded.contains("c0/features"), "{:?}", app.tree.expanded);
+    assert_eq!(app.session.undo.len(), n);
+
+    act(&mut app, &root, "Expand All Visible");
+    assert!(!app.tree.collapsed.contains("c0/bodies"), "{:?}", app.tree.collapsed);
+    assert!(app.tree.collapsed.contains("docsettings") && app.tree.collapsed.contains("namedviews") && app.tree.collapsed.contains("c0/features"));
     assert_eq!(app.session.undo.len(), n);
 
     let created = app.run("component.create", json!({"name": "Part"})).unwrap();
@@ -1224,6 +1279,11 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     assert!(!app.tree.collapsed.contains("c0/bodies"), "a placement's collapse leaves the rest of the tree: {:?}", app.tree.collapsed);
     act(&mut app, &Target::Occurrence { path: path.clone() }, "Expand Below");
     assert!(!app.tree.collapsed.contains(&format!("o:{occ}/{child}")), "{:?}", app.tree.collapsed);
+
+    app.run("browser.visibility", json!({"paths": [[occ, child]], "visible": false})).unwrap();
+    act(&mut app, &Target::Occurrence { path: path.clone() }, "Expand Visible Below");
+    assert!(!app.tree.collapsed.contains(&format!("o:{occ}")), "{:?}", app.tree.collapsed);
+    assert!(app.tree.collapsed.contains(&format!("o:{occ}/{child}")), "hidden child placement collapses: {:?}", app.tree.collapsed);
 
     // #11866: Collapse All on a nested placement rolls up the whole tree, every placement at every
     // level, as it does from the design row; the design row stays open.
@@ -1546,9 +1606,11 @@ fn a_refused_group_rename_is_given_up_with_its_design() {
     assert!(h.app.menu.rename.is_some(), "refused, so the box stays");
     crate::documents::switch(&mut h.app, 1);
     // Read before the next frame gives it up, the other design's rename is not reported.
-    h.app.viewport.context_menu = Some(pos2(10.0, 10.0));
-    assert!(context_menu::describe(&h.app)["rename"].is_null(), "{}", context_menu::describe(&h.app));
-    h.app.viewport.context_menu = None;
+    context_menu::open_for(&mut h.app, pos2(10.0, 10.0), context_menu::Target::Units);
+    let menu = context_menu::describe(&h.app);
+    assert_eq!(menu["open"], true, "{menu}");
+    assert!(menu["rename"].is_null(), "{menu}");
+    context_menu::close(&mut h.app);
     h.frames(2);
     assert!(h.app.menu.rename.is_none(), "the rename is given up with its design");
     h.step(&json!({"text": "Renamed"})).unwrap();
@@ -1692,7 +1754,7 @@ fn canvas_menu_hides_renames_calibrates_and_deletes() {
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let id = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
+    let id = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap();
     let t = Target::Canvas { id };
     act(&mut app, &t, "Show/Hide");
     assert!(!app.session.doc.canvases[0].visible);
@@ -1740,8 +1802,8 @@ fn deleting_sketch_entities_ignores_a_canvas_removed_by_undo() {
         png.extend(2u32.to_be_bytes());
         png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
         let data = crate::scenario::image_file(&png);
-        let kept = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"].as_u64().unwrap();
-        let removed = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"].as_u64().unwrap();
+        let kept = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"]).unwrap();
+        let removed = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"]).unwrap();
         // A Browser selection is UI state, so Undo leaves the removed canvas picked.
         app.tree.picked_canvases = vec![removed];
         app.run("edit.undo", json!({})).unwrap();
@@ -1781,8 +1843,8 @@ fn edit_canvas_from_the_toolbar_edits_the_picked_canvas() {
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let first = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
-    let second = app.run("canvas.insert", json!({"path": data, "plane": "XZ", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
+    let first = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap();
+    let second = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XZ", "width": 80})).unwrap()["canvas"]).unwrap();
     app.tree.picked_canvases = vec![second];
     assert!(!crate::sketch_tools::start_hook(&mut app, "canvas.edit"));
     let panel = app.tree.canvas_panel.clone().unwrap();
@@ -1892,9 +1954,9 @@ fn show_hide_and_lock_take_every_selected_canvas_and_construction_row() {
     let png = crate::scenario::image_file(&[
         0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0,
     ]);
-    let canvases: Vec<u64> = ["XY", "XZ", "YZ"]
+    let canvases: Vec<ObjectId> = ["XY", "XZ", "YZ"]
         .iter()
-        .map(|plane| app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"].as_u64().unwrap())
+        .map(|plane| ObjectId::from_json(&app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"]).unwrap())
         .collect();
     app.tree.picked_canvases = canvases[..2].to_vec();
     let state = |app: &SolveApp| app.session.doc.canvases.iter().map(|c| (c.visible, c.locked)).collect::<Vec<_>>();
@@ -2021,6 +2083,22 @@ fn v_toggles_what_is_selected() {
     context_menu::toggle_visibility(&mut app);
     assert_eq!(app.session.visibility.hidden_bodies, vec![b]);
     assert_eq!(find(&context_menu::items(&app, &Target::Body { name: body(&app) }), "Show/Hide").shortcut, "V");
+}
+
+/// A body clicked in the view is what V hides, not a component picked in the browser before
+/// the click: the design row stays picked after activating it, and V hid the whole assembly
+/// (#34383).
+#[test]
+fn v_after_a_click_in_the_view_hides_only_the_clicked_body() {
+    let mut app = sample_app();
+    app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+    let clicked = app.session.model.state().bodies.last().unwrap().name.clone();
+    assert!(app.session.model.state().bodies.len() > 1, "the design has other bodies");
+    app.tree.picked_components = vec![0];
+    crate::viewport::select(&mut app, Some(solidcraft_engine::Sel::Body { name: clicked.clone() }), false, false);
+    assert!(app.tree.picked_components.is_empty(), "the click lets go of the picked component");
+    context_menu::toggle_visibility(&mut app);
+    assert_eq!(app.session.visibility.hidden_bodies, vec![clicked]);
 }
 
 /// V pressed with a browser menu open runs that menu's Show/Hide, as its row says, on the row
@@ -2157,6 +2235,47 @@ fn view_ribbon_save_view_keeps_the_screen_camera() {
     app.cam.set_view(solidcraft_viewport::StandardView::Top);
     crate::browser::restore_view(&mut app, "Named View1");
     assert_eq!(app.cam_anim.map(|animation| animation.to), Some(before));
+}
+
+#[test]
+fn start_view_set_home_captures_the_screen_camera() {
+    use solidcraft_viewport::UpAxis;
+
+    let mut app = sample_app();
+    app.cam.target = [12.0, -4.0, 7.0].into();
+    app.cam.yaw = 0.7;
+    app.cam.pitch = 0.4;
+    app.cam.distance = 135.0;
+    app.cam.roll = 0.45;
+    app.cam.up = UpAxis::Y;
+    let before = app.cam;
+    let tab_before = app.ui.tab.clone();
+
+    app.start("view.set_home");
+
+    assert!(!app.status.as_ref().is_some_and(|(_, _, error)| *error), "starting view.set_home must not fail: {:?}", app.status);
+    let home = app.session.doc.home_view.as_ref().expect("view.set_home stored the current camera as Home");
+    assert_eq!(home.target, before.target);
+    assert_eq!(home.distance, before.distance);
+    assert_eq!(home.roll, before.roll);
+    assert_eq!(home.up, before.up);
+    assert_eq!(app.ui.tab, tab_before, "setting Home leaves the active ribbon tab unchanged");
+
+    // Starting the same command from the Command Palette captures the updated on-screen camera.
+    app.cam.target = [-3.0, 9.0, 2.0].into();
+    app.cam.distance = 210.0;
+    crate::shortcut_box::activate_command(&mut app, "view.set_home");
+    assert!(
+        !app.status.as_ref().is_some_and(|(_, _, error)| *error),
+        "activating view.set_home from command palette must not fail: {:?}",
+        app.status
+    );
+    let updated = app.session.doc.home_view.as_ref().expect("command palette updated Home");
+    assert_eq!(updated.target, app.cam.target);
+    assert_eq!(updated.distance, app.cam.distance);
+
+    // Programmatic execution still enforces the required `camera` parameter.
+    assert!(app.session.execute("view.set_home", &json!({})).is_err());
 }
 
 #[test]
@@ -2302,7 +2421,7 @@ fn rename_shows_f2_and_f2_with_a_menu_open_renames_what_the_menu_is_for() {
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let canvas = h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
+    let canvas = ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap();
     let rename_key = |app: &SolveApp, target: &Target| {
         context_menu::entries(app, target)
             .into_iter()
@@ -2659,7 +2778,7 @@ fn empty_space_leads_with_create_sketch() {
     let mut app = sample_app();
     let items = context_menu::items(&app, &Target::Viewport);
     let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).filter(|l| !l.is_empty()).collect();
-    assert_eq!(labels[..2], ["Create Sketch", "Pan"], "{labels:?}");
+    assert_eq!(labels[..3], ["Create Sketch", "Move/Copy", "Pan"], "{labels:?}");
     assert_eq!(items.first().map(|i| i.label.as_str()), Some("Create Sketch"), "first, as on a plane");
     assert!(items.get(1).is_some_and(|i| i.id == "-"), "then a separator, as on a plane");
     assert_eq!(labels.iter().filter(|l| **l == "Create Sketch").count(), 1, "{labels:?}");
@@ -2935,7 +3054,7 @@ fn a_body_transfer_names_what_it_moves_and_leads_back_to_where_it_was_built() {
     // The tooltip line both Histories and the Browser row show.
     let tip = crate::timeline::transfer_tip(&app.session.doc, &kind).unwrap();
     assert_eq!(tip, format!("Moves {cap} from Housing to Cap"));
-    let shown = crate::timeline::feature_tooltip("BodyTransfer1", "BodyTransferFeature", None, false, None, Some(tip.clone()));
+    let shown = crate::timeline::feature_tooltip("BodyTransfer1", "Body transfer", None, false, None, Some(tip.clone()));
     assert!(shown.tail.lines().any(|line| line == tip), "{:?}", shown.tail);
     // Any other feature has none.
     assert_eq!(crate::timeline::transfer_tip(&app.session.doc, &app.session.doc.feature(disc).unwrap().kind), None);
@@ -3036,9 +3155,11 @@ fn every_context_target_has_identified_icon_rows_including_submenus() {
         Target::NamedViews,
         Target::ViewGizmo,
         Target::NamedView { name: "Top".into() },
-        Target::Canvas { id: 1 },
+        Target::Canvas { id: ObjectId::numbered(1) },
         Target::Section { plane: 1 },
         Target::Analysis,
+        Target::Weld { id: 1 },
+        Target::WeldSymbol { id: 1 },
         Target::Folder { component: 0, folder: "bodies".into(), scope: "c0".into() },
         Target::Timeline { feature },
     ] {
@@ -3056,6 +3177,71 @@ fn every_context_target_has_identified_icon_rows_including_submenus() {
         check(&rows);
     }
     check(&context_menu::radial_items(&app));
+}
+
+/// W87: Ctrl clicks pick several welds; the menu of one of them suppresses, hides and deletes them
+/// all in one step each, a symbol's menu deletes the symbols only (Add Symbol brings them back),
+/// and a menu on a weld outside the picks acts on it alone.
+#[test]
+fn a_weld_menu_acts_on_every_picked_weld() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..3).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    // the menu is built before it runs: `run_item` needs the app mutably
+    let run = |app: &mut SolveApp, target: Target, label: &str| {
+        let item = find(&context_menu::items(app, &target), label);
+        context_menu::run_item(app, &item, pos2(0.0, 0.0));
+    };
+    crate::browser::pick_weld(&mut app, ids[0], false);
+    crate::browser::pick_weld(&mut app, ids[2], true);
+    assert_eq!(crate::browser::selected_welds(&app), [ids[0], ids[2]]);
+    let flags = |app: &SolveApp| app.session.doc.welds.iter().map(|w| (w.suppressed, w.symbol_deleted)).collect::<Vec<_>>();
+    run(&mut app, Target::Weld { id: ids[2] }, "Suppress");
+    assert_eq!(flags(&app), [(true, false), (false, false), (true, false)]);
+    run(&mut app, Target::Weld { id: ids[0] }, "Unsuppress");
+    run(&mut app, Target::Weld { id: ids[0] }, "Show/Hide");
+    assert!(app.session.weld_hidden(ids[0]) && !app.session.weld_hidden(ids[1]) && app.session.weld_hidden(ids[2]));
+    run(&mut app, Target::WeldSymbol { id: ids[2] }, "Delete");
+    assert_eq!(flags(&app), [(false, true), (false, false), (false, true)], "the symbols go, the welds stay");
+    run(&mut app, Target::Weld { id: ids[0] }, &crate::i18n::tr_dyn("ui.weld.add_symbol"));
+    assert_eq!(flags(&app), [(false, false); 3]);
+    run(&mut app, Target::Weld { id: ids[1] }, "Delete");
+    assert_eq!(app.session.doc.welds.iter().map(|w| w.id).collect::<Vec<_>>(), [ids[0], ids[2]], "only the weld the menu was opened on");
+}
+
+/// W41: New Group on picked welds groups them in the Welds folder, a symbol's menu groups the
+/// symbols apart; a weld group's menu has no Show/Hide (its eye is its welds'); the folder's menu
+/// lists the welds by type and size and back, and a weld's kind reads "Fillet a4".
+#[test]
+fn picked_welds_go_into_a_new_group_and_the_folder_lists_them_by_kind() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..3).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    let run = |app: &mut SolveApp, target: Target, label: &str| {
+        let item = find(&context_menu::items(app, &target), label);
+        context_menu::run_item(app, &item, pos2(0.0, 0.0));
+    };
+    crate::browser::pick_weld(&mut app, ids[0], false);
+    crate::browser::pick_weld(&mut app, ids[2], true);
+    run(&mut app, Target::Weld { id: ids[0] }, "New Group");
+    run(&mut app, Target::WeldSymbol { id: ids[1] }, "New Group");
+    let groups: Vec<(&str, Vec<String>)> =
+        app.session.doc.browser_groups.iter().map(|g| (g.folder.as_str(), g.item_keys().map(str::to_string).collect())).collect();
+    assert_eq!(groups, [("welds", vec![ids[0].to_string(), ids[2].to_string()]), ("weld_symbols", vec![ids[1].to_string()])]);
+    let group = Target::Group { id: app.session.doc.browser_groups[0].id, scope: "c0".into() };
+    assert!(context_menu::items(&app, &group).iter().all(|i| i.id != "ui.folderVisible"), "a weld group shows by its eye");
+    assert_eq!(context_menu::check_target(&app, &group), Ok(()));
+    let folder = Target::Folder { component: 0, folder: "welds".into(), scope: "c0".into() };
+    assert_eq!(context_menu::check_target(&app, &folder), Ok(()));
+    run(&mut app, folder.clone(), "Group by Type and Size");
+    assert!(app.tree.weld_kind_folders.contains("welds") && !app.tree.weld_kind_folders.contains("weld_symbols"));
+    run(&mut app, folder, "Group by Type and Size");
+    assert!(app.tree.weld_kind_folders.is_empty());
+    let mut w = app.session.doc.welds[0].clone();
+    let fillet = crate::i18n::tr_dyn("ui.weld.type.fillet");
+    w.settings.size.clear();
+    assert_eq!(crate::browser::weld_kind_label(&w), fillet);
+    w.settings.size.insert("a".into(), 4.0);
+    w.settings.size.insert("z".into(), 5.7);
+    assert_eq!(crate::browser::weld_kind_label(&w), format!("{fillet} a4"));
 }
 
 #[test]
@@ -3321,9 +3507,9 @@ fn browser_plane_canvas_and_joint_delete_take_every_selected_row() {
     let png = crate::scenario::image_file(&[
         0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0,
     ]);
-    let canvases: Vec<u64> = ["XY", "XZ", "YZ"]
+    let canvases: Vec<ObjectId> = ["XY", "XZ", "YZ"]
         .iter()
-        .map(|plane| h.app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"].as_u64().unwrap())
+        .map(|plane| ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"]).unwrap())
         .collect();
     h.app.tree.picked_canvases = canvases[..2].to_vec();
     delete_from_menu(&mut h, &Target::Canvas { id: canvases[0] });
@@ -4688,4 +4874,84 @@ fn show_hide_on_a_plane_row_tells_a_selected_namesake_apart() {
     app.run("select.set", json!({"items": [{"type": "plane", "name": "Mid", "feature": mids[1]}, {"type": "feature", "id": upper}]})).unwrap();
     act(&mut app, &Target::Plane { id: mids[0] }, "Show/Hide");
     assert!(!app.session.visibility.hidden_origin.iter().any(|n| n == "Upper"), "{:?}", app.session.visibility.hidden_origin);
+}
+
+/// A face of a locked body is not moved from the right-click list: the row is left out, as the
+/// body's own Move/Copy is off for it.
+#[test]
+fn a_locked_bodys_face_has_no_move_copy() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(3.0, 5.0, 20.0) }];
+    assert!(find(&context_menu::items(&app, &Target::Viewport), "Move/Copy").enabled, "an unlocked body's face");
+    app.session.visibility.locked_bodies.push("Body1".into());
+    assert!(context_menu::items(&app, &Target::Viewport).iter().all(|i| i.label != "Move/Copy"), "a locked body's face");
+}
+
+/// The menu row `label` of a component's Browser menu (in flyout `flyout`, if given): the key it
+/// shows, read from the open menu as `ui.menu` reports it.
+fn component_row_key(h: &mut crate::scenario::Harness, component: u64, flyout: Option<&str>, label: &str) -> String {
+    context_menu::open_for(&mut h.app, pos2(300.0, 200.0), Target::Component { id: component });
+    h.frames(2);
+    let menu = context_menu::describe(&h.app);
+    context_menu::close(&mut h.app);
+    let top = menu["items"].as_array().cloned().unwrap_or_default();
+    let rows = match flyout {
+        Some(f) => top.iter().find(|r| r["label"] == f).and_then(|r| r["children"].as_array().cloned()).unwrap_or_default(),
+        None => top,
+    };
+    let row = rows.iter().find(|r| r["label"] == label).unwrap_or_else(|| panic!("no `{label}` in {menu}"));
+    row["shortcut"].as_str().unwrap_or_default().to_string()
+}
+
+/// #35620: a menu row names the key that runs its command now, never the key the command is
+/// registered with. With M given to Measure, a component's Move/Copy in the Browser has no key and
+/// its row names none; with V given to Move/Copy the row names V. The Appearance row likewise.
+#[test]
+fn a_component_menu_names_the_keys_the_user_bound() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    let b = body(&h.app);
+    h.app.run("component.from_bodies", json!({"bodies": [b]})).unwrap();
+    let c = h.app.session.doc.components[0].id;
+    assert_eq!(component_row_key(&mut h, c, None, "Move/Copy"), "M", "out of the box Move/Copy is on M");
+
+    let bound = h.call("ui.shortcut", json!({"command": "inspect.measure", "key": "M", "replace": true}));
+    assert!(bound["error"].is_null(), "{bound}");
+    assert_eq!(crate::keymap::keys(&h.app, "solid.move"), Vec::<String>::new(), "Move/Copy lost M to Measure");
+    assert_eq!(component_row_key(&mut h, c, None, "Move/Copy"), "", "Move/Copy has no key left: its row names none");
+
+    let bound = h.call("ui.shortcut", json!({"command": "solid.move", "key": "V", "replace": true}));
+    assert!(bound["error"].is_null(), "{bound}");
+    assert_eq!(component_row_key(&mut h, c, None, "Move/Copy"), "V", "the row names the key the user gave Move/Copy");
+
+    assert_eq!(component_row_key(&mut h, c, Some("Component"), "Appearance"), "A");
+    let bound = h.call("ui.shortcut", json!({"command": "appearance.assign", "key": "Shift+P", "replace": true}));
+    assert!(bound["error"].is_null(), "{bound}");
+    assert_eq!(component_row_key(&mut h, c, Some("Component"), "Appearance"), crate::ui_kit::chord_label("Shift+P"));
+}
+
+/// #35620: the key a row shows is the one that runs the command where the view is. In a sketch M
+/// runs Sketch Move, so the model's Move/Copy names no M there; with Keep model keys out of
+/// sketches on, that preference keeps a model command's key from running in a sketch, so it is not
+/// shown there either. A key whose command is merely not available here still shows, as on a
+/// greyed row (Erase Stroke's Shift+W outside the 3D Brush, `sketch_shortcut_tests`).
+#[test]
+fn a_rows_key_is_the_one_that_runs_it_where_the_view_is() {
+    use crate::keymap::{command_for, display_for};
+    let mut h = crate::scenario::Harness::new();
+    assert_eq!(display_for(&h.app, "solid.move").as_deref(), Some("M"));
+    assert_eq!(display_for(&h.app, "solid.extrude").as_deref(), Some("E"));
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.settle();
+    assert_eq!(command_for(&h.app, "M"), Some("sketch.move"));
+    assert_eq!(display_for(&h.app, "sketch.move").as_deref(), Some("M"));
+    assert_eq!(display_for(&h.app, "solid.move"), None, "M runs Sketch Move here");
+    assert_eq!(display_for(&h.app, "solid.extrude").as_deref(), Some("E"), "E still extrudes from a sketch");
+    h.app.preferences.sketch_keys_only = true;
+    assert_eq!(command_for(&h.app, "E"), None);
+    assert_eq!(display_for(&h.app, "solid.extrude"), None, "a key the preference keeps out of the sketch is not shown");
+    assert_eq!(display_for(&h.app, "inspect.measure").as_deref(), Some("I"), "Measure's key works in a sketch too");
 }

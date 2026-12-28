@@ -67,7 +67,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => DxfExported::Text { dxf: text, entities: entities.len() },
     };
-    serde_json::to_value(ExportDxfResult { exported, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+    serde_json::to_value(ExportDxfResult { exported, warnings: Vec::new(), param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 
 /// The one face of `body` that holds `point`, decided on the exact faces. The second reach takes a

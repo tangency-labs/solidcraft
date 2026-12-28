@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/fillet-ends-on-round-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated block with a concave round, a hole and a fillet that ends on the round, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/fillet-ends-on-round-strips-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: the same block with two strips on edges beside the round, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

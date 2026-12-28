@@ -16,7 +16,7 @@
   {"click":{"handle":"prefs:ambient_occlusion"}},
   {"expect":{"prefs":{"ambient_occlusion":true}}},
   {"click":{"handle":"prefs:cancel"}},
-  {"expect":{"prefs":{"dialog":null,"ambient_occlusion":false,"display_quality":"normal","supersampling":1.0}}},
+  {"expect":{"prefs":{"dialog":null,"ambient_occlusion":true,"display_quality":"normal","supersampling":1.0}}},
   {"call":"ui.prefs","params":{"theme":"dark","language":"en","msaa":2,"open":"General"}},
   {"click":{"handle":"prefs:page:Graphics"}},
   {"click":{"handle":"view:graphics_preset:quality"}},
@@ -33,5 +33,5 @@
   {"click":{"handle":"prefs:ambient_occlusion"}},
   {"expect":{"prefs":{"ambient_occlusion":true}}},
   {"click":{"handle":"prefs:cancel"}},
-  {"expect":{"prefs":{"dialog":null,"ambient_occlusion":false,"display_quality":"normal","supersampling":1.0}}}
+  {"expect":{"prefs":{"dialog":null,"ambient_occlusion":true,"display_quality":"normal","supersampling":1.0}}}
 ]

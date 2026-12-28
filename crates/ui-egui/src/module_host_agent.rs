@@ -78,6 +78,10 @@ impl AgentView {
                         effects.extend(returned);
                         "handled"
                     }
+                    Some(IntentOutcome::Refused(reason)) => {
+                        results.push(json!({"node": node, "outcome": "refused", "reason": reason}));
+                        continue;
+                    }
                     Some(IntentOutcome::Unroutable) => "unroutable",
                     Some(IntentOutcome::Stale) => "stale",
                     Some(IntentOutcome::Invalid) | None => "invalid",

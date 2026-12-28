@@ -5,6 +5,7 @@
 
 pub use solidcore_ops::eval_surface;
 pub use solidcore_ops::form_cage;
+pub use solidcore_ops::form_clearance;
 pub use solidcore_ops::form_curves;
 pub use solidcore_ops::form_fill;
 pub use solidcore_ops::form_match;

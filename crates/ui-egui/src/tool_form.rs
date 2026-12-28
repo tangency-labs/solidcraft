@@ -13,6 +13,7 @@ pub(crate) use accessory::register_model_preview;
 #[cfg(test)]
 pub(crate) use catalog::fitted;
 pub(crate) use catalog::register_image;
+pub(crate) use geometry_pick::pick_colour;
 pub(crate) mod motion_controls;
 mod numeric;
 mod palette;
@@ -41,7 +42,7 @@ pub(crate) fn render<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Fie
 pub(crate) fn unknown_variable(doc: &solidcraft_engine::doc::Document, error: Option<&str>) -> Option<String> {
     let (_, rest) = error?.split_once("unknown parameter `")?;
     let (name, _) = rest.split_once('`')?;
-    if solidcraft_engine::doc::Document::param_name_problem(name).is_some() || doc.free_param_name(name) != name {
+    if doc.user_parameter_namespace(name).is_err() || doc.free_param_name(name) != name {
         return None;
     }
     Some(name.to_owned())
@@ -229,9 +230,8 @@ fn show(
         Element::Choice { label, selected, options, targets, picked } => {
             if let Some(targets) = targets {
                 let response = kit::row(ui, label, |ui| {
-                    ui.scope(|ui| {
-                        kit::segmented(ui, selected, options, kit::Segments { targets, compact: true, proportional: true, ..Default::default() })
-                    })
+                    // A dropdown when the words don't fit: cut off, the choices could not be told apart (#9083).
+                    ui.scope(|ui| kit::segmented(ui, selected, options, kit::Segments { targets, proportional: true, ..Default::default() }))
                 });
                 *control_rect = Some(response.response.rect);
                 if let Some(picked) = picked {

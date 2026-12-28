@@ -86,7 +86,7 @@ solidcore-weld-values -> (none)
 solidcore-numerics   -> cad-values
 solidcore-base       -> solidcore-numerics, solidcore-failure, cad-values
 solidcore-geom       -> solidcore-numerics, cad-values
-solidcore-nurbs      -> solidcore-numerics, solidcore-geom, cad-values
+solidcore-nurbs      -> solidcore-numerics, solidcore-geom, cad-values, solidcore-par (a large banded solve shared over threads)
 solidcore-geometry   -> the crates below it
 solidcore-intersect  -> the crates below it
 solidcore-brep       -> the crates below it

@@ -133,8 +133,15 @@ impl IdOrName {
 pub(crate) struct Execute {
     #[serde(alias = "id")]
     pub command: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object_or_null")]
     pub params: Value,
+}
+
+/// A command's parameters: an object, or null for none. Text or a list would run the command as
+/// if it were given none.
+fn object_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_object() || v.is_null() { Ok(v) } else { Err(serde::de::Error::custom("`params` must be an object")) }
 }
 
 impl Execute {
@@ -144,7 +151,7 @@ impl Execute {
     }
 }
 
-/// `engine.batch {commands, rollback?, timings?, profile?, coalesce_parameters?}`.
+/// `engine.batch {commands, rollback?, timings?, profile?, coalesce_parameters?, discard?}`.
 #[derive(Deserialize)]
 pub(crate) struct Batch {
     pub commands: Vec<Value>,
@@ -156,6 +163,9 @@ pub(crate) struct Batch {
     pub profile: bool,
     #[serde(default)]
     pub coalesce_parameters: bool,
+    /// A dry run: the client puts the design back afterwards, and the app the user's library picks.
+    #[serde(default)]
+    pub discard: bool,
 }
 
 /// `ui.move {x, y, shift?, ctrl?, alt?, cmd?}`.
@@ -386,8 +396,9 @@ pub(crate) struct Help {
     pub item: Option<String>,
 }
 
-/// `ui.render {path?, width?, height?, grid?, axes?, labels?}`: `grid` and `axes` as the window shows
-/// them when left out.
+/// `ui.render {path?, width?, height?, grid?, axes?, threads?, labels?, transparent?, supersample?,
+/// isolate?, hide?, opacity?, fit?}`: `grid` and `axes` as the window shows them when left out; cosmetic
+/// thread marks drawn unless `threads` is false; `supersample` 1 or 2, the device's default when left out.
 #[derive(Deserialize)]
 pub(crate) struct Render {
     pub path: Option<String>,
@@ -397,7 +408,24 @@ pub(crate) struct Render {
     pub height: f64,
     pub grid: Option<bool>,
     pub axes: Option<bool>,
+    pub threads: Option<bool>,
     pub labels: Option<RenderLabels>,
+    /// Leave the background out: clear pixels around the model, as `solidcraft-cli snapshot --transparent`.
+    pub transparent: Option<bool>,
+    pub supersample: Option<u32>,
+    /// Bodies shown, hidden or faded in this picture only ([`solidcraft_engine::view::picture_shown`]).
+    pub isolate: Option<Value>,
+    pub hide: Option<Value>,
+    pub opacity: Option<Value>,
+    /// Frame what this picture shows, looking the way the window does; the window's view stays.
+    pub fit: Option<bool>,
+}
+
+impl Render {
+    /// The request's `isolate`, `hide` and `opacity`, as [`solidcraft_engine::view::picture_shown`] reads them.
+    pub fn shown(&self) -> Value {
+        serde_json::json!({"isolate": self.isolate, "hide": self.hide, "opacity": self.opacity})
+    }
 }
 
 #[derive(Deserialize)]

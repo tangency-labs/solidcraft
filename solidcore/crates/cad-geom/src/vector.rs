@@ -134,6 +134,65 @@ pub fn length(v: [f64; 3]) -> f64 {
     non_negative_sqrt(length_squared(v))
 }
 
+/// The cosine of the angle between directions `a` and `b`: the dot product of their units
+/// ([`length_and_unit`]). `None` for a `min_length` that is negative or not finite, a direction
+/// that is not finite or no longer than `min_length`, or a cosine that is not finite.
+#[must_use]
+pub fn direction_cosine(a: [f64; 3], b: [f64; 3], min_length: f64) -> Option<f64> {
+    if !min_length.is_finite() || min_length < 0.0 {
+        return None;
+    }
+    let (la, a) = length_and_unit(a)?;
+    let (lb, b) = length_and_unit(b)?;
+    if !la.is_finite() || !lb.is_finite() || la <= min_length || lb <= min_length {
+        return None;
+    }
+    let cosine = dot(a, b);
+    cosine.is_finite().then_some(cosine)
+}
+
+/// Whether two 3D directions agree within cosine threshold `min_cos` (`a·b >= min_cos`, or
+/// `|a·b| >= min_cos` when `unsigned` is true).
+#[must_use]
+pub fn directions_aligned(a: [f64; 3], b: [f64; 3], min_cos: f64, unsigned: bool) -> bool {
+    let d = dot(a, b);
+    let score = if unsigned { d.abs() } else { d };
+    score >= min_cos
+}
+
+/// The largest distance from `p` to a point of the box `[lo, hi]` (`lo <= hi` on each axis): the
+/// distance to the farthest of its eight corners, which on each axis is the bound farther from
+/// `p`.
+#[must_use]
+pub fn box_far_distance(lo: [f64; 3], hi: [f64; 3], p: [f64; 3]) -> f64 {
+    let far = |lo: f64, hi: f64, x: f64| {
+        if (x - lo).abs() >= (hi - x).abs() {
+            x - lo
+        } else {
+            hi - x
+        }
+    };
+    length([
+        far(lo[0], hi[0], p[0]),
+        far(lo[1], hi[1], p[1]),
+        far(lo[2], hi[2], p[2]),
+    ])
+}
+
+/// The largest distance from `p` to a point of the box with opposite corners `a` and `b` (each
+/// axis's two coordinates taken in either order): [`box_far_distance`]. `None` for a coordinate
+/// that is not finite.
+#[must_use]
+pub fn box_max_distance_to_point(a: [f64; 3], b: [f64; 3], p: [f64; 3]) -> Option<f64> {
+    let finite = |v: [f64; 3]| v[0].is_finite() && v[1].is_finite() && v[2].is_finite();
+    if !finite(a) || !finite(b) || !finite(p) {
+        return None;
+    }
+    let order = |a: f64, b: f64| if a > b { (b, a) } else { (a, b) };
+    let ((x0, x1), (y0, y1), (z0, z1)) = (order(a[0], b[0]), order(a[1], b[1]), order(a[2], b[2]));
+    Some(box_far_distance([x0, y0, z0], [x1, y1, z1], p))
+}
+
 /// `v` made unit, or `[0, 0, 1]` for a squared length below [`EFF_ZERO_SQ`].
 #[must_use]
 pub fn unit_or_z(v: [f64; 3]) -> [f64; 3] {
@@ -282,6 +341,19 @@ pub fn parallel_sense(
         }
     }
     (parallel, anti)
+}
+
+/// Whether `dir` is parallel (either way) or square to at least one of `normals`, each to within
+/// `tol` radians: its angle to the normal is within `tol` of 0, of a right angle or of a half
+/// turn. `false` for no normals, or for a `dir` (or the normal) of no length, by
+/// [`angle_between`] with a squared zero of `1e-24`.
+#[must_use]
+pub fn square_or_parallel_to_any(dir: [f64; 3], normals: &[[f64; 3]], tol: f64) -> bool {
+    use core::f64::consts::{FRAC_PI_2, PI};
+    normals.iter().any(|&n| {
+        angle_between(dir, n, 1e-24)
+            .is_some_and(|a| a <= tol || a >= PI - tol || (a - FRAC_PI_2).abs() <= tol)
+    })
 }
 
 /// `v` with the sense of `like`: itself, or reversed when they point against each other. `None`
@@ -526,5 +598,60 @@ mod select_tests {
             ),
             None::<Reach>
         );
+    }
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::square_or_parallel_to_any;
+
+    const Z: [f64; 3] = [0.0, 0.0, 1.0];
+    const X: [f64; 3] = [1.0, 0.0, 0.0];
+
+    /// A direction along a panel's normal, against it or square to it is aligned; one in between
+    /// is not, nor one a little past the tolerance; a direction aligned with any one normal of
+    /// several is.
+    #[test]
+    fn a_direction_is_aligned_when_parallel_or_square_to_a_normal_and_not_when_slanted() {
+        let tol = 1e-4;
+        assert!(
+            square_or_parallel_to_any([0.0, 0.0, 3.0], &[Z], tol),
+            "parallel"
+        );
+        assert!(
+            square_or_parallel_to_any([0.0, 0.0, -3.0], &[Z], tol),
+            "against it"
+        );
+        assert!(
+            square_or_parallel_to_any([2.0, -5.0, 0.0], &[Z], tol),
+            "square to it"
+        );
+        assert!(
+            square_or_parallel_to_any([1.0, 0.0, 5e-5], &[Z], tol),
+            "within the tolerance"
+        );
+        assert!(
+            !square_or_parallel_to_any([1.0, 0.0, 2e-4], &[Z], tol),
+            "past it"
+        );
+        assert!(
+            !square_or_parallel_to_any([1.0, 0.0, 1.0], &[Z], tol),
+            "slanted"
+        );
+        assert!(
+            !square_or_parallel_to_any([1.0, 1.0, 1.0], &[Z, X], tol),
+            "slanted to both"
+        );
+        assert!(
+            square_or_parallel_to_any([1.0, 0.0, 0.0], &[Z, X], tol),
+            "aligned with one"
+        );
+    }
+
+    /// No normal, or a direction with no length, is not aligned.
+    #[test]
+    fn nothing_is_aligned_with_no_normal_or_no_direction() {
+        assert!(!square_or_parallel_to_any(Z, &[], 1e-4));
+        assert!(!square_or_parallel_to_any([0.0; 3], &[Z], 1e-4));
     }
 }

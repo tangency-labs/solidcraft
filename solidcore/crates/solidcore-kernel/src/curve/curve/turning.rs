@@ -23,10 +23,11 @@
 //! ignoring underflow. Not counted: the rounding of the map from a sub-interval's `s` to
 //! the curve's `t`, which moves a kept range's ends by an ulp or two of `t`.
 
+use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::p2::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
-use crate::geom::vector3d::Point3;
+use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::nurbs::crv_basic::Curve as NlCurve;
@@ -370,14 +371,14 @@ fn homogeneous(c: CPoint, axis: usize) -> Option<(f64, f64)> {
 /// `1 + gamma_16` covers that and the bound's own arithmetic. The denominator is a knot
 /// difference across the span, at least its width, whatever `a` and `b` are. Steps inside
 /// `[0, 1]` keep the bound above, so a span's own extraction is unchanged.
-fn bezier_points(vals: &[f64], u: &[f64], a: f64, b: f64) -> Option<Vec<(f64, f64)>> {
+fn bezier_points(vals: &[(f64, f64)], u: &[f64], a: f64, b: f64) -> Option<Vec<(f64, f64)>> {
     let p = vals.len().checked_sub(1)?;
     if u.len() != 2 * p {
         return None;
     }
     let mut out = Vec::new();
     for i in 0..=p {
-        let mut d: Vec<(f64, f64)> = vals.iter().map(|&v| (v, 0.0)).collect();
+        let mut d = vals.to_vec();
         for r in 1..=p {
             let t = if r <= p - i { a } else { b };
             for l in (r..=p).rev() {
@@ -453,24 +454,26 @@ fn bezier_points(vals: &[f64], u: &[f64], a: f64, b: f64) -> Option<Vec<(f64, f6
 /// needs more than [`MAX_NODES`] halvings; those of `find_span`.
 fn bspline_pieces(
     nl: &NlCurve,
-    axis: usize,
     past: Option<(f64, f64)>,
+    coordinate: impl Fn(CPoint) -> Option<((f64, f64), f64)>,
 ) -> Result<Option<Vec<Piece>>> {
     let pts = nl.cpts();
     let mut first = None;
     let mut varies = false;
     let mut hs_all = Vec::new();
     for c in pts {
-        let Some(h) = homogeneous(*c, axis) else {
+        let Some(h) = coordinate(*c) else {
             return Ok(None);
         };
-        if !(h.0.is_finite() && h.1.is_finite() && h.1 > 0.0) {
+        let ((value, error), weight) = h;
+        if !(value.is_finite() && error.is_finite() && weight.is_finite() && weight > 0.0) {
             return Err(SolidError::invalid_input(
                 OP,
                 "a control point or weight is not finite, or a weight is not positive",
             ));
         }
-        let x = h.0 / h.1;
+        let x = value / weight;
+        varies |= error > 0.0;
         match first {
             None => first = Some(x),
             Some(f) => varies |= x != f,
@@ -492,8 +495,8 @@ fn bspline_pieces(
         return Err(SolidError::invalid_input(OP, "a knot is not finite"));
     }
     let rational = pts.iter().any(|c| c.w != NOW);
-    let xs_all: Vec<f64> = hs_all.iter().map(|h| h.0).collect();
-    let ws_all: Vec<f64> = hs_all.iter().map(|h| h.1).collect();
+    let xs_all: Vec<_> = hs_all.iter().map(|h| h.0).collect();
+    let ws_all: Vec<_> = hs_all.iter().map(|h| (h.1, 0.0)).collect();
     let pf = p as f64;
     let short =
         || SolidError::invalid_input(OP, "a B-spline's knots do not cover its control points");
@@ -532,7 +535,7 @@ fn bspline_pieces(
     while let Some((j, t0, t1, halvings)) = spans.pop() {
         let u = knots.get(j + 1 - p..=j + p).ok_or_else(short)?;
         let support = j - p..=j;
-        let bez = |vals: &[f64]| {
+        let bez = |vals: &[(f64, f64)]| {
             vals.get(support.clone())
                 .and_then(|v| bezier_points(v, u, t0, t1))
                 .ok_or_else(short)
@@ -646,7 +649,43 @@ fn bspline_pieces(
     Ok(Some(pieces))
 }
 
-/// The derivative of coordinate `axis` of a cubic Hermite curve
+fn coordinate(c: CPoint, axis: usize) -> Option<((f64, f64), f64)> {
+    homogeneous(c, axis).map(|(value, weight)| ((value, 0.0), weight))
+}
+
+/// A projected homogeneous coordinate and its rounding bound. Recenter before taking the dot
+/// product, so a large common position does not swamp the variation along the curve.
+fn projected(c: CPoint, origin: Point3, axis: Vec3) -> ((f64, f64), f64) {
+    let z = if c.z == NOZ { 0.0 } else { c.z };
+    let weight = if c.w == NOW { 1.0 } else { c.w };
+    let relative = |coordinate, origin| {
+        let offset = if weight == 1.0 {
+            Ivl::from(origin)
+        } else {
+            Ivl::from(origin).mul_ulp(Ivl::from(weight))
+        };
+        Ivl::from(coordinate).sub_ulp(offset)
+    };
+    let coordinates = [
+        relative(c.x, origin.x),
+        relative(c.y, origin.y),
+        relative(z, origin.z),
+    ];
+    let value = crate::geom::interval_vector::dot(
+        coordinates,
+        [axis.x.into(), axis.y.into(), axis.z.into()],
+    );
+    (mid_and_error(value), weight)
+}
+
+fn mid_and_error(value: Ivl) -> (f64, f64) {
+    let mid = value.mid();
+    let error =
+        crate::blend::fillet_section::interval::round_up((value.hi - mid).max(mid - value.lo));
+    (mid, error)
+}
+
+/// The derivative of a coordinate of a cubic Hermite curve
 /// `x(u) = a + b u + c u^2 + d u^3` over `[lo, hi]`, as one piece: with `u = lo + s h`,
 /// `dx/ds = h (b + 2 c u + 3 d u^2)`, whose degree 2 Bernstein coefficients follow from
 /// its power coefficients `e0 + e1 s + e2 s^2` as `e0`, `e0 + e1 / 2` and `e0 + e1 + e2`.
@@ -656,9 +695,10 @@ fn bspline_pieces(
 /// rounding. The cubic's control points follow from the hodograph,
 /// `P_0 = x(lo)` (Horner, six operations of terms bounded by `scale`) and
 /// `P_{k+1} = P_k + c_k / 3` (two roundings each).
-fn hermite_pieces(coef: [f64; 4], lo: f64, hi: f64) -> Option<Vec<Piece>> {
+/// `errors` bounds any projection error in the three nonconstant power coefficients.
+fn hermite_pieces(coef: [f64; 4], errors: [f64; 3], lo: f64, hi: f64) -> Option<Vec<Piece>> {
     let [a, b, c, d] = coef;
-    if b == 0.0 && c == 0.0 && d == 0.0 {
+    if b == 0.0 && c == 0.0 && d == 0.0 && errors == [0.0; 3] {
         return None;
     }
     let h = hi - lo;
@@ -667,15 +707,20 @@ fn hermite_pieces(coef: [f64; 4], lo: f64, hi: f64) -> Option<Vec<Piece>> {
     let e2 = h * h * h * (3.0 * d);
     let coefs = vec![e0, e0 + 0.5 * e1, e0 + e1 + e2];
     let u = lo.abs().max(hi.abs());
-    let mag = |hh: f64| hh * (b.abs() + u * (2.0 * c.abs() + 3.0 * d.abs() * u));
-    let big = mag(h.abs())
-        + h.abs() * h.abs() * (2.0 * c.abs() + 6.0 * d.abs() * u)
-        + det::powi(h.abs(), 3) * 3.0 * d.abs();
+    let derivative_bound = |[b, c, d]: [f64; 3]| {
+        let h = h.abs();
+        h * (b + u * (2.0 * c + 3.0 * d * u))
+            + h * h * (2.0 * c + 6.0 * d * u)
+            + det::powi(h, 3) * 3.0 * d
+    };
+    let big = derivative_bound([b.abs(), c.abs(), d.abs()]);
     let scale = a.abs() + u * (b.abs() + u * (c.abs() + u * d.abs()));
-    let err = gamma(12) * big;
+    let [eb, ec, ed] = errors;
+    let start_error = u * (eb + u * (ec + u * ed));
+    let err = gamma(12) * big + derivative_bound(errors) * (1.0 + gamma(16));
     let mut x = Bern {
         v: vec![a + lo * (b + lo * (c + lo * d))],
-        e: vec![gamma(8) * scale],
+        e: vec![gamma(8) * scale + start_error * (1.0 + gamma(8))],
     };
     for &ck in &coefs {
         let (Some(&pk), Some(&ek)) = (x.v.last(), x.e.last()) else {
@@ -773,18 +818,18 @@ impl Curve {
                 CurveKind::Hermite(h) => {
                     let (c, d) = h.power_basis();
                     let (a, b) = (h.start_point(), h.start_derivative());
-                    let pick = |v: crate::geom::vector3d::Vec3| match axis {
+                    let pick = |v: Vec3| match axis {
                         0 => v.x,
                         1 => v.y,
                         _ => v.z,
                     };
-                    hermite_pieces([pick(a), pick(b), pick(c), pick(d)], lo, hi)
+                    hermite_pieces([pick(a), pick(b), pick(c), pick(d)], [0.0; 3], lo, hi)
                 }
                 _ => match self.b_spline_base() {
                     Some(b) => match b.nurb.as_ref() {
                         Some(nl) => {
                             let past = b.is_out_of_bounds_enabled().then_some((lo, hi));
-                            bspline_pieces(nl, axis, past)?
+                            bspline_pieces(nl, past, |p| coordinate(p, axis))?
                         }
                         None => None,
                     },
@@ -803,6 +848,79 @@ impl Curve {
             }
         }
         Ok(())
+    }
+
+    /// Points at the minimum and maximum of the trimmed curve's projection onto `direction`.
+    ///
+    /// # Errors
+    /// A direction with no length, or a refusal of the curve's evaluation or extrema solve.
+    pub fn directional_ends(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+        direction: Vec3,
+    ) -> Result<[Point3; 2]> {
+        k.check_cancelled(OP)?;
+        let (_, axis) = direction
+            .length_and_unit()
+            .ok_or_else(|| SolidError::invalid_input(OP, "the direction is zero or not finite"))?;
+        let first = self.evaluate_point(k, interval.min())?;
+        let mut low = first;
+        let mut high = first;
+        let mut include = |p: Point3| {
+            if axis.dot(p - low) < 0.0 {
+                low = p;
+            }
+            if axis.dot(p - high) > 0.0 {
+                high = p;
+            }
+        };
+        include(self.evaluate_point(k, interval.max())?);
+        let (lo, hi) = (interval.min(), interval.max());
+        let pieces = match self.kind() {
+            CurveKind::BSpline(spline) => {
+                let nl = spline.nurb.as_ref().ok_or_else(|| {
+                    SolidError::invalid_input(OP, "the spline has no control points")
+                })?;
+                let past = spline.is_out_of_bounds_enabled().then_some((lo, hi));
+                for &t in nl.knots().iter().filter(|&&t| t > lo && t < hi) {
+                    k.check_cancelled(OP)?;
+                    include(self.evaluate_point(k, t)?);
+                }
+                bspline_pieces(nl, past, |p| Some(projected(p, first, axis)))?
+            }
+            CurveKind::Hermite(h) => {
+                // Translate the start to zero. The constant term cannot affect
+                // the turning parameters and a large offset would mask small changes.
+                let (c, d) = h.power_basis();
+                let axis = axis.to_array().map(Ivl::from);
+                let [(b, eb), (c, ec), (d, ed)] = [h.start_derivative(), c, d].map(|v| {
+                    mid_and_error(crate::geom::interval_vector::dot(
+                        v.to_array().map(Ivl::from),
+                        axis,
+                    ))
+                });
+                hermite_pieces([0.0, b, c, d], [eb, ec, ed], lo, hi)
+            }
+            CurveKind::Line(_) => None,
+            _ => {
+                let mut point = first;
+                self.add_perpendicular_points(k, interval, axis, &mut point, &mut include)?;
+                None
+            }
+        };
+        let mut ranges = Vec::new();
+        let mut nodes = 0;
+        for piece in pieces.iter().flatten() {
+            k.check_cancelled(OP)?;
+            isolate(k, piece, lo, hi, &mut nodes, &mut ranges)?;
+        }
+        for (a, b) in ranges {
+            for t in [a, b] {
+                include(self.evaluate_point(k, t)?);
+            }
+        }
+        Ok([low, high])
     }
 }
 
@@ -827,7 +945,10 @@ impl crate::eval::Curve2 {
             let mut ranges = Vec::new();
             for axis in 0..2 {
                 let mut nodes = 0;
-                for piece in bspline_pieces(&nl, axis, None)?.iter().flatten() {
+                for piece in bspline_pieces(&nl, None, |p| coordinate(p, axis))?
+                    .iter()
+                    .flatten()
+                {
                     isolate(k, piece, lo, hi, &mut nodes, &mut ranges)?;
                 }
             }
@@ -842,6 +963,45 @@ impl crate::eval::Curve2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backtracking_hermite_reaches_its_inner_projected_maximum() {
+        use crate::curve::hermite_curve::HermiteCurve;
+
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        // z(t) = 4t - 3t², with its maximum at t = 2/3.
+        let curve = Curve::from(HermiteCurve::new(Vec3::ZERO, z * 4.0, z, z * -2.0, 3));
+        let [low, high] = curve
+            .directional_ends(
+                &Kernel::default(),
+                &curve.natural_interval(),
+                Vec3::new(1.0, 0.0, 1.0),
+            )
+            .unwrap();
+        assert_eq!(low, Vec3::ZERO);
+        assert!((high.z - 4.0 / 3.0).abs() <= 4.0 * f64::EPSILON, "{high:?}");
+    }
+
+    #[test]
+    fn a_spline_reaches_its_inner_projected_maximum() {
+        for (x, way) in [
+            (0.0, Vec3::new(1.0, 1e-14, 0.0)),
+            (9_007_199_254_740_992.0, Vec3::new(0.6, 0.8, 0.0)),
+        ] {
+            let c = out_of_bounds_quadratic(
+                &[[x, 0.0, 0.0], [x, 1.0, 1.0], [x, 0.0, 2.0]],
+                None,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            );
+            let [low, high] = c
+                .directional_ends(&Kernel::default(), &c.natural_interval(), way)
+                .unwrap();
+            assert!(
+                low.y.abs() < 1e-12 && (high.y - 0.5).abs() < 1e-12,
+                "{low:?} .. {high:?}"
+            );
+        }
+    }
 
     /// A piece over [0, 1] with numerator `coefs` (each within `err`), whose coordinate
     /// runs from 0 to 1 (so its hull is never flat).
@@ -1150,7 +1310,7 @@ mod tests {
             vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
         );
         let search = |hi: f64| {
-            let mut pt = crate::geom::vector3d::Vec3::UNDEF;
+            let mut pt = Vec3::UNDEF;
             c.add_turning_points(
                 &Kernel::default(),
                 &Extent1d::from_min_max(0.0, hi),
@@ -1189,7 +1349,7 @@ mod tests {
     /// The number of points [`Curve::add_turning_points`] adds over the natural interval.
     fn turning_calls(c: &Curve) -> Result<usize> {
         let mut calls = 0;
-        let mut pt = crate::geom::vector3d::Vec3::UNDEF;
+        let mut pt = Vec3::UNDEF;
         c.add_turning_points(
             &Kernel::default(),
             &c.natural_interval(),
@@ -1245,7 +1405,7 @@ mod tests {
         let c = Curve::from(BSplineCurve::from_nurb(nl, 3, false));
         let ivl = Extent1d::from_min_max(2.0, 3.0);
         let mut top = f64::NEG_INFINITY;
-        let mut pt = crate::geom::vector3d::Vec3::UNDEF;
+        let mut pt = Vec3::UNDEF;
         c.add_turning_points(&Kernel::default(), &ivl, &mut pt, &mut |p| {
             top = top.max(p.z);
         })
@@ -1357,7 +1517,7 @@ mod tests {
         let nl = NlCurve::new(pw, 2, vec![t0, t0, t0, t1, t1, t1]).unwrap();
         let c = Curve::from(BSplineCurve::from_nurb(nl, 3, true));
         let mut top = f64::NEG_INFINITY;
-        let mut pt = crate::geom::vector3d::Vec3::UNDEF;
+        let mut pt = Vec3::UNDEF;
         c.add_turning_points(
             &Kernel::default(),
             &Extent1d::from_raw(t0, t1),
@@ -1402,7 +1562,13 @@ mod tests {
     #[test]
     fn extraction_bounds_are_local() {
         // Degree 2, span [1, 2] of knots .., 0, 1, 2, 3, ..: u = U_{j-1} ..= U_{j+2}.
-        let got = bezier_points(&[1e-3, 2e-3, 3e-3], &[0.0, 1.0, 2.0, 3.0], 1.0, 2.0).unwrap();
+        let got = bezier_points(
+            &[(1e-3, 0.0), (2e-3, 0.0), (3e-3, 0.0)],
+            &[0.0, 1.0, 2.0, 3.0],
+            1.0,
+            2.0,
+        )
+        .unwrap();
         let want = [1.5e-3, 2e-3, 2.5e-3];
         for (&(v, e), w) in got.iter().zip(want) {
             assert!(
@@ -1411,7 +1577,13 @@ mod tests {
             );
         }
         // Full multiplicity: knots 1, 1, 2, 2 around the span [1, 2].
-        let got = bezier_points(&[7.0, 8.0, 9.0], &[1.0, 1.0, 2.0, 2.0], 1.0, 2.0).unwrap();
+        let got = bezier_points(
+            &[(7.0, 0.0), (8.0, 0.0), (9.0, 0.0)],
+            &[1.0, 1.0, 2.0, 2.0],
+            1.0,
+            2.0,
+        )
+        .unwrap();
         assert_eq!(got, vec![(7.0, 0.0), (8.0, 0.0), (9.0, 0.0)]);
     }
 
@@ -1420,7 +1592,7 @@ mod tests {
     fn an_inverted_interval_adds_nothing() {
         let c = two_segment(1.0, 2.0, 1.0);
         let mut calls = 0;
-        let mut pt = crate::geom::vector3d::Vec3::UNDEF;
+        let mut pt = Vec3::UNDEF;
         let r = c.add_turning_points(
             &Kernel::default(),
             &Extent1d::from_raw(2.0, 0.0),
