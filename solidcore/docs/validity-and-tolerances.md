@@ -505,7 +505,8 @@ These two raises go past `δ + ε`, and are an exception to what is said above o
 that rule guards against is a wrong curve passed off by a wide tolerance. Here the curve is made
 anew, and its gap is no sample: an enclosure over the whole bridge proves it. It is also small: at
 most 64 tolerances of the body for the corner, and for the bridge that or 64 times the edge's own,
-whichever is more. Past that, or without the clearance, the shell is refused.
+whichever is more. Past that, or without the clearance, no tolerance is raised: the gap is then closed
+by a bridge that is proved to lie on the face, and where there is none the shell is refused.
 
 The gap of a bridge is proved to the face's net. Where the net is fitted to an exact offset, how far
 it lies from the offset is the face's own bound, the same for the trim the bridge takes the place of,
