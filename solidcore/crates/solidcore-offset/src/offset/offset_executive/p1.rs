@@ -347,6 +347,13 @@ pub struct OffsetExecutive {
     /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
     /// rails: the edges their neighbours' offsets are mated across.
     pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
+    /// Not upstream (solidcraft#33240): the original vertices at the floor end of a foot corner's
+    /// patch that is taken out, each with the point of the offset where its mitre meets the
+    /// floor's (`foot_corner`), which only touches the mated faces there.
+    pub(super) known_ends: BTreeMap<VertexId, crate::math::Point3>,
+    /// Not upstream (solidcraft#40879): the original edges at the ends of the parts of a flat that
+    /// close beside an open face, whose offsets have no length left ([`super::crossing_loops`]).
+    pub(super) closed_ends: BTreeSet<EdgeId>,
     /// Extra rail edges from seam-split rails on eliminated spherical strips (`#34026`),
     /// stored as `(kept_rail, extra_rail)` pairs in consecutive squeeze order so each
     /// redundant two-valent seam vertex on the unmated offset sheet is collapsed before mating.
@@ -394,6 +401,9 @@ pub struct OffsetExecutive {
     /// uses whose edge `EdgeuseOffset` could not mate (`MateEdges` failed); the merge
     /// intersects their faces' offsets as upstream does, not taking them as mated.
     pub(super) unmated_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (solidcraft#39735): the original's inside edges whose two faces' insets part,
+    /// each closed with a round ([`Self::find_parted_edges`]).
+    pub(super) parted_edges: BTreeSet<EdgeId>,
     /// Not upstream (#22792): a seam end of the edge being mated waits for the boundaries
     /// at its far corner (`PeriodicEnd::Pending`), noted during one `MateEdges`.
     pub(super) periodic_pending: bool,
@@ -630,6 +640,8 @@ impl OffsetExecutive {
             collapsed_displacements: Vec::new(),
             open_collapsed_faces: Vec::new(),
             eliminated_strips: BTreeMap::new(),
+            known_ends: BTreeMap::new(),
+            closed_ends: BTreeSet::new(),
             eliminated_strip_extras: Vec::new(),
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
@@ -642,6 +654,7 @@ impl OffsetExecutive {
             wall_extensions: Vec::new(),
             walls_cut_through: Vec::new(),
             unmated_edgeuses: BTreeSet::new(),
+            parted_edges: BTreeSet::new(),
             periodic_pending: false,
             pending_periodic_mates: Vec::new(),
             mated_edgeuses: BTreeSet::new(),
@@ -1305,7 +1318,7 @@ impl OffsetExecutive {
         let reach = if let Some(thread) = &self.thread_reach {
             thread.margin(face)
         } else if self.local_faces.is_empty() {
-            super::reach::extension_reach(
+            let margin = super::reach::extension_reach(
                 kernel,
                 original,
                 faceuse,
@@ -1313,7 +1326,20 @@ impl OffsetExecutive {
                 &self.shell_faces,
                 self.tangency_tol_radians,
             )?
-            .map_or(0.0, |reach| reach + self.offset_distance.abs())
+            .map_or(0.0, |reach| reach + self.offset_distance.abs());
+            // (solidcraft#33240) mated across a foot corner's patch, further on than any
+            // neighbour's offset meets it
+            if kernel.foot_corners.mitred() {
+                margin.max(super::foot_corner::mitre_margin(
+                    kernel,
+                    original,
+                    face,
+                    self.offset_distance,
+                    &self.shell_faces,
+                )?)
+            } else {
+                margin
+            }
         } else {
             // the moved faces' new surfaces, and the copies the others keep
             let (mut moved, mut kept) = (Vec::new(), Vec::new());
@@ -2149,16 +2175,16 @@ impl OffsetExecutive {
             let Some(at) = face_middle(kernel, result, f)? else {
                 continue;
             };
-            let Some(fu) = result.face(f)?.faceuse else {
-                continue;
-            };
+            // Both sides are tested, so the sense of the normal does not matter. Asked for one with
+            // its sense proved, a wall face that is an offset surface had none and the shell was
+            // refused, or not, by whether the face's kept cache placed `at` on it.
             let Some(normal) =
-                crate::query::api_queries::face_normal_at_point(kernel, result, f, at, tol, fu)?
+                crate::query::api_queries::face_normal_line_at_point(kernel, result, f, at, tol)?
             else {
                 continue;
             };
             let mut inside_either = false;
-            for side in [at + normal.value * step, at - normal.value * step] {
+            for side in [at + normal * step, at - normal * step] {
                 // as above: the solve runs with the original's editing disabled
                 original.set_editing_enabled(false);
                 let (cache, keys) = &*match &mut *original_cache {
@@ -2591,7 +2617,8 @@ impl OffsetExecutive {
             // exactly, as a lamina side wall does, and is kept out of the face extensions
             // as one (extended along its rulings it can pass through its own axis, a step
             // round a circle, and fold over itself).
-            if cap.closing_wall {
+            // (nor is the round of a parted edge, which ends on its two rails)
+            if cap.closing_wall || self.parted_edges.contains(&edge) {
                 self.closing_faces.push(new_face);
             }
             // map origEdge to its offset capFaces
