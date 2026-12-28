@@ -988,6 +988,11 @@ fn layout(geom: &[LinkGeom], kind: LinkKind) -> Result<Layout> {
         lone.retain(|i| !used.get(*i).copied().unwrap_or(false));
     }
     let mut l = Layout { pts: points.pts, lone, curves };
+    // A round wall that goes only part of the way round, seen along its axis: both its rims fall
+    // on one arc, which stands for them.
+    if kind != LinkKind::Intersect && l.lone.is_empty() && one_arc(&l.curves) {
+        l.curves.truncate(1);
+    }
     // A face seen edge-on: every edge falls on one line, and one line end to end stands for
     // them all (its vertices can be projected one by one). A section is not a projection: pieces
     // on one line with a gap between them (a ring cut through its hole) stay apart (#14282).
@@ -1012,8 +1017,20 @@ fn closed_boundary(link: &Link) -> bool {
     matches!(link.source, LinkSource::Face { .. }) && link.kind != LinkKind::Intersect
 }
 
-/// Straight pieces along one line: a face seen edge-on, whose silhouette encloses nothing.
+/// Whether the curves are one arc, once or twice (the two rims of a wall).
+fn one_arc(curves: &[LCurve]) -> bool {
+    match curves {
+        [LCurve::Arc(..)] => true,
+        [first @ LCurve::Arc(..), second] => first == second,
+        _ => false,
+    }
+}
+
+/// Straight pieces along one line, or one arc: a face seen edge-on, whose silhouette encloses nothing.
 fn flat(curves: &[LCurve], pts: &[Vec2]) -> bool {
+    if one_arc(curves) {
+        return true;
+    }
     if !curves.iter().all(|c| matches!(c, LCurve::Line(..))) {
         return false;
     }
