@@ -243,7 +243,7 @@ use serde_json::Value;
 
 #[path = "format_stream.rs"]
 mod stream;
-pub(crate) use stream::{deserialize_features, validate_columns_list, validate_profile_selection, validate_rules_list};
+pub(crate) use stream::{deserialize_features, serialize_features, validate_columns_list, validate_profile_selection, validate_rules_list};
 
 use crate::document::UnitedFaces;
 use crate::{DocError, Document, Result};
@@ -695,6 +695,7 @@ pub fn read(s: &str) -> Result<Document> {
         d.rounds_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), ROUNDS_NAMED);
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
         mark_united_faces(&mut d, header.version, header.applied.as_deref());
+        mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -712,6 +713,7 @@ pub fn read(s: &str) -> Result<Document> {
     d.rounds_named_before |= DESIGN.predates_change(version, applied.as_deref(), ROUNDS_NAMED);
     mark_piece_names(&mut d, version, applied.as_deref());
     mark_united_faces(&mut d, version, applied.as_deref());
+    mark_sampled_sections(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -862,6 +864,172 @@ pub(crate) fn repair_cut_pieces(sketch: &mut solidcraft_sketch::Sketch) {
             curve.cut_from = None;
         }
     }
+}
+
+/// Recover a sketch pattern whose preserved `groups` / `instances[*].groups` metadata names a
+/// group removed while the design was edited in an older build (which preserves unknown pattern
+/// fields via `newer_file` without knowing to retire the pattern on Ungroup). Hostile/malformed
+/// group metadata (empty/overlong ids, duplicates, self-pairs, incomplete mappings) is left
+/// untouched so `validate_patterns` still refuses it.
+pub(crate) fn repair_stale_pattern_groups(sketch: &mut solidcraft_sketch::Sketch) -> Vec<String> {
+    if sketch.patterns.is_empty() && sketch.groups.iter().all(|b| b.patterns.is_empty()) {
+        return Vec::new();
+    }
+    let group_ids: std::collections::HashSet<String> = sketch.groups.iter().map(|g| g.id.clone()).collect();
+    let curve_ids: std::collections::HashSet<&str> = sketch.curves.iter().map(|c| c.id.as_str()).collect();
+    let point_ids: std::collections::HashSet<&str> = sketch.points.iter().map(|p| p.id.as_str()).collect();
+    let pattern_constraint_ids: std::collections::HashSet<&str> = sketch
+        .constraints
+        .iter()
+        .filter(|c| {
+            matches!(c.kind, solidcraft_sketch::ConstraintKind::PatternPoint { .. } | solidcraft_sketch::ConstraintKind::PatternRadius { .. })
+        })
+        .map(|c| c.id.as_str())
+        .collect();
+    let valid_id = |id: &str| !id.is_empty() && id.len() <= 512;
+    // Retiring a pattern erases its claims. Check ownership across the whole sketch first
+    // so even a missing copy claimed twice reaches normal validation unchanged.
+    let mut seen_pat_ids = std::collections::HashSet::new();
+    let mut claimed_copies = std::collections::HashSet::new();
+    for pat in &sketch.patterns {
+        if !valid_id(&pat.id) || !seen_pat_ids.insert(pat.id.as_str()) {
+            return Vec::new();
+        }
+        for (_, copy) in pat.instances.iter().flat_map(|inst| &inst.groups) {
+            if !claimed_copies.insert(copy.as_str()) {
+                return Vec::new();
+            }
+        }
+    }
+    let mut stale_ids: Vec<String> = Vec::new();
+    let mut claimed_cids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for pat in &sketch.patterns {
+        if !pat.patterns_groups() {
+            continue;
+        }
+        let counts = match &pat.kind {
+            solidcraft_sketch::SketchPatternKind::Circular { count, .. } => (1..=500).contains(count).then_some((*count, 1usize)),
+            solidcraft_sketch::SketchPatternKind::Rectangular { count, count2, .. } => {
+                ((1..=500).contains(count) && (1..=500).contains(count2) && count.checked_mul(*count2).is_some_and(|n| n <= 500))
+                    .then_some((*count, *count2))
+            }
+        };
+        let Some((n1, n2)) = counts else {
+            continue;
+        };
+        if pat.entities.is_empty()
+            || pat.entities.len() > solidcraft_sketch::CEILING_CURVES + solidcraft_sketch::CEILING_POINTS
+            || pat.groups.len() > solidcraft_sketch::CEILING_CURVES
+            || pat.instances.len() >= 500
+            || pat.instances.len() != n1 * n2 - 1
+        {
+            continue;
+        }
+        let mut declared: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut shape_ok = pat.groups.iter().all(|g| valid_id(g) && declared.insert(g.as_str()));
+        let mut missing_group = pat.groups.iter().any(|g| !group_ids.contains(g));
+        let mut pat_cids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut slots: std::collections::BTreeSet<[usize; 2]> = std::collections::BTreeSet::new();
+        if shape_ok {
+            for inst in &pat.instances {
+                let [i, j] = inst.index;
+                if i >= n1 || j >= n2 || (i == 0 && j == 0) || !slots.insert(inst.index) {
+                    shape_ok = false;
+                    break;
+                }
+                let mut mapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                for (s, c) in &inst.groups {
+                    if !valid_id(s) || !valid_id(c) || s == c || !declared.contains(s.as_str()) || !mapped.insert(s.as_str()) {
+                        shape_ok = false;
+                        break;
+                    }
+                    if !group_ids.contains(s) || !group_ids.contains(c) {
+                        missing_group = true;
+                    }
+                }
+                if !shape_ok
+                    || mapped.len() != declared.len()
+                    || !inst.curves.iter().all(|id| valid_id(id) && curve_ids.contains(id.as_str()))
+                    || !inst.points.iter().all(|(p, q)| valid_id(p) && valid_id(q) && point_ids.contains(q.as_str()))
+                    || !inst.constraints.iter().all(|cid| {
+                        valid_id(cid)
+                            && pattern_constraint_ids.contains(cid.as_str())
+                            && !claimed_cids.contains(cid.as_str())
+                            && pat_cids.insert(cid.as_str())
+                    })
+                {
+                    shape_ok = false;
+                    break;
+                }
+            }
+        }
+        if shape_ok && missing_group {
+            claimed_cids.extend(pat_cids);
+            stale_ids.push(pat.id.clone());
+        }
+    }
+    let mut notes: Vec<String> = Vec::new();
+    if !stale_ids.is_empty() {
+        let stale_set: std::collections::HashSet<String> = stale_ids.iter().cloned().collect();
+        let mut drop_cids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for pat in &sketch.patterns {
+            if stale_set.contains(&pat.id) {
+                for inst in &pat.instances {
+                    drop_cids.extend(inst.constraints.iter().cloned());
+                }
+            }
+        }
+        sketch.constraints.retain(|c| {
+            if drop_cids.contains(&c.id) {
+                return false;
+            }
+            !matches!(&c.kind, solidcraft_sketch::ConstraintKind::PatternSpacing { pattern, .. } if stale_set.contains(pattern))
+        });
+        sketch.patterns.retain(|p| !stale_set.contains(&p.id));
+        notes.extend(
+            stale_ids.into_iter().map(|pid| format!("retired sketch pattern `{pid}` because a group it copied was removed in an older version")),
+        );
+    }
+    // Also clear stale carried-pattern records preserved as opaque fields when an older build
+    // either deleted the referenced pattern or opened a carrying group and saved before closing
+    // it (so `validate_groups` and `close_open_groups_as_saved` can re-close and recapture intact
+    // patterns cleanly). Malformed or duplicate carried-pattern metadata is left untouched so
+    // `validate_groups` still rejects hostile files.
+    let pat_ids: std::collections::HashSet<String> = sketch.patterns.iter().map(|p| p.id.clone()).collect();
+    let mut seen_carried: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut malformed_carried = false;
+    for b in &sketch.groups {
+        for gp in &b.patterns {
+            if !gp.is_valid_shape() || !seen_carried.insert(gp.pattern.clone()) {
+                malformed_carried = true;
+            }
+        }
+    }
+    if !malformed_carried {
+        for b in &mut sketch.groups {
+            if b.patterns.is_empty() {
+                continue;
+            }
+            if b.is_open() {
+                b.patterns.clear();
+                notes.push(format!("cleared stale carried patterns from open group `{}` saved in an older version", b.id));
+                continue;
+            }
+            let mut removed = Vec::new();
+            b.patterns.retain(|gp| {
+                if pat_ids.contains(&gp.pattern) {
+                    true
+                } else {
+                    removed.push(gp.pattern.clone());
+                    false
+                }
+            });
+            for pid in removed {
+                notes.push(format!("cleared stale carried pattern `{pid}` from group `{}` after an older version removed it", b.id));
+            }
+        }
+    }
+    notes
 }
 
 /// Restore display guides without changing tangent points. A failed candidate loses only
@@ -1054,6 +1222,17 @@ fn mark_united_faces(d: &mut Document, version: u32, applied: Option<&[String]>)
             united_faces.get_or_insert(saved);
             *parts_unsettled = true;
         }
+    }
+}
+
+/// The change since which a section link says how it is read.
+const SECTIONS_READ_AS_MADE: &str = "sections-read-as-made";
+
+/// Mark the section links of `d`, just read from a design from before they said how they are read,
+/// so those made before sections were exact keep their curves (#40999).
+fn mark_sampled_sections(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if DESIGN.predates_change(version, applied, SECTIONS_READ_AS_MADE) {
+        crate::project::mark_sampled_sections(d, version);
     }
 }
 
@@ -1297,6 +1476,11 @@ fn finish_decode(
     // A 3D constraint that no longer checks out (it names a fit point its curve no longer has)
     // is dropped rather than refusing the design (#10608); damaged ids still refuse it.
     for feature in &mut d.features {
+        if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
+            for note in repair_stale_pattern_groups(sketch) {
+                d.load_warnings.push(format!("{}: {note}", feature.name));
+            }
+        }
         if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
             && sketch.validate_wires().is_ok()
         {
@@ -1306,6 +1490,7 @@ fn finish_decode(
         // edited) opens closed, its members as the file lists them: no sketch is edited in a
         // design just opened.
         if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+            && sketch.validate_patterns().is_ok()
             && sketch.validate_groups().is_ok()
         {
             sketch.close_open_groups_as_saved();
@@ -1325,6 +1510,9 @@ fn finish_decode(
             d.load_warnings.push(format!("{}: {note}", feature.name));
         }
     }
+    // Sizes that vary, or of a pick's own, which an older build edited the feature around, are dropped.
+    let dropped = crate::pick_distances::settle(&mut d);
+    d.load_warnings.extend(dropped);
     for feature in &d.features {
         if let crate::FeatureKind::Sketch { sketch, .. } = &feature.kind {
             sketch.validate_freeform_offsets().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
@@ -2692,7 +2880,8 @@ mod tests {
         let opened = read(&file.to_string()).unwrap();
         assert_eq!(opened.format, format_string(FORMAT));
         let mut kept = plain.features.clone();
-        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order) = (true, true));
+        // It names no body, so the later step of format 104 (`sheet-found-by-its-pick`) marks it too.
+        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order, f.sheet_by_order) = (true, true, true));
         assert_eq!(opened.features, kept);
         // One that chooses its relief says so in the file, which is stamped 24 and keeps it.
         let mut own = Document::new("A");

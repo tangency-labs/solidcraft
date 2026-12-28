@@ -1,14 +1,14 @@
 //! Where parts of a mesh that run through each other are united, Convert Mesh names the faces by the
 //! numbers of the mesh's facets under a digest of their own (`solidcraft-mesh-reconstruction-v7`,
 //! #33613). Under the old one, v6, a name counts the facets in a design up to format 100, whose
-//! builds united no parts, and the places in the united solid in one of format 101 or 102 (0.72.0, 0.73.0). A
+//! builds united no parts, and the places in the united solid in one of format 101 to 105 (0.72.0 to 0.76.0). A
 //! conversion of such a design keeps its names: it is given `united_faces` (`facets` or `places`) as
 //! the design is read, by the design's format, which a step does not see, so there is no step. A
 //! conversion without the field uses v7; one whose mesh has no united parts keeps v6 either way.
 //! One given it gets `parts_unsettled` too: its parts stay as they were until the open design is seen to find all
 //! its faces with them united (`mesh_parts.rs`). Where it does not, `united_faces` becomes `apart`: the
 //! facets are counted, and the parts stay shells of their own.
-//! 0.73.0 kept the parts of a design from up to format 100 apart and
+//! 0.73.0 to 0.76.0 kept the parts of a design from up to format 100 apart and
 //! marked the conversion `parts_apart` (`v102/mesh-convert-parts-apart.rs`). Its names count the facets
 //! still, whatever format the design has now, so this step puts `facets` in the mark's place.
 //! The last release warns about the newer format number, opens what it can read and keeps the rest:
@@ -65,6 +65,9 @@ mod tests {
         assert_eq!(read("101\""), json!("places"), "0.72.0");
         assert_eq!(read(r#"102","format_pending":["kept-body-faces"]"#), json!("places"), "a build between 0.72.0 and 0.73.0");
         assert_eq!(read("102\""), json!("places"), "0.73.0");
+        assert_eq!(read("103\""), json!("places"), "0.74.0");
+        assert_eq!(read("104\""), json!("places"), "0.75.0");
+        assert_eq!(read("105\""), json!("places"), "0.76.0");
         let own = format!(r#"{}","format_pending":{}"#, crate::format::FORMAT, json!(crate::format::pending_names()));
         assert_eq!(read(&own), Value::Null, "this build");
     }
@@ -79,6 +82,8 @@ mod tests {
         assert_eq!(read_with(between, r#","parts_apart":false"#), json!("places"));
         assert_eq!(read(between), json!("places"));
         assert_eq!(read_with("102\"", r#","parts_apart":true"#), json!("facets"), "0.73.0");
+        assert_eq!(read_with("104\"", r#","parts_apart":true"#), json!("facets"), "0.75.0");
+        assert_eq!(read_with("105\"", r#","parts_apart":true"#), json!("facets"), "0.76.0");
         let mut v = json!({"features": [
             {"id": 1, "type": "mesh_convert", "body": "A", "parts_apart": true},
             {"id": 2, "type": "mesh_convert", "body": "B"},

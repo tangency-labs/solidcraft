@@ -128,7 +128,8 @@ fn built(model: &Model, id: u64) -> Option<&FeatureResult> {
 }
 
 /// The names in `v` of faces the conversions `kept` made, without what tells their pieces apart:
-/// `F4:mesh:<digest>:face:12`, wherever it stands in a name.
+/// `F4:mesh:<digest>:face:12`, or `F4:mesh:<digest>:from:<inputs>:face:12` where the mesh was reduced or
+/// repaired first ([`crate::lineage::MeshInputs`]), wherever it stands in a name.
 fn face_names(v: &Value, kept: &[u64], out: &mut BTreeSet<String>) {
     match v {
         Value::String(text) => {
@@ -136,12 +137,15 @@ fn face_names(v: &Value, kept: &[u64], out: &mut BTreeSet<String>) {
                 let stem = format!("F{id}:mesh:");
                 for (at, _) in text.match_indices(&stem) {
                     let Some(name) = text.get(at..) else { continue };
-                    let mut parts = name.splitn(5, ':');
-                    let mut next = || parts.next();
-                    let (Some(f), Some(mesh), Some(digest), Some("face"), Some(tail)) = (next(), next(), next(), next(), next()) else { continue };
+                    let Some((digest, tail)) = name.get(stem.len()..).and_then(|rest| rest.split_once(":face:")) else { continue };
+                    // Another name can come first where this one is no face's.
+                    let (mesh, inputs) = digest.split_once(":from:").unwrap_or((digest, "0"));
+                    if [mesh, inputs].iter().any(|d| d.is_empty() || !d.chars().all(|c| c.is_ascii_alphanumeric())) {
+                        continue;
+                    }
                     let digits = tail.find(|c: char| !c.is_ascii_digit()).unwrap_or(tail.len());
                     if let Some(number) = tail.get(..digits).filter(|number| !number.is_empty()) {
-                        out.insert(format!("{f}:{mesh}:{digest}:face:{number}"));
+                        out.insert(format!("{stem}{digest}:face:{number}"));
                     }
                 }
             }
@@ -171,10 +175,21 @@ mod tests {
             "face": "F4:mesh:ab12:face:7#[F4:mesh:ab12:face:1,F9:top]",
             "edge": ["F2:side:l1|F4:mesh:ab12:face:12", "F14:mesh:ab12:face:3", "F4:mesh:ab12:edge:3"],
             "F4:mesh:ab12:face:20": 1,
+            "no face, then one": "F4:mesh:ab12:edge:3|F2:mesh:cd:face:9",
         });
         let mut names = BTreeSet::new();
         super::face_names(&v, &[4], &mut names);
         let expected = ["1", "12", "20", "7"].map(|n| format!("F4:mesh:ab12:face:{n}"));
+        assert_eq!(names, expected.into_iter().collect());
+    }
+
+    /// The faces of a mesh that was reduced or repaired first are named with a digest of the inputs too.
+    #[test]
+    fn the_names_with_a_digest_of_the_inputs_are_found_too() {
+        let v = json!({"edge": "F4:mesh:ab12:from:0f3e:face:7#[F4:mesh:ab12:from:0f3e:face:1]|F14:mesh:ab12:from:0f3e:face:3"});
+        let mut names = BTreeSet::new();
+        super::face_names(&v, &[4], &mut names);
+        let expected = ["1", "7"].map(|n| format!("F4:mesh:ab12:from:0f3e:face:{n}"));
         assert_eq!(names, expected.into_iter().collect());
     }
 }

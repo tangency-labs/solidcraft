@@ -24,7 +24,8 @@ use solidcore_ops::prism::{
     FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
 use solidcore_ops::{
-    blend, make_box, make_cylinder, session, Blend, Body, BooleanOp, CheckLevel, Corners, Error,
+    blend, make_box, make_cone, make_cylinder, session, Blend, Body, BooleanOp, CheckLevel,
+    Corners, Error,
 };
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
@@ -2027,7 +2028,7 @@ fn a_prism_section_refuses_a_wall_displaced_from_its_caps() {
         unreachable!()
     };
     frame.origin[2] += 1000.0;
-    let Some(Surface::RationalSpline { homogeneous, .. }) = &mut wall.nurbs else {
+    let Some(Surface::RationalSpline { homogeneous, .. }) = wall.nurbs.as_deref_mut() else {
         panic!("the cylinder's wall has a rational net")
     };
     for p in homogeneous.iter_mut().flatten() {
@@ -3822,6 +3823,77 @@ fn a_plane_holding_a_face_of_the_body_sections_it_in_that_face() {
     assert!(plane_section_regions(&body, &at(5.5), 1e-6)
         .unwrap()
         .is_empty());
+}
+
+/// The plane through the Z axis that holds the direction `turn` degrees round from +X.
+fn through_z(turn: f64) -> Plane {
+    let (sin, cos) = turn.to_radians().sin_cos();
+    Plane {
+        origin: Vec3::ZERO,
+        x: Vec3::new(cos, sin, 0.0),
+        y: Vec3::Z,
+    }
+}
+
+/// #41999: a cone or a cylinder about Z of radii r and s, h tall, cut through its axis is a
+/// trapezium of area (r + s) h whichever way the plane is turned. In one direction the plane holds
+/// the seam, and with it the only corner of each end disc: the disc crosses the plane all the
+/// same, so it is neither its own section nor one of the faces on the plane.
+#[test]
+fn a_cone_cut_through_its_axis_is_measured_whichever_way_the_plane_is_turned() {
+    all_fixes();
+    for (r, s, h) in [
+        (10.0, 4.0, 20.0),
+        (10.0, 0.0, 20.0),
+        (4.0, 14.0, 20.0),
+        (0.01, 0.004, 0.02),
+        (1000.0, 400.0, 2000.0),
+        (10.0, 10.0, 20.0),
+    ] {
+        let body = if r == s {
+            make_cylinder([0.0; 3], r, h).unwrap()
+        } else {
+            make_cone([0.0; 3], r, s, h).unwrap()
+        };
+        let order = body.own_order();
+        let expected = (r + s) * h;
+        for step in 0..24 {
+            let turn = 15.0 * f64::from(step);
+            let plane = through_z(turn);
+            let cut = section_measure(&body, &plane, 1e-6)
+                .unwrap_or_else(|e| panic!("{r} {s} {h} at {turn}: {e:?}"));
+            assert_eq!((cut.len(), cut[0].holes), (1, 0), "{r} {s} {h} at {turn}");
+            let area = cut[0].area;
+            assert!(
+                (area - expected).abs() < 1e-9 * expected.max(1.0),
+                "{r} {s} {h} at {turn}: {area}"
+            );
+            assert!(planar_faces_on(&body, &order, &plane, 1e-6)
+                .unwrap()
+                .is_empty());
+        }
+    }
+}
+
+/// Half a cylinder, y >= 0 of radius 10 about Z, 20 tall. Its end faces are half discs whose two
+/// corners lie on y = 0, and they stand square to that plane: the section there is the flat side
+/// alone, 20 x 20 = 400, and it is the one face on the plane.
+#[test]
+fn a_half_cylinder_is_cut_along_its_flat_side_in_that_side() {
+    all_fixes();
+    let rod = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let half = make_box([-20.0, 0.0, -5.0], [40.0, 20.0, 30.0]).unwrap();
+    let body = solidcore_ops::boolean::boolean(rod, half, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let plane = through_z(0.0);
+    let cut = section_measure(&body, &plane, 1e-6).unwrap();
+    assert_eq!((cut.len(), cut[0].holes), (1, 0));
+    assert!((cut[0].area - 400.0).abs() < 1e-9, "{cut:?}");
+    let order = body.own_order();
+    let on = planar_faces_on(&body, &order, &plane, 1e-6).unwrap();
+    assert_eq!(on.len(), 1);
+    assert!((on[0].regions.iter().map(area).sum::<f64>() - 400.0).abs() < 1e-9);
 }
 
 /// #34014: the section of a 60 x 40 x 25 block with a radius 8 hole along Z at (20, 15), by
