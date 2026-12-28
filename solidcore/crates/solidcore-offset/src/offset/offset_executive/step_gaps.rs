@@ -61,6 +61,7 @@ use crate::surface::surface::Surface;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3::{delete_face_with_body_identity, squeeze_edge, DeleteFaceOptions};
 use crate::topology::brep::p9::make_vertex_split_edge_with_state;
+use crate::topology::brep::validation::{ball_clears_face, tube_clears_face};
 use crate::topology::edge::{self, NotificationStores, NotifyState, SetCurveOptions};
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
 use crate::topology::face::{p2 as face2, p3 as face3, p4 as face4};
@@ -317,6 +318,21 @@ pub(super) fn moved_ball_is_clear(
             return Ok(false);
         }
     }
+    // the inside of a face, which no edge or vertex of it says anything about (#35649 review)
+    let mut scratch: Option<Brep> = None;
+    for &f in b.face_list() {
+        kernel.check_cancelled(OP)?;
+        if ball_clears_face(kernel, b, &mut scratch, f, p, r)? {
+            continue;
+        }
+        let corners = crate::topology::face::p4::vertices(b, f, None, false, None)?;
+        if corners.iter().any(|w| same.contains(w) || *w == v) {
+            continue;
+        }
+        if ball_clears_face(kernel, b, &mut scratch, f, was, before)? {
+            return Ok(false);
+        }
+    }
     Ok(true)
 }
 
@@ -432,6 +448,29 @@ fn tube_is_clear(
         kernel.check_cancelled(OP)?;
         let room = r + o_tol;
         if curves_apart(kernel, curve, ivl, &other, &o_ivl, room, &joints)? != Some(true) {
+            return Ok(false);
+        }
+    }
+    // the inside of a face, as in `moved_ball_is_clear` (#35649 review)
+    let mut scratch: Option<Brep> = None;
+    for &f in b.face_list() {
+        kernel.check_cancelled(OP)?;
+        if tube_clears_face(kernel, b, &mut scratch, f, (curve, ivl), r)? {
+            continue;
+        }
+        let mut met = crate::topology::face::p4::edges(b, f, None, false, None)?.contains(&e);
+        for w in crate::topology::face::p4::vertices(b, f, None, false, None)? {
+            met = met || at_an_end(w)?;
+        }
+        if met {
+            continue;
+        }
+        // a face `e` as stored already reaches is not newly reached
+        let newly = match stored.as_ref() {
+            Some(c) => tube_clears_face(kernel, b, &mut scratch, f, (c, &stored_ivl), before)?,
+            None => true,
+        };
+        if newly {
             return Ok(false);
         }
     }
@@ -7518,6 +7557,30 @@ mod tests {
         assert!(clear(0.4, None));
         assert!(!clear(0.6, None), "the other box's corner is in the ball");
         assert!(clear(0.6, Some(other)));
+    }
+
+    /// (#35649 review) A face of another piece is reached by its inside alone: 0.0003 mm above the
+    /// corner (0, 0, 10) of a 10 mm box lies the bottom of a second box, whose corners and edges are
+    /// 5 mm away. A ball of 0.0002 mm about the corner is clear and so is that tube about the edge
+    /// from it, and of 0.0004 mm neither is. Asked of vertices and edges only, all four were.
+    #[test]
+    fn a_raise_that_reaches_the_inside_of_a_face_of_another_piece_is_not_clear() {
+        let mut kernel = Kernel::default();
+        let from = Point3::new(-5.0, -5.0, 10.0003);
+        let b = two_boxes(&mut kernel, from, [20.0, 10.0, 1.0]);
+        let corner = Point3::new(0.0, 0.0, 10.0);
+        let mut all = b.vertex_list().iter().copied();
+        let v = all.find(|&v| b.vertex(v).unwrap().point.distance(corner) < 1e-9);
+        let v = v.unwrap();
+        let ball = |r: f64| ball_is_clear(&kernel, &b, v, r, |_| Ok(false)).unwrap();
+        assert_eq!((ball(2e-4), ball(4e-4)), (true, false));
+        let e = edge_about(&kernel, &b, Point3::new(5.0, 0.0, 10.0));
+        let (curve, ivl) = (
+            b.edge(e).unwrap().curve.clone().unwrap(),
+            b.edge(e).unwrap().interval,
+        );
+        let tube = |r: f64| tube_is_clear(&kernel, &b, e, &curve, &ivl, r).unwrap();
+        assert_eq!((tube(2e-4), tube(4e-4)), (true, false));
     }
 
     /// (#34749) An edge meets the vertex where its own vertex already lies on it, though its curve

@@ -2393,6 +2393,83 @@ fn edge_tube_reaches_with(k: &Kernel, b: &mut Brep, e: EdgeId, trimmed: bool) ->
     Ok(false)
 }
 
+/// Whether the ball of `radius` about `point` is proved to stay clear of face `f`: by boxes over the
+/// whole of its surface's domain, and where those do not clear it by the trimmed face
+/// ([`face_contact`]), which needs a B-rep of its own to query: `scratch`, made when first asked for.
+/// A face without a surface has nothing to meet.
+///
+/// # Errors
+///
+/// As [`vertex_ball_reaches`].
+pub fn ball_clears_face(
+    k: &Kernel,
+    b: &Brep,
+    scratch: &mut Option<Brep>,
+    f: FaceId,
+    point: Vec3,
+    radius: f64,
+) -> Result<bool> {
+    let face = b.face(f)?;
+    let Some(surface) = face.surface.as_ref() else {
+        return Ok(true);
+    };
+    let Some(surface) = exclusion_probe(surface.clone_for_evaluation())? else {
+        return Ok(false);
+    };
+    if surface_clears(k, &surface, &face.uv_domain, face.tolerance, point, radius)? {
+        return Ok(true);
+    }
+    let own = own_copy(b, scratch)?;
+    let limit = radius + tol::zone_tol3d(k, face.tolerance);
+    let mut caches = FaceCaches::new();
+    let contact = face_contact(k, own, f, &surface, point, limit, true, &mut caches)?;
+    Ok(matches!(contact, FaceContact::Clear))
+}
+
+/// [`ball_clears_face`] for the tube of `radius` about `curve` over `interval`, as
+/// [`edge_tube_reaches_trimmed`] holds an edge to a face.
+///
+/// # Errors
+///
+/// As [`vertex_ball_reaches`].
+pub fn tube_clears_face(
+    k: &Kernel,
+    b: &Brep,
+    scratch: &mut Option<Brep>,
+    f: FaceId,
+    (curve, interval): (&Curve, &Extent1d),
+    radius: f64,
+) -> Result<bool> {
+    let face = b.face(f)?;
+    let Some(surface) = face.surface.as_ref() else {
+        return Ok(true);
+    };
+    let Some(surface) = exclusion_probe(surface.clone_for_evaluation())? else {
+        return Ok(false);
+    };
+    let obstacle = Obstacle::Face {
+        surface: &surface,
+        domain: face.uv_domain,
+        zone: tol::zone_tol3d(k, face.tolerance),
+    };
+    if tube_clears_with(k, curve, interval, &obstacle, radius, true)? {
+        return Ok(true);
+    }
+    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(false);
+    }
+    let own = own_copy(b, scratch)?;
+    planar_trimmed_face_clears(k, own, f, &surface, curve, interval, radius)
+}
+
+/// The copy of `b` in `scratch`, made if there is none yet.
+fn own_copy<'s>(b: &Brep, scratch: &'s mut Option<Brep>) -> Result<&'s mut Brep> {
+    if scratch.is_none() {
+        *scratch = Some(b.clone_standing_for_self()?);
+    }
+    required(scratch.as_mut())
+}
+
 enum FaceContact {
     Clear,
     Contact(f64),
