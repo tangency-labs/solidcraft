@@ -115,6 +115,10 @@ fn convex_offset_follows_an_outline_that_got_a_corner() {
         let made = sk.add_convex_offset(sources.clone(), 1.4).unwrap();
         assert_eq!(made.curves.len(), curves);
         let round = area(&sk, &made.curves);
+        // An end that slides is held straight across from its source's when the offset is released;
+        // one at a corner is where two curves cross, and is not.
+        let slides = |sk: &Sketch| sk.offset_sliding_ends(0).iter().any(|e| sk.points[e.from].id == "source-p2");
+        assert_eq!(slides(&sk), curves == 8, "every joint is smooth while the arc between has a copy");
         lean(&mut sk, radius, angle);
         assert!(!sk.convex_offset_supported(&sources).unwrap());
         sk.refresh_offsets().unwrap();
@@ -133,6 +137,8 @@ fn convex_offset_follows_an_outline_that_got_a_corner() {
                 assert!(((end - a).dot(left) - 1.4).abs() < 1e-9, "{source}: {}", (end - a).dot(left));
             }
         }
+        assert!(!slides(&sk), "{radius} {angle}: the corner holds nothing");
+        assert_eq!(sk.offset_sliding_ends(0).is_empty(), curves == 4, "the joints that are still smooth do");
         let leaning = area(&sk, &made.curves);
         assert!(leaning < round + 1e-8 && leaning > round - 2. * 32., "{angle}: {leaning} {round}");
         let again = sk.clone();
@@ -142,6 +148,7 @@ fn convex_offset_follows_an_outline_that_got_a_corner() {
         resize(&mut sk, 2.);
         sk.refresh_offsets().unwrap();
         assert_eq!(sk.offset_boundary(&made.association).unwrap().len(), 8, "rounded again, with room for every arc");
+        assert!(slides(&sk) && sk.offset_sliding_ends(0).len() == 8);
     }
 }
 
