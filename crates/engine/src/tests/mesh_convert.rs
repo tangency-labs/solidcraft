@@ -1672,7 +1672,8 @@ fn parts_stand_where_they_did_whatever_names_an_edit_gives_them() {
             for s in [&s, &Session::new(Document::from_json(&s.doc.to_json()).unwrap())] {
                 assert_no_errors(s);
                 let world = s.world_state().unwrap();
-                let parts = s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| &b.name);
+                let state = s.model.state();
+            let parts = state.bodies.iter().filter(|b| b.feature == id).map(|b| &b.name);
                 let low = |name: &String| world.bodies.iter().find(|b| b.definition_name() == *name).unwrap().mesh().bounds().min.x.round();
                 assert_eq!(parts.map(low).collect::<Vec<_>>(), [7., 130., 67.], "{names}, suppressed {suppressed}: {:?}", body_names(s));
             }
@@ -1699,7 +1700,8 @@ fn a_file_called_as_a_part_does_not_keep_the_part_from_its_new_name() {
     run(&mut s, "body.rename", json!({"body":"Mesh","name":"Mesh (2)"}));
     run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
     assert_no_errors(&s);
-    let parts: Vec<&String> = s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| &b.name).collect();
+    let state = s.model.state();
+    let parts: Vec<&String> = state.bodies.iter().filter(|b| b.feature == id).map(|b| &b.name).collect();
     let of = |part: &&String| s.doc.materials.get(*part).map(String::as_str);
     assert_eq!(parts.iter().map(of).collect::<Vec<_>>(), [Some("Steel"), Some("Aluminum")], "{parts:?}");
 }
