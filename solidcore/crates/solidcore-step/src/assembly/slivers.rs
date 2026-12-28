@@ -629,7 +629,10 @@ impl BaselineTolLog {
     /// `before`: the faces as an earlier log made them, by their index in `asm`. One that would
     /// start from the very numbers it started from then (bit for bit: [`Assembly::start_of`],
     /// all a face's pcurves read of what other faces write, and the edges its loops run on) is
-    /// the face made now, so what it wrote is taken; any other is made.
+    /// the face made now, so what it wrote is taken; any other is made. That holds because the
+    /// collapses between two logs change a face in nothing but which edge a loop uses, which its
+    /// start shows: [`Assembly::coincident_pair`] takes none that merges vertices or drops short
+    /// edges. A collapse that did would have to give no faces made before.
     fn build(asm: &Assembly<'_>, before: Vec<Option<Done>>) -> Self {
         let mut copy = asm.clone();
         let mut log = Self { raises: Vec::new(), failed: HashSet::new(), made: Vec::new() };

@@ -12156,8 +12156,9 @@ fn many_faces_left_out_make_only_the_faces_beside_them_again() {
         for n in [1, 10, 20] {
             let (record, faces, made) = read(n, r, uncertainty);
             assert_eq!(faces, 8 + left * n, "{what}, {n} lenses");
-            // The body once for the log and once for the record; for each lens the two faces
-            // beside it, three times: with either edge kept, and in the next log.
+            // The body, lenses and all, once for the log and once without them for the record; for
+            // each lens the two faces beside it with either edge kept, and in the next log the one
+            // whose edge is another now.
             assert!(made <= reads * (16 + 6 * n), "{what}, {n} lenses: {made} faces made");
             MAKE_ALL_AGAIN.with(|all| all.set(true));
             let (again, _, all_made) = read(n, r, uncertainty);
