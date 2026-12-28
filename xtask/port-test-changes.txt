@@ -48,7 +48,7 @@ crates/doc/src/eval_overlap.rs::checks_left_running_end_as_the_evaluation_that_w
 crates/doc/src/eval_overlap.rs::refused_join PF4969 the block is STEP_BLOCK_WITH_A_SLIT, which import keeps faulty
 crates/doc/src/eval_surface.rs::slotted_block PF5383 this was a 30 x 2 x 10 wall and its two top edges, which rule B now builds at R1.5 as the two rounds' A ∩...
 crates/doc/src/eval_thread.rs::wall_cut_through_finds_wall_without_an_exact_extent unknown main spoils a record's edge curves so the extent can't be read; the port has no record, so the measure given says none
-crates/doc/src/format.rs::a_design_the_last_release_saved_is_upgraded_feature_by_feature unknown the port's four text steps are named, as the test asks: three open a too large design in a test of their own, the fourth leaves every design past format 88
+crates/doc/src/format.rs::a_design_the_last_release_saved_is_upgraded_feature_by_feature unknown the port's five text steps are named, as the test asks: four open a too large design in a test of their own, the fifth leaves every design past format 88
 crates/doc/src/former_names_tests.rs::a_lost_number_on_a_walls_own_seam_is_found_there D128+PF5388 it was a_seam_is_not_what_a_lost_number_was_on and expected Off: the lookup left seams out, and takes them now
 crates/doc/src/forms.rs::large_form_with_a_triangle_finishes unknown solidcore's MAX_SHELLS, which scx has no counterpart of.
 crates/doc/src/kernel_stamp.rs::opened_on_another_route_it_says_what_differs D10 unstamped means built on solidcore (main's rule)

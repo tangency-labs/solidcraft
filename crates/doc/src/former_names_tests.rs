@@ -189,6 +189,31 @@ fn a_large_design_has_its_chamfers_marked_by_who_saved_it() {
     }
 }
 
+/// So has it its net edits on a sheet loft told by the steps before them (`edit-and-rebuild-loft-net`,
+/// behaviour decision 210): the first was made on the loft's own net, the second on the one the first left.
+#[test]
+fn a_large_design_has_its_net_edits_on_a_loft_told() {
+    let rebuild = json!({"type": "surface_rebuild", "body": "Skin", "faces": [[0, 0, 0]], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 2},
+        "tolerance": "0.01"});
+    let loft = json!({"type": "surface_loft", "sections": [{"sketch": 100, "curves": ["l1"]}, {"sketch": 101, "curves": ["l1"]}]});
+    let mut doc = design(vec![loft, rebuild.clone(), rebuild]);
+    doc.features[0].body_names = vec!["Skin".into()];
+    for step in &mut doc.features[1..] {
+        step.face_names = vec!["F1:face:0".into()];
+    }
+    let mut file = saved(&doc, By::Solidcore);
+    file["format_pending"].as_array_mut().unwrap().retain(|n| n != "edit-and-rebuild-loft-net");
+    let large = with_large_sketches(&file);
+    assert!(crate::json_budget::from_str_bounded(&large, crate::json_budget::MAX_VALUE_MEMORY_BYTES).is_err(), "too large to hold");
+    let opened = Document::from_json(&large).unwrap();
+    let told: Vec<_> = opened
+        .features
+        .iter()
+        .filter_map(|f| if let crate::FeatureKind::SurfaceRebuild { loft_net, .. } = f.kind { Some(loft_net) } else { None })
+        .collect();
+    assert_eq!(told, [Some(crate::SavedLoftNet::AsLofted), Some(crate::SavedLoftNet::Edited)]);
+}
+
 /// A reference stands in the model just before its feature, whatever the history marker, and one
 /// saved before an earlier feature was suppressed in the model with that feature.
 #[test]

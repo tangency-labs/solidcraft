@@ -6175,17 +6175,27 @@ fn hold_first_loft_angle(before: &FeatureKind, after: &mut FeatureKind) {
 
 /// A Rebuild Surface saved before it kept its face's u, v, and sense (`keeps_directions`, #36719)
 /// goes on handing the face back as it did, whatever a redefine changes: the steps after it were
-/// made on that face. Making it again keeps the directions. One solidcore made on a sheet loft's net
-/// goes on giving its degrees and spans along that net (`loft_net`) while it rebuilds the same faces.
+/// made on that face. Making it again keeps the directions. Its `loft_net` stays as
+/// [`kept_loft_net`] says.
 fn keep_rebuild_directions(before: &FeatureKind, after: &mut FeatureKind) {
-    if let (
-        FeatureKind::SurfaceRebuild { body: was_on, faces: were, keeps_directions: was, loft_net: net, .. },
-        FeatureKind::SurfaceRebuild { body, faces, keeps_directions, loft_net, .. },
-    ) = (before, after)
+    let net = kept_loft_net(before, after);
+    if let (FeatureKind::SurfaceRebuild { keeps_directions: was, .. }, FeatureKind::SurfaceRebuild { keeps_directions, loft_net, .. }) =
+        (before, after)
     {
         *keeps_directions = *was;
-        *loft_net = net.filter(|_| was_on == body && were == faces);
+        *loft_net = net;
     }
+}
+
+/// The `loft_net` of a Rebuild Surface made again as `after`: one solidcore made on a sheet loft's net
+/// goes on giving its degrees and spans along that net while it rebuilds the same faces.
+pub(super) fn kept_loft_net(before: &FeatureKind, after: &FeatureKind) -> Option<solidcraft_doc::SavedLoftNet> {
+    let (FeatureKind::SurfaceRebuild { body: was_on, faces: were, loft_net, .. }, FeatureKind::SurfaceRebuild { body, faces, .. }) = (before, after)
+    else {
+        return None;
+    };
+    let same = was_on == body && were.len() == faces.len() && were.iter().zip(faces).all(|(a, b)| a.0.dist(b.0) < 1e-8);
+    loft_net.filter(|_| same)
 }
 
 /// A surface loft keeps whether it builds construction curves while its editing handles are drawn,
@@ -7068,7 +7078,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // Combine may need independent copies of its inputs. Insert them before the slot
     // that consumes them. The constructor continues after the slot once it has its inputs.
     trial.doc_mut().marker = Some(if cid == "solid.combine" { idx } else { idx + 1 });
-    trial.refresh();
+    // Until the rebuild beside the window ends ([`Session::settle_recheck`]), the bodies before this
+    // feature may be another kernel's, as the file has them. A net edit asks for a net of this one's: scx
+    // reads a sheet solidcore made as trimmed, and a loft's net runs the other way there (behaviour
+    // decision 210). So those bodies are built here first, for the trial and for the session below.
+    let on_own_bodies = s.rechecking() && matches!(old.kind, FeatureKind::SurfaceRebuild { .. } | FeatureKind::EditFace { .. });
+    if on_own_bodies {
+        trial.rebuild_from_nothing(Some(shared.clone()));
+    } else {
+        trial.refresh();
+    }
     // The model the edited feature drills into: where a hole's entry is found again below.
     let model_before = trial.model.state();
     // An Edge Flange's window sends back the points its edges were picked at. A change before
@@ -7810,8 +7829,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         s.active_component = *to;
         s.active_occurrence_path = None;
     }
-    s.model.keep(Some(shared));
-    s.refresh();
+    if on_own_bodies {
+        s.rebuild_from_nothing(Some(shared));
+    } else {
+        s.model.keep(Some(shared));
+        s.refresh();
+    }
     s.model.keep(kept);
     let failure = s.model.result(id).and_then(|r| r.error.clone());
     if let Some(e) = failure.clone().filter(|_| !s.keep_failed_features) {

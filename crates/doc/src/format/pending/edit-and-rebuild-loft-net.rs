@@ -5,6 +5,10 @@
 //! made straight on the loft's net. `edited`: after a step without `keeps_directions`, which hands a
 //! backward face back with u and v swapped (see `net-edit-keeps-directions.rs`).
 //!
+//! Steps run in the order of their names, and this one's has to come before `exact-piece-numbers`: that
+//! one builds the design to follow the names saved in it, so an edit not yet read right fails there, and
+//! the names on its body are then left waiting with marks this step can't read either.
+//!
 //! This step reads it from the steps between the loft and the edit, in a design last saved on
 //! solidcore. It says nothing where they don't tell: the loft's body is not the one it made, another
 //! feature names that body or its faces, a suppressed step may or may not have been there when the edit
@@ -163,7 +167,8 @@ mod tests {
             for (kernel, want) in [(None, want.clone()), (Some(json!({"route": {"*": "scx"}})), vec![None; want.len()])] {
                 let mut file: Value = serde_json::from_str(&crate::Document::new("A").to_json()).unwrap();
                 file["features"] = Value::Array(std::iter::once(loft.clone()).chain(steps.clone()).collect());
-                file["format_pending"] = json!(crate::format::pending_names().into_iter().filter(|n| n != "loft-net-directions").collect::<Vec<_>>());
+                file["format_pending"] =
+                    json!(crate::format::pending_names().into_iter().filter(|n| n != "edit-and-rebuild-loft-net").collect::<Vec<_>>());
                 file.as_object_mut().unwrap().remove("kernel");
                 if let Some(kernel) = &kernel {
                     file["kernel"] = kernel.clone();

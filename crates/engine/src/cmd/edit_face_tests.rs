@@ -888,11 +888,13 @@ fn a_rebuild_saved_by_0_69_0_keeps_its_directions_when_it_is_redefined() {
 }
 
 /// `s`'s design as solidcore would have saved it with `steps` after its last feature, the sheet loft
-/// `Skin`, opened again. Each step is a Rebuild Surface or an Edit Face on that loft's one face.
+/// `Skin`, opened again. Each step is a Rebuild Surface or an Edit Face on that loft's one face. Opening
+/// also follows the saved face names (`exact-piece-numbers`), which builds the design: every step has to
+/// be read right by then.
 fn saved_by_solidcore(s: &Session, steps: &[Value]) -> Session {
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     file.as_object_mut().unwrap().remove("kernel");
-    file["format_pending"].as_array_mut().unwrap().retain(|name| name != "loft-net-directions");
+    file["format_pending"].as_array_mut().unwrap().retain(|name| name != "edit-and-rebuild-loft-net" && name != "exact-piece-numbers");
     let mut id = file["next_id"].as_u64().unwrap();
     let features = file["features"].as_array_mut().unwrap();
     let loft = features.last_mut().unwrap();

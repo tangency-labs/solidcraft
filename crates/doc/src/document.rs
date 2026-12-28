@@ -5686,7 +5686,7 @@ pub struct EditFaceBase {
 /// The net of a sheet loft a net edit was made on in solidcore, whose nets of such lofts run
 /// across the sections along u and along the drawn curves along v, where scx's run the other way
 /// round. Read from the steps before the edit as a design saved there opens
-/// (`format/pending/loft-net-directions.rs`); an edit made here has none.
+/// (`format/pending/edit-and-rebuild-loft-net.rs`); an edit made here has none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SavedLoftNet {

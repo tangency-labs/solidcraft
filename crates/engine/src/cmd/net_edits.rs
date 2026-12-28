@@ -241,7 +241,7 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
     super::features::typed(&tolerance).map_err(|e| bad(cmd, format!("tolerance: {e}")))?;
     let (model_name, picks) = picked_on_one_body(s, cmd, body, &faces, "rebuild")?;
     let model = s.model.state();
-    let kind = FeatureKind::SurfaceRebuild {
+    let mut kind = FeatureKind::SurfaceRebuild {
         body: BodyName::from(model_name.clone()),
         faces: picks.into_iter().map(FacePick).collect(),
         degree: NetCounts { u: degree.u, v: degree.v },
@@ -259,6 +259,12 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
     let mut probe = kind.clone();
     super::component::to_active_frame(s, &mut probe);
     in_design_units(s, &mut probe);
+    // One solidcore made on a sheet loft, made again here by `timeline.redefine`, is built as it will be
+    // kept: its degrees and spans are along that loft's net.
+    let on_loft_net = s.redefining.and_then(|id| s.doc.feature(id)).and_then(|was| super::edit::kept_loft_net(&was.kind, &probe));
+    if let FeatureKind::SurfaceRebuild { loft_net, .. } = &mut kind {
+        *loft_net = on_loft_net;
+    }
     let FeatureKind::SurfaceRebuild { faces: local, tolerance: written, .. } = &probe else {
         return Err(bad(cmd, "the rebuild was not made"));
     };
