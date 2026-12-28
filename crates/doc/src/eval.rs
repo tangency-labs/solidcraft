@@ -41299,7 +41299,7 @@ fn eval_feature_kind(
                                 && kernel::rigor::certified_retry_follows()
                                 && matches!(&push, Err(e) if !rebuild_stopped(e) && !proofs_cannot_change(&f.kind, e))
                             {
-                                push = kernel::with_rigor(kernel::rigor::Rigor::Certified, &pushed);
+                                push = kernel::with_rigor(kernel::rigor::Rigor::Certified, pushed);
                             }
                             let made = match (push, &stay) {
                                 (Err(e), _) if rebuild_stopped(&e) => return Err(e),
