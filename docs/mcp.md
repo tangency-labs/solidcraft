@@ -583,7 +583,8 @@ desktop app only:
   never sent again by the server so a stale stop cannot cancel a later turn.
 - `assistant_reset {document?, agent?}` stops any running turn, declines pending approvals and
   clears the tab's conversation to a fresh zero-context session (leaving the person's unsent
-  composer draft and the design geometry/undo history untouched), and optionally switches the tab's
+  composer draft and the design geometry/undo history untouched, except that a script or batch it
+  stops halfway is undone, which the new conversation says), and optionally switches the tab's
   agent profile by id or display name (refusing unknown names with the available list). A lost
   reply is never sent again by the server.
 - `assistant_wait {document?, documents?, since?, timeout_ms?, limit?, summary_only?, include_model_summary?}`

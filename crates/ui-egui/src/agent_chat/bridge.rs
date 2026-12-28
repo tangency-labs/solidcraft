@@ -32,7 +32,7 @@ use super::backend::ToolStatus;
 use super::context::Context as Chips;
 use super::{
     AgentChat, Item, MAX_PENDING, MAX_PROMPT, Pending, State, bridge_allow_paths, cancel, cancel_on, decline_all, decline_all_on, end_turn,
-    end_turn_on, shown, start_turn_with_on, typed_request,
+    end_turn_on, shown, start_turn_with_on, take_back_running_call, take_back_running_call_on, typed_request,
 };
 use crate::SolveApp;
 use crate::control::{ControlRequest, ControlResponse};
@@ -765,7 +765,8 @@ fn clear_conversation(
 
 /// `assistant.reset {document?, agent?}` (#24085): stop any running turn cleanly, clear the tab's
 /// conversation to a fresh zero-context session (leaving the person's unsent composer text, picks,
-/// attachments and the design geometry untouched), and optionally switch the tab's selected agent
+/// attachments and the design geometry untouched, except that a script or batch stopped halfway is
+/// undone as New chat does it), and optionally switch the tab's selected agent
 /// profile.
 pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, String> {
     require_shown(app)?;
@@ -788,19 +789,23 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
             cancel(app);
         }
         decline_all(app, "the chat was reset");
-        end_turn(app);
         app.chat_jobs.cancel_all();
         if shared {
             for slot in app.docs.background_mut() {
                 slot.jobs.chat_jobs.cancel_all();
             }
         }
+        let taken_back = take_back_running_call(app);
+        end_turn(app);
         if tab.active {
             clear_conversation(&mut app.agent_chat, &mut app.session, running, &allow_paths, &instructions, switch_agent);
         } else {
             let SolveApp { agent_chat, docs, .. } = app;
             let Some(slot) = docs.slot_mut(tab.index) else { return Err(gone()) };
             clear_conversation(agent_chat, &mut slot.session, running, &allow_paths, &instructions, switch_agent);
+        }
+        if let Some(text) = taken_back {
+            app.agent_chat.notice(text, false);
         }
         if shared {
             crate::documents::release_idle_background_forms(app);
@@ -812,9 +817,16 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
             cancel_on(&mut slot.agent_chat);
         }
         decline_all_on(&mut slot.agent_chat, "the chat was reset");
-        end_turn_on(&mut slot.agent_chat, &mut slot.session);
         slot.jobs.chat_jobs.cancel_all();
+        let (taken_back, form_restored) = take_back_running_call_on(&mut slot.agent_chat, &mut slot.session);
+        if form_restored {
+            slot.clear_forms();
+        }
+        end_turn_on(&mut slot.agent_chat, &mut slot.session);
         clear_conversation(&mut slot.agent_chat, &mut slot.session, running, &allow_paths, &instructions, switch_agent);
+        if let Some(text) = taken_back {
+            slot.agent_chat.notice(text, false);
+        }
         crate::documents::release_idle_background_forms(app);
     }
     let effective_agent = with_chat(app, tab, shared, |chat, _| {
