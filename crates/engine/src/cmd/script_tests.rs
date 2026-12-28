@@ -1985,3 +1985,100 @@ fn cable_routes_are_listed_as_left_out_and_a_cable_body_is_refused() {
     let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
     assert!(e.contains("not supported yet") && e.contains("a Cable body"), "{e}");
 }
+
+/// A design in `units` with a parameter `w` of 10 mm.
+fn design_in(units: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": units}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    s
+}
+
+/// The size of the design's first body, along x, y and z.
+fn size(s: &Session) -> [f64; 3] {
+    let b = s.model.state().bodies[0].body.exact_bounds().unwrap();
+    [b.max.x - b.min.x, b.max.y - b.min.y, b.max.z - b.min.z]
+}
+
+fn near(got: [f64; 3], want: [f64; 3]) -> bool {
+    got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6)
+}
+
+/// #43131: a feature read with `timeline.inspect` and added to a design with other units keeps the lengths typed as
+/// arithmetic without a unit, its parameters read in the design it is added to.
+#[test]
+fn a_feature_copied_to_a_design_with_other_units_keeps_its_size() {
+    for (from, to, typed, want) in [
+        // The issue's box, and the one of its comment.
+        ("in", "mm", ["1/4", "0.5", "1 in"], [6.35, 12.7, 25.4]),
+        ("in", "mm", ["3/8", "0.75", "2 in"], [9.525, 19.05, 50.8]),
+        ("in", "cm", ["1/4", "0.5", "1 in"], [6.35, 12.7, 25.4]),
+        ("in", "in", ["1/4", "0.5", "1 in"], [6.35, 12.7, 25.4]),
+        ("mm", "in", ["10/2", "3", "=1+1"], [5.0, 3.0, 2.0]),
+        ("in", "mm", ["w+1", "2*w", "w/2"], [35.4, 20.0, 5.0]),
+    ] {
+        let mut source = design_in(from);
+        let [length, width, height] = typed;
+        run(&mut source, "solid.box", json!({"length": length, "width": width, "height": height, "name": "Box", "body_name": "B"}));
+        assert!(near(size(&source), want), "{from} {typed:?}: {:?}", size(&source));
+        let one = run(&mut source, "timeline.inspect", json!({"feature": "Box"}));
+        assert_eq!(one["design_units"], from);
+        let listed = run(&mut source, "timeline.inspect", json!({"features": "all"}))["features"][0].clone();
+        for feature in [one, listed] {
+            let mut target = design_in(to);
+            run(&mut target, "timeline.add", json!({"feature": feature}));
+            assert!(near(size(&target), want), "{from} to {to} {typed:?}: {:?}", size(&target));
+            let reopened = Session::new(solidcraft_doc::Document::from_json(&target.doc.to_json()).unwrap());
+            assert!(near(size(&reopened), want), "reopened");
+            if from == to {
+                assert_eq!(target.doc.features[0].kind, source.doc.features[0].kind, "nothing is written into it");
+            }
+            run(&mut target, "edit.undo", json!({}));
+            assert!(target.doc.features.is_empty(), "one undo step");
+        }
+    }
+}
+
+/// #43131: only lengths keep their unit: a count and an angle typed as arithmetic are the same in every design.
+#[test]
+fn counts_and_angles_of_a_copied_feature_are_not_lengths() {
+    let mut source = design_in("in");
+    let mut target = design_in("mm");
+    run(&mut source, "solid.box", json!({"length": "1/4", "width": "1/4", "height": "1/4", "name": "Box", "body_name": "B"}));
+    let row = json!({"bodies": ["B"], "dir1": [1, 0, 0], "count1": "1+2", "spacing1": "1/2", "name": "Row"});
+    run(&mut source, "solid.pattern.rectangular", row);
+    let ring = json!({"bodies": ["B"], "axis": "Z", "count": "4/2", "angle": "180/2", "name": "Ring"});
+    run(&mut source, "solid.pattern.circular", ring);
+    for name in ["Box", "Row", "Ring"] {
+        let feature = run(&mut source, "timeline.inspect", json!({"feature": name}));
+        run(&mut target, "timeline.add", json!({"feature": feature}));
+    }
+    let places = |s: &Session| -> Vec<[i64; 3]> {
+        let low = |b: &solidcraft_doc::ModelBody| b.body.exact_bounds().unwrap().min;
+        s.model.state().bodies.iter().map(low).map(|p| [p.x, p.y, p.z].map(|v| (v * 1e4).round() as i64)).collect()
+    };
+    assert_eq!(places(&source).len(), 4);
+    assert_eq!(places(&target), places(&source));
+    let texts = |s: &Session, name: &str| -> Vec<String> { s.doc.find_feature(name).unwrap().kind.inputs().into_iter().map(|i| i.1).collect() };
+    assert_eq!(texts(&target, "Ring"), texts(&source, "Ring"), "a count and an angle stay as typed");
+}
+
+/// #43131: a feature that names no units is read in this design's, as before, and one that names a unit no design
+/// has is refused.
+#[test]
+fn a_recorded_feature_without_units_is_read_as_before() {
+    let mut source = design_in("in");
+    run(&mut source, "solid.box", json!({"length": "1/4", "width": "0.5", "height": "1 in", "name": "Box", "body_name": "B"}));
+    let mut feature = run(&mut source, "timeline.inspect", json!({"feature": "Box"}));
+    feature.as_object_mut().unwrap().remove("design_units");
+    let mut target = design_in("mm");
+    run(&mut target, "timeline.add", json!({"feature": feature}));
+    assert!(near(size(&target), [0.25, 12.7, 25.4]), "{:?}", size(&target));
+    let mut target = design_in("mm");
+    for wrong in [json!("inch"), json!("deg"), json!(1)] {
+        feature["design_units"] = wrong.clone();
+        let error = target.execute("timeline.add", &json!({"feature": feature})).unwrap_err().to_string();
+        assert!(error.contains("`feature.design_units` must be"), "{wrong}: {error}");
+        assert!(target.doc.features.is_empty(), "{wrong}");
+    }
+}
