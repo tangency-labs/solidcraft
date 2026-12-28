@@ -91,7 +91,8 @@ fn offer_mirror_cut(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     let names = pattern_features(&app.session, &cut.features).join(" + ");
     let note = tr!("mirror.cut_offer", features = &names, body = &cut.body);
     let mut use_cut = false;
-    host.show([Field::hint("mirror_cut_note", &note), Field::action("mirror_cut", tr!("mirror.cut"), true, &mut use_cut)]);
+    // Keep the action next to Operation even when the explanation wraps in a short window.
+    host.show([Field::action("mirror_cut", tr!("mirror.cut"), true, &mut use_cut), Field::hint("mirror_cut_note", &note)]);
     if use_cut {
         d.set_pattern_object_type(&app.session, 1);
         if let Some(objects) = d.inputs.first_mut() {
