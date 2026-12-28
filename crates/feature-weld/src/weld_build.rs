@@ -242,7 +242,7 @@ pub use pressed::{Held, Pressed, pressed_sheets};
 const FUSION_DEPTH: f64 = 0.5;
 /// A convex or concave face's height when the weld gives no `h`: 1 mm (decided for fillet and
 /// plug welds).
-const FACE_HEIGHT: f64 = 1.0;
+pub(crate) const FACE_HEIGHT: f64 = 1.0;
 /// A half's face height when none is saved, on a fillet whose face is two halves (design owner,
 /// #29353).
 const HALF_FACE_HEIGHT: f64 = 0.5;

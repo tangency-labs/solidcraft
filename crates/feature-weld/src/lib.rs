@@ -28,6 +28,7 @@ pub mod weld_interface;
 pub mod weld_joints;
 pub mod weld_limits;
 pub mod weld_mitre;
+pub mod weld_on_paper;
 pub mod weld_passes;
 pub mod weld_plug;
 pub mod weld_process;

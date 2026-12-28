@@ -93,6 +93,7 @@ pub mod round_form;
 pub mod round_toes;
 pub mod rounded_line;
 pub mod run;
+pub mod seam_marks;
 pub mod seam_bead;
 pub mod section_axes;
 pub mod section_path;
