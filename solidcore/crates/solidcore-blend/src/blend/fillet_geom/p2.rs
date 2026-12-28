@@ -228,6 +228,7 @@ use crate::intersect::surface_drop_lib::p3::DropSolveContext;
 use crate::intersect::surface_intersector::p1::{IntersectionPointType, SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO, PI};
+use crate::nurbs::b_spline_curve::p2::ControlPointForm;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
@@ -237,10 +238,12 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::query::brep::BrepFaceServices;
 use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
+use crate::surface::extend::{Continuity, SideExtension};
 use crate::surface::normal_cone::{crossing_line_in_ball, CrossingLine};
 use crate::surface::plane::p2::stop_on_warning;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::NetScope;
+use crate::surface::side::BoxSide;
 use crate::surface::surface::p1::SurfaceSolveContext;
 use crate::surface::surface::p11::extract_iso_curve;
 use crate::surface::surface::p2::SurfaceIntersection;
@@ -2125,6 +2128,219 @@ fn curve_along_a_side(
     Ok(None)
 }
 
+/// Not upstream (solidcore-native, tangency-labs/solidcraft#41032): `surface` continued as
+/// itself by `tol` past each side of its domain that the foot of one of `ends` lies on, over
+/// the same parameters, with its domain; `None` where no foot does, an end is `tol` or more
+/// from the surface, or a side does not continue. A round is not continued: its rails are its
+/// sides, and the ends lie on them. The feet are off the sides of the result.
+///
+/// # Errors
+/// Those of the drops and the continuation.
+fn past_the_sides_at_ends(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    ends: [Point3; 2],
+    tol: f64,
+) -> Result<Option<(Surface, Extent2d)>> {
+    if matches!(surface.kind(), SurfaceKind::ProceduralBlend(_)) {
+        return Ok(None);
+    }
+    // (a copy no face owns: the drop onto a face's own surface wants the face)
+    let surface = &surface.clone();
+    let on_side = EFF_ZERO * (1.0 + domain.max_dimension()) * 100.0;
+    let mut sides: Vec<BoxSide> = Vec::new();
+    for p in ends {
+        let d = surface.drop_point::<NoObject>(k, p, domain, &DropPointOptions::default())?;
+        if !d.success || d.gap >= tol {
+            return Ok(None);
+        }
+        for side in BoxSide::ALL {
+            let across = if side.is_u() {
+                d.result_uv.x
+            } else {
+                d.result_uv.y
+            };
+            if (across - side.at(domain)).abs() <= on_side && !sides.contains(&side) {
+                sides.push(side);
+            }
+        }
+    }
+    if sides.is_empty() {
+        return Ok(None);
+    }
+    let grown = surface.extended_sides_keeping_parameters(k, &sides, Continuity::Natural, tol)?;
+    let extended = |i: usize| matches!(grown.sides.get(i), Some(SideExtension::Extended(_)));
+    let all = BoxSide::ALL
+        .iter()
+        .enumerate()
+        .all(|(i, side)| extended(i) || !sides.contains(side));
+    if grown.source > 0.0 || !all {
+        return Ok(None);
+    }
+    let domain = grown.surface.natural_uv_domain_with_nurb(k)?;
+    Ok(Some((grown.surface, domain)))
+}
+
+/// The parts [`held_to_domain`] cuts a span in: an eighth of a span brings the control points a
+/// sixty-fourth of their distance from the curve, or nearer.
+const HELD_SPAN_PARTS: u32 = 8;
+
+/// Not upstream (solidcore-native, tangency-labs/solidcraft#41032): the UV curve `uv` held to
+/// `domain`: each control point past a side is put on it, so the curve is inside the domain.
+/// The control points stand further off the curve than the curve is past the side, so knots are
+/// put into the spans they shape first, for them to move the curve by little more than that.
+/// `None` for a curve that is not a spline.
+///
+/// # Errors
+/// Those of the knots and the control points.
+fn held_to_domain(uv: &Curve, domain: &Extent2d) -> Result<Option<Curve>> {
+    let form = ControlPointForm::EuclideanRational;
+    let mut held = uv.clone();
+    let Some(net) = b_spline_base_mut(&mut held) else {
+        return Ok(None);
+    };
+    let past = |net: &BSplineCurve| -> Result<Vec<(usize, Point2, f64)>> {
+        let mut past = Vec::new();
+        for i in 0..net.control_points()?.len() {
+            let (p, weight) = net.control_point(form, i)?;
+            let on = domain.clamp_point(Point2::new(p.x, p.y));
+            if on.x != p.x || on.y != p.y {
+                past.push((i, on, weight));
+            }
+        }
+        Ok(past)
+    };
+    let outside = past(net)?;
+    if outside.is_empty() {
+        return Ok(Some(held));
+    }
+    // (the span that ends the first `last + 1` knots is shaped by the control points
+    // `last - degree` to `last`)
+    let degree = net.degree()?;
+    let (knots, multiplicities) = net.knots(None)?;
+    let mut cuts = Vec::new();
+    let mut count = 0;
+    for ((from, to), multiplicity) in knots.iter().zip(knots.iter().skip(1)).zip(multiplicities) {
+        count += multiplicity;
+        let shapes = |i: usize| i < count && i + degree + 1 >= count;
+        if outside.iter().any(|&(i, ..)| shapes(i)) {
+            let span = Extent1d::from_min_max(*from, *to);
+            for part in 1..HELD_SPAN_PARTS {
+                cuts.push(span.evaluate(f64::from(part) / f64::from(HELD_SPAN_PARTS)));
+            }
+        }
+    }
+    net.insert_knots(&cuts)?;
+    let to = if net.is_rational()? {
+        form
+    } else {
+        ControlPointForm::NonRational
+    };
+    for (i, on, weight) in past(net)? {
+        net.set_control_point(to, i, Point3::new(on.x, on.y, 0.0), weight)?;
+    }
+    Ok(Some(held))
+}
+
+/// Not upstream (solidcore-native, tangency-labs/solidcraft#41032): the intersection curve
+/// between `ends` where one of them lies beside a side of a surface's domain, within `tol` of
+/// it. The curve is cut off where it crosses that side, and where it runs up to the end along
+/// the side, as the end of a round does along the face its rail runs on, that is well before the
+/// end: a curvature round's section leaves the side with the cube of the distance, so a side
+/// 7e-8 beside the end cuts off the last 0.014. The surfaces are continued as themselves by `tol`
+/// past such a side ([`past_the_sides_at_ends`]) and intersected again, and the UV curves are
+/// held to the surfaces' own domains ([`held_to_domain`]), where they are proved to follow the
+/// curve within `tol` ([`trim_same_parameter_gap_bound_within`]). `None` where neither surface
+/// continues, or the curve is not between the ends still. The search for the continued surfaces
+/// comes back here with no end on a side, so it goes no deeper.
+///
+/// # Errors
+/// Those of the continuations and of [`srf_srf_intersection`].
+#[allow(clippy::too_many_arguments)]
+fn curve_past_a_side(
+    k: &Kernel,
+    surfaces: [(&Surface, &Extent2d); 2],
+    ends: [Point3; 2],
+    start_dir: Option<Vec3>,
+    end_dir: Option<Vec3>,
+    tol: f64,
+    angle_tol: f64,
+    opts: SrfSrfOptions,
+) -> Result<Option<SrfSrfCurves>> {
+    let [start, end] = ends;
+    // (a curve between two points: ends that coincide are no such curve)
+    if start.distance(end) <= tol {
+        return Ok(None);
+    }
+    let [(first, domain1), (second, domain2)] = surfaces;
+    let past = |surface, domain| {
+        ignore_status(past_the_sides_at_ends(k, surface, domain, ends, tol)).map(Option::flatten)
+    };
+    let (grown1, grown2) = (past(first, domain1)?, past(second, domain2)?);
+    if grown1.is_none() && grown2.is_none() {
+        return Ok(None);
+    }
+    // (copies no face owns: there is no face to ask for the faces' own surfaces here)
+    let (own1, own2) = (first.clone(), second.clone());
+    let mut dir = start_dir;
+    let curves = srf_srf_intersection(
+        k,
+        Some(start),
+        Some(end),
+        dir.as_mut(),
+        end_dir,
+        grown1.as_ref().map_or(&own1, |(s, _)| s),
+        grown2.as_ref().map_or(&own2, |(s, _)| s),
+        tol,
+        angle_tol,
+        SrfSrfOptions {
+            skip_two_pnts_intersection: true,
+            ..opts
+        },
+    )?;
+    let Some(curve) = curves.curve_3d else {
+        return Ok(None);
+    };
+    let span = curve.natural_interval();
+    let mut on_own = Vec::new();
+    for (uv, surface, domain, grown) in [
+        (curves.uv_curve1, first, domain1, grown1.is_some()),
+        (curves.uv_curve2, second, domain2, grown2.is_some()),
+    ] {
+        let Some(uv) = uv else {
+            return Ok(None);
+        };
+        if !grown {
+            on_own.push(uv);
+            continue;
+        }
+        let Some(held) = held_to_domain(&uv, domain)? else {
+            return Ok(None);
+        };
+        let gap = trim_same_parameter_gap_bound_within(
+            k,
+            surface,
+            &curve,
+            &held,
+            [span.min(), span.max()],
+            0.0,
+            [tol, tol],
+            None,
+        )?;
+        if !gap.is_some_and(|gap| gap <= tol) {
+            return Ok(None);
+        }
+        on_own.push(held);
+    }
+    let mut on_own = on_own.into_iter();
+    Ok(Some(SrfSrfCurves {
+        curve_3d: Some(curve),
+        uv_curve1: on_own.next(),
+        uv_curve2: on_own.next(),
+    }))
+}
+
 /// Not upstream (solidcore-native, #21416): the intersection curve `traced` from the start,
 /// which stopped at `stop` on the seam of a surface closed there (a trace runs within its
 /// surfaces' domains, and a closed surface's domain ends at its seam), run on across that seam
@@ -3292,6 +3508,23 @@ pub fn srf_srf_intersection_with_context(
                 if headed {
                     return Ok(along);
                 }
+            }
+            // Not upstream (tangency-labs/solidcraft#41032): an end a hair past a side the curve
+            // runs up to it along. The search above ends where the curve crosses the side
+            // (a failure leaves the search empty, as it was)
+            if let Some(past) = ignore_status(curve_past_a_side(
+                k,
+                [(surf1, &domain1), (surf2, &domain2)],
+                [start_pnt, end_pnt],
+                start_dir,
+                opt_end_dir,
+                approx_tol,
+                angle_tol,
+                opts,
+            ))?
+            .flatten()
+            {
+                return Ok(past);
             }
         }
         return Err(SolidError::blend(
@@ -4987,7 +5220,7 @@ impl FilletBrep {
                         crate::math::rad_to_deg(corners.corner(corner)?.tangency_tol_radians);
                     let mut next = match far {
                         Some(far) => {
-                            crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex(
+                            crate::blend::blend_corner::end::side_edgeuse_across_seam_or_split_vertex(
                                 k, target, curr_eu1, far, tol_deg,
                             )?
                         }
@@ -5311,9 +5544,11 @@ impl FilletBrep {
                 };
                 let tol_deg = crate::math::rad_to_deg(corners.corner(corner)?.tangency_tol_radians);
                 let next = match far {
-                    Some(far) => crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex(
-                        k, target, curr_eu2, far, tol_deg,
-                    )?,
+                    Some(far) => {
+                        crate::blend::blend_corner::end::side_edgeuse_across_seam_or_split_vertex(
+                            k, target, curr_eu2, far, tol_deg,
+                        )?
+                    }
                     None => None,
                 };
                 if let (Some(next), Some(far)) = (next, far) {

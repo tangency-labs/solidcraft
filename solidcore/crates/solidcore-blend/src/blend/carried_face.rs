@@ -39,6 +39,7 @@ use crate::topology::face::p2::outer_faceuse;
 use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, vertex, EdgeId, FaceId};
 use crate::{Brep, Kernel, Point3, Result, SolidError, Vec3};
+use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
 const OP: &str = "blend::carried_face::carried_faces";
@@ -96,6 +97,11 @@ pub struct CarriedFace {
     /// plane (a round of the wall's top edge): how far from the edge's line the first such face
     /// starts, and how far behind the plane the furthest of them reaches.
     pub other_turns: Option<[f64; 2]>,
+    /// Where the carried face itself ends in a straight edge along this one, on which it runs on
+    /// smoothly into a face that turns back behind its plane: how far from the edge's line, and from
+    /// where to where along the picked edge, from `origin`, as far as the slab lies beside it. A blend
+    /// that touches further off rolls on over that face, not over the slab.
+    pub turn: Option<[f64; 3]>,
 }
 
 /// Whether `face`'s surface is a plane within `tol`, and then its unit normal (either way).
@@ -337,6 +343,94 @@ pub fn before_other(
     behind_other(along, across, length, other.map(|n| -n), None, room)
 }
 
+/// The space over the slab past the carried face's own end, `turn` from the edge's line (the
+/// first of [`CarriedFace::turn`]), as [`behind_other`] gives the one behind the other face, and as
+/// far as `room` to either side of the face's plane. `other_side`: [`CarriedFace::other_side`]. A
+/// blend adds material here only where it touches the slab past the face's end.
+#[must_use]
+pub fn past_turn(
+    along: Vec3,
+    across: Vec3,
+    length: f64,
+    other_side: f64,
+    turn: f64,
+    room: f64,
+) -> BehindOther {
+    let (near, far) = (turn + BEHIND * room, turn + room);
+    let (low, high) = if other_side > 0.0 {
+        (-far, -near)
+    } else {
+        (near, far)
+    };
+    BehindOther {
+        x: across,
+        y: along.cross(across),
+        outline: vec![[low, -room], [high, -room], [high, room], [low, room]],
+        along: [-room, length + room],
+    }
+}
+
+/// The part of [`past_turn`] where a blend cut off at the carried face's end leaves a ledge there:
+/// along the smooth end itself (`turn`, [`CarriedFace::turn`]), not where the face ends in a sharp
+/// edge beside it, and as far off the face's plane as past its end. What a blend adds nearer to the
+/// plane is thinner than that, and no ledge.
+#[must_use]
+pub fn ledge_at_turn(
+    along: Vec3,
+    across: Vec3,
+    other_side: f64,
+    [turn, from, to]: [f64; 3],
+    room: f64,
+) -> BehindOther {
+    let mut space = past_turn(along, across, 0.0, other_side, turn, room);
+    for p in &mut space.outline {
+        p[1] = p[1].max(BEHIND * room);
+    }
+    space.along = [from, to];
+    space
+}
+
+/// The space in front of both faces of a carried-on edge, a hair off each, as far as `room` from the
+/// edge's line: where a blend adds its material, and takes none away. `other_side`:
+/// [`CarriedFace::other_side`]; `other`: [`CarriedFace::other`], or `None` for a face that is no
+/// plane, which is then taken as square to the carried one.
+#[must_use]
+pub fn before_both(
+    along: Vec3,
+    across: Vec3,
+    length: f64,
+    other_side: f64,
+    other: Option<[f64; 2]>,
+    room: f64,
+) -> BehindOther {
+    let off = if other_side > 0.0 { -1.0 } else { 1.0 };
+    let [u, w] = other.unwrap_or([off, 0.0]);
+    // away from the edge along the carried face, and along the other one to the outward side
+    let (a, b) = ([off, 0.0], if u < 0.0 { [w, -u] } else { [-w, u] });
+    // the sine of the angle between the two, so that the corner lies a hair off both
+    let near = BEHIND * room / u.abs().max(BEHIND);
+    let at = |i: f64, j: f64| [i * a[0] + j * b[0], i * a[1] + j * b[1]];
+    let far = near + room;
+    let mut outline = vec![at(near, near), at(far, near), at(far, far), at(near, far)];
+    if off < 0.0 {
+        outline.reverse();
+    }
+    BehindOther {
+        x: across,
+        y: along.cross(across),
+        outline,
+        along: [-room, length + room],
+    }
+}
+
+/// A square in the plane of a carried face, in the frame of its slab, that a blend of `reach` on a
+/// body of `size` stays inside.
+#[must_use]
+pub fn all_round(reach: f64, size: f64) -> [[f64; 2]; 4] {
+    let far = 2.0 * (size + reach);
+    [[-far, -far], [far, -far], [far, far], [-far, far]]
+}
+
 impl CarriedFace {
     /// The outline of the region past the edge's line on the other face's side of it, out
     /// to `room` from the line ([`past_edge_outline`]).
@@ -390,36 +484,40 @@ fn end_trace(
 /// the other: half the kernel's angle tolerance (0.25 degrees).
 const SMOOTH: f64 = 1e-5;
 
-/// Where the flat face `face` of the edge `e` runs on smoothly into faces that turn back behind
-/// its plane ([`CarriedFace::other_turns`]): `normal` is its outward unit normal, `off` the unit
-/// direction in it away from the edge, `origin` a point of the edge's line. Such a face is found
-/// by its normal at the middle of the edge it shares with `face`, and measured at points along
-/// its edges. One that starts at the edge's line itself (a round of the wall's upright edge) is
-/// left out, as is one whose edges cannot be evaluated.
-fn turns_back(
+/// How far apart, as a part of the body's size, two points may lie to be equally far from the
+/// edge for [`ends_in_turn`]: a round's contact line is fitted, not exact.
+const TURN: f64 = 1e-6;
+
+/// Points along the edge `e`, its ends included, from `origin`.
+fn points_along(k: &Kernel, b: &Brep, e: EdgeId, origin: Point3) -> Result<Vec<Vec3>> {
+    const STEPS: u32 = 8;
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(Vec::new());
+    };
+    let interval = b.edge(e)?.interval;
+    let mut out = Vec::new();
+    for i in 0..=STEPS {
+        let t = interval.evaluate(f64::from(i) / f64::from(STEPS));
+        if let Some(p) = curve.evaluate(k, t, 0, true, false)?.first() {
+            out.push(Vec3::new(p.x, p.y, p.z) - Vec3::new(origin.x, origin.y, origin.z));
+        }
+    }
+    Ok(out)
+}
+
+/// The faces the flat face `face` of the edge `e` runs on smoothly into, `normal` being its
+/// outward unit normal: for each, points along the edge it shares with `face`, from `origin`, and
+/// how far behind `face`'s plane it reaches. Such a face is found by its normal at the middle of
+/// that edge, and measured at points along its edges. One whose shared edge cannot be evaluated
+/// is left out.
+fn smooth_neighbours(
     k: &Kernel,
     b: &mut Brep,
     (face, e): (FaceId, EdgeId),
     origin: Point3,
-    [normal, off]: [Vec3; 2],
-    tol: f64,
-) -> Result<Option<[f64; 2]>> {
-    const STEPS: u32 = 8;
-    let points = |b: &Brep, e: EdgeId| -> Result<Vec<Vec3>> {
-        let Some(curve) = edge::curve(b, e)? else {
-            return Ok(Vec::new());
-        };
-        let interval = b.edge(e)?.interval;
-        let mut out = Vec::new();
-        for i in 0..=STEPS {
-            let t = interval.evaluate(f64::from(i) / f64::from(STEPS));
-            if let Some(p) = curve.evaluate(k, t, 0, true, false)?.first() {
-                out.push(Vec3::new(p.x, p.y, p.z) - Vec3::new(origin.x, origin.y, origin.z));
-            }
-        }
-        Ok(out)
-    };
-    let mut turns: Option<[f64; 2]> = None;
+    normal: Vec3,
+) -> Result<Vec<(Vec<Vec3>, f64)>> {
+    let mut found = Vec::new();
     for shared in face_p4::edges(b, face, None, false, None)? {
         if shared == e {
             continue;
@@ -432,23 +530,83 @@ fn turns_back(
             if next == face || turned.dot(normal) < 1.0 - SMOOTH {
                 continue;
             }
-            let Ok(starts) = points(b, shared) else {
+            let starts = points_along(k, b, shared, origin).unwrap_or_default();
+            if starts.is_empty() {
                 continue;
-            };
-            let from = starts.iter().map(|p| p.dot(off)).fold(f64::MAX, f64::min);
+            }
             let mut back = 0.0_f64;
             for rim in face_p4::edges(b, next, None, false, None)? {
-                for p in points(b, rim).unwrap_or_default() {
+                for p in points_along(k, b, rim, origin).unwrap_or_default() {
                     back = back.max(-p.dot(normal));
                 }
             }
-            if starts.is_empty() || from <= tol || back <= tol {
-                continue;
-            }
-            turns = Some(turns.map_or([from, back], |[f, d]| [f.min(from), d.max(back)]));
+            found.push((starts, back));
         }
     }
-    Ok(turns)
+    Ok(found)
+}
+
+/// Where a flat face runs on smoothly into faces that turn back behind its plane
+/// ([`CarriedFace::other_turns`]), of its `neighbours` ([`smooth_neighbours`]): `off` is the unit
+/// direction in it away from the edge. One that starts at the edge's line itself (a round of the
+/// wall's upright edge) is left out.
+fn turns_back(neighbours: &[(Vec<Vec3>, f64)], off: Vec3, tol: f64) -> Option<[f64; 2]> {
+    let mut turns: Option<[f64; 2]> = None;
+    for (starts, back) in neighbours {
+        let from = starts.iter().map(|p| p.dot(off)).fold(f64::MAX, f64::min);
+        if from <= tol || *back <= tol {
+            continue;
+        }
+        turns = Some(turns.map_or([from, *back], |[f, d]| [f.min(from), d.max(*back)]));
+    }
+    turns
+}
+
+/// Where the flat face `face` ends in a straight edge along the picked one, on which it runs on
+/// smoothly into a face that turns back ([`CarriedFace::turn`]), of its `neighbours`
+/// ([`smooth_neighbours`]): `along` is the picked edge's direction from `origin`, `off` the unit
+/// direction in the face away from its line. No part of the face lies further off than that edge,
+/// within `tol`, so the mouth of a hole in the face is never taken for its end. `beside`: from where
+/// to where along the edge the slab reaches, that far off (given to it): a smooth end wholly outside
+/// it, such as that of a tower on the wall further along, is none of this blend's.
+fn ends_in_turn(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    neighbours: &[(Vec<Vec3>, f64)],
+    origin: Point3,
+    ([along, off], beside): ([Vec3; 2], impl Fn(f64) -> [f64; 2]),
+    tol: f64,
+) -> Result<Option<[f64; 3]>> {
+    if neighbours.is_empty() {
+        return Ok(None);
+    }
+    let mut far = 0.0_f64;
+    for rim in face_p4::edges(b, face, None, false, None)? {
+        for p in points_along(k, b, rim, origin).unwrap_or_default() {
+            far = far.max(p.dot(off));
+        }
+    }
+    if far <= tol {
+        return Ok(None);
+    }
+    let at_end = neighbours.iter().filter(|(starts, back)| {
+        *back > tol && starts.iter().all(|p| (far - p.dot(off)).abs() <= tol)
+    });
+    let [low, high] = beside(far);
+    let mut turn: Option<[f64; 3]> = None;
+    for (starts, _) in at_end {
+        let (mut start, mut end) = (high, low);
+        for at in starts.iter().map(|p| p.dot(along)) {
+            (start, end) = (start.min(at.max(low)), end.max(at.min(high)));
+        }
+        if end - start > tol {
+            turn = Some(turn.map_or([far, start, end], |[_, from, to]| {
+                [far, from.min(start), to.max(end)]
+            }));
+        }
+    }
+    Ok(turn)
 }
 
 /// The flat faces of the straight concave edge `e` that a round of radius `radius` can be
@@ -549,10 +707,20 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             // in the other face, square to the edge, to the carried face's outward side
             let off = other.cross(along);
             let off = if off.dot(normal) < 0.0 { -off } else { off };
-            turns_back(k, b, (other_face, e), origin, [other, off], tol)?
+            let neighbours = smooth_neighbours(k, b, (other_face, e), origin, other)?;
+            turns_back(&neighbours, off, tol)
         } else {
             None
         };
+        let neighbours = smooth_neighbours(k, b, (face, e), origin, normal)?;
+        // the face lies on the side of the edge the other face's material does not
+        let off = across * -other_side;
+        let beside = |far: f64| {
+            let to = -other_side * far;
+            [at_start * to, length + at_end * to]
+        };
+        let dirs = ([along, off], beside);
+        let turn = ends_in_turn(k, b, face, &neighbours, origin, dirs, size * TURN)?;
         out.push(CarriedFace {
             face,
             origin,
@@ -567,6 +735,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             other_side,
             other: flat.then(|| [other.dot(across), other.dot(normal)]),
             other_turns,
+            turn,
         });
     }
     Ok(out)
@@ -593,6 +762,9 @@ pub struct Raised {
     /// directions of the plane square to the hole's axis it is drawn in, from the slab's origin: a
     /// blend that covers one is open over it along that axis, their cross product.
     pub open_aside: Vec<([Vec3; 2], Region2)>,
+    /// The outlines, square to the face, of what stands beside those holes and covers some of them
+    /// ([`leaning_beside_a_foot`]): the blend is not open over these.
+    pub aside_feet: Vec<Region2>,
     /// Whether one of the holes in the face is in neither of these: a blend that covers it can't be
     /// opened over it.
     pub unopened: bool,
@@ -693,7 +865,11 @@ fn widened(outline: &Loop2, per: usize) -> Loop2 {
 /// The lid that closes the hole of mouth `outline`, a polygon: [`WIDER`] wider than it, so that no
 /// side of the lid lies on the hole's own wall, and turning to the left.
 fn lid(outline: &Loop2) -> Result<Region2> {
-    let outer = widened(outline, 1);
+    left_turning(widened(outline, 1))
+}
+
+/// The region in `outer`, turning to the left.
+fn left_turning(outer: Loop2) -> Result<Region2> {
     let right = outer.signed_area()?.sign() == Some(false);
     Ok(Region2 {
         outer: if right { outer.reversed() } else { outer },
@@ -730,6 +906,10 @@ fn contact_beside_a_cylinder(cos: f64, curvature: f64, radius: f64) -> Option<f6
 /// How thick a hole's lid is, as a share of the round's contact distance on the face: thick enough
 /// for the booleans, and thin beside the part.
 const LID: f64 = 0.05;
+
+/// How much wider all round than the hole the lid of one that leans a little is, as a share of the
+/// lid's thickness: over that the hole's wall moves aside by up to twice [`BORE_ASIDE`].
+const LID_WIDER: f64 = 0.04;
 
 /// How far short of the contact line, as a share of its distance from the edge, a face may end and
 /// still hold it.
@@ -1087,7 +1267,8 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     } else {
         (holes_at(shallow)?, holes_at(0.5 * shallow)?)
     };
-    for beside in &mouths {
+    let mut leaning_lids: BTreeMap<usize, Vec<Region2>> = BTreeMap::new();
+    for (at, beside) in mouths.iter().enumerate() {
         let Mouth {
             piece,
             rim,
@@ -1098,7 +1279,39 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             // what can't be read of the part above the face is not known to cover the hole
             let above = section_at(-shallow).ok();
             let open = match above {
-                Some(above) => open_beside_a_foot(k, b, beside, &under_mouths, &above, tol)?,
+                Some(above) => {
+                    let leaning = leaning_beside_a_foot(k, b, &faces, beside, tol)?;
+                    let made_up = match &leaning {
+                        // its rim is a circle only within `oval`
+                        Some(hole) => {
+                            let near = tol + hole.oval;
+                            beside_a_foot(k, b, beside, &under_mouths, &above, near)?
+                        }
+                        None => None,
+                    };
+                    if let (Some(leaning), Some((open, feet))) = (leaning, made_up) {
+                        // a bore in what covers it runs on up as it does over any foot
+                        let in_a_foot = |hole: &Region2| {
+                            feet.iter().any(|foot| {
+                                let mut sides = hole.outer.segs.iter();
+                                sides.all(|s| foot.outer.holds(s.point_at(0.5)) == Some(true))
+                            })
+                        };
+                        let bores: Vec<Region2> = open.into_iter().filter(in_a_foot).collect();
+                        // its rim is not quite the arcs of the lid read above, whose sides would lie
+                        // almost on the hole's walls
+                        let mut lids = vec![leaning.lid(LID_WIDER * LID * contact)];
+                        for bore in &bores {
+                            lids.push(left_turning(widened(&bore.outer, FOOT_SAMPLES))?);
+                        }
+                        leaning_lids.insert(at, lids);
+                        out.open.extend(bores);
+                        out.open_aside.push((leaning.plane, leaning.outline));
+                        out.aside_feet.extend(feet);
+                        continue;
+                    }
+                    open_beside_a_foot(k, b, beside, &under_mouths, &above, tol)?
+                }
                 None => None,
             };
             out.unopened |= open.is_none();
@@ -1150,6 +1363,17 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             });
         }
     }
+    if !leaning_lids.is_empty() {
+        let read = std::mem::take(&mut out.lids);
+        out.covered.clear();
+        for (at, (lid, m)) in read.into_iter().zip(&mouths).enumerate() {
+            let lids = leaning_lids.remove(&at).unwrap_or_else(|| vec![lid]);
+            if m.falls.len() < m.rim.len() {
+                out.covered.extend(lids.iter().cloned());
+            }
+            out.lids.extend(lids);
+        }
+    }
     for foot in feet {
         let outer = if foot.signed_area()?.sign() == Some(false) {
             foot.reversed()
@@ -1177,10 +1401,23 @@ fn open_beside_a_foot(
     above: &[Region2],
     tol: f64,
 ) -> Result<Option<Vec<Region2>>> {
-    let up = mouth.piece.along.cross(mouth.piece.across);
-    for &(e, _) in &mouth.rim {
+    if !square_walls(k, b, &mouth.piece, &mouth.rim)? {
+        return Ok(None);
+    }
+    Ok(beside_a_foot(k, b, mouth, below, above, tol)?.map(|(open, _)| open))
+}
+
+/// Whether the walls beside the edges `rim` of the face of `c` all stand square to it.
+fn square_walls(
+    k: &Kernel,
+    b: &Brep,
+    c: &CarriedFace,
+    rim: &[(EdgeId, OrientType)],
+) -> Result<bool> {
+    let up = c.along.cross(c.across);
+    for &(e, _) in rim {
         for wall in edge::faces(b, e, None)? {
-            let square = wall == mouth.piece.face
+            let square = wall == c.face
                 || match wall_support(k, b, wall)? {
                     Some(AnalyticSupport::Plane { placement, .. }) => {
                         placement.z_axis().dot(up).abs() <= SQUARE
@@ -1191,10 +1428,124 @@ fn open_beside_a_foot(
                     _ => false,
                 };
             if !square {
-                return Ok(None);
+                return Ok(false);
             }
         }
     }
+    Ok(true)
+}
+
+/// A round hole that leans a little and whose mouth something covers in part
+/// ([`leaning_beside_a_foot`]).
+struct LeaningHole {
+    /// The directions of the plane square to its axis, from the slab's origin.
+    plane: [Vec3; 2],
+    /// Its circle there.
+    outline: Region2,
+    /// Where its axis meets the face, in the face's frame.
+    middle: Point2,
+    /// Its radius.
+    radius: f64,
+    /// More than its rim on the face, an ellipse, is off its circle.
+    oval: f64,
+}
+
+impl LeaningHole {
+    /// The circle on the face `wider` than the hole all round.
+    fn lid(&self, wider: f64) -> Region2 {
+        whole_circle(self.middle, self.radius + wider)
+    }
+}
+
+/// The disc round `center`.
+fn whole_circle(center: Point2, radius: f64) -> Region2 {
+    let circle = Seg2::Arc {
+        center,
+        radius,
+        start: 0.0,
+        sweep: TAU,
+    };
+    Region2 {
+        outer: Loop2 { segs: vec![circle] },
+        holes: Vec::new(),
+    }
+}
+
+/// The opening over `mouth`, a hole that leans a little ([`BORE_ASIDE`]) and whose mouth what stands
+/// square to the face beside it covers in part, as in [`Raised::open_aside`]: its whole circle, the
+/// covered part too. `None` where the hole is not one cylinder.
+fn leaning_beside_a_foot(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    mouth: &Mouth,
+    tol: f64,
+) -> Result<Option<LeaningHole>> {
+    let c = &mouth.piece;
+    let feet: Vec<_> = mouth
+        .rim
+        .iter()
+        .filter(|edge| !mouth.falls.contains(edge))
+        .copied()
+        .collect();
+    if !square_walls(k, b, c, &feet)? {
+        return Ok(None);
+    }
+    let Some(axis) = hole_axis(k, b, c, faces, &mouth.falls)?.filter(|a| {
+        let aside = a.cross(c.along.cross(c.across)).length();
+        aside > SQUARE && aside <= 2.0 * BORE_ASIDE
+    }) else {
+        return Ok(None);
+    };
+    let Ok(along) = (c.along - axis * axis.dot(c.along)).unitize() else {
+        return Ok(None);
+    };
+    let across = axis.cross(along);
+    let aside = CarriedFace {
+        along,
+        across,
+        ..*c
+    };
+    let mut circle: Option<(Point2, f64, Vec3)> = None;
+    for &(e, _) in &mouth.falls {
+        let Some((middle, radius)) = wall_circle(k, b, &aside, e)? else {
+            return Ok(None);
+        };
+        let d = middle - c.origin;
+        let center = Point2::new(d.dot(along), d.dot(across));
+        let same = circle.is_none_or(|(at, r, _)| {
+            crate::math::det::hypot(at.x - center.x, at.y - center.y) <= tol
+                && (r - radius).abs() <= tol
+        });
+        if !same {
+            return Ok(None);
+        }
+        circle = Some((center, radius, d));
+    }
+    let up = c.along.cross(c.across);
+    Ok(circle.map(|(center, radius, d)| {
+        let on_face = d - axis * (d.dot(up) / axis.dot(up));
+        let aside = axis.cross(up).length();
+        LeaningHole {
+            plane: [along, across],
+            outline: whole_circle(center, radius),
+            middle: Point2::new(on_face.dot(c.along), on_face.dot(c.across)),
+            radius,
+            oval: radius * aside * aside,
+        }
+    }))
+}
+
+/// The holes just `below` the face in `mouth`, and what stands just `above` the face in it. `None`
+/// unless they make up all of it. `tol`: how far off an arc an edge of the mouth may be.
+fn beside_a_foot(
+    k: &Kernel,
+    b: &Brep,
+    mouth: &Mouth,
+    below: &[Loop2],
+    above: &[Region2],
+    tol: f64,
+) -> Result<Option<(Vec<Region2>, Vec<Region2>)>> {
     let Some(whole) = mouth_outline(k, b, &mouth.piece, &mouth.rim, tol)? else {
         return Ok(None);
     };
@@ -1208,14 +1559,15 @@ fn open_beside_a_foot(
             holes: Vec::new(),
         })
         .collect();
+    let feet: Vec<Region2> = above.iter().filter(|r| within(&r.outer)).cloned().collect();
     let mut made_up = 0.0;
-    for region in open.iter().chain(above.iter().filter(|r| within(&r.outer))) {
+    for region in open.iter().chain(&feet) {
         for outline in std::iter::once(&region.outer).chain(&region.holes) {
             made_up += outline.signed_area()?.value;
         }
     }
     let all = (made_up - whole).abs() <= BORE_BELOW * whole;
-    Ok((all && !open.is_empty()).then_some(open))
+    Ok((all && !open.is_empty()).then_some((open, feet)))
 }
 
 /// Half the longer side of the box round `outline`, a polygon.
@@ -1316,7 +1668,7 @@ fn hole_axis(
 
 /// What the surface of `wall` is, where it is a plane, a cylinder or a cone: as the face says, or as
 /// the net of one that says nothing shows (a boolean may leave a drilled wall as its exact net alone).
-fn wall_support(k: &Kernel, b: &Brep, wall: FaceId) -> Result<Option<AnalyticSupport>> {
+pub(crate) fn wall_support(k: &Kernel, b: &Brep, wall: FaceId) -> Result<Option<AnalyticSupport>> {
     let Some(surface) = b.face(wall)?.surface.as_ref() else {
         return Ok(None);
     };
@@ -1704,8 +2056,7 @@ pub fn carried_loop(
         return Ok(None);
     };
     // A loop: each vertex at two of the edges (an edge closed on itself has none).
-    let mut at_vertex: std::collections::BTreeMap<crate::topology::VertexId, usize> =
-        std::collections::BTreeMap::new();
+    let mut at_vertex: BTreeMap<crate::topology::VertexId, usize> = BTreeMap::new();
     for &e in &edges {
         let (Some(v0), Some(v1)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
             return Ok(None);
@@ -2039,6 +2390,7 @@ mod tests {
             other_side: -1.0,
             other: None,
             other_turns: None,
+            turn: None,
         };
         let whole = [(0.0, 0.0), (32.0, 0.0), (32.0, 6.0), (0.0, 6.0)];
         let notched = [
@@ -2242,6 +2594,37 @@ mod tests {
         assert!((area - 200.0).abs() < 1e-9, "{area}");
     }
 
+    /// The space in front of both faces, 10 from the edge's line: a parallelogram with its sides along
+    /// the two faces and its corner 1e-4 off each, so of area 10 * 10 * the sine of the angle between
+    /// them, whichever way the faces lie. Its outline runs counter-clockwise.
+    #[test]
+    fn the_space_before_both_faces_lies_a_hair_off_each() {
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        for (other_side, other, sine) in [
+            (1.0, Some([-0.8, 0.6]), 0.8),
+            (1.0, Some([-0.8, -0.6]), 0.8),
+            (-1.0, Some([0.8, 0.6]), 0.8),
+            (-1.0, Some([1.0, 0.0]), 1.0),
+            (1.0, None, 1.0),
+        ] {
+            let s = before_both(x, y, 7.0, other_side, other, 10.0);
+            assert_eq!((s.x, s.y), (y, Vec3::new(0.0, 0.0, 1.0)));
+            assert_eq!(s.along, [-10.0, 17.0]);
+            let [u, w] = other.unwrap_or([-other_side, 0.0]);
+            let hair =
+                |off: &dyn Fn(&[f64; 2]) -> f64| s.outline.iter().map(off).fold(f64::MAX, f64::min);
+            assert!((hair(&|p| p[1]) - 1e-4).abs() < 1e-12);
+            assert!((hair(&|p| p[0] * u + p[1] * w) - 1e-4).abs() < 1e-12);
+            let area: f64 = (0..4)
+                .map(|i| {
+                    let (p, q) = (s.outline[i], s.outline[(i + 1) % 4]);
+                    (p[0] * q[1] - q[0] * p[1]) / 2.0
+                })
+                .sum();
+            assert!((area - 100.0 * sine).abs() < 1e-9, "{area}");
+        }
+    }
+
     /// The same wall, rounded from 3 off the edge's line on so that it stands up to 2 behind its
     /// plane there: the space keeps a hair behind the plane below 3, and past it starts 2 deeper,
     /// so it is smaller by 2 times what is left of the 10 past 3 (and the hair, 1e-4, below it).
@@ -2307,8 +2690,44 @@ mod tests {
                     (from - 16.0).abs() < 1e-9 && (back - 4.0).abs() < 1e-9,
                     "{from}, {back}"
                 );
+                assert_eq!(c.turn, None);
             } else {
+                // the wall carried on: it is the one that ends in the round
                 assert_eq!(c.other_turns, None);
+                let turn = c.turn.unwrap();
+                let whole = [16.0, 0.0, 10.0];
+                assert!(
+                    turn.iter().zip(whole).all(|(a, b)| (a - b).abs() < 1e-9),
+                    "{turn:?}"
+                );
+                // past its end the space runs up the wall, x across it: from a hair above y = 36,
+                // 10 to either side of the wall's plane and past each end of the edge
+                let room = 10.0;
+                let s = past_turn(c.along, c.across, c.length, c.other_side, turn[0], room);
+                let [from, to] = s.along;
+                assert!((from + 10.0).abs() < 1e-9 && (to - 20.0).abs() < 1e-9);
+                let area: f64 = (0..4)
+                    .map(|i| {
+                        let (p, q) = (s.outline[i], s.outline[(i + 1) % 4]);
+                        (p[0] * q[1] - q[0] * p[1]) / 2.0
+                    })
+                    .sum();
+                assert!((area - 20.0 * (room - 1e-4)).abs() < 1e-9, "{area}");
+                for p in &s.outline {
+                    let at = Vec3::new(20.0, 20.0, 0.0) + s.x * p[0] + s.y * p[1];
+                    let up = (at.y - 36.0001).abs() < 1e-9 || (at.y - 46.0).abs() < 1e-9;
+                    let side = ((at.x - 20.0).abs() - 10.0).abs() < 1e-9;
+                    assert!(up && side, "{at:?}");
+                }
+                // a ledge there stands in front of the wall by more than a hair, along the round
+                let s = ledge_at_turn(c.along, c.across, c.other_side, [16.0, 2.0, 7.0], room);
+                assert_eq!(s.along, [2.0, 7.0]);
+                for p in &s.outline {
+                    let at = Vec3::new(20.0, 20.0, 0.0) + s.x * p[0] + s.y * p[1];
+                    let up = (at.y - 36.0001).abs() < 1e-9 || (at.y - 46.0).abs() < 1e-9;
+                    let front = (at.x - 20.0001).abs() < 1e-9 || (at.x - 30.0).abs() < 1e-9;
+                    assert!(up && front, "{at:?}");
+                }
             }
         }
     }
