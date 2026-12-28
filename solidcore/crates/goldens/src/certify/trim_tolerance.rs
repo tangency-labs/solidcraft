@@ -7,8 +7,9 @@
 //! n]`, the mechanical diff of the two goldens) and the moved entities (`[body, "e"|"v",
 //! index, o, n]`, the edges and vertices of the B-reps the runner hands to [`super::written`]
 //! whose tolerance differs between the two kernels, matched by entity, never by value). Here
-//! each moved output value is checked bit for bit against the case's output and must be the
-//! `o -> n` of a moved entity or an [`OTHER`] entry (a value that moved with them: rounding,
+//! each moved output value is checked against the case's output (to the bit, but for a mass
+//! property or a tolerance whose last digits moved, which is certified as the run gives it:
+//! [`with_the_runs_numbers`]) and must be the `o -> n` of a moved entity or an [`OTHER`] entry (a value that moved with them: rounding,
 //! a box padded by a tolerance, a refit trim, a face domain bound to its trims; each class a
 //! check), and each moved entity's tolerance must be `n` and certify:
 //! - an edge: `B` is [`trim_image_gap_bound`] of each of its UV trims, a proved upper bound on
@@ -426,6 +427,50 @@ fn rows(unit: &str) -> Vec<Row> {
         });
     }
     out
+}
+
+/// How close, as a fraction of itself, a run's tolerance is to the table's to be the same moved
+/// tolerance: it is a measured gap, whose last digits follow any rounding before it.
+const SAME_TOLERANCE: f64 = 1e-6;
+
+/// `row` with the run's own numbers where the certificate judges those rather than their digits:
+/// the mass properties `certified` names (each is checked against its certified enclosure,
+/// [`MassBands`]) and the tolerances within [`SAME_TOLERANCE`] of the table's (each must cover
+/// its bounds). Everything else keeps the table's number, which must match to the bit.
+fn with_the_runs_numbers(
+    row: &Row,
+    values: &std::collections::BTreeMap<String, Vec<f64>>,
+    tolerance: impl Fn(usize, bool, usize) -> Option<f64>,
+    certified: impl Fn(&str, usize) -> bool,
+) -> Row {
+    let same = |n: f64, new: f64| (n - new).abs() <= SAME_TOLERANCE * new.abs();
+    let moved = row.moved.iter().map(|(key, index, old, new)| {
+        let now = values.get(key).and_then(|v| v.get(*index)).copied();
+        let is_tolerance = row
+            .entities
+            .iter()
+            .any(|e| e.3.to_bits() == old.to_bits() && e.4.to_bits() == new.to_bits());
+        let now = now.filter(|n| {
+            if is_tolerance {
+                same(*n, *new)
+            } else {
+                certified(key, *index)
+            }
+        });
+        (key.clone(), *index, *old, now.unwrap_or(*new))
+    });
+    let entities = row
+        .entities
+        .iter()
+        .map(|&(body, is_edge, index, old, new)| {
+            let now = tolerance(body, is_edge, index).filter(|n| same(*n, new));
+            (body, is_edge, index, old, now.unwrap_or(new))
+        });
+    Row {
+        case: row.case.clone(),
+        moved: moved.collect(),
+        entities: entities.collect(),
+    }
 }
 
 /// When `row` does not match the run, every value and tolerance that differs (the table's and
@@ -1264,6 +1309,12 @@ fn certify(unit: &str) -> Tally {
                         .map(|(_, rec)| rec.tolerance)
                 }
             };
+            let certified = |key: &str, index: usize| {
+                other
+                    .get(&(row.case.clone(), key.to_string(), index))
+                    .is_some_and(|(class, _)| class == "integration")
+            };
+            let row = &with_the_runs_numbers(row, &out.values, run_tolerance, certified);
             if let Some(report) = mismatch_report(unit, row, &out.values, run_tolerance) {
                 panic!("{report}");
             }
@@ -2199,4 +2250,35 @@ fn a_mismatched_row_reports_all_of_its_values_and_the_runs_row() {
     assert_eq!(v[3][0][4].as_f64(), Some(6e-5));
     assert_eq!(v[3][1][1].as_str(), Some("v"));
     assert_eq!(v[3][1][4].as_f64(), Some(7e-5));
+}
+
+/// The run's number stands in for the table's only where it is certified: a mass property named
+/// so, and a tolerance that moved in its last digits. Any other move is still reported.
+#[test]
+fn only_certified_numbers_are_taken_from_the_run() {
+    let key = |k: &str| k.to_string();
+    let row = Row {
+        case: "c".into(),
+        moved: vec![
+            (key("mass_properties"), 0, 2.0, 1.0),
+            (key("mass_properties"), 1, 2.0, 1.0),
+            (key("result_geometry"), 0, 8e-5, 7e-5),
+            (key("result_geometry"), 1, 9e-5, 6e-5),
+        ],
+        entities: vec![(0, true, 3, 8e-5, 7e-5), (0, true, 4, 9e-5, 6e-5)],
+    };
+    let hair = 7e-5 * (1.0 + 1e-8);
+    let values = std::collections::BTreeMap::from([
+        (key("mass_properties"), vec![1.5, 1.5]),
+        (key("result_geometry"), vec![hair, 6.1e-5]),
+    ]);
+    let run = |_: usize, _: bool, i: usize| Some(if i == 3 { hair } else { 6.1e-5 });
+    let taken = with_the_runs_numbers(&row, &values, run, |k, i| k == "mass_properties" && i == 0);
+    let new: Vec<f64> = taken.moved.iter().map(|m| m.3).collect();
+    assert_eq!(new, [1.5, 1.0, hair, 6e-5]);
+    assert_eq!(taken.entities[0].4, hair);
+    assert_eq!(taken.entities[1].4, 6e-5);
+    let report = mismatch_report("u", &taken, &values, run).expect("two moves are left");
+    assert!(report.contains("mass_properties[1]") && report.contains("result_geometry[1]"));
+    assert!(!report.contains("mass_properties[0]") && !report.contains("result_geometry[0]"));
 }
