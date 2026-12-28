@@ -159,7 +159,7 @@ pub(crate) fn check_extrude_inputs(plane: &Plane, regions: &[Region2], start: f6
     }
     let (start, end) = (finite(start, "start")?, finite(end, "end")?);
     let (lo, hi) = if end >= start { (start, end) } else { (end, start) };
-    if hi - lo < 1e-6 {
+    if hi - lo == 0.0 {
         return Err(KernelError::Invalid("extrude distance is zero".into()));
     }
     // Within the kernel's tolerance (1e-5 mm) the two ends are one: no walls are left (#42645).

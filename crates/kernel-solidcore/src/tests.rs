@@ -376,7 +376,7 @@ fn hostile_inputs_are_errors() {
     assert!(extrude(&Plane::XY, &[rect(1.0, 1.0)], 0.0, 0.0).is_err());
     assert!(extrude(&Plane::XY, &[rect(1.0, 1.0)], 0.0, f64::NAN).is_err());
     // a distance within the tolerance leaves no walls: refused with a reason (#42645)
-    for thin in [2.5e-6, 1e-5] {
+    for thin in [5e-7, 2.5e-6, 1e-5] {
         let why = extrude(&Plane::XY, &[rect(20.0, 9.0)], 0.0, thin).unwrap_err().to_string();
         assert!(why.contains("the extrusion is too thin"), "{thin}: {why}");
     }
