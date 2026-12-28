@@ -1503,6 +1503,8 @@ mod tests {
         let path = package(&h, "workshop-helper");
         h.app.session.execute("plugin.install", &json!({"path":zip_package(&path),"approve":{"command_groups":["file"]}})).unwrap();
         persist_grants(&mut h.app).unwrap();
+        // The desktop app shares its approvals at start-up.
+        h.app.share_plugin_grants();
         let (plugin, _) = read_plugin(&root.join("workshop-helper"), "workshop-helper").unwrap();
         let mut narrowed = h.app.session.plugin_state.grants["workshop-helper"].clone();
         narrowed.command_groups.clear();
@@ -1512,6 +1514,12 @@ mod tests {
         let stored = grant_store::read_all(&root);
         assert!(stored["workshop-helper"].command_groups.is_empty());
         assert_eq!(stored["workshop-helper"].folders.len(), 1);
+        // Another program takes everything back while a folder change runs: it stays taken back.
+        change_folder_grant(&mut h.app, &plugin, &plugin.folder_requests[0], Some(root.display().to_string()));
+        grant_store::delete(&root, "workshop-helper").unwrap();
+        tick(&mut h.app, &h.ctx, true);
+        assert!(!h.app.session.plugin_state.grants.contains_key("workshop-helper"));
+        assert!(grant_store::read_all(&root).is_empty(), "the revoked record is not written back");
     }
 
     fn zip_package(path: &Path) -> PathBuf {
