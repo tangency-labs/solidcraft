@@ -2432,6 +2432,23 @@ mod tests {
         }
     }
 
+    /// A Form Revolve of a body's edges pasted beside its original goes as the paste moves it, with
+    /// the body and alone, also about an origin axis, which stays where it is.
+    #[test]
+    fn a_form_revolve_of_edges_pasted_beside_its_original_goes_along() {
+        for case in ["edge", "fixed axis", "origin axis"] {
+            for features in [&["Turn"][..], &["Support", "Turn"][..]] {
+                let mut s = Session::default();
+                let form = quarter_of_edge(&mut s, case);
+                let first = feature_bounds(&s, form);
+                for by in [[30.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 0.0, 50.0]] {
+                    let copy = *copy_paste(&mut s, features, json!({"translate": by})).last().unwrap();
+                    assert_moved(first, feature_bounds(&s, copy), by, &format!("{case} {features:?}"));
+                }
+            }
+        }
+    }
+
     /// An origin axis that moves between the copy and the paste is where it is when pasted, as the
     /// original finds it: with Holder 5 mm along -X, the square 10 to 20 mm beside Z is 15 to 25 mm
     /// from the axis, and the quarter reaches from x -5 to 20, in place and 30 mm along X.
