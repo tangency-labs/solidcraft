@@ -1012,7 +1012,11 @@ pub fn first_self_crossing(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Opt
         let Some(surface) = fp2::surface(b, f)? else {
             continue;
         };
-        let surface = surface.clone_for_evaluation_keeping_definition()?;
+        let mut surface = surface.clone_for_evaluation_keeping_definition()?;
+        // The copy is searched untrimmed, over the face's domain, so it belongs to no face: a
+        // surface that names one needs that face's trims in the intersector, which stops without
+        // them. `self_crossing_on` asks the face itself about each point.
+        surface.set_owner(None);
         let domain = fp2::uv_domain(b, f)?;
         let tol = fp2::tolerance(b, f)?;
         // Both arguments must be the same surface object: pointer equality enables the
