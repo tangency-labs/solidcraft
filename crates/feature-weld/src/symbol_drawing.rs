@@ -494,6 +494,25 @@ pub struct Drawing {
 }
 
 impl Weld {
+    /// [`Self::draw`] for a weld on the model, whose row has single lengths skipped, moved or
+    /// resized where `edited_row` ([`crate::weld::edits_row`]). AWS's length-pitch, with no count,
+    /// says that every length is alike along the row, so such a row has no AWS callout.
+    pub fn draw_for_weld(
+        &self,
+        edited_row: bool,
+        convention: Convention,
+        style: Style,
+        format_number: impl Fn(f64) -> Result<(String, f64)>,
+        measure: impl FnMut(&str, f64) -> f64,
+    ) -> Result<Drawing> {
+        let in_lengths = [&self.arrow_side, &self.other_side].into_iter().flatten().any(|side| side.intermittent.is_some());
+        require(
+            !(edited_row && in_lengths && convention == Convention::AwsA2_4_2020),
+            "AWS length-pitch cannot say that single lengths are skipped, moved or resized",
+        )?;
+        self.draw(convention, style, format_number, measure)
+    }
+
     /// Original local symbol geometry and measured dimension/tail labels. `measure(text, h)`
     /// supplies the actual font's ink/advance width in paper mm. Invalid metrics fail the whole
     /// operation. `format_number` supplies each positive dimension as drawing-profile text

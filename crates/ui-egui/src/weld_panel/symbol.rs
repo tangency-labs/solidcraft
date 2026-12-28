@@ -218,10 +218,14 @@ pub(super) fn drawing(ui: &Ui, record: &weld::Weld, state: &WeldPanelState, t: &
 fn drawing_at(ui: &Ui, record: &weld::Weld, state: &WeldPanelState, t: &Tokens, h: f64) -> weld::Result<weld::Drawing> {
     let width = (h / 9.0).max(1.25).min(h / 4.0);
     let convention = convention(state);
-    let mut drawing =
-        for_convention(record, convention).draw(convention, weld::Style { height_mm: h, width_mm: width }, format_number, |text, height| {
-            f64::from(ui.painter().layout_no_wrap(text.into(), FontId::proportional(height as f32), t.form_ink).size().x)
-        })?;
+    let edited = solidcraft_engine::doc::weld::edits_row(&state.sections);
+    let mut drawing = for_convention(record, convention).draw_for_weld(
+        edited,
+        convention,
+        weld::Style { height_mm: h, width_mm: width },
+        format_number,
+        |text, height| f64::from(ui.painter().layout_no_wrap(text.into(), FontId::proportional(height as f32), t.form_ink).size().x),
+    )?;
     add_arrow(&mut drawing, h, width);
     Ok(drawing)
 }

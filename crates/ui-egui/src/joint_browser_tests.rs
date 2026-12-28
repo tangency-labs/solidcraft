@@ -2102,6 +2102,41 @@ fn dragging_a_datum_moves_it_on_its_plane_in_one_step() {
     assert_eq!(h.app.session.doc.annotations.planes[0].datums[0].at, [40.0, -10.0]);
 }
 
+/// An AWS fillet in three lengths of 8 at a pitch of 15 is 8-15 in its row and drawn on the model.
+/// With one length skipped, moved or resized it is not 8 every 15: its row has the name alone and
+/// no symbol is drawn. An ISO row is as before, with its count and gap.
+#[test]
+fn an_aws_welds_edited_row_shows_no_length_and_pitch() {
+    use solidcraft_engine::doc::weld::{WeldSection, WeldSpans};
+    let mut h = Harness::new();
+    let [id] = plated_base(&mut h, 1, 20.0, false)[..] else { panic!("one weld") };
+    let plain = WeldSection { number: 2, ..Default::default() };
+    let edits = [
+        None,
+        Some(WeldSection { ends: Some("tapered".into()), ..plain.clone() }),
+        Some(WeldSection { skip: true, ..plain.clone() }),
+        Some(WeldSection { start: Some(18.0), ..plain.clone() }),
+        Some(WeldSection { length: Some(10.0), ..plain }),
+    ];
+    for (n, edit) in edits.into_iter().enumerate() {
+        for (standard, whole) in [("aws_a2_4_2020", "8-15"), ("iso2553_2019_a", "3×8 (7)")] {
+            let weld = &mut h.app.session.doc_mut().welds[0];
+            let settings = &mut weld.settings;
+            (settings.size, settings.size_by_leg) = ([("z".to_owned(), 4.0)].into(), true);
+            settings.spans = Some(WeldSpans { count: 3, length_mm: 8.0, pitch_mm: 15.0 });
+            settings.symbol_standard = standard.into();
+            settings.sections = edit.clone().into_iter().collect();
+            weld.symbol = settings.symbol().ok();
+            h.frames(3);
+            let caption = crate::model_weld_symbols::caption(&crate::model_weld_symbols::worked(&h.app)[0], |_| true);
+            let shown = n < 2 || standard != "aws_a2_4_2020";
+            assert_eq!(caption.contains(whole), shown, "{standard} {edit:?}: {caption}");
+            assert_eq!(caption == "W1", !shown, "{standard} {edit:?}: {caption}");
+            assert_eq!(crate::model_weld_symbols::drawn_rect(id).is_some(), shown, "{standard} {edit:?}");
+        }
+    }
+}
+
 /// RFC 0025 §4.6 (S1W): a weld's symbol is drawn on the model at its joint, from the weld's own
 /// record, and listed under Weld Symbols in the root's Annotations folder; that group's eye hides
 /// them all, one undo step.

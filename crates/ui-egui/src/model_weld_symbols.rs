@@ -27,7 +27,7 @@ use std::sync::{Arc, Weak};
 
 use cad_values::Vec3;
 use egui::{FontFamily, FontId, Pos2, Shape, Stroke, vec2};
-use solidcraft_engine::doc::weld::{WeldRecord, WeldSettings};
+use solidcraft_engine::doc::weld::{WeldRecord, WeldSettings, edits_row};
 use solidcraft_engine::doc::weld_path::float_tie;
 use solidcraft_engine::doc::weld_symbol_place::{Font, Look, Resolved, Tie, spot_ties, weld_tie};
 use solidcraft_engine::doc::{Document, ModelState};
@@ -62,6 +62,8 @@ pub(crate) struct Shown {
     /// W<number>, or the weld's label.
     pub(crate) name: String,
     symbol: weld::Weld,
+    /// Single lengths of its row are skipped, moved or resized.
+    edited_row: bool,
     convention: weld::Convention,
     /// Where it stands now; None: its joint is no longer found between its parts.
     place: Option<Stand>,
@@ -192,6 +194,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
                 id: record.id,
                 name,
                 symbol,
+                edited_row: edits_row(&record.settings.sections),
                 convention: convention(record),
                 place,
                 weld_type: record.settings.weld_type.clone(),
@@ -274,7 +277,8 @@ fn sign(kind: weld::Kind) -> Option<&'static str> {
 pub(crate) fn caption(w: &Shown, draws: impl Fn(&str) -> bool) -> String {
     // the texts the symbol places, at a size only their order is read from
     let style = weld::Style { height_mm: 3.5, width_mm: 0.35 };
-    let Ok(drawing) = w.symbol.draw(w.convention, style, format_number, |text, h| text.chars().count() as f64 * h * 0.6) else {
+    let Ok(drawing) = w.symbol.draw_for_weld(w.edited_row, w.convention, style, format_number, |text, h| text.chars().count() as f64 * h * 0.6)
+    else {
         return w.name.clone();
     };
     let texts = |role: weld::TextRole| drawing.text.iter().filter(move |t| t.role == role).map(|t| t.text.as_str());
@@ -415,7 +419,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         Some(crate::dialogs::Kind::Weld(state)) => state.editing.zip(crate::weld_panel::symbol::record(&state.panel).ok()).map(|(id, symbol)| {
             // a colour still being typed shows the saved one
             let look = crate::weld_panel::symbol::look(&state.panel).unwrap_or_else(|_| state.panel.symbol_look.clone());
-            (id, symbol, crate::weld_panel::symbol::convention(&state.panel), look)
+            (id, symbol, edits_row(&state.panel.sections), crate::weld_panel::symbol::convention(&state.panel), look)
         }),
         _ => None,
     };
@@ -426,9 +430,9 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         if w.suppressed || hidden.contains(&w.id) || app.session.folder_hidden(&hide_key(w.id)) {
             continue;
         }
-        let (symbol, convention, look) = match &live {
-            Some((id, symbol, convention, look)) if *id == w.id => (symbol, *convention, look.clone().or(design.clone())),
-            _ => (&w.symbol, w.convention, w.look.clone().or(design.clone())),
+        let (symbol, edited_row, convention, look) = match &live {
+            Some((id, symbol, edited_row, convention, look)) if *id == w.id => (symbol, *edited_row, *convention, look.clone().or(design.clone())),
+            _ => (&w.symbol, w.edited_row, w.convention, w.look.clone().or(design.clone())),
         };
         // W79: the font size scales the whole symbol; one line width for the arrow line, the
         // reference line and the symbol (ISO 2553:2019 4.1), else a tenth of the lettering height
@@ -449,7 +453,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         let places: Vec<Stand> = if w.spots.len() > 1 && !grouped { w.spots.clone() } else { w.place.into_iter().collect() };
         let measure =
             |text: &str, height: f64| f64::from(painter.layout_no_wrap(text.into(), FontId::new(height as f32, family.clone()), ink).size().x);
-        let Ok(drawing) = symbol.draw(convention, style, format_number, measure) else { continue };
+        let Ok(drawing) = symbol.draw_for_weld(edited_row, convention, style, format_number, measure) else { continue };
         let glow = lit(app, w.id);
         let mut all = egui::Rect::NOTHING;
         for stand in places {

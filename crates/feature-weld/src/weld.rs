@@ -167,6 +167,10 @@ pub struct WeldSection {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub skip: bool,
 }
+/// Whether `sections` skip, move or resize any length of a row: it is then not one length every pitch.
+pub fn edits_row(sections: &[WeldSection]) -> bool {
+    sections.iter().any(|s| s.skip || s.start.is_some() || s.length.is_some())
+}
 /// A floating weld's path (T79): curves of one sketch, by id, chained end to end from the first
 /// one's start, and closed contours of it. The weld is built along them as they are drawn now, so
 /// it follows the sketch.

@@ -409,6 +409,14 @@ mod tests {
             let lengths: Vec<_> = drawn.text.iter().filter(|t| matches!(t.role, TextRole::Length(_))).map(|t| t.text.as_str()).collect();
             assert_eq!(lengths, ["8-15"], "made in the AWS design: {made_there}");
         }
+        // one length left out: the row is not 8 every 15, so it has no AWS callout to switch to
+        let mut s = Session::default();
+        let p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"4 mm"},"size_by_leg":true,"spans":row,"sections":[{"number":2,"skip":true}]}));
+        s.execute("weld.create", &p).unwrap();
+        let before = s.doc.clone();
+        let refused = s.execute("weld.standard", &aws);
+        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("skipped, moved or resized")), "{refused:?}");
+        assert_eq!(s.doc, before);
     }
     /// W55 (#24180): the design's weld sequence is set, read in order, kept when set again (no
     /// undo step), undone, left by a deleted weld, cleared and saved only when set; an unknown or

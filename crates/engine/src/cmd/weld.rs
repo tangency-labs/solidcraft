@@ -985,7 +985,9 @@ fn no_form_under(welds: &[solidcraft_doc::weld::WeldRecord], name: &str) -> Opti
     };
     welds.iter().find_map(|w| {
         let symbol = w.symbol.clone().or_else(|| w.settings.symbol().ok())?;
-        let drawn = symbol.draw(convention, Style::default(), |v| Ok((format!("{v}"), v)), |text, h| text.chars().count() as f64 * h * 0.6);
+        let edited = solidcraft_feature_weld::weld::edits_row(&w.settings.sections);
+        let number = |v: f64| Ok((format!("{v}"), v));
+        let drawn = symbol.draw_for_weld(edited, convention, Style::default(), number, |text, h| text.chars().count() as f64 * h * 0.6);
         drawn.err().map(|why| {
             let label = w.label.clone().unwrap_or_else(|| format!("W{}", w.number));
             format!("{label} has no symbol under {name} ({why}): give it a size that standard draws, then switch")
