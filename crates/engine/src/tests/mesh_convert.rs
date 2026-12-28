@@ -2527,10 +2527,11 @@ fn a_part_of_a_deferred_run_has_its_looks_at_every_step_of_the_run() {
 }
 
 /// #38132 review: a body that takes the name of a part that is not built now keeps its own place in the
-/// mass: the part was left out of it, or had a mass given.
+/// mass, collision shape and edges: the part was left out of the mass, or had one given, and was without
+/// a collision shape or edges.
 #[test]
 #[cfg(feature = "mesh-convert")]
-fn a_body_that_takes_a_waiting_parts_name_keeps_its_own_mass_choice() {
+fn a_body_that_takes_a_waiting_parts_name_keeps_its_own_settings() {
     for given in [None, Some(2.5)] {
         let mut s = mesh_of_blocks(2);
         run(&mut s, "solid.box", json!({"corner":[0,200,0],"length":10,"width":10,"height":10,"operation":"new_body","body_name":"Block"}));
@@ -2540,11 +2541,57 @@ fn a_body_that_takes_a_waiting_parts_name_keeps_its_own_mass_choice() {
             None => drop(s.doc_mut().massless_bodies.insert("Mesh (2)".into())),
             Some(kg) => drop(s.doc_mut().body_masses.insert("Mesh (2)".into(), kg)),
         }
+        s.doc_mut().collision_shapes.insert("Mesh (2)".into(), solidcraft_doc::CollisionShape::Box);
+        s.doc_mut().edgeless_bodies.insert("Mesh (2)".into());
         run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
         run(&mut s, "body.rename", json!({"body":"Block","name":"Mesh (2)"}));
         assert!(body_names(&s).contains(&"Mesh (2)".to_string()));
         assert!(!s.doc.massless_bodies.contains("Mesh (2)"), "in the mass as before");
         assert_eq!(s.doc.body_masses.get("Mesh (2)"), None);
+        assert!(!s.doc.collision_shapes.contains_key("Mesh (2)") && !s.doc.edgeless_bodies.contains("Mesh (2)"));
+    }
+}
+
+/// #38132 review: a part without a name is not given the one a part after it asks for, built or not.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_without_a_name_leaves_the_names_that_later_parts_ask_for() {
+    for suppressed in [false, true] {
+        let mut s = mesh_of_blocks(3);
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        let id = s.doc.features.last().unwrap().id;
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Mesh","B","C"]}}));
+        run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": suppressed}));
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Mesh","","Mesh (2)"]}}));
+        run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+        assert_no_errors(&s);
+        assert_eq!(body_names(&s), ["Mesh", "Mesh (3)", "Mesh (2)"], "suppressed {suppressed}");
+    }
+}
+
+/// #38132 review: the first part asks for a taken name of 121 characters and gets its number after the
+/// whole of it. A new place stored under that name moves the part at once, as in the design opened anew.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_place_stored_under_a_long_numbered_name_moves_the_part() {
+    let mut s = mesh_of_blocks(2);
+    let long = "L".repeat(121);
+    run(&mut s, "solid.box", json!({"corner":[0,200,0],"length":10,"width":10,"height":10,"operation":"new_body","body_name":long}));
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":[long]}}));
+    let part = format!("{long} (2)");
+    assert!(body_names(&s).contains(&part), "{:?}", body_names(&s));
+    let left = |s: &Session| {
+        let world = s.world_state().unwrap();
+        world.bodies.iter().find(|b| b.definition_name() == part).unwrap().mesh().bounds().min.x.round()
+    };
+    for x in [50., 90.] {
+        s.doc_mut().body_offsets.insert(part.clone(), solidcraft_doc::rigid(Vec3::new(x, 0., 0.), Vec3::ZERO, Vec3::Z, 0.));
+        s.refresh();
+        assert_no_errors(&s);
+        assert_eq!(left(&s), left(&Session::new(Document::from_json(&s.doc.to_json()).unwrap())), "{x}");
+        assert_eq!(left(&s), x);
     }
 }
 

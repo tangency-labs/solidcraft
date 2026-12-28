@@ -4256,9 +4256,17 @@ fn apply_body_renames(
     // Nor does the body go where that part was moved to: its own place comes along below.
     for name in &waiting {
         d.body_offsets.remove(name);
-        // Nor is it out of the mass, or of a given mass, for that part's sake.
+        // Nor is it in that part's component, out of the mass, without edges, or anything else that
+        // was set for the part: what is kept by a body's name, as `rename_body_keys_batch` lists it.
+        d.body_components.remove(name);
+        d.file_materials.remove(name);
+        d.collision_shapes.remove(name);
+        d.edgeless_bodies.remove(name);
+        d.triangle_edge_bodies.remove(name);
         d.massless_bodies.remove(name);
         d.body_masses.remove(name);
+        d.print_faces.remove(name);
+        d.plastic.assigned.remove(name);
     }
     let moved: Vec<(String, String)> = pairs.iter().chain(&renamed_copies).cloned().collect();
     d.rename_body_keys_batch(&moved);

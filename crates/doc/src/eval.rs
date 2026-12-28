@@ -10685,7 +10685,9 @@ fn mirror_placements_digest(
 fn hash_part_offsets(doc: &Document, st: &ModelState, f: &Feature, source: &str, h: &mut impl Hasher) {
     let named = |name: &str, base: &str| {
         let base = base.trim();
-        !base.is_empty() && (name == base || name.strip_prefix(part_name_start(base)).is_some_and(|rest| rest.is_empty() || rest.starts_with(" (")))
+        let numbered = |start: &str| name.strip_prefix(start).is_some_and(|rest| rest.is_empty() || rest.starts_with(" ("));
+        // (the first part's number stands after the whole name, the others' after its start)
+        !base.is_empty() && (numbered(base) || numbered(part_name_start(base)))
     };
     doc.body_offsets
         .iter()
@@ -35502,7 +35504,7 @@ fn keep_stored_copy_names(st: &mut ModelState, f: &Feature) {
     if as_stored || made.iter().all(|(_, from)| from.is_none()) || !names_stored_after_split(f, &made, &outside) {
         return;
     }
-    let mut names = BodyNames { taken: outside.iter().map(|n| n.to_string()).collect(), next: std::collections::HashMap::new() };
+    let mut names = BodyNames { taken: outside.iter().map(|n| n.to_string()).collect(), next: Default::default(), asked: Default::default() };
     let given: Vec<Option<String>> = (0..made.len()).map(|k| stored(k).filter(|n| names.taken.insert(n.to_string())).map(str::to_string)).collect();
     // A body with no stored name, or whose stored name another feature's body has, keeps the name
     // it has. One that lost it to the body it is stored for is numbered as a new one is.
@@ -44059,6 +44061,7 @@ fn eval_feature_kind(
             };
             let mut names = BodyNames::new(st);
             names.taken.extend([name.clone(), others.clone()]);
+            names.asked.extend(f.body_names.iter().skip(1).map(|n| n.trim()).filter(|n| !n.is_empty()).map(String::from));
             // The mesh goes, so where the first part has a name of its own, another can ask for the
             // mesh's. The parts without a name are still numbered after it (#38132 review).
             let mut free = !*keep_mesh && name != source.name;
@@ -44781,6 +44784,8 @@ struct BodyNames {
     taken: std::collections::HashSet<String>,
     /// The next suffix worth trying for each base (smaller ones are all taken).
     next: std::collections::HashMap<String, usize>,
+    /// The names parts further on ask for, which [`Self::part_name`] numbers past.
+    asked: std::collections::HashSet<String>,
 }
 
 /// What stands before the number in the names of a mesh's parts past the first, when the mesh is
@@ -44796,7 +44801,7 @@ pub fn part_name_start(source: &str) -> &str {
 
 impl BodyNames {
     fn new(st: &ModelState) -> Self {
-        BodyNames { taken: st.bodies.iter().map(|b| b.name.clone()).collect(), next: std::collections::HashMap::new() }
+        BodyNames { taken: st.bodies.iter().map(|b| b.name.clone()).collect(), next: Default::default(), asked: Default::default() }
     }
     /// A mesh import honours the stored names in the same order as copy_body_name.
     fn import_copy(&mut self, stored: &[String], index: usize, source: &str) -> String {
@@ -44806,10 +44811,13 @@ impl BodyNames {
 
     /// The name of a mesh's part past the first: [`Self::import_copy`]'s, but no longer than a body's
     /// name may be ([`MAX_BODY_NAME`](crate::drawing::view::MAX_BODY_NAME)), so commands that name the
-    /// body take it. Of a mesh whose name leaves no room for the number, the end is left out.
+    /// body take it. Of a mesh whose name leaves no room for the number, the end is left out. A number
+    /// that a part further on has as its own name is passed over, so that part gets the name whether or
+    /// not the parts were there when it was given (#38132 review).
     fn part_name(&mut self, stored: &[String], index: usize, source: &str) -> String {
         const MOST: usize = crate::drawing::view::MAX_BODY_NAME;
         let given = stored.get(index).map_or("", |name| name.trim());
+        self.asked.remove(given);
         if !given.is_empty() && given.chars().count() <= MOST && self.taken.insert(given.to_string()) {
             return given.to_string();
         }
@@ -44818,7 +44826,13 @@ impl BodyNames {
         if start != base {
             self.taken.insert(start.to_string());
         }
-        self.unique(start)
+        loop {
+            let name = self.unique(start);
+            if name == start || !self.asked.contains(&name) {
+                return name;
+            }
+            self.taken.remove(&name);
+        }
     }
 
     fn unique(&mut self, base: &str) -> String {
