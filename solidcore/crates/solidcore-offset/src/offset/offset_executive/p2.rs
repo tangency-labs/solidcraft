@@ -6786,6 +6786,12 @@ fn run_shell_offset_closing(
         {
             return Ok(cavity);
         }
+        // (not upstream, solidcraft#13704) a hollow that closes before it reaches an opening
+        if let Some(cavity) =
+            super::closed_short::cavity(kernel, &attributed, faces, options, notifications)?
+        {
+            return Ok(cavity);
+        }
         // (not upstream, solidcraft#29672) a rod whose modelled thread the wall consumes: its
         // cavity is its core's
         let clipped =

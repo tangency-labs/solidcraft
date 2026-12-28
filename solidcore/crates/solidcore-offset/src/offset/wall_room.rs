@@ -30,6 +30,7 @@ use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
+use crate::offset::offset_executive::closed_short;
 use crate::offset::offset_executive::reach::smooth_openings;
 use crate::query::api_queries::{face_bounding_box, face_classify_uv, face_closest_point_in_shape};
 use crate::query::brep::{BrepQuery, LiveBrepObjects};
@@ -750,7 +751,8 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
 /// [`CLEAR_OF_WALLS`] walls or more from every offset face, and each of them sampled still lies on
 /// `made`. The hollow behind that face was lost on the way, though what is left is a sound solid.
 /// Faces [`under_a_wide_rim`] are not judged, and points in a [`SharpCorner`] of the wall, or
-/// under the rim of one that leans ([`rims`]), show nothing.
+/// under the rim of one that leans ([`rims`]), show nothing. Nor does a face that the hollow is
+/// proved not to reach ([`closed_short::stays_closed`]).
 ///
 /// Samples as [`shell_wall_room`]'s. `false` is no claim that the hollow is whole.
 ///
@@ -845,6 +847,9 @@ pub(crate) fn opening_lost(
             closed.push(p);
         }
         if closed.is_empty() || opened {
+            continue;
+        }
+        if closed_short::stays_closed(k, b, open, *face, wall)? {
             continue;
         }
         if corners.is_none() {
