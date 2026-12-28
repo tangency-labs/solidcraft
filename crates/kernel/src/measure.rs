@@ -404,8 +404,8 @@ pub fn measure_mass_many(bodies: &[&Body]) -> Vec<Result<MassMeasure>> {
 
 /// How far `b` reaches along `plane`'s normal, measured from the plane: the least and greatest
 /// level of its points, `[low, high]`, as scx measures it
-/// (`scx_bodyq::levels_along`: the body moved rigidly into the plane's own frame and
-/// its tight box read there), so the span is the body's own, not the shadow of its world box.
+/// ([`crate::body::reach_along`]: the body moved rigidly into the plane's own frame and
+/// its exact box read there), so the span is the body's own, not the shadow of its world box.
 /// A mesh body is refused.
 pub fn levels_along(b: &Body, plane: &solidcraft_values::Plane) -> Result<[f64; 2]> {
     let _span = solidcraft_profile::span("kernel", "levels_along");
@@ -431,16 +431,7 @@ pub fn levels_along(b: &Body, plane: &solidcraft_values::Plane) -> Result<[f64; 
     }
     let brep = b.scx()?;
     let (o, x, y) = (plane.origin, plane.x, plane.y);
-    crate::scx::with_cx(|cx| {
-        scx_bodyq::levels_along(
-            brep,
-            crate::scx::point([o.x, o.y, o.z]),
-            crate::scx::vector([x.x, x.y, x.z]),
-            crate::scx::vector([y.x, y.y, y.z]),
-            cx,
-        )
-    })
-    .map_err(|e| crate::KernelError::Invalid(format!("the body's reach along the plane's normal can't be measured: {e}")))
+    crate::body::reach_along(brep, crate::scx::point([o.x, o.y, o.z]), crate::scx::vector([x.x, x.y, x.z]), crate::scx::vector([y.x, y.y, y.z]))
 }
 
 /// [`levels_along`] the plane through `at` square to `dir`: how far `b` reaches along `dir`, measured
@@ -793,9 +784,7 @@ mod tests {
         let tilted = solidcraft_values::Plane { origin: Vec3::ZERO, x: Vec3::new(0.0, 0.0, 1.0), y: Vec3::new(s, -s, 0.0) };
         assert!((tilted.normal() - Vec3::new(s, s, 0.0)).len() < 1e-12, "{:?}", tilted.normal());
         let [lo, hi] = levels_along(&block, &tilted).unwrap();
-        // Off the axes scx encloses the reach within the body's coincidence (1e-5 mm), not exactly.
-        let enclosed = |got: f64, want: f64, outward: f64| (got - want) * outward >= 0.0 && (got - want).abs() <= 1.1e-5;
-        assert!(enclosed(lo, 0.0, -1.0) && enclosed(hi, 20.0 * s, 1.0), "{lo} {hi}");
+        assert!(lo.abs() < 1e-9 && (hi - 20.0 * s).abs() < 1e-9, "{lo} {hi}");
     }
 
     /// A body's exact box is measured once and its clones share it; a moved copy is a new body

@@ -164,6 +164,20 @@ fn tight_box(body: &scx_brep::Brep) -> Result<Aabb3> {
     }
 }
 
+/// How far `body` reaches along the normal of the plane through `origin` with axes `x` and `y`, from
+/// it: `[low, high]`, the values scx reaches on it ([`tight_box`]) in the plane's own frame. Not
+/// `scx_bodyq::levels_along`, whose span is grown by the zone to hold the body.
+pub(crate) fn reach_along(body: &scx_brep::Brep, origin: Point3, x: XVec3, y: XVec3) -> Result<[f64; 2]> {
+    let refused = |e: &dyn std::fmt::Debug| KernelError::Invalid(format!("the body's reach along the plane's normal can't be measured: {e:?}"));
+    let to_plane = scx_num::math::Affine::into_plane_frame(origin, x, y).map_err(|e| refused(&e))?;
+    let doc = scx_brep::Document::default();
+    let mut draft = body.edit();
+    draft.transform(&to_plane, &doc).map_err(|e| refused(&e))?;
+    let (moved, _) = draft.finish(&doc).map_err(|e| refused(&e))?;
+    let reach = tight_box(&moved)?;
+    Ok([reach.min.z, reach.max.z])
+}
+
 /// What tells apart tied face pieces after their area centroids ([`Body::face_order_ties`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FaceOrderTies {
