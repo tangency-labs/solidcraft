@@ -38,9 +38,9 @@ pub(crate) struct Editor {
 }
 
 pub(crate) fn menu(app: &SolveApp, id: u64) -> Option<ui_kit::Item> {
-    app.session.has_reference_inputs(id).then(|| {
-        ui_kit::Item::action("ui.replaceReference", tr!("cmd.timeline.replace_reference"), "edit").with(json!({ "feature": id }))
-    })
+    app.session
+        .has_reference_inputs(id)
+        .then(|| ui_kit::Item::action("ui.replaceReference", tr!("cmd.timeline.replace_reference"), "edit").with(json!({ "feature": id })))
 }
 
 fn inputs(s: &mut Session, id: u64) -> Result<Report, String> {
@@ -57,9 +57,9 @@ fn inputs(s: &mut Session, id: u64) -> Result<Report, String> {
         let info = s.execute("timeline.inspect", &json!({ "feature": feature })).map_err(|why| why.to_string())?;
         let label = info["name"].as_str().unwrap_or_default();
         for pick in picks {
-            let lost = info["lost_references"].as_array().is_some_and(|list| {
-                list.iter().any(|r| r["input"] == pick.input && r["index"].as_u64() == Some(pick.index as u64))
-            });
+            let lost = info["lost_references"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|r| r["input"] == pick.input && r["index"].as_u64() == Some(pick.index as u64)));
             if feature == id || lost {
                 rows.push(Row { feature, label: label.to_owned(), pick, lost, target: None, users: Vec::new() });
             }
@@ -256,10 +256,18 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if closed || action == ui_kit::Action::Cancel {
         return;
     }
-    if action == ui_kit::Action::Ok && !checked && can_check && let Some(params) = editor.request(true) {
+    if action == ui_kit::Action::Ok
+        && !checked
+        && can_check
+        && let Some(params) = editor.request(true)
+    {
         editor.check(app, move |s| s.execute(COMMAND, &params).map(Report::Preview).map_err(|why| why.to_string()));
     }
-    if action == ui_kit::Action::Ok && checked && editor.preview.is_some() && let Some(params) = editor.request(false) {
+    if action == ui_kit::Action::Ok
+        && checked
+        && editor.preview.is_some()
+        && let Some(params) = editor.request(false)
+    {
         match app.run_heavy(COMMAND, params) {
             Ok(_) => return,
             Err(why) => editor.error = Some(why),

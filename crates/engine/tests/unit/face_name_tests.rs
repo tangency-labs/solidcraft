@@ -1480,10 +1480,7 @@ fn inspecting_the_edited_l_plate_lists_every_missing_pick_in_input_order() {
     run(&mut s, "sketch.line", json!({"points":["l1.end",[100,70],"l6.start"]}));
     run(&mut s, "sketch.finish", json!({}));
     let all = run(&mut s, "timeline.inspect", json!({"features":"all"}));
-    for (feature, input, kind, points) in [
-        ("Corner rounds", "edges", "edge", edges.as_slice()),
-        ("Side draft", "faces", "face", sides.as_slice()),
-    ] {
+    for (feature, input, kind, points) in [("Corner rounds", "edges", "edge", edges.as_slice()), ("Side draft", "faces", "face", sides.as_slice())] {
         let row = all["features"].as_array().unwrap().iter().find(|f| f["name"] == feature).unwrap();
         let missing = row["lost_references"].as_array().unwrap();
         assert_eq!(missing.len(), points.len(), "{row}");
@@ -1499,9 +1496,10 @@ fn inspecting_the_edited_l_plate_lists_every_missing_pick_in_input_order() {
     }
 
     // Repair the four independent slots in one rebuild, without changing their order.
-    let mut changes = [[100, 0, 7], [100, 70, 7], [0, 70, 7], [0, 0, 7]].into_iter().enumerate().map(|(index, point)| {
-        json!({"from":{"feature":"Corner rounds","input":"edges","index":index},"to":{"body":"Bracket","edge":point}})
-    });
+    let mut changes = [[100, 0, 7], [100, 70, 7], [0, 70, 7], [0, 0, 7]]
+        .into_iter()
+        .enumerate()
+        .map(|(index, point)| json!({"from":{"feature":"Corner rounds","input":"edges","index":index},"to":{"body":"Bracket","edge":point}}));
     let mut params = changes.next().unwrap();
     params["also"] = Value::Array(changes.collect());
     let before = s.doc.to_json();
@@ -1652,7 +1650,7 @@ fn replacing_a_base_face_changes_only_the_chosen_planes_even_when_two_coincide()
         assert_eq!(row["selected"], i != 2);
     }
     assert!(uses[2]["to"].is_null());
-    for subset in [json!([]), json!(null), json!(["Seat","Seat"]), json!(["Seat","Base"])] {
+    for subset in [json!([]), json!(null), json!(["Seat", "Seat"]), json!(["Seat", "Base"])] {
         assert!(s.execute(REPLACE_PICK, &json!({"from":from,"to":to,"features":subset})).is_err());
     }
     assert_eq!(s.doc.to_json(), before);

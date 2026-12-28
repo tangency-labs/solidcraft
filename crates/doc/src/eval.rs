@@ -21325,12 +21325,12 @@ pub fn lost_face_picks(doc: &Document, st: &ModelState, f: &Feature) -> Vec<usiz
     for (i, pick) in faces.iter().enumerate() {
         let found = match f.face_names.get(i).filter(|n| !n.is_empty()) {
             Some(name) => {
-                crate::name_lookup::locate_face_on_body(st, body, name, pick.0).is_some()
-                    || !suppressed_edge_makers(doc, f, name).is_empty()
+                crate::name_lookup::locate_face_on_body(st, body, name, pick.0).is_some() || !suppressed_edge_makers(doc, f, name).is_empty()
             }
-            None => st.bodies.iter().any(|b| {
-                body.is_none_or(|n| b.name == n) && !b.body.is_mesh() && b.body.face_at_point(pick.0).ok().flatten().is_some()
-            }),
+            None => st
+                .bodies
+                .iter()
+                .any(|b| body.is_none_or(|n| b.name == n) && !b.body.is_mesh() && b.body.face_at_point(pick.0).ok().flatten().is_some()),
         };
         if !found {
             lost.push(i);

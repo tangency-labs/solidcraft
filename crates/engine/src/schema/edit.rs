@@ -1135,6 +1135,7 @@ pub struct ReferenceSource {
     pub input: String,
     pub index: usize,
     #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "String")]
     pub name: Option<String>,
 }
 
@@ -1144,10 +1145,13 @@ pub struct ReferenceSource {
 pub struct ReferenceTarget {
     pub body: String,
     #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "[f64; 3]")]
     pub face: Option<[f64; 3]>,
     #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "[f64; 3]")]
     pub edge: Option<[f64; 3]>,
     #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "String")]
     pub name: Option<String>,
 }
 
@@ -1157,6 +1161,7 @@ pub struct ReferenceChange {
     pub from: ReferenceSource,
     pub to: ReferenceTarget,
     #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "Vec<FeatureRef>")]
     pub features: Option<Vec<FeatureRef>>,
 }
 
@@ -1166,9 +1171,11 @@ pub struct ReplaceReferenceParams {
     pub from: ReferenceSource,
     /// Omit only on a dry run to list uses that need a pick.
     #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "ReferenceTarget")]
     pub to: Option<ReferenceTarget>,
     /// Explicit subset of the uses. Omit for all users of the same reference.
     #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "Vec<FeatureRef>")]
     pub features: Option<Vec<FeatureRef>>,
     /// Further picks needed to repair several lost inputs together.
     #[serde(default)]

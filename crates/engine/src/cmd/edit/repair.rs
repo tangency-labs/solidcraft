@@ -44,11 +44,7 @@ impl Slot<'_> {
 
     fn faces(self) -> Vec<FaceName> {
         let name = naming::legacy_name(self.name).unwrap_or(self.name);
-        if self.edge() {
-            EdgeName::parse(name).map(|edge| edge.faces).unwrap_or_default()
-        } else {
-            FaceName::parse(name).into_iter().collect()
-        }
+        if self.edge() { EdgeName::parse(name).map(|edge| edge.faces).unwrap_or_default() } else { FaceName::parse(name).into_iter().collect() }
     }
 
     fn copies(self) -> BTreeSet<(u64, u32)> {
@@ -267,11 +263,7 @@ fn source_body<'a>(st: &'a ModelState, f: &Feature, old: Slot<'_>) -> Result<&'a
             if faces.iter().any(|face| face.feature().is_some_and(|id| id.0 == b.feature)) {
                 return true;
             }
-            if old.edge() {
-                naming::locate_edge(b, name, old.point).is_ok()
-            } else {
-                naming::face_on_body(b, name, old.point).is_some()
-            }
+            if old.edge() { naming::locate_edge(b, name, old.point).is_ok() } else { naming::face_on_body(b, name, old.point).is_some() }
         });
         let owner = owners.next().ok_or_else(unknown)?;
         if owners.next().is_some() {
@@ -393,16 +385,8 @@ impl Session {
 
     /// The selection list in the editor uses the command's exact identity check.
     pub fn reference_users(&self, id: u64, pick: &ReferencePick) -> Result<Vec<(u64, String)>> {
-        let from = ReferenceSource {
-            feature: FeatureRef(json!(id)),
-            input: pick.input.clone(),
-            index: pick.index,
-            name: Some(pick.name.clone()),
-        };
-        let mut users: Vec<_> = uses(self, &from, Some(&[FeatureRef(json!(id))]))?
-            .into_iter()
-            .map(|(f, _, _)| (f.id, f.name.clone()))
-            .collect();
+        let from = ReferenceSource { feature: FeatureRef(json!(id)), input: pick.input.clone(), index: pick.index, name: Some(pick.name.clone()) };
+        let mut users: Vec<_> = uses(self, &from, Some(&[FeatureRef(json!(id))]))?.into_iter().map(|(f, _, _)| (f.id, f.name.clone())).collect();
         users.dedup_by_key(|user| user.0);
         Ok(users)
     }
@@ -449,14 +433,11 @@ pub(super) fn replace(s: &mut Session, params: &Value) -> Result<Value> {
                     return Err(refused(f, "the pick identifies different geometry here"));
                 }
                 identity = Some(name);
-                replacement = slots(next)
-                    .into_iter()
-                    .find(|p| p.input == slot.input && p.index == slot.index)
-                    .map(|p| {
-                        let mut pick = p.describe(&s.doc, next);
-                        pick.body = Some(target.body.clone());
-                        pick
-                    });
+                replacement = slots(next).into_iter().find(|p| p.input == slot.input && p.index == slot.index).map(|p| {
+                    let mut pick = p.describe(&s.doc, next);
+                    pick.body = Some(target.body.clone());
+                    pick
+                });
             }
             rows.push(ReferenceUse { feature: f.id, name: f.name.clone(), from: slot.describe(&s.doc, f), to: replacement, selected });
         }
