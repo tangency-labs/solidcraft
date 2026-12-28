@@ -544,19 +544,14 @@ impl Window<'_> {
         ctx: &Context,
         add_contents: impl FnOnce(&mut Ui) -> R,
     ) -> Option<InnerResponse<Option<R>>> {
-        let mut out = None;
-        let mut add_contents = Some(add_contents);
-        let mut cb = |ui: &mut Ui| {
-            if let Some(f) = add_contents.take() {
-                out = Some(f(ui));
-            }
-        };
-        let response = self.show_void(ctx, &mut cb)?;
-        Some(InnerResponse::new(out, response))
+        self.show_dyn(ctx, Box::new(add_contents))
     }
 
-    #[inline(never)]
-    fn show_void(self, ctx: &Context, add_contents: &mut dyn FnMut(&mut Ui)) -> Option<Response> {
+    fn show_dyn<'c, R>(
+        self,
+        ctx: &Context,
+        add_contents: Box<dyn FnOnce(&mut Ui) -> R + 'c>,
+    ) -> Option<InnerResponse<Option<R>>> {
         let Window {
             title,
             mut open,
@@ -725,7 +720,7 @@ impl Window<'_> {
             area_content_ui.multiply_opacity(opacity);
         }
 
-        {
+        let content_inner = {
             let outer_response = window_frame.show(&mut area_content_ui, |ui| {
                 resize.show(ui, |ui| {
                     if with_title_bar {
@@ -742,18 +737,22 @@ impl Window<'_> {
                             area_id,
                         );
                     }
-                    collapsing.show_body_unindented(ui, |ui| {
-                        if scroll.is_any_scroll_enabled() {
-                            scroll
-                                .content_margin(window_content_margin)
-                                .show(ui, |ui| add_contents(ui));
-                        } else {
-                            crate::Frame::NONE
-                                .inner_margin(window_content_margin)
-                                .show(ui, |ui| add_contents(ui));
-                        }
-                    });
-                });
+                    collapsing
+                        .show_body_unindented(ui, |ui| {
+                            if scroll.is_any_scroll_enabled() {
+                                scroll
+                                    .content_margin(window_content_margin)
+                                    .show(ui, add_contents)
+                                    .inner
+                            } else {
+                                crate::Frame::NONE
+                                    .inner_margin(window_content_margin)
+                                    .show(ui, add_contents)
+                                    .inner
+                            }
+                        })
+                        .map(|inner| inner.inner)
+                })
             });
 
             let outer_rect = outer_response.response.rect;
@@ -804,7 +803,9 @@ impl Window<'_> {
                 resize_interaction,
                 resize_stroke,
             );
-        }
+
+            outer_response.inner
+        };
 
         let full_response = area.end(ctx, area_content_ui);
 
@@ -814,7 +815,11 @@ impl Window<'_> {
             *open = false;
         }
 
-        Some(full_response)
+        let inner_response = InnerResponse {
+            inner: content_inner,
+            response: full_response,
+        };
+        Some(inner_response)
     }
 }
 

@@ -41,9 +41,7 @@ impl IdSalt {
     /// # let _ = (good, bad);
     /// ```
     pub fn new(source: impl AsIdSalt) -> Self {
-        let mut hasher = build_salt_hasher();
-        core::hash::Hash::hash(&source, &mut hasher);
-        let id_salt = finish_salt(hasher);
+        let id_salt = Self::from_hash(ahash::RandomState::with_seeds(5, 6, 7, 8).hash_one(&source));
 
         #[cfg(debug_assertions)]
         id_salt_source::maybe_insert(id_salt, &source);
@@ -68,18 +66,6 @@ impl IdSalt {
     pub fn value(&self) -> u64 {
         self.0.get()
     }
-}
-
-#[inline(never)]
-fn build_salt_hasher() -> ahash::AHasher {
-    use core::hash::BuildHasher as _;
-    ahash::RandomState::with_seeds(5, 6, 7, 8).build_hasher()
-}
-
-#[inline(never)]
-fn finish_salt(hasher: ahash::AHasher) -> IdSalt {
-    use core::hash::Hasher as _;
-    IdSalt::from_hash(hasher.finish())
 }
 
 impl core::fmt::Debug for IdSalt {

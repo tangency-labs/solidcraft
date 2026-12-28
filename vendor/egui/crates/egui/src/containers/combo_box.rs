@@ -238,19 +238,14 @@ impl<'a> ComboBox<'a> {
         ui: &mut Ui,
         menu_contents: impl FnOnce(&mut Ui) -> R,
     ) -> InnerResponse<Option<R>> {
-        let mut out = None;
-        let mut menu_contents = Some(menu_contents);
-        let mut cb = |ui: &mut Ui| {
-            if let Some(f) = menu_contents.take() {
-                out = Some(f(ui));
-            }
-        };
-        let response = self.show_ui_void(ui, &mut cb);
-        InnerResponse::new(out, response)
+        self.show_ui_dyn(ui, Box::new(menu_contents))
     }
 
-    #[inline(never)]
-    fn show_ui_void(self, ui: &mut Ui, menu_contents: &mut dyn FnMut(&mut Ui)) -> Response {
+    fn show_ui_dyn<'c, R>(
+        self,
+        ui: &mut Ui,
+        menu_contents: Box<dyn FnOnce(&mut Ui) -> R + 'c>,
+    ) -> InnerResponse<Option<R>> {
         let Self {
             id_salt,
             label,
@@ -266,7 +261,7 @@ impl<'a> ComboBox<'a> {
 
         let button_id = ui.make_persistent_id(id_salt);
 
-        combo_box_void(
+        combo_box_dyn(
             ui,
             button_id,
             label,
@@ -349,19 +344,19 @@ impl HasClasses for ComboBox<'_> {
 }
 
 #[expect(clippy::too_many_arguments)]
-fn combo_box_void(
+fn combo_box_dyn<'c, R>(
     ui: &mut Ui,
     button_id: Id,
     label: Option<Atoms<'_>>,
     selected_text: Atoms<'_>,
-    menu_contents: &mut dyn FnMut(&mut Ui),
+    menu_contents: Box<dyn FnOnce(&mut Ui) -> R + 'c>,
     icon: Option<IconPainter>,
     wrap_mode: Option<TextWrapMode>,
     close_behavior: Option<PopupCloseBehavior>,
     popup_style: StyleModifier,
     mut classes: Classes,
     (width, height): (Option<f32>, Option<f32>),
-) -> Response {
+) -> InnerResponse<Option<R>> {
     let popup_id = ComboBox::widget_to_popup_id(button_id);
 
     let is_popup_open = Popup::is_id_open(ui.ctx(), popup_id);
@@ -447,7 +442,7 @@ fn combo_box_void(
 
     let height = height.unwrap_or_else(|| ui.spacing().combo_height);
 
-    let opened = Popup::menu(&button_response)
+    let inner = Popup::menu(&button_response)
         .id(popup_id)
         .width(button_response.rect.width())
         .close_behavior(close_behavior)
@@ -464,25 +459,29 @@ fn combo_box_void(
                     // Instead, we turn it off by default so that the labels
                     // expand the width of the menu.
                     ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
-                    menu_contents(ui);
-                });
+                    menu_contents(ui)
+                })
+                .inner
         })
-        .is_some();
+        .map(|r| r.inner);
 
-    if opened {
+    if inner.is_some() {
         ui.ctx().accesskit_node_builder(popup_id, |node| {
             node.set_role(accesskit::Role::ListBox);
         });
     }
 
-    match label_response {
-        // An empty label names nothing, so leave the name to the caller
-        // (e.g. `on_hover_text`).
-        Some((label_response, true)) => {
-            button_response.labelled_by(label_response.id) | label_response
-        }
-        Some((label_response, false)) => button_response | label_response,
-        None => button_response,
+    InnerResponse {
+        inner,
+        response: match label_response {
+            // An empty label names nothing, so leave the name to the caller
+            // (e.g. `on_hover_text`).
+            Some((label_response, true)) => {
+                button_response.labelled_by(label_response.id) | label_response
+            }
+            Some((label_response, false)) => button_response | label_response,
+            None => button_response,
+        },
     }
 }
 

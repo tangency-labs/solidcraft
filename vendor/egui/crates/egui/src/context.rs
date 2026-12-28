@@ -935,54 +935,24 @@ impl Context {
     }
 
     /// Do read-only (shared access) transaction on Context
-    #[inline]
     fn read<R>(&self, reader: impl FnOnce(&ContextImpl) -> R) -> R {
-        let guard = self.acquire_read();
-        let ret = reader(&guard.guard);
-        Self::release_read(guard);
-        ret
-    }
-
-    /// Do read-write (exclusive access) transaction on Context
-    #[inline]
-    fn write<R>(&self, writer: impl FnOnce(&mut ContextImpl) -> R) -> R {
-        let mut guard = self.acquire_write();
-        let ret = writer(&mut guard.guard);
-        Self::release_write(guard);
-        ret
-    }
-
-    #[inline(never)]
-    fn release_read(guard: ContextReadGuard<'_>) {
-        drop(guard);
-    }
-
-    #[inline(never)]
-    fn release_write(guard: ContextWriteGuard<'_>) {
-        drop(guard);
-    }
-
-    #[inline(never)]
-    fn acquire_read(&self) -> ContextReadGuard<'_> {
         // SolidCraft: a read inside a read of this context on this thread goes ahead of a waiting
         // writer. A plain read would wait on the writer, which waits on this thread
         // (#21091).
         let held = lock_nesting::Held::enter(self.lock_key(), false);
-        let guard = if held.nested_read {
-            self.0.read_recursive()
+        if held.nested_read {
+            reader(&self.0.read_recursive())
         } else {
-            self.0.read()
-        };
-        ContextReadGuard { guard, _held: held }
+            reader(&self.0.read())
+        }
     }
 
-    #[inline(never)]
-    fn acquire_write(&self) -> ContextWriteGuard<'_> {
+    /// Do read-write (exclusive access) transaction on Context
+    fn write<R>(&self, writer: impl FnOnce(&mut ContextImpl) -> R) -> R {
         // SolidCraft: tracked so a read inside this write is not taken for a nested read
         // (#21091).
-        let held = lock_nesting::Held::enter(self.lock_key(), true);
-        let guard = self.0.write();
-        ContextWriteGuard { guard, _held: held }
+        let _held = lock_nesting::Held::enter(self.lock_key(), true);
+        writer(&mut self.0.write())
     }
 
     /// SolidCraft: what tells this context's lock apart from another context's
@@ -5129,16 +5099,6 @@ fn flatten_labelled_by(nodes: &mut [(accesskit::NodeId, accesskit::Node)]) {
     for (i, labelled_by) in flattened {
         nodes[i].1.set_labelled_by(labelled_by);
     }
-}
-
-struct ContextReadGuard<'a> {
-    guard: epaint::mutex::RwLockReadGuard<'a, ContextImpl>,
-    _held: lock_nesting::Held,
-}
-
-struct ContextWriteGuard<'a> {
-    guard: epaint::mutex::RwLockWriteGuard<'a, ContextImpl>,
-    _held: lock_nesting::Held,
 }
 
 /// SolidCraft: the [`Context`] locks each thread holds, so a nested read can go ahead of a waiting

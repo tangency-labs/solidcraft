@@ -145,17 +145,6 @@ SolidCraft changes to egui and eframe:
   `TextEdit`'s hint, prefix and suffix atoms share its lifted baseline and centred labels in
   other atom containers read centred too. Only `Align::Center` rows are touched; top- and
   bottom-aligned edits are unchanged. Tests: `crates/egui/tests/text_edit_centering.rs`.
-- `Cargo.toml`, `crates/epaint/Cargo.toml`, `crates/epaint/src/text/font_face.rs`: make
-  `vello_cpu` optional behind `epaint`'s `color_fonts` feature (and drop its unused `f32_pipeline`
-  feature). When `color_fonts` is off (the browser build), monochrome glyph outlines rasterize
-  directly via `tiny-skia` (already linked by `solidcraft-web` for SVG icons/canvases), removing
-  `vello_cpu`, `vello_common`, `fearless_simd`, `kurbo`, and `peniko` from the wasm binary while
-  keeping desktop `color_fonts` (COLR/bitmap emoji) on `vello_cpu`.
-- `crates/egui/src/{context.rs,grid.rs,id.rs,id_salt.rs,ui.rs}` and
-  `crates/egui/src/containers/{collapsing_header.rs,combo_box.rs,frame.rs,panel.rs,scroll_area.rs,window.rs}`:
-  eliminate `Box<dyn FnOnce>` closure shims and outline non-generic begin/end, guard-release, and
-  `Id` hashing helpers behind `#[inline(never)]` functions with thin `#[inline]` wrappers to cut
-  generic monomorphization in `wasm32` builds without changing API or behaviour.
 
 The SolidCraft 3D view uses `repaint_on_pointer_move` to skip frames for pointer motion that
 changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`). The

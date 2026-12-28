@@ -1574,14 +1574,15 @@ impl Ui {
         layout: Layout,
         add_contents: impl FnOnce(&mut Self) -> R,
     ) -> InnerResponse<R> {
-        let mut child_ui = self.begin_allocate_ui_with_layout(desired_size, layout);
-        let ret = add_contents(&mut child_ui);
-        let response = self.end_scope(child_ui);
-        InnerResponse::new(ret, response)
+        self.allocate_ui_with_layout_dyn(desired_size, layout, Box::new(add_contents))
     }
 
-    #[inline(never)]
-    fn begin_allocate_ui_with_layout(&mut self, desired_size: Vec2, layout: Layout) -> Self {
+    fn allocate_ui_with_layout_dyn<'c, R>(
+        &mut self,
+        desired_size: Vec2,
+        layout: Layout,
+        add_contents: Box<dyn FnOnce(&mut Self) -> R + 'c>,
+    ) -> InnerResponse<R> {
         debug_assert!(
             desired_size.x >= 0.0 && desired_size.y >= 0.0,
             "Negative desired size: {desired_size:?}"
@@ -1589,7 +1590,10 @@ impl Ui {
         let item_spacing = self.spacing().item_spacing;
         let frame_rect = self.placer.next_space(desired_size, item_spacing);
         let child_rect = self.placer.justify_and_align(frame_rect, desired_size);
-        self.begin_scope(UiBuilder::new().max_rect(child_rect).layout(layout))
+        self.scope_dyn(
+            UiBuilder::new().max_rect(child_rect).layout(layout),
+            add_contents,
+        )
     }
 
     /// Convenience function to get a region to paint on.
@@ -1862,25 +1866,17 @@ impl Ui {
     /// });
     /// # });
     /// ```
-    #[inline]
     pub fn add_enabled_ui<R>(
         &mut self,
         enabled: bool,
         add_contents: impl FnOnce(&mut Ui) -> R,
     ) -> InnerResponse<R> {
-        let mut child_ui = self.begin_enabled_scope(enabled);
-        let ret = add_contents(&mut child_ui);
-        let response = self.end_scope(child_ui);
-        InnerResponse::new(ret, response)
-    }
-
-    #[inline(never)]
-    fn begin_enabled_scope(&mut self, enabled: bool) -> Self {
-        let mut child_ui = self.begin_scope(UiBuilder::new());
-        if !enabled {
-            child_ui.disable();
-        }
-        child_ui
+        self.scope(|ui| {
+            if !enabled {
+                ui.disable();
+            }
+            add_contents(ui)
+        })
     }
 
     /// Add a single [`Widget`] that is possibly invisible.
@@ -2414,13 +2410,12 @@ impl Ui {
     /// }
     /// # });
     /// ```
-    #[inline]
     pub fn push_id<R>(
         &mut self,
         id_salt: impl AsIdSalt,
         add_contents: impl FnOnce(&mut Ui) -> R,
     ) -> InnerResponse<R> {
-        self.scope_builder(UiBuilder::new().id_salt(id_salt), add_contents)
+        self.scope_dyn(UiBuilder::new().id_salt(id_salt), Box::new(add_contents))
     }
 
     /// Create a scoped child ui.
@@ -2437,25 +2432,20 @@ impl Ui {
     /// ```
     ///
     /// See also [`Self::scope_builder`] for more options.
-    #[inline]
     pub fn scope<R>(&mut self, add_contents: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
-        self.scope_builder(UiBuilder::new(), add_contents)
+        self.scope_dyn(UiBuilder::new(), Box::new(add_contents))
     }
 
     /// Create a scoped child ui, inheriting properties from the parent as specified by the [`UiBuilder`].
     /// In contrast to [`Self::new_child`], this allocates the space used by the child.
     ///
     /// See also [`Self::scope`] and [`Self::scope_dyn`].
-    #[inline]
     pub fn scope_builder<R>(
         &mut self,
         ui_builder: UiBuilder,
         add_contents: impl FnOnce(&mut Ui) -> R,
     ) -> InnerResponse<R> {
-        let mut child_ui = self.begin_scope(ui_builder);
-        let ret = add_contents(&mut child_ui);
-        let response = self.end_scope(child_ui);
-        InnerResponse::new(ret, response)
+        self.scope_dyn(ui_builder, Box::new(add_contents))
     }
 
     /// [`Self::scope_builder`] but with dynamic dispatch.
@@ -2464,31 +2454,26 @@ impl Ui {
         ui_builder: UiBuilder,
         add_contents: Box<dyn FnOnce(&mut Ui) -> R + 'c>,
     ) -> InnerResponse<R> {
-        self.scope_builder(ui_builder, add_contents)
+        self.scope_dyn_shrunk(ui_builder, Margin::ZERO, add_contents)
     }
 
-    #[doc(hidden)]
-    #[inline(never)]
-    pub fn begin_scope(&mut self, ui_builder: UiBuilder) -> Self {
+    /// Like [`Self::scope_dyn`], but allocate the used rect shrunk by `shrink`.
+    ///
+    /// Used for contents that may stick out of the space they take up.
+    pub(crate) fn scope_dyn_shrunk<'c, R>(
+        &mut self,
+        ui_builder: UiBuilder,
+        shrink: Margin,
+        add_contents: Box<dyn FnOnce(&mut Ui) -> R + 'c>,
+    ) -> InnerResponse<R> {
         let next_auto_id_salt = self.next_auto_id_salt;
-        let child_ui = self.new_child(ui_builder);
+        let mut child_ui = self.new_child(ui_builder);
         self.next_auto_id_salt = next_auto_id_salt; // HACK: we want `scope` to only increment this once, so that `ui.scope` is equivalent to `ui.allocate_space`.
-        child_ui
-    }
-
-    #[doc(hidden)]
-    #[inline(never)]
-    pub fn end_scope(&mut self, child_ui: Self) -> Response {
-        self.end_scope_shrunk(child_ui, Margin::ZERO)
-    }
-
-    #[doc(hidden)]
-    #[inline(never)]
-    pub fn end_scope_shrunk(&mut self, mut child_ui: Self, shrink: Margin) -> Response {
+        let ret = add_contents(&mut child_ui);
         let mut response = child_ui.remember_min_rect();
         response.rect -= shrink;
         self.advance_cursor_after_rect(response.rect);
-        response
+        InnerResponse::new(ret, response)
     }
 
     /// A [`CollapsingHeader`] that starts out collapsed.
@@ -2513,14 +2498,14 @@ impl Ui {
         id_salt: impl AsIdSalt,
         add_contents: impl FnOnce(&mut Ui) -> R,
     ) -> InnerResponse<R> {
-        let (mut child_ui, child_rect, indent) = self.begin_indent(IdSalt::new(id_salt));
-        let ret = add_contents(&mut child_ui);
-        let response = self.end_indent(child_ui, child_rect, indent);
-        InnerResponse::new(ret, response)
+        self.indent_dyn(id_salt, Box::new(add_contents))
     }
 
-    #[inline(never)]
-    fn begin_indent(&mut self, id_salt: IdSalt) -> (Self, Rect, f32) {
+    fn indent_dyn<'c, R>(
+        &mut self,
+        id_salt: impl AsIdSalt,
+        add_contents: Box<dyn FnOnce(&mut Ui) -> R + 'c>,
+    ) -> InnerResponse<R> {
         assert!(
             self.layout().is_vertical(),
             "You can only indent vertical layouts, found {:?}",
@@ -2531,14 +2516,9 @@ impl Ui {
         let mut child_rect = self.placer.available_rect_before_wrap();
         child_rect.min.x += indent;
 
-        let mut builder = UiBuilder::new().max_rect(child_rect);
-        builder.id_source = Some(crate::IdSource::Child(id_salt));
-        let child_ui = self.new_child(builder);
-        (child_ui, child_rect, indent)
-    }
+        let mut child_ui = self.new_child(UiBuilder::new().id_salt(id_salt).max_rect(child_rect));
+        let ret = add_contents(&mut child_ui);
 
-    #[inline(never)]
-    fn end_indent(&mut self, mut child_ui: Self, child_rect: Rect, indent: f32) -> Response {
         let left_vline = self.visuals().indent_has_left_vline;
         let end_with_horizontal_line = self.spacing().indent_ends_with_horizontal_line;
 
@@ -2564,7 +2544,8 @@ impl Ui {
             }
         }
 
-        self.allocate_rect(child_ui.min_rect(), Sense::hover())
+        let response = self.allocate_rect(child_ui.min_rect(), Sense::hover());
+        InnerResponse::new(ret, response)
     }
 
     /// Start a ui with horizontal layout.
@@ -2594,34 +2575,37 @@ impl Ui {
     /// See also [`Self::with_layout`] for more options.
     #[inline]
     pub fn horizontal<R>(&mut self, add_contents: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
-        let mut child_ui = self.begin_horizontal_with_main_wrap(false);
-        let ret = add_contents(&mut child_ui);
-        let response = self.end_scope(child_ui);
-        InnerResponse::new(ret, response)
+        self.horizontal_with_main_wrap_dyn(false, Box::new(add_contents))
     }
 
     /// Like [`Self::horizontal`], but allocates the full vertical height and then centers elements vertically.
-    #[inline]
     pub fn horizontal_centered<R>(
         &mut self,
         add_contents: impl FnOnce(&mut Ui) -> R,
     ) -> InnerResponse<R> {
-        let mut child_ui = self.begin_horizontal_cross(Align::Center);
-        let ret = add_contents(&mut child_ui);
-        let response = self.end_scope(child_ui);
-        InnerResponse::new(ret, response)
+        let initial_size = self.available_size_before_wrap();
+        let layout = if self.placer.prefer_right_to_left() {
+            Layout::right_to_left(Align::Center)
+        } else {
+            Layout::left_to_right(Align::Center)
+        }
+        .with_cross_align(Align::Center);
+        self.allocate_ui_with_layout_dyn(initial_size, layout, Box::new(add_contents))
     }
 
     /// Like [`Self::horizontal`], but aligns content with top.
-    #[inline]
     pub fn horizontal_top<R>(
         &mut self,
         add_contents: impl FnOnce(&mut Ui) -> R,
     ) -> InnerResponse<R> {
-        let mut child_ui = self.begin_horizontal_cross(Align::Min);
-        let ret = add_contents(&mut child_ui);
-        let response = self.end_scope(child_ui);
-        InnerResponse::new(ret, response)
+        let initial_size = self.available_size_before_wrap();
+        let layout = if self.placer.prefer_right_to_left() {
+            Layout::right_to_left(Align::Center)
+        } else {
+            Layout::left_to_right(Align::Center)
+        }
+        .with_cross_align(Align::Min);
+        self.allocate_ui_with_layout_dyn(initial_size, layout, Box::new(add_contents))
     }
 
     /// Start a ui with horizontal layout that wraps to a new row
@@ -2639,31 +2623,18 @@ impl Ui {
     /// It also contains the [`Rect`] used by the horizontal layout.
     ///
     /// See also [`Self::with_layout`] for more options.
-    #[inline]
     pub fn horizontal_wrapped<R>(
         &mut self,
         add_contents: impl FnOnce(&mut Ui) -> R,
     ) -> InnerResponse<R> {
-        let mut child_ui = self.begin_horizontal_with_main_wrap(true);
-        let ret = add_contents(&mut child_ui);
-        let response = self.end_scope(child_ui);
-        InnerResponse::new(ret, response)
+        self.horizontal_with_main_wrap_dyn(true, Box::new(add_contents))
     }
 
-    #[inline(never)]
-    fn begin_horizontal_cross(&mut self, cross_align: Align) -> Self {
-        let initial_size = self.available_size_before_wrap();
-        let layout = if self.placer.prefer_right_to_left() {
-            Layout::right_to_left(Align::Center)
-        } else {
-            Layout::left_to_right(Align::Center)
-        }
-        .with_cross_align(cross_align);
-        self.begin_allocate_ui_with_layout(initial_size, layout)
-    }
-
-    #[inline(never)]
-    pub(crate) fn begin_horizontal_with_main_wrap(&mut self, main_wrap: bool) -> Self {
+    fn horizontal_with_main_wrap_dyn<'c, R>(
+        &mut self,
+        main_wrap: bool,
+        add_contents: Box<dyn FnOnce(&mut Ui) -> R + 'c>,
+    ) -> InnerResponse<R> {
         let initial_size = vec2(
             self.available_size_before_wrap().x,
             self.spacing().interact_size.y, // Assume there will be something interactive on the horizontal layout
@@ -2676,7 +2647,7 @@ impl Ui {
         }
         .with_main_wrap(main_wrap);
 
-        self.begin_allocate_ui_with_layout(initial_size, layout)
+        self.allocate_ui_with_layout_dyn(initial_size, layout, add_contents)
     }
 
     /// Start a ui with vertical layout.
@@ -2819,21 +2790,21 @@ impl Ui {
         num_columns: usize,
         add_contents: impl FnOnce(&mut [Self]) -> R,
     ) -> R {
-        let (mut columns, top_left, column_width, total_spacing) = self.begin_columns(num_columns);
-        let result = add_contents(&mut columns[..]);
-        self.end_columns(&columns, top_left, column_width, total_spacing);
-        result
+        self.columns_dyn(num_columns, Box::new(add_contents))
     }
 
-    #[inline(never)]
-    fn begin_columns(&mut self, num_columns: usize) -> (Vec<Self>, Pos2, f32, f32) {
+    fn columns_dyn<'c, R>(
+        &mut self,
+        num_columns: usize,
+        add_contents: Box<dyn FnOnce(&mut [Self]) -> R + 'c>,
+    ) -> R {
         // TODO(emilk): ensure there is space
         let spacing = self.spacing().item_spacing.x;
         let total_spacing = spacing * (num_columns as f32 - 1.0);
         let column_width = (self.available_width() - total_spacing) / (num_columns as f32);
         let top_left = self.cursor().min;
 
-        let columns: Vec<Self> = (0..num_columns)
+        let mut columns: Vec<Self> = (0..num_columns)
             .map(|col_idx| {
                 let pos = top_left + vec2((col_idx as f32) * (column_width + spacing), 0.0);
                 let child_rect = Rect::from_min_max(
@@ -2850,29 +2821,21 @@ impl Ui {
             })
             .collect();
 
-        (columns, top_left, column_width, total_spacing)
-    }
+        let result = add_contents(&mut columns[..]);
 
-    #[inline(never)]
-    fn end_columns(
-        &mut self,
-        columns: &[Self],
-        top_left: Pos2,
-        column_width: f32,
-        total_spacing: f32,
-    ) {
         let mut max_column_width = column_width;
         let mut max_height = 0.0;
-        for column in columns {
+        for column in &columns {
             max_column_width = max_column_width.max(column.min_rect().width());
             max_height = column.min_size().y.max(max_height);
         }
 
         // Make sure we fit everything next frame:
-        let total_required_width = total_spacing + max_column_width * (columns.len() as f32);
+        let total_required_width = total_spacing + max_column_width * (num_columns as f32);
 
         let size = vec2(self.available_width().max(total_required_width), max_height);
         self.advance_cursor_after_rect(Rect::from_min_size(top_left, size));
+        result
     }
 
     /// Temporarily split a [`Ui`] into several columns.
@@ -3056,36 +3019,20 @@ impl Ui {
         transform: emath::TSTransform,
         add_contents: impl FnOnce(&mut Self) -> R,
     ) -> InnerResponse<R> {
-        let (start_idx, mut child_ui) = self.begin_visual_transform();
-        let inner = add_contents(&mut child_ui);
-        let response = self.end_visual_transform(start_idx, transform, child_ui);
-        InnerResponse::new(inner, response)
-    }
-
-    #[inline(never)]
-    fn begin_visual_transform(&mut self) -> (crate::layers::ShapeIdx, Self) {
         let start_idx = self.ctx().graphics(|gx| {
             gx.get(self.layer_id())
                 .map_or(crate::layers::ShapeIdx(0), |l| l.next_idx())
         });
-        let child_ui = self.begin_scope(UiBuilder::new());
-        (start_idx, child_ui)
-    }
 
-    #[inline(never)]
-    fn end_visual_transform(
-        &mut self,
-        start_idx: crate::layers::ShapeIdx,
-        transform: emath::TSTransform,
-        child_ui: Self,
-    ) -> Response {
-        let response = self.end_scope(child_ui);
+        let r = self.scope_dyn(UiBuilder::new(), Box::new(add_contents));
+
         self.ctx().graphics_mut(|g| {
             let list = g.entry(self.layer_id());
             let end_idx = list.next_idx();
             list.transform_range(start_idx, end_idx, transform);
         });
-        response
+
+        r
     }
 }
 

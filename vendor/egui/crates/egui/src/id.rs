@@ -89,9 +89,7 @@ impl Id {
     /// # let _ = (good, bad);
     /// ```
     pub fn unique(source: impl core::hash::Hash + core::fmt::Debug) -> Self {
-        let mut hasher = build_root_hasher();
-        core::hash::Hash::hash(&source, &mut hasher);
-        let id = finish_root(hasher);
+        let id = Self::from_hash(ahash::RandomState::with_seeds(1, 2, 3, 4).hash_one(&source));
 
         #[cfg(debug_assertions)]
         id_source::insert_root(id, &source);
@@ -141,7 +139,6 @@ impl Id {
         id
     }
 
-    #[inline(never)]
     fn hash_with_salt(self, salt: IdSalt) -> Self {
         use core::hash::{BuildHasher as _, Hasher as _};
         let mut hasher = ahash::RandomState::with_seeds(1, 2, 3, 4).build_hasher();
@@ -185,18 +182,6 @@ impl Id {
     pub unsafe fn from_high_entropy_bits(value: u64) -> Self {
         Self(NonZeroU64::new(value).expect("Id must be non-zero."))
     }
-}
-
-#[inline(never)]
-fn build_root_hasher() -> ahash::AHasher {
-    use core::hash::BuildHasher as _;
-    ahash::RandomState::with_seeds(1, 2, 3, 4).build_hasher()
-}
-
-#[inline(never)]
-fn finish_root(hasher: ahash::AHasher) -> Id {
-    use core::hash::Hasher as _;
-    Id::from_hash(hasher.finish())
 }
 
 impl core::fmt::Debug for Id {

@@ -92,19 +92,13 @@ fn configure_form_scope(ui: &mut Ui) {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
 }
 
-#[inline(never)]
-fn begin_form_scope(ui: &mut Ui, grow: Option<GrowLabel>) -> Ui {
-    let mut child = ui.begin_scope(scope_builder_for(grow));
-    configure_form_scope(&mut child);
-    child
-}
-
 #[inline]
 fn scope_inner<R>(ui: &mut Ui, grow: Option<GrowLabel>, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let mut child = begin_form_scope(ui, grow);
-    let ret = add(&mut child);
-    let _ = ui.end_scope(child);
-    ret
+    ui.scope_builder(scope_builder_for(grow), |child| {
+        configure_form_scope(child);
+        add(child)
+    })
+    .inner
 }
 
 /// The colour egui draws selected text, a selected button's label and a focused field's outline
@@ -439,35 +433,54 @@ pub fn action_row(ui: &mut Ui, key: &str, label: &str) -> bool {
 /// Internal form geometry for controls which need several lines (e.g. text areas).
 #[inline]
 pub fn sized_row<R>(ui: &mut Ui, text: &str, height: f32, control: impl FnOnce(&mut Ui) -> R) -> R {
-    let (mut child, state) = begin_row_ui(ui, text, height, false);
-    let out = control(&mut child);
-    end_row_ui(ui, text, child, state);
-    out
+    match begin_row_plan(ui, text, height, false) {
+        RowPlan::Hidden { mut child, unlabelled } => {
+            let out = control(&mut child);
+            end_hidden_row(ui, text, child, unlabelled);
+            out
+        }
+        RowPlan::Shown { passthrough, frame, builder } => {
+            let control_rect = frame.control_rect;
+            let out = ui
+                .scope_builder(builder, |child| {
+                    prepare_sized_row_control(child, control_rect);
+                    control(child)
+                })
+                .inner;
+            end_shown_row(ui, text, passthrough, &frame);
+            out
+        }
+    }
 }
 
 /// A row whose label also senses a drag; the control gets that drag first (None while a
 /// Preferences search hides the row). Tokens: `row`.
 #[inline]
 fn scrub_row<R>(ui: &mut Ui, text: &str, control: impl FnOnce(&mut Ui, Option<&Response>) -> R) -> R {
-    let (mut child, state) = begin_row_ui(ui, text, row_height(), true);
-    let out = control(&mut child, state.drag());
-    end_row_ui(ui, text, child, state);
-    out
-}
-
-enum RowScopeState {
-    Hidden { unlabelled: bool },
-    Shown { passthrough: bool, frame: SizedRowFrame },
-}
-
-impl RowScopeState {
-    #[inline]
-    fn drag(&self) -> Option<&Response> {
-        match self {
-            Self::Hidden { .. } => None,
-            Self::Shown { frame, .. } => frame.drag.as_ref(),
+    match begin_row_plan(ui, text, row_height(), true) {
+        RowPlan::Hidden { mut child, unlabelled } => {
+            let out = control(&mut child, None);
+            end_hidden_row(ui, text, child, unlabelled);
+            out
+        }
+        RowPlan::Shown { passthrough, frame, builder } => {
+            let control_rect = frame.control_rect;
+            let drag = frame.drag.as_ref();
+            let out = ui
+                .scope_builder(builder, |child| {
+                    prepare_sized_row_control(child, control_rect);
+                    control(child, drag)
+                })
+                .inner;
+            end_shown_row(ui, text, passthrough, &frame);
+            out
         }
     }
+}
+
+enum RowPlan {
+    Hidden { child: Ui, unlabelled: bool },
+    Shown { passthrough: bool, frame: SizedRowFrame, builder: egui::UiBuilder },
 }
 
 enum RowSearchMode {
@@ -505,37 +518,32 @@ fn end_row_search_hidden(ui: &mut Ui, text: &str, unlabelled: bool) {
 }
 
 #[inline(never)]
-fn begin_row_ui(ui: &mut Ui, text: &str, height: f32, scrub: bool) -> (Ui, RowScopeState) {
+fn begin_row_plan(ui: &mut Ui, text: &str, height: f32, scrub: bool) -> RowPlan {
     match begin_row_search(ui, text) {
         RowSearchMode::Hidden { unlabelled } => {
             let child = super::settings_search::begin_hidden(ui, text);
-            (child, RowScopeState::Hidden { unlabelled })
+            RowPlan::Hidden { child, unlabelled }
         }
         mode @ (RowSearchMode::Passthrough | RowSearchMode::Normal) => {
             let passthrough = matches!(mode, RowSearchMode::Passthrough);
             let (frame, builder) = begin_sized_row(ui, text, height, scrub);
-            let mut child = ui.begin_scope(builder);
-            prepare_sized_row_control(&mut child, frame.control_rect);
-            (child, RowScopeState::Shown { passthrough, frame })
+            RowPlan::Shown { passthrough, frame, builder }
         }
     }
 }
 
 #[inline(never)]
-fn end_row_ui(ui: &mut Ui, text: &str, child: Ui, state: RowScopeState) {
-    match state {
-        RowScopeState::Hidden { unlabelled } => {
-            drop(child);
-            super::settings_search::end_hidden(ui);
-            end_row_search_hidden(ui, text, unlabelled);
-        }
-        RowScopeState::Shown { passthrough, frame } => {
-            let _ = ui.end_scope(child);
-            end_sized_row(ui, text, &frame);
-            if passthrough {
-                super::settings_search::pop_passthrough(ui);
-            }
-        }
+fn end_hidden_row(ui: &mut Ui, text: &str, child: Ui, unlabelled: bool) {
+    drop(child);
+    super::settings_search::end_hidden(ui);
+    end_row_search_hidden(ui, text, unlabelled);
+}
+
+#[inline(never)]
+fn end_shown_row(ui: &mut Ui, text: &str, passthrough: bool, frame: &SizedRowFrame) {
+    end_sized_row(ui, text, frame);
+    if passthrough {
+        super::settings_search::pop_passthrough(ui);
     }
 }
 
@@ -1054,12 +1062,10 @@ fn section_header_state(ui: &mut Ui, id: egui::Id, title: &str, default_open: bo
 }
 
 #[inline(never)]
-fn begin_section_scope(ui: &mut Ui, id: egui::Id, compact: bool) -> Ui {
-    let mut child = ui.begin_scope(egui::UiBuilder::new().id_salt(id));
+fn configure_section_scope(child: &mut Ui, compact: bool) {
     if compact {
         child.spacing_mut().item_spacing.y = Tokens::get().space_6;
     }
-    child
 }
 
 #[inline]
@@ -1074,12 +1080,13 @@ fn section_with_key_and_badge<R>(
     let compact = badge.2;
     match section_header_state(ui, id, title, default_open, badge) {
         SectionState::Unwrapped => Some(add(ui)),
-        SectionState::Open => {
-            let mut child = begin_section_scope(ui, id, compact);
-            let ret = add(&mut child);
-            let _ = ui.end_scope(child);
-            Some(ret)
-        }
+        SectionState::Open => Some(
+            ui.scope_builder(egui::UiBuilder::new().id_salt(id), |child| {
+                configure_section_scope(child, compact);
+                add(child)
+            })
+            .inner,
+        ),
         SectionState::Closed => None,
     }
 }

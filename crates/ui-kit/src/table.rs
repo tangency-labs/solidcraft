@@ -1035,18 +1035,13 @@ impl TableRow<'_> {
 
     #[inline]
     pub(super) fn cell_with_info<R>(&mut self, info: egui::UiStackInfo, add: impl FnOnce(&mut Ui) -> R) -> R {
-        let mut child = self.begin_cell_ui(info);
-        let out = add(&mut child);
-        let _ = self.ui.end_scope(child);
-        out
-    }
-
-    #[inline(never)]
-    fn begin_cell_ui(&mut self, info: egui::UiStackInfo) -> Ui {
         let (builder, placed, width, compact) = self.prepare_cell(info);
-        let mut child = self.ui.begin_scope(builder);
-        style_cell_ui(&mut child, placed, width, compact);
-        child
+        self.ui
+            .scope_builder(builder, |child| {
+                style_cell_ui(child, placed, width, compact);
+                add(child)
+            })
+            .inner
     }
 
     #[inline(never)]

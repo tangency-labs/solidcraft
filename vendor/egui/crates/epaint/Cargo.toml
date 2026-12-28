@@ -38,8 +38,7 @@ color-hex = ["ecolor/color-hex"]
 ## Support bitmap (`sbix`, `CBDT`) and `COLR` glyphs, i.e. color emoji fonts like Apple Color Emoji and Segoe UI Emoji.
 ##
 ## Adds a PNG decoder to the binary, so it is off by default. `eframe` enables it on native via `egui_system_font_provider`.
-# SolidCraft: make vello_cpu optional behind color_fonts; monochrome outlines rasterize via tiny-skia.
-color_fonts = ["dep:vello_cpu", "vello_cpu/png", "vello_cpu/text"]
+color_fonts = ["vello_cpu/png", "vello_cpu/text"]
 
 ## If set, epaint will use `include_bytes!` to bundle some fonts.
 ##
@@ -95,12 +94,10 @@ profiling.workspace = true
 self_cell.workspace = true
 skrifa.workspace = true
 smallvec.workspace = true
-tiny-skia.workspace = true
 unicode-general-category.workspace = true
 unicode-properties.workspace = true
 unicode-segmentation.workspace = true
-# SolidCraft: vello_cpu is only needed for color_fonts (COLR/bitmap emoji); monochrome glyphs use tiny-skia.
-vello_cpu = { workspace = true, optional = true }
+vello_cpu.workspace = true
 
 #! ### Optional dependencies
 bytemuck = { workspace = true, optional = true, features = ["derive"] }

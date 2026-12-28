@@ -1060,13 +1060,12 @@ impl ScrollArea {
     /// Show the [`ScrollArea`], and add the contents to the viewport.
     ///
     /// If the inner area can be very long, consider using [`Self::show_rows`] instead.
-    #[inline]
     pub fn show<R>(
         self,
         ui: &mut Ui,
         add_contents: impl FnOnce(&mut Ui) -> R,
     ) -> ScrollAreaOutput<R> {
-        self.show_viewport(ui, |ui, _viewport| add_contents(ui))
+        self.show_viewport_dyn(ui, Box::new(|ui, _viewport| add_contents(ui)))
     }
 
     /// Efficiently show only the visible part of a large number of rows.
@@ -1122,15 +1121,35 @@ impl ScrollArea {
     ///
     /// `add_contents` is given the viewport rectangle, which is the relative view of the content.
     /// So if the passed rect has min = zero, then show the top left content (the user has not scrolled).
-    #[inline]
     pub fn show_viewport<R>(
         self,
         ui: &mut Ui,
         add_contents: impl FnOnce(&mut Ui, Rect) -> R,
     ) -> ScrollAreaOutput<R> {
-        let (prepared, mut frame) = self.begin_viewport(ui);
-        let inner = add_contents(&mut frame.content_ui, prepared.viewport);
-        let (id, inner_rect, content_size, state) = Self::end_viewport(prepared, frame, ui);
+        self.show_viewport_dyn(ui, Box::new(add_contents))
+    }
+
+    fn show_viewport_dyn<'c, R>(
+        self,
+        ui: &mut Ui,
+        add_contents: Box<dyn FnOnce(&mut Ui, Rect) -> R + 'c>,
+    ) -> ScrollAreaOutput<R> {
+        let margin = self
+            .content_margin
+            .unwrap_or_else(|| ui.spacing().scroll.content_margin);
+
+        let mut prepared = self.begin(ui);
+        let id = prepared.id;
+        let inner_rect = prepared.inner_rect;
+
+        let inner = crate::Frame::NONE
+            .inner_margin(margin)
+            .show(&mut prepared.content_ui, |ui| {
+                add_contents(ui, prepared.viewport)
+            })
+            .inner;
+
+        let (content_size, state) = prepared.end(ui);
         ScrollAreaOutput {
             inner,
             id,
@@ -1138,31 +1157,6 @@ impl ScrollArea {
             content_size,
             inner_rect,
         }
-    }
-
-    #[inline(never)]
-    fn begin_viewport(self, ui: &mut Ui) -> (Prepared, crate::frame::Prepared) {
-        let margin = self
-            .content_margin
-            .unwrap_or_else(|| ui.spacing().scroll.content_margin);
-        let mut prepared = self.begin(ui);
-        let frame = crate::Frame::NONE
-            .inner_margin(margin)
-            .begin(&mut prepared.content_ui);
-        (prepared, frame)
-    }
-
-    #[inline(never)]
-    fn end_viewport(
-        mut prepared: Prepared,
-        frame: crate::frame::Prepared,
-        ui: &mut Ui,
-    ) -> (Id, Rect, Vec2, State) {
-        let id = prepared.id;
-        let inner_rect = prepared.inner_rect;
-        let _ = frame.end(&mut prepared.content_ui);
-        let (content_size, state) = prepared.end(ui);
-        (id, inner_rect, content_size, state)
     }
 }
 

@@ -423,7 +423,7 @@ impl Panel {
 impl Panel {
     /// Show the panel inside a [`Ui`].
     pub fn show<R>(self, ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
-        self.show_inside_inner(ui, None, add_contents)
+        self.show_inside_dyn(ui, None, Box::new(add_contents))
     }
 
     /// Renamed to [`Self::show`].
@@ -488,7 +488,7 @@ impl Panel {
             self
         };
 
-        Some(panel.show_inside_inner(ui, Some(is_expanded), add_contents))
+        Some(panel.show_inside_dyn(ui, Some(is_expanded), Box::new(add_contents)))
     }
 
     /// Renamed to [`Self::show_collapsible`].
@@ -603,7 +603,11 @@ impl Panel {
             // `true` when the user drags past its `max_size`.
             collapsed_panel
                 .with_resize_id_source(resize_id_source)
-                .show_inside_inner(ui, Some(is_expanded), |ui| add_contents(ui, false))
+                .show_inside_dyn(
+                    ui,
+                    Some(is_expanded),
+                    Box::new(|ui| add_contents(ui, false)),
+                )
         } else {
             let expanded_panel = expanded_panel.with_collapse_threshold(collapse_threshold);
             let panel = if how_expanded < 1.0 {
@@ -641,9 +645,11 @@ impl Panel {
             };
             // Pass `is_expanded` so dragging the resize handle past the
             // collapsed panel's size collapses to `collapsed_panel`.
-            panel.show_inside_inner(ui, Some(is_expanded), |ui| {
-                add_contents(ui, show_expanded_contents)
-            })
+            panel.show_inside_dyn(
+                ui,
+                Some(is_expanded),
+                Box::new(|ui| add_contents(ui, show_expanded_contents)),
+            )
         }
     }
 
@@ -680,27 +686,16 @@ impl Panel {
     /// ([`Self::show_collapsible`], [`Self::show_switched`]);
     /// when present, dragging the resize handle past the minimum size collapses
     /// the panel by setting `*is_expanded = false`.
-    fn show_inside_inner<R>(
-        self,
-        parent_ui: &mut Ui,
-        is_expanded: Option<&mut bool>,
-        add_contents: impl FnOnce(&mut Ui) -> R,
-    ) -> InnerResponse<R> {
-        let mut prepared = self.begin_inside(parent_ui, is_expanded);
-        let inner = add_contents(&mut prepared.frame_prepared.content_ui);
-        let response = prepared.end(parent_ui);
-        InnerResponse::new(inner, response)
-    }
-
-    #[inline(never)]
-    fn begin_inside(
+    fn show_inside_dyn<'c, R>(
         mut self,
         parent_ui: &mut Ui,
         mut is_expanded: Option<&mut bool>,
-    ) -> PreparedPanel {
+        add_contents: Box<dyn FnOnce(&mut Ui) -> R + 'c>,
+    ) -> InnerResponse<R> {
         let side = self.side;
         let id = self.id(parent_ui);
         let resizable = self.resizable;
+        let show_separator_line = self.show_separator_line;
         // Copied out before `is_expanded` is handed to the resize logic below.
         let is_expanded_now = is_expanded.as_deref().copied();
 
@@ -851,32 +846,117 @@ impl Panel {
         let axis = side.axis();
         let panel_axis_min =
             (self.outer_size_range.min - frame.total_margin().sum()[axis]).at_least(0.0);
-        let mut frame_prepared = frame.begin(&mut panel_ui);
-        // Make sure the frame fills the cross-axis fully:
-        let cross_axis_size = frame_prepared
-            .content_ui
-            .max_rect()
-            .size_along(side.cross_axis());
-        if axis == 0 {
-            frame_prepared.content_ui.set_min_height(cross_axis_size);
-            frame_prepared.content_ui.set_min_width(panel_axis_min);
-        } else {
-            frame_prepared.content_ui.set_min_width(cross_axis_size);
-            frame_prepared.content_ui.set_min_height(panel_axis_min);
+        let mut inner_response = frame.show(&mut panel_ui, |content_ui| {
+            // Make sure the frame fills the cross-axis fully:
+            let cross_axis_size = content_ui.max_rect().size_along(side.cross_axis());
+            if axis == 0 {
+                content_ui.set_min_height(cross_axis_size);
+                content_ui.set_min_width(panel_axis_min);
+            } else {
+                content_ui.set_min_width(cross_axis_size);
+                content_ui.set_min_height(panel_axis_min);
+            }
+
+            add_contents(content_ui)
+        });
+
+        if self.outer_size_range.max < inner_response.response.rect.size_along(axis) {
+            self.side
+                .set_rect_size(&mut inner_response.response.rect, self.outer_size_range.max);
         }
 
-        PreparedPanel {
-            panel: self,
-            id,
-            available_rect,
-            max_rect,
-            outer_size,
-            frame,
-            is_expanded_now,
-            resize_drag_in_progress,
-            panel_ui,
-            frame_prepared,
+        // `Frame::show` returns the panel's (shifted) _outer_ rect, including margin & border.
+        let shifted_outer_rect = inner_response.response.rect;
+        let visible_outer_rect = shifted_outer_rect.intersect(max_rect);
+
+        {
+            let mut cursor = parent_ui.cursor();
+            match side {
+                PanelSide::Left | PanelSide::Top => {
+                    cursor.min[axis] = visible_outer_rect.max[axis];
+                }
+                PanelSide::Right | PanelSide::Bottom => {
+                    cursor.max[axis] = visible_outer_rect.min[axis];
+                }
+            }
+            parent_ui.set_cursor(cursor);
         }
+
+        parent_ui.expand_to_include_rect(visible_outer_rect);
+
+        let resize_state = if resizable {
+            // Now we do the actual resize interaction, on top of all the contents,
+            // otherwise its input could be eaten by the contents, e.g. a
+            // `ScrollArea` on either side of the panel boundary.
+            let resize_response = self.resize_panel(
+                shifted_outer_rect,
+                available_rect,
+                is_expanded_now,
+                parent_ui,
+            );
+            HighlightState::from(&resize_response)
+        } else {
+            HighlightState::Idle
+        };
+
+        if resize_state != HighlightState::Idle {
+            parent_ui.set_cursor_icon(self.cursor_icon(outer_size));
+        }
+
+        let is_animating = 0.0 < self.slide_fraction && self.slide_fraction < 1.0;
+        if !resize_drag_in_progress && !is_animating || PanelState::load(parent_ui, id).is_none() {
+            // We skip stoing state during a drag, so that the
+            // stored size reflects the panel's pre-drag size.
+            // This is so that drag-to-close followed by a drag-to-reopen restores the original size.
+
+            // Skipping when `!persist_state` keeps interpolated sizes (set by the
+            // collapse animation in `show_switched`) from polluting the panel's
+            // natural persisted size.
+
+            // Finally, we always store the state if it's not already stored,
+            // so we get a good estimate for the final size when first expanding a panel.
+
+            PanelState {
+                outer_rect: shifted_outer_rect,
+            }
+            .store(parent_ui, id);
+        }
+
+        // The highlight follows the pointer all the way down to zero size, where
+        // `collapsed_resize_handle` picks it straight up again — so the user never
+        // loses sight of the edge they are dragging. The dim idle separator does
+        // get hidden once the panel is mostly slid off, since there it would just
+        // be a stray dash hovering near the parent edge.
+        let idle_stroke = if show_separator_line && 0.01 < self.slide_fraction {
+            // TODO(emilk): distinguish resizable from non-resizable
+            parent_ui.style().visuals.widgets.noninteractive.bg_stroke // dim
+        } else {
+            Stroke::NONE
+        };
+        let stroke =
+            parent_ui.resize_line_stroke(self.resize_id(parent_ui), resize_state, idle_stroke);
+        if 0.0 < stroke.width {
+            // Nudged inward, to keep the line inside the panel's own (shifted)
+            // rect: `parent_ui`'s painter sits below the panels that come after
+            // this one, so anything drawn past the fixed edge is covered by them.
+            // TODO(emilk): draw line on top of all panels in this ui when https://github.com/emilk/egui/issues/1516 is done
+
+            // The line goes just _outside_ the frame's outline, in the room `resolve_frame`
+            // reserved for it in the outer margin, i.e.:
+            //
+            // contents | `inner_margin` | outline | separator line | `outer_margin`
+            let outer_margin = f32::from(side.resize_margin(frame.outer_margin));
+            let outline_edge = side.resize_pos(shifted_outer_rect) + side.sign() * outer_margin;
+            let line_pos = outline_edge - 0.5 * side.sign() * stroke.width;
+            let cross_range = shifted_outer_rect.range_along(side.cross_axis());
+            if axis == 0 {
+                parent_ui.painter().vline(line_pos, cross_range, stroke);
+            } else {
+                parent_ui.painter().hline(cross_range, line_pos, stroke);
+            }
+        }
+
+        inner_response
     }
 
     /// [`Id`] of this panel's resize-handle widget.
@@ -1288,10 +1368,7 @@ impl CentralPanel {
 
     /// Show the panel inside a [`Ui`].
     pub fn show<R>(self, ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
-        let (mut panel_ui, mut frame_prepared) = self.begin_central(ui);
-        let inner = add_contents(&mut frame_prepared.content_ui);
-        let response = Self::end_central(ui, &mut panel_ui, frame_prepared);
-        InnerResponse::new(inner, response)
+        self.show_inside_dyn(ui, Box::new(add_contents))
     }
 
     /// Renamed to [`Self::show`].
@@ -1304,8 +1381,12 @@ impl CentralPanel {
         self.show(ui, add_contents)
     }
 
-    #[inline(never)]
-    fn begin_central(self, ui: &mut Ui) -> (Ui, crate::frame::Prepared) {
+    /// Show the panel inside a [`Ui`].
+    fn show_inside_dyn<'c, R>(
+        self,
+        ui: &mut Ui,
+        add_contents: Box<dyn FnOnce(&mut Ui) -> R + 'c>,
+    ) -> InnerResponse<R> {
         let Self { frame } = self;
 
         let outer_rect = ui.available_rect_before_wrap();
@@ -1321,18 +1402,14 @@ impl CentralPanel {
         panel_ui.shrink_clip_rect(outer_rect);
 
         let frame = frame.unwrap_or_else(|| Frame::central_panel(ui.style()));
-        let mut frame_prepared = frame.begin(&mut panel_ui);
-        frame_prepared
-            .content_ui
-            .expand_to_include_rect(frame_prepared.content_ui.max_rect());
-        (panel_ui, frame_prepared)
-    }
+        let response = frame.show(&mut panel_ui, |ui| {
+            ui.expand_to_include_rect(ui.max_rect()); // Expand frame to include it all
+            add_contents(ui)
+        });
 
-    #[inline(never)]
-    fn end_central(ui: &mut Ui, panel_ui: &mut Ui, frame_prepared: crate::frame::Prepared) -> Response {
-        let response = frame_prepared.end(panel_ui);
         // Use up space in the parent:
-        ui.advance_cursor_after_rect(response.rect);
+        ui.advance_cursor_after_rect(response.response.rect);
+
         response
     }
 }
@@ -1340,108 +1417,4 @@ impl CentralPanel {
 fn clamp_to_range(x: f32, range: Rangef) -> f32 {
     let range = range.as_positive();
     x.clamp(range.min, range.max)
-}
-
-struct PreparedPanel {
-    panel: Panel,
-    id: Id,
-    available_rect: Rect,
-    max_rect: Rect,
-    outer_size: f32,
-    frame: Frame,
-    is_expanded_now: Option<bool>,
-    resize_drag_in_progress: bool,
-    panel_ui: Ui,
-    frame_prepared: crate::frame::Prepared,
-}
-
-impl PreparedPanel {
-    #[inline(never)]
-    fn end(mut self, parent_ui: &mut Ui) -> Response {
-        let side = self.panel.side;
-        let axis = side.axis();
-        let resizable = self.panel.resizable;
-        let show_separator_line = self.panel.show_separator_line;
-
-        let mut response = self.frame_prepared.end(&mut self.panel_ui);
-
-        if self.panel.outer_size_range.max < response.rect.size_along(axis) {
-            self.panel
-                .side
-                .set_rect_size(&mut response.rect, self.panel.outer_size_range.max);
-        }
-
-        // `Frame::show` returns the panel's (shifted) _outer_ rect, including margin & border.
-        let shifted_outer_rect = response.rect;
-        let visible_outer_rect = shifted_outer_rect.intersect(self.max_rect);
-
-        {
-            let mut cursor = parent_ui.cursor();
-            match side {
-                PanelSide::Left | PanelSide::Top => {
-                    cursor.min[axis] = visible_outer_rect.max[axis];
-                }
-                PanelSide::Right | PanelSide::Bottom => {
-                    cursor.max[axis] = visible_outer_rect.min[axis];
-                }
-            }
-            parent_ui.set_cursor(cursor);
-        }
-
-        parent_ui.expand_to_include_rect(visible_outer_rect);
-
-        let resize_state = if resizable {
-            // Now we do the actual resize interaction, on top of all the contents,
-            // otherwise its input could be eaten by the contents, e.g. a
-            // `ScrollArea` on either side of the panel boundary.
-            let resize_response = self.panel.resize_panel(
-                shifted_outer_rect,
-                self.available_rect,
-                self.is_expanded_now,
-                parent_ui,
-            );
-            HighlightState::from(&resize_response)
-        } else {
-            HighlightState::Idle
-        };
-
-        if resize_state != HighlightState::Idle {
-            parent_ui.set_cursor_icon(self.panel.cursor_icon(self.outer_size));
-        }
-
-        let is_animating = 0.0 < self.panel.slide_fraction && self.panel.slide_fraction < 1.0;
-        if !self.resize_drag_in_progress && !is_animating
-            || PanelState::load(parent_ui, self.id).is_none()
-        {
-            PanelState {
-                outer_rect: shifted_outer_rect,
-            }
-            .store(parent_ui, self.id);
-        }
-
-        let idle_stroke = if show_separator_line && 0.01 < self.panel.slide_fraction {
-            // TODO(emilk): distinguish resizable from non-resizable
-            parent_ui.style().visuals.widgets.noninteractive.bg_stroke // dim
-        } else {
-            Stroke::NONE
-        };
-        let stroke = parent_ui.resize_line_stroke(
-            self.panel.resize_id(parent_ui),
-            resize_state,
-            idle_stroke,
-        );
-        if 0.0 < stroke.width {
-            let outer_margin = f32::from(side.resize_margin(self.frame.outer_margin));
-            let outline_edge = side.resize_pos(shifted_outer_rect) + side.sign() * outer_margin;
-            let line_pos = outline_edge - 0.5 * side.sign() * stroke.width;
-            let cross_range = shifted_outer_rect.range_along(side.cross_axis());
-            if axis == 0 {
-                parent_ui.painter().vline(line_pos, cross_range, stroke);
-            } else {
-                parent_ui.painter().hline(cross_range, line_pos, stroke);
-            }
-        }
-
-        response
-    }
 }
