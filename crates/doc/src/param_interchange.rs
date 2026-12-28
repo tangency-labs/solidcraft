@@ -797,8 +797,7 @@ impl Document {
         // Run inside a closure so thousands-separator diagnostics take priority even when an
         // invalid separated literal fails parsing inside `import_row` (matching upstream #37974).
         let imported = (|| -> Result<_> {
-            let graph: Vec<_> =
-                rows.iter().zip(&text_rows).map(|(row, is_text)| (row.name.as_str(), row.expression.as_str(), *is_text)).collect();
+            let graph: Vec<_> = rows.iter().zip(&text_rows).map(|(row, is_text)| (row.name.as_str(), row.expression.as_str(), *is_text)).collect();
             let ordered_rows =
                 import_order::order(&graph, expr::references).ok_or_else(|| DocError::Expr("circular parameter references in import".into()))?;
 
