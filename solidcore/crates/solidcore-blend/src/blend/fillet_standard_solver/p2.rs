@@ -4331,6 +4331,7 @@ impl super::p1::LinearCrossSectionFsg {
         use crate::surface::procedural_blend::chamfer::{
             ChamferDefinition, ChamferSize, StationSize,
         };
+        use crate::surface::procedural_blend::offset::net_measured_near;
         use crate::surface::surface::SurfaceKind;
         let [rail1, rail2] = rails;
         // a centre line or a rail of no length: the stations along it are one, built as
@@ -4356,20 +4357,35 @@ impl super::p1::LinearCrossSectionFsg {
         // a round's face, for a chamfer held at every station only: its net, where that lies
         // within the tolerance of the round (the certificate encloses no chord on a round by its
         // definition). There is no other way to build that chamfer (`NetNotCertified`), and one of
-        // one offset beside a round is built as before
+        // one offset beside a round is built as before. A round by a radius law may have a net
+        // proved to a coarse bound only: a net of it is taken that is measured to lie within the
+        // tolerance ([`net_measured_near`], solidcraft#40078)
         let held = ball.chamfer.and_then(ChamferDefinition::station_size);
         // a distance and an angle held at every station have no record: that chamfer's face is
         // its net wherever it lies
         let on_angle = matches!(held, Some(StationSize::Angle(_)));
         let mut on_net = on_angle;
         let held = held.is_some();
-        let rolled = [rolled_on(o1), rolled_on(o2)].map(|face| match face.kind() {
-            SurfaceKind::ProceduralBlend(round) if held && round.def.bound <= approx_tol_3d => {
-                on_net = true;
-                std::borrow::Cow::Owned(Surface::from(round.net.clone()))
+        let mut rolled = [rolled_on(o1), rolled_on(o2)];
+        for face in &mut rolled {
+            let SurfaceKind::ProceduralBlend(round) = face.kind() else {
+                continue;
+            };
+            if !held {
+                continue;
             }
-            _ => face,
-        });
+            let net = if round.def.bound <= approx_tol_3d {
+                Some(round.net.clone())
+            } else if round.def.law.is_some() {
+                net_measured_near(k, round, approx_tol_3d)?
+            } else {
+                None
+            };
+            if let Some(net) = net {
+                on_net = true;
+                *face = std::borrow::Cow::Owned(Surface::from(net));
+            }
+        }
         let bases = [rolled[0].as_ref(), rolled[1].as_ref()];
         let mut planes = true;
         for b in bases {

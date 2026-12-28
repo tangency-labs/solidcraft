@@ -135,6 +135,9 @@ thread_local! {
     /// How many chains (or single edges) this thread has chamfered station by station that
     /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many chains this thread has chamfered with a steady edge's own offset kept
+    /// ([`chains_keeping_own_offsets`]).
+    static CHAINS_KEEPING_OWN_OFFSETS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`with_features_kept_in_fills`] is running on this thread.
     static FEATURES_KEPT_IN_FILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
@@ -241,6 +244,21 @@ fn open_chains_one_offset() -> bool {
 /// Count one chain taken station by station ([`open_chains_held_stationwise`]).
 fn note_open_chain_stationwise() {
     OPEN_CHAINS_STATIONWISE.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// How many times this thread has chamfered an edge of one wedge all along it with its own
+/// offset, on a chain whose edges between planes ask for another (solidcraft#36730), a count
+/// that only grows. [`with_open_chains_one_offset`] keeps these: the chain's one offset would
+/// make that whole edge another size than the one asked (solidcraft#40078), so a blend that
+/// fails with only this count moved fails the same way there.
+#[must_use]
+pub fn chains_keeping_own_offsets() -> u64 {
+    CHAINS_KEEPING_OWN_OFFSETS.with(std::cell::Cell::get)
+}
+
+/// Count one call with an edge that keeps its own offset ([`chains_keeping_own_offsets`]).
+fn note_chain_keeping_own_offsets() {
+    CHAINS_KEEPING_OWN_OFFSETS.with(|c| c.set(c.get().wrapping_add(1)));
 }
 pub use original_trim::{OriginalSurfaceDeletion, OriginalSurfaceSelection};
 

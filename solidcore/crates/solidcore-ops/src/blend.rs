@@ -78,7 +78,9 @@ use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendF
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
-pub use solidcore::blend::fillet_executive::session::take_narrow_rim_chamfer;
+pub use solidcore::blend::fillet_executive::session::{
+    chains_keeping_own_offsets, take_narrow_rim_chamfer,
+};
 use solidcore::blend::fillet_executive::session::{
     not_noting_narrow_rims, runs_on_across_seams, FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
 };
@@ -1142,6 +1144,13 @@ fn refused(names: Names<'_>, refusal: &BlendRefusal) -> Option<Error> {
             edge: edge(e)?,
             angle,
             largest,
+        },
+        BlendRefusal::ChamferHeldOffSize {
+            edge: e,
+            percent_small,
+        } => Error::ChamferHeldOffSize {
+            edge: edge(e)?,
+            percent_small,
         },
         BlendRefusal::LawEndsApart { .. } => Error::Unsupported(
             "a radius law that ends at another radius than it starts at, on a closed edge \
@@ -14277,7 +14286,9 @@ pub fn tangent_chain_with(
 /// edge repeated, a distance not finite, positive and at most [`MAX_SIZE`], or an angle not
 /// strictly between 0 and pi; the kernel's refusals ([`Error::Status`] for a face that is not
 /// the edge's or faces that make no wedge,
-/// [`Error::ChamferAngleTooLarge`] for an angle past the wedge's room); [`Error::TooLarge`],
+/// [`Error::ChamferAngleTooLarge`] for an angle past the wedge's room,
+/// [`Error::ChamferHeldOffSize`] for a chamfer that would come out another size than asked
+/// beside a curved face); [`Error::TooLarge`],
 /// [`Error::NoRoom`] and [`Error::NoEffect`] as for [`blend`]; those of the result contract
 /// ([`Contract::Closed`]).
 pub fn chamfer_sides(
@@ -14764,6 +14775,11 @@ fn chamfer_sides_impl_in(
 /// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). Where that
 /// gives nothing or fails, the rest goes as if neither had run. [`with_rim_chamfers`] leaves out
 /// `round_the_rim` or all the others.
+///
+/// A chain with a straight edge that has its own offset (solidcraft#36730) keeps it in every try:
+/// one offset for the chain would make that edge another size all along, with no message
+/// (solidcraft#40078). Where nothing else was held, the try with one offset is the first one again
+/// and is left out.
 fn held_or_one_offset<T>(
     body: &Body,
     attempt: impl Fn() -> Result<T>,
@@ -14772,7 +14788,7 @@ fn held_or_one_offset<T>(
     use solidcore::blend::fillet_executive::session::{
         noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
     };
-    let before = open_chains_held_stationwise();
+    let (before, own_before) = (open_chains_held_stationwise(), chains_keeping_own_offsets());
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
@@ -14792,8 +14808,21 @@ fn held_or_one_offset<T>(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
         }
-        Err(e) if open_chains_held_stationwise() == before => return Err(e),
+        Err(e)
+            if open_chains_held_stationwise() == before
+                && chains_keeping_own_offsets() == own_before =>
+        {
+            return Err(e);
+        }
         Err(e) => e,
+    };
+    let one_offset_differs = open_chains_held_stationwise() != before;
+    // the first refusal's words and code, for where it is the answer after another try failed
+    let (noted, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let as_refused = |refused: Error| {
+        crate::session::note_back(noted);
+        crate::session::failure_back(failed);
+        Err(refused)
     };
     if seam_to_clear {
         match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
@@ -14821,18 +14850,23 @@ fn held_or_one_offset<T>(
             crate::session::code_back(code);
         }
     }
+    if !one_offset_differs {
+        return as_refused(refused);
+    }
     match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every
         // station: its band's room, its ends' side edges) stands only where main's one offset
         // is refused too: a size main builds is never refused here. Then the held chamfer's
-        // refusal, naming its own fit, is the answer. So for an angle past the other face
-        // somewhere along a round
-        Error::TooLarge { .. } | Error::ChamferAngleTooLarge { .. } => match again() {
+        // refusal, naming its own fit, is the answer. So too for one that comes out off its size,
+        // and for an angle past the other face somewhere along a round
+        Error::TooLarge { .. }
+        | Error::ChamferAngleTooLarge { .. }
+        | Error::ChamferHeldOffSize { .. } => match again() {
             Ok(built) => Ok(built),
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 Err(e)
             }
-            Err(_) => Err(refused),
+            Err(_) => as_refused(refused),
         },
         _ => again(),
     }

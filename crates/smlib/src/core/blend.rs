@@ -189,6 +189,7 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         | Ops::ChamferUnderBoss { .. }
         | Ops::LawCornerWhereItCloses { .. }
         | Ops::ChamferAngleTooLarge { .. }
+        | Ops::ChamferHeldOffSize { .. }
         | Ops::RoundsCross { .. }
         // a generic failure named by ops (`generic_status` keeps its 1001 for the status readers)
         | Ops::NoSectorForNewEdgeuse) => Error::Refused(e),

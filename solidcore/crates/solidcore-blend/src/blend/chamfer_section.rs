@@ -28,7 +28,7 @@
 use crate::error::{Result, SolidError};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::math::det;
-use crate::surface::procedural_blend::chamfer::ChamferSize;
+use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 
 const OP: &str = "blend::chamfer_section";
 
@@ -654,6 +654,81 @@ pub(crate) fn foot_of_offsets(wedge: f64, kappa: [f64; 2], r: [f64; 2], on: usiz
         .and_then(|p| if on == 0 { a } else { b }.arc_of(p))
 }
 
+/// The section between the edge and a chamfer with its feet at the arc lengths `feet`: the
+/// triangle of the edge and the feet, and the piece between each face's chord and its curve (its
+/// circle's segment, `kappa s^3 / 12` to `(kappa s)^2 / 20` of itself).
+fn taken(wedge: f64, kappa: [f64; 2], feet: [f64; 2]) -> f64 {
+    let [k, l] = kappa;
+    let [s, t] = feet;
+    let across = |k: f64, s: f64| {
+        if k.abs() < STRAIGHT {
+            s
+        } else {
+            2.0 * det::sin(0.5 * k * s) / k
+        }
+    };
+    0.5 * across(k, s) * across(l, t) * det::sin(wedge - 0.5 * (k * s + l * t))
+        + (k * s * s * s + l * t * t * t) / 12.0
+}
+
+/// The feet (arc lengths) of the offsets `r` on both faces.
+fn feet_of_offsets(wedge: f64, kappa: [f64; 2], r: [f64; 2]) -> Option<[f64; 2]> {
+    Some([
+        foot_of_offsets(wedge, kappa, r, 0)?,
+        foot_of_offsets(wedge, kappa, r, 1)?,
+    ])
+}
+
+/// The section of a chamfer with its feet at `feet`, as a part of that of the offsets `asked`.
+fn part_of(wedge: f64, kappa: [f64; 2], asked: [f64; 2], feet: [f64; 2]) -> Option<f64> {
+    let asked = feet_of_offsets(wedge, kappa, asked)?;
+    let part = taken(wedge, kappa, feet) / taken(wedge, kappa, asked);
+    part.is_finite().then_some(part)
+}
+
+/// The section a chamfer on the offsets `r` takes off, as a part of the section a chamfer of
+/// `size` is asked to ([`offsets`]), on faces that bend towards each other by `kappa`. `None`
+/// where either has no chamfer.
+pub(crate) fn offsets_part(
+    wedge: f64,
+    kappa: [f64; 2],
+    size: ChamferSize,
+    r: [f64; 2],
+) -> Option<f64> {
+    let Ok(Section::Fits(asked)) = offsets(wedge, kappa, size) else {
+        return None;
+    };
+    part_of(wedge, kappa, asked, feet_of_offsets(wedge, kappa, r)?)
+}
+
+/// The section a chamfer of `size` takes off where its sizes are held at every station
+/// ([`ChamferDefinition::at_every_station`], [`ChamferDefinition::angle_at_every_station`]), as a
+/// part of the section asked ([`offsets`]), on faces that bend towards each other by `kappa`. Such
+/// a chamfer has its sizes on the faces' tangents at its own feet. Beside a face that bends those
+/// meet off the edge, so a long setback on that face shortens the other (or lengthens it, for an
+/// angle). `None` where either has no chamfer, or the feet do not settle.
+pub(crate) fn held_part(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Option<f64> {
+    /// The feet are solved by putting them back into the wedge: each round leaves about
+    /// `kappa` times the setbacks of the error.
+    const ROUNDS: usize = 64;
+    const SETTLED: f64 = 1e-10;
+    let Ok(Section::Fits(asked)) = offsets(wedge, kappa, size) else {
+        return None;
+    };
+    let mut held = feet_of_offsets(wedge, kappa, asked)?;
+    for _ in 0..ROUNDS {
+        let there = wedge - kappa[0] * held[0] - kappa[1] * held[1];
+        let r = ChamferDefinition::new(size, there).ok()?.offsets().ok()?;
+        let next = feet_of_offsets(wedge, kappa, r)?;
+        let moved = (next[0] - held[0]).abs() + (next[1] - held[1]).abs();
+        held = next;
+        if moved <= SETTLED * (held[0] + held[1]) {
+            return part_of(wedge, kappa, asked, held);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -774,6 +849,44 @@ mod tests {
         let foot = |on| foot_of_offsets(0.5 * crate::math::PI, [0.0, -1.0 / 3.0], [5.0; 2], on);
         assert!(close(foot(0).unwrap(), 39.0_f64.sqrt() - 3.0));
         assert!(close(foot(1).unwrap(), 3.0 * det::asin(0.625)));
+    }
+
+    /// A bar 16 wide whose top is an arc of radius `r`: a wall (straight) and the arc meet at
+    /// `90 + asin(8 / r)` degrees. Chamfers held at every station measured on such bars (their
+    /// volume by the mm, over that of the chamfer without the round they run on into): 1 along the
+    /// top and 0.1, 0.2 or 0.5 down the wall. On straight faces the part is all of it.
+    #[test]
+    fn a_chamfer_held_at_its_feet_takes_the_part_measured() {
+        for (r, b, part) in [
+            (18.6, 0.2, 0.8695),
+            (18.6, 0.1, 0.74),
+            (26.3, 0.2, 0.9087),
+            (26.3, 0.1, 0.8179),
+            (17.951, 0.5, 0.9516),
+        ] {
+            let wedge = 0.5 * crate::math::PI + det::asin(8.0 / r);
+            let top_first = held_part(wedge, [1.0 / r, 0.0], ChamferSize::Distances([1.0, b]));
+            let wall_first = held_part(wedge, [0.0, 1.0 / r], ChamferSize::Distances([b, 1.0]));
+            for found in [top_first, wall_first] {
+                let found = found.unwrap();
+                assert!((found - part).abs() < 1e-3, "{r}, {b}: {found} for {part}");
+            }
+        }
+        // one pair of offsets for a chain, read on the straight section, measured likewise
+        let wedge = 0.5 * crate::math::PI + det::asin(8.0 / 22.137);
+        let size = ChamferSize::Distances([1.0, 0.2]);
+        let r = ChamferDefinition::new(size, wedge)
+            .and_then(|c| c.offsets())
+            .unwrap();
+        let found = offsets_part(wedge, [1.0 / 22.137, 0.0], size, r).unwrap();
+        assert!((found - 1.1407).abs() < 1e-3, "{found}");
+        let angle = ChamferSize::DistanceAngle {
+            distance: 0.4,
+            angle: 0.7,
+        };
+        for size in [ChamferSize::Distances([1.0, 0.1]), angle] {
+            assert!(close(held_part(2.0, [0.0; 2], size).unwrap(), 1.0));
+        }
     }
 
     /// The half-round groove's knife edge: a wall (straight) and the groove of radius 5 that
