@@ -524,15 +524,17 @@ fn zone(end: Vec3, toward: Vec3, (w, out): (f64, f64), depth: f64) -> Result<ker
 }
 
 /// The member's section diagonal at its end: twice its farthest vertex from the line through `end` along unit
-/// `toward`, of the vertices nearer the end than `middle` is (all of them when none is).
+/// `toward`, of the vertices nearer the end along it than `middle` is (all of them when none is): a section offset
+/// from the line counts whole, however short the member.
 fn diagonal(body: &kernel::Body, end: Vec3, toward: Vec3, middle: Vec3) -> f64 {
-    let half = end.dist(middle);
+    let along = |p: Vec3| (p - end).dot(toward).abs();
+    let half = along(middle);
     let points: Vec<Vec3> = (0..body.vertex_count()).filter_map(|v| body.vertex_point(v)).collect();
     let off = |p: &Vec3| {
         let d = *p - end;
         (d - toward * d.dot(toward)).len()
     };
-    let near = points.iter().filter(|p| p.dist(end) < half).map(off).fold(f64::NEG_INFINITY, f64::max);
+    let near = points.iter().filter(|p| along(**p) < half).map(off).fold(f64::NEG_INFINITY, f64::max);
     2.0 * if near.is_finite() { near } else { points.iter().map(off).fold(0.0, f64::max) }
 }
 

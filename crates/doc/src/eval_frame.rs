@@ -1868,7 +1868,9 @@ fn fit_reach(
                     // Whether it covers the member's whole side; none where they pass beside each other.
                     let covered = cad_geom::passing::covers_side((toward, sections.as_flattened()), (*d - *c, &r), tol);
                     // Whether its middle lies past the end, and whether the end, built on, runs into it there.
-                    let past = out(end, toward).zip(out(end, -toward)).is_some_and(|(on, back)| on - back > tol);
+                    // From its line, or from its own middle, which may be offset from that.
+                    let middle = sections.first().map_or(end, |s| (s[0] + s[2]) * 0.5);
+                    let past = [end, middle].iter().any(|&p| out(p, toward).zip(out(p, -toward)).is_some_and(|(on, back)| on - back > tol));
                     let built = |k: usize| ends.get(t).and_then(|e| e.get(k)).copied().flatten().map_or(0.0, |e| e.1);
                     let met = cad_geom::passing::runs_into((sections.as_flattened(), toward), (*c, *d), &r, (built(0), built(1)), tol);
                     if !open && (!past || met.is_none()) {
@@ -1883,19 +1885,22 @@ fn fit_reach(
                 .reduce(f64::max)
         })
         .fold(0.0, f64::max);
-    // An open section's never more than the member's own length, or how far a member it fits against stands off its
-    // line: a far side farther off is no joint this end makes. A closed one runs into every member it reaches for.
+    // Never more than the member's own length, or how far a member it fits against stands off its line, for a closed
+    // one at any slant down to about 20 degrees: a far side farther off, on a member all but in line with this one, is
+    // no joint this end makes.
     let off = |k: &usize| {
         let (_, c, d) = segments.get(*k)?;
         let plane = placed(*k, *c);
         let section: Vec<Vec3> = corners.iter().map(|q| plane.to_world(*q)).collect();
         Some(cad_geom::passing::stands_off((*c, *d - *c), &section))
     };
-    let cap = if open { f.against.iter().filter_map(off).fold(a.dist(*b), f64::max) } else { f64::MAX };
+    let slant = if open { 1.0 } else { 3.0 };
+    let cap = f.against.iter().filter_map(off).map(|o| o * slant).fold(a.dist(*b), f64::max);
     if reach.is_finite() { reach.clamp(0.0, cap) } else { 0.0 }
 }
 
-/// Builds each end of `fits` out as far as its fit reaches ([`fit_reach`]), into `ends`.
+/// Builds each end of `fits` out as far as its fit reaches ([`fit_reach`]), into `ends`: twice, as how far one reaches
+/// goes by how long the members it meets are built.
 fn build_fitted_ends(
     segments: &[(String, Vec3, Vec3)],
     regions: &[Region2],
@@ -1903,12 +1908,15 @@ fn build_fitted_ends(
     fits: &[Fit],
     ends: &mut [[Option<CutEnd>; 2]],
 ) {
-    for f in fits {
-        let reach = fit_reach(segments, regions, placed, f, ends);
-        if let Some(e) = ends.get_mut(f.member).and_then(|e| e.get_mut(usize::from(!f.at_start)))
-            && e.is_none()
-        {
-            *e = Some((None, reach, false, true));
+    let mut set = vec![false; fits.len()];
+    for _ in 0..2 {
+        for (f, set) in fits.iter().zip(&mut set) {
+            let reach = fit_reach(segments, regions, placed, f, ends);
+            let Some(e) = ends.get_mut(f.member).and_then(|e| e.get_mut(usize::from(!f.at_start))) else { continue };
+            if e.is_none() || (*set && e.is_some_and(|e| reach > e.1)) {
+                *e = Some((None, reach, false, true));
+                *set = true;
+            }
         }
     }
 }
@@ -2081,51 +2089,45 @@ fn fit_members(
     let middles: Vec<Option<Vec3>> =
         fits.iter().map(|f| segments.get(f.member).map(|(_, a, b)| placed(f.member, (*a + *b) * 0.5).to_world(inside))).collect();
     // Where an end is built on to a tube offset past it, the others there are what that tube leaves of them, not what
-    // they are before they are cut (#42600): each fit's member's tool, cut as its member is.
+    // they are before they are cut (#42600): each fit's member's tool, cut as its member is ([`cut_tools_at`]).
     let point = |f: &Fit| segments.get(f.member).map(|(_, a, b)| if f.at_start { *a } else { *b });
     let meet = |f: &Fit, g: &Fit| point(f).zip(point(g)).is_some_and(|(p, q)| p.dist(q) <= frame_corners::CORNER_TOL);
-    let built_on: Vec<&Fit> = if frame_multi_trim::is_open(regions) {
-        Vec::new()
-    } else {
+    let whole = |f: &Fit, t: usize| tools.get(&(t, gap_of(f).to_bits(), coped_of(f)));
+    let mut points: Vec<Vec<FitAt>> = Vec::new();
+    if !frame_multi_trim::is_open(regions) {
         let reach = |f: &Fit| ends.get(f.member).and_then(|e| e.get(usize::from(!f.at_start))).copied().flatten().map_or(0.0, |e| e.1);
-        fits.iter().filter(|f| reach(f) > 0.0).collect()
-    };
-    // Each with its faces' roles.
-    let mut cut_tools: Vec<(&Fit, kernel::Body, Vec<String>)> = Vec::new();
-    let tool = |cut: &[(&Fit, kernel::Body, Vec<String>)], f: &Fit, t: usize| {
-        let same = |g: &Fit| g.member == t && gap_of(g).to_bits() == gap_of(f).to_bits() && coped_of(g) == coped_of(f) && meet(f, g);
-        if let Some((_, body, roles)) = cut.iter().find(|(g, ..)| same(g)) {
-            return Some((body.clone(), roles.clone()));
-        }
-        let body = tools.get(&(t, gap_of(f).to_bits(), coped_of(f)))?;
-        Some((body.clone(), (0..body.face_count()).map(|k| format!("face:{k}")).collect()))
-    };
-    // One laid later at a point fits to all those before it there, so to more of them.
-    let mut order: Vec<(usize, &Fit)> = fits.iter().enumerate().collect();
-    order.sort_by_key(|(_, f)| f.against.len());
-    for (i, f) in order {
-        // Only one that another fit there meets.
-        if !built_on.iter().any(|g| meet(f, g)) || !fits.iter().any(|g| g.against.contains(&f.member) && meet(f, g)) {
-            continue;
-        }
-        let (Some((id, a, b)), Some(middle)) = (segments.get(f.member), middles.get(i).copied().flatten()) else { continue };
-        let (end, toward) = if f.at_start { (*a, *a - *b) } else { (*b, *b - *a) };
-        // A face the cut leaves is known by its place in the whole tool, as where nothing cuts it; the cut's are `cut`.
-        let own = member_tool(segments, regions, placed, ends, f.member, coped_of(f), gap_of(f))?.body;
-        let places = (0..own.face_count()).map(|k| vec![format!("tool:{k}")]).collect();
-        let own = Traced::made(own, Some(places));
-        let against: Vec<Traced> = f.against.iter().filter_map(|&t| Some(Traced::unnamed(tool(&cut_tools, f, t)?.0))).collect();
-        let against: Vec<&Traced> = against.iter().collect();
-        // The tools are grown by the weld gap already: cut to them as they are, this one stands off by it at its end too.
-        let fit = || frame_multi_trim::fit_corner_end(&own, end, toward, middle, &against, 0.0, id);
-        // One that can't be cut, or has nothing left, stays whole: the others there stop at it as at any tool.
-        if let Ok(Some(left)) = fit().or_else(|_| frame_multi_trim::with_exact_reach(fit)) {
-            let kept = left.lineage.as_ref().map(|l| l.roles_kept("tool:")).unwrap_or_default();
-            let role = |k: usize| kept.get(k).copied().flatten().and_then(|r| r.strip_prefix("tool:")).map_or("cut".into(), |k| format!("face:{k}"));
-            let roles = (0..left.body.face_count()).map(role).collect();
-            cut_tools.push((f, left.body, roles));
+        for on in fits.iter().filter(|f| reach(f) > 0.0) {
+            if points.iter().flatten().any(|a| meet(a.fit, on)) {
+                continue;
+            }
+            let there: Vec<(usize, &Fit)> = fits.iter().enumerate().filter(|(_, f)| meet(f, on)).collect();
+            if !there.iter().any(|(_, f)| there.iter().any(|(_, g)| f.against.contains(&g.member))) {
+                continue;
+            }
+            let mut at = Vec::new();
+            for (i, fit) in there {
+                let (Some(segment), Some(middle)) = (segments.get(fit.member), middles.get(i).copied().flatten()) else { continue };
+                let gap = gap_of(fit);
+                let shape = member_tool(segments, regions, placed, ends, fit.member, coped_of(fit), 0.0)?.body;
+                let grown = if gap > 0.0 { Some(member_tool(segments, regions, placed, ends, fit.member, coped_of(fit), gap)?.body) } else { None };
+                at.push(FitAt { place: i, fit, segment, middle, gap, shape, grown });
+            }
+            // One laid later at a point fits to all those before it there, so to more of them.
+            at.sort_by_key(|a| a.fit.against.len());
+            points.push(at);
         }
     }
+    let cut_tools: Vec<CutTool> =
+        kernel::map_on_threads(&points, FIT_THREADS, |at| cut_tools_at(at, &whole)).into_iter().flatten().flatten().flatten().collect();
+    // The tool of member t for fit f, and its faces' roles.
+    let tool = |f: &Fit, t: usize| {
+        let same = |g: &Fit| g.member == t && gap_of(g).to_bits() == gap_of(f).to_bits() && coped_of(g) == coped_of(f) && meet(f, g);
+        if let Some(cut) = cut_tools.iter().find(|c| fits.get(c.place).is_some_and(same)) {
+            return Some((cut.body.clone(), cut.roles.clone()));
+        }
+        let body = whole(f, t)?;
+        Some((body.clone(), (0..body.face_count()).map(|k| format!("face:{k}")).collect()))
+    };
     // A fit changes only its own member's body, and its tools come from the cut ends, not from the members: each
     // member's ends are fitted in turn, the members side by side.
     let mut members: Vec<usize> = Vec::new();
@@ -2151,7 +2153,7 @@ fn fit_members(
                 .against
                 .iter()
                 .filter_map(|&t| {
-                    let ((body, roles), line) = (tool(&cut_tools, f, t)?, &segments.get(t)?.0);
+                    let ((body, roles), line) = (tool(f, t)?, &segments.get(t)?.0);
                     let roles = roles.into_iter().map(|role| vec![format!("{end_role}:{line}:{role}")]).collect();
                     Some(Traced::made(body, Some(roles)))
                 })
@@ -2193,6 +2195,84 @@ fn fit_members(
         }
     }
     Ok(())
+}
+
+/// A fitted end at a point where one is built on to a tube offset past it ([`cut_tools_at`]).
+struct FitAt<'a> {
+    /// Its place in the frame's fits.
+    place: usize,
+    fit: &'a Fit,
+    segment: &'a (String, Vec3, Vec3),
+    middle: Vec3,
+    gap: f64,
+    /// Its member filled, before it is cut, and that grown by the weld gap (`None`: no gap).
+    shape: kernel::Body,
+    grown: Option<kernel::Body>,
+}
+
+/// A fitted member's tool as the fit at `place` leaves it, and its faces' roles.
+struct CutTool {
+    place: usize,
+    body: kernel::Body,
+    roles: Vec<String>,
+}
+
+/// The tools of the members fitted at one point (`at`, in laying order), each cut as its member is: by those before it
+/// as they are cut, and by the others whole (`whole`). `None`, leaving every tool there whole, where that would cost
+/// something: a member with nothing left, two left overlapping, or an end that stops short of all it met.
+fn cut_tools_at<'a>(at: &[FitAt], whole: &(dyn Fn(&Fit, usize) -> Option<&'a kernel::Body> + Sync)) -> Option<Vec<CutTool>> {
+    let mut cut: Vec<CutTool> = Vec::new();
+    let mut shapes: Vec<kernel::Body> = Vec::new();
+    // The tools fit `a` meets: those cut so far, else whole.
+    let met = |a: &FitAt, cut: &[CutTool]| -> Vec<kernel::Body> {
+        let one = |&t: &usize| {
+            let done = at.iter().zip(cut).find(|(b, _)| b.fit.member == t).map(|(_, c)| &c.body);
+            done.or_else(|| whole(a.fit, t)).cloned()
+        };
+        a.fit.against.iter().filter_map(one).collect()
+    };
+    let fitted = |a: &FitAt, body: &kernel::Body, tools: &[kernel::Body], gap: f64| -> Option<Traced> {
+        let (id, start, end) = a.segment;
+        let (end, toward) = if a.fit.at_start { (*start, *start - *end) } else { (*end, *end - *start) };
+        // Each face by its place in the whole tool, so one the cut leaves keeps its name.
+        let own = Traced::made(body.clone(), Some((0..body.face_count()).map(|k| vec![format!("tool:{k}")]).collect()));
+        let tools: Vec<Traced> = tools.iter().cloned().map(Traced::unnamed).collect();
+        let tools: Vec<&Traced> = tools.iter().collect();
+        let fit = || frame_multi_trim::fit_corner_end(&own, end, toward, a.middle, &tools, gap, id);
+        fit().or_else(|_| frame_multi_trim::with_exact_reach(fit)).ok().flatten()
+    };
+    for a in at {
+        let tools = met(a, &cut);
+        let shape = fitted(a, &a.shape, &tools, a.gap)?;
+        shapes.push(shape.body.clone());
+        // The tools are grown by the weld gap already: cut to them as they are, this one stands off by it at its end too.
+        let left = match &a.grown {
+            Some(grown) => fitted(a, grown, &tools, 0.0)?,
+            None => shape,
+        };
+        let kept = left.lineage.as_ref().map(|l| l.roles_kept("tool:")).unwrap_or_default();
+        let role = |k: usize| kept.get(k).copied().flatten().and_then(|r| r.strip_prefix("tool:")).map_or("cut".into(), |k| format!("face:{k}"));
+        let roles = (0..left.body.face_count()).map(role).collect();
+        cut.push(CutTool { place: a.place, body: left.body, roles });
+    }
+    let overlap = |a: &kernel::Body, b: &kernel::Body| match (a.exact_bounds(), b.exact_bounds()) {
+        (Ok(ba), Ok(bb)) => overlapping(a, &ba, b, &bb),
+        _ => true,
+    };
+    let lands = |a: &kernel::Body, tools: &[kernel::Body]| tools.iter().any(|t| a.meets(t).unwrap_or(false));
+    for (a, shape) in at.iter().zip(&shapes) {
+        let tools = met(a, &cut);
+        if tools.iter().any(|t| overlap(shape, t)) {
+            return None;
+        }
+        if !lands(shape, &tools) {
+            let before = met(a, &[]);
+            if fitted(a, &a.shape, &before, a.gap).is_some_and(|b| lands(&b.body, &before)) {
+                return None;
+            }
+        }
+    }
+    Some(cut)
 }
 
 /// Member m's cutting tool ([`frame_multi_trim::fit_tool`], or under `coped` its real shape, [`frame_multi_trim::coped_tool`]) as

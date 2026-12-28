@@ -3070,6 +3070,81 @@ fn two_posts_at_an_offset_tube_never_overlap() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Crowded points at an offset tube: every tube is built, none overlaps another, and each is as long as given.
+#[test]
+fn crowded_points_at_an_offset_tube_stay_built_and_apart() {
+    type Line<'a> = (&'a str, [f64; 2], [f64; 2], [f64; 2]);
+    let none = [0.0, 0.0];
+    let at = [300.0, 0.0];
+    let rail = |off: [f64; 2]| ("a", none, [600.0, 0.0], off);
+    let stub: Vec<Line> = vec![
+        ("p0", none, [-150.0, 259.808], none),
+        ("p1", none, [-60.0, 0.0], none),
+        ("p2", none, [-212.132, -212.132], [-100.0, 0.0]),
+        ("p3", none, [0.0, 300.0], [-60.0, 0.0]),
+    ];
+    let inside: Vec<Line> =
+        vec![rail([100.0, 0.0]), ("p0", at, [300.0, -150.0], none), ("p1", at, [300.0, 300.0], none), ("p2", at, [414.907, 96.418], none)];
+    let short: Vec<Line> = vec![("a", none, at, none), ("p0", at, [300.0, -60.0], [-25.0, 0.0]), ("p1", at, [512.132, 212.132], [8.0, 0.0])];
+    let three: Vec<Line> = vec![
+        rail([100.0, 10.0]),
+        ("p0", at, [225.0, -129.904], none),
+        ("p1", at, [270.0, 51.962], [-25.0, 0.0]),
+        ("p2", at, [181.843, 92.406], none),
+    ];
+    let past: Vec<Line> = vec![("a", none, at, none), ("p0", at, [375.0, 129.904], [100.0, 0.0]), ("p2", at, [181.365, -91.792], [60.0, 0.0])];
+    let on_a_rail: Vec<Line> =
+        vec![("c", [0.0, -500.0], [0.0, 500.0], [100.0, 0.0]), ("k", none, [400.0, 0.0], [-100.0, 0.0]), ("b", [50.0, 0.0], [450.0, 400.0], none)];
+    let pair: Vec<Line> = vec![("a", none, at, none), ("p0", at, [300.0, -60.0], [-25.0, 0.0])];
+    let in_line: Vec<Line> = vec![
+        ("p0", none, [-299.346, -19.799], [-25.0, 0.0]),
+        ("p1", none, [59.973, -1.802], none),
+        ("p2", none, [-233.485, 188.374], none),
+        ("p3", none, [117.673, 275.958], none),
+    ];
+    // Each with the corner types to try and the length of wall of one tube.
+    let cases: [(&str, &[&str], Vec<Line>, Option<(&str, f64)>); 8] = [
+        ("a stub all but in line with an offset tube", &["auto"], in_line, None),
+        ("a short offset post", &["auto", "butt"], pair, Some(("p0", 40.0))),
+        ("a stub between offset tubes", &["auto"], stub, Some(("p1", 60.0))),
+        ("an end inside the offset tube", &["mitre"], inside, None),
+        ("a short post beside a corner", &["auto", "butt"], short, Some(("p0", 40.0))),
+        ("three posts", &["butt"], three, None),
+        ("a post offset past the rail", &["auto"], past, Some(("p0", 184.64))),
+        ("a rail built on to another", &["auto", "butt"], on_a_rail, Some(("b", 678.82))),
+    ];
+    let mut wrong = Vec::new();
+    for (name, corners, lines, length) in &cases {
+        for corner in *corners {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+            for (id, a, b, _) in lines {
+                run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            let groups: Vec<Value> = lines.iter().map(|(id, _, _, off)| json!({"lines": [id], "offset": off})).collect();
+            let names: serde_json::Map<String, Value> = lines.iter().map(|(id, ..)| ((*id).to_string(), json!(id))).collect();
+            let profile = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3, "outer_radius": 0});
+            let frame = json!({"sketch": "F", "profile": profile, "corner": corner, "groups": groups, "names": names});
+            if let Err(e) = s.execute("frame.member", &frame) {
+                wrong.push(format!("{name} {corner}: {e}"));
+                continue;
+            }
+            let over = overlap_all(&mut s);
+            if over.abs() > 1e-3 {
+                wrong.push(format!("{name} {corner}: overlap {over}"));
+            }
+            if let Some((id, length)) = length {
+                let got = bodies(&mut s).iter().find(|t| t.0 == *id).map(|t| t.1 / 444.0);
+                if got.is_none_or(|g| (g - length).abs() > 0.1) {
+                    wrong.push(format!("{name} {corner}: {id} is {got:?} long, not {length}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Where a rail offset both ways leaves a strip of each post beside it, the strips keep the weld gap between them.
 #[test]
 fn two_posts_beside_an_offset_tube_keep_the_weld_gap() {
