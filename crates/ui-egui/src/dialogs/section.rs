@@ -246,6 +246,7 @@ pub(crate) fn shift_click(app: &mut SolveApp, sel: &Sel, held: crate::tool_modif
     if !ModifierCombo::SHIFT.matches(held, Match::Exact) || app.applying.is_some() {
         return false;
     }
+    let clean = crate::view_windows::is_clean(app);
     let Some(d) = app.dialog.as_mut() else { return false };
     let Kind::Section { placement, add: true, edit: None, .. } = &mut d.kind else { return false };
     let Some(input) = d.inputs.first() else { return false };
@@ -258,7 +259,11 @@ pub(crate) fn shift_click(app: &mut SolveApp, sel: &Sel, held: crate::tool_modif
     {
         return false;
     }
-    if !input.items.iter().any(|old| selection::same_item(old, sel)) && d.error.is_none() {
+    // Consume the gesture in Clean View without replacing the support or
+    // leaving a pick for the dialog to apply when it reappears.
+    if !clean && !input.items.iter().any(|old| selection::same_item(old, sel)) {
+        // A refused pick left the previous support intact. Check both cuts afresh.
+        d.error = None;
         placement.next = Some(sel.clone());
     }
     true

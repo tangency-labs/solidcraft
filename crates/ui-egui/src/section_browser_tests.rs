@@ -554,6 +554,63 @@ fn section_shift_click_starts_a_flat_face_but_never_saves_an_edit_or_a_repeated_
 }
 
 #[test]
+fn section_shift_click_after_a_refused_pick_keeps_the_last_valid_support() {
+    use crate::dialogs::section;
+    use crate::tool_modifiers::Held;
+    use solidcraft_engine::Sel;
+    let mut h = harness();
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
+    let xz = Sel::Plane { name: "XZ".into(), feature: None };
+    h.app.session.selection = vec![xy.clone()];
+    h.app.start("inspect.section");
+    h.settle();
+    let undo = h.app.session.undo.len();
+
+    // The Z axis projects to a point on XY, so it cannot set the X direction.
+    let d = h.app.dialog.as_mut().unwrap();
+    d.pick(&h.app.session, Sel::Axis { name: "Z".into(), feature: None });
+    assert_eq!(d.error.as_deref(), Some(tr!("section.refs_direction")));
+    assert_eq!(section_dialog(&h).2, [xy]);
+    assert!(section::shift_click(&mut h.app, &xz, Held { shift: true, ..Default::default() }));
+    h.settle();
+    assert!(h.app.dialog.as_ref().unwrap().error.is_none());
+    assert_eq!(h.app.session.doc.saved_sections.len(), 1);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert!(only_cut(&h).1.z.abs() > 0.99);
+    assert_eq!(section_dialog(&h).2, [xz]);
+}
+
+#[test]
+fn section_shift_click_in_clean_view_never_applies_on_return() {
+    use crate::dialogs::section;
+    use crate::tool_modifiers::Held;
+    use solidcraft_engine::Sel;
+    let mut h = harness();
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
+    let xz = Sel::Plane { name: "XZ".into(), feature: None };
+    let shift = Held { shift: true, ..Default::default() };
+    h.app.session.selection = vec![xy.clone()];
+    h.app.start("inspect.section");
+    h.settle();
+    let undo = h.app.session.undo.len();
+    h.app.run("tab.window.clean", json!({"on":true})).unwrap();
+    h.frames(3);
+    assert!(crate::view_windows::is_clean(&h.app));
+    assert!(section::shift_click(&mut h.app, &xz, shift), "do not fall through to a plain pick");
+    h.frames(3);
+    h.app.run("tab.window.clean", json!({"on":false})).unwrap();
+    h.settle();
+    assert_eq!(section_dialog(&h).2, [xy]);
+    assert!(h.app.session.section.is_empty() && h.app.session.doc.saved_sections.is_empty());
+    assert_eq!(h.app.session.undo.len(), undo);
+
+    assert!(section::shift_click(&mut h.app, &xz, shift));
+    h.settle();
+    assert_eq!(h.app.session.doc.saved_sections.len(), 1);
+    assert_eq!(section_dialog(&h).2, [xz]);
+}
+
+#[test]
 fn section_shift_click_checks_both_planes_before_saving() {
     use crate::dialogs::section;
     use crate::tool_modifiers::Held;
