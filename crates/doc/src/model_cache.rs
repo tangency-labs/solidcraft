@@ -1155,6 +1155,8 @@ impl SavedModel {
             return None;
         }
         let mut kept = SavedModel { records: self.records.clone(), bodies: self.bodies.clone() };
+        // (its weld beads are that build's: this one builds its own, W206)
+        kept.records.as_object_mut()?.remove(crate::weld_beads::RECORDS);
         for r in kept.records.get_mut("features")?.as_array_mut()?.iter_mut().skip(first).filter_map(Json::as_object_mut) {
             r.remove("state");
         }

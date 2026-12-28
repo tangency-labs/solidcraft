@@ -498,6 +498,8 @@ fn cut_frame(pick: &BentPick<'_>, t: &Toe, f: f64, across: [f64; 3]) -> Result<(
 fn out_of_face(pick: &BentPick<'_>, seg: PathSeg, outer: usize, p: [f64; 3]) -> Result<[f64; 3]> {
     match seg {
         PathSeg::Line { .. } => outer_normal(pick, outer),
+        // (one on a flat face may lie a hair off its edge: it follows a free curve)
+        PathSeg::Arc { .. } if pick.part.face_plane_normal(outer)?.is_some() => outer_normal(pick, outer),
         PathSeg::Arc { .. } => match pick.part.face_normal_at(outer, v3(p))? {
             Some(n) => Ok(arr(n)),
             None => Err(GrooveRefusal::Invalid("a toe point off its outer face").into()),

@@ -621,5 +621,6 @@ fn weld_identification_keeps_the_shared_svg_dash_pattern() {
     // as much longer, so the pattern written is [2.2, 0.8] from 0.6.
     assert!(text.contains("stroke-dasharray=\"2.2 0.8\""), "{text}");
     assert!(text.contains("stroke-dashoffset=\"0.6\""), "{text}");
-    assert!(text.contains("M0 295L7 295"), "{text}");
+    // (0.6 of the 1 mm lettering over the reference line, the foot of a sheet 297 high)
+    assert!(text.contains("M0 296.4L7 296.4"), "{text}");
 }

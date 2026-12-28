@@ -846,9 +846,7 @@ pub(crate) fn classify_unmated_other_face_with_query(
         if let Some(region) = single_region {
             return Ok(Some((region, point)));
         }
-        let Some(pc) = ignore_failure(classify_point_editing_disabled(
-            k, query, brep, point, 0.0, false,
-        ))?
+        let Some(pc) = ignore_failure(classify_point_unedited(k, query, brep, point, 0.0, false))?
         else {
             continue;
         };
@@ -891,6 +889,36 @@ pub(crate) fn classify_point_editing_disabled(
     let result = query.point_3d_classify(k, b, point, tolerance, boundary);
     b.set_editing_enabled(editing);
     result
+}
+
+/// Not upstream: [`classify_point_editing_disabled`] on an operand no face of the other has been
+/// copied into yet, so its record of the infinite region is right. A point clear of the whole of
+/// `b` ([`BrepQuery::is_clear_of`]) is in that region and no ray is fired from it: a ray can be
+/// misread, and one point can class a whole solid. Of two fitted solids that are each other's
+/// mirror image, 0.28 mm apart, the ray from a point on an edge of the one met the same edge of the
+/// other, the point was read as inside it, and the union dropped a solid without an error.
+///
+/// # Errors
+///
+/// Those of [`classify_point_editing_disabled`]; a cancellation.
+pub(crate) fn classify_point_unedited(
+    k: &Kernel,
+    query: &BrepQuery<'_>,
+    b: &mut Brep,
+    point: Point3,
+    tolerance: f64,
+    boundary: bool,
+) -> Result<PointClassification<EntityRef>> {
+    if let Some(outside) = b.infinite_region() {
+        if query.is_clear_of(k, b, point, tolerance)? {
+            let mut pc = PointClassification::new(tolerance);
+            pc.set_class_object(PointClassType::Region, Some(EntityRef::Region(outside)));
+            pc.set_deviation(0.0);
+            pc.set_pre_snap_param(crate::math::BIG_DOUBLE);
+            return Ok(pc);
+        }
+    }
+    classify_point_editing_disabled(k, query, b, point, tolerance, boundary)
 }
 
 /// `pRegion->IsVoid()` as a C++ condition (`UNSURE` is non-zero, so true).
@@ -2208,6 +2236,40 @@ mod tests {
         );
         let unported = SolidError::unported("callee", "unit");
         assert_eq!(ignore_failure::<()>(Err(unported.clone())), Err(unported));
+    }
+
+    /// Beside a cylinder of radius 5 about z from z = 0 to 20, at y = 1 and z = 5, a line along x
+    /// runs through it. The points at x = -30 and 30 are clear of its box (-5 to 5) and take the
+    /// infinite region from the box: no solve reaches a face, so none is kept. The one at x = 0 is
+    /// inside, the one at (4.9, 4.9, 5) inside the box and 6.93 from the axis: rays class both.
+    #[test]
+    fn a_point_clear_of_the_box_is_outside_without_a_ray_k360() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Vec3::ZERO, 5.0, 20.0)
+                .unwrap();
+        let outside = b.infinite_region().map(EntityRef::Region);
+        assert!(outside.is_some());
+        let query = BrepQuery::of_brep(&b);
+        let tolerance = crate::math::EFF_ZERO;
+        for x in [-30.0, 30.0] {
+            let at = Vec3::new(x, 1.0, 5.0);
+            let pc = classify_point_unedited(&k, &query, &mut b, at, tolerance, true).unwrap();
+            assert_eq!(pc.point_class(), PointClassType::Region, "x {x}");
+            assert_eq!(pc.object(), outside, "x {x}");
+        }
+        assert!(
+            query.face_caches().kept_faces().is_empty(),
+            "a ray was fired"
+        );
+        for (at, inside) in [
+            (Vec3::new(0.0, 1.0, 5.0), true),
+            (Vec3::new(4.9, 4.9, 5.0), false),
+        ] {
+            let pc = classify_point_unedited(&k, &query, &mut b, at, tolerance, true).unwrap();
+            assert_eq!(pc.point_class(), PointClassType::Region, "{at:?}");
+            assert_eq!(pc.object() != outside, inside, "{at:?}");
+        }
     }
 
     #[test]

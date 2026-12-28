@@ -4519,6 +4519,28 @@ mod tests {
         Ok(())
     }
 
+    /// W206: a weld's bead that cannot be stored is left out, and nothing is encoded again for it: a part, the
+    /// bead that fails and a sound one are three encodings. The part and the sound bead are kept, and the
+    /// model's own states lack nothing to tell of.
+    #[test]
+    fn a_bead_that_cannot_be_stored_encodes_nothing_twice_w558() -> Result<()> {
+        use solidcraft_doc::weld_beads::SavedBeads;
+        let cube = |size: f64| solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(size, 20., 30.));
+        let bead = |weld, body| SavedBeads { weld, bodies: vec![body], notices: Vec::new(), region: Vec::new(), touches: Default::default() };
+        let model = saved_model(vec![cube(10.)?]).with_weld_beads(vec![bead(1, unencodable_box()), bead(2, cube(5.)?)]);
+        take_last_cache_partial();
+        let before = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
+        let (manifest, _) = native_cache::encode_model(&model, b"{}", usize::MAX)?;
+        assert_eq!(native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get) - before, 3);
+        assert!(take_last_cache_partial().is_none(), "no state of the model is left out");
+        let manifest: Value = serde_json::from_slice(&manifest).map_err(invalid)?;
+        assert_eq!(manifest["model"]["features"][0]["state"], json!(0));
+        assert_eq!([&manifest["bodies"], &manifest["slices"]].map(|l| l.as_array().map(Vec::len)), [Some(2); 2]);
+        let beads = manifest["model"]["weld_beads"].as_array().ok_or_else(|| invalid("beads"))?;
+        assert_eq!(beads.iter().map(|b| (&b["weld"], &b["bodies"])).collect::<Vec<_>>(), [(&json!(2), &json!([1]))]);
+        Ok(())
+    }
+
     #[test]
     fn native_cache_prededup_encodes_unique_bodies_once_and_preserves_metadata() -> Result<()> {
         use cad_values::Vec3;

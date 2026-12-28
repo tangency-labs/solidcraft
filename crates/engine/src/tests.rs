@@ -842,6 +842,82 @@ mod weld_tests {
         assert_eq!(s.doc, before);
     }
     #[test]
+    fn an_undone_weld_edit_draws_the_beads_it_had_w206() {
+        let mut s = Session::default();
+        let first = crate::tests::tee_weld(&mut s, 0, json!({"face":"flat","size":{"a":3}}));
+        let id = s.execute("weld.create", &first).unwrap()["id"].clone();
+        // the web is 40 long: a flat fillet of throat a fills a² x 40, between two legs, its face
+        // and two ends
+        let bead = |s: &Session, a: f64| {
+            let beads = s.weld_beads();
+            assert_eq!(beads.len(), 1);
+            let body = beads[0].body.clone();
+            let volume = body.volume_at(1e-9).unwrap();
+            assert!((volume - a * a * 40.0).abs() < 1e-3 && body.face_count() == 5 && !body.is_mesh(), "a{a}: {volume}");
+            body
+        };
+        let a3 = bead(&s, 3.0);
+        let mut edited = first.clone();
+        (edited["size"], edited["replace"]) = (json!({"a":5}), id.clone());
+        s.execute("weld.create", &edited).unwrap();
+        let a5 = bead(&s, 5.0);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(bead(&s, 3.0).same_shape(&a3), "undone: not built again");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert!(bead(&s, 5.0).same_shape(&a5), "redone: not built again");
+    }
+    #[test]
+    fn welds_built_side_by_side_are_the_ones_built_alone_w206() {
+        let mut s = Session::default();
+        let throats = [2.0, 3.0, 4.0, 5.0];
+        for (n, a) in (0_u32..).zip(throats) {
+            let weld = crate::tests::tee_weld(&mut s, n, json!({"face":"flat","size":{"a":a}}));
+            s.execute("weld.create", &weld).unwrap();
+        }
+        // on webs 40 long: a² x 40 and five faces each, in the order of the design's welds
+        let check = |beads: &[solidcraft_doc::ModelBody]| {
+            assert_eq!(beads.len(), throats.len());
+            for (n, (bead, a)) in (1..).zip(beads.iter().zip(throats)) {
+                assert_eq!(bead.name, format!("W{n} fillet 1"));
+                let volume = bead.body.volume_at(1e-9).unwrap();
+                assert!((volume - a * a * 40.0).abs() < 1e-3 && bead.body.face_count() == 5 && !bead.body.is_mesh(), "a{a}: {volume}");
+            }
+        };
+        check(&s.weld_beads());
+        *s.weld_beads.lock().unwrap() = Default::default();
+        check(&s.weld_beads());
+        // and in the background, as an opened design's: the window thread has nothing left to mesh
+        *s.weld_beads.lock().unwrap() = Default::default();
+        let world = s.world_state().unwrap();
+        let _ = s.with_weld_beads_soon(world.clone());
+        for _ in 0..12_000 {
+            if !s.weld_beads_building() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let shown = s.with_weld_beads_soon(world.clone());
+        let beads = &shown.bodies[world.bodies.len()..];
+        assert!(beads.iter().all(solidcraft_doc::ModelBody::mesh_bounds_made));
+        check(beads);
+    }
+    #[test]
+    fn a_carried_bead_is_drawn_from_the_mesh_it_had_w206() {
+        let mut s = Session::default();
+        let weld = crate::tests::tee_weld(&mut s, 0, json!({"face":"flat","size":{"a":3}}));
+        s.execute("weld.create", &weld).unwrap();
+        let was = s.weld_beads()[0].mesh_bounds();
+        s.execute("solid.move", &json!({"bodies":["Web0"],"translate":[5,0,0]})).unwrap();
+        let bead = s.weld_beads()[0].clone();
+        assert!(bead.cached_mesh().is_some(), "carried with its mesh");
+        let now = bead.mesh_bounds();
+        assert!((now.min.x - was.min.x - 5.0).abs() < 1e-9 && (now.max.z - was.max.z).abs() < 1e-9, "{now:?} from {was:?}");
+        // the solid itself, moved: throat 3 along 40, and drawn where it is
+        let solid = bead.body.exact_bounds().unwrap();
+        assert!((solid.min.x - now.min.x).abs() < 1e-6 && (solid.max.x - now.max.x).abs() < 1e-6, "{solid:?}");
+        assert!((bead.body.volume_at(1e-9).unwrap() - 360.0).abs() < 1e-3 && bead.body.face_count() == 5 && !bead.body.is_mesh());
+    }
+    #[test]
     fn a_background_tab_lets_go_of_its_weld_beads_kernel_forms() {
         // CodeRabbit on #29046: the beads are not in the model's state, so a tab sent to the
         // background let go of its parts' kernel forms but kept the beads'. They go too, and come

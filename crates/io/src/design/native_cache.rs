@@ -175,7 +175,15 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
     if solidcraft_kernel::persistent_cache_backend().is_none() {
         return Err(invalid("model cache disabled after an explicit kernel override"));
     }
-    let encoded = Encoded::of(model, document)?;
+    let mut encoded = Encoded::of(model, document)?;
+    // A weld's bead that does not survive the round-trip costs that weld a build on opening, not a
+    // state of the model, and the other bodies no second encoding.
+    let rest = model.without_weld_beads(&encoded.unusable);
+    if let Some((_, kept)) = &rest {
+        log::info!("the model cache cannot hold every weld's beads: opening builds the others again");
+        encoded.keep(kept);
+    }
+    let model = rest.as_ref().map_or(model, |(rest, _)| rest);
     let total = encoded.slices.iter().fold(0usize, |n, s| n.saturating_add(s.len()));
     let max_payload = max_design();
     let cap = max_manifest().min(max_payload);
@@ -362,6 +370,8 @@ struct Encoded {
     /// body, its feature and the reason. A body that has one has no slice: [`NO_SLICE`] stands
     /// in its place, and no cache keeps it (#21610).
     failures: Vec<String>,
+    /// For each failure the first body that has it, by its place in the model encoded.
+    first_in: Vec<Option<usize>>,
     /// Per model body: whether it, or the part its display shows, is among the failures.
     unusable: Vec<bool>,
 }
@@ -619,6 +629,7 @@ impl Encoded {
         let mut unique_slices = Vec::with_capacity(encoded.len());
         let mut failed_unique = vec![false; encoded.len()];
         let mut failures = Vec::new();
+        let mut first_in = Vec::new();
         for (u, res) in encoded.into_iter().enumerate() {
             let detail = match res {
                 Some(Ok(bytes)) => {
@@ -674,6 +685,7 @@ impl Encoded {
             };
             log::info!("the model cache cannot hold a body: {refusal}");
             failures.push(refusal);
+            first_in.push(body_index);
             if let Some(failed) = failed_unique.get_mut(u) {
                 *failed = true;
             }
@@ -701,7 +713,23 @@ impl Encoded {
                 }
             }
         }
-        Ok(Encoded { slices, bodies: body_slices.iter().copied().zip(placed).collect(), parts: part_slices.to_vec(), failures, unusable })
+        let bodies = body_slices.iter().copied().zip(placed).collect();
+        Ok(Encoded { slices, bodies, parts: part_slices.to_vec(), failures, first_in, unusable })
+    }
+
+    /// Keep only the model's bodies at `kept` (its own and the beads that stay), in that order, with why any of
+    /// them failed and the slices they need.
+    fn keep(&mut self, kept: &[usize]) {
+        self.bodies = kept.iter().filter_map(|b| self.bodies.get(*b).copied()).collect();
+        self.unusable = kept.iter().filter_map(|b| self.unusable.get(*b).copied()).collect();
+        let failures = std::mem::take(&mut self.failures).into_iter().zip(std::mem::take(&mut self.first_in));
+        (self.failures, self.first_in) = failures.filter(|(_, first)| first.is_none_or(|b| kept.contains(&b))).unzip();
+        let shown = |part: usize| self.parts.get(part).copied();
+        let needed: std::collections::BTreeSet<usize> =
+            self.bodies.iter().flat_map(|(s, placed)| std::iter::once(*s).chain(placed.and_then(|(part, _)| shown(part)))).collect();
+        for (_, unneeded) in self.slices.iter_mut().enumerate().filter(|(s, _)| !needed.contains(s)) {
+            unneeded.clear();
+        }
     }
 
     /// The cache of a model with these `records`, whose bodies are these of the model's (indices

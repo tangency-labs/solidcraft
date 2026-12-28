@@ -117,8 +117,54 @@ pub struct BuiltWeld {
     pub notices: Vec<WeldNotice>,
 }
 
-/// Something about a weld that builds the user should know, in its builder's words.
-#[derive(Debug, Clone, PartialEq)]
+/// A fixed text of the builders (a standard's clause, a corner's kind). Under a name of its own: serde's
+/// derive takes a field written `&'static str` for one it can only read from static data.
+pub type Fixed = &'static str;
+
+/// The most new [`Fixed`] texts one file may bring, and the longest (bytes): far more than the builders have,
+/// and a bound on what a hostile file can make the app keep.
+const FIXED_TEXTS: (usize, usize) = (512, 512);
+
+thread_local! {
+    /// How many new texts the file being read has brought.
+    static NEW_TEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Before the notices of another file are read, on the thread that reads them: it may bring its own texts,
+/// however many the files before it brought.
+pub fn start_reading() {
+    NEW_TEXTS.set(0);
+}
+
+/// `text`, read from a file, as a [`Fixed`] one: each distinct text is kept once, for good.
+fn kept_text<E: serde::de::Error>(text: String) -> std::result::Result<Fixed, E> {
+    static KEPT: std::sync::Mutex<std::collections::BTreeSet<Fixed>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut kept = KEPT.lock().map_err(E::custom)?;
+    if let Some(known) = kept.get(text.as_str()) {
+        return Ok(*known);
+    }
+    if NEW_TEXTS.get() >= FIXED_TEXTS.0 || text.len() > FIXED_TEXTS.1 {
+        return Err(E::custom("too many texts, or too long a one"));
+    }
+    let text: Fixed = Box::leak(text.into_boxed_str());
+    kept.insert(text);
+    NEW_TEXTS.set(NEW_TEXTS.get() + 1);
+    Ok(text)
+}
+
+/// Reads a [`Fixed`] text of a saved notice.
+pub(crate) fn read_fixed<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Fixed, D::Error> {
+    kept_text(serde::Deserialize::deserialize(from)?)
+}
+
+/// [`read_fixed`], where there may be none.
+pub(crate) fn fixed_or_none<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Option<Fixed>, D::Error> {
+    <Option<String> as serde::Deserialize>::deserialize(from)?.map(kept_text).transpose()
+}
+
+/// Something about a weld that builds the user should know, in its builder's words. Saved with the weld's
+/// finished beads (W206): its symbol and `weld.status` read it, so a weld opened with them needs no build.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum WeldNotice {
     Fillet(crate::weld_fillet::FilletNotice),
     /// A fillet across a gap between two parts.
@@ -160,7 +206,8 @@ pub enum WeldNotice {
     PassesByThemselves {
         passes: u32,
         limit: f64,
-        table: &'static str,
+        #[serde(deserialize_with = "read_fixed")]
+        table: Fixed,
     },
     /// The weld is drawn as its passes, `layout` (passes per layer, root first): the one saved or
     /// the one laid by itself. For the weld list (`weld.export`), so it has no text of its own.
@@ -204,7 +251,8 @@ pub enum WeldNotice {
     /// panel draws it to be clicked (pg2 W2), so it has no text of its own.
     Corner {
         at: [f64; 3],
-        corners: &'static str,
+        #[serde(deserialize_with = "read_fixed")]
+        corners: Fixed,
         swaps: bool,
         rounds: bool,
     },

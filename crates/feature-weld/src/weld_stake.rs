@@ -75,7 +75,7 @@ impl Default for StakeTolerances {
 }
 
 /// What was off in parts that still take the stake weld, past its tolerance, and by how much.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum StakeNotice {
     /// The line was moved `by` onto the web's middle.
     Moved { by: f64 },

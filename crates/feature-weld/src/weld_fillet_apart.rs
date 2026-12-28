@@ -5,7 +5,7 @@
 //! parts are only read.
 //!
 //! The root gap is read from the joint (the larger of its two ends) and judged by the weld's
-//! standard ([`crate::weld_tolerance`], Alexander, 29 Nov):
+//! standard ([`crate::weld_tolerance`], AlexanderMech, 29 Nov):
 //! - within the silent band (ISO 5817 row 3.2 at the weld's level; AWS D1.1 7.21.1's 1/16 in):
 //!   legs as asked, no notice;
 //! - past it, up to the standard's limit (ISO 5817 level D; AWS's 5 mm): both legs grow by the
@@ -47,12 +47,20 @@ use crate::weld_joints::{FoundJoint, JointKind, PartFace};
 use crate::weld_tolerance::{Band, Deviation, Joint, Level, Sizes};
 
 /// What [`fillet_weld_between`] tells the user about a weld that built (Q135).
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error, serde::Serialize, serde::Deserialize)]
 pub enum FilletNotice {
     /// The parts stand `largest` apart (`smallest` at the joint's other end), past the silent band
     /// `band` of `standard`: both legs grew from `asked` to `legs`.
     #[error("the parts stand up to {largest:.2} mm apart, past the {band:.2} mm {standard} allows: the legs grow from {asked:.2} to {legs:.2} mm")]
-    Gap { smallest: f64, largest: f64, band: f64, standard: &'static str, asked: f64, legs: f64 },
+    Gap {
+        smallest: f64,
+        largest: f64,
+        band: f64,
+        #[serde(deserialize_with = "crate::weld_build::read_fixed")]
+        standard: crate::weld_build::Fixed,
+        asked: f64,
+        legs: f64,
+    },
     /// One part reaches `by` into the other at the joint, past the silent band: the weld stands
     /// on the outer faces, its legs from where they meet.
     #[error("one part reaches {by:.2} mm into the other: welded on the outer faces")]
@@ -61,6 +69,9 @@ pub enum FilletNotice {
     /// built on the rest, `kept` long in all (WW6).
     #[error("a part is cut away under the bead over {cut:.1} mm of the joint: built on the rest, {kept:.1} mm")]
     CutAway { cut: f64, kept: f64 },
+    /// A half's own face, too high or too deep for its half, is laid as far as it fits, in these words.
+    #[error("{0}")]
+    HalfLowered(String),
 }
 
 /// Why [`fillet_weld_between`] refuses.

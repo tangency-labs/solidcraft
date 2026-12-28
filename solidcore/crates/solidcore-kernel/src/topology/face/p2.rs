@@ -1482,7 +1482,50 @@ pub fn review_start_and_stop_on_seam_crv_classifies<O: ClassObject>(
 /// without surface, for a surface without owner, and when no line meets the face
 /// interior; [`SolidError::Unported`] from the line classification.
 pub fn calculate_an_internal_point(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Point3> {
-    internal_point(k, b, f)
+    internal_point(k, b, f, None)?.ok_or_else(no_interior_point)
+}
+
+/// [`calculate_an_internal_point`] for a caller that cannot go on without the point (not
+/// upstream). A face cut out of a larger one keeps that one's UV domain, and all 40 lines can
+/// pass a small or thin piece by. Only then, lines across the box of the face's own UV trim
+/// curves are tried ([`point_in_outline`]). The merge, the offsets and the blends take a missing
+/// point as an answer (one sample less, a face left out of a check), so they ask the plain one.
+///
+/// # Errors
+///
+/// As [`calculate_an_internal_point`].
+pub fn internal_point_or_in_outline(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Point3> {
+    if let Some(p) = internal_point(k, &mut *b, f, None)? {
+        return Ok(p);
+    }
+    match point_in_outline(k, b, f) {
+        Ok(Some(p)) => Ok(p),
+        Err(e) if e.is_cancelled() => Err(e),
+        // a second search that fails leaves the first one's answer: no point
+        Ok(None) | Err(_) => Err(no_interior_point()),
+    }
+}
+
+/// A point of face `f` on lines across the box of its UV trim curves, within its UV domain;
+/// `None` when that box is no smaller than the domain or no line meets the face inside. A
+/// face in one piece reaches all four sides of its box, so every line inside the box crosses
+/// it.
+fn point_in_outline(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Point3>> {
+    let whole = b.face(f)?.uv_domain;
+    let outline = calculate_uv_domain_from_uv_trim_curves(k, b, f)?;
+    // (disjoint: a face without loops, whose domain nothing has set)
+    let Ok(within) = outline.intersect(&whole) else {
+        return Ok(None);
+    };
+    if within == whole || within.is_degenerate(0.0) {
+        return Ok(None);
+    }
+    internal_point(k, b, f, Some(within))
+}
+
+/// `CalculateAnInternalPoint`'s final `SM_ERR`.
+fn no_interior_point() -> SolidError {
+    SolidError::topology(OP, TopologyFailure::NoInteriorPoint)
 }
 
 /// [`calculate_an_internal_point`] for a caller that holds only `&Brep`
@@ -1498,7 +1541,7 @@ pub(crate) fn calculate_an_internal_point_snapshot(
     b: &Brep,
     f: FaceId,
 ) -> Result<Point3> {
-    internal_point(k, b, f)
+    internal_point(k, b, f, None)?.ok_or_else(no_interior_point)
 }
 
 /// The B-rep forms the face queries `CalculateAnInternalPoint` and
@@ -1583,12 +1626,17 @@ impl QueryBrep for &mut Brep {
     }
 }
 
-/// `CalculateAnInternalPoint` on `b` (see [`QueryBrep`]).
-fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
-    interior_line_points(k, b, f, 0.45, true)?
+/// `CalculateAnInternalPoint` on `b` (see [`QueryBrep`]), its lines across `within`
+/// (`None`: the face's UV domain); `None` when no line meets the face inside.
+fn internal_point<B: QueryBrep>(
+    k: &Kernel,
+    b: B,
+    f: FaceId,
+    within: Option<Extent2d>,
+) -> Result<Option<Point3>> {
+    Ok(interior_line_points(k, b, f, within, 0.45, true)?
         .into_iter()
-        .next()
-        .ok_or_else(|| SolidError::topology(OP, TopologyFailure::NoInteriorPoint))
+        .next())
 }
 
 /// Points inside face `f`, one in every interior interval of `CalculateAnInternalPoint`'s
@@ -1599,20 +1647,24 @@ fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
 ///
 /// As [`calculate_an_internal_point`], but for a face with no interior interval.
 pub fn interior_line_samples(k: &Kernel, b: &mut Brep, f: FaceId, at: f64) -> Result<Vec<Point3>> {
-    interior_line_points(k, b, f, at, false)
+    interior_line_points(k, b, f, None, at, false)
 }
 
-/// [`interior_line_samples`] on `b` (see [`QueryBrep`]).
+/// [`interior_line_samples`] on `b` (see [`QueryBrep`]), the lines across `within` instead of
+/// the face's UV domain when given.
 fn interior_line_points<B: QueryBrep>(
     k: &Kernel,
     b: B,
     f: FaceId,
+    within: Option<Extent2d>,
     at: f64,
     first_only: bool,
 ) -> Result<Vec<Point3>> {
     // locals
     let face = b.brep().face(f)?;
-    let uv_dom = face.uv_domain;
+    let uv_dom = within.unwrap_or(face.uv_domain);
+    // the first line runs along the box's side, which only touches a face the box was made for
+    let first_line = u32::from(within.is_some());
     let u_min = uv_dom.u_min();
     let u_max = uv_dom.u_max();
     let v_min = uv_dom.v_min();
@@ -1645,7 +1697,7 @@ fn interior_line_points<B: QueryBrep>(
 
     // first for constant U then V isoparameter lines
     for ii in 0..2 {
-        for jj in 0..20_u32 {
+        for jj in first_line..20 {
             let param = f64::from(jj) / 21.0;
             let (start, end) = if ii == 0 {
                 // constant V

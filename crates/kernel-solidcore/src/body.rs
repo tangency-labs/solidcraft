@@ -6535,13 +6535,61 @@ pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
         // The turn between the two half chords, by the law of cosines: half the segment's own.
         let across = pa.dist(pb);
         let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
-        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
+        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord || strays(e.parameters(), [a, b], 2.0 * chord) {
             ahead.push((m, pm));
         } else if let Some(next) = ahead.pop() {
             done.push(next);
         }
     }
     Ok(done.into_iter().chain(ahead.into_iter().rev()).map(|(_, p)| p).collect())
+}
+
+/// Whether a control point of the piece of `c` over `interval` lies more than `far` off the segment between the piece's ends: it may
+/// bend to both sides of it there, its middle on it (an S). The piece lies in the hull of those points, so within `far` where none does.
+/// Never a line, a circle or an ellipse, which bend one way.
+pub(crate) fn strays(c: &Curve, interval: [f64; 2], far: f64) -> bool {
+    use solidcraft_geom::bspline::{HPoint, MAX_SPLINE_DEGREE, segment};
+    let (a, b) = (interval[0].min(interval[1]), interval[0].max(interval[1]));
+    let off = |points: &[Vec3]| {
+        let (Some(&first), Some(&last)) = (points.first(), points.last()) else { return false };
+        points.iter().any(|p| p.dist_to_segment(first, last) > far)
+    };
+    // The spans the piece lies on, then the piece cut out of them; none for a piece out of the knots.
+    let piece = |knots: &[f64], n: usize, ctrl: &dyn Fn(usize) -> Option<HPoint>| -> Option<Vec<Vec3>> {
+        let p = knots.len().checked_sub(n + 1).filter(|p| (1..=MAX_SPLINE_DEGREE).contains(p))?;
+        let (a, b) = (a.max(*knots.get(p)?), b.min(*knots.get(n)?));
+        if a >= b {
+            return None;
+        }
+        let from = knots.partition_point(|&k| k <= a).checked_sub(p + 1)?;
+        let to = knots.partition_point(|&k| k < b).checked_sub(1)?;
+        let own = (from..=to).map(ctrl).collect::<Option<Vec<HPoint>>>()?;
+        let (_, points) = segment(p, knots.get(from..=to + p + 1)?, &own, a, b).ok()?;
+        Some(points.iter().filter(|h| h.w > 0.0).filter_map(|h| h.project()).collect())
+    };
+    match c {
+        Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. } => false,
+        Curve::Polyline { points } => {
+            // (segment i spans [i, i + 1]: the corners inside, between the points at the ends)
+            let at = |t: f64| {
+                let i = (t.max(0.0) as usize).min(points.len().checked_sub(2)?);
+                Some(v3(*points.get(i)?).lerp(v3(*points.get(i + 1)?), (t - i as f64).clamp(0.0, 1.0)))
+            };
+            let (Some(first), Some(last)) = (at(a), at(b)) else { return false };
+            let (from, to) = ((a.max(-1.0) + 1.0) as usize, b.max(0.0).ceil() as usize);
+            let inside = points.get(from..to.min(points.len())).unwrap_or_default();
+            inside.iter().any(|p| v3(*p).dist_to_segment(first, last) > far)
+        }
+        Curve::Spline { knots, points } => {
+            piece(knots, points.len(), &|i| points.get(i).map(|p| HPoint::weighted(v3(*p), 1.0))).is_some_and(|points| off(&points))
+        }
+        Curve::RationalSpline { knots, homogeneous } => {
+            let ctrl = |i: usize| homogeneous.get(i).map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] });
+            piece(knots, homogeneous.len(), &ctrl).is_some_and(|points| off(&points))
+        }
+        // (the leader against its own ends: it lies a little off the curve)
+        Curve::SurfaceIntersection { leader, .. } => strays(leader, interval, far),
+    }
 }
 
 /// Grow `b` by a curve's hull over `interval`: the control points of its piece there for splines

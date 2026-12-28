@@ -93,7 +93,7 @@ pub struct FloatWeld {
 }
 
 /// What the weld tool tells the user about a floating weld that built.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FloatNote {
     /// At joint `joint` (between piece `joint - 1` and piece `joint`; 0 where a closed path meets
     /// its start) the path turns `angle`

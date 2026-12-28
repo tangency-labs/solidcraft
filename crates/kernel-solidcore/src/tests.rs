@@ -5480,7 +5480,8 @@ struct Before {
     moved: Cell<usize>,
 }
 
-/// [`crate::body::edge_points`] before #28211, word for word but for the two counters. It reads
+/// [`crate::body::edge_points`] before #28211, word for word but for the two counters and the question whether a piece
+/// strays from its chord with its middle on it (an S), which both ask. It reads
 /// the curve with the same evaluator (`ExactCurve` since #28560): another one may round a rational
 /// curve's points differently.
 fn edge_points_before(e: &brep::Edge, chord: f64, count: &Before) -> Result<Vec<Vec3>> {
@@ -5504,7 +5505,7 @@ fn edge_points_before(e: &brep::Edge, chord: f64, count: &Before) -> Result<Vec<
         let (first, second) = (pa.dist(pm), pm.dist(pb));
         let across = pa.dist(pb);
         let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
-        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
+        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord || crate::body::strays(e.parameters(), [a, b], 2.0 * chord) {
             count.moved.set(count.moved.get() + ts.len() - (k + 1));
             ts.insert(k + 1, m);
         } else {
@@ -5664,6 +5665,27 @@ fn edge_points_edge_cases_give_the_same_points_or_errors() {
     let (_, moved, _, out) = same(&edge(circle(10.0), [0.0, tau]), -1.0, "capped");
     assert_eq!(out.map(|p| p.len()).ok(), Some(4096));
     assert!(moved > 1_000_000, "{moved}");
+}
+
+/// An S whose middle lies on its chord came back as that chord, two points. By hand, for the cubic through (0, 0) and (30, 0) with
+/// (10, 20) and (20, -20) between: x = 30 t, y = 60 t (1 - t) (1 - 2 t), highest 10 / √3 = 5.7735, and 1800 / 32 = 56.25 mm2 under its
+/// first half. The same as a rational curve, and as a polyline through (0, 0), (10, 5), (20, -5), (30, 0).
+#[test]
+fn an_s_shaped_edge_is_no_straight_line() {
+    let s = [[0.0, 0.0, 0.0], [10.0, 20.0, 0.0], [20.0, -20.0, 0.0], [30.0, 0.0, 0.0]];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let rational = Curve::RationalSpline { knots, homogeneous: s.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect() };
+    for (what, curve) in [("spline", spline(3, s.to_vec())), ("rational", rational)] {
+        let points = crate::body::edge_points(&edge(curve, [0.0, 1.0]), 0.01).unwrap();
+        let top = points.iter().map(|p| p.y).fold(0.0, f64::max);
+        let under: f64 = points.windows(2).filter(|w| w[1].x < 15.0 + 1e-9).map(|w| (w[1].x - w[0].x) * (w[0].y + w[1].y) / 2.0).sum();
+        // (each chord within 0.01 of the curve: 15 x 0.01 under the half)
+        assert!((top - 10.0 / 3f64.sqrt()).abs() < 0.01 && (under - 56.25).abs() < 0.15, "{what}: {} points, {top} high, {under}", points.len());
+    }
+    let zigzag = Curve::Polyline { points: vec![[0.0; 3], [10.0, 5.0, 0.0], [20.0, -5.0, 0.0], [30.0, 0.0, 0.0]] };
+    let points = crate::body::edge_points(&edge(zigzag, [0.0, 3.0]), 0.01).unwrap();
+    let top = points.iter().map(|p| p.y).fold(0.0, f64::max);
+    assert!((top - 5.0).abs() < 0.03, "polyline: {} points, {top} high", points.len());
 }
 
 #[test]

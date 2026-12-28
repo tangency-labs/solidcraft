@@ -90,7 +90,7 @@ pub const TUBE_FILLET_STOP: &str = "AWS D1.1:2025 Table A.1 (fillet legs up to �
 pub const MAX_TUBE_FILLET_DEGREES: f64 = 135.0;
 
 /// Where round a tube on a tube an angle lies ([`TUBE_ZONES`]), by the local dihedral angle Ψ.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TubeZone {
     /// Ψ under 60 degrees.
     Heel,
@@ -248,7 +248,7 @@ pub struct Laid {
 
 /// A length of a row in space, for the Weld panel to show and pick (6d): its number in the row,
 /// its ends along the joint, whether it is left out, and whether it is the other side's row.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PlacedSection {
     pub number: u32,
     /// Its ends, the one nearer the row's start first.
@@ -260,7 +260,7 @@ pub struct PlacedSection {
 }
 
 /// What a fillet weld says while it builds.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FilletNotice {
     /// A convex face asked on a joint the kernel proves it only flat on (the inside of a curved
     /// face, FJ20): built flat, the user told (A6: build with a notice, not refuse).
@@ -271,26 +271,70 @@ pub enum FilletNotice {
     /// The convex face's height `height` passes `limit`, the largest `source` allows for this weld's
     /// face width on joint `joint`: the one arc's (`half` none), or the first or second half's
     /// (`half` 1 or 2, W23), each held to the whole face's limit.
-    ConvexityPastStandard { joint: usize, height: f64, limit: f64, source: &'static str, half: Option<u8> },
+    ConvexityPastStandard {
+        joint: usize,
+        height: f64,
+        limit: f64,
+        #[serde(deserialize_with = "crate::weld_build::read_fixed")]
+        source: crate::weld_build::Fixed,
+        half: Option<u8>,
+    },
+    /// The convex face leaves a part at `degrees` at its toe on joint `joint`, the least of its toes,
+    /// under the `least` that `source` asks at the weld's level (`half` as for the height). Told only: the
+    /// weld is not changed for its level (W376, 22 Dec).
+    ToeAngleUnderStandard {
+        joint: usize,
+        degrees: f64,
+        least: f64,
+        #[serde(deserialize_with = "crate::weld_build::read_fixed")]
+        source: crate::weld_build::Fixed,
+        half: Option<u8>,
+    },
     /// The faces of joint `joint` meet at `degrees`, outside `band`, the fusion faces' angles
     /// `source` gives for a fillet weld (T207): the bead builds on the real faces all the same.
     /// The angle is the least or the greatest round the joint, where it changes along it (a tube
     /// on a tube), each told where it is outside; `zone` is where round a tube on a tube it lies.
-    AngleOutsideStandard { joint: usize, degrees: f64, band: [f64; 2], source: &'static str, zone: Option<TubeZone> },
+    AngleOutsideStandard {
+        joint: usize,
+        degrees: f64,
+        band: [f64; 2],
+        #[serde(deserialize_with = "crate::weld_build::read_fixed")]
+        source: crate::weld_build::Fixed,
+        zone: Option<TubeZone>,
+    },
     /// Joint `joint` is a T (the web's foot ends inside the base's face) whose faces meet at
     /// `degrees`, outside `band`, the recommended preparation angle `source` gives for a T welded
     /// from one side (T207): advice on the preparation, not a strength problem; the bead builds on
     /// the real faces all the same.
-    AngleOutsidePreparation { joint: usize, degrees: f64, band: [f64; 2], source: &'static str, zone: Option<TubeZone> },
+    AngleOutsidePreparation {
+        joint: usize,
+        degrees: f64,
+        band: [f64; 2],
+        #[serde(deserialize_with = "crate::weld_build::read_fixed")]
+        source: crate::weld_build::Fixed,
+        zone: Option<TubeZone>,
+    },
     /// Joint `joint` is a branch tube on a main tube whose diameters' ratio `beta` passes `limit`,
     /// the largest `source` prequalifies a fillet for: outside the prequalified fillet details;
     /// the weld builds all the same (#24180 W20).
-    BranchPastPrequalified { joint: usize, beta: f64, limit: f64, source: &'static str },
+    BranchPastPrequalified {
+        joint: usize,
+        beta: f64,
+        limit: f64,
+        #[serde(deserialize_with = "crate::weld_build::read_fixed")]
+        source: crate::weld_build::Fixed,
+    },
     /// Round the tube on a tube of joint `joint` the faces open past `degrees`, the largest
     /// angle `source` gives a fillet weld, in `zone`: the bead stops where they do, ended as
     /// the weld's spans are ([`FilletWeld::ends`]), and a groove weld is needed beyond (#24180
     /// W20).
-    StopsPastFilletAngle { joint: usize, degrees: f64, zone: TubeZone, source: &'static str },
+    StopsPastFilletAngle {
+        joint: usize,
+        degrees: f64,
+        zone: TubeZone,
+        #[serde(deserialize_with = "crate::weld_build::read_fixed")]
+        source: crate::weld_build::Fixed,
+    },
     /// Round the tube on a tube of joint `joint` a leg runs off its face where the faces meet at
     /// `degrees`, in `zone`, before the angle a fillet runs to: the bead stops there, ended as
     /// the weld's spans are ([`FilletWeld::ends`]) (#24180 W20).
@@ -313,15 +357,35 @@ pub enum FilletNotice {
     RowPastJoint { joint: usize, length: f64, built: usize, saved: usize },
     /// The effective throat `throat` of joint `joint` is under `minimum`, the least `source` gives
     /// a fillet weld (ISO documents, [`MIN_THROAT`]); the weld builds all the same.
-    ThroatUnderMinimum { joint: usize, throat: f64, minimum: f64, source: &'static str },
+    ThroatUnderMinimum {
+        joint: usize,
+        throat: f64,
+        minimum: f64,
+        #[serde(deserialize_with = "crate::weld_build::read_fixed")]
+        source: crate::weld_build::Fixed,
+    },
     /// The smaller leg `leg` of joint `joint` is under `minimum`, the least fillet size `source`
     /// gives for its thicker part, `thickness` thick, and no more than its thinner part (AWS
     /// documents, [`AWS_MIN_SIZE`]); the weld builds all the same.
-    LegUnderMinimum { joint: usize, leg: f64, minimum: f64, thickness: f64, source: &'static str },
+    LegUnderMinimum {
+        joint: usize,
+        leg: f64,
+        minimum: f64,
+        thickness: f64,
+        #[serde(deserialize_with = "crate::weld_build::read_fixed")]
+        source: crate::weld_build::Fixed,
+    },
     /// On joint `joint` the leg `leg` runs up the edge of a plate `thickness` thick and passes
     /// `limit`, the largest `source` gives along an edge (AWS documents, [`AWS_EDGE`]): the toe
     /// reaches the plate's corner, where the edge melts away; the weld builds all the same.
-    LegPastEdge { joint: usize, leg: f64, limit: f64, thickness: f64, source: &'static str },
+    LegPastEdge {
+        joint: usize,
+        leg: f64,
+        limit: f64,
+        thickness: f64,
+        #[serde(deserialize_with = "crate::weld_build::read_fixed")]
+        source: crate::weld_build::Fixed,
+    },
     /// Lengths `numbers` of a row, set on their own (6d), overlap: built as one.
     SectionsJoined { numbers: [u32; 2] },
     /// Length `number` of a row is set on its own (6d), but the row has fewer lengths: the edit
@@ -330,7 +394,13 @@ pub enum FilletNotice {
     /// The concave face takes joint `joint`'s throat to `throat`, under `size`, the throat of its
     /// legs without the dip, by more than the accuracy `source`'s band allows a fillet (a short
     /// throat along the whole weld, #24180 W21); the weld builds all the same.
-    ConcavityPastStandard { joint: usize, throat: f64, size: f64, source: &'static str },
+    ConcavityPastStandard {
+        joint: usize,
+        throat: f64,
+        size: f64,
+        #[serde(deserialize_with = "crate::weld_build::read_fixed")]
+        source: crate::weld_build::Fixed,
+    },
 }
 
 /// Why a fillet weld is refused.

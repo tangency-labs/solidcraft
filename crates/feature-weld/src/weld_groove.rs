@@ -1733,7 +1733,7 @@ fn stretches_text(stretches: &[Stretch]) -> String {
 }
 
 /// What the weld tool tells the user about a groove weld that built ([`GrooveWeld::notes`]).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WeldNote {
     /// The note in weld words, sizes in mm.
     pub text: String,

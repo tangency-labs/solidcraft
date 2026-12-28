@@ -173,7 +173,7 @@ impl<'a> TackJoint<'a> {
 }
 
 /// Something about the tacks the user should know, though they build.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TackNotice {
     /// Tack `tack` ran past an end of the joint and was cut there to `length`.
     Cut { tack: usize, length: f64 },

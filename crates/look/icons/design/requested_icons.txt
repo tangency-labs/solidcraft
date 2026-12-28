@@ -449,6 +449,7 @@ warning	false
 web	false
 wedge	false
 weld	false
+weld_check	false
 weld_face_concave	false
 weld_face_convex	false
 weld_face_flat	false

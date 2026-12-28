@@ -3024,6 +3024,9 @@ impl SolveApp {
                     self.preferences.display_quality = v.get("display_quality").and_then(Value::as_str).unwrap_or("normal").to_string();
                     self.preferences.supersampling = v.get("supersampling").and_then(Value::as_f64).unwrap_or(1.0) as f32;
                     self.preferences.supersampling_adaptive = v.get("supersampling_adaptive").and_then(Value::as_bool).unwrap_or(true);
+                    // Performance draws weld beads plainly, for big frames (W66); Quality with their lines and textures.
+                    self.preferences.weld_section_lines = self.preferences.ambient_occlusion;
+                    self.preferences.process_textures = self.preferences.ambient_occlusion;
                 }
             }
             if id == "view.navigate" {

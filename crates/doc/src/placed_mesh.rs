@@ -48,6 +48,28 @@ impl ModelBody {
         true
     }
 
+    /// Make the mesh the view draws this body from, and its box, on the thread that built the body
+    /// rather than on the window's. For drawing only: the body stays the solid it is.
+    pub fn make_drawn(&self) {
+        let q = crate::display_quality::current();
+        if q != crate::display_quality::DisplayQuality::Normal {
+            let _ = self.plan_mesh_at(q);
+        }
+        let _ = self.mesh_bounds();
+    }
+
+    /// This body, `old` moved by `transform`, drawn from `old`'s display mesh moved where that is
+    /// made already: a moved solid is not meshed again to be drawn.
+    #[must_use]
+    pub fn drawn_from(self, old: &ModelBody, transform: &crate::Mat) -> Self {
+        if old.mesh.get().is_some()
+            && let Some(placed) = PlacedMesh::new(old, transform)
+        {
+            let _ = self.mesh.set(placed.mesh());
+        }
+        self
+    }
+
     /// [`ModelBody::mesh`] without keeping a placement's moved copy with the body: for a one-off
     /// reader (a thumbnail), which must not leave every placed part's triangles in memory.
     pub fn mesh_uncached(&self) -> Arc<Mesh> {

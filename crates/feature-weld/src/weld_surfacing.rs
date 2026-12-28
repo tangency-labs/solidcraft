@@ -128,7 +128,7 @@ pub struct SurfacingRegion<'a> {
 }
 
 /// Something about a surfacing weld the user should know, though it builds.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SurfacingNotice {
     /// The edges asked for were refused by the kernel, in its words; they stay square.
     EdgesSquare { why: String },

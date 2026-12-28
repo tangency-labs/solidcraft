@@ -2121,6 +2121,13 @@ struct SharedBoundary {
 /// the far side of the one and the near side of the other), but the radial sectors of the edge
 /// do.
 ///
+/// `others` is empty when the ray found the one face alone. It can still be at an edge: the solves
+/// keep a hit only within the ray's tolerance (1e-12 in a boolean) of the nearest one, and a fitted
+/// edge lies off its faces by more, so the other face's hit was dropped and the edge's own missed.
+/// Then every edge `face` shares with another face counts, but not at its ends: there `face`'s own
+/// answer stands, as a vertex is read by a vote of its edges, each as if it ran on for ever, and
+/// near the tip of a pyramid of six sides four of six vote for the wrong side.
+///
 /// # Errors
 ///
 /// Those of the topology reads and the point drops.
@@ -2136,7 +2143,14 @@ fn shared_boundary_of_faces(
     let mut nearest: Option<(f64, EdgeId, f64)> = None;
     for e in crate::topology::topology_traverser::face_edges(b, face)? {
         let faces = edge::faces(b, e, None)?;
-        if !faces.iter().any(|f| others.contains(f)) {
+        let shared = |f: &FaceId| {
+            if others.is_empty() {
+                *f != face
+            } else {
+                others.contains(f)
+            }
+        };
+        if !faces.iter().any(shared) {
             continue;
         }
         let record = b.edge(e)?;
@@ -2144,6 +2158,19 @@ fn shared_boundary_of_faces(
             continue;
         };
         let tolerance = record.tolerance.max(b.tolerance());
+        // (most lone hits are well inside their face: a box costs less than a point drop)
+        if others.is_empty() {
+            let request = BoundingBoxRequest {
+                normal: true,
+                pseudo: false,
+                polar: false,
+            };
+            let boxed = native_failure(qedge::calculate_bounding_box(k, b, e, request, false))?
+                .and_then(|boxes| boxes.normal);
+            if boxed.is_some_and(|x| !x.contains_point(point, tolerance)) {
+                continue;
+            }
+        }
         let dropped = curve.drop_point(
             k,
             &record.interval,
@@ -2176,6 +2203,9 @@ fn shared_boundary_of_faces(
     ] {
         if let Some(vertex) = vertex {
             if curve.evaluate_point(k, end)?.distance(point) <= tolerance {
+                if others.is_empty() {
+                    return Ok(None);
+                }
                 return Ok(Some(SharedBoundary {
                     class: PointClassType::Vertex,
                     object: EntityRef::Vertex(vertex),
@@ -2335,10 +2365,16 @@ pub(crate) fn ray_fire_with_solver<'e>(
         direction,
         ray_zone_tol_3d,
         answer_limit,
+        false,
         solve,
     )
 }
 
+/// [`ray_fire_with_solver`] with the B-rep's box given. `region_only` for a caller that asks for
+/// the start point's region and can fire another ray (not upstream): a lone face hit at an edge is
+/// then classed by the edge ([`shared_boundary_of_faces`]). A pick wants the face it met: with a
+/// wide edge tolerance the edge is not what was clicked, and seen along its other face it would
+/// refuse the only ray there is.
 pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     k: &Kernel,
     b: impl Into<BrepEdit<'e>>,
@@ -2347,6 +2383,7 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     direction: Vec3,
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
+    region_only: bool,
     solve: impl FnOnce(
         BrepEdit<'_>,
         Point3,
@@ -2460,7 +2497,7 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
                 _ => None,
             })
             .collect();
-        if !others.is_empty() {
+        if !others.is_empty() || region_only {
             let point = start + best.start.solution_value * ray;
             if let Some(found) = shared_boundary_of_faces(k, &b, face, &others, point)? {
                 intersection.set_class_object(found.class, Some(found.object));

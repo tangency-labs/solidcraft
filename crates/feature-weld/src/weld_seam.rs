@@ -214,7 +214,7 @@ pub struct SeamWeld {
 }
 
 /// Something about a seam the user should know, though it builds.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SeamNotice {
     /// The path turns a sharp corner at joint `joint` (the end of piece `joint - 1`), by `angle`
     /// radians about `normal`: a seam wheel cannot follow it; the band is rounded there.
