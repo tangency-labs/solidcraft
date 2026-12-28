@@ -60,6 +60,9 @@ pub(crate) fn mark(doc: &mut crate::Document, version: u32) {
 /// builds: an offset of the sketch, or a profile a step picked, needs one of its curves that the exact
 /// section no longer has and the sampled one does. Nothing else tells: a design keeps its shape
 /// without a constraint on the curve, a projection of it, or a face or edge named after it.
+///
+/// A sampled link is there to keep its curves, so it is read exactly where that keeps more of them
+/// ([`exact_keeps_more`]).
 pub(super) fn read(
     doc: &crate::Document,
     sketch_id: Option<u64>,
@@ -73,7 +76,10 @@ pub(super) fn read(
     let sampled = || sampled_section(st, plane, exact, by_name);
     match link.section {
         SectionReading::Exact => (SectionReading::Exact, None),
-        SectionReading::Sampled => (SectionReading::Sampled, sampled()),
+        SectionReading::Sampled => match sampled() {
+            Some(old) if exact_keeps_more(sk, link, exact, &old) => (SectionReading::Exact, None),
+            old => (SectionReading::Sampled, old),
+        },
         SectionReading::Unsettled => {
             if tally(&exact.geom) == tally(&held_curves(sk, link)) {
                 return (SectionReading::Exact, None);
@@ -91,6 +97,26 @@ pub(super) fn read(
             }
         }
     }
+}
+
+/// Whether the exact section `exact` keeps every curve of `link` that the sampled one `old` keeps, and
+/// others that `old` loses. The arcs that 0.68.0 fitted to the round corners of a swept rod can end
+/// 0.001 mm beside the exact lines between them, though the release that made the link closed the
+/// outline: the arcs are new curves then, the outline bounds no area, and a hole with that outline is
+/// filled without a word (#42694).
+fn exact_keeps_more(sk: &Sketch, link: &Link, exact: &Resolved, old: &Resolved) -> bool {
+    let by_old = kept_held_curves(sk, link, old);
+    if by_old.len() == sk.link_curves(&link.id).len() {
+        return false;
+    }
+    let by_exact = kept_held_curves(sk, link, exact);
+    by_exact.len() > by_old.len() && by_old.is_subset(&by_exact)
+}
+
+/// The ids of the curves `link` holds that it still has once it is read as `section`.
+fn kept_held_curves(sk: &Sketch, link: &Link, section: &Resolved) -> std::collections::BTreeSet<String> {
+    let kept = kept_curves(sk, link, section);
+    curve_ids(sk, link).into_iter().filter(|id| kept.contains(id)).collect()
 }
 
 /// The curves of sketch `id` that a profile some step picked must have to be found again.

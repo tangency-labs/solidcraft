@@ -88,6 +88,45 @@ fn an_offset_of_a_loft_section_saved_by_0_68_0_builds() {
     follows("section-loft-0.68.0.sc", 2.0 * AREA, height("3"), height("2"), 3.0 * AREA, 1e-4);
 }
 
+/// A rod with 12 sides and round corners, swept round a bend by 0.52.0, and a disc of radius 30 and
+/// thickness 2 round its section, which is the disc's hole. The corner arcs as 0.68.0 fitted them end
+/// up to 0.0014 mm beside the sides, so 0.68.0 and 0.75.0 lost the hole and gave 1800π = 5654.867
+/// (#42694). The section is the rod's outline, of area 1081.819234, on the curves it was saved with
+/// (all but one arc, as in 0.73.0).
+#[test]
+fn a_hole_of_a_section_saved_by_0_52_0_stays() {
+    const FIXTURE: &str = "section-rounded-sweep-0.52.0.sc";
+    let disc = |height: f64| height * (900.0 * std::f64::consts::PI - 1_081.819_233_654);
+    let is = |s: &mut Session, volume: f64, when: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        let bodies = run(s, "inspect.measure", json!({}));
+        let disc = bodies["bodies"].as_array().into_iter().flatten().find(|b| b["name"] == "Disc").expect("the disc");
+        let got = disc["volume_mm3"].as_f64().expect("a volume");
+        assert!((got - volume).abs() < 1e-3, "{when}: {got}, not {volume}");
+    };
+    let mut s = opened(FIXTURE);
+    let sketch = s.doc.features.iter().filter_map(feature_sketch).find(|sketch| !sketch.links.is_empty()).expect("the section's sketch");
+    let saved: Vec<String> = sketch.curves.iter().map(|c| c.id.clone()).collect();
+    run(&mut s, "timeline.compute_all", json!({}));
+    is(&mut s, disc(2.0), "computed again");
+    let now = curve_ids(&s);
+    let lost: Vec<&String> = saved.iter().filter(|id| !now.contains(id)).collect();
+    assert!(now.len() == saved.len() && lost.len() <= 1, "{lost:?} of {saved:?}");
+
+    let plate = s.doc.features.last().expect("the disc").id;
+    let mut s = opened(FIXTURE);
+    run(&mut s, "timeline.edit", json!({"feature": plate, "set": {"extent": {"distance": "3"}}}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    is(&mut s, disc(3.0), "edited first");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved-again.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    is(&mut s, disc(3.0), "saved again");
+}
+
 /// A rod cut along its axis was four exact lines in 0.68.0 already, and stays those: the plate is
 /// their rectangle, 100 long, offset 1 outwards.
 #[test]
