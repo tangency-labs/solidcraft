@@ -673,6 +673,39 @@ fn the_edges_that_run_on_past_a_joint_are_listed() {
     }
 }
 
+/// A wall over x -10 to 10 on a floor with a side along x -10 to 0 and another that leaves the corner
+/// (0, 0, 0) within 37 degrees of it: both lie behind the wall's foot past the corner, and only the
+/// first is where the two are joined. The foot past the corner is told whichever of the floor's sides
+/// comes first in the sewn body.
+#[test]
+fn an_edge_past_a_joint_is_listed_beside_a_side_that_leaves_the_same_way() {
+    all_fixes();
+    let corners = [[0., 0., 0.], [-8., 6., 0.], [-10., 0., 0.]];
+    let wall = sheet(&[
+        [-10., 0., 0.],
+        [0., 0., 0.],
+        [10., 0., 0.],
+        [10., 0., 10.],
+        [-10., 0., 10.],
+    ]);
+    for start in 0..3 {
+        for step in [1, 2] {
+            let floor = sheet(&[0, 1, 2].map(|i| corners[(start + i * step) % 3]));
+            for sheets in [[&floor, &wall], [&wall, &floor]] {
+                let sewn = sew(&sheets, 1e-6).unwrap().body;
+                let (_, order) = sewn.to_record().unwrap();
+                let of = [Some(0), Some(1)];
+                let found = overhangs(&sewn, &order, &of, &[], 1e-6).unwrap();
+                let [one] = found.as_slice() else {
+                    panic!("{start}, {step}: {found:?}");
+                };
+                assert!((one.at.x - 5.0).abs() < 1e-9 && one.at.z.abs() < 1e-9);
+                assert!((one.joint.x + 5.0).abs() < 1e-9 && one.joint.y.abs() < 1e-9);
+            }
+        }
+    }
+}
+
 /// The flat sheet inside `sides`, given in the plane of x and y, or of x and z where `upright`: a line
 /// from a point to a point, or an arc about a centre from an angle to an angle, counter-clockwise.
 fn outlined(upright: bool, sides: &[Side]) -> Body {

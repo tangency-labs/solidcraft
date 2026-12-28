@@ -328,30 +328,41 @@ fn at_vertex(
         let Some(&(face, own)) = side.faces.first() else {
             continue;
         };
-        // The members joined to its own where it comes from, each with its face and the two edges.
-        let mut joined: BTreeMap<usize, (FaceId, &Spoke, &Spoke)> = BTreeMap::new();
+        // The members joined to its own where it comes from, each with its face, its edge there, the
+        // middle of the joint and how far apart the two may be. A pair that only leaves the same way
+        // is no joint, and doesn't stand in for one that is.
+        let mut joined: BTreeMap<usize, (FaceId, &Spoke, Point3, f64)> = BTreeMap::new();
         for a in spokes.iter().filter(|a| goes_on(h, a)) {
             if sides.all.get(&a.edge).is_none_or(|s| s.of(own).is_none()) {
                 continue;
             }
+            let Some(joint) = middle(k, brep, a.edge)? else {
+                continue;
+            };
             for b in spokes.iter().filter(|b| goes_on(h, b)) {
-                for &(f, m) in sides.all.get(&b.edge).into_iter().flat_map(|s| &s.faces) {
-                    if m != own {
-                        joined.entry(m).or_insert((f, a, b));
-                    }
+                let faces = sides.all.get(&b.edge).map_or(&[][..], |s| &s.faces);
+                if faces
+                    .iter()
+                    .all(|(_, m)| *m == own || joined.contains_key(m))
+                {
+                    continue;
+                }
+                let tolerance =
+                    reach.max(edge::tolerance(brep, a.edge)? + edge::tolerance(brep, b.edge)?);
+                if a.edge != b.edge
+                    && !along_each_other(k, brep, [a.edge, b.edge], joint, tolerance)?
+                {
+                    continue;
+                }
+                for &(f, m) in faces.iter().filter(|(_, m)| *m != own) {
+                    joined.entry(m).or_insert((f, b, joint, tolerance));
                 }
             }
         }
-        for (m, (past, a, b)) in joined {
-            let tolerance =
-                reach.max(edge::tolerance(brep, a.edge)? + edge::tolerance(brep, b.edge)?);
-            let (Some(there), Some(joint)) = (middle(k, brep, h.edge)?, middle(k, brep, a.edge)?)
-            else {
-                continue;
-            };
-            if a.edge != b.edge && !along_each_other(k, brep, [a.edge, b.edge], joint, tolerance)? {
-                continue;
-            }
+        let Some(there) = middle(k, brep, h.edge)? else {
+            continue;
+        };
+        for (m, (past, b, joint, tolerance)) in joined {
             let end = vertex::point(brep, v)?;
             let Some(on) = lies_on(k, brep, h.edge, past, tolerance)? else {
                 continue;
