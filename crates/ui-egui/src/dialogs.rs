@@ -7349,9 +7349,13 @@ fn missing_pick(error: &str) -> bool {
 
 /// A refusal that is guidance, not a failure of the design, so the dialog offers nothing to
 /// report (#10181): the command is not available here, the pick is in the sketch already, or
-/// Frame Member took back a pick that would make it fail.
+/// Frame Member took back a pick that would make it fail, or every body is hidden (#26199).
 fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
-    already_linked(error) || command_disabled(app, d, error) || crate::dialogs_frame::refused_pick(error) || feature_pick_refusal(error)
+    already_linked(error)
+        || command_disabled(app, d, error)
+        || crate::dialogs_frame::refused_pick(error)
+        || feature_pick_refusal(error)
+        || crate::op_auto::no_shown_body(error)
 }
 
 /// A body-or-feature input's refusal of a feature that produces no bodies or comes at or after the
@@ -7409,6 +7413,14 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         && d.previews()
         && let Err(error) = apply_commands(app, d)
         && error.starts_with("another feature is called")
+    {
+        d.refuse(app, error);
+    }
+    // A new Emboss or Deboss with every body hidden has nothing to change: OK is greyed out, so
+    // its reason is said here (#26199). A missing profile keeps its own way of showing.
+    if matches!(d.kind, Kind::Emboss { .. })
+        && let Err(error) = apply_commands(app, d)
+        && crate::op_auto::no_shown_body(&error)
     {
         d.refuse(app, error);
     }
