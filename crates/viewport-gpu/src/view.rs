@@ -2767,7 +2767,6 @@ const MAX_CHUNK_BODIES: usize = 128;
 /// A block's see-through triangles as the global glass stream took them ([`Batches::glass_from`]).
 #[derive(Clone)]
 struct GlassSource {
-    key: u64,
     vertices: Arc<Vec<u8>>,
     glass: Arc<Vec<std::ops::Range<u32>>>,
 }
@@ -3157,16 +3156,13 @@ impl Batches {
                 sc.blocks
                     .iter()
                     .filter(|b| !b.bytes.glass.is_empty())
-                    .map(|b| GlassSource { key: b.key, vertices: b.bytes.vertices.clone(), glass: b.bytes.glass.clone() })
+                    .map(|b| GlassSource { vertices: b.bytes.vertices.clone(), glass: b.bytes.glass.clone() })
                     .collect()
             };
             let same_glass = sc.glass.is_empty()
                 && self.glass_from.as_ref().is_some_and(|was| {
                     was.len() == from.len()
-                        && was
-                            .iter()
-                            .zip(&from)
-                            .all(|(a, b)| a.key == b.key && Arc::ptr_eq(&a.vertices, &b.vertices) && Arc::ptr_eq(&a.glass, &b.glass))
+                        && was.iter().zip(&from).all(|(a, b)| Arc::ptr_eq(&a.vertices, &b.vertices) && Arc::ptr_eq(&a.glass, &b.glass))
                 });
             if !same_glass {
                 self.glass_cpu.clear();
@@ -11146,6 +11142,33 @@ mod glass_tests {
             assert_ne!(uncapped, Some(applied), "the cap is not what a see-through wall shows, OIT {oit}");
             assert_eq!(pixel(GpuScene::default(), Some(walls(true))), Some(applied), "preview and applied cut, OIT {oit}");
         }
+    }
+
+    /// Two bodies' far walls in one plane, seen through a section: the cut takes one body's
+    /// colour, the earlier hatch's, whichever body is drawn first. Skipped without a GPU adapter.
+    #[test]
+    fn a_section_colours_coincident_far_walls_by_hatch_not_drawing_order() {
+        let walls = |order: [u8; 2]| {
+            let mut palette = Palette::with_stable(vec![[40, 80, 220, 255], [220, 40, 40, 255]]);
+            for hatch in [0, 1] {
+                assert!(palette.set_hatch(PaletteIndex(hatch.into()), solidcraft_viewport::hatch::Hatch(hatch)));
+            }
+            let mut sc = GpuScene::with_palette(palette);
+            for hatch in order {
+                for p in [[-9.0, -9.0, -5.0], [0.0, 9.0, -5.0], [9.0, -9.0, -5.0]] {
+                    sc.tri(p, [0.0, 0.0, -1.0], PaletteIndex(hatch.into()));
+                }
+            }
+            sc
+        };
+        let cut = [0.0, 0.0, 1.0, 0.0];
+        let pixel = |order| middle_pixel_cut(walls(order), GpuScene::default(), false, 1, cut);
+        let Some(first) = pixel([0, 1]) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return;
+        };
+        assert!(first[2] > first[0], "the earlier hatch's body colours the cut: {first:?}");
+        assert_eq!(pixel([1, 0]), Some(first), "drawn the other way round");
     }
 
     /// Order-independent transparency: the same see-through layers give the same picture in
