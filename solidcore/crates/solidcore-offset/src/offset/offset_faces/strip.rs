@@ -36,7 +36,7 @@ use crate::mass::integrator::properties::brep_volume_default;
 use crate::math::det;
 use crate::offset::offset_executive::consumed;
 use crate::offset::offset_executive::p2::copy_local_sweep_attributes;
-use crate::primitive::api_primitives::planar_polyhedron;
+use crate::primitive::api_primitives::{create_cylinder_on, planar_polyhedron};
 use crate::topology::brep::local_operation::{apply_tool, is_boss};
 use crate::topology::brep::p1::faces;
 use crate::topology::edgeuse::p1 as eu;
@@ -54,6 +54,9 @@ const MOST_LEAN: f64 = 20.0;
 const FOLD_COS: f64 = 0.258_819_045_102_520_76;
 /// The turn, in degrees, up to which an edge counts as flat.
 const FLAT_DEG: f64 = 1.0;
+/// The cosine between a round hole's axis and the wall's normal below which the strip leaves it: it
+/// runs too flat to the wall.
+const STEEPEST_ROUND: f64 = 0.25;
 /// How much less, in degrees, the two creases of a fold turn together at a corner than the two
 /// edges between them, and how much more one of them may turn than one of those.
 const CREASE_DEG: f64 = 20.0;
@@ -131,6 +134,22 @@ struct Outline {
     sides: Vec<Side>,
     old: Vec<Point3>,
     new: Vec<Point3>,
+}
+
+/// What the wall's loops leave the strip: the outer outline, the straight-sided posts and holes it
+/// goes round, and the round ones.
+struct Outlines {
+    outer: Outline,
+    standing: Vec<Outline>,
+    rounds: Vec<(FaceId, holes::Cylinder)>,
+}
+
+/// A loop of the wall that lies on one cylinder: a round hole or post.
+enum RoundLoop {
+    /// The strip takes what is there of it.
+    Passes,
+    /// It goes on through the strip, which goes round it.
+    Stands(FaceId, holes::Cylinder),
 }
 
 /// Moves the flat face `f` of the solid `b` by `distance` along its outward normal, by cutting off
@@ -262,7 +281,7 @@ fn strip_to(
     b: &mut Brep,
     f: FaceId,
     wall: &consumed::Plane,
-    (outer, standing): &(Outline, Vec<Outline>),
+    outlines: &Outlines,
     across: &[Across],
     distance: f64,
 ) -> Result<Option<(Brep, f64)>> {
@@ -270,9 +289,10 @@ fn strip_to(
     // ends. What it takes shows where that is not so: a face that folds at a corner of the wall, and
     // a side where the shape goes on after all, beside the face there. Then the tool is made again.
     let by = wall.normal * distance;
-    let mut outer = outer.clone();
+    let standing = &outlines.standing;
+    let mut outer = outlines.outer.clone();
     for _ in 0..MOST_TOOLS {
-        let Some(found) = strip_of(k, b, f, (&outer, standing), across, distance)? else {
+        let Some(found) = strip_of(k, b, f, (&outer, outlines), across, distance)? else {
             return Ok(None);
         };
         let sides = if found.past.is_empty() {
@@ -320,7 +340,7 @@ fn reaches(b: &Brep, g: FaceId, wall: &consumed::Plane, distance: f64) -> Result
     Ok(false)
 }
 
-/// The strip that the tool of the outlines `outer` and `standing` takes. `None` where it takes
+/// The strip that the tool of `outer` takes, round what `outlines` says stands in it. `None` where it takes
 /// nothing at the wall `f`.
 ///
 /// # Errors
@@ -330,7 +350,7 @@ fn strip_of(
     k: &mut Kernel,
     b: &Brep,
     f: FaceId,
-    (outer, standing): (&Outline, &[Outline]),
+    (outer, outlines): (&Outline, &Outlines),
     across: &[Across],
     distance: f64,
 ) -> Result<Option<Strip>> {
@@ -352,8 +372,14 @@ fn strip_of(
             tool = boolean_difference(k, tool, block)?;
         }
     }
-    for post in standing {
+    for post in &outlines.standing {
         let kept = solid_of(k, b, f, post, distance, &number)?;
+        tool = boolean_difference(k, tool, kept)?;
+    }
+    for (g, cylinder) in &outlines.rounds {
+        let Some(kept) = round_of(k, b, f, (*g, cylinder), distance, number(*g)?)? else {
+            return Ok(None);
+        };
         tool = boolean_difference(k, tool, kept)?;
     }
     let mut marked = b.clone_standing_for_self()?;
@@ -866,22 +892,23 @@ fn crowded_corner(b: &Brep, f: FaceId) -> Result<bool> {
     Ok(false)
 }
 
-/// The outer outline of the wall `f`, and those of the bosses and ribs standing on it (in a
-/// pocket: of the holes in its wall), which the strip leaves standing. A loop round a hole that the
-/// strip only passes is in neither. `None` for a neighbour this does not take.
+/// The outer outline of the wall `f`, and what the strip goes round: a boss or rib that stands on a
+/// wall moved in, a hole in a wall moved out. A loop that the strip only passes is in none of them.
+/// `None` for a neighbour this does not take.
 fn outlines(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
     normal: Vec3,
     distance: f64,
-) -> Result<Option<(Outline, Vec<Outline>)>> {
+) -> Result<Option<Outlines>> {
     let tol = b.tolerance();
     let Some(fu) = face::p2::outer_faceuse(b, f)? else {
         return Ok(None);
     };
     let mut outer = None;
     let mut standing = Vec::new();
+    let mut rounds = Vec::new();
     let mut loops = Vec::new();
     for lu in eu::faceuse_loopuses(b, fu, false, None)? {
         let mut edges = Vec::new();
@@ -907,9 +934,13 @@ fn outlines(
         }
     }
     for edges in loops {
-        let round = round_loop(k, b, f, &edges, distance, tol)?;
-        if round == Some(true) {
-            continue;
+        match round_loop(k, b, f, &edges, distance, tol)? {
+            Some(RoundLoop::Passes) => continue,
+            Some(RoundLoop::Stands(g, cylinder)) => {
+                rounds.push((g, cylinder));
+                continue;
+            }
+            None => {}
         }
         let Some(mut sides) = straight_sides(k, b, f, &edges, normal, distance)? else {
             return Ok(None);
@@ -936,12 +967,16 @@ fn outlines(
             standing.push(outline);
         }
     }
-    Ok(outer.map(|o| (o, standing)))
+    Ok(outer.map(|outer| Outlines {
+        outer,
+        standing,
+        rounds,
+    }))
 }
 
-/// Whether the loop `edges` of `f` is the mouth of a round hole that the strip passes (for a wall
-/// moved out: the foot of a round post it goes round). `None` for a loop that is not on cylinders;
-/// `Some(false)` for a round post the strip would have to leave standing.
+/// What the strip does with the loop `edges` of `f` where that is a round hole or post: a wall moved
+/// in passes a hole and leaves a post standing, one moved out the other way about. `None` for a loop
+/// that is not on cylinders, or not on one where it has to stand.
 fn round_loop(
     k: &Kernel,
     b: &Brep,
@@ -949,8 +984,9 @@ fn round_loop(
     edges: &[EdgeId],
     distance: f64,
     tol: f64,
-) -> Result<Option<bool>> {
-    let mut passes = true;
+) -> Result<Option<RoundLoop>> {
+    let mut found: Option<(FaceId, holes::Cylinder)> = None;
+    let (mut passes, mut one) = (true, true);
     for &e in edges {
         let Some(g) = face_across(b, e, f)? else {
             return Ok(None);
@@ -959,11 +995,23 @@ fn round_loop(
             return Ok(None);
         };
         let Some(post) = is_boss(k, b, g, (c.origin, c.axis, c.radius))? else {
-            return Ok(Some(false));
+            return Ok(None);
         };
         passes &= post == (distance > 0.0);
+        match &found {
+            Some((_, had)) => {
+                one &= had.is_square_to(c.axis)
+                    && had.off_axis(c.origin) <= tol
+                    && (had.radius - c.radius).abs() <= tol;
+            }
+            None => found = Some((g, c)),
+        }
     }
-    Ok(Some(passes))
+    Ok(match found {
+        Some(_) if passes => Some(RoundLoop::Passes),
+        Some((g, c)) if one => Some(RoundLoop::Stands(g, c)),
+        _ => None,
+    })
 }
 
 /// The corner each edge of the loop `edges` shares with the one after it; `None` for a loop of fewer
@@ -1297,6 +1345,47 @@ fn solid_of(
         mark(&mut made, g, role)?;
     }
     Ok(made)
+}
+
+/// The cylinder of the face `g`, long enough to go through the strip on the wall `f` everywhere, its
+/// side marked `own` and carrying what `g` carries. `None` where it runs too flat to the wall.
+fn round_of(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    (g, cylinder): (FaceId, &holes::Cylinder),
+    distance: f64,
+    own: i64,
+) -> Result<Option<Brep>> {
+    let Some(wall) = consumed::plane(b, f)? else {
+        return Ok(None);
+    };
+    let square = cylinder.axis.dot(wall.normal);
+    if square.abs() < STEEPEST_ROUND {
+        return Ok(None);
+    }
+    // from the axis's point on the wall, both ways: the move and what the circle's lean adds
+    let at = (wall.origin - cylinder.origin).dot(wall.normal) / square;
+    let reach = 2.0 * (distance.abs() + cylinder.radius) / square.abs();
+    let Some(frame) = cylinder.frame_at(at - reach) else {
+        return Ok(None);
+    };
+    let mut made = create_cylinder_on(k, &frame, cylinder.radius, 2.0 * reach)?;
+    let mut roles = Vec::new();
+    let mut pairs = Vec::new();
+    for side in faces(&made, None)? {
+        if consumed::plane(&made, side)?.is_some() {
+            roles.push((side, OUTSIDE));
+        } else {
+            pairs.push((EntityRef::Face(g), EntityRef::Face(side)));
+            roles.push((side, own));
+        }
+    }
+    copy_local_sweep_attributes(k, b, &pairs, &mut made)?;
+    for (side, role) in roles {
+        mark(&mut made, side, role)?;
+    }
+    Ok(Some(made))
 }
 
 /// Marks face `f` of `b` with `what`; the mark goes with the face through a Boolean.
