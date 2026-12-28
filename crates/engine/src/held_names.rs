@@ -92,12 +92,12 @@ impl Session {
         }
         let made = made_in(known.remove(&f.id), f.id, &r.state);
         let (_, bodies, kept) = known.entry(f.id).or_insert(made);
-        // The pieces of a join are only looked at as it is made: until then they have no name stored.
-        let mut pieces = if just_made { r.state.split_off(f.id).to_vec() } else { Vec::new() };
-        if !bodies.iter().chain(kept.iter()).chain(&pieces).any(|name| held.contains(name)) {
+        // The pieces a join split off its targets are not among the bodies it made.
+        let pieces = r.state.split_off(f.id);
+        if !bodies.iter().chain(kept.iter()).chain(pieces).any(|name| held.contains(name)) {
             return None;
         }
-        let (mut bodies, mut kept) = (bodies.clone(), kept.clone());
+        let (mut bodies, mut kept, mut pieces) = (bodies.clone(), kept.clone(), pieces.to_vec());
         let (left_out, layout) = (r.state.pattern_left_out(f.id), r.state.pattern_body_layout(f.id));
         // The copies of a joined pattern that touch leave their names waiting in their places.
         if f.pieces_touch(bodies.len(), layout) {
@@ -114,7 +114,9 @@ impl Session {
         let bodies_new = new.len();
         new.extend(kept.iter_mut().enumerate().filter(|(k, name)| !asked(name) && (just_made || empty(&f.kept_names, *k))).map(|(_, name)| name));
         let kept_new = new.len();
-        new.extend(pieces.iter_mut());
+        // In a design of an older build the pieces have no name stored until it has settled which is which.
+        let new_piece = |k: usize| just_made || !self.doc.pieces_named_before && empty(&f.split_names, k);
+        new.extend(pieces.iter_mut().enumerate().filter(|(k, _)| new_piece(*k)).map(|(_, name)| name));
         if !new.iter().any(|name| held.contains(name.as_str())) {
             return None;
         }
@@ -144,7 +146,13 @@ impl Session {
             out.kept_names = names;
         }
         if changed[2] {
-            out.split_names = pieces;
+            // A name stored for another piece stays, also while that piece waits for it.
+            out.split_names.resize(pieces.len().max(f.split_names.len()), String::new());
+            for (k, (stored, name)) in out.split_names.iter_mut().zip(pieces).enumerate() {
+                if new_piece(k) {
+                    *stored = name;
+                }
+            }
         }
         Some(out)
     }
