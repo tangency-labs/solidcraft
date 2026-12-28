@@ -6077,37 +6077,59 @@ mod tests {
     /// extension left (#41759). Refused, as the extension would end behind the block or run through it:
     /// - a block y -6…-4 over the lower half, joined under the strip to a wall at y = -20;
     /// - a block y -9…-7 over z 2…15, joined beside the strip to a wall as narrow: the
-    ///   block's front, extended, cuts the sheet.
+    ///   block's front, extended, cuts the sheet;
+    /// - the same with the block at y -14…-12: its front, extended, passes the sheet by and stops the
+    ///   extension 12 out, short of the wall it meets beside the block.
     ///
     /// Built, with the sheet's 200 · (310° in radians): the block over the whole width, 4 · 20; a
     /// stair, y = -3 over half the width and -4.5 over the rest, 3 · 20 + 1.5 · 10; the wall alone,
-    /// 20 · 20. 0.73.0 builds these three alike with an Angle strip at 0°, the same flat one. At three
-    /// sizes, turned too.
+    /// 20 · 20. 0.73.0 builds these three alike with an Angle strip at 0°, the same flat one.
+    ///
+    /// At three sizes, turned too, drawn at each, not a body scaled to it: the flat face of a body
+    /// scaled down reaches too short as a tool of a split (0.75.0 too), so the block's front seems to
+    /// pass the sheet by there. The extension is refused all the same, for the wall behind it.
     #[test]
     fn a_tangent_run_off_beside_the_sheets_other_end_never_ends_behind_a_block() {
         let sweep = 310f64.to_radians();
-        let sheet = cylinder_strip(sweep);
         let was = 200.0 * sweep;
-        let block = |x: (f64, f64), y: (f64, f64), z: (f64, f64)| crate::box_solid(Vec3::new(x.0, y.0, z.0), Vec3::new(x.1, y.1, z.1)).unwrap();
         let (across, whole, some) = ((8.0, 12.0), (-5.0, 25.0), (2.0, 15.0));
-        let round =
-            joined(&[block(across, (-6.0, -4.0), (-5.0, 10.0)), block(across, (-20.0, -6.0), (-5.0, -1.0)), block(across, (-26.0, -20.0), whole)]);
-        let hidden = joined(&[block(across, (-9.0, -7.0), some), block((11.0, 12.0), (-20.0, -9.0), some), block(across, (-26.0, -20.0), some)]);
-        let stair = joined(&[block(across, (-6.0, -3.0), (-5.0, 10.0)), block(across, (-6.0, -4.5), whole)]);
-        let (one, wall) = (block(across, (-6.0, -4.0), whole), block(across, (-26.0, -20.0), whole));
+        // The block over `y`, joined beside the strip to the wall behind it, as narrow.
+        let before_wall = |size: f64, y: (f64, f64)| {
+            joined(&[box_at(size, across, y, some), box_at(size, (11.0, 12.0), (-20.0, y.0), some), box_at(size, across, (-26.0, -20.0), some)])
+        };
+        let to = |sheet: &Body, at: Vec3, body: &Body| extend_surface(sheet, &[at], &with(ExtendMode::Tangent, ExtendLimit::UpToBody(body), true));
         for (size, turned) in [(1.0, false), (1.0, true), (0.1, false), (10.0, true)] {
-            let sheet = placed(&sheet, size, turned);
-            let at = [placed_at(Vec3::new(10.0, 0.0, 10.0), size, turned)];
-            let to = |body: &Body| extend_surface(&sheet, &at, &with(ExtendMode::Tangent, ExtendLimit::UpToBody(&placed(body, size, turned)), true));
+            let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0 * size, start: 0.0, sweep }];
+            let sheet = placed(&crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 20.0 * size).unwrap(), 1.0, turned);
+            let at = placed_at(Vec3::new(10.0 * size, 0.0, 10.0 * size), 1.0, turned);
+            let to = |body: &Body| to(&sheet, at, &placed(body, 1.0, turned));
+            let block = |y: (f64, f64), z: (f64, f64)| box_at(size, across, y, z);
+            let round = joined(&[block((-6.0, -4.0), (-5.0, 10.0)), block((-20.0, -6.0), (-5.0, -1.0)), block((-26.0, -20.0), whole)]);
+            let stair = joined(&[block((-6.0, -3.0), (-5.0, 10.0)), block((-6.0, -4.5), whole)]);
+            let (one, wall) = (block((-6.0, -4.0), whole), block((-26.0, -20.0), whole));
             for (body, more, what) in [(&one, 80.0, "block"), (&stair, 75.0, "stair"), (&wall, 400.0, "wall")] {
                 let (got, want) = (area(&to(body).unwrap()), (was + more) * size * size);
                 assert!(rel(got, want) < 1e-5, "{what} {size} {turned}: {got} vs {want}");
             }
-            let e = to(&round).unwrap_err().to_string();
-            assert!(e.contains("runs on past the side of the body"), "round {size} {turned}: {e}");
-            let e = to(&hidden).unwrap_err().to_string();
-            assert!(e.contains("runs through the body") || e.contains("cuts the surface itself"), "hidden {size} {turned}: {e}");
+            for (body, why, what) in [
+                (&round, &["runs on past the side of the body"][..], "round"),
+                (&before_wall(size, (-9.0, -7.0)), &["runs through the body", "cuts the surface itself"][..], "hidden"),
+                (&before_wall(size, (-14.0, -12.0)), &["don't stop it on those faces"][..], "farther"),
+            ] {
+                let e = to(body).unwrap_err().to_string();
+                assert!(why.iter().any(|w| e.contains(w)), "{what} {size} {turned}: {e}");
+            }
         }
+        // Scaled down, not drawn small: refused too, in whichever words.
+        let small = |b: &Body| placed(b, 0.1, false);
+        let scaled = to(&small(&cylinder_strip(sweep)), Vec3::new(1.0, 0.0, 1.0), &small(&before_wall(1.0, (-9.0, -7.0))));
+        assert!(matches!(scaled, Err(KernelError::Invalid(_))), "{:?}", scaled.map(|b| area(&b)));
+    }
+
+    /// The box over `x`, `y` and `z`, each times `size`.
+    fn box_at(size: f64, x: (f64, f64), y: (f64, f64), z: (f64, f64)) -> Body {
+        let corner = |x: f64, y: f64, z: f64| Vec3::new(x * size, y * size, z * size);
+        crate::box_solid(corner(x.0, y.0, z.0), corner(x.1, y.1, z.1)).unwrap()
     }
 
     /// The hook of [`hook_of_flats`], its edge at (0, 0) extended along +x: a block x 7…9 over half
