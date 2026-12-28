@@ -17,6 +17,7 @@ use solidcore::blend::fillet_section::station::{
     as_b_spline, gn_solve_station_with, GnStation, Nurbs, StationOptions,
 };
 use solidcore::kernel::Kernel;
+use solidcore::nurbs::curve_enclosure::span;
 use solidcore::surface::procedural_blend::convert::from_record;
 use solidcore::surface::procedural_blend::record::{FaceDefinition, ProceduralBlendRecord};
 use solidcore::surface::procedural_blend::ProceduralBlend;
@@ -28,6 +29,14 @@ use crate::error::{Error, Result};
 
 /// A spline's knots and its degree in one direction.
 pub type Knots<'a> = (&'a [f64], usize);
+
+/// The piece of a spline of `points` control points that the kernel takes for the parameter `x`,
+/// by the place of the knot it starts at. Its certificate takes a support over a span on the piece
+/// at the middle of the feet solved at the span's two ends.
+#[must_use]
+pub fn piece_at((knots, degree): Knots<'_>, points: usize, x: f64) -> usize {
+    span(knots, degree, points, x)
+}
 
 /// The feet of one section, solved.
 pub struct Stand(Box<GnStation>);
@@ -81,26 +90,26 @@ impl Feet<'_> {
         (self.leader.u.as_slice(), self.leader.p)
     }
 
-    /// The section at `s`, solved from the stated feet there to within `near`; `None` where it is
-    /// not.
+    /// The section at `s`, or at the end of the stated feet that `s` is past, solved from the feet
+    /// stated there to within `near`; `None` where it is not.
     #[must_use]
     pub fn stand(&self, s: f64, near: f64) -> Option<Stand> {
         self.kept(self.solved(s, near))
     }
 
-    /// The feet of every section from `a` to `b`, or at `a` alone where the two are one, with the
-    /// spine on its piece `spine` and support `i` on its piece `[u, v]`, `pieces[i]`, each carried
-    /// on past its ends. What holds of them holds of the round's own feet only as far as they stay
-    /// on those pieces. `None` where they are not enclosed.
+    /// The feet of every section over the whole of `s` of the spine, looked for about those of `a`
+    /// and `b`, with the spine on its piece `spine` and support `i` on its piece `[u, v]`,
+    /// `pieces[i]`, each carried on past its ends. What holds of them holds of the round's own feet
+    /// only as far as they stay on those pieces. `None` where they are not enclosed.
     #[must_use]
     pub fn over(
         &self,
-        a: &Stand,
-        b: &Stand,
+        s: [f64; 2],
+        [a, b]: [&Stand; 2],
         spine: usize,
         pieces: [[usize; 2]; 2],
     ) -> Option<FeetOver> {
-        self.kept(self.enclosed(a, b, spine, pieces)).flatten()
+        self.kept(self.enclosed(s, [a, b], spine, pieces)).flatten()
     }
 
     /// What was worked out; a cancel or the end of the fuel is held for the call's own answer.
@@ -120,6 +129,14 @@ impl Feet<'_> {
         let [Some(on0), Some(on1)] = [0, 1].map(|i| self.blend.seed(i)) else {
             return Err(SolidError::invalid_input(OP, "a round without its feet"));
         };
+        let stations = on0.knots(None)?.0;
+        let (Some(first), Some(last)) = (stations.first(), stations.last()) else {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a round without its stations",
+            ));
+        };
+        let s = s.max(*first).min(*last);
         let (p, q) = (on0.evaluate_point(s)?, on1.evaluate_point(s)?);
         let law = law_series(self.law.as_ref(), s, 0, false)?;
         let options = StationOptions {
@@ -144,15 +161,15 @@ impl Feet<'_> {
 
     fn enclosed(
         &self,
-        a: &Stand,
-        b: &Stand,
+        s: [f64; 2],
+        [a, b]: [&Stand; 2],
         spine: usize,
         pieces: [[usize; 2]; 2],
     ) -> solidcore::Result<Option<FeetOver>> {
         self.k.check_cancelled(OP)?;
         let [[u0, v0], [u1, v1]] = pieces;
         let at = SpanAt {
-            s: Ivl::new(a.0.s, b.0.s),
+            s: Ivl::new(s[0], s[1]),
             xa: a.0.x.each_ref().map(|x| x.at(0, 0)),
             xb: b.0.x.each_ref().map(|x| x.at(0, 0)),
             ku: [u0, u1],
