@@ -3140,7 +3140,6 @@ impl Session {
                 // Stored body names follow the numbering of the STEP reader that inserted each
                 // file; this version's reader may number the bodies otherwise (#13382). The
                 // reads are held so the evaluation doesn't read the files again.
-                let _reads = cmd::realign_imports(Arc::make_mut(&mut doc));
                 let mut model = Model::new();
                 model.set_validation(validation);
                 if let Some(from) = cache {
@@ -3149,6 +3148,7 @@ impl Session {
                 if let Some(from) = heals {
                     model.take_import_heals(from);
                 }
+                let _reads = cmd::realign_imports(Arc::make_mut(&mut doc), &mut model);
                 model.evaluate_shared(&doc);
                 model
             }
