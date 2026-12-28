@@ -18,6 +18,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 use cad_geom::aabb2::Aabb2;
+use cad_geom::disjoint::root;
 use cad_geom::half_spaces::{kept_in_plane, Kept};
 use cad_geom::profile::Region2Geom as _;
 use solidcore::blend::fillet_section::interval::Ivl;
@@ -1971,21 +1972,6 @@ fn groups_of_meeting(boxes: &[cad_geom::Aabb3]) -> Vec<usize> {
         }
     }
     (0..boxes.len()).map(|i| root(&mut parent, i)).collect()
-}
-
-/// The root of `i` in the union-find `parent`, halving the path on the way.
-pub(crate) fn root(parent: &mut [usize], mut i: usize) -> usize {
-    while let Some(&p) = parent.get(i) {
-        if p == i {
-            break;
-        }
-        let up = parent.get(p).copied().unwrap_or(p);
-        if let Some(slot) = parent.get_mut(i) {
-            *slot = up;
-        }
-        i = p;
-    }
-    i
 }
 
 #[cfg(test)]
