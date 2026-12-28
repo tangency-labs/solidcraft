@@ -396,7 +396,8 @@ fn loose_faces_that_close_so_that_they_cross_overlap_in_every_order() {
 
 /// A solid is nested in another when it lies in it, on its skin too, or sticks out by a hair: 1e-4
 /// of its end of 60 mm², 0.006 mm³, of 6600 in all. One that sticks out by 0.01, 0.6 mm³, is not,
-/// nor is one of the same size in the same place.
+/// nor is one of the same size in the same place. One 5e-5 inside every side is, though its size is
+/// the same but for 0.11 mm³, less than a hair of the two, 0.12.
 #[test]
 fn a_solid_is_nested_in_one_it_sticks_out_of_by_a_hair() {
     let block = box_solid(v(0.0, 0.0, 0.0), v(30.0, 20.0, 10.0)).unwrap();
@@ -408,6 +409,9 @@ fn a_solid_is_nested_in_one_it_sticks_out_of_by_a_hair() {
         assert_eq!(nested(&inner, &block).unwrap(), want, "{what}, swapped");
     }
     assert!(!nested(&block, &block).unwrap());
+    let d = 5e-5;
+    let within = box_solid(v(d, d, d), v(30.0 - d, 20.0 - d, 10.0 - d)).unwrap();
+    assert!(nested(&block, &within).unwrap() && nested(&within, &block).unwrap());
 }
 
 /// A boolean that misreads solids that only touch hands back one of them whole (#21553). Such a part

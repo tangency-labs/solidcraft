@@ -973,18 +973,19 @@ fn shells_cross(body: &Body, compared: usize, tol: f64) -> Result<bool> {
 }
 
 /// Whether one of two solids lies in the other, or all but a hair of it does ([`TOUCH_SHARE`]).
-/// Two of one size are not in each other.
+/// Two of one size in one place are not in each other.
 fn nested(a: &Body, b: &Body) -> Result<bool> {
     let volume = |of: &Body| crate::measure_mass(of).map(|m| m.volume.abs());
     let (va, vb) = (volume(a)?, volume(b)?);
     let (inner, outer, less) = if va < vb { (a, b, va) } else { (b, a, vb) };
     let hair = TOUCH_SHARE * (va + vb);
-    if (va - vb).abs() <= hair {
-        return Ok(false);
-    }
     let points = skin_points(inner)?;
     if surrounds(outer, inner, &points)? {
         return Ok(true);
+    }
+    // So near in size, that all but a hair of one is in the other tells nothing.
+    if (va - vb).abs() <= hair {
+        return Ok(false);
     }
     let shared = crate::validating(crate::Validation::EachStep, || crate::boolean(inner, outer, crate::BoolOp::Intersect)).0?;
     Ok(shared.map(|shared| volume(&shared)).transpose()?.is_some_and(|shared| shared >= less - hair))
