@@ -299,7 +299,7 @@ fn apply(k: &mut Kernel, b: &mut Brep, face: FaceId, slide: &Slide) -> Result<()
                 .iter()
                 .any(|r| r.longer && beside.contains(&r.edge));
             let margin = far * if longer { 1.0 + SPARE } else { SPARE };
-            walls.push((wall, extended_by_margin(k, own, margin)?));
+            walls.push((wall, extended_by_margin(k, own, margin, &[])?));
         }
         for &v in &slide.vertices {
             let point = b.vertex(v)?.point + slide.by;

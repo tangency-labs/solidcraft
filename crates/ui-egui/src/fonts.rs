@@ -673,7 +673,7 @@ fn system_fallbacks() -> &'static SystemFonts {
     SYSTEM_FONTS.get_or_init(|| {
         let cjk = find_system_cjk_font();
         let chinese = find_system_chinese_font().filter(|bytes| cjk.as_ref() != Some(bytes));
-        let hangul = first_candidate(fallback::HANGUL);
+        let hangul = first_candidate(fallback::HANGUL).filter(|bytes| cjk.as_ref() != Some(bytes));
         let lao = lao_font();
         let thai = first_candidate(fallback::THAI);
         let hebrew = hebrew_font();
@@ -1451,6 +1451,8 @@ mod tests {
         let found = system_fallbacks();
         assert!(found.thai.as_ref().is_none_or(|bytes| has(bytes, "สวัสดี")));
         assert!(found.hangul.as_ref().is_none_or(|bytes| has(bytes, "안녕")));
+        // One collection serving both is kept once, as the Japanese fallback.
+        assert!(found.hangul.is_none() || found.hangul != found.cjk, "the Hangul fallback repeats the Japanese one");
     }
 
     /// The Hebrew interface (#3457): every Hebrew candidate this machine has that passes the

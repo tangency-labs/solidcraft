@@ -1,0 +1,1 @@
+offset: a closed shell whose inner wall the merge left open is made with its seams turned clear (#43041)

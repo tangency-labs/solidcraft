@@ -133,6 +133,7 @@ web-time = { workspace = true }
 [build-dependencies]
 # Packs those texts (package_inputs.rs), as ui-egui's build script packs the message catalogs.
 flate2 = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 solidcraft-weld-curved = { workspace = true }

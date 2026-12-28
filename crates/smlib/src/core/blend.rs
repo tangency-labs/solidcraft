@@ -87,7 +87,7 @@ pub(super) fn pick_miss(m: solidcore_ops::pick::Miss) -> Error {
 /// body it keeps. That check then finds every face, edge and vertex this one passed in the
 /// kernel's check memo, instead of checking the result twice. `None` where a step fails: the
 /// level-2 check of the result decides then.
-fn judged_as_kept(result: Body) -> Option<bool> {
+pub(super) fn judged_as_kept(result: Body) -> Option<bool> {
     let made = crate::Brep::made_core(result);
     let (record, order) = made.to_native_ordered().ok()?;
     let uncertified = made.unchecked_faces(&order).ok()?;
@@ -190,6 +190,7 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         | Ops::LawCornerWhereItCloses { .. }
         | Ops::ChamferAngleTooLarge { .. }
         | Ops::RoundsCross { .. }
+        | Ops::NoRoomBecause { .. }
         // a generic failure named by ops (`generic_status` keeps its 1001 for the status readers)
         | Ops::NoSectorForNewEdgeuse) => Error::Refused(e),
         e => super::call::error(call, e, detail),
