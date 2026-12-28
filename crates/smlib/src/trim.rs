@@ -212,6 +212,7 @@ impl Brep {
             match measure {
                 Measure::AllAlong => json!({"edge": edge, "distance": distance, "how": how}),
                 Measure::AtMiddle => json!({"edge": edge, "distance": distance, "how": how, "measure": "middle"}),
+                Measure::ToTarget => json!({"edge": edge, "distance": distance, "how": how, "measure": "target"}),
             }
         });
         r.map(|b| (b, note))

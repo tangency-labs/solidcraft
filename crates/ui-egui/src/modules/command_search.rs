@@ -420,7 +420,7 @@ fn design_key(uid: u64, row: &DesignRow) -> String {
 
 // Include the submitted text in the identity. A receipt for an earlier set of
 // parameters must never submit a subsequently edited command line.
-fn typed_key(query: &str, command: &str) -> String {
+pub(crate) fn typed_key(query: &str, command: &str) -> String {
     format!("typed:{}:{:x}", command.to_ascii_lowercase(), Sha256::digest(query.as_bytes()))
 }
 
@@ -444,8 +444,9 @@ pub(crate) fn typed_step<'a>(path: &str, mut queries: impl Iterator<Item = &'a s
             .flatten()
     });
     // An earlier queued producer might supply this exact result. Treat an unknown
-    // set of parameters as potentially opening a tab during scoped preflight.
-    Some(serde_json::json!({"command":spec.id,"params":params.unwrap_or_else(|| serde_json::json!({"new_tab":true}))}))
+    // set of parameters as potentially opening a tab during scoped preflight, and say it is unknown.
+    let unread = params.is_none();
+    Some(serde_json::json!({"command":spec.id,"params":params.unwrap_or_else(|| serde_json::json!({"new_tab":true})),"unread":unread}))
 }
 
 impl Module<SolveApp> for CommandSearch {

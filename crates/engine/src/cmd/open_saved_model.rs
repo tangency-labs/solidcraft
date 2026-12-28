@@ -296,6 +296,47 @@ fn other_surfaces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol:
     [a, b].map(|x| (0..x.face_count()).filter(|i| !same(*i)).collect())
 }
 
+/// The spline faces that `a` and `b` have in the same place in the order, but for `others`, whose
+/// trims lie elsewhere on the surface in one than in the other: their box in its parameters has a
+/// side that is off by more than a thousandth of its width. None where a kernel gives no record.
+fn trimmed_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, others: &[usize]) -> Vec<usize> {
+    let splines = || (0..a.face_count().min(b.face_count())).filter(|i| others.binary_search(i).is_err() && !analytic(a, *i));
+    if splines().next().is_none() {
+        return Vec::new();
+    }
+    let (Ok(record_a), Ok(record_b)) = (a.try_record(), b.try_record()) else { return Vec::new() };
+    let apart = |i: &usize| {
+        let Some((x, y)) = trim_box(record_a, *i).zip(trim_box(record_b, *i)) else { return false };
+        x.iter().zip(&y).any(|(p, q)| {
+            let most = 1e-3 * (p[1] - p[0]).max(q[1] - q[0]);
+            (p[0] - q[0]).abs() > most || (p[1] - q[1]).abs() > most
+        })
+    };
+    splines().filter(apart).collect()
+}
+
+/// The box that the control points of face `face`'s trims fill in the parameters of its surface,
+/// `[[u0, u1], [v0, v1]]`; `None` without a trim.
+fn trim_box(record: &solidcraft_kernel::api::record::brep::Brep, face: usize) -> Option<[[f64; 2]; 2]> {
+    use solidcraft_kernel::api::record::brep::{Curve2, Loop};
+    let mut out = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
+    let mut add = |p: [f64; 2]| {
+        for (side, x) in out.iter_mut().zip(p) {
+            *side = [side[0].min(x), side[1].max(x)];
+        }
+    };
+    for r#loop in &record.faces.get(face)?.loops {
+        let Loop::Edges { edges } = r#loop else { continue };
+        for used in edges {
+            match &*used.pcurve {
+                Curve2::Spline { points, .. } => points.iter().for_each(|p| add(*p)),
+                Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().for_each(|[u, v, w]| add([u / w, v / w])),
+            }
+        }
+    }
+    out.iter().all(|[lo, hi]| lo <= hi).then_some(out)
+}
+
 /// Whether the edges of `a` and `b` lie within [`EDGES_MEET`] of each other, and those of the faces
 /// that are not the same surface in both within it of those faces' surfaces, whatever tolerance
 /// the bodies state: a STEP file's edge can lie as far off its face as it states, and where such a
@@ -344,7 +385,14 @@ fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool 
 fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> Option<String> {
     // A spline within the tolerance of the other and not the same to the last digit was read
     // another way: a ring whose ends were a hair apart was covered in part between the same edges.
-    let [of_a, of_b] = other_surfaces(a, b, tol, 0.0);
+    let [mut of_a, mut of_b] = other_surfaces(a, b, tol, 0.0);
+    // One on the very same spline can cover more of it between the same edges: a scale made part of
+    // a ball a spline whose trims lay a whole turn too far apart (#42759).
+    let trimmed = trimmed_otherwise(a, b, &of_a);
+    for faces in [&mut of_a, &mut of_b] {
+        faces.extend(&trimmed);
+        faces.sort_unstable();
+    }
     // The area that may differ; `None` where no face can fold, and only a turned one is looked for.
     let area_tol = if of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)) {
         if !points_another_way(a, b, &of_a, tol) {
@@ -1388,6 +1436,9 @@ fn linked_component(doc: &Document, body: &ModelBody) -> Option<String> {
 /// rebuild differs from it (see the module notes). Returns what the open says about it: nothing
 /// when every body matches.
 pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<String> {
+    if !saved.supports_wall_directions(&s.doc) {
+        return vec!["The saved model predates custom Rib and Web directions. The design was rebuilt from its timeline.".into()];
+    }
     if !saved.supports_rib_draft(&s.doc) || !saved.supports_rib_new_body(&s.doc) || !saved.reads_own_distances(&s.doc) {
         return Vec::new();
     }
@@ -4147,6 +4198,36 @@ mod tests {
         assert_eq!(said(rebuilt, &saved).as_deref(), Some("volume 2168.000 mm³ saved, 13832.000 mm³ rebuilt"));
         super::MEASURED.with(|n| n.set(0));
         assert_eq!((said(rebuilt, rebuilt), said(&saved, &saved)), (None, None));
+        assert_eq!(super::MEASURED.with(std::cell::Cell::get), 0, "a body that did not change is not measured");
+    }
+
+    /// #42759: half a ball of radius 15 on a block's side, scaled 1.05 times along Y, as 0.75.0
+    /// saved it and as it is built now: the same surfaces between the same edges, but the saved
+    /// round's trims lay a whole turn too far apart, and the part was 1.098 times too large. The
+    /// round is measured and said to differ. The body itself, spline and all, is not measured.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_spline_face_trimmed_elsewhere_on_its_surface_is_said() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/half-ball-scaled-unevenly-0.75.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let mut built = Session::default();
+        for (command, params) in [
+            ("solid.box", json!({"body_name": "P", "length": 100, "width": 70, "height": 40, "corner": [0, 0, 0]})),
+            ("solid.sphere", json!({"center": [100, 35, 20], "radius": 15, "operation": "join", "targets": ["P"]})),
+            ("solid.scale", json!({"bodies": ["P"], "factor": 1, "factors": [1, 1.05, 1]})),
+        ] {
+            built.execute(command, &params).unwrap();
+        }
+        let (saved, rebuilt) = (opened.model.state(), built.model.state());
+        let (saved, rebuilt) = (saved.body("P").unwrap(), rebuilt.body("P").unwrap());
+        assert!((0..saved.body.face_count()).all(|i| {
+            saved.body.face_exact(i).zip(rebuilt.body.face_exact(i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, 1e-6))
+        }));
+        let said = difference(saved, Some(rebuilt));
+        assert_eq!(said.as_deref(), Some("its changed faces have an area of 7180.710 mm² saved, 1461.070 mm² rebuilt"));
+        super::MEASURED.with(|n| n.set(0));
+        assert_eq!(difference(rebuilt, Some(rebuilt)), None);
         assert_eq!(super::MEASURED.with(std::cell::Cell::get), 0, "a body that did not change is not measured");
     }
 
