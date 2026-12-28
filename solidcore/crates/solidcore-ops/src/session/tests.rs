@@ -1534,18 +1534,18 @@ fn an_operation_that_moved_a_near_end_is_tried_with_it_left() {
             || {
                 ran += 1;
                 if ran == 2 {
-                    return Err(crate::Error::Cancelled);
+                    return Err(Error::Cancelled);
                 }
                 CONTACTS.with(|c| c.borrow().note_near_end_moved());
-                Err(crate::Error::Refused {
+                Err(Error::Refused {
                     operation: "join",
                     reason: "a leak",
                 })
             },
-            |r: &crate::Result<()>| matches!(r, Ok(()) | Err(crate::Error::Cancelled)),
+            |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled)),
         )
     });
-    assert!(matches!(stopped, Err(crate::Error::Cancelled)));
+    assert!(matches!(stopped, Err(Error::Cancelled)));
     assert_eq!(ran, 2);
 }
 
