@@ -1708,6 +1708,10 @@ impl ComputedCommands {
     }
 }
 
+/// The mesh conversions that made no bodies, with the names they keep, and those that made some, with
+/// how many.
+type DeferredConversions = (Vec<(u64, Vec<String>)>, Vec<(u64, usize)>);
+
 /// A check an app that embeds the engine runs before every command ([`Session::set_command_check`]):
 /// it is shown the command's id, its parameters and the session (read only), and returns `Ok` to
 /// let the command run or `Err(reason)` to refuse it.
@@ -2080,6 +2084,10 @@ pub struct Session {
     /// whether the model is still older than the design they left.
     deferred_edits: Vec<u64>,
     deferred_dirty: bool,
+    /// The mesh conversions as they were before the first of those edits, unbuilt and built
+    /// ([`cmd::unbuilt_conversions`], [`cmd::built_conversions`]): what they make once the design is
+    /// evaluated takes its looks by it.
+    deferred_conversions: DeferredConversions,
     world_cache: std::sync::Mutex<Option<WorldCache>>,
     /// The welds' beads in the view (display only), shared with this session's copies.
     weld_beads: Arc<std::sync::Mutex<weld_beads::WeldBeads>>,
@@ -3312,6 +3320,7 @@ impl Session {
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
+            deferred_conversions: Default::default(),
             saved: doc.clone(),
             forms_prototype: None,
             doc,
@@ -4743,6 +4752,9 @@ impl Session {
 
     /// An edit changed feature `id` and left the design to be evaluated later.
     pub(crate) fn defer_edit(&mut self, id: u64) {
+        if !self.deferred_dirty {
+            self.deferred_conversions = (cmd::unbuilt_conversions(self), cmd::built_conversions(self));
+        }
         if !self.deferred_edits.contains(&id) {
             self.deferred_edits.push(id);
         }
@@ -4752,7 +4764,11 @@ impl Session {
     /// Evaluate the design deferred edits left, before something reads the model.
     pub(crate) fn flush_deferred_edits(&mut self) {
         if self.deferred_dirty {
+            let (unbuilt, built) = std::mem::take(&mut self.deferred_conversions);
             self.refresh();
+            // As after a command that evaluates at once. The next one finds the added parts there.
+            cmd::carry_looks_to_built(self, &unbuilt);
+            cmd::carry_looks_to_added(self, &built);
         }
     }
 
@@ -7758,6 +7774,7 @@ impl Session {
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
+            deferred_conversions: Default::default(),
             doc: self.doc.clone(),
             model: self.model.clone(),
             undo: Vec::new(),
@@ -8063,6 +8080,7 @@ impl Session {
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
+            deferred_conversions: Default::default(),
             doc: Arc::clone(&self.doc),
             model: Model::default(),
             undo: Vec::new(),

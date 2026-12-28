@@ -3781,6 +3781,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, TimelineEditResult { feature: id, recomputed: 0, restored: 0, failing: Vec::new(), note, param_warnings: Vec::new() });
     }
     if converts && set.get("body_names").is_some() {
+        if converted_before.is_empty() {
+            super::features::name_cleared_parts(s, id, &f.body_names);
+        }
         // Before it is built: where a part stands is read by its name.
         super::features::carry_places_to_renamed_parts(s, id, if converted_before.is_empty() { &f.body_names } else { &converted_before });
     }

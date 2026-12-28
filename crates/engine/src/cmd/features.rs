@@ -8803,6 +8803,38 @@ pub(super) fn drop_looks(doc: &mut solidcraft_doc::Document, names: &[String]) {
     }
 }
 
+/// The parts of the mesh conversion `id`, which makes no bodies now, whose names of `before` an edit
+/// cleared get the names they would be given once built. What is kept for such a part goes there as
+/// with any new name: under no name it would be lost before the part is there to take it (#38132
+/// review). A first part in the mesh's place takes the mesh's name, which keeps its own.
+pub(super) fn name_cleared_parts(s: &mut Session, id: u64, before: &[String]) {
+    let Some(f) = s.doc.feature(id) else { return };
+    let FeatureKind::MeshConvert { body, keep_mesh, .. } = &f.kind else { return };
+    let base = if *keep_mesh { format!("{body} Solid") } else { body.0.clone() };
+    let mut names = f.body_names.clone();
+    names.resize(names.len().max(before.len()), String::new());
+    for (i, old) in before.iter().enumerate() {
+        let cleared = names.get(i).is_some_and(|name| name.trim().is_empty()) && !old.trim().is_empty();
+        if !cleared || (i == 0 && !*keep_mesh) {
+            continue;
+        }
+        let start = solidcraft_doc::part_name_start(&base);
+        let numbered = (2_u32..).map(|n| format!("{start} ({n})"));
+        let own = (i == 0).then(|| base.clone()).into_iter().chain(numbered);
+        let free = |name: &String| !names.contains(name) && !named_elsewhere(s, id, &body.0, name);
+        let Some(name) = own.into_iter().find(free) else { continue };
+        if let Some(slot) = names.get_mut(i) {
+            *slot = name;
+        }
+    }
+    if names.iter().any(|name| !name.is_empty())
+        && names != f.body_names
+        && let Some(f) = s.doc_mut().feature_mut(id)
+    {
+        f.body_names = names;
+    }
+}
+
 /// The parts of the mesh conversion `id` that an edit gives other names than they had as `before`
 /// stay where they were moved to: a design of an earlier version keeps that by the body's name. All
 /// are read before any is written, as two names can be exchanged. A name another body has is left

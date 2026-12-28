@@ -11378,9 +11378,10 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.all = true;
             }
         }
-        // The solids of a mesh's parts past the first take the mesh's saved offset into their
-        // geometry, as Split Body's pieces do (`apply_piece_offset`).
-        FeatureKind::MeshConvert { body, method: crate::MeshConvertMethod::Reconstruct, .. } => {
+        // A solid in the mesh's place under another name, by either method, takes the mesh's saved
+        // offset into its geometry, as Split Body's pieces do (`apply_piece_offset`), unless a
+        // placement is stored under that name.
+        FeatureKind::MeshConvert { body, .. } => {
             let offset = st.and_then(|st| st.body(body)).and_then(|body| doc.model_body_offset(body)).filter(|m| !crate::is_identity(m));
             if let Some(offset) = offset {
                 hash_placement(offset, &mut h);

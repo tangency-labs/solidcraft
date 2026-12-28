@@ -193,6 +193,10 @@ fn step_text(b: &faces::Solid) -> Result<String> {
     } else {
         let mut hollows = Vec::with_capacity(b.voids.len());
         for v in &b.voids {
+            // A solid inside a hollow is a body of its own, which this file has no place for.
+            if !v.voids.is_empty() {
+                return Err(broken("have a hollow with a hollow of its own"));
+            }
             let shell = closed_shell(&mut w, v)?;
             hollows.push(w.add_distinct("ORIENTED_CLOSED_SHELL", &[s(""), Param::Derived, r(shell), logical(false)]));
         }

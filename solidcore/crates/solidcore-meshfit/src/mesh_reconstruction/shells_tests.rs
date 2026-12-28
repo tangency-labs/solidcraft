@@ -631,8 +631,9 @@ fn a_hollow_in_no_part_or_across_its_wall_is_refused() {
 }
 
 /// A small facet on its own between two parts far apart, which joining folds away, is no part's: the
-/// mesh is not all closed and stays whole, as with a larger one (#38132 review). A flat piece with
-/// both its sides written bounds nothing and changes nothing.
+/// mesh is not all closed and stays whole, as with a larger one (#38132 review). So it is beside a
+/// part, near enough to be taken for a facet of it, and on one of its corners. A flat piece with both
+/// its sides written bounds nothing and changes nothing.
 #[test]
 fn a_loose_facet_that_joining_folds_away_leaves_the_mesh_whole() {
     let far = [1_000_000., 0., 0.];
@@ -640,11 +641,11 @@ fn a_loose_facet_that_joining_folds_away_leaves_the_mesh_whole() {
         ([0., 0., 0.], [10., 10., 10.], false),
         (far, [1_000_010., 10., 10.], false),
     ]);
-    let with = |size: f64, both_sides: bool| {
+    let with_at = |at: Vec3, size: f64, both_sides: bool| {
         let mut mesh = two.clone();
         let n = mesh.positions.len() as u32;
         for (x, y) in [(0., 0.), (size, 0.), (0., size)] {
-            mesh.positions.push(Vec3::new(100. + x, y, 0.));
+            mesh.positions.push(at + Vec3::new(x, y, 0.));
         }
         mesh.triangles.push([n, n + 1, n + 2]);
         if both_sides {
@@ -652,7 +653,12 @@ fn a_loose_facet_that_joining_folds_away_leaves_the_mesh_whole() {
         }
         parts_of(&mesh).map(|parts| parts.len()).ok()
     };
+    let with = |size, both_sides| with_at(Vec3::new(100., 0., 0.), size, both_sides);
     assert_eq!(parts_of(&two).map(|parts| parts.len()).ok(), Some(2));
+    let beside = Vec3::new(10.1, 10.1, 10.1);
+    assert_eq!(with_at(beside, 0.1, false), Some(0), "beside a part");
+    let on_a_corner = Vec3::new(10., 10., 10.);
+    assert_eq!(with_at(on_a_corner, 0.1, false), Some(0), "on its corner");
     assert_eq!(with(0.1, false), Some(0), "a small one");
     assert_eq!(with(2., false), Some(0), "a larger one");
     assert_eq!(with(0.1, true), Some(2), "both sides of it");

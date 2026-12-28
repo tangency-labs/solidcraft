@@ -81,6 +81,11 @@ fn the_voids_of_a_solid_are_hollows_in_one_body() {
     assert_eq!(body.record().faces.len(), 18);
     let volume = body.volume_at(1e-6).unwrap();
     assert!((volume - (1000.0 - 8.0 - 27.0)).abs() < 1e-6, "volume {volume}");
+    // A hollow has none of its own: the inner one was left out without a word (#38132 review).
+    let mut nested = solid.clone();
+    nested.voids[1].voids = vec![moved(box_solid(1.0), [6.0, 6.0, 6.0])];
+    let refused = solid_from_faces(&nested).map(|_| ()).unwrap_err();
+    assert!(matches!(&refused, KernelError::Invalid(why) if why.contains("a hollow of its own")), "{refused:?}");
     // An open hollow is refused like an open outside.
     solid.voids[1].faces.pop();
     assert!(solid_from_faces(&solid).is_err());

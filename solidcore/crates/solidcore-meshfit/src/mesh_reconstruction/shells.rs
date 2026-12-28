@@ -105,7 +105,9 @@ pub fn separate_parts(
         // An open surface of its own that joining folded: a mesh that is not all closed stays whole.
         let of_no_shell = near.folded.iter().zip(&folded_of);
         let of_no_shell = of_no_shell.filter_map(|(facet, shell)| shell.is_none().then_some(facet));
-        if is_open(positions, of_no_shell) {
+        let open = !sides_left_open(positions, of_no_shell, written_at).is_empty();
+        let shells = shells.iter().flatten();
+        if open || has_a_loose_piece(positions, &near.written, &near.folded, shells, &folded_of) {
             return Ok(Vec::new());
         }
         // The folded facets after the ones that are left, as `folded_of` counts them.
@@ -380,14 +382,87 @@ fn owners<P: Ord>(
     Some(owner.into_iter().skip(left.len()).collect())
 }
 
-/// Whether `facets` leave a side open: over the corners as written, some side is run the one way more
-/// often than the other. A facet that has two of its corners in one place runs its sides both ways.
-fn is_open<'a>(positions: &[Vec3], facets: impl Iterator<Item = &'a [u32; 3]>) -> bool {
-    let at = |i: u32| positions.get(i as usize).copied().map(written_at);
+/// Whether an open surface of its own is among the `folded` facets that have a shell ([`owners`]): it
+/// was only near one, or meets it at a corner. A piece of a shell's surface closes one of the shell's
+/// sides at least, over corners joined on the shell's own scale, where nothing of it folds that the
+/// fitter would keep apart (#38132 review).
+fn has_a_loose_piece<'a>(
+    positions: &[Vec3],
+    left: &[[u32; 3]],
+    folded: &[[u32; 3]],
+    shells: impl Iterator<Item = &'a Vec<usize>>,
+    folded_of: &[Option<usize>],
+) -> bool {
+    let mut of_shell = BTreeMap::<usize, Vec<[u32; 3]>>::new();
+    for (facet, shell) in folded.iter().zip(folded_of) {
+        if let Some(shell) = *shell {
+            of_shell.entry(shell).or_default().push(*facet);
+        }
+    }
+    for (s, shell) in shells.enumerate() {
+        let Some(own) = of_shell.get(&s) else {
+            continue;
+        };
+        let mut facets: Vec<[u32; 3]> =
+            shell.iter().filter_map(|&i| left.get(i).copied()).collect();
+        facets.extend(own);
+        let corners = facets.iter().flatten();
+        let corners: Vec<Vec3> = corners
+            .filter_map(|&i| positions.get(i as usize).copied())
+            .collect();
+        let grid = JOIN * mesh_size(&corners).max(1e-300);
+        let place = |p: Vec3| p.to_array().map(|c| (c / grid + 0.5).floor() as i64);
+        let of_all = sides_left_open(positions, facets.iter(), place);
+        if of_all.is_empty() {
+            continue;
+        }
+        // The facets that share a side, a piece at a time.
+        let at = |i: u32| positions.get(i as usize).copied().map(place);
+        let sides = |f: &[u32; 3]| {
+            let [a, b, c] = f.map(at);
+            [(a, b), (b, c), (c, a)].map(|(a, b)| if b < a { (b, a) } else { (a, b) })
+        };
+        let mut by_side = BTreeMap::<_, Vec<usize>>::new();
+        for (i, facet) in own.iter().enumerate() {
+            for side in sides(facet) {
+                by_side.entry(side).or_default().push(i);
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for seed in 0..own.len() {
+            let mut waiting = vec![seed];
+            let mut piece = Vec::new();
+            while let Some(i) = waiting.pop() {
+                let Some(facet) = own.get(i).filter(|_| seen.insert(i)) else {
+                    continue;
+                };
+                piece.push(*facet);
+                for side in sides(facet) {
+                    // Taken out: each side is gone through once.
+                    waiting.extend(by_side.remove(&side).into_iter().flatten());
+                }
+            }
+            let open = sides_left_open(positions, piece.iter(), place);
+            if !open.is_empty() && open.is_subset(&of_all) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The sides `facets` leave open, with the corners of one `place` taken for one: those run the one way
+/// more often than the other. A facet that has two of its corners in one place runs its sides both ways.
+fn sides_left_open<'a, P: Ord>(
+    positions: &[Vec3],
+    facets: impl Iterator<Item = &'a [u32; 3]>,
+    place: impl Fn(Vec3) -> P + Copy,
+) -> BTreeSet<(Option<P>, Option<P>)> {
+    let at = |i: u32| positions.get(i as usize).copied().map(place);
     let mut runs = BTreeMap::new();
     for facet in facets {
-        let [a, b, c] = facet.map(at);
-        for (a, b) in [(a, b), (b, c), (c, a)] {
+        let [a, b, c] = *facet;
+        for (a, b) in [(a, b), (b, c), (c, a)].map(|(a, b)| (at(a), at(b))) {
             if a < b {
                 *runs.entry((a, b)).or_insert(0_i64) += 1;
             } else if b < a {
@@ -395,7 +470,8 @@ fn is_open<'a>(positions: &[Vec3], facets: impl Iterator<Item = &'a [u32; 3]>) -
             }
         }
     }
-    runs.values().any(|&over| over != 0)
+    let open = runs.into_iter().filter(|(_, over)| *over != 0);
+    open.map(|(side, _)| side).collect()
 }
 
 /// Gives every piece of `facets` without an `owner` the one shell it meets, facets that have a key of
