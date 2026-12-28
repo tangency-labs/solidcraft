@@ -21,7 +21,7 @@ The Edit Form panel opens with the primitive controls expanded. Enable
 **Compact Form editor** in Design preferences to put selection and transforms
 first and focus the panel on the active tool. In that layout, open **Primitive**
 to replace the starting shape, **Primitive dimensions** to set its dimensions
-and segments, or **CAD diagnostics** to run a CAD check.
+and segments, or **CAD diagnostics** to run a CAD check or the cage check.
 
 1. Choose the primitive's dimensions and segment counts before sculpting.
    Primitive settings lock after sculpting; the transform tools remain available.
@@ -167,6 +167,8 @@ and segments, or **CAD diagnostics** to run a CAD check.
    there the click inserts the loop without one, and Undo takes it back.
 5. Choose **Finish Form** to save the editable feature, or **Cancel Form**
    to discard the editing session. Edit the saved timeline feature to reopen it.
+   When the body check refuses the CAD body, the Form is fitted once more at a
+   fifth of the CAD tolerance, and that body is used if it passes.
 
 The topology section includes Fill Hole, Erase and Fill, Bridge, Collapse,
 Weld, Unweld, Thicken, creases and uniform subdivision. Fill Hole offers
@@ -276,12 +278,42 @@ retain one uncut neighbor. Subsequent edits must preserve the exact planar
 trim. The original endpoint handles and ordinal face aliases are retired.
 
 In the Form editor, **Thicken** duplicates an open base cage and joins the two
-skins at their rims. **Thickness** sets how far each copied control point moves
-along its cage normal. With **Sharp rims** off, existing rim creases keep their
-sharpness on both skins. Subdivision rounds uncreased rim edges, so the
-finished wall can be thinner than the cage offset. Turn **Sharp rims** on to
-give every rim edge full sharpness on both skins. Use **Reverse** to move the
-copy to the other side.
+skins at their rims. **Thickness** is the wall measured on the subdivision
+surface: at every control point off the rims the copy lies that far from the
+sheet, also where it is curved. In between it is within about 1 % on an evenly
+divided cylinder or sphere, and farther off on a coarse cage.
+
+On a fully sharp crease, also where it meets the rim, the copy lies that far
+from both sides, so a flat side stays flat. The wall is not exact:
+
+- where the two sides of a sharp crease fold by more than 120°: the copy's
+  crease stays at twice the thickness, so the wall is thinner there;
+- on the inside of a sharp fold whose faces are narrow: the copy's crease steps
+  at most three quarters of their width along them, but never moves by less
+  than the thickness, so the wall is thinner there. From a thickness of about
+  the width of the faces beside the crease at a fold of 90°, and four fifths of
+  it at 120°, the wall there is farther off the thickness than with each control
+  moved along its cage normal, and a little beyond that the copy folds over
+  itself;
+- where sharp edges part the faces round a point into three or more sides, as
+  at a corner of three: the point moves along the mean normal of its faces;
+- across a tight semi-sharp crease: it is rounded, and the copy follows its
+  normal;
+- where the surface folds beside a point, as beside a rim corner or the end
+  of a sharp crease dragged far in: the point moves as it would on the cage,
+  along the normal of its faces there or, on a sharp crease, along the mitre of
+  the cage's two sides;
+- anywhere in a Form that also holds a closed box of one face a side: no copy of
+  that box holds the thickness at every corner, so Thicken keeps the controls
+  that come closest, and the rest of the Form is close, not exact.
+
+With **Sharp rims** off, existing rim creases keep their sharpness on both
+skins and the wall is thinner at the rim; on, every rim edge is fully sharp on
+both skins and the wall holds there too. Where a crease of the sheet meets a
+rim creased on both sides of it, the wall's edge to the copy is as sharp as
+the softest of the three, and at a sharp rim point as sharp as that point, so
+the wall folds where the sheet does. Use **Reverse** to move the copy to the
+other side.
 
 To offset the fitted CAD surface by a specified distance, finish the open Form
 and apply **Surface Thicken** to the fitted sheet. A negative thickness reverses the offset. The
@@ -537,6 +569,28 @@ When autosave is enabled, recovery can reopen an unfinished Form with its
 accepted edits, staged companion Forms and Finish settings. Apply a tool's
 preview before relying on recovery to retain that change.
 
+**Weld** joins rims of base cages. **Weld by → Openings** joins one opening of
+this Form with an equal opening of another standalone Form. **Weld by →
+Distance** joins every two points on open rims that lie at most the given
+distance apart, at the point midway between them; points that chain through
+such pairs join as one, at their centre. **Weld with** chooses the partners:
+**This Form** welds the Form's own rims to each other, for example two pieces
+that an Unweld kept in one Form or a seam that was pulled shut by hand; another
+Form welds its rim points to this Form's rim points only. Points inside a
+surface never join, and two points of one face never join each other. With
+**This Form**, points selected before Weld opened limit it to those. The panel
+tells how many points the preview welds into how many. Weld refuses, and leaves
+the Form as it was, when no two points are that close, when a chain of close
+points would join two points of one face or put a point where another point of
+one of its faces already lies (set a smaller distance), and when the result
+would not be a valid cage, as when two pieces would touch at a single point or
+their faces run opposite ways round. Keep the distance smaller than the
+spacing of the points along the rims; for a wider gap use Openings or Bridge.
+Apply is one Undo step. For scripts, the
+`within` parameter of `form.prototype.topology` (tool `weld`) and of
+`form.prototype.weld` does the same, and the reply's `weld` gives `points` and
+`into`.
+
 To join two saved refined Forms, choose **Surface → Forms → Weld Refined
 Forms**. Pick both bodies in the active component. Each must have one
 coincident original opening. The preview checks the entire joined rim.
@@ -693,6 +747,53 @@ around the axis. **Unfreeze** and **Unfreeze all** free them again. Each
 change is one Undo step, and the frozen points are saved with the Form. Freezing
 a point of a Form Pipe stops it from following its path, like any other
 sculpting.
+
+### Cage check
+
+Ripples in a smooth Form, which a laminate mold or a glossy print shows, mostly start where its
+cage is irregular. **Check Form Cage** in the **CAD diagnostics** section finds those places
+without changing the Form. It counts four kinds and marks them in the view:
+
+- **Star points**, a point where other than four cage edges meet, or more than three on an open
+  rim (three is regular there, two is a corner). The patches around one cannot meet as smoothly
+  as elsewhere (see the seam kinds below). They are ringed in the warning colour.
+- **Faces with other than four sides**, such as a triangle or a pentagon. Subdivision turns the
+  middle of each into a star point. Their sides are drawn in the warning colour.
+- **T-points**, which only refining makes: a point on the side of a face, where an edge of a
+  finer neighbour ends. The surface stays regular there; the mark shows where the refinement
+  changes depth. They are ringed in the accent colour. The ends of a dissolved edge are not
+  T-points.
+- **Free edges**, the edges of one face only, with the number of open rims they make. They are
+  drawn in the accent colour.
+
+**Select** beside a count selects every element of that kind and switches the selection filter
+to Points, Edges or Faces (with All it stays on All), so the other tools work on them, Smooth
+on the star points for example. Points that cannot be picked, such as the fixed rim of a Form
+Surface, are left out, and are not marked either, so a count can be higher than the marks you
+see. While the check is on and its section open, the counts and marks follow every edit (a drag
+when it ends; while a Shift-drag extrudes, the marks wait for its end, as the new faces change
+what they mark). Folding the section stops the check and takes the marks away until it is opened
+again, so a large cage costs nothing while you do not look; **Hide cage check** turns it off.
+The check adds no Undo step.
+
+The check covers the whole Form: with symmetry on, a star point and its mirror partner count as
+two. A refined Form, and one with a dissolved edge, keep their faces as a hierarchy over a cage
+of four-sided faces: the panel shows the T-point count for them, and for the others the face
+count (always zero on a refined Form). On such a Form the star points are counted in the cage
+the subdivision runs on (the base cage refined, with its extrusions). A star point inside a
+dissolved region is counted, though no face you can select has it, so it is neither marked nor
+selectable. T-points and free edges are those of the faces you select; a quad cap or a
+boundary collapse counts as such faces. Neither the ends of a dissolved edge nor the tip of a
+collapsed side are T-points. A deleted face of a refined Form leaves a rim; its points are not
+T-points, and a point on that rim with four edges is not a star point either, since the deleted
+cells stay in that cage. Creases and sharp points are not taken into account: a star point on a
+crease is still listed. A derived trim wall's faces count toward the free edges and rims; its
+own points are not checked for star points or T-points.
+
+Scripts use `form.prototype.cage_check` (no parameters). The reply lists `star_points` (each
+with its `vertex`, its `valence` and whether it is on a `rim`), `n_gons` (`face` and `sides`),
+`t_points`, `free_edges` (each as its two points, the smaller first) and `open_rims`, with the
+same IDs the selection and the other Form commands take.
 
 ## Geometry and source references
 
@@ -862,6 +963,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.create` | Start a primitive Form |
 | `form.prototype.inspect` | Inspect the active editor |
 | `form.prototype.validate` | Check the active Form without changing it |
+| `form.prototype.cage_check` | List the star points, faces with other than four sides, T-points and free edges of the active Form's cage |
 | `form.prototype.refine` | Add local hierarchical leaves |
 | `form.prototype.insert_edge`, `form.prototype.insert_points`, `form.prototype.insert_loop` | Insert topology |
 | `form.prototype.match` | Associate an opening with CAD support |
