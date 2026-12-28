@@ -69,6 +69,15 @@ pub struct DialogOkParams {}
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DialogOkResult {}
 
+/// `ui.dialog_apply` takes nothing: it runs Apply in the app's open dialog.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DialogApplyParams {}
+
+/// Never produced: headless calls are refused, and the app runs Apply in its own dialog.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DialogApplyResult {}
+
 /// `edit.repeat` takes no parameters: it starts the last tool with its defaults.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

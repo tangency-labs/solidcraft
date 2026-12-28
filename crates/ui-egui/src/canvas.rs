@@ -21,6 +21,8 @@ use crate::dialogs::{Dialog, Kind};
 use crate::viewport::{Proj, projected_polygon};
 use solidcraft_theme::Tokens;
 
+mod weld_sizes;
+
 /// The offset handle's exact normal, kept for the one face and model currently drawn.
 struct OffsetHandleNormal {
     model: std::sync::Weak<solidcraft_engine::doc::ModelState>,
@@ -958,6 +960,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         }
     }
     weld_extent_arrows(app, ui, painter, proj, &mut d);
+    weld_sizes::show(app, ui, painter, proj, &mut d);
     weld_sections_view(app, ui, painter, proj, &mut d);
     weld_corners_view(ui, painter, proj, &mut d);
     weld_pieces_view(ui, painter, proj, &mut d);

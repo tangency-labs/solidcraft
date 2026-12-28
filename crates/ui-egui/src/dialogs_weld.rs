@@ -92,6 +92,10 @@ pub struct WeldDialog {
     /// Where the view drew the From/To arrows' heads on a sketch path that turns, this frame: a
     /// press there is theirs, not a pick of the curve under them.
     pub(crate) extent_grips: Vec<egui::Rect>,
+    /// Where the view's size arrows stand on the joint of the weld previewed (W63), and that joint ([`joint_key`]).
+    size_arrows: Option<(String, Vec<solidcraft_engine::doc::weld_build::SizeArrow>)>,
+    /// The same of the other side's own weld.
+    other_arrows: Option<(String, Vec<solidcraft_engine::doc::weld_build::SizeArrow>)>,
     /// The panel's own other side is the fillet behind the stem that Both turned on
     /// ([`fillet_behind`]): it goes with the T it was made for.
     fillet_behind: bool,
@@ -364,6 +368,10 @@ struct Built {
     /// For a fillet, how many times its throat its equal legs are in its corner, on the arrow side and on
     /// the other.
     legs_per_throat: [Option<f64>; 2],
+    /// What its size arrows stand on.
+    size_arrows: Option<solidcraft_engine::doc::weld_build::SizesShown>,
+    /// The same for the other side's own weld, with that weld alone.
+    other_arrows: Option<(solidcraft_engine::doc::weld_build::SizesShown, solidcraft_engine::doc::weld::WeldSettings)>,
     /// What it was built from: the weld and the model.
     from: (solidcraft_engine::doc::weld::WeldSettings, Arc<ModelState>),
 }
@@ -1448,7 +1456,10 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     // the pointer, painted over the view (no weld is built and no body made for it, so it never
     // lags and the model is not drawn again); the spots already clicked are the built preview
     let hover = match (&d.kind, &app.viewport.hover) {
-        (Kind::Weld(state), Some(crate::viewport::Hit::Face { body, index, point })) if state.panel.weld_type == WeldType::Spot => {
+        // (a stud placed by a click too, not one picked by its own part)
+        (Kind::Weld(state), Some(crate::viewport::Hit::Face { body, index, point }))
+            if state.panel.weld_type == WeldType::Spot || (state.panel.weld_type == WeldType::Stud && !state.panel.stud_picked) =>
+        {
             let snap = |v: f64| (v * 4.0).round() / 4.0;
             let across = state.panel.mm(&state.panel.size.d).filter(|v| *v > 0.0).unwrap_or(5.0);
             // the snapped point only says when to redraw: the disc sits at the point on the face
@@ -1573,6 +1584,10 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                             },
                             joint: Joint::read(picks, &settings, &world, &first),
                             legs_per_throat: solidcraft_engine::weld_beads::weld_legs_per_throat(&settings, &world),
+                            size_arrows: solidcraft_engine::weld_beads::weld_size_arrows(&settings, &world),
+                            other_arrows: settings
+                                .sides_apart()
+                                .and_then(|(_, other)| Some((solidcraft_engine::weld_beads::weld_size_arrows(&other, &world)?.one_of_two(), other))),
                             stake: solidcraft_engine::weld_beads::weld_is_stake(&settings, &world),
                             stake_size: solidcraft_engine::weld_beads::weld_stake_size(&settings, &world),
                             hole_shut: solidcraft_engine::weld_beads::weld_hole_shut(&settings, &world),
@@ -1686,6 +1701,11 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             return true;
         }
         if key == state.previewed {
+            // (told of a weld that does not build too: a size dragged too far can be dragged back)
+            let (told, beads) = built.beads.as_ref().map_or((&[][..], &[][..]), |preview| (&preview.notices[..], &preview.beads[..]));
+            state.jobs.found = members::look(&built);
+            state.size_arrows = built.size_arrows.map(|on| (built.joint.picks.clone(), on.laid(&built.from.0, told, beads)));
+            state.other_arrows = built.other_arrows.map(|(on, other)| (built.joint.picks.clone(), on.laid(&other, told, beads)));
             // the corners that turn either way get a ghost of the shape a click gives (pg2 W2):
             // built once more after the beads are shown, so the preview never waits for it
             let flare = state.panel.weld_type == WeldType::Fillet && built.from.0.weld_type == "butt";

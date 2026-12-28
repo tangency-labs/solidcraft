@@ -1812,6 +1812,65 @@ fn weld_equal_leg_hint_uses_the_parsed_number_and_hides_for_expressions() {
     }
 }
 
+/// W63: only the size a fillet is set by has an arrow, an empty box's at the size it shows (the equal leg of a5 is
+/// 5√2). A drag writes that box as typing does, bare in the design's unit, and throat and leg go together.
+#[test]
+fn only_the_size_that_is_set_has_an_arrow_w63() {
+    let mut state = WeldPanelState::default();
+    let sizes = |state: &WeldPanelState| state.arrow_sizes().into_iter().map(|(letter, text)| format!("{letter} {text}")).collect::<Vec<_>>();
+    state.size.a = "5".into();
+    assert_eq!(sizes(&state), ["a 5"]);
+    state.size_dragged("a", 6.0);
+    assert_eq!((state.size.a.as_str(), state.size.z.parse::<f64>().unwrap()), ("6", 6.0 * std::f64::consts::SQRT_2));
+    state.size_by_leg = true;
+    state.size_dragged("z", 10.0);
+    assert_eq!(sizes(&state), ["z 10"]);
+    (state.unequal_legs, state.size.z) = (true, "7.071".into());
+    state.size_dragged("z2", 8.5);
+    assert_eq!((state.size.z.as_str(), state.size.z2.as_str(), sizes(&state).len()), ("7.071", "8.5", 2));
+    state.weld_type = WeldType::Butt;
+    state.add_fillet = true;
+    assert!(sizes(&state).is_empty());
+    (state.weld_type, state.unit) = (WeldType::Fillet, ("in".into(), 25.4));
+    state.size_dragged("z1", 6.35);
+    assert_eq!(state.size.z1, "0.25");
+}
+
+/// W63: a curved face's height, a partial depth and a diameter have an arrow where they have a box, an empty box's at
+/// the size it is built with; a drag writes that box alone. A full, flat butt weld has none, nor a stud picked by its part.
+#[test]
+fn heights_depths_and_diameters_have_an_arrow_with_their_box_w63() {
+    let letters = |state: &WeldPanelState| state.arrow_sizes().into_iter().map(|(letter, _)| letter).collect::<Vec<_>>();
+    let mut state = WeldPanelState { face: Face::Convex, ..WeldPanelState::default() };
+    assert_eq!(letters(&state), ["a", "h"]);
+    state.size_dragged("h", 1.5);
+    assert_eq!((state.size.h.as_str(), state.arrow_sizes()[1].1.as_str()), ("1.5", "1.5"));
+    (state.weld_type, state.partial_penetration) = (WeldType::Butt, true);
+    state.size_dragged("s", 4.0);
+    assert_eq!((letters(&state), state.size.s.as_str()), (vec!["h", "s"], "4"));
+    (state.face, state.partial_penetration) = (Face::Flat, false);
+    assert!(letters(&state).is_empty());
+    state.weld_type = WeldType::Spot;
+    assert_eq!(state.arrow_sizes(), [("d", "5.0".to_owned())]);
+    state.size_dragged("d", 6.0);
+    assert_eq!((state.size.d.as_str(), state.size.h.as_str(), state.size.s.as_str()), ("6", "1.5", "4"));
+    (state.weld_type, state.stud_picked) = (WeldType::Stud, true);
+    assert!(letters(&state).is_empty());
+}
+
+/// H82 (W63): a corner's cutout filled has an arrow for what it has a box for: a curved face's height and a partial depth,
+/// never a throat or a leg.
+#[test]
+fn a_filled_corner_has_the_arrows_of_its_boxes_h82() {
+    let letters = |state: &WeldPanelState| state.arrow_sizes().into_iter().map(|(letter, _)| letter).collect::<Vec<_>>();
+    let mut state = WeldPanelState { face: Face::Convex, no_path: true, ..WeldPanelState::default() };
+    assert_eq!(letters(&state), ["h"]);
+    (state.weld_type, state.partial_penetration) = (WeldType::Butt, true);
+    assert_eq!(letters(&state), ["h", "s"]);
+    (state.weld_type, state.face) = (WeldType::Fillet, Face::Flat);
+    assert!(letters(&state).is_empty());
+}
+
 /// B15-U4, W391: the leg box takes the throat's own weld: 3 / cos 30° in a 60 degree corner, a sheet's 1.41
 /// as 1.994; a box that says the same size already stays as written.
 #[test]

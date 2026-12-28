@@ -147,7 +147,7 @@ mod side_foot;
 mod size_arrows;
 mod size_side;
 pub(crate) mod sized;
-mod open_foot;
+mod sizes_shown;
 mod slits;
 mod slots;
 mod square_seam;
@@ -198,9 +198,7 @@ pub use shared::{LessShared, end_corners, less_shared, round_corner, smooth_corn
 pub use side_by_side::rods_as_flare;
 pub use size_arrows::{SizeArrows, size_arrows};
 pub use size_side::{fillet_leg_per_throat, fillet_legs_per_throat, other_side_alone};
-pub use mitre::on_mitre;
-pub use one_foot::{clicked_lengths, one_foot_clicked};
-pub use side_by_side::rods_as_flare;
+pub use sizes_shown::{CornerFilled, Seam, SizeArrow, SizesShown, sizes_on_path, sizes_shown};
 pub(crate) use whole_faces::asked as asked_whole;
 pub use whole_faces::{one_in_halves, one_in_pieces};
 

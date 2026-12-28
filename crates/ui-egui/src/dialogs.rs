@@ -988,6 +988,8 @@ pub struct Dialog {
     pub(crate) pick_refused: Option<&'static str>,
     /// A right-click in the viewport asked for OK ([`right_click`]); taken on the next frame.
     pub(crate) confirm: bool,
+    /// That OK is the window's Apply ([`confirm_again`]): the window stays open for the next feature.
+    confirm_again: bool,
     /// Folded to its header (the shared disclosure chevron).
     pub collapsed: bool,
     reset_scroll: bool,
@@ -1460,6 +1462,7 @@ impl Dialog {
             awaiting_pick: false,
             pick_refused: None,
             confirm: false,
+            confirm_again: false,
             collapsed: false,
             reset_scroll: true,
             preview_enabled: true,
@@ -5135,6 +5138,12 @@ fn title(k: &Kind) -> &'static str {
     }
 }
 
+/// Whether the window has Apply beside OK (the Weld panel's reads New weld bead): it makes a new
+/// feature, not one of a pattern's copies, of a kind that is [`repeatable`].
+fn repeats(d: &Dialog) -> bool {
+    d.editing.is_none() && !d.extra.contains_key("pattern") && repeatable(d)
+}
+
 /// Whether a new feature of this dialog's kind can be applied and the dialog kept open for the
 /// next one (#6940): several extrusions from one sketch, fillets or holes in a row. Press Pull
 /// works on the face it was opened on, so it ends with OK.
@@ -7993,7 +8002,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let (ok_label, close_label) = action_labels(&d.kind);
     // A window with Apply ends its run with Done, not OK (#6940); windows without Apply keep OK.
-    let repeatable = d.editing.is_none() && !d.extra.contains_key("pattern") && repeatable(&d);
+    let repeatable = repeats(&d);
     let ok_label = if repeatable && ok_label == "OK" { tr("ui.dialog_done") } else { ok_label };
     // What the footer's OK takes, for the check in the view's corner too (#6709).
     use crate::tool_form::host::{SecondaryAction, ToolActions, ToolHeader, ToolHost};
@@ -8304,6 +8313,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let enter_applies = enter_applies(&d);
     let report_active = app.issue_report.draft.is_some();
     let confirm = std::mem::take(&mut d.confirm);
+    let again = std::mem::take(&mut d.confirm_again);
     // A bare Enter in sketch Mirror goes on to the empty line field first (#24829).
     let moved_on = enter_free
         && nothing_focused
@@ -8318,6 +8328,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && (enter || canvas_enter || (enter_free && nothing_focused) || confirm)
     {
         ok = true;
+        apply_again |= again;
         // Shift+Enter makes an Extrude a new body, whatever it would have joined or cut (#18455).
         // Only a key press does: the OK button and a rebound OK key keep the dialog's choice.
         // The Shift is the one the Enter press itself carried, not the keyboard's state when the
@@ -8892,6 +8903,45 @@ pub(crate) fn confirm(app: &mut SolveApp) {
             app.set_status(text, false);
         }
     }
+}
+
+/// Dialog Apply (`ui.dialog_apply`, a key of the user's choosing, #24180): runs the open dialog's Apply on
+/// the next frame, as its button does. Where a dialog has none, the status line says so.
+pub(crate) fn confirm_again(app: &mut SolveApp) {
+    match app.dialog.as_mut() {
+        Some(d) if enter_applies(d) && repeats(d) => (d.confirm, d.confirm_again) = (true, true),
+        _ => {
+            let text = tr!(app, "ui.dialog_apply_none").to_owned();
+            app.set_status(text, false);
+        }
+    }
+}
+
+/// Dialog Apply's and Dialog OK's keys while the open dialog's value box has the keyboard, where a click in the
+/// view puts it for a size to be typed (#24180). True where one ran; the key is then used up. Only a function key
+/// or a Ctrl chord: any other key types there (with Alt and AltGr too) or moves the cursor, and is the box's. No
+/// other command's key runs.
+pub(crate) fn confirm_by_key(app: &mut SolveApp, ctx: &egui::Context) -> bool {
+    let focus = ctx.memory(|memory| memory.focused());
+    if focus.is_none() || focus != app.dialog.as_ref().and_then(Dialog::value_focus) {
+        return false;
+    }
+    let presses: Vec<crate::keymap::ChordKey> = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed && !c.repeat).collect());
+    for press in presses {
+        let function = (egui::Key::F1..=egui::Key::F35).contains(&press.key);
+        if !function && (!press.raw.command || press.raw.alt) {
+            continue;
+        }
+        let run: fn(&mut SolveApp) = match crate::keymap::command_for(app, &crate::keymap::key_name(press.key, press.raw)) {
+            Some("ui.dialog_apply") => confirm_again,
+            Some("ui.dialog_ok") => confirm,
+            _ => continue,
+        };
+        run(app);
+        ctx.input_mut(|i| i.consume_key(press.raw, press.key));
+        return true;
+    }
+    false
 }
 
 /// Empty pen and finger taps use the same validation and application as OK.
@@ -17943,6 +17993,19 @@ mod right_click_tests {
             h.frames(1);
         }
         assert_eq!(h.app.session.doc.features.len(), features + 1, "the key made the Mirror feature");
+    }
+
+    /// #24180: Dialog Apply's key says so with no dialog open and in one without Apply (Mirror), which stays open.
+    #[test]
+    fn a_key_bound_to_dialog_apply_says_so_where_there_is_no_apply() {
+        for open in [false, true] {
+            let mut h = if open { mirror() } else { Harness::new() };
+            crate::keymap::bind(&mut h.app, "ui.dialog_apply", "F9", false).unwrap();
+            h.step(&json!({"key": "F9"})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.status.as_ref().map(|(text, _, _)| text.as_str()), Some(tr!(h.app, "ui.dialog_apply_none")));
+            assert_eq!(h.app.dialog.is_some(), open);
+        }
     }
 
     #[test]

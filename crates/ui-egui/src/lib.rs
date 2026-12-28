@@ -3572,6 +3572,11 @@ impl SolveApp {
             dialogs::confirm(self);
             return;
         }
+        // Dialog Apply runs its Apply (#24180).
+        if id == "ui.dialog_apply" {
+            dialogs::confirm_again(self);
+            return;
+        }
         // A tool or dialog started, for usage statistics (`usage_stats`), even if it is cancelled.
         #[cfg(feature = "usage-stats")]
         if self.session.count_usage

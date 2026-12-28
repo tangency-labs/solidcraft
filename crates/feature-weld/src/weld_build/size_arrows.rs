@@ -6,14 +6,18 @@ use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::Body;
 use solidcraft_kernel::api::{Plane, Vec3};
 
-use super::{FaceSurface, FilletFace, FilletPick, FilletSize, TOUCH, Vec2, arr, corner_with_openings, edge_break, face_surface, far_pick, fillet_joints, fillet_size, gapped, joint_faces, joint_picks, lying_of, on_face, picked, ring_at, tack_paths, vadd, vscale, vsub, vunit};
+use super::{
+    FaceSurface, FilletFace, FilletPick, FilletSize, TOUCH, Vec2, WeldNotice, arr, corner_with_openings, edge_break, face_surface, far_pick,
+    fillet_joints, fillet_size, gapped, joint_faces, joint_picks, lying_of, on_face, picked, ring_at, run_length, tack_paths, to_segment, vadd,
+    vscale, vsub, vunit,
+};
 use crate::up_to;
 use crate::weld::WeldSettings;
 
 /// A fillet's size arrows ([`size_arrows`]); its directions are unit ones.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SizeArrows {
-    /// The point of the root they stand on: its middle.
+    /// The point of the root they stand on: its middle, or the middle of what is welded ([`Self::where_laid`]).
     pub base: [f64; 3],
     /// Along each leg, on the joint's first face (z1) and on its second (z2): for an edge picked at a part's
     /// foot, up that part and along the one it stands on.
@@ -24,6 +28,8 @@ pub struct SizeArrows {
     pub(super) stretch: [[f64; 3]; 2],
     /// The line the weld's lengths are told along, from end to end: the root, or across a gap the foot's edge.
     pub(super) root: [[f64; 3]; 2],
+    /// From that line to the root.
+    off: [f64; 3],
 }
 
 pub(super) fn middle([a, b]: [[f64; 3]; 2]) -> [f64; 3] {
@@ -63,7 +69,7 @@ pub fn size_arrows(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<SizeArro
     let longest = c.runs.iter().copied().max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))?;
     let stretch = longest.map(at);
     let throat = direction_between(vscale(legs[0], -1.0), legs[1])?;
-    Some(SizeArrows { base: middle(stretch), legs, throat, stretch, root: [at(c.from), at(c.to)] })
+    Some(SizeArrows { base: middle(stretch), legs, throat, stretch, root: [at(c.from), at(c.to)], off: [0.0; 3] })
 }
 
 /// [`size_arrows`] of a joint whose faces do not meet in a straight corner, from the planes they have where they are
@@ -109,7 +115,7 @@ fn at_one_place(s: &WeldSettings, parts: &[(&str, &Body)], pick: &FilletPick, fl
     let down = [up_to::across_to(&planes[0], &planes[1])?, up_to::across_to(&planes[1], &planes[0])?];
     let base = up_to::line_meets_plane(up_to::foot(&planes[0], at)?, down[0], &planes[1])?;
     let (legs, off) = (down.map(|way| vscale(way, -1.0)), vsub(base, at));
-    Some(SizeArrows { base, legs, throat: direction_between(down[0], legs[1])?, stretch: line.map(|p| vadd(p, off)), root: line })
+    Some(SizeArrows { base, legs, throat: direction_between(down[0], legs[1])?, stretch: line.map(|p| vadd(p, off)), root: line, off })
 }
 
 /// How often the place where two curved faces come nearest is looked for again from the last one.
@@ -144,7 +150,23 @@ impl SizeArrows {
     /// ways `legs`.
     pub(super) fn along(stretch: [[f64; 3]; 2], legs: [[f64; 3]; 2]) -> Option<Self> {
         let throat = direction_between(vscale(legs[0], -1.0), legs[1])?;
-        Some(Self { base: middle(stretch), legs, throat, stretch, root: stretch })
+        Some(Self { base: middle(stretch), legs, throat, stretch, root: stretch, off: [0.0; 3] })
     }
 
+    /// Moved to the middle of the first stretch welded, where the weld `s` is laid on a part of its joint
+    /// (From/To, intermittent lengths) as its builder `told`.
+    #[must_use]
+    pub fn where_laid(self, s: &WeldSettings, told: &[WeldNotice]) -> Self {
+        let on_root = |stretch: [[f64; 3]; 2]| (to_segment(middle(stretch), self.root) <= TOUCH).then(|| stretch.map(|p| vadd(p, self.off)));
+        let stretch = told.iter().find_map(|notice| match notice {
+            WeldNotice::Sections { sections, .. } => sections.iter().filter(|p| !p.skip).find_map(|p| on_root(p.ends)),
+            WeldNotice::PathRun { ends } => {
+                let ([start, length], way) = (s.extent?, direction_between(ends[0], ends[1])?);
+                let to = (start + length).min(run_length(*ends));
+                on_root([start, to].map(|t| vadd(ends[0], vscale(way, t))))
+            }
+            _ => None,
+        });
+        stretch.map_or(self, |stretch| Self { base: middle(stretch), stretch, ..self })
+    }
 }

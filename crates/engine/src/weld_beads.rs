@@ -1468,6 +1468,17 @@ pub fn weld_legs_per_throat(settings: &WeldSettings, world: &ModelState) -> [Opt
     solidcraft_doc::weld_build::fillet_legs_per_throat(settings, &parts)
 }
 
+/// What the size arrows of a weld of `settings` stand on in the model `world`
+/// ([`solidcraft_doc::weld_build::sizes_shown`], on a sketch [`solidcraft_doc::weld_build::sizes_on_path`]). For a thread of
+/// its own, like the preview.
+pub fn weld_size_arrows(settings: &WeldSettings, world: &ModelState) -> Option<solidcraft_doc::weld_build::SizesShown> {
+    if let Some(path) = solidcraft_doc::weld_path::float_path(settings, world) {
+        return solidcraft_doc::weld_build::sizes_on_path(settings, &path.ok()?);
+    }
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::sizes_shown(settings, &parts)
+}
+
 /// Whether the picks of `settings` name a curved joint on the model `world`, one the curved bead
 /// builder takes ([`solidcraft_doc::weld_build::curved::by_picks`]): quick enough for the window
 /// thread.

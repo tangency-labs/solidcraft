@@ -57,6 +57,53 @@ impl WeldPanelState {
         })
     }
 }
+
+impl WeldPanelState {
+    /// The sizes the view draws an arrow for (W63): the ones the weld is set by that have a box now, each with
+    /// what its box shows.
+    pub(crate) fn arrow_sizes(&self) -> Vec<(&'static str, String)> {
+        let drawn: &[&str] = match self.weld_type {
+            WeldType::Fillet => &["a", "z", "z1", "z2", "h"],
+            WeldType::Butt | WeldType::Plug => &["s", "h"],
+            WeldType::Edge => &["h"],
+            WeldType::Spot | WeldType::Stud => &["d"],
+            WeldType::Seam | WeldType::Surfacing | WeldType::Tack | WeldType::Interface => &[],
+        };
+        let letters: Vec<&'static str> = self.size_letters().into_iter().filter(|letter| drawn.contains(letter)).collect();
+        let empty = stand_ins(self, &letters);
+        let shown = |(letter, empty): (&'static str, String)| {
+            let text = match letter {
+                "a" => &self.size.a,
+                "z" => &self.size.z,
+                "z1" => &self.size.z1,
+                "z2" => &self.size.z2,
+                "h" => &self.size.h,
+                "s" => &self.size.s,
+                _ => &self.size.d,
+            };
+            (letter, if text.trim().is_empty() { empty } else { text.clone() })
+        };
+        letters.into_iter().zip(empty).map(shown).collect()
+    }
+
+    /// The size `letter` dragged in the view to `mm`: its box, and the other of throat and leg, as if typed.
+    pub(crate) fn size_dragged(&mut self, letter: &str, mm: f64) {
+        let (before, text) = (equal_size(self).to_owned(), self.shown(mm));
+        match letter {
+            "a" => self.size.a = text,
+            "z" => self.size.z = text,
+            "z1" => self.size.z1 = text,
+            "z2" => self.size.z2 = text,
+            "h" => self.size.h = text,
+            "s" => self.size.s = text,
+            _ => self.size.d = text,
+        }
+        follow_leg(self, &before);
+    }
+}
+
+/// The equal leg the fillet has from its a or z box, `per_throat` times a throat; the basic throat's
+/// while that box is empty.
 fn kept_leg(state: &WeldPanelState, per_throat: f64) -> Option<f64> {
     if equal_size(state).trim().is_empty() {
         return state.basic_size("a").map(|a| a / state.unit.1 * per_throat);

@@ -42,7 +42,7 @@ mod rims;
 mod walls;
 
 pub use ends::{seam_goes_on, shaped_ends};
-pub(crate) use walls::{WallEdge, corner_gap, hopper_end, wall_edges, walls_weld};
+pub(crate) use walls::{WallEdge, corner_gap, hopper_end, wall_edges, wall_seam, walls_weld};
 
 /// The toes' default width across a touching mitre (mm, 18 Dec).
 pub const MITRE_TOES: f64 = 4.0;
@@ -982,9 +982,8 @@ fn seam_paths([(a, fa), (b, fb)]: [(&Body, usize); 2], inside: bool, picked: &[[
         let held: Vec<usize> = picked.iter().filter_map(|&q| nearest(q)).collect();
         // and the round between two edges picked: one bead along all three
         let ends = |e: &CutEdge| [e.pts[0], e.pts[e.pts.len() - 1]];
-        let meets = |e: &CutEdge, p: [f64; 3]| {
-            edges.iter().any(|o| o.edge != e.edge && held.contains(&o.edge) && ends(o).iter().any(|&q| near(p, q)))
-        };
+        let meets =
+            |e: &CutEdge, p: [f64; 3]| edges.iter().any(|o| o.edge != e.edge && held.contains(&o.edge) && ends(o).iter().any(|&q| near(p, q)));
         let between = |e: &CutEdge| {
             let [p, q] = ends(e);
             let chord = sub(q, p);
@@ -1007,6 +1006,27 @@ fn seam_paths([(a, fa), (b, fb)]: [(&Body, usize); 2], inside: bool, picked: &[[
         _ => path,
     };
     Ok((vec![path], skins))
+}
+
+/// The straight stretches of the seam [`mitre_weld`] lays its bead along, across a gap in its middle, each with the unit
+/// way out between the two parts' skins beside it. `None` where no seam is read.
+pub(crate) fn straight_seams(picks: [(&Body, usize); 2], inside: bool) -> Option<Vec<([[f64; 3]; 2], [f64; 3])>> {
+    let [(a, fa), (b, fb)] = picks;
+    let into = scale(normal(a, fa)?, mitre_gap(a, fa, b, fb)?);
+    let edges = [outline(cut_edges(a, fa, normal(a, fa)?)), outline(cut_edges(b, fb, normal(b, fb)?))];
+    let skin = |body: &Body, edges: &[CutEdge], p: [f64; 3]| {
+        let near = edges.iter().filter_map(|e| Some((body.closest_to_point(&[], &[e.edge], p).ok().flatten()?, e.skin)));
+        let (near, skin) = near.min_by(|x, y| x.0.distance.total_cmp(&y.0.distance))?;
+        body.face_normal_at(skin, near.to.into()).ok().flatten().map(arr)
+    };
+    let (paths, _) = seam_paths(picks, inside, &[]).ok()?;
+    let straight = paths.iter().flatten().filter(|pts| is_straight(pts)).filter_map(|pts| {
+        let ends = [*pts.first()?, *pts.last()?];
+        let middle = scale(add(ends[0], ends[1]), 0.5);
+        let out = unit(add(skin(a, &edges[0], middle)?, skin(b, &edges[1], add(middle, into))?));
+        Some((ends.map(|end| add(end, scale(into, 0.5))), out))
+    });
+    Some(straight.collect())
 }
 
 /// `path` without what runs on past an end of the seam `mate`, which lies along it.
