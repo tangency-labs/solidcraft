@@ -717,3 +717,140 @@ fn a_wall_moved_beside_a_round_on_an_edge_by_0_75_0_is_kept_and_said() {
     let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(ToString::to_string)).collect();
     assert!(matches!(errors.as_slice(), [one] if one.contains("move the face first")), "{errors:?}");
 }
+
+/// #42589: a fillet that a cut ended later looks the same as one that rests on an edge, and the face
+/// that cut it still moves. A 40 x 24 pocket with corners of 6 in a 60 x 40 x 10 plate, opened by a
+/// slot 16 wide, wider than what is left of the pocket's end between the corners. The pocket's side
+/// beside such a corner was moved wrong, without the corner, and is refused.
+#[test]
+fn the_side_of_a_slot_that_cut_into_a_pocket_s_corners_still_moves() {
+    let slot = json!({"body": "P", "faces": [[25, 8, 5]]});
+    // by hand: the slot past the pocket, from y -8 to 8 + d
+    let made = |d: f64| {
+        let r = 6.0_f64;
+        let past = |y: f64| {
+            let u = y - 6.0;
+            16.0 * u - 0.5 * (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin())
+        };
+        let pocket = 40.0 * 24.0 - (4.0 - PI) * r * r;
+        10.0 * (60.0 * 40.0 - pocket - 10.0 * 12.0 - past(8.0) - past(8.0 + d))
+    };
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -20, 0], "length": 60, "width": 40, "height": 10, "operation": "new", "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -12, -1], "length": 40, "width": 24, "height": 12, "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[-20, -12, 5], [-20, 12, 5], [20, -12, 5], [20, 12, 5]], "radius": 6}));
+    run(&mut s, "solid.box", json!({"corner": [0, -8, -1], "length": 31, "width": 16, "height": 12, "operation": "cut", "targets": ["P"]}));
+    let before = volume(&mut s);
+    assert!(rel(before, made(0.0)) < 1e-9, "{before}, want {}", made(0.0));
+    for d in [0.5, -0.5] {
+        for (command, more) in [
+            ("solid.offset_face", json!({"distance": -d})),
+            ("solid.replace_face", json!({"target": {"origin": [25, 8.0 + d, 5], "normal": [0, -1, 0]}})),
+        ] {
+            let mut params = slot.clone();
+            params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            run(&mut s, command, params);
+            let got = volume(&mut s);
+            assert!(rel(got, made(d)) < 1e-9, "{command} by {d}: {got}, want {}", made(d));
+            run(&mut s, "edit.undo", json!({}));
+        }
+        run(&mut s, "solid.transform_face", json!({"body": "P", "face": [25, 8, 5], "translate": [0, d, 0]}));
+        let got = volume(&mut s);
+        assert!(rel(got, made(d)) < 1e-9, "transformed by {d}: {got}, want {}", made(d));
+        run(&mut s, "edit.undo", json!({}));
+        let side = json!({"body": "P", "faces": [[0, 12, 5]], "distance": d});
+        let e = s.execute("solid.offset_face", &side).unwrap_err().to_string();
+        assert!(e.contains("move the face first, then make the fillet"), "the pocket's side by {d}: {e}");
+    }
+}
+
+/// A block with a wall 8 thick and 12 high at x 0 and a round of 4 at its foot, whose floor a cut took
+/// away from x 2 on, with part of the round.
+struct CutFoot;
+
+impl CutFoot {
+    const BLOCK: [&str; 2] = [
+        r#"{"corner": [-8, 0, -10], "length": 30, "width": 20, "height": 10, "operation": "new", "body_name": "P"}"#,
+        r#"{"corner": [-8, 0, 0], "length": 8, "width": 20, "height": 12, "operation": "join", "targets": ["P"]}"#,
+    ];
+
+    fn block(s: &mut Session) {
+        for corner in Self::BLOCK {
+            run(s, "solid.box", serde_json::from_str(corner).unwrap());
+        }
+        run(s, "solid.fillet", json!({"body": "P", "edges": [[0, 10, 0]], "radius": 4}));
+    }
+
+    /// The box that cuts, as a body of its own (`T`) or straight out of the block.
+    fn tool(s: &mut Session, own: bool) {
+        let mut params = json!({"corner": [2, -1, -11], "length": 21, "width": 22, "height": 30});
+        let how = if own { json!({"operation": "new", "body_name": "T"}) } else { json!({"operation": "cut", "targets": ["P"]}) };
+        params.as_object_mut().unwrap().extend(how.as_object().unwrap().clone());
+        run(s, "solid.box", params);
+    }
+
+    /// The volume by hand with the cut from x `c`.
+    fn volume(c: f64) -> f64 {
+        let r = 4.0_f64;
+        let g = |u: f64| 0.5 * (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin());
+        20.0 * ((8.0 + c) * 10.0 + 8.0 * 12.0 + r * c - (g(r) - g(r - c)))
+    }
+}
+
+/// The same with a cut along a foot fillet that takes the whole floor beside it: by a box, and by a
+/// body older than the fillet that is taken off with Combine, so that its faces are older too. Saved
+/// and opened again, the faces move the same.
+#[test]
+fn the_face_of_a_cut_along_a_foot_fillet_still_moves() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-cut-foot-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for combined in [false, true] {
+        let mut s = Session::default();
+        if combined {
+            CutFoot::tool(&mut s, true);
+        }
+        CutFoot::block(&mut s);
+        if combined {
+            run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"}));
+        } else {
+            CutFoot::tool(&mut s, false);
+        }
+        let before = volume(&mut s);
+        assert!(rel(before, CutFoot::volume(2.0)) < 1e-9, "combined {combined}: {before}, want {}", CutFoot::volume(2.0));
+        let path = dir.join(format!("{combined}.sc"));
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path}));
+        for (which, s) in [("made", &mut s), ("opened", &mut opened)] {
+            for d in [0.5, -0.5] {
+                run(s, "solid.offset_face", json!({"body": "P", "faces": [[2, 10, -5]], "distance": d}));
+                let got = volume(s);
+                assert!(rel(got, CutFoot::volume(2.0 + d)) < 1e-9, "{which}, combined {combined}, by {d}: {got}, want {}", CutFoot::volume(2.0 + d));
+                run(s, "edit.undo", json!({}));
+                let wall = json!({"body": "P", "faces": [[0, 10, 8]], "distance": d});
+                let e = s.execute("solid.offset_face", &wall).unwrap_err().to_string();
+                assert!(e.contains("move the face first, then make the fillet"), "{which}, combined {combined}, the wall by {d}: {e}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A round that rests on an older face's edge stays refused with other features after it: a face moved
+/// elsewhere, a hole, a sketch.
+#[test]
+fn a_round_on_a_slot_s_edge_is_refused_with_features_after_it_too() {
+    let part = RibBySlot { side: 1.0 };
+    let mut s = part.drawn(0.0, 0.0);
+    part.round(&mut s, 0.0);
+    run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [[-3, 7, 5]], "distance": 0.5}));
+    run(&mut s, "solid.cylinder", json!({"base": [-30, -10, -1], "radius": 2, "height": 30, "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "sketch.create", json!({"name": "A", "plane": "XY"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = volume(&mut s);
+    for by in [0.5, -0.5] {
+        let e = s.execute("solid.offset_face", &json!({"body": "P", "faces": [[5, -4, 5]], "distance": by})).unwrap_err().to_string();
+        assert!(e.contains("move the face first, then make the fillet"), "by {by}: {e}");
+        assert!(rel(volume(&mut s), before) < 1e-12, "by {by}: unchanged");
+    }
+}
