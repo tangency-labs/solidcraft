@@ -936,8 +936,10 @@ pub const SCX_BASE_LIST: &str = "xtask/scx-base.txt";
 /// modelling or file crate. Any SolidCraft crate may depend on them. scx-profile and scx-planar
 /// joined it by Brett's ruling D48 (round 26): value types and pure maths with no body state;
 /// anything that touches a body goes through the kernel. scx's own list holds both since scx
-/// 38785afab (c11), in its order here; its field crates joined it by scx 822abaf35b (c23).
+/// 38785afab (c11), in its order here; its field crates joined it by scx 822abaf35b (c23), and
+/// scx-base, what scx-num's memory and error types stand on, by scx 893e3fc449 (c38).
 pub const SCX_BASE: &[&str] = &[
+    "scx-base",
     "scx-num",
     "scx-field",
     "scx-field-eval",
