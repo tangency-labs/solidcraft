@@ -2010,9 +2010,10 @@ fn pass_from_seam(
             let trim = p.trim;
             let as_made = PassState::of(k, b, stopped, trim)?;
             as_given.put_back(k, b, stopped, trim);
-            let turned = crate::attempts::run_nested("ops.pass.turning_crossed_sphere_seams", || {
-                pass_turning_seams_sound(k, b, p, stopped, spheres)
-            });
+            let turned =
+                crate::attempts::run_nested("ops.pass.turning_crossed_sphere_seams", || {
+                    pass_turning_seams_sound(k, b, p, stopped, spheres)
+                });
             match turned {
                 Ok(Ok(made)) => return Ok(Ok(made)),
                 Err(e) if e.is_cancelled() => return Err(e),

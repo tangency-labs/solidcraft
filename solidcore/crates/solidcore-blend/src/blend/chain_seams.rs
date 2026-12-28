@@ -34,7 +34,9 @@
 //! failure, after one of a rail across a seam, or where the blend built but cut the sphere's seam:
 //! a chamfer whose rail crosses the seam twice between two points of a closed rim can build with
 //! most of its band missing (solidcraft#22901). It keeps the pass only where its result is as
-//! sound as its input. Its seam is not put back after the blend ([`seams_back`] puts back
+//! sound as its input: a small ball's trim curves, made again on the turned sphere, can come out
+//! with coincident control points (the cone's case above), and that round keeps its refusal. Its
+//! seam is not put back after the blend ([`seams_back`] puts back
 //! cylinders): back at the old ruling it would cross the round's end again, as
 //! [`crate::blend::seam_pieces`] leaves its turns.
 //!

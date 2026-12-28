@@ -1,8 +1,8 @@
 //! A round or chamfer on a hole's opening through a closed face whose seam runs beside the
 //! opening, in the band the blend covers, without meeting it (solidcore#3459): the same solid
 //! with the seam turned elsewhere is the reference. A seam is the surface's parameterisation, so
-//! the two blends are one result: the same volume and the same faces. A pin that is a true cone
-//! keeps main's refusal: no cone's seam is turned.
+//! the two blends are one result: the same volume and the same faces. A pin that is a true cone,
+//! and a ball, keep main's refusal: the seam is turned on cylinders only.
 //! A round of a bore's rim that builds with the seam where it is keeps that result (#20532).
 //! And the round at the foot of a pipe that touches the circle between a tank and its dome, however
 //! the seams lie (SolidCraft #41861).
@@ -524,8 +524,9 @@ fn sweep(build: &dyn Fn(f64) -> Body, at: [f64; 3], size: f64, seams: &[f64], tw
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// The refusal main gives a round on a true cone's opening beside its seam: no cone's seam is
-/// turned (a turned cone builds an invalid blend, #3459).
+/// The refusal main gives a round on a true cone's opening beside its seam (a sphere's is status
+/// 1006): the pre-turn takes cylinders only (a turned cone or sphere builds an invalid blend,
+/// #3459).
 /// The corner step that fails names itself by its kind (`CornerEdgesNotComputed`).
 const CORNER_EDGE: &str = concat!(
     "BlendFailed { class: CornerEdgesNotComputed, status: 1001, phrase: \"corner_edges_not_computed: ",
@@ -571,35 +572,26 @@ fn round_of_a_hole_through_a_cone_beside_its_seam_refuses_as_on_main() {
     refuses(&build, [20.0, -9.0, 5.0 + r], 0.5, &seams, CORNER_EDGE);
 }
 
-/// SolidCraft #22901: a ball's seam beside the opening is turned away as a cylinder's is. The
-/// round was refused here (status 1006).
 #[test]
-fn round_of_a_hole_through_a_sphere_beside_its_seam_is_the_one_away_from_it() {
-    all_fixes();
+fn round_of_a_hole_through_a_sphere_beside_its_seam_refuses_as_on_main() {
     // a ball r 5 at the origin, a vertical through hole r 1 at x 2.5; its top opening spans
     // asin(1 / 2.5) = 23.6 degrees either side of +X
-    let rounded = |seam: f64| {
+    let build = |seam: f64| {
         let ball = make_sphere([0.0; 3], 5.0).unwrap();
         let spin = (seam - seam_angle(&ball)).to_radians();
         ball.transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], spin).unwrap())
             .unwrap();
         let hole = make_cylinder([2.5, 0.0, -10.0], 1.0, 20.0).unwrap();
-        let b = boolean(ball, hole, BooleanOp::Subtract).unwrap().unwrap();
-        let whole = volume(&b);
-        let e = edge_near(&b, [2.5, 1.0, 17.75_f64.sqrt()]);
-        blend(&b, Blend::Round, &[e], &[0.5], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("seam at {seam}: {e:?}"));
-        b.check_solid().unwrap();
-        whole - volume(&b)
+        boolean(ball, hole, BooleanOp::Subtract).unwrap().unwrap()
     };
-    let away = rounded(180.0);
-    for seam in [25.0, 27.0, 29.0, 31.0, 33.0] {
-        let beside = rounded(seam);
-        assert!(
-            (beside / away - 1.0).abs() < 1e-5,
-            "seam at {seam}: {beside} against {away}"
-        );
-    }
+    let seams = [25.0, 27.0, 29.0, 31.0, 33.0];
+    refuses(
+        &build,
+        [2.5, 1.0, 17.75_f64.sqrt()],
+        0.5,
+        &seams,
+        "Status(1006)",
+    );
 }
 
 /// What a blend takes off the plate (round a pocket) or puts on it (round a boss) along the rim
