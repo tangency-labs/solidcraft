@@ -78,28 +78,7 @@ pub fn closed_curve(c: &EvalCurve) -> bool {
         && same_point(ctrl.first(), ctrl.last(), extent)
 }
 
-/// Whether the tensor spline closes on itself along each direction: its knots clamped at both
-/// ends of that direction (so its boundary rows are its edges) and its first and last control
-/// rows the same points with the same weights. Control point `(i, j)` is `ctrl[j·count[0] + i]`.
-/// A degree whose required knot count overflows cannot close in that direction.
-pub fn closed(
-    degree: [usize; 2],
-    knots: &[Vec<f64>; 2],
-    count: [usize; 2],
-    ctrl: &[[f64; 4]],
-) -> [bool; 2] {
-    let [nu, nv] = count;
-    if nu.checked_mul(nv) != Some(ctrl.len()) || nu < 2 || nv < 2 {
-        return [false; 2];
-    }
-    let Some(extent) = net_extent(ctrl) else {
-        return [false; 2];
-    };
-    let same = |a, b| same_point(ctrl.get(a), ctrl.get(b), extent);
-    let u = clamped(degree[0], nu, &knots[0]) && (0..nv).all(|j| same(j * nu, j * nu + nu - 1));
-    let v = clamped(degree[1], nv, &knots[1]) && (0..nu).all(|i| same(i, (nv - 1) * nu + i));
-    [u, v]
-}
+pub use solidcore_nurbs::plan::uv::closed;
 
 fn cartesian(c: &[f64; 4]) -> Option<Vec3> {
     (c[3] != 0.0).then(|| Vec3::new(c[0] / c[3], c[1] / c[3], c[2] / c[3]))
@@ -603,7 +582,7 @@ mod tests {
                         c[0] + last[0],
                         c[1] + last[1],
                         c[2] + last[2],
-                        c[3] + last[3],
+                        c[3] + if z == 0.0 { last[3] } else { 0.0 },
                     ]
                 } else {
                     *c
@@ -612,6 +591,47 @@ mod tests {
             }
         }
         EvalSurface::nurbs([2, 1], [u_knots, vec![0.0, 0.0, 1.0, 1.0]], [6, 2], ctrl)
+    }
+
+    #[test]
+    fn proportional_ring_weights_preserve_the_net_and_wrap_both_ways() {
+        let knots = vec![0., 0., 0., 0.25, 0.5, 0.75, 1., 1., 1.];
+        let EvalSurface::Nurbs(ring) = ring([0.; 4], knots.clone()) else {
+            panic!("a spline")
+        };
+        let ctrl = ring.ctrl();
+        for (factor, scale) in [(1. + 1e-6, 1.), (0.5, 8.), (2., 0.125)] {
+            let mut net = ctrl.to_vec();
+            for (i, h) in net.iter_mut().enumerate() {
+                let w = if i % 6 == 5 { factor * scale } else { scale };
+                *h = h.map(|x| x * w);
+            }
+            let s = EvalSurface::nurbs(
+                [2, 1],
+                [knots.clone(), vec![0., 0., 1., 1.]],
+                [6, 2],
+                net.clone(),
+            );
+            let EvalSurface::Nurbs(kept) = &s else {
+                unreachable!()
+            };
+            assert_eq!(kept.ctrl(), net.as_slice());
+            let dom = domain(&s);
+            assert_eq!(dom.period, [Some(1.), None]);
+            for (u, outside) in [(0.02, 1.02), (0.98, -0.02)] {
+                let p = s.derivs(u, 0.4).unwrap().0;
+                assert!(s.derivs(outside, 0.4).unwrap().0.dist(p) < 1e-12);
+                let uv = project(&s, &dom, p, Some([1. - u, 0.4]), 1e-9).unwrap();
+                assert!((unwrap(uv[0], u, dom.period[0]) - u).abs() < 1e-9);
+                assert!((uv[1] - 0.4).abs() < 1e-9);
+            }
+            // Keep the Cartesian endpoint fixed but spoil the common ratio.
+            net[5] = net[5].map(|x| x * (1. + 2e-9));
+            assert_eq!(
+                closed([2, 1], &[knots.clone(), vec![0., 0., 1., 1.]], [6, 2], &net),
+                [false; 2]
+            );
+        }
     }
 
     #[test]

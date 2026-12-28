@@ -1648,7 +1648,7 @@ impl QueryBrep for &mut Brep {
 
 /// `CalculateAnInternalPoint` on `b` (see [`QueryBrep`]).
 fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
-    interior_line_points(k, b, f, 0.45, true)?
+    interior_line_points(k, b, f, &[0.45], true)?
         .into_iter()
         .next()
         .ok_or_else(|| SolidError::topology(OP, TopologyFailure::NoInteriorPoint))
@@ -1664,6 +1664,21 @@ fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
 ///
 /// As [`calculate_an_internal_point`], but for a face with no interior interval.
 pub fn interior_line_samples(k: &Kernel, b: &mut Brep, f: FaceId, at: f64) -> Result<Vec<Point3>> {
+    interior_line_points(k, b, f, &[at], false)
+}
+
+/// [`interior_line_samples`] at each of the fractions `at`, from one pass over the lines: all the
+/// points of the first fraction, then those of the next.
+///
+/// # Errors
+///
+/// As [`interior_line_samples`].
+pub fn interior_line_samples_each(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    at: &[f64],
+) -> Result<Vec<Point3>> {
     interior_line_points(k, b, f, at, false)
 }
 
@@ -1672,7 +1687,7 @@ fn interior_line_points<B: QueryBrep>(
     k: &Kernel,
     b: B,
     f: FaceId,
-    at: f64,
+    at: &[f64],
     first_only: bool,
 ) -> Result<Vec<Point3>> {
     // locals
@@ -1741,7 +1756,7 @@ fn interior_line_points<B: QueryBrep>(
 
 /// The points [`interior_line_points`] asks for, from 20 constant-V then 20 constant-U lines:
 /// each runs across the whole of `uv_dom`, and their constant parameters are spread over
-/// `spread`. The last argument is the zone tolerance, the fraction of an interval a point is
+/// `spread`. The last argument is the zone tolerance, the fractions of an interval points are
 /// taken at, and whether the first point is enough.
 fn points_on_uv_lines<B: QueryBrep>(
     k: &Kernel,
@@ -1750,9 +1765,9 @@ fn points_on_uv_lines<B: QueryBrep>(
     classification: &mut CurveClassification<UvLineHandle>,
     uv_dom: &Extent2d,
     spread: &Extent2d,
-    (src_zone_tol_3d, at, first_only): (f64, f64, bool),
+    (src_zone_tol_3d, at, first_only): (f64, &[f64], bool),
 ) -> Result<Vec<Point3>> {
-    let mut points = Vec::new();
+    let mut points: Vec<(usize, Point3)> = Vec::new();
 
     // first for constant U then V isoparameter lines
     for ii in 0..2 {
@@ -1804,10 +1819,14 @@ fn points_on_uv_lines<B: QueryBrep>(
                     else {
                         continue;
                     };
-                    let curve_parameter = ivl.interval.evaluate(at);
-                    let Ok(uv3) = uv_crv.evaluate_point(k, curve_parameter) else {
-                        continue;
-                    };
+                    let taken: Vec<(usize, Point3)> = at
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(n, &at)| {
+                            let uv = uv_crv.evaluate_point(k, ivl.interval.evaluate(at)).ok()?;
+                            Some((n, uv))
+                        })
+                        .collect();
                     // pSurface: the face's surface, read after the classification's
                     // edits (it stays the same surface)
                     let Some(surf) = uv_objects.brep().face(f)?.surface.as_ref() else {
@@ -1822,20 +1841,23 @@ fn points_on_uv_lines<B: QueryBrep>(
                         )
                         .into_error());
                     };
-                    let Ok(p) = surf.evaluate_point(k, Point2::new(uv3.x, uv3.y)) else {
-                        continue;
-                    };
-                    points.push(p);
-                    if first_only {
-                        return Ok(points);
+                    for (n, uv3) in taken {
+                        let Ok(p) = surf.evaluate_point(k, Point2::new(uv3.x, uv3.y)) else {
+                            continue;
+                        };
+                        if first_only {
+                            return Ok(vec![p]);
+                        }
+                        points.push((n, p));
                     }
                 }
             }
         }
     }
 
-    // arrive here when no curve classify to face: none
-    Ok(points)
+    // none when no curve classifies to the face
+    points.sort_by_key(|&(n, _)| n);
+    Ok(points.into_iter().map(|(_, p)| p).collect())
 }
 
 /// Whether the UV line from `start` to `end` maps to one point of face `f`'s surface
