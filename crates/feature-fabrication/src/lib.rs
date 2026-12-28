@@ -9,6 +9,7 @@ pub mod finger_joint;
 pub mod finger_joint_body;
 pub mod machinability;
 pub mod machinability_body;
+pub mod nest_1d;
 pub mod ops;
 pub mod overhang;
 pub mod plate_contact;
