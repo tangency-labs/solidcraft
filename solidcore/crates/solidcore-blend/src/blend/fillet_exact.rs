@@ -95,9 +95,9 @@ use crate::blend::fillet_exact::class::{
     inscribed_radius, lines_meet, meet, meridians_cross, pair_plane_form, point_and_normal, OP,
 };
 pub use crate::blend::fillet_exact::class::{
-    arc_section_implicit, chord_implicit, circle_chord_feet, circle_chord_implicit, class_surface,
-    classify_ball_on_collapsed_offset, classify_blend_spine, classify_supports, BlendQuadric,
-    BlendSpine, ClassInputs, ExactBlend, QuadricKind,
+    arc_section_implicit, chord_implicit, circle_chord_feet, circle_chord_implicit,
+    circle_chord_wedge, class_surface, classify_ball_on_collapsed_offset, classify_blend_spine,
+    classify_supports, BlendQuadric, BlendSpine, ClassInputs, ExactBlend, QuadricKind,
 };
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId};
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType};
@@ -602,6 +602,11 @@ pub enum CollapsedBallZone {
 /// notch's axis, is that (before, judged by the plane square to the edge, which holds the
 /// axis, it was built and the intersection of the round with the side failed). Where the side
 /// face misses the touch point the end is judged by the plane square to the edge, as before.
+/// So it is where the side is flat and holds the ball's centre too (half a rod's end rounded or
+/// chamfered at the rod's radius, its flat side through the axis): that plane is the one square
+/// to the edge, it cuts the ball in the blend's own section, and the blend ends on it in that
+/// section. A round is judged so only where every edge at that end is convex
+/// (`edges_at_end_convex`).
 ///
 /// An end at a vertex of one of `joined` (the session's other blended edges) is where the
 /// chain runs on into the next round: the Join places that
@@ -629,7 +634,7 @@ pub enum CollapsedBallZone {
 pub fn ball_zone_open_at_an_end(
     ops: &mut dyn FilletSolverOps,
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     radius: Option<f64>,
     joined: &[EdgeId],
     contacts: &[Option<[Point2; 2]>],
@@ -651,7 +656,7 @@ pub fn ball_zone_open_at_an_end(
 pub fn ball_zone_state(
     ops: &mut dyn FilletSolverOps,
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     radius: Option<f64>,
     joined: &[EdgeId],
     contacts: &[Option<[Point2; 2]>],
@@ -685,6 +690,7 @@ pub fn ball_zone_state(
     let ivl = edge::interval(b, e)?;
     let tol = b.tolerance();
     let approx = ops.solver().approx_tol_3d;
+    let chamfer = ops.solver().chamfer.is_some();
     let mid = curve.evaluate_point(k, ivl.evaluate(0.5))?;
 
     // each face's quadric there and its offset by the ball; (solidcore #2652) a face of no
@@ -835,16 +841,24 @@ pub fn ball_zone_state(
         // point on the other face: the round ends in that face, its end running down to the
         // touch point on the other face's edge with it, so its rail on the other face is that
         // one point on the face's boundary and it takes the whole of the face there
-        // (a face not judged, its drop failing, is not taken to hold it)
+        // (a face not judged, its drop failing, is not taken to hold it). A flat side
+        // that holds the ball's centre too is not that: it cuts the ball in the blend's own
+        // section, so the blend ends on it in that section, whole, down to the touch point,
+        // and the end is judged by the plane square to the edge, as any other. (Not for a
+        // round with a concave edge at that end, a wall's foot or a notch's floor: there the
+        // two ends' arcs are made one across the touch point, a pole of the ball's face,
+        // which must keep a vertex)
         let side_holds_touch = match (touches_at_one_point(&other), faces.get(usize::from(c == 0)))
         {
             (true, Some(other_face)) => {
                 let crossed = side_faces_crossed(k, b, e, v, along, tol)?.unwrap_or_default();
-                match fixed_centre(&here, &other, v, approx)
-                    .and_then(|centre| other_face.foot(centre))
-                {
-                    Some(touch) if !crossed.is_empty() => {
+                let centre = fixed_centre(&here, &other, v, approx);
+                match centre.and_then(|c| Some((c, other_face.foot(c)?))) {
+                    Some((centre, touch)) if !crossed.is_empty() => {
                         faces_hold(k, b, &crossed, touch, approx)? == Some(true)
+                            && !(faces_hold(k, b, &crossed, centre, approx)? == Some(true)
+                                && all_flat(k, b, &crossed)?
+                                && (chamfer || edges_at_end_convex(k, b, e, v, tol)?))
                     }
                     _ => false,
                 }
@@ -1106,6 +1120,46 @@ fn faces_hold(
         }
     }
     Ok(Some(true))
+}
+
+/// Not the fork's: whether every face of `faces` is flat.
+///
+/// # Errors
+///
+/// Those of the topology lookups and the evaluations.
+fn all_flat(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<bool> {
+    for &f in faces {
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            return Ok(false);
+        };
+        if !surface.is_planar(k, EFF_ZERO)?.is_planar {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Not the fork's: whether every edge at the edge `e`'s end `at` (its vertex), `e` among them,
+/// is convex: the material turns less than half a turn about each.
+///
+/// # Errors
+///
+/// Those of the topology lookups and the sector tests.
+fn edges_at_end_convex(k: &Kernel, b: &mut Brep, e: EdgeId, at: Point3, tol: f64) -> Result<bool> {
+    use crate::blend::fillet_solver::p5::is_concave_edge;
+    use crate::topology::{edge, vertex};
+    let (start, end) = edge::start_end_vertices(b, e)?;
+    for v in [start, end].into_iter().flatten() {
+        if vertex::point(b, v)?.distance(at) > tol {
+            continue;
+        }
+        for x in vertex::edges(b, v, None)? {
+            if is_concave_edge(k, b, x)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Not the fork's (#16768): whether a round's definition is a rolling ball's of one radius
@@ -2211,7 +2265,7 @@ fn keep_circle_chord(
     inputs: ClassInputs,
     fillet_geom: Option<FilletGeomId>,
 ) -> Result<()> {
-    use crate::surface::procedural_blend::chamfer::ChamferDefinition;
+    use crate::surface::procedural_blend::chamfer::{ChamferDefinition, StationSize};
     let refused = |why| SolidError::invalid_input(OP_CIRCLE_CHORD, why);
     let (spine, feet) =
         circle_chord_feet(blend).ok_or_else(|| refused("the class gives the chamfer no feet"))?;
@@ -2233,14 +2287,21 @@ fn keep_circle_chord(
     };
     let s = ops.solver();
     let chamfer = match s.chamfer {
-        Some(c) if c.station_setbacks().is_some() => {
+        Some(c) if c.station_size().is_some() => {
             // A station-wise chamfer (equal setbacks or two) solves its offsets at the feet's
             // own tangent-plane wedge, which on curved supports differs from the edge's
             // reference wedge stored on `c`. Re-evaluate `c.size` at the circle's constant
             // feet wedge and verify the solved offsets match it within tolerance.
-            let local = ChamferDefinition::new(c.size, feet_wedge()?)?.at_every_station()?;
+            let wedge = if matches!(c.station_size(), Some(StationSize::Angle(_))) {
+                circle_chord_wedge(blend)
+                    .ok_or_else(|| refused("the class gives the chamfer's feet no wedge"))?
+            } else {
+                feet_wedge()?
+            };
+            let local = c.at_wedge(wedge)?;
             if !local.holds(offsets) {
-                let own = local.offsets()?;
+                // (lengths: the offset an angle's own face has is 0 or negative at a low angle)
+                let own = local.offsets()?.map(f64::abs);
                 if own.iter().zip(offsets).any(|(a, b)| {
                     !matches!(
                         (a - b).abs().partial_cmp(&inputs.tol),

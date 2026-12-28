@@ -398,6 +398,21 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
                 "surfaces/cov-patch-open-box-rim-and-stitch-closes-it.json:b3",
             ],
         ),
+        // a cylinder that solidcore wrote as a cone of no angle, before #13815: it comes back as
+        // the cylinder it is, on the cone's frame (these four faces are the only such cones here)
+        (
+            set(&[
+                ".faces[*].surface.half_angle",
+                ".faces[*].surface.kind: cone -> cylinder",
+                ".faces[*].surface.radius",
+                ".faces[*].surface.radius_at_origin",
+            ]),
+            &[
+                "fillets/11991-chamfer-cylinder-edge-ending-on-a-round-tangent-line.json:b1",
+                "fillets/11991-round-cylinder-edge-ending-on-a-round-tangent-line.json:b1",
+                "fillets/3650-round-plate-edge-past-a-foot-round-onto-a-curved-rib-r2.json:b1",
+            ],
+        ),
         // a plane through three points: the kernel's plane holds no record of which kind it
         // came from, and the flat export never writes this kind
         (
@@ -494,6 +509,13 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
             set(&[".edges[*].curve.end[*]"]),
             &["assemblies/cov-contact-check-touching-faces-do-not-overlap.json:b725"],
         ),
+        // a line from -217.7 to -6.9 along z, whose end comes back 2.8e-14 mm off: one rounding
+        // step of a number the size of its start, which the kernel's line, point plus its vector,
+        // is worked out from. The edge's tolerance is 2e-5
+        (
+            set(&[".edges[*].curve.end[*]"]),
+            &["fillets/38397-floor-round-a-hair-under-the-upright-ones.json:b8"],
+        ),
         // six blend faces of a cut wall, each on a part of its net (face 10 on u 629.5 to 764.0 of
         // 299.2 to 767.6; the other corpus blends span their nets whole). Adopting the
         // definition (`procedural_blend::convert::adopt_definitions`) sets the face's surface
@@ -561,6 +583,17 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
         (
             "surfaces/cov-reverse-normal-then-thicken-goes-down.json:b1",
             with(&[&plane]),
+        ),
+        // a rational sheet face used on its reverse side: the turn's classes, plus its
+        // pcurves' points and its surface's net and knot lengths
+        (
+            "surfaces/stitch-half-turned-blunt-nose-to-its-mirror-image.json:b2",
+            with(&[&[
+                ".faces[*].loops[*].edges[*].pcurve.points[*][*]",
+                ".faces[*].surface.homogeneous: length",
+                ".faces[*].surface.u_knots: length",
+                ".faces[*].surface.v_knots: length",
+            ]]),
         ),
     ] {
         out.insert(b.to_owned(), classes);

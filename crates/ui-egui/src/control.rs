@@ -24,11 +24,12 @@
 //! - `ui.click {x, y, button?, shift?}`, `ui.move {x, y}`: real
 //!   pointer input in screen points; `ui.scroll {x, y, delta}`: mouse-wheel input in
 //!   points (zooms); `ui.key {key, cmd?, shift?}`, `ui.text {text}`
-//! - `ui.screenshot {path?}`: PNG of the window; `ui.render {path, width?, height?, grid?, axes?, labels?}`:
+//! - `ui.screenshot {path?}`: PNG of the window; `ui.render {path, width?, height?, grid?, axes?, threads?, labels?}`:
 //!   render of the model with the current camera, drawn on the app's GPU device, or by the CPU
 //!   rasterizer in the web app and where the device cannot draw it (the reply's `renderer` names
 //!   which), in the window's theme, with the section the viewport shows (no window needed); the
-//!   ground grid and the origin's axes as the window shows them, unless `grid` or `axes` says
+//!   ground grid and the origin's axes as the window shows them, unless `grid` or `axes` says;
+//!   cosmetic thread marks unless `threads` is false
 //! - `ui.icon_audit {reset?, stop?}`: collect/drain requested icon names, resolved masters and placeholder flags;
 //! - `ui.panel_fixture {enabled?, preset?, translucency_percent?, reduced_motion?}`: opt-in synthetic content in the real panel host;
 //!   `{}` observes the current host, probe and Session without ticking or model commands
@@ -357,7 +358,9 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     // never fits the view. It adds no undo step either, so the history stays short and the check
     // below placed the world, the last step's shown moves included, before every step: about 50
     // ms a step on a large assembly, most of the time a script playing a study live took.
-    let shows_only = fit_id == "motion.play" && params.get("preview").and_then(Value::as_bool) == Some(true);
+    // Nor does a reading.
+    let shows_only = (fit_id == "motion.play" && params.get("preview").and_then(Value::as_bool) == Some(true))
+        || solidcraft_engine::control_pending::command_reads_only(fit_id);
     // Placement failure does not establish an empty model. Keep its camera and
     // let the existing placement diagnostic explain the unavailable world.
     let was_empty = fit_command && !shows_only && history_may_fit && app.session.world_state().is_ok_and(|world| world.bodies.is_empty());
@@ -475,8 +478,20 @@ fn form_validation_refusal(app: &SolveApp, steps: &[Value]) -> Option<&'static s
 /// step runs as `engine.execute` runs it; the first failure stops the batch and, with
 /// `rollback` (the default), the design goes back to its checkpoint. Step failures are part of
 /// the reply; refusals (`engine.batch unavailable: …`) come before anything runs, so the client
-/// can send the steps one by one instead.
+/// can send the steps one by one instead. A dry run (`discard`) leaves the user's library picks as
+/// they were: its client puts back only the design.
 fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
+    let held = q.discard.then(|| crate::library_picks::Held::of(&app.preferences));
+    let outcome = checked_batch(app, q);
+    if let Some(held) = held {
+        held.put_back(&mut app.preferences);
+        crate::library_picks::sync(&mut app.session, &app.preferences);
+    }
+    outcome
+}
+
+/// [`batch`], its picks held.
+fn checked_batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     let steps = &q.commands;
     if steps.len() > MAX_BATCH {
         return err(format!("engine.batch: commands must be an array of at most {MAX_BATCH} steps"));
@@ -566,7 +581,10 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     let clock = timing::Clock::start();
     // The time of the readings answered ahead on a copy, before the run here (in `total_ms`).
     let mut ahead_ms = 0.0;
-    let checkpoint = if rollback { app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    // A held one: it takes no place of the checkpoints kept for a person, an agent or a tool, and none
+    // that its steps take pushes it out.
+    let own = json!({"internal": true, "held": true});
+    let checkpoint = if rollback { app.run("edit.checkpoint", own).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
     let mut failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
     let mut results = Vec::with_capacity(steps.len());
     // Whether the step before left the design for the next edit to evaluate.
@@ -951,6 +969,8 @@ struct ViewLook {
     plain_cap: bool,
     one_hatch: bool,
     guides: solidcraft_engine::view::Guides,
+    /// Draw the marks of cosmetic threads, as the viewport does.
+    threads: bool,
 }
 
 impl ViewLook {
@@ -984,7 +1004,7 @@ impl ViewLook {
             palette.background_middle = middle.map(|[r, g, b]| solidcraft_viewport::Rgb(r, g, b));
         }
         let one_hatch = preferences.section_hatch == crate::prefs::SectionHatch::One;
-        ViewLook { palette, section, plain_cap, one_hatch, guides }
+        ViewLook { palette, section, plain_cap, one_hatch, guides, threads: true }
     }
 
     /// `session` seen by `cam` in this look.
@@ -996,7 +1016,7 @@ impl ViewLook {
             solidcraft_engine::view::world_curve_parts,
             &self.palette,
             self.guides,
-            true,
+            self.threads,
         )
         .map_err(|e| e.to_string())?;
         scene.plain_cap = self.plain_cap;
@@ -1172,7 +1192,7 @@ fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&
     // refuses a feature fails it as it does for a command from the window).
     if agent_background_checks() {
         app.session.settle_feature_checks(false);
-        return crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), run);
+        return in_chat_turn(app, req, run);
     }
     // An agent's request reads and answers with every feature checked, as a script's does: the
     // checks the window left running end first, and its own evaluations wait for theirs. A
@@ -1188,12 +1208,24 @@ fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&
     // Links such a model brings into the design are read again later within its folders.
     let brought_in =
         req.app_only.then(|| request_scope_for_control(&app.session, req).ok().flatten().map(|scope| (app.session.doc.clone(), scope))).flatten();
-    let out = crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), run);
+    let out = in_chat_turn(app, req, run);
     if let Some((before, scope)) = brought_in {
         crate::linked_source::remember_links_brought_in(&before.links, &app.session.doc.links, &scope);
     }
     app.docs.app_only_caller = app_only;
     app.session.set_background_checks(background);
+    out
+}
+
+/// Run `run` within the chat turn `req` came from, if any.
+fn in_chat_turn(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&mut SolveApp) -> Outcome) -> Outcome {
+    if let Some(why) = crate::agent_chat::refuses_going_back(&mut app.agent_chat, &mut app.session, req) {
+        return err(why);
+    }
+    let out = crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), run);
+    if let Outcome::Done(reply) = &out {
+        crate::agent_chat::checkpoint_taken(&mut app.agent_chat, &mut app.session, req, reply);
+    }
     out
 }
 
@@ -1229,7 +1261,28 @@ pub(crate) fn host_save(app: &mut SolveApp, req: &ControlRequest) -> bool {
     true
 }
 
+/// Add the design's revision right before and right after a command ran to its reply
+/// (`revisions`, beside `ok`): a client that sends several commands sees whether anyone else
+/// changed the design in between, also while its command waited or computed.
+pub(crate) fn say_revisions(reply: &mut Value, before: u64, after: u64) {
+    if let Value::Object(o) = reply {
+        o.insert("revisions".into(), json!({"before": before, "after": after}));
+    }
+}
+
 fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
+    if !matches!(req.method.as_str(), "engine.execute" | "command") {
+        return run_request(app, ctx, req);
+    }
+    let before = app.session.design_revision();
+    let mut out = run_request(app, ctx, req);
+    if let Outcome::Done(reply) = &mut out {
+        say_revisions(reply, before, app.session.design_revision());
+    }
+    out
+}
+
+fn run_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
     let level = match request_param_check(&req.method, &req.params) {
         Ok(level) => level,
         Err(e) => return err(e),
@@ -1438,7 +1491,11 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         // What is selected, described for an agent (the MCP server adds it to every reply).
         "document.selection" => ok(document_selection(app, in_chat_turn)),
         // A host that keeps the files itself (an editing embed, #8517).
-        "document.export" => wrap(crate::documents::export(&mut app.session)),
+        "document.export" => {
+            // As a save, it has the part where a release still computing puts it.
+            crate::joint_drag::land(app);
+            wrap(crate::documents::export(&mut app.session))
+        }
         "document.import" => wrap(crate::documents::import(app, p)),
         "document.saved" => wrap(crate::documents::saved(&mut app.session, p)),
         "document.close" => wrap(crate::documents::close_clean(app, p)),
@@ -1769,7 +1826,9 @@ fn ui_triad(app: &SolveApp) -> Outcome {
 
 /// `ui.confirm {accept?}`: the Delete confirmation.
 fn ui_confirm(app: &mut SolveApp, q: params::Confirm) -> Outcome {
-    let Some(a) = q.accept else { return ok(json!({"pending": app.menu.confirm.as_ref().map(|c| c.report.clone())})) };
+    let Some(a) = q.accept else {
+        return ok(json!({"pending": app.menu.confirm.as_ref().filter(|c| c.session == app.session.uid).map(|c| c.report.clone())}));
+    };
     if crate::delete::confirm(app, a) { ok(json!({"accepted": a})) } else { err("nothing is waiting for a confirmation") }
 }
 
@@ -2390,7 +2449,7 @@ struct ModelRender {
 }
 
 impl ModelRender {
-    fn draw(self, session: &solidcraft_engine::Session) -> Outcome {
+    fn draw(mut self, session: &solidcraft_engine::Session) -> Outcome {
         // A path outside the request's folders is refused before anything is drawn.
         if let Some(Err(e)) = self.q.path.as_deref().map(vfs::check) {
             return err(e);
@@ -2402,6 +2461,12 @@ impl ModelRender {
             Err(e) => return err(e.to_string()),
         };
         let session = shown.as_ref().unwrap_or(session);
+        if self.q.fit == Some(true) {
+            match solidcraft_engine::view::picture_fit(session, self.cam) {
+                Ok(cam) => self.cam = cam,
+                Err(e) => return err(e.to_string()),
+            }
+        }
         let scene = match self.look.scene(session, &self.cam) {
             Ok(scene) => scene,
             Err(e) => return err(e),
@@ -2422,7 +2487,9 @@ fn model_render(app: &SolveApp, q: params::Render) -> ModelRender {
         viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
         ladder: shown.ladder,
     };
-    ModelRender { look: ViewLook::of(app, guides), cam: app.cam, q }
+    let mut look = ViewLook::of(app, guides);
+    look.threads = q.threads.unwrap_or(true);
+    ModelRender { look, cam: app.cam, q }
 }
 
 /// A background design tab's [`ModelRender`].
@@ -2434,7 +2501,9 @@ fn model_render_for(session: &solidcraft_engine::Session, cam: &Camera, bg: &Bac
         viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
         ladder: crate::prefs::grid_ladder(bg.preferences, &session.doc.units),
     };
-    ModelRender { look: ViewLook::of_tab(session, bg.preferences, bg.viewport_dark, guides), cam: *cam, q }
+    let mut look = ViewLook::of_tab(session, bg.preferences, bg.viewport_dark, guides);
+    look.threads = q.threads.unwrap_or(true);
+    ModelRender { look, cam: *cam, q }
 }
 
 /// A `ui.render` to draw on a worker beside the window (`control_job`): drawn as the window
@@ -2504,11 +2573,15 @@ fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: s
     use solidcraft_engine::capture;
     let w = q.width.clamp(16.0, 8192.0) as u32;
     let h = q.height.clamp(16.0, 8192.0) as u32;
+    if q.transparent == Some(true) && q.labels.is_some() {
+        return err("ui.render: `transparent` and `labels` cannot be used together".to_string());
+    }
     match q.supersample {
         None | Some(1 | 2) => scene.supersample = q.supersample,
         Some(f) => return err(format!("`supersample` must be 1 or 2, not {f}")),
     }
     let captured = match q.labels {
+        None if q.transparent == Some(true) => capture::png_transparent(&mut scene, cam, w, h).map(|png| (png, None)),
         Some(params::RenderLabels::Bodies) => {
             capture::png_with_body_labels(session, &mut scene, cam, w, h, false).map(|(png, labels)| (png, Some(labels)))
         }
@@ -2544,8 +2617,10 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
     if q.force {
         if !q.ask {
             // An explicit noninteractive discard also drops the recovery copies at shutdown.
+            app.take_release();
             app.session.discard_unsaved();
             for slot in app.docs.background_mut() {
+                slot.jobs.take_release();
                 slot.session.discard_unsaved();
             }
         }
@@ -2553,6 +2628,12 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
         app.quit_requested = true;
     } else {
         crate::documents::request_quit(app);
+    }
+    // A quit without prompts doesn't ask about the programs still at work from this installation
+    // either, even one already asking: they are left running (update::at_quit). Only a quit
+    // that is going ahead says so; a refused one leaves the next quit's question as it was.
+    if app.quit_requested {
+        app.updater.at_quit.unattended = !q.ask;
     }
     if app.ready_to_quit() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2704,10 +2785,13 @@ pub(crate) struct BackgroundSavedEvent {
     pub(crate) disk: Option<Value>,
 }
 
-/// Window-wide read-only configuration and shared collectors passed to background-tab tool
-/// execution without borrowing the foreground tab's session, camera, or UI state.
+/// Window-wide configuration and shared collectors passed to background-tab tool execution
+/// without borrowing the foreground tab's session, camera, or UI state. All of the configuration
+/// is only read, except the user's libraries and library picks ([`crate::library_picks::keep`]).
 pub(crate) struct BackgroundContext<'a> {
-    pub(crate) preferences: &'a crate::prefs::Prefs,
+    pub(crate) preferences: &'a mut crate::prefs::Prefs,
+    /// The user's libraries, which each command reads and a library write updates.
+    pub(crate) library_places: &'a mut crate::library_places::Places,
     pub(crate) policy: &'a crate::policy::Policy,
     pub(crate) keymap: &'a crate::keymap::Keymap,
     pub(crate) viewport_dark: bool,
@@ -2727,6 +2811,9 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) saved_events: Vec<BackgroundSavedEvent>,
     pub(crate) saved_recent_paths: Vec<String>,
     pub(crate) revoked_plugins: Vec<String>,
+    /// A look was starred, or its star taken away: the Render library lists its favourites again
+    /// once the pass ends.
+    pub(crate) starred_look: bool,
     /// While an agent's batch runs on this tab: the answers of the readings it starts with,
     /// computed ahead on a copy ([`crate::control_job::ReadAnswers`]), which those steps take
     /// rather than computing them on the window thread.
@@ -2788,6 +2875,14 @@ pub(crate) fn handle_background_slot(
     #[cfg(feature = "usage-stats")]
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
 
+    // A change or a save takes the design with the part where a release still computing puts it;
+    // one its scope refuses leaves the release computing.
+    if !crate::control_job::is_read_only_request(req)
+        && request_scope_for_control(&slot.session, req).is_ok()
+        && let Err(e) = crate::joint_drag::land_behind(slot)
+    {
+        log::warn!("a dragged part went back: {e}");
+    }
     let crate::documents::DocSlot { session, agent_chat, cam, big_operation, sketch_last_views, .. } = slot;
     let background = session.background_checks();
     session.set_background_checks(false);
@@ -2797,9 +2892,13 @@ pub(crate) fn handle_background_slot(
         req.app_only.then(|| request_scope_for_control(session, req).ok().flatten().map(|scope| (session.doc.links.clone(), scope))).flatten();
     let reply = if req.chat_turn.is_some() {
         let chat = shared_chat.unwrap_or(agent_chat);
-        let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
-            handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
-        });
+        let reply = match crate::agent_chat::refuses_going_back(chat, session, req) {
+            Some(why) => outcome_value(err(why)),
+            None => crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
+                handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
+            }),
+        };
+        crate::agent_chat::checkpoint_taken(chat, session, req, &reply);
         chat.clear_model_changes();
         reply
     } else {
@@ -2847,6 +2946,7 @@ fn handle_background_request(
         &p_owned
     };
     let mut run = |session: &mut solidcraft_engine::Session| {
+        let before = matches!(req.method.as_str(), "engine.execute" | "command").then(|| session.design_revision());
         let own = session.param_check;
         if let Some(level) = level {
             session.param_check = level;
@@ -2857,6 +2957,9 @@ fn handle_background_request(
             && let Value::Object(o) = &mut reply
         {
             o.insert("param_check".into(), json!(level.name()));
+        }
+        if let Some(before) = before {
+            say_revisions(&mut reply, before, session.design_revision());
         }
         reply
     };
@@ -3051,10 +3154,15 @@ fn execute_background(
     session.view_up_axis = cam.up;
     crate::print_face_ui::sync(session, bg.preferences);
     crate::dialogs_library::sync(session, bg.preferences);
+    crate::library_picks::sync(session, bg.preferences);
+    crate::library_places::give(session, bg.library_places);
 
     let fit_command = !matches!(id, "view.fit" | "view.home" | "view.navigate" | "select.mode");
     let history_may_fit = session.undo.len() <= 2 || matches!(id, "edit.undo" | "edit.restore_checkpoint" | "sketch.finish");
-    let was_empty = fit_command && history_may_fit && session.world_state().is_ok_and(|world| world.bodies.is_empty());
+    // A reading adds no body, so it never fits the view. A design just opened behind another tab
+    // has a short history and was never placed: its first list placed every part of it here.
+    let adds_bodies = !solidcraft_engine::control_pending::command_reads_only(id);
+    let was_empty = fit_command && adds_bodies && history_may_fit && session.world_state().is_ok_and(|world| world.bodies.is_empty());
 
     let saved_from = if matches!(id, "file.save" | "file.save_as") { session.path.clone() } else { None };
     let t0 = crate::now_ms();
@@ -3062,6 +3170,18 @@ fn execute_background(
     let result = match bg.read_answers.as_ref().and_then(|answers| answers.take(session, id, &params)) {
         Some(reply) => Ok(reply),
         None => session.execute(id, &params).map_err(|e| e.to_string()),
+    };
+    // The user's libraries and library picks, as the window's own commands keep them.
+    let result = match result {
+        Ok(v) if crate::library_places::writes(id) => {
+            crate::library_places::adopt(session, bg.library_places);
+            Ok(v)
+        }
+        Ok(v) if crate::library_picks::takes(id) => crate::library_picks::keep(bg.preferences, id, &v).map(|starred_look| {
+            bg.starred_look |= starred_look;
+            v
+        }),
+        result => result,
     };
     *big_operation |= crate::now_ms() - t0 >= crate::recovery_ui::BIG_OPERATION_MS;
     // A line of the log, as the shown design's commands have.
@@ -3164,9 +3284,14 @@ fn batch_background(
         }
     }
     let answers = bg.read_answers.clone();
-    ok(batch_on(session, &q, answers.as_deref(), |session, id, params| {
+    let held = q.discard.then(|| crate::library_picks::Held::of(bg.preferences));
+    let reply = batch_on(session, &q, answers.as_deref(), |session, id, params| {
         execute_background(session, cam, big_operation, sketch_last_views, bg, id, params)
-    }))
+    });
+    if let Some(held) = held {
+        held.put_back(bg.preferences);
+    }
+    ok(reply)
 }
 
 /// The steps of a batch run on `session`, each by `run`, as the window runs them: a background
@@ -3188,7 +3313,9 @@ pub(crate) fn batch_on(
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
     let mut ahead_ms = 0.0;
-    let checkpoint = if rollback { session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    // Held, as the window's (`batch_steps`).
+    let own = json!({"internal": true, "held": true});
+    let checkpoint = if rollback { session.execute("edit.checkpoint", &own).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
     let coalesce = q.coalesce_parameters;
@@ -3290,6 +3417,36 @@ fn script_background(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Runs command `id` on `session` as the design of a background tab.
+    pub(crate) fn run_behind(session: &mut solidcraft_engine::Session, id: &str, params: Value) -> Result<Value, String> {
+        let mut h = crate::scenario::Harness::new();
+        let mut bg = super::BackgroundContext {
+            preferences: &mut h.app.preferences,
+            library_places: &mut h.app.library_places,
+            policy: &h.app.policy,
+            keymap: &h.app.keymap,
+            viewport_dark: false,
+            show_grid: true,
+            view_fov: 45.0,
+            has_gpu: false,
+            help_gpu: None,
+            custom_titlebar: false,
+            persist_design_present: false,
+            open_documents: Vec::new(),
+            shown_document_id: h.app.session.document_id.clone(),
+            start_page: false,
+            open_paths: Vec::new(),
+            inspection_versions: &mut h.app.plugins.inspection_versions,
+            saved_events: Vec::new(),
+            saved_recent_paths: Vec::new(),
+            revoked_plugins: Vec::new(),
+            starred_look: false,
+            read_answers: None,
+        };
+        let (mut cam, mut big, mut sketch_views) = (h.app.cam, false, crate::SketchLastViews::default());
+        super::execute_background(session, &mut cam, &mut big, &mut sketch_views, &mut bg, id, params)
+    }
+
     /// The drag scope is the window's choice: asked of a design in a background tab, it is
     /// refused rather than answered without reaching the window.
     #[test]
@@ -3456,7 +3613,7 @@ pub(crate) mod tests {
         let base = crate::timeline::kept_tip(&h.app.session.doc, kept[0].base).unwrap();
         assert!(base.contains("Body1 as it was saved") && base.contains("Use Rebuilt Body"), "{base}");
         assert!(crate::timeline::kept_tip(&h.app.session.doc, kept[0].remove.unwrap()).is_some());
-        assert_eq!(crate::timeline::kept_items(&h.app.session.doc, kept[0].base).len(), 1);
+        assert_eq!(crate::timeline::kept_items(&h.app.session, kept[0].base).len(), 1);
         let box1 = h.app.session.doc.features[0].id;
         assert!(crate::timeline::kept_tip(&h.app.session.doc, box1).is_none());
 
@@ -3499,6 +3656,64 @@ pub(crate) mod tests {
         assert!(!h.app.offers_rebuilt());
         h.frame();
         assert!(!h.app.offers_rebuilt());
+    }
+
+    /// #38721: a join an older design had suppressed is brought back: the window says which step to check.
+    #[test]
+    fn a_join_brought_back_says_the_step_to_check() {
+        let mut h = crate::scenario::Harness::new();
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/spoked-wheel-9-0.69.0.sc");
+        let mut doc = solidcraft_engine::io::read_design(&std::fs::read(fixture).unwrap()).unwrap();
+        for f in doc.features.iter_mut().filter(|f| ["J", "Pat"].contains(&f.name.as_str())) {
+            f.suppressed = true;
+        }
+        let path = std::env::temp_dir().join(format!("solidcraft-join-brought-back-{}.json", std::process::id()));
+        std::fs::write(&path, doc.to_json()).unwrap();
+        h.app.run("doc.open", json!({"path": path})).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // Evaluated on another thread, as the timeline's menu runs it.
+        h.app.apply_off_thread = Some(std::time::Duration::from_secs(60));
+        h.app.run_heavy("timeline.suppress", json!({"features": ["J", "Pat"], "suppressed": false})).unwrap();
+        let (said, _, error) = h.app.status.clone().unwrap();
+        assert!(said.contains("check that Mv, made on one of them") && !error, "{said}");
+    }
+
+    /// #37253: a wheel whose hub and rim 0.69.0 saved as one body opens as one. The message says so with
+    /// the button that makes them two, which the menus of the steps that keep it one have too.
+    #[test]
+    fn a_body_saved_as_one_offers_its_separate_bodies() {
+        let mut h = crate::scenario::Harness::new();
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/spoked-wheel-19-0.69.0.sc");
+        let reply = h.app.run("doc.open", json!({"path": fixture})).unwrap();
+        h.app.home.open = false;
+        let wheels = |h: &crate::scenario::Harness| h.app.session.model.state().bodies.iter().filter(|b| b.name.starts_with("Wheel")).count();
+        assert_eq!(wheels(&h), 1);
+        h.app.set_status(reply["warnings"].to_string(), false);
+        crate::timeline::offer_rebuilt(&mut h.app, &reply);
+        h.frame();
+        assert!(h.app.offers_rebuilt(), "{reply}");
+        let pattern = h.app.session.doc.features.iter().find(|f| f.name == "Pat").unwrap().id;
+        let items = |h: &crate::scenario::Harness| crate::timeline::kept_items(&h.app.session, pattern).len();
+        assert_eq!(items(&h), 1);
+        let modules = h.call("ui.describe", json!({}))["result"]["modules"].as_array().unwrap().clone();
+        let module = modules.into_iter().find(|m| m["role"] == "notices").unwrap();
+        let entries = module["root"]["kind"]["feed"]["entries"].as_array().unwrap();
+        let switch = entries
+            .iter()
+            .flat_map(|n| n["kind"]["notice"]["actions"].as_array().unwrap())
+            .find(|a| a["id"].as_str().is_some_and(|id| id.ends_with("/use_rebuilt")))
+            .unwrap();
+        h.call_queued("ui.intent", json!({"node": switch["id"], "instance": module["instance"], "act": "activate", "phase": "commit"}));
+        for _ in 0..2000 {
+            if wheels(&h) == 2 {
+                break;
+            }
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!((wheels(&h), items(&h)), (2, 0));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!((wheels(&h), items(&h)), (1, 1));
     }
 
     /// The edit window of the feature that made a kept body sends the body's name back: OK leaves the
@@ -3807,6 +4022,43 @@ pub(crate) mod tests {
         assert_ne!(h.app.session.document_id, original);
         assert!(!h.app.session.is_dirty());
         assert!(h.app.docs.closing.is_none());
+    }
+
+    /// A batch that puts another design in the tab and then fails leaves the design as it was, with
+    /// its own file: the next save goes there, not over the other design's file (#42257).
+    #[test]
+    fn a_batch_taken_back_leaves_the_design_its_file() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-batch-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (own, other, recovery) = (dir.join("a.sc"), dir.join("c.sc"), dir.join("recovery"));
+        let boxed = json!({"length": 5, "width": 5, "height": 5, "operation": "new"});
+        let mut lost = solidcraft_engine_app::session();
+        lost.execute("solid.box", &boxed).unwrap();
+        lost.execute("file.save_as", &json!({"path": other})).unwrap();
+        lost.execute("solid.box", &boxed).unwrap();
+        let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+        assert!(saver.save(&lost).unwrap());
+        drop(saver);
+        let entry = solidcraft_engine::recovery::orphans(&recovery).pop().unwrap().id;
+        let held = std::fs::read(&other).unwrap();
+
+        for step in [json!({"command": "file.new", "params": {}}), json!({"command": "doc.recover", "params": {"dir": recovery, "id": entry}})] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("solid.box", boxed.clone()).unwrap();
+            h.app.run("file.save_as", json!({"path": own})).unwrap();
+            h.app.run("solid.box", boxed.clone()).unwrap();
+            let failing = json!({"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}});
+            let reply = h.call("engine.batch", json!({"commands": [step, failing]}));
+            assert_eq!((&reply["result"]["rolled_back"], &reply["result"]["completed"]), (&json!(true), &json!(1)), "{reply}");
+            assert_eq!((h.app.session.path.as_deref(), h.app.session.is_dirty()), (own.to_str(), true), "{step}");
+            h.app.run("file.save", json!({})).unwrap();
+            assert_eq!(std::fs::read(&other).unwrap(), held, "{step}: the other design's file is as it was");
+            let mut read = solidcraft_engine_app::session();
+            read.execute("doc.open", &json!({"path": own})).unwrap();
+            assert_eq!(read.doc.features.len(), 2, "{step}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// #35440: `document.export` and `document.saved` act on a design in a background tab when
@@ -4918,7 +5170,7 @@ pub(crate) mod tests {
     #[test]
     fn touchpad_automation_moves_with_modifiers_and_releases_without_buttons() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.nav = "touchpad".into();
+        h.app.preferences.navigation.nav = "touchpad".into();
         h.call("ui.move", json!({"x":800,"y":500}));
         let before = h.app.cam;
         h.call("ui.move", json!({"x":800,"y":500,"shift":true}));
@@ -5037,7 +5289,7 @@ pub(crate) mod tests {
     #[test]
     fn touchpad_drag_positioning_releases_previous_motion_modifiers() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.nav = "touchpad".into();
+        h.app.preferences.navigation.nav = "touchpad".into();
         h.call("ui.move", json!({"x":800,"y":500}));
         for modifier in ["shift", "alt"] {
             let mut params = json!({"x":800,"y":500});
@@ -5058,8 +5310,8 @@ pub(crate) mod tests {
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
         h.settle();
-        crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("fusion"));
-        h.app.preferences.nav_drag_keeps_mode = false;
+        h.app.preferences.navigation.choose_preset(crate::prefs::nav_preset("fusion"));
+        h.app.preferences.navigation.nav_drag_keeps_mode = false;
         let before = h.app.cam;
         h.call("ui.drag", json!({"x0":640,"y0":400,"x1":760,"y1":400,"button":"middle","shift":true,"chord_tap":"right","steps":10}));
         h.frames(5);
@@ -5256,6 +5508,30 @@ pub(crate) mod tests {
         let (fresh, revision) = now(&mut h);
         assert!(fresh != id && fresh != other, "{fresh}");
         assert!(revision > other_revision, "{revision} after {other_revision}");
+    }
+
+    /// #41617: a command's reply says the revision the design had right before and right after it,
+    /// so a client sees that a person changed the design between two of its commands.
+    #[test]
+    fn a_commands_reply_says_the_revisions_around_it() {
+        fn run(h: &mut crate::scenario::Harness, command: &str, params: Value) -> (u64, u64) {
+            let r = h.call("engine.execute", json!({"command": command, "params": params}));
+            (r["revisions"]["before"].as_u64().expect("before"), r["revisions"]["after"].as_u64().expect("after"))
+        }
+        let cube = |x: i32| json!({"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "operation": "new"});
+        let mut h = crate::scenario::Harness::new();
+        let first = run(&mut h, "solid.box", cube(0));
+        assert!(first.1 > first.0, "{first:?}");
+        assert_eq!(h.call("document.revision", json!({}))["result"]["revision"], first.1);
+        // A read, and a command that fails, leave it.
+        assert_eq!(run(&mut h, "inspect.measure", json!({})), (first.1, first.1));
+        assert_eq!(run(&mut h, "solid.extrude", json!({"sketch": "none", "distance": 1})), (first.1, first.1));
+        // The person at the window makes a box: the next command starts from another revision.
+        h.app.session.execute("solid.box", &cube(20)).expect("the person's box");
+        let second = run(&mut h, "solid.box", cube(40));
+        assert!(second.0 > first.1 && second.1 > second.0, "{first:?} {second:?}");
+        // Only a single command's reply has them.
+        assert!(h.call("document.inspect", json!({})).get("revisions").is_none());
     }
 
     /// The Assistant bridge (#23624) answers on the control channel, reads as a read where it only
@@ -5766,6 +6042,41 @@ pub(crate) mod tests {
         std::fs::read(path).unwrap()
     }
 
+    /// `ui.render`'s `fit` frames what the picture shows, with `isolate` that body alone: the same
+    /// picture as a fitted one of a design that shows nothing else. The window's view stays.
+    #[test]
+    fn a_fitted_model_render_frames_the_bodies_it_shows() {
+        if !crate::gpu::test_picture_renderer() {
+            return;
+        }
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "Near"})).unwrap();
+        let far = json!({"length": 10, "width": 10, "height": 10, "corner": [900, 0, 0], "operation": "new", "body_name": "Far"});
+        s.execute("solid.box", &far).unwrap();
+        let mut app = SolveApp::new(s, Services::default());
+        app.fit_view();
+        let dir = std::env::temp_dir().join(format!("solidcraft-render-fit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fit.png");
+        let picture = |app: &mut SolveApp, extra: Value| {
+            let mut p = json!({"path": path.to_string_lossy(), "width": 200, "height": 140, "grid": false, "axes": false});
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let (req, _rx) = ControlRequest::new("ui.render", p);
+            match handle(app, &crate::fonts::test_context(), &req) {
+                Outcome::Done(v) => assert_eq!(v["ok"], true, "{v}"),
+                Outcome::Screenshot { .. } | Outcome::Deferred => panic!("ui.render took a screenshot"),
+            }
+            std::fs::read(&path).unwrap()
+        };
+        let view = json!(app.cam);
+        let fitted = picture(&mut app, json!({"isolate": ["Far"], "fit": true}));
+        assert_eq!(json!(app.cam), view, "the window's view stays");
+        assert_ne!(fitted, picture(&mut app, json!({"isolate": ["Far"]})), "unfitted, it is a speck in the design's view");
+        app.session.execute("browser.visibility", &json!({"visible": true, "isolate": true, "items": ["Far"]})).unwrap();
+        assert_eq!(fitted, picture(&mut app, json!({"fit": true})), "as if the design showed nothing else");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `ui.render` draws in the window's theme (#974): its background is the viewport's, light
     /// or dark, and with the 3D view in the other theme's colours, the view's (#4146).
     #[test]
@@ -5930,6 +6241,31 @@ pub(crate) mod tests {
         app.ui.show_grid = true;
         app.set_origin_shown(true);
         same("both-on-again", shot(&mut app, json!({})), &all);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A model render draws the marks of a cosmetic thread, as the window does, and
+    /// `threads: false` leaves them out of that render.
+    #[test]
+    fn model_render_draws_thread_marks_unless_asked_not_to() {
+        if !crate::gpu::test_picture_renderer() {
+            return;
+        }
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.cylinder", &json!({"diameter": 6.35, "height": 20, "base": [0, 0, 0]})).unwrap();
+        let mut app = SolveApp::new(s, Services::default());
+        app.cam.set_view(solidcraft_viewport::StandardView::Front);
+        app.cam.target = cad_values::Vec3::new(0.0, 0.0, 10.0);
+        app.cam.distance = 40.0;
+        let dir = std::env::temp_dir().join(format!("solidcraft-render-threads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shot.png");
+        let smooth = render_with(&mut app, &path, json!({})).0;
+        app.session.execute("solid.thread", &json!({"face": [3.175, 0, 10], "series": "acme", "designation": "1/4-16 ACME"})).unwrap();
+        let marked = render_with(&mut app, &path, json!({})).0;
+        assert!(marked != smooth, "the marks are drawn by default");
+        assert!(render_with(&mut app, &path, json!({"threads": true})).0 == marked, "`threads: true` is the default");
+        assert!(render_with(&mut app, &path, json!({"threads": false})).0 == smooth, "`threads: false` leaves the marks out");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6280,6 +6616,50 @@ pub(crate) mod tests {
             assert_eq!(without_timings(&after["timeline"]), without_timings(&before["timeline"]));
             assert!(volume(&mut h).is_some_and(|vol| (vol - 2000.0).abs() < 1e-6), "rolled back volume: {:?}", volume(&mut h));
             assert!(!h.app.session.defers_edit_refresh());
+        }
+    }
+
+    /// #40374: the checkpoint a batch goes back to takes none of the 16 places: the 16 taken before a
+    /// batch are all there after it, and a batch that takes 16 of its own still goes back to its
+    /// start. The same in the window and on a background tab's session, and the batch's own is gone
+    /// once it ends.
+    #[test]
+    fn a_batch_s_own_checkpoint_takes_no_place_of_the_kept_ones() {
+        let run = |h: &mut crate::scenario::Harness, params: serde_json::Value, shown: bool| {
+            if shown {
+                return batch(h, params)["result"].clone();
+            }
+            let q = super::params::parse(&params).expect("batch params");
+            super::batch_on(&mut h.app.session, &q, None, |session, id, params| session.execute(id, &params).map_err(|e| e.to_string()))
+        };
+        let boxed =
+            |x: i32| json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new"}});
+        for shown in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            let kept: Vec<u64> =
+                (0..16).map(|_| h.app.run("edit.checkpoint", json!({})).expect("a checkpoint")["checkpoint"].as_u64().unwrap()).collect();
+            let v = run(&mut h, json!({"commands": [boxed(0), boxed(20)]}), shown);
+            assert_eq!(v["completed"], 2, "shown {shown}: {v}");
+            // The batch's own had the id after the last of them.
+            let own = kept.last().unwrap() + 1;
+            assert!(h.app.run("edit.restore_checkpoint", json!({"checkpoint": own, "keep": true})).is_err(), "shown {shown}: its own is gone");
+            for id in &kept {
+                let r = h.app.run("edit.restore_checkpoint", json!({"checkpoint": id, "keep": true}));
+                assert!(r.is_ok(), "shown {shown}: checkpoint {id}: {r:?}");
+            }
+            assert!(h.app.session.doc.features.is_empty());
+
+            // 16 checkpoint steps, ordinary or internal.
+            for params in [json!({}), json!({"internal": true})] {
+                let before = h.app.session.doc.clone();
+                let mut commands = vec![boxed(0)];
+                commands.extend((0..16).map(|_| json!({"command": "edit.checkpoint", "params": params})));
+                commands.push(json!({"command": "solid.box", "params": {"length": 0, "width": 10, "height": 10}}));
+                let v = run(&mut h, json!({"commands": commands}), shown);
+                assert_eq!(v["failed"]["index"], 17, "shown {shown}, {params}: {v}");
+                assert_eq!(v["rolled_back"], true, "shown {shown}, {params}: {v}");
+                assert!(*before == *h.app.session.doc, "shown {shown}, {params}: the design is as it was before the batch");
+            }
         }
     }
 

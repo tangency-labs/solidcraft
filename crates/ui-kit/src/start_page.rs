@@ -30,8 +30,14 @@ pub struct Page<'a, A> {
     pub title: Label<'a>,
     pub hint: Label<'a>,
     /// An error shown under the hint.
-    pub error: Option<Label<'a>>,
+    pub error: Option<PageError<'a, A>>,
     pub body: Body<'a, A>,
+}
+
+/// A diagnostic under the page heading, optionally with a way to resolve it.
+pub struct PageError<'a, A> {
+    pub message: Label<'a>,
+    pub action: Option<(Label<'a>, A)>,
 }
 
 /// The rail's first row, back to the open document.
@@ -156,6 +162,7 @@ pub fn show<A>(ui: &mut egui::Ui, page: Page<'_, A>) -> Option<A> {
         && !egui::Popup::is_any_open(ui.ctx())
         && !crate::Menu::any_open(ui.ctx())
         && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let mut error = error;
     let mut rail = Some((back, rail));
     let mut body = Some(body);
     FileView::page(ui, |ui| {
@@ -179,7 +186,7 @@ pub fn show<A>(ui: &mut egui::Ui, page: Page<'_, A>) -> Option<A> {
                     });
                 });
                 if let Some(body) = body.take() {
-                    content(ui, id, (title.as_ref(), hint.as_ref(), error.as_deref()), body, true, &mut chosen);
+                    content(ui, id, (title.as_ref(), hint.as_ref(), error.take()), body, true, &mut chosen);
                 }
             } else {
                 let rail_rect = egui::Rect::from_min_size(full.min, vec2(t.file_nav_width, full.height()));
@@ -193,7 +200,7 @@ pub fn show<A>(ui: &mut egui::Ui, page: Page<'_, A>) -> Option<A> {
                 let body_rect = egui::Rect::from_min_max(egui::pos2(rail_rect.right(), full.top()), full.max);
                 ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
                     if let Some(body) = body.take() {
-                        content(ui, id, (title.as_ref(), hint.as_ref(), error.as_deref()), body, false, &mut chosen);
+                        content(ui, id, (title.as_ref(), hint.as_ref(), error.take()), body, false, &mut chosen);
                     }
                 });
             }
@@ -237,9 +244,9 @@ fn publish(id: &str, response: &egui::Response) {
     solidcraft_ui_registry::publish_rect(id, response.rect);
 }
 
-fn content<A>(ui: &mut egui::Ui, id: &str, heading: (&str, &str, Option<&str>), body: Body<'_, A>, narrow: bool, chosen: &mut Option<A>) {
+fn content<A>(ui: &mut egui::Ui, id: &str, heading: (&str, &str, Option<PageError<'_, A>>), body: Body<'_, A>, narrow: bool, chosen: &mut Option<A>) {
     let t = Tokens::get();
-    let (title, hint, error) = heading;
+    let (title, hint, mut error) = heading;
     let mut body = Some(body);
     FileView::content(ui, narrow, |ui| {
         egui::ScrollArea::vertical().id_salt(format!("{id}_content")).auto_shrink([false, false]).show(ui, |ui| {
@@ -248,8 +255,17 @@ fn content<A>(ui: &mut egui::Ui, id: &str, heading: (&str, &str, Option<&str>), 
             ui.add_space(t.space_6);
             FileView::subtitle(ui, hint);
             ui.add_space(t.file_section_gap);
-            if let Some(message) = error {
-                crate::text(ui, message, crate::Text::Error(&format!("{id}_status")));
+            if let Some(error) = error.take() {
+                crate::text(ui, &error.message, crate::Text::Error(&format!("{id}_status")));
+                if let Some((label, action)) = error.action {
+                    ui.add_space(t.space_6);
+                    let response = crate::primary_button(ui, &label);
+                    publish(&format!("{id}:error_action"), &response);
+                    if response.clicked() {
+                        *chosen = Some(action);
+                    }
+                    ui.add_space(t.file_section_gap);
+                }
             }
             match body.take() {
                 Some(Body::Start(start)) => start_content(ui, id, *start, chosen),

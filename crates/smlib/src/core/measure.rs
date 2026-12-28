@@ -64,14 +64,15 @@ fn measure_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Str
 
 /// `smlib_brep_bounds`: `SmBrep::CalculateTightBoundingBox` ([`Body::bounds`]); no box (not
 /// finite, or its corners out of order) is the capi's rejected input.
-#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
 pub(crate) fn bounds(body: &Body) -> Result<([f64; 3], [f64; 3])> {
     ops_as(
         "bounds",
         &[("brep", body)],
-        |call, e, detail| match e {
-            solidcore_ops::Error::Status(solidcore_ops::error::INVALID_INPUT) => Error::Rejected { operation: OP, reason: "no box" },
-            e => super::call::error(call, e, detail),
+        |call, e, detail| {
+            if e.is_input_rejected_without_reason() {
+                return Error::Rejected { operation: OP, reason: "no box" };
+            }
+            super::call::error(call, e, detail)
         },
         || body.bounds(),
     )
@@ -165,7 +166,7 @@ pub(crate) fn classify_point(body: &Body, p: [f64; 3]) -> Result<PointClass> {
     if !finite(&p) {
         return Err(Error::Argument);
     }
-    classify_points(body, &[p])?.pop().unwrap_or(Err(Error::Status(SM_ERR)))
+    classify_points(body, &[p])?.pop().unwrap_or(Err(Error::Rejected { operation: OP, reason: "no answer for the point" }))
 }
 
 /// [`classify_point`] for each of `points`, through one classification of the body
@@ -190,9 +191,6 @@ fn point_class(l: Result<PointLocation>) -> Result<PointClass> {
         PointLocation::Inside | PointLocation::Unsure { .. } => Ok(PointClass::Inside),
     }
 }
-
-/// `SM_ERR`.
-const SM_ERR: i32 = 1001;
 
 /// `smlib_brep_is_manifold_solid`: `SmApiBrepIsManifoldSolid`.
 pub(crate) fn is_manifold_solid(body: &Body) -> Result<bool> {
@@ -270,6 +268,11 @@ pub(crate) fn check_local(body: &Body, faces: &[usize], edges: &[usize], level: 
 pub(crate) fn face_flat_corners(body: &Body, face: usize) -> Result<Vec<[f64; 3]>> {
     let order = body.own_order();
     crate::stop::unstoppable(|| ops_on("face_flat_corners", &[("brep", body)], || body.face_flat_corners(&order, face)))
+}
+
+/// [`Body::has_trim_pole_at_middle`]. A body others read: a read is never stopped part way.
+pub(crate) fn has_trim_pole_at_middle(body: &Body) -> Result<bool> {
+    crate::stop::unstoppable(|| ops_on("has_trim_pole_at_middle", &[("brep", body)], || body.has_trim_pole_at_middle()))
 }
 
 /// The check's refusal as the capi words it: a test solidcore has not ported, or a body whose

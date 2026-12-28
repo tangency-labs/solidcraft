@@ -527,7 +527,7 @@ mod tests {
         assert_eq!(solidcraft_doc::format::read(&v.to_string()).unwrap().weld_execution_class, None);
     }
     /// T355: a fillet's leg up to a plate's edge is measured once, as a number; nothing is saved,
-    /// and a pick off the joint's faces is refused in words.
+    /// and a pick that tells no one leg is refused in words.
     #[test]
     fn weld_size_up_to_measures_once_and_saves_nothing() {
         let mut s = Session::default();
@@ -559,9 +559,12 @@ mod tests {
         half_typed["size"] = json!({"z":""});
         let reply = s.execute("weld.size_up_to", &json!({"weld":half_typed,"size":"z","target":{"body":"Base","index":edge}})).unwrap();
         assert!(reply["value_mm"].as_f64().is_some_and(|v| (v - 8.0).abs() < 1e-9), "{reply}");
-        let refused = s.execute("weld.size_up_to", &json!({"weld":weld,"size":"z","target":{"point":[50,0,50]}}));
+        // a point off both faces: the leg on the nearer one, 46 off the web (W136); as near to both, none
+        let reply = s.execute("weld.size_up_to", &json!({"weld":weld,"size":"z","target":{"point":[50,0,50]}})).unwrap();
+        assert!(reply["value_mm"].as_f64().is_some_and(|v| (v - 46.0).abs() < 1e-9), "{reply}");
+        let refused = s.execute("weld.size_up_to", &json!({"weld":weld,"size":"z","target":{"point":[24,0,28]}}));
         assert!(matches!(&refused, Err(crate::EngineError::BadParams { .. })), "{refused:?}");
-        assert!(refused.is_err_and(|e| e.to_string().contains("not on one of the joint's faces")));
+        assert!(refused.is_err_and(|e| e.to_string().contains("tells no one leg")));
     }
     /// The published schema takes what the measure takes: a size half typed in the panel conforms.
     #[test]
@@ -1241,6 +1244,71 @@ mod tests {
         off.picks.insert("line".into(), vec![pick]);
         solidcraft_doc::weld_path::chain_edge_picks(&mut off, &state);
         assert_eq!(indices(&off), [front], "off: the pick alone");
+    }
+
+    /// An edited weld keeps its beads only while they are its own: with Tangent Chain turned on for
+    /// the same pick it is built again round the whole foot, as a new weld with the chain on is,
+    /// and sizes each too close to the last to build again never add up. A 40 mm post with 5 mm
+    /// rounds on a plate, one foot edge picked, flat fillets of legs 4: the straight edge is
+    /// 8 · 30, and round the foot 8 · 120 more straight and a triangle of area 8 turned about the
+    /// rounds' axes at 5 + 4 / 3.
+    #[test]
+    fn weld_edited_with_its_chain_or_size_is_not_the_bead_it_had() {
+        let post = || {
+            let mut s = Session::default();
+            for (name, corner, size) in [("Base", [-60, -60, -8], [120, 120, 8]), ("Post", [-20, -20, 0], [40, 40, 30])] {
+                let [length, width, height] = size;
+                s.execute("solid.box", &json!({"length":length,"width":width,"height":height,"corner":corner,"operation":"new","body_name":name}))
+                    .unwrap();
+            }
+            s.execute("solid.fillet", &json!({"body":"Post","edges":[[20, 20, 15], [-20, 20, 15], [-20, -20, 15], [20, -20, 15]],"radius":5}))
+                .unwrap();
+            s
+        };
+        let weld = |s: &mut Session, more: serde_json::Value| {
+            let foot = [20.0, 0.0, 0.0];
+            let index = s.world_state().unwrap().body("Post").unwrap().body.nearest_edge(foot.into(), 1e-6).unwrap().unwrap().0;
+            let mut p = json!({"weld_type":"fillet","size":{"z":4},"face":"flat","picks":{"line":[{"edge":foot,"body":"Post","index":index}]}});
+            for (key, value) in more.as_object().unwrap() {
+                p[key.as_str()] = value.clone();
+            }
+            s.execute("weld.create", &p).unwrap();
+        };
+        let beads = |s: &Session| -> (f64, Vec<usize>) {
+            let world = s.with_weld_beads(s.world_state().unwrap());
+            let beads: Vec<_> = world.bodies.iter().filter(|b| s.weld_of_body(&b.name).is_some()).collect();
+            (beads.iter().map(|b| b.body.volume_at(1e-9).unwrap()).sum(), beads.iter().map(|b| b.body.solid_id()).collect())
+        };
+        let round = 8.0 * 120.0 + std::f64::consts::TAU * (5.0 + 4.0 / 3.0) * 8.0;
+        let mut fresh = post();
+        weld(&mut fresh, json!({"tangent_chain":true}));
+        let whole = beads(&fresh).0;
+        assert!((whole - round).abs() < 1e-3 * round, "{whole} for {round}");
+
+        let mut s = post();
+        weld(&mut s, json!({}));
+        let id = s.doc.welds[0].id;
+        let short = beads(&s);
+        assert!((short.0 - 240.0).abs() < 1e-6, "{}", short.0);
+        weld(&mut s, json!({"replace":id,"tangent_chain":true}));
+        let chained = beads(&s);
+        assert!((chained.0 - whole).abs() < 1e-6, "{} for {whole}", chained.0);
+        assert_eq!(s.doc.welds[0].settings.picks["line"].len(), 8, "four sides and four rounds");
+        // its colour alone: the same beads
+        weld(&mut s, json!({"replace":id,"tangent_chain":true,"bead_colour":[200, 30, 30]}));
+        assert_eq!(beads(&s).1, chained.1, "not built again");
+        assert!(s.doc.welds[0].settings.bead_colour.is_some());
+
+        // forty edits of 0.00009 mm are one of 0.0036 mm
+        for n in 1..=40 {
+            weld(&mut s, json!({"replace":id,"tangent_chain":true,"size":{"z":4.0 + 0.00009 * f64::from(n)}}));
+        }
+        let saved = s.doc.welds[0].settings.size["z"];
+        assert!((saved - 4.0036).abs() <= 1e-4, "{saved}");
+        let mut again = post();
+        weld(&mut again, json!({"tangent_chain":true,"size":{"z":saved}}));
+        let (edited, new) = (beads(&s).0, beads(&again).0);
+        assert!((edited - new).abs() < 1e-6 && edited > chained.0, "{edited} for {new}");
     }
 
     /// FP06, FP30: Tangent Chain on a floating weld given by command, one curve named: a line 40
@@ -2248,7 +2316,8 @@ pub struct WeldExportParams {
     pub weld_type: Option<Vec<String>>,
     /// Fill each weld's `status` and `status_reason` as weld.status gives them: each weld is found
     /// again on its parts as they are now and built on a copy of the design, which takes longer.
-    /// Left out: those columns stay empty and nothing is built.
+    /// Left out: those columns stay empty, and only a weld whose passes or intermittent lengths are
+    /// not at hand is built, to list them.
     #[serde(default)]
     pub with_status: bool,
     /// Only welds whose weld.status is one of these (built, no_longer_fits, lost, ambiguous,
