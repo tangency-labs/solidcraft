@@ -973,7 +973,9 @@ at the foot of a wall that rolls onto the wall's own round, with no flat between
 ground, carried on under it, meets that round's cylinder further down. That cylinder is then carried on
 round its axis to the edge, as the same cylinder, and the round taken off exactly
 (`FilletRemoval::set_continue_cylinders`). Ground that passes the cylinder without meeting it leaves no
-such edge, and the move is refused. A named
+such edge, and the move is refused. So is one after which the round, put back, touches that cylinder past
+where it ended before (`refuse_past_carried_ends`): the two rounds no longer meet there, and the wall
+between them would have to come back. A named
 face that is itself a clean round (a fillet of circular section and constant radius between two
 faces that meet at an angle, as `IdentifyFillet` finds it, that can be taken off and put back) is not
 moved: it is taken off and put back at a new radius, `r − d` where its outward normals point away

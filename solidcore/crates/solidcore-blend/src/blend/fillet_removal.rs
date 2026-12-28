@@ -464,6 +464,88 @@ impl FilletCornerInfo {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#39065): where a cylinder's surface ends round its
+/// axis.
+#[derive(Clone, Copy, Debug)]
+pub struct CylinderEnd {
+    side: BoxSide,
+    origin: Point3,
+    axis: Vec3,
+    /// From the axis to the middle of the surface.
+    middle: Vec3,
+    /// From the axis to this end.
+    end: Vec3,
+}
+
+/// The turn between two directions (rad).
+fn turn(a: Vec3, b: Vec3) -> f64 {
+    det::atan2(a.cross(b).length(), a.dot(b))
+}
+
+impl CylinderEnd {
+    /// The end of `surface` round its axis that lies nearer `at`. `None` for a surface that is no
+    /// cylinder.
+    ///
+    /// # Errors
+    ///
+    /// Those of the surface's domain and evaluation.
+    pub fn nearest(k: &Kernel, surface: &Surface, at: Point3) -> Result<Option<Self>> {
+        let SurfaceKind::Cone(cone) = surface.kind() else {
+            return Ok(None);
+        };
+        let Some(Implicit::Cone { origin, axis, .. }) =
+            AnalyticSupport::of(surface).map(|s| s.implicit())
+        else {
+            return Ok(None);
+        };
+        if !cone.is_cylinder() {
+            return Ok(None);
+        }
+        let dom = surface.natural_uv_domain_with_nurb(k)?;
+        let mid = dom.mid();
+        let middle = square_to(axis, surface.evaluate_point(k, mid)? - origin);
+        let at = square_to(axis, at - origin);
+        let mut found: Option<Self> = None;
+        for (side, uv) in [
+            (BoxSide::UMin, Point2::new(dom.min().x, mid.y)),
+            (BoxSide::UMax, Point2::new(dom.max().x, mid.y)),
+            (BoxSide::VMin, Point2::new(mid.x, dom.min().y)),
+            (BoxSide::VMax, Point2::new(mid.x, dom.max().y)),
+        ] {
+            if round_the_axis(surface, side) != Some(true) {
+                continue;
+            }
+            let end = square_to(axis, surface.evaluate_point(k, uv)? - origin);
+            if found.is_none_or(|best| turn(end, at) < turn(best.end, at)) {
+                found = Some(Self {
+                    side,
+                    origin,
+                    axis,
+                    middle,
+                    end,
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    /// How far past this end `point` lies, as an arc about the axis: 0 or less for a point the
+    /// surface reaches.
+    #[must_use]
+    pub fn past(&self, point: Point3) -> f64 {
+        let to = square_to(self.axis, point - self.origin);
+        // from the middle, positive towards the end
+        let towards = self.middle.cross(to).dot(self.middle.cross(self.end));
+        let side = if towards < 0.0 { -1.0 } else { 1.0 };
+        (side * turn(self.middle, to) - turn(self.middle, self.end)) * to.length()
+    }
+}
+
+/// The part of `v` square to the unit `axis`.
+fn square_to(axis: Vec3, v: Vec3) -> Vec3 {
+    v - axis * v.dot(axis)
+}
+
 /// The removal of one fillet face (`SmFilletRemoval`): the fillet face must have four
 /// edges, two opposite ones tangent (the sides) and the other two not (the ends); the
 /// surfaces of its four neighbours must be `SmBSplineSurface`s. All intersections are
@@ -986,65 +1068,19 @@ impl FilletRemoval {
         for which_side in 0..2 {
             let face = self.tan_face(which_side)?;
             let surface = face_surface(b, face)?;
-            let SurfaceKind::Cone(cone) = surface.kind() else {
-                continue;
-            };
-            let Some(Implicit::Cone {
-                origin,
-                axis,
-                radius,
-                ..
-            }) = AnalyticSupport::of(surface).map(|s| s.implicit())
-            else {
-                continue;
-            };
-            if !cone.is_cylinder() {
-                continue;
-            }
-            let around = |p: Point3| {
-                let q = p - origin;
-                q - axis * q.dot(axis)
-            };
-            let turn = |a: Vec3, b: Vec3| det::atan2(a.cross(b).length(), a.dot(b));
-            let dom = surface.natural_uv_domain_with_nurb(k)?;
-            let mid = dom.mid();
-            let middle = around(surface.evaluate_point(k, mid)?);
-            // the side the fillet lies on, and how far the surface runs to it
+            // the side the fillet lies on
             let old = own(
                 self.corner(0, which_side)?.vertex,
                 "every corner's vertex is set when the edges are sorted",
             )?;
-            let old = around(b.vertex(old)?.point);
-            let mut found: Option<(BoxSide, Vec3)> = None;
-            for (side, uv) in [
-                (BoxSide::UMin, Point2::new(dom.min().x, mid.y)),
-                (BoxSide::UMax, Point2::new(dom.max().x, mid.y)),
-                (BoxSide::VMin, Point2::new(mid.x, dom.min().y)),
-                (BoxSide::VMax, Point2::new(mid.x, dom.max().y)),
-            ] {
-                if round_the_axis(surface, side) != Some(true) {
-                    continue;
-                }
-                let at = around(surface.evaluate_point(k, uv)?);
-                if found.is_none_or(|(_, best)| turn(at, old) < turn(best, old)) {
-                    found = Some((side, at));
-                }
-            }
-            let Some((side, at)) = found else {
+            let Some(end) = CylinderEnd::nearest(k, surface, b.vertex(old)?.point)? else {
                 continue;
             };
-            let reach = turn(middle, at);
-            let mut past = 0.0_f64;
-            for corner in corners {
-                let to = around(corner);
-                // on the fillet's side of the middle
-                if middle.cross(to).dot(middle.cross(at)) > 0.0 {
-                    past = past.max(turn(middle, to) - reach);
-                }
-            }
-            if past * radius > self.tol_3d {
-                let distance = past * radius * (1.0 + 1.0 / 16.0);
-                wider.push((face, surface.continued(k, &dom, side, distance)?));
+            let past = corners.iter().map(|&c| end.past(c)).fold(0.0, f64::max);
+            if past > self.tol_3d {
+                let distance = past * (1.0 + 1.0 / 16.0);
+                let dom = surface.natural_uv_domain_with_nurb(k)?;
+                wider.push((face, surface.continued(k, &dom, end.side, distance)?));
             }
         }
         let any = !wider.is_empty();

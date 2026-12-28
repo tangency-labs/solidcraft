@@ -149,7 +149,7 @@ use crate::blend::fillet_executive::p1::is_radius_supported;
 use crate::blend::fillet_executive::session::FilletSession;
 use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_removal::ring::RingFilletRemoval;
-use crate::blend::fillet_removal::FilletRemoval;
+use crate::blend::fillet_removal::{CylinderEnd, FilletRemoval};
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::blend::fillet_solver::p1::FilletSolverType;
 use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
@@ -700,6 +700,9 @@ pub struct Followed {
     /// (not in the fork, tangency-labs/solidcraft#41009) Whether the faces it rolls on meet at a
     /// right angle or wider: a corner's round, no lug's tip.
     pub at_corner: bool,
+    /// (not in the fork, tangency-labs/solidcraft#39065) Where the cylinder across each rail ended,
+    /// for a round taken off with those carried on under it.
+    pub carried_on: [Option<CylinderEnd>; 2],
 }
 
 /// (not in the fork, tangency-labs/solidcraft#39443) The mean of the middles of `f`'s edges.
@@ -835,6 +838,7 @@ fn foot_chamfer(
         at: None,
         chamfer: true,
         at_corner: false,
+        carried_on: [None; 2],
     }))
 }
 
@@ -1573,6 +1577,7 @@ impl OffsetFacesExecutive {
                     at: None,
                     chamfer: false,
                     at_corner: false,
+                    carried_on: [None; 2],
                 });
             }
         }
@@ -1756,6 +1761,7 @@ impl OffsetFacesExecutive {
                 at: None,
                 chamfer: false,
                 at_corner,
+                carried_on: [None; 2],
             }),
             bulge,
         ))
@@ -5138,6 +5144,41 @@ impl OffsetFacesExecutive {
         remove_topological_edges_and_vertices(k, b, Some(&keep_edges), Some(&keep_vertices))
     }
 
+    /// (not in the fork, tangency-labs/solidcraft#39065) Refuses a move that leaves a face on the
+    /// part of a cylinder that was only carried on to take a round off
+    /// ([`FilletRemoval::set_continue_cylinders`]): put back, the round must touch that cylinder
+    /// where it was before. Past its old end the wall that stood there would have to come back
+    /// between the two rounds, and without it the body is left with an undercut.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` with [`OffsetFacesRefusal::Unsupported`] for such a move; those of the topology
+    /// queries.
+    fn refuse_past_carried_ends(&mut self, b: &Brep, blends: &[Followed]) -> Result<()> {
+        for (ii, rb) in blends.iter().enumerate() {
+            for (side, end) in rb.carried_on.iter().enumerate() {
+                let Some(end) = end else {
+                    continue;
+                };
+                // (measured about the axis it had: a move that carries the face on further can
+                // leave it a spline)
+                let code = code_term(ii) * MARK_STRIDE + MARK_SUPPORT + code_term(side);
+                for f in crate::topology::brep::p1::faces(b, None)? {
+                    if FollowedBlendMark::has(b, Some(EntityRef::Face(f)), code)
+                        && reaches_past(b, f, end)?
+                    {
+                        return Err(self.refuse(
+                            OffsetFacesRefusal::Unsupported,
+                            "the round on a moved face would no longer meet the round it runs into, and the wall between the two cannot be put back yet",
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `OffsetFaces` step 5: the sharp edges each followed blend became ([`MARK_SHARP`]),
     /// where they still lie between its two faces, blended again in one fillet executive
     /// call at each blend's size and of its kind (circular sections), then
@@ -5553,6 +5594,53 @@ fn touches_at_a_vertex(b: &Brep, face: FaceId, code: i64) -> Result<bool> {
     Ok(false)
 }
 
+/// Not in the fork (tangency-labs/solidcraft#39065): the ends, on `rb`'s side, of the cylinders
+/// across its rails.
+///
+/// # Errors
+///
+/// Those of the topology queries and of [`CylinderEnd::nearest`].
+fn cylinder_ends(k: &Kernel, b: &Brep, rb: &Followed) -> Result<[Option<CylinderEnd>; 2]> {
+    let mut ends = [None; 2];
+    for (rail, end) in rb.rails.iter().zip(&mut ends) {
+        let &Some(rail) = rail else {
+            continue;
+        };
+        let Some(on) = edge::start_end_vertices(b, rail)?.0 else {
+            continue;
+        };
+        let at = b.vertex(on)?.point;
+        for f in edge::faces(b, rail, None)? {
+            if Some(f) == rb.blend {
+                continue;
+            }
+            if let Some(surface) = b.face(f)?.surface.as_ref() {
+                *end = CylinderEnd::nearest(k, surface, at)?;
+            }
+        }
+    }
+    Ok(ends)
+}
+
+/// Not in the fork (tangency-labs/solidcraft#39065): whether face `f` has a vertex past `end`, by
+/// more than its edge's tolerance.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn reaches_past(b: &Brep, f: FaceId, end: &CylinderEnd) -> Result<bool> {
+    for e in face_edges(b, f)? {
+        let tol = edge::tolerance(b, e)?.max(b.tolerance());
+        let (s, t) = edge::start_end_vertices(b, e)?;
+        for v in [s, t].into_iter().flatten() {
+            if end.past(b.vertex(v)?.point) > tol {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the two faces the followed blend with the codes from `base` rolls on
 /// ([`MARK_SUPPORT`]) meet along `e`.
 ///
@@ -5880,6 +5968,12 @@ impl OffsetFacesExecutive {
         b: &mut Brep,
         blends: &mut [Followed],
     ) -> Result<()> {
+        // (not in the fork, tangency-labs/solidcraft#39065) where the cylinders they roll on end,
+        // read first: a removal that fails can leave them wider
+        let ends = blends
+            .iter()
+            .map(|rb| cylinder_ends(k, b, rb))
+            .collect::<Result<Vec<_>>>()?;
         let mut not_exact = false;
         let mut progress = true;
         while progress {
@@ -6127,6 +6221,7 @@ impl OffsetFacesExecutive {
                             rb.rails = [None, None];
                             rb.rail_pieces.clear();
                             rb.taken_off = true;
+                            rb.carried_on = ends.get(alone).copied().unwrap_or_default();
                         }
                         let base = code_term(alone) * MARK_STRIDE;
                         FollowedBlendMark::add(b, Some(EntityRef::Edge(sharp)), base + MARK_SHARP)?;
@@ -7584,6 +7679,7 @@ impl OffsetFacesExecutive {
         }
         // 5. The sharp edges blended again, all in one call.
         self.reblend(k, b, &blends)?;
+        self.refuse_past_carried_ends(b, &blends)?;
         if hanging_feet(k, b)? > hanging {
             self.hung_over = true;
             return Err(self.refuse(
@@ -8878,6 +8974,7 @@ mod tests {
             at: None,
             chamfer: false,
             at_corner: false,
+            carried_on: [None; 2],
         }];
         let tol = b.tolerance();
         let mut ex = OffsetFacesExecutive::new();
@@ -8928,6 +9025,7 @@ mod tests {
             at: None,
             chamfer: false,
             at_corner: false,
+            carried_on: [None; 2],
         }];
         let mut ex = OffsetFacesExecutive::new();
         let e = ex.reblend(&mut k, &mut b, &blends).unwrap_err();
@@ -8993,6 +9091,7 @@ mod tests {
             at: None,
             chamfer: false,
             at_corner: false,
+            carried_on: [None; 2],
         }];
         let e = OffsetFacesExecutive::new()
             .keep_and_mark(&mut b, &mut blends)
@@ -9050,6 +9149,7 @@ mod tests {
             at: None,
             chamfer: false,
             at_corner: false,
+            carried_on: [None; 2],
         }];
         let mut ex = OffsetFacesExecutive::new();
         let result = ex.reblend(&mut k, &mut b, &blends);
