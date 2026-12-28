@@ -378,9 +378,10 @@ pub struct LoftHandleEnd {
     /// Why this end takes no strength (rails, a surface loft end above g0, a solid loft's g0 end
     /// beside one above g0); `None` where it takes one.
     pub strength_refused: Option<String>,
-    /// The unit direction the strength arrow stands in at angle 0: `leaving` (at a solid loft's
-    /// end above g0 the section plane's normal, as the loft leaves there), else that normal
-    /// turned towards the other end (solidcore's [`kernel::loft_end_arrows`]).
+    /// The unit direction the strength arrow stands in at angle 0: `leaving`, but at a solid
+    /// loft's end above g0 the section plane's normal, along which the loft leaves there.
+    /// Without either, the normal of the section's outline, turned towards the other end
+    /// (solidcore's [`kernel::loft_end_arrows`]).
     pub direction: Option<[f64; 3]>,
     /// The unit direction square to `direction` that a positive angle turns the strength arrow
     /// towards, on the side of `outward` (else away from the section's middle).

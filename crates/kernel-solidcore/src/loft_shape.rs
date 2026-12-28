@@ -68,8 +68,7 @@ pub(crate) fn ends(shape: &LoftShape, reversed: bool) -> Result<[OpsEnd; 2]> {
 
 /// A loft's ends as solidcore takes them, in the order the loft is built: the last section given
 /// first when the loft is built `reversed`. Each end's numbers are checked first, so a refusal
-/// names the end as the app gave it. With an end above `g0` both are at their default: the
-/// strength is then the weight of that end ([`ends`]).
+/// names the end as the app gave it.
 pub(crate) fn leaves(shape: &LoftShape, reversed: bool) -> Result<[OpsLeave; 2]> {
     for (end, leave) in shape.leave.iter().enumerate() {
         if !leave.in_range() {
@@ -79,11 +78,15 @@ pub(crate) fn leaves(shape: &LoftShape, reversed: bool) -> Result<[OpsLeave; 2]>
             )));
         }
     }
-    if !shape.free_ends() {
-        return Ok([OpsLeave::default(); 2]);
-    }
     let [a, b] = shape.leave;
     Ok(if reversed { [leave_ops(b), leave_ops(a)] } else { [leave_ops(a), leave_ops(b)] })
+}
+
+/// A solid loft's [`leaves`] and [`ends`] together. With an end above `g0` the strength is that
+/// end's weight, so nothing is left for the leaves, which are then at their default.
+pub(crate) fn solid_ends(shape: &LoftShape, reversed: bool) -> Result<([OpsLeave; 2], [OpsEnd; 2])> {
+    let (leaves, ends) = (leaves(shape, reversed)?, ends(shape, reversed)?);
+    Ok((if shape.free_ends() { leaves } else { [OpsLeave::default(); 2] }, ends))
 }
 
 /// The refusal of end angles and strengths, and of ends above `g0`, on a surface loft that

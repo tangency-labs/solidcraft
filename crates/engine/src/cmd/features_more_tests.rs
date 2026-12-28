@@ -12123,8 +12123,10 @@ fn a_loft_s_continuity_is_refused_where_it_does_not_apply() {
 /// point leaves at `w L` along z, `L` = √(10² + 40²) its straight way to the other circle, and the
 /// wall is turned about the axis, so its volume is π ∫ r² z' du over its height z(u) and radius
 /// r(u):
-/// - both ends g1: r = 20 + 10 s, z = 40 s + w L (u - s) with s = 3u² - 2u³, since both ends'
-///   cubics add up to u - s. ∫ r² ds = 1900/3 and ∫ r² du = 4460/7, so V = π (76000/3 + w L 80/21).
+/// - both ends g1, at strengths v and w: r = 20 + 10 s with s = 3u² - 2u³, and
+///   z = 40 s + v L (u³ - 2u² + u) + w L (u³ - u²). ∫ r² ds = 1900/3, ∫ r² (3u² - 4u + 1) du =
+///   -1010/21, ∫ r² (3u² - 2u) du = 1090/21: V = π (76000/3 + L (1090 w - 1010 v) / 21), at v = w
+///   π (76000/3 + 80/21 w L).
 /// - the first alone: r = 20 + 10 u², z = w L u + (40 - w L) u²: ∫ r² du = 1660/3,
 ///   V = π (76000/3 - 80 w L).
 /// - the last alone, from its end: r = 30 - 10 u²: ∫ r² du = 720, V = π (76000/3 + 260/3 w L).
@@ -12143,21 +12145,23 @@ fn a_loft_end_above_g0_takes_a_strength() {
         run(&mut s, "solid.loft", json!({"sections": sections, "continuity": continuity, "leave": leave, "operation": "new"}));
         s
     };
+    // Both ends, each with its own strength; then one strength at both, or at one end alone.
+    let unequal = json!([{"strength": 0.5}, {"strength": 1.5}]);
+    let mut cases = vec![(json!(["g1", "g1"]), unequal, (1.5 * 1090.0 - 0.5 * 1010.0) / 21.0, true)];
     for w in [0.5, 1.0, 1.5] {
         let end = json!({"strength": w});
-        for (continuity, leave, change) in [
-            (json!(["g1", "g1"]), json!([end, end]), 80.0 / 21.0),
-            (json!(["g1", "g0"]), json!([end, null]), -80.0),
-            (json!(["g0", "g1"]), json!([null, end]), 260.0 / 3.0),
-        ] {
-            let mut made = loft(continuity.clone(), leave);
-            let want = std::f64::consts::PI * (76000.0 / 3.0 + w * way * change);
-            let saved = made.doc.to_json();
-            assert_eq!(saved.contains("\"leave\""), w != 1.0, "a strength of 1 is not saved");
-            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
-            for got in [volume(&mut made), volume(&mut reopened)] {
-                assert!((got / want - 1.0).abs() < 1e-6, "{continuity} {w}: {got} for {want}");
-            }
+        cases.push((json!(["g1", "g1"]), json!([end, end]), w * 80.0 / 21.0, w != 1.0));
+        cases.push((json!(["g1", "g0"]), json!([end, null]), w * -80.0, w != 1.0));
+        cases.push((json!(["g0", "g1"]), json!([null, end]), w * 260.0 / 3.0, w != 1.0));
+    }
+    for (continuity, leave, change, kept) in cases {
+        let mut made = loft(continuity.clone(), leave.clone());
+        let want = std::f64::consts::PI * (76000.0 / 3.0 + way * change);
+        let saved = made.doc.to_json();
+        assert_eq!(saved.contains("\"leave\""), kept, "a strength of 1 is not saved");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        for got in [volume(&mut made), volume(&mut reopened)] {
+            assert!((got / want - 1.0).abs() < 1e-6, "{continuity} {leave}: {got} for {want}");
         }
     }
 }
