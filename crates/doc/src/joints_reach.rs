@@ -570,7 +570,7 @@ pub(super) fn ball_turn_between(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 /// `t` moved by whole turns to lie nearest `near`.
-fn wrap(t: f64, near: f64) -> f64 {
+pub(super) fn wrap(t: f64, near: f64) -> f64 {
     t + TAU * ((near - t) / TAU).round()
 }
 

@@ -3310,13 +3310,30 @@ fn close_loops(tree: &Tree, closing: &[u64], asm: &Assembly, held: &Held, vals: 
         return (Values::new(), stuck, false);
     }
     let linked = set_values(asm);
+    let decided = whole_turns::decided(asm);
     let groups = loop_groups(tree, closing, asm, &linked);
     let work = LoopWork::new();
     let mut ran_out = false;
     for (group, around, touches) in groups.iter().filter(|(c, _, _)| c.len() <= MAX_LOOPS) {
         let moves = held_moves(asm, held, touches, vals);
+        // A held value that moves takes the others along step by step, whole turns and all.
+        let turned = if moves.is_empty() { whole_turns::keep(tree, group, &decided, &linked, vals) } else { Vec::new() };
+        if !turned.is_empty() {
+            apply_links(asm, vals);
+        }
         match close_group(tree, group, around, &moves, asm, held, &linked, &work, vals) {
-            Some(m) => changed.extend(m),
+            Some(m) => {
+                changed.extend(turned.iter().filter_map(|(id, _)| Some(((*id, 0), *vals.get(id)?.first()?))));
+                changed.extend(m);
+            }
+            None if !turned.is_empty() => {
+                for (id, was) in turned {
+                    if let Some(v) = vals.get_mut(&id).and_then(|q| q.first_mut()) {
+                        *v = was;
+                    }
+                }
+                apply_links(asm, vals);
+            }
             None if !moves.is_empty() => {
                 ran_out |= work.ran_out.get();
                 stuck.extend(group.iter().copied());
@@ -5775,6 +5792,8 @@ pub use rigid_groups::RigidGroup;
 mod rigid_pairs;
 #[path = "joints_welded.rs"]
 mod welded;
+#[path = "joints_whole_turns.rs"]
+mod whole_turns;
 pub use welded::{WeldTouches, weld_joint_name};
 
 #[cfg(test)]
