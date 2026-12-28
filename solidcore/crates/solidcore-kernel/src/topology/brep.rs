@@ -131,6 +131,12 @@ pub enum SolidTest {
     /// The pointer check passed but the validity check's `AssertValid` did not: a B-spline
     /// face whose surface has an internal pole, for one.
     Invalid,
+    /// The validity check's `AssertValid` did not pass, and a blend's face has a net that doubles
+    /// back on itself ([`crate::surface::surface::assert_valid::fails_net_fold_test`]): close under
+    /// the size where its balls or chords fold over one another, the net that approximates the
+    /// blend folds before the blend does. The solid checks here name it [`SolidTest::Invalid`]; an
+    /// operation that blends tells the two apart.
+    BlendNetFolds,
     /// A loop's certified area leaves its orientation undecided. No test of the solid check
     /// decides a loop's orientation by its area yet, so none of the checks here returns it;
     /// it is named so a caller's match already covers it when one does.
@@ -152,6 +158,9 @@ impl core::fmt::Display for SolidTest {
             }
             SolidTest::PointersInvalid => "its pointer check fails",
             SolidTest::Invalid => "its validity check fails",
+            SolidTest::BlendNetFolds => {
+                "its validity check fails: a blend's net doubles back on itself"
+            }
             SolidTest::LoopOrientationUndecided => "a loop's orientation is undecided",
             SolidTest::VolumeNegative => "it is inside out",
             SolidTest::VolumeUndecided => "its volume's sign is undecided",

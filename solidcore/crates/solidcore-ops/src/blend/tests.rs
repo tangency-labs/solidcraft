@@ -750,32 +750,22 @@ fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
 /// builds, it stands. An invalid result of any other cause keeps its own refusal.
 #[test]
 fn a_folded_net_is_refused_for_room_only_after_the_looser_try() {
-    let invalid = || Error::NotSolidBecause(crate::SolidTest::Invalid);
-    for (folds, looser_builds) in [(true, true), (true, false), (false, false)] {
-        let outer = FoldNoted::from_here();
-        FOLD_NOTED.with(|c| c.set(Some(!folds)));
+    use crate::SolidTest::{BlendNetFolds, Invalid};
+    for (test, looser_builds, want) in [
+        (BlendNetFolds, true, Ok(())),
+        (BlendNetFolds, false, Err(Error::NoRoom)),
+        (Invalid, false, Err(Error::NotSolidBecause(Invalid))),
+    ] {
         let tries = std::cell::Cell::new(0);
-        {
-            let _noted = FoldNoted::from_here();
-            let made = or_at_a_looser_tolerance(|| {
-                tries.set(tries.get() + 1);
-                FOLD_NOTED.with(|c| c.set(Some(folds)));
-                if in_looser_try() && looser_builds {
-                    Ok(())
-                } else {
-                    Err(invalid())
-                }
-            });
-            let want = match (looser_builds, folds) {
-                (true, _) => Ok(()),
-                (false, true) => Err(Error::NoRoom),
-                (false, false) => Err(invalid()),
-            };
-            assert_eq!(FoldNoted::or_refused_for_room(made), want, "folds: {folds}");
-        }
-        assert_eq!(tries.get(), 2, "folds: {folds}");
-        // what the enclosing blend noted is back
-        assert_eq!(FOLD_NOTED.with(std::cell::Cell::get), Some(!folds));
-        drop(outer);
+        let made = or_at_a_looser_tolerance(|| {
+            tries.set(tries.get() + 1);
+            if in_looser_try() && looser_builds {
+                Ok(())
+            } else {
+                Err(Error::NotSolidBecause(test))
+            }
+        });
+        assert_eq!(or_no_room_where_a_net_folds(made), want, "{test:?}");
+        assert_eq!(tries.get(), 2, "{test:?}");
     }
 }

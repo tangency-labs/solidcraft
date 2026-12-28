@@ -4740,7 +4740,6 @@ fn blend_impl_tried(
         }
     };
     let turns = TurnsNoted::from_here();
-    let _folds = FoldNoted::from_here();
     let made = or_size_carried_past(|| match over() {
         Ok(Some(made)) => Ok(made),
         Err(e) => Err(e),
@@ -4935,7 +4934,7 @@ fn blend_impl_tried(
         }
         made => made,
     };
-    let made = FoldNoted::or_refused_for_room(made);
+    let made = or_no_room_where_a_net_folds(made);
     let Err(Error::TooLarge {
         size: estimate,
         kind: fit,
@@ -6233,7 +6232,11 @@ fn apart_at_a_corner(e: &Error) -> bool {
             class: solidcore::error::ErrorKind::CornerEdgesNotComputed,
             ..
         } | Error::NotSolid
-            | Error::NotSolidBecause(crate::SolidTest::PointersInvalid | crate::SolidTest::Invalid)
+            | Error::NotSolidBecause(
+                crate::SolidTest::PointersInvalid
+                    | crate::SolidTest::Invalid
+                    | crate::SolidTest::BlendNetFolds
+            )
     )
 }
 
@@ -11574,88 +11577,48 @@ fn done(
             Ok(())
         }
         Err((e, refused)) => {
-            if matches!(e, Error::NotSolidBecause(crate::SolidTest::Invalid)) {
-                FoldNoted::note(k, &refused)?;
-            }
-            Err(e)
+            let invalid = matches!(e, Error::NotSolidBecause(crate::SolidTest::Invalid));
+            Err(if invalid && blend_net_folds(k, &refused)? {
+                Error::NotSolidBecause(crate::SolidTest::BlendNetFolds)
+            } else {
+                e
+            })
         }
     })
 }
 
-thread_local! {
-    /// Whether the first result of the blend under way that failed the validity check has a
-    /// blend whose net doubles back ([`FoldNoted`]); `None` where none failed it so far.
-    static FOLD_NOTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// (tangency-labs/solidcraft#40839) Why the first result of a blend that failed the validity
-/// check failed it, from where this is made to where it is dropped, when what an enclosing blend
-/// noted is put back.
+/// (tangency-labs/solidcraft#40839) Whether `refused`, a blend's result that failed the validity
+/// check of an input that passed it, has a blend whose net doubles back
+/// ([`crate::SolidTest::BlendNetFolds`]). The input passed, so such a face is one the blend made.
 ///
-/// Close under the size where a blend's balls or chords fold over one another, the net that
-/// approximates it doubles back before the blend itself does. Such a body fails the check
-/// ([`Error::NotSolidBecause`]) for want of room, not for a fault of the part. It is told apart
-/// only where everything the blend tries has been refused, so each retry of an invalid result
-/// still runs.
-struct FoldNoted(Option<bool>);
-
-impl FoldNoted {
-    /// Nothing noted yet for the blend that starts here.
-    fn from_here() -> Self {
-        Self(FOLD_NOTED.with(|c| c.replace(None)))
-    }
-
-    /// Notes `refused`, a blend's result that failed the check of an input that passed it, so a
-    /// face whose net doubles back is one the blend made.
-    ///
-    /// # Errors
-    /// A stop the caller asked for.
-    fn note(k: &Kernel, refused: &Brep) -> solidcore::Result<()> {
-        use solidcore::surface::surface::assert_valid::fails_net_fold_test;
-        if FOLD_NOTED.with(std::cell::Cell::get).is_some() {
-            return Ok(());
+/// # Errors
+/// A stop the caller asked for.
+fn blend_net_folds(k: &Kernel, refused: &Brep) -> solidcore::Result<bool> {
+    use solidcore::surface::surface::assert_valid::fails_net_fold_test;
+    for &f in refused.face_list() {
+        k.check_cancelled("ops.blend.net_folds")?;
+        let Some(surface) = refused.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        if !matches!(surface.kind(), SurfaceKind::ProceduralBlend(_)) {
+            continue;
         }
-        let mut folds = false;
-        for &f in refused.face_list() {
-            k.check_cancelled("ops.blend.fold_noted")?;
-            let Some(surface) = refused.face(f)?.surface.as_ref() else {
-                continue;
-            };
-            if !matches!(surface.kind(), SurfaceKind::ProceduralBlend(_)) {
-                continue;
-            }
-            match fails_net_fold_test(k, surface) {
-                Ok(true) => {
-                    folds = true;
-                    break;
-                }
-                Err(e) if e.is_cancelled() => return Err(e),
-                Ok(false) | Err(_) => {}
-            }
-        }
-        FOLD_NOTED.with(|c| c.set(Some(folds)));
-        Ok(())
-    }
-
-    /// `made`, what everything the blend under way tries made: a result refused as not valid, because its
-    /// blend's net doubles back, is refused for want of room instead, so that a caller that fits
-    /// the size looks for one that builds.
-    fn or_refused_for_room<T>(made: Result<T>) -> Result<T> {
-        match made {
-            Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
-                if FOLD_NOTED.with(std::cell::Cell::get) == Some(true) =>
-            {
-                Err(Error::NoRoom)
-            }
-            made => made,
+        match fails_net_fold_test(k, surface) {
+            Ok(true) => return Ok(true),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(false) | Err(_) => {}
         }
     }
+    Ok(false)
 }
 
-impl Drop for FoldNoted {
-    fn drop(&mut self) {
-        // (a thread being torn down keeps nothing)
-        let _ = FOLD_NOTED.try_with(|c| c.set(self.0));
+/// `made`, what everything a blend tries made. A net that doubles back is for want of room, not a
+/// fault of the part, so that refusal is given as one a caller that fits the size reads. Only here,
+/// where all is refused, so each retry of an invalid result still runs.
+fn or_no_room_where_a_net_folds<T>(made: Result<T>) -> Result<T> {
+    match made {
+        Err(Error::NotSolidBecause(crate::SolidTest::BlendNetFolds)) => Err(Error::NoRoom),
+        made => made,
     }
 }
 
