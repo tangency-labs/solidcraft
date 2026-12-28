@@ -1808,7 +1808,7 @@ impl<'a> LookupEdges<'a> {
 }
 
 /// An imported mesh body's mesh, whose edges are the body's edges; `None` for a B-rep.
-fn mesh_body_edges(b: &ModelBody) -> Option<Arc<Mesh>> {
+pub(crate) fn mesh_body_edges(b: &ModelBody) -> Option<Arc<Mesh>> {
     b.body.is_mesh().then(|| b.mesh())
 }
 
@@ -5408,6 +5408,7 @@ mod tests {
             carry_holes: true,
             suppress_holes_below: None,
             stitch: true,
+            faces_one_way: false,
             remove_original: false,
             tolerance: None,
         };

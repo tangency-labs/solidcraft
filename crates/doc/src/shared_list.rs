@@ -170,6 +170,12 @@ impl<T: Clone> SharedList<T> {
         self.0.get_mut(at).map(Arc::make_mut)
     }
 
+    /// The item at `index`, copied first where it is shared, with the items before it.
+    pub(crate) fn with_earlier(&mut self, index: usize) -> Option<(&SharedSlice<T>, &mut T)> {
+        let (earlier, rest) = self.0.split_at_mut_checked(index)?;
+        Some((SharedSlice::ref_cast(earlier), Arc::make_mut(rest.first_mut()?)))
+    }
+
     /// Each item `pred` holds for, copied first where it is shared; the others are only read.
     pub fn filter_mut<'a>(&'a mut self, mut pred: impl FnMut(&T) -> bool + 'a) -> impl Iterator<Item = &'a mut T> + 'a {
         self.0.iter_mut().filter(move |item| pred(item)).map(Arc::make_mut)

@@ -4245,7 +4245,10 @@ fn peek_feature_type(s: &str) -> Option<String> {
 }
 
 /// Serialize `Document.features`, each as [`crate::Feature::as_saved`] has it.
-pub(crate) fn serialize_features<S: serde::Serializer>(features: &[crate::Feature], serializer: S) -> std::result::Result<S::Ok, S::Error> {
+pub(crate) fn serialize_features<S: serde::Serializer>(
+    features: &crate::feature_list::FeatureList,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
     serializer.collect_seq(features.iter().map(crate::Feature::as_saved))
 }
 
