@@ -18388,21 +18388,50 @@ fn a_design_saved_before_format_14_with_fewer_body_names_opens_and_names_every_b
 /// as scx builds it, below the bottom round alone, L L H - L S (45268.426463): the upright's round
 /// takes more from the corner. Every term is closed form in f64, so the measure (to 1e-9 of the
 /// volume) is held to 1e-9.
+///
+/// Test change: that is the part rolling past. A new fillet keeps the front face's top edge now, with two
+/// edges picked as with one (behaviour decision 214, scx PF7336). The bottom round's axis is then at
+/// y = c = sqrt(r^2 - (r - H)^2), it takes c - sqrt(r^2 - (r - z)^2) into the front face, nothing at z = H,
+/// and the part loses the larger of that and e(x) at each (x, z): over x in closed form (e is the larger up
+/// to where it falls to that depth), over z = r (1 - cos t), where it is smooth, by Simpson's rule.
+/// 44282.372187 at R21.
 #[test]
 fn a_fillet_keeps_the_round_of_an_edge_its_larger_overflowing_round_removes() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 20}));
-    let out = run(&mut s, "solid.fillet", json!({"edges": [[25, 0, 0], [0, 0, 10]], "radius": 21, "tangent_chain": false, "name": "Round"}));
     let (r, h, l) = (21.0f64, 20.0f64, 50.0f64);
     let big_f = |u: f64| 0.5 * (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin());
     let a = h - r;
     let section = r * h - (big_f(r) + big_f(a));
     let corner = 2.0 * (r * h * h / 2.0 - (r * r - a * a).det_powf(1.5) / 3.0 - a * (big_f(r) + big_f(a)));
-    let want = l * l * h - (l - h) * section - corner;
+    let rolled = l * l * h - (l - h) * section - corner;
     let bottom_alone = l * l * h - l * section;
+    assert!(rolled < bottom_alone, "the corner round takes more than the bottom round alone: {rolled} vs {bottom_alone}");
+    let chord = |u: f64| (r * r - u * u).max(0.0).sqrt();
+    let across = |z: f64| {
+        let d = ((r * r - (r - h) * (r - h)).sqrt() - chord(r - z)).max(0.0);
+        let x = r - chord(r - d);
+        r * x - (big_f(r) - big_f(r - x)) + d * (l - x)
+    };
+    let (steps, end) = (4000_u32, ((r - h) / r).det_acos());
+    let step = end / f64::from(steps);
+    let at = |i: u32| {
+        let t = f64::from(i) * step;
+        across(r * (1.0 - t.det_cos())) * r * t.det_sin() * if i == 0 || i == steps { 1.0 } else { f64::from(2 + 2 * (i % 2)) }
+    };
+    let kept = l * l * h - step / 3.0 * (0..=steps).map(at).sum::<f64>();
+    for (overflow, want) in [("keep_edges", kept), ("roll_past", rolled)] {
+        overflowing_round_and_upright(overflow, want);
+    }
+}
+
+/// The part of [`a_fillet_keeps_the_round_of_an_edge_its_larger_overflowing_round_removes`] built by
+/// `overflow`: its volume `want`, one closed solid, nothing dropped.
+fn overflowing_round_and_upright(overflow: &str, want: f64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 20}));
+    let params = json!({"edges": [[25, 0, 0], [0, 0, 10]], "radius": 21, "tangent_chain": false, "name": "Round", "overflow": overflow});
+    let out = run(&mut s, "solid.fillet", params);
     let got = volume(&mut s);
-    assert!(rel(got, want) < 1e-9, "{got} vs {want}");
-    assert!(got < bottom_alone, "the corner round takes more than the bottom round alone: {got} vs {bottom_alone}");
+    assert!(rel(got, want) < 1e-9, "{overflow}: {got} vs {want}");
     let id = out["feature"].as_u64().unwrap();
     let result = s.model.result(id).unwrap();
     assert!(result.error.is_none() && result.warning.is_none(), "both picks rounded, nothing dropped: {:?} {:?}", result.error, result.warning);

@@ -199,6 +199,7 @@ crates/engine/src/schema/inspect_tests.rs::classify_points_counts_both_tolerance
 crates/engine/src/schema/tests.rs::recipe_shards D14 goldens removed by owner ruling 2026-12-09
 crates/engine/src/tests.rs::a_chamfer_along_a_tangent_chain_into_a_round_is_not_refused_as_overlapping_itself PF8867 the chamfer took off more than the edge's length times its largest section; the volume is now the drawn shape's
 crates/engine/src/tests.rs::a_chamfer_whose_band_overlaps_a_chain_chamfer_is_refused_naming_a_size_that_builds PF8867 two of the four windows fit beside the right rail and build; the other two stay refused
+crates/engine/src/tests.rs::a_fillet_keeps_the_round_of_an_edge_its_larger_overflowing_round_removes D214+PF7336 a new fillet of two edges keeps the front face's top edge; both settings held to their closed forms
 crates/engine/src/tests.rs::a_pattern_of_a_reduced_fillet_rounds_each_copy_alike D39 the copies were a 6 mm wide post on the plate with its four uprights at 3.5 reduced to 3
 crates/engine/src/tests.rs::a_round_whose_contact_line_misses_the_seam_it_joins_across_builds_to_the_opening D39 at 6 the pin refuses the round as too large, naming about 3.72, the largest ball that touches the...
 crates/engine/src/tests.rs::a_second_chamfer_left_no_face_wide_enough_says_it_cut_past D179 a chamfer wider than its step ends at the foot; the section that comes off is worked out from the 45 degree flat
