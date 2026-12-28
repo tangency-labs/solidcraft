@@ -27,9 +27,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side as KnotSide;
 use crate::prism::profile::{Loop2, Region2, Seg2};
 use crate::prism::section::plane_section_regions;
-use crate::query::api_queries::{
-    edge_closest_point, face_get_boundary_loops, face_internal_point,
-};
+use crate::query::api_queries::{edge_closest_point, face_get_boundary_loops, face_internal_point};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::cone::Cone;
 use crate::surface::implicit::AnalyticSupport;
