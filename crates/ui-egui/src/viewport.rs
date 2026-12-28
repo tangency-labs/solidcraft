@@ -14927,6 +14927,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         d.pick(&app.session, member);
                         app.dialog = Some(d);
                     }
+                } else if let Some((_, Some(sel))) = &cand
+                    && add
+                    && crate::dialogs::section::shift_click(app, sel, held_mods)
+                {
+                    // Apply will start the next cut. Do not also replace the current support.
                 } else if let Some((hit, Some(sel))) = cand {
                     // Ctrl+click on a point of Frame Member's path takes out its last occurrence.
                     if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, add && allow_toggle) {

@@ -1,0 +1,42 @@
+{
+  "en": {
+    "section.apply_help": "Apply saves this cut and clears the Plane field. Shift-click a different plane or flat face in the view to save this cut and preview the next one. Done discards only the preview.",
+    "section.apply_hint": "Apply saves this cut. Shift-click another plane to save this cut and start the next.",
+    "section.apply_refused": "Cannot add both cuts. Check the distances, choose a different plane or remove a cut first."
+  },
+  "ar": {
+    "section.apply_help": "يحفظ «تطبيق» هذا المقطع ويمسح حقل المستوى. انقر مع الضغط على Shift على مستوى آخر أو وجه مستوٍ في العرض لحفظ هذا المقطع ومعاينة المقطع التالي. يلغي «تم» المعاينة فقط.",
+    "section.apply_hint": "يحفظ «تطبيق» هذا المقطع. انقر على مستوى آخر مع الضغط على Shift لحفظ هذا المقطع وبدء المقطع التالي.",
+    "section.apply_refused": "تعذرت إضافة المقطعين. تحقق من المسافات أو اختر مستوى آخر أو أزل مقطعًا أولًا."
+  },
+  "de": {
+    "section.apply_help": "„Anwenden“ speichert diesen Schnitt und leert das Feld „Ebene“. Mit Umschalt-Klick auf eine andere Ebene oder ebene Fläche in der Ansicht speichern Sie den Schnitt und sehen den nächsten als Vorschau. „Fertig“ verwirft nur die Vorschau.",
+    "section.apply_hint": "„Anwenden“ speichert den Schnitt. Umschalt-Klick auf eine andere Ebene speichert ihn und beginnt den nächsten.",
+    "section.apply_refused": "Beide Schnitte lassen sich nicht hinzufügen. Prüfen Sie die Abstände, wählen Sie eine andere Ebene oder entfernen Sie zuerst einen Schnitt."
+  },
+  "he": {
+    "section.apply_help": "הפעולה ״החלה״ שומרת את החתך ומרוקנת את שדה המישור. לחיצה עם Shift על מישור אחר או על פאה מישורית בתצוגה שומרת את החתך ומציגה תצוגה מקדימה של החתך הבא. ״סיום״ מבטל רק את התצוגה המקדימה.",
+    "section.apply_hint": "״החלה״ שומרת את החתך. לחיצה עם Shift על מישור אחר שומרת את החתך ומתחילה את החתך הבא.",
+    "section.apply_refused": "לא ניתן להוסיף את שני החתכים. יש לבדוק את המרחקים, לבחור מישור אחר או להסיר תחילה חתך."
+  },
+  "ja": {
+    "section.apply_help": "「適用」で現在の断面を保存し、平面欄をクリアします。ビュー内の別の平面または平らな面を Shift キーを押しながらクリックすると、現在の断面が保存され、次の断面がプレビューされます。「完了」で破棄されるのはプレビューだけです。",
+    "section.apply_hint": "「適用」で断面を保存します。別の平面を Shift＋クリックすると、現在の断面を保存して次の断面の作成を開始します。",
+    "section.apply_refused": "両方の断面を追加できません。距離を確認するか、別の平面を選ぶか、先に断面を削除してください。"
+  },
+  "ko": {
+    "section.apply_help": "‘적용’을 누르면 현재 단면이 저장되고 평면 필드가 비워집니다. 뷰에서 Shift 키를 누른 채 다른 평면이나 평평한 면을 클릭하면 현재 단면이 저장되고 다음 단면이 미리 표시됩니다. ‘완료’를 누르면 미리보기만 취소됩니다.",
+    "section.apply_hint": "‘적용’으로 단면을 저장합니다. Shift 키를 누른 채 다른 평면을 클릭하면 현재 단면을 저장하고 다음 단면을 시작합니다.",
+    "section.apply_refused": "두 단면을 모두 추가할 수 없습니다. 거리를 확인하거나 다른 평면을 선택하거나 먼저 단면을 제거하세요."
+  },
+  "vi": {
+    "section.apply_help": "Nút Áp dụng lưu mặt cắt này và xóa nội dung trường Mặt phẳng. Giữ Shift rồi nhấp vào một mặt phẳng khác hoặc một mặt phẳng của vật thể trong khung nhìn để lưu mặt cắt này và xem trước mặt cắt tiếp theo. Nút Xong chỉ hủy bản xem trước.",
+    "section.apply_hint": "Nút Áp dụng lưu mặt cắt này. Giữ Shift rồi nhấp vào mặt phẳng khác để lưu mặt cắt này và bắt đầu mặt cắt tiếp theo.",
+    "section.apply_refused": "Không thể thêm cả hai mặt cắt. Hãy kiểm tra khoảng cách, chọn mặt phẳng khác hoặc bỏ một mặt cắt trước."
+  },
+  "zh": {
+    "section.apply_help": "“应用”会保存当前剖面并清空“平面”字段。在视图中按住 Shift 键单击另一个平面或平坦的面，即可保存当前剖面并预览下一个剖面。“完成”只会放弃预览。",
+    "section.apply_hint": "“应用”会保存当前剖面。按住 Shift 键单击另一个平面，即可保存当前剖面并开始创建下一个剖面。",
+    "section.apply_refused": "无法同时添加这两个剖面。请检查距离、选择其他平面或先移除一个剖面。"
+  }
+}

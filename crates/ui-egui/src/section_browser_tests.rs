@@ -490,6 +490,112 @@ fn apply_keeps_the_section_and_the_dialog_open_for_the_next() {
 }
 
 #[test]
+fn section_shift_click_applies_once_and_done_discards_only_the_new_preview() {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"corner":[25,25,25],"length":20,"width":20,"height":10})).unwrap();
+    h.app.session.selection.clear();
+    let before = h.app.session.undo.len();
+    h.app.start("inspect.section");
+    h.settle();
+    assert!(crate::scenario::rect_of("dialog:hint:section_apply").is_some());
+    h.step(&json!({"click":{"plane":"XY"},"shift":true})).unwrap();
+    assert!(matches!(&section_dialog(&h).2[..], [solidcraft_engine::Sel::Plane { name, .. }] if name == "XY"));
+    assert!(h.app.session.section.is_empty());
+    h.step(&json!({"click":{"plane":"XZ"}})).unwrap();
+    assert!(h.app.session.section.is_empty(), "a plain click replaces");
+    set_offset(&mut h, "4 mm");
+    h.step(&json!({"click":{"plane":"YZ"},"shift":true})).unwrap();
+    assert_eq!(h.app.session.undo.len(), before + 1);
+    assert_eq!(h.app.session.doc.saved_sections.len(), 1);
+    let (origin, normal) = only_cut(&h);
+    assert!(normal.y.abs() > 0.99 && (origin.y.abs() - 4.0).abs() < 1e-9);
+    assert!(matches!(&section_dialog(&h).2[..], [solidcraft_engine::Sel::Plane { name, .. }] if name == "YZ"));
+    set_offset(&mut h, "7 mm");
+    h.settle();
+    assert_eq!(crate::viewport::section_planes(&h.app).len(), 2);
+    h.step(&json!({"widget":"Done"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.section.len(), 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.section.is_empty() && h.app.session.doc.saved_sections.is_empty());
+}
+
+#[test]
+fn section_shift_click_starts_a_flat_face_but_never_saves_an_edit_or_a_repeated_pick() {
+    use crate::dialogs;
+    use crate::tool_modifiers::Held;
+    use solidcraft_engine::Sel;
+    let mut h = bore_block();
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
+    let face = dialogs::face_sel(&h.app.session, cad_values::Vec3::new(60., 18., 15.)).unwrap();
+    let shift = Held { shift: true, ..Default::default() };
+    h.app.session.selection = vec![xy.clone()];
+    h.app.start("inspect.section");
+    assert!(!dialogs::section::shift_click(&mut h.app, &face, Held { primary: true, ..shift }));
+    assert!(!dialogs::section::shift_click(&mut h.app, &section_point(1., 2., 3.), shift));
+    assert!(dialogs::section::shift_click(&mut h.app, &xy, shift));
+    h.settle();
+    assert!(h.app.session.section.is_empty());
+    assert!(dialogs::section::shift_click(&mut h.app, &face, shift));
+    h.settle();
+    assert_eq!(section_dialog(&h).2.as_slice(), std::slice::from_ref(&face));
+    assert_eq!(h.app.session.section.len(), 1);
+    ok(&mut h);
+    assert_eq!(h.app.session.doc.saved_sections.len(), 2);
+    click(&mut h, "eye:Section 1");
+    assert_eq!(ids(&h.app.session.section), [2]);
+    click(&mut h, "eye:Section 1");
+    assert_eq!(ids(&h.app.session.section), [1, 2]);
+    dialogs::edit_section_plane(&mut h.app, Some(1));
+    h.settle();
+    assert!(crate::scenario::rect_of("dialog:hint:section_apply").is_none());
+    assert!(!dialogs::section::shift_click(&mut h.app, &face, shift));
+    assert_eq!(h.app.session.doc.saved_sections.len(), 2);
+}
+
+#[test]
+fn section_shift_click_checks_both_planes_before_saving() {
+    use crate::dialogs::section;
+    use crate::tool_modifiers::Held;
+    use solidcraft_engine::Sel;
+    for case in ["bad distance", "duplicate", "hidden folder", "limit", "slice limit"] {
+        let mut h = harness();
+        h.app.preferences.viewport_section_status = false;
+        let count = match case {
+            "limit" => solidcraft_engine::view::MAX_SECTION_PLANES - 1,
+            "slice limit" => solidcraft_engine::view::MAX_SECTION_PLANES - 2,
+            _ => 1,
+        };
+        for i in 0..count {
+            let mut params = json!({"plane":"YZ","offset":i,"add":true});
+            if case == "slice limit" && i == 0 {
+                params["slice"] = json!(2);
+            }
+            h.app.run("inspect.section", params).unwrap();
+        }
+        if case == "hidden folder" {
+            h.app.run("inspect.section", json!({"folder":false})).unwrap();
+        }
+        let before = h.app.session.section_state();
+        let undo = h.app.session.undo.len();
+        let xy = Sel::Plane { name: "XY".into(), feature: None };
+        h.app.session.selection = vec![xy.clone()];
+        h.app.start("inspect.section");
+        if case == "bad distance" {
+            set_offset(&mut h, "1 / 0");
+        }
+        let name = if matches!(case, "duplicate" | "hidden folder") { "YZ" } else { "XZ" };
+        let next = Sel::Plane { name: name.into(), feature: None };
+        assert!(section::shift_click(&mut h.app, &next, Held { shift: true, ..Default::default() }));
+        h.settle();
+        assert_eq!(section_dialog(&h).2, [xy], "{case}");
+        assert_eq!(h.app.session.section_state(), before, "{case}");
+        assert!(h.app.session.doc.saved_sections.is_empty(), "{case}");
+        assert_eq!(h.app.session.undo.len(), undo, "{case}");
+    }
+}
+
+#[test]
 fn editing_programmatic_sections_keeps_actual_plane_flip_hatch_and_cancel_then_moves_it() {
     for params in [
         json!({"plane":"XY","at":-25.4,"flip":true,"hatch":false}),

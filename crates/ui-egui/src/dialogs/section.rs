@@ -28,6 +28,8 @@ pub struct Placement {
     /// Text stays as typed until a point or handle moves the centre.
     xy: Option<[String; 2]>,
     replace: Option<usize>,
+    /// A viewport Shift-click, consumed by the dialog's Apply path.
+    pub(super) next: Option<Sel>,
     /// Point labels live only as long as their picks in this inspection.
     point_types: Vec<(Sel, &'static str)>,
 }
@@ -235,6 +237,76 @@ fn proposal(s: &Session, d: &Dialog, sel: Sel) -> Result<Vec<Sel>, String> {
         items.insert(placement.replace.unwrap_or(items.len()).min(items.len()), sel);
     }
     Ok(items)
+}
+
+/// Only a new support starts another cut. Points, axes and replacing a row
+/// still build one frame, and an edit never saves on a pick.
+pub(crate) fn shift_click(app: &mut SolveApp, sel: &Sel, held: crate::tool_modifiers::Held) -> bool {
+    use crate::tool_modifiers::{Match, ModifierCombo};
+    if !ModifierCombo::SHIFT.matches(held, Match::Exact) || app.applying.is_some() {
+        return false;
+    }
+    let Some(d) = app.dialog.as_mut() else { return false };
+    let Kind::Section { placement, add: true, edit: None, .. } = &mut d.kind else { return false };
+    let Some(input) = d.inputs.first() else { return false };
+    if placement.target != 0
+        || placement.reattach
+        || placement.replace.is_some()
+        || input.items.is_empty()
+        || !matches!(reference(&app.session, sel), Some(Reference::Support(_)))
+        || matches!(resolve(&app.session, &input.items, placement), Ok(None))
+    {
+        return false;
+    }
+    if !input.items.iter().any(|old| selection::same_item(old, sel)) && d.error.is_none() {
+        placement.next = Some(sel.clone());
+    }
+    true
+}
+
+/// Apply starts the next cut square to its support, turning about the view's centre.
+pub(super) fn reset_after_apply(d: &mut Dialog) {
+    if let Kind::Section { rx, ry, placement, .. } = &mut d.kind {
+        **placement = Default::default();
+        (*rx, *ry) = ("0 deg".into(), "0 deg".into());
+        sync_list(d);
+        for key in ["turn0", "pivot", "pivot_grab"] {
+            d.extra.remove(key);
+        }
+    }
+}
+
+/// Try both cuts before committing either. The engine counts slice walls and
+/// hidden planes and rejects coincident cuts. Restoring a hidden cut is not an add.
+pub(super) fn check_next(app: &SolveApp, d: &Dialog, pick: &Sel) -> Result<(), String> {
+    let s = &app.session;
+    let refused = || tr!("section.apply_refused").to_owned();
+    if s.doc.saved_sections.len() + 2 > solidcraft_engine::doc::saved_sections::MAX_SAVED_SECTIONS {
+        return Err(refused());
+    }
+    let mut next = d.clone();
+    if let Some(input) = next.inputs.first_mut() {
+        input.items.clear();
+    }
+    reset_after_apply(&mut next);
+    next.pick(s, pick.clone());
+    let mut state = s.section_state();
+    for draft in [d, &next] {
+        let mut commands = super::apply_commands(app, draft)?;
+        let [(_, params)] = commands.as_mut_slice() else { return Err(refused()) };
+        // As in the viewport, avoid copying the design just to preview a fixed plane.
+        if let Some(fields) = params.as_object_mut()
+            && !fields.contains_key("follow")
+        {
+            fields.remove("save");
+        }
+        let count = state.planes.len() + state.hidden.len();
+        state = s.section_preview(state, params);
+        if state.planes.len() + state.hidden.len() != count + 1 {
+            return Err(refused());
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn pick(s: &Session, d: &mut Dialog, sel: Sel) {
