@@ -298,13 +298,13 @@ fn other_surfaces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol:
 
 /// The spline faces that `a` and `b` have in the same place in the order, but for `others`, whose
 /// trims lie elsewhere on the surface in one than in the other: their box in its parameters has a
-/// side that is off by more than a thousandth of its width.
+/// side that is off by more than a thousandth of its width. None where a kernel gives no record.
 fn trimmed_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, others: &[usize]) -> Vec<usize> {
     let splines = || (0..a.face_count().min(b.face_count())).filter(|i| others.binary_search(i).is_err() && !analytic(a, *i));
     if splines().next().is_none() {
         return Vec::new();
     }
-    let (record_a, record_b) = (a.record(), b.record());
+    let (Ok(record_a), Ok(record_b)) = (a.try_record(), b.try_record()) else { return Vec::new() };
     let apart = |i: &usize| {
         let Some((x, y)) = trim_box(record_a, *i).zip(trim_box(record_b, *i)) else { return false };
         x.iter().zip(&y).any(|(p, q)| {
