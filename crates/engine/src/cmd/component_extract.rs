@@ -1547,7 +1547,7 @@ fn sentence(e: EngineError) -> String {
 /// under that path or another name for it. A link the design-path rule refuses (a network
 /// location, a device) is compared by its text alone, so nothing connects to it.
 pub(in crate::cmd) fn file_in_use(s: &Session, file: &Path) -> Option<String> {
-    let own = s.path.as_deref();
+    let own = s.design_path();
     if own.is_some_and(|own| same_file(Path::new(own), file)) {
         return Some("choose another file than this design's own".to_string());
     }

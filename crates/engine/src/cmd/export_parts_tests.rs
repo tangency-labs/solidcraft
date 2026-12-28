@@ -3,7 +3,22 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use crate::Session;
+use crate::{EngineError, Session};
+
+type Hook = Box<dyn FnMut(usize)>;
+
+thread_local! {
+    /// Called before each file is written, with how many were written before it.
+    static BEFORE_WRITE: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn before_write(written: usize) {
+    BEFORE_WRITE.with_borrow_mut(|hook| {
+        if let Some(hook) = hook {
+            hook(written);
+        }
+    });
+}
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
@@ -207,5 +222,112 @@ fn a_file_that_cannot_be_written_leaves_what_was_there_and_says_what_was_written
     let made = std::fs::read(dir.join("P-101_revB.step")).unwrap();
     refused(&mut s, json!({"folder": dir.to_string_lossy()}));
     assert_eq!(std::fs::read(dir.join("P-101_revB.step")).unwrap(), made, "a second try without overwrite changes nothing");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A bolt of two bodies that a body pattern in the assembly repeats four times: the bill of materials
+/// counts four bolts, and the file has one, both of its bodies.
+#[test]
+fn a_part_repeated_as_bodies_is_one_part_in_its_file() {
+    let dir = folder("pattern");
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Bolt", "parent": 0}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 8, "height": 4, "base": [10, 10, 0], "operation": "new", "body_name": "Head"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 4, "height": 12, "base": [10, 10, -12], "operation": "new", "body_name": "Shank"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": made["component"], "part_number": "BOLT-M4", "revision": "A"}));
+    let bolt = &made["occurrence"];
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Head", "Shank"], "placements": [[bolt], [bolt]], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20}),
+    );
+    let done = run(&mut s, "file.export_parts", json!({"folder": dir.to_string_lossy()}));
+    assert_eq!(done["files"][0]["quantity"], json!(4), "{done}");
+    assert_eq!(bounds(&dir.join("BOLT-M4_revA.step")), [6_000, 6_000, -12_000, 14_000, 14_000, 4_000], "one bolt, head and shank");
+
+    // Welded into a frame, all four are in the frame's one file.
+    let frame = part(&mut s, "Frame", [100.0, 20.0, 3.0], json!({"part_number": "F-1", "revision": "A", "bom_type": "inseparable"}));
+    run(&mut s, "occurrence.reparent", json!({"occurrence": bolt, "parent": frame}));
+    let done = run(&mut s, "file.export_parts", json!({"folder": dir.to_string_lossy()}));
+    assert_eq!(done["files"].as_array().unwrap().len(), 1, "{done}");
+    assert_eq!(bounds(&dir.join("F-1_revA.step")), [0, 0, -12_000, 100_000, 20_000, 4_000]);
+    let text = std::fs::read_to_string(dir.join("F-1_revA.step")).unwrap();
+    assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 9, "the frame and four bolts of two bodies");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_dry_run_says_that_there_is_no_part_to_export() {
+    let dir = folder("empty");
+    let mut s = Session::default();
+    let list = run(&mut s, "file.export_parts", json!({"folder": dir.to_string_lossy(), "dry_run": true}));
+    assert!(list["problems"][0].as_str().unwrap().contains("no part to export"), "{list}");
+    let why = refused(&mut s, json!({"folder": dir.to_string_lossy()}));
+    assert!(why.contains("no part to export"), "{why}");
+}
+
+/// Another program puts a file at a part's name while the files are made: without `overwrite` it
+/// stays as it is.
+#[test]
+fn a_file_that_turns_up_during_the_export_is_not_replaced() {
+    let dir = folder("race");
+    let mut s = base_and_ribs();
+    let late = dir.join("P-102_revC.step");
+    let theirs = late.clone();
+    BEFORE_WRITE.set(Some(Box::new(move |written| {
+        if written == 1 {
+            std::fs::write(&theirs, "theirs").unwrap();
+        }
+    })));
+    let why = refused(&mut s, json!({"folder": dir.to_string_lossy()}));
+    BEFORE_WRITE.set(None);
+    assert_eq!(std::fs::read(&late).unwrap(), b"theirs", "{why}");
+    let (failed, written) = why.split_once("written before that").expect("says what was written");
+    assert!(failed.contains("P-102_revC.step") && written.contains("P-101_revB.step"), "{why}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cancel before the first file leaves nothing; Cancel between two files says which one is there.
+#[test]
+fn a_cancelled_export_says_which_files_it_wrote() {
+    for after in [0, 1] {
+        let dir = folder(&format!("cancel-{after}"));
+        let mut s = base_and_ribs();
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        let cancel = progress.clone();
+        BEFORE_WRITE.set(Some(Box::new(move |written| {
+            if written == after {
+                cancel.cancel();
+            }
+        })));
+        let p = json!({"folder": dir.to_string_lossy()});
+        let why = solidcraft_doc::progress::watch(progress, || s.execute("file.export_parts", &p)).unwrap_err();
+        BEFORE_WRITE.set(None);
+        if after == 0 {
+            assert!(matches!(why, EngineError::Cancelled(_)), "{why}");
+            assert!(files(&dir).is_empty());
+        } else {
+            let why = why.to_string();
+            assert!(why.contains("cancelled") && why.contains("P-101_revB.step") && !why.contains("P-102"), "{why}");
+            assert_eq!(files(&dir), ["P-101_revB.step"]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A script's export runs on a copy of the design, which has no file of its own: the design's file
+/// is still not one a part may replace.
+#[test]
+fn a_copy_of_the_design_does_not_replace_the_design_s_file() {
+    let dir = folder("own");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = base_and_ribs();
+    let own = dir.join("P-101_revB.step");
+    s.path = Some(own.to_string_lossy().into_owned());
+    std::fs::write(&own, "the design").unwrap();
+    let why = refused(&mut s.scratch(), json!({"folder": dir.to_string_lossy(), "overwrite": true}));
+    assert!(why.contains("this design's own"), "{why}");
+    assert_eq!(std::fs::read(&own).unwrap(), b"the design");
     let _ = std::fs::remove_dir_all(&dir);
 }

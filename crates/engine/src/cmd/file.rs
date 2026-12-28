@@ -5778,11 +5778,19 @@ fn make_export_folder(path: &str) -> Result<()> {
 
 /// A cancelled mesh worker may have produced only some bodies. Check before replacing the file.
 pub(super) fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
+    publish_export_file(path, bytes, true)
+}
+
+/// [`write_export_file`], which without `replace` refuses a file that is there by the time it is
+/// written, and leaves it as it is.
+pub(super) fn publish_export_file(path: &str, bytes: &[u8], replace: bool) -> Result<()> {
     let _span = solidcraft_profile::span("export", "write_file");
     refuse_cancelled_export()?;
     make_export_folder(path)?;
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
-    solidcraft_io::write_atomic(std::path::Path::new(path), bytes, false).map_err(|e| {
+    let file = std::path::Path::new(path);
+    let written = if replace { solidcraft_io::write_atomic(file, bytes, false) } else { solidcraft_io::safe_write::create_atomic(file, bytes) };
+    written.map_err(|e| {
         if e.kind() == std::io::ErrorKind::Interrupted && solidcraft_kernel::watch::cancelled() {
             EngineError::Cancelled("export".into())
         } else if solidcraft_io::safe_write::is_write_denied(&e) {

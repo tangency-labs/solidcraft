@@ -867,7 +867,9 @@ impl<'a> Tree<'a> {
         }
     }
 
-    fn own_bodies(&self, id: u64) -> &[&'a ModelBody] {
+    /// The bodies one of component `id` has: its own, without the copies that count as more of it
+    /// ([`copied_parts`]).
+    pub fn own_bodies(&self, id: u64) -> &[&'a ModelBody] {
         self.bodies.get(&id).map_or(&[], Vec::as_slice)
     }
 

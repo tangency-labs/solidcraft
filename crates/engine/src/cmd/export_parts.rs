@@ -12,7 +12,7 @@ use solidcraft_doc::{BomType, Component, ModelBody};
 use solidcraft_io::{ComponentCurves, StepAssemblyOptions, StepAssemblyRoot};
 
 use super::CommandSpec;
-use super::file::{prove_for_export, refuse_cancelled_export, write_export_file};
+use super::file::{prove_for_export, publish_export_file, refuse_cancelled_export};
 use super::split_files::{already_there, folder_for};
 use crate::export_name::{COMPONENT, DESIGN, file_name, fill};
 use crate::params::bad;
@@ -80,16 +80,17 @@ fn export_parts(s: &mut Session, p: &Value) -> Result<Value> {
     let only = request.components.is_some().then_some(only);
 
     let (mut parts, skipped) = parts_of(s, cmd, only.as_ref())?;
-    let problems = name_files(s, cmd, template, &folder, request.overwrite.unwrap_or(false), &mut parts)?;
+    let overwrite = request.overwrite.unwrap_or(false);
+    let mut problems = name_files(s, cmd, template, &folder, overwrite, &mut parts)?;
+    if parts.is_empty() {
+        problems.push("no part to export: the bill of materials counts none with an exact body".into());
+    }
     let mut warnings = Vec::new();
     if !dry_run {
         if !problems.is_empty() {
             return Err(bad(cmd, format!("nothing was written: {}", problems.join("; "))));
         }
-        if parts.is_empty() {
-            return Err(bad(cmd, "no part to export: the bill of materials counts none with an exact body"));
-        }
-        warnings = write(s, &mut parts)?;
+        warnings = write(s, &mut parts, overwrite)?;
     }
     let out = ExportPartsResult {
         folder: folder.to_string_lossy().into_owned(),
@@ -109,7 +110,8 @@ fn parts_of(s: &Session, cmd: &str, only: Option<&HashSet<u64>>) -> Result<(Vec<
     let state = s.model.state();
     // By definition: two components of one part number are two parts here, and get told apart.
     let request = Request { group: Group::Definition, ..Request::default() };
-    let list = bom::list(&mut Tree::new(&s.doc, &state), &request).map_err(|e| bad(cmd, e.to_string()))?;
+    let mut tree = Tree::new(&s.doc, &state);
+    let list = bom::list(&mut tree, &request).map_err(|e| bad(cmd, e.to_string()))?;
     let mut order = Vec::new();
     let mut counted: HashMap<u64, Counted> = HashMap::new();
     for (_, row) in list.rows_deep() {
@@ -129,11 +131,16 @@ fn parts_of(s: &Session, cmd: &str, only: Option<&HashSet<u64>>) -> Result<(Vec<
             }
         }
     }
-    let painted = s.doc.painted(&state);
-    let mut own: HashMap<u64, Vec<&ModelBody>> = HashMap::new();
-    for (body, owner) in painted.bodies.iter().zip(s.doc.model_body_components(&painted)) {
-        own.entry(owner).or_default().push(body);
+    // One part's bodies: copies of them that the list counts as more of the part are left out.
+    let own = |id: u64| tree.own_bodies(id);
+    // Every body in a component, for what is placed inside an inseparable part: all its copies there
+    // belong to that part.
+    let mut every: HashMap<u64, Vec<&ModelBody>> = HashMap::new();
+    for (body, owner) in state.bodies.iter().zip(s.doc.model_body_components(&state)) {
+        every.entry(owner).or_default().push(body);
     }
+    let painted = s.doc.painted(&state);
+    let painted: HashMap<&str, &ModelBody> = painted.bodies.iter().map(|b| (b.name.as_str(), b)).collect();
     let mut inside: HashMap<u64, Vec<u64>> = HashMap::new();
     for placed in s.doc.active_occurrences() {
         inside.entry(placed.parent).or_default().push(placed.component);
@@ -141,16 +148,17 @@ fn parts_of(s: &Session, cmd: &str, only: Option<&HashSet<u64>>) -> Result<(Vec<
     let by_id: HashMap<u64, &Component> = s.doc.components.iter().map(|c| (c.id, c)).collect();
     let asked = |id: u64| only.is_none_or(|only| only.contains(&id));
     let (mut parts, mut skipped) = (Vec::new(), Vec::new());
-    if only.is_none() && own.contains_key(&0) {
+    if only.is_none() && !own(0).is_empty() {
         skipped.push(SkippedPart { component: 0, name: s.doc.name.clone(), reason: "the design's own bodies are in no component".into() });
     }
     // The components of the list first, then those it doesn't count.
-    order.extend(s.doc.components.iter().map(|c| c.id).filter(|id| !counted.contains_key(id) && (only.is_some() || own.contains_key(id))));
+    order.extend(s.doc.components.iter().map(|c| c.id).filter(|id| !counted.contains_key(id) && (only.is_some() || !own(*id).is_empty())));
     for id in order.into_iter().filter(|id| *id != 0 && asked(*id)) {
         let Some(component) = by_id.get(&id) else { continue };
         let count = counted.remove(&id).unwrap_or_default();
-        let holds = if count.contents { with_contents(id, &inside) } else { vec![id] };
-        let bodies: Vec<ModelBody> = holds.iter().filter_map(|id| own.get(id)).flatten().map(|body| (*body).clone()).collect();
+        let placed = if count.contents { with_contents(id, &inside) } else { Vec::new() };
+        let holds = own(id).iter().chain(placed.iter().filter_map(|id| every.get(id)).flatten());
+        let bodies: Vec<ModelBody> = holds.filter_map(|b| painted.get(b.name.as_str())).map(|b| (*b).clone()).collect();
         let reason = if count.made == 0 && count.purchased {
             "a purchased part"
         } else if count.made == 0 && component.metadata.bom_type() == BomType::Reference {
@@ -179,7 +187,7 @@ fn parts_of(s: &Session, cmd: &str, only: Option<&HashSet<u64>>) -> Result<(Vec<
     Ok((parts, skipped))
 }
 
-/// `component` and every component placed inside it at any depth, each once.
+/// Every component placed inside `component` at any depth, each once.
 fn with_contents(component: u64, inside: &HashMap<u64, Vec<u64>>) -> Vec<u64> {
     let mut seen = HashSet::from([component]);
     let mut all = vec![component];
@@ -192,6 +200,7 @@ fn with_contents(component: u64, inside: &HashMap<u64, Vec<u64>>) -> Vec<u64> {
         }
         at += 1;
     }
+    all.retain(|id| *id != component);
     all
 }
 
@@ -250,7 +259,30 @@ fn name_files(s: &Session, cmd: &str, template: &str, folder: &std::path::Path, 
 
 /// Makes every file first, so that a part that can't be written leaves nothing behind, and then
 /// writes them. Gives what the files leave out.
-fn write(s: &Session, parts: &mut [Part]) -> Result<Vec<String>> {
+fn write(s: &Session, parts: &mut [Part], overwrite: bool) -> Result<Vec<String>> {
+    let (made, warnings) = make(s, parts).or_else(|e| refuse_cancelled_export().and(Err(e)))?;
+    let mut written: Vec<&str> = Vec::new();
+    for (part, bytes) in parts.iter_mut().zip(&made) {
+        #[cfg(test)]
+        tests::before_write(written.len());
+        if let Err(e) = publish_export_file(&part.file.path, bytes, overwrite) {
+            // Nothing written and cancelled: the plain reply to a Cancel says just that.
+            let cancelled = matches!(e, EngineError::Cancelled(_));
+            if cancelled && written.is_empty() {
+                return Err(e);
+            }
+            let why = if cancelled { "the export was cancelled".to_string() } else { e.to_string() };
+            let before = if written.is_empty() { "nothing".to_string() } else { written.join(", ") };
+            return Err(EngineError::Other(format!("{why}; written before that: {before}; the rest was not written")));
+        }
+        part.file.bytes = Some(bytes.len());
+        written.push(&part.file.path);
+    }
+    Ok(warnings)
+}
+
+/// The contents of each part's file, and what they leave out.
+fn make(s: &Session, parts: &mut [Part]) -> Result<(Vec<Vec<u8>>, Vec<String>)> {
     let mut state = s.model.state().as_ref().clone();
     let mut made = Vec::new();
     let mut warnings = Vec::new();
@@ -267,16 +299,7 @@ fn write(s: &Session, parts: &mut [Part]) -> Result<Vec<String>> {
         warnings.extend(notes.into_iter().chain(proof).map(|note| format!("{name}: {note}")));
         made.push(bytes);
     }
-    let mut written: Vec<&str> = Vec::new();
-    for (part, bytes) in parts.iter_mut().zip(&made) {
-        if let Err(e) = write_export_file(&part.file.path, bytes) {
-            let before = if written.is_empty() { "nothing".to_string() } else { written.join(", ") };
-            return Err(EngineError::Other(format!("{e}; written before that: {before}; the rest was not written")));
-        }
-        part.file.bytes = Some(bytes.len());
-        written.push(&part.file.path);
-    }
-    Ok(warnings)
+    Ok((made, warnings))
 }
 
 #[cfg(test)]
