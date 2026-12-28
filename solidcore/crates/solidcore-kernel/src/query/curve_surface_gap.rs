@@ -15922,9 +15922,12 @@ mod tests {
     }
 
     /// #36256: a trim that runs past a knot inside its net by 1e-11 of the span, on a flat net 1 m
-    /// long a span, its edge 1e-7 over the trim's image. The piece is moved into the span, which
-    /// may move its image by the net's speed bound (2000 mm) times the overrun: that is added to
-    /// the bound and taken off the gap shown, so the two hold the gap between them.
+    /// long a span, its edge 1e-7 over the trim's image. Halfway up the net the piece stays where
+    /// it is (#37028, [`run_on_slack`]): the two patches are one plane at one speed, so the bound
+    /// and the gap shown are the gap. Where it runs past the net's upper end too, by as much, it is
+    /// moved into the span, which may move its image by the net's speed bound (2000 mm) times the
+    /// overrun: that is added to the bound and taken off the gap shown, so the two hold the gap
+    /// between them.
     #[test]
     fn a_piece_moved_into_its_span_shows_no_more_than_the_gap() {
         let k = Kernel::default();
@@ -15943,16 +15946,26 @@ mod tests {
             pw,
         };
         let (end, gap) = (1.0 + 1e-11, 1e-7);
-        let trim = segment([[0.5, 0.5, 0.0, 1.0], [end, 0.5, 0.0, 1.0]]);
-        let curve = segment([[500.0, 5.0, gap, 1.0], [1000.0 * end, 5.0, gap, 1.0]]);
         let refine = Refine {
             target: 0.0,
             floor: 0.0,
             pieces: 4,
         };
-        let g = composed_trim_gap_bound_with(&k, &curve, &trim, &net, [0.0, 1.0], Some(refine))
-            .unwrap()
-            .unwrap();
+        let at = |v: f64| {
+            let trim = segment([[0.5, v, 0.0, 1.0], [end, v, 0.0, 1.0]]);
+            let y = 10.0 * v;
+            let curve = segment([[500.0, y, gap, 1.0], [1000.0 * end, y, gap, 1.0]]);
+            composed_trim_gap_bound_with(&k, &curve, &trim, &net, [0.0, 1.0], Some(refine))
+                .unwrap()
+                .unwrap()
+        };
+        // (coordinates up to 1000 mm: a rounding is 1.1e-13)
+        let g = at(0.5);
+        assert!(
+            gap - 1e-12 <= g.shown && g.shown <= gap && gap <= g.bound && g.bound <= gap + 1e-12,
+            "{g:?}"
+        );
+        let g = at(end);
         let moved = 1e-8;
         assert!(
             0.5 * gap <= g.shown && g.shown <= gap - moved && gap + moved <= g.bound,
