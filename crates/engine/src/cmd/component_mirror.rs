@@ -172,7 +172,18 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
     if let Some(e) = mirrored.iter().filter_map(|m| m.feature).find_map(|f| s.model.result(f).and_then(|r| r.error.clone())) {
         return Err(EngineError::Other(e));
     }
-    let reply = MirrorComponentsResult { occurrences: mirrored.iter().map(|m| m.occurrence).collect(), mirrored, param_warnings: Vec::new() };
+    // The welds between the parts mirrored together are mirrored with them (#24180 W59).
+    let path = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| [s.doc.first_path(o.parent), vec![id]].concat());
+    let copies: Vec<(Vec<u64>, Vec<u64>)> = mirrored.iter().filter_map(|m| Some((path(m.source)?, path(m.occurrence)?))).collect();
+    let bodies = super::super::weld_along::copied_bodies(s, &copies, Some(occurrence_mirror::reflection(&world)));
+    let along = super::super::weld_along::carry(s, &bodies);
+    let reply = MirrorComponentsResult {
+        occurrences: mirrored.iter().map(|m| m.occurrence).collect(),
+        mirrored,
+        welds: along.welds,
+        weld_notes: along.notes,
+        param_warnings: Vec::new(),
+    };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 

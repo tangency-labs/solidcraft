@@ -4928,6 +4928,33 @@ fn component_parts(s: &Session) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+/// The browser folders of the placed bodies of converted welds, by the names the world shows them by:
+/// the body's own, or those of the component that holds nothing but converted welds.
+fn weld_folders(s: &Session) -> solidcraft_io::Folders {
+    let mut folders = solidcraft_io::Folders::new();
+    if s.doc.weld_bodies.is_empty() {
+        return folders;
+    }
+    let state = s.model.state();
+    let is_weld = |b: &solidcraft_doc::ModelBody| s.doc.weld_bodies.iter().any(|w| w.feature == b.feature);
+    let others: std::collections::HashSet<u64> =
+        state.bodies.iter().zip(s.doc.model_body_components(&state)).filter(|(b, _)| !is_weld(b)).map(|(_, c)| c).collect();
+    for (world, source, component, path, _) in s.doc.body_frames_with_source(&state) {
+        let Some(body) = state.body(&source).filter(|b| is_weld(b)) else { continue };
+        let mut groups = s.doc.weld_body_group_path(body);
+        if groups.is_empty()
+            && !others.contains(&component)
+            && let Some(o) = path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id))
+        {
+            groups = s.doc.group_path(o.parent, "components", &o.id.to_string());
+        }
+        if !groups.is_empty() {
+            folders.insert(world, groups);
+        }
+    }
+    folders
+}
+
 fn export_to(
     s: &Session,
     cmd: &str,
@@ -4985,7 +5012,9 @@ fn export_to_stamped(
     // With Certify Geometry on, the blends are proved before the file is written ([`prove_for_export`]);
     // off, the bodies are written as built.
     let proof_notes = if format == Format::Step { prove_for_export(s, bodies)? } else { Vec::new() };
-    // A design with components exports as a STEP assembly; otherwise bodies as placed.
+    // A design with components exports as a STEP assembly, and one with converted welds in their
+    // folder too, so the file has that folder; otherwise bodies as placed.
+    let assembled = || !s.doc.occurrences.is_empty() || s.model.state().bodies.iter().any(|b| !s.doc.weld_body_group_path(b).is_empty());
     let bytes = if format == Format::Design {
         check_plugin_data_destination(s, path, false)?;
         warnings.extend(s.doc.plugin_data.summary_warning());
@@ -4993,7 +5022,7 @@ fn export_to_stamped(
             return Err(bad(cmd, "design JSON exports the complete document; omit bodies"));
         }
         solidcraft_io::write_design(&s.design()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
-    } else if format == Format::Step && !s.doc.occurrences.is_empty() && bodies.is_empty() {
+    } else if format == Format::Step && bodies.is_empty() && assembled() {
         let bytes;
         let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
         (bytes, warnings) = solidcraft_profile::scope("export", "write", || {
@@ -5010,7 +5039,12 @@ fn export_to_stamped(
         let world = solidcraft_profile::scope("export", "world_state", || s.world_state())?;
         let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&world));
         let thumbnail = export_thumbnail(s, format, bodies);
+        // Several bodies named for a STEP file, a converted weld's among them: in its folder there too.
+        let folders = if format == Format::Step && bodies.len() > 1 { weld_folders(s) } else { Default::default() };
         (bytes, warnings) = solidcraft_profile::scope("export", "write", || {
+            if bodies.iter().any(|b| folders.contains_key(b)) {
+                return solidcraft_io::export_step_in_folders(&painted, bodies, &name, &s.doc.metadata, &folders);
+            }
             solidcraft_io::export_with_parts_noted(&painted, bodies, parts, format, &name, &s.doc.metadata, quality, thumbnail.as_deref())
         })?;
         bytes
@@ -5729,7 +5763,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, &bodies)?;
     let (bytes, warnings) = if products {
-        solidcraft_io::export_step_products(&state, &bodies, &name, &s.doc.metadata)?
+        solidcraft_io::export_step_products(&state, &bodies, &name, &s.doc.metadata, &weld_folders(s))?
     } else {
         solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata)?
     };

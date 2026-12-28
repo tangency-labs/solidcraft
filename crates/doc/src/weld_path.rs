@@ -6,6 +6,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 
 use crate::ModelState;
+use crate::eval::SolvedSketch;
 use crate::weld::{WeldPath, WeldPick, WeldSettings};
 use crate::weld_build::{BuiltWeld, WeldBuildRefusal};
 use crate::weld_float::FloatPath;
@@ -22,18 +23,52 @@ pub fn float_path(s: &WeldSettings, state: &ModelState) -> Option<Result<FloatPa
     Some(found.and_then(|found| if path.names_nothing() { through_points(s, state, found) } else { Ok(found) }))
 }
 
+/// Whether every path the floating weld `s` follows on `state` ends where it starts: with no ends, it is all around
+/// (ISO 2553:2019 4.5.2). False for a weld picked on parts, or a path that is not found.
+pub fn float_closes(s: &WeldSettings, state: &ModelState) -> bool {
+    let Some(Ok(path)) = float_path(s, state) else { return false };
+    let closes =
+        |one: &Vec<solidcraft_kernel::PathSeg>| crate::weld_float::exact_path(one).and_then(|one| crate::weld_float::closes(&one)).unwrap_or(false);
+    !path.paths.is_empty() && path.paths.iter().all(closes)
+}
+
+/// The plane a tack at `p` stands on: that of `on`, the sketch of its weld, where `p` lies on it or is one of its 3D curves',
+/// else that of another sketch that has a point there.
+fn plane_under<'a>(on: &'a SolvedSketch, state: &'a ModelState, p: Vec3) -> Option<&'a SolvedSketch> {
+    if on.plane.height(p).abs() <= crate::weld_build::TOUCH || point_of(on, p).is_some() {
+        return Some(on);
+    }
+    state.sketches.iter().find(|ss| point_of(ss, p).is_some()).map(|ss| &**ss)
+}
+
+/// The tacks `s` at points of sketches in several planes, each point's by its place, by the way up from its plane; one way
+/// alone gives nothing.
+fn by_planes(s: &WeldSettings, state: &ModelState) -> Vec<([f64; 3], Vec<usize>)> {
+    let Some(on) = s.path.as_ref().and_then(|path| state.sketch(path.sketch)) else { return Vec::new() };
+    let mut groups: Vec<([f64; 3], Vec<usize>)> = Vec::new();
+    for (i, pick) in s.picks.get("point").into_iter().flatten().enumerate() {
+        let Some(under) = pick.point.and_then(|p| plane_under(on, state, p.into())) else { return Vec::new() };
+        let up: [f64; 3] = under.plane.normal().into();
+        match groups.iter_mut().find(|(way, _)| solidcraft_feature_weld::edge_place::same_place(*way, up)) {
+            Some((_, own)) => own.push(i),
+            None => groups.push((up, vec![i])),
+        }
+    }
+    if groups.len() > 1 { groups } else { Vec::new() }
+}
+
 /// `found` with the paths of tacks at points of a sketch, no curve picked (W89): a line of its own
-/// through each point, a tack long along the sketch's x axis. A point off the sketch's plane that is
-/// none of its 3D curves' (another sketch's, or one deleted since) is refused.
+/// through each point, a tack long along the x axis of the sketch it is on. A point on no sketch
+/// (of one deleted since) is refused.
 fn through_points(s: &WeldSettings, state: &ModelState, mut found: FloatPath) -> Result<FloatPath, WeldBuildRefusal> {
     let on = s.path.as_ref().and_then(|path| state.sketch(path.sketch));
     let (Some(on), Some(&length)) = (on, s.size.get("l")) else { return Ok(found) };
-    let half = on.plane.x * (length / 2.0);
     for p in s.picks.get("point").into_iter().flatten().filter_map(|pick| pick.point) {
         let p = Vec3::new(p[0], p[1], p[2]);
-        if on.plane.height(p).abs() > crate::weld_build::TOUCH && point_of(on, p).is_none() {
-            return Err(WeldBuildRefusal::Picks("a point of these tacks is off their sketch's plane: click points of one sketch"));
-        }
+        let Some(under) = plane_under(on, state, p) else {
+            return Err(WeldBuildRefusal::Picks("a point of these tacks is no sketch's point any more: click it again"));
+        };
+        let half = under.plane.x * (length / 2.0);
         found.paths.push(vec![solidcraft_kernel::PathSeg::Line { a: p - half, b: p + half }]);
     }
     Ok(found)
@@ -102,10 +137,9 @@ impl Drawn {
         let solved = state.sketch(sketch);
         let (ends, flat) = match pick {
             PathPick::Contour(index) => (None, solved.and_then(|ss| ss.profiles.get(*index)).map(|p| p.region.outer.segs.clone())),
-            PathPick::Curve(id) => (
-                solved.and_then(|ss| curve_ends(ss, id)),
-                solved.and_then(|ss| ss.sketch.curve_index(id).map(|curve| ss.sketch.segs(curve))),
-            ),
+            PathPick::Curve(id) => {
+                (solved.and_then(|ss| curve_ends(ss, id)), solved.and_then(|ss| ss.sketch.curve_index(id).map(|curve| ss.sketch.segs(curve))))
+            }
         };
         Self { sketch, ends, flat: flat.unwrap_or_default() }
     }
@@ -319,6 +353,22 @@ pub fn build_floating(s: &WeldSettings, state: &ModelState) -> Result<BuiltWeld,
         })?;
         let parts: Vec<(&str, &solidcraft_kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
         return crate::weld_build::surfaced_within(&now, &parts, &path.regions);
+    }
+    // tacks at points of sketches in several planes: those of each plane stand up from it
+    let planes = if s.path.as_ref().is_some_and(WeldPath::names_nothing) { by_planes(s, state) } else { Vec::new() };
+    if !planes.is_empty() {
+        let mut built = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
+        for (up, own) in planes {
+            let mut one = s.clone();
+            if let Some(points) = one.picks.get_mut("point") {
+                *points = own.iter().filter_map(|&i| points.get(i).cloned()).collect();
+            }
+            let paths = own.iter().filter_map(|&i| path.paths.get(i).cloned()).collect();
+            let some = crate::weld_build::build_floating(&one, FloatPath { paths, regions: Vec::new(), up })?;
+            built.bodies.extend(some.bodies);
+            built.notices.extend(some.notices.into_iter().filter(|told| !built.notices.contains(told)).collect::<Vec<_>>());
+        }
+        return Ok(built);
     }
     crate::weld_build::build_floating(s, path)
 }

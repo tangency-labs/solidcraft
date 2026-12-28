@@ -2003,19 +2003,52 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
 /// Write each selected body (all when `bodies` is empty) as its own STEP product under one
 /// assembly. Unlike [`step_assembly`], this takes placed bodies, so the occurrences need no
 /// further transform. Mesh bodies are skipped with a note as for a flat STEP export.
-pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, meta: &Metadata) -> Result<(Vec<u8>, Vec<String>)> {
+/// A body that `folders` names is in a product for each of its folders.
+pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, meta: &Metadata, folders: &Folders) -> Result<(Vec<u8>, Vec<String>)> {
+    step_in_folders(state, bodies, name, meta, folders, true)
+}
+
+/// The folders of placed bodies, by body name: the names from the top level down.
+pub type Folders = std::collections::BTreeMap<String, Vec<String>>;
+
+/// Write the selected bodies (all when `bodies` is empty) as the bodies of one STEP product, those
+/// that `folders` names in a product for each of their folders. Otherwise as [`export_step_products`].
+pub fn export_step_in_folders(
+    state: &ModelState,
+    bodies: &[String],
+    name: &str,
+    meta: &Metadata,
+    folders: &Folders,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    step_in_folders(state, bodies, name, meta, folders, false)
+}
+
+fn step_in_folders(
+    state: &ModelState,
+    bodies: &[String],
+    name: &str,
+    meta: &Metadata,
+    folders: &Folders,
+    product_each: bool,
+) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
-    let mut products = vec![ExportProduct {
-        name: name.to_string(),
-        bodies: Vec::new(),
-        children: bodies.iter().enumerate().map(|(i, b)| (i + 1, solidcraft_doc::IDENTITY, b.name.clone())).collect(),
-    }];
-    products.extend(bodies.into_iter().map(|b| ExportProduct {
-        name: b.name.clone(),
-        bodies: vec![ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }],
-        children: Vec::new(),
-    }));
+    let mut products = vec![ExportProduct { name: name.to_string(), bodies: Vec::new(), children: Vec::new() }];
+    let mut made = std::collections::HashMap::new();
+    for b in bodies {
+        let mut at = in_folders(&mut products, &mut made, 0, folders.get(&b.name).cloned().unwrap_or_default());
+        if product_each {
+            let own = products.len();
+            products.push(ExportProduct { name: b.name.clone(), bodies: Vec::new(), children: Vec::new() });
+            if let Some(p) = products.get_mut(at) {
+                p.children.push((own, solidcraft_doc::IDENTITY, b.name.clone()));
+            }
+            at = own;
+        }
+        if let Some(p) = products.get_mut(at) {
+            p.bodies.push(ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() });
+        }
+    }
     let header = step_header(format!("{name}.step"), meta);
     Ok((solidcraft_kernel::step_export_products(&products, 0, &header)?.into_bytes(), notes))
 }
@@ -2722,10 +2755,36 @@ pub(crate) fn step_occurrence_name(doc: &Document, o: &solidcraft_doc::Occurrenc
 /// part, built where the file placed it) is taken into its component's frame by that offset,
 /// as the world placement does, so the occurrences above it place it only once.
 ///
+/// Welds converted to bodies keep their folder: a product for each browser group that holds one
+/// ([`in_folders`]). Other groups are the browser's alone.
+///
 /// Mesh bodies are left out with a note each, led by the body's name, as
 /// [`export_with_parts_noted`] leaves them out of a STEP of bodies (#24825).
 pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(Vec<u8>, Vec<String>)> {
     step_assembly_with_options(doc, local, name, StepAssemblyOptions::default())
+}
+
+/// The product for the folders `path` under product `at`, each made once (`made`: by the product
+/// it is in and its name).
+fn in_folders(
+    products: &mut Vec<solidcraft_kernel::ExportProduct<'_>>,
+    made: &mut std::collections::HashMap<(usize, String), usize>,
+    mut at: usize,
+    path: Vec<String>,
+) -> usize {
+    for name in path {
+        let there = made.get(&(at, name.clone())).copied();
+        at = there.unwrap_or_else(|| {
+            let folder = products.len();
+            products.push(solidcraft_kernel::ExportProduct { name: name.clone(), bodies: Vec::new(), children: Vec::new() });
+            if let Some(p) = products.get_mut(at) {
+                p.children.push((folder, solidcraft_doc::IDENTITY, name.clone()));
+            }
+            made.insert((at, name), folder);
+            folder
+        });
+    }
+    at
 }
 
 /// [`step_assembly`] with explicit export options.
@@ -2748,13 +2807,22 @@ pub fn step_assembly_with_options(doc: &Document, local: &ModelState, name: &str
         })
         .collect::<std::result::Result<_, _>>()?;
     let owners = doc.model_body_components(local);
+    // the components that hold nothing but converted welds: they go in the folder themselves
+    let copies: std::collections::HashSet<u64> = doc.weld_bodies.iter().map(|b| b.feature).collect();
+    let owned = |copy: bool| -> std::collections::HashSet<u64> {
+        local.bodies.iter().zip(&owners).filter(|(b, _)| copies.contains(&b.feature) == copy).map(|(_, c)| *c).collect()
+    };
+    let (welds, others) = (owned(true), owned(false));
+    let mut folders = std::collections::HashMap::new();
     let all: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().collect();
     let (_, notes) = exact_bodies(&all, "STEP")?;
-    for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(owners) {
+    for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(&owners) {
         if b.body.is_mesh() {
             continue;
         }
-        let Some(p) = index.get(&comp).and_then(|i| products.get_mut(*i)) else { continue };
+        let Some(&at) = index.get(comp) else { continue };
+        let at = in_folders(&mut products, &mut folders, at, doc.weld_body_group_path(b));
+        let Some(p) = products.get_mut(at) else { continue };
         p.bodies.push(ExportBody { name: b.name.clone(), body: framed.as_ref().unwrap_or(&b.body), color: b.body.color() });
     }
     // An occurrence that has poses (`Assembly::poses`: a flexible occurrence of a linked
@@ -2765,6 +2833,9 @@ pub fn step_assembly_with_options(doc: &Document, local: &ModelState, name: &str
     for o in doc.active_occurrences() {
         let (Some(&parent), Some(&child)) = (index.get(&o.parent), index.get(&o.component)) else { continue };
         let child = if posed.poses.contains_key(&o.id) { posed.product(&mut products, o.component, &[o.id], 0)? } else { child };
+        let filed = welds.contains(&o.component) && !others.contains(&o.component);
+        let path = if filed { doc.group_path(o.parent, "components", &o.id.to_string()) } else { Vec::new() };
+        let parent = in_folders(&mut products, &mut folders, parent, path);
         if let Some(p) = products.get_mut(parent) {
             p.children.push((child, step_placement(&o.transform), step_occurrence_name(doc, o, options.instance_suffix)));
         }

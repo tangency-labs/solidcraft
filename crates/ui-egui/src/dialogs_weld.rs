@@ -1909,6 +1909,16 @@ pub(crate) fn tell_news(app: &mut SolveApp) {
                 let why = said::told(why.trim_end_matches('.'), solidcraft_ui_text::locale());
                 app.set_localized_status_sticky(format!("{weld}: {why}."))
             }
+            WeldNews::NotCopied(weld, why, more) => {
+                let why = said::told(why.trim_end_matches('.'), solidcraft_ui_text::locale());
+                let mut told = tr!("ui.weld.copy_left", weld = &weld, why = &why).to_string();
+                match more {
+                    0 => {}
+                    1 => told = format!("{told} {}", tr!("ui.weld.copy_left_one")),
+                    _ => told = format!("{told} {}", tr!("ui.weld.copy_left_more", more = &more.to_string())),
+                }
+                app.set_localized_status_sticky(told);
+            }
             WeldNews::Failed(weld, why) => {
                 let why = said::told(why.trim_end_matches('.'), solidcraft_ui_text::locale());
                 app.set_localized_status_sticky(tr!("ui.weld.news_failed", weld = &weld, why = &why).to_string())

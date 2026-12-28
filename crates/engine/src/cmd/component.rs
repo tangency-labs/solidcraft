@@ -1323,7 +1323,12 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         let hidden = s.visibility.hidden_bodies.clone();
         s.hide_copied_bodies(&before, &hidden, (&from, &to), |b| Some(b.to_string()), Some);
     }
-    reply(CopyResult { occurrence: id, component: comp, param_warnings: Vec::new() })
+    // The welds inside it come along (#24180 W59).
+    let from = if p.get("path").is_some() { occurrence_path(s, p, src.id, cmd)? } else { [s.doc.first_path(src.parent), vec![src.id]].concat() };
+    let copies = [(from, [s.doc.first_path(parent), vec![id]].concat())];
+    let bodies = super::weld_along::copied_bodies(s, &copies, None);
+    let along = super::weld_along::carry(s, &bodies);
+    reply(CopyResult { occurrence: id, component: comp, welds: along.welds, weld_notes: along.notes, param_warnings: Vec::new() })
 }
 
 fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1362,7 +1367,34 @@ fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
     if !valid_position(&transform) {
         return Err(bad(cmd, "copy transform exceeds supported numeric range"));
     }
-    super::component_clone::paste(s, comp, occ, transform, parent, p)
+    // As the copy is placed: beside its original, or by the first placement of `parent`.
+    let from = match &occ {
+        Some(o) if p.get("path").is_some() => occurrence_path(s, p, o.id, cmd)?,
+        Some(o) => [s.doc.first_path(o.parent), vec![o.id]].concat(),
+        None => Vec::new(),
+    };
+    let beside = match from.split_last() {
+        Some((_, above)) if occ.as_ref().is_some_and(|o| o.parent == parent) => above.to_vec(),
+        _ => s.doc.first_path(parent),
+    };
+    let mut made = super::component_clone::paste(s, comp, occ, transform, parent, p)?;
+    // The welds inside it come along (#24180 W59); not into the trial of an edited feature.
+    if !from.is_empty()
+        && s.redefining.is_none()
+        && let Some(id) = made.get("occurrence").and_then(Value::as_u64)
+    {
+        let copies = [(from, [beside, vec![id]].concat())];
+        let bodies = super::weld_along::copied_bodies(s, &copies, None);
+        let along = super::weld_along::carry(s, &bodies);
+        if let Some(reply) = made.as_object_mut() {
+            for (key, told) in [("welds", along.welds), ("weld_notes", along.notes)] {
+                if !told.is_empty() {
+                    reply.insert(key.into(), told.into());
+                }
+            }
+        }
+    }
+    Ok(made)
 }
 
 /// An occurrence path as a command takes it: 1 to 64 occurrence ids.

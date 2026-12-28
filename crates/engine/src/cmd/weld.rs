@@ -827,14 +827,14 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
     use solidcraft_doc::weld_follow::{WeldStatus, follow_document};
     let state = s.world_state().map_err(|e| bad(cmd, e.to_string()))?;
     let state = s.assembled(state);
-    let numbers: Vec<(u32, bool)> = doc.welds.iter().map(|w| (w.number, w.suppressed)).collect();
-    // the welds converted to bodies (weld.to_bodies): told as such, not built again over their
-    // own body (SY17, WW8: "failed" or "built")
+    let numbers: Vec<(u32, bool, Option<String>)> = doc.welds.iter().map(|w| (w.number, w.suppressed, w.label.clone())).collect();
+    // the welds converted to bodies (weld.to_bodies): told as such, and not built, which would be
+    // over their own body (SY17, WW8: "failed" or "built"; a curved one for over a minute)
     let converted = s.converted_welds();
     // a weld whose beads this session holds, built from its settings on this world, is read from
     // them; only the others are followed and built (item 20: 156 welds, 44 s every status)
     let held: Vec<Option<std::sync::Arc<[solidcraft_doc::weld_build::WeldNotice]>>> =
-        doc.welds.iter().map(|w| s.weld_built_on(w.id, &state)).collect();
+        doc.welds.iter().map(|w| if converted.contains(&w.id) { Some(std::sync::Arc::from([])) } else { s.weld_built_on(w.id, &state) }).collect();
     let saved: Vec<(u64, solidcraft_doc::weld::WeldSettings)> =
         doc.welds.iter().zip(&held).filter(|(_, h)| h.is_none()).map(|(w, _)| (w.id, w.settings.clone())).collect();
     let mut rest = doc.clone();
@@ -980,6 +980,7 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
                 let why = format!("W{number} is a body now (weld.to_bodies): delete that body to lay the weld again");
                 (entry.status, entry.why) = (WeldStatusKind::Converted, Some(why));
                 entry.notes.clear();
+                entry.notices.clear();
             }
             // the builder's words in the design's unit (item 18); the notes' values stay mm
             entry.why = entry.why.map(|why| s.weld_text(&why));
@@ -1292,14 +1293,70 @@ fn bead_base(bead: &solidcraft_doc::ModelBody) -> Result<solidcraft_doc::Feature
         _ => {
             let list = [solidcraft_kernel::ExportBody { name: bead.name.clone(), body: &bead.body, color: bead.body.color() }];
             let header = solidcraft_kernel::StepHeader { organization: "SolidCraft".into(), ..Default::default() };
-            (solidcraft_kernel::step_export_bodies(&list, &header)?.into(), None)
+            let step: std::sync::Arc<str> = solidcraft_kernel::step_export_bodies(&list, &header)?.into();
+            // the reader leaves out a face it cannot take, and only notes it: the body would lie open there
+            // (this read is the one the feature takes: it is kept by the text)
+            if solidcraft_kernel::step_import_shared(&step)?.bodies.iter().any(|read| lies_open(&bead.body, &read.body)) {
+                let why =
+                    format!("a face of \"{}\" fails the kernel's check and would be missing from the body: the weld is left as it is", bead.name);
+                return Err(bad("weld.to_bodies", why));
+            }
+            (step, None)
         }
     };
     Ok(solidcraft_doc::FeatureKind::Import { file: bead.name.clone(), step, components: Vec::new(), skip: Vec::new(), records, body_index: None })
 }
+/// The component the bodies of the weld `name` go in so that they move with `parts`, the parts it
+/// ties, whose placements are `placed`: the one all of them are in, else a component of their own
+/// in the innermost one that holds them all, which the weld holds to the parts as it holds them to
+/// each other. With it, the path of that innermost one. A component placed more than once is passed
+/// over (each of its copies would show the bead), a linked one too (its own design says what is in
+/// it). None for parts in no component: the root. The last says whether it is one of their own, which
+/// goes in the `folder` of its parent's components.
+fn bodies_home(
+    doc: &mut solidcraft_doc::Document,
+    name: &str,
+    parts: &std::collections::BTreeSet<String>,
+    placed: &std::collections::BTreeMap<String, Vec<u64>>,
+    folder: &[&str],
+) -> Result<Option<(u64, Vec<u64>, bool)>> {
+    let paths: std::collections::BTreeSet<&[u64]> = parts.iter().filter_map(|p| placed.get(p)).map(Vec::as_slice).collect();
+    let Some(first) = paths.first().copied().filter(|_| paths.iter().any(|p| !p.is_empty())) else { return Ok(None) };
+    let component = |path: &[u64]| path.last().and_then(|id| doc.occurrences.iter().find(|o| o.id == *id)).map_or(0, |o| o.component);
+    let shared = first.iter().enumerate().take_while(|(k, o)| paths.iter().all(|p| p.get(*k) == Some(*o))).count();
+    let mut at = first.get(..shared).unwrap_or_default();
+    while let Some((_, up)) = at.split_last() {
+        let c = component(at);
+        let once = doc.component_placement_paths(c).is_some_and(|paths| paths.len() == 1);
+        if once && !doc.links.contains_key(&c) && doc.link_keeping_component(c).is_none() {
+            break;
+        }
+        at = up;
+    }
+    let parent = component(at);
+    if paths.iter().all(|p| *p == at) {
+        return Ok(Some((parent, at.to_vec(), false)));
+    }
+    let own = doc.add_component(Some(name), parent)?;
+    if let Some(occurrence) = doc.occurrence_of(own).map(|o| o.id) {
+        super::browser::file_in(doc, parent, "components", folder, &occurrence.to_string())?;
+    }
+    Ok(Some((own, at.to_vec(), true)))
+}
+/// The browser group of converted welds of this type.
+fn type_folder(weld_type: &str) -> String {
+    let mut kind = weld_type.to_owned();
+    if let Some(first) = kind.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    kind
+}
+
 /// W78: the beads of welds as ordinary bodies, a base feature each holding a copy; one undo step.
+/// They are in a browser group "Welds", in one for their weld type (Q66, Q213), which a STEP file keeps.
 /// The welds stay, their own beads not drawn while the bodies are there
-/// ([`Session::converted_welds`]). The bodies are in the root component, where the beads are drawn.
+/// ([`Session::converted_welds`]). The bodies stay fixed copies, where the beads are drawn, and
+/// move with the welded parts ([`bodies_home`]).
 fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.to_bodies";
     let params: WeldToBodiesParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
@@ -1310,6 +1367,13 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let _ = s.with_weld_beads(world.clone());
     let already = s.converted_welds();
     let flat = s.flat_sheets();
+    // where each part is placed, and how each placement lies; nothing in a design with no component
+    let (mut placed, mut frames) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
+    if !s.doc.occurrences.is_empty() {
+        let doc = s.placed_document();
+        placed.extend(doc.body_frames(&s.model.state()).into_iter().map(|(world, _, path, _)| (world, path)));
+        frames.extend(doc.placements().into_iter().map(|(_, path, m)| (path, m)));
+    }
     let mut scratch = s.scratch();
     let (mut made, mut skipped) = (Vec::new(), Vec::new());
     for id in ids {
@@ -1335,6 +1399,17 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // a weld converted before whose bodies are gone: those entries say nothing more
         scratch.doc_mut().weld_bodies.retain(|b| b.weld != id);
+        let touched = s.doc.weld_touches.lock().ok().and_then(|ties| ties.get(&id).cloned()).unwrap_or_default();
+        let mut parts = touched.clone();
+        parts.extend(weld.settings.picks.values().flatten().filter_map(|p| p.body.clone()));
+        let kind = type_folder(&weld.settings.weld_type);
+        let folder = ["Welds", kind.as_str()];
+        let home = bodies_home(scratch.doc_mut(), &weld.name(), &parts, &placed, &folder)?;
+        // the bead is where the world shows it: from its component's frame back to the root's
+        let back = match home.as_ref().and_then(|(_, at, _)| frames.get(at)).filter(|m| !solidcraft_doc::is_identity(m)) {
+            Some(m) => Some(solidcraft_doc::mat_inverse(m).ok_or_else(|| bad(CMD, "a component's frame is singular"))?),
+            None => None,
+        };
         for (name, kind) in bases {
             let taken = |n: &str| world.body(n).is_some() || scratch.doc.features.iter().any(|f| f.name == n);
             let name = if taken(&name) { solidcraft_doc::copy_name(&name, taken) } else { name };
@@ -1342,7 +1417,17 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(f) = scratch.doc_mut().feature_mut(feature) {
                 f.body_names = vec![name.clone()];
             }
-            scratch.doc_mut().weld_bodies.push(solidcraft_doc::weld::WeldBody { weld: id, feature });
+            if home.as_ref().is_none_or(|(_, _, own)| !own) {
+                super::browser::file_in(scratch.doc_mut(), home.as_ref().map_or(0, |(c, _, _)| *c), "bodies", &folder, &name)?;
+            }
+            if let Some((component, _, _)) = &home {
+                scratch.doc_mut().body_components.insert(name.clone(), *component);
+                match back {
+                    Some(m) => scratch.doc_mut().body_offsets.insert(name.clone(), m),
+                    None => scratch.doc_mut().body_offsets.remove(&name),
+                };
+            }
+            scratch.doc_mut().weld_bodies.push(solidcraft_doc::weld::WeldBody { weld: id, feature, touched: touched.clone() });
             made.push(WeldBodyMade { weld: id, feature, body: name });
         }
     }

@@ -398,7 +398,7 @@ fn settle(d: &mut solidcraft_doc::Document, component: u64, folder: &str, holder
 }
 
 /// Take entries out of every list of a component's folder: its groups' and the top level's.
-fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone: &[BrowserEntry]) {
+pub(super) fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone: &[BrowserEntry]) {
     for g in d.browser_groups.iter_mut().filter(|g| g.component == component && g.folder == folder) {
         g.items.retain(|e| !gone.contains(e));
     }
@@ -408,6 +408,31 @@ fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone
             d.browser_order.remove(&format!("{component}/{folder}"));
         }
     }
+}
+
+/// Put the item `key` of a component's folder in the group at `path`, names from the folder's top
+/// level down; a group that is not there is made.
+pub(super) fn file_in(d: &mut solidcraft_doc::Document, component: u64, folder: &str, path: &[&str], key: &str) -> Result<()> {
+    let item = BrowserEntry::item(key);
+    take_out(d, component, folder, std::slice::from_ref(&item));
+    let mut parent = None;
+    for name in path {
+        let there = d.browser_groups.iter().find(|g| g.component == component && g.folder == folder && g.parent == parent && g.name == *name);
+        let id = match there.map(|g| g.id) {
+            Some(id) => id,
+            None => {
+                let id = d.new_object_id()?;
+                let (name, folder) = ((*name).to_string(), folder.to_string());
+                d.browser_groups.push(solidcraft_doc::BrowserGroup { id, name, component, folder, parent, items: Vec::new() });
+                id
+            }
+        };
+        parent = Some(id);
+    }
+    if let Some(g) = d.browser_groups.iter_mut().find(|g| Some(g.id) == parent) {
+        g.items.push(item);
+    }
+    Ok(())
 }
 
 /// Refuse a key that names nothing in a component's folder: stored, it would show nowhere while

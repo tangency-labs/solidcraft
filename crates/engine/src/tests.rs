@@ -218,6 +218,104 @@ mod weld_tests {
             assert_eq!(s.doc, before, "{p}");
         }
     }
+    /// A weld with a JIS Z 3021 symbol is made and saved so, and what the standard asks beside the symbol
+    /// (5.5.1: which leg is the smaller) is told by weld.create and weld.status, once; a method of finishing
+    /// that is none is refused.
+    #[test]
+    fn a_weld_in_jis_is_told_what_its_symbol_does_not_say() {
+        let mut s = Session::default();
+        let p = tee_weld(&mut s, 0, json!({"symbol_standard":"jis_z_3021_2016","size":{"z1":"6 mm","z2":"4 mm"},"finishing":"grinding"}));
+        let made = s.execute("weld.create", &p).unwrap();
+        let leg = |said: &Value| said.as_str().is_some_and(|said| said.contains("smaller leg first"));
+        let about = |said: &Value| said.as_array().into_iter().flatten().filter(|one| leg(one)).count();
+        assert_eq!(about(&made["notes"]), 1, "{made}");
+        let status = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(about(&status["welds"][0]["notices"]), 1, "{status}");
+        let saved = &s.doc.welds[0].settings;
+        assert_eq!((saved.symbol_standard.as_str(), saved.finishing.as_deref()), ("jis_z_3021_2016", Some("grinding")));
+        let mut wrong = p.clone();
+        wrong["finishing"] = json!("G");
+        assert!(matches!(s.execute("weld.create", &wrong), Err(EngineError::BadParams { .. })));
+    }
+    /// GB/T 324 has no form for a fillet with two different legs: the weld is made and saved so all the same, and
+    /// weld.create and weld.status tell of it, once. Its mark for three sides is saved, and with one leg nothing
+    /// is told.
+    #[test]
+    fn a_weld_in_gb_is_made_and_told_what_has_no_sign() {
+        let mut s = Session::default();
+        let p = tee_weld(&mut s, 0, json!({"symbol_standard":"gb_t_324_2008","size":{"z1":"6 mm","z2":"4 mm"},"three_sides":true}));
+        let made = s.execute("weld.create", &p).unwrap();
+        let about = |said: &Value| said.as_array().into_iter().flatten().filter(|t| t.as_str().is_some_and(|t| t.contains("GB/T 324"))).count();
+        assert_eq!(about(&made["notes"]), 1, "{made}");
+        let status = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!((&status["welds"][0]["status"], about(&status["welds"][0]["notices"])), (&json!("built"), 1), "{status}");
+        let saved = &s.doc.welds[0].settings;
+        assert_eq!((saved.symbol_standard.as_str(), saved.three_sides), ("gb_t_324_2008", true));
+        let p = tee_weld(&mut s, 1, json!({"symbol_standard":"gb_t_324_2008","size":{"z":"6 mm"},"three_sides":true}));
+        let made = s.execute("weld.create", &p).unwrap();
+        assert_eq!(about(&made["notes"]), 0, "{made}");
+    }
+    /// A weld in a symbol standard this version does not know has its bead, is told and is saved with the name as
+    /// it was, whatever that is; its size and its data can be changed. A flat fillet of throat a is a x a in
+    /// section, 40 long: 360 mm³ with a = 3, 1000 with a = 5. A new weld cannot name one.
+    #[test]
+    fn a_weld_in_an_unknown_symbol_standard_keeps_its_bead_and_the_name() {
+        let mut s = Session::default();
+        let plain = crate::tests::tee_weld(&mut s, 0, json!({"face":"flat","size":{"a":3}}));
+        let id = s.execute("weld.create", &plain).unwrap()["id"].as_u64().unwrap();
+        let welds = |s: &Session| -> Value {
+            let text = crate::as_saved(&s.doc, &s.visibility, &s.dimension_values).to_json();
+            serde_json::from_str::<Value>(&text).unwrap()
+        };
+        let volume = |s: &mut Session| -> f64 {
+            let _ = s.weld_beads();
+            s.built_weld_beads(id).unwrap().iter().map(|bead| bead.body.volume_at(1e-9).unwrap()).sum()
+        };
+        let file = welds(&s);
+        let (long, cut) = ("x".repeat(100_000), format!("\"{}…\"", "x".repeat(60)));
+        for (name, shown) in [
+            ("gost_9_999_2031", "\"gost_9_999_2031\""),
+            // misspelled
+            ("iso2553_2019_aa", "\"iso2553_2019_aa\""),
+            ("", "\"\""),
+            // a line end and a mark that turns the text round
+            ("a\n\u{202e}b", "\"a\u{fffd}\u{fffd}b\""),
+            (long.as_str(), cut.as_str()),
+        ] {
+            let mut given = file.clone();
+            given["welds"][0]["settings"]["symbol_standard"] = json!(name);
+            let mut s = Session::opened(solidcraft_doc::Document::from_json(&given.to_string()).unwrap(), None);
+            assert_eq!(s.doc.load_warnings.iter().filter(|warning| warning.contains(shown)).count(), 1, "{shown}");
+            assert!((volume(&mut s) - 360.0).abs() < 1e-3, "{shown}");
+            let status = s.execute("weld.status", &json!({})).unwrap();
+            assert_eq!(status["welds"][0]["status"], json!("built"), "{shown}");
+            let notices: Vec<&str> = status["welds"][0]["notices"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            assert_eq!(notices.iter().filter(|said| said.contains(shown) && said.contains("ISO limits")).count(), 1, "{notices:?}");
+            assert_eq!(welds(&s)["welds"], given["welds"], "{shown}");
+
+            // edited: the name left out as the parameters have it, then given again, then only the weld's data
+            let mut edit = plain.clone();
+            (edit["size"], edit["replace"]) = (json!({"a":5}), json!(id));
+            s.execute("weld.create", &edit).unwrap();
+            edit["symbol_standard"] = json!(name);
+            let made = s.execute("weld.create", &edit).unwrap();
+            assert!(made["notes"].to_string().contains("ISO limits"), "{made}");
+            s.execute("weld.edit", &json!({"ids":[id],"set":{"wps":"W 7"}})).unwrap();
+            assert!((volume(&mut s) - 1000.0).abs() < 1e-3, "{shown}");
+            let saved = &s.doc.welds[0];
+            assert_eq!((saved.settings.symbol_standard.as_str(), saved.settings.wps.as_deref()), (name, Some("W 7")));
+            let tail = saved.symbol.as_ref().and_then(|symbol| symbol.tail.as_deref());
+            assert!(tail.is_some_and(|tail| tail.contains("W 7")), "the note saved follows: {tail:?}");
+
+            let mut new = crate::tests::tee_weld(&mut s, 1, json!({}));
+            new["symbol_standard"] = json!(name);
+            assert!(matches!(s.execute("weld.create", &new), Err(EngineError::BadParams { .. })), "{shown}");
+            // a standard we have takes its place
+            edit["symbol_standard"] = json!("aws_a2_4_2020");
+            s.execute("weld.create", &edit).unwrap();
+            assert!(s.weld_standard_unknown(id).is_none() && s.doc.welds[0].settings.symbol().is_ok());
+        }
+    }
     #[test]
     fn weld_all_panel_type_ids_and_delete() {
         let mut s = Session::default();
@@ -313,7 +411,8 @@ mod weld_tests {
     fn a_weld_picked_by_an_edge_follows_its_moved_part_and_a_lost_one_is_not_converted() {
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
-        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem","name":"stem"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem","name":"stem"}))
+            .unwrap();
         let stem = s.world_state().unwrap().body("Stem").unwrap().body.clone();
         let (edge, _) = stem.nearest_edge([0.0, -4.0, 0.0].into(), 1e-6).unwrap().unwrap();
         s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":[{"body":"Stem","index":edge,"edge":[0,-4,0]}]}}))
@@ -357,6 +456,101 @@ mod weld_tests {
         let bytes = s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap();
         let (doc, model) = solidcraft_io::read_design_with_model(&bytes).unwrap();
         Session::opened(doc, model.as_ref())
+    }
+    /// W529 (AlexanderMech, 24 Dec: "Hide it with the part"): the stem the weld was picked on, or the plate it finds by
+    /// contact, suppressed: no bead, nothing in error, and the folder's row and the status name the feature, opened
+    /// again too. Back with the part. The suppressed feature deleted: the joint is gone, so the last good bead is
+    /// drawn in the error colour and the row says so.
+    #[test]
+    fn a_weld_is_hidden_with_its_suppressed_part_and_lost_once_that_is_deleted_w529() {
+        for part in ["stem", "plate"] {
+            let mut s = stem_on_plate_welded();
+            let id = s.doc.welds[0].id;
+            let bead = s.weld_beads().remove(0);
+            let suppress = |s: &mut Session, on: bool| s.execute("timeline.suppress", &json!({"feature":part,"suppressed":on})).unwrap();
+            let hidden = |s: &mut Session, how: &str| {
+                assert!(s.weld_beads().is_empty(), "{part} {how}");
+                assert!(s.weld_beads_in_error().is_empty() && s.welds_put_aside().contains(&id), "{part} {how}");
+                assert_eq!((s.weld_problem(id), s.weld_shows_last_good(id)), (None, false), "{part} {how}");
+                let why = s.weld_put_aside(id).unwrap_or_default();
+                assert!(why.contains(&format!("`{part}`, which is {how}")), "{part}: {why}");
+                let r = s.execute("weld.status", &json!({})).unwrap();
+                let told = &r["welds"][0];
+                assert!(told["status"] == "suppressed" && told["why"] == json!(why) && told["last_good_shape"] != true, "{part} {how}: {r}");
+            };
+            suppress(&mut s, true);
+            hidden(&mut s, "suppressed");
+            hidden(&mut opened_again(&s), "suppressed");
+            suppress(&mut s, false);
+            assert_eq!(s.weld_beads().len(), 1, "{part} back");
+            assert_eq!((s.weld_put_aside(id), s.weld_problem(id)), (None, None), "{part} back");
+
+            // an early sketch being edited rolls the timeline back before the part
+            let at = s.doc.features.iter().position(|f| f.name == part).unwrap();
+            s.doc_mut().marker = Some(at);
+            s.refresh();
+            if part == "stem" {
+                hidden(&mut s, "rolled back");
+            } else {
+                // both parts are left out, and the pick is on the stem
+                assert!(s.weld_beads().is_empty() && s.weld_put_aside(id).is_some_and(|w| w.contains("`stem`, which is rolled back")));
+            }
+            s.doc_mut().marker = None;
+            s.refresh();
+            assert_eq!(s.weld_beads().len(), 1, "{part} rolled forward");
+
+            suppress(&mut s, true);
+            assert!(s.weld_beads().is_empty(), "{part}");
+            s.execute("timeline.delete", &json!({"feature":part})).unwrap();
+            assert_eq!(s.weld_beads().len(), 1, "{part} deleted: the last good bead");
+            assert!(s.weld_put_aside(id).is_none() && s.weld_problem(id).is_some(), "{part} deleted");
+            assert!(s.weld_beads_in_error().contains(&bead.name), "{part} deleted");
+        }
+    }
+    /// W529: a spot picked on the upper sheet, the lower one set 15 mm down: its mark is in error and the row says it
+    /// joins nothing, as the status does. The lower sheet suppressed instead: hidden with it, also once the status was
+    /// asked, which builds the mark.
+    #[test]
+    fn a_spot_without_its_lower_sheet_says_so_w529() {
+        let mut s = Session::default();
+        for (name, thick, z) in [("Bottom", 1.5, -1.5), ("Top", 1.0, 0.0)] {
+            let p = json!({"length":60,"width":40,"height":thick,"corner":[-30,-20,z],"operation":"new","name":name,"body_name":name});
+            s.execute("solid.box", &p).unwrap();
+        }
+        let (_, face) = s.world_state().unwrap().body("Top").unwrap().body.nearest_face([0.0, 0.0, 1.0].into()).unwrap();
+        let picks = json!({"point":[{"body":"Top","index":face,"face":[0,0,1]}]});
+        s.execute("weld.create", &json!({"weld_type":"spot","size":{"d":5},"picks":picks})).unwrap();
+        let id = s.doc.welds[0].id;
+        assert!(!s.weld_beads().is_empty() && s.weld_problem(id).is_none() && s.weld_beads_in_error().is_empty());
+
+        s.execute("timeline.edit", &json!({"feature":"Bottom","set":{"corner":[-30,-20,-16.5]}})).unwrap();
+        let marks = s.weld_beads();
+        let red = s.weld_beads_in_error();
+        assert!(!marks.is_empty() && marks.iter().all(|m| red.contains(&m.name)), "{red:?}");
+        assert!(s.weld_problem(id).is_some_and(|w| w.contains("find no sheet under them")));
+        s.execute("timeline.edit", &json!({"feature":"Bottom","set":{"corner":[-30,-20,-1.5]}})).unwrap();
+        assert!(!s.weld_beads().is_empty() && s.weld_problem(id).is_none() && s.weld_beads_in_error().is_empty());
+
+        s.execute("timeline.suppress", &json!({"feature":"Bottom","suppressed":true})).unwrap();
+        for _ in 0..2 {
+            assert!(s.weld_beads().is_empty() && s.weld_problem(id).is_none());
+            assert!(s.weld_put_aside(id).is_some_and(|w| w.contains("`Bottom`, which is suppressed")));
+            s.execute("weld.status", &json!({})).unwrap();
+        }
+    }
+    /// W529: the plate set 15 mm down and the stem then moved down onto it: built there, not carried along as the
+    /// weld that did not fit.
+    #[test]
+    fn a_lost_weld_mended_by_a_move_is_built_w529() {
+        let mut s = stem_on_plate_welded();
+        let id = s.doc.welds[0].id;
+        let _ = s.weld_beads();
+        s.execute("timeline.edit", &json!({"feature":"plate","set":{"corner":[-100,-30,-23]}})).unwrap();
+        assert!(s.weld_beads().len() == 1 && s.weld_problem(id).is_some());
+        s.execute("solid.move", &json!({"bodies":["Stem"],"translate":[0,0,-15]})).unwrap();
+        let (low, _) = one_bead(&s);
+        assert!((low[2] + 15.0).abs() < 1e-6, "{low:?}");
+        assert!(s.weld_problem(id).is_none() && s.weld_beads_in_error().is_empty());
     }
     /// W529: the stem set 15 mm over its plate and moved down onto it, by a Move, or in a component of its own by a
     /// Capture Position. That feature suppressed, or rolled back by an older sketch being edited: the weld is hidden
@@ -409,6 +603,35 @@ mod weld_tests {
             assert!(s.weld_beads().len() == 1 && s.weld_beads_in_error().is_empty(), "{mover} rolled forward");
         }
     }
+    /// W529: a fillet picked on the stem's side and the plate's top, in either order; the stem suppressed it is hidden,
+    /// and with the plate then deleted its joint is really gone: red, and lost in the status.
+    #[test]
+    fn a_weld_with_one_part_suppressed_and_the_other_deleted_is_lost_w529() {
+        for stem_first in [true, false] {
+            let mut s = stem_on_plate_welded();
+            let world = s.world_state().unwrap();
+            let pick = |part: &str, at: [f64; 3]| {
+                let (_, index) = world.body(part).unwrap().body.nearest_face(at.into()).unwrap();
+                json!({"body":part,"index":index,"face":at})
+            };
+            let mut line = vec![pick("Stem", [0.0, -4.0, 20.0]), pick("Plate", [0.0, -20.0, 0.0])];
+            if !stem_first {
+                line.reverse();
+            }
+            let first = s.doc.welds[0].id;
+            s.execute("weld.delete", &json!({"id":first})).unwrap();
+            s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+            let id = s.doc.welds[0].id;
+            assert_eq!(s.weld_beads().len(), 1, "stem first {stem_first}");
+            s.execute("timeline.suppress", &json!({"feature":"stem","suppressed":true})).unwrap();
+            assert!(s.weld_beads().is_empty() && s.weld_put_aside(id).is_some_and(|w| w.contains("`stem`, which is suppressed")));
+            s.execute("timeline.delete", &json!({"feature":"plate"})).unwrap();
+            assert!(s.weld_beads().len() == 1 && s.weld_beads_in_error().len() == 1, "stem first {stem_first}");
+            assert!(s.weld_put_aside(id).is_none() && s.weld_problem(id).is_some(), "stem first {stem_first}");
+            let r = s.execute("weld.status", &json!({})).unwrap();
+            assert_eq!(r["welds"][0]["status"], "lost", "stem first {stem_first}: {r}");
+        }
+    }
     /// W529: one fillet on the foot edges of a stem and a rib, the stem deleted for good: it stands on at the rib. The rib
     /// suppressed too, or rolled back by an older sketch being edited: hidden and told, not lost, and back with it.
     #[test]
@@ -446,6 +669,73 @@ mod weld_tests {
         s.doc_mut().marker = None;
         s.refresh();
         assert!(s.weld_beads().len() == 1 && s.weld_beads_in_error().is_empty(), "rolled forward");
+    }
+    /// W529: three spots on one sheet, the middle one picked (at x 30) over a sheet of its own, the others (x -40 and
+    /// -20) over another. That sheet suppressed, a second time too, the middle one alone is hidden, its symbol with it,
+    /// the weld built and told, and the weld list counts two, opened again too; set 15 mm down, its mark alone is in
+    /// error.
+    #[test]
+    fn a_spot_that_loses_its_sheet_leaves_the_others_as_they_are_w529() {
+        let mut s = Session::default();
+        for (name, size, corner) in [
+            ("Top", [120.0, 40.0, 1.0], [-60.0, -20.0, 0.0]),
+            ("Left", [58.0, 40.0, 1.5], [-60.0, -20.0, -1.5]),
+            ("Right", [58.0, 40.0, 1.5], [2.0, -20.0, -1.5]),
+        ] {
+            let p = json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"operation":"new","name":name,"body_name":name});
+            s.execute("solid.box", &p).unwrap();
+        }
+        let (_, face) = s.world_state().unwrap().body("Top").unwrap().body.nearest_face([0.0, 0.0, 1.0].into()).unwrap();
+        let points: Vec<_> = [-40, 30, -20].iter().map(|x| json!({"body":"Top","index":face,"face":[x,0,1]})).collect();
+        s.execute("weld.create", &json!({"weld_type":"spot","size":{"d":5},"picks":{"point":points}})).unwrap();
+        let id = s.doc.welds[0].id;
+        // of the beads drawn: how many are at the middle spot, and the others
+        let at_30 = |b: &solidcraft_doc::ModelBody| b.body.exact_bounds().unwrap().min.x > 0.0;
+        let drawn = |s: &Session| {
+            let beads = s.weld_beads();
+            let middle = beads.iter().filter(|b| at_30(b)).count();
+            (middle, beads.len() - middle)
+        };
+        let told = |s: &mut Session| {
+            let r = s.execute("weld.status", &json!({})).unwrap();
+            assert_eq!(r["welds"][0]["status"], "built", "{r}");
+            r["welds"][0]["notices"].to_string()
+        };
+        // the spots the weld list counts, and the ones with a symbol, by where they stand in x
+        let listed = |s: &mut Session| {
+            let list: Value = serde_json::from_str(s.execute("weld.export", &json!({})).unwrap()["text"].as_str().unwrap()).unwrap();
+            list["welds"][0]["spots_or_studs"].clone()
+        };
+        let symbols = |s: &Session| {
+            let as_built = s.doc.welds[0].settings.as_built(&s.weld_notices(id).unwrap(), 1.0);
+            solidcraft_doc::weld_symbol_place::spot_points(&as_built).iter().map(|p| p[0]).collect::<Vec<_>>()
+        };
+        let (each, others) = drawn(&s);
+        assert!(each > 0 && others == 2 * each && s.weld_problem(id).is_none(), "{each} and {others}");
+
+        s.execute("timeline.suppress", &json!({"feature":"Right","suppressed":true})).unwrap();
+        assert_eq!(drawn(&s), (0, others));
+        assert!(s.weld_beads_in_error().is_empty() && s.weld_problem(id).is_none() && s.weld_put_aside(id).is_none());
+        let why = "1 spot(s) are hidden: part `Right` is made by `Right`, which is suppressed";
+        assert_eq!(s.weld_spots_aside(id).as_deref(), Some(why));
+        let notices = told(&mut s);
+        assert!(notices.contains(why) && !notices.contains("find no sheet"), "{notices}");
+        assert_eq!((listed(&mut s), symbols(&s)), (json!(2), vec![-40.0, -20.0]));
+        assert_eq!(listed(&mut opened_again(&s)), 2);
+        s.execute("timeline.suppress", &json!({"feature":"Right","suppressed":false})).unwrap();
+        assert_eq!((drawn(&s), s.weld_spots_aside(id)), ((each, others), None));
+        assert_eq!((listed(&mut s), symbols(&s)), (json!(3), vec![-40.0, 30.0, -20.0]));
+        s.execute("timeline.suppress", &json!({"feature":"Right","suppressed":true})).unwrap();
+        assert_eq!(drawn(&s), (0, others), "a second time");
+        assert!(s.weld_beads_in_error().is_empty() && s.weld_spots_aside(id).is_some());
+        s.execute("timeline.suppress", &json!({"feature":"Right","suppressed":false})).unwrap();
+
+        s.execute("timeline.edit", &json!({"feature":"Right","set":{"corner":[2,-20,-16.5]}})).unwrap();
+        assert_eq!(drawn(&s), (1, others));
+        let red = s.weld_beads_in_error();
+        assert!(s.weld_beads().iter().all(|b| red.contains(&b.name) == at_30(b)), "{red:?}");
+        assert!(s.weld_problem(id).is_some_and(|w| w.starts_with("1 spot(s) find no sheet")) && s.weld_put_aside(id).is_none());
+        assert!(told(&mut s).contains("1 spot(s) find no sheet"));
     }
     /// W529, Q201: plate and stem in components of their own, the stem lifted 50 mm by an exploded view: no weld is
     /// drawn, and none is lost, in the status either. Assembled again it is drawn. The stem moved 20 along in the view
@@ -768,7 +1058,10 @@ mod weld_tests {
     }
     fn are_laid(s: &Session, want: &[f64], what: &str) {
         let got = beads_laid(s);
-        assert!(got.len() == want.len() && got.iter().zip(want).all(|(got, want)| (got - want).abs() < 0.001 * want), "{what}: {got:?}, not {want:?}");
+        assert!(
+            got.len() == want.len() && got.iter().zip(want).all(|(got, want)| (got - want).abs() < 0.001 * want),
+            "{what}: {got:?}, not {want:?}"
+        );
     }
     /// w611b: two welds in one corner of 4 mm sheet, 2 deep from the inside (145.33 mm3) and 2 deep from the outside
     /// (257.33): both are laid. A second one on either skin, by the click or by Other side, is there already; 3 and 2 deep
@@ -782,7 +1075,9 @@ mod weld_tests {
             s.execute("weld.create", &p).unwrap_or_else(|e| panic!("{at:?}: {e}"));
         }
         are_laid(&s, &[145.333, 257.333], "both skins");
-        for (at, extra) in [(inside, json!({})), (outside, json!({})), (outside, json!({"side":"other"})), (inside, json!({"penetration":"full","size":{"h":1}}))] {
+        for (at, extra) in
+            [(inside, json!({})), (outside, json!({})), (outside, json!({"side":"other"})), (inside, json!({"penetration":"full","size":{"h":1}}))]
+        {
             let p = in_the_corner(&s, "Tray", at, extra);
             let why = s.execute("weld.create", &p).unwrap_err().to_string();
             assert!(why.contains("is already here"), "{p}: {why}");
@@ -825,30 +1120,6 @@ mod weld_tests {
             }
         }
     }
-    /// A tray 120 x 90 of 2 mm sheet, its bottom on z 0..2, with a 30 mm flange up along y = 0, and
-    /// one more box: the tray's name.
-    fn tray_and(corner: [f64; 3], size: [f64; 3], name: &str) -> (Session, String) {
-        let mut s = Session::default();
-        s.execute("sheet.manage_rules", &json!({"name":"S2","thickness":"2 mm","k_factor":0.5,"bend_radius":"2 mm","active":true})).unwrap();
-        s.execute("sketch.create", &json!({"plane": "XY", "name": "Base"})).unwrap();
-        s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [120, 90]})).unwrap();
-        s.execute("sketch.finish", &json!({})).unwrap();
-        s.execute("sheet.flange", &json!({"sketch": "Base"})).unwrap();
-        s.execute("sheet.flange", &json!({"edges":[[60,0,2]],"height":"30 mm","angle":"90 deg"})).unwrap();
-        let tray = s.model.state().bodies[0].name.clone();
-        s.execute(
-            "solid.box",
-            &json!({"corner":corner,"length":size[0],"width":size[1],"height":size[2],"operation":"new","touching":"separate","name":name,"body_name":name}),
-        )
-        .unwrap();
-        (s, tray)
-    }
-    /// A z2 fillet picked by the one edge of `part` through `at`; what weld.create says.
-    fn welded_by_edge(s: &mut Session, part: &str, at: [f64; 3]) -> Value {
-        let body = s.world_state().unwrap().body(part).unwrap().body.clone();
-        let (edge, _) = body.nearest_edge(at.into(), 1e-6).unwrap().unwrap();
-        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"z":2},"picks":{"line":[{"body":part,"index":edge,"edge":at}]}})).unwrap()
-    }
     /// The one weld's status and why, and how many beads the view draws.
     fn weld_told(s: &mut Session) -> (String, String, usize) {
         let world = s.world_state().unwrap();
@@ -856,57 +1127,6 @@ mod weld_tests {
         let r = s.execute("weld.status", &json!({})).unwrap();
         let word = |key: &str| r["welds"][0][key].as_str().unwrap_or_default().to_owned();
         (word("status"), word("why"), drawn)
-    }
-    /// B39-5: a weld picked by its rib's or lug's edge alone names no sheet, yet it is hidden while the
-    /// tray it stands on is unfolded, whether it still builds there (the rib on the bottom) or not
-    /// (the lug on the flange, which lies down): drawn before or first asked for in the flat. An
-    /// Unfold that names no body counts too.
-    #[test]
-    fn a_weld_that_finds_its_sheet_by_contact_is_hidden_in_the_flat() {
-        for lug in [false, true] {
-            for (held, named) in [(true, true), (true, false), (false, true)] {
-                let (mut s, tray) = tray_and([20.0, 40.0, 2.0], [80.0, 3.0, 25.0], "Rib");
-                let (part, at) = if lug {
-                    // on the flange's outer face, 15 mm up: clear of the bend
-                    let y = s.world_state().unwrap().body(&tray).unwrap().body.exact_bounds().unwrap().min.y;
-                    s.execute(
-                        "solid.box",
-                        &json!({"corner":[40,y - 20.0,15],"length":30,"width":20,"height":6,"operation":"new","touching":"separate","name":"Lug","body_name":"Lug"}),
-                    )
-                    .unwrap();
-                    ("Lug", [55.0, y, 21.0])
-                } else {
-                    ("Rib", [60.0, 40.0, 2.0])
-                };
-                welded_by_edge(&mut s, part, at);
-                let what = format!("{part}, held {held}, named {named}");
-                assert_eq!(weld_told(&mut s), ("built".into(), String::new(), 1), "{what}");
-                let of = if named { json!({"body": tray}) } else { json!({}) };
-                s.execute("sheet.unfold", &of).unwrap();
-                if !held {
-                    // as a design opened in the flat: no bead of it was ever built
-                    s.weld_beads = Default::default();
-                }
-                let (status, why, drawn) = weld_told(&mut s);
-                assert!(status == "suppressed" && why.contains("unfolded flat") && drawn == 0, "{what}: {status}, {why}, {drawn} drawn");
-                s.execute("sheet.refold", &of).unwrap();
-                assert_eq!(weld_told(&mut s), ("built".into(), String::new(), 1), "{what}, refolded");
-            }
-        }
-    }
-    /// B39-6, B39-U6: a weld made while its sheet is flat is hidden at once, not only after the design
-    /// is opened again, and weld.create says so.
-    #[test]
-    fn a_weld_made_in_the_flat_is_hidden_at_once_and_told() {
-        let (mut s, tray) = tray_and([20.0, 40.0, 2.0], [80.0, 3.0, 25.0], "Rib");
-        s.execute("sheet.unfold", &json!({"body": tray})).unwrap();
-        let made = welded_by_edge(&mut s, "Rib", [60.0, 40.0, 2.0]);
-        assert!(made["notes"].as_array().is_some_and(|n| n.iter().any(|n| n.as_str().is_some_and(|n| n.contains("unfolded flat")))), "{made}");
-        assert!(matches!(&s.take_weld_news()[..], [crate::weld_beads::WeldNews::Hidden(_, why)] if why.contains("unfolded flat")));
-        let (status, why, drawn) = weld_told(&mut s);
-        assert!(status == "suppressed" && why.contains("unfolded flat") && drawn == 0, "{status}, {why}, {drawn} drawn");
-        s.execute("sheet.refold", &json!({"body": tray})).unwrap();
-        assert_eq!(weld_told(&mut s), ("built".into(), String::new(), 1), "refolded");
     }
     /// B38-5: a bracket's foot welded From 20 mm, 60 mm long, the bracket then made 15 mm long: the
     /// weld starts past its joint's end and says so, never the whole 15 mm welded; back at 120 mm it is
@@ -1086,6 +1306,62 @@ mod weld_tests {
         let refused = s.execute("weld.create", &both).unwrap_err().to_string();
         assert!(refused.contains("joint 2 of 2") && refused.contains("W1 is already here"), "{refused}");
         assert_eq!(json!(ids(&s)), json!([right]), "all or none");
+
+        let behind = json!({"id":right,"picks":{"line":[foot("Left", -60.0, 4.0), foot("Right", 60.0, 4.0)]}});
+        let made = s.execute("weld.like", &behind).unwrap();
+        assert_eq!((ids(&s).len(), &made["all"]), (3, &json!(ids(&s)[1..])), "{made}");
+        assert!(s.doc.welds.iter().all(|w| w.settings.size["a"] == 4.0 && w.settings.face == "flat"));
+    }
+    /// Ruling of 27 Dec ("these should become 2 different welds"): a web 12 thick on a plate 12 thick that is 40 wide in front of it for
+    /// 60 and then 4 for 40, one click at the web's foot, legs of 8. Two welds in one undo step, each with its own number and symbol: 8
+    /// on the wide part, 32 mm2 x 60 = 1920 mm3, and 4 on the narrow one, 8 x 40 = 320, and it is told. Legs of 4 fit all along: one
+    /// weld, 800. Edited to 8 it is these two, itself the first. A From/To asked for stays one weld.
+    #[test]
+    fn a_plate_that_steps_back_at_its_end_makes_a_weld_each() {
+        let mut s = Session::default();
+        for solid in [
+            json!({"length":100,"width":60,"height":12,"corner":[0,-40,-12],"operation":"new","body_name":"Plate"}),
+            json!({"length":41,"width":37,"height":14,"corner":[60,-41,-13],"operation":"cut","targets":["Plate"]}),
+            json!({"length":100,"width":12,"height":60,"corner":[0,0,0],"operation":"new","body_name":"Web"}),
+        ] {
+            s.execute("solid.box", &solid).unwrap();
+        }
+        let (index, _) = s.world_state().unwrap().body("Web").unwrap().body.nearest_edge([30.0, 0.0, 0.0].into(), 1e-6).unwrap().unwrap();
+        let foot = json!({"line":[{"body":"Web","index":index,"edge":[30.0, 0.0, 0.0]}]});
+        let weld = |z: f64| json!({"weld_type":"fillet","face":"flat","size":{"z":z},"picks":foot});
+        let ids = |s: &Session| s.doc.welds.iter().map(|w| w.id).collect::<Vec<_>>();
+        let laid = |s: &Session| s.weld_beads().iter().map(|b| b.body.volume_at(1e-9).unwrap()).collect::<Vec<f64>>();
+        let two = |s: &Session, made: &Value| {
+            assert_eq!((ids(s).len(), &made["all"], &made["number"]), (2, &json!(ids(s)), &json!("W1")), "{made}");
+            assert_eq!(s.doc.welds.iter().map(|w| w.number).collect::<Vec<_>>(), [1, 2]);
+            assert!(s.doc.welds.iter().zip([8.0, 4.0]).all(|(w, z)| (w.settings.size["z"] - z).abs() < 1e-6), "{made}");
+            let symbols: Vec<_> = s.doc.welds.iter().map(|w| w.symbol.clone()).collect();
+            assert!(symbols.iter().all(Option::is_some) && symbols[0] != symbols[1], "a symbol each, with its own size");
+            let laid = laid(s);
+            assert!(laid.len() == 2 && laid.iter().zip([1920.0, 320.0]).all(|(v, want)| (v - want).abs() < 2e-3 * want), "{laid:?}");
+            let told = made["notes"].as_array().unwrap().iter().filter(|n| n.as_str().is_some_and(|n| n.contains("steps back"))).count();
+            assert_eq!(told, 1, "{made}");
+        };
+        let made = s.execute("weld.create", &weld(8.0)).unwrap();
+        two(&s, &made);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.welds.is_empty(), "one undo step");
+
+        let made = s.execute("weld.create", &weld(4.0)).unwrap();
+        assert!(ids(&s).len() == 1 && made.get("all").is_none(), "it fits all along: {made}");
+        assert!((laid(&s)[0] - 800.0).abs() < 1.0, "{:?}", laid(&s));
+        let mut larger = weld(8.0);
+        larger["replace"] = made["id"].clone();
+        let edited = s.execute("weld.create", &larger).unwrap();
+        assert_eq!(edited["id"], made["id"]);
+        two(&s, &edited);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        let mut along = weld(8.0);
+        along["extent"] = json!([0, 100]);
+        let made = s.execute("weld.create", &along).unwrap();
+        assert!(ids(&s).len() == 1 && made.get("all").is_none(), "a From/To asked for: {made}");
     }
     /// WW1 (weld test guide, workflows): one fillet along two stems' feet; one stem deleted, the
     /// other joint is still built and the weld says which joint went, instead of the whole weld
@@ -1798,7 +2074,101 @@ mod weld_tests {
             none_wrong(&wrong.collect::<Vec<_>>());
         }
 
+        /// The same bar drawn thicker, longer, shorter or elsewhere by its parameters; then the bar alone, so that its
+        /// joint is at another place of the edge or gone: never at the other bearer.
+        #[test]
+        fn a_weld_stays_at_its_crossbar_as_the_bar_changes_w660() {
+            fn all(s: &mut Session) -> Told {
+                boxed(s, "Bar", json!(["Long", "Thick", 60]), json!(["Place", "-Thick / 2", 0]))?;
+                boxed(s, "Near", json!([60, 208, 20]), json!(["Place + 70", -100, -20]))?;
+                boxed(s, "Far", json!([60, 208, 20]), json!(["Place + 670", -100, -20]))
+            }
+            fn alone(s: &mut Session) -> Told {
+                boxed(s, "Bar", json!(["Long", 8, 60]), json!(["Place", 0, 0]))?;
+                boxed(s, "Near", json!([60, 208, 20]), json!([70, -100, -20]))?;
+                boxed(s, "Far", json!([60, 208, 20]), json!([670, -100, -20]))
+            }
+            const ALL: &[(&str, f64, &str)] = &[("Thick", 8.0, "mm"), ("Long", 1000.0, "mm"), ("Place", 0.0, "mm")];
+            const ALONE: &[(&str, f64, &str)] = &[("Long", 1000.0, "mm"), ("Place", 0.0, "mm")];
+            const TRIES: &[(usize, f64)] = &[(0, 10.0), (1, 1400.0), (1, 760.0), (2, 500.0)];
+            drive(&[
+                Driven {
+                    what: "the bar's side clicked at the far bearer",
+                    params: ALL,
+                    make: |s| {
+                        all(s)?;
+                        let line = on(s, "Bar", "face", [700.0, -4.0, 30.0])?;
+                        run(s, "weld.create", json!({"weld_type":"fillet","face":"flat","size":{"a":4},"picks":{"line":[line]}})).map(drop)
+                    },
+                    want: |v| fillet(v[2] + 670.0, v[2] + 730.0, -v[0] / 2.0),
+                    tries: TRIES,
+                },
+                Driven {
+                    what: "its foot edge clicked at the near bearer",
+                    params: ALL,
+                    make: |s| {
+                        all(s)?;
+                        fillet_on(s, "Bar", [100.0, -4.0, 0.0])
+                    },
+                    want: |v| fillet(v[2] + 70.0, v[2] + 130.0, -v[0] / 2.0),
+                    tries: TRIES,
+                },
+                Driven {
+                    // 60 on, the click is past the near bearer, on which the bar still lies; 600 on it lies on the far one alone
+                    what: "the bar alone, clicked at the near bearer",
+                    params: ALONE,
+                    make: |s| {
+                        alone(s)?;
+                        fillet_on(s, "Bar", [100.0, 0.0, 0.0])
+                    },
+                    want: |v| {
+                        if v[1] > 130.0 {
+                            return Want::Not("no longer meets part `Near`");
+                        }
+                        fillet(70.0, 130.0, 0.0)
+                    },
+                    tries: &[(1, 60.0), (1, 600.0)],
+                },
+                Driven {
+                    // cut at 690 the place clicked, 700, is gone and 20 mm of its joint are left; at 640 none is
+                    what: "the bar cut, clicked at the far bearer",
+                    params: ALONE,
+                    make: |s| {
+                        alone(s)?;
+                        fillet_on(s, "Bar", [700.0, 0.0, 0.0])
+                    },
+                    want: |v| {
+                        if v[0] < 670.0 {
+                            return Want::Not("no longer meets part `Far`");
+                        }
+                        fillet(670.0, v[0].min(730.0), 0.0)
+                    },
+                    tries: &[(0, 690.0), (0, 640.0)],
+                },
+            ]);
+        }
 
+        /// The bearer it is welded to deleted: lost, not laid at the other one, and back with an undo. A place clicked that
+        /// is cut off is told.
+        #[test]
+        fn a_weld_is_lost_with_its_crossbar_and_tells_a_click_cut_off_w660() {
+            let all = || -> Told {
+                let mut s = Session::default();
+                crossbar(&mut s)?;
+                fillet_on(&mut s, "Bar", [700.0, 0.0, 0.0])?;
+                run(&mut s, "selection.delete", json!({"items":[{"type":"body","name":"Far"}]}))?;
+                is(&mut s, 0, &Want::Not("part `Far` is gone"))?;
+                undo(&mut s)?;
+                is(&mut s, 0, &fillet(670.0, 730.0, 0.0)).map_err(|e| format!("undone: {e}"))?;
+                let cut = json!({"length":400,"width":20,"height":80,"corner":[690,-5,-5],"operation":"cut","targets":["Bar"]});
+                run(&mut s, "solid.box", cut)?;
+                is(&mut s, 0, &fillet(670.0, 690.0, 0.0)).map_err(|e| format!("cut: {e}"))?;
+                let r = run(&mut s, "weld.status", json!({}))?;
+                let told = r["welds"][0]["notes"].as_array().is_some_and(|n| n.iter().any(|n| n["code"] == "click_cut_off"));
+                if told { Ok(()) } else { Err(format!("not told: {r}")) }
+            };
+            all().unwrap();
+        }
 
         /// Four studs of 10 clicked on a plate, no stud part, and three plugs clicked on the plate beside their holes of 12:
         /// each at its own place as the plate gets thicker or wider, is moved and turned. They all went to one place
@@ -1855,8 +2225,97 @@ mod weld_tests {
             none_wrong(&wrong.collect::<Vec<_>>());
         }
 
+        /// A notch 20 wide cut through the bar's foot between its bearers puts the clicked edge in two pieces: the weld stays at
+        /// the bearer clicked, 60 x 16 mm3, and is lost with it. The other piece was welded too, at the other bearer.
+        #[test]
+        fn a_notch_between_two_crossbars_adds_no_weld_at_the_other_w660() {
+            let at = |x: f64, bearer: &str, gone: &'static str| -> Told {
+                let mut s = Session::default();
+                crossbar(&mut s)?;
+                fillet_on(&mut s, "Bar", [x, 0.0, 0.0])?;
+                let cut = json!({"length":20,"width":20,"height":25,"corner":[400,-5,-5],"operation":"cut","targets":["Bar"]});
+                run(&mut s, "solid.box", cut)?;
+                is(&mut s, 0, &fillet(x - 30.0, x + 30.0, 0.0)).map_err(|e| format!("notched: {e}"))?;
+                run(&mut s, "selection.delete", json!({"items":[{"type":"body","name":bearer}]}))?;
+                is(&mut s, 0, &Want::Not(gone))
+            };
+            // notched near its start and moved 310 back, the bar lies on both, the click nearer to the near one, and 20 mm of
+            // its own joint are left; and the other bearer 1 lower, which a weld would bridge, is not taken for the one deleted
+            // (suppressed while the bar is moved: a weld takes the bearer it is on along, W85)
+            let moved_back = || -> Told {
+                let mut s = Session::default();
+                crossbar(&mut s)?;
+                fillet_on(&mut s, "Bar", [700.0, 0.0, 0.0])?;
+                let cut = json!({"length":20,"width":20,"height":25,"corner":[20,-5,-5],"operation":"cut","targets":["Bar"]});
+                run(&mut s, "solid.box", cut)?;
+                let id = s.doc.welds[0].id;
+                run(&mut s, "weld.suppress", json!({"ids":[id],"suppressed":true}))?;
+                run(&mut s, "solid.move", json!({"bodies":["Bar"],"translate":[-310,0,0]}))?;
+                run(&mut s, "weld.suppress", json!({"ids":[id],"suppressed":false}))?;
+                is(&mut s, 0, &fillet(670.0, 690.0, 0.0))
+            };
+            let other_lower = || -> Told {
+                let mut s = Session::default();
+                crossbar(&mut s)?;
+                fillet_on(&mut s, "Bar", [100.0, 0.0, 0.0])?;
+                run(&mut s, "solid.move", json!({"bodies":["Far"],"translate":[0,0,-1]}))?;
+                run(&mut s, "selection.delete", json!({"items":[{"type":"body","name":"Near"}]}))?;
+                is(&mut s, 0, &Want::Not("part `Near` is gone"))
+            };
+            let told = [
+                ("near", at(100.0, "Near", "part `Near` is gone")),
+                ("far", at(700.0, "Far", "part `Far` is gone")),
+                ("notched and moved back", moved_back()),
+                ("the other one lower", other_lower()),
+            ];
+            none_wrong(&told.into_iter().filter_map(|(what, r)| r.err().map(|e| format!("{what}: {e}"))).collect::<Vec<_>>());
+        }
 
-
+        /// The bar's side clicked alone, 30 up, or its foot edge, at x 350, where nothing lies under it: 220 from the near bearer, 320 from the far one, so welded at the near
+        /// one. Drawn 60 on, the click is at 410, 280 from the near one and 260 from the far one: the weld stays at the near
+        /// one, and is lost with it, whole or notched between the two. It went to the far one.
+        #[test]
+        fn a_face_clicked_alone_stays_at_the_part_it_was_welded_to_w660b() {
+            fn at(s: &mut Session, kind: &str, z: f64) -> Told {
+                boxed(s, "Bar", json!([1000, 8, 60]), json!(["Place", 0, 0]))?;
+                boxed(s, "Near", json!([60, 208, 20]), json!([70, -100, -20]))?;
+                boxed(s, "Far", json!([60, 208, 20]), json!([670, -100, -20]))?;
+                let line = on(s, "Bar", kind, [350.0, 0.0, z])?;
+                run(s, "weld.create", json!({"weld_type":"fillet","face":"flat","size":{"a":4},"picks":{"line":[line]}})).map(drop)
+            }
+            fn side(s: &mut Session) -> Told {
+                at(s, "face", 30.0)
+            }
+            fn foot(s: &mut Session) -> Told {
+                at(s, "edge", 0.0)
+            }
+            const PLACE: &[(&str, f64, &str)] = &[("Place", 0.0, "mm")];
+            drive(&[
+                Driven { what: "the bar's side", params: PLACE, make: side, want: |_| fillet(70.0, 130.0, 0.0), tries: &[(0, 60.0)] },
+                Driven { what: "its foot edge", params: PLACE, make: foot, want: |_| fillet(70.0, 130.0, 0.0), tries: &[(0, 60.0)] },
+            ]);
+            let gone = |make: fn(&mut Session) -> Told, notched: bool| -> Told {
+                let mut s = Session::default();
+                run(&mut s, "parameters.add", json!({"name":"Place","expression":"0 mm"}))?;
+                make(&mut s)?;
+                if notched {
+                    let cut = json!({"length":20,"width":20,"height":25,"corner":[400,-5,-5],"operation":"cut","targets":["Bar"]});
+                    run(&mut s, "solid.box", cut)?;
+                    is(&mut s, 0, &fillet(70.0, 130.0, 0.0)).map_err(|e| format!("notched: {e}"))?;
+                }
+                run(&mut s, "selection.delete", json!({"items":[{"type":"body","name":"Near"}]}))?;
+                is(&mut s, 0, &Want::Not("part `Near` is gone"))?;
+                undo(&mut s)?;
+                is(&mut s, 0, &fillet(70.0, 130.0, 0.0)).map_err(|e| format!("undone: {e}"))
+            };
+            let told = [
+                ("side, near deleted", gone(side, false)),
+                ("side, notched, near deleted", gone(side, true)),
+                ("edge, near deleted", gone(foot, false)),
+                ("edge, notched, near deleted", gone(foot, true)),
+            ];
+            none_wrong(&told.into_iter().filter_map(|(what, r)| r.err().map(|e| format!("{what}: {e}"))).collect::<Vec<_>>());
+        }
 
         /// The same click where the near bearer is 1 lower (a gap that keeps the legs of an a4: ISO 5817:2023 no. 3.2, C) and
         /// the bar is then drawn 60 on; and where both bearers are joined into one frame with a rail beside them, 100 from the
@@ -2042,7 +2501,6 @@ mod weld_tests {
             none_wrong(&wrong);
         }
 
-
         /// A bead From 0, 60 long, round a post of 60 from a place clicked on its side by the foot: with post and plate aligned 500
         /// on, or drawn there by a parameter, it starts at the same place of the post and
         /// nothing is told as cut off. It started on the far side of it.
@@ -2140,7 +2598,50 @@ mod weld_tests {
             all().unwrap();
         }
 
+        /// The part it is picked on suppressed, or rolled back: hidden, not converted, opened again too, and back with it.
+        #[test]
+        fn every_weld_is_put_aside_with_its_part_and_comes_back_w577() {
+            on_every_kind(|j| {
+                let part = j.parts[0];
+                let suppressed = |on: bool| json!({"feature":part,"suppressed":on});
+                run(&mut j.s, "timeline.suppress", suppressed(true))?;
+                is(&mut j.s, 0, &Want::Hidden("which is suppressed"))?;
+                refused(&mut j.s, "weld.to_bodies", json!({}))?;
+                let mut again = opened_again(&j.s);
+                is(&mut again, 0, &Want::Hidden("which is suppressed")).map_err(|e| format!("opened again: {e}"))?;
+                run(&mut again, "timeline.suppress", suppressed(false))?;
+                is(&mut again, 0, &j.want).map_err(|e| format!("opened again, back: {e}"))?;
+                run(&mut j.s, "timeline.suppress", suppressed(false))?;
+                is(&mut j.s, 0, &j.want).map_err(|e| format!("back: {e}"))?;
 
+                let at = j.s.doc.features.iter().position(|f| f.name == part).ok_or("no feature")?;
+                run(&mut j.s, "timeline.rollback", json!({"position":at}))?;
+                is(&mut j.s, 0, &Want::Hidden("which is rolled back"))?;
+                run(&mut j.s, "timeline.roll_to_end", json!({}))?;
+                is(&mut j.s, 0, &j.want).map_err(|e| format!("rolled to the end: {e}"))
+            });
+        }
+
+        /// The part it is picked on deleted: lost, its bead in the error colour and no body made of it; opened again it
+        /// has its problem and no bead; undone it is as it was.
+        #[test]
+        fn every_weld_is_lost_with_its_part_and_back_with_an_undo_w577() {
+            on_every_kind(|j| {
+                run(&mut j.s, "selection.delete", json!({"items":[{"type":"body","name":j.parts[0]}]}))?;
+                is(&mut j.s, 0, &Want::Not("is gone"))?;
+                if drawn(&j.s, 0)?.is_empty() {
+                    return Err("no last good bead, or it is saved as a good one".into());
+                }
+                refused(&mut j.s, "weld.to_bodies", json!({}))?;
+                let mut again = opened_again(&j.s);
+                is(&mut again, 0, &Want::Not("is gone")).map_err(|e| format!("opened again: {e}"))?;
+                if !drawn(&again, 0)?.is_empty() {
+                    return Err("opened again: a bead with no joint".into());
+                }
+                undo(&mut j.s)?;
+                is(&mut j.s, 0, &j.want).map_err(|e| format!("undone: {e}"))
+            });
+        }
 
         /// The feature and the body of its part renamed, saved and opened: the same weld, and it still follows that part.
         #[test]
@@ -2264,7 +2765,127 @@ mod weld_tests {
             none_wrong(&all.iter().flat_map(Driven::wrong).collect::<Vec<_>>());
         }
 
+        /// A fillet of throat 4 along a stem's foot, with the stem's length, place and thickness, the plate's thickness, a
+        /// gap under the stem, or its lean as a parameter.
+        #[test]
+        fn a_fillet_follows_every_size_of_its_parts_w577() {
+            drive(&[
+                Driven {
+                    what: "fillet",
+                    params: &[("Long", 100.0, "mm"), ("Place", 0.0, "mm"), ("Thick", 8.0, "mm"), ("Deep", 8.0, "mm")],
+                    make: |s| {
+                        boxed(s, "Plate", json!([300, 60, "Deep"]), json!([-150, -30, "-Deep"]))?;
+                        boxed(s, "Stem", json!(["Long", "Thick", 40]), json!(["Place - 50", -4, 0]))?;
+                        fillet_on(s, "Stem", [0.0, -4.0, 0.0])
+                    },
+                    // (the stem grows to the back, the plate down: neither changes the front corner)
+                    want: |v| fillet(v[1] - 50.0, v[1] - 50.0 + v[0], -4.0),
+                    tries: &[(0, 140.0), (0, 60.0), (1, 30.0), (2, 20.0), (3, 12.0)],
+                },
+                Driven {
+                    what: "fillet across a gap",
+                    params: &[("Gap", 0.0, "mm")],
+                    make: |s| {
+                        boxed(s, "Plate", json!([200, 60, 8]), json!([-100, -30, -8]))?;
+                        boxed(s, "Stem", json!([100, 8, 40]), json!([-50, -4, "Gap"]))?;
+                        fillet_on(s, "Stem", [0.0, -4.0, 0.0])
+                    },
+                    // ISO 5817:2023 Table 1 no. 3.2, level C: up to 0.5 + 0.2 a = 1.3 mm the legs stay as asked, past it
+                    // both grow by the gap; 8 mm is no fillet's gap
+                    want: |v| {
+                        if v[0] > 5.0 {
+                            return Want::Not("8.0 mm apart");
+                        }
+                        let leg = if v[0] > 1.3 { LEG + v[0] } else { LEG };
+                        Want::Laid(Some(leg * leg / 2.0 * 100.0), ([-50.0, -4.0 - leg, 0.0], [50.0, -4.0, leg]))
+                    },
+                    tries: &[(0, 1.8), (0, 1.0), (0, 8.0)],
+                },
+                Driven {
+                    what: "fillet on a leaning stem",
+                    params: &[("Lean", 20.0, "deg")],
+                    // turned about its front foot edge and cut off level with the plate, so the edge stays
+                    make: |s| {
+                        boxed(s, "Stem", json!([100, 8, 60]), json!([-50, -4, -20]))?;
+                        run(s, "solid.move", json!({"bodies":["Stem"],"axis":[1,0,0],"angle":"Lean","origin":[0,-4,0]}))?;
+                        let cut = json!({"length":200,"width":200,"height":100,"corner":[-100,-100,-100],"operation":"cut","targets":["Stem"]});
+                        run(s, "solid.box", cut)?;
+                        boxed(s, "Plate", json!([200, 120, 8]), json!([-100, -60, -8]))?;
+                        fillet_on(s, "Stem", [0.0, -4.0, 0.0])
+                    },
+                    // the corner in front is 90 - Lean: legs a / cos(half of it), a2 tan(half of it) mm2
+                    want: |v| {
+                        let corner = (90.0 - v[0]).to_radians();
+                        let leg = 4.0 / (corner / 2.0).det_cos();
+                        let toe = -4.0 - leg * corner.det_cos();
+                        let corners = ([-50.0, -4.0 - leg, 0.0], [50.0, toe.max(-4.0), leg * corner.det_sin()]);
+                        Want::Laid(Some(16.0 * (corner / 2.0).det_tan() * 100.0), corners)
+                    },
+                    tries: &[(0, -20.0), (0, 10.0)],
+                },
+            ]);
+        }
 
+        /// A butt weld by its gap, its plates' thickness and width, a V by the size of its chamfers, and an edge weld by
+        /// its sheets' thickness, length and height.
+        #[test]
+        fn butt_and_edge_welds_follow_every_size_of_their_parts_w577() {
+            drive(&[
+                Driven {
+                    what: "square butt",
+                    params: &[("Gap", 1.0, "mm"), ("Thick", 8.0, "mm"), ("Wide", 120.0, "mm")],
+                    make: |s| {
+                        boxed(s, "PlateA", json!([60, "Wide", "Thick"]), json!([-60, 0, 0]))?;
+                        boxed(s, "PlateB", json!([60, "Wide", "Thick"]), json!(["Gap", 0, 0]))?;
+                        let groove = [on(s, "PlateA", "face", [0.0, 60.0, 4.0])?, on(s, "PlateB", "face", [1.0, 60.0, 4.0])?];
+                        let weld = json!({"weld_type":"butt","groove":"square","face":"flat","size":{"h":1},"picks":{"groove":groove}});
+                        run(s, "weld.create", weld).map(drop)
+                    },
+                    want: |v| {
+                        if v[0] > 10.0 {
+                            return Want::Not("");
+                        }
+                        Want::Laid(Some(v[0] * v[1] * v[2]), ([0.0; 3], [v[0], v[2], v[1]]))
+                    },
+                    tries: &[(0, 2.0), (0, 30.0), (1, 6.0), (2, 90.0)],
+                },
+                Driven {
+                    // plates 10 thick that touch under two 45 degree chamfers: two triangles, Cut x Cut mm2
+                    what: "V butt",
+                    params: &[("Cut", 5.0, "mm")],
+                    make: |s| {
+                        boxed(s, "PlateA", json!([60, 120, 10]), json!([-60, 0, 0]))?;
+                        boxed(s, "PlateB", json!([60, 120, 10]), json!([0, 0, 0]))?;
+                        for plate in ["PlateA", "PlateB"] {
+                            run(s, "solid.chamfer", json!({"body":plate,"edges":[[0,60,10]],"distance":"Cut"}))?;
+                        }
+                        let groove = [on(s, "PlateA", "face", [-30.0, 60.0, 10.0])?, on(s, "PlateB", "face", [30.0, 60.0, 10.0])?];
+                        // (TIG, which no pass table covers: one bead)
+                        let weld = json!({"weld_type":"butt","groove":"v","process":"141","face":"flat","size":{"h":1},"picks":{"groove":groove}});
+                        run(s, "weld.create", weld).map(drop)
+                    },
+                    want: |v| Want::Laid(Some(120.0 * v[0] * v[0]), ([-v[0], 0.0, 10.0 - v[0]], [v[0], 120.0, 10.0])),
+                    tries: &[(0, 6.0), (0, 4.0)],
+                },
+                Driven {
+                    what: "edge",
+                    params: &[("Thin", 2.0, "mm"), ("Long", 100.0, "mm"), ("Tall", 40.0, "mm")],
+                    make: |s| {
+                        boxed(s, "Back", json!(["Long", 2, "Tall"]), json!([0, 0, 0]))?;
+                        boxed(s, "Front", json!(["Long", "Thin", "Tall"]), json!([0, "-Thin", 0]))?;
+                        let line = on(s, "Front", "edge", [50.0, 0.0, 40.0])?;
+                        run(s, "weld.create", json!({"weld_type":"edge","face":"convex","picks":{"line":[line]}})).map(drop)
+                    },
+                    // (a sheet thicker than 2 mm is melted 2 mm in: ISO 9692-1:2004 Table 1 ref. 1.1)
+                    want: |v| {
+                        let in_front = v[0].min(2.0);
+                        let w = in_front + 2.0;
+                        Want::Laid(Some(cap(w) * v[1]), ([0.0, -in_front, v[2]], [v[1], 2.0, v[2] + w / 4.0]))
+                    },
+                    tries: &[(0, 1.5), (0, 3.0), (1, 130.0), (2, 55.0)],
+                },
+            ]);
+        }
 
         /// A plug by its hole's size, depth and place, a surfacing layer by its plate, tacks by their stem's length and
         /// thickness, a stud's collar by the stud's place.
@@ -2337,12 +2958,187 @@ mod weld_tests {
             ]);
         }
 
+        /// A feature after the weld that cuts, splits, moves, rounds or takes away what it is picked on: the weld is
+        /// where its joint is now or told as lost, opened again too, and with the feature undone it is as it was.
+        #[test]
+        fn a_weld_follows_a_later_feature_on_its_parts_or_is_told_lost_w577() {
+            let cut = |part: &str, size: [i32; 3], corner: [i32; 3]| {
+                let [long, wide, high] = size;
+                json!({"length":long,"width":wide,"height":high,"corner":corner,"operation":"cut","targets":[part]})
+            };
+            let both = json!({"length":130,"width":40,"height":20,"corner":[-65,90,-5],"operation":"cut","targets":["PlateA","PlateB"]});
+            let sheets = json!({"length":40,"width":20,"height":60,"corner":[70,-10,-5],"operation":"cut","targets":["Front","Back"]});
+            let across = json!({"base":[0,-10,25],"axis":"Y","diameter":10,"height":20,"operation":"cut","targets":["Stem"]});
+            let halves = json!({"body":"Stem","plane":{"origin":[0,0,0],"normal":[1,0,0]}});
+            let stem = |point: [i32; 3], size: &str, by: i32| {
+                let mut p = json!({"body":"Stem","edges":[point]});
+                p[size] = json!(by);
+                p
+            };
+            let whole = fillet(-50.0, 50.0, -4.0);
+            let corners = |low: [f64; 3], high: [f64; 3], volume: f64| Want::Laid(Some(volume), (low, high));
+            let r = 3.0 * SQRT_2;
+            let cases: Vec<(&str, &str, &str, Value, Want)> = vec![
+                ("fillet", "the welded edge rounded", "solid.fillet", stem([0, -4, 0], "radius", 2), Want::Not("")),
+                ("fillet", "the welded edge chamfered", "solid.chamfer", stem([0, -4, 0], "distance", 2), Want::Not("")),
+                ("fillet", "the stem's top edge rounded", "solid.fillet", stem([0, -4, 40], "radius", 2), whole.clone()),
+                // the joint picked is the front one: it ends where the chamfer begins
+                ("fillet", "the stem's corner chamfered", "solid.chamfer", stem([50, -4, 20], "distance", 3), fillet(-50.0, 47.0, -4.0)),
+                (
+                    "fillet",
+                    "the stem 3 mm thicker in front",
+                    "solid.offset_face",
+                    json!({"faces":[[0,-4,20]],"body":"Stem","distance":3}),
+                    fillet(-50.0, 50.0, -7.0),
+                ),
+                ("fillet", "the stem's end cut off", "solid.box", cut("Stem", [60, 20, 60], [20, -10, -1]), fillet(-50.0, 20.0, -4.0)),
+                ("fillet", "the stem's foot cut off", "solid.box", cut("Stem", [120, 20, 11], [-60, -10, -1]), Want::Not("")),
+                ("fillet", "a hole through the stem, clear of the weld", "solid.cylinder", across, whole.clone()),
+                // no metal taken: the weld goes on over both halves
+                ("fillet", "the stem split in two bodies", "solid.split_body", halves, whole),
+                (
+                    "fillet",
+                    "the stem joined to the plate",
+                    "solid.combine",
+                    json!({"target":"Plate","tools":["Stem"],"operation":"join"}),
+                    Want::Not("is gone"),
+                ),
+                ("butt", "both plates cut to 90", "solid.box", both, corners([0.0; 3], [1.0, 90.0, 8.0], 720.0)),
+                (
+                    "butt",
+                    "one plate 1 mm shorter at the joint",
+                    "solid.offset_face",
+                    json!({"faces":[[0,60,4]],"body":"PlateA","distance":-1}),
+                    corners([-1.0, 0.0, 0.0], [1.0, 120.0, 8.0], 1920.0),
+                ),
+                ("edge", "both sheets cut to 70", "solid.box", sheets, corners([0.0, -2.0, 40.0], [70.0, 2.0, 41.0], 70.0 * cap(4.0))),
+                (
+                    "plug",
+                    "the upper plate 2 mm thicker",
+                    "solid.offset_face",
+                    json!({"faces":[[20,20,8]],"body":"Upper","distance":2}),
+                    corners([-8.0, -8.0, 0.0], [8.0, 8.0, 10.0], 640.0 * PI),
+                ),
+                (
+                    "surfacing",
+                    "the plate cut to 30",
+                    "solid.box",
+                    cut("Plate", [20, 60, 20], [10, -30, -10]),
+                    corners([-20.0, -20.0, 0.0], [10.0, 20.0, 2.0], layer(30.0, 40.0)),
+                ),
+                // still three, spread over the 70 mm left
+                (
+                    "tack",
+                    "the stem's end cut off",
+                    "solid.box",
+                    cut("Stem", [60, 20, 60], [20, -10, -1]),
+                    corners([-50.0, -4.0 - r, 0.0], [20.0, -4.0, r], 90.0 * PI),
+                ),
+            ];
+            let mut wrong = Vec::new();
+            for (what, how, command, p, want) in cases {
+                let one = |mut j: Joint| {
+                    run(&mut j.s, command, p.clone())?;
+                    is(&mut j.s, 0, &want)?;
+                    is(&mut opened_again(&j.s), 0, &want).map_err(|e| format!("opened again: {e}"))?;
+                    undo(&mut j.s)?;
+                    is(&mut j.s, 0, &j.want).map_err(|e| format!("undone: {e}"))
+                };
+                if let Err(e) = joint(what).and_then(one) {
+                    wrong.push(format!("{what}, {how}: {e}"));
+                }
+            }
+            none_wrong(&wrong);
+        }
 
         /// The stem of the fillet's joint made `long`.
         fn stem_long(s: &mut Session, long: i32) -> Told {
             run(s, "timeline.edit", json!({"feature":"Stem","set":{"length":long}})).map(drop)
         }
 
+        /// The timeline edited, reordered, undone, and the weld itself suppressed or deleted, round a fillet of 1600 mm3
+        /// along x -50 to 50. A stem made 140 long goes to x 90: 2240 mm3.
+        #[test]
+        fn a_weld_follows_the_timeline_w577() {
+            let steps: [(&str, Step); 8] = [
+                ("a size edited, undone and redone", |j| {
+                    stem_long(&mut j.s, 140)?;
+                    is(&mut j.s, 0, &fillet(-50.0, 90.0, -4.0))?;
+                    undo(&mut j.s)?;
+                    is(&mut j.s, 0, &j.want).map_err(|e| format!("undone: {e}"))?;
+                    run(&mut j.s, "edit.redo", json!({}))?;
+                    is(&mut j.s, 0, &fillet(-50.0, 90.0, -4.0)).map_err(|e| format!("redone: {e}"))
+                }),
+                ("the weld suppressed while its stem grows", |j| {
+                    let ids = [j.s.doc.welds[0].id];
+                    run(&mut j.s, "weld.suppress", json!({"ids":ids,"suppressed":true}))?;
+                    is(&mut j.s, 0, &Want::Hidden("W1 is suppressed"))?;
+                    stem_long(&mut j.s, 140)?;
+                    let mut s = opened_again(&j.s);
+                    is(&mut s, 0, &Want::Hidden("W1 is suppressed")).map_err(|e| format!("opened again: {e}"))?;
+                    run(&mut s, "weld.suppress", json!({"ids":ids,"suppressed":false}))?;
+                    is(&mut s, 0, &fillet(-50.0, 90.0, -4.0)).map_err(|e| format!("back: {e}"))
+                }),
+                ("the plate put aside while the stem grows", |j| {
+                    run(&mut j.s, "timeline.suppress", json!({"feature":"Plate","suppressed":true}))?;
+                    stem_long(&mut j.s, 140)?;
+                    is(&mut j.s, 0, &Want::Hidden("`Plate`, which is suppressed"))?;
+                    run(&mut j.s, "timeline.suppress", json!({"feature":"Plate","suppressed":false}))?;
+                    is(&mut j.s, 0, &fillet(-50.0, 90.0, -4.0)).map_err(|e| format!("back: {e}"))
+                }),
+                ("the stem's feature deleted and undone", |j| {
+                    run(&mut j.s, "timeline.delete", json!({"feature":"Stem"}))?;
+                    is(&mut j.s, 0, &Want::Not("is gone"))?;
+                    undo(&mut j.s)?;
+                    is(&mut j.s, 0, &j.want).map_err(|e| format!("undone: {e}"))
+                }),
+                ("features reordered", |j| {
+                    boxed(&mut j.s, "Block", json!([20, 20, 20]), json!([300, 0, 0]))?;
+                    for feature in ["Stem", "Block"] {
+                        run(&mut j.s, "timeline.reorder", json!({"feature":feature,"position":0}))?;
+                        is(&mut j.s, 0, &j.want).map_err(|e| format!("{feature} first: {e}"))?;
+                    }
+                    let mut s = opened_again(&j.s);
+                    stem_long(&mut s, 140)?;
+                    is(&mut s, 0, &fillet(-50.0, 90.0, -4.0)).map_err(|e| format!("opened again, longer: {e}"))
+                }),
+                ("a cut put aside, back, and moved", |j| {
+                    let cut = json!({"length":60,"width":20,"height":60,"corner":[20,-10,-1],"operation":"cut","targets":["Stem"],"name":"End"});
+                    run(&mut j.s, "solid.box", cut)?;
+                    run(&mut j.s, "timeline.suppress", json!({"feature":"End","suppressed":true}))?;
+                    is(&mut j.s, 0, &j.want).map_err(|e| format!("put aside: {e}"))?;
+                    run(&mut j.s, "timeline.suppress", json!({"feature":"End","suppressed":false}))?;
+                    is(&mut j.s, 0, &fillet(-50.0, 20.0, -4.0)).map_err(|e| format!("back: {e}"))?;
+                    run(&mut j.s, "timeline.edit", json!({"feature":"End","set":{"corner":[0,-10,-1]}}))?;
+                    is(&mut j.s, 0, &fillet(-50.0, 0.0, -4.0)).map_err(|e| format!("moved: {e}"))
+                }),
+                ("the weld deleted, its stem changed, both undone", |j| {
+                    let id = j.s.doc.welds[0].id;
+                    run(&mut j.s, "weld.delete", json!({"id":id}))?;
+                    stem_long(&mut j.s, 140)?;
+                    if !j.s.weld_beads().is_empty() {
+                        return Err("a bead of a deleted weld".into());
+                    }
+                    undo(&mut j.s)?;
+                    undo(&mut j.s)?;
+                    is(&mut j.s, 0, &j.want)
+                }),
+                ("lost, opened again, and the stem set down elsewhere", |j| {
+                    run(&mut j.s, "timeline.edit", json!({"feature":"Stem","set":{"corner":[-50,-4,20]}}))?;
+                    is(&mut j.s, 0, &Want::Not("20.0 mm apart"))?;
+                    let mut s = opened_again(&j.s);
+                    run(&mut s, "timeline.edit", json!({"feature":"Stem","set":{"corner":[-50,6,0]}}))?;
+                    is(&mut s, 0, &fillet(-50.0, 50.0, 6.0)).map_err(|e| format!("set down 10 mm further back: {e}"))
+                }),
+            ];
+            let mut wrong = Vec::new();
+            for (how, step) in steps {
+                if let Err(e) = joint("fillet").and_then(|mut j| step(&mut j)) {
+                    wrong.push(format!("{how}: {e}"));
+                }
+            }
+            none_wrong(&wrong);
+        }
 
         /// `checks`, each told as `how` where it is wrong.
         fn note(wrong: &mut Vec<String>, how: &str, told: Told) {
@@ -2355,6 +3151,70 @@ mod weld_tests {
             run(s, "parameters.change", json!({"name":name,"expression":value})).map(drop)
         }
 
+        /// A stem on a large plate, welded, then patterned or mirrored: its weld stays as it is, and the one each copy takes
+        /// along (W969) goes where the pattern or the mirror puts the copy, goes with it and is hidden with the suppressed feature.
+        #[test]
+        fn welds_on_patterned_and_mirrored_parts_follow_them_w577() {
+            let made = |params: &[(&str, &str, &str)]| -> std::result::Result<Session, String> {
+                let mut s = Session::default();
+                for (name, value, unit) in params {
+                    run(&mut s, "parameters.add", json!({"name":name,"expression":value,"unit":unit}))?;
+                }
+                boxed(&mut s, "Plate", json!([300, 300, 8]), json!([-150, -150, -8]))?;
+                boxed(&mut s, "Stem", json!([100, 8, 40]), json!([-50, -4, 0]))?;
+                fillet_on(&mut s, "Stem", [0.0, -4.0, 0.0])?;
+                Ok(s)
+            };
+            let own = fillet(-50.0, 50.0, -4.0);
+            let mut wrong = Vec::new();
+
+            // three stems 40 apart, the third weld on the front of the third: y 80 - 4
+            let mut s = made(&[("Step", "40", "mm"), ("Num", "3", "none")]).unwrap();
+            let ribs = json!({"bodies":["Stem"],"dir1":[0,1,0],"count1":"Num","spacing1":"Step","body_name_template":"Rib {i}","name":"Ribs"});
+            run(&mut s, "solid.pattern.rectangular", ribs).unwrap();
+            note(&mut wrong, "pattern, its seed's weld", is(&mut s, 0, &own));
+            note(&mut wrong, "pattern, the copy's weld", is(&mut s, 2, &fillet(-50.0, 50.0, 76.0)));
+            let told = parameter(&mut s, "Step", "45").and_then(|()| is(&mut s, 2, &fillet(-50.0, 50.0, 86.0)));
+            note(&mut wrong, "pattern 45 apart", told.and_then(|()| is(&mut s, 0, &own)));
+            let told = parameter(&mut s, "Num", "2").and_then(|()| is(&mut s, 1, &fillet(-50.0, 50.0, 41.0)));
+            note(&mut wrong, "pattern of two", told.and_then(|()| is(&mut s, 0, &own)));
+            if s.doc.welds.len() != 2 {
+                wrong.push(format!("pattern of two: {} welds", s.doc.welds.len()));
+            }
+            let mut s = opened_again(&s);
+            let told = parameter(&mut s, "Num", "3").and_then(|()| is(&mut s, 2, &fillet(-50.0, 50.0, 86.0)));
+            note(&mut wrong, "pattern of three again, opened between", told);
+            let told = stem_long(&mut s, 120).and_then(|()| is(&mut s, 2, &fillet(-50.0, 70.0, 86.0)));
+            note(&mut wrong, "pattern, the seed longer", told.and_then(|()| is(&mut s, 0, &fillet(-50.0, 70.0, -4.0))));
+            let told = run(&mut s, "timeline.suppress", json!({"feature":"Ribs","suppressed":true}));
+            note(&mut wrong, "pattern suppressed", told.and_then(|_| is(&mut s, 2, &Want::Hidden("`Ribs`, which is suppressed"))));
+            let told = run(&mut s, "timeline.suppress", json!({"feature":"Ribs","suppressed":false}));
+            note(&mut wrong, "pattern back", told.and_then(|_| is(&mut s, 2, &fillet(-50.0, 70.0, 86.0))));
+
+            // the stem mirrored about y = Off: the second weld on the copy's far side, at y 2 Off + 4
+            let mut s = made(&[("Off", "30", "mm")]).unwrap();
+            let twin = json!({"bodies":["Stem"],"plane":{"origin":[0,"Off",0],"normal":[0,1,0]},"name":"Twin"});
+            run(&mut s, "solid.mirror", twin).unwrap();
+            note(&mut wrong, "mirror, its seed's weld", is(&mut s, 0, &own));
+            note(&mut wrong, "mirror, the copy's weld", is(&mut s, 1, &fillet_behind(-50.0, 50.0, 64.0)));
+            let told = parameter(&mut s, "Off", "35").and_then(|()| is(&mut s, 1, &fillet_behind(-50.0, 50.0, 74.0)));
+            note(&mut wrong, "mirror 5 mm on", told.and_then(|()| is(&mut s, 0, &own)));
+            let mut s = opened_again(&s);
+            let told = stem_long(&mut s, 120).and_then(|()| is(&mut s, 1, &fillet_behind(-50.0, 70.0, 74.0)));
+            note(&mut wrong, "mirror, opened, the seed longer", told);
+            let told = run(&mut s, "timeline.suppress", json!({"feature":"Twin","suppressed":true}));
+            note(&mut wrong, "mirror suppressed", told.and_then(|_| is(&mut s, 1, &Want::Hidden("`Twin`, which is suppressed"))));
+
+            // the whole weldment patterned: its own weld is where it was, and its copy has one
+            let mut j = joint("fillet").unwrap();
+            let all = json!({"bodies":["Plate","Stem"],"dir1":[1,0,0],"count1":2,"spacing1":400});
+            let told = run(&mut j.s, "solid.pattern.rectangular", all).and_then(|_| is(&mut j.s, 0, &j.want));
+            note(&mut wrong, "the whole weldment patterned", told.and_then(|()| is(&mut j.s, 1, &moved(&j.want, [400.0, 0.0, 0.0]))));
+            if j.s.weld_beads().len() != 2 {
+                wrong.push(format!("the whole weldment patterned: {} beads", j.s.weld_beads().len()));
+            }
+            none_wrong(&wrong);
+        }
 
         /// The fillet's plate and stem in one component `Frame`, or each in its own, the weld at the root.
         fn in_components(own: bool) -> std::result::Result<Session, String> {
@@ -2437,7 +3297,75 @@ mod weld_tests {
             none_wrong(&wrong);
         }
 
+        /// Three fillets that meet at a stem's corners, front (1600 mm3), end (16 x 8 = 128 mm3) and back. The later one
+        /// of two turns the corner to the other (W622), a quarter cone, pi LEG^3 / 12 = 47.39 mm3: the end weld to the
+        /// front one, the back one to the end. One deleted or suppressed leaves the others, without the corner they had
+        /// together; converted, as they are; and all three follow the stem.
+        #[test]
+        fn welds_that_meet_keep_on_without_each_other_w577() {
+            let cone = PI * LEG * LEG * LEG / 12.0;
+            let end = |x: f64| Want::Laid(Some(128.0), ([x, -4.0, 0.0], [x + LEG, 4.0, LEG]));
+            let turned = |x: f64| Want::Laid(Some(128.0 + cone), ([x, -4.0 - LEG, 0.0], [x + LEG, 4.0, LEG]));
+            let back = |to: f64| Want::Laid(Some(16.0 * (to + 50.0) + cone), ([-50.0, 4.0, 0.0], [to + LEG, 4.0 + LEG, LEG]));
+            let all = |to: f64| [fillet(-50.0, to, -4.0), turned(to), back(to)];
+            // what stays without the front one, the end one and the back one
+            let without = [vec![end(50.0), back(50.0)], vec![fillet(-50.0, 50.0, -4.0), fillet_behind(-50.0, 50.0, 4.0)], all(50.0)[..2].to_vec()];
+            let are = |s: &mut Session, wants: &[Want]| -> Told {
+                if s.doc.welds.len() != wants.len() {
+                    return Err(format!("{} welds", s.doc.welds.len()));
+                }
+                wants.iter().enumerate().try_for_each(|(n, want)| is(s, n, want).map_err(|e| format!("weld {n}: {e}")))
+            };
+            let mut s = joint("fillet").unwrap().s;
+            fillet_on(&mut s, "Stem", [50.0, 0.0, 0.0]).unwrap();
+            fillet_on(&mut s, "Stem", [0.0, 4.0, 0.0]).unwrap();
+            let ids: Vec<u64> = s.doc.welds.iter().map(|w| w.id).collect();
+            let mut wrong = Vec::new();
+            note(&mut wrong, "all three", are(&mut s, &all(50.0)));
+            for (n, which) in ["front", "end", "back"].into_iter().enumerate() {
+                let rest = without[n].clone();
+                let told = run(&mut s, "weld.delete", json!({"id":ids[n]})).and_then(|_| are(&mut s, &rest));
+                note(&mut wrong, &format!("the {which} one deleted"), told.and_then(|()| are(&mut opened_again(&s), &rest)));
+                note(&mut wrong, &format!("the {which} one back"), undo(&mut s).and_then(|()| are(&mut s, &all(50.0))));
+            }
+            let mut wants = all(50.0);
+            (wants[0], wants[1]) = (Want::Hidden("W1 is suppressed"), end(50.0));
+            let told = run(&mut s, "weld.suppress", json!({"ids":[ids[0]],"suppressed":true})).and_then(|_| are(&mut s, &wants));
+            note(&mut wrong, "the front one suppressed", told.and_then(|()| undo(&mut s)));
+            (wants[0], wants[1]) = (Want::Body, turned(50.0));
+            let told = run(&mut s, "weld.to_bodies", json!({"ids":[ids[0]]})).and_then(|_| are(&mut s, &wants));
+            note(&mut wrong, "the front one a body", told.and_then(|()| undo(&mut s)));
+            note(&mut wrong, "the stem longer", stem_long(&mut s, 140).and_then(|()| are(&mut s, &all(90.0))));
+            let gone = [Want::Not("is gone"), Want::Not("is gone"), Want::Not("is gone")];
+            let told = run(&mut s, "timeline.delete", json!({"feature":"Stem"})).and_then(|_| are(&mut s, &gone));
+            note(&mut wrong, "the stem deleted", told);
+            note(&mut wrong, "the stem back", undo(&mut s).and_then(|()| are(&mut s, &all(90.0))));
+            none_wrong(&wrong);
+        }
 
+        /// B42-1's fillet along a web over two plates 1 mm apart, on over their flush butt weld: legs 7.0711, 25 mm2 along
+        /// 120 mm. With the butt weld suppressed the joint is open for 1 mm, 25 x 119; back, it is whole again.
+        #[test]
+        fn a_fillet_over_a_butt_weld_follows_it_suppressed_and_back_w577() {
+            let mut s = Session::default();
+            boxed(&mut s, "PlateA", json!([59.5, 90, 10]), json!([0, 0, 0])).unwrap();
+            boxed(&mut s, "PlateB", json!([59.5, 90, 10]), json!([60.5, 0, 0])).unwrap();
+            boxed(&mut s, "Web", json!([120, 10, 50]), json!([0, 40, 10])).unwrap();
+            let groove = [on(&s, "PlateA", "edge", [59.5, 20.0, 10.0]).unwrap(), on(&s, "PlateB", "edge", [60.5, 20.0, 10.0]).unwrap()];
+            let butt = json!({"weld_type":"butt","groove":"square","face":"flat","size":{"h":1},"picks":{"groove":groove}});
+            run(&mut s, "weld.create", butt).unwrap();
+            let line = on(&s, "Web", "edge", [30.0, 40.0, 10.0]).unwrap();
+            run(&mut s, "weld.create", json!({"weld_type":"fillet","face":"flat","size":{"a":5},"picks":{"line":[line]}})).unwrap();
+            let leg = 5.0 * SQRT_2;
+            let over = |volume: f64| Want::Laid(Some(volume), ([0.0, 40.0 - leg, 10.0], [120.0, 40.0, 10.0 + leg]));
+            let ids = [s.doc.welds[0].id];
+            let mut wrong = Vec::new();
+            for (suppressed, volume) in [(true, 2975.0), (false, 3000.0)] {
+                let told = run(&mut s, "weld.suppress", json!({"ids":ids,"suppressed":suppressed})).and_then(|_| is(&mut s, 1, &over(volume)));
+                note(&mut wrong, &format!("suppressed {suppressed}"), told.and_then(|()| is(&mut opened_again(&s), 1, &over(volume))));
+            }
+            none_wrong(&wrong);
+        }
 
         /// A fillet converted to a body keeps its 1600 mm3 whatever its parts do; with the body's feature suppressed, or
         /// the body deleted, the weld is laid where its parts are then: 2240 mm3 on the stem made 140 long.
@@ -2469,6 +3397,358 @@ mod weld_tests {
             none_wrong(&wrong);
         }
 
+        /// The folder is in the file too with the bodies named (usages: Welds, Fillet; 2) and with a product per body (those,
+        /// and Plate, Stem and the bead; 5), as with the weld in a component of its own. The bead alone is one plain part.
+        #[test]
+        fn named_bodies_and_products_keep_the_weld_folder_in_step_w961() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("out.step");
+            let mut wrong = Vec::new();
+            for (how, s) in [("no component", joint("fillet").map(|j| j.s)), ("two", in_components(true))] {
+                let mut s = s.unwrap();
+                run(&mut s, "weld.to_bodies", json!({})).unwrap();
+                let all: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+                let bead = s.doc.weld_bodies.first().map(|b| b.feature).unwrap();
+                let bead = s.world_state().unwrap().bodies.iter().find(|b| b.feature == bead).map(|b| b.name.clone()).unwrap();
+                for (what, params, usages) in [
+                    ("named", json!({"bodies": all}), 2),
+                    ("products", json!({"structure": "products"}), 2 + all.len()),
+                    ("alone", json!({"bodies": [bead]}), 0),
+                ] {
+                    let mut params = params;
+                    params["path"] = json!(path.to_str().unwrap());
+                    run(&mut s, "file.export_step", params).unwrap();
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let found = text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count();
+                    if found != usages || (usages > 0) != text.contains("'Welds'") {
+                        wrong.push(format!("{how}, {what}: {found} usages in the file, not {usages}"));
+                    }
+                }
+            }
+            none_wrong(&wrong);
+        }
+
+        /// A component with a converted fillet extracted to a file: plate 200 x 60 x 8 = 96000, stem 100 x 8 x 40 = 32000 and
+        /// bead 1600 mm3 are there once, 129600 in 3 bodies, at once, opened again, undone and with the link broken. With
+        /// the parts in the component the weld goes with them; the bead's own component leaves the weld here, a body still.
+        /// The link broken, the weld is here again in both cases, converted (H3).
+        /// The new design has the weld as a body in both cases.
+        #[test]
+        fn extracting_a_converted_weld_keeps_its_metal_once_w967() {
+            // the bodies of the design and the live beads over them
+            let metal = |s: &Session, count: usize, mm3: f64| -> Told {
+                let world = s.world_state().map_err(text)?;
+                let shown: Vec<solidcraft_doc::ModelBody> = s.with_weld_beads(world).bodies.clone();
+                let v = volume(&shown)?;
+                if shown.len() == count && (v - mm3).abs() < 1.0 { Ok(()) } else { Err(format!("{} bodies, {v} mm3", shown.len())) }
+            };
+            let mut wrong = Vec::new();
+            for own in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let file = |name: &str| json!(dir.path().join(name).to_str().unwrap());
+                let mut s = in_components(own).unwrap();
+                let made = run(&mut s, "weld.to_bodies", json!({})).unwrap();
+                let bead = made["converted"][0]["body"].as_str().unwrap().to_owned();
+                let home = s.doc.model_body_component(s.model.state().body(&bead).unwrap());
+                metal(&s, 3, 129_600.0).unwrap();
+                run(&mut s, "file.save", json!({"path": file("all.sc")})).unwrap();
+                run(&mut s, "component.extract", json!({"component": home, "path": file("part.sc")})).unwrap();
+                let here = |s: &mut Session| -> Told {
+                    metal(s, 3, 129_600.0)?;
+                    if own {
+                        is(s, 0, &Want::Body)
+                    } else if s.doc.welds.is_empty() {
+                        Ok(())
+                    } else {
+                        Err("the weld is still here".into())
+                    }
+                };
+                note(&mut wrong, &format!("own {own}, extracted"), here(&mut s));
+                note(&mut wrong, &format!("own {own}, opened again"), here(&mut opened_again(&s)));
+
+                let mut part = Session::default();
+                run(&mut part, "doc.open", json!({"path": file("part.sc")})).unwrap();
+                let told = if own { metal(&part, 1, 1600.0) } else { metal(&part, 3, 129_600.0) };
+                note(&mut wrong, &format!("own {own}, the new design"), told.and_then(|()| is(&mut part, 0, &Want::Body)));
+
+                let told = run(&mut s, "component.break_link", json!({"component": home}));
+                let told = told.and_then(|_| metal(&s, 3, 129_600.0)).and_then(|()| is(&mut s, 0, &Want::Body));
+                if s.doc.welds.len() != 1 {
+                    wrong.push(format!("own {own}: {} welds once the link is broken", s.doc.welds.len()));
+                }
+                note(&mut wrong, &format!("own {own}, link broken"), told);
+                let told = undo(&mut s).and_then(|()| undo(&mut s)).and_then(|()| metal(&s, 3, 129_600.0));
+                note(&mut wrong, &format!("own {own}, undone"), told.and_then(|()| is(&mut s, 0, &Want::Body)));
+            }
+            none_wrong(&wrong);
+        }
+
+        /// H40: a component linked, then placed upside down (180 degrees about x: y and z change sign), and its link broken:
+        /// its weld is on its joint all the way, also where it comes from the file, being deleted here before. A fillet a4 on
+        /// one side (16 x 100 mm3); one with a3 of its own behind (9 x 100 more, its legs 3 sqrt 2); a V 6 deep with one 2
+        /// deep on the other face, whose arrow side hangs on which way is up. No bead may change places with the other.
+        #[test]
+        fn a_weld_comes_back_on_a_component_placed_upside_down_w966c() {
+            let over = |[x, y, z]: [f64; 3]| [x, -y, -z];
+            // each bead's own box, to 0.01 mm, in order
+            let boxes = |s: &Session, turned: bool| -> std::result::Result<Vec<[i64; 6]>, String> {
+                let mut out = Vec::new();
+                for bead in drawn(s, 0)? {
+                    let (low, high) = around([&bead.body])?;
+                    let (a, b) = if turned { (over(low), over(high)) } else { (low, high) };
+                    let whole = |v: f64| (v * 100.0).round() as i64;
+                    let (least, most) = (|k: usize| whole(a[k].min(b[k])), |k: usize| whole(a[k].max(b[k])));
+                    out.push([least(0), least(1), least(2), most(0), most(1), most(2)]);
+                }
+                out.sort_unstable();
+                Ok(out)
+            };
+            let mut wrong = Vec::new();
+            for joint in ["one side", "both sides", "double V"] {
+                let mut s = if joint == "double V" { Session::default() } else { in_components(false).unwrap() };
+                let mut want = fillet(-50.0, 50.0, -4.0);
+                if joint == "both sides" {
+                    let line = on(&s, "Stem", "edge", [0.0, -4.0, 0.0]).unwrap();
+                    let behind = json!({"weld_type":"fillet","face":"flat","size":{"a":3}});
+                    let weld = json!({"replace":s.doc.welds[0].id,"weld_type":"fillet","face":"flat","size":{"a":4},"picks":{"line":[line]},
+                        "both_sides":true,"other_side":behind});
+                    run(&mut s, "weld.create", weld).unwrap();
+                    want = Want::Laid(Some(2500.0), ([-50.0, -4.0 - LEG, 0.0], [50.0, 4.0 + 3.0 * SQRT_2, LEG]));
+                }
+                if joint == "double V" {
+                    run(&mut s, "component.create", json!({"name":"Frame","grounded":false})).unwrap();
+                    boxed(&mut s, "PlateA", json!([60, 120, 10]), json!([-60, 0, 0])).unwrap();
+                    boxed(&mut s, "PlateB", json!([60, 120, 10]), json!([0, 0, 0])).unwrap();
+                    run(&mut s, "component.activate", json!({"component":0})).unwrap();
+                    let groove = [on(&s, "PlateA", "face", [0.0, 60.0, 5.0]).unwrap(), on(&s, "PlateB", "face", [0.0, 60.0, 5.0]).unwrap()];
+                    let v = |s: u32| json!({"weld_type":"butt","groove":"v","penetration":"partial","face":"flat","size":{"s":s}});
+                    let mut weld = v(6);
+                    (weld["picks"], weld["both_sides"], weld["other_side"]) = (json!({"groove":groove}), json!(true), v(2));
+                    run(&mut s, "weld.create", weld).unwrap();
+                }
+                let there = boxes(&s, true).unwrap();
+                assert!(!there.is_empty() && there != boxes(&s, false).unwrap(), "{joint}: a bead to tell the sides by");
+                for deleted in [false, true] {
+                    let mut s = opened_again(&s);
+                    let how = |what: &str| format!("{joint}, deleted {deleted}, {what}");
+                    let stands = |s: &mut Session| -> Told {
+                        let now = boxes(s, false)?;
+                        if now != there {
+                            return Err(format!("{now:?} for {there:?}"));
+                        }
+                        if joint == "double V" { Ok(()) } else { is(s, 0, &placed(&want, over)) }
+                    };
+                    let dir = tempfile::tempdir().unwrap();
+                    let file = |name: &str| json!(dir.path().join(name).to_str().unwrap());
+                    run(&mut s, "file.save", json!({"path": file("all.sc")})).unwrap();
+                    run(&mut s, "component.extract", json!({"component":"Frame","path": file("part.sc")})).unwrap();
+                    let frame = s.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().id;
+                    run(&mut s, "occurrence.move", json!({"occurrence":frame,"axis":[1,0,0],"angle":"180 deg","origin":[0,0,0]})).unwrap();
+                    if deleted {
+                        let id = s.doc.welds[0].id;
+                        run(&mut s, "weld.delete", json!({"id": id})).unwrap();
+                    } else {
+                        note(&mut wrong, &how("linked and turned"), stands(&mut s));
+                    }
+                    let told = run(&mut s, "component.break_link", json!({"component":"Frame"}));
+                    note(&mut wrong, &how("unlinked"), told.and_then(|_| stands(&mut s)));
+                    if s.doc.welds.len() != 1 {
+                        wrong.push(how(&format!("{} welds", s.doc.welds.len())));
+                    }
+                }
+            }
+            none_wrong(&wrong);
+        }
+
+        /// H3: the live fillet, 100 long with 16 mm2, on a component extracted to a file stays where it is, on the link's
+        /// faces, also opened again, and on the history's once the link is broken: one weld, though the file has it too
+        /// with both parts in the component. Deleted here before, that one comes with the history.
+        #[test]
+        fn a_live_weld_stays_on_a_component_linked_and_unlinked_w967b() {
+            let mut wrong = Vec::new();
+            for (own, deleted) in [(false, false), (true, false), (false, true)] {
+                let how = |what: &str| format!("own {own}, deleted {deleted}, {what}");
+                let dir = tempfile::tempdir().unwrap();
+                let file = |name: &str| json!(dir.path().join(name).to_str().unwrap());
+                let there = fillet(-50.0, 50.0, -4.0);
+                let mut s = in_components(own).unwrap();
+                run(&mut s, "file.save", json!({"path": file("all.sc")})).unwrap();
+                let name = if own { "Plate" } else { "Frame" };
+                run(&mut s, "component.extract", json!({"component": name, "path": file("part.sc")})).unwrap();
+                note(&mut wrong, &how("linked"), is(&mut s, 0, &there));
+                note(&mut wrong, &how("opened again"), is(&mut opened_again(&s), 0, &there));
+                if deleted {
+                    let id = s.doc.welds[0].id;
+                    run(&mut s, "weld.delete", json!({"id": id})).unwrap();
+                }
+                let told = run(&mut s, "component.break_link", json!({"component": name}));
+                note(&mut wrong, &how("unlinked"), told.and_then(|_| is(&mut s, 0, &there)));
+                if s.doc.welds.len() != 1 {
+                    wrong.push(how(&format!("{} welds", s.doc.welds.len())));
+                }
+                note(&mut wrong, &how("unlinked and opened again"), is(&mut opened_again(&s), 0, &there));
+            }
+            none_wrong(&wrong);
+        }
+
+        /// A live weld goes into the new design only if its parts do: of the front fillet between plate and stem in one
+        /// component, yes; of the one between two components, extracted one at a time, no.
+        #[test]
+        fn a_new_design_has_only_its_own_live_welds_w967() {
+            for own in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let file = dir.path().join("part.sc");
+                let mut s = in_components(own).unwrap();
+                let name = if own { "Plate" } else { "Frame" };
+                run(&mut s, "component.extract", json!({"component": name, "path": file.to_str().unwrap()})).unwrap();
+                assert_eq!(s.doc.welds.len(), 1, "own {own}: it stays here");
+                let mut part = Session::default();
+                run(&mut part, "doc.open", json!({"path": file.to_str().unwrap()})).unwrap();
+                if own {
+                    assert!(part.doc.welds.is_empty());
+                } else {
+                    is(&mut part, 0, &fillet(-50.0, 50.0, -4.0)).unwrap();
+                }
+            }
+        }
+
+        /// A converted bead is still its weld's (so drawn with the weld's look) after its plate took it along, twice, and
+        /// after the file is opened again; not once a tool cut it: the box takes all of it below z = 1 up to x = 100.
+        #[test]
+        fn a_moved_converted_weld_keeps_its_look_w961() {
+            let mut s = joint("fillet").unwrap().s;
+            let made = run(&mut s, "weld.to_bodies", json!({})).unwrap();
+            let body = made["converted"][0]["body"].as_str().unwrap().to_owned();
+            let first = s.model.state().body(&body).unwrap().body.solid_id();
+            for _ in 0..2 {
+                run(&mut s, "solid.move", json!({"bodies":["Plate"],"translate":[30,20,0]})).unwrap();
+                assert!(s.weld_copied_in(&body).is_some(), "moved");
+            }
+            assert_ne!(first, s.model.state().body(&body).unwrap().body.solid_id(), "the bead itself was moved");
+            let mut s = opened_again(&s);
+            assert!(s.weld_copied_in(&body).is_some(), "opened again");
+            run(&mut s, "solid.box", json!({"length":200,"width":200,"height":2,"corner":[-100,-100,-1],"operation":"new","body_name":"Knife"}))
+                .unwrap();
+            run(&mut s, "solid.combine", json!({"operation":"cut","target":body,"tools":["Knife"]})).unwrap();
+            assert!(s.weld_copied_in(&body).is_none(), "cut");
+        }
+
+        /// A converted fillet is in the folder Welds, Fillet of the design, of the component both parts are in, or, with the
+        /// parts in two components, as a component. The STEP file has the same tree, one usage for each step down: Welds and
+        /// Fillet (2); with the component before them (3); with two parts' components and the weld's own (5).
+        #[test]
+        fn converted_welds_are_in_a_folder_per_type_also_in_step_w861() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut wrong = Vec::new();
+            for (how, s, usages) in
+                [("no component", joint("fillet").map(|j| j.s), 2), ("one", in_components(false), 3), ("two", in_components(true), 5)]
+            {
+                let mut s = s.unwrap();
+                let made = run(&mut s, "weld.to_bodies", json!({})).unwrap();
+                let name = made["converted"][0]["body"].as_str().unwrap().to_owned();
+                let folder = if usages == 5 {
+                    let own = s.doc.occurrences.last().map(|o| o.id.to_string()).unwrap();
+                    Some(s.doc.group_path(0, "components", &own).join("/"))
+                } else {
+                    s.doc.model_body_folder(s.model.state().body(&name).unwrap())
+                };
+                if folder.as_deref() != Some("Welds/Fillet") {
+                    wrong.push(format!("{how}: in {folder:?}"));
+                }
+                let path = dir.path().join(format!("{usages}.step"));
+                run(&mut s, "file.export_step", json!({"path":path.to_str().unwrap()})).unwrap();
+                let text = std::fs::read_to_string(&path).unwrap();
+                let found = text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count();
+                if found != usages || !text.contains("'Welds'") || !text.contains("'Fillet'") {
+                    wrong.push(format!("{how}: {found} usages in the file, not {usages}"));
+                }
+            }
+            none_wrong(&wrong);
+        }
+
+        /// A fillet picked on the stem's edge only, made a body: 100 long, its legs 4 sqrt 2, so between (-50, -4 - LEG, 0)
+        /// and (50, -4, LEG). The plate it was found to touch, moved, takes the stem and the body along; so does the stem
+        /// after the file is opened again, and the plate by a new name. In components the body goes with its parts too:
+        /// in theirs where they share one, else as a part of its own that is welded to them.
+        #[test]
+        fn a_converted_weld_moves_with_its_parts_w860() {
+            let home = fillet(-50.0, 50.0, -4.0);
+            let mut wrong = Vec::new();
+            let at = |s: &Session, name: &str, by: [f64; 3]| -> Told {
+                let Want::Laid(_, corners) = moved(&home, by) else { return Err("no corners".into()) };
+                let there = part_corners(s, name)?;
+                if near(&there, &corners, 1e-2) { Ok(()) } else { Err(format!("the body is at {there:?}, not {corners:?}")) }
+            };
+            let convert = |s: &mut Session| -> std::result::Result<String, String> {
+                let made = run(s, "weld.to_bodies", json!({}))?;
+                made["converted"][0]["body"].as_str().map(str::to_owned).ok_or_else(|| "no body".into())
+            };
+
+            let mut s = joint("fillet").unwrap().s;
+            let body = convert(&mut s).unwrap();
+            let told = run(&mut s, "solid.move", json!({"bodies":["Plate"],"translate":[30,20,10]}));
+            note(&mut wrong, "its plate moved", told.and_then(|_| at(&s, &body, [30.0, 20.0, 10.0])));
+            let mut s = opened_again(&s);
+            let told = run(&mut s, "solid.move", json!({"bodies":["Stem"],"translate":[-30,0,0]}));
+            note(&mut wrong, "opened again, its stem moved", told.and_then(|_| at(&s, &body, [0.0, 20.0, 10.0])));
+            let told = run(&mut s, "body.rename", json!({"body":"Plate","name":"Renamed"}));
+            let told = told.and_then(|_| run(&mut s, "solid.move", json!({"bodies":["Renamed"],"translate":[0,-20,0]})));
+            note(&mut wrong, "its plate moved by a new name", told.and_then(|_| at(&s, &body, [0.0, 0.0, 10.0])));
+
+            let mut s = in_components(false).unwrap();
+            let frame = s.doc.occurrences.last().map(|o| o.id);
+            run(&mut s, "occurrence.move", json!({"occurrence":frame,"translate":[0,0,5]})).unwrap();
+            let body = convert(&mut s).unwrap();
+            note(&mut wrong, "in its parts' component", at(&s, &body, [0.0, 0.0, 5.0]));
+            let told = run(&mut s, "occurrence.move", json!({"occurrence":frame,"translate":[10,0,30]}));
+            note(&mut wrong, "its component moved", told.and_then(|_| at(&s, &body, [10.0, 0.0, 35.0])));
+
+            let mut s = in_components(true).unwrap();
+            let plate = s.doc.occurrences.first().map(|o| o.id).unwrap();
+            let body = convert(&mut s).unwrap();
+            note(&mut wrong, "in a component of its own", at(&s, &body, [0.0; 3]));
+            run(&mut s, "joint.solve", json!({})).unwrap();
+            let along = s.drag_group(&[plate]).map_err(text).map(|group| group.len());
+            note(&mut wrong, "dragged with its parts", if along == Ok(3) { Ok(()) } else { Err(format!("{along:?} parts, not 3")) });
+            none_wrong(&wrong);
+        }
+
+        /// A layer 2 thick on a sketched rectangle `Len` by 10, with no part: 20 mm2 along `Len`. It follows the sketch, is
+        /// hidden with it suppressed and lost with it deleted.
+        #[test]
+        fn a_floating_weld_follows_its_sketch_w577() {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name":"Len","expression":"20 mm"})).unwrap();
+            let sketch = run(&mut s, "sketch.create", json!({"plane":"XY","name":"Base"})).unwrap()["sketch"].clone();
+            let sides = json!({"width":"Len","height":"10 mm"});
+            let rectangle = json!({"command":"sketch.rectangle.two_point","params":{"p0":[0,0],"p1":[20,10]},"dimensions":sides});
+            run(&mut s, "sketch.draw.dimensioned", rectangle).unwrap();
+            run(&mut s, "sketch.finish", json!({})).unwrap();
+            let weld = json!({"weld_type":"surfacing","size":{"t":2},"path":{"sketch":sketch,"profiles":[0]}});
+            run(&mut s, "weld.create", weld).unwrap();
+            // (which side of the rectangle a longer one grows to is the sketch's to say)
+            let laid = |s: &mut Session, long: f64| -> Told {
+                let beads = drawn(s, 0)?;
+                let (v, (low, high)) = (volume(&beads)?, around(beads.iter().map(|b| &b.body))?);
+                if (v - 20.0 * long).abs() > 1e-2 || (high[0] - low[0] - long).abs() > 1e-3 || (high[2] - low[2] - 2.0).abs() > 1e-3 {
+                    return Err(format!("{v} mm3 from {low:?} to {high:?}, not {long} long"));
+                }
+                is(s, 0, &Want::Laid(None, (low, high)))
+            };
+            let mut wrong = Vec::new();
+            note(&mut wrong, "as made", laid(&mut s, 20.0));
+            note(&mut wrong, "35 long", parameter(&mut s, "Len", "35 mm").and_then(|()| laid(&mut s, 35.0)));
+            let mut s = opened_again(&s);
+            note(&mut wrong, "opened again", laid(&mut s, 35.0));
+            let told = run(&mut s, "timeline.suppress", json!({"feature":"Base","suppressed":true}));
+            note(&mut wrong, "its sketch suppressed", told.and_then(|_| is(&mut s, 0, &Want::Hidden("its sketch `Base` is suppressed"))));
+            let told = run(&mut s, "timeline.suppress", json!({"feature":"Base","suppressed":false}));
+            note(&mut wrong, "its sketch back", told.and_then(|_| laid(&mut s, 35.0)));
+            let told = run(&mut s, "timeline.delete", json!({"feature":"Base"}));
+            note(&mut wrong, "its sketch deleted", told.and_then(|_| is(&mut s, 0, &Want::Not(""))));
+            note(&mut wrong, "its sketch undeleted", undo(&mut s).and_then(|()| laid(&mut s, 35.0)));
+            none_wrong(&wrong);
+        }
     }
     /// Welded parts act as one fixed joint (#24180): moving or aligning one moves the parts welded
     /// to it in the same feature, and its beads are carried by the move, not built again. A copy
@@ -2840,7 +4120,6 @@ mod weld_tests {
         }
         assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
-
 }
 
 // The helpers other modules' tests use: one file, also built by tests/integration.rs.

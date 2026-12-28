@@ -25,7 +25,7 @@ pub use halves::halves;
 pub use kept::tie_points;
 pub use limits::{same_planes, take_limits, with_limits, with_planes};
 pub(crate) use on_sketch::point_of;
-pub use on_sketch::{on_sketches, tie_sketch_points};
+pub use on_sketch::{on_sketches, sketch_point_went, tie_sketch_points};
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;

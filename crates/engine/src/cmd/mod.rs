@@ -155,6 +155,7 @@ pub(crate) use features::MAX_LOFT_CONNECTORS;
 pub(crate) use features::PLANE_FORMS;
 pub(crate) use features::active_ancestor_frame;
 pub(crate) use features::and_list;
+pub(crate) use features::append_reply_warning;
 pub use features::auto_operation;
 #[cfg(test)]
 pub(crate) use features::auto_operation_point_tests;
@@ -484,6 +485,7 @@ mod view_dxf;
 mod view_navigation;
 mod view_pick;
 pub(crate) mod weld;
+pub(crate) mod weld_along;
 mod weld_export;
 mod weld_import;
 mod where_used;
@@ -950,6 +952,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_joint_plate::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
+    v.extend(weld_along::COMMANDS.iter());
     v.extend(weld_export::COMMANDS.iter());
     v.extend(weld_import::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());

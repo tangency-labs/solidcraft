@@ -86,7 +86,7 @@ mod weld_tests {
         let mut doc = Document::new("Converted");
         doc.welds.push(record());
         assert!(!serde_json::to_string(&doc).unwrap().contains("weld_bodies"));
-        doc.weld_bodies.push(crate::weld::WeldBody { weld: 42, feature: 43 });
+        doc.weld_bodies.push(crate::weld::WeldBody { weld: 42, feature: 43, touched: ["Plate".to_string()].into() });
         let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();
         assert_eq!(back.weld_bodies, doc.weld_bodies);
     }

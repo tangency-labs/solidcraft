@@ -1789,6 +1789,8 @@ pub struct Session {
     /// The design and model the last body-name pinning pass saw: a command that changes neither
     /// the features nor the model's results (a joint drag frame) has no new body to pin.
     names_pinned: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
+    /// Whether each pattern and mirror makes its copies, for the welds that go along with them (W59).
+    copies_made: cmd::weld_along::CopiesMade,
     occurrence_visibility_cache: std::sync::Mutex<Option<occurrences::VisibilityCache>>,
     /// How opaque each body is drawn ([`Session::display_opacity`]): asked of every body several
     /// times a frame.
@@ -2823,6 +2825,7 @@ impl Session {
             joints_settled: None,
             joint_issues: Default::default(),
             hold_after_body_move: std::collections::BTreeSet::new(),
+            copies_made: Default::default(),
             names_pinned: None,
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
@@ -5862,6 +5865,9 @@ impl Session {
         // frames rely on `Arc::make_mut` updating `ModelState` in place (strong=1, weak=0).
         let before_state = track_copy_appearances.then(|| self.model.state());
         let previous_copies = if track_copy_appearances { self.snapshot_copy_bodies() } else { std::collections::HashMap::new() };
+        if track_copy_appearances {
+            cmd::weld_along::look_at_copies(self);
+        }
         // Undo, redo, a rolled-back batch or a cancelled sketch may have put back a design with an
         // older id counter: an edit starts past every id the session gave out (#28014), as part of
         // the edit's own step, so a replay of the journal takes it the same way. A command that
@@ -6042,6 +6048,7 @@ impl Session {
                     let render_only = self.replacements == replacements && self.render_only_change(&before);
                     let display_only = !changed && hidden;
                     let previous_doc = before.doc.clone();
+                    let patterned_components = !self.doc.welds.is_empty() && has_component_pattern(&previous_doc);
                     // One undo step per command: the outermost one saves it, for itself or for an
                     // undoable command it ran (#12393), unless it replaced the session (opening a design starts
                     // a fresh history). A command run inside another saves none.
@@ -6070,6 +6077,10 @@ impl Session {
                         self.trim_step_evaluations();
                     }
                     let is_save = matches!(spec.id, "file.save" | "file.save_as");
+                    if matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                        // (which patterns made their copies then is another matter: looked at again before the next command)
+                        self.copies_made.clear();
+                    }
                     let pin = outermost && live_edit.is_none() && !render_only && !self.deferred_dirty && !is_save;
                     // A live frame opens a drag or keeps it open; any other change to the design ends it.
                     self.live_drag = live_edit.is_some() || (self.live_drag && !changed);
@@ -6118,6 +6129,23 @@ impl Session {
                         }
                         self.pin_body_names();
                         self.pin_dropped_link_names();
+                        // The welds between parts patterned, and between bodies patterned, mirrored
+                        // or moved as copies, follow those copies, however there came to be more or
+                        // fewer (the feature made or edited, a parameter it reads), in the same undo
+                        // step (#24180 W59).
+                        if spec.undoable
+                            && live.is_none()
+                            && !display_only
+                            && self.replacements == replacements
+                            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
+                            && !self.doc.welds.is_empty()
+                        {
+                            let patterned = patterned_components || has_component_pattern(&self.doc);
+                            let along = cmd::weld_along::follow_copies(self, &previous_doc, &previous_copies, patterned);
+                            if v.get("occurrences").is_some() || v.get("feature").is_some() {
+                                along.notes.iter().for_each(|note| cmd::append_reply_warning(&mut v, note));
+                            }
+                        }
                     }
                     // Checkpoint restoration restores matching provenance with history;
                     // its rollback delta must not re-mark the reverted owners.
@@ -6607,6 +6635,7 @@ impl Session {
             // Read again by the copy: handing it these references measured more peak memory on a
             // large design (the rover, evaluated ahead) for no change in what it pins.
             made_bodies: MadeBodies::new(),
+            copies_made: self.copies_made.clone(),
             names_pinned: None,
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
@@ -6853,6 +6882,7 @@ impl Session {
             joints_settled: None,
             joint_issues: Default::default(),
             hold_after_body_move: std::collections::BTreeSet::new(),
+            copies_made: Default::default(),
             made_bodies: MadeBodies::new(),
             names_pinned: None,
             occurrence_visibility_cache: Default::default(),

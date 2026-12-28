@@ -332,6 +332,9 @@ enum Destination {
 /// names in the source.
 pub(super) struct Copied {
     pub parameters: BTreeMap<String, String>,
+    /// What each feature and body of the source is in the copy.
+    pub features: BTreeMap<u64, u64>,
+    pub bodies: BTreeMap<String, String>,
 }
 
 /// The rule a sheet metal feature names; `None` inside: the design's own default.
@@ -2141,10 +2144,13 @@ fn build_to(
         bodies: expected_count,
         frozen_bodies: frozen,
         notices,
+        // (made once the copy is in the design: `component::paste_new`)
+        welds: Vec::new(),
+        weld_notes: Vec::new(),
         param_warnings: Vec::new(),
     })?;
     let parameters = parameters.into_iter().filter(|(old, _)| source_parameters.get(old.as_str()).is_some_and(|p| !p.model)).collect();
-    Ok((scratch, out, Copied { parameters }))
+    Ok((scratch, out, Copied { parameters, features, bodies }))
 }
 
 /// Give each cloned occurrence moved by a cloned `CapturePosition` feature a `base_transform`

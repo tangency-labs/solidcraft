@@ -9,6 +9,9 @@
 //!   joints and motion carry the weldment, and a joint that would pull it apart conflicts with
 //!   the weld's joint, which every conflict names `W1 weld` ([`weld_joint_name`]).
 //!
+//! A weld converted to bodies (`weld.to_bodies`) ties those bodies too, and the parts its beads
+//! touched then.
+//!
 //! The parts a bead touches are known once its beads are built ([`Document::weld_touches`], filled
 //! by the engine: by the view, or before a command that moves or solves parts where no view
 //! draws them).
@@ -93,11 +96,16 @@ impl Document {
             };
             (anchor, inside, world)
         };
+        // a converted weld's body in the root has no placement to move with: it must not hold the
+        // parts to the root either
+        let copies: BTreeSet<&str> =
+            self.weld_bodies.iter().filter_map(|b| self.feature(b.feature)).flat_map(|f| f.body_names.iter().map(String::as_str)).collect();
         let taken: BTreeSet<u64> = self.assembly.joints.iter().chain(held).map(|j| j.id).collect();
         let mut next = u64::MAX;
         let mut out = Vec::new();
         for weld in &self.welds {
-            let paths: BTreeSet<&Vec<u64>> = self.weld_parts(weld).iter().filter_map(|b| placed.get(b)).collect();
+            let paths: BTreeSet<&Vec<u64>> =
+                self.weld_parts(weld).iter().filter_map(|b| placed.get(b).filter(|path| !path.is_empty() || !copies.contains(b.as_str()))).collect();
             let mut each = paths.into_iter().map(&side);
             let Some((a, a_inside, a_world)) = each.next() else { continue };
             let Some(from_a) = mat_inverse(&a_world) else { continue };

@@ -8357,6 +8357,15 @@ impl Document {
                 }
             }
         }
+        for touched in self.weld_bodies.iter_mut().map(|b| &mut b.touched) {
+            if touched.iter().any(|b| renames.contains_key(b.as_str())) {
+                let new = |b: String| renames.get(b.as_str()).map_or_else(|| b.clone(), |new| (*new).to_string());
+                *touched = std::mem::take(touched).into_iter().map(new).collect();
+            }
+        }
+        for limits in self.welds.iter_mut().filter_map(|w| w.settings.limits.as_mut()) {
+            limits.rename_bodies(|body| renames.get(body).map(|new| (*new).to_string()));
+        }
         // A saved intended contact's body side follows its body, also by a placed name (`KB (K:2)`
         // becomes `KC (K:2)`), so a body that later takes the old name is not paired in its place
         // (#32248). No body has the new name yet, so a side saved under it names a body that is

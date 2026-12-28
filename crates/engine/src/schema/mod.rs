@@ -248,6 +248,7 @@ pub mod vertex_chamfer;
 pub mod view_navigation;
 pub mod view_pick;
 pub mod weld;
+pub mod weld_along;
 pub mod weld_import;
 pub mod where_used;
 

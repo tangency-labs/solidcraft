@@ -321,6 +321,9 @@ pub struct FromSketch {
     pub point: String,
     /// Where the sketch had it then. A fixed point that is elsewhere now has left it.
     pub at: [f64; 3],
+    /// The point lies on a part in a further place of its component, as the sketch's lies on that part in its first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub placed: bool,
 }
 /// Where a click sits on its part ([`WeldPick::from_edges`]): its place in the part's own frame, and on a flat face
 /// or a straight edge its distances from what bounds it.
@@ -917,6 +920,21 @@ impl WeldSettings {
             (other.root_insert, other.root_insert_note) = (None, None);
         }
         Some(other)
+    }
+
+    /// This weld with each side's own bead on the other side. None: the same bead on both sides, or a weld on one.
+    pub fn sides_swapped(&self) -> Option<WeldSettings> {
+        let other = self.other_settings().filter(|_| self.both_sides)?;
+        let mut mine = WeldOtherSide::of(self);
+        mine.spans = self.other_row().map(|_| self.spans.clone());
+        Some(WeldSettings {
+            both_sides: true,
+            side: self.side.clone(),
+            staggered: self.staggered,
+            sections: self.sections.iter().map(|e| WeldSection { other_side: !e.other_side, ..e.clone() }).collect(),
+            other_side: Some(mine),
+            ..other
+        })
     }
 
     /// The other side's own intermittent lengths, where it has its own: `Some(None)`, continuous.
@@ -1757,10 +1775,14 @@ impl WeldReview {
 }
 /// A weld converted to bodies (#24180 W78): `feature`, a base feature, holds a copy of one of the
 /// beads of weld `weld`. While that feature builds, the weld's own beads are not drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeldBody {
     pub weld: u64,
     pub feature: u64,
+    /// The parts the weld's beads touched when they were converted, by body name: they stay welded
+    /// though no bead is built any more to find them. Left out of the file when empty.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub touched: std::collections::BTreeSet<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

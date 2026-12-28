@@ -185,6 +185,7 @@ const SAME_SHAPE: f64 = 1e-7;
 /// of one rigid motion worked out two ways, far below any bead's accuracy.
 const SAME: f64 = 1e-9;
 
-fn same_motion(a: &Mat, b: &Mat) -> bool {
+/// Whether `a` and `b` are one motion, but for rounding.
+pub fn same_motion(a: &Mat, b: &Mat) -> bool {
     a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= SAME * (1.0 + x.abs()))
 }
