@@ -8490,11 +8490,11 @@ fn a_deboss_that_goes_right_through_the_body_says_so() {
     }
 }
 
-/// A profile projected onto a ball, a cone or a torus meets the face twice, front and back, and the
-/// nearer piece alone is sunk. The recess it leaves is no opening, at any depth (#42753); through the
+/// A profile projected onto a ball, a cone or a torus meets the face more than once, front and back,
+/// and the nearest piece alone is sunk. The recess it leaves is no opening, at any depth (#42753); through the
 /// wall of a hollow ball it is one, and says so.
 #[test]
-fn a_deboss_on_a_face_the_profile_meets_twice_says_it_goes_through_only_when_it_does() {
+fn a_deboss_on_a_face_the_profile_meets_more_than_once_says_it_goes_through_only_when_it_does() {
     let ball = json!({"diameter": 50, "body_name": "Part"});
     let cone = json!({"diameter": 60, "top_diameter": 30, "height": 40, "body_name": "Part"});
     let torus = json!({"major": 35, "minor": 12, "body_name": "Part"});

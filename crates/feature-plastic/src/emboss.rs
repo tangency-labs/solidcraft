@@ -247,8 +247,9 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
 /// One solid piece of a projected emboss or deboss ([`emboss_project_pieces`]).
 pub struct Piece {
     pub body: Body,
-    /// Which faces of `body` came from the slab between the face's offsets: the cap or the floor.
-    /// `None` where the kernel gives no history.
+    /// Which faces of `body` came from the slab between the face's offsets: the cap or the floor, and
+    /// the one a little past the picked face on its other side. `None` where the kernel gives no
+    /// history.
     pub from_slab: Option<Vec<bool>>,
 }
 
