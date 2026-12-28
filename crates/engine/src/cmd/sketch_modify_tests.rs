@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::f64::consts::{FRAC_PI_4, TAU};
 use std::time::Instant;
 
+use cad_geom::arc_start::ArcStart;
 use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
@@ -9568,10 +9569,10 @@ fn a_tangent_arc_can_end_on_an_existing_point() {
     let start = format!("{line}.end");
     let target = format!("{far}.start");
     let sk = sketch(&s);
-    let preview = crate::cmd::tangent_arc_preview(&sk, &line, &start, Vec2::new(20.0, 20.0)).expect("an arc");
+    let preview = crate::cmd::tangent_arc_preview(&sk, &line, &start, ArcStart::Tangent, Vec2::new(20.0, 20.0)).expect("an arc");
     assert_eq!(preview.curves.len(), 1);
     assert!(preview.center(0).unwrap().dist(Vec2::new(10.0, 12.5)) < 1e-9, "{:?}", preview.center(0));
-    assert!(crate::cmd::tangent_arc_preview(&sk, &line, &start, Vec2::new(30.0, 0.0)).is_none(), "straight ahead there is no arc");
+    assert!(crate::cmd::tangent_arc_preview(&sk, &line, &start, ArcStart::Tangent, Vec2::new(30.0, 0.0)).is_none(), "straight ahead there is no arc");
 
     let points = sk.points.len();
     let r = run(&mut s, "sketch.arc.tangent", json!({"start": start, "curve": line, "end": target}));
@@ -9598,6 +9599,73 @@ fn a_tangent_arc_can_end_on_an_existing_point() {
     assert!(s.execute("sketch.arc.tangent", &json!({"start": format!("{down}.end"), "curve": down, "end": "nowhere"})).is_err());
     assert!(s.execute("sketch.arc.tangent", &json!({"start": format!("{down}.end"), "curve": down, "end": format!("{down}.end")})).is_err());
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// `direction` starts the arc square to its line (#41399). A line along +X into (0, 0) and an end
+/// 20 along and 10 to the side: the arc leaves along +Y or -Y, so its radius is
+/// |q|^2 / (2 |cross|) = 500 / 40 = 12.5 and its centre is on the line's own line, at (12.5, 0),
+/// where Perpendicular holds it. Left out, the arc is tangent: radius 500 / 20 = 25 about (0, 25).
+#[test]
+fn an_arc_can_leave_a_line_square_to_it_on_either_side() {
+    for (direction, leaves, side) in [("left", ArcStart::Left, 1.0), ("right", ArcStart::Right, -1.0)] {
+        let mut s = new_sketch();
+        let line = ids(&run(&mut s, "sketch.line", json!({"points": [[-20, 0], [0, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+        let (start, end) = (format!("{line}.end"), Vec2::new(20.0, 10.0 * side));
+        let preview = crate::cmd::tangent_arc_preview(&sketch(&s), &line, &start, leaves, end).expect("an arc");
+        let r = run(&mut s, "sketch.arc.tangent", json!({"start": start, "curve": line, "end": [end.x, end.y], "direction": direction}));
+        let arc = ids(&r["curves"])[0].clone();
+        let sk = sketch(&s);
+        let (li, ai) = (sk.curve_index(&line).unwrap(), sk.curve_index(&arc).unwrap());
+        assert!(sk.center(ai).unwrap().dist(Vec2::new(12.5, 0.0)) < 1e-6, "{direction}: {:?}", sk.center(ai));
+        assert!(preview.center(0).unwrap().dist(Vec2::new(12.5, 0.0)) < 1e-9, "the preview is the arc drawn: {:?}", preview.center(0));
+        assert!(close(sk.radius(ai).unwrap(), 12.5));
+        assert_eq!(sk.resolve_point(&format!("{arc}.start")), sk.resolve_point(&start), "it starts on the line's own end");
+        // Left turns clockwise onto (20, 10) and right counter-clockwise onto (20, -10): each the
+        // short way, over a chord of sqrt(500): 2 asin(sqrt(500) / 25) = 2.2142974.
+        assert_eq!(sk.curves[ai].reversed, side > 0.0);
+        let Some(Shape::Round { sweep, .. }) = sk.shape(ai) else { panic!("not an arc") };
+        assert!(close(sweep.abs(), 2.214_297_435_588_181), "{direction}: sweep {sweep}");
+        let held: Vec<_> = sk.constraints.iter().map(|k| &k.kind).collect();
+        assert!(held.iter().any(|k| matches!(k, ConstraintKind::Perpendicular { a, b } if (*a, *b) == (li, ai))), "{held:?}");
+        assert!(!held.iter().any(|k| matches!(k, ConstraintKind::Tangent { .. })), "{held:?}");
+
+        // It stays square when the arc changes size: the centre is still on the line's own line,
+        // 8 from its end.
+        run(&mut s, "sketch.dimension", json!({"entities": [arc.clone()], "type": "radius", "value": "8 mm"}));
+        let sk = sketch(&s);
+        let ai = sk.curve_index(&arc).unwrap();
+        let at = |id: &str| sk.point(sk.resolve_point(id).unwrap()).unwrap();
+        let (from, to, centre) = (at(&format!("{line}.start")), at(&start), sk.center(ai).unwrap());
+        assert!(close(sk.radius(ai).unwrap(), 8.0) && close(centre.dist(to), 8.0), "{direction}: {centre:?}");
+        assert!((to - from).cross(centre - to).abs() < 1e-5, "{direction}: {from:?} {to:?} {centre:?}");
+    }
+
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[-20, 0], [0, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let start = format!("{line}.end");
+    let r = run(&mut s, "sketch.arc.tangent", json!({"start": start, "curve": line, "end": [20, 10], "direction": "tangent"}));
+    let arc = ids(&r["curves"])[0].clone();
+    let sk = sketch(&s);
+    let ai = sk.curve_index(&arc).unwrap();
+    assert!(sk.center(ai).unwrap().dist(Vec2::new(0.0, 25.0)) < 1e-6, "{:?}", sk.center(ai));
+
+    // The pointer's way off the line's end says which; off the arc's end it is always tangent, as
+    // nothing holds two curves square.
+    let toward = |curve: &str, start: &str, x: f64, y: f64| crate::cmd::arc_start_toward(&sk, curve, start, Vec2::new(x, y));
+    assert_eq!(toward(&line, &start, 5.0, 1.0), Some(ArcStart::Tangent));
+    assert_eq!(toward(&line, &start, 1.0, 5.0), Some(ArcStart::Left));
+    assert_eq!(toward(&line, &start, 1.0, -5.0), Some(ArcStart::Right));
+    let end = sk.point(sk.resolve_point(&start).unwrap()).unwrap();
+    assert_eq!(toward(&line, &start, end.x, end.y), None, "on the point itself there is no way off it");
+    assert_eq!(toward(&arc, &format!("{arc}.end"), 0.0, 10.0), Some(ArcStart::Tangent));
+    let before = s.doc.to_json();
+    let square = json!({"start": format!("{arc}.end"), "curve": arc, "end": [40, 40], "direction": "left"});
+    let err = s.execute("sketch.arc.tangent", &square).map(|v| v.to_string()).unwrap_err().to_string();
+    assert!(err.contains("only an arc from the end of a line can leave square to it"), "{err}");
+    // Straight along the way it leaves there is no arc, as with the tangent one.
+    let ahead = json!({"start": start, "curve": line, "end": [0, 30], "direction": "left"});
+    assert!(s.execute("sketch.arc.tangent", &ahead).is_err());
+    assert_eq!(s.doc.to_json(), before, "a refused arc changes nothing");
 }
 
 /// A tangent arc from an arc's end carries on the way that arc ran there (the Line tool's drag
@@ -14055,4 +14123,66 @@ fn deleting_part_of_a_pattern_names_the_pattern_it_releases() {
     let items = json!([{"type": "sketch_curve", "id": copies[1]}, {"type": "feature", "id": s.active_sketch.unwrap()}]);
     let reply = run(&mut s, "selection.delete", json!({"items": items}));
     assert!(s.active_sketch.is_none() && reply.get("released_patterns").is_none(), "{reply}");
+}
+
+/// Trim and Trim along a path name the pattern they release when they cut its source or one of its
+/// copies, and none when they cut a curve beside it. A dry run names it and keeps it. Break leaves
+/// a pattern of lines as it is and names none.
+#[test]
+fn cutting_a_curve_of_a_pattern_names_the_pattern_it_releases() {
+    let drawn = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 10]], "ids": ["source"]}));
+        let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["source"], "count": 3, "spacing": 20}));
+        run(&mut s, "sketch.line", json!({"points": [[70, 0], [70, 10]], "ids": ["apart"]}));
+        run(&mut s, "sketch.line", json!({"points": [[-5, 5], [75, 5]], "ids": ["across"]}));
+        (s, made["pattern"].as_str().unwrap().to_string())
+    };
+    for (x, releases) in [(0.0, true), (20.0, true), (70.0, false)] {
+        for command in ["sketch.trim", "sketch.trim.path", "sketch.break"] {
+            let (mut s, id) = drawn();
+            let sketch = s.active_sketch.unwrap();
+            let sk = s.doc.sketch(sketch).unwrap();
+            let curve = match x {
+                0.0 => "source".to_string(),
+                20.0 => sk.patterns[0].instances.iter().find(|i| i.index == [1, 0]).unwrap().curves[0].clone(),
+                _ => "apart".to_string(),
+            };
+            let params = match command {
+                "sketch.trim.path" => json!({"points": [[x - 2.0, 8], [x + 2.0, 8]]}),
+                _ => json!({"curve": curve, "at": [x, 8]}),
+            };
+            let releases = releases && command != "sketch.break";
+            let named = releases.then(|| json!([id]));
+            if command == "sketch.trim.path" {
+                let mut dry = params.clone();
+                dry["dry_run"] = json!(true);
+                let reply = run(&mut s, command, dry);
+                assert_eq!(reply.get("released_patterns").cloned(), named, "dry run at {x}: {reply}");
+                assert_eq!(s.doc.sketch(sketch).unwrap().patterns.len(), 1);
+            }
+            let reply = run(&mut s, command, params);
+            assert_eq!(reply.get("released_patterns").cloned(), named, "{command} at {x}: {reply}");
+            assert_eq!(s.doc.sketch(sketch).unwrap().patterns.is_empty(), releases, "{command} at {x}");
+        }
+    }
+}
+
+/// Break makes arcs of a circle, which releases the pattern the circle is in, and says so.
+#[test]
+fn breaking_a_circle_of_a_pattern_names_the_pattern_it_releases() {
+    for x in [0, 20] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        let sketch = s.active_sketch.unwrap();
+        let source = s.doc.sketch(sketch).unwrap().curves[0].id.clone();
+        let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": [source], "count": 3, "spacing": 20}));
+        run(&mut s, "sketch.line", json!({"points": [[-8, 2], [48, 2]]}));
+        let curve = if x == 0 { json!(source) } else { made["curves"][0].clone() };
+        let reply = run(&mut s, "sketch.break", json!({"curve": curve, "at": [x, 5]}));
+        assert_eq!(reply["released_patterns"], json!([made["pattern"]]), "at {x}: {reply}");
+        assert!(s.doc.sketch(sketch).unwrap().patterns.is_empty(), "at {x}");
+    }
 }

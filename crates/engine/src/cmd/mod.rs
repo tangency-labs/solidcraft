@@ -316,6 +316,7 @@ pub use sketch_construction::construction_line_mode;
 pub use sketch_construction::construction_line_solutions;
 pub use sketch_construction::construction_line_takes_length;
 pub use sketch_construction::construction_segment;
+pub use sketch_create::arc_start_toward;
 pub use sketch_create::tangent_arc_preview;
 pub use sketch_create::tangent_arc_starts_at;
 pub use sketch_extend_freeform::{extend_conic_preview, extend_spline_preview};
