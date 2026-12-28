@@ -444,16 +444,42 @@ fn along_each_other(
     at: Point3,
     tolerance: f64,
 ) -> Result<bool> {
-    if near(k, brep, b, at, tolerance)? {
+    if near(k, brep, b, at, tolerance)? == Some(true) {
         return Ok(true);
     }
-    middle(k, brep, b)?.map_or(Ok(false), |at| near(k, brep, a, at, tolerance))
+    let Some(at) = middle(k, brep, b)? else {
+        return Ok(false);
+    };
+    Ok(near(k, brep, a, at, tolerance)? == Some(true))
 }
 
-/// Whether `p` is within `tolerance` of edge `id`; not where the kernel can't say.
-fn near(k: &Kernel, brep: &Brep, id: EdgeId, p: Point3, tolerance: f64) -> Result<bool> {
+/// Whether `p` is within `tolerance` of edge `id`; `None` where the kernel can't say.
+fn near(k: &Kernel, brep: &Brep, id: EdgeId, p: Point3, tolerance: f64) -> Result<Option<bool>> {
     let nearest = known(closest_point(k, brep, id, p))?.flatten();
-    Ok(nearest.is_some_and(|c| c.distance <= tolerance))
+    Ok(nearest.map(|c| c.distance <= tolerance))
+}
+
+/// Whether `p` is farther than `tolerance` from every one of `edges` that one face uses; `None`
+/// where it is near none and one that may be near could not be measured.
+fn off_free_edges(
+    k: &Kernel,
+    brep: &Brep,
+    edges: &[EdgeId],
+    p: Point3,
+    tolerance: f64,
+) -> Result<Option<bool>> {
+    let mut off = Some(true);
+    for &e in edges {
+        k.check_cancelled(OP)?;
+        if edge_is_lamina(brep, e)? && may_be_near(k, brep, e, p, tolerance)? {
+            match near(k, brep, e, p, tolerance)? {
+                Some(true) => return Ok(Some(false)),
+                Some(false) => {}
+                None => off = None,
+            }
+        }
+    }
+    Ok(off)
 }
 
 /// Whether `p` can be within `tolerance` of edge `id`: its box holds it, or the kernel has none.
@@ -464,7 +490,8 @@ fn may_be_near(k: &Kernel, brep: &Brep, id: EdgeId, p: Point3, tolerance: f64) -
         polar: false,
     };
     let bounds = known(calculate_bounding_box(k, brep, id, request, false))?;
-    let holds = bounds.and_then(|b| b.normal);
+    // An edge without a curve has the empty box: it may be anywhere.
+    let holds = bounds.and_then(|b| b.normal).filter(|b| !b.is_init());
     Ok(holds.is_none_or(|b| b.contains_point(p, tolerance)))
 }
 
@@ -472,7 +499,7 @@ fn may_be_near(k: &Kernel, brep: &Brep, id: EdgeId, p: Point3, tolerance: f64) -
 /// on none of its free edges. A sheet that two others were joined on, before it was cut there, is
 /// one that their joint runs through; one that only reached the joint, or was carried on to it, is
 /// not. `None` where the kernel can't say: no face is known to hold `p`, and one could not be
-/// measured. Missing UV trims may be created on `brep`.
+/// measured, or no free edge is known to, and one could not be. Missing UV trims may be created on `brep`.
 ///
 /// # Errors
 /// [`QueryFailure::InvalidReach`] for a `tolerance` that is not finite and at least zero; a
@@ -499,16 +526,8 @@ pub fn runs_through(
         let measured = |d: &FaceDistance| *d != FaceDistance::NotMeasured;
         return Ok(rows.iter().flatten().all(measured).then_some(false));
     }
-    for e in known(get_edges(brep))?.unwrap_or_default() {
-        k.check_cancelled(OP)?;
-        if edge_is_lamina(brep, e)?
-            && may_be_near(k, brep, e, p, tolerance)?
-            && near(k, brep, e, p, tolerance)?
-        {
-            return Ok(Some(false));
-        }
-    }
-    Ok(Some(true))
+    let edges = known(get_edges(brep))?.unwrap_or_default();
+    off_free_edges(k, brep, &edges, p, tolerance)
 }
 
 #[cfg(test)]
@@ -554,6 +573,24 @@ mod tests {
         );
         assert_eq!(runs_through(k, &mut b, on, 0.1).unwrap(), None);
         assert_eq!(runs_through(k, &mut b, far, 0.1).unwrap(), Some(false));
+    }
+
+    /// The middle of a square is off its sides and a point of one side is not. Where another side has
+    /// no curve to measure on, the middle is not known to be off, and the point still is on its side.
+    #[test]
+    fn an_edge_that_was_not_measured_is_not_taken_for_clear() {
+        let mut k = Kernel::default();
+        let k = &mut k;
+        let mut b = create_plane(k, Point3::ZERO, 10.0, 10.0).unwrap();
+        let k = &*k;
+        let edges = get_edges(&b).unwrap();
+        let (on, side) = (Point3::new(5.0, 5.0, 0.0), Point3::new(5.0, 0.0, 0.0));
+        let off = |b: &Brep, p| off_free_edges(k, b, &edges, p, 0.1).unwrap();
+        assert_eq!([off(&b, on), off(&b, side)], [Some(true), Some(false)]);
+        let holds = |e: &&EdgeId| near(k, &b, **e, side, 0.1).unwrap() == Some(true);
+        let other = *edges.iter().find(|e| !holds(e)).unwrap();
+        b.edge_mut(other).unwrap().curve = None;
+        assert_eq!([off(&b, on), off(&b, side)], [None, Some(false)]);
     }
 
     /// The sides of a square in z = 0 go on along its plane; one moved 1 up is off that by more than
