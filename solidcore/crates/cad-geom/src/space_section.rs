@@ -384,6 +384,19 @@ pub fn section_frame(spans: &[PathSpan]) -> Option<Plane> {
     plane_new(origin, x, normal.cross(x))
 }
 
+/// Moves the control points `ctrl` of a rational curve (each x, y and z times the weight, and the
+/// weight) square onto `plane`. Projecting is affine, so the curve they now make is the given one's
+/// own projection, on its own parameter; one that lies in the plane stays as it is.
+pub fn onto_plane(ctrl: &mut [[f64; 4]], plane: &Plane) {
+    let normal = plane_normal(plane);
+    for c in ctrl {
+        let [x, y, z, w] = *c;
+        let p = Vec3::new(x, y, z);
+        let q = p - normal * (p - plane.origin * w).dot(normal);
+        *c = [q.x, q.y, q.z, w];
+    }
+}
+
 /// How far `spans` lie from `plane`, decided against `within`: each span as rational Bézier
 /// pieces (an arc's as its conics), each in the hull of its control points. A piece whose hull
 /// is within `within` is within it; one whose end lies past it is not; one between (its hull
