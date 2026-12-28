@@ -1173,17 +1173,19 @@ mod tests {
             let lens = Lens::new(&across, 1000.0);
             assert!((err - q.chord(b.body.size()) * lens.scale / 30.0).abs() < 1e-9, "{q:?}: {err}");
         }
-        // Along the rod from just past its end: how far off a facet of each level still counts.
+        // Along the rod from just past its end: how far off a facet of each level still counts. The
+        // view is wide enough that Ultra's facets count over about 200 mm: with its margin that part
+        // is under half of the rod, as one refined on its own has to be.
         let along = Camera {
             target: Vec3::new(0.0, 0.0, 800.0),
             distance: 20.0,
             yaw: 0.0,
             pitch: std::f64::consts::FRAC_PI_2,
-            fov: 0.6,
+            fov: 1.04,
             ..Camera::default()
         };
         let reach = |q: DisplayQuality| Lens::new(&along, 1000.0).scale * q.chord(b.body.size()) / FAR_PX;
-        assert!(reach(DisplayQuality::Ultra) < 500.0 && reach(DisplayQuality::Normal) > 1000.0);
+        assert!(reach(DisplayQuality::Ultra) < 250.0 && reach(DisplayQuality::Normal) > 1000.0);
         let near = look(DisplayQuality::Ultra, &along).1.unwrap();
         assert_eq!(near.rest, DisplayQuality::Ultra, "{near:?}");
     }
