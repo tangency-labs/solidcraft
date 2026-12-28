@@ -28263,10 +28263,10 @@ fn a_threaded_rods_shell_keeps_the_ridge_its_wall_leaves() {
             })
             .collect();
         // the radii of a body's cylinders (the record may hold one as a cone of half angle 0),
-        // and how many faces are planes and how many are neither
+        // how many faces are planes, and how many are swept by a screw
         let read = |b: &Body| {
             let (record, _) = b.to_record().unwrap();
-            let (mut radii, mut planes, mut others) = (Vec::new(), 0, 0);
+            let (mut radii, mut planes, mut swept) = (Vec::new(), 0, 0);
             for f in &record.faces {
                 match &f.surface {
                     Surface::Cylinder { radius, .. } => radii.push(*radius),
@@ -28275,11 +28275,12 @@ fn a_threaded_rods_shell_keeps_the_ridge_its_wall_leaves() {
                         half_angle,
                         ..
                     } if *half_angle == 0.0 => radii.push(*radius_at_origin),
-                    Surface::Plane { .. } => planes += 1,
-                    _ => others += 1,
+                    Surface::Plane { .. } | Surface::PlaneThrough { .. } => planes += 1,
+                    Surface::Sweep { .. } => swept += 1,
+                    other => panic!("{what}: {}", format!("{other:?}").get(..60).unwrap_or("")),
                 }
             }
-            (radii, planes, others)
+            (radii, planes, swept)
         };
         let (solid, counts, before) = (volume(&b), b.counts().unwrap(), read(&b));
         shell(&b, &o, &open, -wall).unwrap_or_else(|e| panic!("{what}: {e}"));

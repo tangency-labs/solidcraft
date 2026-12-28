@@ -357,7 +357,7 @@ mod tests {
     use crate::boolean::api_brep::boolean_difference;
     use crate::kernel::CancelToken;
     use crate::mass::integrator::properties::brep_volume_default;
-    use crate::math::Point3;
+    use crate::math::{det, Point3};
     use crate::primitive::api_primitives::create_cylinder;
     use std::f64::consts::PI;
 
@@ -414,7 +414,7 @@ mod tests {
             let (slope, z0, way) = (slopes[i], [-0.375, 0.375][i] * p, [1.0, -1.0][i] * wall);
             let q = (1.0 + slope * slope + h * h / (r * r)).sqrt();
             let (out, round) = (r - way * slope / q, -way * h / (r * q));
-            let height = z0 + slope * (r - root()) + way / q - h * round.atan2(out);
+            let height = z0 + slope * (r - root()) + way / q - h * det::atan2(round, out);
             (out * out + round * round, height)
         };
         // the flank's height where its moved point stands at the squared radius `square`
