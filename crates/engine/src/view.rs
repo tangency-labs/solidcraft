@@ -1511,8 +1511,14 @@ fn build_scene(
         } else {
             s.doc.body_color(body).map_or(p.body, |[r, g, b]| Rgb(to8(r), to8(g), to8(b)))
         };
+        // Weld Check: a weld's bead in its grade's colour, whatever else colours the view.
+        let checked = if selected { None } else { s.weld_bead_grade(&body.name) };
+        let color = checked.map_or(color, |grade| {
+            let [r, g, b] = grade.colour(&p.analysis).map(to8);
+            Rgb(r, g, b)
+        });
         let mut all_faces_opaque: Option<bool> = None;
-        let face_colors = if selected || s.colored_components.is_some() {
+        let face_colors = if selected || checked.is_some() || s.colored_components.is_some() {
             Vec::new()
         } else if s.surface_types {
             // Surface Types: each face in its kind's colour, whatever look the design gives it.

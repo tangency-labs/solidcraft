@@ -69,8 +69,8 @@ pub const POSITIONS: &[&str] = &["PA", "PB", "PC", "PD", "PE", "PF", "PG", "PH",
 /// Quality-level standards, each with levels B, C and D; saved as e.g. `ISO 10042-C`.
 pub const QUALITY_STANDARDS: &[&str] = &["ISO 5817", "ISO 10042", "ISO 13919-1", "ISO 13919-2"];
 
-/// A design's execution class to EN 1090-2 (#24180 W43): the class name only; the app derives no
-/// requirement from it.
+/// A design's execution class to EN 1090-2 (#24180 W43): the class name only. It changes no weld; the weld check says
+/// where a weld's quality level is lower than it asks for ([`crate::weld_grade::below_class`], W69).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionClass {
     #[serde(rename = "EXC1")]

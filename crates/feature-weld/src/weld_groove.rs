@@ -3144,9 +3144,9 @@ fn stretches_text(stretches: &[Stretch]) -> String {
 pub struct WeldNote {
     /// The note in weld words, sizes in mm.
     pub text: String,
-    /// A warning: the tool shows it as one and tints the bead (a concave face below a plate's
-    /// surface all along the weld: on the weld face an incompletely filled groove that ISO 5817
-    /// permits at no quality level, on the root side root concavity, see [`weld_note`]).
+    /// Past what ISO 5817 permits at any quality level (a concave face below a plate's surface all along
+    /// the weld: on the weld face an incompletely filled groove, on the root side root concavity, see
+    /// [`weld_note`]): the weld's grade is a fault ([`crate::weld_grade::Grade::Fault`]).
     pub warning: bool,
 }
 
@@ -3264,6 +3264,10 @@ fn face_name(side: FillSide) -> &'static str {
     }
 }
 
+/// The deepest root concavity ISO 5817:2023 permits all along a weld: Table 1 no. 1.17, level D, 0.1 t + 0.2 mm
+/// for t up to 3 mm. On thicker plates every level permits it as short imperfections only.
+const ROOT_CONCAVITY_MOST: f64 = 0.5;
+
 /// One fill note in weld words. A concave face below a plate's surface by more than the zone
 /// tolerance `zone` (within it, a rounding of the surface's level) is a warning: it dips all along
 /// the weld, so it is an incompletely filled groove (ISO 6520-1 no. 511) as a long imperfection,
@@ -3271,8 +3275,8 @@ fn face_name(side: FillSide) -> &'static str {
 /// imperfections (subclauses 3.2 and 3.3: at most 25 mm in any 100 mm of weld, or a quarter of a
 /// weld shorter than that), at every level for plates over 3 mm and at D and C only for 0.5 to 3 mm.
 /// On the root side the same dip is root concavity (ISO 6520-1 no. 515), which ISO 5817 limits by
-/// plate thickness and quality level, all along a weld at some of them: still a warning, but not
-/// called 511 and not said to fail every level (CodeRabbit on #22033).
+/// plate thickness and quality level, all along a weld at some of them: a warning past
+/// [`ROOT_CONCAVITY_MOST`] only, not called 511 and not said to fail every level (CodeRabbit on #22033).
 pub(crate) fn weld_note(note: &FillNote, zone: f64) -> WeldNote {
     let (text, warning) = match *note {
         FillNote::DeeperThanChannel { asked, channel } => {
@@ -3291,7 +3295,7 @@ pub(crate) fn weld_note(note: &FillNote, zone: f64) -> WeldNote {
                  against ISO 5817's limit for the plate thickness and quality level",
                 face_name(FillSide::Second)
             ),
-            true,
+            left.max(right) > ROOT_CONCAVITY_MOST,
         ),
         FillNote::BelowToes { side, depth, below: [left, right], .. } if left > zone || right > zone => (
             format!(

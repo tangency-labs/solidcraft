@@ -1422,7 +1422,12 @@ pub(crate) fn persistent_button_name(app: &SolveApp, command: &solidcraft_engine
 }
 
 fn persistent_hint(app: &SolveApp, command: &solidcraft_engine::CommandSpec, enabled: bool) -> Option<String> {
-    (enabled && command.id != COMPONENT_COLORS && command.id != SURFACE_TYPES && persistent_pressed(app, command.id)).then(|| {
+    (enabled
+        && command.id != COMPONENT_COLORS
+        && command.id != SURFACE_TYPES
+        && command.id != state::WELD_CHECK
+        && persistent_pressed(app, command.id))
+    .then(|| {
         let name = persistent_button_name(app, command);
         tr!(solidcraft_ui_text::Locale::for_language(&app.preferences.language), "ui.viewport_status_clear_hint", name = &name)
     })
@@ -10288,6 +10293,10 @@ mod persistent_ribbon_tests {
         h.frame();
         assert_paint(&h, "inspect.draft", false);
         assert!(persistent_hint(&h.app, solidcraft_engine_app::find_command("inspect.zebra").unwrap(), false).is_none());
+        // (Weld Check is a view toggle, as Component Colors: its button turns it off, Esc does not, and the tip promises no Esc, W69)
+        h.app.session.set_weld_check(true);
+        assert!(persistent_pressed(&h.app, state::WELD_CHECK));
+        assert!(persistent_hint(&h.app, solidcraft_engine_app::find_command(state::WELD_CHECK).unwrap(), true).is_none());
     }
 
     #[test]

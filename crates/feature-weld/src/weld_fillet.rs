@@ -121,7 +121,7 @@ impl TubeZone {
 pub const MIN_THROAT_MM: f64 = 3.0;
 
 /// The thinnest part [`MIN_THROAT`] is read on (mm): EN 1993-1-8:2005 4.1(1).
-const MIN_THROAT_PARTS: f64 = 4.0;
+pub(crate) const MIN_THROAT_PARTS: f64 = 4.0;
 
 /// Where an AWS document's least fillet size comes from ([`aws_min_leg`]).
 pub const AWS_MIN_SIZE: &str = "AWS D1.1:2025 7.13, Table 7.7: minimum fillet weld size by the thicker part";

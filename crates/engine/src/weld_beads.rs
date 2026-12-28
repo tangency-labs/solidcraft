@@ -20,6 +20,10 @@ mod spots_between;
 
 pub use cad_geom::strip::{Strips, dome, strips};
 
+mod check;
+pub(crate) mod rows;
+mod vents;
+
 mod places_told;
 mod shared;
 pub use shared::{CornerNeighbour, preview_corners};
@@ -229,6 +233,8 @@ pub fn weld_to_fuse(
 /// The beads of the welds, kept while the model and the welds stay as they were.
 #[derive(Default)]
 pub struct WeldBeads {
+    /// The Weld Check view ([`check`]).
+    check: check::Check,
     /// The butt and edge welds the fillets in `built` were last found current beside ([`Built::over`]).
     seams: Vec<WeldSettings>,
     /// The colour of beads without one of their own ([`Session::set_standard_bead_colour`]).

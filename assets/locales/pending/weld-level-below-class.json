@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.weld.notice.level_below_class": "Quality level {has} is lower than the level {asked} the design's execution class {class} asks for ({source}). A notice only: the weld is not changed for it."
+  },
+  "ar": {
+    "ui.weld.notice.level_below_class": "مستوى الجودة {has} أدنى من المستوى {asked} الذي تطلبه فئة التنفيذ {class} للتصميم ({source}). ملاحظة فقط: لا يتغيّر اللحام بسببها."
+  },
+  "de": {
+    "ui.weld.notice.level_below_class": "Die Bewertungsgruppe {has} ist niedriger als die Bewertungsgruppe {asked}, die die Ausführungsklasse {class} der Konstruktion verlangt ({source}). Nur ein Hinweis: Die Naht wird dafür nicht geändert."
+  },
+  "he": {
+    "ui.weld.notice.level_below_class": "רמת האיכות {has} נמוכה מהרמה {asked} שדורשת דרגת הביצוע {class} של התכן ({source}). הערה בלבד: הריתוך אינו משתנה בגללה."
+  },
+  "ja": {
+    "ui.weld.notice.level_below_class": "品質レベル {has} は、設計の施工等級 {class} が求めるレベル {asked} より低くなっています ({source})。通知のみで、溶接は変更されません。"
+  },
+  "ko": {
+    "ui.weld.notice.level_below_class": "품질 수준 {has}은(는) 설계의 실행 등급 {class}에서 요구하는 수준 {asked}보다 낮습니다({source}). 알림일 뿐이며 용접은 변경되지 않습니다."
+  },
+  "vi": {
+    "ui.weld.notice.level_below_class": "Mức chất lượng {has} thấp hơn mức {asked} mà cấp thi công {class} của thiết kế yêu cầu ({source}). Chỉ là thông báo: mối hàn không bị thay đổi."
+  },
+  "zh": {
+    "ui.weld.notice.level_below_class": "质量等级 {has} 低于设计的执行等级 {class} 所要求的等级 {asked}（{source}）。仅为提示：焊缝不会因此改变。"
+  }
+}

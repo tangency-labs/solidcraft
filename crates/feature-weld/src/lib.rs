@@ -22,6 +22,7 @@ pub mod weld_fillet_apart;
 pub mod weld_flare;
 pub mod weld_float;
 pub mod weld_fusion;
+pub mod weld_grade;
 pub mod weld_groove;
 pub mod weld_groove_bent;
 mod weld_groove_broken;

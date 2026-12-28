@@ -881,16 +881,18 @@ fn i_groove_with(right: Body) -> ([Body; 2], [Vec<usize>; 2]) {
 }
 
 /// CodeRabbit on #22033: a concave root-side face below the plates' root-side surfaces is root
-/// concavity (ISO 6520-1 no. 515), still a warning, but not an incompletely filled groove (511)
-/// and not said to fail every quality level.
+/// concavity (ISO 6520-1 no. 515), not an incompletely filled groove (511) and not said to fail every
+/// quality level: a warning past 0.5 mm only, the most level D permits all along a weld (0.1 t + 0.2, t to 3).
 #[test]
 fn a_concave_root_side_face_is_root_concavity_not_an_incompletely_filled_groove() {
     let (parts, faces) = y_groove();
     let through = FillOptions { run_out: None, face: Contour::Flat, second_face: Some(Contour::Concave { depth: 0.3 }), depth: Some(20.0) };
     let notes = weld(&parts, &faces, &through).unwrap().notes();
     let root = notes.iter().find(|n| n.text.contains("root-side weld face dips")).unwrap_or_else(|| panic!("no root-side note: {notes:?}"));
-    assert!(root.warning && root.text.contains("root concavity (ISO 6520-1 no. 515)"), "{root:?}");
+    assert!(!root.warning && root.text.contains("root concavity (ISO 6520-1 no. 515)"), "{root:?}");
     assert!(notes.iter().all(|n| !n.text.contains("no. 511") && !n.text.contains("no quality level")), "{notes:?}");
+    let dip = FillNote::BelowToes { side: FillSide::Second, depth: 0.6, below: [0.6, 0.6], ratio: 0.1 };
+    assert!(super::weld_note(&dip, 1e-3).warning, "0.6 mm is past level D on any plate");
 }
 
 /// CodeRabbit on #22033 (major): an I groove whose right plate has a square hole through it along

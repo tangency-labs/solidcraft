@@ -6,11 +6,13 @@
 //! (`weld.to_bodies`) keeps its place among them. Where two fillets end at an outside corner of a part, bare between
 //! them, the later one runs on round it to the other ([`turned`]).
 
-use super::{Aabb3, Building, Built, WeldBeads, apart, build, cut_short, shape_of};
+use super::{Aabb3, Building, Built, CLEAR_MM, WeldBeads, apart, build, cut_short, deposited_only, region, shape_of};
 use crate::Session;
 use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::{WeldRecord, WeldSettings};
-use solidcraft_doc::weld_build::{LessShared, TOUCH, WeldNotice, end_corners, joints_laid, less_shared, round_corner, smooth_corners, still_bare};
+use solidcraft_doc::weld_build::{
+    BuiltWeld, LessShared, TOUCH, WeldNotice, end_corners, joints_laid, less_shared, round_corner, smooth_corners, still_bare,
+};
 use solidcraft_doc::weld_follow::{follow_picks, weld_workers};
 use solidcraft_doc::{ModelBody, ModelState};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +30,8 @@ fn takes_part(settings: &WeldSettings) -> bool {
 struct Against {
     own: Vec<Body>,
     earlier: Vec<Body>,
+    /// The weld of each of `earlier`.
+    of: Vec<u64>,
     corners: Vec<Corner>,
 }
 
@@ -254,9 +258,26 @@ impl Shared {
         self.left.get(&id).filter(|(of, _)| same(&of.own, beads)).map(|(_, cut)| told_of(cut)).unwrap_or_default()
     }
 
-    /// Whether anything is [`Shared::told`].
+    /// The welds made before weld `id`, drawn as `beads`, that it runs into, each with how much of its metal (mm³) is left
+    /// to that one (W60).
+    pub(super) fn runs_into(&self, id: u64, beads: &[ModelBody]) -> BTreeMap<u64, f64> {
+        let mut into = BTreeMap::new();
+        if let Some((against, cut)) = self.left.get(&id).filter(|(of, _)| same(&of.own, beads)) {
+            for (weld, taken) in against.of.iter().zip(&cut.taken).filter(|(_, taken)| **taken > 0.0) {
+                *into.entry(*weld).or_insert(0.0) += *taken;
+            }
+        }
+        into
+    }
+
+    /// The cut kept for weld `id`, where it is `against`'s.
+    fn kept(&self, id: u64, against: &Against) -> Option<LessShared> {
+        self.left.get(&id).filter(|(of, _)| of.is(against)).map(|(_, cut)| cut.clone())
+    }
+
+    /// Whether anything is [`Shared::told`], or [`Shared::runs_into`] another weld.
     fn tells(&self) -> bool {
-        self.left.values().any(|(_, cut)| cut.refused > 0 || cut.steps > 0 || cut.bare > 0)
+        self.left.values().any(|(_, cut)| cut.refused > 0 || cut.steps > 0 || cut.bare > 0 || cut.left.is_some())
     }
 
     /// `metal` is what `welds` lay now: the cuts that still hold are kept, the others are due.
@@ -276,8 +297,10 @@ impl Shared {
         let boxes: Vec<Aabb3> = metal.iter().map(around).collect();
         let cross = |a: &Aabb3, b: &Aabb3| !apart(a, b, -TOUCH);
         for (n, (laid, around)) in metal.iter().zip(&boxes).enumerate().filter(|(_, (laid, _))| !laid.made) {
-            let near = metal.iter().zip(&boxes).take(n).filter(|&(_, other)| cross(around, other)).flat_map(|(other, _)| &other.beads);
-            let earlier: Vec<Body> = near.filter(|(_, b)| laid.beads.iter().any(|(_, a)| cross(a, b))).map(|(bead, _)| bead.clone()).collect();
+            let near = metal.iter().zip(&boxes).take(n).filter(|&(_, other)| cross(around, other));
+            let near = near.flat_map(|(other, _)| other.beads.iter().map(move |bead| (other.weld, bead)));
+            let near = near.filter(|(_, (_, b))| laid.beads.iter().any(|(_, a)| cross(a, b)));
+            let (of, earlier): (Vec<u64>, Vec<Body>) = near.map(|(weld, (bead, _))| (weld, bead.clone())).unzip();
             let settings = |id: u64| welds.iter().find(|w| w.id == id).map(|w| &w.settings);
             let corner = |other: &Laid| {
                 if !other.beads.iter().any(|(_, b)| laid.beads.iter().any(|(_, a)| !apart(a, b, TOUCH))) {
@@ -292,7 +315,7 @@ impl Shared {
             if earlier.is_empty() && corners.is_empty() {
                 continue;
             }
-            let against = Against { own: laid.beads.iter().map(|(bead, _)| bead.clone()).collect(), earlier, corners };
+            let against = Against { own: laid.beads.iter().map(|(bead, _)| bead.clone()).collect(), earlier, of, corners };
             match known.remove(&laid.weld).filter(|(was, _)| was.is(&against)) {
                 Some(kept) => {
                     self.left.insert(laid.weld, kept);
@@ -345,7 +368,7 @@ fn told_of(cut: &LessShared) -> Vec<WeldNotice> {
 }
 
 /// The boxes of `built`'s `count` beads as they were measured with them, and moved with them since: the last of its
-/// [`super::region`]. (After a turn a box is a little larger than the bead's own, which is measured where it is cut: measured
+/// [`region`]. (After a turn a box is a little larger than the bead's own, which is measured where it is cut: measured
 /// here, a turned weldment's beads held the window thread.)
 fn bead_boxes(built: &Built, count: usize) -> Option<&[Aabb3]> {
     let region = built.region.as_ref()?;
@@ -487,7 +510,7 @@ pub fn preview_corners(
         return None;
     }
     // (what it shares with them is taken out as it is placed)
-    let cut = left_of(&Against { own: beads.to_vec(), earlier: Vec::new(), corners }, world);
+    let cut = left_of(&Against { own: beads.to_vec(), earlier: Vec::new(), of: Vec::new(), corners }, world);
     let told: Vec<String> = told_of(&cut).iter().filter_map(WeldNotice::text).collect();
     let turned = cut.left.map(|left| left.into_iter().flatten().collect::<Vec<Body>>());
     for bead in turned.iter().flatten() {
@@ -532,6 +555,66 @@ impl Session {
             }
         }
         beads
+    }
+
+    /// Leave of each of `laid`, the beads of welds on `world` by the welds' ids, the metal it lays itself, for its
+    /// mass: what a weld made before it lays there too is that one's, and a corner it turns to one is its own. The cuts
+    /// the view holds are taken as they are; the others are made here, side by side.
+    pub(crate) fn leave_shared(&self, laid: Vec<(u64, &mut BuiltWeld)>, world: &Arc<ModelState>) {
+        let converted = self.converted_welds();
+        let bodies = self.converted_beads(u64::MAX, world);
+        let part = |id: u64| self.doc.welds.iter().any(|w| w.id == id && takes_part(&w.settings));
+        let lays = |w: &&solidcraft_doc::weld::WeldRecord| {
+            takes_part(&w.settings) && if converted.contains(&w.id) { bodies.contains_key(&w.id) } else { !w.suppressed }
+        };
+        // the beads of the welds, those asked for first, then what is built for them
+        let mut others: BTreeMap<u64, Vec<Body>> = laid.iter().map(|(id, built)| (*id, built.bodies.clone())).collect();
+        others.extend(bodies.iter().map(|(id, beads)| (*id, beads.clone())));
+        let mut due: Vec<(u64, Against)> = Vec::new();
+        for (id, built) in laid.iter().filter(|(id, _)| part(*id)) {
+            let boxes: Vec<Aabb3> = built.bodies.iter().filter_map(|b| b.exact_bounds().ok()).collect();
+            let mut earlier: Vec<(u64, Body)> = Vec::new();
+            let mut corners: Vec<(u64, Corner)> = Vec::new();
+            let settings = |id: u64| self.doc.welds.iter().find(|w| w.id == id).map(|w| deposited_only(&w.settings));
+            for weld in self.doc.welds.iter().filter(lays).filter(|w| w.id < *id) {
+                // (its beads lie at its parts: one whose parts all stand clear of these is not built for this)
+                let far = |parts: Vec<Aabb3>| parts.iter().all(|p| boxes.iter().all(|b| apart(p, b, CLEAR_MM)));
+                if !others.contains_key(&weld.id) && region(&weld.settings, world, &Ok(Vec::new())).is_some_and(far) {
+                    continue;
+                }
+                let beads = others.entry(weld.id).or_insert_with(|| self.weld_laid_on(weld.id, world).map(|built| built.bodies).unwrap_or_default());
+                let near = |bead: &&Body| bead.exact_bounds().is_ok_and(|b| boxes.iter().any(|own| !apart(own, &b, -TOUCH)));
+                earlier.extend(beads.iter().filter(near).map(|bead| (weld.id, bead.clone())));
+                let touch = |bead: &Body| bead.exact_bounds().is_ok_and(|b| boxes.iter().any(|own| !apart(own, &b, TOUCH)));
+                if beads.iter().any(touch)
+                    && let (Some(mine), Some(theirs)) = (settings(*id), settings(weld.id))
+                {
+                    let out = [*id, weld.id].iter().filter_map(|id| bodies.get(id)).flatten().cloned().collect();
+                    corners.extend(corner_of(&mine, &theirs, beads.clone(), out).map(|corner| (weld.id, corner)));
+                }
+            }
+            if earlier.is_empty() && corners.is_empty() {
+                continue;
+            }
+            // (in the order the welds were made, as the view cuts them)
+            earlier.sort_by_key(|(weld, _)| *weld);
+            corners.sort_by_key(|(weld, _)| *weld);
+            let (of, earlier) = earlier.into_iter().unzip();
+            let corners = corners.into_iter().map(|(_, corner)| corner).collect();
+            due.push((*id, Against { own: built.bodies.clone(), earlier, of, corners }));
+        }
+        let mut cuts: BTreeMap<u64, LessShared> = BTreeMap::new();
+        if let Ok(held) = self.weld_beads.lock() {
+            cuts.extend(due.iter().filter_map(|(id, against)| Some((*id, held.shared.kept(*id, against)?))));
+        }
+        due.retain(|(id, _)| !cuts.contains_key(id));
+        let made = solidcraft_kernel::map_on_threads(&due, weld_workers(), |(_, against)| left_of(against, world));
+        cuts.extend(due.iter().zip(made).filter_map(|((id, _), cut)| Some((*id, cut?))));
+        for (id, built) in laid {
+            if let Some(left) = cuts.remove(&id).and_then(|cut| cut.left) {
+                built.bodies = left.into_iter().flatten().collect();
+            }
+        }
     }
 }
 
@@ -651,6 +734,40 @@ mod tests {
         is("back", &drawn(&s, &s.weld_beads()), &alike);
     }
 
+    /// W60: the weld check tells of each weld that runs into one made before it, as information: the box corner's second
+    /// leaves the first what the two share, l^3 / 3 = 117.85 mm3; the third as much, and the second what is not the first's
+    /// already, l^3 / 3 - l^3 / 4 = 29.46. With the first deleted the third leaves the second all 117.85. Two fillets on
+    /// either side of a stem, which meet nowhere, tell nothing.
+    #[test]
+    fn a_weld_that_runs_into_another_is_told_w953() {
+        let told = |s: &mut Session| {
+            let checked = s.execute("inspect.weld_check", &json!({"enabled": true})).unwrap();
+            let rows = checked["findings"].as_array().unwrap().iter().filter(|f| f["rule"] == "runs_into");
+            let row = |f: &Value| {
+                assert_eq!(f["grade"], "ok", "{f}");
+                let text = f["text"].as_str().unwrap();
+                let into = text.split_once("runs into ").unwrap().1.split_once(',').unwrap().0;
+                let much = text.split_once(": ").unwrap().1.split_once(" mm³").unwrap().0;
+                format!("{} {into} {much}", f["number"].as_str().unwrap())
+            };
+            rows.map(row).collect::<Vec<_>>()
+        };
+        let mut s = box_corner();
+        assert_eq!(told(&mut s), ["W2 W1 117.85", "W3 W1 117.85", "W3 W2 29.46"]);
+        let first = s.doc.welds[0].id;
+        s.execute("weld.delete", &json!({"id":first})).unwrap();
+        assert_eq!(told(&mut s), ["W3 W2 117.85"]);
+
+        let mut s = Session::default();
+        boxed(&mut s, "Plate", [100.0, 60.0, 8.0], [0.0, 0.0, -8.0]);
+        boxed(&mut s, "Stem", [100.0, 8.0, 40.0], [0.0, 26.0, 0.0]);
+        for y in [26.0, 34.0] {
+            let weld = fillet(&s, "Stem", [50.0, y, 0.0], 4.0);
+            s.execute("weld.create", &weld).unwrap();
+        }
+        assert!(told(&mut s).is_empty());
+    }
+
     /// The window draws the welds whole at once and cut when that is done beside it; then it draws the same world.
     /// A command that ties the welds' parts before it moves them does not wait for a cut.
     #[test]
@@ -690,6 +807,25 @@ mod tests {
         s.execute("weld.create", &over).unwrap();
         is("the fillet", &drawn(&s, &s.weld_beads())[1..], &[3000.0]);
         assert!(s.weld_beads.lock().unwrap().shared.left.values().all(|(_, cut)| cut.left.is_none() && cut.refused == 0));
+    }
+
+    /// A move waits for no cut, which changes no part a weld ties; for beads out of date behind the cuts it does.
+    #[test]
+    fn a_move_waits_for_no_cut_but_for_a_bead_w591() {
+        let s = box_corner();
+        let _ = s.weld_beads();
+        let set = |on: bool| {
+            let mut held = s.weld_beads.lock().unwrap();
+            (held.building, held.shared.cutting) = (on, on);
+        };
+        set(true);
+        assert!(s.weld_beads_building() && !s.waits_for_weld_beads("solid.move"), "only cuts under way");
+        s.keep_early_weld(s.doc.welds[0].id, Vec::new());
+        s.weld_beads.lock().unwrap().before.clear();
+        assert!(s.waits_for_weld_beads("solid.move"), "a bead to be built after them");
+        set(false);
+        let l = leg(5.0);
+        is("built", &drawn(&s, &s.weld_beads()), &[2500.0, 2500.0 - two(l, l), 2000.0 - 2.0 * two(l, l) + l * l * l / 4.0]);
     }
 
     /// The box corner's first weld made a body lays its 2500 mm3 still: the others lay 2382.15 and 1852.69 as before,

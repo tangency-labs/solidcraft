@@ -1701,6 +1701,12 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             return true;
         }
         if key == state.previewed {
+            // (no toe angle is told in a design with an execution class: W69)
+            let mut built = built;
+            if let Ok(preview) = &mut built.beads {
+                let class = app.session.doc.weld_execution_class;
+                preview.notes = solidcraft_feature_weld::weld_grade::words_that_count(std::mem::take(&mut preview.notes), &preview.notices, class);
+            }
             // (told of a weld that does not build too: a size dragged too far can be dragged back)
             let (told, beads) = built.beads.as_ref().map_or((&[][..], &[][..]), |preview| (&preview.notices[..], &preview.beads[..]));
             state.jobs.found = members::look(&built);
@@ -4325,7 +4331,41 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
         WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.standard", text: Some(text), action: None }
     });
     let symbol = symbol.into_iter().chain(standard);
-    builder_notices(app, id).into_iter().chain(unknown).chain(symbol).collect()
+    builder_notices(app, id).into_iter().chain(unknown).chain(symbol).chain(level_notice(app, id)).chain(length_notices(app, id)).collect()
+}
+
+/// What the weld check says of the lengths weld `id` is laid in: gaps too wide, lengths too short (T253), none at an end (T332).
+fn length_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> {
+    let told = id.map_or_else(Vec::new, |id| app.session.weld_lengths_told(id));
+    let size = |mm: f64| crate::length_input::default(&app.session.doc, &format!("{mm:.2}"));
+    let worded = told.into_iter().filter_map(|row| {
+        let (value, limit, source) = (size(row.value?), size(row.limit?), row.source?);
+        let (message, text) = match row.rule {
+            "intermittent_ends" => ("ui.weld.notice.lengths_ends", tr!(app, "ui.weld.notice.lengths_ends", gap = &value, source = source)),
+            "member_ends" => {
+                ("ui.weld.notice.lengths_member", tr!(app, "ui.weld.notice.lengths_member", length = &value, limit = &limit, source = source))
+            }
+            "intermittent_gap" => {
+                ("ui.weld.notice.lengths_gap", tr!(app, "ui.weld.notice.lengths_gap", gap = &value, limit = &limit, source = source))
+            }
+            "fillet_length" => {
+                ("ui.weld.notice.lengths_short", tr!(app, "ui.weld.notice.lengths_short", length = &value, limit = &limit, source = source))
+            }
+            _ => return None,
+        };
+        Some(WeldNotice { kind: NoticeKind::Warn, message, text: Some(text), action: None })
+    });
+    worded.collect()
+}
+
+/// That weld `id`'s quality level is lower than the design's execution class asks for (W69).
+fn level_notice(app: &SolveApp, id: Option<u64>) -> Option<WeldNotice> {
+    let doc = &app.session.doc;
+    let weld = doc.welds.iter().find(|w| Some(w.id) == id)?;
+    let below = solidcraft_feature_weld::weld_grade::below_class(&weld.settings, doc.weld_execution_class?)?;
+    let source = "BS EN 1090-2:2008+A1:2011 7.6";
+    let text = tr!(app, "ui.weld.notice.level_below_class", has = below.has, asked = below.asked, class = below.class, source = source);
+    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.level_below_class", text: Some(text), action: None })
 }
 
 /// [`built_notices`], the builder's own alone.

@@ -136,7 +136,7 @@ mod tests {
             (json!({"weld_type":"fillet","size":{"z":5}}), true, Size::Leg(5.)),
             (json!({"weld_type":"fillet","size":{"z":5},"size_by_leg":false}), true, Size::Leg(5.)),
             (json!({"weld_type":"fillet","size":{"a":4},"size_by_leg":true}), false, Size::Throat(4.)),
-            // no size: the basic throat, 3 mm
+            // no size, picked on no sheet: the basic throat, 3 mm
             (json!({"weld_type":"fillet","size_by_leg":true}), false, Size::Throat(3.)),
             (json!({"weld_type":"fillet","size":{"a":4,"z":5}}), false, Size::Throat(4.)),
             (json!({"weld_type":"fillet","size":{"a":4,"z":5},"size_by_leg":true}), true, Size::Leg(5.)),
@@ -617,12 +617,13 @@ mod tests {
         // W40: both its parts were picked
         let members = reply["welds"][0].as_object_mut().and_then(|weld| weld.remove("members"));
         assert_eq!(members, Some(json!([{"part":"Web","found":false},{"part":"Base","found":false}])), "{reply}");
-        assert_eq!(reply["welds"], json!([{"id":id,"number":"W1","status":"built"}]), "{reply}");
+        assert_eq!(reply["welds"], json!([{"id":id,"number":"W1","status":"built","grade":"ok"}]), "{reply}");
         let web_feature = s.doc.features[1].id;
         s.execute("timeline.suppress", &json!({"feature":web_feature,"suppressed":true})).unwrap();
         let reply = status(&mut s);
         let entry = &reply["welds"][0];
         assert_eq!(entry["status"], "suppressed", "{reply}");
+        assert!(entry.get("grade").is_none(), "{reply}");
         assert!(entry["why"].as_str().is_some_and(|why| why.contains("Web") && why.contains("suppressed")), "{reply}");
         s.execute("timeline.suppress", &json!({"feature":web_feature,"suppressed":false})).unwrap();
         assert_eq!(status(&mut s)["welds"][0]["status"], "built");
@@ -662,7 +663,7 @@ mod tests {
         // W40: picked on the top sheet alone, it found the one under it
         assert_eq!(joined["members"], json!([{"part":"Top","found":false},{"part":"Bottom","found":true}]), "{joined}");
         let alone = spot(&mut s, "Lone", 80.0);
-        assert_eq!(alone["status"], "failed", "{alone}");
+        assert_eq!((&alone["status"], &alone["grade"]), (&json!("failed"), &json!("fault")), "{alone}");
         assert!(alone["why"].as_str().is_some_and(|why| why.contains("joins nothing")), "{alone}");
         assert!(alone.get("members").is_none(), "{alone}");
     }
@@ -732,6 +733,7 @@ mod tests {
         assert_eq!(entry["status"], "built", "{reply}");
         let notices = entry["notices"].as_array().unwrap_or_else(|| panic!("no notices: {reply}"));
         assert!(notices.iter().any(|n| n.as_str().is_some_and(|t| t.contains("0.15 mm") && t.contains("off the sheet before it"))), "{reply}");
+        assert_eq!(entry["grade"], "notice", "{reply}");
         assert_eq!(s.execute("weld.status", &json!({"id":id})).unwrap()["welds"][0]["notices"].as_array().map(Vec::len), Some(notices.len()));
     }
     /// #24180 W19: a built weld's notices the panel words come back as notes, a code and its
@@ -1170,6 +1172,11 @@ mod tests {
         assert_eq!(says(&s), (3.0, Some(Size::Throat(5.0)), None));
         let status = s.execute("weld.status", &json!({"id":id})).unwrap();
         assert!(has(&status["welds"][0]["notices"]), "{status}");
+        assert_eq!(status["welds"][0]["grade"], "ok", "as the user asked: {status}");
+        let checked = s.execute("inspect.weld_check", &json!({"enabled": true})).unwrap();
+        let row = checked["findings"].as_array().into_iter().flatten().find(|row| row["rule"] == "symbol").unwrap_or_else(|| panic!("{checked}"));
+        assert_eq!((&row["grade"], &row["text"], &checked["ok"]), (&json!("ok"), &json!(told), &json!(1)), "{checked}");
+        s.execute("inspect.weld_check", &json!({"enabled": false})).unwrap();
         let list = s.execute("weld.export", &json!({"format":"json"})).unwrap();
         let list: serde_json::Value = serde_json::from_str(list["text"].as_str().unwrap()).unwrap();
         assert_eq!(list["welds"][0]["sides"][0]["size"]["a"], 3.0, "the list says the weld");
@@ -2056,7 +2063,8 @@ pub struct WeldCreateParams {
     /// Type-specific positive sizes: a,z,z1,z2,h,h2,s,d,w,t,l,e (length expressions), n (unitless positive integer).
     /// h2: a fillet's second half's face height, with different_halves. A butt weld's t only with
     /// path (a floating groove's plate thickness). An edge weld's s is the thickness of its weld metal, the number
-    /// on its symbol; its width w is not on it.
+    /// on its symbol; its width w is not on it. Omitted: the type's basic sizes; a fillet picked on sheet has the
+    /// thinnest sheet's thickness as its leg z.
     #[serde(default)]
     pub size: Option<BTreeMap<String, LengthExpr>>,
     /// Face: standard (no surface finish given), flat, convex or concave. Default: flat for
@@ -3213,6 +3221,10 @@ pub struct WeldStatusEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub status: WeldStatusKind,
+    /// How it stands in the model: the worst of its notices, fault where it is not built. Left out for a suppressed
+    /// weld and one that is a body now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<super::weld_check::WeldGrade>,
     /// Why, in the builder's words: for every status but built.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
@@ -3220,7 +3232,8 @@ pub struct WeldStatusEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<WeldMember>,
     /// Built: what the weld's builder had to say about it, in the builder's words (a gap bridged,
-    /// a leg cut short), empty when it had nothing to say.
+    /// a leg cut short), and that its quality level is lower than the design's execution class asks for; empty when
+    /// there is nothing to say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<String>,
     /// no_longer_fits: the size that fits, its name among the weld's sizes (d, w, …).

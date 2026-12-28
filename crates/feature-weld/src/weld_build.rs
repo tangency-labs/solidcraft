@@ -115,6 +115,7 @@ mod rolled;
 mod round_joint;
 mod round_lap;
 mod round_seam;
+pub(crate) mod row_read;
 mod run_into;
 mod runs;
 mod sawn;

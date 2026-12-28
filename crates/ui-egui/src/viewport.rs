@@ -1426,6 +1426,7 @@ fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
     doc.hash(&mut h);
     app.session.colored_components.hash(&mut h);
     app.session.surface_types.hash(&mut h);
+    app.session.weld_check().hash(&mut h);
     world.hash(&mut h);
     view.hash(&mut h);
     h.finish()
@@ -2432,6 +2433,10 @@ fn shown_as_skin(app: &SolveApp, name: &str) -> bool {
 /// The process's texture body `name` is shown with (W73), where it is a weld's bead, the open
 /// Weld panel's preview of one, or a bead converted to a body and not changed since (W78).
 fn bead_look(app: &SolveApp, name: &str) -> Option<solidcraft_engine::doc::weld_process::Look> {
+    if app.session.weld_check() {
+        let fault = app.session.weld_bead_grade(name) == Some(solidcraft_engine::schema::weld_check::WeldGrade::Fault);
+        return fault.then_some(solidcraft_engine::doc::weld_process::CHECK_FAULT);
+    }
     if !app.preferences.process_textures {
         return None;
     }
@@ -2709,11 +2714,13 @@ fn hash_look(look: Option<&solidcraft_engine::doc::appearance::Look>, h: &mut im
 struct Colouring {
     components: bool,
     kernel: bool,
+    /// The Weld Check view's grades and colours ([`crate::weld_check_view::colouring`]).
+    welds: u64,
 }
 
 impl Colouring {
     fn of(s: &solidcraft_engine::Session) -> Colouring {
-        Colouring { components: s.colored_components.is_some(), kernel: s.surface_types }
+        Colouring { components: s.colored_components.is_some(), kernel: s.surface_types, welds: crate::weld_check_view::colouring(s) }
     }
 }
 
@@ -2776,7 +2783,7 @@ pub(crate) fn body_face_rgba(app: &SolveApp, b: &solidcraft_engine::doc::ModelBo
     let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
     let resolved = resolve_appearance(app, doc, b);
     let own = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
-    let base = if app.session.weld_beads_in_error().contains(&b.name) { Tokens::get().error } else { own };
+    let base = if !app.session.weld_check() && app.session.weld_beads_in_error().contains(&b.name) { Tokens::get().error } else { own };
     let faces = (0..b.body.face_count())
         .map(|f| c4(resolved.face_looks.get(&f).map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]))))
         .collect();
@@ -2785,6 +2792,17 @@ pub(crate) fn body_face_rgba(app: &SolveApp, b: &solidcraft_engine::doc::ModelBo
 
 fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody) -> ResolvedAppearance {
     let s = &app.session;
+    if let Some(grade) = s.weld_bead_grade(&b.name) {
+        // Weld Check: a weld's bead in its grade's colour, whatever else colours the view.
+        return ResolvedAppearance {
+            component: None,
+            body: Some(crate::weld_check_view::colour(&Tokens::get(), grade)),
+            opacity: 1.0,
+            display: app.display_opacity(&b.name),
+            face_looks: Default::default(),
+            pbr: None,
+        };
+    }
     if s.surface_types {
         // Surface Types: every face in its kind's colour, drawn solid; a plane keeps the theme's
         // body grey, whatever look, material or component colour the design gives it.
@@ -4625,8 +4643,16 @@ fn body_scene(
     let mut thread_budget = solidcraft_engine::cosmetic_threads::Budget::default();
     // The beads of welds that do not build now (Q24). Not a look of the appearance cache: a weld can stop building
     // with no edit of the design, which is what clears that.
-    let in_error = s.weld_beads_in_error();
-    let bead_looks = if app.preferences.process_textures && shaded { s.weld_bead_looks() } else { Default::default() };
+    // (in the Weld Check view they have their grade's red, as the legend)
+    let in_error = if s.weld_check() { Default::default() } else { s.weld_beads_in_error() };
+    let process_textures = app.preferences.process_textures && shaded && !s.weld_check();
+    let bead_looks = if process_textures {
+        s.weld_bead_looks()
+    } else if shaded && s.weld_check() {
+        s.weld_check_looks()
+    } else {
+        Default::default()
+    };
     for (b, (faded, identity, slots, copy, triangle_edge)) in shown.into_iter().zip(keyed) {
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
         // instance (whose faces those draw).
@@ -4698,7 +4724,7 @@ fn body_scene(
         let bead = bead_looks
             .get(&b.name)
             .copied()
-            .or_else(|| crate::dialogs_weld::preview_look(app, &b.name).filter(|_| app.preferences.process_textures && shaded))
+            .or_else(|| crate::dialogs_weld::preview_look(app, &b.name).filter(|_| process_textures))
             .filter(|_| !faded && !wire && !ghosted)
             .filter(|_| slots.faces != u32::MAX && slots.face_capacity as usize >= faces && thickness_of(app, b).is_none())
             .map(|look| {
@@ -8706,12 +8732,43 @@ pub fn selection_bounds(app: &SolveApp) -> Option<solidcraft_engine::geom::Aabb3
 }
 
 /// The box around weld `id`'s beads where they are drawn, or around the shown bodies it was converted
-/// to. None while none of them is shown.
+/// to; of a failed weld without a bead, around its picks ([`failed_weld_bounds`]). None while none of them is shown.
 pub(crate) fn weld_bounds(app: &SolveApp, id: u64) -> Option<solidcraft_engine::geom::Aabb3> {
     let st = crate::open_meshing::shown_world(app);
     let made_of_it = |feature: u64| app.session.doc.weld_bodies.iter().any(|b| b.weld == id && b.feature == feature);
     let bodies = st.bodies.iter().filter(|b| made_of_it(b.feature) && app.body_visible(&b.name)).map(|b| b.name.clone());
-    bounds_of(app, app.session.weld_bead_names(&[id]).into_iter().chain(bodies).map(|name| Sel::Body { name }))
+    let shown = app.session.weld_bead_names(&[id]).into_iter().chain(bodies);
+    bounds_of(app, shown.map(|name| Sel::Body { name })).or_else(|| failed_weld_bounds(app, id))
+}
+
+/// The box around the faces and edges weld `id`, which failed, was picked on: those still there, on parts on show.
+/// None for a weld that is hidden, suppressed, or put aside with a suppressed part, and in an exploded view, which
+/// shows no welds.
+fn failed_weld_bounds(app: &SolveApp, id: u64) -> Option<solidcraft_engine::geom::Aabb3> {
+    let suppressed = app.session.doc.welds.iter().find(|w| w.id == id)?.suppressed;
+    if suppressed || app.session.weld_hidden(id) || app.session.welds_folder_hidden() || !app.session.exploded.is_empty() {
+        return None;
+    }
+    app.session.weld_problem(id)?;
+    let (now, gone) = app.session.weld_to_edit(id)?;
+    let st = crate::open_meshing::shown_world(app);
+    // a pick saved without a point is a face, and `gone` leaves it out: it is there while its name is that index's
+    let named_so = |pick: &solidcraft_engine::doc::weld::WeldPick| {
+        let part = pick.body.as_deref().and_then(|body| st.body(body));
+        let (Some(part), Some(index), Some(name)) = (part, pick.index, &pick.name) else { return false };
+        solidcraft_engine::doc::naming::face_names(part).get(index) == Some(name)
+    };
+    let there = |pick: &solidcraft_engine::doc::weld::WeldPick| {
+        if pick.edge.is_some() || pick.face.is_some() { !gone.contains(pick) } else { named_so(pick) }
+    };
+    let picks = now.picks.into_values().flatten().filter(there).filter_map(|pick| {
+        let (body, index) = (pick.body.filter(|body| app.body_visible(body))?, pick.index?);
+        Some(match pick.edge {
+            Some(at) => Sel::Edge { body, index, point: at.into() },
+            None => Sel::Face { body, index, point: pick.face.unwrap_or_default().into() },
+        })
+    });
+    bounds_of(app, picks)
 }
 
 /// The box around the geometry a feature made (its bodies, or its faces on bodies later features
@@ -12900,6 +12957,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !card {
         paint_thickness_balls(app, &painter, &proj, &t);
         legends.extend(crate::viewport_details::legacy_legends(app, ui, overlay_rect));
+        crate::weld_check_view::take_click(app, ui.ctx());
         if let Some(node) = crate::modules::viewport_overlay::placement_note(app) {
             crate::ui_kit::present::viewport_overlay::note(&painter, overlay_rect, &node);
         }

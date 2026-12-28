@@ -567,6 +567,7 @@ mod viewport_details;
 mod viewport_layout;
 mod viewport_status;
 mod viewport_status_fixture;
+mod weld_check_view;
 mod weld_drag;
 mod weld_export;
 mod weld_figures;
@@ -3973,7 +3974,7 @@ impl SolveApp {
             }
             return;
         }
-        if id == "inspect.colored_components" || id == "inspect.surface_types" {
+        if matches!(id, "inspect.colored_components" | "inspect.surface_types" | "inspect.weld_check") {
             drop(self.run(id, serde_json::json!({})));
             return;
         }

@@ -38,6 +38,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("inspect.section.show", "shows a saved section view"),
     ("inspect.surface_types", "turns surface type colours on or off in the view"),
     ("inspect.thickness", "turns the thickness analysis on in the view, measured by the app's own worker"),
+    ("inspect.weld_check", "turns the weld check colours on or off in the view"),
     ("inspect.zebra", "turns a surface analysis on in the view"),
     // What a copy has not.
     ("component.links", "resolves linked files against the design's file path, which a copy has not"),
