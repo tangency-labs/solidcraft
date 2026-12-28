@@ -252,6 +252,30 @@ fn a_note_on_an_edge_can_end_where_it_was_picked_and_follows_the_edge() {
     ends_at(&grown, [25.0, 0.0, 0.0]);
 }
 
+#[test]
+fn joint_callout_kind_and_text_edits_finish_the_active_sheet_sketch() {
+    let (mut s, sheet, view, [bracket, _]) = placed();
+    let note = on_edge(&mut s, view, bracket)["note"].clone();
+    run(&mut s, EDIT, json!({"note": note, "set": {"joint": "folded"}}));
+
+    for (name, set, field) in [
+        ("Designation", json!({"content": "OP-17"}), "content"),
+        ("Kind", json!({"joint": "pressed"}), "joint"),
+        ("Clear", json!({"joint": null}), "joint"),
+    ] {
+        let made = run(&mut s, "drawing.sketch.create", json!({"owner": ids::encode(sheet), "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 10], [20, 10]]}));
+        let sketch = s.active_sheet_sketch.as_ref().unwrap().sketch;
+        assert_eq!(made["sketch"], ids::encode(sketch));
+        let reply = run(&mut s, EDIT, json!({"note": note, "set": set}));
+        assert_eq!(reply["changed"], json!([field]));
+        assert_eq!(reply["finished_sketch"], name);
+        assert!(s.active_sheet_sketch.is_none());
+        assert_eq!(s.take_sketch_finish_event().unwrap().sketch, sketch);
+        assert!(s.take_sketch_finish_event().is_none());
+    }
+}
+
 /// #37704: a drawing can identify a joint on an ordinary solid. Only the kind changes, so the
 /// designation and the point picked a quarter of the way along the edge stay on the plot.
 #[test]
