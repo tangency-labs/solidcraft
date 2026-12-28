@@ -408,6 +408,7 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
         size,
         options,
         split,
+        in_turn,
         ..
     } = steps;
     let sizes = vec![size; at.len()];
@@ -421,7 +422,7 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
         &[],
         Corners::Filled,
         options,
-        InTurn::Yes,
+        in_turn,
         split,
     ) {
         Ok(made) => made.made,
@@ -563,7 +564,28 @@ pub(super) fn blend_into_walls(
         // the part without the walls (each set that meets in corners a blend of its own),
         // and, where a wall's foot is left open, every other picked edge next, on what
         // those left. `None` where no order builds them all
-        let order = turns(b, &picked, &columns)?;
+        let order = turns(k, b, &picked, &columns, size)?;
+        // the loops' columns on the faces whose every foot closes into a loop, alone, and their
+        // order (see below)
+        let closed: Vec<WallColumn> = if !no_room && columns.iter().any(WallColumn::open) {
+            columns
+                .iter()
+                .filter(|c| {
+                    !c.open()
+                        && !columns
+                            .iter()
+                            .any(|o| o.open_ends.is_some() && o.face == c.face)
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let closed = if closed.is_empty() {
+            None
+        } else {
+            turns(k, b, &picked, &closed, size)?
+        };
         let mut mids = Vec::with_capacity(picked.len());
         for &e in &picked {
             match edge_point(k, b, e)? {
@@ -578,10 +600,10 @@ pub(super) fn blend_into_walls(
         };
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
         Ok(Ok::<_, Error>(Some((
-            columns, spheres, picked, mids, order, ends, expect,
+            columns, spheres, picked, mids, order, closed, ends, expect,
         ))))
     })??;
-    let Some((columns, spheres, picked, mids, order, ends, expect)) = planned else {
+    let Some((columns, spheres, picked, mids, order, closed, ends, expect)) = planned else {
         return Ok(None);
     };
     let ends = ends.as_deref();
@@ -624,13 +646,15 @@ pub(super) fn blend_into_walls(
         split,
         square_only,
         pieces,
+        in_turn: InTurn::Yes,
     };
     // (#36232) with walls on a sphere alone the flat faces' columns are not tried
     if let Some(order) = order.as_ref().filter(|_| !columns.is_empty()) {
         let first: Vec<Set> = order.first.iter().map(|set| through(set)).collect();
         let second = through(&order.second);
+        let columns = &order.columns;
         if let Some(&at) = first.iter().flat_map(|set| &set.mids).next() {
-            let built = build(&snapshot, &columns, &[], &first, &second, steps);
+            let built = build(&snapshot, columns, &[], &first, &second, steps);
             // another opening within the columns' outlines (the next window, a thin wall
             // away), or another feature within one carried on past a leaning wall: once more
             // with the outlines close beside the walls, where the first gave nothing
@@ -684,30 +708,19 @@ pub(super) fn blend_into_walls(
     // (a face with a foot left open on a cylinder had no plan), every picked edge in the one
     // blend. The refusal stands only where those refuse too. A blend refused for no room was
     // not built before them, and is built with them only
-    if !no_room && columns.iter().any(WallColumn::open) {
-        let closed: Vec<WallColumn> = columns
-            .iter()
-            .filter(|c| {
-                !c.open()
-                    && !columns
-                        .iter()
-                        .any(|o| o.open_ends.is_some() && o.face == c.face)
-            })
-            .cloned()
-            .collect();
-        if !closed.is_empty() {
-            match build(
-                &snapshot,
-                &closed,
-                &[],
-                &[every_edge()],
-                &through(&[]),
-                steps,
-            ) {
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-                Ok(Some(Built::Made(out, made))) => return take(&out, made),
-                Ok(Some(Built::TooLarge { .. }) | None) | Err(_) => {}
-            }
+    if let Some(order) = &closed {
+        let first: Vec<Set> = order.first.iter().map(|set| through(set)).collect();
+        match build(
+            &snapshot,
+            &order.columns,
+            &[],
+            &first,
+            &through(&order.second),
+            steps,
+        ) {
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(Some(Built::Made(out, made))) => return take(&out, made),
+            Ok(Some(Built::TooLarge { .. }) | None) | Err(_) => {}
         }
     }
     // (#36232) walls on a sphere, with the flat faces' columns: only where those alone do not
@@ -717,7 +730,7 @@ pub(super) fn blend_into_walls(
     if !spheres.is_empty() {
         let (flat, first, second) = match &order {
             Some(order) => (
-                columns.clone(),
+                order.columns.clone(),
                 order.first.iter().map(|set| through(set)).collect(),
                 through(&order.second),
             ),
@@ -841,6 +854,10 @@ struct Steps<'a> {
     square_only: bool,
     /// Which edges are blended where the cut parts a picked one.
     pieces: Pieces<'a>,
+    /// Whether the blend is one that is never itself built in turns or into walls: every one but
+    /// that after the walls are given back beside loops alone, whose edges can run into walls of
+    /// their own (a plate with a post on each side).
+    in_turn: InTurn,
 }
 
 /// What [`build`] made of the planned columns.
@@ -1174,11 +1191,18 @@ fn build(
     }
     // (SolidCraft #18424) the picked edges blended next, on what the first blends left, the
     // walls given back: those past a foot's end, each ending there as a blend ends alone,
-    // and those that meet no edge of a planned face
+    // and those that meet no edge of a planned face. Beside loops alone, those whose blend the
+    // walls given back would undo
     if let Some(&at) = second.mids.first() {
-        match blend_through(&out, snapshot, second, first.len(), tolerance, inner, None)? {
+        let after = Steps {
+            in_turn: if open { InTurn::Yes } else { InTurn::No },
+            ..inner
+        };
+        match blend_through(&out, snapshot, second, first.len(), tolerance, after, None)? {
             Through::Made => {}
-            // too large on the body with its walls: the kernel's reason kept, and its edge
+            // too large on the body with its walls: the kernel's reason kept, and its edge.
+            // Beside loops alone, the refusal the blend had with its walls stands
+            Through::TooLarge { .. } if !open => return Ok(None),
             Through::TooLarge { why, at: found } => {
                 return Ok(Some(Built::TooLarge {
                     at: found.unwrap_or(at),
