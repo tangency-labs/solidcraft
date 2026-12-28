@@ -750,11 +750,11 @@ fn modelled_tongue(s: &mut Session) {
 /// #11903's Recognize route: a bend modelled on the edge of an opening is read as a bend, the
 /// plate running on to its sharp into the opening as it does along its outline (refused before:
 /// "meets a modelled bend along an edge that is not on a line of its outline"). Under a rule of
-/// its own T 2 and R 2 (K 0.44, reliefs 2 x 1) the solid is kept, but for the rule's bend reliefs
-/// behind the bend's ends, where the plate runs on past them along the opening's edge, as it does
-/// past a bend on its outline: 2 x 2 x 1 x T. One bend, 90°, 20 long, BA = (π/2)(R + K T), and
-/// one shell. The flat is the plate, 100 x 60, with one cut-out, the opening less the tongue laid
-/// flat in it, 20 x (20 + BA), and the reliefs.
+/// its own T 2 and R 2 (K 0.44, reliefs 2 x 1) the solid is kept as it is: the opening's edge runs
+/// on past the bend's ends exactly along the start of the bend, so no plate lies beside the bend
+/// and no relief is cut. One bend, 90°, 20 long, BA = (π/2)(R + K T), and one shell. The flat is
+/// the plate, 100 x 60, with one cut-out, the opening less the tongue laid flat in it,
+/// 20 x (20 + BA).
 #[test]
 fn a_tongue_bent_up_from_an_opening_is_recognized() {
     let mut s = Session::default();
@@ -765,8 +765,7 @@ fn a_tongue_bent_up_from_an_opening_is_recognized() {
     let solid = 100.0 * 60.0 * 2.0 - 27.0 * 24.0 * 2.0 + pi / 4.0 * (4.0 * 4.0 - 2.0 * 2.0) * 20.0 + 2.0 * 20.0 * 20.0;
     assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
     run(&mut s, "sheet.recognize", json!({"body": "Part", "rule": "Tongue"}));
-    let reliefs = 2.0 * 2.0 * 1.0 * 2.0;
-    assert!(rel(volume(&mut s), solid - reliefs) < 1e-9, "{} vs {}", volume(&mut s), solid - reliefs);
+    assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
     let m = run(&mut s, "inspect.measure", json!({}));
     assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
     let ba = FRAC_PI_2 * (2.0 + 0.44 * 2.0);
@@ -783,7 +782,7 @@ fn a_tongue_bent_up_from_an_opening_is_recognized() {
     );
     assert!(same_size(flat_size(&mut s), (100.0, 60.0), 1e-6), "{:?}", flat_size(&mut s));
     assert_eq!(f["cutout_shapes"].as_array().map_or(0, Vec::len), 1, "{f}");
-    let area = 100.0 * 60.0 - 27.0 * 24.0 + 20.0 * (20.0 + ba) - 2.0 * 2.0 * 1.0;
+    let area = 100.0 * 60.0 - 27.0 * 24.0 + 20.0 * (20.0 + ba);
     run(&mut s, "sheet.unfold", json!({}));
     assert!(rel(volume(&mut s) / 2.0, area) < 1e-9, "flat {} vs {area}", volume(&mut s) / 2.0);
 }
@@ -792,8 +791,8 @@ fn a_tongue_bent_up_from_an_opening_is_recognized() {
 /// thick with a 40 x 55 opening, and a tongue 36 wide bent up 90° (R 2) from the opening's edge,
 /// 40 high, its top corners rounded R 13. Under a rule of its own T 2 and R 2 (K 0.44, reliefs
 /// 2 x 1) it folds back up where the body has it, as the same tongue with square corners does: the
-/// solid is kept but for the rule's two reliefs (2 x 1 x T each), one bend, 90°, 36 long, standing
-/// 40 high, and the flat is the plate, 70 x 110, with one cut-out, the opening less the tongue laid
+/// solid is kept as it is (the opening's edge runs along the start of the bend, so no relief is
+/// cut), one bend, 90°, 36 long, standing 40 high, and the flat is the plate, 70 x 110, with one cut-out, the opening less the tongue laid
 /// flat in it, 36 x (36 + BA) less its rounded corners. The rounds put the tongue's face before
 /// the plate's in the body's faces, so the tongue is the bend's `a` panel; read off it by how far
 /// the plate reaches (on past the tongue's face both ways round the opening, furthest beyond it),
@@ -819,8 +818,7 @@ fn a_tongue_with_a_rounded_end_bent_up_from_an_opening_is_recognized() {
     let solid = 70.0 * 110.0 * 2.0 - 40.0 * 55.0 * 2.0 + pi / 4.0 * (4.0 * 4.0 - 2.0 * 2.0) * 36.0 + 2.0 * 36.0 * 36.0 - 2.0 * 2.0 * corner;
     assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
     run(&mut s, "sheet.recognize", json!({"body": "Part", "rule": "Tab"}));
-    let reliefs = 2.0 * 2.0 * 1.0 * 2.0;
-    assert!(rel(volume(&mut s), solid - reliefs) < 1e-9, "{} vs {}", volume(&mut s), solid - reliefs);
+    assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
     let m = run(&mut s, "inspect.measure", json!({}));
     assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
     let (lo, hi) = bbox(&mut s);
@@ -839,7 +837,7 @@ fn a_tongue_with_a_rounded_end_bent_up_from_an_opening_is_recognized() {
     );
     assert!(same_size(flat_size(&mut s), (70.0, 110.0), 1e-6), "{:?}", flat_size(&mut s));
     assert_eq!(f["cutout_shapes"].as_array().map_or(0, Vec::len), 1, "{f}");
-    let area = 70.0 * 110.0 - 40.0 * 55.0 + 36.0 * (36.0 + ba) - 2.0 * corner - 2.0 * 2.0 * 1.0;
+    let area = 70.0 * 110.0 - 40.0 * 55.0 + 36.0 * (36.0 + ba) - 2.0 * corner;
     run(&mut s, "sheet.unfold", json!({}));
     assert!(rel(volume(&mut s) / 2.0, area) < 1e-9, "flat {} vs {area}", volume(&mut s) / 2.0);
 }
@@ -892,10 +890,9 @@ fn strips_jogged_alike_between_two_plates_close_their_rings_and_are_recognized()
 /// at …: not a plate of even thickness"). That face is only the end of a wall of the sheet (a rim
 /// between the leg's two sides, 2 apart), and the leg's faces run round its bend to the plate's
 /// other side: the tongue is read as from the plate's outside face, with the same values as
-/// `a_tongue_bent_up_from_an_opening_is_recognized`: the solid kept but for the rule's two
-/// reliefs, one shell, one bend of 90°, R 2, 20 long, BA = (π/2)(R + K T), and the flat 100 x 60,
-/// its area the plate's less the opening, plus the tongue laid flat, 20 x (20 + BA), less the
-/// reliefs.
+/// `a_tongue_bent_up_from_an_opening_is_recognized`: the solid kept as it is,
+/// one shell, one bend of 90°, R 2, 20 long, BA = (π/2)(R + K T), and the flat 100 x 60, its area
+/// the plate's less the opening, plus the tongue laid flat, 20 x (20 + BA).
 #[test]
 fn a_tongue_is_recognized_from_the_face_it_bends_up_from() {
     let mut s = Session::default();
@@ -905,8 +902,7 @@ fn a_tongue_is_recognized_from_the_face_it_bends_up_from() {
     let pi = std::f64::consts::PI;
     let solid = 100.0 * 60.0 * 2.0 - 27.0 * 24.0 * 2.0 + pi / 4.0 * (4.0 * 4.0 - 2.0 * 2.0) * 20.0 + 2.0 * 20.0 * 20.0;
     run(&mut s, "sheet.recognize", json!({"body": "Part", "face": [10, 0, 2], "rule": "Tongue"}));
-    let reliefs = 2.0 * 2.0 * 1.0 * 2.0;
-    assert!(rel(volume(&mut s), solid - reliefs) < 1e-9, "{} vs {}", volume(&mut s), solid - reliefs);
+    assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
     let m = run(&mut s, "inspect.measure", json!({}));
     assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
     let ba = FRAC_PI_2 * (2.0 + 0.44 * 2.0);
@@ -922,7 +918,7 @@ fn a_tongue_is_recognized_from_the_face_it_bends_up_from() {
         "{bends:?}"
     );
     assert!(same_size(flat_size(&mut s), (100.0, 60.0), 1e-6), "{:?}", flat_size(&mut s));
-    let area = 100.0 * 60.0 - 27.0 * 24.0 + 20.0 * (20.0 + ba) - 2.0 * 2.0 * 1.0;
+    let area = 100.0 * 60.0 - 27.0 * 24.0 + 20.0 * (20.0 + ba);
     run(&mut s, "sheet.unfold", json!({}));
     assert!(rel(volume(&mut s) / 2.0, area) < 1e-9, "flat {} vs {area}", volume(&mut s) / 2.0);
 }
