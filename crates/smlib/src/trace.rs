@@ -377,7 +377,7 @@ mod tests {
     #[test]
     fn extend_flat_sheet_records_the_edges_it_moved() {
         let at = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [14.0, 6.0, 0.0], [5.0, 12.0, 0.0], [-4.0, 6.0, 0.0]];
-        let side = |i: usize| crate::Curve::Line { start: at[i], end: at[(i + 1) % 5] };
+        let side = |i: usize| crate::sweeps::Curve::Line { start: at[i], end: at[(i + 1) % 5] };
         let sheet = Brep::planar_faces(&[2, 0, 3, 1, 4].map(side)).unwrap();
         let mut another = 0;
         for i in 0..5 {

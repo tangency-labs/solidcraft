@@ -367,12 +367,16 @@ fn alone(out: Body) -> (Body, Vec<usize>) {
     (out, Vec::new())
 }
 
+/// Whether `face` lies on a plane.
+fn is_flat(face: &brep::Face) -> bool {
+    matches!(face.surface, brep::Surface::Plane { .. } | brep::Surface::PlaneThrough { .. })
+}
+
 /// One planar face, one loop of straight edges: what [`crate::surfaces::extend`] takes.
 fn plain_planar(record: &brep::Brep) -> bool {
     let [face] = record.faces.as_slice() else { return false };
     let [brep::Loop::Edges { edges }] = face.loops.as_slice() else { return false };
-    matches!(face.surface, brep::Surface::Plane { .. } | brep::Surface::PlaneThrough { .. })
-        && edges.iter().all(|u| record.edges.get(u.edge as usize).is_some_and(|e| matches!(e.curve, brep::Curve::Line { .. })))
+    is_flat(face) && edges.iter().all(|u| record.edges.get(u.edge as usize).is_some_and(|e| matches!(e.curve, brep::Curve::Line { .. })))
 }
 
 /// Each record edge's curve.
@@ -1812,37 +1816,48 @@ fn one_face(
         solidcraft_smlib::Error::ExtendTooFar { largest, why } => Refusal::TooFar { at, distance, why, largest },
         e => Refusal::Other(one_face_error(e, at, distance)),
     };
-    // The edges of a flat face all move at once: one moved after another would carry the last
-    // one's neighbours on straight, though they are picked too. A flat face has no notes.
-    let points: Vec<[f64; 3]> = at.iter().map(|p| [p.x, p.y, p.z]).collect();
-    let together = sheet.extend_flat_sheet(&points, reach, distance).map_err(|e| refusal(e, None))?;
-    let one_by_one = if let Some(next) = together {
-        sheet = next;
-        moved = picks.iter().copied().collect();
-        &[]
-    } else {
-        at
-    };
-    for (i, p) in one_by_one.iter().enumerate() {
-        let edge = picks.get(i).copied().flatten().filter(|e| !picks.iter().take(i).any(|ahead| *ahead == Some(*e)));
-        let on = match (i, edge) {
-            (1.., Some(edge)) => still_there(body, &sheet, ob.as_ref(), edge, *p)?,
-            _ => *p,
-        };
-        // (a point that picks what one ahead of it did picks again on the sheet as it is now)
-        let edge = if i == 0 || edge.is_some() { edge } else { picked_now(&sheet, ob.as_ref(), on, reach)? };
-        moved = moved.zip(edge).map(|(mut moved, edge)| {
-            moved.insert(edge);
-            moved
-        });
-        let extended = if keep_side_splits {
-            sheet.extend_sheet_keeping_splits([on.x, on.y, on.z], reach, distance, how, measure)
-        } else {
-            sheet.extend_sheet_measured([on.x, on.y, on.z], reach, distance, how, measure)
-        };
-        let (next, note) = extended.map_err(|e| refusal(e, Some(*p)))?;
-        sheet = next;
-        notes.extend(note.and_then(|n| said(n, *p)));
+    for step in steps(body.record(), &picks) {
+        // where each point of this step picks now
+        let mut on = Vec::new();
+        for &i in &step {
+            let Some(p) = at.get(i).copied() else { continue };
+            let edge = picks.get(i).copied().flatten().filter(|e| !picks.iter().take(i).any(|ahead| *ahead == Some(*e)));
+            let now = match (i, edge) {
+                (1.., Some(edge)) => still_there(body, &sheet, ob.as_ref(), edge, p)?,
+                _ => p,
+            };
+            on.push((i, p, edge, now));
+        }
+        // (an edge named again moves once)
+        let points: Vec<[f64; 3]> = on.iter().filter(|(_, _, edge, _)| edge.is_some()).map(|(.., now)| [now.x, now.y, now.z]).collect();
+        if points.len() > 1 {
+            // (a flat face has no notes)
+            if let Some(next) = sheet.extend_flat_sheet(&points, reach, distance).map_err(|e| refusal(e, None))? {
+                sheet = next;
+                let edges: Option<Vec<usize>> = step.iter().map(|&i| picks.get(i).copied().flatten()).collect();
+                moved = moved.zip(edges).map(|(mut moved, edges)| {
+                    moved.extend(edges);
+                    moved
+                });
+                continue;
+            }
+        }
+        for (i, p, edge, on) in on {
+            // (a point that picks what one ahead of it did picks again on the sheet as it is now)
+            let edge = if i == 0 || edge.is_some() { edge } else { picked_now(&sheet, ob.as_ref(), on, reach)? };
+            moved = moved.zip(edge).map(|(mut moved, edge)| {
+                moved.insert(edge);
+                moved
+            });
+            let extended = if keep_side_splits {
+                sheet.extend_sheet_keeping_splits([on.x, on.y, on.z], reach, distance, how, measure)
+            } else {
+                sheet.extend_sheet_measured([on.x, on.y, on.z], reach, distance, how, measure)
+            };
+            let (next, note) = extended.map_err(|e| refusal(e, Some(p)))?;
+            sheet = next;
+            notes.extend(note.and_then(|n| said(n, p)));
+        }
     }
     let (out, order) = body_from_smlib_ordered(&sheet)?;
     let history = match (ob, order) {
@@ -1858,6 +1873,36 @@ fn one_face(
         _ => None,
     };
     Ok((out.with_checked_history(history, &crate::record::counts(&[body])), notes, moved))
+}
+
+/// The points of `picks` (the edge of one-face `r` each picks) in the steps they are extended in, one
+/// step after another. On a flat face, picked edges that adjoin round its outline are one step, moved
+/// at once: one moved after another would carry the last one's neighbours on straight, though they are
+/// picked too (#42126). Edges with an edge that is not picked between them are steps of their own: the
+/// two of a stair moved at once can run into the outline between them. Elsewhere, and where an edge
+/// cannot be told, every point is a step.
+fn steps(r: &brep::Brep, picks: &[Option<usize>]) -> Vec<Vec<usize>> {
+    let flat = r.faces.first().is_some_and(is_flat);
+    let edge = |i: usize| picks.get(i).copied().flatten().filter(|_| flat);
+    // (an edge that is not in the outer loop has no neighbours here; extending it says why not)
+    let beside = |e: usize| next_to(r, 0, e).unwrap_or_default().into_iter().map(|(side, _)| side);
+    let mut left: Vec<usize> = (0..picks.len()).collect();
+    let mut steps = Vec::new();
+    while let Some(&first) = left.first() {
+        let mut step = Vec::new();
+        let mut next = vec![first];
+        left.retain(|&i| i != first);
+        while let Some(i) = next.pop() {
+            step.push(i);
+            let near: BTreeSet<usize> = edge(i).into_iter().flat_map(|e| beside(e).chain([e])).collect();
+            let (joined, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|&k| edge(k).is_some_and(|e| near.contains(&e)));
+            next.extend(joined);
+            left = rest;
+        }
+        step.sort_unstable();
+        steps.push(step);
+    }
+    steps
 }
 
 /// The record edge of the body `now` was made from, its edges numbered as `order` says, that the edge
@@ -4389,6 +4434,34 @@ mod tests {
         let out = extend_surface(&slot, &ends, &natural(3.0)).unwrap();
         assert!(rel(area(&out), 30.0 * 16.0 + PI * 60.0) < 1e-9, "{}", area(&out));
         assert_eq!(edges(&out), 5);
+    }
+
+    /// Picked edges with others between them move one after another (#42126): the two right-hand edges
+    /// of a stair, the longer step first, extended up to x = 80 fill its 80 x 40 rectangle; a corner's
+    /// round picked with the short side opposite, by 5 mm, in either order, takes 225π/4 for its 100 as
+    /// the sides beside it run on to its circle of radius 15, and the side a strip 5 x 60.
+    #[test]
+    fn picked_edges_that_do_not_adjoin_extend_one_after_another() {
+        let (p, line) = (Vec2::new, |a, b| Seg2::Line { a, b });
+        let sheet = |segs| patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs }, holes: vec![] }).unwrap();
+        let stair = [p(0.0, 0.0), p(60.0, 0.0), p(60.0, 20.0), p(40.0, 20.0), p(40.0, 40.0), p(0.0, 40.0)];
+        let stair = patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&stair), holes: vec![] }).unwrap();
+        let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(80.0, 0.0, 0.0), Vec3::X).unwrap());
+        let picks = [Vec3::new(60.0, 10.0, 0.0), Vec3::new(40.0, 30.0, 0.0)];
+        let out = extend_surface(&stair, &picks, &with(ExtendMode::Natural, ExtendLimit::UpTo(&tool), true)).unwrap();
+        assert!(rel(area(&out), 3200.0) < 1e-9, "{}", area(&out));
+        let rounded = sheet(vec![
+            line(p(0.0, 0.0), p(100.0, 0.0)),
+            line(p(100.0, 0.0), p(100.0, 50.0)),
+            Seg2::Arc { center: p(90.0, 50.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 },
+            line(p(90.0, 60.0), p(0.0, 60.0)),
+            line(p(0.0, 60.0), p(0.0, 0.0)),
+        ]);
+        let (round, side) = (Vec3::new(90.0 + 5.0 * SQRT_2, 50.0 + 5.0 * SQRT_2, 0.0), Vec3::new(0.0, 30.0, 0.0));
+        for picks in [[round, side], [side, round]] {
+            let out = extend_surface(&rounded, &picks, &natural(5.0)).unwrap();
+            assert!(rel(area(&out), 6000.0 - 100.0 + 56.25 * PI + 300.0) < 1e-9, "{picks:?}: {}", area(&out));
+        }
     }
 
     /// Picked edges that meet at a sharp corner move together too, a curved one as a straight one
