@@ -881,19 +881,30 @@ fn a_normal_plane_coil_grooves_a_bore_without_absorbing_its_thin_mouth_strips() 
         let report = result.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "R={radius}: {}", report.text);
         assert_eq!(result.solid_count().unwrap(), 1);
+        result.to_record().unwrap().0.faces.len()
     };
+    // The strips are too thin for the volume to miss them. At every radius the same section
+    // runs through the same turns, so the ring has the same faces, strips included, as at
+    // the neighbouring radii that always built.
+    let hypotenuse = 31.0_f64.hypot(h);
+    let faces = run(31.0, 31.0 / hypotenuse, h / hypotenuse, 1.0);
     // The issue's exact frame and its reflection, including the reversed screw axis.
     for mirror in [1.0, -1.0] {
-        run(32.0, 0.9998021657862524, 0.01989043209985809, mirror);
+        assert_eq!(
+            run(32.0, 0.9998021657862524, 0.01989043209985809, mirror),
+            faces,
+            "mirror={mirror}"
+        );
     }
     // Both one-last-bit frames in the comments must agree on the geometry.
     for c in [0.9998346186948722, 0.9998346186948721] {
-        run(35.0, c, 0.018186128210250202, 1.0);
+        assert_eq!(run(35.0, c, 0.018186128210250202, 1.0), faces, "c={c}");
     }
-    // The third reported radius, and the working neighbours, which must stay as they are.
-    for radius in [31.0_f64, 33.0, 34.0] {
+    // The third reported radius, and the other working neighbour, which must stay as it is.
+    for radius in [33.0_f64, 34.0] {
         let hypotenuse = radius.hypot(h);
-        run(radius, radius / hypotenuse, h / hypotenuse, 1.0);
+        let count = run(radius, radius / hypotenuse, h / hypotenuse, 1.0);
+        assert_eq!(count, faces, "R={radius}");
     }
 }
 
