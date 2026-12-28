@@ -629,7 +629,7 @@ fn one_face(
                     None
                 };
                 if let Some(made) = along {
-                    return Ok(finish_curved_trim(k, b, f, picked, made)?.map(plain));
+                    return Ok(finish_curved_trim(k, b, f, made)?.map(plain));
                 }
                 return Ok(curved_trim_grown(k, b, f, picked, how, distance, true)?.map(plain));
             }
@@ -818,7 +818,7 @@ fn curved_trim_grown(
     } else {
         extend_trim_past_the_sides_told(k, b, f, picked, distance, how)
     };
-    finish_curved_trim(k, b, f, picked, grown)
+    finish_curved_trim(k, b, f, grown)
 }
 
 /// Carries the source's attributes onto a curved trim's result, with the same typed refusals
@@ -827,7 +827,6 @@ fn finish_curved_trim(
     k: &mut Kernel,
     b: &Brep,
     f: FaceId,
-    picked: EdgeId,
     grown: solidcore::Result<TrimExtension>,
 ) -> solidcore::Result<Result<Brep>> {
     let made = match grown {

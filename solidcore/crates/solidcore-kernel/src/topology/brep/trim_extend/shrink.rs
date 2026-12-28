@@ -156,9 +156,11 @@ fn too_far(refusal: ExtendRefusal) -> SolidError {
 ///   normal, an edge curve that cannot be offset, a picked edge with a corner within it (or where
 ///   it closes, the loop's only edge), a picked edge that is one piece of a curve kept in several
 ///   edges ([`parts_a_curve`]), an inner corner at the moved edge's end or a smooth one
-///   whose next edge never meets it ([`side_met`]), a closed edge that turns at the seam of its
-///   surface, an edge that ends on the seam with the face going on beside it, a face rebuilt that
-///   is not valid for any other reason;
+///   whose next edge never meets it ([`side_met`]), a next edge whose first meeting with the moved
+///   one was not found ([`runs_past`]; the search for the longest distance takes such a distance for
+///   one that does not build, so it can name a shorter one than the longest, or none), a closed edge
+///   that turns at the seam of its surface, an edge that ends on the seam with the face going on
+///   beside it, a face rebuilt that is not valid for any other reason;
 /// - `NotConverged`: an offset or a geodesic not within a tenth of the body's tolerance, or a moved
 ///   edge not proved clear of itself;
 /// - those of the curve, intersection and face constructors.
@@ -644,6 +646,29 @@ fn dips(
     Ok(!is_straight(&u.curve, tol)? && comes_back(k, &u.curve, [start, to], from, later, tol)?)
 }
 
+/// The refusal of [`runs_past`].
+const NOT_MET: &str =
+    "the edge next to it runs past the moved edge, and where the two first meet was not found";
+
+/// Whether the edge `u`, on the way from the corner the walk reaches it at to its parameter `to`,
+/// where the moved edge is found to meet it first (or its far end, where none is found), lies more
+/// than `tol` past the moved edge: a straight one on a plane through `on`, moved along `step`. The
+/// two then met before, and the intersection lost that meeting: it starts from a few points of a
+/// piece of a curve, and where the piece is crossed twice can come to one crossing from all of
+/// them. Cut at the later one the sheet would be wrong. Enclosed ([`rises_past`]).
+fn runs_past(
+    k: &Kernel,
+    u: &Use,
+    before: bool,
+    to: f64,
+    (on, step): (Point3, Vec3),
+    tol: f64,
+) -> Result<bool> {
+    let start = shared_end(u, before);
+    let way = Extent1d::from_raw(start.min(to), start.max(to));
+    Ok(!is_straight(&u.curve, tol)? && rises_past(k, &u.curve, &way, (on, step), tol)?)
+}
+
 /// What the moved edge `moved`, whose end `end` (its parameter `end_t`) the picked edge's vertex
 /// `v` moved to, meets walking round the loop from the picked edge, `round` (the edge after it
 /// first), `before` it or after. `step` is the unit direction the edge leaves `v` along in the
@@ -706,6 +731,9 @@ fn side_met(
         )?;
         let far = shared_end(u, !before);
         let to = found.as_ref().map_or(far, |c| c.on_neighbour);
+        if straight && runs_past(k, u, before, to, (end, step), tol)? {
+            return Err(unsupported(NOT_MET));
+        }
         // a neighbour the picked edge runs on smoothly into is met, or passed, only where it
         // bends the way the edge moves: up to the cut, or all of it
         if passed == 0
