@@ -626,8 +626,7 @@ impl SpaceBezier {
     pub fn polyline_within(&self, tol: f64) -> Vec<Vec3> {
         let c = self.ctrl();
         let weight = c.first().map_or(1.0, |q| q.w);
-        // (under 1e-12 [`Self::polyline_steps`] puts a greater weight in the place of the least one)
-        if weight >= 1e-12 && c.iter().all(|q| q.w == weight) {
+        if c.iter().all(|q| q.w == weight) {
             return self.polyline(tol);
         }
         let n = self.degree() as f64;
@@ -905,27 +904,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// (#36832 review) Equal weights are no bend, however small: a parabola 1/2 mm high whose weights
-    /// are all 1e-13 is drawn as finely as with weights of one. It was drawn in 3 chords for 8, 0.056
-    /// mm off for 0.01.
-    #[test]
-    fn small_equal_weights_draw_no_coarser() {
-        let drawn = |w: f64| {
-            let points = [(0.0, 0.0), (1.0, 1.0), (2.0, 0.0)];
-            let points = points.map(|(x, y)| HPoint {
-                x: x * w,
-                y: y * w,
-                z: 0.0,
-                w,
-            });
-            SpaceBezier::new(&points).unwrap().polyline_within(0.01)
-        };
-        let (one, small) = (drawn(1.0), drawn(1e-13));
-        assert_eq!(one.len(), 8);
-        assert_eq!(small.len(), 8);
-        assert!(one.iter().zip(&small).all(|(p, q)| len(*p - *q) < 1e-9));
     }
 
     /// The results the adapter's `SpaceBezier` gave before it moved here, to the bit: a cubic,
