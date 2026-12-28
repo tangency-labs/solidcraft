@@ -3310,6 +3310,7 @@ impl<'target> FilletSession<'target> {
         self.end_round_on_outline(k)?;
         // (not upstream) a round rolls over its faces' smooth far edges, the whole length
         self.roll_over_tangent_edges(k)?;
+        let a_fold_does_not_fit = self.a_fold_does_not_fit(k)?;
         let SessionObjects {
             target,
             solvers,
@@ -3592,6 +3593,7 @@ impl<'target> FilletSession<'target> {
                 corner.roll_over = roll_over_ends.contains(&vertex);
                 // (#34108) the End split along a notch's line, as the session's caller asked
                 corner.split_at_notch = split_ends_at_notches;
+                corner.a_fold_does_not_fit = a_fold_does_not_fit;
                 // #22151: the Mixed corner of a round is a Coons fill, no rolling ball's
                 // surface: refused at its vertex, and noted as the Roll-over's cusp, which the
                 // caller builds in two passes, B1 first (`rollover::classify_cusp`). Two
@@ -4253,6 +4255,41 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub const fn self_intersection_handler(&self) -> Option<MakeSurfaceBlendSih> {
         self.objects.self_intersection_handler
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#39952): whether an End of this session is under a fold
+    /// it can't be split at at once
+    /// ([`fold_fits`](crate::blend::fillet_corner::topology::nx1_end::fold_fits)).
+    ///
+    /// # Errors
+    /// Those of the topology lookups and curve evaluations.
+    fn a_fold_does_not_fit(&mut self, k: &Kernel) -> Result<bool> {
+        let mut ends = Vec::new();
+        for vertex in &self.executive.filleted_vertices {
+            let pending = self.executive.vertex_corner_map.get(vertex);
+            if let (
+                Some(FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(vertex))),
+                Some(VertexEntry::SolverEdgeuses(edgeuses)),
+            ) = (vertex, pending)
+            {
+                if let &[FilletObject::Topology(FilletBody::Target, EntityRef::Edgeuse(edgeuse))] =
+                    edgeuses.as_slice()
+                {
+                    ends.push((edgeuse, *vertex));
+                }
+            }
+        }
+        for (edgeuse, vertex) in ends {
+            if !crate::blend::fillet_corner::topology::nx1_end::fold_fits(
+                k,
+                self.objects.target,
+                edgeuse,
+                vertex,
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Make every solver with an executive see the retained handler, as upstream

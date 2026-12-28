@@ -351,6 +351,12 @@ pub struct FilletCorner {
     /// ([`crate::blend::fillet_corner::topology::nx1_end`]'s `notch_split`). Set from the
     /// session's [`FilletSession::set_split_ends_at_notches`](crate::blend::fillet_executive::session::FilletSession::set_split_ends_at_notches).
     pub(crate) split_at_notch: bool,
+    /// Not upstream (tangency-labs/solidcraft#39952): another End of the session is under a fold
+    /// that leans too far to split it at once (`fold_fits` in
+    /// [`crate::blend::fillet_corner::topology::nx1_end`]), so none is split for its fold: one End
+    /// split and one capped on one face can close the body with the second one wrong, before any
+    /// other way is tried.
+    pub(crate) a_fold_does_not_fit: bool,
     /// Not the fork's (tangency-labs/solidcraft#21940): a Join whose side seam on this face ends
     /// inside the band the round takes off (`join::seams_short_of_rails`): the rails never cross
     /// the seam, so the section's foot on this face keeps its name in the face's natural domain,
@@ -763,6 +769,7 @@ impl FilletCorner {
             continued_foot: None,
             roll_over: false,
             split_at_notch: false,
+            a_fold_does_not_fit: false,
             seam_short_of_rails: None,
             seam_cap: None,
             end_face: None,

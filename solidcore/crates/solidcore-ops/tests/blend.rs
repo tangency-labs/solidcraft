@@ -45005,6 +45005,152 @@ fn a_round_in_an_inside_corner_ends_on_both_slopes_of_a_fold() {
     }
 }
 
+/// A part with an inside corner whose bottom and top both change slope along the line x = 0, which
+/// starts in the corner: two walls, one along -x and one leaving at `turn` past it, each `wide`; the
+/// bottom at `bottom[0] x` over x < 0 and `bottom[1] x` over x > 0, the top likewise `high` above it.
+fn corner_between_two_folds(
+    turn: f64,
+    wide: f64,
+    high: f64,
+    bottom: [f64; 2],
+    top: [f64; 2],
+) -> Body {
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3 as Point};
+    let prism = |plane: &Plane, points: &[[f64; 2]], from: f64, to: f64| {
+        let points: Vec<Vec2> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        let region = Region2 {
+            outer: Loop2::polygon(&points),
+            holes: vec![],
+        };
+        extrude_planar_regions(plane, &[region], from, to).unwrap()
+    };
+    let end = [wide * turn.cos(), wide * turn.sin()];
+    let plan = [[-wide, 0.0], [0.0, 0.0], end, [wide, wide], [-wide, wide]];
+    let block = prism(&Plane::XY, &plan, -2.0 * high, 3.0 * high);
+    let side = Plane {
+        origin: Point::new(0.0, 0.0, 0.0),
+        x: Point::new(1.0, 0.0, 0.0),
+        y: Point::new(0.0, 0.0, 1.0),
+    };
+    let out = wide + 1.0;
+    let mut between = vec![[-out, -out * bottom[0]]];
+    if bottom[0] != bottom[1] {
+        between.push([0.0, 0.0]);
+    }
+    between.extend([[out, out * bottom[1]], [out, high + out * top[1]]]);
+    if top[0] != top[1] {
+        between.push([0.0, high]);
+    }
+    between.push([-out, high - out * top[0]]);
+    let between = prism(&side, &between, -3.0 * wide, 3.0 * wide);
+    solidcore_ops::boolean::boolean(block, between, solidcore_ops::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+/// What a round of radius `size`, or a chamfer of that setback, adds in the corner of
+/// [`corner_between_two_folds`]. Its section is star-shaped seen from the corner, and each side of
+/// x = 0 lies between one slope below and one above: over a piece of area A with its centroid at x
+/// it adds `A (high + (top - bottom) x)`. The round's pieces are integrated in closed form, as in
+/// [`a_round_in_an_inside_corner_ends_on_both_slopes_of_a_fold`].
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn added_between_two_folds(
+    kind: Blend,
+    turn: f64,
+    high: f64,
+    [bottom, top]: [[f64; 2]; 2],
+    size: f64,
+) -> f64 {
+    let slopes = [top[0] - bottom[0], top[1] - bottom[1]];
+    if kind == Blend::Chamfer {
+        let end = [size * turn.cos(), size * turn.sin()];
+        // where the chamfer crosses x = 0
+        let fold = end[1] * size / (size + end[0]);
+        let left = size * fold.abs() / 2.0 * (high - slopes[0] * size / 3.0);
+        return left + end[0] * fold.abs() / 2.0 * (high + slopes[1] * end[0] / 3.0);
+    }
+    let half = (PI + turn) / 2.0;
+    let foot = size / half.tan();
+    let (sin, cos) = (PI + half).sin_cos();
+    let c = [size / half.sin() * cos, size / half.sin() * sin];
+    let start = (-c[1]).atan2(-foot - c[0]);
+    let to = |a: f64, s: f64| {
+        let (sin, cos) = a.sin_cos();
+        let line = size * a + c[0] * sin - c[1] * cos;
+        let cos_line = size * sin + c[0] * (a / 2.0 + sin * cos / 2.0) + c[1] * sin * sin / 2.0;
+        size * ((high / 2.0 + s * c[0] / 3.0) * line + s * size / 3.0 * cos_line)
+    };
+    let fold = (-c[0] / size).acos();
+    let left = to(fold, slopes[0]) - to(start, slopes[0]);
+    (left + to(start + turn, slopes[1]) - to(fold, slopes[1])).abs()
+}
+
+/// A round or a chamfer with a fold at both ends (tangency-labs/solidcraft#39952), one of them
+/// steeper than the split at once takes. Both ends are split or neither is: with the flatter one
+/// split and the steep one capped on one slope, the part closed with a slightly wrong volume, where
+/// it was refused or came out right before.
+#[test]
+fn a_blend_between_two_folds_is_split_at_both_or_at_neither() {
+    all_fixes();
+    // (the walls' turn, their height, the slopes below and above, the size, whether it has to
+    // build: the others may be refused, but not come out wrong)
+    let flat_enough = [
+        (-0.5404, 60.0, [[0.1, 0.5], [0.3, -0.3]], 2.0),
+        (-1.2, 60.0, [[-0.4, 0.4], [0.0, 0.6]], 1.5),
+    ];
+    let steep = [
+        // one slope at 45 degrees exactly
+        (0, [[1.0, 0.5], [0.5, -0.5]], 12.0),
+        (0, [[1.0, 0.5], [0.5, -0.5]], 8.0),
+        (0, [[0.0, 0.5], [0.5, 1.0]], 12.0),
+        (0, [[0.0, 0.5], [0.5, 1.0]], 8.0),
+        // steeper
+        (1, [[-0.023, -1.557], [0.75, 0.034]], 1.1336),
+        (1, [[1.542, 0.0], [0.851, -0.276]], 3.2812),
+        (1, [[-0.343, 0.0], [-1.254, 0.733]], 2.2242),
+    ];
+    let mut cases = Vec::new();
+    for (turn, high, slopes, size) in flat_enough {
+        cases.push((Blend::Round, turn, high, slopes, size, true));
+        cases.push((Blend::Chamfer, turn, high, slopes, size, true));
+    }
+    for (walls, slopes, size) in steep {
+        let turn = [(-0.6_f64).atan(), -0.7694][walls];
+        cases.push((Blend::Round, turn, 60.0, slopes, size, false));
+        cases.push((Blend::Chamfer, turn, 60.0, slopes, size / 4.0, false));
+    }
+    // the steep end is found by the second try only, both ends right
+    cases.push((
+        Blend::Round,
+        -1.4981,
+        80.0,
+        [[1.497, 0.0], [0.746, -0.738]],
+        2.4948,
+        true,
+    ));
+    let mut failed = Vec::new();
+    for (kind, turn, high, slopes, size, builds) in cases {
+        let name = format!("{kind:?} {size}, turn {turn}, slopes {slopes:?}");
+        let b = corner_between_two_folds(turn, 14.0, high, slopes[0], slopes[1]);
+        let before = b.volume(1e-12).unwrap();
+        let e = nearest_edge(&b, [0.0, 0.0, high / 2.0]);
+        if let Err(e) = blend(&b, kind, &[e], &[size], &[], Corners::Filled) {
+            if builds {
+                failed.push(format!("{name}: {e:?}"));
+            }
+            continue;
+        }
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{name}");
+        let want = added_between_two_folds(kind, turn, high, slopes, size);
+        let got = b.volume(1e-12).unwrap() - before;
+        if (got - want).abs() > 1e-3 {
+            failed.push(format!("{name}: added {got}, not {want}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// A hole inside a rim round's band that the round keeps: a cylinder of radius 20 and height 10
 /// with a hole of radius 0.5 at radius 17.2 down to z 8, its top rim rounded 3 (the band runs in
 /// to radius 17, so the hole's rim reaches into it). The round leaves the hole's void below its

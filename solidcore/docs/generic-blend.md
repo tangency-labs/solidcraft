@@ -703,13 +703,17 @@ An End whose two side edges lie on two end faces, F0 and F1, that meet at the ve
 straight edge N runs onto both. Its rib lies on F0 from one rail to S, where the blend crosses N's
 line run on past the vertex, and on F1 from S to the other rail; the cap is split along N's line
 (`notch_split` in `fillet_corner/topology/nx1_end.rs`). A constant convex round takes this way where
-the plain End leaves an open body. A constant concave round takes it wherever a fold between two
-flat faces starts at the vertex, exactly four edges meet there, and the blended edge crosses both faces
-within 45 degrees of square: an End on F0 alone would carry F0 across the fold, over the wall beyond it.
+the plain End leaves an open body. A constant concave round or chamfer takes it wherever a fold
+between two flat faces starts at the vertex, exactly four edges meet there, and the blended edge crosses
+both faces within 45 degrees of square: an End on F0 alone would carry F0 across the fold, over the wall beyond it.
+It does so only where every End of the session under such a fold can be split at once, by this rule or
+the next (`fold_fits`): one End split beside another capped on one face can close the body with the
+second one wrong, before any other way is tried.
 It also takes it where N run on enters the blended edge's run (the corner between two chamfers,
 solidcraft#41234). Elsewhere a face that leans further is the underside of an overhang, and the round ends
 on the first face continued. A variable round still ends on one face. Test: `blend.rs`
-`a_round_in_an_inside_corner_ends_on_both_slopes_of_a_fold`.
+`a_round_in_an_inside_corner_ends_on_both_slopes_of_a_fold` and
+`a_blend_between_two_folds_is_split_at_both_or_at_neither`.
 
 **An End past a smooth edge.** Where a rail of the round crosses a smooth edge onto another
 surface before the End, the end is planned before the round is traced: every crossing and both

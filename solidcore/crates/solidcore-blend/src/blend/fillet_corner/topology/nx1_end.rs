@@ -1730,7 +1730,8 @@ fn split_rolled_cap(
 /// Whichever way N leaves, a concave round's End is split where a fold in a flat top starts at
 /// the vertex ([`ends_on_a_fold`], tangency-labs/solidcraft#39952): the material it adds lies on
 /// both sides of N's line, and an End on one face alone carries that face across the fold, over
-/// the wall beyond it.
+/// the wall beyond it. Not with `keep_folds`, where another End is under a fold that is not split
+/// at once ([`fold_fits`]).
 ///
 /// # Errors
 /// Those of the topology walks, the evaluations and the section solves.
@@ -1742,6 +1743,7 @@ fn notch_split(
     filleted: EdgeuseId,
     vertex: VertexId,
     sides: [EdgeuseId; 2],
+    keep_folds: bool,
     tol: f64,
 ) -> Result<Option<(SeamEnd, FaceId, EdgeId)>> {
     let SolverObject::ConstantRadius(cr) = solver else {
@@ -1797,7 +1799,9 @@ fn notch_split(
     if !straight {
         return Ok(None);
     }
-    let on_a_fold = concave && ends_on_a_fold(k, target, ef, [(f0, e0), (f1, e1)], notch, vertex)?;
+    let on_a_fold = concave
+        && !keep_folds
+        && ends_on_a_fold(k, target, ef, [(f0, e0), (f1, e1)], notch, vertex)?;
     let far = if edge::start_vertex(target, notch)? == Some(vertex) {
         edge::end_vertex(target, notch)?
     } else {
@@ -2037,6 +2041,79 @@ fn ends_on_a_fold(
         }
     }
     Ok(true)
+}
+
+/// Whether the End of the blend on `filleted` at `vertex`, the one blended edge there, can be split
+/// at once by the fold it is under: `false` where it is a concave blend's, two flat faces that are
+/// not in one plane meet there along a straight edge between its side edges, and neither
+/// [`ends_on_a_fold`] holds nor does that edge, continued, advance into the blended edge's run
+/// (the two rules of [`notch_split`]). `true` for every End under no such fold.
+///
+/// # Errors
+/// Those of the topology lookups and curve evaluations.
+pub(crate) fn fold_fits(
+    k: &Kernel,
+    target: &mut Brep,
+    filleted: EdgeuseId,
+    vertex: VertexId,
+) -> Result<bool> {
+    let Some(blended) = eu1::edge(target, filleted)? else {
+        return Ok(true);
+    };
+    let at_vertex = crate::topology::vertex::edges(target, vertex, None)?;
+    if at_vertex.len() != 4 {
+        return Ok(true);
+    }
+    let walls = edge::faces(target, blended, None)?;
+    let &[a, b] = walls.as_slice() else {
+        return Ok(true);
+    };
+    // the side edges, each between a wall and an end face, and the edge between those two
+    let (mut ends, mut fold) = ([None; 2], None);
+    for x in at_vertex {
+        if x == blended {
+            continue;
+        }
+        let faces = edge::faces(target, x, None)?;
+        let &[p, q] = faces.as_slice() else {
+            return Ok(true);
+        };
+        match [a, b].map(|w| w == p || w == q) {
+            [true, false] => ends[0] = Some((if p == a { q } else { p }, x)),
+            [false, true] => ends[1] = Some((if p == b { q } else { p }, x)),
+            [false, false] => fold = Some((x, [p, q])),
+            [true, true] => return Ok(true),
+        }
+    }
+    let ([Some(first), Some(second)], Some((fold, between))) = (ends, fold) else {
+        return Ok(true);
+    };
+    if between != [first.0, second.0] && between != [second.0, first.0] {
+        return Ok(true);
+    }
+    let mut normals = Vec::new();
+    for (face, _) in [first, second] {
+        if let Some(SurfaceKind::Plane(p)) = target.face(face)?.surface.as_ref().map(Surface::kind)
+        {
+            normals.push(p.evaluate_normal().unitize()?);
+        }
+    }
+    let &[m, n] = normals.as_slice() else {
+        return Ok(true);
+    };
+    let straight = matches!(
+        edge::curve(target, fold)?.map(Curve::kind),
+        Some(CurveKind::Line(_))
+    );
+    if !straight
+        || m.cross(n).length() <= EFF_ZERO
+        || !crate::blend::fillet_solver::p5::is_concave_edge(k, target, blended)?
+        || ends_on_a_fold(k, target, blended, [first, second], fold, vertex)?
+    {
+        return Ok(true);
+    }
+    let into = tangent_leaving_vertex(k, target, blended, vertex)?;
+    Ok(tangent_leaving_vertex(k, target, fold, vertex)?.dot(into) < 0.0)
 }
 
 /// The live objects of the end of `SmFilletNx1Corner::MakeCornerTopology`.
@@ -2588,6 +2665,7 @@ impl FilletCorner {
                     filleted,
                     vertex,
                     sides,
+                    self.a_fold_does_not_fit,
                     self.approx_tol_3d,
                 )? {
                     Some((se, face, edge)) => {
