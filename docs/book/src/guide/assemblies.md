@@ -194,7 +194,8 @@ records are reported. Unsupported destructive links refuse the entire copy. See
 into a design of its own: its sketches, features, bodies, subcomponents and the joints among them
 go to the new `.sc` file at its origin, with the parameters they use, and the component
 becomes linked to that file, as **Insert Design** makes it. Its placements and the joints to the
-rest of the assembly stay. Components whose own history builds the same bodies are offered to
+rest of the assembly stay, and so do the named selections, datums and tolerance frames on the faces
+of its own bodies. Components whose own history builds the same bodies are offered to
 become placements of the new link too (`component.copies`, `component.replace_with_link`).
 A component can leave when nothing outside uses its sketches or changes its bodies, none of its
 sketches attaches to a face of, or projects, a body outside the component and its subcomponents,
@@ -783,8 +784,8 @@ To edit the source, right-click a linked component or occurrence in the Browser 
 **Break Link** (`component.break_link`) brings the linked design's history in: its features,
 sketches, subcomponents, joints, looks and the user parameters they use become the component's
 own (a parameter whose name the assembly already has comes in as `w_2`), and the file is
-forgotten. The component keeps its name, every placement, the joints on it and the looks given in
-the assembly; links inside the linked design are broken the same way, so nothing stays linked.
+forgotten. The component keeps its name, every placement, the joints on it, the looks given in
+the assembly, and the named selections, datums and tolerance frames on its faces; links inside the linked design are broken the same way, so nothing stays linked.
 When the file can't be read, the component keeps its bodies without history and a warning names
 the file. A link that keeps a design's components is the exception: they are already components
 here, so they stay as ordinary components with the bodies the link read and the design's history
