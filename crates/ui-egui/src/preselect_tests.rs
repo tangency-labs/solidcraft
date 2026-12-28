@@ -10487,9 +10487,20 @@ fn fillet_and_chamfer_dialogs_wire_feature_edge_selection() {
         let feat_id = app.run(&cmds[0].0, cmds[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
         app.dialog = None;
 
-        let reopened = crate::dialogs::for_feature(&app, feat_id, None).unwrap();
+        let mut reopened = crate::dialogs::for_feature(&app, feat_id, None).unwrap();
         assert_eq!(reopened.inputs[0].items, vec![Sel::Feature { id: boss_id }], "{cmd} restore");
         assert_eq!(reopened.extra.get("edge_filter"), Some(&json!("boundary")), "{cmd} filter restore");
+        // Toggling Tangent Chain on an edited feature-edge dialog must keep the feature pick.
+        if let crate::dialogs::Kind::Fillet { chain, .. } = &mut reopened.kind {
+            *chain = true;
+        }
+        reopened.sync_fillet_chain(&app.session);
+        assert_eq!(reopened.inputs[0].items, vec![Sel::Feature { id: boss_id }], "{cmd} keep after tangent_chain toggle");
+        if let crate::dialogs::Kind::Fillet { chain, .. } = &mut reopened.kind {
+            *chain = false;
+        }
+        reopened.sync_fillet_chain(&app.session);
+        assert_eq!(reopened.inputs[0].items, vec![Sel::Feature { id: boss_id }], "{cmd} keep after second toggle");
         app.run("timeline.delete", json!({"feature": feat_id})).unwrap();
     }
 }

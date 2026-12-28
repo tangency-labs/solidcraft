@@ -6716,6 +6716,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if !old.edge_filter.is_all() {
             parameters.entry("edge_filter").or_insert_with(|| json!(old.edge_filter.word()));
         }
+        if let FeatureKind::Fillet { body: Some(b), .. } | FeatureKind::Chamfer { body: Some(b), .. } = &old.kind {
+            parameters.entry("body").or_insert_with(|| json!(b.0));
+        }
     }
     let flange_corners = if matches!(old.kind, FeatureKind::SheetFlange { .. })
         && cid == "sheet.flange"

@@ -1450,12 +1450,15 @@ pub struct MirrorParams {
 fn fillet_selection(schema: &mut Schema) {
     fillet_size(schema);
     // Keep the alternatives as required keys so find_commands can list them.
-    schema.insert("anyOf".into(), json!([{"required": ["faces"]}, {"required": ["edges"]}, {"required": ["between_faces"]}]));
+    schema.insert(
+        "anyOf".into(),
+        json!([{"required": ["faces"]}, {"required": ["edges"]}, {"required": ["edge_features"]}, {"required": ["between_faces"]}]),
+    );
     schema.insert(
         "not".into(),
         json!({
             "required": ["between_faces"],
-            "anyOf": [{"required": ["faces"]}, {"required": ["edges"]}, {"required": ["edge_radii"]}]
+            "anyOf": [{"required": ["faces"]}, {"required": ["edges"]}, {"required": ["edge_features"]}, {"required": ["edge_radii"]}]
         }),
     );
 }

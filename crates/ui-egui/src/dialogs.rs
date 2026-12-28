@@ -16340,6 +16340,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             {
                 for fid in &f.edge_features {
                     let sel = Sel::Feature { id: fid.0 };
+                    if !d.picked_edges.contains(&sel) {
+                        d.picked_edges.push(sel.clone());
+                    }
                     if !input.items.contains(&sel) {
                         input.items.push(sel);
                     }

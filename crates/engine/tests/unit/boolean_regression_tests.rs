@@ -10188,4 +10188,61 @@ fn feature_edge_selection_fillet_and_chamfer_track_upstream_features() {
         let err = s.model.result(chamfer_id).unwrap().error.as_deref().unwrap_or("");
         assert!(err.contains("suppressed"), "expected suppressed error, got: {err}");
     }
+
+    // 3. `timeline.redefine` changing only distance keeps the saved `body` scope so a chamfer
+    //    scoped to plate A does not spread to plate B.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10, "body_name": "A"})).unwrap();
+        s.execute("solid.box", &json!({"corner": [0, 0, 10], "length": 40, "width": 40, "height": 10, "body_name": "B"})).unwrap();
+        let bore_id = s
+            .execute("solid.cylinder", &json!({"base": [20, 20, -1], "radius": 5, "height": 22, "operation": "cut", "targets": ["A", "B"]}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let faces_a0 = s.model.state().body("A").unwrap().body.face_count();
+        let faces_b0 = s.model.state().body("B").unwrap().body.face_count();
+        let ch_id = s
+            .execute("solid.chamfer", &json!({"edge_features": [bore_id], "edge_filter": "boundary", "body": "A", "distance": 0.5}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(s.model.state().body("A").unwrap().body.face_count(), faces_a0 + 2);
+        assert_eq!(s.model.state().body("B").unwrap().body.face_count(), faces_b0);
+
+        s.execute("timeline.redefine", &json!({"feature": ch_id, "command": "solid.chamfer", "params": {"distance": 1.0}})).unwrap();
+        assert_eq!(s.model.state().body("A").unwrap().body.face_count(), faces_a0 + 2, "A remains chamfered");
+        assert_eq!(s.model.state().body("B").unwrap().body.face_count(), faces_b0, "B must stay unchamfered after redefine");
+    }
+
+    // 4. Mixing a static edge pick on body A with `edge_features` on body B (without explicit
+    //    `body`) must blend both A and B instead of scoping the feature to A.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 30, "width": 30, "height": 10, "body_name": "A"})).unwrap();
+        s.execute("solid.box", &json!({"corner": [60, 0, 0], "length": 40, "width": 40, "height": 10, "body_name": "B"})).unwrap();
+        let boss_b = s
+            .execute(
+                "solid.box",
+                &json!({"corner": [70, 10, 10], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": ["B"], "name": "BossB"}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let faces_a0 = s.model.state().body("A").unwrap().body.face_count();
+        let faces_b0 = s.model.state().body("B").unwrap().body.face_count();
+        let f_id = s
+            .execute(
+                "solid.fillet",
+                &json!({"edges": [[15, 0, 10]], "edge_features": [boss_b], "edge_filter": "boundary", "radius": 1.0, "tangent_chain": false}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let res = s.model.result(f_id).unwrap();
+        assert!(res.error.is_none(), "{:?}", res.error);
+        assert!(res.warning.is_none(), "BossB should not be skipped: {:?}", res.warning);
+        assert_eq!(s.model.state().body("A").unwrap().body.face_count(), faces_a0 + 1, "static edge on A rounded");
+        assert_eq!(s.model.state().body("B").unwrap().body.face_count(), faces_b0 + 4, "4 boundary edges on BossB rounded");
+    }
 }
