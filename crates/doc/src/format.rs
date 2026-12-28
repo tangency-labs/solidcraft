@@ -243,7 +243,7 @@ use serde_json::Value;
 
 #[path = "format_stream.rs"]
 mod stream;
-pub(crate) use stream::{deserialize_features, validate_columns_list, validate_profile_selection, validate_rules_list};
+pub(crate) use stream::{deserialize_features, serialize_features, validate_columns_list, validate_profile_selection, validate_rules_list};
 
 use crate::{DocError, Document, Result};
 
