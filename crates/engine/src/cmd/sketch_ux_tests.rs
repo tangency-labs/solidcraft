@@ -3401,6 +3401,60 @@ fn only_a_ratio_marks_an_angle_as_a_taper() {
 }
 
 #[test]
+fn resubmitting_a_named_taper_keeps_its_ratio_until_a_degree_edit() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 5]], "infer": false}));
+    let angle = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "x"], "value": "slope = 1:10"}));
+    let name = angle["param"].as_str().unwrap();
+    run(&mut s, "parameters.change", json!({"changes": {name: "=slope", "slope": "1:10"}}));
+    run(&mut s, "parameters.change", json!({"changes": {name: "=slope"}}));
+    assert_eq!(sketch(&s).diametral_tapers.len(), 1);
+    run(&mut s, "parameters.change", json!({"name": name, "expression": "slope = 5 deg"}));
+    assert!(sketch(&s).diametral_tapers.is_empty());
+    assert_eq!(s.doc.param(name).unwrap().expr, "=slope");
+    assert_eq!(s.doc.param("slope").unwrap().expr, "5 deg");
+}
+
+fn copied_profile(value: &str) -> (Session, String) {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0]], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 5]], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l2"], "value": value}));
+    run(&mut s, "sketch.copy", json!({"entities": ["l1", "l2"]}));
+    let pasted = run(&mut s, "sketch.paste", json!({"translate": [0, 20]}));
+    (s, pasted["constraints"][0].as_str().unwrap().to_string())
+}
+
+#[test]
+fn a_pasted_taper_and_a_replaced_sketch_keep_the_ratio_on_the_new_dimensions() {
+    let (mut s, pasted) = copied_profile("1:10");
+    assert!(sketch(&s).diametral_tapers.contains(&pasted));
+    let source = s.active_sketch.unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.replace", json!({"from": source}));
+    let sk = sketch(&s);
+    assert_eq!(sk.diametral_tapers.len(), 2);
+    assert!(sk.constraints.iter().filter(|c| c.param.is_some()).all(|c| sk.diametral_tapers.contains(&c.id)));
+}
+
+#[test]
+fn a_shared_angle_becomes_a_taper_only_outside_a_closed_group() {
+    let (mut s, pasted) = copied_profile("slope = 5 deg");
+    run(&mut s, "sketch.group.make", json!({"curves": ["l1", "l2"]}));
+    let before = sketch(&s);
+    let held = before.constraints.iter().find(|c| c.param.is_some() && before.is_held(&c.id)).unwrap();
+    run(&mut s, "parameters.change", json!({"name": "slope", "expression": "1:10"}));
+    let after = sketch(&s);
+    assert!(after.diametral_tapers.contains(&pasted));
+    assert!(!after.diametral_tapers.contains(&held.id));
+    // The shared value still updates, but the group keeps the original rays and sector.
+    let mut expected = held.clone();
+    expected.kind.set_value(after.constraints.iter().find(|c| c.id == pasted).unwrap().kind.value().unwrap());
+    assert_eq!(after.constraints.iter().find(|c| c.id == held.id), Some(&expected));
+}
+
+#[test]
 fn invalid_diametral_taper_leaves_the_sketch_unchanged() {
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 5]]}));

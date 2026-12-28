@@ -370,8 +370,14 @@ fn taper_inputs<'a>(s: &mut Session, changes: impl Iterator<Item = (&'a str, &'a
             if !pending.contains_key(param) && !pending.contains_key(source) {
                 continue;
             }
+            // Resubmitting the same name (with or without '=') leaves its display alone.
+            // A literal angle formula, even the one used to store a ratio, is still an angle.
+            if source == original && !pending.contains_key(source) && s.doc.param(source).is_some() {
+                continue;
+            }
             let taper = ratios.contains_key(param) || ratios.contains_key(source);
-            if taper == sketch.diametral_tapers.contains(&c.id) {
+            // A shared parameter can change while a closed group keeps its original sector.
+            if taper == sketch.diametral_tapers.contains(&c.id) || sketch.is_held(&c.id) {
                 continue;
             }
             let sk = updated.get_or_insert_with(|| sketch.clone());
@@ -398,6 +404,14 @@ fn taper_inputs<'a>(s: &mut Session, changes: impl Iterator<Item = (&'a str, &'a
         }
     }
     Ok(())
+}
+
+fn is_taper_dimension(doc: &solidcraft_doc::Document, name: &str) -> bool {
+    doc.features.iter().any(|feature| {
+        let FeatureKind::Sketch { sketch, .. } = &feature.kind else { return false };
+        !sketch.diametral_tapers.is_empty()
+            && sketch.constraints.iter().any(|c| c.param.as_deref() == Some(name) && sketch.diametral_tapers.contains(&c.id))
+    })
 }
 
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
@@ -460,10 +474,14 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         // A value that is just a parameter's name changes that parameter: a dimension made as
         // `w = 20` shows `w`, and `w = 30` typed over it sets `w`.
         let refers_to = s.doc.all_param_exprs().into_iter().find(|(n, _, _)| *n == name).map(|(_, e, _)| e);
-        let reference = refers_to
-            .as_deref()
-            .map(|text| if expr::diametral_taper_expression(&rhs).is_some() { expr::without_formula_marker(text).trim() } else { text.trim() });
-        if reference == Some(new.as_str()) && s.doc.param(&new).is_some() {
+        // The taper editor shows `=slope` as `slope = 1:10`. Editing the right side
+        // changes slope even when the replacement is an ordinary angle.
+        let through = refers_to.as_deref().is_some_and(|text| {
+            text.trim() == new
+                || (expr::without_formula_marker(text).trim() == new
+                    && (expr::diametral_taper_expression(&rhs).is_some() || is_taper_dimension(&s.doc, &name)))
+        });
+        if through && s.doc.param(&new).is_some() {
             changed_through = Some(name);
             name = new.clone();
         }

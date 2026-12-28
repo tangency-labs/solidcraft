@@ -82,6 +82,7 @@ pub struct ClipCurve {
 pub struct ClipConstraint {
     pub kind: ConstraintKind,
     pub param: Option<(String, String)>,
+    pub diametral_taper: bool,
     pub driven: bool,
     pub text: Option<Vec2>,
     /// Its tolerance, role and count (RFC 0025), pasted with it.
@@ -461,6 +462,7 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
         clip.constraints.push(ClipConstraint {
             kind,
             param,
+            diametral_taper: sk.diametral_tapers.contains(&c.id),
             driven: c.driven,
             text: c.text,
             tolerance: c.tolerance.clone(),
@@ -692,6 +694,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         fresh.points.retain(|q| q.id == ORIGIN);
         fresh.curves.clear();
         fresh.constraints.clear();
+        fresh.diametral_tapers.clear();
         fresh.patterns.clear();
         fresh.groups.clear();
         fresh.links.clear();
@@ -817,6 +820,9 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         // Each pasted dimension gets its own parameter, with the same expression.
         let param = c.param.as_ref().map(|(e, u)| doc.new_model_param(e, u)).transpose()?;
         let id = sk.add_constraint(kind, param)?;
+        if c.diametral_taper {
+            sk.diametral_tapers.insert(id.clone());
+        }
         if let Some(nc) = sk.constraints.last_mut() {
             nc.driven = c.driven;
             nc.text = c.text;
