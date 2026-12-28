@@ -195,7 +195,8 @@ pub(crate) struct Field {
     pub(crate) edited: bool,
     prefilled: bool,
     pub(crate) grant_read: bool,
-    /// Actual folder interaction, separate from stored values protected as edits.
+    /// The person picked or typed this folder in the window: stored, prefilled and scripted values
+    /// count as edits, never as this.
     folder_chosen: bool,
     controls: Option<Map<String, Value>>,
     hook: Option<solidcraft_engine::plugin::dialog::FieldPatch>,
@@ -2482,7 +2483,8 @@ fn retain_edits(fields: &mut [(Field, Input)], previous: &[(Field, Input)]) {
         if let Some(value) = retained {
             *input = value;
             field.edited = old.edited;
-            field.folder_chosen = old.folder_chosen;
+            // Only a folder field asks for a choice, so only one can hand it on.
+            field.folder_chosen = old.folder_chosen && old.grant_read;
         }
     }
 }
@@ -3618,12 +3620,11 @@ fn docked_card<'a>(
     // The card also widens so its dropdowns show their longest choice in full, up to twice a
     // card (#30979). The card publishes the absolute width needed from text metrics rather than
     // a per-frame delta, so long labels and fractional display scales settle without oscillating.
-    let choice_width = ctx.data(|d| d.get_temp::<f32>(ui_kit::Panel::choice_width_key(grow_key))).unwrap_or(0.0);
     let room = (vp.width() - t.space_24 - t.form_card_width - label_grow).max(0.0);
-    let choice_grow = (choice_width - (t.form_card_width + label_grow)).clamp(0.0, t.form_card_width.min(room));
+    let choice_grow = card_choice_growth(ctx, grow_key, t.form_card_width + label_grow, t.form_card_width.min(room));
     let max_width = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
     let width = (t.form_card_width + label_grow + choice_grow).min(max_width);
-    ctx.data_mut(|d| d.insert_temp(window_id.with(CARD_GROWN), width - t.form_card_width));
+    note_card_grown(ctx, window_id, width - t.form_card_width);
     let panel = ui_kit::Panel::new(title, window_id, anchor, drag_bounds, side, ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
         .width(width)
         .grow_label(grow_key, t.form_card_width);
@@ -3633,19 +3634,31 @@ fn docked_card<'a>(
 /// Where a docked card keeps how much wider than a plain card it was last drawn.
 const CARD_GROWN: &str = "card_grown";
 
+/// How much a docked card `width` wide widens this pass for its dropdowns to show their longest
+/// choice in full: `most` at most. `grow_key` is the card's [`ui_kit::Panel::grow_label`]. The
+/// caller tells [`note_card_grown`] the width it then gives.
+pub(crate) fn card_choice_growth(ctx: &egui::Context, grow_key: egui::Id, width: f32, most: f32) -> f32 {
+    let choice_width = ctx.data(|d| d.get_temp::<f32>(ui_kit::Panel::choice_width_key(grow_key))).unwrap_or(0.0);
+    (choice_width - width).clamp(0.0, most.max(0.0))
+}
+
+/// Keep how much wider than a plain card the docked card `card` is drawn this pass.
+pub(crate) fn note_card_grown(ctx: &egui::Context, card: egui::Id, grown: f32) {
+    ctx.data_mut(|d| d.insert_temp(card.with(CARD_GROWN), grown));
+}
+
 /// After a docked card is drawn: ask for another frame while its width or dropdown requirement
 /// still changes from frame to frame. Only the pass that is shown counts: one that egui draws
-/// again can have another width.
-fn settle_docked_card(ctx: &egui::Context, window_id: egui::Id) {
+/// again can have another width. `grow_key` is the card's [`ui_kit::Panel::grow_label`].
+pub(crate) fn settle_docked_card(ctx: &egui::Context, card: egui::Id, grow_key: egui::Id) {
     if ctx.will_discard() {
         return;
     }
     let t = solidcraft_theme::Tokens::get();
-    let grow_key = window_id.with("label_grow");
-    let shown_key = window_id.with("card_grown_shown");
+    let shown_key = card.with("card_grown_shown");
     let (grown, choice, shown) = ctx.data(|d| {
         (
-            d.get_temp::<f32>(window_id.with(CARD_GROWN)).unwrap_or(0.0),
+            d.get_temp::<f32>(card.with(CARD_GROWN)).unwrap_or(0.0),
             d.get_temp::<f32>(ui_kit::Panel::choice_width_key(grow_key)).unwrap_or(0.0).max(t.form_card_width),
             d.get_temp::<(f32, f32)>(shown_key),
         )
@@ -3786,7 +3799,7 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
                     ui_kit::ComputeStatus { text: None, busy: false, applying: running }
                 });
             });
-            settle_docked_card(ctx, window_id);
+            settle_docked_card(ctx, window_id, window_id.with("label_grow"));
             // Under the name a built-in tool's docked card goes by.
             if let Some(card) = card {
                 crate::scenario::publish_rect("dialog:outer", card.response.rect);
@@ -4038,8 +4051,11 @@ fn body(
                             }
                         }
                     });
-                    field.edited |= row_edited || *input != before;
-                    field.folder_chosen |= row_edited || *input != before;
+                    if row_edited || *input != before {
+                        field.edited = true;
+                        // The folder the field names now is the person's pick only if they put it there.
+                        field.folder_chosen = !app.scripted_input;
+                    }
                     if matches!(input, Input::Selection(_)) {
                         picks += 1;
                     }
