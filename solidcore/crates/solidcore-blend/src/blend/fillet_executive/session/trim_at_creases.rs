@@ -70,7 +70,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::cliff_overflow::SOLVER_EDGE;
-use super::end_past_valley::{end_faces, points_along_cut, OwnEnd};
+use super::end_past_valley::{comes_to_cut, end_faces, OwnEnd};
 use super::law_corners::RoundBody;
 use super::{invalid, FilletBody, FilletExecutive, FilletObject, FilletSession, SessionObjects};
 use crate::blend::fillet_cliff_overflow::{
@@ -143,17 +143,15 @@ fn input_missing(input: OverflowInput) -> SolidError {
 /// and a face it rolls past whole reaches past the box with its far edge (the side of a thin
 /// disc tilted off the axes, #32370). A part standing on the band is reached through them and
 /// touches neither, so its faces are still sampled.
-/// `ends` holds the faces an open end ends on: its end face and those that carry it on under
-/// the blend ([`end_faces`]), each with the ends it belongs to ([`OwnEnd`]). One smaller than the
-/// blend's end is taken whole without a boundary of the sheet on it, and a crest taken with it is
-/// higher than the edge and the creases, out of the box (a corner cut off by a slope, the ridge
-/// between them inside the blend). What a blend takes past its end lies over its section there,
-/// straight out along the edge, so such a face is sampled as the others are, and a sample out of
-/// the box is the blend's own if the way back along the edge meets the box. The box alone does not
-/// tell the section. A band that turns back before it comes to that end leaves all of it open, and
-/// the trim would take it off (tangency-labs/solidcraft#42168); where such a band goes round the
-/// body, its box holds that end too. So each sample of such a face, in the box or not, must also
-/// lie within the section the sheet has at that end ([`OwnEnd::may_take`]).
+/// `ends` holds the open ends, each with the faces it ends on: its end face and those that carry it
+/// on under the blend ([`end_faces`]). One smaller than the blend's end is taken whole without a
+/// boundary of the sheet on it, and a crest taken with it is higher than the edge and the creases,
+/// out of the box (a corner cut off by a slope, the ridge between them inside the blend). What a
+/// blend takes past its end lies over its section there, straight out along the edge, so such a
+/// face is sampled as the others are, and the end says whether a sample is its own
+/// ([`OwnEnd::may_take`]). A band that turns back before it comes to that end leaves all of it
+/// open, and the trim would take it off (tangency-labs/solidcraft#42168): such an end has nothing
+/// of its own, not even in the box, which may hold the end where the band goes round the body.
 #[allow(clippy::too_many_arguments)] // the trim's own lists, as it holds them
 fn takes_off_past_the_sheet<'a>(
     k: &Kernel,
@@ -162,7 +160,7 @@ fn takes_off_past_the_sheet<'a>(
     bounds: impl Iterator<Item = &'a Curve>,
     gone: &[FaceId],
     cut: &BTreeSet<FaceId>,
-    ends: &BTreeMap<FaceId, Vec<OwnEnd>>,
+    ends: &[OwnEnd<'_>],
     tol: f64,
 ) -> Result<bool> {
     let mut reach = crate::geom::extent3d::Extent3d::new();
@@ -178,7 +176,7 @@ fn takes_off_past_the_sheet<'a>(
         return Ok(false);
     }
     for &f in gone.iter().filter(|f| !cut.contains(f)) {
-        let own_ends = ends.get(&f).filter(|own| !own.is_empty());
+        let own_ends: Vec<&OwnEnd<'_>> = ends.iter().filter(|o| o.faces.contains(&f)).collect();
         for e in face::p4::edges(target, f, None, false, None)? {
             let Some(c) = edge::curve(target, e)? else {
                 continue;
@@ -186,13 +184,10 @@ fn takes_off_past_the_sheet<'a>(
             let ivl = edge::interval(target, e)?;
             for i in 0..=4_u32 {
                 let p = c.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
-                let in_box = reach.contains_point(p, tol);
-                // `meets_ray` widens the box by ten times the tolerance it is given
-                let own = own_ends.map_or(in_box, |ends| {
-                    ends.iter().any(|end| {
-                        end.may_take(p, tol) && (in_box || reach.meets_ray(p, end.way, 0.1 * tol))
-                    })
-                });
+                let mut own = own_ends.is_empty() && reach.contains_point(p, tol);
+                for end in &own_ends {
+                    own = own || end.may_take(k, &reach, p, tol)?;
+                }
                 if !own {
                     return Ok(true);
                 }
@@ -2939,10 +2934,13 @@ impl SessionObjects<'_> {
                 cut?;
                 if !end.section {
                     let left: Vec<FaceId> = entry.iter().filter_map(|&(_, f)| f).collect();
-                    let along =
-                        points_along_cut(k, &sheet, &left, &end_surface, 10.0 * solver_tol)?;
+                    let comes =
+                        match comes_to_cut(k, &sheet, &left, &end_surface, 10.0 * solver_tol) {
+                            Err(e) if e.is_cancelled() => return Err(e),
+                            comes => comes.ok(),
+                        };
                     if let Some(noted) = executive.open_ends.get_mut(index) {
-                        noted.cut_along = Some(along);
+                        noted.comes_to_cut = comes;
                     }
                 }
             }
@@ -3668,28 +3666,36 @@ impl FilletSession<'_> {
         // not the fork's (#39951): the faces the blend ends on, which it takes whole where they
         // are smaller than its end, whether a valley or a ridge lies past them, each with that
         // end, read before an imprint splits the edge
-        let mut ends: BTreeMap<FaceId, Vec<OwnEnd>> = BTreeMap::new();
+        let mut ends: Vec<OwnEnd<'_>> = Vec::new();
         for end in self.executive.open_ends.iter().filter(|end| !end.section) {
             let FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(v)) = end.vertex
             else {
                 continue;
             };
-            let at = vertex::point(self.objects.target, v)?;
-            let mut own = Vec::new();
-            for &e in blended_edges {
-                if let Some(way) = edge_unit_dir_leaving(k, self.objects.target, e, v)? {
-                    own.push(OwnEnd {
-                        at,
-                        way,
-                        cut_along: end.cut_along.clone(),
-                    });
-                }
-            }
+            let mut faces: BTreeSet<FaceId> = end.ends_on.iter().copied().collect();
             if let FilletObject::Topology(FilletBody::Target, EntityRef::Face(f)) = end.end_face {
-                ends.entry(f).or_default().extend(own.iter().cloned());
+                faces.insert(f);
             }
-            for &f in &end.ends_on {
-                ends.entry(f).or_default().extend(own.iter().cloned());
+            for (&e, curve) in blended_edges.iter().zip(&blended_curves) {
+                let Some(way) = edge_unit_dir_leaving(k, self.objects.target, e, v)? else {
+                    continue;
+                };
+                let mut band = Vec::new();
+                for &(_, f) in faces_of.get(&end.solver).map_or(&[][..], Vec::as_slice) {
+                    let Some(f) = f else { continue };
+                    if let Some(surface) = face::p2::surface(&sheet, f)? {
+                        let uv = face::p2::uv_domain(&sheet, f)?;
+                        band.push((surface.clone_for_evaluation()?, uv));
+                    }
+                }
+                ends.push(OwnEnd {
+                    faces: faces.clone(),
+                    at: vertex::point(self.objects.target, v)?,
+                    way,
+                    edge: curve,
+                    comes: end.comes_to_cut,
+                    band,
+                });
             }
         }
 

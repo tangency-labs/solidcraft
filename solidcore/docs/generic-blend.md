@@ -1222,15 +1222,18 @@ continued lies in the body past the valley, under that face. The blend is then b
 face its section reaches there and trimmed at its crease with each, as past a ridge, where E
 continued lies outside the body. A face the edge's direction runs along (within half a
 degree), or enters the body through, is a wall that stands on the end: E cuts the blend under it.
-What the trim takes off beyond the end must lie straight out from the blend along the edge, and a
-face there that goes whole must lie, seen along the edge, on the edge's side of the line between the
-rails' ends at the end's cut. A band that turns back before it comes to the end has no edge on that
-cut: it would take all of the body past it with the end face, and is refused.
+A face there that goes whole is the blend's own where it lies in the box round the blend's boundary,
+as every other face is. Where it stands out of that box, it must lie straight out from the blend
+along the edge and, at its own height, on the edge's side of the line between the ends of the
+blend's section (square to the edge's end; a curved edge's and a varying round's section changes
+with the height). A band that turns back before it comes to the end has no edge on the end's cut: it
+would take all of the body past it with the end face, and is refused, whatever its box holds.
 Tests: `blend_room.rs` `an_upright_edge_s_blend_ends_on_both_faces_of_a_fold_under_it`,
 `an_upright_edge_s_round_stops_under_an_upright_step_and_runs_up_a_drafted_one`,
 `a_corner_face_s_ridge_higher_than_the_edge_goes_with_the_chamfer`,
 `a_chamfer_whose_band_never_comes_to_its_end_does_not_take_the_end_off`,
-`a_blend_whose_band_goes_round_the_part_does_not_take_the_end_off_it_never_comes_to`.
+`a_blend_whose_band_goes_round_the_part_does_not_take_the_end_off_it_never_comes_to`,
+`a_varying_round_and_a_curved_edge_s_chamfer_end_past_a_ridge_inside_them`.
 
 For a concave round whose rail leaves its face over a sharp convex far edge, the default is edge
 contact: the ball rolls on that edge and the spine continues as the other offset meeting its pipe.

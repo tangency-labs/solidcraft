@@ -9,8 +9,8 @@
 //! the blend on each face along its own crease. The trace is asked to run that far past the
 //! edge's end before it starts ([`reach_past_valleys`]).
 //!
-//! What the trim takes off past an end is the blend's own only within its section there, which the
-//! sheet's edge on the end's cut bounds ([`points_along_cut`], [`OwnEnd`]).
+//! What the trim takes off past an end is the blend's own only if its band comes to that end
+//! ([`comes_to_cut`]), and out of the band's reach only within its section ([`OwnEnd`]).
 
 use std::collections::BTreeSet;
 
@@ -20,8 +20,12 @@ use crate::blend::fillet_overflow::{edge_curve, edge_on_surface, outward_plane, 
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::Curve;
+use crate::curve::iso_curve::IsoCurve;
 use crate::error::Result;
+use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::ANG_TOL_RAD;
+use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface::SurfParamType;
@@ -37,6 +41,9 @@ const SIDES: usize = 32;
 
 /// The spans a curved edge between two end faces is followed in.
 const EDGE_SPANS: u32 = 16;
+
+/// The spans a blend's section is read in across its width ([`strands`]).
+const STRANDS: u32 = 8;
 
 /// The faces an open end's blend ends on, and where its sheet is cut.
 #[derive(Debug, Clone, PartialEq)]
@@ -157,33 +164,79 @@ fn held_by_its_edges(k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
     Ok(false)
 }
 
+/// A face of a blend's sheet as it was traced, to the parameters it is trimmed to.
+pub(super) type BandFace = (Surface, Extent2d);
+
 /// An open end as the check of what the trim takes off there reads it.
-#[derive(Debug, Clone)]
-pub(super) struct OwnEnd {
+#[derive(Debug)]
+pub(super) struct OwnEnd<'a> {
+    /// The faces the blend ends on here.
+    pub faces: BTreeSet<FaceId>,
     /// The blended edge's end.
     pub at: Point3,
     /// The edge's unit direction into the body there.
     pub way: Vec3,
-    /// [`points_along_cut`] of the end's cut; `None` where the end was not cut.
-    pub cut_along: Option<Vec<Point3>>,
+    /// The blended edge's curve.
+    pub edge: &'a Curve,
+    /// [`comes_to_cut`] of the end's cut; `None` where that is not known.
+    pub comes: Option<bool>,
+    /// The blend's faces.
+    pub band: Vec<BandFace>,
 }
 
-impl OwnEnd {
-    /// Whether `p`, a point of a face this end takes whole, may lie in the blend's section: seen
-    /// along the edge, no further from the edge than the sheet's end, whose two rails' feet are
-    /// its points farthest apart. A blend whose sheet has no edge on the end's cut never comes to
-    /// this end, and takes no face there whole. The faces it rolls on bound the section on its
-    /// other sides, and they may bulge (a cylinder's side), so nothing is asked there.
-    pub fn may_take(&self, p: Point3, tol: f64) -> bool {
-        let Some(cut_along) = &self.cut_along else {
-            return true;
+impl OwnEnd<'_> {
+    /// Whether `p`, a point of a face this end takes whole, may be the blend's own. `reach` is the
+    /// box of its boundary.
+    ///
+    /// A blend that never comes to this end takes no face there whole. One that does may take what
+    /// lies in its box: past a ridge the end's faces lie deeper in the body, where a curved edge
+    /// has moved sideways and a varying round is wider, so the section at the end does not hold
+    /// them. A point out of the box is its own if the way back along the edge meets the box and
+    /// the point lies within the blend's section at its height ([`OwnEnd::in_section`]).
+    ///
+    /// # Errors
+    /// A cancel.
+    pub fn may_take(&self, k: &Kernel, reach: &Extent3d, p: Point3, tol: f64) -> Result<bool> {
+        if self.comes == Some(false) {
+            return Ok(false);
+        }
+        if reach.contains_point(p, tol) {
+            return Ok(true);
+        }
+        // `meets_ray` widens the box by ten times the tolerance it is given
+        if !reach.meets_ray(p, self.way, 0.1 * tol) {
+            return Ok(false);
+        }
+        match self.in_section(k, p, tol) {
+            Err(e) if e.is_cancelled() => Err(e),
+            // a section that cannot be read refuses nothing
+            within => Ok(within.unwrap_or(true)),
+        }
+    }
+
+    /// Whether `p` lies on the edge's side of the blend's section by the plane through `p` square
+    /// to the edge's end: no further from the edge than the section reaches, square to the line
+    /// between its two ends. The faces the blend rolls on bound the section on its other sides, and
+    /// they may bulge (a cylinder's side), so nothing is asked there. True where the band has no
+    /// section at that height (a crest over all of it).
+    fn in_section(&self, k: &Kernel, p: Point3, tol: f64) -> Result<bool> {
+        let plane = Surface::from(Plane::from_normal(p, self.way));
+        let domain = plane.natural_uv_domain_with_nurb(k)?;
+        let crossing = |c: &Curve, near: Point3| {
+            curve_plane_crossing(k, c, &plane, &domain, p, self.way, near, tol)
         };
-        let flat = |q: Point3| (q - self.at) - self.way * (q - self.at).dot(self.way);
-        let seen: Vec<Vec3> = cut_along.iter().map(|&q| flat(q)).collect();
+        let straight = self.at + self.way * (p - self.at).dot(self.way);
+        let edge = crossing(self.edge, straight)?.unwrap_or(straight);
+        let mut section = Vec::new();
+        for (surface, uv) in &self.band {
+            for strand in strands(k, surface, uv, self.way)? {
+                section.extend(crossing(&strand, edge)?);
+            }
+        }
         let mut chord = Vec3::new(0.0, 0.0, 0.0);
-        let mut foot = chord;
-        for (i, &a) in seen.iter().enumerate() {
-            for &b in seen.iter().skip(i + 1) {
+        let mut foot = edge;
+        for (i, &a) in section.iter().enumerate() {
+            for &b in section.iter().skip(i + 1) {
                 if (b - a).length() > chord.length() {
                     chord = b - a;
                     foot = a;
@@ -191,39 +244,63 @@ impl OwnEnd {
             }
         }
         if chord.length() <= tol {
-            return false;
+            return Ok(true);
         }
-        let Ok(mut out) = self.way.cross(chord).unitize() else {
-            return false;
-        };
-        let off = foot.dot(out);
+        let mut out = self.way.cross(chord).unitize()?;
+        let off = (foot - edge).dot(out);
         if off.abs() <= tol {
-            return true; // the edge lies on the line between the feet: it has no far side
+            return Ok(true); // the edge lies on the line between the ends: it has no far side
         }
         if off < 0.0 {
             out *= -1.0;
         }
-        // an end cut askew bows past its feet's line
-        let furthest = seen.iter().fold(off.abs(), |most, q| most.max(q.dot(out)));
-        flat(p).dot(out) <= furthest + tol
+        let furthest = section
+            .iter()
+            .fold(off.abs(), |most, &q| most.max((q - edge).dot(out)));
+        Ok((p - edge).dot(out) <= furthest + tol)
     }
 }
 
-/// Points along the free edges of `sheet_faces` that lie on `cut`, the surface an open end's sheet
-/// was cut by, within `tol`; none where the sheet has no edge there.
+/// Curves of `surface` that run along the blend, spread over its width: its curves of one constant
+/// parameter in `uv`, of the parameter whose curves run further along `way`.
+fn strands(k: &Kernel, surface: &Surface, uv: &Extent2d, way: Vec3) -> Result<Vec<Curve>> {
+    let (lo, hi) = (uv.min(), uv.max());
+    let mid = Point2::new(f64::midpoint(lo.x, hi.x), f64::midpoint(lo.y, hi.y));
+    let run = |a: Point2, b: Point2| -> Result<f64> {
+        let (a, b) = (surface.evaluate_point(k, a)?, surface.evaluate_point(k, b)?);
+        Ok((b - a).dot(way).abs())
+    };
+    let along_u = run(Point2::new(lo.x, mid.y), Point2::new(hi.x, mid.y))?;
+    let along_v = run(Point2::new(mid.x, lo.y), Point2::new(mid.x, hi.y))?;
+    let (fixed, from, to) = if along_u > along_v {
+        (SurfParamType::V, lo.y, hi.y)
+    } else {
+        (SurfParamType::U, lo.x, hi.x)
+    };
+    (0..=STRANDS)
+        .map(|i| {
+            let at = from + (to - from) * (f64::from(i) / f64::from(STRANDS));
+            let copy = surface.clone_for_evaluation()?;
+            IsoCurve::from_surface(k, copy, fixed, at, true, false).map(Curve::from)
+        })
+        .collect()
+}
+
+/// Whether one of the free edges of `sheet_faces` lies on `cut`, the surface an open end's sheet
+/// was cut by, within `tol`.
 ///
 /// # Errors
 /// Those of the topology walks and the evaluations.
-pub(super) fn points_along_cut(
+pub(super) fn comes_to_cut(
     k: &Kernel,
     sheet: &Brep,
     sheet_faces: &[FaceId],
     cut: &Surface,
     tol: f64,
-) -> Result<Vec<Point3>> {
+) -> Result<bool> {
     let plane = plane_of(k, cut)?;
     let domain = cut.natural_uv_domain_with_nurb(k)?;
-    let mut along = Vec::new();
+    let options = DropPointOptions::default();
     for &f in sheet_faces {
         for e in face::p4::edges(sheet, f, None, false, None)? {
             if !edge::is_lamina(sheet, e)? {
@@ -231,15 +308,13 @@ pub(super) fn points_along_cut(
             }
             let curve = edge_curve(k, sheet, e)?;
             let ivl = edge::interval(sheet, e)?;
-            let mut points = Vec::new();
             let mut on_cut = true;
             for i in 0..=EDGE_SPANS {
-                let p =
-                    curve.evaluate_point(k, ivl.evaluate(f64::from(i) / f64::from(EDGE_SPANS)))?;
+                let t = ivl.evaluate(f64::from(i) / f64::from(EDGE_SPANS));
+                let p = curve.evaluate_point(k, t)?;
                 let off = if let Some((origin, normal)) = plane {
                     (p - origin).dot(normal).abs()
                 } else {
-                    let options = DropPointOptions::default();
                     let on = cut.drop_point::<NoObject>(k, p, &domain, &options)?;
                     if on.success {
                         cut.evaluate_point(k, on.result_uv)?.distance(p)
@@ -251,14 +326,13 @@ pub(super) fn points_along_cut(
                     on_cut = false;
                     break;
                 }
-                points.push(p);
             }
             if on_cut {
-                along.append(&mut points);
+                return Ok(true);
             }
         }
     }
-    Ok(along)
+    Ok(false)
 }
 
 /// The part of the convex polygon `part` on the side `out` (unit) of the line through `at`;
@@ -743,34 +817,51 @@ mod tests {
         assert!((1.0..=2.0 + 1e-3).contains(&top), "{top}");
     }
 
-    /// An edge up z whose sheet ends in a chamfer's line from (3, 0) to (0, 4), cut askew: what is
-    /// within that line goes, at any height and past the faces beside it (they may bulge). A sheet
-    /// with no edge on the end's cut takes nothing.
+    /// An edge up z, its end at 7, and a chamfer whose line runs from (3, 0) to (0, 4) there and
+    /// twice as far out at 0: x / 3 + y / 4 = 2 - z / 7. The box is one of a blend that runs from
+    /// z = 0 to 7. In it the end may take a point past the line at 7. Over it, the line at the
+    /// point's own height counts; beside it, nothing is its own. A band that never comes to the
+    /// end takes nothing.
     #[test]
-    fn an_end_takes_what_lies_on_the_edge_s_side_of_its_section() {
-        let end = |cut_along: Option<Vec<Point3>>| OwnEnd {
+    fn an_end_takes_what_lies_over_its_section_at_that_height() {
+        let k = Kernel::default();
+        let v = Vec3::new;
+        let edge = Curve::from(crate::curve::line::Line::from_points(
+            Point3::default(),
+            Point3::new(0.0, 0.0, 7.0),
+            3,
+        ));
+        let slant = Plane::from_normal(
+            Point3::new(3.0, 0.0, 7.0),
+            v(1.0 / 3.0, 0.25, 1.0 / 7.0).unitize().unwrap(),
+        );
+        let uv = Extent2d::from_points(Point2::new(-20.0, -20.0), Point2::new(20.0, 20.0));
+        let end = |comes: Option<bool>| OwnEnd {
+            faces: BTreeSet::new(),
             at: Point3::new(0.0, 0.0, 7.0),
-            way: Vec3::new(0.0, 0.0, -1.0),
-            cut_along,
+            way: v(0.0, 0.0, -1.0),
+            edge: &edge,
+            comes,
+            band: vec![(Surface::from(slant.clone()), uv)],
         };
-        let line = vec![
-            Point3::new(3.0, 0.0, 6.0),
-            Point3::new(1.5, 2.0, 7.0),
-            Point3::new(0.0, 4.0, 8.0),
-        ];
-        let made = end(Some(line));
-        for (p, within) in [
-            ([0.0, 0.0, 9.0], true),
-            ([1.4, 1.9, 5.0], true),
-            ([1.5, 2.0, 12.0], true),
-            ([-1.0, 2.0, 7.0], true),
-            ([1.6, 2.1, 7.0], false),
-            ([9.0, 0.0, 7.0], false),
+        let mut reach = Extent3d::new();
+        for p in [Point3::default(), Point3::new(6.0, 8.0, 7.0)] {
+            reach = reach.union(&Extent3d::from_point(p));
+        }
+        for (p, own) in [
+            ([5.0, 1.0, 1.0], true),
+            ([3.0, 4.0, 7.0], true),
+            // at 8.4 the line is x / 3 + y / 4 = 0.8
+            ([0.0, 0.0, 8.4], true),
+            ([1.1, 1.7, 8.4], true),
+            ([1.2, 1.7, 8.4], false),
+            ([3.0, 0.0, 8.4], false),
+            ([-1.0, 2.0, 7.0], false),
         ] {
             let p = Point3::new(p[0], p[1], p[2]);
-            assert_eq!(made.may_take(p, 1e-6), within, "{p:?}");
-            assert!(!end(Some(Vec::new())).may_take(p, 1e-6), "{p:?}");
-            assert!(end(None).may_take(p, 1e-6), "{p:?}");
+            let takes = |comes| end(comes).may_take(&k, &reach, p, 1e-6).unwrap();
+            assert_eq!((takes(Some(true)), takes(None)), (own, own), "{p:?}");
+            assert!(!takes(Some(false)), "{p:?}");
         }
     }
 }

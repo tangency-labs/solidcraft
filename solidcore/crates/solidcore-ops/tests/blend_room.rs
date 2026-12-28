@@ -6780,10 +6780,16 @@ fn a_chamfer_whose_band_never_comes_to_its_end_does_not_take_the_end_off() {
 /// with most of the part, 158,908 of 263,448 mm3 for the chamfer. That band is refused, with the
 /// kernel's own choices and with every fix on (which refuse the chamfer sooner).
 ///
-/// What may come off, by sections square to the edge: a chamfer of s takes at most s^2 / 2 of each,
-/// over an edge of 73.08 here 9,076. The rounds of 13.73 and 15.26 take 2,496 and 3,686: the area
-/// between the flat, the cylinder and the ball; a tenth more is allowed. The round of 8.57 fits
-/// nowhere at the foot (no ball inside the cylinder touches it and the flat beside the edge there).
+/// What may come off, by sections square to the edge. The chamfer takes the triangle of its two
+/// sides s at the angle there, 7,670 summed over the edge's 73.08, and the cylinder's bulge past
+/// the side on it, s^3 / (12 r) or 8.5 a section, 620 in all: together less than the s^2 / 2 of
+/// each section, 9,076, that is allowed. For the rounds the cylinder's section is taken as the circle of
+/// its curvature there, of the radius rho = r / (1 - d^2) for an edge that leans d along the axis
+/// across itself: the four-sided figure of the edge, the ball's foot on the flat, its centre and
+/// its foot on the circle, with the circle's segment and without the ball's sector. Its sum over
+/// 2,000 slices is 2,496 for 13.73 and 3,686 for 15.26, near but not exact; a tenth more is
+/// allowed. The round of 8.57 fits nowhere at the foot (no ball inside the cylinder touches it
+/// and the flat beside the edge there).
 #[test]
 fn a_blend_whose_band_goes_round_the_part_does_not_take_the_end_off_it_never_comes_to() {
     // the radius, the height, the flat's y at the foot and at the top, the size, the most it takes
@@ -6851,16 +6857,93 @@ fn a_blend_whose_band_goes_round_the_part_does_not_take_the_end_off_it_never_com
             let made = blend(&b, kind, &[edge], &[size], &[], Corners::Filled);
             assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
             let off = whole - volume(&b);
-            if made.is_ok() {
-                assert!(off > 0.0 && off <= most, "{what}: {off} came off");
-            } else {
+            if let Err(e) = &made {
                 assert!(off.abs() < 1e-9 * whole, "{what}: refused, {off} off");
+                let known = matches!(e, Error::TooLarge { .. } | Error::ContinuesInto { .. })
+                    || format!("{e:?}").contains("beyond its sheet");
+                assert!(known, "{what}: {e:?}");
                 // the chamfer on the edge away from the seam builds
                 let builds = x < 0.0 && !fixed && kind == Blend::Chamfer;
-                assert!(!builds, "{what}: {made:?}");
+                assert!(!builds, "{what}: {e:?}");
+            } else {
+                assert!(off > 0.0 && off <= most, "{what}: {off} came off");
             }
         }
     }
+}
+
+/// An end face that folds to a ridge inside the blend, across the corner between the blended
+/// edge's faces, beside a varying round and beside a curved edge. Past the ridge the end's faces
+/// lie deeper in the body, where the round is wider and the edge has moved sideways: the blend's
+/// section at the edge's end does not hold them, and they are its own.
+///
+/// The parts, `w` the depth from the edge square to the fold: a half disc of the radius r, 20 high,
+/// the end at y = 0 up to `w0` and rising to `y1` at `w1`, its rim chamfered by s (what is left of
+/// a level is the disc of the radius r - s - z there); and a block's upright edge, the top falling
+/// from 0 at `w0` to -16 at `w1`, rounded by 2 at the end and 10 more over its length of 50 (the
+/// ball's hull is the cone round the line of its centres). The volumes are those bodies'
+/// integrals, evaluated apart from the kernel.
+#[test]
+fn a_varying_round_and_a_curved_edge_s_chamfer_end_past_a_ridge_inside_them() {
+    let h = det::sqrt(0.5);
+    for (r, s, w0, w1, y1, want) in [
+        (20.0, 3.0, 1.0, 3.4, 5.0, 8_385.369_496),
+        (20.0, 2.0, 0.8, 2.55, 5.0, 8_507.192_374),
+        (12.0, 2.0, 0.8, 2.4, 4.0, 2_585.211_516),
+    ] {
+        for fixed in [false, true] {
+            if fixed {
+                all_fixes();
+            } else {
+                session::set_thread_fixes([]).unwrap();
+            }
+            let what = format!("radius {r}, chamfer {s}, fixed {fixed}");
+            // what goes: y < 0 to w0 h, then under the slope to y1 at w1 h
+            let across = [[r, 0.0, 0.0], [-h, 0.0, -h], [0.0, 1.0, 0.0]];
+            let cut = [
+                (-90.0, -90.0),
+                (90.0, -90.0),
+                (90.0, y1),
+                (w1 * h, y1),
+                (w0 * h, 0.0),
+                (-90.0, 0.0),
+            ];
+            let b = with_tool(
+                make_cylinder([0.0, 0.0, -20.0], r, 20.0).unwrap(),
+                prism_in(across, &cut, -200.0, 400.0),
+                BooleanOp::Subtract,
+            );
+            let rim = edge_at(&b, [r * det::cos(1.2), r * det::sin(1.2), 0.0]);
+            blend(&b, Blend::Chamfer, &[rim], &[s], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let got = volume(&b);
+            assert!((got - want).abs() < 1e-3, "{what}: {got} vs {want}");
+        }
+    }
+    let block = prism(&[(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)], 50.0);
+    // what goes: over 0 to w0 h, then over the slope to -16 at w1 h; the block's top at 50
+    let across = [[0.0, 0.0, 50.0], [h, h, 0.0], [0.0, 0.0, 1.0]];
+    let cut = [
+        (-90.0, 0.0),
+        (0.5 * h, 0.0),
+        (2.34 * h, -16.0),
+        (90.0, -16.0),
+        (90.0, 5.0),
+        (-90.0, 5.0),
+    ];
+    let b = with_tool(
+        block,
+        prism_in(across, &cut, -200.0, 400.0),
+        BooleanOp::Subtract,
+    );
+    all_fixes();
+    let edge = edge_at(&b, [0.0, 0.0, 25.0]);
+    let end = vertex_at(&b, [0.0, 0.0, 50.0]);
+    fillet_variable(&b, edge, end, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 12.0]).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (got, want) = (volume(&b), 53_839.579_278);
+    assert!((got - want).abs() < 1e-3, "varying: {got} vs {want}");
 }
 
 /// A block 40 x 20 x 25 whose side at x = 0 is 4 wide and runs on, 2 back over 16, to the far side
