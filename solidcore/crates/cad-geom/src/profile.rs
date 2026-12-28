@@ -398,6 +398,134 @@ pub(crate) fn segment_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
         .min(to(d, a, b))
 }
 
+/// The edge index and parameter on each side of a crossing, and its point.
+type Crossing = (usize, f64, usize, f64, Vec2);
+
+/// Measure the overlap of planar profiles using the caller's exact boundary
+/// queries, without constructing the intersection loops.
+pub struct RegionClip {
+    /// How far apart two ends may be and still close a loop.
+    pub close: f64,
+    /// The grid spacing for coincident edges and vanishing intervals.
+    pub on_grid: f64,
+    /// Each crossing's edge index and parameter on each path, then its point.
+    /// Parameters are in `0..=1` on the original segments.
+    pub crossings: fn(&[Seg2], &[Seg2]) -> Vec<Crossing>,
+    /// Whether a point is inside the outline and outside all holes.
+    pub contains: fn(&Region2, Vec2) -> bool,
+}
+
+impl RegionClip {
+    /// One box around the material common to the hole-free `clip` and any of
+    /// `regions`, or [`Aabb2::EMPTY`] for no overlap or mere contact. Each loop
+    /// must run with material to its left, including the holes.
+    pub fn bounds(&self, clip: &Region2, regions: &[Region2]) -> Aabb2 {
+        let reach = clip.bounds();
+        let mut bounds = Aabb2::EMPTY;
+        for region in regions {
+            let outer = region
+                .outer
+                .segs
+                .iter()
+                .fold(Aabb2::EMPTY, |b, s| b.union(&s.bounds()));
+            if !reach.overlaps(&outer) {
+                continue;
+            }
+            // Either boundary can supply an extreme. Once the box covers the
+            // entire possible overlap, skip the remaining holes.
+            let possible = reach.intersection(&outer);
+            for lp in region.loops() {
+                if bounds.contains(possible.min) && bounds.contains(possible.max) {
+                    break;
+                }
+                for s in &lp.segs {
+                    self.include_inside(&mut bounds, s, clip, reach);
+                }
+            }
+            for s in &clip.outer.segs {
+                self.include_inside(&mut bounds, s, region, outer);
+            }
+        }
+        bounds
+    }
+
+    /// Include the parts of an edge bounding material common to both.
+    /// Between consecutive crossings the whole open interval is on the same side.
+    /// An isolated touch supplies no interval, and hence no point to the box.
+    fn include_inside(&self, bounds: &mut Aabb2, s: &Seg2, other: &Region2, other_box: Aabb2) {
+        let reach = s.bounds();
+        let possible = reach.intersection(&other_box);
+        if reach.min == reach.max
+            || possible.is_empty()
+            || (bounds.contains(possible.min) && bounds.contains(possible.max))
+        {
+            return;
+        }
+        let near = reach.inflated(self.close);
+        let mut edges = Vec::new();
+        let mut cuts = vec![0.0, 1.0];
+        for e in other
+            .loops()
+            .flat_map(|l| &l.segs)
+            .filter(|e| near.meets(&e.bounds()))
+        {
+            if s == e {
+                *bounds = bounds.union(&reach);
+                return;
+            }
+            if *s == e.reversed() {
+                return;
+            }
+            edges.push(e);
+            // Query one pair at a time so crossings shared by adjacent edges
+            // stay distinct. Parallel edges have no isolated crossing. Also
+            // split at a shared stretch's ends if only one side has a vertex.
+            cuts.extend(
+                (self.crossings)(std::slice::from_ref(s), std::slice::from_ref(e))
+                    .into_iter()
+                    .map(|c| c.1),
+            );
+            for p in [e.start(), e.end()] {
+                let t = s.closest_param(p);
+                if s.point_at(t).dist(p) <= self.close {
+                    cuts.push(t);
+                }
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        for pair in cuts.windows(2) {
+            let &[a, b] = pair else { continue };
+            let (start, mid, end) = (s.point_at(a), s.point_at(a.midpoint(b)), s.point_at(b));
+            if start.dist(end) <= self.on_grid && start.dist(mid) <= self.on_grid {
+                continue;
+            }
+            // Measure to the crossings themselves, including any turns between them.
+            // Making a separate piece would move splits very close to either end.
+            let span = s.bounds_between(a, b);
+            if bounds.contains(span.min) && bounds.contains(span.max) {
+                continue;
+            }
+            // Loops run with material on the left (also around holes). Where
+            // they coincide, opposite travel means contact only. A ray cast right
+            // on such an edge would pick an arbitrary side.
+            let shared = edges.iter().find_map(|e| {
+                if e.distance_to(mid) > self.on_grid {
+                    return None;
+                }
+                let (u, v) = (e.closest_param(start), e.closest_param(end));
+                (u != v
+                    && e.point_at(u).dist(start) <= self.close
+                    && e.point_at(v).dist(end) <= self.close)
+                    .then_some(u < v)
+            });
+            if shared.unwrap_or_else(|| (self.contains)(other, mid)) {
+                *bounds = bounds.union(&span);
+            }
+        }
+    }
+}
+
 /// The geometry of a profile segment ([`Seg2`]): evaluation, derivatives, lengths, splits and
 /// closest points.
 pub trait Seg2Geom {
@@ -456,6 +584,10 @@ pub trait Seg2Geom {
     /// its parts' control boxes, halved until each lies within the box of the points reached on
     /// the curve grown by that much.
     fn bounds(&self) -> Aabb2;
+    /// As [`Seg2Geom::bounds`] on the parameter interval `0 <= t0 < t1 <= 1`.
+    /// Measuring a span keeps both parameters, even closer to an end than
+    /// [`Seg2Geom::MIN_SPLIT`] permits when making separate pieces.
+    fn bounds_between(&self, t0: f64, t1: f64) -> Aabb2;
     /// Its length along the curve.
     fn length(&self) -> f64;
     /// The nearest to either end, in parameter, that [`Seg2Geom::split_at`] splits a segment.
@@ -809,28 +941,60 @@ impl Seg2Geom for Seg2 {
         }
     }
     fn bounds(&self) -> Aabb2 {
+        self.bounds_between(0.0, 1.0)
+    }
+    fn bounds_between(&self, t0: f64, t1: f64) -> Aabb2 {
+        let interval = [t0, t1];
         match *self {
-            Seg2::Line { a, b } => [a, b].into_iter().collect(),
+            Seg2::Line { .. } => end_box(self, interval),
             Seg2::Arc {
                 center,
                 radius,
                 start,
                 sweep,
-            } => crate::sketch::arc_bounds(center, radius, start, sweep),
+            } => crate::sketch::arc_bounds(center, radius, start + sweep * t0, sweep * (t1 - t0)),
             Seg2::Cubic { p0, p1, p2, p3 } => {
                 // A third of the derivative: d0 (1 - t)² + 2 d1 (1 - t) t + d2 t².
                 let (d0, d1, d2) = (p1 - p0, p2 - p1, p3 - p2);
-                turning_box(self, d0 - d1 * 2.0 + d2, (d1 - d0) * 2.0, d0)
+                turning_box(self, interval, d0 - d1 * 2.0 + d2, (d1 - d0) * 2.0, d0)
             }
             Seg2::Conic { a, apex, b, w } => {
                 // The conic is N(t) / d(t) in the power basis ([`Seg2Geom::derivatives`]); the
                 // numerator of its derivative, N' d - N d', loses its cubic terms.
                 let (n0, n1, n2) = (a, apex * (2.0 * w) - a * 2.0, a - apex * (2.0 * w) + b);
                 let (e1, e2) = (2.0 * (w - 1.0), 2.0 * (1.0 - w));
-                turning_box(self, n2 * e1 - n1 * e2, (n2 - n0 * e2) * 2.0, n1 - n0 * e1)
+                turning_box(
+                    self,
+                    interval,
+                    n2 * e1 - n1 * e2,
+                    (n2 - n0 * e2) * 2.0,
+                    n1 - n0 * e1,
+                )
             }
-            Seg2::Bezier { n, ref p } => halved_box(bez(n, p)),
-            Seg2::Rational { n, ref p, ref w } => crate::rational_piece::bounds(n, p, w),
+            Seg2::Bezier { n, ref p } => {
+                // Restrict the control polygon to [0, t1], then keep its tail from t0.
+                let controls = bez(n, p);
+                let head = (t1 < 1.0).then(|| casteljau(controls, t1).1);
+                let controls = head.as_deref().unwrap_or(controls);
+                if t0 > 0.0 {
+                    halved_box(&casteljau(controls, t0 / t1).2)
+                } else {
+                    halved_box(controls)
+                }
+            }
+            Seg2::Rational { n, ref p, ref w } => {
+                // Its own points between the two, read off the whole piece. A part whose weights
+                // do not hold keeps to the box of the whole.
+                let part = (t0 > 0.0 || t1 < 1.0)
+                    .then(|| crate::rational_piece::between(self, t0, t1))
+                    .flatten();
+                match part {
+                    Some(Seg2::Rational { n, ref p, ref w }) => {
+                        crate::rational_piece::bounds(n, p, w)
+                    }
+                    _ => crate::rational_piece::bounds(n, p, w),
+                }
+            }
         }
     }
     fn length(&self) -> f64 {
@@ -1413,13 +1577,25 @@ impl Region2Geom for Region2 {
 }
 
 // Helpers of Seg2Geom.
-/// The box round a curve's ends and the points where its x or its y turns: the roots inside
-/// (0, 1) of `a t² + b t + c`, taken per coordinate, which has the sign of the curve's derivative.
-fn turning_box(seg: &Seg2, a: Vec2, b: Vec2, c: Vec2) -> Aabb2 {
-    let mut bounds: Aabb2 = [seg.start(), seg.end()].into_iter().collect();
-    for t in roots_inside(a.x, b.x, c.x)
+/// Keep the stored endpoints at the ends of the full segment.
+fn end_box(seg: &Seg2, interval: [f64; 2]) -> Aabb2 {
+    interval
         .into_iter()
-        .chain(roots_inside(a.y, b.y, c.y))
+        .map(|t| match t {
+            0.0 => seg.start(),
+            1.0 => seg.end(),
+            _ => seg.point_at(t),
+        })
+        .collect()
+}
+
+/// Include each turn of x or y inside the interval. Solve on the original curve
+/// so even a rational piece keeps its parameter.
+fn turning_box(seg: &Seg2, interval: [f64; 2], a: Vec2, b: Vec2, c: Vec2) -> Aabb2 {
+    let mut bounds = end_box(seg, interval);
+    for t in roots_inside(interval, a.x, b.x, c.x)
+        .into_iter()
+        .chain(roots_inside(interval, a.y, b.y, c.y))
         .flatten()
     {
         bounds.add(seg.point_at(t));
@@ -1427,16 +1603,16 @@ fn turning_box(seg: &Seg2, a: Vec2, b: Vec2, c: Vec2) -> Aabb2 {
     bounds
 }
 
-/// The roots of `a t² + b t + c` strictly inside (0, 1), by the form that loses no digits to
+/// The roots of `a t² + b t + c` strictly inside `(lo, hi)`, by the form that loses no digits to
 /// cancellation (`q = -(b + sign(b) √disc) / 2`, roots `q / a` and `c / q`); a linear or a
 /// constant one has its root, or none, as `q / a` or `c / q` is not finite.
-fn roots_inside(a: f64, b: f64, c: f64) -> [Option<f64>; 2] {
+fn roots_inside([lo, hi]: [f64; 2], a: f64, b: f64, c: f64) -> [Option<f64>; 2] {
     let disc = b * b - 4.0 * a * c;
     if disc.is_nan() || disc < 0.0 {
         return [None, None];
     }
     let q = -0.5 * (b + det::sqrt(disc).copysign(b));
-    let inside = |t: f64| (t > 0.0 && t < 1.0).then_some(t);
+    let inside = |t: f64| (t > lo && t < hi).then_some(t);
     [inside(q / a), inside(c / q)]
 }
 
@@ -3330,6 +3506,89 @@ pub(crate) mod tests {
         );
     }
 
+    /// Each arch runs left to right and is monotone in y near either end. In the
+    /// middle half its height peaks at t = 1/2 (Bernstein weights 1:2:1 before
+    /// the conic weight, 1:3:3:1 and 1:4:6:4:1 respectively).
+    #[test]
+    fn interval_bounds_keep_short_ends_and_interior_turns() {
+        let v = Vec2::new;
+        let (a, b) = (v(0.0, 0.0), v(4.0, 0.0));
+        let line = Seg2::Line { a, b };
+        let arc = Seg2::Arc {
+            center: v(2.0, 0.0),
+            radius: 2.0,
+            start: PI,
+            sweep: -PI,
+        };
+        let conic = Seg2::Conic {
+            a,
+            apex: v(2.0, 2.0),
+            b,
+            w: 0.5,
+        };
+        let cubic = bezier(&[a, v(1.0, 4.0), v(3.0, 4.0), b]).unwrap();
+        let quartic = bezier(&[a, v(1.0, 2.0), v(2.0, 4.0), v(3.0, 2.0), b]).unwrap();
+        let d = Seg2::MIN_SPLIT / 4.0;
+        for (s, peak) in [
+            (line, 0.0),
+            (arc, 2.0),
+            (conic, 2.0 / 3.0),
+            (cubic, 3.0),
+            (quartic, 2.5),
+        ] {
+            for (lo, hi) in [(0.0, d), (1.0 - d, 1.0)] {
+                let ends: Aabb2 = [s.point_at(lo), s.point_at(hi)].into_iter().collect();
+                let span = s.bounds_between(lo, hi);
+                assert!(
+                    span.min.dist(ends.min) < 1e-12 && span.max.dist(ends.max) < 1e-12,
+                    "{s:?} {span:?}"
+                );
+            }
+            let middle = s.bounds_between(0.25, 0.75);
+            assert!(
+                (middle.min.x - s.point_at(0.25).x).abs() < 1e-12,
+                "{s:?} {middle:?}"
+            );
+            assert!(
+                (middle.max.x - s.point_at(0.75).x).abs() < 1e-12,
+                "{s:?} {middle:?}"
+            );
+            assert!((middle.max.y - peak).abs() < 1e-12, "{s:?} {middle:?}");
+        }
+    }
+
+    /// The same for a rational piece (#34064): the cubic (0,0), (1,4), (3,4), (4,0) with weights
+    /// 1, 2, 2, 1 has the height 24u/(1 + 3u), u = t(1 - t), so its top, at t = 1/2, is 24/7; the
+    /// controls reach 4. Short parts at either end keep to their own two ends.
+    #[test]
+    fn interval_bounds_of_a_rational_piece_are_its_own() {
+        let v = Vec2::new;
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [1.0; MAX_BEZIER_CTRL]);
+        p[1..4].copy_from_slice(&[v(1.0, 4.0), v(3.0, 4.0), v(4.0, 0.0)]);
+        w[1..3].copy_from_slice(&[2.0, 2.0]);
+        let s = Seg2::Rational { n: 3, p, w };
+        let d = Seg2::MIN_SPLIT / 4.0;
+        let quarter = s.point_at(0.25);
+        for (lo, hi, min, max) in [
+            (0.0, d, Vec2::ZERO, s.point_at(d)),
+            (
+                1.0 - d,
+                1.0,
+                v(s.point_at(1.0 - d).x, 0.0),
+                v(4.0, s.point_at(1.0 - d).y),
+            ),
+            (0.0, 0.25, Vec2::ZERO, quarter),
+            (0.25, 0.75, quarter, v(4.0 - quarter.x, 24.0 / 7.0)),
+            (0.0, 1.0, Vec2::ZERO, v(4.0, 24.0 / 7.0)),
+        ] {
+            let span = s.bounds_between(lo, hi);
+            assert!(
+                span.min.dist(min) < 1e-12 && span.max.dist(max) < 1e-12,
+                "{lo} to {hi}: {span:?}"
+            );
+        }
+    }
+
     /// #34336: a region's box is its pieces' boxes together, so it follows a curve, not its
     /// controls. The cubic (2,5), (14,5), (14,15), (2,15) reaches x = 2/8 + 3·14/8 + 3·14/8 + 2/8
     /// = 11 at t = 1/2, its farthest; its controls reach 14. Closed by a line, the region is 9
@@ -3368,6 +3627,117 @@ pub(crate) mod tests {
             holes: vec![],
         };
         assert!(empty.bounds().is_empty());
+    }
+
+    // For straight boundaries the line intersection and polygon ray test are exact.
+    const POLYGON_CLIP: RegionClip = RegionClip {
+        close: 1e-7,
+        on_grid: 1e-9,
+        crossings: |a, b| {
+            let ([s], [e]) = (a, b) else {
+                panic!("expected one edge pair")
+            };
+            crate::plate_layout::lines_meet(
+                s.start(),
+                s.end() - s.start(),
+                e.start(),
+                e.end() - e.start(),
+            )
+            .filter(|&p| s.bounds().contains(p) && e.bounds().contains(p))
+            .map(|p| (0, s.closest_param(p), 0, e.closest_param(p), p))
+            .into_iter()
+            .collect()
+        },
+        contains: Region2::contains,
+    };
+
+    #[test]
+    fn clipped_bounds_span_separate_pieces_but_exclude_a_point_touch() {
+        let v = Vec2::new;
+        let clip = solid(square(0.0, 0.0, 10.0));
+        // The triangle lies beyond x - y = 10, except at the square's corner.
+        let touch = solid(Loop2::polygon(&[v(10.0, 0.0), v(9.0, -2.0), v(12.0, 1.0)]));
+        assert!(
+            POLYGON_CLIP
+                .bounds(&clip, std::slice::from_ref(&touch))
+                .is_empty()
+        );
+        // The two remaining squares cross the left and top sides respectively.
+        let pieces = [
+            solid(square(-2.0, 1.0, 4.0)),
+            touch,
+            solid(square(5.0, 8.0, 4.0)),
+        ];
+        assert_eq!(
+            POLYGON_CLIP.bounds(&clip, &pieces),
+            Aabb2 {
+                min: v(0.0, 1.0),
+                max: v(9.0, 10.0)
+            }
+        );
+    }
+
+    #[test]
+    fn clipped_bounds_keep_shared_material_and_exclude_hole_edges() {
+        let clip = solid(square(0.0, 0.0, 4.0));
+        let bounds = |r: &Region2| POLYGON_CLIP.bounds(&clip, std::slice::from_ref(r));
+        assert_eq!(bounds(&clip), clip.bounds());
+        let mut material = solid(square(-2.0, -2.0, 10.0));
+        assert_eq!(bounds(&material), clip.bounds());
+        // The hole runs along half of each horizontal edge, leaving only x = 0..2.
+        material.holes.push(square(2.0, 0.0, 4.0).reversed());
+        assert_eq!(
+            bounds(&material),
+            Aabb2 {
+                min: Vec2::ZERO,
+                max: Vec2::new(2.0, 4.0)
+            }
+        );
+        material.holes = vec![clip.outer.reversed()];
+        assert!(bounds(&material).is_empty());
+    }
+
+    #[test]
+    fn clipped_bounds_include_arc_turns_and_stop_at_short_crossings() {
+        // Clip the upper semicircle against straight sides. Supply its crossings
+        // from the circle and line, independently of how the spans are measured.
+        let clip = RegionClip {
+            crossings: |a, b| {
+                let ([s], [e]) = (a, b) else {
+                    panic!("expected one edge pair")
+                };
+                let Seg2::Arc { center, radius, .. } = *s else {
+                    panic!("expected an arc")
+                };
+                let d = (e.end() - e.start()).normalized().unwrap();
+                crate::sketch::line_meets_circle(e.start(), d, center, radius)
+                    .into_iter()
+                    .flatten()
+                    .filter(|&p| p.y >= 0.0 && e.bounds().contains(p))
+                    .map(|p| (0, s.closest_param(p), 0, e.closest_param(p), p))
+                    .collect()
+            },
+            ..POLYGON_CLIP
+        };
+        let bounds = |radius, region: Region2| {
+            let arc = Seg2::Arc {
+                center: Vec2::ZERO,
+                radius,
+                start: 0.0,
+                sweep: PI,
+            };
+            let mut b = Aabb2::EMPTY;
+            clip.include_inside(&mut b, &arc, &region, region.bounds());
+            b
+        };
+        // The chord at y = 4 runs from -3 to 3. The arc reaches y = 5 between them.
+        let cap = bounds(5.0, solid(square(-6.0, 4.0, 12.0)));
+        assert!(cap.min.dist(Vec2::new(-3.0, 4.0)) < 1e-12, "{cap:?}");
+        assert!(cap.max.dist(Vec2::new(3.0, 5.0)) < 1e-12, "{cap:?}");
+        // asin(2e-9) / π is less than MIN_SPLIT. The span ends at the crossing.
+        let tip = bounds(1000.0, solid(square(995.0, 2e-6 - 6.0, 6.0)));
+        assert!(tip.min.dist(Vec2::new(1000.0, 0.0)) < 1e-12, "{tip:?}");
+        assert!(tip.max.dist(Vec2::new(1000.0, 2e-6)) < 1e-12, "{tip:?}");
     }
 
     #[test]

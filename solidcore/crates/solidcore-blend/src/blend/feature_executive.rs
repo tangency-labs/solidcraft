@@ -73,8 +73,8 @@
 //!   undefined behaviour upstream) the two agree.
 //! - **`ValidatePatch`'s intersection test.** Upstream compares
 //!   `sPtClass.GetClassType()` (the static class id) with `SM_PC_FACE`, so the test never
-//!   rejects a patch (WR-640). The port keeps this except when two independently
-//!   closed patches intersect. Their joint reconstruction checks the trimmed
+//!   rejects a patch (WR-640). The port leaves the intersection out, so a patch is not
+//!   refused for it either, except when two independently closed patches intersect. Their joint reconstruction checks the trimmed
 //!   intersection intervals on both faces and rejects isolated contacts with
 //!   retained faces away from the original rims.
 //! - **Open base.** Upstream's `DoDefeature` returns success when a feature's base patch
@@ -112,9 +112,7 @@ use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::topology::brep::p1 as bp1;
-use crate::topology::face::p3::{
-    FaceBreps, FaceIntersectOptions, FaceIntersection, IntersectObjects,
-};
+use crate::topology::face::p3::{FaceBreps, FaceIntersectOptions, FaceIntersection};
 use crate::topology::topology_traverser::{self as traverser, Entity, Marks};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, LoopId, VertexId};
 
@@ -2442,6 +2440,13 @@ fn validate_patch(
         return Err(limit_error(limit, None));
     }
 
+    // Quality test 2: Check that the patch isn't intersecting pBrep internally. Only for crossing
+    // sheets (solidcraft#41730): upstream's own test never fails (module docs), and finding the
+    // curves for it was most of the time a removal took.
+    if !crossing {
+        return Ok(());
+    }
+
     // Get bounding boxes of Faces in sFaces
     let faces = bp1::faces(target, None)?;
     let mut boxes = Vec::new();
@@ -2449,23 +2454,20 @@ fn validate_patch(
         boxes.push(face_box(k, target, f));
     }
 
-    // Quality test 2: Check that the patch isn't intersecting pBrep internally
     for &pf in &patch_faces {
         let patch_box = face_box(k, patch, pf);
         for (jj, &f) in faces.iter().enumerate() {
             // Quick check via bounding boxes
             let face_bbox = boxes.get(jj).copied().unwrap_or_else(Extent3d::new);
             let usable = !patch_box.has_negative_volume() && !face_bbox.has_negative_volume();
-            if (!crossing || usable)
-                && patch_box.are_disjoint(&face_bbox, if crossing { tol } else { 0.0 })
-            {
+            if usable && patch_box.are_disjoint(&face_bbox, tol) {
                 continue;
             }
             // intersect the faces (Method shouldn't force ApproxTol3d)
             let options = FaceIntersectOptions {
-                want_points: crossing,
+                want_points: true,
                 want_this_classes: true,
-                want_other_classes: crossing,
+                want_other_classes: true,
                 want_cc_curves: true,
                 ..FaceIntersectOptions::default()
             };
@@ -2479,35 +2481,11 @@ fn validate_patch(
                 20.0,
                 &options,
             )?;
-            if crossing && patch_meets_face(k, &out, loop_curves, tol)? {
+            if patch_meets_face(k, &out, loop_curves, tol)? {
                 return Err(limit_error(
                     DefeatureFailure::PatchIntersectsFace { face: f },
                     None,
                 ));
-            }
-            let cc_curves = out.cc_curves_3d.unwrap_or_default();
-            let uv1 = out.cc_this_uv_curves.unwrap_or_default();
-            let geometry = IntersectObjects {
-                b: patch,
-                other: target,
-                side: false,
-                curves_3d: &cc_curves,
-                uv1: &uv1,
-                uv2: &[],
-            };
-            // Check the midpoint of each curve classification
-            for cc in out.this_classes.unwrap_or_default() {
-                let curve = cc_curve(&geometry, &cc)?;
-                let param = curve.natural_interval().mid();
-                // FindPointClass (status ignored)
-                match cc.find_point_class(k, &geometry, param, tol) {
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    _ => {}
-                }
-                // If the curve is internal to the face, then the new face is a bad result:
-                // AERN_MSG(sPtClass.GetClassType() != SM_PC_FACE, ..). GetClassType() is the
-                // static SM_COMMON class id (SmPointClassification_TYPE), not the point
-                // class, so the test never fails upstream (WR record in the module docs).
             }
         }
     }
@@ -3225,28 +3203,6 @@ fn edge_box(k: &Kernel, b: &Brep, e: EdgeId) -> Extent3d {
         .ok()
         .and_then(|bb| bb.normal)
         .unwrap_or_default()
-}
-
-/// The curve a face-intersection classification classifies (`GetCurve`).
-fn cc_curve<'c>(
-    geometry: &'c IntersectObjects<'_>,
-    cc: &crate::intersect::curve_class::p1::CurveClassification<
-        crate::topology::face::p3::IntersectObject,
-    >,
-) -> Result<&'c Curve> {
-    use crate::intersect::point_class::ClassGeometry;
-    let handle = cc.curve().ok_or_else(|| {
-        broken_link(
-            "a curve classification of the face intersection names no curve, though the \
-             intersection classifies each of its curves",
-        )
-    })?;
-    geometry.curve(handle).ok_or_else(|| {
-        broken_link(
-            "the face intersection's geometry does not hold a curve its classification names, \
-             though the classification was made of that geometry's curves",
-        )
-    })
 }
 
 /// `CopyFaces` from one B-rep into another with both B-reps' own attributes

@@ -1578,6 +1578,45 @@ pub fn points_over(lo: Vec2, hi: Vec2, (along, across): (u32, u32)) -> Vec<Vec2>
         .collect()
 }
 
+/// Where the arc of radius `radius` rounds the corner at `corner` between the lines running to
+/// `far_a` and `far_b`: its end on the first line, its end on the second and its centre. With θ
+/// the angle between the lines, the ends are `radius` / tan(θ/2) from the corner and the centre
+/// `radius` / sin(θ/2). It is given even where a line is too short for it ([`cut_leaves_line`]).
+/// `None` when a line has no length, or the two run the same way or straight on.
+#[must_use]
+pub fn corner_round_places(
+    corner: Vec2,
+    far_a: Vec2,
+    far_b: Vec2,
+    radius: f64,
+) -> Option<[Vec2; 3]> {
+    use crate::vec_geom::Vec2Geom;
+    let (u, v) = (
+        (far_a - corner).normalized()?,
+        (far_b - corner).normalized()?,
+    );
+    let middle = (u + v).normalized()?;
+    let cos = u.dot(v);
+    let sin = ((1.0 - cos) / 2.0).max(0.0).sqrt();
+    let tan = ((1.0 - cos) / (1.0 + cos)).max(0.0).sqrt();
+    (sin > 1e-9 && tan.is_finite()).then(|| {
+        [
+            corner + u * (radius / tan),
+            corner + v * (radius / tan),
+            corner + middle * (radius / sin),
+        ]
+    })
+}
+
+/// Whether a line from `corner` to `far` that was cut at `end` keeps some length: the cut is on
+/// the side of `far`, and what is left, from `end` to `other`, still runs that way.
+#[must_use]
+pub fn cut_leaves_line(corner: Vec2, far: Vec2, end: Vec2, other: Vec2) -> bool {
+    use crate::vec_geom::Vec2Geom;
+    let way = far - corner;
+    (end - corner).dot(way) >= 0.0 && (other - end).dot(way) > 0.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1654,6 +1693,47 @@ mod tests {
 
     /// A line 5 from a circle's centre touches a circle of radius 5 at the centre's foot, also
     /// with the radius a rounding error off, and misses or cuts one of radius 4.9 or 5.1.
+    #[test]
+    fn corner_round_places_touch_both_lines() {
+        use crate::vec_geom::Vec2Geom;
+        let v = Vec2::new;
+        // A right angle: ends one radius from the corner, the centre square to both.
+        let [a, b, c] = corner_round_places(v(1.0, 1.0), v(9.0, 1.0), v(1.0, 5.0), 2.0).unwrap();
+        for (at, want) in [(a, v(3.0, 1.0)), (b, v(1.0, 3.0)), (c, v(3.0, 3.0))] {
+            assert!(len2d(at - want) < 1e-12, "{at:?} vs {want:?}");
+        }
+        // A sharp and a blunt corner: the centre is one radius from each end, square to its line.
+        for far_b in [v(5.0, 2.0), v(-6.0, 1.0)] {
+            let far_a = v(7.0, 0.0);
+            let [a, b, c] = corner_round_places(Vec2::ZERO, far_a, far_b, 1.5).unwrap();
+            for (end, far) in [(a, far_a), (b, far_b)] {
+                assert!((len2d(c - end) - 1.5).abs() < 1e-12);
+                assert!((c - end).dot(far).abs() < 1e-12);
+                assert!(end.dot(far) > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn no_corner_round_without_a_corner() {
+        let v = Vec2::new;
+        let round = |a, b| corner_round_places(Vec2::ZERO, a, b, 1.0);
+        assert_eq!(round(Vec2::ZERO, v(1.0, 0.0)), None);
+        assert_eq!(round(v(2.0, 0.0), v(1.0, 0.0)), None);
+        assert_eq!(round(v(2.0, 0.0), v(-1.0, 0.0)), None);
+    }
+
+    #[test]
+    fn a_cut_leaves_line_only_short_of_the_other_end() {
+        let v = Vec2::new;
+        let left = |end, other| cut_leaves_line(Vec2::ZERO, v(4.0, 0.0), end, other);
+        assert!(left(v(1.0, 0.0), v(4.0, 0.0)));
+        assert!(left(v(1.0, 0.0), v(3.0, 0.0)));
+        assert!(!left(v(3.0, 0.0), v(3.0, 0.0)));
+        assert!(!left(v(3.0, 0.0), v(1.0, 0.0)));
+        assert!(!left(v(-1.0, 0.0), v(4.0, 0.0)));
+    }
+
     #[test]
     fn a_line_touches_a_circle_only_at_one_point() {
         let (a, b) = (Vec2::new(20.0, 0.0), Vec2::new(20.0, 30.0));

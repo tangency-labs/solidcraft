@@ -11,6 +11,8 @@ use serde_json::Value;
 use solidcraft_doc::{Document, Feature, FeatureKind, Mat, Occurrence};
 use solidcraft_kernel::{Body, BodyDistance, Members, PointClass};
 
+#[path = "component_clone_annotations.rs"]
+mod annotations;
 #[path = "component_clone_external.rs"]
 mod external;
 
@@ -1566,6 +1568,13 @@ fn build_to(
         };
         f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, picked)
             .map_err(|e| bad(CMD, format!("{}: {e}", old.name)))?;
+        if f.suppressed && solidcraft_doc::names_follow_copies(&f) {
+            if let Some(pieces) = &mut f.inactive_pattern_pieces {
+                std::sync::Arc::make_mut(pieces).remap_bodies(&bodies);
+            }
+        } else {
+            f.inactive_pattern_pieces = None;
+        }
         // The copy's kept material takes the names the copied features after it use (#29393).
         if let Some(names) = kept.get(&old.id) {
             f.kept_names = names.iter().map(|name| bodies.get(name).cloned().unwrap_or_else(|| name.clone())).collect();
@@ -1854,35 +1863,29 @@ fn build_to(
     // A copied component's canvases and decals come with it, on the copied faces and sketches, as its
     // looks do: a part's decal is part of how it looks. One that cannot follow its plane into the
     // copy is left out, and said so.
+    let maps = annotations::CopyMaps {
+        source,
+        component,
+        clone_path: &clone_path,
+        into,
+        other_design: origin.other_design,
+        other_units: other_units.as_ref(),
+        source_roots: &source_roots,
+        components: &components,
+        occurrences: &occurrences,
+        features: &features,
+        bodies: &bodies,
+        parameters: &parameters,
+        frozen: &frozen_info_by_body,
+    };
     let mut left_out_images = Vec::new();
     let mut used_images: BTreeSet<String> = scratch.doc.canvases.iter().map(|c| c.name.clone()).collect();
-    for image in source.canvases.iter().filter(|c| components.get(&c.component).is_some_and(|new| into != Some(*new))) {
-        let Some(&new_component) = components.get(&image.component) else { continue };
+    for image in &source.canvases {
+        let Some(new_component) = maps.new_component(image.component) else { continue };
         let copy = (|| -> Result<_> {
-            let placements = solidcraft_doc::ClonePlacements {
-                occurrences: &occurrences,
-                source_roots: &source_roots,
-                root_path: &clone_path,
-                doc: &scratch.doc,
-                same_document: !origin.other_design,
-            };
             let mut copy = image.clone();
             copy.component = new_component;
-            // Offsets typed in another design's units keep them.
-            if let Some((units, values)) = &other_units {
-                let mut kind = FeatureKind::Sketch { plane: copy.plane, sketch: Default::default() };
-                super::clipboard_foreign::keep_length_units(&mut kind, units, values);
-                let FeatureKind::Sketch { plane, .. } = kind else { return Err(bad(CMD, "image plane")) };
-                copy.plane = plane;
-            }
-            solidcraft_doc::remap_plane_clone(&mut copy.plane, &features, &bodies, &parameters, Some(&placements))
-                .map_err(|e| bad(CMD, e.to_string()))?;
-            if let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(&mut copy.plane), super::sketch::face::anchor(&image.plane)) {
-                anchor.component =
-                    *components.get(&original.component).ok_or_else(|| bad(CMD, "anchored source component is outside copied graph"))?;
-                anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
-                anchor.author_path = cloned_path(source, &original.author_path, component, &clone_path, &occurrences)?;
-            }
+            copy.plane = maps.plane(&scratch.doc, &image.plane)?;
             if let Some(follows) = &mut copy.anchor {
                 follows.sketch = *features.get(&follows.sketch).ok_or_else(|| bad(CMD, "followed sketch is outside the copy"))?;
             }
@@ -1897,6 +1900,8 @@ fn build_to(
             Err(_) => left_out_images.push(image.name.clone()),
         }
     }
+    let annotation_planes_before = scratch.doc.annotations.planes.len();
+    let left_out_annotations = annotations::copy(&mut scratch, &maps)?;
     // Typed configuration and assembly helpers preserve original targets (another design's
     // configurations stay with it: this design's table has its own targets; Break Link gives a
     // design without a table the linked one's afterwards, `with_configs`).
@@ -2023,6 +2028,7 @@ fn build_to(
             }
         }
     }
+    notices.extend(left_out_annotations);
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
     notices.extend(
         left_out_face_appearances
@@ -2406,6 +2412,7 @@ fn build_to(
             return Err(bad(CMD, format!("copied feature failed: {error}")));
         }
     }
+    notices.extend(annotations::drop_lost(&mut scratch, annotation_planes_before));
     let copied = scratch.model.state();
     let copied_bodies: BTreeMap<_, _> = copied.bodies.iter().map(|body| (body.name.as_str(), body)).collect();
     // Adding placements can invalidate cached source evaluation. Compare clone effects
@@ -3016,3 +3023,7 @@ fn bring_motion_parameters(
 #[cfg(test)]
 #[path = "component_clone_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "component_clone_annotations_tests.rs"]
+mod annotations_tests;

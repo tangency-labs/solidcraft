@@ -2024,8 +2024,8 @@ fn loft_numbered_loops_by(sections: &[(Plane, NumberedLoop)], reversed: bool, re
 /// loop that is not a full circle by splitting its longest segment in half until it has them,
 /// a full circle at the directions of the section before it), each wound as the section before it
 /// about the normal they share, and the numbering turned once to start where every vertex lines
-/// up best with the one of the same number in the section before it. The first section is
-/// matched to the one with the most segments.
+/// up best with the one of the same number in the section before it, the two planes laid over each
+/// other. The first section is matched to the one with the most segments.
 pub(crate) fn resplit_numbered_loops(ordered: &[(Plane, NumberedLoop)]) -> Result<Vec<(Plane, NumberedLoop)>> {
     let n = ordered.iter().map(|(_, l)| l.lp.segs.len()).max().unwrap_or(0);
     if n == 0 || n > MAX_SEGS {
@@ -2038,8 +2038,11 @@ pub(crate) fn resplit_numbered_loops(ordered: &[(Plane, NumberedLoop)]) -> Resul
     };
     let first_normal = ordered.first().map(|(p, _)| p.normal()).ok_or_else(|| KernelError::Invalid("no sections".into()))?;
     // What each section is matched to: the normal the windings share, and the corners' directions
-    // from the centre (the lead's for the first section, then the section before).
-    let (mut normal, mut dirs) = (first_normal, corners(&lead.0, &lead.1.oriented(lead.0.normal().dot(first_normal) < 0.0)).1);
+    // from the centre (the lead's for the first section, then the section before) with the normal
+    // of the plane they lie in, from which they are turned onto the section's own.
+    let lead_back = lead.0.normal().dot(first_normal) < 0.0;
+    let (mut normal, mut dirs) = (first_normal, corners(&lead.0, &lead.1.oriented(lead_back)).1);
+    let mut dirs_normal = if lead_back { lead.0.normal() * -1.0 } else { lead.0.normal() };
     // The share of the lead's perimeter before each of its vertices: where a circle section
     // breaks when the matched directions do not go round in order.
     let lead_len: f64 = lead.1.lp.segs.iter().map(Seg2::length).sum();
@@ -2061,7 +2064,15 @@ pub(crate) fn resplit_numbered_loops(ordered: &[(Plane, NumberedLoop)]) -> Resul
         let back =
             before.is_some_and(|c: Vec3| solidcore_ops::sweep::loft_section_faces_back(normal.into(), c.into(), p.normal().into(), centre.into()));
         before = Some(centre);
-        let local: Vec<Vec2> = dirs.iter().map(|d| Vec2::new(d.dot(p.x), d.dot(p.y))).collect();
+        let own_normal = if back { p.normal() * -1.0 } else { p.normal() };
+        let turned: Vec<[f64; 3]> = dirs.iter().map(|d| (*d).into()).collect();
+        let local: Vec<Vec2> = solidcore_ops::sweep::loft_directions_turned(&turned, dirs_normal.into(), own_normal.into())
+            .into_iter()
+            .map(|d| {
+                let d = Vec3::from(d);
+                Vec2::new(d.dot(p.x), d.dot(p.y))
+            })
+            .collect();
         // Break angles: the matched corners seen in this plane. A re-split circle runs counter-
         // clockwise in its plane; wound the other way when the plane faces back.
         let angles: Vec<f64> = local.iter().map(|d| d.angle()).collect();
@@ -2076,7 +2087,7 @@ pub(crate) fn resplit_numbered_loops(ordered: &[(Plane, NumberedLoop)]) -> Resul
         if let Some(k) = (0..m).min_by(|a, b| fit(*b).total_cmp(&fit(*a))) {
             r.rotate_left(k);
         }
-        normal = if back { p.normal() * -1.0 } else { p.normal() };
+        (normal, dirs_normal) = (own_normal, own_normal);
         dirs = corners(p, &r).1;
         out.push((*p, r));
     }
