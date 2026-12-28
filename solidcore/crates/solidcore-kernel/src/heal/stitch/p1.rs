@@ -617,6 +617,7 @@ fn one_curve(b: &Brep, edge1: EdgeId, edge2: EdgeId) -> Result<bool> {
 ///
 /// Those of the curve evaluation (upstream then reports not interior); a null curve or
 /// vertex pointer upstream dereferences.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // keeps the answer for a NaN
 pub fn check_interior_edge(k: &Kernel, b: &Brep, e: EdgeId, t: f64, tol: f64) -> Result<bool> {
     // Check common simple case first. Note, negative tol excludes the ends.
     let domain = edge::interval(b, e)?;
@@ -648,10 +649,7 @@ pub fn check_interior_edge(k: &Kernel, b: &Brep, e: EdgeId, t: f64, tol: f64) ->
         return Ok(false);
     }
     let v = vertex_of(edge::other_vertex(b, e, Some(v))?)?;
-    if crv_pt.distance(vertex::point(b, v)?) <= tol {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(!(crv_pt.distance(vertex::point(b, v)?) <= tol))
 }
 
 /// Why [`test_and_split_edge`] did not split (`sReasonType`).
