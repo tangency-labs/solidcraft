@@ -1831,22 +1831,28 @@ fn draw_sketch(s: &Session, drawing: &Drawing, record: &SheetSketch) -> DrawnSke
         .and_then(|view| drawing.resolve_view(view).ok().map(|resolved| resolved.line_group.value))
         .or_else(|| paper.and_then(|on| on.line_group))
         .unwrap_or(drawing.line_group);
-    let result = drawing.solve_sheet_sketch(&s.doc, id).map_err(|e| bad(CMD, e.to_string())).and_then(|solved| {
-        sketch::styled_group(&solved, LineKind::Visible.width_mm(line_group), line_group, paper.is_some_and(|on| is_iso_a_sheet(on)))
+    let failed = |why: String| {
+        SketchStatus::Failed(format!(
+            "drawing {} sheet {} sketch {}: {why}",
+            ids::encode(drawing.id),
+            sheet.map(ids::encode).unwrap_or_default(),
+            ids::encode(id),
+        ))
+    };
+    let result = drawing.open_sheet_sketch(&s.doc, id).map_err(|e| bad(CMD, e.to_string())).and_then(|solved| {
+        let group = sketch::styled_group(&solved, LineKind::Visible.width_mm(line_group), line_group, paper.is_some_and(|on| is_iso_a_sheet(on)))?;
+        Ok((group, solved.missing))
     });
     match result {
-        Ok(group) => DrawnSketch { group: Some(group), status: SketchStatus::Drawn, view },
-        Err(e) => DrawnSketch {
-            view,
-            group: None,
-            status: SketchStatus::Failed(format!(
-                "drawing {} sheet {} sketch {}: {}",
-                ids::encode(drawing.id),
-                sheet.map(ids::encode).unwrap_or_default(),
-                ids::encode(id),
-                reason(e)
-            )),
-        },
+        // Shown at its last sizes, so it can be repaired, but failed: an export refuses it (#39397).
+        Ok((group, missing)) => {
+            let status = match missing.first() {
+                Some(name) => failed(format!("sheet sketch: unknown source parameter `{name}`")),
+                None => SketchStatus::Drawn,
+            };
+            DrawnSketch { group: Some(group), status, view }
+        }
+        Err(e) => DrawnSketch { view, group: None, status: failed(reason(e)) },
     }
 }
 
