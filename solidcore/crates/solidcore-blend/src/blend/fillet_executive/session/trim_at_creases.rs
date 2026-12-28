@@ -87,7 +87,7 @@ use crate::blend::fillet_overflow::{
     make_extension_face, plane_of, shallow_bore_creases, ContinuedWall, ExtendOutcome, Extension,
     Rail,
 };
-use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
+use crate::blend::fillet_solver::p1::{test_manifold_tangent_rollover, FilletSurfaceGeneratorType};
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::line::Line;
@@ -647,9 +647,10 @@ fn meets_across_at_rail(
 /// Whether the round `s` of `sheet` (its boundary edges `edges`) rolls along the cylinder or cone
 /// that target face `f` lies on, with a rail that may run past the face's end: a boundary edge of
 /// `s` lies on that wall continued, within `tol`, and the two touch there, their normals at the
-/// edge's middle within `tangency_tol` (radians), at every such edge. Each section of the round is
-/// then an arc of a ball that touches the wall at one point, on the rail, so the round has no
-/// crossing with the wall. `false` for a wall of another kind.
+/// edge's middle within `tangency_tol` (radians), at every such edge. For a round rolled by one ball
+/// ([`FilletSession::rolled_by_one_ball`], which the caller asks) each section is then an arc of
+/// that ball, which touches the wall at one point, on the rail, so the round has no crossing with
+/// the wall. `false` for a wall of another kind.
 fn rolls_along_wall_past_its_end(
     k: &Kernel,
     sheet: &Brep,
@@ -3534,6 +3535,23 @@ impl FilletSession<'_> {
         trimmed
     }
 
+    /// Whether the round of `solver` is rolled by one ball: circular sections of one radius on both
+    /// faces, the same all along. A round of changing or two radii, a curvature-continuous or conic
+    /// one and a chamfer are not.
+    fn rolled_by_one_ball(&self, solver: Option<&FilletObject>) -> Result<bool> {
+        let Some(&FilletObject::Solver(id)) = solver else {
+            return Ok(false);
+        };
+        let solver = self.objects.solver(id)?;
+        let circular = solver.base().fillet_surface_generator().is_some_and(|g| {
+            g.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+        });
+        Ok(circular
+            && solver
+                .constant_offsets()?
+                .is_some_and(|[a, b]| a.abs() == b.abs()))
+    }
+
     /// The two creases that touch at the seam of a closed strip end on different
     /// parameter sides. Cut it at an interior section first so the following
     /// face splits retain both arcs of the closed contact rail at the seam.
@@ -3897,6 +3915,7 @@ impl FilletSession<'_> {
                     && round_of.contains_key(&s)
                     && rolled_on.contains(&f)
                     && !supports.contains(&f)
+                    && self.rolled_by_one_ball(round_of.get(&s).and_then(|&i| solvers.get(i)))?
                     && rolls_along_wall_past_its_end(
                         k,
                         &sheet,
