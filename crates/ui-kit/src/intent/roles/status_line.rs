@@ -31,7 +31,7 @@ pub fn show(ui: &mut egui::Ui, described: &Described, sink: &IntentSink, spoken:
             let mut right = r.right() - t.space_6;
             for node in children {
                 match &node.kind {
-                    NodeKind::Action(action) if action.availability == Availability::Hidden => {}
+                    _ if *super::super::text::availability(node) == Availability::Hidden => {}
                     NodeKind::Action(action) => {
                         let (button, clicked) = menu_button(ui, right, node, action, spoken);
                         if clicked
@@ -100,7 +100,7 @@ fn menu_button(ui: &mut egui::Ui, right: f32, node: &Node, action: &Action, spok
     let t = Tokens::get();
     let r = ui.max_rect();
     let painter = ui.painter();
-    let enabled = action.availability == Availability::Enabled;
+    let enabled = *super::super::text::availability(node) == Availability::Enabled;
     let colour = if enabled { t.text } else { t.text_dim };
     let galley = painter.layout_no_wrap(text, FontId::proportional(t.font_body), colour);
     let chevron = t.space_10;
@@ -118,6 +118,7 @@ fn menu_button(ui: &mut egui::Ui, right: f32, node: &Node, action: &Action, spok
     crate::dropdown_indicator(painter, chevron_rect, t.text_dim);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
     solidcraft_ui_registry::publish_target(handle, button);
-    let response = if let Some(help) = &action.help { response.backing_on_hover_text(resolve(help)) } else { response };
+    let tip = super::super::text::reason(super::super::text::availability(node)).or_else(|| super::super::text::help(node).map(resolve));
+    let response = if let Some(tip) = tip { response.backing_on_hover_text(tip) } else { response };
     (button, enabled && response.clicked())
 }

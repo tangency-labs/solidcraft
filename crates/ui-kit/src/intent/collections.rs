@@ -85,9 +85,9 @@ impl Presenter<'_> {
             .iter()
             .filter_map(|n| {
                 if let NodeKind::Action(a) = &n.kind
-                    && a.availability != Availability::Hidden
+                    && *super::text::availability(n) != Availability::Hidden
                 {
-                    Some((n, a, resolve(&a.label), reason(&a.availability), format!("intent:{}", n.id)))
+                    Some((n, a, resolve(&a.label), reason(super::text::availability(n)), format!("intent:{}", n.id)))
                 } else {
                     None
                 }

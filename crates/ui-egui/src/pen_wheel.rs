@@ -54,6 +54,7 @@ pub(crate) fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::He
     if app.viewport.context_menu == Some(at) && app.menu.target == crate::context_menu::Target::Viewport {
         app.menu.wheel = Some(Wheel { flick });
         app.menu.radial = false;
+        crate::context_menu::capture(app, at);
     }
 }
 
@@ -71,7 +72,7 @@ pub(crate) fn wedges(list: &[Item], more: &str) -> Vec<Item> {
 
 /// Resolve saved slots against this selection. An untouched layout retains the original wheel,
 /// including its variable number of wedges. Custom layouts always keep seven positions and More.
-fn configured_wedges(app: &SolveApp, list: &[Item], more: &str) -> Vec<Item> {
+pub(crate) fn configured_wedges(app: &SolveApp, list: &[Item], more: &str) -> Vec<Item> {
     let slots = &app.preferences.pen_wheel_slots;
     if slots.iter().all(Option::is_none) {
         return wedges(list, more);
@@ -144,14 +145,13 @@ pub(crate) fn step(wheel: &mut Wheel, offset: Option<Vec2>, released: bool, tapp
 }
 
 /// Draw the open wheel and act on this frame's input: `Some(item)` was picked.
-pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[Item]) -> Option<Item> {
+pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, wedges: &[Item]) -> Option<Item> {
     let id = egui::Id::unique("sc_pen_wheel");
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         Menu::dismiss(ctx, id);
         crate::context_menu::close(app);
         return None;
     }
-    let wedges = configured_wedges(app, list, tr!(app, "ui.app_bar_more"));
     let center = Menu::marking_center(at, ctx.content_rect());
     let pointer = ctx.input(|i| i.pointer.latest_pos());
     let offset = pointer.map(|p| p - center);
@@ -164,7 +164,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
         Container::new(ctx, Surface::Popup).area(id).kind(egui::UiKind::Menu).fixed_pos(ring.min).order(egui::Order::Foreground).show(ctx, |ui| {
             let _ = ui.allocate_exact_size(ring.size(), egui::Sense::click());
             // Picks come from `step`, so a flick and a tap pick the same way.
-            let _ = crate::ui_kit::radial_menu(ui, center, &wedges, hot);
+            let _ = crate::ui_kit::radial_menu(ui, center, wedges, hot);
         });
     let (released, tapped) =
         ctx.input(|i| (i.pointer.button_released(egui::PointerButton::Secondary), i.pointer.button_pressed(egui::PointerButton::Primary)));
@@ -180,16 +180,8 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
         }
         Step::Pick(k) => {
             let item = wedges.get(k).filter(|item| item.enabled).cloned()?;
-            if item.id == MORE {
-                // Keep menu ownership until the usual list draws on the next frame.
-                app.menu.wheel = None;
-                return None;
-            }
-            Menu::dismiss(ctx, id);
-            crate::context_menu::close(app);
-            if let Some(command) = app.preferences.pen_wheel_slots.get(k).cloned().flatten() {
-                app.start(&command);
-                return None;
+            if item.id != MORE {
+                Menu::dismiss(ctx, id);
             }
             Some(item)
         }

@@ -1606,9 +1606,11 @@ fn a_refused_group_rename_is_given_up_with_its_design() {
     assert!(h.app.menu.rename.is_some(), "refused, so the box stays");
     crate::documents::switch(&mut h.app, 1);
     // Read before the next frame gives it up, the other design's rename is not reported.
-    h.app.viewport.context_menu = Some(pos2(10.0, 10.0));
-    assert!(context_menu::describe(&h.app)["rename"].is_null(), "{}", context_menu::describe(&h.app));
-    h.app.viewport.context_menu = None;
+    context_menu::open_for(&mut h.app, pos2(10.0, 10.0), context_menu::Target::Units);
+    let menu = context_menu::describe(&h.app);
+    assert_eq!(menu["open"], true, "{menu}");
+    assert!(menu["rename"].is_null(), "{menu}");
+    context_menu::close(&mut h.app);
     h.frames(2);
     assert!(h.app.menu.rename.is_none(), "the rename is given up with its design");
     h.step(&json!({"text": "Renamed"})).unwrap();

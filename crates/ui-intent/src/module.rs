@@ -56,13 +56,27 @@ pub trait Module<Cx> {
     fn role(&self) -> Role;
     /// Changes when the module's subject is replaced.
     fn instance(&self) -> InstanceEpoch;
+    /// Modules whose subject is owned by the application can read its epoch directly.
+    fn instance_in(&self, _cx: &Cx) -> InstanceEpoch {
+        self.instance()
+    }
     fn describe(&self, cx: &Cx) -> Node;
     /// Content for a separately placed surface. A module may retain this snapshot
     /// or limit it to the active page. Discovery always uses the full description.
     fn placement(&self, cx: &Cx) -> std::sync::Arc<crate::Described> {
-        std::sync::Arc::new(crate::Described { module: self.id().clone(), role: self.role(), instance: self.instance(), root: self.describe(cx) })
+        std::sync::Arc::new(crate::Described {
+            module: self.id().clone(),
+            role: self.role(),
+            instance: self.instance_in(cx),
+            root: self.describe(cx),
+        })
     }
     fn handle(&mut self, cx: &mut Cx, intent: Intent) -> Outcome;
+
+    /// Modules with activation guards can return a refusal to the originating host.
+    fn try_handle(&mut self, cx: &mut Cx, intent: Intent) -> Result<Outcome, String> {
+        Ok(self.handle(cx, intent))
+    }
 
     fn fill(&self, _cx: &Cx, _key: &str) -> Option<Node> {
         None

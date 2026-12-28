@@ -4,8 +4,8 @@
 use serde_json::{Value, json};
 
 use crate::SolveApp;
-use crate::context_menu::act;
-use crate::ui_kit::{self, Item};
+use crate::context_menu::Row;
+use crate::ui_kit;
 
 /// The percentages with a row of their own are this far apart.
 const STEP: u8 = 10;
@@ -70,24 +70,24 @@ impl Targets {
 
 /// Opacity ▸ Custom Opacity, then 0% to 100% by tens. The one they all have is checked: its own
 /// row, or Custom Opacity for a percentage without one. Different percentages check none.
-pub fn menu(app: &SolveApp, targets: &Targets) -> Item {
+pub(crate) fn menu(app: &SolveApp, targets: &Targets) -> Row {
     let enabled = !targets.is_empty();
     let current = targets.percent(app);
-    let mut menu = act("ui.opacity", "Opacity", "style_translucent").on(enabled);
+    let mut menu = Row::action("ui.opacity", "Opacity", "style_translucent").on(enabled);
     let custom = current.is_some_and(|percent| percent % STEP != 0);
     menu.children =
-        vec![act("ui.customOpacity", "Custom Opacity", "style_translucent").with(targets.params()).checked(custom).on(enabled), Item::sep()];
+        vec![Row::action("ui.customOpacity", "Custom Opacity", "style_translucent").with(targets.params()).checked(custom).on(enabled), Row::sep()];
     menu.children.extend((0..=100u8).step_by(usize::from(STEP)).map(|percent| {
         let mut p = targets.params();
         p["percent"] = json!(percent);
-        let item = act("browser.opacity", &format!("{percent}%"), "style_translucent").with(p).on(enabled);
-        crate::context_menu::checked_choice(app, item, &json!(current))
+        let item = Row::action("browser.opacity", &format!("{percent}%"), "style_translucent").with(p).on(enabled);
+        crate::context_menu::checked_row(app, item, &json!(current))
     }));
     menu
 }
 
 /// Put Opacity directly under Show/Hide.
-pub fn add(app: &SolveApp, items: &mut Vec<Item>, targets: &Targets) {
+pub(crate) fn add(app: &SolveApp, items: &mut Vec<Row>, targets: &Targets) {
     let entry = menu(app, targets);
     let under = items.iter().position(|i| i.label == "Show/Hide").map_or(items.len(), |at| at + 1);
     items.insert(under, entry);

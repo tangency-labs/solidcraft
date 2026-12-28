@@ -13,6 +13,12 @@ use crate::ui_intent::Runtime;
 
 pub(super) fn runtime() -> Runtime<SolveApp> {
     let mut runtime = Runtime::default();
+    match crate::context_menu::ContextMenu::new() {
+        Ok(menu) => {
+            runtime.register(Box::new(menu));
+        }
+        Err(error) => log::error!("Invalid context menu module ID: {error}"),
+    }
     match command_catalog::CommandCatalog::new() {
         Ok(catalog) => {
             runtime.register(Box::new(catalog));

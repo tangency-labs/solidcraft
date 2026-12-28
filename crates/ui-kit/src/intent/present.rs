@@ -159,6 +159,8 @@ impl Presenter<'_> {
         self.state.measured.insert(node.id.clone(), modal_rect.unwrap_or(drawn.response.rect));
         if let Some(reason) = reason(available) {
             drawn.response.backing_on_disabled_hover_text(reason);
+        } else if let Some(help) = &node.hints.help {
+            drawn.response.backing_on_hover_text(resolve(help));
         }
     }
 
