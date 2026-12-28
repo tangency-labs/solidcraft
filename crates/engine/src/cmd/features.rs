@@ -5572,7 +5572,17 @@ fn move_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-/// `p` (a `solid.move` or `solid.align`) with the bodies welded to its `bodies` added, and the
+/// The bodies a `solid.move` or `solid.align` of `p` moves, by name: those `bodies` lists and
+/// those of its `body_features`. None where `body_features` can't be read, which the command
+/// refuses itself.
+pub(crate) fn moved_body_names(s: &Session, p: &Value) -> Option<Vec<String>> {
+    let given = crate::params::name_entries(p.get("bodies"));
+    let bodies: Vec<String> = given.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    let features = feature_body_refs(s, p, "body_features", "solid.move").ok()?;
+    Some(resolved_body_names(s, &bodies, &features))
+}
+
+/// `p` (a `solid.move` or `solid.align`) with the bodies welded to those it moves added, and the
 /// note that says so (`done`: what happened to them); none when it copies or nothing is welded
 /// to them. Only bodies of the model as shown are added: a weld's lost part is not.
 pub(crate) fn with_welded(s: &Session, p: &Value, done: &str) -> Option<(Value, String)> {
@@ -5580,7 +5590,7 @@ pub(crate) fn with_welded(s: &Session, p: &Value, done: &str) -> Option<(Value, 
         return None;
     }
     let given = crate::params::name_entries(p.get("bodies"));
-    let bodies: Vec<String> = given.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    let bodies = moved_body_names(s, p)?;
     let world = s.world_state().ok()?;
     let welded: Vec<(String, u64)> = s.doc.welded_to(&bodies).into_iter().filter(|(b, _)| world.body(b).is_some()).collect();
     if welded.is_empty() {

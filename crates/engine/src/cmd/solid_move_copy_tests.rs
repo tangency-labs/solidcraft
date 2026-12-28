@@ -873,6 +873,71 @@ fn a_part_in_a_turned_component_welded_to_a_root_part_moves_with_it_by_the_world
     }
 }
 
+/// A welded part named through its feature (`body_features`) takes its partner along, as one
+/// named in `bodies` does (#24180): for Move and for Align, which also refuses a target on the
+/// partner. In a turned component, where one feature can't move both frames, the move is refused
+/// rather than leaving the partner behind.
+#[test]
+fn a_welded_part_named_through_its_feature_takes_its_partner_along() {
+    let weld = |s: &mut Session, a: &str, b: &str| {
+        let pick = |body: &str| solidcraft_doc::weld::WeldPick {
+            point: None,
+            edge: None,
+            face: Some([0.0, 0.0, 0.0]),
+            body: Some(body.into()),
+            index: Some(0),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let mut settings = solidcraft_doc::weld::WeldSettings::default();
+        settings.picks.insert("line".into(), vec![pick(a), pick(b)]);
+        s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
+            id: 900,
+            number: 1,
+            label: None,
+            settings,
+            symbol: None,
+            symbol_place: None,
+            suppressed: false,
+            symbol_deleted: false,
+        });
+    };
+    let min = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().mesh().bounds().min;
+    for (cmd, params) in [("solid.move", json!({"translate": [0, 50, 0]})), ("solid.align", json!({"from": [0, 0, 20], "to": [0, 50, 20]}))] {
+        let mut s = Session::default();
+        let feature = run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Peg"}))["feature"].clone();
+        cube20_at(&mut s, "Block", [20, 0, 0]);
+        weld(&mut s, "Peg", "Block");
+        let (peg_was, block_was) = (min(&s, "Peg"), min(&s, "Block"));
+        let mut p = params.clone();
+        p["body_features"] = json!([feature]);
+        if cmd == "solid.align" {
+            let mut onto_partner = p.clone();
+            onto_partner["to"] = json!([30, 10, 20]);
+            let error = s.execute(cmd, &onto_partner).unwrap_err().to_string();
+            assert!(error.contains("Block"), "{error}");
+        }
+        let reply = run(&mut s, cmd, p);
+        assert!(reply["note"].as_str().is_some_and(|n| n.contains("`Block`")), "{cmd}: {reply}");
+        let by = Vec3::new(0.0, 50.0, 0.0);
+        assert!(min(&s, "Peg").dist(peg_was + by) < 1e-6, "{cmd}: {:?}", min(&s, "Peg"));
+        assert!(min(&s, "Block").dist(block_was + by) < 1e-6, "{cmd}: {:?}", min(&s, "Block"));
+    }
+
+    let mut s = Session::default();
+    let (_, occurrence) = part_with_cube(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"}));
+    cube20_at(&mut s, "Block", [0, 0, -20]);
+    let peg = s.occurrence_bodies(&[occurrence], true).unwrap()[0].clone();
+    weld(&mut s, &peg, "Block");
+    let feature = s.doc.features.iter().find(|f| f.component != 0).map(|f| f.id).unwrap();
+    let before = s.doc.clone();
+    let error = s.execute("solid.move", &json!({"body_features": [feature], "translate": [10, 0, 0]})).unwrap_err().to_string();
+    assert!(error.contains("frame"), "{error}");
+    assert_eq!(s.doc, before, "a refused move changes nothing");
+}
+
 /// A copy of a part in a turned component goes by the world vector given, also with the part
 /// named without a list.
 #[test]
