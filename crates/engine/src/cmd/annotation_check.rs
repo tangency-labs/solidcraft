@@ -19,7 +19,7 @@ use solidcraft_sketch::ConstraintKind;
 use super::CommandSpec;
 use super::annotation::{PlaneNow, plane_now, reference_status, standard_of};
 use super::annotation_coverage::{COMPARE, Recorder, checked, compare};
-use super::annotation_rules::{Asked, End, RULES, datums_of, element, fix, judge_recording, named, shown_on, span};
+use super::annotation_rules::{Answer, Asked, End, RULES, datums_of, element, fix, judge_recording, named, shown_on, span};
 use crate::schema::annotation::{
     CheckCount, CheckFinding, CheckKind, CheckParams, CheckResult, CheckedRecord, CompareChecks, CoverageDiff, UncheckedResult,
 };
@@ -28,7 +28,6 @@ use crate::{EngineError, Result, Session};
 
 const CHECK: &str = "annotation.check";
 const CONTRACT: TypedContract<CheckParams> = TypedContract::new();
-
 const COMPARE_CONTRACT: TypedContract<CompareChecks> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Annotations", crate::checked!("annotation.check", check))
@@ -86,8 +85,8 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             findings.push(on(CheckKind::Lost, "dimension", c.id.clone().into(), why, status_fix(CheckKind::Lost, "dimension")));
         }
         for datum in &plane.datums {
-            let mut found = reference_findings(s, plane, &now, &datum.controls, "datum");
-            found.extend(gdt.iter().filter_map(|f| match f {
+            let mut checks = reference_findings(s, plane, &now, &datum.controls, "datum");
+            checks.issues.extend(gdt.iter().filter_map(|f| match f {
                 Attention::DuplicateDatum { datum: id, letters } if *id == datum.id => Some((
                     CheckKind::DuplicateDatum,
                     format!("another datum feature of component {} is lettered {letters} too", plane.component),
@@ -96,13 +95,14 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => None,
             }));
             if let Some(r) = &mut report {
-                r.controls(s, plane, "datum", datum.id, &datum.controls, Some(&found))?;
+                r.controls(s, plane, "datum", datum.id, &datum.controls, Some(&checks))?;
             }
-            findings.extend(found.into_iter().map(|(kind, why, fix)| on(kind, "datum", datum.id.into(), why, fix)));
+            findings.extend(checks.issues.into_iter().map(|(kind, why, fix)| on(kind, "datum", datum.id.into(), why, fix)));
         }
         for frame in &plane.frames {
-            let mut found = reference_findings(s, plane, &now, &frame.controls, "frame");
-            found.extend(gdt.iter().filter_map(|f| match f {
+            let mut checks = reference_findings(s, plane, &now, &frame.controls, "frame");
+            checks.names_datum = !frame.datums.is_empty();
+            checks.issues.extend(gdt.iter().filter_map(|f| match f {
                 Attention::MissingDatum { frame: id, letters } if *id == frame.id => Some((
                     CheckKind::MissingDatum,
                     format!("no datum feature of component {} is lettered {letters}", plane.component),
@@ -119,7 +119,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             }));
             // Whether it fits what it is on is asked of a frame that is found and that its standard
             // can write.
-            if found.iter().all(|(kind, ..)| matches!(kind, CheckKind::MissingDatum | CheckKind::OtherComponent)) {
+            if checks.issues.iter().all(|(kind, ..)| matches!(kind, CheckKind::MissingDatum | CheckKind::OtherComponent)) {
                 let known = datums.entry(plane.component).or_insert_with(|| datums_of(s, plane.component));
                 let asked = Asked {
                     characteristic: frame.characteristic,
@@ -133,7 +133,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
                         r.observe(rule, answer);
                     }
                 });
-                if found.is_empty() {
+                if checks.issues.is_empty() {
                     unchecked.extend(verdict.unchecked.into_iter().map(|(rule, why)| UncheckedResult {
                         rule,
                         object: CheckedRecord { kind: "frame".into(), id: frame.id.into() },
@@ -142,12 +142,12 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
                         why,
                     }));
                 }
-                found.extend(verdict.mismatches.into_iter().map(|(kind, why)| (kind, why, fix(kind))));
+                checks.issues.extend(verdict.mismatches.into_iter().map(|(kind, why)| (kind, why, fix(kind))));
             }
             if let Some(r) = &mut report {
-                r.controls(s, plane, "frame", frame.id, &frame.controls, Some(&found))?;
+                r.controls(s, plane, "frame", frame.id, &frame.controls, Some(&checks))?;
             }
-            findings.extend(found.into_iter().map(|(kind, why, fix)| on(kind, "frame", frame.id.into(), why, fix)));
+            findings.extend(checks.issues.into_iter().map(|(kind, why, fix)| on(kind, "frame", frame.id.into(), why, fix)));
         }
     }
     findings.extend(super::annotation_sketch::findings(s, request.component, report.as_mut())?);
@@ -208,32 +208,35 @@ pub(super) fn status_fix(kind: CheckKind, record: &str) -> String {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Checks {
+    pub issues: Vec<(CheckKind, String, String)>,
+    pub size_known: bool,
+    pub names_datum: bool,
+}
+
 /// The findings of what `controls` names on `plane` (`now`, as [`plane_now`] finds it), for a
 /// record of kind `record` (`frame` or `datum`): its reference's status, a face or edge of a body
 /// of another component, and a dimension that measures no feature of size.
-fn reference_findings(
-    s: &Session,
-    plane: &AnnotationPlane,
-    now: &PlaneNow,
-    controls: &ModelControls,
-    record: &str,
-) -> Vec<(CheckKind, String, String)> {
-    let mut out = Vec::new();
+fn reference_findings(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, controls: &ModelControls, record: &str) -> Checks {
+    let mut checks = Checks::default();
     if let Some((kind, why)) = kind_of(reference_status(s, plane, || now, controls), "its reference") {
-        out.push((kind, why, status_fix(kind, record)));
-    } else if let ModelControls::Dimension { constraint } = controls
-        && let Some(why) = not_a_size(s, plane, now, constraint)
-    {
-        out.push((
-            CheckKind::NotASize,
-            why,
-            format!(
-                "put it on a diameter, or on the distance between two faces that face each other, with annotation.{record}.edit {{{record}, set: {{controls}}}}, or on the face itself"
-            ),
-        ));
+        checks.issues.push((kind, why, status_fix(kind, record)));
+    } else if let ModelControls::Dimension { constraint } = controls {
+        let answer = size_answer(s, plane, now, constraint);
+        checks.size_known = answer.is_some();
+        if let Some(Answer::Mismatch(why)) = answer {
+            checks.issues.push((
+                CheckKind::NotASize,
+                why,
+                format!(
+                    "put it on a diameter, or on the distance between two faces that face each other, with annotation.{record}.edit {{{record}, set: {{controls}}}}, or on the face itself"
+                ),
+            ));
+        }
     }
     if let Some((body, owner)) = other_component(s, plane, controls) {
-        out.push((
+        checks.issues.push((
             CheckKind::OtherComponent,
             format!("body `{body}` belongs to component {owner}, and its plane to component {}", plane.component),
             format!(
@@ -242,7 +245,7 @@ fn reference_findings(
             ),
         ));
     }
-    out
+    checks
 }
 
 /// The body whose face or edge `controls` names, and its component, when that is another than
@@ -264,6 +267,14 @@ pub(super) fn other_component<'a>(s: &Session, plane: &AnnotationPlane, controls
 /// distance that doesn't run between two model edges, faces or corners tells nothing, and nothing
 /// is listed.
 pub(super) fn not_a_size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Option<String> {
+    match size_answer(s, plane, now, constraint) {
+        Some(Answer::Mismatch(why)) => Some(why),
+        _ => None,
+    }
+}
+
+/// None when the geometry does not tell us. Keep that distinct from a proven size.
+fn size_answer(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Option<Answer> {
     use solidcraft_sketch::CurveKind;
     let sketch = &now.sketch;
     let c = sketch.constraints.iter().find(|c| c.id == constraint)?;
@@ -274,11 +285,13 @@ pub(super) fn not_a_size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, c
     };
     let (points, _) = c.kind.indices();
     match c.kind {
-        ConstraintKind::Radius { .. } | ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => return None,
-        ConstraintKind::PatternSpacing { .. } => return Some("it measures a pattern's spacing, a location and not a size".into()),
-        ConstraintKind::ArcLength { .. } => return Some("it measures a length along an arc, not a size".into()),
+        ConstraintKind::Radius { .. } | ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => return Some(Answer::Fits),
+        ConstraintKind::PatternSpacing { .. } => return Some(Answer::Mismatch("it measures a pattern's spacing, a location and not a size".into())),
+        ConstraintKind::ArcLength { .. } => return Some(Answer::Mismatch("it measures a length along an arc, not a size".into())),
         _ if points.iter().any(centre) => {
-            return Some("one of its ends is the centre of a circle or arc: it locates that centre, and a location is not a size".into());
+            return Some(Answer::Mismatch(
+                "one of its ends is the centre of a circle or arc: it locates that centre, and a location is not a size".into(),
+            ));
         }
         _ => {}
     }
@@ -309,6 +322,9 @@ pub(super) fn not_a_size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, c
         (ahead != behind).then_some(ahead)
     };
     let [a, b] = &span.ends;
-    (material_ahead(a)? == material_ahead(b)?)
-        .then(|| "its two ends are on faces that face the same way, as a step's are: it measures a location, not a size".into())
+    Some(if material_ahead(a)? == material_ahead(b)? {
+        Answer::Mismatch("its two ends are on faces that face the same way, as a step's are: it measures a location, not a size".into())
+    } else {
+        Answer::Fits
+    })
 }

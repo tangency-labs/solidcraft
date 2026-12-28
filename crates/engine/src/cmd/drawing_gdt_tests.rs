@@ -4364,3 +4364,23 @@ fn annotation_check_coverage_rejects_bad_evidence_before_comparing() {
     bad["rows"][1]["outcome"] = json!({"unchecked":""});
     assert!(refused(&mut s, "annotation.check.compare", json!({"before":before,"after":bad})).contains("reason"));
 }
+
+#[test]
+fn annotation_check_coverage_keeps_the_judges_reasons() {
+    let (mut s, plane, diameter, _) = rules_fixture();
+    let wave = tolerance_on(&mut s, plane, json!({"face":[20,108,2.5]}), "cylindricity", 0.1, &[]);
+    let size = tolerance_on(&mut s, plane, json!({"dimension":diameter}), "flatness", 0.1, &[]);
+    let mut reply = run(&mut s, "annotation.check", json!({"coverage":true}));
+    let coverage = reply.as_object_mut().unwrap().remove("coverage").unwrap();
+    assert_eq!(reply, run(&mut s, "annotation.check", json!({})));
+    let rows = coverage["rows"].as_array().unwrap();
+    let outcome = |frame: u64, rule: &str| {
+        let row = rows.iter().find(|r| r["key"]["kind"] == "frame" && r["key"]["id"] == frame.to_string() && r["key"]["rule"] == rule).unwrap();
+        &row["outcome"]
+    };
+    assert_eq!(reply["unchecked"][0]["object"]["id"], wave);
+    assert_eq!(outcome(wave, "shape_mismatch")["unchecked"], reply["unchecked"][0]["why"]);
+    assert_eq!(reply["findings"][0]["object"]["id"], size);
+    assert_eq!(outcome(size, "shape_mismatch")["finding"], reply["findings"][0]["why"]);
+    assert_eq!(outcome(size, "not_a_size"), "evaluated");
+}

@@ -9,6 +9,7 @@ use solidcraft_doc::annotations::{AnnotationPlane, ModelControls};
 use solidcraft_geom::gdt::Standard;
 
 use super::annotation::{json, standard_of};
+use super::annotation_check::Checks;
 use super::annotation_rules::{Answer, RULES};
 use crate::params::bad;
 use crate::schema::annotation::{
@@ -57,6 +58,10 @@ impl Recorder {
     }
 
     fn emit(&mut self, s: &Session, key: CoverageKey, outcome: Outcome) -> Result<()> {
+        self.emit_revision(s, key, outcome, 1)
+    }
+
+    fn emit_revision(&mut self, s: &Session, key: CoverageKey, outcome: Outcome, revision: u32) -> Result<()> {
         let paths = match self.paths.entry(key.component) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
@@ -66,10 +71,14 @@ impl Recorder {
         if paths.len() > MAX_ROWS.saturating_sub(self.rows.len()) {
             return Err(bad(CHECK, "too many coverage rows, check one component at a time"));
         }
+        // An assembly-level frame can point directly at one child occurrence.
+        // Its own plane is at the root, but the pick identifies the child.
         for path in paths {
             let mut placed = key.clone();
-            placed.occurrence.clone_from(path);
-            self.rows.push(CoverageRow { key: placed, revision: 1, outcome: outcome.clone() });
+            if !path.is_empty() {
+                placed.occurrence.clone_from(path);
+            }
+            self.rows.push(CoverageRow { key: placed, revision, outcome: outcome.clone() });
         }
         Ok(())
     }
@@ -125,7 +134,7 @@ impl Recorder {
     pub(super) fn bend(&mut self, s: &Session, note: &solidcraft_doc::bend_notes::BendNote, status: Option<CheckKind>) -> Result<()> {
         let key = CoverageKey {
             component: note.component,
-            occurrence: vec![],
+            occurrence: note.face.path.clone(),
             plane: note.plane,
             sketch: None,
             kind: "bend_note".into(),
@@ -144,17 +153,17 @@ impl Recorder {
         kind: &str,
         id: u64,
         controls: &ModelControls,
-        findings: Option<&[(CheckKind, String, String)]>,
+        findings: Option<&Checks>,
     ) -> Result<()> {
         use CheckKind::*;
-        let target = match controls {
-            ModelControls::Face { face, .. } => target("face", face)?,
-            ModelControls::Edge { edge, .. } => target("edge", edge)?,
-            ModelControls::Dimension { constraint } => target("constraint", &(Some(plane.id), None::<u64>, constraint))?,
+        let (target, picked) = match controls {
+            ModelControls::Face { face, .. } => (target("face", face)?, face.path.as_slice()),
+            ModelControls::Edge { edge, .. } => (target("edge", edge)?, edge.path.as_slice()),
+            ModelControls::Dimension { constraint } => (target("constraint", &(Some(plane.id), None::<u64>, constraint))?, &[][..]),
         };
         let mut key = CoverageKey {
             component: plane.component,
-            occurrence: vec![],
+            occurrence: picked.to_vec(),
             plane: Some(plane.id),
             sketch: None,
             kind: kind.into(),
@@ -162,7 +171,7 @@ impl Recorder {
             target,
             rule: "reference".into(),
         };
-        let issues = findings.unwrap_or_default();
+        let issues = findings.map(|checks| checks.issues.as_slice()).unwrap_or_default();
         let status = issues.iter().map(|f| f.0).find(|k| matches!(k, Lost | Ambiguous | Suppressed | Failed | Unmeasurable));
         self.emit(s, key.clone(), if findings.is_none() { blocked() } else { checked(status)? })?;
         let local = match controls {
@@ -176,8 +185,8 @@ impl Recorder {
                 blocked()
             } else if !applies {
                 Outcome::NotApplicable
-            } else if rule == NotASize && status.is_some() {
-                Outcome::Unchecked("the dimension could not be resolved".into())
+            } else if rule == NotASize && !findings.is_some_and(|checks| checks.size_known) {
+                Outcome::Unchecked("the model does not establish whether the dimension measures a size".into())
             } else {
                 checked(issues.iter().find(|f| f.0 == rule).map(|f| f.0))?
             };
@@ -189,7 +198,7 @@ impl Recorder {
             return simple(DuplicateDatum, true);
         }
         simple(InvalidFrame, true)?;
-        simple(MissingDatum, true)?;
+        simple(MissingDatum, findings.is_some_and(|checks| checks.names_datum))?;
         let observed = std::mem::take(&mut self.geometry);
         for rule in RULES {
             key.rule = name(rule.kind)?;
@@ -197,7 +206,7 @@ impl Recorder {
                 || if findings.is_none() { blocked() } else { Outcome::Unchecked("the frame or its target could not be used".into()) },
                 |r| r.1.clone(),
             );
-            self.emit(s, key.clone(), result)?;
+            self.emit_revision(s, key.clone(), result, rule.revision)?;
         }
         Ok(())
     }
@@ -205,6 +214,9 @@ impl Recorder {
     pub(super) fn finish(mut self, s: &Session, component: Option<u64>) -> Result<CoverageReport> {
         let mut components = self.paths.into_keys().collect::<BTreeSet<_>>();
         components.insert(component.unwrap_or(0));
+        if component.is_none() {
+            components.extend(s.doc.components.iter().map(|c| c.id));
+        }
         let standards = components
             .into_iter()
             .map(|component| {
@@ -217,6 +229,9 @@ impl Recorder {
             })
             .collect();
         self.rows.sort_by(|a, b| a.key.cmp(&b.key));
+        if self.rows.windows(2).any(|pair| pair[0].key == pair[1].key) {
+            return Err(bad(CHECK, "ambiguous coverage key in this design"));
+        }
         Ok(CoverageReport {
             format: FORMAT,
             design_sha256: digest(s.doc.to_json_checked()?),
@@ -290,6 +305,9 @@ fn index(report: CoverageReport) -> Result<BTreeMap<CoverageKey, Outcome>> {
         "all" => None,
         word => Some(word.strip_prefix("component:").and_then(|id| id.parse::<u64>().ok()).ok_or_else(|| bad(COMPARE, "invalid scope"))?),
     };
+    if scope.is_some_and(|id| report.standards.len() != 1 || report.standards.first().is_none_or(|s| s.component != id)) {
+        return Err(bad(COMPARE, "standard does not match component scope"));
+    }
     let mut rows = BTreeMap::new();
     for row in report.rows {
         let key = row.key;

@@ -124,7 +124,8 @@ Each row names the record, its parent plane or sketch where present, its target,
 the component's full occurrence path and the rule. A face or edge is identified
 by a digest of its saved reference. A component check applies to each of its
 active placements, including repeated instances in subassemblies. The root path
-is empty. A report over 100,000 rows is refused. Use the same `component` filter
+is empty unless the assembly annotation picks a child occurrence. A report over
+100,000 rows is refused. Use the same `component` filter
 in both runs for a smaller report.
 
 For example, the same bore can be checked at paths `[1,4]` and `[2,4]`. If

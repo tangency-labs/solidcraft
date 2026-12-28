@@ -35,6 +35,8 @@ use crate::schema::annotation::{CheckKind, ShapeWord};
 #[derive(Clone, Copy)]
 pub(crate) struct Rule {
     pub kind: CheckKind,
+    /// Bump when this rule changes what it judges or how it decides.
+    pub revision: u32,
     pub standards: &'static [Standard],
     answer: fn(&Asked) -> Option<Answer>,
 }
@@ -45,11 +47,11 @@ const ISO_AND_ASME: &[Standard] = &[Standard::Iso1101_2017Iso5459_2024, Standard
 /// no clause of a standard. A standard a rule doesn't list gets "unchecked" where the rule would
 /// have answered, so a new one starts with no findings and is added here rule by rule.
 pub(crate) const RULES: &[Rule] = &[
-    Rule { kind: CheckKind::ShapeMismatch, standards: ISO_AND_ASME, answer: form_fits_shape },
-    Rule { kind: CheckKind::SelfDatum, standards: ISO_AND_ASME, answer: datum_is_another },
-    Rule { kind: CheckKind::AngleMismatch, standards: ISO_AND_ASME, answer: datum_is_at_the_angle },
-    Rule { kind: CheckKind::NoDatumAxis, standards: ISO_AND_ASME, answer: datum_has_an_axis },
-    Rule { kind: CheckKind::ZoneShape, standards: ISO_AND_ASME, answer: round_zone_has_an_axis },
+    Rule { kind: CheckKind::ShapeMismatch, revision: 1, standards: ISO_AND_ASME, answer: form_fits_shape },
+    Rule { kind: CheckKind::SelfDatum, revision: 1, standards: ISO_AND_ASME, answer: datum_is_another },
+    Rule { kind: CheckKind::AngleMismatch, revision: 1, standards: ISO_AND_ASME, answer: datum_is_at_the_angle },
+    Rule { kind: CheckKind::NoDatumAxis, revision: 1, standards: ISO_AND_ASME, answer: datum_has_an_axis },
+    Rule { kind: CheckKind::ZoneShape, revision: 1, standards: ISO_AND_ASME, answer: round_zone_has_an_axis },
 ];
 
 /// Two directions within this angle, in degrees, are at the same angle: the kernel's own measure of
