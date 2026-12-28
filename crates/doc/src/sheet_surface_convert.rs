@@ -6390,6 +6390,8 @@ impl SurfaceSheet {
                     *relief = Relief::Taper;
                     continue;
                 }
+                // Settled before: a bend the sheet's cuts took whole keeps its ends (see [`settle`]).
+                Relief::Taper | Relief::Lean { .. } => continue,
                 Relief::Slot { width, depth } => (width, depth, false),
                 Relief::Obround { width, depth } => (width, depth, true),
                 Relief::None if !parted => (0.0, 0.0, false),
