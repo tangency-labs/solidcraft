@@ -6330,8 +6330,10 @@ fn blend_routes(
                 return Err(e);
             }
             // The single round is decided by the seam crossing. Once selected,
-            // its build or contract failure is the answer.
-            Err(e) if single_round => return Err(e),
+            // its build or contract failure is the answer. Where the build gives nothing at all
+            // (a hole or a boss in the band can leave no piece of it), there is no failure to
+            // tell, and the executives go on: their refusal says what is in the way.
+            Err(e) if single_round && !matches!(e, Error::Empty) => return Err(e),
             Ok(None) | Err(_) => {}
         }
     }

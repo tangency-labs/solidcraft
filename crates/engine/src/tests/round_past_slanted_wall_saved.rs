@@ -1,4 +1,5 @@
-//! An inside round that ends on a slanted wall where it bends away, in a design saved by 0.69.0.
+//! An inside round that ends on a slanted wall where it bends away: in a design saved by 0.69.0, and
+//! what is said where a hole or a boss in its band is in the way.
 
 use super::*;
 
@@ -27,4 +28,51 @@ fn a_round_past_a_slanted_wall_refused_by_0_69_0_builds_when_opened() {
     run(&mut s, "edit.undo", json!({}));
     holds(&mut s, "rebuilt", 33963.69072113101, 11);
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// The wall bends away just past the round's end, and a hole or a boss lies across the round's band:
+/// no piece of the round is left there. The refusal says what is in the way, as it does where the
+/// wall is straight, not that the result is empty. Beside a smaller hole the same round builds, and
+/// the part is the one with the hole cut after the round.
+#[test]
+fn a_round_past_a_slanted_wall_with_a_feature_across_its_band_says_what_is_in_the_way() {
+    let too_large = "the fillet is larger than the faces beside its edges allow";
+    // where the wall starts, bends and ends, its bend's radius; the feature and the round's radius
+    let hole = |corner: [f64; 3], length: f64, height: f64| json!({"corner": corner, "length": length, "width": 14, "height": height, "operation": "cut", "targets": ["Part"]});
+    let boss = json!({"corner": [3.5, -3.8, -6.2], "length": 2, "width": 5, "height": 1, "operation": "join", "targets": ["Part"]});
+    for (wall, bend, feature, radius, says) in [
+        ([-15.0, -1.7, 13.0], 0.7, hole([4.2, -1.0, -5.0], 1.0, 1.3), 6.7, too_large),
+        ([-15.0, -1.7, 13.0], 0.7, hole([4.0, -1.0, -5.0], 1.0, 1.0), 6.5, ""),
+        ([10.0, -0.5, -4.0], 2.0, hole([-3.5, -1.0, -3.4], 2.0, 3.0), 1.2, too_large),
+        ([40.0, -0.7, -3.7], 0.8, boss, 10.0, "the blend failed"),
+    ] {
+        let mut s = Session::default();
+        let [low, at, up] = wall;
+        let notch = [[-12, 12], [0, 0], [0, -20], [12, -20], [12, 30], [-12, 30]];
+        run(&mut s, "sketch.create", json!({"name": "Notch", "plane": {"origin": [-70, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.line", json!({"points": notch, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Notch", "distance": 140, "operation": "new", "body_name": "Part"}));
+        let outline = json!([[-80, -25], [low, -25], [10, at], [up, 15], [-80, 15]]);
+        run(&mut s, "sketch.create", json!({"name": "Wall", "plane": {"origin": [0, 0, -40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Wall", "distance": 90, "operation": "new", "body_name": "Wall"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[10, at, 0]], "radius": bend}));
+        run(&mut s, "solid.combine", json!({"target": "Part", "tools": ["Wall"], "operation": "intersect"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-75, -18, -25], "length": 30, "width": 21, "height": 60, "operation": "cut", "targets": ["Part"]}),
+        );
+        run(&mut s, "solid.box", feature);
+        let round = json!({"edges": [[-14, 0, 0]], "radius": radius});
+        if says.is_empty() {
+            run(&mut s, "solid.fillet", round);
+            holds(&mut s, "beside the smaller hole", 59745.74495023247, 17);
+            continue;
+        }
+        let refused = s.execute("solid.fillet", &round).unwrap_err().to_string();
+        assert!(refused.contains(says) && !refused.contains("empty body"), "{radius}: {refused}");
+    }
 }
