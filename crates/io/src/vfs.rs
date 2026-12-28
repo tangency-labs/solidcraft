@@ -3210,6 +3210,7 @@ mod tests {
             roots,
             design_roots,
             share_roots: Vec::new(),
+            own_roots: Vec::new(),
             rejected: Vec::new(),
             roots_skip_hidden: false,
             follow_open_design: false,
