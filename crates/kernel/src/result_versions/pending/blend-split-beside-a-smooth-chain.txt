@@ -1,0 +1,1 @@
+blend: a face split on its own surface where a smooth chain of edges passes is blended as one face, so a short piece of an edge beside the split no longer stops the round (tangency-labs/solidcore#3650)
