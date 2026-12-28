@@ -1094,7 +1094,8 @@ edge and makes no second one beside it, in either operand (`face_edge_proved_to_
 `proto_topology/p2.rs`; `find_edge_proved_along`, `geom/tools.rs`). Only the face the curve is on is
 asked, so where a cut splits that face through both ends of such an edge, and the curve lies on
 neither part's interior, the curve goes with the part that has the edge (`existing_edge_child`,
-tangency-labs/solidcraft#41462): left on the other, it was drawn there as a second edge.
+`a_hole_ending_a_hair_before_a_bore_s_wall_ends_keeps_its_rim_once`): left on the other, it was drawn
+there as a second edge.
 The proof is an enclosure, never
 samples (`Curve::proved_together`, `curve/proximity.rs`): each curve is cut into pieces, a piece is
 enclosed by its chord and the largest distance of its Bézier control points from it (read off the
