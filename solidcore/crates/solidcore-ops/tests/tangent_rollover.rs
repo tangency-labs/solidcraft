@@ -32,8 +32,8 @@ use solidcore_ops::blend::{blend, Blend, Corners};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::{
-    blend_with, edge_rides_left, make_box, make_cylinder, session, BlendOptions, Body, BooleanOp,
-    CheckLevel, Contract, EdgeOverflow, Error, FitKind, RoomReason,
+    blend_with, edge_rides_left, make_box, make_cylinder, make_sphere, session, BlendOptions, Body,
+    BooleanOp, CheckLevel, Contract, EdgeOverflow, Error, FitKind, RoomReason,
 };
 use solidcore_record::brep::Surface as RecordSurface;
 
@@ -5886,6 +5886,49 @@ fn a_foot_round_wider_than_its_ledge_rolls_on_the_rim_round_a_corner() {
     }
 }
 
+/// A foot's round a little larger than its post or wall is high, wider than the ledge it stands on:
+/// beside the whole floor the ball hangs past the top edge by a few degrees, but resting on the
+/// ledge's rim it touches the wall below the top, and rolls on the rim alone. By hand: the section
+/// between the wall, the ledge and the ball, turned about the post's axis (Pappus) or along the wall.
+#[test]
+fn a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim() {
+    fixes();
+    for (q, ledge, height, r) in [
+        (7.0, 2.5, 4.0, 4.0),
+        (7.0, 2.5, 4.0, 4.1),
+        (7.0, 2.5, 4.0, 4.3),
+        (6.0, 2.0, 5.0, 5.5),
+        (70.0, 25.0, 40.0, 41.0),
+    ] {
+        let (area, moment) = rim_section(ledge, r);
+        let reach = (r * r - (r - ledge) * (r - ledge)).sqrt();
+        assert!(reach < height, "the ball touches the wall below its top");
+        let base = make_cylinder([0.0, 0.0, -9.0], q + ledge, 9.0).unwrap();
+        let post = make_cylinder([0.0; 3], q, height).unwrap();
+        let post = boolean(base, post, BooleanOp::Union).unwrap().unwrap();
+        let block = make_box([0.0, -20.0, -9.0], [30.0, 20.0 + ledge, 9.0]).unwrap();
+        let wall = make_box([0.0, -20.0, 0.0], [30.0, 20.0, height]).unwrap();
+        let wall = boolean(block, wall, BooleanOp::Union).unwrap().unwrap();
+        for (b, at, added) in [
+            (post, [q, 0.0, 0.0], 2.0 * PI * (q * area + moment)),
+            (wall, [15.0, 0.0, 0.0], 30.0 * area),
+        ] {
+            let case = format!("post {q}, ledge {ledge}, height {height}, r {r}, edge at {at:?}");
+            let want = b.volume(1e-10).unwrap() + added;
+            let e = edge_at(&b, at);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            let volume = b.volume(1e-10).unwrap();
+            assert!(
+                (volume - want).abs() < 1e-8 * want,
+                "{case}: volume {volume}, expected {want}"
+            );
+        }
+    }
+}
+
 /// An outline in the xy plane swept `height` up.
 fn upright(outline: &[[f64; 2]; 4], height: f64) -> Body {
     use solidcore::curve::curve::Curve as KCurve;
@@ -10561,4 +10604,199 @@ mod seam_beside_a_slanted_end {
             }
         }
     }
+}
+
+// ---- A boss on a curved face whose rounded foot the ball rolls over onto ----
+
+/// The ball of [`rim_past_a_leg`], the height its flat is at, and the leg's radius and the height
+/// of its axis.
+const BALL: f64 = 20.0;
+const FLAT: f64 = 8.0;
+const LEG: f64 = 3.5;
+const AXIS: f64 = 3.5;
+
+/// A ball cut flat at z = 8, a leg on its side below the flat, `turn` degrees about z from y,
+/// their joint rounded by `foot` (left sharp at 0), then the flat's rim by `rim`: what the rim's
+/// round takes off.
+fn rim_past_a_leg(turn: f64, foot: f64, rim: f64) -> Result<f64, Error> {
+    let a = turn * PI / 180.0;
+    let (sin, cos) = (det::sin(a), det::cos(a));
+    let turned = |x: f64, y: f64, z: f64| [x * cos - y * sin, x * sin + y * cos, z];
+    let above = make_box([-20.0, -20.0, FLAT], [40.0, 40.0, 20.0])?;
+    let ball = boolean(make_sphere([0.0; 3], BALL)?, above, BooleanOp::Subtract)?.unwrap();
+    let leg = make_cylinder([0.0, 0.0, 16.0], LEG, 16.0)?;
+    // its axis from z to y, at z = AXIS, then turned (a point is a row)
+    leg.transform(&[
+        [cos, sin, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [-sin, cos, 0.0, 0.0],
+        [0.0, 0.0, AXIS, 1.0],
+    ])?;
+    let b = boolean(ball, leg, BooleanOp::Union)?.unwrap();
+    if foot > 0.0 {
+        let joint = edge_at(&b, turned(0.0, (BALL * BALL - 49.0).sqrt(), 7.0));
+        blend(&b, Blend::Round, &[joint], &[foot], &[], Corners::Filled)?;
+    }
+    let before = b.volume(1e-9)?;
+    let c = (BALL * BALL - FLAT * FLAT).sqrt();
+    let edge = edge_at(&b, turned(0.6 * c, -0.8 * c, FLAT));
+    blend(&b, Blend::Round, &[edge], &[rim], &[], Corners::Filled)?;
+    let report = b.check(CheckLevel::All)?;
+    assert!(report.is_valid(), "foot {foot} rim {rim}: {report}");
+    Ok(before - b.volume(1e-9)?)
+}
+
+/// The foot's round is the ball of radius `foot` rolled round the leg outside both: its centre
+/// is `BALL + foot` from the big ball's and `LEG + foot` from the leg's axis. The point of that
+/// path at the angle `a` about the axis.
+fn foot_centre(foot: f64, a: f64) -> solidcore::Point3 {
+    let (x, z) = (
+        (LEG + foot) * det::sin(a),
+        AXIS + (LEG + foot) * det::cos(a),
+    );
+    let far = BALL + foot;
+    solidcore::Point3::new(x, (far * far - x * x - z * z).sqrt(), z)
+}
+
+/// The nearest point of [`foot_centre`]'s path to `c`: the best of 48, then by golden section.
+fn nearest_foot_centre(foot: f64, c: solidcore::Point3) -> solidcore::Point3 {
+    let away = |a: f64| foot_centre(foot, a).distance(c);
+    let step = 2.0 * PI / 48.0;
+    let best = (0..48)
+        .map(|i| f64::from(i) * step)
+        .min_by(|a, b| away(*a).total_cmp(&away(*b)))
+        .unwrap();
+    let (mut lo, mut hi) = (best - step, best + step);
+    let golden = (5.0f64.sqrt() - 1.0) / 2.0;
+    for _ in 0..44 {
+        let (a, b) = (hi - golden * (hi - lo), lo + golden * (hi - lo));
+        if away(a) < away(b) {
+            hi = b;
+        } else {
+            lo = a;
+        }
+    }
+    foot_centre(foot, (lo + hi) / 2.0)
+}
+
+/// Whether `p` is seen from the big ball's centre within the path of [`foot_centre`]: there the
+/// side beside the flat is the foot's round and not the ball.
+fn over_the_foot(foot: f64, p: solidcore::Point3) -> bool {
+    let u = (p - solidcore::Point3::ZERO) * ((BALL + foot) / p.distance(solidcore::Point3::ZERO));
+    let up = u.z - AXIS;
+    u.y > 0.0 && u.x * u.x + up * up < (LEG + foot) * (LEG + foot)
+}
+
+/// What [`rim_past_a_leg`]'s round takes off, by integration, from the definition of a rolling
+/// ball and nothing of the kernel's.
+///
+/// The ball of radius `rim` touches the flat from below, so its centre runs at z = 8 - rim; it
+/// touches the big ball where the centre is `BALL - rim` from the ball's, and the foot's round
+/// where it is `foot + rim` from that round's own path. In the upright plane through the centre
+/// and its contact, what is taken lies between the ball and the side, from the contact up to
+/// the flat. Along the path a section of area A whose first moment about the centre is M takes
+/// A ds + M da, da the turn of that plane (Pappus). Each section is integrated by six Gauss
+/// points in the angle on the ball.
+fn taken_past_a_leg(foot: f64, rim: f64) -> f64 {
+    const GAUSS: [(f64, f64); 3] = [
+        (0.932_469_514_203_152_1, 0.171_324_492_379_170_4),
+        (0.661_209_386_466_264_5, 0.360_761_573_048_138_6),
+        (0.238_619_186_083_196_9, 0.467_913_934_572_691_0),
+    ];
+    let level = FLAT - rim;
+    let bisect = |mut lo: f64, mut hi: f64, inside: &dyn Fn(f64) -> bool| {
+        while inside(hi) {
+            hi += 0.05 * rim;
+        }
+        for _ in 0..40 {
+            let mid = (lo + hi) / 2.0;
+            if inside(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo + hi) / 2.0
+    };
+    // the centre at the angle t from +y, the way out of the material there, A and M
+    let section = |t: f64| {
+        let at = |q: f64| solidcore::Point3::new(q * det::sin(t), q * det::cos(t), level);
+        let on_ball = ((BALL - rim) * (BALL - rim) - level * level).sqrt();
+        let on_foot = over_the_foot(foot, at(on_ball));
+        let c = if on_foot {
+            at(bisect(on_ball, on_ball + 0.01, &|q| {
+                nearest_foot_centre(foot, at(q)).distance(at(q)) > foot + rim
+            }))
+        } else {
+            at(on_ball)
+        };
+        let to_contact = if on_foot {
+            (nearest_foot_centre(foot, c) - c) * (1.0 / (foot + rim))
+        } else {
+            (c - solidcore::Point3::ZERO) * (1.0 / (BALL - rim))
+        };
+        let level_part = (to_contact.x * to_contact.x + to_contact.y * to_contact.y).sqrt();
+        let out = solidcore::Vec3::new(to_contact.x / level_part, to_contact.y / level_part, 0.0);
+        let low = det::asin(to_contact.z);
+        let half = (PI / 2.0 - low) / 2.0;
+        let (mut area, mut moment) = (0.0, 0.0);
+        for (x, weight) in GAUSS.iter().flat_map(|&(x, w)| [(x, w), (-x, w)]) {
+            let g = low + half * (x + 1.0);
+            let (up, ball) = (rim * det::sin(g), rim * det::cos(g));
+            let side = bisect(ball, ball + 0.01 * rim, &|x| {
+                let p = c + out * x + solidcore::Vec3::new(0.0, 0.0, up);
+                p.distance(solidcore::Point3::ZERO) <= BALL
+                    || (over_the_foot(foot, p) && nearest_foot_centre(foot, p).distance(p) >= foot)
+            });
+            area += weight * half * ball * (side - ball);
+            moment += weight * half * ball * (side * side - ball * ball) / 2.0;
+        }
+        (c, det::atan2(out.x, out.y), area, moment)
+    };
+    // the foot lies within 0.45 of +y; the rest of the turn is about the ball alone
+    let (near, steps) = (0.45, 120);
+    let path: Vec<_> = (0..=steps)
+        .map(|i| section(near * (2.0 * f64::from(i) / f64::from(steps) - 1.0)))
+        .collect();
+    let past_the_foot: f64 = path
+        .windows(2)
+        .map(|w| {
+            let ((c0, a0, area0, m0), (c1, a1, area1, m1)) = (w[0], w[1]);
+            (area0 + area1) / 2.0 * c0.distance(c1) + (m0 + m1) / 2.0 * (a1 - a0)
+        })
+        .sum();
+    let (c, _, area, moment) = path[0];
+    let on_the_ball = (c.x * c.x + c.y * c.y).sqrt() * area + moment;
+    past_the_foot + 2.0 * (PI - near) * on_the_ball
+}
+
+/// The rim's round reaches the leg's rounded foot, and its ball rolls on over it. That was
+/// refused as a boss on a curved face in the band.
+fn assert_rim_rounds_past_a_leg(turn: f64) {
+    fixes();
+    let got = rim_past_a_leg(turn, 1.5, 0.3).unwrap();
+    let want = taken_past_a_leg(1.5, 0.3);
+    assert!((got - want).abs() < 1e-5, "turn {turn}: {got}, want {want}");
+}
+
+#[test]
+fn a_rim_rounds_past_a_leg_with_a_rounded_foot() {
+    assert_rim_rounds_past_a_leg(143.0);
+}
+
+/// The rim's edges are an arc of a quarter turn and one of three: here the leg stands near the
+/// end of the long one. The piece of the round from the foot to that end lies behind the plane
+/// square to the arc's start, and was turned on past its own end as one before that start.
+#[test]
+fn a_rim_rounds_past_a_leg_near_the_end_of_a_long_arc() {
+    assert_rim_rounds_past_a_leg(37.0);
+}
+
+/// A leg with a sharp foot is still refused: the rim's round touches the ball down to
+/// z = 6 (20 / 18) = 6.67, below the leg's top at z = 7.
+#[test]
+fn a_rim_is_not_rounded_into_a_leg_with_a_sharp_foot() {
+    fixes();
+    let sharp = rim_past_a_leg(143.0, 0.0, 2.0);
+    assert!(sharp.is_err(), "{sharp:?}");
 }
