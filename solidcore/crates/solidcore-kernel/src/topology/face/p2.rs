@@ -3761,9 +3761,9 @@ const HELD_CORNER_REACH: f64 = 4.0;
 ///   move of an end, [`HELD_CORNER_REACH`] times as far.
 ///
 /// `None` keeps the move as it is: no such corner, a target on the line or past it, an end piece
-/// that would be no longer than the zone tolerance on the surface, a control point from the corner
-/// on that would move farther on the surface than the end does, or one that would go farther past
-/// the surface's domain than it was.
+/// that would be no longer than the zone tolerance on the surface, a control point that would move
+/// farther on the surface than the end does or go farther past the surface's domain than it was,
+/// or a corner whose image would turn once moved, its own turn before and the move's together.
 ///
 /// # Errors
 ///
@@ -3848,13 +3848,23 @@ fn held_corner_moves(
         let q = p + by;
         if past(q.x, lo.x, hi.x) > past(p.x, lo.x, hi.x)
             || past(q.y, lo.y, hi.y) > past(p.y, lo.y, hi.y)
-            || (i >= index && at(q)?.distance(at(p)?) > gap)
+            || (i > 0 && at(q)?.distance(at(p)?) > gap * (1.0 + 1e-9))
         {
             return Ok(None);
         }
         moves.push(by);
     }
-    Ok(Some(moves))
+    let moved = |i: usize| {
+        let by = moves.get(i).copied().unwrap_or_default();
+        poles.get(i).map(|&(p, ..)| p + by)
+    };
+    let (Some(before), Some(on_line), Some(after)) =
+        (moved(index - 1), moved(index), moved(index + 1))
+    else {
+        return Ok(None);
+    };
+    let straight = turns_with_parameters(k, s, [before, on_line, after])? == Some(across_u);
+    Ok(straight.then_some(moves))
 }
 
 /// Not upstream: whether the polygon `[before, corner, after]` of a UV trim turns at `corner`
@@ -6808,6 +6818,53 @@ mod tests {
                 let want = turned((3.0 * h + to) * share, (3.0 * h + to) * share);
                 assert!(spread[3].distance(want) < 1e-17, "{case}: {:?}", spread[3]);
             }
+        }
+
+        // An end piece that is bent takes its bend along when it is scaled. Here five times as
+        // long, its second control point would move from (-2, -100) h' to (-10, -500) h', with
+        // h' = 1e-3, on the surface 400.3 h' far, where the end moves from (-3, -3) h' to
+        // (-15, -15) h', 26.8 h' far. The move is spread as on a surface of one speed.
+        // (2 u, v) halves the slope: the pieces meet at the corner in one direction, (1, 1) h'
+        // before it and (200, 100) h' after it.
+        let bent = [(-3.0, -3.0), (-2.0, -100.0), (-1.0, -1.0), (0.0, 0.0)];
+        let on = [(200.0, 100.0), (400.0, 200.0), (600.0, 300.0)];
+        let at = |(x, y): (f64, f64)| Point3::new(x * 1e-3, y * 1e-3, 0.0);
+        let points: Vec<Point3> = bent.into_iter().chain(on).map(at).collect();
+        let plane = two_speed_plane(false);
+        let moves = |points: &[Point3], corner_smooth: bool, target: Point3| {
+            let mut reach = vec![0.0];
+            for w in points.windows(2) {
+                reach.push(reach[reach.len() - 1] + w[0].distance(w[1]));
+            }
+            let poles: Vec<_> = points
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| (p, 1.0, i != 3 || corner_smooth))
+                .collect();
+            held_corner_moves(k, &plane, &poles, &reach, target, 6).unwrap()
+        };
+        assert_eq!(moves(&points, false, at((-15.0, -15.0))), None);
+
+        // The image may turn by a degree at the corner before the move. The leg after it is
+        // 1e-2 (1, tan a) long, with a slope that turns the image from 45 to 45.5 or 45.9
+        // degrees (`tan` is the tangent of the half degree or the 0.9). Along the line the
+        // corner goes w = 5e-5, less than the leg's 80th part, and the leg turns by another
+        // w cos(a) / |leg| = 0.2 degrees. 0.5 degrees and that are held, 0.9 degrees and that
+        // are not.
+        let (h, l, w) = (1e-4, 1e-2, 5e-5);
+        for (tan, held) in [
+            (0.008_726_867_790_8_f64, true),
+            (0.015_709_255_323_7, false),
+        ] {
+            let slope = (0.5 + tan) / (1.0 - 0.5 * tan);
+            let points: Vec<Point3> = (0..7)
+                .map(|i| match f64::from(i) - 3.0 {
+                    n if n < 0.0 => Point3::new(n * h, n * h, 0.0),
+                    n => Point3::new(n * l, n * l * slope, 0.0),
+                })
+                .collect();
+            let made = moves(&points, false, Point3::new(-3.0 * h, -w - 3.0 * h, 0.0));
+            assert_eq!(made.is_some(), held, "{tan}");
         }
 
         // a surface of one speed in each parameter has no such line: the trim turns 5.7 degrees
