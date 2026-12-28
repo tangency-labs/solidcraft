@@ -301,6 +301,7 @@ const READ_BY_ID_ONLY: &[&str] = &[
     "ui.joint_plate.",
     "ui.joint_rules.",
     "ui.weld.",
+    "ui.weld_label.",
     "ui.fit_close",
     "ui.fit_normal",
     "ui.cell_grid.web",
