@@ -288,10 +288,9 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     } else {
         let tie = (planes.as_slice(), sketch_x, drawn.as_slice());
         let overrides = (corners.as_slice(), overlap_overrides.as_slice());
-        let ((ends, copes), fits) = corner_ends(&segments, &regions, &placed, (*corner, *flip, gap), overrides, tie, crossing.as_ref(), coped)?;
-        let mut cut = cut_members(&segments, &regions, (&placed, &|_, _| None), &ends, copes, Faces::of(f))?;
-        let mut dropped = vec![false; segments.len()];
-        fit_members(&segments, &regions, &placed, &ends, &fits, (&mut cut, &crossed, &mut dropped), (coped, gap))?;
+        let ((mut ends, copes), fits) = corner_ends(&segments, &regions, &placed, (*corner, *flip, gap), overrides, tie, crossing.as_ref(), coped)?;
+        let placing: Placing = (&placed, &|_, _| None);
+        let (cut, dropped) = cut_and_fitted(&segments, &regions, placing, (&mut ends, copes, &fits), &crossed, (coped, Faces::of(f)), gap)?;
         (cut, dropped, ends)
     };
     // Each member's body; `None` for a piece left wholly inside the tubes it is fitted to.
@@ -1834,13 +1833,13 @@ fn along(plane: Plane, regions: &[Region2], d: Vec3) -> (Plane, Cow<'_, [Region2
 /// fit fills its whole side, so their ends (and their faces' names) stay as they were, built to the line's end, unless
 /// the middle of a member they fit against is offset past it (#42185): then out to its far side too, or where it covers
 /// only part of theirs, or they pass its end in part, to its near side, as a butt ends; not at all where they miss it.
-/// `ends`: how far the others are built past their lines so far.
+/// `ends`: how far the others are built past their lines so far; `None` takes each to pass its end whole.
 fn fit_reach(
     segments: &[(String, Vec3, Vec3)],
     regions: &[Region2],
     placed: &dyn Fn(usize, Vec3) -> Plane,
     f: &Fit,
-    ends: &[[Option<CutEnd>; 2]],
+    ends: Option<&[[Option<CutEnd>; 2]]>,
 ) -> f64 {
     let open = frame_multi_trim::is_open(regions);
     let Some((_, a, b)) = segments.get(f.member) else { return 0.0 };
@@ -1871,8 +1870,13 @@ fn fit_reach(
                     // From its line, or from its own middle, which may be offset from that.
                     let middle = sections.first().map_or(end, |s| (s[0] + s[2]) * 0.5);
                     let past = [end, middle].iter().any(|&p| out(p, toward).zip(out(p, -toward)).is_some_and(|(on, back)| on - back > tol));
-                    let built = |k: usize| ends.get(t).and_then(|e| e.get(k)).copied().flatten().map_or(0.0, |e| e.1);
-                    let met = cad_geom::passing::runs_into((sections.as_flattened(), toward), (*c, *d), &r, (built(0), built(1)), tol);
+                    let met = match ends {
+                        Some(ends) => {
+                            let built = |k: usize| ends.get(t).and_then(|e| e.get(k)).copied().flatten().map_or(0.0, |e| e.1);
+                            cad_geom::passing::runs_into((sections.as_flattened(), toward), (*c, *d), &r, (built(0), built(1)), tol)
+                        }
+                        None => Some(true),
+                    };
                     if !open && (!past || met.is_none()) {
                         return None;
                     }
@@ -1886,7 +1890,7 @@ fn fit_reach(
         })
         .fold(0.0, f64::max);
     // Never more than the member's own length, or how far a member it fits against stands off its line, for a closed
-    // one at any slant down to about 20 degrees: a far side farther off, on a member all but in line with this one, is
+    // one how far its own section stands off too, at any slant down to about 20 degrees: a far side farther off, on a member all but in line with this one, is
     // no joint this end makes.
     let off = |k: &usize| {
         let (_, c, d) = segments.get(*k)?;
@@ -1895,7 +1899,7 @@ fn fit_reach(
         Some(cad_geom::passing::stands_off((*c, *d - *c), &section))
     };
     let slant = if open { 1.0 } else { 3.0 };
-    let cap = f.against.iter().filter_map(off).map(|o| o * slant).fold(a.dist(*b), f64::max);
+    let cap = f.against.iter().chain((!open).then_some(&f.member)).filter_map(off).map(|o| o * slant).fold(a.dist(*b), f64::max);
     if reach.is_finite() { reach.clamp(0.0, cap) } else { 0.0 }
 }
 
@@ -1911,7 +1915,7 @@ fn build_fitted_ends(
     let mut set = vec![false; fits.len()];
     for _ in 0..2 {
         for (f, set) in fits.iter().zip(&mut set) {
-            let reach = fit_reach(segments, regions, placed, f, ends);
+            let reach = fit_reach(segments, regions, placed, f, Some(&*ends));
             let Some(e) = ends.get_mut(f.member).and_then(|e| e.get_mut(usize::from(!f.at_start))) else { continue };
             if e.is_none() || (*set && e.is_some_and(|e| reach > e.1)) {
                 *e = Some((None, reach, false, true));
@@ -2045,11 +2049,46 @@ pub(crate) fn auto_members(
     gap: f64,
 ) -> Result<AutoBuilt> {
     let crossed = cut_pieces(&plan);
-    let mut dropped = vec![false; segments.len()];
-    let ((ends, copes), fits) = auto_ends(segments, regions, placed, plan, tie, coped, gap)?;
-    let mut out = cut_members(segments, regions, (placed, unreversed), &ends, copes, faces)?;
-    fit_members(segments, regions, placed, &ends, &fits, (&mut out, &crossed, &mut dropped), (coped, gap))?;
+    let ((mut ends, copes), fits) = auto_ends(segments, regions, placed, plan, tie, coped, gap)?;
+    let placing = (placed, unreversed);
+    let (out, dropped) = cut_and_fitted(segments, regions, placing, (&mut ends, copes, &fits), &crossed, (coped, faces), gap)?;
     Ok((out, dropped, ends))
+}
+
+/// Each member cut at its corners ([`cut_members`]), then fitted ([`fit_members`]), and whether each was dropped. A frame
+/// refused that way is built once more with its fitted ends taken out through every tube they meet, however little of
+/// it they run into (`ends` then says so): where an end stops at the very corner of an offset tube the kernel may
+/// refuse the cut.
+// ponytail: the whole frame's fitted ends, not only those at the point refused; name the point in the error if it shows.
+fn cut_and_fitted(
+    segments: &[(String, Vec3, Vec3)],
+    regions: &[Region2],
+    (placed, unreversed): Placing,
+    (ends, copes, fits): (&mut Vec<[Option<CutEnd>; 2]>, Vec<(usize, usize, Vec3, Vec3, f64)>, &[Fit]),
+    crossed: &[bool],
+    (coped, faces): (bool, Faces),
+    gap: f64,
+) -> Result<(Vec<Option<Traced>>, Vec<bool>)> {
+    let build = |ends: &[[Option<CutEnd>; 2]]| {
+        let mut dropped = vec![false; segments.len()];
+        let mut out = cut_members(segments, regions, (placed, unreversed), ends, copes.clone(), faces)?;
+        fit_members(segments, regions, placed, ends, fits, (&mut out, crossed, &mut dropped), (coped, gap))?;
+        Ok((out, dropped))
+    };
+    build(ends).or_else(|e| {
+        let mut through = ends.clone();
+        for f in fits {
+            if let Some(Some((None, reach, _, true))) = through.get_mut(f.member).and_then(|e| e.get_mut(usize::from(!f.at_start))) {
+                *reach = fit_reach(segments, regions, placed, f, None);
+            }
+        }
+        if through == *ends {
+            return Err(e);
+        }
+        let built = build(&through).map_err(|_| e)?;
+        *ends = through;
+        Ok(built)
+    })
 }
 
 /// [`auto_members`]' members as built (`None`: no body), whether each was dropped, and each one's cut ends.
@@ -2117,12 +2156,16 @@ fn fit_members(
             points.push(at);
         }
     }
-    let cut_tools: Vec<CutTool> =
-        kernel::map_on_threads(&points, FIT_THREADS, |at| cut_tools_at(at, &whole)).into_iter().flatten().flatten().flatten().collect();
-    // The tool of member t for fit f, and its faces' roles.
-    let tool = |f: &Fit, t: usize| {
+    // By point; none where its tools are left whole.
+    let cut_tools: Vec<Vec<CutTool>> = kernel::map_on_threads(&points, FIT_THREADS, |at| cut_tools_at(at, &whole))
+        .into_iter()
+        .map(|cut| cut.flatten().unwrap_or_default())
+        .collect();
+    // The tool of member t for fit f, and its faces' roles; whole at the points in `spoiled`.
+    let tool = |f: &Fit, t: usize, spoiled: &[usize]| {
         let same = |g: &Fit| g.member == t && gap_of(g).to_bits() == gap_of(f).to_bits() && coped_of(g) == coped_of(f) && meet(f, g);
-        if let Some(cut) = cut_tools.iter().find(|c| fits.get(c.place).is_some_and(same)) {
+        let mut cut = cut_tools.iter().enumerate().filter(|(p, _)| !spoiled.contains(p)).flat_map(|(_, c)| c);
+        if let Some(cut) = cut.find(|c| fits.get(c.place).is_some_and(same)) {
             return Some((cut.body.clone(), cut.roles.clone()));
         }
         let body = whole(f, t)?;
@@ -2139,7 +2182,7 @@ fn fit_members(
     let (made, gone): (&[Option<Traced>], &[bool]) = (&*out, &*dropped);
     // Member m's body and whether it was dropped once its fits are made, or its first fit that failed (its place in
     // `fits`) and why.
-    let fit_ends_of = |&m: &usize| -> std::result::Result<(Option<Traced>, Option<bool>), (usize, DocError)> {
+    let fit_ends_of = |m: usize, spoiled: &[usize]| -> std::result::Result<(Option<Traced>, Option<bool>), (usize, DocError)> {
         let mut body = made.get(m).cloned().flatten();
         let mut is_dropped = gone.get(m).copied();
         for (i, f) in fits.iter().enumerate().filter(|(_, f)| f.member == m) {
@@ -2153,7 +2196,7 @@ fn fit_members(
                 .against
                 .iter()
                 .filter_map(|&t| {
-                    let ((body, roles), line) = (tool(f, t)?, &segments.get(t)?.0);
+                    let ((body, roles), line) = (tool(f, t, spoiled)?, &segments.get(t)?.0);
                     let roles = roles.into_iter().map(|role| vec![format!("{end_role}:{line}:{role}")]).collect();
                     Some(Traced::made(body, Some(roles)))
                 })
@@ -2173,7 +2216,34 @@ fn fit_members(
         }
         Ok((body, is_dropped))
     };
-    let fitted = kernel::map_on_threads(&members, FIT_THREADS, fit_ends_of);
+    let mut fitted = kernel::map_on_threads(&members, FIT_THREADS, |&m| fit_ends_of(m, &[]));
+    // A point whose cut tools spoil a member there, its fit failed or two left overlapping, is fitted with them whole.
+    let body_of = |t: usize| match members.iter().position(|&m| m == t).map(|k| fitted.get(k)) {
+        Some(done) => done?.as_ref()?.as_ref().ok()?.0.as_ref(),
+        None => made.get(t)?.as_ref(),
+    };
+    let failed = |m: usize| members.iter().zip(&fitted).any(|(&k, r)| k == m && !matches!(r, Some(Ok(_))));
+    let overlap = |a: usize, b: usize| {
+        let (Some(a), Some(b)) = (body_of(a), body_of(b)) else { return false };
+        matches!((a.body.exact_bounds(), b.body.exact_bounds()), (Ok(p), Ok(q)) if overlapping(&a.body, &p, &b.body, &q))
+    };
+    let spoils = |&p: &usize| {
+        let there = || cut_tools.get(p).into_iter().flatten().filter_map(|c| fits.get(c.place));
+        there().any(|f| failed(f.member) || f.against.iter().any(|&t| overlap(f.member, t)))
+    };
+    let places: Vec<usize> = (0..cut_tools.len()).collect();
+    let spoilt = kernel::map_on_threads(&places, FIT_THREADS, spoils);
+    let spoiled: Vec<usize> = places.into_iter().zip(spoilt).filter(|(_, s)| *s != Some(false)).map(|(p, _)| p).collect();
+    if !spoiled.is_empty() {
+        let there = |m: usize| spoiled.iter().filter_map(|&p| points.get(p)).flatten().any(|a| a.fit.member == m);
+        let again: Vec<(usize, usize)> = members.iter().copied().enumerate().filter(|&(_, m)| there(m)).collect();
+        let refitted = kernel::map_on_threads(&again, FIT_THREADS, |&(_, m)| fit_ends_of(m, &spoiled));
+        for (&(k, _), result) in again.iter().zip(refitted) {
+            if let Some(slot) = fitted.get_mut(k) {
+                *slot = result;
+            }
+        }
+    }
     let mut done = Vec::new();
     let mut failed: Option<(usize, DocError)> = None;
     for (&m, result) in members.iter().zip(fitted) {
@@ -2219,7 +2289,7 @@ struct CutTool {
 
 /// The tools of the members fitted at one point (`at`, in laying order), each cut as its member is: by those before it
 /// as they are cut, and by the others whole (`whole`). `None`, leaving every tool there whole, where that would cost
-/// something: a member with nothing left, two left overlapping, or an end that stops short of all it met.
+/// something: a member with nothing left, or an end that stops short of all it met.
 fn cut_tools_at<'a>(at: &[FitAt], whole: &(dyn Fn(&Fit, usize) -> Option<&'a kernel::Body> + Sync)) -> Option<Vec<CutTool>> {
     let mut cut: Vec<CutTool> = Vec::new();
     let mut shapes: Vec<kernel::Body> = Vec::new();
@@ -2255,16 +2325,9 @@ fn cut_tools_at<'a>(at: &[FitAt], whole: &(dyn Fn(&Fit, usize) -> Option<&'a ker
         let roles = (0..left.body.face_count()).map(role).collect();
         cut.push(CutTool { place: a.place, body: left.body, roles });
     }
-    let overlap = |a: &kernel::Body, b: &kernel::Body| match (a.exact_bounds(), b.exact_bounds()) {
-        (Ok(ba), Ok(bb)) => overlapping(a, &ba, b, &bb),
-        _ => true,
-    };
     let lands = |a: &kernel::Body, tools: &[kernel::Body]| tools.iter().any(|t| a.meets(t).unwrap_or(false));
     for (a, shape) in at.iter().zip(&shapes) {
         let tools = met(a, &cut);
-        if tools.iter().any(|t| overlap(shape, t)) {
-            return None;
-        }
         if !lands(shape, &tools) {
             let before = met(a, &[]);
             if fitted(a, &a.shape, &before, a.gap).is_some_and(|b| lands(&b.body, &before)) {

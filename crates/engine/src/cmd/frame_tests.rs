@@ -3102,8 +3102,10 @@ fn crowded_points_at_an_offset_tube_stay_built_and_apart() {
         ("p2", none, [-233.485, 188.374], none),
         ("p3", none, [117.673, 275.958], none),
     ];
+    let slanted: Vec<Line> = vec![("a", [-1500.0, 0.0], [1500.0, 0.0], none), ("b", at, [351.962, 30.0], [100.0, 0.0])];
     // Each with the corner types to try and the length of wall of one tube.
-    let cases: [(&str, &[&str], Vec<Line>, Option<(&str, f64)>); 8] = [
+    let cases: [(&str, &[&str], Vec<Line>, Option<(&str, f64)>); 9] = [
+        ("a short slanted post, itself offset", &["auto", "butt"], slanted, Some(("b", 193.2))),
         ("a stub all but in line with an offset tube", &["auto"], in_line, None),
         ("a short offset post", &["auto", "butt"], pair, Some(("p0", 40.0))),
         ("a stub between offset tubes", &["auto"], stub, Some(("p1", 60.0))),
@@ -3143,6 +3145,69 @@ fn crowded_points_at_an_offset_tube_stay_built_and_apart() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Where a tube cut as another leaves it can't be made, or would overlap a third, the point is fitted as it was before.
+#[test]
+fn a_point_its_cut_tubes_spoil_is_built_all_the_same() {
+    let at = [300.0, 0.0];
+    let corner = [400.0, 0.0];
+    let cases = json!([
+        [
+            "offset by the tube's size",
+            "auto",
+            50,
+            50,
+            0,
+            [
+                ["a", [0, 0], corner, [-50, 0]],
+                ["p0", corner, [746.41, 200], [0, 0]],
+                ["p1", corner, [117.157, 282.843], [0, 0]],
+                ["p2", corner, [600, 346.41], [0, 0]]
+            ]
+        ],
+        [
+            "a weld gap",
+            "mitre",
+            40,
+            40,
+            3,
+            [
+                ["a", [0, 0], [600, 0], [-8, 0]],
+                ["p0", at, [150, -259.808], [-60, 0]],
+                ["p1", at, [193.934, 106.066], [0, 0]],
+                ["p3", at, [300, 60], [0, 0]]
+            ]
+        ],
+        [
+            "a weld gap, offset both ways",
+            "mitre",
+            50,
+            30,
+            3,
+            [
+                ["a", [0, 0], [600, 0], [60, 25]],
+                ["p0", at, [512.132, 212.132], [0, 0]],
+                ["p2", at, [300, 150], [0, 0]],
+                ["p3", at, [377.94, -128.161], [0, 0]]
+            ]
+        ],
+    ]);
+    for case in cases.as_array().unwrap() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+        let lines = case[5].as_array().unwrap();
+        for l in lines {
+            run(&mut s, "sketch.line", json!({"points": [l[1], l[2]], "ids": [l[0]]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let groups: Vec<Value> = lines.iter().map(|l| json!({"lines": [l[0]], "offset": l[3]})).collect();
+        let profile = json!({"kind": "rect_tube", "width": case[2], "height": case[3], "wall": 3, "outer_radius": 0});
+        run(&mut s, "frame.member", json!({"sketch": "F", "profile": profile, "corner": case[1], "gap": case[4], "groups": groups}));
+        assert_eq!(bodies(&mut s).len(), 4, "{}", case[0]);
+        let over = overlap_all(&mut s);
+        assert!(over.abs() < 1e-3, "{}: overlap {over}", case[0]);
+    }
 }
 
 /// Where a rail offset both ways leaves a strip of each post beside it, the strips keep the weld gap between them.
