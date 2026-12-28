@@ -90,6 +90,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::extend::{ExtendRefusal, PastCorner};
 use solidcore_ops::measure::Toward;
 use solidcore_ops::ruled_strip::{Reach, Refused, far_tolerance, ruling_angle};
+use solidcore_ops::seam_ends::{direction_from_vertex, inward_part, seam_direction};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self};
 use solidcraft_smlib::trim::{Continuation, Measure};
@@ -2332,27 +2333,18 @@ fn grows_one_plain_edge(body: &Body, picked: &[(usize, usize)], grown: &GrownPas
     // Square to the edge in the face, at `fraction` of it, always to the same side of the edge.
     let across = |fraction: f64| -> Option<Vec3> {
         let (at, along) = curve.at(edge.interval, fraction)?;
-        body.face_normal_at(f, at).ok()??.cross(along).normalized()
+        seam_direction(body.face_normal_at(f, at).ok()??, along)
     };
     let (Some(middle), Ok(inward)) = (across(0.5), body.edge_inward(e, f)) else { return Ok(false) };
-    let sign = if middle.dot(Vec3::from(inward)) < 0.0 { -1.0 } else { 1.0 };
     for (side, v) in sides {
         let into = across(if edge.vertices[0] == v { 0.0 } else { 1.0 });
-        let (Some(into), Some(leaves)) = (into, leaves(r, side, v)?) else { return Ok(false) };
+        let (Some(into), Some(leaves)) = (into, direction_from_vertex(record_edge(r, side)?, v)) else { return Ok(false) };
         let meeting = r.edges.iter().filter(|o| o.vertices.contains(&v)).count();
-        if meeting != 2 || leaves.dot(into * sign) <= crate::smooth_edges::ANGLE {
+        if meeting != 2 || inward_part(leaves, into, middle, Vec3::from(inward)) <= crate::smooth_edges::ANGLE {
             return Ok(false);
         }
     }
     Ok(true)
-}
-
-/// The direction edge `e` leaves its vertex `v` in.
-fn leaves(r: &brep::Brep, e: usize, v: u32) -> Result<Option<Vec3>> {
-    let edge = record_edge(r, e)?;
-    let Ok(curve) = ExactCurve::read(edge.parameters()) else { return Ok(None) };
-    let (fraction, sign) = if edge.vertices[0] == v { (0.0, 1.0) } else { (1.0, -1.0) };
-    Ok(curve.at(edge.interval, fraction).and_then(|(_, along)| (along * sign).normalized()))
 }
 
 /// What a target face has to part of `long`, `body` with its faces `grown` continued, from the points
