@@ -250,7 +250,8 @@ fn still_at(nurb: &NurbCurve, at: f64, end: bool) -> usize {
     let (p, knots, poles) = (nurb.degree(), nurb.knots(), nurb.cpts());
     // (the knots are in order, and there may be thousands: two searches, not a walk along them)
     let first = knots.partition_point(|u| *u < at);
-    let fold = knots.partition_point(|u| *u <= at) - first;
+    let rest = knots.get(first..).unwrap_or_default();
+    let fold = rest.partition_point(|u| *u <= at);
     if fold == 0 {
         return 0;
     }
