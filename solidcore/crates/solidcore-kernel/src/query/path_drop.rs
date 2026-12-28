@@ -24,6 +24,9 @@ use crate::topology::{Brep, FaceId};
 const NEAR: f64 = 10.0;
 /// The most stretches looked at along one curve, and along a whole path.
 const MOST: [u32; 2] = [512, 4096];
+/// How far, in tolerances, a piece may be off the surface between its ends: one in the drop and one
+/// more in the lift. Further off, what is made of it is not taken for a curve on the face.
+const OFF: f64 = 3.0;
 /// How often a curve whose drop lost a stretch is halved and dropped again. The trace loses its way
 /// where the feet all but stop and turn back (a near cusp); a half that holds no such place is
 /// traced at once, so only the ones round it are halved on, down to a stretch that is its chord
@@ -40,15 +43,23 @@ const FAST: f64 = 4.0;
 /// too, however far the curve moves (20 degrees): a long line past a thin body has the whole way
 /// round it, or a jump over its axis, between two places far apart.
 const TURNED: f64 = 0.94;
-/// How much longer than the way of its feet a piece may be, over its length and [`NEAR`] tolerances.
+/// How much longer than the way of their feet the pieces may be, over that way and [`NEAR`] tolerances.
 /// The drop holds a curve to its feet's normals: right beside an axis those let it run on round the
 /// wall and back.
 const LONGER: f64 = 5e-4;
+/// The same for a curve taken without another look, over [`FINER`] of those tolerances: one longer
+/// than this is made a chord where it is short enough, or dropped finer where that comes out whole.
+const HARDLY_LONGER: f64 = 5e-5;
 /// How finely such a run is looked at, over the distance of its first two feet.
 const PART: f64 = 1.0 / 16.0;
 /// Where the feet are still apart when the curve has moved no more than this, in tolerances, they
 /// jump: the curve goes through a place with more than one foot (an axis, a ball's middle).
 const JUMP: f64 = 0.01;
+/// The furthest the curve moves over a jump, however wide the tolerance: a line as little as a
+/// millionth of a millimetre beside an axis has feet that run round the wall, all of them within a
+/// few times that, and turn by no more than 6 degrees over this. The way round is not to be left
+/// out as the line's that goes through the axis is.
+const AT_ONCE: f64 = 1e-7;
 /// How much finer than the tolerance a curve is dropped beside a jump. The drop holds the curve to
 /// its feet's normals, and `d` from the axis one that is `e` off it turns its foot by `e / d`:
 /// [`NEAR`] tolerances away a whole tolerance is a tenth of a radian round the wall.
@@ -195,6 +206,11 @@ struct Onto {
 }
 
 impl Onto {
+    /// How far the curve moves over a jump of the feet, at most.
+    fn at_once(&self) -> f64 {
+        (JUMP * self.tolerance).min(AT_ONCE)
+    }
+
     /// `c` over `interval`, dropped and held against its feet as `look` says.
     fn drop(
         &self,
@@ -256,14 +272,21 @@ impl Onto {
             }
             feet.push(foot);
         }
-        out.lost |= out.on
-            && !(self.all_on_surface(k, b, &out.pieces)?
-                && (out.lost
-                    || out.off
-                    || self.no_longer_than_feet(k, b, c, &feet, &out.pieces)?));
-        // (off as well: the last foot looked at)
-        if !out.lost || out.off {
+        out.lost |= out.on && !self.all_on_surface(k, b, &out.pieces)?;
+        let mut long = false;
+        if !out.lost {
             out.pieces = self.each_once(k, &feet, out.pieces)?;
+            if out.on && !out.off {
+                let [hardly, most] = [
+                    (if beside { LONGER } else { HARDLY_LONGER }, FINER),
+                    (LONGER, 1.0),
+                ];
+                long = !self.no_longer_than_feet(k, b, c, &feet, &out.pieces, hardly)?;
+                out.lost = long && !self.no_longer_than_feet(k, b, c, &feet, &out.pieces, most)?;
+            }
+        }
+        // (off as well: the last foot looked at)
+        if !(out.lost || long) || out.off {
             return Ok(out);
         }
         if let Some(chord) = self.short(k, b, c, &interval, spans)? {
@@ -272,6 +295,22 @@ impl Onto {
                 on: true,
                 ..Dropped::default()
             });
+        }
+        // (right beside an axis a drop within the tolerance can turn back on the wall)
+        if long && !beside {
+            let finer = Look {
+                beside: true,
+                ..look
+            };
+            return match self.drop(k, b, c, interval, finer) {
+                Err(e) if out.lost || e.is_cancelled() => Err(e),
+                Ok(made) if out.lost || (made.on && !made.off && !made.lost) => Ok(made),
+                // (no finer one, and this one is no longer than it may be)
+                _ => Ok(out),
+            };
+        }
+        if !out.lost {
+            return Ok(out);
         }
         if halved >= HALVINGS {
             return Ok(out);
@@ -560,8 +599,9 @@ impl Onto {
         let options = DropPointOptions::default();
         for piece in pieces {
             let over = piece.natural_interval();
-            for i in 1..LOOKS {
-                let at = piece.evaluate_point(k, over.evaluate(f64::from(i) / f64::from(LOOKS)))?;
+            // (closer at the ends: beside a jump the feet run on fastest there)
+            for part in places(LOOKS, true) {
+                let at = piece.evaluate_point(k, over.evaluate(part))?;
                 let foot = self
                     .surface
                     .drop_point::<NoObject>(k, at, &domain, &options)?;
@@ -569,7 +609,7 @@ impl Onto {
                     continue;
                 }
                 let on = self.surface.evaluate_point(k, foot.result_uv)?;
-                if (at - on).length() > NEAR * self.tolerance {
+                if (at - on).length() > OFF * self.tolerance {
                     return Ok(false);
                 }
             }
@@ -658,7 +698,7 @@ impl Onto {
     ) -> Result<Option<(f64, f64)>> {
         let whole = (b.at - a.at).length();
         while Self::fast(&a, &b) && (b.at - a.at).length() > 0.5 * whole {
-            if (b.from - a.from).length() <= JUMP * self.tolerance {
+            if (b.from - a.from).length() <= self.at_once() {
                 return Ok(Some((a.t, b.t)));
             }
             let t = 0.5 * (a.t + b.t);
@@ -702,7 +742,7 @@ impl Onto {
                 return Ok(Some(way));
             };
             let straight = (b.at - a.at).length();
-            if straight > self.tolerance && (b.from - a.from).length() <= JUMP * self.tolerance {
+            if straight > self.tolerance && (b.from - a.from).length() <= self.at_once() {
                 continue;
             }
             let Some(middle) = self.foot(k, brep, c, 0.5 * (a.t + b.t), &[])? else {
@@ -723,8 +763,11 @@ impl Onto {
         Ok(None)
     }
 
-    /// Whether no piece is longer than the way of the feet on it ([`LONGER`]). One that runs on
-    /// round the wall and back lies on the surface and holds every foot all the same.
+    /// Whether the `pieces`, each given once, are together no longer than the way of all the `feet`,
+    /// a share of that way ([`LONGER`]) and of [`NEAR`] tolerances aside. One that runs on round the
+    /// wall and back lies on the surface and holds every foot all the same. (Taken one by one, two
+    /// that meet between two feet far apart, at a seam, would each be allowed the whole way between
+    /// those.)
     fn no_longer_than_feet(
         &self,
         k: &Kernel,
@@ -732,37 +775,31 @@ impl Onto {
         c: &Curve,
         feet: &[Foot],
         pieces: &[Curve],
+        (longer, slack): (f64, f64),
     ) -> Result<bool> {
-        for (i, piece) in pieces.iter().enumerate() {
-            let slack = NEAR * self.tolerance;
-            let length = piece.length(k, &piece.natural_interval(), self.tolerance)?;
-            // The way between two feet counts whole where the piece holds one of them. First by the
-            // straight way between them, which is no longer.
-            let mut most = 0.0;
-            for closely in [false, true] {
-                most = 0.0;
-                for (one, other) in feet.iter().zip(feet.iter().skip(1)) {
-                    if !one.of.contains(&i) && !other.of.contains(&i) {
-                        continue;
+        let mut length = 0.0;
+        for piece in pieces {
+            length += piece.length(k, &piece.natural_interval(), self.tolerance)?;
+        }
+        let within = |way: f64| length <= way * (1.0 + longer) + slack * NEAR * self.tolerance;
+        // First by the straight way between two feet, which is no longer.
+        for closely in [false, true] {
+            let mut way = 0.0;
+            for (one, other) in feet.iter().zip(feet.iter().skip(1)) {
+                way += if closely || Self::fast(one, other) {
+                    match self.way(k, b, c, one, other)? {
+                        Some(way) => way,
+                        None => return Ok(false),
                     }
-                    most += if closely || Self::fast(one, other) {
-                        match self.way(k, b, c, one, other)? {
-                            Some(way) => way,
-                            None => return Ok(false),
-                        }
-                    } else {
-                        (other.at - one.at).length()
-                    };
-                }
-                if length <= most * (1.0 + LONGER) + slack {
-                    break;
-                }
+                } else {
+                    (other.at - one.at).length()
+                };
             }
-            if length > most * (1.0 + LONGER) + slack {
-                return Ok(false);
+            if within(way) {
+                return Ok(true);
             }
         }
-        Ok(true)
+        Ok(false)
     }
 
     /// Whether the feet between `a` and `b`, where they move fast, all lie on pieces. A piece
@@ -786,7 +823,7 @@ impl Onto {
                 continue;
             }
             // the feet jump here: a piece on both sides runs through the body between them
-            if (b.from - a.from).length() <= JUMP * self.tolerance {
+            if (b.from - a.from).length() <= self.at_once() {
                 if a.of.iter().any(|i| b.of.contains(i)) {
                     return Ok(Joined::Lost);
                 }
