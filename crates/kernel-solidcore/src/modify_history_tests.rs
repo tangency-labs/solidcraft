@@ -34,6 +34,30 @@ fn a_cusp_heal_that_renumbers_edges_or_vertices_with_equal_counts_is_not_taken()
     assert!(!crate::offset_backend::records_keep_numbering_for_tests(&record, &vertices), "two vertices swapped");
 }
 
+/// #40645 review: a refusal is judged by the drawing it came of, not by how many were made since. The
+/// first drawing fails inside the kernel and is kept, as the second refuses the wall: it is not the
+/// answer yet, and a further try is made. Read off the count it was, and the gaps were never closed.
+#[test]
+fn an_internal_failure_is_judged_by_its_own_drawing() {
+    use crate::KernelError::{Failed, Internal};
+    use crate::offset_backend::{stands_as_drawn, telling_redrawn};
+    let mut made = 0;
+    let mut draw = telling_redrawn(|| {
+        made += 1;
+        match made {
+            1 | 3 => Err(Internal("index".into())),
+            2 => Err(Failed("the walls fold".into())),
+            _ => Ok(made),
+        }
+    });
+    let [first, second, third, fourth] = [draw(), draw(), draw(), draw()];
+    let stands = |done| stands_as_drawn(done, |error| error);
+    assert!(!stands(&first), "the first drawing's, asked after four");
+    assert!(!stands(&second), "a refusal");
+    assert!(stands(&third), "one of a wall drawn before is the answer");
+    assert!(stands(&fourth), "it builds");
+}
+
 /// #34749 review: a wall refused for its shape is drawn once more (#36869). Where that second
 /// drawing fails inside the kernel, the failure is the answer; before, the first refusal hid it.
 /// An internal failure of the first drawing still lets the second one try.

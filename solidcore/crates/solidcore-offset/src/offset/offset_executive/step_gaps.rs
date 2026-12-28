@@ -39,6 +39,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+use crate::geom::object::ObjectRef;
 use crate::geom::tol::contact_reach;
 use crate::heal::curve_cusps::{heal_trim_cusps, Growth, HealedTrim};
 use crate::kernel::Kernel;
@@ -4933,17 +4934,47 @@ pub(crate) fn tolerance_gap(b: &Brep) -> f64 {
 /// A cancellation or a kernel defect of the healing.
 pub(super) fn mend_sharp_trims(k: &mut Kernel, shell: &mut Brep) -> Result<()> {
     let most = tolerance_gap(shell);
+    let owners = curve_owners(shell);
     let mended = crate::topology::brep::p3::edit_brep(k, shell, |k, b, scope| {
         // the check reads the trims an edge has none of as it makes them itself: they are made
         // first, or the sharp ones among them are found only there
         crate::topology::brep::p2::create_missing_uv_trim_curves(k, b)?;
         heal_trims_where_clear(k, b, most, scope.env)
     });
+    give_back_curves(shell, &owners)?;
     match mended {
         // a defect of the kernel is no refusal of the geometry: it is passed on (#34749 review)
         Err(e) if e.is_defect() => Err(e),
         mended => crate::error::ignored(mended).map(|_| ()),
     }
+}
+
+/// Who owns the curve of each edge of `shell`.
+fn curve_owners(shell: &Brep) -> Vec<(EdgeId, Option<ObjectRef>)> {
+    let owner = |e: &crate::topology::Edge| e.curve.as_ref().and_then(Curve::owner);
+    shell
+        .edges()
+        .iter()
+        .map(|(e, edge)| (e, owner(edge)))
+        .collect()
+}
+
+/// Gives the curves made anew since `owners` was read ([`curve_owners`]) to the owners of those they
+/// replace. An edit under the kernel's own names binds them to its name of the edge, which is given
+/// back only where the B-rep's scheme names its entities: in a shell named by its caller the edge's
+/// curve was then not the edge's own, and the check refused it (`CurveNotOwnedByEdge`, #40645 review).
+/// Pinned by `a_curve_made_anew_goes_to_the_owner_of_the_one_it_replaces`.
+fn give_back_curves(shell: &mut Brep, owners: &[(EdgeId, Option<ObjectRef>)]) -> Result<()> {
+    for &(e, owner) in owners {
+        let now = shell.edges().get(e).and_then(|edge| edge.curve.as_ref());
+        if owner.is_none() || now.is_none_or(|curve| curve.owner() == owner) {
+            continue;
+        }
+        if let Some(curve) = shell.edge_mut(e)?.curve.as_mut() {
+            curve.set_owner(owner, None);
+        }
+    }
+    Ok(())
 }
 
 /// [`heal_trim_cusps`] of a body whose faces are merged, so that no vertex of it has a copy: an
@@ -6925,6 +6956,43 @@ pub(super) fn set_edge_curve(
 mod tests {
     use super::*;
     use crate::topology::{Edgeuse, EdgeuseOwner, Faceuse};
+
+    /// #40645 (review): in a box whose edges a caller names, an edit under the kernel's names gives an
+    /// edge's new curve to the kernel's name of it, which no scheme gives back: the curve is not the
+    /// edge's own, as the check asks. It goes to the owner of the one it replaces; the others stay.
+    #[test]
+    fn a_curve_made_anew_goes_to_the_owner_of_the_one_it_replaces() {
+        use crate::topology::brep::p3::edit_brep;
+        use crate::topology::NamingScheme;
+        let mut k = Kernel::default();
+        let made =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0);
+        let mut b = made.unwrap();
+        let edges = b.edge_list().to_vec();
+        for (i, &e) in edges.iter().enumerate() {
+            let mut owner = b.owner_identity(EntityRef::Edge(e));
+            owner.key = crate::geom::attribute::ObjectKey(7000 + i as u64);
+            let curve = b.edge_mut(e).unwrap().curve.as_mut().unwrap();
+            curve.set_owner(Some(owner), None);
+            b.set_geometry_owner_key(EntityRef::Edge(e), Some(owner));
+        }
+        b.set_naming(NamingScheme::Caller);
+        let own = |b: &Brep, e: EdgeId| {
+            let owner = b.edge(e).unwrap().curve.as_ref().unwrap().owner();
+            owner == Some(b.owner_identity(EntityRef::Edge(e)))
+        };
+        assert!(edges.iter().all(|&e| own(&b, e)));
+        let owners = curve_owners(&b);
+        edit_brep(&mut k, &mut b, |_, b, scope| {
+            let curve = b.edge(edges[3])?.curve.as_ref().unwrap();
+            let curve = curve.clone_for_evaluation()?;
+            edge::replace_3d_curve(b, edges[3], Some(curve), scope.env)
+        })
+        .unwrap();
+        assert!(!own(&b, edges[3]), "the kernel's name of the edge");
+        give_back_curves(&mut b, &owners).unwrap();
+        assert!(edges.iter().all(|&e| own(&b, e)));
+    }
 
     /// A gap segment's end that the split takes for an end of an edge is that vertex and is
     /// skipped, while one inside the same edge splits it. The split measures along the edge

@@ -549,17 +549,12 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // A refused wall whose intersections could be drawn otherwise where two faces touch is tried
     // with that drawing (#36869); the refusal shown is the first ([`answers`]).
     let settled = |t: f64, rules: ShellRules| {
-        let drawings = std::cell::Cell::new(0_u32);
-        let draw = || {
-            drawings.set(drawings.get() + 1);
-            once(t, rules)
-        };
-        let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
-            answers(done.as_ref().err().map(|refusal| &refusal.0), drawings.get() > 1)
-        };
+        let mut draw = telling_redrawn(|| once(t, rules));
+        let stands = |done: &std::result::Result<_, Drawn<Box<(KernelError, Option<SmError>)>>>| stands_as_drawn(done, |refusal| &refusal.0);
         // Closing the narrow gaps in the offset faces' loops is a whole shell more, so it comes after
         // that (#37182).
-        solidcore_ops::session::settling_narrow_gaps(|| solidcore_ops::session::settling_node_ends(draw, stands), stands)
+        solidcore_ops::session::settling_narrow_gaps(|| solidcore_ops::session::settling_node_ends(&mut draw, stands), stands)
+            .map_err(|drawn| drawn.refusal)
     };
     // (#34749) A wall whose edges the stitch left wider than the B-rep allows (SMLib's tests #59
     // and #82), or whose offset walls do not close into a solid (copies parted too far for the
@@ -783,6 +778,33 @@ fn walls_to_try(thickness: f64, failure: &SmError) -> Vec<f64> {
 /// failed (#34749 review).
 pub(crate) fn answers(refusal: Option<&KernelError>, redrawn: bool) -> bool {
     refusal.is_none_or(|e| crate::smlib_boolean::stopped(e) || (redrawn && matches!(e, KernelError::Internal(_))))
+}
+
+/// A refusal, and whether its wall had been drawn before.
+pub(crate) struct Drawn<E> {
+    pub(crate) refusal: E,
+    redrawn: bool,
+}
+
+/// `draw`, each of its refusals telling whether it came of the first drawing. The tries about it keep
+/// a refusal while another drawing is made, so how many were made by then says nothing of that one:
+/// read off the count, the first drawing's internal failure stood once the second was refused, and the
+/// gaps were never closed (#40645 review).
+/// Pinned by `an_internal_failure_is_judged_by_its_own_drawing`.
+pub(crate) fn telling_redrawn<T, E>(mut draw: impl FnMut() -> std::result::Result<T, E>) -> impl FnMut() -> std::result::Result<T, Drawn<E>> {
+    let mut before = false;
+    move || {
+        let redrawn = std::mem::replace(&mut before, true);
+        draw().map_err(|refusal| Drawn { refusal, redrawn })
+    }
+}
+
+/// Whether `done`, of [`telling_redrawn`], is the wall's answer ([`answers`]).
+pub(crate) fn stands_as_drawn<T, E>(done: &std::result::Result<T, Drawn<E>>, error: impl Fn(&E) -> &KernelError) -> bool {
+    match done {
+        Ok(_) => true,
+        Err(drawn) => answers(Some(error(&drawn.refusal)), drawn.redrawn),
+    }
 }
 
 /// Whether `e` is no refusal of the wall: the run was stopped, or failed inside, or its failure
