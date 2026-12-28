@@ -5220,19 +5220,35 @@ fn add_shift(j: &mut Joint, local: Vec3) {
 /// part carries) are left as they are and follow the part. A joint end inside the occurrence (its
 /// `inside` path) is the occurrence's. Returns the joints as they were, for [`restore_joints`].
 /// Nothing changes when a joint toward the fixed set is not a plain rigid joint. The fixed set is
-/// the solver's: the root and grounded parts, or with none involved the first joint's side a.
+/// the solver's: the root and grounded parts, or with none involved the first joint's side a (the
+/// outermost part joined to it that it sits in, if there is one).
 pub(super) fn shift_joints_of(s: &mut Session, occurrence: u64, world: Vec3, cmd: &str) -> Result<Vec<Joint>> {
     let node = |o: &JointOrigin| if o.occurrence == occurrence || o.inside.contains(&occurrence) { occurrence } else { o.occurrence };
     let live: Vec<&Joint> = s.doc.assembly.joints.iter().filter(|j| !j.suppressed).collect();
     let mut fixed: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.grounded && o.id != occurrence).map(|o| o.id).collect();
     fixed.insert(0);
     // As the solver fixes them: the root and the grounded parts; with no joint on any of them, the
-    // first joint's side a (when that is `occurrence`, everything is carried and nothing is shifted).
+    // first joint's side a or the joined part it sits in (when that is `occurrence`, everything is
+    // carried and nothing is shifted).
     let anchored: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).chain([0]).collect();
     if !live.iter().any(|j| anchored.contains(&j.a.occurrence) || anchored.contains(&j.b.occurrence))
         && let Some(first) = live.first()
     {
-        let seed = node(&first.a);
+        // The one the solve held among the parts the joints join to that side: the side itself or
+        // the part it sits in. `fixed` has the grounded parts no joint reaches too.
+        let mut group = BTreeSet::from([first.a.occurrence]);
+        let mut open = vec![first.a.occurrence];
+        while let Some(at) = open.pop() {
+            for j in &live {
+                let (a, b) = (j.a.occurrence, j.b.occurrence);
+                let next = if a == at { b } else { a };
+                if (a == at || b == at) && group.insert(next) {
+                    open.push(next);
+                }
+            }
+        }
+        let held = joints::solve(&s.doc, &s.model.state()).fixed.into_iter().find(|id| group.contains(id));
+        let seed = held.filter(|&id| id != first.a.occurrence).unwrap_or_else(|| node(&first.a));
         if seed == occurrence {
             return Ok(Vec::new());
         }
@@ -5319,6 +5335,12 @@ fn apply_joint_kind_change(j: &mut Joint, k: JointKind, plain: bool) {
         j.constraint = None;
     }
     j.values.resize(k.dofs().len(), 0.0);
+    // A value that changes unit with the type starts at 0, as on a new joint: a turn's 30 degrees
+    // kept as 0.524 mm slid the part, and Revert Position slid it to a captured turn likewise.
+    zero_changed_units(&mut j.values, was, k);
+    if let Some(captured) = &mut j.captured {
+        zero_changed_units(captured, was, k);
+    }
     j.limits.resize(k.dofs().len(), None);
     // A limit whose value changes unit with the type goes, as its expression does below: a turn's
     // 0..90 degrees kept as a slide's 0..1.5708 mm held the slide at 1.57 mm.
@@ -5355,6 +5377,7 @@ fn apply_joint_kind_change(j: &mut Joint, k: JointKind, plain: bool) {
     } else {
         if let Some(base) = &mut j.base_values {
             base.resize(k.dofs().len(), 0.0);
+            zero_changed_units(base, was, k);
         }
         j.base_exprs.truncate(k.dofs().len());
         for (i, slot) in j.base_exprs.iter_mut().enumerate() {
@@ -5363,6 +5386,49 @@ fn apply_joint_kind_change(j: &mut Joint, k: JointKind, plain: bool) {
             }
         }
         j.base_exprs = crate::normalize_joint_exprs(&j.base_exprs, k.dofs().len());
+    }
+}
+
+/// Sets to 0 each value of a joint that is an angle for one of the types `was` and `k` and a
+/// distance for the other.
+fn zero_changed_units(values: &mut [f64], was: JointKind, k: JointKind) {
+    for (i, v) in values.iter_mut().enumerate() {
+        if was.is_angle(i) != k.is_angle(i) {
+            *v = 0.0;
+        }
+    }
+}
+
+/// A change of joint `id`'s type in the timeline's Capture Position records: a value that changes
+/// unit is recorded as 0 with no expression, as the joint's own value is.
+fn reset_incompatible_captures(doc: &mut Document, id: u64, was_kind: JointKind, k: JointKind) {
+    if k == was_kind {
+        return;
+    }
+    for f in &mut doc.features {
+        let solidcraft_doc::FeatureKind::CapturePosition { joints, .. } = &mut f.kind else { continue };
+        for captured in joints.iter_mut().filter(|c| c.joint == id) {
+            reset_captured(captured, was_kind, k);
+        }
+    }
+}
+
+/// [`reset_incompatible_captures`] on the session: the records in its design, and the copy of them
+/// it last synchronized the joints from. Without the second, the rewrite would read as a new
+/// capture and put every captured value over the joint's current ones.
+fn reset_session_captures(s: &mut Session, id: u64, was_kind: JointKind, k: JointKind) {
+    reset_incompatible_captures(s.doc_mut(), id, was_kind, k);
+    if let Some(captured) = s.last_capture_state.as_mut().and_then(|(_, joints)| joints.get_mut(&id)) {
+        reset_captured(captured, was_kind, k);
+    }
+}
+
+fn reset_captured(captured: &mut solidcraft_doc::CapturedJoint, was_kind: JointKind, k: JointKind) {
+    zero_changed_units(&mut captured.values, was_kind, k);
+    for (i, e) in captured.exprs.iter_mut().enumerate() {
+        if was_kind.is_angle(i) != k.is_angle(i) {
+            *e = None;
+        }
     }
 }
 
@@ -5570,6 +5636,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         }
         if let Some(k) = kind {
             clear_incompatible_study_keys(&mut trial, id, was_kind, k);
+            reset_incompatible_captures(&mut trial, id, was_kind, k);
         }
         let changed = reexpressed(&trial, &st);
         set_reexpressed(&mut trial, changed);
@@ -5611,6 +5678,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         }
         if let Some(k) = kind {
             clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k);
+            reset_session_captures(s, id, was_kind, k);
         }
         s.pending_joint_bases.remove(&id);
         let sol = resolve(s);
@@ -5699,6 +5767,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     }
     if let Some(k) = kind {
         clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k);
+        reset_session_captures(s, id, was_kind, k);
     }
     // A side moved without an angle turns B as joint.create would: the least turn from where it
     // is now, keeping the turn the joint was given within a half turn (#22215). A relation's
@@ -5883,7 +5952,9 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let groups = if rows.needs_groups() || want_summary { filter::contents_groups(&s.doc) } else { Default::default() };
     let mut omitted = Omitted::default();
     let st = s.model.state();
-    let sol = joints::solve(&s.doc, &st);
+    // A quiet list leaves the degrees of freedom out: they are not worked out for it either.
+    let quiet = bool_(p, "quiet").unwrap_or(false);
+    let sol = solution(s, &BTreeMap::new(), if quiet { joints::Analysis::Conflicts } else { joints::Analysis::DegreesOfFreedom });
     let vals = active_joint_values(&s.doc);
     let placed = placed_assembly(&s.doc);
     let solved_ids = solved_joints(&placed);

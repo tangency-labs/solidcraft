@@ -99,6 +99,9 @@ pub(crate) fn read(
         (upgraded.get_mut("features").and_then(Value::as_array_mut), known.get("features").and_then(Value::as_array))
     {
         for (raw, known) in raw_features.iter_mut().zip(known_features) {
+            if let (Some(raw), Some(known)) = (raw.as_object_mut(), known.as_object()) {
+                crate::pick_distances::leave_out_dropped(raw, known);
+            }
             let (Some(raw), Some(known)) = (raw.get_mut("sketch"), known.get("sketch")) else { continue };
             let Some(repaired) = known.get("curves").and_then(Value::as_array) else { continue };
             if let Some(curves) = raw.get_mut("curves").and_then(Value::as_array_mut) {

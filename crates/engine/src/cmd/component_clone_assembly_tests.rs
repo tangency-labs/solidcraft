@@ -566,6 +566,44 @@ fn paste_new_gives_the_copys_joint_what_folder_columns_do_to_the_originals() {
     }
 }
 
+/// What a configuration row suppresses inside the pasted component by a placement's column or a
+/// timeline folder's, it suppresses in the copy too, also when the copy is made while that row is
+/// active. Before, the copy kept the state it was copied in, in every row.
+#[test]
+fn paste_new_copies_what_placement_and_folder_columns_suppress() {
+    use serde_json::Value;
+    use solidcraft_derive::json;
+    fn run(s: &mut crate::Session, command: &str, params: Value) -> Value {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
+    }
+    fn volume(s: &mut crate::Session, component: u64) -> f64 {
+        run(s, "component.properties", json!({"component":component}))["total"]["volume_mm3"].as_f64().unwrap()
+    }
+    for pasted_in in ["Default", "Bare"] {
+        let mut s = crate::Session::default();
+        let plate = run(&mut s, "component.create", json!({"name":"Plate"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":2}));
+        let pin = run(&mut s, "component.create", json!({"name":"Pin"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":2,"width":2,"height":8}));
+        run(&mut s, "component.activate", json!({"component":plate}));
+        let lug = run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"corner":[20,0,0]}))["feature"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component":"root"}));
+        run(&mut s, "timeline.group", json!({"name":"Extras","features":[lug]}));
+        run(&mut s, "config.configure", json!({"occurrences":[pin],"folders":["Extras"]}));
+        let pin_key = format!("suppress_occurrence:{pin}");
+        run(&mut s, "config.row", json!({"name":"Bare","values":{pin_key:true,"suppress_folder:Extras":true}}));
+        run(&mut s, "config.activate", json!({"row":pasted_in}));
+        let copy = run(&mut s, "component.paste_new", json!({"component":plate,"translate":[0,50,0]}));
+        let copy = copy["component"].as_u64().unwrap();
+        for (row, expected) in [(pasted_in, None), ("Bare", Some(200.0)), ("Default", Some(233.0)), ("Bare", Some(200.0))] {
+            run(&mut s, "config.activate", json!({"row":row}));
+            let (source, copy) = (volume(&mut s, plate), volume(&mut s, copy));
+            let expected = expected.unwrap_or(source);
+            assert!((source - expected).abs() < 1e-6 && (copy - expected).abs() < 1e-6, "pasted in {pasted_in}, row {row}: {source} {copy}");
+        }
+    }
+}
+
 /// An edge origin's edge, face and corner edge are the copy's too.
 #[test]
 fn an_edge_origin_is_copied_onto_the_copys_edges() {
