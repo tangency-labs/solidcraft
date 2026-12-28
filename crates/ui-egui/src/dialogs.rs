@@ -7351,7 +7351,11 @@ fn missing_pick(error: &str) -> bool {
 /// report (#10181): the command is not available here, the pick is in the sketch already, or
 /// Frame Member took back a pick that would make it fail.
 fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
-    already_linked(error) || command_disabled(app, d, error) || crate::dialogs_frame::refused_pick(error) || feature_pick_refusal(error)
+    already_linked(error)
+        || command_disabled(app, d, error)
+        || crate::dialogs_frame::refused_pick(error)
+        || feature_pick_refusal(error)
+        || matches!(d.kind, Kind::Move { .. }) && crate::dialogs_move::locked_refusal(app, d).as_deref() == Some(error)
 }
 
 /// A body-or-feature input's refusal of a feature that produces no bodies or comes at or after the
@@ -7409,6 +7413,12 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         && d.previews()
         && let Err(error) = apply_commands(app, d)
         && error.starts_with("another feature is called")
+    {
+        d.refuse(app, error);
+    }
+    // A locked body picked for Move turns OK off before any preview runs, so it is said here.
+    if matches!(d.kind, Kind::Move { .. })
+        && let Some(error) = crate::dialogs_move::locked_refusal(app, d)
     {
         d.refuse(app, error);
     }

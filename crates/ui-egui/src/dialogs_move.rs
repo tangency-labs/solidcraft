@@ -912,6 +912,18 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
     commands_for(app, d, false)
 }
 
+/// Why Move refuses a picked body that is locked, as the body's menu and Delete leave it where it
+/// is. A copy leaves it there, and an edit of an earlier Move is not stopped.
+pub(crate) fn locked_refusal(app: &SolveApp, d: &Dialog) -> Option<String> {
+    let copy = d.extra.get("copy").and_then(Value::as_bool).unwrap_or(false) || several_destinations(d);
+    if d.editing.is_some() || copy {
+        return None;
+    }
+    let bodies = items(d, 0).body_names();
+    let locked = app.session.locked_on_any_placement(bodies.iter().map(String::as_str));
+    locked.iter().min().map(|name| tr!("move.locked_body", name = name))
+}
+
 // A filled angle can be edited by hand while the same references remain valid.
 fn validate_directions(app: &SolveApp, d: &Dialog) -> Result<(), String> {
     if d.extra.contains_key(TURN_MODEL) {
@@ -943,6 +955,10 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
             out.extend(commands(app, &one)?);
         }
         return Ok(out);
+    }
+    // Before the joint's own path below, which moves the picked bodies too.
+    if let Some(refused) = locked_refusal(app, d) {
+        return Err(refused);
     }
     let places = placements(d);
     let (bodies, components) = targets(app, d);
@@ -988,13 +1004,6 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
     }
 
     let p = params(app, d)?;
-    // A locked body stays, as its menu and Delete have it; a copy leaves it where it is.
-    if d.editing.is_none() && p.get("copy").is_none() {
-        let bodies = names(&p);
-        if let Some(name) = app.session.locked_on_any_placement(bodies.iter().map(String::as_str)).iter().min() {
-            return Err(tr!("move.locked_body", name = name));
-        }
-    }
     let mut out = Vec::new();
     if !places.is_empty() {
         let m = transform(app, &p)?;

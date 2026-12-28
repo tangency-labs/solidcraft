@@ -2379,8 +2379,32 @@ fn move_refuses_a_locked_body_and_copies_it() {
     *x = "30".into();
     let refused = commands(&h.app, &d).expect_err("a locked body stays");
     assert!(refused.contains("Body1"), "{refused}");
+    // The dialog says why, without OK or Enter: OK is off.
+    h.app.dialog = Some(d.clone());
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().and_then(|d| d.error.clone()), Some(refused));
     d.extra.insert("copy".into(), json!(true));
     assert_eq!(commands(&h.app, &d).unwrap()[0].0, "solid.move");
+    h.app.dialog = Some(d);
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().and_then(|d| d.error.clone()), None);
+}
+
+/// A joint's own path moves the picked bodies too: a locked one among them stays.
+#[test]
+fn move_refuses_a_locked_body_picked_beside_a_jointed_part() {
+    let (mut h, _, part, _) = jointed_pair_harness("slider", [0.0, 0.0, 1.0]);
+    h.app.run("solid.box", json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Loose"})).unwrap();
+    h.app.session.visibility.locked_bodies.push("Loose".into());
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.clone().unwrap();
+    assert!(matches!(constraint(&h.app, &d), MoveConstraint::SingleJoint(_)));
+    d.inputs[0].items.push(Sel::Body { name: "Loose".into() });
+    if let Kind::Move { z, .. } = &mut d.kind {
+        *z = "5 mm".into();
+    }
+    let refused = commands(&h.app, &d).expect_err("the locked body stays");
+    assert!(refused.contains("Loose"), "{refused}");
 }
 
 /// Move's points don't take a sketch line, but hovering one wakes its middle, which they take.
