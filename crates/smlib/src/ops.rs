@@ -327,6 +327,12 @@ impl Brep {
         core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points, reach)
     }
 
+    /// Whether every one of `points` shows that `result` is `self` and `other` combined by `op` there,
+    /// as [`solidcore_ops::boolean::right_at_every_point`] tells it.
+    pub fn right_at_every_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<bool> {
+        core::boolean::right_at_every_point(self.core(), other.core(), op, result.map(Brep::core), points)
+    }
+
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
     /// who never reads it again (`Err`): a handed-over operand is tagged itself rather than a copy
     /// of it, so the boolean skips that copy, and its result is the one [`Brep::boolean_tagged`]
