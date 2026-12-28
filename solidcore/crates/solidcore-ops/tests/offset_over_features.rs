@@ -318,7 +318,8 @@ fn a_top_moved_beside_a_chamfered_slanted_rim_takes_the_chamfer_along() {
                 Ok(got) => {
                     let want = sloped_block(line + d, 15.0 + d, holes);
                     let [got, want] = [got, want].map(|b| b.volume(1e-10).unwrap());
-                    if (got - want).abs() > near {
+                    let off = (got - want).abs();
+                    if off.is_nan() || off > near {
                         failed.push(format!("{what}: {got} against {want}"));
                     }
                 }
