@@ -728,6 +728,190 @@ mod weld_tests {
         assert_eq!((s.world_state().unwrap().bodies.len(), beads(&s)), (2, 1), "one undo step each");
         assert!(s.doc.weld_bodies.is_empty());
     }
+    /// A weld's density goes with its bodies: weld metal mass = volume × density. A flat fillet of
+    /// throat a has the section a² (a right triangle of legs a√2), so a 3 mm fillet along the
+    /// 40 mm joint is 360 mm³ on each side: 2.826 g at 7850 kg/m³, 0.972 g at 2700 kg/m³.
+    #[test]
+    fn a_weld_converted_to_bodies_gives_them_its_density() {
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "rho", "expression": "7850", "unit": ""})).unwrap();
+        let mut weld = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":3},"face":"flat","both_sides":true}));
+        weld["density"] = json!("rho");
+        s.execute("weld.create", &weld).unwrap();
+        let grams = |s: &mut Session, body: &Value| {
+            let mass = s.execute("assembly.mass_properties", &json!({})).unwrap();
+            let mut rows = mass["occurrences"].as_array().unwrap().iter().flat_map(|o| o["bodies"].as_array().unwrap());
+            let row = rows.find(|b| b["name"] == *body).unwrap_or_else(|| panic!("no {body} in {mass}"));
+            assert!((row["volume_mm3"].as_f64().unwrap() - 360.0).abs() < 1e-6, "{row}");
+            row["mass_kg"].as_f64().unwrap() * 1000.0
+        };
+        let converted = |s: &mut Session| s.execute("weld.to_bodies", &json!({})).unwrap()["converted"].as_array().unwrap().clone();
+        // with the base features that hold them, so their names are free again
+        let delete = |s: &mut Session, made: &[Value]| {
+            for body in made {
+                s.execute("timeline.delete", &json!({"feature": body["feature"].clone()})).unwrap();
+            }
+        };
+        let before = s.doc.clone();
+        let made = converted(&mut s);
+        assert_eq!(made.len(), 2, "a body for each side: {made:?}");
+        for body in &made {
+            let mass = grams(&mut s, &body["body"]);
+            assert!((mass - 2.826).abs() < 1e-6, "{mass} g");
+            assert_eq!(body["material"], "Weld metal");
+        }
+        assert_eq!(s.doc.user_materials.len(), 1, "one material for both");
+        // undone with the bodies, and there again when redone and after a save
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((&s.doc.materials, &s.doc.user_materials), (&before.materials, &before.user_materials));
+        s.execute("edit.redo", &json!({})).unwrap();
+        let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
+        assert_eq!((&back.materials, &back.user_materials), (&s.doc.materials, &s.doc.user_materials));
+        // copies: the parameter changes the weld's density, not theirs
+        s.execute("parameters.change", &json!({"name": "rho", "expression": "2700"})).unwrap();
+        assert_eq!(s.doc.welds[0].settings.density, Some(2700.0));
+        assert!((grams(&mut s, &made[0]["body"]) - 2.826).abs() < 1e-6);
+
+        // deleted and converted again: the weld's density now, as another material
+        delete(&mut s, &made);
+        let again = converted(&mut s);
+        for body in &again {
+            let mass = grams(&mut s, &body["body"]);
+            assert!((mass - 0.972).abs() < 1e-6, "{mass} g");
+            assert_eq!(body["material"], "Weld metal (2)");
+        }
+        // and with no density on the weld, no material is given: the default one, as any new body
+        delete(&mut s, &again);
+        s.doc_mut().welds[0].settings.density = None;
+        s.doc_mut().welds[0].settings.expressions.clear();
+        for body in converted(&mut s) {
+            assert!(body.get("material").is_none(), "{body}");
+            assert_eq!(s.doc.body_material(body["body"].as_str().unwrap()), solidcraft_doc::DEFAULT_MATERIAL);
+        }
+    }
+    /// A converted bead takes no name another body has, shown or not: that body keeps its own
+    /// material and given mass, and the bead has the weld's density.
+    #[test]
+    fn a_converted_weld_leaves_the_material_and_mass_of_a_body_not_shown() {
+        let welded = || {
+            let mut s = Session::default();
+            let weld = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":3},"density":7850}));
+            s.execute("weld.create", &weld).unwrap();
+            s
+        };
+        let first = |s: &mut Session| s.execute("weld.to_bodies", &json!({})).unwrap()["converted"][0]["body"].as_str().unwrap().to_string();
+        let name = first(&mut welded());
+        // the body of a suppressed box, of a component not placed, and the offcut a suppressed cut kept
+        for hidden in ["suppressed", "unplaced", "offcut"] {
+            let mut s = welded();
+            let part = s.execute("component.create", &json!({"name": "Part"})).unwrap();
+            if hidden != "unplaced" {
+                s.execute("component.activate", &json!({"component": "root"})).unwrap();
+            }
+            let corner = [200, 0, 0];
+            let own = if hidden == "offcut" { "Block" } else { name.as_str() };
+            let block = json!({"length":10,"width":10,"height":10,"corner":corner,"operation":"new","name":"block","body_name":own});
+            s.execute("solid.box", &block).unwrap();
+            if hidden == "offcut" {
+                let mut cut = json!({"length":5,"width":10,"height":10,"corner":corner,"operation":"cut","targets":["Block"],"name":"cut"});
+                cut["keep_removed"] = json!(true);
+                cut["body_name"] = json!(name);
+                s.execute("solid.box", &cut).unwrap();
+            }
+            s.execute("material.assign", &json!({"bodies":[&name],"material":"Steel"})).unwrap();
+            s.execute("body.mass", &json!({"body":&name,"mass":5})).unwrap();
+            if hidden == "unplaced" {
+                s.execute("component.activate", &json!({"component":"root"})).unwrap();
+                let placement = part["occurrence"].as_u64().unwrap();
+                s.doc_mut().configs.columns.push(solidcraft_doc::config::Column::SuppressOccurrence(placement));
+                s.doc_mut().configs.suppressed_occurrences.insert(placement);
+                s.refresh();
+            } else {
+                let feature = if hidden == "offcut" { "cut" } else { "block" };
+                s.execute("timeline.suppress", &json!({"feature":feature,"suppressed":true})).unwrap();
+            }
+            assert!(s.world_state().unwrap().body(&name).is_none(), "{hidden}: not shown");
+            let bead = first(&mut s);
+            assert_ne!(bead, name, "{hidden}");
+            assert!(s.world_state().unwrap().body(&bead).is_some(), "{hidden}: the body is under the name told: {bead}");
+            assert_eq!((s.doc.body_material(&bead), s.doc.body_mass(&bead)), ("Weld metal".to_string(), None), "{hidden}");
+            assert_eq!((s.doc.body_material(&name), s.doc.body_mass(&name)), ("Steel".to_string(), Some(5.0)), "{hidden}");
+        }
+        // nor a name of a body that is gone which a configuration still gives a material, or which
+        // still has a place, a look, nor one the design reserves; with every number noted it is refused
+        let mut s = welded();
+        s.doc_mut().configs.columns.push(solidcraft_doc::config::Column::Material(name.clone()));
+        s.doc_mut().body_components.insert(format!("{name} (2)"), 7);
+        s.doc_mut().body_offsets.insert(format!("{name} (3)"), solidcraft_doc::IDENTITY);
+        s.doc_mut().reserved_body_names.insert(format!("{name} (4)"));
+        let look = serde_json::from_value(json!({"name":"Custom","color":[255,0,0]})).unwrap();
+        s.doc_mut().appearances.bodies.insert(format!("{name} (5)"), look);
+        assert_eq!(first(&mut s), format!("{name} (6)"));
+        let mut s = welded();
+        let every = std::iter::once(name.clone()).chain((2..100_002).map(|k| format!("{name} ({k})")));
+        s.doc_mut().materials.extend(every.map(|n| (n, "Steel".to_string())));
+        let before = s.doc.clone();
+        let refused = s.execute("weld.to_bodies", &json!({}));
+        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("no name is free")), "{refused:?}");
+        assert_eq!(s.doc, before);
+    }
+    /// The material made for a weld's density is shared only while it is that and nothing else, and
+    /// its name is new to the design: no other body's mass changes with it.
+    #[test]
+    fn a_converted_welds_material_is_shared_only_while_it_is_just_its_density() {
+        let convert = |setup: &dyn Fn(&mut Session)| {
+            let mut s = Session::default();
+            let weld = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":3},"density":7850}));
+            s.execute("weld.create", &weld).unwrap();
+            setup(&mut s);
+            let made = s.execute("weld.to_bodies", &json!({}))?;
+            let body = made["converted"][0]["body"].as_str().unwrap();
+            assert!((s.doc.density(body) - 7.85).abs() < 1e-12, "{made}");
+            assert_eq!(s.doc.density("Base0"), solidcraft_doc::DEFAULT_DENSITY, "{made}");
+            Ok::<_, EngineError>(made["converted"][0]["material"].as_str().unwrap().to_string())
+        };
+        let metal = |name: &str, density: f64| solidcraft_doc::UserMaterial {
+            name: name.into(),
+            density,
+            appearance: None,
+            physical_card: None,
+            origin: None,
+        };
+        let fill = |s: &mut Session, count: usize| s.doc_mut().user_materials.extend((0..count).map(|k| metal(&format!("M{k}"), 1.0)));
+        assert_eq!(convert(&|s| s.doc_mut().user_materials.push(metal("Weld metal", 7.85))).unwrap(), "Weld metal");
+        // edited, given a look or contact properties: another beside it
+        assert_eq!(convert(&|s| s.doc_mut().user_materials.push(metal("Weld metal", 7.8))).unwrap(), "Weld metal (2)");
+        let coloured = |s: &mut Session| {
+            s.doc_mut().user_materials.push(metal("Weld metal", 7.85));
+            s.execute("material.edit", &json!({"material":"Weld metal","color":"#ff0000"})).unwrap();
+        };
+        assert_eq!(convert(&coloured).unwrap(), "Weld metal (2)");
+        let slippery = |s: &mut Session| {
+            s.doc_mut().user_materials.push(metal("Weld metal", 7.85));
+            s.execute("material.contact", &json!({"material":"Weld metal","static_friction":0.1,"dynamic_friction":0.1})).unwrap();
+        };
+        assert_eq!(convert(&slippery).unwrap(), "Weld metal (2)");
+        // a file that defines one name twice: a body reads the first, whatever its density
+        for density in [2.7, 7.85] {
+            let twice = |s: &mut Session| s.doc_mut().user_materials.extend([metal("WELD METAL", density), metal("Weld metal", 7.85)]);
+            assert_eq!(convert(&twice).unwrap(), "Weld metal (2)");
+        }
+        // a name the conversion does not give is someone's own
+        assert_eq!(convert(&|s| s.doc_mut().user_materials.push(metal("Weld metal ()", 7.85))).unwrap(), "Weld metal");
+        // a body whose material's definition is gone stays on the default one
+        let undefined = |s: &mut Session| {
+            s.doc_mut().materials.insert("Base0".into(), "Weld metal".into());
+        };
+        assert_eq!(convert(&undefined).unwrap(), "Weld metal (2)");
+        // no room for one more material: refused with the reason, unless one of its density is there
+        let refused = convert(&|s| fill(s, solidcraft_doc::MAX_USER_MATERIALS));
+        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("at most 1000")), "{refused:?}");
+        let last = |s: &mut Session| {
+            fill(s, solidcraft_doc::MAX_USER_MATERIALS - 1);
+            s.doc_mut().user_materials.push(metal("Weld metal", 7.85));
+        };
+        assert_eq!(convert(&last).unwrap(), "Weld metal");
+    }
     #[test]
     fn weld_beads_are_drawn_weld_blue_hidden_by_their_eyes_and_never_bodies() {
         let mut s = Session::default();

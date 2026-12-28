@@ -1585,7 +1585,9 @@ pub struct WeldCreateParams {
     /// Reference plane: sketch.
     #[serde(default)]
     pub reference_plane: Option<String>,
-    /// Material density in kg/m³, as a number or unitless expression. Omitted: no mass.
+    /// Material density in kg/m³, as a number or unitless expression. The bead itself adds no
+    /// mass; the bodies weld.to_bodies makes of it have this density. Omitted: they are given no
+    /// material.
     #[serde(default)]
     pub density: Option<NumberExpr>,
     /// Optional overlap (mm); omitted follows h.
@@ -2102,6 +2104,10 @@ pub struct WeldBodyMade {
     pub feature: u64,
     /// The body's name.
     pub body: String,
+    /// The design material the body is made of, which has the weld's density. Left out for a weld
+    /// with no density: its bodies are given no material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
 }
 /// A weld left as it is.
 #[derive(Debug, Serialize, JsonSchema)]

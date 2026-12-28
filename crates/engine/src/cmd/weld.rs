@@ -48,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("ids: weld graphic identities; suppressed: bool (true: no bead built or drawn, no symbol; false: back) → ids, suppressed"),
     CommandSpec::new("weld.to_bodies", "Convert Welds to Bodies", crate::checked!("weld.to_bodies", to_bodies)).begins_edit()
         .icon("body").contract(&TO_BODIES).output(output_schema_for::<WeldsToBodies>)
-        .params("ids?: weld identities (else every weld) → converted: [{weld, feature, body}], a base feature per bead holding a copy of it, an ordinary body that does not follow the weld or its parts; skipped: [{id, name, why}]. The welds stay, their own beads not drawn while the bodies are there. One undo step; refused when none can be converted"),
+        .params("ids?: weld identities (else every weld) → converted: [{weld, feature, body, material?}], a base feature per bead holding a copy of it, an ordinary body that does not follow the weld or its parts; material: a design material of the weld's density now, left out for a weld with no density, whose bodies are given no material; skipped: [{id, name, why}]. The welds stay, their own beads not drawn while the bodies are there. One undo step; refused when none can be converted"),
     CommandSpec::new("weld.symbol.delete", "Delete Weld Symbol", crate::checked!("weld.symbol.delete", symbol_delete))
         .icon("delete").contract(&SYMBOL_DELETE).output(output_schema_for::<WeldSymbolDeleted>)
         .params("ids: weld graphic identities; restore?: bool, the symbols come back → ids, deleted; the beads stay"),
@@ -812,9 +812,92 @@ fn bead_base(bead: &solidcraft_doc::ModelBody) -> Result<solidcraft_doc::Feature
     };
     Ok(solidcraft_doc::FeatureKind::Import { file: bead.name.clone(), step, components: Vec::new(), skip: Vec::new(), records, body_index: None })
 }
+/// The name of the `k`-th design material made for the density of converted welds.
+fn weld_metal_name(k: usize) -> String {
+    if k < 2 { "Weld metal".to_string() } else { format!("Weld metal ({k})") }
+}
+/// Whether `name` is one [`weld_metal_name`] gives.
+fn is_weld_metal(name: &str) -> bool {
+    let k = name.strip_prefix("Weld metal (").and_then(|rest| rest.strip_suffix(')')).map_or(Some(1), |k| k.parse().ok());
+    k.is_some_and(|k| weld_metal_name(k) == name)
+}
+/// The design materials converted welds are made of, looked up once for a conversion.
+struct WeldMetals {
+    /// Those an earlier conversion made that still have a density and nothing else, by its bits.
+    bare: std::collections::HashMap<u64, String>,
+    /// The material names of the design, in lower case: those it defines and those something still
+    /// goes by without a definition (a body's or a configuration's material that is gone, or its
+    /// contact properties). A definition under one of these would change what that means.
+    held: std::collections::HashSet<String>,
+}
+impl WeldMetals {
+    fn new(doc: &solidcraft_doc::Document) -> Self {
+        let key = |name: &String| name.trim().to_ascii_lowercase();
+        let columns = &doc.configs.columns;
+        let material = |column: &solidcraft_doc::config::Column| matches!(column, solidcraft_doc::config::Column::Material(_));
+        let cells = doc.configs.rows.iter().flat_map(|row| row.cells.iter().zip(columns).filter(|(_, c)| material(c)).map(|(cell, _)| cell));
+        let contacts: std::collections::HashSet<String> = doc.material_contacts.keys().map(key).collect();
+        let (mut bare, mut held) = (std::collections::HashMap::new(), std::collections::HashSet::new());
+        for m in &doc.user_materials {
+            // (a damaged file can define one name twice: the first is what a body reads)
+            let first = held.insert(key(&m.name));
+            let plain = m.appearance.is_none() && m.physical_card.is_none() && m.origin.is_none() && !contacts.contains(&key(&m.name));
+            if first && plain && is_weld_metal(&m.name) {
+                bare.entry(m.density.to_bits()).or_insert_with(|| m.name.clone());
+            }
+        }
+        held.extend(contacts);
+        held.extend(doc.materials.values().chain(cells).map(key));
+        Self { bare, held }
+    }
+    /// The material of a weld's own `density` (kg/m³), defined in `doc` when there is none yet.
+    fn of(&mut self, doc: &mut solidcraft_doc::Document, density: f64) -> std::result::Result<String, String> {
+        use solidcraft_doc::{MAX_USER_MATERIALS, UserMaterial};
+        let density = density / 1000.0;
+        if !solidcraft_doc::valid_density(density) {
+            return Err("its density is not one a material can have".into());
+        }
+        if let Some(made) = self.bare.get(&density.to_bits()) {
+            return Ok(made.clone());
+        }
+        if doc.user_materials.len() >= MAX_USER_MATERIALS {
+            return Err(format!("its density needs a material of its own, and a design defines at most {MAX_USER_MATERIALS}"));
+        }
+        // one name more than those held: one of them is free
+        let free = (1..=self.held.len() + 1).map(weld_metal_name).find(|n| !self.held.contains(&n.to_ascii_lowercase()));
+        let name = free.ok_or("no name is free for a material of its density")?;
+        self.held.insert(name.to_ascii_lowercase());
+        self.bare.insert(density.to_bits(), name.clone());
+        doc.user_materials.push(UserMaterial { name: name.clone(), density, appearance: None, physical_card: None, origin: None });
+        Ok(name)
+    }
+}
+/// The body names of a design that are not a new body's to take: those its features keep, of bodies
+/// shown or not, those it reserves, and those it notes a material, a look, a mass or a place under,
+/// now or in a configuration.
+fn body_names_held(doc: &solidcraft_doc::Document) -> std::collections::HashSet<String> {
+    use solidcraft_doc::config::Column;
+    let mut held = super::component_link::stored_body_names(doc);
+    // (a mesh import that keeps no names takes its meshes' own)
+    for f in &doc.features {
+        if let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &f.kind {
+            held.extend(meshes.iter().map(|m| m.name.trim().to_string()));
+        }
+    }
+    held.extend(doc.appearances.bodies.keys().cloned());
+    held.extend(doc.materials.keys().chain(doc.body_masses.keys()).chain(&doc.massless_bodies).cloned());
+    held.extend(doc.body_components.keys().chain(doc.body_offsets.keys()).chain(&doc.reserved_body_names).cloned());
+    held.extend(doc.configs.columns.iter().filter_map(|column| match column {
+        Column::Material(body) | Column::Appearance(body) => Some(body.clone()),
+        _ => None,
+    }));
+    held
+}
 /// W78: the beads of welds as ordinary bodies, a base feature each holding a copy; one undo step.
 /// The welds stay, their own beads not drawn while the bodies are there
 /// ([`Session::converted_welds`]). The bodies are in the root component, where the beads are drawn.
+/// Those of a weld with a density are made of a material of that density ([`WeldMetals`]), so they
+/// weigh volume × density; a weld with none gives its bodies no material.
 fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.to_bodies";
     let params: WeldToBodiesParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
@@ -826,6 +909,8 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let already = s.converted_welds();
     let mut scratch = s.scratch();
     let (mut made, mut skipped) = (Vec::new(), Vec::new());
+    let (mut held, mut metals) = (body_names_held(&s.doc), WeldMetals::new(&s.doc));
+    held.extend(world.bodies.iter().chain(&s.model.state().bodies).map(|b| b.name.clone()));
     for id in ids {
         let Some(weld) = s.doc.welds.iter().find(|w| w.id == id) else { continue };
         let bases = if weld.suppressed {
@@ -840,8 +925,9 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
                 beads.iter().map(base).collect::<std::result::Result<Vec<_>, String>>()
             })
         };
-        let bases = match bases {
-            Ok(bases) => bases,
+        let mut metal = || weld.settings.density.map(|density| metals.of(scratch.doc_mut(), density)).transpose();
+        let (bases, metal) = match bases.and_then(|bases| Ok((bases, metal()?))) {
+            Ok(made) => made,
             Err(why) => {
                 skipped.push(WeldNotConverted { id, name: weld.name(), why });
                 continue;
@@ -850,14 +936,17 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         // a weld converted before whose bodies are gone: those entries say nothing more
         scratch.doc_mut().weld_bodies.retain(|b| b.weld != id);
         for (name, kind) in bases {
-            let taken = |n: &str| world.body(n).is_some() || scratch.doc.features.iter().any(|f| f.name == n);
+            let taken = |n: &str| held.contains(n) || scratch.doc.features.iter().any(|f| f.name == n);
             let name = if taken(&name) { solidcraft_doc::copy_name(&name, taken) } else { name };
+            if taken(&name) {
+                return Err(bad(CMD, format!("no name is free for the body `{name}`")));
+            }
             let feature = scratch.doc_mut().add_feature(kind, Some(&name))?;
             if let Some(f) = scratch.doc_mut().feature_mut(feature) {
                 f.body_names = vec![name.clone()];
             }
             scratch.doc_mut().weld_bodies.push(solidcraft_doc::weld::WeldBody { weld: id, feature });
-            made.push(WeldBodyMade { weld: id, feature, body: name });
+            made.push(WeldBodyMade { weld: id, feature, body: name, material: metal.clone() });
         }
     }
     if made.is_empty() {
@@ -865,9 +954,17 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, why.join("; ")));
     }
     scratch.refresh();
-    for body in &made {
-        if let Some(error) = scratch.model.result(body.feature).and_then(|r| r.error.as_ref()) {
+    for body in &mut made {
+        let result = scratch.model.result(body.feature);
+        if let Some(error) = result.and_then(|r| r.error.as_ref()) {
             return Err(bad(CMD, format!("{} did not come out as a body: {error}", body.body)));
+        }
+        // by the name it was built under, which is what the design's materials go by
+        if let Some(built) = result.and_then(|r| r.state.bodies.iter().find(|b| b.feature == body.feature)) {
+            body.body = built.name.clone();
+        }
+        if let Some(metal) = &body.material {
+            scratch.doc_mut().materials.insert(body.body.clone(), metal.clone());
         }
     }
     s.accept_computed(scratch)?;
