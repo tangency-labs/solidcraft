@@ -1,5 +1,5 @@
 //! What a face is, read from the model beside its net: the record's own definition of a round, a
-//! chamfer or an offset, made from the model's and proved on the
+//! chamfer, an offset or a piece of a ball, made from the model's and proved on the
 //! face's net before the face is given it.
 //!
 //! The model's word is input here and nothing more. The recipe is made in the space and the unit
@@ -196,6 +196,7 @@ impl<'m> Recipes<'m> {
                     BlendDefinition::Offset(Box::new(OffsetDefinitionRecord { base, distance: o.distance * inner.mm, bound, map }))
                 }
             }),
+            SurfaceDefinition::BallPatch(b) => Surface::BallPatch { center: b.centre.map(|x| x * inner.mm), radius: b.radius * inner.mm },
             SurfaceDefinition::Form(f) => return Err(format!("solidcore reads a net that is a form of {} as the net", f.surface)),
             _ => return Err("it is of a kind solidcore does not read".into()),
         };
@@ -742,6 +743,7 @@ fn seed(foot: &model::Pcurve, support: &SupportRecord, on: Option<&Surface>) -> 
 pub(super) fn give(record: &mut Brep, face: usize, mut label: Surface, moved: bool) -> Result<Stated<()>> {
     let sound = match &label {
         Surface::Blend { definition } => definition.validate().map_err(|e| e.to_string()),
+        Surface::BallPatch { radius, .. } if !(*radius > 0.0 && radius.is_finite()) => Err(format!("its ball's radius is {radius}")),
         _ => Ok(()),
     };
     if let Err(why) = sound {

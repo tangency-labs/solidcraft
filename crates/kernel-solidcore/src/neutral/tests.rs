@@ -174,7 +174,7 @@ fn stated(given: &NeutralBody, f: usize) -> &Defined {
 
 /// The faces of `body` held by a definition.
 fn held(body: &Body) -> Vec<usize> {
-    let by = |s: &Surface| matches!(s, Surface::Blend { .. });
+    let by = |s: &Surface| matches!(s, Surface::Blend { .. } | Surface::BallPatch { .. });
     (0..).zip(&body.record().faces).filter(|(_, f)| by(&f.surface)).map(|(i, _)| i).collect()
 }
 
@@ -894,6 +894,20 @@ fn a_g2_round_crosses_by_its_order_and_fullness() {
 }
 
 #[test]
+fn a_ball_patch_crosses_by_its_centre_and_radius() {
+    // Three rounds of radius 1 meet on an eighth of a ball about (9, 9, 3).
+    let corner = [v(10.0, 5.0, 4.0), v(5.0, 10.0, 4.0), v(10.0, 10.0, 2.0)];
+    let body = crate::fillet(&block(), &corner, 1.0).unwrap();
+    // Each edge loses (1 - π/4) per millimetre up to the corner's cube, which keeps π/6 of itself.
+    let taken = (9.0 + 9.0 + 3.0) * (1.0 - PI / 4.0) + 1.0 - PI / 6.0;
+    let (given, back) = by_definition("a rounded corner", &body, Some(400.0 - taken), None);
+    let SurfaceDefinition::BallPatch(b) = &stated(&given, held(&body)[0]).definition else { panic!("a ball") };
+    close("its radius", b.radius, 1.0, 1.0);
+    assert!((Vec3::from(b.centre) - v(9.0, 9.0, 3.0)).len() <= LINEAR, "{:?}", b.centre);
+    lie_on("a rounded corner", &back.body, |p| (p - v(9.0, 9.0, 3.0)).len() - 1.0);
+}
+
+#[test]
 fn a_thread_crosses_as_its_nets_and_its_walls_are_named() {
     let thread = crate::exact::tests::ridge_thread(6.0, 1.0, 3.0);
     let (given, back) = round_trip("a thread", &thread, None, None);
@@ -1182,7 +1196,8 @@ fn definitions_are_read_in_any_unit_and_place() {
     let turn = model::Placement { rows: [0, 1, 2].map(|i| [m[0][i], m[1][i], m[2][i], m[3][i]]) };
     let rounded = crate::fillet(&arch(), &[v(3.0, 7.0, 5.0)], 0.5).unwrap();
     let hollow = crate::shell(&arch(), &[v(3.0, 3.0, 5.0)], 1.0).unwrap();
-    for (what, body) in [("a round", rounded), ("a varying round", varied()), ("an offset", hollow)] {
+    let corner = crate::fillet(&block(), &[v(10.0, 5.0, 4.0), v(5.0, 10.0, 4.0), v(10.0, 10.0, 2.0)], 1.0).unwrap();
+    for (what, body) in [("a round", rounded), ("a varying round", varied()), ("an offset", hollow), ("a ball", corner)] {
         let volume = measure_mass(&body).unwrap().volume;
         let given = to_neutral(&body).unwrap();
         // The same numbers in centimetres, the body placed: ten times the size, turned.

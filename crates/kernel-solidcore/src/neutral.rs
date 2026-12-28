@@ -9,9 +9,9 @@
 //! farther off its definition than the body's tolerance. Pcurves cross where the model's chart is
 //! the record's own (u, v) up to an affine map: on planes and NURBS surfaces.
 //!
-//! A round, chamfer or offset crosses as its net with its definition
+//! A round, chamfer, offset or ball patch crosses as its net with its definition
 //! beside it: the supports, the side of each it is on, the spine, the size and the section; the
-//! surface and the distance. The net is the
+//! surface and the distance; the centre and the radius. The net is the
 //! record's to the bit, its points multiplied by their weights, and so are its pcurves.
 //! [`write::definition`] is the place that knows such a face, [`define`] states it and
 //! [`rebuild`] reads it. A definition read is the kernel's only once the kernel has proved the
@@ -24,7 +24,7 @@
 //!   stands off its two supports by different amounts: the model has no such size;
 //! - an offset of a round, as read: the model states it and solidcore writes it, but the kernel
 //!   does not read its own record of one back;
-//! - a ball patch, and a screw wall: a thread's flank or a coil's side;
+//! - a screw wall: a thread's flank or a coil's side;
 //! - as read, a varying round that is swept by its balls' great circles and not their envelope, a chamfer without the sizes it was asked by,
 //!   and a plane, cylinder, cone, sphere or torus held on a net: the record has none of them;
 //! - a torus whose tube reaches its axis is its net; a traced intersection curve is the curve it

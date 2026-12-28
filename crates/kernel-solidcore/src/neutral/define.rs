@@ -1,4 +1,4 @@
-//! What a face is, written beside its net: a round, a chamfer or an offset
+//! What a face is, written beside its net: a round, a chamfer, an offset or a piece of a ball
 //! as the model's [`Defined`], and the surfaces and curves it is made from as entities
 //! of the model no face or edge lies on.
 //!
@@ -18,8 +18,8 @@ use solidcore_record::brep::blend::{
 };
 use solidcraft_kernel_api::neutral as model;
 use solidcraft_kernel_api::neutral::definition::{
-    Against, Asked, AskedSize, Blend, Claim, ClaimBasis, ClassInputs, Defined, ExactClass, Fullness, Offset, RadiusLaw, Section, Size, SmoothOrder,
-    SpineMap, StandsFor, Stations, Support, SurfaceDefinition, UvMap,
+    Against, Asked, AskedSize, BallPatch, Blend, Claim, ClaimBasis, ClassInputs, Defined, ExactClass, Fullness, Offset, RadiusLaw, Section, Size,
+    SmoothOrder, SpineMap, StandsFor, Stations, Support, SurfaceDefinition, UvMap,
 };
 
 use super::cross;
@@ -81,6 +81,9 @@ pub(super) fn defined(id: &str, surface: &Surface, net: &Surface, unproved: bool
                 (SurfaceDefinition::Offset(Offset { base, distance: o.distance }), Some(same), o.net_bound, Against::BaseNet)
             }
         },
+        Surface::BallPatch { center, radius } => {
+            (SurfaceDefinition::BallPatch(BallPatch { centre: *center, radius: *radius }), None, 0.0, Against::Definition)
+        }
         _ => return Err("it has no definition".into()),
     };
     let claim = Claim { bound: Some(bound), basis, against, aim: None };

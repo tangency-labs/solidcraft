@@ -337,7 +337,7 @@ impl Writer<'_> {
             Ok(Carrier { surface, keeps: map.keeps_normal(), chart: Some(map), defined: None })
         };
         if let Some((kind, _)) = definition(&face.surface) {
-            if !matches!(face.surface, Surface::Blend { .. }) {
+            if !matches!(face.surface, Surface::Blend { .. } | Surface::BallPatch { .. }) {
                 return net(kind, NotKeptReason::NotCarried, self);
             }
             let mut made = Made::default();

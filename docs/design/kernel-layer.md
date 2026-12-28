@@ -737,6 +737,7 @@ a definition made from other surfaces and curves of the model.
 | Round, constant or varying, circular or G2 to G4 | both supports and the side of each it is on, where its section meets them, the spine, the radius or its law along the spine, the order and fullness of the section |
 | Chamfer | the same with a straight section: its two offsets, or its setbacks, and the sizes it was asked by |
 | Offset | the surface and the signed distance along its natural normal |
+| Ball patch | centre and radius |
 
 - **A support may itself be a round by its definition**, three deep, as in the record.
 - **The bits cross.** A net's points are written multiplied by their weights, as the record keeps
