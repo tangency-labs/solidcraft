@@ -2081,30 +2081,32 @@ fn refuse_round_left_on_edge(
         return Ok(());
     }
     let names = crate::naming::face_names(mb);
-    // The names of the faces of `mb` that face `f` was.
-    let named = |f: usize| -> Vec<&str> {
-        let own: Vec<usize> = match step {
-            None => vec![f],
-            Some(step) => {
-                let Some(lineage) = &step.lineage else { return Vec::new() };
-                let origins = lineage.history.faces.get(f).into_iter().flat_map(|made| &made.origins);
-                origins
-                    .filter_map(|origin| match *origin {
-                        solidcraft_kernel::history::FaceOrigin::Face { operand, face } => lineage
-                            .operands
-                            .get(operand)
-                            .is_some_and(|o| matches!(o.as_ref(), crate::lineage::Operand::Body(name) if *name == mb.name))
-                            .then_some(face),
-                        _ => None,
-                    })
-                    .collect()
-            }
-        };
-        own.into_iter().filter_map(|f| names.get(f).map(String::as_str)).collect()
+    // The faces of `mb` that face `f` was, and their names.
+    let was = |f: usize| -> Vec<usize> {
+        let Some(step) = step else { return vec![f] };
+        let Some(lineage) = &step.lineage else { return Vec::new() };
+        let origins = lineage.history.faces.get(f).into_iter().flat_map(|made| &made.origins);
+        origins
+            .filter_map(|origin| match *origin {
+                solidcraft_kernel::history::FaceOrigin::Face { operand, face } => lineage
+                    .operands
+                    .get(operand)
+                    .is_some_and(|o| matches!(o.as_ref(), crate::lineage::Operand::Body(name) if *name == mb.name))
+                    .then_some(face),
+                _ => None,
+            })
+            .collect()
+    };
+    let named = |f: usize| -> Vec<&str> { was(f).into_iter().filter_map(|f| names.get(f).map(String::as_str)).collect() };
+    // Whether face `now` lies where it lay as `before`, a face of `mb`.
+    let stayed = |now: usize, before: usize| {
+        let (Some(step), Ok(region)) = (step, mb.body.exact_bounds()) else { return false };
+        let (now, before) = (kernel::face_surface(&step.body, now), kernel::face_surface(&mb.body, before));
+        now.zip(before).is_some_and(|(now, before)| kernel::same_surface(&now, &before, mb.body.tolerance().max(step.body.tolerance()), &region))
     };
     // A round the feature itself has made so far, repeating a fillet before the move: it came from no
     // face (nor, where it rests on an edge, does its history say which edge it stands in for). Any
-    // face with a name was there before it, but for one the feature moved there.
+    // face of `mb` was there before it, but for one the feature has moved there since.
     let copied_fillet = crate::cut_later::repeats(doc, f, |kind| matches!(kind, FeatureKind::Fillet { .. })) > 0;
     let moves = crate::cut_later::repeats(doc, f, |kind| matches!(kind, FeatureKind::OffsetFace { .. } | FeatureKind::TransformFace { .. }));
     let just_made = |round: usize| {
@@ -2116,7 +2118,7 @@ fn refuse_round_left_on_edge(
     };
     let stays_behind = |round: usize, holds: Option<usize>| {
         if just_made(round) {
-            return holds.is_none_or(|face| moves == 1 && !named(face).is_empty());
+            return holds.is_none_or(|face| was(face).into_iter().any(|before| moves == 1 || stayed(face, before)));
         }
         named(round)
             .into_iter()

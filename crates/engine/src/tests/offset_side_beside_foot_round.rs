@@ -998,3 +998,53 @@ fn a_repeated_fillet_and_move_are_refused_where_the_copied_round_rests_on_an_edg
         }
     }
 }
+
+/// #42589: a pattern that repeats a fillet and two moves asks at each of them. At the first rib the
+/// slot lies above the fillet, so both its walls move there; at the copy it lies beside it, and the
+/// copied round rests on the edge of the near one.
+#[test]
+fn a_repeated_fillet_and_two_moves_are_refused_where_the_wall_that_holds_the_round_moves() {
+    let drawn = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-40, -20, 0], "length": 130, "width": 20, "height": 24, "body_name": "P"}));
+        for x in [0.0, 50.0] {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [x - 3.0, -1, 0], "length": 6, "width": 9, "height": 10, "operation": "join", "targets": ["P"]}),
+            );
+        }
+        for (x, z) in [(5, 11), (55, -1)] {
+            run(&mut s, "solid.box", json!({"corner": [x, -5, z], "length": 8, "width": 6, "height": 15 - z, "operation": "cut", "targets": ["P"]}));
+        }
+        s
+    };
+    let foot = |s: &mut Session, x: f64| run(s, "solid.fillet", json!({"body": "P", "radius": FOOT, "edges": [[x + 3.0, 0, 5]], "name": "Foot"}));
+    let walls = |s: &mut Session| {
+        run(s, "solid.offset_face", json!({"body": "P", "faces": [[5, -3, 13]], "distance": 0.2, "name": "Near"}));
+        run(s, "solid.offset_face", json!({"body": "P", "faces": [[13, -3, 13]], "distance": 0.2, "name": "Far"}));
+    };
+    let pattern = |names: &[&str]| json!({"features": names, "dir1": [1, 0, 0], "count1": 2, "spacing1": 50});
+    let mut s = drawn();
+    foot(&mut s, 0.0);
+    walls(&mut s);
+    let before = volume(&mut s);
+    let e = s.execute("solid.pattern.rectangular", &pattern(&["Foot", "Near", "Far"])).unwrap_err().to_string();
+    assert!(e.contains("move the face first, then make the fillet"), "{e}");
+    assert!(rel(volume(&mut s), before) < 1e-12, "unchanged");
+
+    let mut s = drawn();
+    walls(&mut s);
+    run(&mut s, "solid.pattern.rectangular", pattern(&["Near", "Far"]));
+    foot(&mut s, 0.0);
+    foot(&mut s, 50.0);
+    // The strip is 2.2 mm wide: the ball touches the rib and runs over the strip's edge.
+    let (r, strip) = (FOOT, 2.2);
+    let up = (r * r - (r - strip) * (r - strip)).sqrt();
+    let under = |x: f64| (x * (r * r - x * x).max(0.0).sqrt() + r * r * (x / r).det_asin()) / 2.0;
+    let held = up * strip - (under(strip - r) - under(-r));
+    let free = (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+    let want = 130.0 * 20.0 * 24.0 + 2.0 * 6.0 * 8.0 * 10.0 - 7.6 * 5.0 * (4.0 + 15.0) + (held + free) * 10.0;
+    let got = volume(&mut s);
+    assert!(rel(got, want) < 1e-9, "{got}, want {want}");
+}
