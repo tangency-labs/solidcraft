@@ -538,12 +538,18 @@ fn arcs_of_different_turns_take_rails() {
     assert!(worst < 1e-6, "the rail is {worst} mm off the loft");
 }
 
+/// A circle of diameter `d` square to the arc of radius `radius` about the y axis, at `deg`
+/// along it, touching it from the inside.
+fn on_rail(radius: f64, deg: f64, d: f64) -> (Plane, Loop2) {
+    let a = deg * PI / 180.0;
+    let out = Vec3::new(a.det_cos(), 0.0, a.det_sin());
+    (Plane { origin: out * radius, x: out * -1.0, y: Vec3::Y }, Loop2::circle(Vec2::new(0.5 * d, 0.0), 0.5 * d))
+}
+
 /// A circle of diameter `d` square to the arc of radius 40 about the y axis, at `deg` along it,
 /// touching it from the inside.
 fn on_arc(deg: f64, d: f64) -> (Plane, Loop2) {
-    let a = deg * PI / 180.0;
-    let out = Vec3::new(a.det_cos(), 0.0, a.det_sin());
-    (Plane { origin: out * 40.0, x: out * -1.0, y: Vec3::Y }, Loop2::circle(Vec2::new(0.5 * d, 0.0), 0.5 * d))
+    on_rail(40.0, deg, d)
 }
 
 /// A rail that runs on steadily from section to section is taken although the sections' sizes
@@ -753,6 +759,39 @@ fn a_middle_spaced_loft_the_review_found_crossing_is_refused_or_sound() {
             }
         }
     }
+}
+
+/// The issue's four circles as a surface loft (#40111). `main` refuses this sheet for a
+/// guide rail turning back. A surface has no finished body to check, so the sheet stays
+/// refused the same way.
+#[test]
+fn a_surface_loft_of_the_issue_circles_is_refused() {
+    let arc: Vec<Vec3> = (0..=240).map(|i| f64::from(i) * PI / 360.0).map(|a| Vec3::new(40.0 * a.det_cos(), 0.0, 40.0 * a.det_sin())).collect();
+    let loops = [on_arc(0.0, 28.0), on_arc(15.0, 16.0), on_arc(105.0, 28.0), on_arc(120.0, 3.0)];
+    let sections: Vec<(Plane, Vec<Seg2>)> = loops.iter().map(|(plane, circle)| (*plane, circle.segs.clone())).collect();
+    let err = loft_sheet_with_rails(&sections, std::slice::from_ref(&arc), RailFit::Scale).unwrap_err();
+    assert!(err.to_string().contains("turns back"), "{err}");
+}
+
+/// A loft `main` refuses for a guide rail turning back, from the review of #40168: a rail
+/// of radius 77.6 over 115.99 degrees, with circles touching it from the inside at 0,
+/// 45.71, 100.12 and 115.99 degrees, of diameters 54.5, 30.34, 8.89 and 61.18. Spaced by
+/// the middles it builds. The volume is filled in after the loft is measured on this head.
+#[test]
+fn a_loft_main_refuses_builds_when_spaced_by_the_middles() {
+    let end = 115.99 * PI / 180.0;
+    let rail: Vec<Vec3> = (0..=232).map(|i| end * f64::from(i) / 232.0).map(|a| Vec3::new(77.6 * a.det_cos(), 0.0, 77.6 * a.det_sin())).collect();
+    let sections = [on_rail(77.6, 0.0, 54.5), on_rail(77.6, 45.71, 30.34), on_rail(77.6, 100.12, 8.89), on_rail(77.6, 115.99, 61.18)];
+    let b = loft_with_rails(&sections, std::slice::from_ref(&rail), RailFit::Scale).unwrap_or_else(|e| panic!("the loft builds: {e}"));
+    let v = measure(&b).unwrap().volume;
+    println!("MEASURED_VOLUME {v}");
+    assert!(v > 0.0, "volume {v}");
+    assert!(!b.is_inside_out(), "the loft is inside out");
+    assert!(matches!(crate::validity::crossing(&b), Ok(None)), "an edge runs through a face");
+    let planes: Vec<Plane> = sections.iter().map(|(plane, _)| *plane).collect();
+    assert_eq!(crate::validity::crosses_between(&b, &planes, 24), Ok(false), "the walls cross");
+    let worst = rail.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+    assert!(worst < 1e-2, "the rail is {worst} mm off the loft");
 }
 
 /// A section on the plane through the origin with axes `x` and `y` (normal x × y), with no curves:

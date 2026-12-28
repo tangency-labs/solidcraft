@@ -258,6 +258,10 @@ struct Rail {
 /// given (#36713). `homogeneous_spacing` as
 /// [`crate::LoftShape::homogeneous_spacing`]: the stations are then the ones such a loft was made
 /// with.
+///
+/// A surface loft has no finished body to check, so where the sections would be spaced
+/// by their middles this refuses, as `main` refuses the same loft for a guide rail
+/// turning back (#40111). A solid takes [`railed_spaced`] and checks the finished body.
 pub(crate) fn railed(
     sections: &[Section],
     closed: bool,
@@ -266,7 +270,11 @@ pub(crate) fn railed(
     fit: RailFit,
     homogeneous_spacing: bool,
 ) -> Result<Vec<Vec<CurveN<4>>>> {
-    railed_spaced(sections, closed, reversed, rails, fit, homogeneous_spacing).map(|(rows, _)| rows)
+    let (rows, by_middles) = railed_spaced(sections, closed, reversed, rails, fit, homogeneous_spacing)?;
+    if by_middles {
+        return Err(KernelError::Invalid("a guide rail turns back: it has to run on from one section to the next".into()));
+    }
+    Ok(rows)
 }
 
 /// [`railed`], and whether the sections were spaced by their middles (#40111).
