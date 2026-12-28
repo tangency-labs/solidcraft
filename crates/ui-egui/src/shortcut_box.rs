@@ -155,6 +155,14 @@ impl ShortcutBox {
     }
 }
 
+/// Whether a row is faded on a drawing sheet: its command can't start now. An entry that opens
+/// its options is drawn as a working one, as on the ribbon (#17818).
+fn cannot_start_on_sheet(app: &SolveApp, id: &str) -> bool {
+    crate::drawing_workspace::active(app)
+        && solidcraft_engine::find_command(id)
+            .is_some_and(|c| !crate::toolbar::can_start(app, &crate::render_workspace::interactive_command_info(app, c)))
+}
+
 /// Saved recent or pinned ids, each under the id search lists it by, once (#17818).
 pub(crate) fn entries(ids: Vec<String>) -> Vec<String> {
     let mut listed: Vec<String> = Vec::with_capacity(ids.len());
@@ -610,10 +618,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                             last_recent = Some(is_recent);
                                         }
                                         let highlighted = index == app.sbox.index;
-                                        let spec = solidcraft_engine::find_command(row.command);
-                                        let dim = !row.enabled()
-                                            || (crate::drawing_workspace::active(app)
-                                                && spec.is_some_and(|c| !crate::render_workspace::interactive_command_info(app, c).enabled));
+                                        let dim = !row.enabled() || cannot_start_on_sheet(app, row.command);
                                         let response = row.show(ui, &query, highlighted, dim);
                                         if highlighted && (up || down) {
                                             ui.scroll_to_rect(response.rect, None);
@@ -852,6 +857,8 @@ mod tests {
             assert_eq!(ids, [listed], "one {label} row");
             assert!(search(&app, other).iter().any(|row| row.0 == other), "the exact id {other} is still found");
         }
+        assert!(!cannot_start_on_sheet(&app, "drawing.view.base.planned"), "the Base View row isn't faded");
+        assert!(cannot_start_on_sheet(&app, "drawing.view.auxiliary.planned"), "a tool not built yet is faded");
         // Recent and pinned commands saved under the command's id stay, under the listed row.
         app.sbox.load(&json!({"recent": ["drawing.view.base", "drawing.view.base.planned"], "pinned": ["drawing.check"]}));
         assert_eq!(app.sbox.prefs(), json!({"recent": ["drawing.view.base.planned"], "pinned": ["drawing.check.planned"]}));
