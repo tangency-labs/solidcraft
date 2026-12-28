@@ -13708,28 +13708,40 @@ fn a_piece_a_new_crossing_cuts_off_keeps_its_tubes_material_and_colour() {
     }
 }
 
-/// #42976: the design of the issue, in the window's way too (in the open sketch). Undo takes the piece's material
+/// #42976: the design of the issue, in the window's way too: in the open sketch, with the later features rolled
+/// back or built after every command, by a point moved or dragged. Undo takes the piece's material
 /// and colour back, a piece that comes back has what was chosen for it, and all of it is saved.
 #[test]
 fn a_piece_that_comes_back_keeps_what_was_chosen_for_it() {
-    for in_sketch in [false, true] {
+    for (edit, drag) in [(None, false), (Some(json!({})), false), (Some(json!({})), true), (Some(json!({"restore_marker": false})), true)] {
+        let how = format!("{edit:?}, dragged: {drag}");
         let mut s = crossing_tubes(&[("a", [-300, -200], [300, 200]), ("b", [-280, 200], [280, -200])], "auto");
-        let move_end = |s: &mut Session, to: [i64; 2]| {
-            if in_sketch {
-                run(s, "sketch.edit", json!({"sketch": "Layout"}));
+        let (near, far) = ([280, -200], [420, -300]);
+        let move_end = |s: &mut Session, from: [i64; 2], to: [i64; 2]| {
+            if let Some(edit) = &edit {
+                let mut edit = edit.clone();
+                edit["sketch"] = json!("Layout");
+                run(s, "sketch.edit", edit);
             }
-            run(s, "sketch.move_point", json!({"sketch": "Layout", "point": "b.end", "to": to}));
-            if in_sketch {
+            if drag {
+                let half = [(from[0] + to[0]) / 2, (from[1] + to[1]) / 2];
+                run(s, "sketch.drag", json!({"entity": "b.end", "from": from, "to": half, "live": true}));
+                run(s, "sketch.drag", json!({"entity": "b.end", "from": half, "to": to, "live": true}));
+                run(s, "sketch.drag_end", json!({}));
+            } else {
+                run(s, "sketch.move_point", json!({"sketch": "Layout", "point": "b.end", "to": to}));
+            }
+            if edit.is_some() {
                 run(s, "sketch.finish", json!({}));
             }
         };
         // Named as drawn, before anything was chosen for it: `b` was cut from the start.
         let start = made_rows(&[("A", "Steel", true), ("B", "Brass", false), ("B · A", "Default", false)]);
         assert_eq!(made_of(&s), start);
-        move_end(&mut s, [420, -300]);
+        move_end(&mut s, near, far);
         let a_cut = |material: &str| made_rows(&[("A", "Steel", true), ("A · B", material, true), ("B", "Brass", false)]);
-        assert_eq!(made_of(&s), a_cut("Steel"), "in the sketch: {in_sketch}");
-        if !in_sketch {
+        assert_eq!(made_of(&s), a_cut("Steel"), "{how}");
+        if edit.as_ref().is_none_or(|edit| edit.get("restore_marker").is_none()) {
             run(&mut s, "edit.undo", json!({}));
             assert_eq!(made_of(&s), start);
             assert!(!s.doc.materials.contains_key("A · B") && !s.doc.appearances.bodies.contains_key("A · B"));
@@ -13737,11 +13749,11 @@ fn a_piece_that_comes_back_keeps_what_was_chosen_for_it() {
             assert_eq!(made_of(&s), a_cut("Steel"));
         }
         run(&mut s, "material.assign", json!({"bodies": ["A · B"], "material": "Aluminum"}));
-        move_end(&mut s, [280, -200]);
+        move_end(&mut s, far, near);
         // `b` is cut again, as it was when the design was made.
         assert!(s.model.state().body("A · B").is_none());
-        move_end(&mut s, [420, -300]);
-        assert_eq!(made_of(&s), a_cut("Aluminum"), "in the sketch: {in_sketch}");
+        move_end(&mut s, near, far);
+        assert_eq!(made_of(&s), a_cut("Aluminum"), "{how}");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame.sc");
         run(&mut s, "file.save_as", json!({"path": path}));
@@ -13762,8 +13774,16 @@ fn a_piece_an_older_design_has_keeps_the_default_material() {
     let materials = |s: &Session| -> Vec<(String, String)> { made_of(s).into_iter().map(|(name, material, _)| (name, material)).collect() };
     let rows = |want: &[(&str, &str)]| -> Vec<(String, String)> { want.iter().map(|(n, m)| (n.to_string(), m.to_string())).collect() };
     let piece = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Brace" && n != "B").unwrap();
-    run(&mut s, "sketch.move_point", json!({"sketch": "Layout", "point": "b.end", "to": [270, -190]}));
-    assert_eq!(materials(&s), rows(&[("B", "Brass"), (piece.as_str(), "Default"), ("Brace", "Steel")]));
+    for open in [false, true] {
+        if open {
+            run(&mut s, "sketch.edit", json!({"sketch": "Layout"}));
+        }
+        run(&mut s, "sketch.move_point", json!({"sketch": "Layout", "point": "b.end", "to": if open { [260, -180] } else { [270, -190] }}));
+        if open {
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        assert_eq!(materials(&s), rows(&[("B", "Brass"), (piece.as_str(), "Default"), ("Brace", "Steel")]), "in the open sketch: {open}");
+    }
     run(&mut s, "body.rename", json!({"body": piece, "name": "Stub"}));
     assert_eq!(materials(&s), rows(&[("B", "Brass"), ("Brace", "Steel"), ("Stub", "Default")]));
     run(&mut s, "sketch.move_point", json!({"sketch": "Layout", "point": "b.end", "to": [420, -300]}));

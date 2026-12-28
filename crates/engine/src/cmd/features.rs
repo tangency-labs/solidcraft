@@ -2221,6 +2221,10 @@ fn late_frame_pieces(
     for f in s.doc.features.iter().filter(|f| with_new_names.contains(&f.id) && matches!(f.kind, FeatureKind::FrameMember { .. })) {
         let Some(old) = doc.feature(f.id) else { continue };
         let (was, now) = (members(doc, before, old), members(&s.doc, state, f));
+        // Not built then (rolled back, suppressed): which of its pieces are new can't be told.
+        if was.is_empty() {
+            continue;
+        }
         let lines = frame::member_line_ids(state, &f.kind).unwrap_or_default();
         let count = |list: &[(String, String)], id: &str| list.iter().filter(|(i, _)| i == id).count();
         for (id, piece) in now.iter().filter(|(id, piece)| !named_before.contains(piece.as_str()) && count(&now, id) > count(&was, id)) {
