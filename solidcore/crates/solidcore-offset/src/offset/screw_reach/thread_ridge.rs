@@ -31,7 +31,7 @@
 //! Upstream: none (regularized inner offsets). Deviations: two booleans. No recursion.
 
 use super::thread_core::{Cap, Core};
-use super::{bad, Band, Ivl, Kernel, Result, ScrewMotion, SurfaceKind};
+use super::{bad, Band, Ivl, Kernel, Result, ScrewMotion, Surface, SurfaceKind};
 use crate::boolean::api_brep::{boolean_intersection, boolean_union};
 use crate::curve::curve::Curve;
 use crate::error::EntityRef;
@@ -223,7 +223,7 @@ impl Ridge {
 /// The cavity of the inset by `t` of the rod `rod` of `body`, which leaves `ridge` of its
 /// thread (module docs). The caps in `open` stay where they are. The cavity's faces carry the
 /// attributes of the faces they are the insets of. `None` where the insets of the caps pass
-/// each other, or what is built is no manifold solid.
+/// each other, or what is built is no manifold solid with both flanks of the ridge.
 ///
 /// # Errors
 ///
@@ -318,7 +318,7 @@ pub(super) fn cavity(
                 rod.low.face
             })
         } else if matches!(
-            cavity.face(f)?.surface.as_ref().map(|s| s.kind()),
+            cavity.face(f)?.surface.as_ref().map(Surface::kind),
             Some(SurfaceKind::Cone(_))
         ) {
             Some(rod.root)
@@ -336,6 +336,15 @@ pub(super) fn cavity(
             return Ok(None);
         };
         pairs.push((EntityRef::Face(from), EntityRef::Face(f)));
+    }
+    // between the caps' insets the ridge has both its flanks: a cavity without one lost it
+    let both = flanks.iter().all(|flank| {
+        pairs
+            .iter()
+            .any(|(from, _)| flank.map(EntityRef::Face) == Some(*from))
+    });
+    if !both {
+        return Ok(None);
     }
     copy_local_sweep_attributes(k, body, &pairs, &mut cavity)?;
     Ok(Some(cavity))
@@ -357,20 +366,26 @@ mod tests {
         4.0 - 5.0 * 3f64.sqrt() / 16.0 * 1.25
     }
 
-    /// An M8 x 1.25 rod, 10 long up the z axis from the origin, grooved as the Thread feature
-    /// cuts it: the basic profile, `P / 4` wide at the root, its flanks 30 degrees off the
-    /// radial. A negative `pitch` is a left-handed thread, whose groove runs down the rod.
-    fn rod(k: &mut Kernel, pitch: f64) -> Brep {
+    /// The slopes of the basic profile's flanks: how far each rises along the axis for each
+    /// unit away from it, the upper flank of the ridge falling and the lower one rising.
+    const BASIC: [f64; 2] = [0.577_350_269_189_625_8, -0.577_350_269_189_625_8];
+
+    /// A rod of radius 4, 10 long up the z axis from the origin, with a thread to the root
+    /// radius of M8 x 1.25, its groove `P / 4` wide there and swept as the Thread feature does.
+    /// `slopes` are those of the ridge's lower and upper flank ([`BASIC`]). A negative `pitch`
+    /// is a left-handed thread, whose groove runs down the rod.
+    fn rod(k: &mut Kernel, pitch: f64, [lower, upper]: [f64; 2]) -> Brep {
         let p = pitch.abs();
         let start = if pitch > 0.0 { -p } else { 10.0 + p };
         let (root, outer) = (root(), 4.05);
-        let half = |r: f64| p / 8.0 + (r - root) / 3f64.sqrt();
+        // the groove lies between the upper flank of the ridge under it and the lower flank of
+        // the one above
         let at = |r: f64, z: f64| Point3::new(r, 0.0, start + z);
         let c = [
-            at(root, -half(root)),
-            at(outer, -half(outer)),
-            at(outer, half(outer)),
-            at(root, half(root)),
+            at(root, -p / 8.0),
+            at(outer, -p / 8.0 + upper * (outer - root)),
+            at(outer, p / 8.0 + lower * (outer - root)),
+            at(root, p / 8.0),
         ];
         let profile: Vec<Curve> = (0..4)
             .map(|i| Curve::from(create_line_segment(c[i], c[(i + 1) % 4]).unwrap()))
@@ -383,6 +398,66 @@ mod tests {
         boolean_difference(k, rod, groove).unwrap()
     }
 
+    /// The area of the cavity's section square to the axis, by hand. With `h = P / 2 pi`, a
+    /// flank `z = h phi + z0 + s (r - R)` has its normal along `(-s, -h / r, 1)` in the radial,
+    /// turning and axial directions, of length `q`. Moved by `t` into the ridge, down for the
+    /// upper flank and up for the lower, its point stands at the radius `r'` of the components
+    /// `r -+ t s / q` and `t h / (r q)`, and at a height whose turn is taken back by the angle
+    /// between them. At `r'` the ridge fills its height over `P` of the circle, so its area is
+    /// `pi / P` times the integral of its height over `r'^2`, from the root's inset to where
+    /// the two flanks meet.
+    fn section(pitch: f64, slopes: [f64; 2], wall: f64) -> f64 {
+        let p = pitch.abs();
+        let h = pitch / (2.0 * PI);
+        // the lower flank stands 3/8 P under the ridge's middle at the root and moves up
+        let moved = |i: usize, r: f64| {
+            let (slope, z0, way) = (slopes[i], [-0.375, 0.375][i] * p, [1.0, -1.0][i] * wall);
+            let q = (1.0 + slope * slope + h * h / (r * r)).sqrt();
+            let (out, round) = (r - way * slope / q, -way * h / (r * q));
+            let height = z0 + slope * (r - root()) + way / q - h * round.atan2(out);
+            (out * out + round * round, height)
+        };
+        // the flank's height where its moved point stands at the squared radius `square`
+        let height = |i: usize, square: f64| {
+            let (mut lo, mut hi) = (1.0, 8.0);
+            for _ in 0..60 {
+                let mid = 0.5 * (lo + hi);
+                if moved(i, mid).0 < square {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            moved(i, 0.5 * (lo + hi)).1
+        };
+        let width = |square: f64| height(1, square) - height(0, square);
+        let from = (root() - wall) * (root() - wall);
+        let (mut lo, mut hi) = (from, 16.0);
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if width(mid) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let to = 0.5 * (lo + hi);
+        assert!(from < to && to < (4.0 - wall) * (4.0 - wall));
+        // Simpson's rule
+        let n = 200;
+        let sum: f64 = (0..=n)
+            .map(|i| {
+                let weight = if i == 0 || i == n {
+                    1.0
+                } else {
+                    f64::from(2 + 2 * (i % 2))
+                };
+                weight * width(from + (to - from) * f64::from(i) / f64::from(n))
+            })
+            .sum();
+        PI * from + PI / p * sum * (to - from) / f64::from(3 * n)
+    }
+
     /// The cavity [`rod_inset`] makes of the rod's ridge; `None` where it makes none.
     fn ridged(k: &mut Kernel, body: &Brep, open: &[FaceId], t: f64) -> Result<Option<Brep>> {
         Ok(rod_inset(k, body, open, t)?.and_then(|inset| match inset {
@@ -391,43 +466,52 @@ mod tests {
         }))
     }
 
-    /// solidcraft#41668: the cavity of a wall that uses up the crest of the thread. It holds
-    /// two flanks and no face of the crest's radius, it is wider than the root's inset by
-    /// what is left of the ridge, and a left-handed thread's is the mirror image of a
-    /// right-handed one's, of the same volume.
+    /// solidcraft#41668: the cavity of a wall that uses up the crest of the thread has the
+    /// volume worked out by hand ([`section`]), two flanks swept by the thread's own motion, and
+    /// no face of another radius than the root's inset. So it does for a left-handed thread, and
+    /// for one whose flanks both fall away from the axis, where the ridge's edge stands lower
+    /// than its foot.
     #[test]
     fn the_ridge_between_the_moved_flanks_is_left_on_the_roots_inset() {
         let mut k = Kernel::default();
-        for wall in [0.21875, 0.4375, 0.75] {
-            let volumes = [1.25, -1.25].map(|pitch| {
-                let body = rod(&mut k, pitch);
-                let mut cavity = ridged(&mut k, &body, &[], wall).unwrap().unwrap();
+        let leaning = [-0.1, -1.0];
+        for (slopes, wall) in [
+            (BASIC, 0.21875),
+            (BASIC, 0.75),
+            (leaning, 0.3),
+            (leaning, 0.5),
+        ] {
+            for pitch in [1.25, -1.25] {
+                let what = format!("slopes {slopes:?}, wall {wall}, pitch {pitch}");
+                let body = rod(&mut k, pitch, slopes);
+                let mut cavity = ridged(&mut k, &body, &[], wall).unwrap().expect(&what);
                 let (mut flanks, mut caps) = (0, 0);
                 for f in bp1::faces(&cavity, None).unwrap() {
-                    match cavity.face(f).unwrap().surface.as_ref().unwrap().kind() {
+                    let surface = cavity.face(f).unwrap().surface.as_ref().unwrap();
+                    match surface.kind() {
                         SurfaceKind::Plane(_) => caps += 1,
                         SurfaceKind::Cone(c) => {
-                            assert!((c.canonical().radius - (root() - wall)).abs() < 1e-12);
+                            let off = c.canonical().radius - (root() - wall);
+                            assert!(off.abs() < 1e-12, "{what}");
                         }
                         SurfaceKind::BSpline(_) => {
                             // a wall of the thread's own motion, not a fitted net
-                            let surface = cavity.face(f).unwrap().surface.as_ref().unwrap();
                             let sweep = surface.kept_sweep().unwrap();
-                            assert!(sweep.screw().unwrap().pitch() == pitch && !sweep.is_label());
+                            assert_eq!(sweep.screw().unwrap().pitch(), pitch, "{what}");
+                            assert!(!sweep.is_label(), "{what}");
                             flanks += 1;
                         }
-                        other => panic!("wall {wall}: {other:?}"),
+                        other => panic!("{what}: {other:?}"),
                     }
                 }
-                assert_eq!((flanks, caps), (2, 2), "wall {wall}, pitch {pitch}");
-                brep_volume_default(&k, &mut cavity, 1e-10).unwrap()
-            });
-            let core = PI * (root() - wall) * (root() - wall) * (10.0 - 2.0 * wall);
-            assert!(volumes[0] > core, "wall {wall}: {volumes:?}, {core}");
-            assert!(
-                (volumes[0] - volumes[1]).abs() < 1e-6 * core,
-                "wall {wall}: {volumes:?}"
-            );
+                assert_eq!((flanks, caps), (2, 2), "{what}");
+                let volume = brep_volume_default(&k, &mut cavity, 1e-10).unwrap();
+                let want = section(pitch, slopes, wall) * (10.0 - 2.0 * wall);
+                assert!(
+                    (volume - want).abs() < 1e-6 * want,
+                    "{what}: {volume}, {want}"
+                );
+            }
         }
     }
 
@@ -437,7 +521,7 @@ mod tests {
     #[test]
     fn a_ridge_is_made_only_where_the_crest_closes_and_the_ridge_does_not() {
         let mut k = Kernel::default();
-        let body = rod(&mut k, 1.25);
+        let body = rod(&mut k, 1.25, BASIC);
         assert!(rod_inset(&mut k, &body, &[], 0.13).unwrap().is_none());
         assert!(ridged(&mut k, &body, &[], 0.14).unwrap().is_some());
         assert!(ridged(&mut k, &body, &[], 0.80).unwrap().is_some());
