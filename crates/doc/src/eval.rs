@@ -41495,11 +41495,17 @@ fn eval_feature_kind(
                                 None => open.clone(),
                             };
                             let pushed = || -> Result<_> {
-                                if far_side.is_empty() {
+                                // The cavity's own faces are smaller than the body's: a pick near an edge lies beside them.
+                                let mouths = if inn > 0.0 {
+                                    crate::shell_outward::cavity_mouths(&mb.body, &cavity.body, &far_side)?
+                                } else {
+                                    far_side.clone()
+                                };
+                                if mouths.is_empty() {
                                     return Ok(None);
                                 }
                                 let far = 2.0 * t + 1.0;
-                                let clear = Traced::step(kernel::offset_faces(&cavity.body, &far_side, far)?, &[&cavity]);
+                                let clear = Traced::step(kernel::offset_faces(&cavity.body, &mouths, far)?, &[&cavity]);
                                 let Some(cut) = kernel::boolean(&outer.body, &clear.body, BoolOp::Cut)? else { return Ok(None) };
                                 let good = if stay.is_ok() {
                                     crate::shell_outward::push_cut_no_wall(&mb.body, &open_whole, &outer.body, &cavity.body, &cut)?
