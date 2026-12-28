@@ -3073,9 +3073,8 @@ fn overflow_first(
     };
     let first = run(k, b, fresh, coupled, dropped);
     match &first {
-        Ok(Ok(_)) => return first,
         Err(e) if e.is_cancelled() => return first,
-        Ok(Err(Error::Cancelled | Error::OutOfFuel { .. })) => return first,
+        Ok(Ok(_) | Err(Error::Cancelled | Error::OutOfFuel { .. })) => return first,
         Ok(Err(_)) | Err(_) => {}
     }
     let failed_log = k.blend_face_log.clone();
