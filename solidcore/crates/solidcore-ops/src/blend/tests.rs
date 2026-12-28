@@ -782,6 +782,7 @@ fn a_refused_attempt_leaves_no_narrow_width_for_the_retry_that_builds() {
     };
     let block = crate::make_box([-20.0, -20.0, -10.0], [40.0, 40.0, 10.0]).unwrap();
     let hole = crate::make_cylinder([0.0, 20.0, -30.0], 8.0, 60.0).unwrap();
+    #[allow(clippy::disallowed_methods)] // the test part's own angle, not ops geometry
     let (s, c) = (0.5, 0.75f64.sqrt());
     let leaning = [
         [c, 0.0, -s, 0.0],

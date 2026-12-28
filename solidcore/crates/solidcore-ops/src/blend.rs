@@ -14925,13 +14925,13 @@ fn held_or_one_offset<T>(
     // picks are indices into its lists)
     let edits = body.edits_now();
     let again =
-        || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt));
+        || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(attempt));
     let rim_chamfers = rim_chamfers();
     if matches!(rim_chamfers, RimChamfers::Only | RimChamfers::Asked) {
         return round_the_rim()?.ok_or(Error::Unsupported("no chamfer round the whole rim"));
     }
     let ((first, seam_to_clear), mut past_the_edge) =
-        watching_traces_past_the_edge(|| watching_seams_to_clear(&attempt));
+        watching_traces_past_the_edge(|| watching_seams_to_clear(attempt));
     let refused = match first {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -14942,7 +14942,7 @@ fn held_or_one_offset<T>(
     };
     if seam_to_clear {
         let (cleared, past) = watching_traces_past_the_edge(|| {
-            crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt))
+            crate::body::expecting_unchanged(body, edits, || with_seams_cleared(attempt))
         });
         past_the_edge |= past;
         match cleared {
@@ -14983,7 +14983,7 @@ fn held_or_one_offset<T>(
                     crate::body::expecting_unchanged(body, edits, || {
                         with_traces_ending_at_the_edge(|| {
                             if clear {
-                                with_seams_cleared(&attempt)
+                                with_seams_cleared(attempt)
                             } else {
                                 attempt()
                             }
