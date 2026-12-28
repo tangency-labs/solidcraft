@@ -2170,7 +2170,7 @@ const ON_EDGE: f64 = 1.0e-5;
 /// Whether any `(point, normal)` in `samples` meets `face` on `body` at an angle past half the
 /// kernel's angle tolerance from `face`'s outward normal at `point` (`0.25°`), or past
 /// [`ROLLED_OFF_RAD`] with `point` on an edge of `face`. A round that rolls on over a bend of less
-/// than `0.25°` touches the face beyond it, clear of the bend, and has not rolled off.
+/// than `0.25°` touches the face beyond it or rests on the bend, and has not rolled off.
 ///
 /// # Errors
 /// Those of the topology, curve and surface queries.
@@ -2187,20 +2187,40 @@ pub fn any_sample_tilted_from_face(
             continue;
         };
         let cos = bn.dot(on);
-        if cos < cos_bound || (cos < cos_on_edge && on_an_edge_of(k, body, face, p)?) {
+        if cos < cos_bound
+            || (cos < cos_on_edge && on_an_edge_of(k, body, face, (p, on), cos_bound)?)
+        {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Whether `p` lies on an edge of `face`, within [`ON_EDGE`].
+/// Whether `p` lies, within [`ON_EDGE`], on an edge of `face` (`on`: its normal there) where the
+/// body turns by more than the angle whose cosine is `cos_flush`. At a smaller bend the face beyond
+/// carries the round on, so one that rests on the bend has not rolled off.
 ///
 /// # Errors
 /// Those of the topology and curve queries.
-fn on_an_edge_of(k: &Kernel, body: &Brep, face: FaceId, p: Point3) -> Result<bool> {
+fn on_an_edge_of(
+    k: &Kernel,
+    body: &Brep,
+    face: FaceId,
+    (p, on): (Point3, Vec3),
+    cos_flush: f64,
+) -> Result<bool> {
     for e in face_p4::edges(body, face, None, false, None)? {
-        if edge_closest_point(k, body, e, p)?.closest.distance <= ON_EDGE {
+        if edge_closest_point(k, body, e, p)?.closest.distance > ON_EDGE {
+            continue;
+        }
+        let mut flush = false;
+        for next in edge::faces(body, e, None)? {
+            if next != face {
+                flush = face_normal_at(k, body, next, p, 1e-2)?
+                    .is_some_and(|beyond| beyond.dot(on) >= cos_flush);
+            }
+        }
+        if !flush {
             return Ok(true);
         }
     }

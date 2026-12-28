@@ -826,8 +826,8 @@ fn carried_on_failure((what, why, cause): FailedStep) -> KernelError {
 /// Whether `rounded` (the blend of `carried`, which extended `c_face` past its outline) built by
 /// rolling off `e`'s other face (`other`) onto a sharp edge of `other`: `other` has no surviving
 /// face in `rounded` and the blend face meets `other`'s far edge (parallel to `along`) at an
-/// angle past 0.25° from `other`'s normal, or past 1e-4 radians on an edge of `other` (an exact fit
-/// is tangent to `other` there, and a round rolls onto a sharp edge from the first hair past it).
+/// angle past 0.25° from `other`'s normal, or past 1e-4 radians on a sharp edge of it (an exact fit is
+/// tangent to `other` there, and a round rolls onto a sharp edge from the first hair past it).
 fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carried: &Body, rounded: &Body, along: [f64; 3]) -> Result<bool> {
     use crate::history::FaceOrigin;
     let Some(other) = rec.faces_of(e).into_iter().map(|f| f as usize).find(|&f| f != c_face) else {
@@ -5550,6 +5550,16 @@ mod tests {
             let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
             assert!((added - full).abs() < 1e-5, "wall {high}, floor {wide}: added {added} of {full}");
         }
+        // the wall leans back by 0.05 degrees from a hair under the round's height on: the ball rests
+        // on that bend, not on an end of the wall, and the round is built as before
+        let lean = 0.05_f64.to_radians();
+        let bend = 20.0 - 5.0 * lean;
+        let outline = [(0.0, 0.0), (19.9, 0.0), (19.9, 10.0), (10.0, 10.0), (10.0, bend), (10.0 - 10.0 * lean, bend + 10.0), (0.0, bend + 10.0)];
+        let outline: Vec<Vec2> = outline.iter().map(|p| Vec2::new(p.0, p.1)).collect();
+        let body = crate::build::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+        let (out, _) = fillet_removing(&body, &[foot], r, FilletTurn::Mitre).unwrap();
+        let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
+        assert!((added - 429.1042).abs() < 1e-3, "a bend of 0.05 degrees: added {added}");
     }
 
     /// The section of [`walled_plate`]'s round of radius `r` whose ball touches the wall and the
