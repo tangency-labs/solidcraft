@@ -5443,6 +5443,11 @@ impl CornerMeeting {
 /// How the line where the planes `a` and `b` meet passes the quadric `q` (the corner of the
 /// three surfaces, [`plan_of`]), from the vertex `p`: within a certified distance of it at
 /// the meeting nearest it, nowhere near, or not decided ([`CornerMeeting`]).
+///
+/// (tangency-labs/solidcraft#42589) A line that runs along the quadric, a ruling of a cylinder
+/// (a round that rests on the edge of the two planes, where the edge runs on past it), has no
+/// one root. Its foot under `p`, within the tolerance of the quadric, is a point of all three,
+/// so the meeting nearest `p` is no farther than that.
 fn corner_with_quadric(
     p: Vec3,
     a: Tangent,
@@ -5451,7 +5456,16 @@ fn corner_with_quadric(
     tangent_sine: f64,
     tolerance: f64,
 ) -> CornerMeeting {
-    line_with_quadric(planes_line(p, a, b, tangent_sine), q, tolerance)
+    let line = planes_line(p, a, b, tangent_sine);
+    let met = line_with_quadric(line, q, tolerance);
+    match line {
+        Some(line)
+            if met == CornerMeeting::Uncertified && quadric_gap(q, line.x0).hi <= tolerance =>
+        {
+            CornerMeeting::Within(round_up(sqrt(line.foot2.v.hi.max(0.0))))
+        }
+        _ => met,
+    }
 }
 
 /// Where the plane `a` and two cylinders on one axis direction, `q` and another (or a
@@ -9406,6 +9420,37 @@ mod tests {
             at(plane(Vec3::new(0.0, 0.0, 1.0), Vec3::Z)),
             CornerMeeting::Nowhere
         );
+    }
+
+    /// The planes x = 5 and y = 0 meet in a ruling of the cylinder of radius 3 about the line
+    /// (6.5, sqrt(27)/2) along z: 1.5^2 + 27/4 = 9. From the vertex (5, 0, 10) the three
+    /// surfaces meet at the vertex itself, and from (4.5, 0, 10) at its foot, 0.5 away. A
+    /// parallel line 0.1 inside the cylinder meets it nowhere, which stays undecided.
+    #[test]
+    fn a_line_of_two_planes_along_a_cylinder_meets_it_at_its_foot() {
+        let plane = |o: Vec3, n: Vec3| Tangent {
+            point: o,
+            normal: n,
+            raw: n,
+        };
+        let round = Implicit::Cone {
+            origin: Vec3::new(6.5, sqrt(27.0) / 2.0, 0.0),
+            axis: Vec3::Z,
+            radius: 3.0,
+            tan_angle: 0.0,
+        };
+        let ledge = plane(Vec3::ZERO, Vec3::Y);
+        let from = |x: f64, wall: f64| {
+            let wall = plane(Vec3::new(wall, 0.0, 0.0), Vec3::X);
+            corner_with_quadric(Vec3::new(x, 0.0, 10.0), ledge, wall, &round, 1e-3, 1e-5)
+        };
+        for (x, want) in [(5.0, 0.0), (4.5, 0.5)] {
+            let CornerMeeting::Within(r) = from(x, 5.0) else {
+                panic!("no corner from {x}");
+            };
+            assert!((r - want).abs() < 1e-9, "{r}, want {want}");
+        }
+        assert_eq!(from(5.0, 5.1), CornerMeeting::Uncertified);
     }
 
     /// A kept straight edge along z through (10, 0), from the vertex (10, 0, 10), and a

@@ -358,17 +358,20 @@ fn rest_of(k: &Kernel, b: &mut Brep, round: FaceId, tol: f64) -> Result<Option<R
         let Some(edge) = defined_rest(k, b, round, tol)? else {
             return Ok(None);
         };
-        let mut walls = Vec::new();
+        let [start, _, end] = edge;
+        let along = (end - start).unitize()?;
+        let (mut walls, mut rim) = (Vec::new(), None);
         for e in face_edges(b, round)? {
             if edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false)? {
                 walls.extend(face_across(b, e, round)?);
+            } else if samples_of(k, b, e)?
+                .iter()
+                .all(|&p| (p - start).cross(along).length() <= ROUGH * tol)
+            {
+                rim = Some(e);
             }
         }
-        return Ok(Some(Rest {
-            rim: None,
-            edge,
-            walls,
-        }));
+        return Ok(Some(Rest { rim, edge, walls }));
     }
     let Some(ball) = Ball::of(k, b, round, tol)? else {
         return Ok(None);
