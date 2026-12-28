@@ -1,0 +1,1 @@
+offset: a rounded offset tool gets a corner where a closed spline rim meets itself at an angle, as the blend does (#40673)

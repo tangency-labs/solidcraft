@@ -31,6 +31,87 @@ fn volume(s: &mut Session) -> f64 {
     value["total"]["volume_mm3"].as_f64().unwrap()
 }
 
+/// The commands of #40673, including its vertex pick at the nonperiodic spline seam.
+/// The lower-level fixture used a compact spline and an interior edge pick instead.
+fn crossed_spline_rim(sign: f64, join_box: bool) -> Session {
+    let mut s = Session::default();
+    let points = [
+        [1003.520817528608, 2.0],
+        [1003.2132349946639, 3.2411233837264657],
+        [1002.1, 3.6997073116406014],
+        [1001.0357333486509, 2.9250719302951484],
+        [1000.3352329491711, 2.0],
+        [1001.0074095656888, 1.0423794875025252],
+        [1002.1, 0.41040542278277004],
+        [1003.2002651159793, 0.9179485479645175],
+        [1003.520817528608, 2.0],
+    ]
+    .map(|[x, y]| [sign * x, y]);
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"S"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points":points}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"S", "distance":2.0, "operation":"new", "body_name":"A"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base":[sign * 1001.8167699578702, 1.9542664188005259, -0.1],
+        "axis":[0,0,1], "height":3.0, "radius":0.3926525266420826, "body_name":"T0"}),
+    );
+    run(&mut s, "solid.combine", json!({"target":"A", "tools":["T0"], "operation":"cut"}));
+    if join_box {
+        let x = if sign > 0.0 { 1001.3649261131717 } else { -(1001.3649261131717 + 1.6224338973792816) };
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner":[x, 2.905037764062965, 1.7605321713020685],
+            "length":1.6224338973792816, "width":1.221074610818138, "height":0.40842015239951607, "body_name":"T1"}),
+        );
+        run(&mut s, "solid.combine", json!({"target":"A", "tools":["T1"], "operation":"join"}));
+    }
+    s
+}
+
+/// Replay the boxless seam at every reported distance independently: a refusal at the
+/// first size must not prevent checking the other six. The crossed-box topology failure
+/// is a separate unresolved cause. At an exposed station the two feet are d apart from the
+/// original rim on its square supports, hence the removed section has area d^2 / 2.
+/// In inward normal coordinates its volume per unit arclength is d^2 / 2 - kappa d^3 / 6
+/// (integrate (d-r)(1-kappa*r) from 0 to d). End trims at the box and the nonsmooth seam
+/// also contribute; this replay does not use the report's rounded volumes as an oracle.
+fn check_spline_rim_commands(sign: f64, join_box: bool) {
+    let base = crossed_spline_rim(sign, join_box);
+    let mut failures = Vec::new();
+    for distance in [0.014, 0.018, 0.0196, 0.020000000000000004, 0.022, 0.026, 0.040] {
+        let mut s = base.scratch();
+        let params = json!({"body":"A", "edges":[[sign * 1003.520817528608, 2.0, 2.0]], "distance":distance});
+        // Delimit the entire engine call, including adapter attempts and fit searches.
+        eprintln!("spline rim: sign={sign}, box={join_box}, distance={distance:.17e} mm");
+        match s.execute("solid.chamfer", &params) {
+            Err(e) => failures.push(format!("sign={sign}, box={join_box}, distance={distance:.17e} mm: {e:?}")),
+            Ok(reply) => {
+                eprintln!("spline rim: distance={distance:.17e} mm, reply={reply}");
+                let state = s.model.state();
+                let body = state.body("A").unwrap_or_else(|| panic!("distance={distance:.17e} mm: missing A"));
+                let validity = body.body.validity();
+                if !validity.is_empty() {
+                    failures.push(format!("sign={sign}, box={join_box}, distance={distance:.17e} mm: {validity:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_mirrored_boxless_spline_rim_replays_every_reported_chamfer_distance() {
+    check_spline_rim_commands(-1.0, false);
+}
+
+#[test]
+fn a_boxless_spline_rim_replays_every_reported_chamfer_distance() {
+    check_spline_rim_commands(1.0, false);
+}
+
 /// #36397. Only the edge common to both faces may be passed to the blend.
 #[test]
 fn between_faces_rounds_only_the_shared_edge_of_a_cube() {

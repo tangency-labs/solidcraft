@@ -1147,7 +1147,17 @@ impl FilletCorner {
                             BlendEnd::OnEndFace,
                         )),
                         (None, 1..=3) => {
-                            if test_g1_continuity(k, b, vertex, e, e, tan_tol_deg)? {
+                            // The two ends need one section within the same intersection
+                            // tolerance as two distinct blends. The solver's tangency
+                            // tolerance (10 degrees by default) alone admits a real corner
+                            // at the seam of a closed, nonperiodic spline.
+                            let join_deg =
+                                crate::blend::blend_corner::join_within_xsect_tolerance_deg(
+                                    round_size(solver_of(eu0)?)?,
+                                    crate::topology::vertex::corner::xsect_tol_3d_of_brep(k, b),
+                                    tan_tol_deg,
+                                );
+                            if test_g1_continuity(k, b, vertex, e, e, join_deg)? {
                                 Some(blend_corner(
                                     FilletCornerKind::NByTwo,
                                     BlendCornerEvent::Join,
