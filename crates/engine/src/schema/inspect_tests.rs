@@ -1022,6 +1022,7 @@ fn sketch_inspect_replies_match_its_schema() {
         "{r}"
     );
     assert!(r["profiles"][0]["holes"].is_array() && r["points"][0]["link"].is_null(), "{r}");
+    assert!(r["profiles"][0]["outer_pieces"].is_array() && r["profiles"][0]["hole_pieces"].is_array(), "{r}");
     let top = run(&mut s, id, json!({"sketch": "Top"}));
     assert!(top["links"][0]["id"].is_string() && top["curves"][0]["link"].is_string(), "{top}");
     run(&mut s, "sketch.edit", json!({"sketch": "Shapes"}));
@@ -1030,6 +1031,54 @@ fn sketch_inspect_replies_match_its_schema() {
         matches::<SketchInspected>(id, &r, false);
         assert_eq!(r["name"], "Shapes", "{r}");
     }
+}
+
+#[test]
+fn sketch_inspect_reports_ordered_trimmed_profile_pieces() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Two"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 20], [0, 20], [0, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 10], [60, 10], [60, 30], [20, 30], [20, 10]]}));
+    let r = run(&mut s, "sketch.inspect", json!({}));
+    matches::<SketchInspected>("sketch.inspect", &r, false);
+    let profiles = r["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 3, "{r}");
+    let piece = |profile: &Value, curve: &str| profile["outer_pieces"].as_array().unwrap().iter().find(|pc| pc["curve"] == curve).cloned().unwrap();
+    let p0 =
+        profiles.iter().find(|p| (p["area_mm2"].as_f64().unwrap() - 600.0).abs() < 1e-6 && p["centroid_sketch"][0].as_f64().unwrap() < 30.0).unwrap();
+    let p2 = profiles.iter().find(|p| (p["area_mm2"].as_f64().unwrap() - 200.0).abs() < 1e-6).unwrap();
+    assert_eq!(piece(p0, "l2")["start"], json!([40.0, 0.0]));
+    assert_eq!(piece(p0, "l2")["end"], json!([40.0, 10.0]));
+    assert_eq!(piece(p0, "l2")["params"], json!([0.0, 0.5]));
+    assert_eq!(piece(p0, "l5")["start"], json!([40.0, 10.0]));
+    assert_eq!(piece(p0, "l5")["end"], json!([20.0, 10.0]));
+    assert_eq!(piece(p0, "l5")["params"], json!([0.5, 0.0]));
+    assert_eq!(piece(p2, "l2")["start"], json!([40.0, 10.0]));
+    assert_eq!(piece(p2, "l2")["end"], json!([40.0, 20.0]));
+    assert_eq!(piece(p2, "l2")["params"], json!([0.5, 1.0]));
+    // Verify the loop is closed in order.
+    for profile in profiles {
+        let pcs = profile["outer_pieces"].as_array().unwrap();
+        assert!(!pcs.is_empty(), "{profile}");
+        for i in 0..pcs.len() {
+            let end = &pcs[i]["end"];
+            let next_start = &pcs[(i + 1) % pcs.len()]["start"];
+            assert_eq!(end, next_start, "open loop in {profile}");
+        }
+    }
+    // Circle hole inside a rectangle populates hole_pieces in CW order.
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, -20], [20, -20], [20, 20], [-20, 20], [-20, -20]]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "hole"}));
+    let plate_r = run(&mut s, "sketch.inspect", json!({}));
+    matches::<SketchInspected>("sketch.inspect", &plate_r, false);
+    let plate = plate_r["profiles"].as_array().unwrap().iter().find(|p| p["holes"].as_array().unwrap().len() == 1).unwrap();
+    let hole_pieces = plate["hole_pieces"].as_array().unwrap();
+    assert_eq!(hole_pieces.len(), 1);
+    assert_eq!(hole_pieces[0].as_array().unwrap().len(), 1);
+    assert_eq!(hole_pieces[0][0]["curve"], "hole");
+    assert_eq!(hole_pieces[0][0]["params"], json!([1.0, 0.0]));
 }
 
 #[test]

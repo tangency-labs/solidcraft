@@ -34,6 +34,18 @@ pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64;
     solidcraft_kernel_solidcore::loft_blend(sections, orders, crown, samples)
 }
 
+/// [`solidcraft_kernel_solidcore::closed_loft`], marking the Loft operation's family used.
+pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<(Body, bool)> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::closed_loft(sections, orders, crown, samples)
+}
+
+/// [`solidcraft_kernel_solidcore::loft_blend_strips`], marking the Loft operation's family used.
+pub fn loft_blend_strips(strips: &[Vec<Vec<Frame>>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_blend_strips(strips, orders, crown, samples)
+}
+
 /// [`solidcraft_kernel_solidcore::loft_regions_shaped`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<Body> {
@@ -254,6 +266,20 @@ pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<To
     solidcraft_kernel_solidcore::extrude_to_next(prism, bodies, along)
 }
 
+/// [`solidcraft_kernel_solidcore::wall_to_next`], marking the Split operation's family used, and the
+/// Draft operation's where the wall's sides lean.
+pub fn wall_to_next(
+    wall: &cad_geom::plane_geom::WallPlanes,
+    draft: Option<(&Plane, Vec3, f64)>,
+    bodies: &[&Body],
+) -> Result<(Body, Vec<cad_geom::plane_geom::WallFace>, ToNextEnd)> {
+    let _ = which(OpKind::Split);
+    if draft.is_some() {
+        let _ = which(OpKind::Draft);
+    }
+    solidcraft_kernel_solidcore::wall_to_next(wall, draft, bodies)
+}
+
 /// [`solidcraft_kernel_solidcore::face_split_extended`], marking the Split operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn face_split_extended(tool: &Body, target: &Body, face: usize, plane: &Plane, start: f64, far: f64) -> Result<Option<Vec<Body>>> {
@@ -463,6 +489,16 @@ pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[
 pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, History)> {
     let _ = which(OpKind::Thicken);
     solidcraft_kernel_solidcore::thicken_opposite_sides(body, thickness)
+}
+
+/// [`solidcraft_kernel_solidcore::thicken_tapered`], marking the Thicken operation's family used:
+/// a sheet thickened `from_thickness` at `from` changing at a constant rate to `to_thickness` at
+/// `to` (tangency-labs/solidcraft#34045). The Boolean operation's too: the slab is cut back by one, so
+/// a change to what a boolean makes must rebuild a saved tapered Thicken as well.
+pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, to_thickness: f64, symmetric: bool) -> Result<Body> {
+    let _ = which(OpKind::Thicken);
+    let _ = which(OpKind::Boolean);
+    solidcraft_kernel_solidcore::thicken_tapered(body, from, from_thickness, to, to_thickness, symmetric)
 }
 
 /// [`solidcraft_kernel_solidcore::draft_corners`], marking the Draft operation's family used.
