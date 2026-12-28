@@ -1354,7 +1354,22 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         // kernel's solve can't answer for face pairs, measurement fails; existing edge paths
         // retain their marked approximate result.
         match exact_closest(&world, a, b) {
-            Ok(Some(e)) => out.set_closest(e.distance, e.from, e.to),
+            Ok(Some(e)) => {
+                out.set_closest(e.distance, e.from, e.to);
+                // Two edges whose search stopped before it proved them no nearer (#42337), such as
+                // two that run side by side at one distance.
+                if e.unproved > 0.0 {
+                    out.closest_exact = Some(false);
+                    out.closest_note = Some(if e.unproved.is_finite() {
+                        format!(
+                            "approximate: the search along the edges stopped before it could prove this closest; the true distance is at most {:.3e} mm less",
+                            e.unproved
+                        )
+                    } else {
+                        "approximate: these edges' curves can't be searched to prove this closest".into()
+                    });
+                }
+            }
             Ok(None) => {}
             Err(e) => {
                 if matches!((&a.exact, &b.exact), (Some(Exact::Faces { .. }), Some(Exact::Faces { .. }))) {
@@ -1377,7 +1392,10 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             .filter(|(d, p, q, _)| d.is_finite() && p.is_finite() && q.is_finite())
         {
             out.set_closest(d, p, q);
-            if !exact {
+            if exact {
+                out.closest_exact = None;
+                out.closest_note = None;
+            } else {
                 out.closest_exact = Some(false);
                 out.closest_note = Some("approximate, from the display mesh".into());
             }

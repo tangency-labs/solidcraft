@@ -496,6 +496,27 @@ pub trait ManifoldIntersector {
         faceuse: FaceuseId,
         original_region: Option<RegionId>,
     ) -> Result<MadeFaceuse>;
+    /// [`Self::make_faceuse`] reusing precomputed read-only surface copies and UV trim checks.
+    #[allow(clippy::too_many_arguments)]
+    fn make_faceuse_precomputed(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        primary: &mut Brep,
+        other: &mut Brep,
+        attributes: &mut AttributeStore,
+        faceuse: FaceuseId,
+        original_region: Option<RegionId>,
+        _precomputed: Option<&mut crate::boolean::merge::p2::MakeFaceusePrecomputed>,
+    ) -> Result<MadeFaceuse> {
+        self.make_faceuse(
+            kernels,
+            primary,
+            other,
+            attributes,
+            faceuse,
+            original_region,
+        )
+    }
     /// `DeleteFaces(sDelFaces,&sKeepAsWires)`; the wire list is non-null even empty.
     fn delete_faces(
         &mut self,
@@ -4560,6 +4581,7 @@ fn make_other_faces(
     operation: BooleanOperation,
     faces: &Faces,
 ) -> Result<()> {
+    const BATCH: usize = 32;
     let (_, mated_other_edges) = intersector.common_edges(primary, other)?;
     let initial_mated: BTreeSet<EdgeId> = mated_other_edges.into_iter().collect();
     let seeds = outer_disjoint_seeds(other, &faces.other_keep, &initial_mated)?;
@@ -4585,12 +4607,35 @@ fn make_other_faces(
         }
     }
 
+    let copies_faces = matches!(
+        operation,
+        BooleanOperation::Union
+            | BooleanOperation::Intersection
+            | BooleanOperation::Difference
+            | BooleanOperation::PartialMerge
+            | BooleanOperation::Merge
+            | BooleanOperation::ExclusiveOr
+            | BooleanOperation::Slice
+    );
+    let mut precomputed = crate::boolean::merge::p2::MakeFaceusePrecomputed::default();
     let mut copied_faces: BTreeSet<FaceId> = BTreeSet::new();
     let mut region_splits: BTreeMap<RegionId, Vec<(usize, OtherRegionSplit)>> = BTreeMap::new();
     let mut split_epoch = 0usize;
     let mut all_opaque = false;
 
-    for &f in &faces.other_keep {
+    // Bound the lookahead even on a large merge. Move each prepared surface
+    // directly into its destination as the serial merge advances.
+    for (index, &f) in faces.other_keep.iter().enumerate() {
+        if copies_faces && index % BATCH == 0 && !crate::beside::declines(kernels.primary) {
+            let end = (index + BATCH).min(faces.other_keep.len());
+            if let Some(batch) = faces.other_keep.get(index..end) {
+                precomputed = crate::boolean::merge::p2::precompute_other_faces(
+                    kernels.primary,
+                    other,
+                    batch,
+                )?;
+            }
+        }
         let (fu1, fu2) = face::faceuses(other, f)?;
         let [fu1, fu2] = [fu1, fu2].map(|fu| {
             linked(
@@ -4642,17 +4687,16 @@ fn make_other_faces(
         } else {
             bp::regions(primary, None)?.len()
         };
-        let made = if matches!(
-            operation,
-            BooleanOperation::Union
-                | BooleanOperation::Intersection
-                | BooleanOperation::Difference
-                | BooleanOperation::PartialMerge
-                | BooleanOperation::Merge
-                | BooleanOperation::ExclusiveOr
-                | BooleanOperation::Slice
-        ) {
-            intersector.make_faceuse(kernels, primary, other, attributes, fu1, original)?
+        let made = if copies_faces {
+            intersector.make_faceuse_precomputed(
+                kernels,
+                primary,
+                other,
+                attributes,
+                fu1,
+                original,
+                Some(&mut precomputed),
+            )?
         } else {
             MadeFaceuse::default()
         };
@@ -5027,6 +5071,120 @@ fn void_sided_sheet(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
     let pc = query.point_3d_classify(k, &mut without, point, 0.0, true)?;
     Ok(pc.point_class() == PointClassType::Region
         && pc.object() == without.infinite_region().map(EntityRef::Region))
+}
+
+/// Not upstream (tangency-labs/solidcraft#41755): the solids of `b` that hold no material, each as
+/// its region and its faces: one face (the front) and faces folded back on it.
+/// Every edge of the front with another face is a fold onto a face that lies on the front's
+/// surface within a tenth of the smaller face tolerance ([`edge::folds_onto`]), and no edge of
+/// them meets another face. The two sides then cover the same part of that surface, so the solid
+/// is nowhere thicker than that: a rod's round end cut by a cylinder a billionth of a millimetre
+/// thinner stands out of it in such a lens, 3e-4 wide. The clean-up took the two sides for one
+/// face.
+///
+/// # Errors
+///
+/// Those of the topology walks, of the trial copy and of the fold test.
+fn hairline_solids(k: &Kernel, b: &Brep) -> Result<Vec<(RegionId, Vec<FaceId>)>> {
+    let mut solids = BTreeMap::new();
+    for r in bp::regions(b, None)? {
+        if Some(r) != b.infinite_region() && void(b, r)? == 0 {
+            solids.insert(r, BTreeSet::new());
+        }
+    }
+    // the faces of each solid; one with a face that has another solid, or itself, on its far
+    // side is no lens
+    let mut thick = BTreeSet::new();
+    for f in bp::faces(b, None)? {
+        let Some(fu) = face::faceuses(b, f)?.0 else {
+            continue;
+        };
+        let (r1, r2) = region_pair(b, fu)?;
+        match (solids.contains_key(&r1), solids.contains_key(&r2)) {
+            (true, true) => thick.extend([r1, r2]),
+            (true, false) => {
+                solids.entry(r1).or_default().insert(f);
+            }
+            (false, true) => {
+                solids.entry(r2).or_default().insert(f);
+            }
+            (false, false) => {}
+        }
+    }
+    let mut trial = None;
+    let mut found = Vec::new();
+    for (region, faces) in solids {
+        k.check_cancelled(OP)?;
+        if faces.len() < 2 || thick.contains(&region) {
+            continue;
+        }
+        let Some(folds) = front_and_folds(b, &faces)? else {
+            continue;
+        };
+        let mut thin = true;
+        for e in folds {
+            // Tried on a copy: the test expands the surfaces it compares, and the next edge of
+            // the same faces would be answered by the expanded one. A solid that fails is asked
+            // no more, so its copy serves the next solid.
+            let copy = match trial.as_mut() {
+                Some(copy) => copy,
+                None => trial.insert(b.clone_for_trial_keeping_definitions()?),
+            };
+            if ignored(edge::folds_onto(k, copy, e))? != Some(true) {
+                thin = false;
+                break;
+            }
+            trial = None;
+        }
+        if thin {
+            found.push((region, faces.into_iter().collect()));
+        }
+    }
+    Ok(found)
+}
+
+/// The edges that join one of `faces`, the whole boundary of a solid, to the others, where every
+/// other face has such an edge and each edge of the boundary has two faces, both among `faces`,
+/// or one on both its sides; `None` where no face is such a front.
+fn front_and_folds(b: &Brep, faces: &BTreeSet<FaceId>) -> Result<Option<Vec<EdgeId>>> {
+    // the edges of `f` with another face, and those faces; `None` where the boundary goes on
+    // past `faces` or meets itself along an edge
+    let around = |f: FaceId| -> Result<Option<(Vec<EdgeId>, BTreeSet<FaceId>)>> {
+        let (mut edges, mut beside) = (Vec::new(), BTreeSet::new());
+        for e in traverser::face_edges(b, f)? {
+            match edge::faces(b, e, None)?.as_slice() {
+                [_] => {}
+                [f0, f1] if faces.contains(f0) && faces.contains(f1) => {
+                    edges.push(e);
+                    beside.insert(if *f0 == f { *f1 } else { *f0 });
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some((edges, beside)))
+    };
+    // the front is any face of them or one beside it
+    let Some(&any) = faces.first() else {
+        return Ok(None);
+    };
+    let Some((_, beside)) = around(any)? else {
+        return Ok(None);
+    };
+    for front in std::iter::once(any).chain(beside) {
+        let Some((edges, beside)) = around(front)? else {
+            return Ok(None);
+        };
+        if beside.len() + 1 != faces.len() {
+            continue;
+        }
+        for &f in &beside {
+            if around(f)?.is_none() {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(edges));
+    }
+    Ok(None)
 }
 
 /// Not upstream (#35742): a face and whether each side of it lies in material (`None` where the
@@ -5847,6 +6005,13 @@ fn editing_stages(
         // before the sheets below: until it goes, a piece only a coincident pair closes (#35697)
         // passes for the solid region they need beside them
         drop_coincident_pair_lenses(kernels, primary, intersector, attributes)?;
+        // these too: beside a solid that holds no material no volume is proved, and every sheet
+        // would stay
+        for (region, faces) in hairline_solids(kernels.primary, primary)? {
+            // both sides are outside once the faces are gone, whichever region stays
+            primary.region_mut(region)?.set_is_void(1);
+            intersector.delete_faces(kernels, primary, attributes, &faces, Some(&keep_wires))?;
+        }
     }
     // #2963, #35742: remove only an extraneous sheet (the outside region on both sides, proved
     // by an exact classification without it) in an otherwise solid result. Region flags alone
