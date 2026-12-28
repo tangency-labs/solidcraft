@@ -1179,6 +1179,12 @@ stitch:
    Inside it lies in the floor's material and is left with a free edge. If the stitch leaves
    the shell open, `take_out_walls_inside` takes such faces out (a face with a free edge has the
    same region on both its sides) and stitches again.
+   Where a face ends lower than its neighbour at a crease and its rim rises away from it, the side
+   walls of the two rims and the triangle in the mitre enclose a small space over the crease's end.
+   The offset is still open there, so `do_extended_offset` leaves it as it is, and once the sheet is
+   on, `spaces_the_sheet_grows_into` names the wall: the regions on the sheet's thickened side and
+   such corner spaces. Where any other space is closed (walls that meet over a hollow), the sheet
+   is refused.
 5. **A solid** goes to `shell_difference`: an inset is the input minus the offset, an outset the
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°
    (`configure_operands`).
