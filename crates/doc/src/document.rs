@@ -5625,6 +5625,21 @@ pub enum ExtendTo {
     /// A vertex of a body (#34040), found again by its name as the body is now, where it is shown
     /// from the sheet; then as [`ExtendTo::Point`].
     Vertex(VertexAt),
+    /// A curve of a sketch, planar or in space, where it is shown from the sheet: the new edge is
+    /// that curve where it lies on the sheet's own extension, and is square across from it where it
+    /// doesn't, which is said (natural, tangent or curvature).
+    Curves(ExtendCurves),
+}
+
+/// The sketch curves an extension goes up to: those of `sketch` named by `curves`, planar or in
+/// space, which join end to end into one curve. `None`: every planar curve of the sketch that is
+/// not construction geometry, or, where it has none, every 3D curve. An empty list is not that: the
+/// curves were named, and a Trim took the last of them away. The feature then fails and says so.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct ExtendCurves {
+    pub sketch: SketchId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curves: Option<Vec<String>>,
 }
 
 /// How a fillet's size is given.

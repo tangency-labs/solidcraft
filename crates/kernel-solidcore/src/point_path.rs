@@ -563,6 +563,20 @@ pub fn record_curves(segs: &[PathSeg]) -> Result<Vec<(brep::Curve, [f64; 2])>> {
     segs.iter().map(record_curve).collect()
 }
 
+/// The record curve of each segment of a path, an arc segment's circle too, each with its interval:
+/// an arc from `a`, `angle` about `axis`, a turn the other way being a turn about the axis reversed.
+///
+/// # Errors
+/// An arc the datum constructions refuse; otherwise as [`record_curve`].
+pub(crate) fn record_curves_of_path(segs: &[PathSeg]) -> Result<Vec<(brep::Curve, [f64; 2])>> {
+    let of = |seg: &PathSeg| -> Result<(brep::Curve, [f64; 2])> {
+        let PathSeg::Arc { a, center, axis, angle } = *seg else { return record_curve(seg) };
+        let (normal, sweep) = if angle < 0.0 { (-axis, -angle) } else { (axis, angle) };
+        Ok(crate::backend::datum::arc_curve(center, normal, a.dist(center), a, sweep)?)
+    };
+    segs.iter().map(of).collect()
+}
+
 /// The record curve of one path segment and its interval. An arc segment goes to the datum
 /// constructions' `arc_curve`, which takes its radius.
 pub(crate) fn record_curve(seg: &PathSeg) -> Result<(brep::Curve, [f64; 2])> {

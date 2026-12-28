@@ -494,6 +494,10 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type": "surface_extend", "body": "B", "edges": [o], "distance": "extend.distance", "up_to": {"vertex": {"body": "B", "point": o, "name": "F1:+x|F1:-y|F1:-z"}}}),
         ),
         (
+            "surface_extend_to_curves",
+            json!({"type": "surface_extend", "body": "B", "edges": [o], "distance": "extend.distance", "up_to": {"curves": {"sketch": 1, "curves": ["l1"]}}}),
+        ),
+        (
             "surface_extend_law",
             json!({"type": "surface_extend", "body": "B", "edges": [o], "distance": "extend.distance", "mode": "law", "angle": "extend.law_angle"}),
         ),

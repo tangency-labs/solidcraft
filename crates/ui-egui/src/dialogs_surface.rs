@@ -58,7 +58,7 @@ crate::dialog_descriptor::dialog_descriptors! {
         Extend("surface.extend", "EXTEND", [("Edges", EDGES, true)],
             FeatureKind::SurfaceExtend { distance, up_to, mode, angle, .. }) {
             distance: String = "10 mm".into() => distance.to_string(),
-            to_object: bool = false => matches!(up_to, Some(ExtendTo::Plane(_) | ExtendTo::Face(_) | ExtendTo::Body(_) | ExtendTo::Point(_) | ExtendTo::Vertex(_))),
+            to_object: bool = false => matches!(up_to, Some(ExtendTo::Plane(_) | ExtendTo::Face(_) | ExtendTo::Body(_) | ExtendTo::Point(_) | ExtendTo::Vertex(_) | ExtendTo::Curves(_))),
             each_other: bool = false => matches!(up_to, Some(ExtendTo::EachOther)),
             mode: usize = 0 => extend_mode_index(*mode, angle.as_ref().map(ToString::to_string).as_deref()),
             angle: String = EXTEND_ANGLE.into() => angle.as_ref().map_or_else(|| EXTEND_ANGLE.to_string(), ToString::to_string),
@@ -2852,6 +2852,15 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 Some(ExtendTo::Vertex(t)) => {
                     let at = solidcraft_engine::doc::apply_point(&saved(t.body.as_ref()), t.point.0);
                     extra.insert("up_to".into(), json!({"body": t.body, "vertex": pt(at)}));
+                }
+                // Curves of a sketch have no pick here either: kept as stored, all of the sketch's as
+                // no list.
+                Some(ExtendTo::Curves(c)) => {
+                    let up_to = match &c.curves {
+                        Some(curves) => json!({"sketch": c.sketch.0, "curves": curves}),
+                        None => json!({"sketch": c.sketch.0}),
+                    };
+                    extra.insert("up_to".into(), up_to);
                 }
                 _ => {}
             }

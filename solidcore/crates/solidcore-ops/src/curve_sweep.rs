@@ -4,7 +4,7 @@
 use solidcore::geom::curve_sweep as k;
 use solidcore::geom::vector3d::Vec3;
 
-pub use k::{span_on_faces, Crossing, SweepRefusal, ALONG_FACE};
+pub use k::{span_on_faces, span_over_faces, Crossing, Lies, SweepRefusal, ALONG_FACE};
 
 fn vec([x, y, z]: [f64; 3]) -> Vec3 {
     Vec3::new(x, y, z)
@@ -34,14 +34,32 @@ pub fn sweep_direction(
     samples: &[Sample],
     given: Option<[f64; 3]>,
 ) -> Result<[f64; 3], SweepRefusal> {
-    let samples: Vec<k::Sample> = samples
+    k::sweep_direction(&kernel_samples(samples), given.map(vec)).map(arr)
+}
+
+fn kernel_samples(samples: &[Sample]) -> Vec<k::Sample> {
+    samples
         .iter()
         .map(|s| k::Sample {
             at: vec(s.at),
             feet: s.feet.iter().map(|(p, n)| (vec(*p), vec(*n))).collect(),
         })
-        .collect();
-    k::sweep_direction(&samples, given.map(vec)).map(arr)
+        .collect()
+}
+
+/// How the sample `s` lies to the nearest of its feet: how far, and whether over the face there
+/// or only beside it ([`k::lies`]). `None` for a sample with no foot.
+#[must_use]
+pub fn lies(s: &Sample, on: f64) -> Option<Lies> {
+    let samples = kernel_samples(std::slice::from_ref(s));
+    samples.first().and_then(|s| k::lies(s, on))
+}
+
+/// Whether the faces turn back from the sweep along the unit direction `dir` somewhere on the
+/// curve ([`k::turns_back`]).
+#[must_use]
+pub fn turns_back(samples: &[Sample], dir: [f64; 3]) -> bool {
+    k::turns_back(&kernel_samples(samples), vec(dir))
 }
 
 /// A line swept along a direction: the plane strip through `origin` spanned by the unit `u`
@@ -180,6 +198,28 @@ pub fn run_on(at: [f64; 3], along: [f64; 3], far: f64) -> Option<[f64; 3]> {
 #[must_use]
 pub fn run_on_across(at: [f64; 3], along: [f64; 3], dir: [f64; 3], far: f64) -> Option<[f64; 3]> {
     k::run_on_across(vec(at), vec(along), vec(dir), far).map(arr)
+}
+
+/// The unit direction the run-on past a tangent `along` goes in across the sweep `dir`, and how
+/// much it climbs along `dir` for each unit that way ([`k::way_across`]); `None` for a tangent
+/// along `dir`.
+#[must_use]
+pub fn way_across(along: [f64; 3], dir: [f64; 3]) -> Option<([f64; 3], f64)> {
+    k::way_across(vec(along), vec(dir)).map(|(way, climb)| (arr(way), climb))
+}
+
+/// How high along the sweep over a run-on that climbs `climb` for each unit on a place `far` on and
+/// `up` from the curve's end lies ([`k::over_run_on`]).
+#[must_use]
+pub fn over_run_on(far_up: [f64; 2], climb: f64) -> f64 {
+    k::over_run_on(far_up, climb)
+}
+
+/// How far on from `at` along `way`, and how high along the sweep `dir`, `p` lies
+/// ([`k::on_and_up`]).
+#[must_use]
+pub fn on_and_up(at: [f64; 3], way: [f64; 3], dir: [f64; 3], p: [f64; 3]) -> [f64; 2] {
+    k::on_and_up(vec(at), vec(way), vec(dir), vec(p))
 }
 
 /// Whether a curve from `start` to `end` closes on itself ([`k::closes`]).

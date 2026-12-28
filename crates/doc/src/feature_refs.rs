@@ -263,6 +263,9 @@ impl FeatureKind {
                 }
             }
             FeatureKind::SurfaceTrim { curves: Some(t), .. } => visit(CurveList::Ids(t.sketch, &mut t.curves)),
+            FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Curves(crate::ExtendCurves { sketch, curves: Some(curves) })), .. } => {
+                visit(CurveList::Ids(*sketch, curves))
+            }
             // Separate members would become more members; only a continuous chain stays one.
             FeatureKind::FrameMember { path_sketch: Some(s), lines, continuous: true, .. } => visit(CurveList::Ids(*s, lines)),
             _ => {}

@@ -815,10 +815,18 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     };
                     kernel::extend_up_to_point(sheet, &edges, vertex, mode, *neighbours, angle)?
                 }
+                Some(crate::ExtendTo::Curves(c)) => {
+                    // The sketch is read where it is shown from the sheet, as Split Face reads one.
+                    let ss = crate::eval::require_sketch(doc, st, c.sketch.0, "sketch")?;
+                    let shown = crate::eval::sketch_from_body(doc, ss, &mb)?;
+                    let in_space = crate::eval::sketch_splits_with_wires(st, c.sketch.0);
+                    let curves = curves_to_extend_to(&shown, c.curves.as_deref(), in_space)?;
+                    kernel::extend_up_to_curve(sheet, &edges, curves, mode, *neighbours)?
+                }
             };
             // Never silent: a tangent extension that bends with the surface says so, and a curved
-            // one that does not pass through the point it goes up to.
-            for said in notes.iter().filter_map(|n| tangent_bends(n).or_else(|| passes_the_point_by(n))) {
+            // one that does not pass through the point, or along the curve, it goes up to.
+            for said in notes.iter().filter_map(|n| tangent_bends(n).or_else(|| passes_the_point_by(n)).or_else(|| off_the_curve(n))) {
                 append_warning(warning, said);
             }
             // Nor a sheet that a side of this one lay on and no longer does (#37159).
@@ -3697,6 +3705,69 @@ pub(super) fn curve_chains(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<
     Ok(chains)
 }
 
+/// The curves of `ss` a Surface Extend goes up to, each as its exact segments end to end: those
+/// named by `ids`, planar or in space; with `None`, its 3D curves with `in_space`, else every planar
+/// curve that is not construction geometry. An empty `ids` is refused: the curves named are gone, and
+/// the sketch's others are not what was picked. More than [`MAX_CHAIN_CURVES`] are refused before any
+/// is read, however they are given. A curve known only as points, or a spline the sketch
+/// gives only the lines between points on it of ([`solidcraft_sketch::Sketch::exact_segs`]), is
+/// refused: the new edge would not be the curve's.
+fn curves_to_extend_to(ss: &SolvedSketch, ids: Option<&[String]>, in_space: bool) -> Result<Vec<Vec<kernel::PathSeg>>> {
+    let count = match ids {
+        Some([]) => {
+            return Err(DocError::Invalid(format!(
+                "the curves of sketch `{}` it extended up to are gone: name the curves to extend up to now, or leave `curves` out for all of the sketch's",
+                ss.name
+            )));
+        }
+        Some(ids) => ids.len(),
+        None if in_space => ss.sketch.wires.len(),
+        None => ss.sketch.curves.iter().filter(|c| !c.construction).count(),
+    };
+    if count > MAX_CHAIN_CURVES {
+        return Err(DocError::Invalid(format!("a surface extends up to at most {MAX_CHAIN_CURVES} curves, not the {count} of sketch `{}`", ss.name)));
+    }
+    let planar = |i: usize| -> Result<Vec<kernel::PathSeg>> {
+        let segs = match (ss.sketch.exact_segs(i), ss.sketch.curves.get(i)) {
+            (Some(segs), _) => segs,
+            (None, Some(c)) if c.kind.is_freeform() => {
+                return Err(DocError::Invalid(format!(
+                    "not supported yet: extending up to curve `{}`, a rational spline or one of high degree the sketch has only as lines between points on it",
+                    c.id
+                )));
+            }
+            (None, _) => ss.sketch.segs(i),
+        };
+        Ok(segs.iter().map(|seg| kernel::PathSeg::of_sketch(&ss.plane, seg)).collect())
+    };
+    let space = |w: &solidcraft_sketch::Wire| -> Result<Vec<kernel::PathSeg>> {
+        crate::eval::wire_path(w)?.ok_or_else(|| {
+            DocError::Invalid(match w.fit.len() {
+                1 => format!("3D point `{}` is no curve to extend up to (give its place as `up_to: {{point}}`)", w.id),
+                _ => format!("not supported yet: extending up to 3D curve `{}`, which is known only as points (a projected or iso curve)", w.id),
+            })
+        })
+    };
+    let curves: Vec<Vec<kernel::PathSeg>> = if let Some(ids) = ids {
+        ids.iter()
+            .map(|id| match (ss.sketch.curve_index(id), ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i))) {
+                (Some(i), _) => planar(i),
+                (None, Some(w)) => space(w),
+                (None, None) => Err(DocError::Unknown(format!("curve `{id}` in sketch `{}`", ss.name))),
+            })
+            .collect::<Result<_>>()?
+    } else if in_space {
+        ss.sketch.wires.iter().map(space).collect::<Result<_>>()?
+    } else {
+        ss.sketch.curves.iter().enumerate().filter(|(_, c)| !c.construction).map(|(i, _)| planar(i)).collect::<Result<_>>()?
+    };
+    let curves: Vec<_> = curves.into_iter().filter(|segs| !segs.is_empty()).collect();
+    if curves.is_empty() {
+        return Err(DocError::Invalid(format!("sketch `{}` has no curve to extend up to", ss.name)));
+    }
+    Ok(curves)
+}
+
 /// Whether a loft section names a curve of a 3D sketch (a wire), not only planar curves.
 pub(super) fn section_in_space(st: &ModelState, sec: &SheetSection) -> bool {
     sec.body.is_none() && st.sketch(sec.sketch.0).is_some_and(|ss| sec.curves.iter().any(|id| ss.sketch.wire_index(id).is_some()))
@@ -4304,13 +4375,42 @@ fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
     }
 }
 
+/// A distance, in mm, to a thousandth, or in full where that would round it to none.
+fn apart_mm(v: f64) -> String {
+    if v >= 0.0005 { super::show_mm((v * 1000.0).round() / 1000.0) } else { format!("{v:.1e}") }
+}
+
 /// What a Surface Extend up to a point or a vertex says where its curved extension does not pass
-/// through the point (#34040), how far by to a thousandth of a mm; nothing of another note.
+/// through the point (#34040), how far by ([`apart_mm`]); nothing of another note.
 fn passes_the_point_by(n: &kernel::ExtendNote) -> Option<String> {
     match n {
         kernel::ExtendNote::PassesPointBy { distance } => Some(format!(
             "Surface Extend: the point lies {} mm off the extended surface, so the new edge stops level with it and does not pass through it.",
-            super::show_mm((distance * 1000.0).round() / 1000.0)
+            apart_mm(*distance)
+        )),
+        _ => None,
+    }
+}
+
+/// What a Surface Extend up to a curve says where its new edge is not that curve: how far they are
+/// apart at the most ([`apart_mm`]) and where in the sheet's frame, to a thousandth of a mm;
+/// nothing of another note.
+fn off_the_curve(n: &kernel::ExtendNote) -> Option<String> {
+    let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
+    match n {
+        kernel::ExtendNote::PassesCurveBy { distance, at } => Some(format!(
+            "Surface Extend: the curve does not lie on the extended surface: the new edge is up to {} mm from it, at [{}, {}, {}] in the sheet's own frame. The surface is not bent to reach it, and Stitch at its default tolerance may leave that gap open.",
+            apart_mm(*distance),
+            mm(at.x),
+            mm(at.y),
+            mm(at.z)
+        )),
+        kernel::ExtendNote::RunsPastCurveEnd { distance, at } => Some(format!(
+            "Surface Extend: the curve ends short of the extension's side: the new edge runs on straight past its end by up to {} mm, to [{}, {}, {}] in the sheet's own frame.",
+            apart_mm(*distance),
+            mm(at.x),
+            mm(at.y),
+            mm(at.z)
         )),
         _ => None,
     }
@@ -4389,6 +4489,16 @@ fn say_distance_notes(notes: &[kernel::ExtendNote], d: f64, feature: &str, warni
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A point 0.0002 mm off the extension is not said to be 0 mm off it; one 0.2004 off is, to a
+    /// thousandth.
+    #[test]
+    fn a_point_a_hair_off_the_extension_is_not_said_to_be_on_it() {
+        for (distance, want) in [(2e-4, "lies 2.0e-4 mm off"), (0.2004, "lies 0.2 mm off")] {
+            let said = passes_the_point_by(&kernel::ExtendNote::PassesPointBy { distance }).unwrap_or_default();
+            assert!(said.contains(want), "{said}");
+        }
+    }
 
     /// #34464, #35352: an extension the self-crossing check could not be made on is built and
     /// said after a warning already said, in a plain sentence with none of the kernel's reason
@@ -4655,6 +4765,91 @@ mod tests {
         assert!(err.to_string().contains("the seam through [15, 0, 10] mm does not fit"), "{err}");
         assert_eq!(super::super::feature_failure_code(&err), None, "{err}");
         kernel::failure::clear();
+    }
+
+    /// Extend up to a sketch curve takes a line, an arc or a spline as its exact pieces. A weighted cubic that is
+    /// no conic has none, only lines between points on it: refused, by its id and among all the sketch's curves,
+    /// and not taken where it is construction geometry.
+    #[test]
+    fn a_curve_a_sketch_has_no_exact_pieces_of_is_not_extended_up_to() {
+        use solidcraft_sketch::{CurveKind, Nurbs};
+        let made = |weights: Option<Vec<f64>>, construction: bool| {
+            let mut sketch = solidcraft_sketch::Sketch::default();
+            let mut at = |x: f64, y: f64| sketch.add_point(Vec2::new(x, y), None).unwrap();
+            let pts = vec![at(0.0, 0.0), at(10.0, 5.0), at(20.0, 5.0), at(30.0, 0.0)];
+            let (from, to) = (at(0.0, -9.0), at(30.0, -9.0));
+            let nurbs = weights.map(|weights| Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights });
+            let kind = CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs, handles: Vec::new() };
+            let spline = sketch.add_curve(kind, Some("spline")).unwrap();
+            sketch.curves[spline].construction = construction;
+            sketch.add_line_pts(from, to, Some("line")).unwrap();
+            SolvedSketch {
+                feature: 1,
+                name: "S".into(),
+                plane: Plane::XY,
+                report: solidcraft_sketch::solve(&mut sketch.clone()),
+                profiles: Vec::new(),
+                sketch,
+                profiles_3d: Vec::new(),
+                ends: Default::default(),
+            }
+        };
+        let taken = |ss: &SolvedSketch, ids: Option<&[&str]>| {
+            let ids: Option<Vec<String>> = ids.map(|ids| ids.iter().map(|id| id.to_string()).collect());
+            curves_to_extend_to(ss, ids.as_deref(), false).map_err(|e| e.to_string())
+        };
+        let weighted = made(Some(vec![1.0, 2.0, 0.5, 1.0]), false);
+        for ids in [Some(&["spline"][..]), None] {
+            let e = taken(&weighted, ids).unwrap_err();
+            assert!(e.contains("not supported yet: extending up to curve `spline`"), "{e}");
+        }
+        assert_eq!(taken(&weighted, Some(&["line"])).unwrap().len(), 1);
+        assert_eq!(taken(&made(Some(vec![1.0, 2.0, 0.5, 1.0]), true), None).unwrap().len(), 1);
+        let plain = taken(&made(None, false), Some(&["spline"])).unwrap();
+        assert!(matches!(plain[0][..], [kernel::PathSeg::Curve { seg: Seg2::Cubic { .. }, .. }]), "{plain:?}");
+    }
+
+    /// All of a sketch's curves are at most 1000, as a list of them is, and only those that would be taken
+    /// count: with 1000 lines drawn end to end beside one construction line and one 3D line, all 1000 are
+    /// taken; one line more is refused with the count, 1001, though one of them can still be named. The
+    /// same of 3D lines, 1000 taken and 1001 refused, where the sketch's planar curves don't count.
+    #[test]
+    fn all_of_a_sketchs_curves_extended_up_to_are_counted_first() {
+        let line = |sketch: &mut solidcraft_sketch::Sketch, x: f64| {
+            let (a, b) = (sketch.add_point(Vec2::new(x, 0.0), None).unwrap(), sketch.add_point(Vec2::new(x + 1.0, 0.0), None).unwrap());
+            sketch.add_line_pts(a, b, None).unwrap()
+        };
+        let solved = |sketch: &solidcraft_sketch::Sketch| SolvedSketch {
+            feature: 1,
+            name: "S".into(),
+            plane: Plane::XY,
+            sketch: sketch.clone(),
+            report: solidcraft_sketch::solve(&mut solidcraft_sketch::Sketch::default()),
+            profiles: Vec::new(),
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        };
+        let space = |sketch: &mut solidcraft_sketch::Sketch, x: f64| {
+            sketch.add_drawn_wire(&[Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 0.0, 0.0)]).unwrap();
+        };
+        let mut sketch = solidcraft_sketch::Sketch::default();
+        let aside = line(&mut sketch, -5.0);
+        sketch.curves[aside].construction = true;
+        for i in 0..1000 {
+            line(&mut sketch, f64::from(i));
+        }
+        space(&mut sketch, 0.0);
+        assert_eq!(curves_to_extend_to(&solved(&sketch), None, false).unwrap().len(), 1000);
+        let last = line(&mut sketch, 1000.0);
+        let ss = solved(&sketch);
+        let e = curves_to_extend_to(&ss, None, false).unwrap_err().to_string();
+        assert!(e.contains("at most 1000 curves, not the 1001 of sketch `S`"), "{e}");
+        assert_eq!(curves_to_extend_to(&ss, Some(&[sketch.curves[last].id.clone()]), false).unwrap().len(), 1);
+        (1..1000).for_each(|i| space(&mut sketch, f64::from(i)));
+        assert_eq!(curves_to_extend_to(&solved(&sketch), None, true).unwrap().len(), 1000);
+        space(&mut sketch, 1000.0);
+        let e = curves_to_extend_to(&solved(&sketch), None, true).unwrap_err().to_string();
+        assert!(e.contains("not the 1001 of sketch `S`"), "{e}");
     }
 
     /// Lines drawn over two chords of a spline known only by points keep their corner: the spline
