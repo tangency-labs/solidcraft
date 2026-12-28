@@ -331,7 +331,9 @@ impl Index {
         };
         let resolver = match &target.surface {
             Some(scene) => DragResolver::Surface { scene: Arc::clone(scene), offset: start - press.point },
-            None => DragResolver::Linear(Resolver::begin(&target.set, &key.operation, target.initial.clone(), grab).map_err(|e| e.to_string())?),
+            None => {
+                DragResolver::Linear(Box::new(Resolver::begin(&target.set, &key.operation, target.initial.clone(), grab).map_err(|e| e.to_string())?))
+            }
         };
         let capture = Capture { id: serial, revision: target.revision };
         key.send(sink, Edit::Begin { operation: key.operation.clone(), capture })?;
@@ -368,7 +370,7 @@ fn sample(proj: &Proj, point: Pos2) -> Sample {
 }
 
 enum DragResolver {
-    Linear(Resolver),
+    Linear(Box<Resolver>),
     Surface { scene: Arc<Scene>, offset: egui::Vec2 },
 }
 
