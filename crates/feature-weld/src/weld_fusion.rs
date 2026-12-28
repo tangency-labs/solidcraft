@@ -11,6 +11,7 @@
 //!
 //! Two sheets: the weld is made from the first sheet's outer face (the picked one), through the
 //! first sheet and `depth` of the second (a fraction of its thickness; at 1 it melts through).
+//! Of three sheets or more it goes through all but the last, and `depth` is the last one's.
 //! `normal` points from the first sheet into the second. Of the weld's width `w` at the top face:
 //!
 //! - **the cap** stands `0.08 w` off the top face, a sphere's cap `w` across;
@@ -26,16 +27,19 @@
 //! corner come out round. Display only:
 //! the parts are never changed, and nothing here is volume or mass.
 
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use crate::weld_seam::{SeamFound, seam_site_as_found};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
-use solidcraft_kernel::{Body, KernelError, affine};
+use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, affine, boolean, transform_matrix};
 
 use crate::weld_repeat;
-use crate::weld_seam::{Laid, SeamNotice, SeamPiece, SeamRefusal, SeamSite, add, corners, lay, scale, site, sub};
-use crate::weld_spot::{SpotPiece, SpotSide, SpotZone, check_sheets, positive};
+use crate::weld_rolled::{Round, cross};
+use crate::weld_build::TOUCH;
+use crate::weld_seam::{Laid, SeamNotice, SeamPiece, SeamRefusal, SeamSite, add, corners, lay, scale, seam_site_curved, site, sub};
+use crate::weld_spot::{SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotSite, SpotZone, check_sheets, positive};
 
 /// Why a fusion weld is refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -94,6 +98,33 @@ impl FusionShape {
     }
 }
 
+/// The share of the widest seam a hollow takes that one is drawn at there, as a leg or a face past what fits
+/// is: right at that width its cap would not stand off the sheet.
+const UNDER: f64 = 0.98;
+
+/// The widest weld drawn in a hollow of radius `r`. The face, `a` across, rises to the cap's height k a (0.08 to
+/// 0.5 of the width, [`checked`]) where r - root(r^2 - a^2) = k a: a = 2 k r / (1 + k^2).
+fn fits_hollow(r: f64) -> f64 {
+    const K: f64 = 0.08 / 0.5;
+    UNDER * 4.0 * K * r / (1.0 + K * K)
+}
+
+/// Refuses `weld` in a hollow of radius `r` whose face rises over its cap.
+fn in_hollow(weld: &FusionWeld, r: f64) -> Result<()> {
+    let fits = fits_hollow(r);
+    // (the width that fits, worked out again, may differ in its last digit)
+    if weld.width > fits * (1.0 + 1e-9) { Err(FusionRefusal::TooWideForHollow { fits }) } else { Ok(()) }
+}
+
+/// The widest fusion weld the face `face` of `body` takes at `at`, where that is the hollow of a round sheet:
+/// one asked wider is laid as wide as this. `None` on any other face.
+pub(crate) fn widest_in_hollow(body: &Body, face: usize, at: [f64; 3]) -> Option<f64> {
+    let out = body.face_normal_at(face, at.into()).ok().flatten()?;
+    let into = scale([out.x, out.y, out.z], -1.0);
+    let round = Round::at(body, face, at, into, profiles::zone_tolerance().ok()?)?;
+    round.outward(into).then(|| fits_hollow(round.radius))
+}
+
 /// How deep a new fusion weld reaches into the second sheet, as a fraction of its thickness.
 pub const DEPTH: f64 = 0.5;
 
@@ -107,7 +138,7 @@ pub struct FusionWeld {
     /// That face's normal, from the first sheet (the one the weld is made from) into the second
     /// (need not be unit).
     pub normal: [f64; 3],
-    /// The two sheets' thicknesses, the first one first.
+    /// The sheets' thicknesses, the first one first.
     pub thicknesses: Vec<f64>,
     /// The weld's width at the top face.
     pub width: f64,
@@ -125,8 +156,11 @@ pub struct Fusion {
 }
 
 /// The weld's sizes along the line through it, from the first sheet's outer face (`z = -t1`)
-/// through the faying face (`z = 0`) to the second sheet's outer face (`z = t2`).
+/// through the faying face (`z = 0`) to the last sheet's outer face (`z = t2`).
 struct Sizes {
+    /// Where the zone's top and the cap's rim lie: both on the first sheet's outer face, where that is flat.
+    top: f64,
+    rim: f64,
     t1: f64,
     t2: f64,
     /// The cap: its radius and height.
@@ -141,7 +175,7 @@ struct Sizes {
 ///
 /// # Errors
 /// [`FusionRefusal::Invalid`] for a start, normal or path point that is not finite, a zero normal,
-/// not exactly two sheets, a thickness or width that is not finite and positive, a depth outside
+/// fewer than two sheets, a thickness or width that is not finite and positive, a depth outside
 /// `0 < depth <= 1`, and sizes the model cannot hold; [`FusionRefusal::Path`] for a path the seam
 /// refuses; [`FusionRefusal::ArcTighterThanSeam`] for an arc tighter than the weld. The errors of
 /// the ops calls otherwise.
@@ -171,9 +205,8 @@ fn straight(weld: &FusionWeld) -> Option<(affine::Matrix, [f64; 3])> {
 fn built(weld: &FusionWeld) -> Result<Fusion> {
     let (t1, t2) = check_sheets(&weld.thicknesses)
         .map_err(|_| FusionRefusal::Invalid("fewer than two sheets, or a thickness that is not finite and positive"))?;
-    if weld.thicknesses.len() != 2 {
-        return bad("a fusion weld on other than two sheets");
-    }
+    // the sheets between the first and the last, melted through
+    let between: f64 = weld.thicknesses.iter().skip(1).rev().skip(1).sum();
     if !positive(weld.width) {
         return bad("a fusion weld width that is not finite and positive");
     }
@@ -183,14 +216,33 @@ fn built(weld: &FusionWeld) -> Result<Fusion> {
     if weld.normal == [0.0; 3] || !weld.normal.iter().chain(&weld.start).all(|v| v.is_finite()) {
         return bad("a fusion weld normal that is zero, or a start or normal that is not finite");
     }
-    let tol = profiles::zone_tolerance()?;
     let w = weld.width;
     let (top, bottom) = weld.shape.zone_radii(w);
     let through = weld.depth >= 1.0;
-    let sizes = Sizes { t1, t2, cap: (0.5 * w, 0.08 * w), zone: (top, bottom, weld.depth * t2), root: through.then_some((1.2 * bottom, 0.05 * w)) };
+    let sizes = Sizes {
+        top: -t1,
+        rim: -t1,
+        t1,
+        t2: between + last,
+        cap: (0.5 * w, 0.08 * w),
+        zone: (top, bottom, between + weld.depth * last),
+        root: through.then_some((1.2 * bottom, 0.05 * w)),
+    };
     if [sizes.cap.1, bottom, 0.05 * w].iter().any(|&l| l < tol) {
         return bad("a fusion weld so small that a piece of it is thinner than the zone tolerance");
     }
+    Ok(sizes)
+}
+
+/// [`fusion_weld`], every body built.
+fn built(weld: &FusionWeld) -> Result<Fusion> {
+    let tol = profiles::zone_tolerance()?;
+    swept(weld, &checked(weld, tol)?, tol)
+}
+
+/// The bodies of `weld`, of `sizes`, at its spot or along its path.
+fn swept(weld: &FusionWeld, sizes: &Sizes, tol: f64) -> Result<Fusion> {
+    let (w, t1, t2, (top, _, _)) = (weld.width, sizes.t1, sizes.t2, sizes.zone);
     let [n, x] = affine::orthonormal_axes(weld.normal, [1.0, 0.0, 0.0])?;
     let laid = if weld.path.is_empty() { Vec::new() } else { lay(weld.start, &weld.path, n, tol)? };
     let reach = laid.iter().map(Laid::reach).fold(weld.start.iter().fold(0.0_f64, |m, c| m.max(c.abs())), f64::max) + w + t1 + t2;
@@ -260,13 +312,26 @@ fn built(weld: &FusionWeld) -> Result<Fusion> {
 
 /// The site of a fusion seam of `width` drawn from `start` along `path` on record face `face` of
 /// sheet `picked`: a seam site ([`crate::weld_seam::seam_site`]) whose arcs must turn wider than
-/// this weld's widest part, the cap's `0.5 w` (the resistance seam's edge zone is wider).
+/// this weld's widest part, the cap's `0.5 w` (the resistance seam's edge zone is wider). On curved
+/// sheets [`seam_site_curved`]'s, for a path that runs level along them, within [`TOUCH`].
 ///
 /// # Errors
 /// [`FusionRefusal::Path`] with the seam site's refusal, [`SeamRefusal::ArcTighterThanSeam`] for
 /// an arc the weld cannot follow.
 pub fn fusion_seam_site(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], path: &[SeamPiece], width: f64) -> Result<SeamSite> {
-    Ok(site(sheets, picked, face, start, path, width, 0.5 * width)?)
+    match site(sheets, picked, face, start, path, width, 0.5 * width) {
+        Err(SeamRefusal::AtJoint { why: SpotRefusal::FaceNotFlat { .. }, .. }) => {
+            let on = seam_site_curved(sheets, picked, face, start, path, width)?;
+            if path.iter().any(|piece| affine::distance_along(start, on.normal, piece.to()).abs() > TOUCH)
+                && !square_round(sheets, &on)?
+                && !on.sheets.first().is_some_and(|first| sheets.get(first.sheet).is_some_and(|body| any_form(body, first.near)))
+            {
+                return Err(SeamRefusal::NotBuiltOnCurved("a fusion seam across the curve that is not one run square round a tube").into());
+            }
+            Ok(on)
+        }
+        found => Ok(found?),
+    }
 }
 
 /// Which body of the weld.
@@ -300,14 +365,14 @@ impl Sizes {
         match kind {
             Kind::Zone => {
                 let (top, bottom, depth) = self.zone;
-                let (zt, zb) = (-self.t1, depth);
+                let (zt, zb) = (self.top, depth);
                 Ok(if whole {
                     vec![line(-top, zt, top, zt), line(top, zt, bottom, zb), line(bottom, zb, -bottom, zb), line(-bottom, zb, -top, zt)]
                 } else {
                     vec![line(0.0, zt, top, zt), line(top, zt, bottom, zb), line(bottom, zb, 0.0, zb), line(0.0, zb, 0.0, zt)]
                 })
             }
-            Kind::Cap => self.dome(plane, self.cap, -self.t1, -1.0, whole, tol),
+            Kind::Cap => self.dome(plane, self.cap, self.rim, -1.0, whole, tol),
             Kind::Root => {
                 let Some(root) = self.root else {
                     return bad("a root on a fusion weld that does not melt through");

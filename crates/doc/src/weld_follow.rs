@@ -734,6 +734,7 @@ fn size_that_fits(refusal: &WeldBuildRefusal) -> Option<(&'static str, f64)> {
         _ => None,
     };
     match refusal {
+        WeldBuildRefusal::OnSheets { why, .. } => size_that_fits(why),
         WeldBuildRefusal::Spot(r) => spot_fits(r).map(|f| ("d", f)),
         WeldBuildRefusal::Seam(r) | WeldBuildRefusal::Stake(StakeRefusal::Path(r)) => seam(r),
         WeldBuildRefusal::Fusion(r) | WeldBuildRefusal::Stake(StakeRefusal::Fusion(r)) => fusion(r),

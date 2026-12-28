@@ -5,17 +5,23 @@
 //! butt of two rolled tubes: beside the slit, not in it.
 
 use std::collections::BTreeMap;
+use std::f64::consts::{PI, TAU};
 
+use cad_geom::det::DetMath;
+use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
+use solidcraft_kernel::profiles::ProfileCurve;
 use solidcraft_kernel::{Body, BoolOp, EdgeCurveKind, FaceSurface, extrude_planar_regions, face_surface};
 
 use super::{
-    BuiltWeld, Picked, Result, TOUCH, WeldNotice, arr, counter_clockwise, cross, distance_within, dot, edge, named, on_face, picked, to_segment,
+    BuiltWeld, Picked, Result, Ring, Row, TOUCH, WeldNotice, arr, counter_clockwise, cross, cut_in_halves, direct, distance_within, dot, edge,
+    fillet_joints, joint_faces, named, on_face, one_face, picked, pipe_ends, ring_at, ring_foot, ring_joint, tack_rows, tacks_not_around, to_segment,
     vadd, vscale, vsub, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_edge::EDGE_MELT;
 use crate::weld_joints::DEFAULT_REACH_MM;
+use crate::weld_tack::{TackJoint, TackNotice, TackPlacement, TackRefusal, laid_along};
 use crate::weld_tolerance::Level;
 
 type P3 = [f64; 3];
@@ -35,6 +41,11 @@ fn length(v: P3) -> f64 {
 /// How far `p` lies from the line through `on` along the unit `along`.
 fn off_line(p: P3, on: P3, along: P3) -> f64 {
     length(cross(vsub(p, on), along))
+}
+
+/// `angle` brought between half a turn back and half a turn on.
+fn wrapped(angle: f64) -> f64 {
+    (angle + PI).rem_euclid(TAU) - PI
 }
 
 /// One long edge of a sheet's end, and the curved skin beyond it.
@@ -168,6 +179,46 @@ impl Seam {
             dot(vsub(v, vscale(axis, dot(v, axis))), toe.out) > 0.0
         };
         end.toes.iter().position(bulges).unwrap_or(0)
+    }
+
+    /// The part cut in two through the middle of the seam and across from it, a half for each end, where
+    /// one skin runs round from the one end to the other: a tack's faces are two.
+    fn halves(&self, parts: &[(&str, &Body)]) -> Option<[Body; 2]> {
+        let [a, b] = &self.ends;
+        let line = self.line(0)?;
+        let middle = vscale(vadd(line.on, self.line(1)?.on), 0.5);
+        let plane = Plane::from_normal(Vec3::from(middle), Vec3::from(vunit(vsub(a.n, b.n))?))?;
+        let [ahead, behind] = cut_in_halves(parts[a.part].1, &plane)?;
+        Some([behind, ahead])
+    }
+
+    /// Whether one skin runs round from the one end to the other.
+    fn one_skin(&self) -> bool {
+        let [a, b] = &self.ends;
+        a.part == b.part && (0..2).any(|side| a.toes[side].skin == b.toes[side].skin)
+    }
+
+    /// The joint tacks on `side` lie in, on the part's `halves` where it was cut.
+    fn tack_joint<'a>(&self, side: usize, parts: &[(&str, &'a Body)], halves: Option<&'a [Body; 2]>) -> Option<TackJoint<'a>> {
+        let (d, line) = (self.along(), self.line(side)?);
+        let on = |p: P3, t: f64| vadd(p, vscale(d, t));
+        let middle = 0.5 * (line.span[0] + line.span[1]);
+        let face = |k: usize| -> Option<(&'a Body, usize)> {
+            let (end, toe) = (&self.ends[k], &self.ends[k].toes[side]);
+            let whole: &'a Body = parts[end.part].1;
+            let Some(halves) = halves else { return Some((whole, toe.skin)) };
+            let inside = vsub(on(line.toes[k], middle), vscale(end.n, IN));
+            let skin = whole.closest_to_point(&[toe.skin], &[], inside).ok().flatten()?.to;
+            Some((&halves[k], halves[k].nearest_face(skin.into())?.1))
+        };
+        // midway between the toes of a round outside lies a hair inside its skins carried on: lifted out
+        let rise = (0..2).map(|k| {
+            let out = self.ends[k].toes[side].out;
+            -dot(vsub(line.on, line.toes[k]), out) / dot(line.up, out).max(LEAN)
+        });
+        let path = vadd(line.on, vscale(line.up, rise.fold(0.0, f64::max)));
+        let [start, end] = line.span.map(|t| on(path, t));
+        Some(TackJoint { path: vec![ProfileCurve::Line { start, end }], faces: [face(0)?, face(1)?] })
     }
 
     /// How far the lower of the two skins of `side` lies under its toes (not over them) within `half` of the
@@ -349,4 +400,268 @@ pub(super) fn caps(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> O
     }
     built.notices.insert(0, WeldNotice::PathLength { length: long });
     Some(Ok((built, start)))
+}
+
+/// The tacks of `s` where its picks name the seam of rolled sheet; the part cut in two there is lent to
+/// them. `None` for any other tacks.
+pub(super) fn tacks_on_seams(s: &WeldSettings, parts: &[(&str, &Body)], placement: &TackPlacement) -> Option<Result<BuiltWeld>> {
+    let seams = seams(s, parts)?;
+    let cut: Vec<Option<[Body; 2]>> = seams.iter().map(|(seam, _)| if seam.one_skin() { seam.halves(parts) } else { None }).collect();
+    let mut rows = Vec::new();
+    let mut whole = parts.to_vec();
+    for ((seam, arrow), halves) in seams.iter().zip(&cut) {
+        if seam.one_skin() {
+            // (its halves stand for it among the parts)
+            halves.as_ref()?;
+            whole.retain(|(_, body)| !std::ptr::eq(*body, parts[seam.ends[0].part].1));
+        }
+        let sides = match s.side.as_str() {
+            _ if s.both_sides => vec![*arrow, 1 - arrow],
+            "other" => vec![1 - arrow],
+            _ => vec![*arrow],
+        };
+        for side in sides {
+            let far = s.both_sides && side != *arrow;
+            rows.push(Row { far, ..Row::of(seam.tack_joint(side, parts, halves.as_ref())?) });
+        }
+    }
+    Some(tack_rows::laid(s, &rows, placement, &whole).map(|mut built| {
+        built.notices.extend(s.all_around.then(tacks_not_around));
+        built
+    }))
+}
+
+/// Whether tack weld `s` lies round a foot ([`foot`]) or the butt of two rolled tubes, whatever straight
+/// joints there are: the ends at a slit stand on the other part too, and their short joints took the tacks
+/// (B6-1, `case-7j`).
+pub(super) fn on_curves(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    let Some(line) = line(s, parts) else { return false };
+    if pipe_ends(&line, parts).is_some_and(|joint| Butt::of(&joint).is_some()) {
+        return true;
+    }
+    let round = |p: &Picked| {
+        let body = parts[p.part].1;
+        if p.edge { !matches!(body.edge_curve_kind(p.index), EdgeCurveKind::Line) } else { body.planar_face(p.index).is_none() }
+    };
+    if !line.iter().any(round) || s.picks.get("area").is_some_and(|area| !area.is_empty()) {
+        return false;
+    }
+    let feet = fillet_joints(&line, parts).0;
+    let on_foot = |pick| {
+        let foot = joint_faces(pick, parts).and_then(|(pair, on)| foot(pair, on, parts));
+        // (or in several arcs: its tacks go all round it)
+        foot.is_some_and(|foot| !s.all_around || foot.full())
+            || joint_faces(pick, parts).is_some_and(|(pair, on)| super::tack_paths::arcs(pair, on, parts, 0.0).is_some())
+    };
+    !feet.is_empty() && feet.iter().all(on_foot)
+}
+
+/// The picks tacks round a curve are read from: one round face clicked far up is read at its foot (B6-U1),
+/// and a pipe's end clicked in the gap may come as a groove pick (guide TA16).
+pub(super) fn line(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<Picked>> {
+    let mut line = picked(s, "line", parts).ok()?;
+    if matches!(line[..], [p] if !p.edge && parts[p.part].1.planar_face(p.index).is_none()) {
+        line = one_face::near_the_joint(line, parts);
+    }
+    line.extend(picked(s, "groove", parts).ok()?);
+    Some(line)
+}
+
+/// The butt of two tubes on one axis ([`pipe_ends`]) where a slit opens one of them, or its skin is in pieces.
+pub(super) struct Butt<'a> {
+    round: Round,
+    slits: Vec<[f64; 2]>,
+    faces: [Vec<(&'a Body, usize)>; 2],
+}
+
+impl<'a> Butt<'a> {
+    pub(super) fn of(joint: &TackJoint<'a>) -> Option<Self> {
+        let &[ProfileCurve::Arc { center, axis, reference, radius, .. }] = &joint.path[..] else { return None };
+        let round = Round { centre: center, n: axis, y: reference, radius, up: 0.0 };
+        let faces = joint.faces.map(|(body, face)| skins(body, face).into_iter().map(|f| (body, f)).collect::<Vec<_>>());
+        let mut slits = Vec::new();
+        for (skins, (body, _)) in faces.iter().zip(joint.faces) {
+            let ends = ends_of(0, body);
+            for seam in ends.iter().enumerate().flat_map(|(i, a)| ends[i + 1..].iter().filter_map(move |b| Seam::of(a, b))) {
+                let of_skin = |side: &usize| seam.ends.iter().all(|end| skins.iter().any(|(_, f)| *f == end.toes[*side].skin));
+                let Some(side) = (0..2).find(of_skin) else { continue };
+                let [a, b] = seam.ends.map(|end| round.turn(end.toes[side].ends[0]));
+                let wide = wrapped(b - a);
+                slits.push(if wide >= 0.0 { [a, a + wide] } else { [a + wide, a] });
+            }
+        }
+        (!slits.is_empty() || faces.iter().any(|f| f.len() > 1)).then_some(Self { round, slits, faces })
+    }
+
+    pub(super) fn rows(&self, placement: &TackPlacement) -> std::result::Result<Laid<'a>, TackRefusal> {
+        self.round.rows(&self.slits, &self.faces, placement)
+    }
+}
+
+/// Rows of tacks, and what is told of them, counted over the rows.
+type Laid<'a> = (Vec<Row<'a>>, Vec<TackNotice>);
+
+/// The faces of `body` on the cylinder of its face `face`, itself among them.
+fn skins(body: &Body, face: usize) -> Vec<usize> {
+    let cylinder = |f: usize| match face_surface(body, f)? {
+        FaceSurface::Cylinder { origin, axis, radius } => Some((arr(origin), arr(axis.vec()), radius)),
+        _ => None,
+    };
+    let Some((on, axis, radius)) = cylinder(face) else { return vec![face] };
+    let same = |f: &usize| {
+        cylinder(*f).is_some_and(|(p, a, r)| (r - radius).abs() <= TOUCH && dot(a, axis).abs() > 1.0 - 1e-6 && off_line(p, on, axis) <= TOUCH)
+    };
+    (0..body.face_count()).filter(same).collect()
+}
+
+/// Where a round part stands on a flat face in one stretch: all round, over a rolled tube's slit too, or
+/// the arc a half shell has.
+pub(super) struct Foot {
+    pub(super) ring: Ring,
+    part: usize,
+    run: [f64; 2],
+    slits: Vec<[f64; 2]>,
+}
+
+/// The foot the joint named by `pair` on the faces `on` runs along. `None` for any other joint, and where
+/// openings leave it in several stretches.
+pub(super) fn foot(pair: [P3; 2], on: [(usize, usize, P3); 2], parts: &[(&str, &Body)]) -> Option<Foot> {
+    let ring = ring_at(pair, on, parts)?;
+    let part = on[1 - ring.flat].0;
+    let bodies = [parts[on[ring.flat].0].1, parts[part].1];
+    match direct::ring_runs(bodies, &ring) {
+        Some((runs, slits)) => match runs[..] {
+            [run] => Some(Foot { ring, part, run, slits }),
+            _ => None,
+        },
+        None => ring_joint(pair, on, parts).map(|ring| Foot { ring, part, run: [0.0, TAU], slits: Vec::new() }),
+    }
+}
+
+impl Foot {
+    fn full(&self) -> bool {
+        self.run[1] - self.run[0] >= TAU - 1e-9
+    }
+
+    /// Whether `other` is this foot, picked again by another piece of it.
+    pub(super) fn same(&self, other: &Foot) -> bool {
+        let near = length(vsub(self.ring.centre, other.ring.centre)) <= TOUCH && (self.ring.radius - other.ring.radius).abs() <= TOUCH;
+        self.part == other.part && near && (self.run[0] - other.run[0]).abs() <= 1e-6
+    }
+
+    /// Its rows of tacks. `None` for a whole ring of one skin, which a plain circle does.
+    pub(super) fn rows<'a>(
+        &self,
+        on: [(usize, usize, P3); 2],
+        parts: &[(&str, &'a Body)],
+        placement: &TackPlacement,
+    ) -> Option<std::result::Result<Laid<'a>, TackRefusal>> {
+        let (flat, wall) = (on[self.ring.flat], on[1 - self.ring.flat]);
+        let (floor, body): (&'a Body, &'a Body) = (parts[flat.0].1, parts[wall.0].1);
+        let skins = skins(body, wall.1);
+        if self.full() && self.slits.is_empty() && skins.len() == 1 {
+            return None;
+        }
+        let Ring { centre, n, y, radius, .. } = self.ring;
+        let round = Round { centre, n, y, radius, up: 2.0 * TOUCH };
+        let faces = [vec![(floor, flat.1)], skins.into_iter().map(|f| (body, f)).collect()];
+        Some(if self.full() { round.rows(&self.slits, &faces, placement) } else { round.along(self.run, &faces, placement) })
+    }
+}
+
+/// A circle tacks lie round, its angles from `y` about `n`; `up`: how far along `n` its skins are asked for.
+struct Round {
+    centre: P3,
+    n: P3,
+    y: P3,
+    radius: f64,
+    up: f64,
+}
+
+impl Round {
+    fn turn(&self, p: P3) -> f64 {
+        let v = vsub(p, self.centre);
+        dot(v, cross(self.n, self.y)).det_atan2(dot(v, self.y))
+    }
+
+    /// The row along the arc `run`, between the faces of each part nearest its middle.
+    /// shortcut: one face a part for all of the arc; upgrade when points are asked for on a tube whose skin
+    /// is in pieces.
+    fn row<'a>(&self, run: [f64; 2], faces: &[Vec<(&'a Body, usize)>; 2]) -> Row<'a> {
+        self.row_at(run, 0.5 * (run[0] + run[1]), faces)
+    }
+
+    /// The tacks of `placement` along the open arc `run`: one row, but a row each where a skin is in pieces
+    /// (a half shell cut over its cylinder's seam), so that each tack has the faces of its own place.
+    fn along<'a>(
+        &self,
+        run: [f64; 2],
+        faces: &[Vec<(&'a Body, usize)>; 2],
+        placement: &TackPlacement,
+    ) -> std::result::Result<Laid<'a>, TackRefusal> {
+        let whole = self.row(run, faces);
+        if matches!(placement, TackPlacement::Points { .. }) || faces.iter().all(|own| own.len() == 1) {
+            return Ok((vec![whole], Vec::new()));
+        }
+        let (spans, told) = laid_along(&whole.joint.path, placement)?;
+        let row = |span: [f64; 2]| {
+            let turn = run[0] + 0.5 * (span[0] + span[1]) / self.radius;
+            Row { laid: Some((vec![span], Vec::new())), ..self.row_at(run, turn, faces) }
+        };
+        Ok((spans.into_iter().map(row).collect(), told))
+    }
+
+    /// The row along the arc `run`, between the faces of each part nearest its place at `turn`.
+    fn row_at<'a>(&self, run: [f64; 2], turn: f64, faces: &[Vec<(&'a Body, usize)>; 2]) -> Row<'a> {
+        let [start, end] = run;
+        let path = ProfileCurve::Arc { center: self.centre, axis: self.n, reference: self.y, radius: self.radius, start, end };
+        let at = ring_foot(self.centre, self.radius, self.y, cross(self.n, self.y), turn).0;
+        let at = vadd(at, vscale(self.n, self.up));
+        let off = |(body, face): (&Body, usize)| body.closest_to_point(&[face], &[], at).ok().flatten().map_or(f64::INFINITY, |c| c.distance);
+        let nearest = |faces: &[(&'a Body, usize)]| {
+            // (none of `faces` is empty: each holds the face the joint was read from)
+            let first = faces[0];
+            faces[1..].iter().fold((off(first), first), |best, &f| if off(f) < best.0 { (off(f), f) } else { best }).1
+        };
+        Row::of(TackJoint { path: vec![path], faces: [nearest(&faces[0]), nearest(&faces[1])] })
+    }
+
+    /// The tacks of `placement` round the whole circle, a row each, whose path is the circle from across
+    /// it: so each has the faces and the height of its own place. A count is spread with the widest of
+    /// `slits` halfway between two tacks, a pitch starts beside it; a tack that would lie over a slit is
+    /// moved beside it, and told. Points are one row, from the one side of the slit round to the other.
+    fn rows<'a>(
+        &self,
+        slits: &[[f64; 2]],
+        faces: &[Vec<(&'a Body, usize)>; 2],
+        placement: &TackPlacement,
+    ) -> std::result::Result<Laid<'a>, TackRefusal> {
+        let r = self.radius;
+        let widest = slits.iter().copied().max_by(|p, q| (p[1] - p[0]).total_cmp(&(q[1] - q[0])));
+        let beside = widest.map_or([0.0, TAU], |[a, b]| [b, a + TAU]);
+        let run = match placement {
+            TackPlacement::Points { .. } => return Ok((vec![self.row(beside, faces)], Vec::new())),
+            TackPlacement::Pitch { .. } => beside,
+            TackPlacement::Count { count, length } => {
+                let start = widest.map_or(0.0, |[a, b]| 0.5 * (a + b) + 0.5 * (TAU / (*count).max(1) as f64 - length / r));
+                [start, start + TAU]
+            }
+        };
+        let (spans, told) = laid_along(&self.row(run, faces).joint.path, placement)?;
+        let row = |[from, to]: [f64; 2]| {
+            let (asked, half) = (run[0] + 0.5 * (from + to) / r, 0.5 * (to - from) / r);
+            let mut turn = asked;
+            for &[a, b] in slits {
+                let (off, clear) = (wrapped(turn - 0.5 * (a + b)), half + 0.5 * (b - a));
+                if off.abs() < clear - 1e-9 {
+                    turn += clear.copysign(off) - off;
+                }
+            }
+            let own = [(PI - half) * r, (PI + half) * r];
+            let by = (turn - asked).abs() * r;
+            let told = (by > TOUCH).then_some(TackNotice::OffOpening { tack: 0, by });
+            Row { laid: Some((vec![own], told.into_iter().collect())), ..self.row([turn - PI, turn + PI], faces) }
+        };
+        Ok((spans.into_iter().map(row).collect(), told))
+    }
 }

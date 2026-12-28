@@ -278,7 +278,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         Accessory::Checked { label, value, hint, flagged } => return kit::checked_expr_row(ui, label, value, hint, flagged),
         Accessory::WeldSize(section) => super::weld::size(ui, section),
         Accessory::WeldTexture { label, pattern, note } => super::weld::texture_row(ui, label, pattern, note),
-        Accessory::SpotLooks { labels, selected } => super::weld::spot_looks(ui, labels, selected),
+        Accessory::SpotLooks { labels, selected, off } => super::weld::spot_looks(ui, labels, selected, off),
         Accessory::GroupHeading(label) => {
             kit::section_heading(ui, label);
         }

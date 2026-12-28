@@ -139,7 +139,7 @@ pub(super) fn process(host: &mut impl ToolBody, state: &mut WeldPanelState) {
 /// What a spot or seam builds as for its ISO 4063 process (T293's dispatch): 23 projection
 /// (spots only); 1x arc, 51 electron beam and 52 laser a fusion weld (a fusion seam over a web:
 /// stake), as a friction stir seam (43) does; 2x resistance, as 41 ultrasonic does.
-fn builds_as(kind: WeldType, process: &str) -> Option<&'static str> {
+pub(in crate::weld_panel) fn builds_as(kind: WeldType, process: &str) -> Option<&'static str> {
     if !matches!(kind, WeldType::Spot | WeldType::Seam) {
         return None;
     }
@@ -237,22 +237,67 @@ pub(super) fn passes(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     });
 }
 
-/// How a spot looks; the other types have nothing to choose here (their bead is as built).
+/// What a resistance seam shows (T353): its marks, the nugget between its two sheets, or both, and
+/// how deep the nugget goes. English for now, as the rest of the panel's new rows.
+fn seam_look(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    // the spot's looks that say the same: A marks, C marks and ball, B ball
+    const AS_SPOT: [usize; 3] = [0, 2, 1];
+    let current = AS_SPOT.iter().position(|look| *look == state.spot_look).unwrap_or(0);
+    let mut selected = current;
+    render(sink, [Field::choice("seam_look", "Look", &mut selected, &["Marks", "Marks + nugget", "Nugget"])]);
+    if selected != current {
+        state.spot_look = AS_SPOT.get(selected).copied().unwrap_or(0);
+    }
+    if state.nugget_drawn() {
+        render(sink, [Field::text("nugget_depth", "Nugget depth, % of each sheet", &mut state.nugget_depth, "50")]);
+    }
+}
+
+/// The melted zone of a fusion spot or seam: its shape, by its process unless chosen (Q132), and how deep
+/// it reaches into the last sheet (Q133).
+fn fusion_zone(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    let shapes = [tr!("ui.weld.fusion_shape.straight"), tr!("ui.weld.fusion_shape.tapered")];
+    // (an arc's own is straight, a beam's and friction stir's tapered: shown chosen, and kept as the process's)
+    let own = usize::from(!state.process.trim().starts_with('1'));
+    let built = state.fusion_shape.checked_sub(1).unwrap_or(own);
+    let mut selected = built;
+    render(sink, [Field::choice("fusion_shape", tr!("ui.weld.fusion_shape"), &mut selected, &shapes)]);
+    if selected != built {
+        state.fusion_shape = if selected == own { 0 } else { selected + 1 };
+    }
+    if state.fusion_depth_offered() {
+        render(
+            sink,
+            [Field::text("fusion_depth", tr!("ui.weld.fusion_depth"), &mut state.fusion_depth, "50").with_help(tr!("ui.weld.fusion_depth.help"))],
+        );
+    }
+}
+
+/// How a resistance spot or seam looks; the other types have nothing to choose here (their bead is
+/// as built).
 pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     state.penetration_shown = false;
     if !state.passes_shown_for() {
         state.passes_shown = false;
     }
+    if state.weld_type == WeldType::Seam && state.nugget_offered() {
+        group(host, "look", |sink| seam_look(sink, state));
+    }
+    if state.melts_sheets() {
+        group(host, "look", |sink| fusion_zone(sink, state));
+    }
     if state.weld_type != WeldType::Spot {
         return;
     }
+    // the six looks are a resistance spot's; a projection or a fusion spot has its own shape
+    let resistance = state.presses_sheets();
+    if !resistance && state.spot_points.len() < 2 {
+        return;
+    }
     group(host, "look", |sink| {
-        // the six looks are a resistance spot's; a projection or a fusion spot has its own shape
-        let resistance = state.process.starts_with('2') && !state.process.starts_with("23");
-        if state.weld_type == WeldType::Spot && !resistance {
-            let notes = [Report::Note("ui.weld.spot.two_sheets".to_owned(), tr!("ui.weld.spot.two_sheets").to_owned())];
-            render(sink, [Field::content("spot_notes", Content::Report(&notes))]);
-        } else if state.weld_type == WeldType::Spot {
+        if resistance {
+            // a ball is drawn between two sheets only (B, C)
+            let off: &[usize] = if state.stack_sheets.is_some_and(|n| n > 2) { &[1, 2] } else { &[] };
             let looks = [
                 "ui.weld.spot.marks",
                 "ui.weld.spot.ball",
@@ -264,7 +309,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             let labels = looks.map(tr);
             render(
                 sink,
-                [Field::accessory("spot_looks", crate::tool_form::Accessory::SpotLooks { labels: &labels, selected: &mut state.spot_look })],
+                [Field::accessory("spot_looks", crate::tool_form::Accessory::SpotLooks { labels: &labels, selected: &mut state.spot_look, off })],
             );
             let notes = [Report::Note("ui.weld.spot.two_sheets".to_owned(), tr!("ui.weld.spot.two_sheets").to_owned())];
             render(sink, [Field::content("spot_notes", Content::Report(&notes))]);

@@ -826,7 +826,8 @@ pub fn weld_corner_ghosts(settings: &WeldSettings, world: &ModelState, turned: &
 /// [`build_weld_preview_saving`], where `last` (a preview, the weld and the model it was built
 /// from) is this spot weld with fewer spots on this model: its beads as they are and only the
 /// spots `settings` adds built ([`solidcraft_doc::weld_build::spots_added`]), so a click builds
-/// one spot, not all of them again. A note the added spots repeat is told once.
+/// one spot, not all of them again. A note the added spots repeat is told once. Where one of them does
+/// not build, the whole weld is built: that one is left out there, told by its number among all.
 pub fn build_weld_preview_adding(
     settings: &mut WeldSettings,
     world: &Arc<ModelState>,
@@ -838,7 +839,10 @@ pub fn build_weld_preview_adding(
     let Some((mut alone, shown)) = reuse else {
         return build_weld_preview_saving(settings, world);
     };
-    let added = build_weld_preview_saving(&mut alone, world)?;
+    let left_out = |added: &WeldPreview| added.notices.iter().any(|n| matches!(n, WeldNotice::SpotLeftOut { .. }));
+    let Some(added) = build_weld_preview_saving(&mut alone, world).ok().filter(|added| !left_out(added)) else {
+        return build_weld_preview_saving(settings, world);
+    };
     let mut notes = shown.notes.clone();
     notes.extend(added.notes.into_iter().filter(|n| !shown.notes.contains(n)));
     // the added spots numbered on after the ones shown, for the panel's Instances (pg2-4)
@@ -938,6 +942,14 @@ pub fn weld_legs_per_throat(settings: &WeldSettings, world: &ModelState) -> [Opt
 pub fn weld_goes_curved(settings: &WeldSettings, world: &ModelState) -> bool {
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     solidcraft_doc::weld_build::curved::by_picks(settings, &parts)
+}
+
+/// The sheets a resistance spot or seam of `settings` presses on the model `world`, for the size the
+/// Weld panel proposes and the looks it offers ([`solidcraft_doc::weld_build::pressed_sheets`]). For a
+/// thread of its own, like the preview.
+pub fn weld_pressed_sheets(settings: &WeldSettings, world: &ModelState) -> Option<solidcraft_doc::weld_build::Pressed> {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::pressed_sheets(settings, &parts)
 }
 
 /// Why a weld of `settings` has no other side on the model `world`, for the Weld panel to grey

@@ -157,7 +157,7 @@ pub(super) fn size_rows<'a>(
                 value,
                 placeholder: placeholder(weld_type, letter, leg),
                 unit: if letter == "n" { tr!("ui.weld.unit.count") } else { unit },
-                hint: (weld_type == WeldType::Spot && letter == "d").then_some("ui.weld.size.proposed"),
+                hint: (weld_type == WeldType::Spot && pressed && letter == "d").then_some("ui.weld.size.proposed"),
             });
         }
     }

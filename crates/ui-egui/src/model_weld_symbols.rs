@@ -196,8 +196,8 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             let named: BTreeSet<&str> = record.settings.picks.values().flatten().filter_map(|pick| pick.body.as_deref()).collect();
             let read: Vec<(&str, &Body)> = if named.len() < 2 { parts } else { parts.into_iter().filter(|(n, _)| named.contains(n)).collect() };
             // a floating weld (T79) is drawn on its sketch path
-            let place = tie_of(record, &read).or_else(|| float_tie(&record.settings, &state)).map(stand);
-            let spots = spot_ties(&record.settings).into_iter().map(stand).collect();
+            let place = tie_of(record, &tie_parts(record, &parts)).or_else(|| float_tie(&record.settings, &state)).map(stand);
+            let spots: Vec<Stand> = spot_ties(&record.settings).into_iter().map(stand).collect();
             let name = record.label.clone().unwrap_or_else(|| format!("W{}", record.number));
             let look = record.settings.symbol_look.clone().unwrap_or_default();
             Some(Shown {

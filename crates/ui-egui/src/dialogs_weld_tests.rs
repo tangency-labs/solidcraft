@@ -478,6 +478,329 @@ fn partial_opens_with_its_depth_shown_and_short_of_a_thin_sheet_w452() {
     assert_eq!(state.panel.size.s, "2.5", "a depth typed stays");
 }
 
+/// B26-U4: a seam clicked on a skin over a web 8 wide opens as a beam's, the stake weld it is; resistance
+/// chosen after that stays; the proposed one goes back when two lapped sheets are clicked instead.
+#[test]
+fn a_seam_over_a_web_opens_as_a_beam_s_stake_weld() {
+    let mut app = app();
+    for (name, size, corner) in [
+        ("Web", [120, 8, 40], [0, -4, -40]),
+        ("Skin", [120, 60, 3], [0, -30, 0]),
+        ("Lo", [120, 60, 3], [0, 100, 0]),
+        ("Up", [120, 60, 3], [0, 100, 3]),
+    ] {
+        let [length, width, height] = size;
+        app.run("solid.box", json!({"length":length,"width":width,"height":height,"corner":corner,"operation":"new","body_name":name})).unwrap();
+    }
+    let world = app.session.world_state().unwrap();
+    let click = |name: &str, p: [f64; 3]| {
+        let body = &world.body(name).unwrap().body;
+        let index = (0..body.face_count())
+            .find(|&f| body.face_square_level(f, [0.0, 0.0, 1.0].into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+            .unwrap();
+        Sel::Face { body: name.into(), index, point: p.into() }
+    };
+    let (web, lap) = (click("Skin", [60.0, 0.0, 3.0]), click("Up", [60.0, 130.0, 6.0]));
+    let follow = |app: &mut SolveApp, d: &mut Dialog, on: &Sel, set: &dyn Fn(&mut WeldPanelState)| {
+        d.inputs[0].items = vec![on.clone()];
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        state.type_chosen = true;
+        set(&mut state.panel);
+        // (once to read the picks, once more with the process proposed)
+        follow_picks(app, d);
+        follow_picks(app, d);
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        (state.panel.process.clone(), state.panel.stake)
+    };
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    assert_eq!(follow(&mut app, &mut d, &web, &|p| p.pick_type(WeldType::Seam)), ("52".to_owned(), true));
+    assert_eq!(follow(&mut app, &mut d, &lap, &|_| ()), ("22".to_owned(), false));
+    assert_eq!(follow(&mut app, &mut d, &web, &|_| ()), ("52".to_owned(), true));
+    assert_eq!(follow(&mut app, &mut d, &web, &|p| p.process = "22".into()), ("22".to_owned(), true));
+}
+
+/// B36-U1, B43-U3: a solid that reads as sheet of one thickness (from STEP, or modelled) opens a fillet
+/// at that thickness too; a thick plate, a tube of thick wall and a machined part keep the a3.
+#[test]
+fn a_fillet_on_a_solid_that_reads_as_sheet_opens_at_its_thickness() {
+    let mut app = app();
+    let mut solid = |name: &str, corner: [f64; 3], size: [f64; 3], operation: &str| {
+        app.run(
+            "solid.box",
+            json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"operation":operation,"body_name":name}),
+        )
+        .unwrap();
+    };
+    solid("Thin", [0.0, 0.0, 0.0], [60.0, 40.0, 2.0], "new");
+    solid("Thick", [0.0, 100.0, 0.0], [60.0, 40.0, 8.0], "new");
+    // machined: a foot 3 thick, a wall 10 thick
+    solid("Machined", [0.0, 200.0, 0.0], [60.0, 40.0, 30.0], "new");
+    solid("Pocket", [10.0, 200.0, 3.0], [50.0, 40.0, 27.0], "cut");
+    // a sheet of 5 bent up at x 0: its bend's inside r5 and outside r10, both about x 10, z 10
+    solid("Bent", [0.0, 300.0, 0.0], [60.0, 40.0, 30.0], "new");
+    solid("Inside", [5.0, 300.0, 5.0], [55.0, 40.0, 25.0], "cut");
+    // a square tube 50 x 6, its corners r12 outside and r6 inside
+    solid("Tube", [0.0, 400.0, 0.0], [50.0, 50.0, 40.0], "new");
+    solid("Bore", [6.0, 406.0, 0.0], [38.0, 38.0, 40.0], "cut");
+    let mut round = |body: &str, edges: serde_json::Value, radius: f64| {
+        app.run("solid.fillet", json!({"body":body,"edges":edges,"radius":radius})).unwrap();
+    };
+    round("Bent", json!([[5, 320, 5]]), 5.0);
+    round("Bent", json!([[0, 320, 0]]), 10.0);
+    round("Tube", json!([[0, 400, 20], [50, 400, 20], [50, 450, 20], [0, 450, 20]]), 12.0);
+    round("Tube", json!([[6, 406, 20], [44, 406, 20], [44, 444, 20], [6, 444, 20]]), 6.0);
+
+    let opens = |parts: &[&str]| {
+        let picks: Vec<Sel> =
+            parts.iter().map(|body| Sel::Face { body: (*body).to_owned(), index: 0, point: cad_values::Vec3::new(0.0, 0.0, 0.0) }).collect();
+        let mut state = WeldDialog::default();
+        assert!(!sheet_fillet_size(&app, &mut state, &picks), "read at once in a test");
+        (state.panel.size.a, state.panel.size.z)
+    };
+    // the leg is the thickness, the throat that over root 2
+    let sheet = |a: &str, z: &str| (a.to_owned(), z.to_owned());
+    assert_eq!(opens(&["Thin"]), sheet("1.41", "2"));
+    assert_eq!(opens(&["Bent"]), sheet("3.54", "5"));
+    assert_eq!(opens(&["Bent", "Thin"]), sheet("1.41", "2"), "the thinnest of them");
+    assert_eq!(opens(&["Thick", "Bent"]), sheet("3.54", "5"), "a sheet on a thick plate");
+    let every = WeldDialog::default().panel.size;
+    for keeps in ["Thick", "Machined", "Tube"] {
+        assert_eq!(opens(&[keeps]), (every.a.clone(), every.z.clone()), "{keeps}");
+    }
+}
+
+/// W571 (W111): on sheet of any thickness a new fillet opens with the leg as long as the sheet is thick and the throat
+/// that over root 2, to 0.01 mm, and to 0.0001 inch in an inch design: 0.8 / 1.41421 = 0.566, 1/16 inch / 1.41421 = 0.0442.
+/// Every sheet as a sheet metal part tells its thickness; those no thicker than the leg every fillet opens with (4.24 mm;
+/// 0.1414 inch) read off a flat solid too. Of two sheets the thinner one, whichever is clicked first.
+#[test]
+fn a_fillet_opens_at_the_thickness_of_every_sheet_in_both_units_w571() {
+    let mut app = app();
+    let panel = |inch: bool| {
+        let mut state = WeldDialog::default();
+        if inch {
+            state.panel.in_unit(("in".into(), 25.4), |mm| {
+                format!("{}", (crate::ui_kit::parse_number(mm).unwrap_or(0.0) / 25.4 * 10.0).round() / 10.0)
+            });
+        }
+        state
+    };
+    let pick = |body: &str| Sel::Face { body: body.to_owned(), index: 0, point: cad_values::Vec3::new(0.0, 0.0, 0.0) };
+    let mut wrong: Vec<String> = Vec::new();
+    let mut check = |what: String, state: &WeldDialog, a: &str, z: &str| {
+        let size = &state.panel.size;
+        if (size.a.as_str(), size.z.as_str()) != (a, z) {
+            wrong.push(format!("{what}: a {} z {} for a {a} z {z}", size.a, size.z));
+        }
+    };
+    for (k, (t, inch, a, z)) in [
+        (0.8, false, "0.57", "0.8"),
+        (1.0, false, "0.71", "1"),
+        (1.2, false, "0.85", "1.2"),
+        (1.5, false, "1.06", "1.5"),
+        (2.0, false, "1.41", "2"),
+        (2.5, false, "1.77", "2.5"),
+        (3.0, false, "2.12", "3"),
+        (4.0, false, "2.83", "4"),
+        (5.0, false, "3.54", "5"),
+        (0.0299, true, "0.0211", "0.0299"),
+        (0.0625, true, "0.0442", "0.0625"),
+        (0.1196, true, "0.0846", "0.1196"),
+        (0.125, true, "0.0884", "0.125"),
+        (0.1875, true, "0.1326", "0.1875"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mm, unit, most) = if inch { (t * 25.4, "inch", 0.1414) } else { (t, "mm", 4.24) };
+        let mut state = panel(inch);
+        open_at_sheet(&mut state.panel, Some(mm));
+        check(format!("sheet of {t} {unit}"), &state, a, z);
+        if t < most {
+            let (name, y) = (format!("Sheet{k}"), 100.0 * k as f64);
+            app.run("solid.box", json!({"length":60.0,"width":40.0,"height":mm,"corner":[0.0, y, 0.0],"operation":"new","body_name":&name})).unwrap();
+            let mut state = panel(inch);
+            sheet_fillet_size(&app, &mut state, &[pick(&name)]);
+            check(format!("solid of {t} {unit}"), &state, a, z);
+        }
+    }
+    for picks in [["Sheet0", "Sheet6"], ["Sheet6", "Sheet0"]] {
+        let mut state = panel(false);
+        sheet_fillet_size(&app, &mut state, &picks.map(pick));
+        check(format!("0.8 and 3 mm, {} first", picks[0]), &state, "0.57", "0.8");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// B25-U4: a resistance spot on 4 on 6 mm opens at 5 x root 4 = 10, not at 5; an arc spot, whose
+/// size that rule is not for, at the size every spot opens with; a size typed stays when a second
+/// spot is clicked.
+#[test]
+fn a_spot_opens_at_five_root_t_of_the_thinnest_sheet() {
+    let mut app = app();
+    app.run("solid.box", json!({"length":80,"width":60,"height":6,"corner":[0,0,0],"operation":"new","body_name":"Lo"})).unwrap();
+    app.run("solid.box", json!({"length":80,"width":60,"height":4,"corner":[0,0,6],"operation":"new","body_name":"Up"})).unwrap();
+    let world = app.session.world_state().unwrap();
+    let up = &world.body("Up").unwrap().body;
+    let top = (0..up.face_count())
+        .find(|&f| up.face_square_level(f, [0.0, 0.0, 1.0].into(), [40.0, 30.0, 10.0].into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+        .unwrap();
+    let click = |x: f64| Sel::Face { body: "Up".into(), index: top, point: cad_values::Vec3::new(x, 30.0, 10.0) };
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let mut follow = |d: &mut Dialog, set: &dyn Fn(&mut WeldPanelState)| {
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        set(&mut state.panel);
+        follow_picks(&mut app, d);
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        (state.panel.size.d.clone(), state.panel.stack_sheets)
+    };
+    d.inputs[0].items = vec![click(25.0)];
+    assert_eq!(follow(&mut d, &|p| p.pick_type(WeldType::Spot)), ("10".to_owned(), Some(2)));
+    assert_eq!(request(&d).unwrap()["size"]["d"], json!("10"));
+    assert_eq!(follow(&mut d, &|p| p.process = "141".into()), ("5.0".to_owned(), None));
+    assert_eq!(follow(&mut d, &|p| p.process = "41".into()), ("10".to_owned(), Some(2)));
+    d.inputs[0].items.push(click(55.0));
+    assert_eq!(follow(&mut d, &|p| p.size.d = "7".into()), ("7".to_owned(), Some(2)));
+}
+
+/// Two 1.5 mm sheets: a spot in the middle opens at 5 x root 1.5 = 6.12; a second one 1 mm from the edge
+/// holds both to 2 x 1 = 2, and the panel knows which spot, how near and what is proposed, to tell it. A size
+/// typed is the user's: nothing is told.
+#[test]
+fn a_spot_near_an_edge_that_holds_the_size_of_all_is_told_w489() {
+    let mut app = app();
+    for (name, z) in [("Lo", 0.0), ("Up", 1.5)] {
+        app.run("solid.box", json!({"length":80,"width":60,"height":1.5,"corner":[0,0,z],"operation":"new","body_name":name})).unwrap();
+    }
+    let world = app.session.world_state().unwrap();
+    let up = &world.body("Up").unwrap().body;
+    let top = (0..up.face_count())
+        .find(|&f| up.face_square_level(f, [0.0, 0.0, 1.0].into(), [40.0, 30.0, 3.0].into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+        .unwrap();
+    let click = |x: f64| Sel::Face { body: "Up".into(), index: top, point: cad_values::Vec3::new(x, 30.0, 3.0) };
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let mut follow = |d: &mut Dialog, set: &dyn Fn(&mut WeldPanelState)| {
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        set(&mut state.panel);
+        follow_picks(&mut app, d);
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        (state.panel.size.d.clone(), state.panel.held_spot())
+    };
+    d.inputs[0].items = vec![click(40.0)];
+    assert_eq!(follow(&mut d, &|p| p.pick_type(WeldType::Spot)), ("6.12".to_owned(), None));
+    d.inputs[0].items.push(click(1.0));
+    let (size, held) = follow(&mut d, &|_| {});
+    let held = held.expect("held by the second spot");
+    assert_eq!((size.as_str(), held.spot), ("2", 2));
+    assert!((held.room - 1.0).abs() < 1e-6 && (held.proposed - 5.0 * 1.5_f64.sqrt()).abs() < 1e-6, "{held:?}");
+    assert_eq!(follow(&mut d, &|p| p.size.d = "3".into()), ("3".to_owned(), None));
+}
+
+/// Q132, Q133: the depth and the shape of a fusion weld's melted zone reach weld.create, by its process and
+/// half unless set; a resistance weld has neither, a stake weld its shape alone. Edit Weld brings them back.
+#[test]
+fn a_fusion_weld_s_depth_and_shape_are_sent_and_come_back_w870() {
+    let mut state = WeldDialog::default();
+    let sent = |state: &WeldDialog| params(state).map(|p| (p["fusion_depth"].clone(), p["fusion_shape"].clone()));
+    for kind in [WeldType::Spot, WeldType::Seam] {
+        state.panel.pick_type(kind);
+        assert_eq!(sent(&state).unwrap(), (Value::Null, Value::Null), "pressed");
+        state.panel.process = "52".into();
+        (state.panel.fusion_depth, state.panel.fusion_shape) = ("50".into(), 0);
+        assert_eq!(sent(&state).unwrap(), (json!(0.5), Value::Null));
+        (state.panel.fusion_depth, state.panel.fusion_shape) = ("100 %".into(), 1);
+        assert_eq!(sent(&state).unwrap(), (json!(1.0), json!("straight")));
+        for wrong in ["0", "120", "abc"] {
+            state.panel.fusion_depth = wrong.into();
+            assert!(sent(&state).is_err(), "{wrong}");
+        }
+    }
+    state.panel.stake = true;
+    assert_eq!(sent(&state).unwrap(), (Value::Null, json!("straight")), "a stake weld's depth is its s");
+
+    let mut app = app();
+    let weld = json!({"weld_type":"seam","process":"141","size":{"w":"6 mm"},"fusion_depth":0.3,"fusion_shape":"tapered"});
+    let id = saved_unplaced(&mut app.session, &weld);
+    edit(&mut app, id);
+    let kept = app.session.weld_settings(&request(app.dialog.as_ref().unwrap()).unwrap()).unwrap();
+    assert_eq!((kept.fusion_depth, kept.fusion_shape.as_deref()), (Some(0.3), Some("tapered")));
+    // back to By process: the shape goes, the depth stays (H16)
+    let Kind::Weld(state) = &mut app.dialog.as_mut().unwrap().kind else { panic!() };
+    // (as every frame drawn sets it)
+    state.panel.editing = true;
+    state.panel.fusion_shape = 0;
+    let sent = request(app.dialog.as_ref().unwrap()).unwrap();
+    let now = app.session.weld_settings(&sent).unwrap();
+    assert_eq!((now.fusion_depth, now.fusion_shape), (Some(0.3), None));
+}
+
+/// W15: the shape of a projection weld's projections reaches weld.create, with what is typed beside it alone; the
+/// sheets are read with nothing typed too; a saved shape opens as it was, and a resistance spot sends none.
+#[test]
+fn long_and_ring_projections_are_sent_w15() {
+    let mut state = WeldDialog::default();
+    state.panel.pick_type(WeldType::Spot);
+    let sent = |state: &WeldDialog| params(state).unwrap()["projection"].clone();
+    assert_eq!(sent(&state), Value::Null);
+    state.panel.process = "23".into();
+    assert_eq!(sent(&state), json!({"shape":"round"}));
+    state.panel.projection.shape = 2;
+    assert_eq!(sent(&state), json!({"shape":"ring"}));
+    assert!(WeldPanelState::for_sheets(json!({"projection": sent(&state)}))["projection"]["inner"].is_string());
+    state.panel.projection.shape = 1;
+    (state.panel.projection.length, state.panel.projection.angle) = ("9".into(), "30".into());
+    assert_eq!(sent(&state), json!({"shape":"long","length":"9","angle":30.0}));
+    let form = state.panel.projection_form();
+    assert_eq!(form, Some(solidcraft_engine::doc::weld_projected::ProjectionForm::Long { length: 9.0, angle: 30.0 }));
+    let mut again = WeldDialog::default();
+    again.panel.pick_type(WeldType::Spot);
+    again.panel.process = "23".into();
+    again.panel.load_projection(form);
+    assert_eq!(sent(&again), sent(&state));
+}
+
+
+#[test]
+/// w872: a resistance seam's row of spots reaches weld.create with the pitch proposed for its sheets (25.4 / 7 = 3.6286,
+/// cut to 3.62) or the one typed; nothing before the sheets are read, on a web's edge, or where the sheets take none.
+fn a_seam_s_row_of_spots_is_sent_with_its_pitch_w872() {
+    let mut state = WeldDialog::default();
+    state.panel.pick_type(WeldType::Seam);
+    let sent = |state: &WeldDialog| params(state).map(|p| p.get("seam_pitch").cloned());
+    let read = |row: bool| Some(Pressed { sheets: 2, diameter: None, held: None, nugget: true, row, pitch: Some(25.4 / 7.0) });
+    assert_eq!(sent(&state).unwrap(), None);
+    state.panel.seam_row = 1;
+    assert_eq!(sent(&state).unwrap(), None, "no sheets read yet");
+    take_sheets(&mut state, read(true));
+    assert_eq!(sent(&state).unwrap(), Some(json!("3.62")));
+    state.panel.seam_pitch = "6".into();
+    take_sheets(&mut state, read(true));
+    assert_eq!(sent(&state).unwrap(), Some(json!("6")), "a pitch typed stays");
+    for wrong in ["", "0"] {
+        state.panel.seam_pitch = wrong.into();
+        assert!(sent(&state).is_err(), "{wrong:?}");
+    }
+    state.panel.seam_pitch = "6".into();
+    take_sheets(&mut state, read(false));
+    assert_eq!(sent(&state).unwrap(), None, "round two tubes");
+    take_sheets(&mut state, read(true));
+    state.panel.stake = true;
+    assert_eq!(sent(&state).unwrap(), None, "on a web's edge");
+    state.panel.stake = false;
+
+    let mut app = app();
+    let weld = json!({"weld_type":"seam","process":"22","size":{"w":"5 mm"},"seam_pitch":"7 mm"});
+    let id = saved_unplaced(&mut app.session, &weld);
+    edit(&mut app, id);
+    let kept = |app: &SolveApp| app.session.weld_settings(&request(app.dialog.as_ref().unwrap()).unwrap()).unwrap().seam_pitch;
+    assert_eq!(kept(&app), Some(7.0));
+    let Some(Kind::Weld(state)) = app.dialog.as_mut().map(|d| &mut d.kind) else { panic!() };
+    // (as every frame drawn sets it)
+    state.panel.editing = true;
+    state.panel.seam_row = 0;
+    assert_eq!(kept(&app), None, "back to one band");
+}
+
 #[test]
 fn weld_clicks_choose_the_type_and_the_panel_previews_its_bead() {
     use crate::weld_panel::WeldType;

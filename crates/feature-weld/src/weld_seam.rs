@@ -67,22 +67,24 @@
 //!
 //! # Not covered
 //!
-//! An arc of a whole circle is refused (give it as two arcs). On curved sheets: the nugget, and
-//! spots at a pitch, are not built yet; a seam whose faces turn past a quarter turn from the
-//! start's line (round most of a tube, say) is refused: split it where the sheet curves away. On
-//! sheets as found: curved sheets keep refusing a gap or an overlap, as
-//! [`crate::weld_spot::spot_site_curved`] does, naming the size measured and the fix.
+//! An arc of a whole circle is refused (give it as two arcs). On curved sheets the spots' pitch is
+//! measured on the path as seen along the start's line, a little longer on the sheet; and on round
+//! sheets the nugget but along one straight run, level along their axis or square to it
+//! ([`nugget_builds`]), is not built yet; a seam whose faces turn past a quarter turn from the
+//! start's line (round most of a tube, say) is refused: split it where the sheet curves away.
 
+use crate::weld_surfacing::one_skin;
 use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
-use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, affine, thicken};
+use solidcraft_kernel::{Body, BoolOp, FaceSurface, KernelError, PointClass, affine, face_surface, thicken};
 
 use crate::weld_repeat;
+use crate::weld_rolled::{Round, cross};
 use crate::weld_spot::{
-    MARKS, MarkTop, SpotNotice, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotSite, SpotZone, apart_on_curved, check_sheets, crossed_sheets,
-    positive, reach as sheet_reach, spot_site, spot_site_as_found, spot_site_curved, stack_reach,
+    MARKS, MarkTop, SpotNotice, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotSite, SpotZone, all_planes, along, check_sheets, crossed_sheets,
+    curved_site as curved_spot, cut_down, hundredth, positive, reach as sheet_reach, spot_site, spot_site_as_found, stack_reach, told_by_surface,
 };
 
 /// Why a seam is refused.
@@ -101,12 +103,16 @@ pub enum SeamRefusal {
     JointOnOtherFaces { joint: usize },
     /// Arc `piece` turns tighter than the seam's edge zone: its radius is no more than half the
     /// edge zone's width. `fits` is the largest seam width it takes.
-    #[error("arc {piece} of the seam turns tighter than the seam is wide; at most {fits} fits")]
+    #[error("arc {piece} of the seam turns tighter than the seam is wide; at most {} fits", hundredth(.fits))]
     ArcTighterThanSeam { piece: usize, fits: f64 },
     /// Along piece `piece`, a seam of `width` passes the boundary of record face `face` of sheet
     /// `sheet`: an edge lies closer to the path than half the width. `fits` is the largest width
     /// that fits there.
-    #[error("along piece {piece}, a seam of width {width} passes the edge of face {face} of sheet {sheet}; at most {fits} fits")]
+    #[error(
+        "along piece {piece}, a seam of width {} passes the edge of face {face} of sheet {sheet}; at most {} fits",
+        hundredth(.width),
+        hundredth(.fits)
+    )]
     PastFaceEdge { piece: usize, sheet: usize, face: usize, width: f64, fits: f64 },
     /// How far the edges of record face `face` of sheet `sheet` lie from piece `piece` was not
     /// found, so the seam's room cannot be checked.
@@ -122,7 +128,7 @@ pub enum SeamRefusal {
     EdgeInsideSeam { sheet: usize, face: usize },
     /// The nugget would reach deeper into a sheet than half the seam's width, where its circular
     /// sides would bulge past the band. `fits` is the largest depth fraction that fits.
-    #[error("a seam nugget this deep is deeper than half the seam's width; at most {fits} of each sheet fits")]
+    #[error("the seam's nugget is deeper than half the seam's width: at most {} % of each sheet fits", percent(.fits))]
     NuggetDeeperThanWide { fits: f64 },
     /// Something not built on curved sheets yet, named.
     #[error("{0} on curved sheets is not built yet")]
@@ -139,6 +145,11 @@ pub enum SeamRefusal {
 }
 
 type Result<T> = std::result::Result<T, SeamRefusal>;
+
+/// A fraction in whole percent, never rounded up.
+fn percent(fraction: &f64) -> f64 {
+    cut_down(fraction * 100.0, 1.0)
+}
 
 fn bad<T>(why: &'static str) -> Result<T> {
     Err(SeamRefusal::Invalid(why))
@@ -573,20 +584,31 @@ fn on_joints(sheets: &[&Body], first: SpotSite, start: [f64; 3], path: &[SeamPie
 ///
 /// # Errors
 /// [`SeamRefusal::Invalid`] for an empty path or a path point that is not finite;
-/// [`SeamRefusal::AtJoint`] with [`spot_site_curved`]'s refusal at the start, and at a later
+/// [`SeamRefusal::AtJoint`] with [`crate::weld_spot::spot_site_curved`]'s refusal at the start, and at a later
 /// joint [`SpotRefusal::PointOffFace`] off the picked face or the sheets apart or overlapping
 /// along the line there; [`SeamRefusal::ArcTighterThanSeam`]; [`SeamRefusal::FaceNotSingleValued`] and
 /// [`SeamRefusal::EdgeInsideSeam`] where the stack does not take the seam. The errors of the
 /// kernel calls otherwise.
 pub fn seam_site_curved(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], path: &[SeamPiece], width: f64) -> Result<SeamSite> {
+    curved_site(sheets, picked, face, start, path, width, true).map(|found| found.site)
+}
+
+/// [`seam_site_curved`] when `strict`, else the same on sheets as found: a gap or an overlap builds
+/// and comes back as a notice past the zone tolerance, the largest read at the joints and at the
+/// middle of each piece. It is read there as at the start, along the picked face's own normal: along
+/// the start's line a gap looks wider the more the sheet has turned.
+///
+/// shortcut: a gap that is widest elsewhere than at those places is told as the largest of them; read
+/// more places if a user meets one.
+fn curved_site(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], path: &[SeamPiece], width: f64, strict: bool) -> Result<SeamFound> {
     if path.is_empty() {
         return bad("a seam with no path");
     }
     if !std::iter::once(start).chain(path.iter().map(SeamPiece::to)).flatten().all(f64::is_finite) {
         return bad("a seam path point that is not finite");
     }
-    let first = spot_site_curved(sheets, picked, face, start, width).map_err(|why| SeamRefusal::AtJoint { joint: 0, why })?;
-    let u = first.normal;
+    let first = curved_spot(sheets, picked, face, start, width, strict).map_err(|why| SeamRefusal::AtJoint { joint: 0, why })?;
+    let u = first.site.normal;
     let tol = profiles::zone_tolerance()?;
     // every joint picked on the picked face, as the start is: a point off it would be seen along
     // the line as if it were on it
@@ -617,15 +639,30 @@ pub fn seam_site_curved(sheets: &[&Body], picked: usize, face: usize, start: [f6
             return Err(SeamRefusal::ArcTighterThanSeam { piece: i, fits: radius * width / edge });
         }
     }
-    let room = column_room(sheets, &first.sheets, &laid, u, width, tol)?;
+    let room = column_room(sheets, &first.site.sheets, &laid, u, width, tol)?;
     // the sheets touching along the line at every joint, as at the start (each face crossed is
     // single-valued over the column now): a curved sheet that lifts away from the next one along
-    // the seam is refused
-    for (i, piece) in path.iter().enumerate() {
-        crossed_sheets(sheets, on, face, piece.to(), u, scale(u, -1.0), tol, true).map_err(|why| SeamRefusal::AtJoint { joint: i + 1, why })?;
+    // the seam is refused when `strict`, else told
+    let mut notices = Vec::new();
+    keep_largest(&mut notices, &first.notices);
+    for (i, (piece, seen)) in path.iter().zip(&laid).enumerate() {
+        let at = |why: SpotRefusal| SeamRefusal::AtJoint { joint: i + 1, why };
+        let off = |p: [f64; 3], way: [f64; 3]| crossed_sheets(sheets, on, face, p, way, scale(way, -1.0), tol, strict).map(|(_, _, notices)| notices);
+        if strict {
+            off(piece.to(), u).map_err(at)?;
+            continue;
+        }
+        let from = along(seen.middle()?, u, -sheet_reach(on, width).map_err(at)?);
+        let middle = on.face_hits_by_ray(from, u)?.into_iter().find(|h| one_skin(on, face, h.face)).map(|h| h.point);
+        for p in middle.into_iter().chain([piece.to()]) {
+            let own = on.face_normal_at(face, p.into())?.map_or(u, |n| [-n.x, -n.y, -n.z]);
+            keep_largest(&mut notices, &off(p, own).or_else(|_| off(p, u)).map_err(at)?);
+        }
     }
-    let shift = sub(first.at, start);
-    Ok(SeamSite { start: first.at, path: seen.iter().map(|p| p.moved(shift)).collect(), normal: u, sheets: first.sheets, room })
+    let shift = sub(first.site.at, start);
+    let site = SeamSite { start: first.site.at, path: seen.iter().map(|p| p.moved(shift)).collect(), normal: u, sheets: first.site.sheets, room };
+    let gaps = if notices.is_empty() { Vec::new() } else { first.fit.gaps };
+    Ok(SeamFound { site, notices, gaps })
 }
 
 /// The room [`SeamSite::room`] of a seam of `width` along `laid`, seen along unit `u`, on the faces
@@ -639,8 +676,10 @@ pub fn seam_site_curved(sheets: &[&Body], picked: usize, face: usize, start: [f6
 fn column_room(sheets: &[&Body], on: &[SpotSheet], laid: &[Laid], u: [f64; 3], width: f64, tol: f64) -> Result<f64> {
     let (band, edge) = (width / 2.0, MARKS.edge * width / 2.0);
     let quarter = affine::rotation([0.0; 3], u, FRAC_PI_2)?;
-    let reach = column_reach(sheets, on, laid, width)?;
+    let reach = column_reach(sheets, on, laid, u, width)?;
+    let ends = (start_of(laid)?, [-reach, reach], tol);
     let wide = column(laid, u, &quarter, edge, reach)?;
+    let strips = strips(laid, u, reach)?;
     let mut narrow: Option<Body> = None;
     let mut room = f64::INFINITY;
     for s in on {
@@ -648,8 +687,14 @@ fn column_room(sheets: &[&Body], on: &[SpotSheet], laid: &[Laid], u: [f64; 3], w
             return bad("a sheet of the site not in the list");
         };
         for f in [s.near, s.far] {
+            // a flat or a round face says so itself; any other is cut to prove it
+            if let Some(strips) = &strips
+                && clear_by_surface(b, f, laid, strips, u, [edge, reach], tol)?
+            {
+                continue;
+            }
             let sheet = face_sheet(b, f, tol)?;
-            if under(&sheet, &wide, u)? == Under::Fits {
+            if under(&sheet, &wide, u, ends)? == Under::Fits {
                 continue;
             }
             // the edge zone does not fit: the band must
@@ -659,7 +704,7 @@ fn column_room(sheets: &[&Body], on: &[SpotSheet], laid: &[Laid], u: [f64; 3], w
             let Some(narrow) = narrow.as_ref() else {
                 return bad("a seam column not built");
             };
-            match under(&sheet, narrow, u)? {
+            match under(&sheet, narrow, u, ends)? {
                 Under::Fits => room = band,
                 Under::EdgeInside => return Err(SeamRefusal::EdgeInsideSeam { sheet: s.sheet, face: f }),
                 Under::NotSingleValued => return Err(SeamRefusal::FaceNotSingleValued { sheet: s.sheet, face: f }),
@@ -667,6 +712,62 @@ fn column_room(sheets: &[&Body], on: &[SpotSheet], laid: &[Laid], u: [f64; 3], w
         }
     }
     Ok(room)
+}
+
+/// Each piece of `laid` as the flat strip it sweeps along unit `u`, `reach` each way: the column of a
+/// radius is all within that radius of them. `None` where a piece is an arc.
+fn strips(laid: &[Laid], u: [f64; 3], reach: f64) -> Result<Option<Vec<Body>>> {
+    let mut out = Vec::new();
+    for piece in laid {
+        let Laid::Line { a, b, .. } = *piece else { return Ok(None) };
+        let [low, high] = [-reach, reach].map(|s| scale(u, s));
+        let (p, q, r, s) = (add(a, low), add(b, low), add(b, high), add(a, high));
+        out.push(profiles::planar_faces(&[line(p, q), line(q, r), line(r, s), line(s, p)])?);
+    }
+    Ok(Some(out))
+}
+
+/// Whether face `f` of `b` fits the column `edge` wide and `reach` long of the straight pieces `laid`
+/// ([`Under::Fits`]) by its surface and its edges alone: a plane, or a cylinder within an eighth of a
+/// turn of the line ([`told_by_surface`]), is one single-valued piece in the column; the face holds the
+/// path's start, so with none of its edges in the column (`strips`) it holds all of that piece. False
+/// where they do not say.
+fn clear_by_surface(b: &Body, f: usize, laid: &[Laid], strips: &[Body], u: [f64; 3], [edge, reach]: [f64; 2], tol: f64) -> Result<bool> {
+    let start = start_of(laid)?;
+    let across = match face_surface(b, f) {
+        Some(FaceSurface::Plane { .. }) => edge,
+        Some(FaceSurface::Cylinder { axis, .. }) => {
+            let [low, high] = spread(laid, start, cross(u, axis.vec().into()));
+            high.max(-low) + edge
+        }
+        _ => return Ok(false),
+    };
+    let hits = b.face_hits_by_ray(along(start, u, -reach), u)?;
+    let Some(at) = hits.iter().find(|h| h.face == f).map(|h| h.point) else { return Ok(false) };
+    if !told_by_surface(b, f, at, u, across, tol).map_err(|why| SeamRefusal::AtJoint { joint: 0, why })? {
+        return Ok(false);
+    }
+    for e in b.rim_edges(&[f])? {
+        for strip in strips {
+            if strip.closest_to_edge_of(&[0], &[], b, e)?.is_none_or(|c| c.distance < edge + tol) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// How far the path `laid` reaches from `from` along the unit direction `way`, lowest and highest (an
+/// arc: its whole circle).
+fn spread(laid: &[Laid], from: [f64; 3], way: [f64; 3]) -> [f64; 2] {
+    let level = |p: [f64; 3]| dot(sub(p, from), way);
+    laid.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], piece| {
+        let [a, b] = match *piece {
+            Laid::Line { a, b, .. } => [level(a).min(level(b)), level(a).max(level(b))],
+            Laid::Arc { c, radius, .. } => [level(c) - radius, level(c) + radius],
+        };
+        [low.min(a), high.max(b)]
+    })
 }
 
 /// A seam's site on sheets as found: the site, and what to tell the user.
@@ -697,16 +798,15 @@ pub struct SeamFound {
 /// is a sinusoid of the angle and can peak elsewhere between its ends than the middle; its three
 /// readings fix it, so solve for its peak if a user meets one off by more than the middle shows.
 ///
-/// On sheets that are not flat, the site is [`seam_site_curved`]'s where the sheets touch along
-/// the line at every joint, with nothing to tell; where they do not, the seam is refused with the
-/// gap or overlap measured and the fix (W24: curved sheets as found come later).
+/// On sheets that are not flat, the site is [`seam_site_curved`]'s, a gap or an overlap told in the
+/// same way (W81).
 ///
 /// # Errors
 /// [`SeamRefusal::Invalid`] for an empty path or a path point that is not finite;
 /// [`SeamRefusal::AtJoint`] with [`spot_site_as_found`]'s refusal at a joint (an arc's middle named
 /// by the joint the arc ends at); [`seam_site`]'s where nothing was off; on curved sheets
-/// [`seam_site_curved`]'s, with [`SpotRefusal::CurvedApart`] or [`SpotRefusal::CurvedOverlap`] in
-/// place of the sheets apart or overlapping; [`SeamRefusal::JointOnOtherFaces`], [`SeamRefusal::ArcTighterThanSeam`],
+/// [`seam_site_curved`]'s, but for the sheets apart or overlapping;
+/// [`SeamRefusal::JointOnOtherFaces`], [`SeamRefusal::ArcTighterThanSeam`],
 /// [`SeamRefusal::EdgeInsideSeam`] and [`SeamRefusal::FaceNotSingleValued`] where the stack does
 /// not take the seam. The errors of the kernel calls otherwise.
 pub fn seam_site_as_found(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], path: &[SeamPiece], width: f64) -> Result<SeamFound> {
@@ -718,30 +818,8 @@ pub fn seam_site_as_found(sheets: &[&Body], picked: usize, face: usize, start: [
         return bad("a seam path point that is not finite");
     }
     match flat_as_found(sheets, picked, face, start, path, width) {
-        Err(SeamRefusal::AtJoint { why: SpotRefusal::FaceNotFlat { .. }, .. }) => curved_as_found(sheets, picked, face, &joints, path, width),
+        Err(SeamRefusal::AtJoint { why: SpotRefusal::FaceNotFlat { .. }, .. }) => curved_site(sheets, picked, face, start, path, width, false),
         found => found,
-    }
-}
-
-/// [`seam_site_as_found`] on sheets that may be curved: [`seam_site_curved`]'s site where the sheets
-/// touch along the line at every joint, with nothing to tell; where they do not, refused with the
-/// gap or overlap measured there and the fix ([`apart_on_curved`]).
-fn curved_as_found(sheets: &[&Body], picked: usize, face: usize, joints: &[[f64; 3]], path: &[SeamPiece], width: f64) -> Result<SeamFound> {
-    let Some(&start) = joints.first() else {
-        return bad("a seam with no path");
-    };
-    match seam_site_curved(sheets, picked, face, start, path, width) {
-        Ok(site) => Ok(SeamFound { site, notices: Vec::new(), gaps: Vec::new() }),
-        Err(refused @ SeamRefusal::AtJoint { joint, why: SpotRefusal::SheetsApart { .. } | SpotRefusal::SheetsOverlap { .. } }) => {
-            let Some(&p) = joints.get(joint) else {
-                return Err(refused);
-            };
-            match apart_on_curved(sheets, picked, face, p, width).map_err(|why| SeamRefusal::AtJoint { joint, why })? {
-                Some(why) => Err(SeamRefusal::AtJoint { joint, why }),
-                None => Err(refused),
-            }
-        }
-        Err(e) => Err(e),
     }
 }
 
@@ -756,8 +834,8 @@ fn flat_as_found(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], 
     // each named by the joint the piece ends at
     let mut points = Vec::new();
     for (i, piece) in laid.iter().enumerate() {
-        if let Laid::Arc { a, c, axis, sweep, .. } = *piece {
-            points.push((i + 1, affine::apply_point(&affine::rotation(c, axis, sweep / 2.0)?, a)));
+        if matches!(piece, Laid::Arc { .. }) {
+            points.push((i + 1, piece.middle()?));
         }
         let (_, b) = piece.ends();
         points.push((i + 1, b));
@@ -904,7 +982,7 @@ fn marks_on_faces(sheets: &[&Body], site: &SeamSite, width: f64) -> Result<Seam>
     let mut radii = [MARKS.core, MARKS.band, MARKS.edge].map(|f| f * width / 2.0);
     radii[2] = radii[2].min(site.room).max(radii[1]);
     let quarter = affine::rotation([0.0; 3], u, FRAC_PI_2)?;
-    let reach = column_reach(sheets, &site.sheets, &laid, width)?;
+    let reach = column_reach(sheets, &site.sheets, &laid, u, width)?;
     let (Some(lower), Some(upper)) = (site.sheets.first(), site.sheets.last()) else {
         return bad("fewer than two sheets");
     };
@@ -943,9 +1021,75 @@ fn marks_on_faces(sheets: &[&Body], site: &SeamSite, width: f64) -> Result<Seam>
     Ok(Seam { pieces, notices })
 }
 
-/// How far a seam's column reaches each way along its line: past every sheet of the site and
-/// the path's whole length, however far apart the sheets lie (sheets as found).
-fn column_reach(sheets: &[&Body], on: &[SpotSheet], laid: &[Laid], width: f64) -> Result<f64> {
+/// [`marks_on_faces`]' pieces where both outer faces are round: each zone is the part of a plain skin on
+/// the face's cylinder in the zone's column, and a seam of the same path elsewhere on them (its lengths)
+/// is the first one moved. The site has proved that the faces hold the column. `None` on any other face,
+/// or where the path comes too near a quarter turn round one for its skin.
+fn rolled_marks(sheets: &[&Body], site: &SeamSite, laid: &[Laid], radii: [f64; 3], h: f64, reach: f64, look: SeamLook) -> Result<Option<Vec<SpotPiece>>> {
+    let (tol, start, u) = (profiles::zone_tolerance()?, site.start, site.normal);
+    let (Some(lower), Some(upper)) = (site.sheets.first(), site.sheets.last()) else {
+        return bad("fewer than two sheets");
+    };
+    let (Some(&b_low), Some(&b_up)) = (sheets.get(lower.sheet), sheets.get(upper.sheet)) else {
+        return bad("a sheet of the site not in the list");
+    };
+    let (Some(up), Some(low)) = (Round::at(b_up, upper.far, start, u, tol), Round::at(b_low, lower.near, start, u, tol)) else {
+        return Ok(None);
+    };
+    let past = |face: &Round| {
+        let [a, b] = spread(laid, start, cross(u, face.axis));
+        // the column's wall must meet the skin's before the skin's ends, a quarter turn round
+        b.max(-a) + radii[2] + h > face.radius - h
+    };
+    if past(&up) || past(&low) {
+        return Ok(None);
+    }
+    let axes = [up.axis, cross(u, up.axis), u];
+    let mut sizes: Vec<f64> = laid.iter().flat_map(|piece| piece.numbers(start, axes)).collect();
+    sizes.extend(radii);
+    sizes.extend([h, look.pitch()]);
+    for face in [&up, &low] {
+        sizes.extend([face.radius, dot(sub(start, face.centre), u)]);
+        sizes.extend(axes.map(|axis| dot(axis, face.axis)));
+    }
+    let build = || -> Result<Vec<SpotPiece>> {
+        let quarter = affine::rotation([0.0; 3], u, FRAC_PI_2)?;
+        let (mut rings, mut within, mut inner) = (Vec::new(), None, 0.0);
+        for (zone, outer) in [SpotZone::Core, SpotZone::Band, SpotZone::Edge].into_iter().zip(radii) {
+            // an edge zone held to the band's width (no room past it) is not drawn
+            if outer - inner >= tol {
+                let solid = zone_column(laid, u, &quarter, outer, reach, look, tol)?;
+                rings.push((zone, if let Some(within) = &within { less(&solid, within)? } else { solid.clone() }));
+                (within, inner) = (Some(solid), outer);
+            }
+        }
+        let mut pieces = Vec::new();
+        for (side, face, out) in [(SpotSide::Upper, &up, u), (SpotSide::Lower, &low, scale(u, -1.0))] {
+            let [a, b] = spread(laid, face.centre, face.axis);
+            let skin = face.skin(out, h, [a - 2.0 * radii[2], b + 2.0 * radii[2]])?;
+            for (zone, ring) in &rings {
+                let body = solidcraft_kernel::boolean(&skin, ring, BoolOp::Intersect)?
+                    .ok_or(SeamRefusal::Invalid("a seam mark zone that came out empty"))?;
+                pieces.push(SpotPiece { body, zone: *zone, side });
+            }
+        }
+        Ok(pieces)
+    };
+    weld_repeat::pieces("seam marks on rolled sheets", &sizes, &weld_repeat::frame(axes, start), build).map(Some)
+}
+
+/// Where the path `laid` starts.
+fn start_of(laid: &[Laid]) -> Result<[f64; 3]> {
+    match laid.first() {
+        Some(Laid::Line { a, .. } | Laid::Arc { a, .. }) => Ok(*a),
+        None => bad("a seam with no path"),
+    }
+}
+
+/// How far a seam's column reaches each way along its line `u`: past every sheet of the site and
+/// the path's whole length, however far apart the sheets lie (sheets as found), but not to the far
+/// side of a whole tube, which is the same face as the wall the seam is on.
+pub(crate) fn column_reach(sheets: &[&Body], on: &[SpotSheet], laid: &[Laid], u: [f64; 3], width: f64) -> Result<f64> {
     let length: f64 = laid.iter().map(Laid::length).sum();
     let mut reach = length;
     let mut bodies = Vec::new();
@@ -957,7 +1101,15 @@ fn column_reach(sheets: &[&Body], on: &[SpotSheet], laid: &[Laid], width: f64) -
         bodies.push(b);
     }
     let apart = length + stack_reach(&bodies, width).map_err(|why| SeamRefusal::AtJoint { joint: 0, why })?;
-    Ok(reach.max(apart))
+    let mut reach = reach.max(apart);
+    let start = start_of(laid)?;
+    for (s, b) in on.iter().zip(&bodies) {
+        for face in [s.near, s.far] {
+            let [low, high] = crate::weld_spot::own_wall(b, Some(face), start, u, [-reach, reach]);
+            reach = reach.min(-low).min(high);
+        }
+    }
+    Ok(reach)
 }
 
 /// The seam's column within `r` of the path `laid` seen along unit `u` (module docs), `reach`
@@ -991,13 +1143,14 @@ enum Under {
 /// have its normals proved within a quarter turn of `u`, all the same way, as
 /// [`crate::weld_spot::spot_site_curved`] proves a spot's footprint, and have every rim edge on
 /// the column's wall (an edge of the face inside the column leaves a rim edge inside it: one of
-/// its points, classified exactly, is inside the column).
-fn under(sheet: &Body, column: &Body, u: [f64; 3]) -> Result<Under> {
+/// its points, classified exactly, is inside the column). `ends`: the path's start, how far the
+/// column runs from it along `u`, and the tolerance; a face that runs on past them has turned away.
+fn under(sheet: &Body, column: &Body, u: [f64; 3], ends: ([f64; 3], [f64; 2], f64)) -> Result<Under> {
     let Some(patch) = solidcraft_kernel::boolean(sheet, column, BoolOp::Intersect)? else {
         return Ok(Under::EdgeInside);
     };
     let faces: Vec<usize> = (0..patch.face_count()).collect();
-    if patch.lumps()?.len() != 1 {
+    if patch.lumps()?.len() != 1 || crate::weld_spot::cut_short(&patch, ends.0, u, ends.1, ends.2) {
         return Ok(Under::NotSingleValued);
     }
     let (mut toward, mut away) = (true, true);
@@ -1018,7 +1171,7 @@ fn under(sheet: &Body, column: &Body, u: [f64; 3]) -> Result<Under> {
         };
         // a point inside the edge: its middle polyline point, or a straight edge's middle
         let mid = match along[..] {
-            [a, b] => solidcraft_kernel::api::record::Vec3::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0, (a.z + b.z) / 2.0),
+            [a, b] => (a + b) / 2.0,
             [] | [_] => continue,
             _ => along[along.len() / 2],
         };
@@ -1145,6 +1298,14 @@ impl Laid {
         match *self {
             Self::Line { length, .. } => length,
             Self::Arc { radius, sweep, .. } => radius * sweep,
+        }
+    }
+
+    /// The point halfway along the piece.
+    fn middle(&self) -> Result<[f64; 3]> {
+        match *self {
+            Self::Line { a, b, .. } => Ok(scale(add(a, b), 0.5)),
+            Self::Arc { a, c, axis, sweep, .. } => Ok(affine::apply_point(&affine::rotation(c, axis, sweep / 2.0)?, a)),
         }
     }
 

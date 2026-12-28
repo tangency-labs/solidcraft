@@ -60,9 +60,9 @@ use solidcraft_kernel::{Body, BoolOp, KernelError, affine, box_solid, transform_
 
 use crate::weld_seam::{SeamPiece, SeamRefusal, seam_site};
 use crate::weld_spot::{
-    MARKS, MarkFaces, MarkTop, SpotFound, SpotLook, SpotMarks, SpotNotice, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotSite, SpotStyle,
-    SpotWeld, SpotZone, along, apart_on_curved, check_sheets, face_sheet, fold_fit, mark_slab, positive, reach, spot_site, spot_site_as_found,
-    spot_site_curved, spot_weld, spot_weld_fitted, spot_weld_on, stack_reach,
+    MARKS, MarkFaces, MarkTop, SpotFound, SpotLook, SpotMarks, SpotNotice, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotSite, SpotStyle, SpotWeld,
+    SpotZone, along, check_sheets, curved_site, face_sheet, fold_fit, mark_slab, positive, reach, spot_site, spot_site_as_found, spot_weld,
+    spot_weld_found, spot_weld_on, stack_reach,
 };
 
 /// Why a projection weld is refused.
@@ -517,7 +517,7 @@ pub fn projection_site(sheets: &[&Body], picked: usize, face: usize, projections
 /// `picked` (each centre on that face), the sheets of the stack listed in `sheets`, projection by
 /// projection, with the dimple on `dimple`'s face, if any.
 ///
-/// Projections may sit on curved sheets, each at its own site on the stack ([`spot_site_curved`]:
+/// Projections may sit on curved sheets, each at its own site on the stack ([`crate::weld_spot::spot_site_curved`]:
 /// the line along the picked face's normal at its centre, the faces single-valued over the
 /// projection's overall size, a ring's outer diameter or an oval's length). A round projection is
 /// a spot of its diameter built there ([`spot_weld_on`]: look A marks, the dimple's face dished as
@@ -559,14 +559,31 @@ pub fn projection_weld_on(
             Err(e) => return Err(e),
         }
     }
+    each_at_its_site(sheets, picked, face, projections, dimple, true).map(|found| found.pieces)
+}
+
+/// [`projection_weld_on`] with each projection at its own site on the stack, on sheets that may be
+/// curved; when not `strict`, a gap or an overlap builds and comes back as a [`ProjectionNotice`],
+/// as [`crate::weld_spot::spot_site_curved_as_found`] takes a spot.
+fn each_at_its_site(
+    sheets: &[&Body],
+    picked: usize,
+    face: usize,
+    projections: &[Projection],
+    dimple: Option<SpotSide>,
+    strict: bool,
+) -> Result<ProjectionFound> {
     let tol = profiles::zone_tolerance()?;
     let faces = mark_faces(dimple);
     let mut first: Option<Vec<SpotSheet>> = None;
+    let mut notices = Vec::new();
     let mut out = Vec::new();
     for (i, p) in projections.iter().enumerate() {
         let at = |why| ProjectionRefusal::AtProjection { projection: i, why };
         let size = overall(p.shape);
-        let site = spot_site_curved(sheets, picked, face, p.at, size).map_err(at)?;
+        let found = curved_site(sheets, picked, face, p.at, size, strict).map_err(at)?;
+        let site = &found.site;
+        notices.extend(found.notices.iter().map(|&notice| ProjectionNotice { projection: i, notice }));
         match &first {
             None => first = Some(site.sheets.clone()),
             Some(first) => {
@@ -590,11 +607,12 @@ pub fn projection_weld_on(
         let mut pieces = Vec::new();
         for &marks in &faces {
             let style = SpotStyle { marks: Some(marks), ball: None, pin: None }.within(d1, site.room);
-            pieces.extend(spot_weld_on(sheets, &site, d1, style).map_err(at)?);
+            let spot = if found.notices.is_empty() { spot_weld_on(sheets, site, d1, style) } else { spot_weld_found(sheets, &found, d1, style) };
+            pieces.extend(spot.map_err(at)?);
         }
         out.push(pieces);
     }
-    Ok(out)
+    Ok(ProjectionFound { pieces: out, notices })
 }
 
 /// A round projection's marks: look A on both outer faces, or the dimple's face dished as look F.
@@ -632,9 +650,8 @@ pub struct ProjectionFound {
 /// real outer faces as on curved sheets, so every mark lies on its face where it is; an oval's
 /// site is then read again at its length, as on curved sheets, so its edge zone is held to the
 /// room round all of it (stricter than [`projection_site`] near a face's edge). On sheets that are
-/// not flat, the bodies are [`projection_weld_on`]'s where the sheets touch under every
-/// projection, with nothing to tell; where they do not, the weld is refused with the gap or
-/// overlap measured and the fix (W24: curved sheets as found come later).
+/// not flat, the bodies are [`projection_weld_on`]'s, on the outer faces where they are, a gap or an
+/// overlap told in the same way (W81).
 ///
 /// shortcut: a gap is read on each projection's line only, as a spot's is; under a ring or an oval
 /// on a tilted sheet it changes across the projection. Read it at the rim if a user needs that.
@@ -670,7 +687,7 @@ pub fn projection_weld_as_found(
             shape => overall(shape),
         };
         let here = match spot_site_as_found(sheets, picked, face, p.at, size) {
-            Err(SpotRefusal::FaceNotFlat { .. }) => return curved_as_found(sheets, picked, face, projections, dimple),
+            Err(SpotRefusal::FaceNotFlat { .. }) => return each_at_its_site(sheets, picked, face, projections, dimple, false),
             here => here.map_err(|why| ProjectionRefusal::AtProjection { projection: i, why })?,
         };
         if let Some(first) = found.first() {
@@ -708,36 +725,14 @@ pub fn projection_weld_as_found(
             })?);
             continue;
         };
-        let thicknesses: Vec<f64> = here.site.sheets.iter().map(|s| s.thickness).collect();
         let mut spot = Vec::new();
         for marks in mark_faces(dimple) {
             let style = SpotStyle { marks: Some(marks), ball: None, pin: None }.within(d1, here.site.room);
-            let weld = SpotWeld { at: here.site.at, normal: here.site.normal, thicknesses: thicknesses.clone(), diameter: d1, style };
-            spot.extend(spot_weld_fitted(&weld, &here.fit).map_err(at)?);
+            spot.extend(spot_weld_found(sheets, here, d1, style).map_err(at)?);
         }
         pieces.push(spot);
     }
     Ok(ProjectionFound { pieces, notices })
-}
-
-/// [`projection_weld_as_found`] on sheets that may be curved: [`projection_weld_on`]'s bodies where
-/// the sheets touch under every projection, with nothing to tell; where they do not, refused with
-/// the gap or overlap measured there and the fix ([`apart_on_curved`]).
-fn curved_as_found(sheets: &[&Body], picked: usize, face: usize, projections: &[Projection], dimple: Option<SpotSide>) -> Result<ProjectionFound> {
-    match projection_weld_on(sheets, picked, face, projections, dimple) {
-        Ok(pieces) => Ok(ProjectionFound { pieces, notices: Vec::new() }),
-        Err(refused @ ProjectionRefusal::AtProjection { projection, why: SpotRefusal::SheetsApart { .. } | SpotRefusal::SheetsOverlap { .. } }) => {
-            let Some(p) = projections.get(projection) else {
-                return Err(refused);
-            };
-            let at = |why| ProjectionRefusal::AtProjection { projection, why };
-            match apart_on_curved(sheets, picked, face, p.at, overall(p.shape)).map_err(at)? {
-                Some(why) => Err(at(why)),
-                None => Err(refused),
-            }
-        }
-        Err(e) => Err(e),
-    }
 }
 
 /// A projection's overall size across: a round's or a ring's outer diameter, an oval's length.

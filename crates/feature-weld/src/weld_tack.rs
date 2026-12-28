@@ -70,6 +70,7 @@ use crate::weld_build::TOUCH;
 use crate::weld_float::{self, TackAcross};
 use crate::weld_joints::FoundJoint;
 use crate::weld_repeat;
+use crate::weld_rolled::Round;
 use crate::weld_seam::{add, len, scale, sub};
 
 /// The radius of a tack's section, whatever its length (12 Dec: changing the length does not change
@@ -1101,6 +1102,115 @@ fn both_parts<'a>(joint: &TackJoint<'a>) -> Vec<&'a Body> {
     if std::ptr::eq(a, b) { vec![a] } else { vec![a, b] }
 }
 
+/// Whether the joint's two flat faces run away from each other over an outside corner (the outsides of two walls mitred
+/// together): each lies only on the side of the joint behind the other's plane. The tack lies over that corner then, on
+/// both faces; in front of both planes alone it touched the parts along one line.
+fn over_ridge(joint: &TackJoint, at: &Station, tol: f64) -> bool {
+    // how far beside the joint each face is asked for (mm), and faces nearer than this to one plane (sine) are flush
+    const ASIDE: f64 = 0.2;
+    const FLUSH: f64 = 0.02;
+    at.flat == [true, true]
+        && (0..2).all(|k| {
+            let ((body, face), n, m) = (joint.faces[k], at.normals[k], at.normals[1 - k]);
+            // along the face, to behind the other one
+            let back = sub(scale(n, affine::distance_along([0.0; 3], n, m)), m);
+            let long = len(back);
+            let on = |aside: f64| {
+                let p = add(at.feet[k], scale(back, aside / long));
+                body.point_lies_on_face(face, p.into(), tol).ok().flatten().is_some()
+            };
+            long > FLUSH && on(ASIDE) && !on(-ASIDE)
+        })
+}
+
+/// The one round wall the parts `cuts` make within `reach` of the tack at `at`: two pipes butted end to
+/// end, or a rolled sheet's own two edges, their faces one cylinder and nothing else there but the two
+/// ends, flat against each other in the joint's section, and the wall's other side about the same axis.
+/// `None` for anything else there (a bevel, a hole, a step). Two pipes `gap` apart by their bore only.
+fn flush_wall(joint: &TackJoint, at: &Station, cuts: &[&Body], [reach, gap]: [f64; 2], tol: f64) -> Option<Round> {
+    let dot = |a: [f64; 3], b: [f64; 3]| affine::distance_along([0.0; 3], a, b);
+    let [one, other] = joint.faces.map(|(b, face)| Round::at(b, face, at.p, at.into, tol));
+    let (wall, other) = (one?, other?);
+    let about = |centre: [f64; 3], axis: [f64; 3]| {
+        let off = sub(centre, wall.centre);
+        dot(axis, wall.axis).abs() >= 1.0 - SQUARE && len(sub(off, scale(wall.axis, dot(off, wall.axis)))) <= tol
+    };
+    let on = (len(sub(at.p, wall.centre)) - wall.radius).abs() <= tol;
+    if !on || !about(other.centre, other.axis) || (other.radius - wall.radius).abs() > tol {
+        return None;
+    }
+    let outside = wall.outward(at.into);
+    if gap > tol && (outside || dot(at.side, wall.axis).abs() < 1.0 - SQUARE) {
+        return None;
+    }
+    let mut ends = Vec::new();
+    for &part in cuts {
+        for (face, _) in part.faces_within(at.p.into(), reach).ok()? {
+            let fits = match face_surface(part, face)? {
+                FaceSurface::Cylinder { origin, axis, radius } => {
+                    about(origin.into(), axis.vec().into()) && ((radius - wall.radius).abs() <= tol || (radius < wall.radius) == outside)
+                }
+                FaceSurface::Plane { point, .. } => {
+                    let n = part.face_plane_normal(face).ok()??.value;
+                    ends.push(n);
+                    dot(n, at.t).abs() <= SQUARE
+                        && dot(n, at.into).abs() <= SQUARE
+                        && (dot(n, sub(at.p, point.into())).abs() - gap / 2.0).abs() <= tol
+                }
+                _ => false,
+            };
+            if !fits {
+                return None;
+            }
+        }
+    }
+    matches!(ends[..], [a, b] if dot(a, b) < 0.0).then_some(wall)
+}
+
+/// [`dome`]'s body on the one round wall `wall`: the ellipsoid less all within the wall's radius (inside
+/// a pipe: what of it is). One boolean with a plain cylinder, where the two parts were cut away one
+/// after the other, the second across the end the first had left in the dome: seconds a tack. `slot`: the gap between two pipes and how deep
+/// into it a tack in their bore goes.
+fn on_wall(at: &Station, wall: &Round, i: usize, [length, r]: [f64; 2], slot: Option<[f64; 2]>) -> Result<Body> {
+    let reach = 2.0 * length.max(r);
+    let op = if wall.outward(at.into) { BoolOp::Cut } else { BoolOp::Intersect };
+    let within = slot.map_or_else(|| wall.solid([-reach, reach]), |slot| wall.slotted(reach, slot))?;
+    let whole = match slot {
+        None => ellipsoid(at, length, r)?,
+        // (its poles on the way into the bore, as a cap's on a round sheet: with them on the wall, and its seam in the gap, half of it was lost)
+        Some(_) => {
+            let axis = |v: [f64; 3], k: f64| [v[0] * k, v[1] * k, v[2] * k, 0.0];
+            let place = [axis(at.side, r), axis(at.t, -length / 2.0), axis(at.into, r), [at.p[0], at.p[1], at.p[2], 1.0]];
+            profiles::ball([0.0; 3], 1.0, Some(&place))?
+        }
+    };
+    let body = solidcraft_kernel::boolean(&whole, &within, op)?.ok_or(TackRefusal::Buried { tack: i })?;
+    in_corner(body, at, i, r)
+}
+
+/// The tack's whole ellipsoid at `at`.
+fn ellipsoid(at: &Station, length: f64, r: f64) -> Result<Body> {
+    let axis = |v: [f64; 3], k: f64| [v[0] * k, v[1] * k, v[2] * k, 0.0];
+    let p = at.p;
+    let place = [axis(at.t, length / 2.0), axis(at.into, r), axis(at.side, r), [p[0], p[1], p[2], 1.0]];
+    Ok(profiles::ball([0.0; 3], 1.0, Some(&place))?)
+}
+
+/// The piece of `body` in the corner, not one through a thin wall.
+fn in_corner(body: Body, at: &Station, i: usize, r: f64) -> Result<Body> {
+    let lumps = body.lumps()?;
+    if lumps.len() < 2 {
+        return Ok(body);
+    }
+    let corner = add(at.p, scale(at.into, r / 2.0));
+    for lump in lumps {
+        if lump.classify_point(corner.into())? == PointClass::Inside {
+            return Ok(lump);
+        }
+    }
+    Err(TackRefusal::Buried { tack: i })
+}
+
 /// [`dome`]'s body at `at`, less the parts `cuts`.
 fn domed(at: &Station, cuts: &[&Body], i: usize, length: f64, r: f64, tol: f64, quick: bool) -> Result<Body> {
     let Station { p, t, into, side, feet, normals, flat } = *at;
@@ -1244,24 +1354,3 @@ fn wedge(p: [f64; 3], t: [f64; 3], normals: [[f64; 3]; 2], half: f64, r: f64) ->
 #[cfg(test)]
 #[path = "weld_tack_tests.rs"]
 mod tests;
-
-fn ellipsoid(at: &Station, length: f64, r: f64) -> Result<Body> {
-    let axis = |v: [f64; 3], k: f64| [v[0] * k, v[1] * k, v[2] * k, 0.0];
-    let p = at.p;
-    let place = [axis(at.t, length / 2.0), axis(at.into, r), axis(at.side, r), [p[0], p[1], p[2], 1.0]];
-    Ok(profiles::ball([0.0; 3], 1.0, Some(&place))?)
-}
-
-fn in_corner(body: Body, at: &Station, i: usize, r: f64) -> Result<Body> {
-    let lumps = body.lumps()?;
-    if lumps.len() < 2 {
-        return Ok(body);
-    }
-    let corner = add(at.p, scale(at.into, r / 2.0));
-    for lump in lumps {
-        if lump.classify_point(corner.into())? == PointClass::Inside {
-            return Ok(lump);
-        }
-    }
-    Err(TackRefusal::Buried { tack: i })
-}

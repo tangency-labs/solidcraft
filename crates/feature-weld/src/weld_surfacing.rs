@@ -86,6 +86,21 @@ pub enum SurfacingRefusal {
 
 type Result<T> = std::result::Result<T, SurfacingRefusal>;
 
+/// Whether straight bead rows are one prism ([`round::straight`]) or a union of one solid a bead.
+/// shortcut: both ways are here until they are timed (`time_bead_rows_both_ways_w526`); then the
+/// slower one goes, and this with it.
+const ONE_PRISM: bool = false;
+
+#[cfg(not(test))]
+fn one_prism() -> bool {
+    ONE_PRISM
+}
+
+#[cfg(test)]
+fn one_prism() -> bool {
+    tests::PRISM.get()
+}
+
 fn bad<T>(why: &'static str) -> Result<T> {
     Err(SurfacingRefusal::Invalid(why))
 }
@@ -513,9 +528,14 @@ fn rows_on(o: [f64; 3], n: [f64; 3], along: [f64; 3], [room, whole]: [&Body; 2],
         beads.push(profiles::extrude_curves(&profile, a, length, true)?);
     }
     let rows = solidcraft_kernel::union_all(&beads.iter().collect::<Vec<_>>())?;
-    // within the smooth layer's footprint, however high the beads stand: the layer grown up by t
+    within(&rows, whole, n, t)
+}
+
+/// `rows`, `t` high along `n`, within the footprint of the smooth layer `room`, however high the beads
+/// stand: the layer grown up by `t`.
+fn within(rows: &Body, room: &Body, n: [f64; 3], t: f64) -> Result<Body> {
     let tall = solidcraft_kernel::union_all(&[room, &solidcraft_kernel::transform_matrix(room, translation(scale(n, t)))?])?;
-    solidcraft_kernel::boolean(&rows, &tall, BoolOp::Intersect)?.ok_or(SurfacingRefusal::Invalid("bead rows left empty"))
+    solidcraft_kernel::boolean(rows, &tall, BoolOp::Intersect)?.ok_or(SurfacingRefusal::Invalid("bead rows left empty"))
 }
 
 /// The record face of `part` that `point` lies on: the one nearest it.

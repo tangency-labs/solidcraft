@@ -690,7 +690,8 @@ fn a_seam_near_a_tube_s_end_is_refused_or_drawn_without_its_edge_zone() {
 }
 
 /// T343: an upper sheet whose inside is a cone touches the lower shell at the seam's start
-/// (z = -10) and lifts 0.01 per mm along it: 0.2 apart at the end, refused there.
+/// (z = -10) and lifts 0.01 per mm along it: 0.2 apart at the end, refused there; as found (B25-6)
+/// it builds and tells those 0.2, the most it stands off.
 #[test]
 fn a_seam_whose_sheets_part_along_it_is_refused() {
     let l = |a: [f64; 3], b: [f64; 3]| profiles::ProfileCurve::Line { start: a, end: b };
@@ -708,6 +709,8 @@ fn a_seam_whose_sheets_part_along_it_is_refused() {
     let face = upper.face_hits_by_ray(add(start, scale(out, 5.0)), scale(out, -1.0)).unwrap()[0].face;
     let got = seam_site_curved(&[&lower, &upper], 1, face, start, &[SeamPiece::Line { to: at(52.5, phi, 10.0) }], W);
     assert!(matches!(got, Err(SeamRefusal::AtJoint { joint: 1, why: SpotRefusal::SheetsApart { gap, .. } }) if (gap - 0.2).abs() < 1e-6), "{got:?}");
+    let found = seam_site_as_found(&[&lower, &upper], 1, face, start, &[SeamPiece::Line { to: at(52.5, phi, 10.0) }], W).unwrap();
+    assert!(matches!(found.notices[..], [SpotNotice::Gap { sheet: 0, gap }] if (gap - 0.2).abs() < 1e-6), "{:?}", found.notices);
 }
 
 /// T343: a seam round two radians of the tube turns past a quarter turn from its start's line:
@@ -719,8 +722,10 @@ fn a_seam_round_most_of_a_tube_is_refused() {
 }
 
 /// W24 on curved sheets: lapped shells touching take a seam as found as [`seam_site_curved`]
-/// takes it, with nothing to tell; shells 0.5 apart (the upper from 52 to 53) are refused with the
-/// gap measured and the fix, as curved sheets as found come later (#24180 review).
+/// takes it, with nothing to tell; shells 0.5 apart (the upper from 52 to 53) build too (B25-6) and
+/// tell the gap, each mark zone the shell of the marks' thickness on the outer face where it is. A
+/// seam 0.7 radian round them tells the same 0.5, not the 0.67 the shells are apart at its end along
+/// the start's line. The nugget lies in the middle of the gap.
 #[test]
 fn a_seam_as_found_on_curved_sheets_builds_where_they_touch_and_names_the_gap_where_not() {
     let path = [SeamPiece::Line { to: at(52.5, 0.5, 5.0) }];
@@ -734,10 +739,26 @@ fn a_seam_as_found_on_curved_sheets_builds_where_they_touch_and_names_the_gap_wh
 
     let apart = shell(52.0, 53.0, 1.0);
     let path = [SeamPiece::Line { to: at(53.0, 0.5, 5.0) }];
-    let got = seam_site_as_found(&[&lower, &apart], 1, face(&apart, 53.0), at(53.0, 0.5, -5.0), &path, W);
-    let Err(SeamRefusal::AtJoint { joint: 0, why: SpotRefusal::CurvedApart { sheet: 0, gap } }) = got else {
-        panic!("{got:?}");
+    let both: &[&Body] = &[&lower, &apart];
+    let told = |found: &SeamFound| {
+        assert!(matches!(found.notices[..], [SpotNotice::Gap { sheet: 0, gap }] if (gap - 0.5).abs() < 1e-6), "{:?}", found.notices);
     };
-    assert!((gap - 0.5).abs() < 1e-6, "gap {gap}");
-    assert!(SpotRefusal::CurvedApart { sheet: 0, gap }.to_string().contains("close the gap"));
+    let found = seam_site_as_found(both, 1, face(&apart, 53.0), at(53.0, 0.5, -5.0), &path, W).unwrap();
+    told(&found);
+    let got = seam_weld_fitted(both, &found, W, SeamShows::Marks).unwrap();
+    assert_eq!(got.pieces.len(), 6);
+    for piece in &got.pieces {
+        let (a, b) = if piece.side == SpotSide::Lower { (53.0, 53.0 + H) } else { (50.0 - H, 50.0) };
+        let z = [SpotZone::Core, SpotZone::Band, SpotZone::Edge].iter().position(|&z| z == piece.zone).unwrap();
+        let want = shell_strip(a, b, R[z], 10.0) - if z == 0 { 0.0 } else { shell_strip(a, b, R[z - 1], 10.0) };
+        close(volume(&piece.body), want, &format!("{:?} {:?} as found", piece.side, piece.zone));
+        check(&piece.body, "tube seam zone as found");
+    }
+    // about radius 51.75, half way between 52 and 51.5
+    let got = seam_weld_fitted(both, &found, W, SeamShows::MarksAndNugget { depth: 0.5 }).unwrap();
+    assert_eq!(got.pieces.len(), 7);
+    let sag = 51.75 - (51.75_f64 * 51.75 - 2.5 * 2.5).sqrt();
+    close(volume(&got.pieces[6].body), nugget_volume(10.0, [0.5 + sag, 0.75 - sag]), "nugget as found");
+    let round = [SeamPiece::Line { to: at(53.0, 0.85, 0.0) }];
+    told(&seam_site_as_found(both, 1, face(&apart, 53.0), at(53.0, 0.15, 0.0), &round, W).unwrap());
 }

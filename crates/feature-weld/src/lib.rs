@@ -30,6 +30,7 @@ pub mod weld_plug;
 pub mod weld_process;
 pub mod weld_projection;
 mod weld_repeat;
+mod weld_rolled;
 pub mod weld_seam;
 pub mod weld_spot;
 pub mod weld_stake;

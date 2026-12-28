@@ -562,6 +562,8 @@ pub enum Accessory<'a> {
     SpotLooks {
         labels: &'a [&'a str],
         selected: &'a mut usize,
+        /// The looks greyed, which cannot be chosen now.
+        off: &'a [usize],
     },
     GroupHeading(&'a str),
     InactiveGroup(&'a str),

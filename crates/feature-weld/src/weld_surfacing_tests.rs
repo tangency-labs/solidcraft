@@ -296,7 +296,233 @@ fn bead_rows_on_a_shaft_s_end() {
     let rows = Rows { width: FIRST_ROW_WIDTH, overlap: FIRST_ROW_OVERLAP, along: None };
     let style = SurfacingStyle { thickness: 2.0, layers: 1, edges: LayerEdges::Square, rows: Some(rows) };
     let got = surfacing(&shaft, &[[0.0, 0.0, 20.0]], None, &style, &WeldSettings::default(), Level::C);
-    assert!(matches!(got, Err(SurfacingRefusal::RowsNeedStraightEdge)), "{:?}", got.map(|s| s.notices));
+    let v = volume(&got.unwrap().layers[0]);
+    assert!(v > 155.5 * PI && v < 200.0 * PI, "{v}");
+}
+
+/// W89: a floating layer's bead rows on a sketched rectangle 42 x 20, beads 10 wide lapping half
+/// and 2 high along its longer side: a middle every 5 from edge to edge, so across it their tops
+/// are arcs of radius (5² + 2²) / (2 · 2) = 7.25 within 2.5 of each middle, four such widths (rows
+/// along the shorter side would not end on a whole width). Two layers below the sketch: a smooth
+/// slab of 42 · 20 · 2 = 1680, then the same rows hanging from 2 to 4 under it. On a sketched
+/// circle of radius 20, with no straight side, the layer is nowhere thinner than where two beads
+/// meet, 2.5 off their middles.
+#[test]
+fn bead_rows_float_on_a_sketch_floatrows() {
+    use cad_geom::det::DetMath;
+    let plane = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
+    let rows = Rows { width: 10.0, overlap: 0.5, along: None };
+    let corners = [Vec2::new(0.0, 0.0), Vec2::new(42.0, 0.0), Vec2::new(42.0, 20.0), Vec2::new(0.0, 20.0)];
+    let segs = (0..4).map(|k| Seg2::Line { a: corners[k], b: corners[(k + 1) % 4] }).collect();
+    let rectangle = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+    let r = 7.25_f64;
+    let half = (r * r - 2.5 * 2.5).sqrt();
+    // the area under one top: the arc's height √(r² - x²) - (r - 2) from x = -2.5 to 2.5
+    let top = 2.5 * half + r * r * (2.5 / r).det_asin() - 5.0 * (r - 2.0);
+    let one = float_rows(&plane, &rectangle, 2.0, 1, rows, false, None).unwrap().layers;
+    assert_eq!(one.len(), 1);
+    check(&one[0], "rows");
+    close(volume(&one[0]), 42.0 * 4.0 * top, 1e-6, "rows");
+    let two = float_rows(&plane, &rectangle, 2.0, 2, rows, true, None).unwrap().layers;
+    assert_eq!(two.len(), 2);
+    close(volume(&two[0]), 1680.0, 1e-9, "the slab");
+    close(volume(&two[1]), 42.0 * 4.0 * top, 1e-6, "rows below");
+    let bb = two[1].exact_bounds().unwrap();
+    assert!((bb.min.z + 4.0).abs() < 1e-6 && (bb.max.z + 2.0).abs() < 1e-6, "{bb:?}");
+    let round = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 20.0, start: 0.0, sweep: 2.0 * PI };
+    let disc = Region2 { outer: Loop2 { segs: vec![round] }, holes: Vec::new() };
+    let v = volume(&float_rows(&plane, &disc, 2.0, 1, rows, false, None).unwrap().layers[0]);
+    assert!(v > (half - 5.25) * 400.0 * PI && v < 2.0 * 400.0 * PI, "{v}");
+    assert!(float_rows(&plane, &disc, 2.0, 1, Rows { overlap: 1.0, ..rows }, false, None).is_err(), "rows that never move on");
+}
+
+fn in_lengths(count: u32, length: f64, pitch: f64) -> Row {
+    Row { count, length, pitch, offset: 0.0, reach: None, sections: Vec::new() }
+}
+
+/// W89: rows 40 long in three lengths of 8 at a pitch of 16 (0 to 8, 16 to 24, 32 to 40) keep 24/40 of
+/// their metal, in three pieces of one body, however the rows are made; the smooth layer below stays
+/// whole, 40 x 25 x 3. Lengths with no gap between them are refused. On the block turned 30° about z the
+/// rows still start at the face's own end.
+#[test]
+fn bead_rows_on_a_flat_face_are_laid_in_lengths_f089() {
+    let part = block();
+    let style = in_rows(3.0, 2);
+    let lay = |part: &Body, at: [f64; 3], row: Option<&Row>| surfacing_in_lengths(part, &[at], None, &style, row, &WeldSettings::default(), Level::C);
+    let row = in_lengths(3, 8.0, 16.0);
+    for prism in [false, true] {
+        PRISM.set(prism);
+        let whole = lay(&part, TOP, None).unwrap();
+        assert!(whole.rows.len() == 1 && (whole.rows[0].length - 40.0).abs() < 1e-6 && !whole.rows[0].closed, "{:?}", whole.rows);
+        let got = lay(&part, TOP, Some(&row)).unwrap();
+        assert!(got.notices.is_empty() && got.rows[0].told.is_empty(), "{:?} {:?}", got.notices, got.rows);
+        check(&got.layers[1], "lengths");
+        close(volume(&got.layers[0]), 3000.0, 1e-9, "the layer below");
+        close(volume(&got.layers[1]), volume(&whole.layers[1]) * 0.6, 1e-6, "lengths");
+        assert_eq!(got.layers[1].lumps().unwrap().len(), 3);
+    }
+    PRISM.set(ONE_PRISM);
+    assert!(matches!(lay(&part, TOP, Some(&in_lengths(3, 8.0, 8.0))), Err(SurfacingRefusal::Lengths(_))), "no gap");
+    let turn = affine::rotation([0.0; 3], [0.0, 0.0, 1.0], PI / 6.0).unwrap();
+    let turned = solidcraft_kernel::transform_matrix(&part, turn).unwrap();
+    let got = lay(&turned, affine::apply_point(&turn, TOP), Some(&row)).unwrap();
+    assert!((got.rows[0].length - 40.0).abs() < 1e-6, "{:?}", got.rows);
+    close(volume(&got.layers[1]), volume(&lay(&part, TOP, Some(&row)).unwrap().layers[1]), 1e-6, "turned");
+}
+
+/// W89: rings round a shaft of radius 10, 20 π round, in four lengths of 2.5 π every 5 π: half of their
+/// metal, in four pieces. On half the shaft the rings are 10 π long and open: one length of 5 π from a
+/// side is half of what lies there, all of it on one side of the pick. Either half: the line along which the
+/// cylinder closes, 35° from x, parts the one with x > 0 into two faces.
+#[test]
+fn bead_rows_round_a_shaft_are_laid_in_lengths_f089() {
+    let shaft = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
+    let lay = |part: &Body, x: f64, row: &Row| {
+        surfacing_in_lengths(part, &[[x, 0.0, 7.0]], None, &in_rows(2.0, 1), Some(row), &WeldSettings::default(), Level::C).unwrap()
+    };
+    let got = lay(&shaft, 10.0, &in_lengths(4, 2.5 * PI, 5.0 * PI));
+    assert!(got.notices.is_empty() && got.rows[0].closed && (got.rows[0].length - 20.0 * PI).abs() < 1e-6, "{:?} {:?}", got.notices, got.rows);
+    check(&got.layers[0], "lengths round a shaft");
+    close(volume(&got.layers[0]), rings(10.0, 1.0, [2.0, 10.0, 5.0], 2.0), 1e-6, "lengths round a shaft");
+    assert_eq!(got.layers[0].lumps().unwrap().len(), 4);
+
+    for side in [1.0_f64, -1.0] {
+        let away = box_solid(Vec3::new((-11.0 * side).min(0.0), -11.0, -1.0), Vec3::new((-11.0 * side).max(0.0), 11.0, 21.0)).unwrap();
+        let half = solidcraft_kernel::boolean(&shaft, &away, BoolOp::Cut).unwrap().unwrap();
+        let got = lay(&half, 10.0 * side, &in_lengths(1, 5.0 * PI, 5.0 * PI));
+        assert!(!got.rows[0].closed && (got.rows[0].length - 10.0 * PI).abs() < 1e-6, "x {side}: {:?}", got.rows);
+        close(volume(&got.layers[0]), rings(10.0, 1.0, [2.0, 10.0, 5.0], 1.0), 3e-3, "one length on half a shaft");
+        let bb = got.layers[0].exact_bounds().unwrap();
+        assert!(bb.min.y > -1e-6 || bb.max.y < 1e-6, "x {side}, from a side to the pick: {bb:?}");
+    }
+}
+
+/// N1: the shaft of the test above, its rings 20 pi round: a From/To of 5 pi from 17.5 pi on runs 2.5 pi on over the ring's start, in
+/// one piece as much metal as anywhere else (it stopped at the start, half of it), and so do two lengths of 2.5 pi every 5 pi in one
+/// of 7.5 pi, 17.5 to 20 and 22.5 to 25.
+#[test]
+fn a_from_to_round_a_shaft_runs_on_over_the_ring_s_start_n1() {
+    let shaft = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
+    let one = Row { offset: 17.5 * PI, ..in_lengths(1, 5.0 * PI, 5.0 * PI) };
+    let two = Row { offset: 17.5 * PI, reach: Some(25.0 * PI), ..in_lengths(2, 2.5 * PI, 5.0 * PI) };
+    for (row, pieces) in [(one, 1), (two, 2)] {
+        let style = in_rows(2.0, 1);
+        let got = surfacing_in_lengths(&shaft, &[[10.0, 0.0, 7.0]], None, &style, Some(&row), &WeldSettings::default(), Level::C).unwrap();
+        assert!(got.rows[0].closed && got.rows[0].told.is_empty(), "{:?}", got.rows);
+        close(volume(&got.layers[0]), rings(10.0, 1.0, [2.0, 10.0, 5.0], 1.0), 1e-6, "over the start");
+        assert_eq!(got.layers[0].lumps().unwrap().len(), pieces);
+    }
+}
+
+thread_local! {
+    /// Which way this test's straight rows are built ([`one_prism`]).
+    pub(super) static PRISM: std::cell::Cell<bool> = const { std::cell::Cell::new(ONE_PRISM) };
+}
+
+/// W204: rows on the block's 40 x 25 top as a union of beads and as one prism are the same solid.
+/// Beads 10 wide and 3 high every 5 along the 40, a middle on each side edge: five whole pitches
+/// across. Over a pitch the top is an arc of radius r = (5² + 3²) / (2 · 3) within 2.5 of a middle,
+/// its height √(r² - x²) - (r - 3), so its area is 2.5 √(r² - 2.5²) + r² asin(2.5 / r) - 5 (r - 3).
+/// The prism stands on one flat face.
+#[test]
+fn bead_rows_as_one_prism_are_the_united_beads_w526() {
+    use cad_geom::det::DetMath;
+    let rows = Rows { width: 10.0, overlap: 0.5, along: None };
+    let style = SurfacingStyle { rows: Some(rows), ..style(3.0, 1, LayerEdges::Square) };
+    let r = 34.0_f64 / 6.0;
+    let top = 2.5 * (r * r - 6.25).sqrt() + r * r * (2.5 / r).det_asin() - 5.0 * (r - 3.0);
+    for prism in [false, true] {
+        PRISM.set(prism);
+        let s = surfacing(&block(), &[TOP], None, &style, &WeldSettings::default(), Level::C).unwrap();
+        check(&s.layers[0], "rows");
+        close(volume(&s.layers[0]), 40.0 * 5.0 * top, 1e-6, "rows");
+        if prism {
+            let down = |f: &usize| s.layers[0].face_plane_normal(*f).unwrap().is_some_and(|n| n.value[2] < -0.99);
+            assert_eq!((0..s.layers[0].face_count()).filter(down).count(), 1, "one flat underside");
+        }
+    }
+}
+
+/// Beads 12 wide and 1 high that only touch, on a face 101.02 and one 102.02 across: middles every 12
+/// from one side to 96, so eight beads and a half end at 102, 0.98 past the first face and 0.02 short of
+/// the second. Both ways lay whole beads and cut them at the face. A bead's area is that of a segment 12
+/// wide and 1 high, r = (6² + 1²) / 2 = 18.5: r² asin(6 / r) - 6 (r - 1) = 8.0443 mm². The 0.98 missing
+/// is 0.2 % of the eight and a half, the 0.01 the prism is joined by 0.5 %.
+#[test]
+fn touching_beads_on_a_face_a_little_off_whole_rows_build_w526() {
+    let rows = Rows { width: 12.0, overlap: 0.0, along: None };
+    let style = SurfacingStyle { rows: Some(rows), ..style(1.0, 1, LayerEdges::Square) };
+    for across in [101.02, 102.02] {
+        let part = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(150.0, across, 10.0)).unwrap();
+        for prism in [false, true] {
+            PRISM.set(prism);
+            let s = surfacing(&part, &[[75.0, 50.0, 10.0]], None, &style, &WeldSettings::default(), Level::C).unwrap();
+            assert!(s.notices.is_empty(), "{:?}", s.notices);
+            close(volume(&s.layers[0]), 150.0 * 8.5 * 8.0443, 1e-2, "touching beads");
+        }
+    }
+}
+
+/// The same beads round a shaft of radius 20: on 102.02 the rows end at 102 and the 0.02 left is told;
+/// before, its row was three points on one line and the weld was refused. On 102 nothing is left, on
+/// 101.02 the last bead is cut at the end. Volumes as [`rings`], the join and the cut within 1 %.
+#[test]
+fn a_rest_too_narrow_for_a_bead_round_a_shaft_is_left_bare_rowsround_w526() {
+    let rows = Rows { width: 12.0, overlap: 0.0, along: None };
+    let style = SurfacingStyle { rows: Some(rows), ..style(1.0, 1, LayerEdges::Square) };
+    for (length, end, left) in [(102.02, 102.0, true), (102.0, 102.0, false), (101.02, 101.02, false)] {
+        let shaft = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 20.0, length).unwrap();
+        let s = surfacing(&shaft, &[[20.0, 0.0, 50.0]], None, &style, &WeldSettings::default(), Level::C).unwrap();
+        check(&s.layers[0], "touching rings");
+        match s.notices[..] {
+            [SurfacingNotice::RowsShort { bare }] => assert!(left && (bare - 0.02).abs() < 1e-6, "{length}: {bare}"),
+            _ => assert!(!left && s.notices.is_empty(), "{length}: {:?}", s.notices),
+        }
+        let bb = s.layers[0].exact_bounds().unwrap();
+        assert!((bb.max.z - bb.min.z - end).abs() < 1e-6, "{length}: {bb:?}");
+        close(volume(&s.layers[0]), rings(20.0, 1.0, [1.0, 12.0, 12.0], 8.5), 1e-2, "touching rings");
+    }
+}
+
+/// What a surfacing weld with bead rows costs built both ways, the faster to be kept (W204): the
+/// playground's plate of 150 x 100 with SU07's rows (12 wide lapping 4, 2 high) and with the panel's
+/// first sizes. Each number is the middle one of three whole builds, then its picture. Run by name
+/// with `--ignored --nocapture`.
+#[test]
+#[ignore = "a timing, run on its own"]
+fn time_bead_rows_both_ways_w526() {
+    use std::time::Instant;
+    let plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(150.0, 100.0, 20.0)).unwrap();
+    let middle = |mut times: [f64; 3]| {
+        times.sort_by(f64::total_cmp);
+        times[1]
+    };
+    for (what, t, width, overlap) in [("SU07", 2.0, 12.0, 4.0 / 12.0), ("panel sizes", FIRST_THICKNESS, FIRST_ROW_WIDTH, FIRST_ROW_OVERLAP)] {
+        let style = SurfacingStyle { rows: Some(Rows { width, overlap, along: None }), ..style(t, 1, LayerEdges::Square) };
+        for (way, prism) in [("united beads", false), ("one prism", true)] {
+            PRISM.set(prism);
+            let (mut built, mut drawn) = ([0.0; 3], [0.0; 3]);
+            let mut made = None;
+            for i in 0..3 {
+                let from = Instant::now();
+                let s = surfacing(&plate, &[[75.0, 50.0, 20.0]], None, &style, &WeldSettings::default(), Level::C).unwrap();
+                built[i] = from.elapsed().as_secs_f64() * 1e3;
+                let from = Instant::now();
+                let mesh = s.layers[0].mesh(&solidcraft_kernel::MeshTolerance::chord(0.02)).unwrap();
+                drawn[i] = from.elapsed().as_secs_f64() * 1e3;
+                assert!(!mesh.triangles.is_empty());
+                made = Some(s);
+            }
+            let body = &made.unwrap().layers[0];
+            eprintln!(
+                "TIME rows, {what}, {way}: built {:.1} ms, drawn {:.1} ms, {} faces, {:.3} mm3",
+                middle(built),
+                middle(drawn),
+                body.face_count(),
+                volume(body)
+            );
+        }
+    }
 }
 
 #[test]

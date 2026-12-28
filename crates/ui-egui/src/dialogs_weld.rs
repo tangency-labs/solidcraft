@@ -8,7 +8,7 @@ use crate::{
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::kernel::Body;
-use solidcraft_engine::doc::weld_build::{WeldEdit, WeldTask};
+use solidcraft_engine::doc::weld_build::{Pressed, WeldEdit, WeldTask};
 use solidcraft_engine::doc::{ModelBody, ModelState};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -31,6 +31,9 @@ pub struct WeldDialog {
     depth_for: Option<String>,
     /// The parts picked last and the thinnest sheet among them ([`thinnest_sheet`]).
     sheet_seen: Option<(Vec<String>, Option<f64>)>,
+    /// The picks (and the row they are of) the sheets under a resistance spot or seam were last
+    /// read for ([`read_sheets`]); empty: none.
+    sheets_read: String,
     /// The request the preview was last built for.
     previewed: String,
     /// The bead the panel would place, drawn in the view while it is open.
@@ -93,6 +96,8 @@ struct Jobs {
     tell: Option<(String, Slot<Option<&'static str>>)>,
     /// The welds a selection of several types makes ([`start_splitting`]).
     split: Option<(String, Slot<Split>)>,
+    /// The sheets under the picks of a resistance spot or seam ([`read_sheets`]).
+    sheets: Option<Slot<Option<Pressed>>>,
     /// The thinnest sheet among the parts picked ([`thinnest_sheet`]).
     thickness: Option<(Vec<String>, Slot<Option<f64>>)>,
     build: Option<(String, Slot<Built>)>,
@@ -656,6 +661,29 @@ fn size_rows(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) -> bool {
     reading
 }
 
+/// The size a fillet opened with on a sheet ([`sheet_fillet_size`]) in the corner its beads were built in,
+/// now read: the leg stays the sheet's thickness, its throat follows the corner's angle (W479). Only while
+/// the size is still the one the panel set. True where the throat changed.
+fn sheet_leg_in_corner(state: &mut WeldDialog) -> bool {
+    let shown = |p: &WeldPanelState| format!("{} {}", p.size.a, p.size.z);
+    let sheet = state.sheet_seen.as_ref().and_then(|(_, thickness)| *thickness);
+    let before = shown(&state.panel);
+    let ours = state.panel.auto_size.as_ref().is_some_and(|(_, last)| *last == before);
+    if sheet.is_none() || !ours || state.editing.is_some() || state.panel.weld_type != WeldType::Fillet {
+        return false;
+    }
+    open_at_sheet(&mut state.panel, sheet);
+    let now = shown(&state.panel);
+    let changed = now != before;
+    if let Some((_, last)) = &mut state.panel.auto_size {
+        *last = now;
+    }
+    if changed {
+        state.sizes_set.push([state.panel.size.a.clone(), state.panel.size.z.clone()]);
+    }
+    changed
+}
+
 /// Partial on a butt weld opens at its basic depth, shown in its box, and on sheet no thicker than that
 /// half-way through the sheet: as deep as the sheet it was the full weld (B20-U5, B31-U10, B7-U6). Set
 /// once for the picks, a depth typed stays. True while the parts picked are still being read.
@@ -739,6 +767,100 @@ fn sheet_solid(b: &ModelBody, legs: f64) -> Option<f64> {
     (read.folded || read.thickness < legs).then_some(read.thickness)
 }
 
+/// The sheets under the picks `items` of a resistance spot or seam, read off the window thread
+/// each time the picks change: what the panel proposes a spot's size and offers the looks by.
+/// True while they are being read.
+fn read_sheets(app: &SolveApp, d: &mut Dialog, items: &[Sel]) -> bool {
+    let Kind::Weld(state) = &d.kind else { return false };
+    let key =
+        if state.panel.presses_sheets() || state.panel.projects() {
+            // (the size proposed for projections goes by their shape too)
+            let shape = if state.panel.projects() { state.panel.projection.shape + 1 } else { 0 };
+            format!("{:?} {} {shape} {items:?}", state.panel.weld_type, state.mixed.at)
+        } else {
+            String::new()
+        };
+    if key != state.sheets_read {
+        let asked = if key.is_empty() { None } else { request(d).ok().map(WeldPanelState::for_sheets) };
+        let plan = asked.and_then(|p| app.session.weld_preview_plan(&p).ok().flatten());
+        let Kind::Weld(state) = &mut d.kind else { return false };
+        state.sheets_read = key;
+        state.jobs.sheets =
+            plan.map(|(settings, world)| off_thread(move || solidcraft_engine::weld_beads::weld_pressed_sheets(&settings, &world)));
+        if state.jobs.sheets.is_none() {
+            take_sheets(state, None);
+        }
+    }
+    let Kind::Weld(state) = &mut d.kind else { return false };
+    let Some(slot) = &state.jobs.sheets else { return false };
+    let Some(read) = take(slot) else { return true };
+    state.jobs.sheets = None;
+    take_sheets(state, read);
+    false
+}
+
+/// The sheets read under the picks, taken into the panel: a new spot opens at 5 root t of the
+/// thinnest (B25-U4), as a fillet opens at its sheet's thickness, while its size is still one the
+/// panel set itself; where no sheets are read, at the size every spot opens with.
+fn take_sheets(state: &mut WeldDialog, read: Option<Pressed>) {
+    let p = &mut state.panel;
+    p.stack_sheets = read.map(|sheets| sheets.sheets);
+    p.nugget_unbuilt = read.is_some_and(|sheets| !sheets.nugget);
+    p.spot_held = read.and_then(|sheets| sheets.held);
+    p.row_unbuilt = read.is_some_and(|sheets| !sheets.row);
+    let parts = if p.unit.1 > 1.0 { 10_000.0 } else { 100.0 };
+    // (a pitch typed, or saved with the weld, stays)
+    if p.weld_type == WeldType::Seam && p.seam_pitch == p.seam_pitch_proposed {
+        let pitch = read.and_then(|sheets| sheets.pitch).map(|e| solidcraft_engine::doc::weld_spot::cut_down(e / p.unit.1, parts));
+        p.seam_pitch = pitch.map(|e| e.to_string()).unwrap_or_default();
+        p.seam_pitch_proposed.clone_from(&p.seam_pitch);
+    }
+    let own = p.spot_proposed.as_ref().unwrap_or(&p.opening.d);
+    if p.weld_type != WeldType::Spot || state.editing.is_some() || p.size.d != *own {
+        return;
+    }
+    let proposed = read.and_then(|sheets| sheets.diameter).map(|d| solidcraft_engine::doc::weld_spot::cut_down(d / p.unit.1, parts));
+    let text = proposed.filter(|d| *d > 0.0).map_or_else(|| p.opening.d.clone(), |d| d.to_string());
+    p.size.d.clone_from(&text);
+    p.spot_proposed = Some(text);
+}
+
+/// Both on a T cut from one face (W62, AlexanderMech 21 Dec): the groove in the cut, and behind the stem a
+/// fillet of its own, the size a fillet opens with on these parts. Each is then set on its own. True
+/// while the parts are still being read.
+fn fillet_behind(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) -> bool {
+    let p = &state.panel;
+    if !(p.weld_type == WeldType::Butt && p.t_one_face && p.both_sides && p.other.is_none()) {
+        return false;
+    }
+    let mut own = p.clone();
+    own.pick_type(WeldType::Fillet);
+    own.different_halves = false;
+    let Some(thickness) = thinnest_sheet(app, state, items) else { return true };
+    open_at_sheet(&mut own, thickness);
+    state.panel.other = Some(Box::new(own));
+    state.fillet_behind = true;
+    false
+}
+
+/// Whether the seam picked is a stake weld, as read from the parts. A stake weld is a beam's (ISO 2553:2019
+/// 3.23): where the picks turn out to be one, the resistance process a seam opens with becomes a laser's,
+/// and that one goes back with other picks (B26-U4). True where the process changed. One set while the
+/// picks stand stays, as does an edited weld's.
+fn read_stake(state: &mut WeldDialog, stake: bool) -> bool {
+    let p = &mut state.panel;
+    if std::mem::replace(&mut p.stake, stake) == stake || state.editing.is_some() || p.weld_type != WeldType::Seam {
+        return false;
+    }
+    let (from, to) = if stake { ("22", "52") } else { ("52", "22") };
+    if p.process != from || !(stake || state.beam_proposed) {
+        return false;
+    }
+    p.process = to.into();
+    state.beam_proposed = stake;
+    true
+}
+
 /// As the picks change: the type they mean, unless one was chosen in the panel (before or after
 /// the clicks); then the bead the panel would place, drawn as its preview, or why it cannot be
 /// placed, shown in red. Both are worked out off the window thread; true while they still run.
@@ -808,6 +930,15 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     let sizing = sizing || deepening || (new && size_rows(app, state, &items));
     if sizing || state.jobs.tell.is_some() || state.jobs.split.is_some() {
         // the preview waits for the type, the size, and for the welds the picks make; OK waits with it
+        d.op_auto.pending = true;
+        return true;
+    }
+    if fillet_behind(app, state, &own) {
+        d.op_auto.pending = true;
+        return true;
+    }
+    if read_sheets(app, d, &items) {
+        // the preview waits for a spot's size
         d.op_auto.pending = true;
         return true;
     }
@@ -1040,9 +1171,16 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             show_preview(state, if rereads { built.beads.or_else(|_| Ok(Default::default())) } else { built.beads });
             read_closed(state, built.closed || loop_closed);
             state.panel.round_gap = built.round_gap;
-            let per = built.legs_per_throat.map(|leg| leg.unwrap_or(std::f64::consts::SQRT_2));
-            (state.panel.leg_per_throat, state.panel.other_leg_per_throat) = (per[0], per[1]);
-            state.panel.stake = built.stake;
+            [state.panel.leg_per_throat, state.panel.other_leg_per_throat] = built.legs_per_throat.map(|k| k.unwrap_or(std::f64::consts::SQRT_2));
+            if sheet_leg_in_corner(state) {
+                // (built again at the sheet's leg, OK waiting for it)
+                d.op_auto.pending = true;
+            }
+            if read_stake(state, built.stake) {
+                // (built again as the beam weld it now is, OK waiting for it)
+                d.op_auto.pending = true;
+                return true;
+            }
             state.panel.stake_size = built.stake_size;
             state.panel.hole_shut = built.hole_shut;
             // no other side on these parts: the arrow side, the choice greyed with why (pg2 W2)
@@ -1492,7 +1630,11 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
     let ends = ["square", "tapered", "rounded"].get(p.ends).copied().filter(|_| shaped).or(Some("square"));
     // the last end's shape saved only where it differs from the start's (6c)
     let last_end = ["square", "tapered", "rounded"].get(p.last_end).copied().filter(|_| shaped && p.last_end != p.ends);
-    let spot_look = ["marks", "ball", "marks_ball", "marks_pin", "pin", "dent"].get(p.spot_look).copied();
+    let mut spot_look = ["marks", "ball", "marks_ball", "marks_pin", "pin", "dent"].get(p.spot_look).copied();
+    // sheets under a resistance seam that cannot take its nugget: not offered, so not asked for
+    if p.weld_type == WeldType::Seam && p.presses_sheets() && !p.nugget_offered() {
+        spot_look = Some("marks");
+    }
     let root = solidcraft_engine::doc::weld::ROOTS.get(p.root).copied().filter(|_| p.weld_type == WeldType::Butt).unwrap_or("as_welded");
     let tack_mode = ["pitch", "count", "points"].get(p.tack_mode).copied().unwrap_or("pitch");
     // blended toes (a groove weld's cap or a fillet's face) with an overlap of 0 are the plain
@@ -2512,6 +2654,14 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
         for (k, note) in state.notes.iter().enumerate() {
             let id = format!("weld_note_{k}");
             host.show([crate::tool_form::Field::hint(&id, note)]);
+        }
+        if let Some(held) = state.panel.held_spot() {
+            let (unit, scale) = (&state.panel.unit.0, state.panel.unit.1);
+            let parts = if scale > 1.0 { 10_000.0 } else { 100.0 };
+            let shown = |mm: f64| format!("{} {unit}", solidcraft_engine::doc::weld_spot::cut_down(mm / scale, parts));
+            let (spot, off, fits, proposed) = (held.spot.to_string(), shown(held.room), shown(2.0 * held.room), shown(held.proposed));
+            let line = tr!("ui.weld.size.held", spot = &spot, off = &off, fits = &fits, proposed = &proposed);
+            host.show([crate::tool_form::Field::hint("weld_spot_held", &line)]);
         }
         let requested = crate::weld_panel::show_body(host, &mut state.panel);
         event(app, d, requested);

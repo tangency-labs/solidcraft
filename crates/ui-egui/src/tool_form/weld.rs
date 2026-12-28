@@ -43,10 +43,8 @@ pub(super) fn size(ui: &mut Ui, section: SizeSection<'_>) {
     let box_width = (t.form_label_width + t.space_24).min(width * 0.4);
     let label_width = (width - box_width - unit_width - 2.0 * t.space_6).max(0.0);
     let labels: Vec<_> = rows.iter().map(|row| row_label(ui, t, row.label, row.letter, label_width)).collect();
-    let hints: Vec<_> = rows
-        .iter()
-        .map(|row| row.hint.map(|id| ui.painter().layout(tr_by_id(id).into(), FontId::proportional(t.font_body), t.form_dim, width)))
-        .collect();
+    let hints: Vec<_> =
+        rows.iter().map(|row| row.hint.map(|id| ui.painter().layout(tr_by_id(id).into(), FontId::proportional(t.font_body), t.form_dim, width))).collect();
     let row_gap = t.space_6;
     let figure_gap = if sketched && !rows.is_empty() { t.space_8 } else { 0.0 };
     // (where the row starts, its height, the height of its first line) for every row, before
@@ -182,7 +180,7 @@ fn texture(ui: &mut Ui, texture: Option<usize>, t: &Tokens) {
     }
 }
 
-pub(super) fn spot_looks(ui: &mut Ui, labels: &[&str], selected: &mut usize) {
+pub(super) fn spot_looks(ui: &mut Ui, labels: &[&str], selected: &mut usize, off: &[usize]) {
     let t = &Tokens::get();
     for (row, items) in labels.chunks(3).enumerate() {
         let (band, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height * 3.0 + t.space_10), Sense::hover());
@@ -191,17 +189,21 @@ pub(super) fn spot_looks(ui: &mut Ui, labels: &[&str], selected: &mut usize) {
             let index = row * 3 + column;
             let rect = Rect::from_min_size(band.min + vec2(column as f32 * (width + t.space_6), 0.0), vec2(width, band.height()));
             let mut slot = super::groups::region(ui, rect, index);
+            if off.contains(&index) {
+                slot.disable();
+            }
             let response =
                 kit::button_at(&mut slot, "specimen", rect, "", if *selected == index { kit::Button::SmallSelected } else { kit::Button::Normal });
             solidcraft_ui_registry::publish_rect(&format!("weld:look:{index}"), response.rect);
-            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), *selected == index, *text));
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, slot.is_enabled(), *selected == index, *text));
             let thumb = Rect::from_center_size(
                 pos2(rect.center().x, rect.top() + t.space_4 + (t.control_height * 2.0 - t.space_2) / 2.0),
                 vec2(t.control_height * 3.0, t.control_height * 2.0 - t.space_2),
             );
-            spot_thumbnail(ui, thumb, index, t);
-            let galley = ui.painter().layout((*text).into(), FontId::proportional(t.font_caption), t.form_ink, rect.width() - t.space_8);
-            ui.painter().galley(pos2(rect.center().x - galley.size().x / 2.0, rect.bottom() - t.space_6 - galley.size().y), galley, t.form_ink);
+            // (painted by the slot, which fades what is off)
+            spot_thumbnail(&slot, thumb, index, t);
+            let galley = slot.painter().layout((*text).into(), FontId::proportional(t.font_caption), t.form_ink, rect.width() - t.space_8);
+            slot.painter().galley(pos2(rect.center().x - galley.size().x / 2.0, rect.bottom() - t.space_6 - galley.size().y), galley, t.form_ink);
             if response.clicked() {
                 *selected = index;
             }

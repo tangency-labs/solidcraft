@@ -382,6 +382,30 @@ pub struct WeldPanelState {
     pub process: String,
     pub process_search: String,
     pub spot_look: usize,
+    /// A resistance seam's nugget depth as typed, in % of each sheet; empty: half.
+    pub nugget_depth: String,
+    /// How deep a fusion spot or seam reaches into the last of its sheets, in % of it.
+    pub fusion_depth: String,
+    /// The shape of its melted zone: by its process, straight, tapered.
+    pub fusion_shape: usize,
+    /// How many sheets the picked resistance spot or seam goes through, once read.
+    pub stack_sheets: Option<usize>,
+    /// The sheets read cannot take a seam's nugget: more than two, or curved some other way than round
+    /// along or across the seam.
+    pub nugget_unbuilt: bool,
+    /// How a resistance seam is laid: 0 one band, 1 a row of spots, [`Self::seam_pitch`] apart (Q110).
+    pub seam_row: usize,
+    /// That pitch as typed, in the panel's unit.
+    pub seam_pitch: String,
+    /// The pitch the panel set itself from the sheets picked: one the user typed differs, and stays.
+    pub seam_pitch_proposed: String,
+    /// The sheets read cannot take a row of spots: a seam all the way round two tubes.
+    pub row_unbuilt: bool,
+    /// The spot diameter the panel set itself from the sheets picked: a size the user typed
+    /// differs, and stays. None: still the one it opens with.
+    pub spot_proposed: Option<String>,
+    /// The spot near an edge that holds [`Self::spot_proposed`] under the size its sheets take.
+    pub spot_held: Option<solidcraft_engine::doc::weld_build::Held>,
     /// The spots labelled once, d ○ n (e), where they lie evenly in a row; else one symbol each.
     pub spots_grouped: bool,
     /// Where the picked spots are, in pick order (set with the picks), for the symbol of a row.
@@ -564,6 +588,17 @@ impl Default for WeldPanelState {
             process: "135".into(),
             process_search: String::new(),
             spot_look: 0,
+            nugget_depth: "50".into(),
+            fusion_depth: "50".into(),
+            fusion_shape: 0,
+            stack_sheets: None,
+            nugget_unbuilt: false,
+            seam_row: 0,
+            seam_pitch: String::new(),
+            seam_pitch_proposed: String::new(),
+            row_unbuilt: false,
+            spot_proposed: None,
+            spot_held: None,
             spots_grouped: false,
             spot_points: Vec::new(),
             symbol_look: Default::default(),
@@ -728,6 +763,61 @@ impl WeldPanelState {
 
     pub fn where_kind(&self) -> WhereKind {
         if self.weld_type == WeldType::Tack && self.tack_mode == 2 { WhereKind::Point } else { self.weld_type.info().kind }
+    }
+
+    /// What holds the spots' size under the one proposed, while the size is the panel's own: a size
+    /// typed is the user's.
+    pub fn held_spot(&self) -> Option<solidcraft_engine::doc::weld_build::Held> {
+        self.spot_held.filter(|_| self.weld_type == WeldType::Spot && self.spot_proposed.as_ref() == Some(&self.size.d))
+    }
+
+    /// Whether this is a spot or a seam that builds as a resistance weld (ultrasonic too).
+    pub fn presses_sheets(&self) -> bool {
+        sections::look::builds_as(self.weld_type, &self.process) == Some("ui.weld.builds_as.resistance")
+    }
+
+    /// Whether a seam's nugget can be drawn: a resistance seam's, between two sheets.
+    pub fn nugget_offered(&self) -> bool {
+        self.weld_type == WeldType::Seam && self.presses_sheets() && !self.nugget_unbuilt
+    }
+
+    /// Whether a resistance seam can be laid as a row of spots: not into the edge of a web, nor all the way round two tubes.
+    pub fn row_offered(&self) -> bool {
+        self.weld_type == WeldType::Seam && self.presses_sheets() && !self.stake && !self.row_unbuilt
+    }
+
+    /// Whether the seam's look draws its nugget (B or C of the spot's).
+    pub fn nugget_drawn(&self) -> bool {
+        self.nugget_offered() && matches!(self.spot_look, 1 | 2)
+    }
+
+    /// Whether this is a spot or a seam that melts through its sheets, a stake weld too: its zone's shape is chosen.
+    pub fn melts_sheets(&self) -> bool {
+        matches!(sections::look::builds_as(self.weld_type, &self.process), Some("ui.weld.builds_as.fusion" | "ui.weld.builds_as.fusion_seam"))
+    }
+
+    /// Whether it has a depth into the last of its sheets (a stake weld's is its size `s`, into the web).
+    pub fn fusion_depth_offered(&self) -> bool {
+        self.melts_sheets() && !(self.weld_type == WeldType::Seam && self.stake)
+    }
+
+    /// That depth as the fraction the design keeps; None for a box that holds no percentage over 0 and at most 100.
+    pub fn fusion_fraction(&self) -> Option<f64> {
+        let text = self.fusion_depth.trim().trim_end_matches('%');
+        if text.trim().is_empty() {
+            return Some(solidcraft_engine::doc::weld_fusion::DEPTH);
+        }
+        crate::ui_kit::parse_number(text).map(|percent| percent / 100.0).filter(|f| *f > 0.0 && *f <= 1.0)
+    }
+
+    /// The nugget's depth as the fraction of each sheet the design keeps; None for a box that
+    /// holds no percentage over 0 and under 100.
+    pub fn nugget_fraction(&self) -> Option<f64> {
+        let text = self.nugget_depth.trim().trim_end_matches('%');
+        if text.trim().is_empty() {
+            return Some(solidcraft_engine::doc::weld_seam::NUGGET_DEPTH);
+        }
+        crate::ui_kit::parse_number(text).map(|percent| percent / 100.0).filter(|f| *f > 0.0 && *f < 1.0)
     }
 
     /// The weld types whose bead From/To cuts (6a), but for a weld along no path; a fillet closed round its joint too, laid

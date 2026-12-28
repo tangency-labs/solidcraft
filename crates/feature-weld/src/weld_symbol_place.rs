@@ -223,6 +223,10 @@ fn joint_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<
     if let Some((at, way)) = crate::weld_build::clicked_from(settings, parts) {
         return Ok(Tie::new([at, at], way));
     }
+    // a round side picked for its foot: the arrow at the foot, not up where the side was clicked (W372)
+    if let Some(by_edges) = crate::weld_build::as_edges(settings, parts) {
+        return joint_tie(&by_edges, parts);
+    }
     let saved = || {
         let point = settings.picks.get(POINT_GROUP).into_iter().flatten().find_map(saved_point);
         let other = || settings.picks.iter().filter(|(group, _)| group.as_str() != POINT_GROUP).flat_map(|(_, p)| p).find_map(saved_point);
@@ -412,14 +416,18 @@ pub fn float_tie(settings: &WeldSettings, path: &crate::weld_float::FloatPath) -
 /// fixed points picked, else the clicks on the first part clicked; a click on another sheet names
 /// that sheet and is no spot.
 pub fn spot_ties(settings: &WeldSettings) -> Vec<Tie> {
+    spot_picks(settings).into_iter().filter_map(saved_point).filter_map(|p| Tie::new([p, p], UP)).collect()
+}
+
+/// The picks of a spot weld that are its spots ([`spot_ties`]), in the order they are laid.
+pub(crate) fn spot_picks(settings: &WeldSettings) -> Vec<&WeldPick> {
     if settings.weld_type != "spot" {
         return Vec::new();
     }
     let picks = settings.picks.get(POINT_GROUP).map_or(&[][..], Vec::as_slice);
     let fixed = picks.iter().any(|p| p.point.is_some());
     let top = picks.first().and_then(|p| p.body.as_deref());
-    let spots = picks.iter().filter(|p| if fixed { p.point.is_some() } else { p.body.as_deref() == top });
-    spots.filter_map(saved_point).filter_map(|p| Tie::new([p, p], UP)).collect()
+    picks.iter().filter(|p| if fixed { p.point.is_some() } else { p.body.as_deref() == top }).collect()
 }
 
 /// The point a pick saved: a fixed point, or where an edge or face was picked.

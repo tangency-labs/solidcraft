@@ -218,6 +218,47 @@ fn tacks_after_the_first_are_the_first_one_moved() {
     }
 }
 
+/// B26-7: a tack on two 60 x 4 pipes butted end to end, outside and in the bore, is the dome cut by the
+/// one round wall they make: the same body as cut by the two pipes, `RADIUS` off the wall at its middle
+/// (34.243 and 21.757 from the axis), and not through the wall. A hole within its reach, or a gap, leaves
+/// the pipes to cut it.
+#[test]
+fn a_tack_on_a_pipe_butt_is_cut_by_one_wall() {
+    let up = [0.0, 0.0, 1.0];
+    let rod = |z: f64, r: f64, h: f64| cylinder([0.0, 0.0, z].into(), up.into(), r, h).unwrap();
+    let less = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let pipe = |z: f64| less(&rod(z, 30.0, 50.0), &rod(z - 1.0, 26.0, 52.0));
+    let (below, above) = (pipe(-50.0), pipe(0.0));
+    let drill = cylinder([20.0, 0.0, 4.0].into(), [1.0, 0.0, 0.0].into(), 2.0, 20.0).unwrap();
+    let drilled = less(&above, &drill);
+    let tol = profiles::zone_tolerance().unwrap();
+    for (r, top) in [(30.0, 30.0 + RADIUS), (26.0, 26.0 - RADIUS)] {
+        // (10 along the arc's middle at x = r)
+        let arc = Curve::Arc { center: [0.0; 3], axis: up, reference: [1.0, 0.0, 0.0], radius: r, start: -1.0, end: 1.0 };
+        let on = |upper| TackJoint {
+            path: vec![arc.clone()],
+            faces: [(&below, face_at(&below, [r, 0.0, -25.0])), (upper, face_at(upper, [r, 0.0, 25.0]))],
+        };
+        let joint = on(&above);
+        let path = Path::new(&joint.path, tol).unwrap();
+        let built = |joint: &TackJoint, quick: bool| dome(joint, &path, 0, r, 15.0, RADIUS, tol, quick).unwrap().0;
+        let (wall, pipes) = (built(&joint, true), built(&joint, false));
+        assert!((vol(&wall) - vol(&pipes)).abs() <= 1e-5 * vol(&pipes), "{} against {}", vol(&wall), vol(&pipes));
+        assert_eq!(wall.lumps().unwrap().len(), 1);
+        let side = |x: f64| wall.classify_point([x, 0.0, 0.0].into()).unwrap();
+        let hair = 0.01 * (top - r).signum();
+        assert_eq!([r + hair, r - hair, top - hair, top + hair].map(|x| side(x) == PointClass::Inside), [true, false, true, false]);
+
+        let station = |joint: &TackJoint| {
+            let out = [(top - r).signum(), 0.0, 0.0];
+            let p = [r, 0.0, 0.0];
+            let at = Station { p, t: [0.0, 1.0, 0.0], into: out, side: up, feet: [p; 2], normals: [out; 2], flat: [false; 2] };
+            flush_wall(joint, &at, &[joint.faces[0].0, joint.faces[1].0], [7.5 + tol, 0.0], tol).is_some()
+        };
+        assert!(station(&joint) && !station(&on(&drilled)), "the hole's wall is 2 off the joint");
+    }
+}
+
 /// A bevelled plate lies behind its bevel's plane though its box does not: read by its vertices.
 #[test]
 fn a_bevelled_plate_lies_behind_its_bevel_by_its_vertices() {

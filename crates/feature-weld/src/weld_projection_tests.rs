@@ -10,7 +10,7 @@
 //! and an edge zone held to a hair past the band left out. On sheets as found (W24): a round
 //! projection across a gap, with and without its dimple, and a ring and an oval on a tilted sheet,
 //! with their notices and the marks on the real faces; a round projection on curved shells as
-//! found, touching (built) and apart (refused with the gap and the fix).
+//! found, touching and apart (built with the gap told).
 
 use cad_geom::det::DetMath;
 use std::f64::consts::PI;
@@ -19,6 +19,7 @@ use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{SmlibCheck, validity};
 
 use super::*;
+use crate::weld_spot::spot_site_curved;
 
 const T_U: f64 = 1.0;
 const T_L: f64 = 1.5;
@@ -694,8 +695,8 @@ fn round_projections_on_curved_sheets_follow_them_turned_and_read_back() {
 }
 
 /// W24 on curved sheets: a round projection as found on lapped shells touching is
-/// [`projection_weld_on`]'s, with nothing to tell; on shells 0.5 apart (the outer from 52 to 53) it
-/// is refused with the gap measured and the fix, as curved sheets as found come later.
+/// [`projection_weld_on`]'s, with nothing to tell; on shells 0.5 apart (the outer from 52 to 53) a
+/// round one, a ring and an oval build too (B25-6), the marks clear of both shells, and tell the gap.
 #[test]
 fn a_projection_as_found_on_curved_sheets_builds_where_they_touch_and_names_the_gap_where_not() {
     let inner = shell(50.0, 51.5);
@@ -708,9 +709,24 @@ fn a_projection_as_found_on_curved_sheets_builds_where_they_touch_and_names_the_
     assert_eq!(got.pieces.iter().map(Vec::len).collect::<Vec<_>>(), want.iter().map(Vec::len).collect::<Vec<_>>());
 
     let apart = shell(52.0, 53.0);
-    let got = projection_weld_as_found(&[&inner, &apart], 1, outer_face(&apart), &round(53.0), None);
-    let Err(ProjectionRefusal::AtProjection { projection: 0, why: SpotRefusal::CurvedApart { sheet: 0, gap } }) = got else {
-        panic!("{got:?}");
-    };
-    assert!((gap - 0.5).abs() < 1e-6, "gap {gap}");
+    let both: &[&Body] = &[&inner, &apart];
+    let shapes = [
+        ProjectionShape::Round { d1: 4.0 },
+        ProjectionShape::Ring { d1: 4.0, di: 2.0 },
+        ProjectionShape::Elongated { b1: 4.0, l1: 10.0, along: [0.0, 0.0, 1.0] },
+    ];
+    for (shape, count) in shapes.into_iter().zip([6, 6, 22]) {
+        let got = projection_weld_as_found(both, 1, outer_face(&apart), &[Projection { at: on_shell(53.0, 0.0), shape }], None).unwrap();
+        let [ProjectionNotice { projection: 0, notice: SpotNotice::Gap { sheet: 0, gap } }] = got.notices[..] else {
+            panic!("{shape:?}: {:?}", got.notices);
+        };
+        assert!((gap - 0.5).abs() < 1e-6, "gap {gap}");
+        assert_eq!(got.pieces[0].len(), count, "{shape:?}");
+        for piece in &got.pieces[0] {
+            check(&piece.body, "a mark on shells apart");
+            for sheet in both {
+                assert!(solidcraft_kernel::boolean(&piece.body, sheet, solidcraft_kernel::BoolOp::Intersect).unwrap().is_none(), "{shape:?}");
+            }
+        }
+    }
 }

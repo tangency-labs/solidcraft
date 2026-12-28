@@ -123,7 +123,7 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
                 ("Ultrasonic seam", "41"),
                 ("Friction stir seam", "43"),
                 ("Fusion lap seam", "141"),
-                ("Stake weld (beam seam over a web)", "52"),
+                ("Fusion seam (beam), a stake weld over a web", "52"),
             ],
             WeldType::Stud => &[("Drawn arc", "78"), ("Short-cycle drawn arc", "784"), ("Tip ignition", "786")],
             _ => &[],
