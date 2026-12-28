@@ -428,6 +428,14 @@ impl CarryOnOps for Steps {
         boolean(a.copy()?, b.copy()?, op)
     }
 
+    fn within_evaluations(
+        &self,
+        _: u64,
+        _: u64,
+        join: impl FnOnce() -> Result<Option<Self::Body>, Self::Error>,
+    ) -> Option<Result<Option<Self::Body>, Self::Error>> {
+        Some(join())
+    }
     fn closing(
         &self,
         _: &[Lids],
