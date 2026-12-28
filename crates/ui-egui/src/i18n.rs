@@ -441,14 +441,18 @@ fn left_open_note(locale: Locale, text: &str) -> Option<String> {
     (rest.len() < text.len()).then(|| out + rest)
 }
 
+/// [`shared_edge_note`] and [`left_open_note`], as a Stitch or a Trim can say both; `None` where `text`
+/// holds neither. The edges' note first: it adds no name, so the names are still as written for the
+/// gaps' note.
+fn left_open_notes(locale: Locale, text: &str) -> Option<String> {
+    let edges = shared_edge_note(locale, text);
+    left_open_note(locale, edges.as_deref().unwrap_or(text)).or(edges)
+}
+
 /// Each Stitch result said to remain open in `text`, with what the Stitch says after it, translated
 /// where it stands: a pattern of a Stitch says so of each of its results. `None` where there is none.
 fn stitch_results_open(locale: Locale, text: &str) -> Option<String> {
-    // The edges' note first: it adds no name, so the names are still as written for the gaps' note.
-    let beside = |text: &str| {
-        let text = shared_edge_note(locale, text).unwrap_or_else(|| text.to_string());
-        left_open_note(locale, &text).unwrap_or(text)
-    };
+    let beside = |text: &str| left_open_notes(locale, text).unwrap_or_else(|| text.to_string());
     let (mut out, mut rest) = (String::new(), text);
     while let Some(found) = solidcraft_engine::doc::stitch_text::stitch_open_parts(rest) {
         let body = locale.given_name(&found.body);
@@ -497,20 +501,33 @@ fn mutual_trim_extension_gap_clause(locale: Locale, clause: &str) -> Option<Stri
     None
 }
 
-/// Translate Mutual Trim extension-gap warnings joined by `; `, keeping any other clauses intact.
+/// Translate Mutual Trim extension-gap warnings joined by `; `, with what the Trim says between and after
+/// them of what it leaves open ([`left_open_notes`]), keeping any other clauses intact.
 fn mutual_trim_extension_gap(locale: Locale, text: &str) -> Option<String> {
-    let mut changed = false;
-    let parts: Vec<String> = text
-        .split("; ")
-        .map(|clause| match mutual_trim_extension_gap_clause(locale, clause) {
-            Some(translated) => {
-                changed = true;
-                translated
-            }
-            None => clause.to_string(),
-        })
-        .collect();
-    changed.then(|| parts.join("; "))
+    let mut parts: Vec<String> = Vec::new();
+    // The clauses since the last warning, together: a name in one of them can hold a `; `.
+    let mut others: Vec<&str> = Vec::new();
+    let said = |others: &mut Vec<&str>| {
+        let text = std::mem::take(others).join("; ");
+        left_open_notes(locale, &text).unwrap_or(text)
+    };
+    for clause in text.split("; ") {
+        let Some(translated) = mutual_trim_extension_gap_clause(locale, clause) else {
+            others.push(clause);
+            continue;
+        };
+        if !others.is_empty() {
+            parts.push(said(&mut others));
+        }
+        parts.push(translated);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if !others.is_empty() {
+        parts.push(said(&mut others));
+    }
+    Some(parts.join("; "))
 }
 
 /// Each Boundary Surface note of a side that turns back over itself (`doc::boundary_notice`) in
@@ -888,11 +905,7 @@ impl LocaleNames for Locale {
         if let Some(message) = curve_pick_error(self, text) {
             return message;
         }
-        // (a Trim that stitches and extends can say both)
-        if let Some(message) = shared_edge_note(self, text) {
-            return left_open_note(self, &message).unwrap_or(message);
-        }
-        if let Some(message) = left_open_note(self, text) {
+        if let Some(message) = left_open_notes(self, text) {
             return message;
         }
         for id in [
@@ -1439,6 +1452,21 @@ mod tests {
         let fallback = "there is an open gap between extended `Wall` and `Plate`";
         assert_eq!(en.diagnostic(fallback), fallback);
         assert_eq!(de.diagnostic(fallback), "Zwischen dem verlängerten `Wall` und `Plate` bleibt eine offene Lücke");
+        // What the same Trim says of its joints is translated with them, on either side.
+        let past = |base: &str| format!("1 edge of `Wall` runs on past `{base}`, near (0.000, 14.500, 0.000): it is left open there.");
+        let shared = "1 edge lies along an edge that two other faces already share, near (0.000, 0.000, 10.000): an edge joins only two faces, so the faces there are not all joined.";
+        for base in ["Plate", "Plate; the side"] {
+            let past = past(base);
+            let text = format!("a warning; {past}; {joined}; {fallback}; {shared}; {past}; another warning");
+            assert_eq!(en.diagnostic(&text), text);
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let locale = Locale::for_language(language);
+                let [past, joined, fallback, shared] = [past.as_str(), joined, fallback, shared].map(|said| locale.diagnostic(said));
+                let expected = format!("a warning; {past}; {joined}; {fallback}; {shared}; {past}; another warning");
+                assert_eq!(locale.diagnostic(&text), expected, "{language}");
+                assert!(!expected.contains("runs on") && !expected.contains("two other faces"), "{language}: {expected}");
+            }
+        }
     }
 
     /// #16164: the refusal to move a point the sketch holds fixed, or projects from a body, says
@@ -1940,12 +1968,13 @@ mod tests {
         install();
         let names = ["A", "Plate ` {body} {count}", "Plate` remains open (boundary edges: 2). {body}", "Plate; Stitch result `Insert"];
         for body in names {
-            // The backticks in a name are doubled; a design saved before that has them single.
+            // The backticks in a name are doubled after "named"; a design saved before that has them single.
+            let (saved, now) = (format!("`{body}`"), format!("named `{}`", body.replace('`', "``")));
             for ((before, after), written) in [("", ""), ("surface.stitch: ", "; another warning")]
                 .into_iter()
-                .flat_map(|around| [body.to_string(), body.replace('`', "``")].map(|written| (around, written)))
+                .flat_map(|around| [saved.as_str(), now.as_str()].map(|written| (around, written)))
             {
-                let message = format!("{before}Stitch result `{written}` remains open (boundary edges: 14).{after}");
+                let message = format!("{before}Stitch result {written} remains open (boundary edges: 14).{after}");
                 let shown = format!("{before}Stitch result `{body}` remains open (boundary edges: 14).{after}");
                 assert_eq!(Locale::for_language("en").diagnostic(&message), shown);
                 for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
@@ -2000,7 +2029,7 @@ mod tests {
         }
         // The same where a result's name holds the words another result starts with, or a whole result.
         for name in ["Plate; Stitch result `Insert", "Lid` remains open (boundary edges: 1).; Stitch result `Base"] {
-            let named = format!("Stitch result `{}` remains open (boundary edges: 9).", name.replace('`', "``"));
+            let named = format!("Stitch result named `{}` remains open (boundary edges: 9).", name.replace('`', "``"));
             for named_first in [true, false] {
                 let both = |named: &str, open: &str| {
                     let (first, second) = if named_first { (named, open) } else { (open, named) };
@@ -2086,7 +2115,7 @@ mod tests {
             let written = name.replace('`', "``");
             let gap = format!("The side of `{written}` near {at} stops up to 3 mm short of `Base`: the gap between them is left open.");
             let side = format!("1 edge of `Wall` runs on past `{written}`, near {at}: it is left open there.");
-            let result = format!("Stitch result `{written}` remains open (boundary edges: 16).");
+            let result = format!("Stitch result named `{written}` remains open (boundary edges: 16).");
             for language in ["en", "ar", "de", "he", "ja", "ko", "vi", "zh"] {
                 let locale = Locale::for_language(language);
                 let gap_said = locale.format("diagnostic.side_left_short", &[("body", name), ("at", at), ("width", "3"), ("other", "Base")]);
