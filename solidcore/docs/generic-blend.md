@@ -1295,7 +1295,10 @@ between a plane square to its axis and a coaxial cylinder, whose ends are cut by
 (`crate::blend::fillet_outline`). A round that passes the rim within the tolerance, or whose rail
 stays on its wall, a round wider than both its faces (no ball tangent to one face and through
 the other's rim), and every other configuration (a round of several, curved end faces) is trimmed
-at its crease as above. Tests: `round_past_its_wall_on_the_continued_wall.rs`.
+at its crease as above. Tests: `round_past_its_wall_on_the_continued_wall.rs`. A lone round between
+such faces that was asked to keep the edges and moves one all the same, curved end faces included,
+is counted (`solidcore_ops::rounds_rolled_past`), so that a caller can say so. Test: `blend.rs`
+`rounds_rolled_past_counts_a_round_wider_than_both_its_faces`.
 
 A round or chamfer of a whole circular rim between a plane square to its axis and a coaxial
 cylinder, wider than one of the two faces whose far side is a concave coaxial circle (a short
