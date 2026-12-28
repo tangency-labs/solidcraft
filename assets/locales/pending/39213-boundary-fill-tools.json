@@ -1,0 +1,34 @@
+{
+  "en": {
+    "boundary_fill.surface_tools": "Boundary Fill can't use surface bodies. Remove from Tools: {names}",
+    "boundary_fill.mesh_tools": "Boundary Fill can't use mesh bodies. Remove from Tools: {names}"
+  },
+  "de": {
+    "boundary_fill.surface_tools": "Begrenzungsfüllung kann keine Flächenkörper verwenden. Aus „Werkzeuge“ entfernen: {names}",
+    "boundary_fill.mesh_tools": "Begrenzungsfüllung kann keine Netzkörper verwenden. Aus „Werkzeuge“ entfernen: {names}"
+  },
+  "ar": {
+    "boundary_fill.surface_tools": "لا يمكن لتعبئة الحدود استخدام الأجسام السطحية. أزِل من الأدوات: {names}",
+    "boundary_fill.mesh_tools": "لا يمكن لتعبئة الحدود استخدام الأجسام الشبكية. أزِل من الأدوات: {names}"
+  },
+  "he": {
+    "boundary_fill.surface_tools": "מילוי לפי גבולות אינו יכול להשתמש בגופי משטח. יש להסיר מהכלים: {names}",
+    "boundary_fill.mesh_tools": "מילוי לפי גבולות אינו יכול להשתמש בגופי רשת. יש להסיר מהכלים: {names}"
+  },
+  "ja": {
+    "boundary_fill.surface_tools": "境界フィルではサーフェスボディを使用できません。「ツール」から外してください: {names}",
+    "boundary_fill.mesh_tools": "境界フィルではメッシュボディを使用できません。「ツール」から外してください: {names}"
+  },
+  "ko": {
+    "boundary_fill.surface_tools": "경계 채우기에는 서피스 바디를 사용할 수 없습니다. 도구에서 제거하세요: {names}",
+    "boundary_fill.mesh_tools": "경계 채우기에는 메시 바디를 사용할 수 없습니다. 도구에서 제거하세요: {names}"
+  },
+  "vi": {
+    "boundary_fill.surface_tools": "Điền đầy biên dạng khối không dùng được thân mặt cong. Hãy bỏ khỏi Công cụ: {names}",
+    "boundary_fill.mesh_tools": "Điền đầy biên dạng khối không dùng được thân khối dạng lưới. Hãy bỏ khỏi Công cụ: {names}"
+  },
+  "zh": {
+    "boundary_fill.surface_tools": "边界填充不能使用曲面实体。请从“工具”中移除：{names}",
+    "boundary_fill.mesh_tools": "边界填充不能使用网格实体。请从“工具”中移除：{names}"
+  }
+}
