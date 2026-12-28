@@ -3148,6 +3148,17 @@ impl FilletSolver {
             *selected = surface1;
         }
         let loaded = loaded?;
+        // Not upstream (tangency-labs/solidcraft#41907): the guess on the side edge, dropped onto
+        // the other surface, can lie nearer to another edge's ball than to this one's
+        if let (Some(start), Some(loaded)) = (ops.solver().other_rail_start, loaded.as_ref()) {
+            for (slot, value) in guess_t
+                .iter_mut()
+                .skip(loaded.surface2_index)
+                .zip([start.x, start.y])
+            {
+                *slot = value;
+            }
+        }
 
         let side_tol = edge::tolerance(
             b,
