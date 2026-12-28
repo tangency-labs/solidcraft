@@ -1425,7 +1425,7 @@ mod tests {
             minor_radius: 5.0,
             tube_start: 0.0,
         };
-        face.nurbs = Some(nearly_closed_ring(2e-3, 5.0, 2.0, false));
+        face.nurbs = Some(nearly_closed_ring(2e-3, 5.0, 2.0, false).into());
         assert!(topology::as_form(&face, record.tolerance));
         record.faces.push(face);
         let stated = accuracy(&record);
