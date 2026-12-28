@@ -1096,7 +1096,7 @@ fn new_chat_takes_back_the_script_it_stops() {
 fn assistant_reset_takes_back_the_script_it_stops() {
     let reset = |app: &mut SolveApp, document: Value| {
         let query = serde_json::from_value(json!({"document": document})).unwrap();
-        bridge::reset(app, query).unwrap();
+        bridge::reset(app, query).unwrap()
     };
     let (mut app, _tx, _, _) = app_in_a_script(2);
     let document = json!(app.session.document_id);
@@ -1113,6 +1113,17 @@ fn assistant_reset_takes_back_the_script_it_stops() {
     crate::documents::switch(&mut app, 0);
     assert!(app.session.doc.features.is_empty());
     assert_eq!(notices(&app), ["Stopped, 2 steps undone"]);
+
+    // The reply names the design it went back to, not the new one the script had started.
+    let (mut app, tx, _, _) = app_in_a_script(1);
+    let ctx = crate::fonts::test_context();
+    let before = json!(app.session.document_id);
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {}}))["ok"], true);
+    let started = json!(app.session.document_id);
+    assert_ne!(started, before);
+    let reply = reset(&mut app, started);
+    assert_eq!(json!(app.session.document_id), before);
+    assert_eq!((&reply["document"], &reply["document_id"]), (&before, &before));
 }
 
 /// New chat after the user changed the design during the script: that change and the steps stay,

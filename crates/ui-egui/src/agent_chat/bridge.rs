@@ -829,6 +829,10 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
         }
         crate::documents::release_idle_background_forms(app);
     }
+    // Going back over a new or opened design brings back the one before, with its own id, title
+    // and path.
+    let open = tabs(app);
+    let tab = open.iter().find(|t| t.tab_id == tab.tab_id).unwrap_or(tab);
     let effective_agent = with_chat(app, tab, shared, |chat, _| {
         agents::pick_entry(&entries, chat.agent_id.as_deref(), &default_agent).map(|e| e.id).or_else(|| chat.agent_id.clone())
     })

@@ -852,9 +852,10 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Reset an Assistant conversation",
             "Reset the built-in Assistant of a design tab to a fresh zero-context conversation: stops any running turn, declines pending \
              approvals and clears the conversation history, evicted cursor and queued prompts, while leaving the person's unsent composer \
-             draft and the design's geometry and undo history untouched. When `agent` is given (an agent id or display name from the \
-             configured agents), switches that tab's selected agent profile to it (refusing unknown names with the available list). \
-             Returns `{document, reset: true, agent, ...}`. A lost reply is never sent again by this server. External MCP clients only; \
+             draft and the design's geometry and undo history untouched, except that a script or batch it stops halfway is undone, or \
+             keeps its steps when the design was changed in the meantime; the new conversation says which. When `agent` is given (an \
+             agent id or display name from the configured agents), switches that tab's selected agent profile to it (refusing unknown \
+             names with the available list). Returns `{document, reset: true, agent, ...}`. A lost reply is never sent again by this server. External MCP clients only; \
              not available in the in-app Assistant. Needs the desktop app: headless returns an error.",
             object(
                 json!({
