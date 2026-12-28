@@ -17880,6 +17880,93 @@ fn a_cylinder_cut_along_a_pocket_wall_leaning_a_hair_into_it_at_a_fillet_is_vali
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// tangency-labs/solidcraft#43006: #31988's first block, the wall leaning 2e-6 into the
+/// cylinder's side, but the fillet at its top starts `kink` off the wall's direction instead
+/// of tangent to it: centre (-r + 2e-6 - 1, 2), radius 1, from `kink` to 90°, the wall ending
+/// at the fillet's start (-r + 2e-6 - 1 + cos kink, 2 + sin kink). The block is swept from its
+/// profile's curves, the square and the pocket in one extrusion, as SolidCraft's extrude sweeps
+/// it. The cut is one valid solid, the block less the pocket's prism and the 21.5 of the
+/// cylinder inside the block.
+#[test]
+fn a_cylinder_cut_along_a_pocket_wall_that_meets_its_fillet_at_a_kink_is_valid() {
+    session::set_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let failures: Vec<String> = [0.0005_f64, -0.0005, 0.01]
+        .into_iter()
+        .filter_map(|kink_deg| {
+            kinked_fillet_cut(kink_deg.to_radians())
+                .err()
+                .map(|e| format!("kink {kink_deg}°: {e}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The cut of [`a_cylinder_cut_along_a_pocket_wall_that_meets_its_fillet_at_a_kink_is_valid`]
+/// with the fillet starting `kink` rad off the wall, checked as one valid solid of its volume.
+fn kinked_fillet_cut(kink: f64) -> Result<(), String> {
+    let r = 7.55;
+    let lean = 2e-6;
+    let circle = [Curve::Arc {
+        center: [0.0, 16.0, 25.0],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: 0.6131,
+        end: 0.6131 + TAU,
+    }];
+    let bore = PI * r * r * 21.5;
+    let cx = -r + lean - 1.0;
+    let top = (cx + kink.cos(), 2.0 + kink.sin());
+    let at = |(x, y): (f64, f64)| [x, y, -50.0];
+    let edge = |a, b| Curve::Line {
+        start: at(a),
+        end: at(b),
+    };
+    let profile = [
+        edge((-15.0, -15.0), (15.0, -15.0)),
+        edge((15.0, -15.0), (15.0, 15.0)),
+        edge((15.0, 15.0), (-15.0, 15.0)),
+        edge((-15.0, 15.0), (-15.0, -15.0)),
+        edge((-r, -2.0), (-11.0, -2.0)),
+        edge((-11.0, -2.0), (-11.0, 3.0)),
+        edge((-11.0, 3.0), (cx, 3.0)),
+        // clockwise in the plane: counter-clockwise about -z, from 90° to `kink`
+        Curve::Arc {
+            center: at((cx, 2.0)),
+            axis: [0.0, 0.0, -1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 1.0,
+            start: -PI / 2.0,
+            end: -kink,
+        },
+        edge(top, (-r, -2.0)),
+    ];
+    let block = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        100.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let tool = extrude(
+        &circle,
+        [0.0, -1.0, 0.0],
+        22.5,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    // the pocket: its polygon to the fillet's chord, and the fillet's segment beyond it
+    let sweep = PI / 2.0 - kink;
+    let area = twice_area(&[(-11.0, -2.0), (-r, -2.0), top, (cx, 3.0), (-11.0, 3.0)]) / 2.0
+        + (sweep - sweep.sin()) / 2.0;
+    let want = 30.0 * 30.0 * 100.0 - 100.0 * area - bore;
+    one_valid_cut(block, tool, want)
+}
+
 /// #32155: two linked tori (A about Z at origin with R=30*s, r=15*s; B revolved from the
 /// circle at (60*s, 0, 0) in XY around (30*s, 0, 0) along +Y) touch tangentially along two
 /// circles and share no volume. Their intersection must come back empty (`Ok(None)`) at every
