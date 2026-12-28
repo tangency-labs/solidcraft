@@ -638,10 +638,12 @@ fn cone_section(
         operation: OUTLINE,
         reason,
     };
-    let axis = axis.unitize()?;
+    let Some((_, axis)) = axis.length_and_unit() else {
+        return Err(bad("a cone's axis must be finite and not zero"));
+    };
     let depth = plane.point.distance_along(apex, plane.outward);
-    if !(depth.is_finite() && axis.length().is_finite()) {
-        return Err(bad("a cone's apex and axis must be finite"));
+    if !depth.is_finite() {
+        return Err(bad("a cone's apex must be finite"));
     }
     if !(half_angle > 0.0 && half_angle < FRAC_PI_2) {
         return Err(bad("a cone's angle lies between 0 and a right angle"));
@@ -656,10 +658,10 @@ fn cone_section(
     if h <= zone || c <= k || d <= crate::math::EFF_ZERO {
         return Ok(None);
     }
-    // The way the axis leans in the plane, and how much: none when it is square to the plane.
-    let lean = axis - n * c;
-    let s = lean.length();
-    let (e, s) = lean.unitize().map_or_else(|_| (frame.x, 0.0), |e| (e, s));
+    // The way the axis leans in the plane, and how much: none when it is square to the plane. It
+    // is read along the frame's own directions, so that rounding never turns it out of the plane.
+    let lean = frame.x * axis.dot(frame.x) + frame.y * axis.dot(frame.y);
+    let (s, e) = lean.length_and_unit().unwrap_or((0.0, frame.x));
     let root = det::sqrt(d);
     let radius = h * k / root;
     let major = h * k * det::cos(half_angle) / d;
@@ -1088,6 +1090,40 @@ mod tests {
             exact(&tilted(0.0), &cone(-Z), &[], &corners, &sides, false),
             None
         );
+    }
+
+    #[test]
+    fn a_cone_is_cut_the_same_however_short_its_axis_and_however_little_it_leans() {
+        let frame = tilted(0.0);
+        let plane = OutwardPlane {
+            point: frame.origin,
+            outward: Z,
+        };
+        let cut = |apex, axis, half_angle| {
+            cone_section(&frame, &plane, (apex, axis, half_angle), 1e-5)
+                .unwrap()
+                .unwrap()
+        };
+        // Radius 2 where the plane cuts it, by an axis of any length.
+        let apex = Vec3::new(0.0, 0.0, -20.0);
+        for length in [1.0, 1e-13, 1e-200, 1e200] {
+            let made = cut(apex, Z * length, det::atan2(1.0, 10.0));
+            assert!(
+                (made.radius - 2.0).abs() < 1e-12,
+                "{length}: {}",
+                made.radius
+            );
+            assert!(made.circle && made.centre.distance(Point2::new(0.0, 0.0)) < 1e-12);
+        }
+        // A nearly straight hole from an apex 1e9 away: leaning 1e-13, its axis meets the plane
+        // 1e9 · 1e-13 = 1e-4 off the foot of the apex.
+        let made = cut(Vec3::new(0.0, 0.0, -1e9), Vec3::new(1e-13, 0.0, 1.0), 1e-9);
+        assert!((made.radius - 1.0).abs() < 1e-9, "{}", made.radius);
+        let off = made.centre.distance(Point2::new(1e-4, 0.0));
+        assert!(off < 1e-9, "{off}");
+        // No axis at all is refused.
+        let none = (apex, Vec3::new(0.0, 0.0, 0.0), 0.1);
+        assert!(cone_section(&frame, &plane, none, 1e-5).is_err());
     }
 
     #[test]
