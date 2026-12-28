@@ -10505,7 +10505,11 @@ impl Document {
     }
 
     /// Propagate body-appearance changes in `changed` (`(body_name, previous_look)`) across
-    /// active copy features (`Pattern`, `Mirror`, `Move` copy), including nested chains.
+    /// copy features (`Pattern`, `Mirror`, `Move` copy), including nested chains.
+    ///
+    /// A copy that isn't in the model now, because its feature is suppressed (in this configuration,
+    /// say) or rolled back, follows all the same: its appearance stays saved under its name, and it
+    /// would come back with the look its seed had before.
     ///
     /// A copy follows its seed's new appearance (or clear) only when its own appearance still
     /// matched the seed's previous appearance; explicit per-copy overrides and explicit clears
@@ -10581,45 +10585,25 @@ impl Document {
         if initial.is_empty() {
             return Vec::new();
         }
-        let has_copy_feature = self.lineage_features().iter().any(|f| {
-            !f.suppressed
-                && match &f.kind {
-                    FeatureKind::Pattern { bodies, components, occurrences, .. } => {
-                        !bodies.is_empty() && components.is_empty() && occurrences.is_empty()
-                    }
-                    FeatureKind::Mirror { bodies, .. } => !bodies.is_empty(),
-                    FeatureKind::Move { bodies, body_features, copy: true, .. } => !bodies.is_empty() || !body_features.is_empty(),
-                    _ => false,
-                }
-        });
-        if !has_copy_feature {
+        let is_copy = |f: &Feature| match &f.kind {
+            FeatureKind::Pattern { bodies, components, occurrences, .. } => !bodies.is_empty() && components.is_empty() && occurrences.is_empty(),
+            FeatureKind::Mirror { bodies, .. } => !bodies.is_empty(),
+            FeatureKind::Move { bodies, body_features, copy: true, .. } => !bodies.is_empty() || !body_features.is_empty(),
+            _ => false,
+        };
+        if !self.features.iter().any(is_copy) {
             return Vec::new();
         }
 
         let links: Vec<(String, OwnedCopySources)> = {
-            let creators = BodyCreators::indexed(self);
+            let creators = BodyCreators::with_inactive(self);
             let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let mut links = Vec::new();
-            for f in self.lineage_features() {
-                if f.suppressed {
-                    continue;
-                }
-                let is_copy = match &f.kind {
-                    FeatureKind::Pattern { bodies, components, occurrences, .. } => {
-                        !bodies.is_empty() && components.is_empty() && occurrences.is_empty()
-                    }
-                    FeatureKind::Mirror { bodies, .. } => !bodies.is_empty(),
-                    FeatureKind::Move { bodies, body_features, copy: true, .. } => !bodies.is_empty() || !body_features.is_empty(),
-                    _ => false,
-                };
-                if !is_copy {
-                    continue;
-                }
+            for f in self.features.iter().filter(|f| is_copy(f)) {
                 for name in &f.body_names {
-                    if name.is_empty() || !seen.insert(name.as_str()) {
-                        continue;
-                    }
-                    if !creators.find(name.as_str()).is_some_and(|(owner, _)| owner.id == f.id) {
+                    // Two features can hold one name while one of them is off: the name is the one's
+                    // that `creators` finds.
+                    if name.is_empty() || !creators.find(name.as_str()).is_some_and(|(owner, _)| owner.id == f.id) || !seen.insert(name.as_str()) {
                         continue;
                     }
                     match creators.copy_material_sources(name.as_str()) {
@@ -12559,6 +12543,9 @@ pub(crate) enum CopyMaterialSources<'a> {
 /// body and each seed it was copied from grew with the bodies times the timeline.
 pub(crate) struct BodyCreators<'a> {
     features: &'a [Feature],
+    /// How many of `features` are before the marker, where a body is looked for among those behind it
+    /// and the suppressed ones too, after the active ones ([`BodyCreators::with_inactive`]).
+    inactive_from: Option<usize>,
     /// [`Document::copied_bodies`].
     copied_bodies: &'a std::collections::BTreeMap<u64, Vec<String>>,
     has_occurrences: bool,
@@ -12571,6 +12558,7 @@ impl<'a> BodyCreators<'a> {
     pub(crate) fn search(doc: &'a Document) -> Self {
         BodyCreators {
             features: doc.lineage_features(),
+            inactive_from: None,
             copied_bodies: &doc.copied_bodies,
             has_occurrences: !doc.occurrences.is_empty(),
             index: None,
@@ -12580,6 +12568,12 @@ impl<'a> BodyCreators<'a> {
     /// For many lookups: the timeline is indexed on the first one.
     pub(crate) fn indexed(doc: &'a Document) -> Self {
         BodyCreators { index: Some(std::cell::OnceCell::new()), ..Self::search(doc) }
+    }
+
+    /// As [`BodyCreators::indexed`], with the bodies that suppressed and rolled back features would
+    /// make. A name an active feature holds is still that one's.
+    fn with_inactive(doc: &'a Document) -> Self {
+        BodyCreators { features: &doc.features[..], inactive_from: Some(doc.lineage_features().len()), ..Self::indexed(doc) }
     }
 
     /// The last active feature whose `body_names` holds `body`, and the first slot it has there.
@@ -12604,7 +12598,9 @@ impl<'a> BodyCreators<'a> {
             #[cfg(test)]
             crate::tests::copy_lineage::count(|c| c.indexes += 1);
             let mut map = std::collections::HashMap::new();
-            for f in features.iter().rev().filter(|f| !f.suppressed) {
+            let (active, behind) = features.split_at(self.inactive_from.unwrap_or(features.len()));
+            let off = behind.iter().rev().chain(active.iter().rev().filter(|f| f.suppressed)).filter(|_| self.inactive_from.is_some());
+            for f in active.iter().rev().filter(|f| !f.suppressed).chain(off) {
                 for (slot, name) in f.body_names.iter().enumerate() {
                     #[cfg(test)]
                     crate::tests::copy_lineage::count(|c| c.indexed += 1);
