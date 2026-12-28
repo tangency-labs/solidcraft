@@ -23,6 +23,93 @@ fn move_dialog(mode: usize) -> Dialog {
 }
 
 #[test]
+fn move_from_pivot_uses_the_shown_point_and_replaces_the_destination() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":15,"height":10,"corner":[60,0,0]})).unwrap();
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![body("Body1")];
+    if let Kind::Move { y, rz, .. } = &mut d.kind {
+        *y = "12 mm".into();
+        *rz = "90 deg".into();
+    }
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:action:move_from_pivot"}})).unwrap();
+    let mut d = h.app.dialog.take().unwrap();
+    assert_eq!(items(&d, 0), [body("Body1")]);
+    assert_eq!(d.active, 2);
+    let centre = Vec3::new(20.0, 15.0, 10.0);
+    let shown = Vec3::new(20.0, 27.0, 10.0);
+    assert_eq!(sel_point(&h.app, &d, items(&d, 1).first()), Some(shown));
+    assert!(crate::dialogs::apply_commands(&h.app, &d).is_err());
+    let preview = crate::dialogs::preview_commands(&h.app, &d).unwrap();
+    let before = transform(&h.app, &preview[0].1).unwrap();
+    assert!((apply_point(&before, centre) - shown).len() < 1e-8);
+    let target = Vec3::new(60.0, 0.0, 0.0);
+    for point in [Vec3::new(70.0, 0.0, 0.0), target] {
+        d.inputs[2].toggle(vec![Sel::Vertex { body: "Body2".into(), point }]);
+    }
+    let delta = made(&h.app, &d).unwrap();
+    assert_eq!(apply_point(&delta, Vec3::ZERO), Vec3::new(40.0, -27.0, -10.0));
+    let cmds = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].0, "solid.move");
+    let after = transform(&h.app, &cmds[0].1).unwrap();
+    assert!((apply_point(&after, centre) - target).len() < 1e-8);
+    assert!((apply_vector(&after, Vec3::X) - Vec3::Y).len() < 1e-8);
+    h.app.dialog = Some(d);
+    press_ok(&mut h);
+    let bounds = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().body("Body1").unwrap().body.exact_bounds().unwrap();
+    assert!((bounds(&h).center() - target).len() < 1e-8);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((bounds(&h).center() - centre).len() < 1e-8);
+}
+
+#[test]
+fn move_from_pivot_guards_the_draft_and_does_not_carry_stale_picks() {
+    let mut app = two_box_move();
+    let mut d = app.dialog.take().unwrap();
+    d.inputs[0].items = vec![body("Body1")];
+    if let Kind::Move { x, .. } = &mut d.kind {
+        *x = "gap".into();
+    }
+    assert!(start_from_pivot(&app, &mut d).is_err());
+    assert!(matches!(&d.kind, Kind::Move { mode: FREE, x, .. } if x == "gap"));
+    if let Kind::Move { x, .. } = &mut d.kind {
+        *x = "8 mm".into();
+    }
+    switch_type(&app, &mut d, ROTATE);
+    switch_type(&app, &mut d, FREE);
+    d.inputs[1].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(30.0, 40.0, 50.0) }];
+    start_from_pivot(&app, &mut d).unwrap();
+    assert_eq!(sel_point(&app, &d, items(&d, 1).first()), Some(Vec3::new(30.0, 40.0, 50.0)));
+    d.inputs[2].items = vec![Sel::Vertex { body: "Gone".into(), point: Vec3::ZERO }];
+    assert!(commands(&app, &d).is_err());
+    d.inputs[2].items = vec![Sel::Vertex { body: "Body2".into(), point: Vec3::new(100.0, 0.0, 0.0) }];
+    assert!(commands(&app, &d).is_ok());
+    d.inputs[0].items = vec![body("Body2")];
+    assert!(commands(&app, &d).is_err());
+}
+
+#[test]
+fn cancelling_a_move_from_the_pivot_discards_the_whole_preview() {
+    let mut h = translated_box();
+    let mut d = h.app.dialog.take().unwrap();
+    switch_type(&h.app, &mut d, ROTATE);
+    switch_type(&h.app, &mut d, FREE);
+    start_from_pivot(&h.app, &mut d).unwrap();
+    assert_eq!(sel_point(&h.app, &d, items(&d, 1).first()), Some(Vec3::new(20.0, 15.0, 5.0)));
+    h.app.dialog = Some(d);
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    let centre = h.app.session.world_state().unwrap().body("Body1").unwrap().body.exact_bounds().unwrap().center();
+    assert!((centre - Vec3::new(10.0, 15.0, 5.0)).len() < 1e-8);
+}
+
+#[test]
 fn edge_directions_fill_rotate_once_and_keep_the_axis_and_pivot() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length": 10, "width": 4, "height": 2})).unwrap();
@@ -1538,6 +1625,42 @@ fn an_edited_move_switched_to_point_to_point_starts_from_the_original_place() {
     assert!(h.app.dialog.is_none(), "OK closes the edit: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
     let min_x = crate::open_meshing::session_world(&h.app.session).body("Body1").unwrap().mesh().bounds().min.x;
     assert!((min_x - 50.0).abs() < 1e-6, "the body is moved 50 mm from where it was made: {min_x}");
+}
+
+/// One Undo after OK on an edited move puts the old distance back and nothing else: the move and the
+/// shell after it stay in the model, as History's marker is back where it was. So does an edit that
+/// also gives the move a new name, for which OK runs two commands.
+#[test]
+fn undo_after_an_edited_move_keeps_the_features_after_it() {
+    for name in [None, Some("Push")] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let id = h.app.run("solid.move", json!({"bodies": ["Body1"], "translate": ["5 mm", "0 mm", "0 mm"]})).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("solid.shell", json!({"faces": [[25, 5, 20]], "thickness": "2 mm"})).unwrap();
+        let before = serde_json::to_value(&*h.app.session.doc).unwrap();
+        // 40 × 30 × 20 less the 36 × 26 × 18 hollow is 7,152 mm³, wherever the box stands.
+        let stands_at = |h: &mut crate::scenario::Harness, x: f64| {
+            let (min, max) = world_bounds(h, "Body1");
+            near(min, Vec3::new(x, 0.0, 0.0));
+            near(max, Vec3::new(x + 40.0, 30.0, 20.0));
+            h.step(&json!({"expect": {"bodies": 1, "volume": 7152}})).unwrap();
+        };
+        stands_at(&mut h, 5.0);
+        h.app.edit_feature(id);
+        h.settle();
+        if let Some(name) = name {
+            h.app.dialog.as_mut().unwrap().extra.insert("feature_edit_name".into(), json!(name));
+        }
+        type_x(&mut h, "15 mm");
+        press_ok(&mut h);
+        assert!(h.app.dialog.is_none());
+        stands_at(&mut h, 15.0);
+        h.app.run("edit.undo", json!({})).unwrap();
+        stands_at(&mut h, 5.0);
+        assert_eq!(serde_json::to_value(&*h.app.session.doc).unwrap(), before, "{name:?}: one Undo restores the design");
+        h.app.run("edit.redo", json!({})).unwrap();
+        stands_at(&mut h, 15.0);
+    }
 }
 
 /// Free Move without a turn switched to Translate keeps X, Y and Z as typed: a parameter in them

@@ -1523,7 +1523,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 let lone = lone_fillet_edge(&app.session, selection::items(&d.inputs, 0), between);
                 let applies = keep_edges_applies(&d.extra) && lone;
                 let help = if applies { tr!("ui.fillet_keep_edges_tip") } else { tr!("ui.fillet_keep_edges_not_yet") };
-                options.push(Field::toggle("keep_edges", "Keep Edges", &mut keep_edges).enabled(applies).with_help(help));
+                options.push(Field::toggle("keep_edges", "ui.fair_keep_edges", &mut keep_edges).enabled(applies).with_help(help));
             }
             options.push(Field::toggle("preview", "Preview", &mut d.preview_enabled).with_help(tr!("ui.fillet_options_tip")));
             options.push(
@@ -2225,6 +2225,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     if let Some(fields) = super::tool_definitions::fields(d) {
         let mut enter = render(host, fields);
         scale_type_switched(&mut d.kind, scale_was_per_axis);
+        if let Kind::Rib { direction, .. } = &d.kind {
+            d.mode_drafts.pick(&mut d.inputs, &mut d.active, "Axis", RIB_AXIS_PICKS, *direction == 2);
+        }
         if matches!(d.kind, Kind::Pipe { .. }) {
             enter |= crate::dialogs_new_component::name_row(d, host);
         }
@@ -3265,6 +3268,11 @@ fn measure_rows(
             },
         )],
     );
+    if distance.is_some()
+        && let Some(note) = crate::quick_measure::approximate_note(r)
+    {
+        render(host, [Field::hint("closest_approximate", &note).target("measure:closest_approximate")]);
+    }
     if let Some((_, _, _, _, _, Some(selection), _)) = chosen.and_then(|i| rows.get(i)) {
         *show = Some(*selection);
     }
@@ -4578,6 +4586,24 @@ mod tests {
         for fit in ["reduce", "taper"] {
             assert!(!with(&[("fit", fit)]), "{fit}");
         }
+    }
+
+    #[test]
+    fn keep_edges_toggle_uses_the_keep_edges_catalog_label() {
+        crate::i18n::install();
+        let mut h = fillet_harness();
+        {
+            let _german = solidcraft_ui_text::scope("de");
+            h.app.preferences.language = "de".into();
+            scenario::clear_handles();
+            h.frames(3);
+            assert!(scenario::handle_at("dialog:checkbox:Kanten beibehalten").is_some());
+            assert!(scenario::handle_at("dialog:checkbox:Keep Edges").is_none());
+        }
+        h.app.preferences.language = "en".into();
+        scenario::clear_handles();
+        h.frames(3);
+        assert!(scenario::handle_at("dialog:checkbox:Keep edges").is_some());
     }
 
     /// Owner, 2026-12-17: "when you do something then change the mode, it resets the value and

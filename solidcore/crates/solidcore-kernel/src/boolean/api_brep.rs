@@ -1375,60 +1375,60 @@ fn run_merge_boolean_with_driver(
     // edges are fitted tightly where a loose fit would raise the edge again
     // (`Caches::refit_loose_trims`)
     scope.kernel.with_loose_trim_refit(|k| {
-        // (not upstream, tangency-labs/solidcraft#24694) a boolean refused because a merged
-        // vertex would reach a vertex it does not bound, on an operand with a loose vertex,
-        // runs once more with a curve meeting such a vertex only within half its tolerance of
-        // its edges' ends too (`Caches::loose_vertex_reach`). Every boolean that builds today
-        // keeps its result; when the second try fails too, the first error stands.
-        // A failure to prepare it leaves the first try as it is; a cancellation passes up.
-        let second = match second_try(k, &brep1, &brep2, &driver) {
+        // (not upstream, tangency-labs/solidcraft#36787) two round walls that lean apart by a hair
+        // are one wall where both faces reach. Where a boolean of such walls is refused (their
+        // rims can stand farther apart than the merge closes), it runs once more with the walls
+        // apart, and that answer stands: no boolean is lost to taking them as one.
+        let leaning = match leaning_walls_try(k, &brep1, &brep2, &driver) {
             Err(error) if stopped(&error) => return Err(error),
             prepared => prepared.unwrap_or(None),
         };
-        // (not upstream) as the last try, where a grown corner stands beside an edge of the
-        // other operand, with that corner tightened to the gap between them
-        let third = match grown_corner_try(k, &brep1, &brep2, &driver) {
+        // (not upstream) before that, where a grown corner stands beside an edge of the other
+        // operand, with that corner tightened to the gap between them, so that what is built this
+        // way stays the same
+        let corner = match grown_corner_try(k, &brep1, &brep2, &driver) {
             Err(error) if stopped(&error) => return Err(error),
             prepared => prepared.unwrap_or(None),
         };
         let first =
-            merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver);
+            merge_boolean_past_loose_vertices(k, brep1, brep2, operation, options, method, driver);
         let Err(error) = first else {
             return first;
         };
-        if !merged_vertex_reaches(&error) {
-            return Err(error);
-        }
-        if let Some((brep1, brep2, driver)) = second {
+        if let (true, Some((mut brep1, mut brep2, driver))) =
+            (merged_vertex_reaches(&error), corner)
+        {
             k.check_cancelled(OP_BOOLEAN)?;
-            match k.with_loose_vertex_reach(|k| {
-                merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver)
-            }) {
-                Err(again) if !stopped(&again) => {}
-                built_or_stopped => return built_or_stopped,
-            }
-        }
-        if let Some((mut brep1, mut brep2, driver)) = third {
-            k.check_cancelled(OP_BOOLEAN)?;
-            let tightened = crate::boolean::operand_tolerances::tighten_grown_corners(
+            let again = match crate::boolean::operand_tolerances::tighten_grown_corners(
                 k, &mut brep1, &mut brep2,
-            );
-            let again = match tightened {
-                Ok(false) => return Err(error),
-                Ok(true) => merge_boolean_with_driver_in(
+            ) {
+                Ok(false) => None,
+                Ok(true) => Some(merge_boolean_with_driver_in(
                     k, brep1, brep2, operation, options, method, driver,
-                ),
-                Err(e) => Err(e),
+                )),
+                Err(e) => Some(Err(e)),
             };
             match again {
-                Err(again) if !stopped(&again) => {}
-                built_or_stopped => return built_or_stopped,
+                Some(Err(again)) if !stopped(&again) => {}
+                Some(built_or_stopped) => return built_or_stopped,
+                None => {}
+            }
+        }
+        if let Some((brep1, brep2, driver)) = leaning {
+            if !stopped(&error) {
+                k.check_cancelled(OP_BOOLEAN)?;
+                return k.with_leaning_walls_apart(|k| {
+                    merge_boolean_past_loose_vertices(
+                        k, brep1, brep2, operation, options, method, driver,
+                    )
+                });
             }
         }
         Err(error)
     })
 }
 
+/// Copies of two operands and of the driver, for another try of a boolean.
 type Retry = (Brep, Brep, crate::boolean::merge::p3::DependencyMerge);
 
 fn retry_copies(
@@ -1464,6 +1464,81 @@ fn grown_corner_try(
     retry_copies(brep1, brep2, again).map(Some)
 }
 
+/// Copies of `breps` for a second try of their boolean with
+/// [`Kernel::with_leaning_walls_apart`]; `None` when no face of one shares a leaning wall with a
+/// face of another (or the kernel keeps such walls apart already), so that the try would be the
+/// first one again. For a caller that refuses results by tests of its own, which the second try
+/// inside each boolean here never sees.
+///
+/// # Errors
+///
+/// Those of the faces' surfaces, tolerances and boxes, and of the copies.
+pub fn leaning_walls_copies(k: &Kernel, breps: &[&Brep]) -> Result<Option<Vec<Brep>>> {
+    if !crate::query::face::p1::breps_share_a_leaning_wall(k, breps)? {
+        return Ok(None);
+    }
+    breps
+        .iter()
+        .map(|b| b.clone_standing_for_self_keeping_definitions())
+        .collect::<Result<_>>()
+        .map(Some)
+}
+
+/// [`leaning_walls_copies`] of two operands, with a copy of the driver.
+fn leaning_walls_try(
+    k: &Kernel,
+    brep1: &Brep,
+    brep2: &Brep,
+    driver: &crate::boolean::merge::p3::DependencyMerge,
+) -> Result<Option<Retry>> {
+    let Some(again) = driver.unstarted_copy() else {
+        return Ok(None);
+    };
+    let copies = leaning_walls_copies(k, &[brep1, brep2])?;
+    Ok(copies
+        .and_then(|c| <[Brep; 2]>::try_from(c).ok())
+        .map(|[a, b]| (a, b, again)))
+}
+
+/// [`merge_boolean_with_driver_in`], with a second try past loose vertices.
+fn merge_boolean_past_loose_vertices(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: BooleanOperation,
+    options: Option<MergeOptions>,
+    method: MergeMethod,
+    driver: crate::boolean::merge::p3::DependencyMerge,
+) -> Result<MergeOutcome> {
+    // (not upstream, tangency-labs/solidcraft#24694) a boolean refused because a merged
+    // vertex would reach a vertex it does not bound, on an operand with a loose vertex,
+    // runs once more with a curve meeting such a vertex only within half its tolerance of
+    // its edges' ends too (`Caches::loose_vertex_reach`). Every boolean that builds today
+    // keeps its result; when the second try fails too, the first error stands.
+    // A failure to prepare it leaves the first try as it is; a cancellation passes up.
+    let second = match second_try(k, &brep1, &brep2, &driver) {
+        Err(error) if stopped(&error) => return Err(error),
+        prepared => prepared.unwrap_or(None),
+    };
+    let first = merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver);
+    let Err(error) = first else {
+        return first;
+    };
+    let Some((brep1, brep2, driver)) = second else {
+        return Err(error);
+    };
+    if !merged_vertex_reaches(&error) {
+        return Err(error);
+    }
+    k.check_cancelled(OP_BOOLEAN)?;
+    match k.with_loose_vertex_reach(|k| {
+        merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver)
+    }) {
+        Err(again) if !stopped(&again) => Err(error),
+        built_or_stopped => built_or_stopped,
+    }
+}
+
 /// Copies of the operands and of the driver for a second try with
 /// [`Kernel::with_loose_vertex_reach`]; `None` when neither operand has a loose vertex.
 ///
@@ -1487,8 +1562,10 @@ fn second_try(
     retry_copies(brep1, brep2, again).map(Some)
 }
 
-/// Whether `error`, or an error it comes from, is a cancellation or a spent work limit.
-fn stopped(error: &SolidError) -> bool {
+/// Whether `error`, or an error it comes from, is a cancellation or a spent work limit: no
+/// second try follows one.
+#[must_use]
+pub fn stopped(error: &SolidError) -> bool {
     std::iter::successors(Some(error), |e| e.cause())
         .any(|e| e.is_cancelled() || matches!(e, SolidError::OutOfFuel { .. }))
 }
