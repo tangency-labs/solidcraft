@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 
-use crate::aabb2::Aabb2;
 use crate::bezier::{HPoint, SpaceBezier, split};
 use crate::close_points::groups_within_or_stop;
 use crate::ellipse_distance::Cancelled;
@@ -18,6 +17,7 @@ use crate::path::{PathSpan, rotate_about};
 use crate::profile::{Seg2Geom as _, bezier};
 use crate::ring::Ring;
 use crate::sketch::{plane_new, plane_normal, plane_to_world};
+use crate::values::Aabb3;
 use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
 
 /// How far from square to the frame's normal an arc's axis may lean, as the sine of the angle,
@@ -564,6 +564,10 @@ pub fn loops_inside(
             .into_iter()
             .collect();
     for group in closed_groups(curves, &all, join, cancelled)? {
+        // Another direction only adds curves of the group: none where all are found.
+        if group.iter().all(|k| out.contains(k)) {
+            continue;
+        }
         for plane in planes_of(curves, &group, normal, join, cancelled)? {
             out.extend(seen_inside(
                 outline,
@@ -610,7 +614,7 @@ fn seen_inside(
     let mut out = Vec::new();
     for group in closed_groups(curves, &inside, join, cancelled)? {
         if group.iter().any(|k| off.contains(k))
-            && encloses(curves, &group, [join, near], &flat, cancelled)?
+            && encloses(curves, &group, [join, near], cancelled)?
         {
             out.extend(group);
         }
@@ -624,12 +628,13 @@ fn seen_inside(
 /// Every way round is made of the ones that a tree of the curves and one curve more close, so
 /// those are looked at. One goes round something where it has an area of its own in space, wider
 /// than `near` along its length. One without (a figure of eight has none either) does where part of it is
-/// off all the rest of it, as `flat` sees it: whatever is on one side of that part it goes round.
+/// off all the rest of it in space: some line through that part misses all the rest, and seen along
+/// that line the loop goes round whatever is on one side of the part. In space, and not as the outline
+/// is looked at, since a figure of eight that stands upright to it is seen as a line there and back.
 fn encloses(
     curves: &[Vec<Vec3>],
     of: &[usize],
     [join, near]: [f64; 2],
-    flat: &dyn Fn(&Vec3) -> Vec2,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<bool, Cancelled> {
     let joints = joints(curves, of, join, cancelled)?;
@@ -691,9 +696,7 @@ fn encloses(
         }
         let round: Ring<Vec3> = round.into_iter().collect();
         let length: f64 = round.edges().map(|(p, q)| p.dist(*q)).sum();
-        if round.area_vector().len() > near * length
-            || partly_alone(&round.iter().map(flat).collect(), near, cancelled)?
-        {
+        if round.area_vector().len() > near * length || partly_alone(&round, near, cancelled)? {
             return Ok(true);
         }
     }
@@ -702,7 +705,7 @@ fn encloses(
 
 /// Whether part of a side of `round` is farther than `near` from all its other sides.
 fn partly_alone(
-    round: &Ring<Vec2>,
+    round: &Ring<Vec3>,
     near: f64,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<bool, Cancelled> {
@@ -728,12 +731,12 @@ fn partly_alone(
 
 /// The line between two points, and the box round it.
 struct Side {
-    ends: [Vec2; 2],
-    bounds: Aabb2,
+    ends: [Vec3; 2],
+    bounds: Aabb3,
 }
 
 impl Side {
-    fn new(a: Vec2, b: Vec2) -> Side {
+    fn new(a: Vec3, b: Vec3) -> Side {
         Side {
             ends: [a, b],
             bounds: [a, b].into_iter().collect(),
@@ -763,16 +766,18 @@ fn parts_near<'a>(
 /// no side is near is crossed by none, so all of such a gap is inside the ring or outside with its
 /// middle, and so is the next line's start where the gap runs on over the point between them.
 fn kept_inside(line: &[Vec2], around: &Ring<Vec2>, near: f64) -> Option<bool> {
-    let whole: Aabb2 = line.iter().copied().collect::<Aabb2>().inflated(near);
+    let side = |a: Vec2, b: Vec2| Side::new(a.extend(0.0), b.extend(0.0));
+    let whole: Aabb3 = line.iter().map(|p| p.extend(0.0)).collect();
+    let whole = whole.inflated(near);
     let sides: Vec<Side> = around
         .edges()
-        .map(|(a, b)| Side::new(*a, *b))
+        .map(|(a, b)| side(*a, *b))
         .filter(|side| side.bounds.meets(&whole))
         .collect();
     let mut leaves = false;
     let mut runs_on = false;
     for (&p, &q) in line.iter().zip(line.iter().skip(1)) {
-        let parts = parts_near(&Side::new(p, q), sides.iter(), near);
+        let parts = parts_near(&side(p, q), sides.iter(), near);
         let mut at = 0.0_f64;
         for (from, to) in parts.into_iter().chain([(1.0, 1.0)]) {
             let gap = from > at;
@@ -791,13 +796,14 @@ fn kept_inside(line: &[Vec2], around: &Ring<Vec2>, near: f64) -> Option<bool> {
 }
 
 /// The part of the line from `p` to `q`, as shares of it from 0 to 1, within `r` of the line from
-/// `a` to `b`: one stretch, as what is within `r` of a line is convex (a disc about each end and the
-/// strip between them). `None` where no part is.
-fn part_near([p, q]: [Vec2; 2], [a, b]: [Vec2; 2], r: f64) -> Option<(f64, f64)> {
+/// `a` to `b`: one stretch, as what is within `r` of a line is convex (a ball about each end and the
+/// cylinder between them). `None` where no part is.
+fn part_near([p, q]: [Vec3; 2], [a, b]: [Vec3; 2], r: f64) -> Option<(f64, f64)> {
     let all = (f64::NEG_INFINITY, f64::INFINITY);
     let (d, side) = (q - p, b - a);
-    let disc = |c: Vec2| {
-        let (m, l2) = (p - c, d.len2());
+    // Where m + t · d is no longer than `r`.
+    let short = |m: Vec3, d: Vec3| {
+        let l2 = d.len2();
         if l2 <= 0.0 {
             return (m.len() <= r).then_some(all);
         }
@@ -805,26 +811,26 @@ fn part_near([p, q]: [Vec2; 2], [a, b]: [Vec2; 2], r: f64) -> Option<(f64, f64)>
         let left = r * r - (m + d * t).len2();
         (left >= 0.0).then(|| (t - (left / l2).sqrt(), t + (left / l2).sqrt()))
     };
-    // Where at + t · by is from `low` to `high`.
-    let between = |at: f64, by: f64, low: f64, high: f64| {
+    // Where at + t · by is from 0 to `high`.
+    let between = |at: f64, by: f64, high: f64| {
         if by == 0.0 {
-            return (low..=high).contains(&at).then_some(all);
+            return (0.0..=high).contains(&at).then_some(all);
         }
-        let (s, t) = ((low - at) / by, (high - at) / by);
+        let (s, t) = (-at / by, (high - at) / by);
         Some((s.min(t), s.max(t)))
     };
-    let strip = || {
+    let cylinder = || {
         let l = side.len();
         if l <= 0.0 {
             return None;
         }
         let (along, m) = (side * (1.0 / l), p - a);
-        let beside = between(m.dot(along), d.dot(along), 0.0, l)?;
-        let close = between(along.cross(m), along.cross(d), -r, r)?;
+        let beside = between(m.dot(along), d.dot(along), l)?;
+        let close = short(along.cross(m), along.cross(d))?;
         let (from, to) = (beside.0.max(close.0), beside.1.min(close.1));
         (from <= to).then_some((from, to))
     };
-    let (from, to) = [disc(a), disc(b), strip()]
+    let (from, to) = [short(p - a, d), short(p - b, d), cylinder()]
         .into_iter()
         .flatten()
         .reduce(|(s, t), (u, v)| (s.min(u), t.max(v)))?;

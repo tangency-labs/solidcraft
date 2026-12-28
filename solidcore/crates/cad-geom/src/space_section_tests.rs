@@ -1880,6 +1880,81 @@ fn curves_that_lead_back_along_themselves_are_not_a_hole() {
     assert_eq!(inside(&outline, &twice, 1e-3), [0, 1, 2, 3]);
 }
 
+/// A figure of eight that stands upright in the plane y = 0 over a bent outline, which is seen from
+/// above: its corners (x, z) are (0, 0), (3, 2), (3, -2), (-3, 2) and (-3, -2), whose products
+/// x·z' - x'·z add up to 0 - 12 + 0 + 12 + 0, so it has no area, and from above it is a line gone
+/// over there and back. It goes round its two halves all the same, as one curve and as two, and
+/// also turned to stand along x = y. Outside the outline it is no hole. An upright line there and
+/// back, and an upright arc drawn twice with other points along it, go round nothing.
+#[test]
+fn an_upright_figure_of_eight_is_inside_and_an_upright_line_back_is_not() {
+    let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    let outline = [
+        v(-10.0, -10.0, 2.0),
+        v(10.0, -10.0, -2.0),
+        v(10.0, 10.0, 2.0),
+        v(-10.0, 10.0, -2.0),
+    ];
+    let corners = [
+        (0.0, 0.0),
+        (3.0, 2.0),
+        (3.0, -2.0),
+        (-3.0, 2.0),
+        (-3.0, -2.0),
+        (0.0, 0.0),
+    ];
+    for along in [v(1.0, 0.0, 0.0), v(0.6, 0.8, 0.0)] {
+        let eight = corners.map(|(x, z)| along * x + v(0.0, 0.0, z));
+        assert_eq!(inside(&outline, &[eight.to_vec()], 1e-3), [0]);
+        let halves = [eight[..3].to_vec(), eight[2..].to_vec()];
+        assert_eq!(inside(&outline, &halves, 1e-3), [0, 1]);
+        let beside = eight.map(|p| p + v(20.0, 0.0, 0.0));
+        assert!(inside(&outline, &[beside.to_vec()], 1e-3).is_empty());
+    }
+    let (a, b) = (v(1.0, 1.0, 0.0), v(2.0, 1.0, 3.0));
+    assert!(inside(&outline, &[vec![a, b, a]], 1e-3).is_empty());
+    let arc = |n: u32| -> Vec<Vec3> {
+        (0..=n)
+            .map(|k| f64::from(k) / f64::from(n))
+            .map(|t| v(8.0 * t - 4.0, 0.0, 8.0 * t * (1.0 - t)))
+            .collect()
+    };
+    assert!(inside(&outline, &[arc(256), arc(200)], 1e-3).is_empty());
+}
+
+/// Triangles that all start and end at one point inside the outline, each in a plane of its own: seen
+/// along the outline's own direction all of them are found, so no other direction is looked in. For n
+/// of them the stop is asked for n times as each is seen, 2n times for their ends in each of three
+/// looks for ends that meet, and once for the first one that goes round something: 7n + 1. Looking
+/// square to the planes of the pairs as well, as before, asks more than n times for each plane.
+#[test]
+fn loops_found_in_the_first_direction_are_not_looked_for_in_others() {
+    let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    let outline = [
+        v(-10.0, -10.0, 0.0),
+        v(10.0, -10.0, 0.0),
+        v(10.0, 10.0, 0.0),
+        v(-10.0, 10.0, 0.0),
+    ];
+    for n in [5_u32, 20, 40] {
+        let triangles: Vec<Vec<Vec3>> = (0..n)
+            .map(|k| {
+                let turned = |p| rotate_about(p, Vec3::ZERO, v(0.0, 0.0, 1.0), 0.1 * f64::from(k));
+                let (a, b) = (turned(v(3.0, 0.0, 0.5)), turned(v(0.0, 3.0, -0.5)));
+                vec![Vec3::ZERO, a, b, Vec3::ZERO]
+            })
+            .collect();
+        let asked = std::cell::Cell::new(0);
+        let count = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        let found = loops_inside(&outline, &triangles, 1e-3, 1e-3, &count).unwrap();
+        assert_eq!(found, (0..triangles.len()).collect::<Vec<_>>());
+        assert_eq!(asked.get(), 7 * n + 1, "{n}");
+    }
+}
+
 /// Many curves that end at one point: 600 lines from it, each other end loose, close nothing, and with
 /// two of them joined by a line those three are a triangle. (Every end once kept a list of all the
 /// others there, 360 000.)
