@@ -11199,6 +11199,56 @@ fn a_face_look_waits_unattached_while_the_feature_that_made_its_face_is_gone() {
     }
 }
 
+/// Clearing a face takes the looks on that face only (#29206): not one that waits for a suppressed
+/// feature, and not one whose face has moved away, though both were given at points within pick
+/// distance of the cleared face. A look whose face is gone is listed, and goes by its own point.
+#[test]
+fn clearing_a_face_keeps_the_looks_of_other_faces_near_it() {
+    let looks = |s: &mut Session| {
+        let body = run(s, "appearance.list", json!({"body": "Bloc"}))["body"].clone();
+        let colours = |key: &str| body[key].as_array().unwrap().iter().map(|f| f["appearance"]["color"].clone()).collect::<Vec<_>>();
+        (colours("faces"), colours("lost_faces"), body["lost_faces"].clone())
+    };
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Bloc", "body_name": "Bloc"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "diameter": 10, "depth": 1, "name": "Lamage"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 15, 9]], "color": "#ff0000"}));
+    assert_eq!(looks(&mut s), (vec![json!("#ff0000")], vec![], json!([])), "red on the counterbore's floor");
+
+    // With the counterbore suppressed its floor's look is on no face, and is listed as such.
+    run(&mut s, "timeline.suppress", json!({"feature": "Lamage", "suppressed": true}));
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#00ff00"}));
+    let (shown, lost, list) = looks(&mut s);
+    assert_eq!((shown, lost), (vec![json!("#00ff00")], vec![json!("#ff0000")]));
+    assert_eq!(list[0]["point"], json!([20.0, 15.0, 9.0]), "{list}");
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]]}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Lamage", "suppressed": false}));
+    assert_eq!(looks(&mut s), (vec![json!("#ff0000")], vec![], json!([])), "the floor is back, and red");
+
+    // Cleared at its own point, the lost look goes and the top 1 mm above it keeps its own.
+    run(&mut s, "timeline.suppress", json!({"feature": "Lamage", "suppressed": true}));
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#00ff00"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 15, 9]], "body": "Bloc"}));
+    assert_eq!(looks(&mut s), (vec![json!("#00ff00")], vec![], json!([])), "only the lost look is gone");
+    run(&mut s, "timeline.suppress", json!({"feature": "Lamage", "suppressed": false}));
+    assert_eq!(looks(&mut s), (vec![json!("#00ff00")], vec![], json!([])), "and it does not come back");
+
+    // A painted pad on a block moves 20 mm along it. The point its look was given at is then 1.5 mm
+    // above the block's top, on the side the pad left.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "x", "expression": "4"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Bloc"}));
+    run(&mut s, "solid.box", json!({"corner": ["x", 6, 10], "length": 12, "width": 18, "height": 1.5, "operation": "join"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[10, 15, 11.5]], "color": "#ff0000"}));
+    run(&mut s, "parameters.change", json!({"name": "x", "expression": "24"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[2, 2, 10]], "color": "#00ff00"}));
+    assert_eq!(looks(&mut s).0.len(), 2, "red pad, green top");
+    run(&mut s, "appearance.assign", json!({"faces": [[2, 2, 10]]}));
+    assert_eq!(looks(&mut s), (vec![json!("#ff0000")], vec![], json!([])), "the top is cleared, the pad stays red");
+    run(&mut s, "appearance.assign", json!({"faces": [[30, 15, 11.5]]}));
+    assert_eq!(looks(&mut s), (vec![], vec![], json!([])), "a clear on the pad takes its look, given 20 mm away");
+}
+
 /// The evaluation cache gives exactly what evaluating from scratch gives, through edits,
 /// suppression, roll-back, undo and redo.
 #[test]

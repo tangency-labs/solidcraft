@@ -468,6 +468,17 @@ pub struct BodyLooks {
     pub color: Option<[f32; 3]>,
     /// Its faces with a look (their own or imported), by face index.
     pub faces: Vec<FaceIndexLook>,
+    /// The looks stored for a face of it that is gone, or gone for now (its feature is
+    /// suppressed). `appearance.assign` with these points as `faces` and no look removes them
+    /// (a point that lies on a face now clears that face too).
+    pub lost_faces: Vec<LostFaceLook>,
+}
+
+/// A look stored for a face that is not on the body now, by the point it was given at.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LostFaceLook {
+    pub point: [f64; 3],
+    pub appearance: LookReply,
 }
 
 /// A face's look, by the face's index in `model.faces`.

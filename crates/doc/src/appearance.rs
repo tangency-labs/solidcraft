@@ -635,6 +635,38 @@ impl Document {
     }
 
     fn apply_face_overrides_from<'a>(&self, b: &crate::ModelBody, overrides: impl IntoIterator<Item = &'a FaceLook>, out: &mut Vec<(usize, Look)>) {
+        let mut slots: Option<FaceColorSlots> = None;
+        self.each_face_override(b, overrides, |f, faces| {
+            if faces.is_empty() {
+                return;
+            }
+            let table = slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out)));
+            for index in faces {
+                table.set(index, f.look.clone());
+            }
+        });
+        if let Some(table) = slots {
+            *out = table.into_vec();
+        }
+    }
+
+    /// For each of the design's face appearances, in their order, the faces of `b` it is found on,
+    /// by index, a later appearance on the same face or not: none where its face is gone. `None`
+    /// for one given to a face of another body.
+    pub fn face_look_faces(&self, b: &crate::ModelBody) -> Vec<Option<Vec<usize>>> {
+        let mut on_body = Vec::new();
+        self.each_face_override(b, self.appearances.faces.iter().filter(|f| f.body == b.definition_name()), |_, faces| on_body.push(faces));
+        let mut on_body = on_body.into_iter();
+        self.appearances.faces.iter().map(|f| if f.body == b.definition_name() { on_body.next() } else { None }).collect()
+    }
+
+    /// Gives `found` each of `overrides`, in their order, with the faces of `b` it is found on.
+    fn each_face_override<'a>(
+        &self,
+        b: &crate::ModelBody,
+        overrides: impl IntoIterator<Item = &'a FaceLook>,
+        mut found: impl FnMut(&'a FaceLook, Vec<usize>),
+    ) {
         let overrides: Vec<&FaceLook> = overrides.into_iter().collect();
         if overrides.is_empty() {
             return;
@@ -643,13 +675,13 @@ impl Document {
         let names_cell: std::cell::OnceCell<std::sync::Arc<crate::history_names::Names>> = std::cell::OnceCell::new();
         let mut lookup: Option<crate::name_lookup::FaceNameLookup<'_>> = None;
         let seam_adj_cell: std::cell::OnceCell<HashMap<usize, Vec<usize>>> = std::cell::OnceCell::new();
-        let mut slots: Option<FaceColorSlots> = None;
 
-        for f in &overrides {
-            let (p, look) = (crate::apply_point(&b.source_transform, f.point), f.look.clone());
+        for f in overrides {
+            let p = crate::apply_point(&b.source_transform, f.point);
             if f.strict_name {
-                let Some(name) = f.name.as_ref() else { continue };
-                let Some(origin_feature) = crate::persistent_name::made_by(name) else {
+                let named = f.name.as_ref().and_then(|name| Some((name, crate::persistent_name::made_by(name)?)));
+                let Some((name, origin_feature)) = named else {
+                    found(f, Vec::new());
                     continue;
                 };
                 let target = crate::config::ConfigFaceTarget {
@@ -660,13 +692,7 @@ impl Document {
                     point: f.point,
                     certificate: f.certificate.clone(),
                 };
-                let Ok(indices) = self.configuration_face_indices(b, &target) else { continue };
-                if !indices.is_empty() {
-                    let table = slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out)));
-                    for index in indices {
-                        table.set(index, look.clone());
-                    }
-                }
+                found(f, self.configuration_face_indices(b, &target).unwrap_or_default());
                 continue;
             }
             // By name: the named face, every piece a later feature cut it into and the same-named
@@ -698,28 +724,18 @@ impl Document {
                     if isolated_named_face(b, candidates, &named) { named } else { joined(b, candidates, named) }
                 };
                 if !hits.is_empty() {
-                    let table = slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out)));
-                    for i in hits {
-                        table.set(i, look.clone());
-                    }
+                    found(f, hits);
                     continue;
                 }
                 // The feature that made the face is deleted, suppressed or rolled back: the face is
                 // gone, so the look waits unattached instead of moving to whatever face is near its
                 // point (#23861).
                 if self.face_maker_out_of_effect(n) {
+                    found(f, Vec::new());
                     continue;
                 }
             }
-            if !f.strict_name
-                && let Some(i) = face_index_at(b, p)
-            {
-                slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out))).set(i, look);
-            }
-        }
-
-        if let Some(table) = slots {
-            *out = table.into_vec();
+            found(f, face_index_at(b, p).into_iter().collect());
         }
     }
 
