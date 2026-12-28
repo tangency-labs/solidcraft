@@ -3263,8 +3263,6 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 s.flush_deferred_edits();
                 nf.edge_names = solidcraft_doc::edge_path_names(&s.doc, &s.model.state_before(id), nf.component, &nf.kind);
-                let same_picks = f.kind.edge_path() == nf.kind.edge_path();
-                solidcraft_doc::keep_path_start_corner(&f, &mut nf, same_picks);
             }
         }
     } else if f.kind.edge_path().is_some() {
@@ -6145,7 +6143,7 @@ fn keep_pattern_path_start_for_the_same_picks(s: &mut Session, old: &Feature, ne
     let saved = saved.to_vec();
     s.flush_deferred_edits();
     let shown = solidcraft_doc::edge_path_points(&s.doc, &s.model.state_before(old.id), old);
-    let as_shown = shown.len() == sent.len() && shown.iter().zip(sent).all(|(a, b)| a.dist(b.0) < 1e-6);
+    let as_shown = solidcraft_doc::picks_as_shown(&shown, sent);
     if solidcraft_doc::keep_path_start_corner(old, new, as_saved || as_shown)
         && let FeatureKind::Pattern { pattern: PatternKind::Path { path_edges, .. }, .. } = &mut new.kind
     {

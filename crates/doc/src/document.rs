@@ -6826,7 +6826,8 @@ impl FeatureKind {
 
     /// The body and the points on its edges that a Sweep, Surface Sweep, Pipe or Pattern on Path follows as its
     /// path (`path_body` and `path_edges`, one point on each edge): `None` for a path of sketch
-    /// curves. The feature's `edge_names` hold the persistent name of each of those edges.
+    /// curves. The feature's `edge_names` hold the persistent name of each of those edges, and for a
+    /// Pattern on Path that of the corner it starts at after them.
     pub fn edge_path(&self) -> Option<(&BodyName, &[Position])> {
         match self {
             FeatureKind::Sweep { path_body: Some(body), path_edges, .. }
