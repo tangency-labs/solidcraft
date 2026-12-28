@@ -3781,9 +3781,9 @@ impl OuterLoops {
         classify_to_original: bool,
         pc: &mut crate::intersect::point_class::PointClassification<EntityRef>,
     ) -> Result<()> {
-        if !ray_success(&self.classify(k, b, faces, &input, pc))? {
+        if !ray_success(&self.classify_or_foot(k, b, faces, input, pc))? {
             input.tolerance *= 100.0;
-            if !ray_success(&self.classify(k, b, faces, &input, pc))? {
+            if !ray_success(&self.classify_or_foot(k, b, faces, input, pc))? {
                 pc.set_class_object(
                     if classify_to_original {
                         crate::intersect::point_class::PointClassType::Unknown
@@ -3797,7 +3797,34 @@ impl OuterLoops {
         Ok(())
     }
 
-    /// [`point_3d_classify`] of an `outer_only` input on one of `faces`.
+    /// [`Self::classify`], of the point's foot on the surface where the point is farther from the
+    /// surface than its tolerance and the operation's readings ask for that
+    /// ([`crate::kernel::ContactReadings::points_by_tolerance`], #42578). Such a point is on no
+    /// face to the classifier, which answers as for one outside this face, so its loop goes to the
+    /// new face wherever it lies. A vertex imprinted from another body can stand off the surface
+    /// by just its tolerance, or by a rounding more.
+    fn classify_or_foot(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        faces: [FaceId; 2],
+        mut input: FacePointInput,
+        pc: &mut crate::intersect::point_class::PointClassification<EntityRef>,
+    ) -> Result<()> {
+        if self.classify(k, b, faces, &input, pc)?
+            || !k.contact_readings().reads_points_by_tolerance()
+        {
+            return Ok(());
+        }
+        let Some(foot) = foot_past_tolerance(k, b, &input)? else {
+            return Ok(());
+        };
+        input.point = foot;
+        self.classify(k, b, faces, &input, pc).map(|_| ())
+    }
+
+    /// [`point_3d_classify`] of an `outer_only` input on one of `faces`. Whether the point was
+    /// found on the face's surface.
     fn classify(
         &mut self,
         k: &Kernel,
@@ -3805,7 +3832,7 @@ impl OuterLoops {
         faces: [FaceId; 2],
         input: &FacePointInput,
         pc: &mut crate::intersect::point_class::PointClassification<EntityRef>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !self.asked {
             self.asked = true;
             return point_3d_classify(k, b, input, pc);
@@ -3836,7 +3863,7 @@ impl OuterLoops {
             input.options(),
             index.as_ref(),
         )
-        .map(|_| ())
+        .map(|uv| uv.is_some())
     }
 }
 
@@ -3858,7 +3885,7 @@ fn point_3d_classify(
     b: &mut Brep,
     input: &FacePointInput,
     pc: &mut crate::intersect::point_class::PointClassification<EntityRef>,
-) -> Result<()> {
+) -> Result<bool> {
     let FacePointInput {
         face,
         point,
@@ -3866,7 +3893,7 @@ fn point_3d_classify(
         intersect_boundaries,
         ..
     } = *input;
-    crate::query::face::p1::point_3d_classify(
+    crate::query::face::p1::point_3d_classify_at(
         k,
         b,
         face,
@@ -3876,6 +3903,36 @@ fn point_3d_classify(
         pc,
         input.options(),
     )
+    .map(|uv| uv.is_some())
+}
+
+/// The point of the surface of `input`'s face nearest its point, where that is farther away than
+/// its tolerance; `None` where it is not, or where the surface answers none.
+///
+/// # Errors
+///
+/// A cancellation, or an unported call.
+fn foot_past_tolerance(k: &Kernel, b: &Brep, input: &FacePointInput) -> Result<Option<Point3>> {
+    let Some(surface) = b.face(input.face)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let foot = || -> Result<Option<Point3>> {
+        let drop = surface.drop_point::<crate::topology::ObjectHandle>(
+            k,
+            input.point,
+            &surface.natural_uv_domain_with_nurb(k)?,
+            &crate::surface::surface::p5::DropPointOptions::default(),
+        )?;
+        if !drop.success {
+            return Ok(None);
+        }
+        surface.evaluate_point(k, drop.result_uv).map(Some)
+    };
+    match foot() {
+        Ok(foot) => Ok(foot.filter(|foot| foot.distance(input.point) > input.tolerance)),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Geometry-only projection sequence used by `MakeEdgeInFaceWithVU`.

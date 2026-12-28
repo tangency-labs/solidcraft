@@ -223,7 +223,7 @@ impl PoleReadings {
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
 ///
-/// Changes under way have taken numbers up to `1 << 20`: a new note takes `1 << 21` or above.
+/// Changes under way have taken numbers up to `1 << 25`: a new note takes `1 << 26` or above.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
 enum Note {
@@ -273,11 +273,14 @@ enum Note {
     /// A plane and a cylinder were taken as coincident where neither of the two faces lies along
     /// the other's surface all over ([`ContactReadings::along_all_over`]).
     AlongInPart = 1 << 22,
+    /// Two points were a little farther apart than their tolerances, or one farther off a surface
+    /// than its own ([`ContactReadings::points_by_tolerance`]).
+    PointPastTolerance = 1 << 25,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -300,6 +303,7 @@ impl Note {
         Self::KeptApart,
         Self::SteppedThrough,
         Self::AlongInPart,
+        Self::PointPastTolerance,
     ];
 }
 
@@ -380,6 +384,7 @@ pub enum CornerEnds {
 /// differed. A clone notes into the same record, so what an operation's worker threads read is
 /// known to the caller that made it.
 #[derive(Clone, Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // independent readings, each with a try of its own
 pub struct ContactReadings {
     reading: ContactReading,
     /// ([`Self::crossing_short_lines`])
@@ -404,6 +409,8 @@ pub struct ContactReadings {
     /// Whether a plane and a cylinder coincide only where one of the two faces lies along the
     /// other's surface all over ([`Self::along_all_over`]).
     all_over: bool,
+    /// ([`Self::points_by_tolerance`])
+    by_tolerance: bool,
     grazes: Grazes,
 }
 
@@ -1017,6 +1024,38 @@ impl ContactReadings {
     #[must_use]
     pub fn along_in_part(&self) -> bool {
         self.has(Note::AlongInPart)
+    }
+}
+
+/// Whether two points of the intersection on connected topology are one up to five times their
+/// summed tolerances apart, as upstream has it, or only within them, and whether a point farther
+/// off a split face's surface than its tolerance is on neither half, as upstream has it, or read
+/// at its foot (not upstream, tangency-labs/solidcraft#42578).
+impl ContactReadings {
+    /// These readings with two such points kept two and one off its surface read at its foot. They
+    /// note into the same record.
+    #[must_use]
+    pub fn points_by_tolerance(&self) -> Self {
+        Self {
+            by_tolerance: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether to read such points so ([`Self::points_by_tolerance`]). Asked only where there is
+    /// one, so it notes that there was.
+    pub(crate) fn reads_points_by_tolerance(&self) -> bool {
+        if !self.by_tolerance {
+            self.keep(Note::PointPastTolerance);
+        }
+        self.by_tolerance
+    }
+
+    /// Whether there was such a point, so an operation that failed with these may succeed with
+    /// [`Self::points_by_tolerance`].
+    #[must_use]
+    pub fn point_past_tolerance(&self) -> bool {
+        self.has(Note::PointPastTolerance)
     }
 }
 
@@ -4801,6 +4840,17 @@ mod tests {
             alone[at] = true;
             assert_eq!(read(take), (vec![], alone));
         }
+    }
+
+    /// Only the first reading notes a point past its tolerance: a later try that reads such points
+    /// by their tolerances has nothing more to try.
+    #[test]
+    fn a_point_past_its_tolerance_is_noted_until_read_so() {
+        let first = ContactReadings::default();
+        assert!(first.points_by_tolerance().reads_points_by_tolerance());
+        assert!(!first.point_past_tolerance());
+        assert!(!first.reads_points_by_tolerance());
+        assert!(first.point_past_tolerance());
     }
 
     #[test]

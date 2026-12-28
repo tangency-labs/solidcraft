@@ -1008,8 +1008,14 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// ([`ContactReadings::along_all_over`], tangency-labs/solidcraft#41541): a box's side can stop a
 /// hair inside a bore. Not in a later try either.
 ///
+/// Where all that gives no answer that stands, and two points of an intersection were a little
+/// farther apart than their tolerances or one farther off a surface than its own, it is done once
+/// more with points read by their tolerances ([`ContactReadings::points_by_tolerance`],
+/// tangency-labs/solidcraft#42578): two walls can cross 0.00005 mm from their seams. Not in a later
+/// try either.
+///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
-/// vertex was moved so or two faces were taken so.
+/// vertex was moved so, two faces were taken so or a point was so.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -1032,6 +1038,7 @@ pub fn settling_splits_held<T>(
     let split = Cell::new(false);
     let left_edge = Cell::new(false);
     let in_part = Cell::new(false);
+    let past = Cell::new(false);
     let first = settling_contacts_held(
         || {
             let answer = attempt();
@@ -1040,6 +1047,7 @@ pub fn settling_splits_held<T>(
                 split.set(split.get() || readings.split_at_tolerance());
                 left_edge.set(left_edge.get() || readings.left_a_loose_edge());
                 in_part.set(in_part.get() || readings.along_in_part());
+                past.set(past.get() || readings.point_past_tolerance());
             });
             answer
         },
@@ -1047,7 +1055,7 @@ pub fn settling_splits_held<T>(
         &refuted,
         &shown,
     );
-    if !split.get() && !left_edge.get() && !in_part.get() {
+    if !split.get() && !left_edge.get() && !in_part.get() && !past.get() {
         return first;
     }
     // (asked of the answer given, which is not always the last one made)
@@ -1086,6 +1094,12 @@ pub fn settling_splits_held<T>(
         let (apart, stands) = again(ContactReadings::along_all_over);
         if stands {
             return apart;
+        }
+    }
+    if past.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
+        let (by_tolerance, stands) = again(ContactReadings::points_by_tolerance);
+        if stands {
+            return by_tolerance;
         }
     }
     DETAIL.with(|d| d.replace(words));
