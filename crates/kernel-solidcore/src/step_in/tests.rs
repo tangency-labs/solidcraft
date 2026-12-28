@@ -16155,7 +16155,7 @@ fn each_narrow_side_goes_whatever_else_the_part_fails() {
 }
 
 /// #43395: a made-up block with a side 0.0047 mm wide and an edge bowed off its faces. Its repair makes the
-/// tiny edges points and lowers the tolerances to what the gaps need; written to its record and read
+/// tiny edge a point and lowers the tolerances to what the gaps need; written to its record and read
 /// back, a corner's gap came out a rounding larger than that, and the whole repair was dropped. It comes
 /// in repaired, passes the check read back from its record and from a STEP file, and no tolerance is
 /// wider than the file's.

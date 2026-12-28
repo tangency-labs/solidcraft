@@ -1,0 +1,1 @@
+blend: where it joins or cuts bodies on the way, an edge that gives up its excess width keeps room for its gaps to be measured again (#43395)
