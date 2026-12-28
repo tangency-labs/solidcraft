@@ -1,11 +1,13 @@
-//! The annotation planes, datums, tolerance frames and notes of a copied component: its copy has its own,
+//! The annotation planes, dimensions, datums, tolerance frames and notes of a copied component: its copy has its own,
 //! on its own faces and edges and as far from them as the original's are (#42642).
 use super::{CMD, FrozenBodyInfo, Mat, Result, Session, bad, cloned_path};
 use crate::cmd::notes::MAX_NOTES;
+use cad_values::Vec3;
 use solidcraft_doc::annotations::{AnnotationPlane, MAX_PLANES, ModelControls, ModelDatum, ModelFrame, PlaneSource};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
 use solidcraft_doc::notes::Note;
-use solidcraft_doc::{Document, FeatureKind, PlaneRef};
+use solidcraft_doc::{Document, FaceMap, FeatureKind, PlaneRef};
+use solidcraft_sketch::{Link, Sketch};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the copy of a component has in place of what the component has.
@@ -99,7 +101,62 @@ impl CopyMaps<'_> {
         Some((ModelFace { body, origin_feature, name, path }, motion))
     }
 
-    fn controls(&self, doc: &Document, places: &[(u64, Vec<u64>, Mat)], controls: &ModelControls) -> Option<ModelControls> {
+    /// The copy of the sketch of `plane`, whose dimensions read the copies of what the original's read. One that measures
+    /// to something outside the copy is not in it. `moved` is how far a plane on a face went with the copy: the copied
+    /// faces are projected in the part's own frame, so the sketch stays where the original's is there. `None` where such
+    /// a plane was turned, which no shift takes back.
+    fn sketch(&self, plane: &AnnotationPlane, moved: Option<&Mat>) -> Option<Sketch> {
+        let mut sketch = plane.sketch.clone();
+        if let Some(moved) = moved {
+            let mut back = solidcraft_doc::mat_inverse(moved)?;
+            let by = Vec3::new(back[3][0], back[3][1], back[3][2]);
+            back[3] = solidcraft_doc::IDENTITY[3];
+            if !solidcraft_doc::is_identity(&back) {
+                return None;
+            }
+            let prior = sketch.plane_translation.unwrap_or(Vec3::ZERO);
+            let shift = Vec3::from(cad_geom::affine::translated_point(prior.into(), by.into()));
+            sketch.plane_translation = (shift != Vec3::ZERO).then_some(shift);
+        }
+        let faces: BTreeMap<&str, &FaceMap> = self.frozen.iter().map(|(body, base)| (body.as_str(), &base.face_map)).collect();
+        let mut outside = BTreeSet::new();
+        for link in &mut sketch.links {
+            let copied = solidcraft_doc::remap_link_clone(link, self.features, self.bodies, &faces).and_then(|()| self.place_link(link));
+            if copied.is_err() {
+                outside.insert(link.id.clone());
+            }
+            // It tells whether the history that placed the source is still the one the link was read with.
+            link.read_planes = None;
+        }
+        if !outside.is_empty() {
+            let is_outside = |link: Option<&String>| link.is_some_and(|link| outside.contains(link));
+            let curves: Vec<usize> = (0..sketch.curves.len()).filter(|i| is_outside(sketch.curves.get(*i).and_then(|c| c.link.as_ref()))).collect();
+            sketch.remove_curves(&curves);
+            let points: Vec<usize> = (0..sketch.points.len()).filter(|i| is_outside(sketch.points.get(*i).and_then(|p| p.link.as_ref()))).collect();
+            sketch.remove_points(&points);
+            sketch.links.retain(|link| !outside.contains(&link.id));
+        }
+        // The names under which expressions read measured values are the original's.
+        for constraint in &mut sketch.constraints {
+            constraint.driven_param = None;
+        }
+        Some(sketch)
+    }
+
+    /// The placements that a link to another part inside the copy was made between, in the copy.
+    fn place_link(&self, link: &mut Link) -> solidcraft_doc::Result<()> {
+        let Some(placement) = &mut link.placement else { return Ok(()) };
+        let copied = |path: &[u64]| self.path(path).map_err(|e| solidcraft_doc::DocError::Invalid(e.to_string()));
+        let source = copied(&placement.source)?;
+        if !placement.author.is_empty() {
+            placement.author = copied(&placement.author)?;
+        }
+        placement.source = source;
+        Ok(())
+    }
+
+    /// The copy of `controls`, on the plane whose copied sketch is `sketch`.
+    fn controls(&self, doc: &Document, places: &[(u64, Vec<u64>, Mat)], sketch: &Sketch, controls: &ModelControls) -> Option<ModelControls> {
         match controls {
             ModelControls::Face { face, at } => {
                 let (face, motion) = self.face(doc, places, face)?;
@@ -109,8 +166,8 @@ impl CopyMaps<'_> {
                 let (body, origin_feature, name, path) = self.topology(&edge.body, edge.origin_feature, &edge.name, &edge.path)?;
                 Some(ModelControls::Edge { edge: ModelEdge { body, origin_feature, name, path }, along: *along })
             }
-            // The dimensions stay with the original.
-            ModelControls::Dimension { .. } => None,
+            // A dimension keeps its id, which is its sketch's own.
+            ModelControls::Dimension { constraint } => sketch.constraints.iter().any(|c| c.id == *constraint).then(|| controls.clone()),
         }
     }
 }
@@ -127,8 +184,17 @@ fn datum_name(datum: &ModelDatum, plane: &str) -> String {
     format!("datum {} on {plane}", datum.letters)
 }
 
-/// Give the copy in `scratch` its annotation planes with their datums and frames, its notes and its standard. Datum
-/// letters stay: each component has its own. Returns what stays with the original, as notices.
+fn dimension_name(id: &str, plane: &str) -> String {
+    format!("dimension {id} on {plane}")
+}
+
+/// The ids of the dimensions in `sketch`.
+fn dimensions(sketch: &Sketch) -> impl Iterator<Item = &str> {
+    sketch.constraints.iter().filter(|c| c.kind.is_dimension()).map(|c| c.id.as_str())
+}
+
+/// Give the copy in `scratch` its annotation planes with their dimensions, datums and frames, its notes and its standard.
+/// Datum letters stay: each component has its own. Returns what stays with the original, as notices.
 pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<String>> {
     let source = maps.source;
     let mut left = Vec::new();
@@ -153,12 +219,13 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
     for plane in &source.annotations.planes {
         let Some(component) = maps.new_component(plane.component) else { continue };
         let on = match &plane.on {
-            PlaneSource::Plane { plane } => maps.plane(&scratch.doc, plane).ok().map(|plane| PlaneSource::Plane { plane }),
+            PlaneSource::Plane { plane } => maps.plane(&scratch.doc, plane).ok().map(|plane| (PlaneSource::Plane { plane }, None)),
             PlaneSource::Face { face, plane, offset_mm } => maps.face(&scratch.doc, &places, face).and_then(|(face, motion)| {
-                Some(PlaneSource::Face { face, plane: solidcraft_doc::map_plane(&motion, plane)?, offset_mm: *offset_mm })
+                let plane = solidcraft_doc::map_plane(&motion, plane)?;
+                Some((PlaneSource::Face { face, plane, offset_mm: *offset_mm }, Some(motion)))
             }),
         };
-        let Some(on) = on else {
+        let Some((on, moved)) = on else {
             left.push(stays(&format!("annotation plane {}, with what is on it,", plane.name)));
             continue;
         };
@@ -166,31 +233,39 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
             planes_past_limit += 1;
             continue;
         }
+        let sketch = maps.sketch(plane, moved.as_ref());
+        match &sketch {
+            Some(sketch) => {
+                let kept: BTreeSet<&str> = dimensions(sketch).collect();
+                left.extend(dimensions(&plane.sketch).filter(|id| !kept.contains(id)).map(|id| stays(&dimension_name(id, &plane.name))));
+            }
+            None if dimensions(&plane.sketch).next().is_some() => {
+                left.push(format!("the dimensions on {} stay with the original: their plane is on a face, and the copy is turned", plane.name));
+            }
+            None => {}
+        }
         // Each field by name: another kind of record on a plane has ids and faces to map here too.
         let mut copy = AnnotationPlane {
             id: scratch.doc_mut().allocate_id()?,
             component,
             name: plane.name.clone(),
             on,
-            sketch: solidcraft_sketch::Sketch::new(),
+            sketch: sketch.unwrap_or_default(),
             frames: Vec::new(),
             datums: Vec::new(),
             hidden: plane.hidden,
         };
         for datum in &plane.datums {
-            match maps.controls(&scratch.doc, &places, &datum.controls) {
+            match maps.controls(&scratch.doc, &places, &copy.sketch, &datum.controls) {
                 Some(controls) => copy.datums.push(ModelDatum { id: scratch.doc_mut().allocate_id()?, controls, ..datum.clone() }),
                 None => left.push(stays(&datum_name(datum, &plane.name))),
             }
         }
         for frame in &plane.frames {
-            match maps.controls(&scratch.doc, &places, &frame.controls) {
+            match maps.controls(&scratch.doc, &places, &copy.sketch, &frame.controls) {
                 Some(controls) => copy.frames.push(ModelFrame { id: scratch.doc_mut().allocate_id()?, controls, ..frame.clone() }),
                 None => left.push(stays(&frame_name(frame, &plane.name))),
             }
-        }
-        if plane.sketch.constraints.iter().any(|c| c.kind.is_dimension()) {
-            left.push(format!("the dimensions on {} stay with the original: a copy does not take them", plane.name));
         }
         planes.insert(plane.id, copy.id);
         scratch.doc_mut().annotations.planes.push(copy);
@@ -242,13 +317,24 @@ pub(super) fn drop_lost(scratch: &mut Session, from: usize, source: &Document, c
     let mut kept = Vec::new();
     let mut gone = BTreeSet::new();
     for plane in scratch.doc.annotations.planes.iter().skip(from) {
-        let found = |controls: &ModelControls| matches!(scratch.doc.resolve_model_controls(&scratch.model, plane, controls).0, Status::Ok);
         if !matches!(scratch.doc.annotation_plane_status(&scratch.model, plane), Status::Ok) {
             left.push(stays(&format!("annotation plane {}, with what is on it,", plane.name)));
             gone.insert(plane.id);
             continue;
         }
         let mut copy = plane.clone();
+        if dimensions(&plane.sketch).next().is_some() {
+            let now = crate::cmd::annotation::plane_now(scratch, plane);
+            copy.sketch.constraints.retain(|c| {
+                !(c.kind.is_dimension() && now.is_lost(&c.id)) || {
+                    left.push(stays(&dimension_name(&c.id, &plane.name)));
+                    false
+                }
+            });
+        }
+        // (a datum on a dimension that went goes with it)
+        let measured = copy.clone();
+        let found = |controls: &ModelControls| matches!(scratch.doc.resolve_model_controls(&scratch.model, &measured, controls).0, Status::Ok);
         copy.datums.retain(|datum| {
             found(&datum.controls) || {
                 left.push(stays(&datum_name(datum, &plane.name)));

@@ -766,7 +766,7 @@ fn sketch_plane_with(
         }
         _ => match doc.annotations.plane(id) {
             // An annotation plane is evaluated after the timeline: `st` is the whole model.
-            Some(plane) if doc.feature(id).is_none() => Ok(doc.annotation_plane_frame(vals, st, plane)?),
+            Some(plane) if doc.feature(id).is_none() => Ok(doc.annotation_sketch_plane(vals, st, plane)?),
             _ => Err(EngineError::Other(format!("feature {id} is not a sketch"))),
         },
     }

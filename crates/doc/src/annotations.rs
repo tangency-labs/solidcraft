@@ -428,6 +428,18 @@ impl Document {
         }
     }
 
+    /// The plane that the sketch of annotation plane `plane` is on: [`Self::annotation_plane_frame`], or as far from it as
+    /// the sketch says. A copied part's face plane went with the copy, and its dimensions are projected in the part's
+    /// own frame, where the original's plane is.
+    pub fn annotation_sketch_plane(
+        &self,
+        vals: &BTreeMap<String, crate::expr::Value>,
+        st: &crate::ModelState,
+        plane: &AnnotationPlane,
+    ) -> Result<Plane> {
+        crate::project::translated_sketch_plane(self.annotation_plane_frame(vals, st, plane)?, &plane.sketch)
+    }
+
     /// Where what `controls` names on `plane` stands with the model now, and the model point its
     /// leader ends on when it ends on one: an edge's middle (or `along` it), a face's picked point.
     pub fn resolve_model_controls(&self, model: &Model, plane: &AnnotationPlane, controls: &ModelControls) -> (Status, Option<Vec3>) {

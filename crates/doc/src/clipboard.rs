@@ -578,6 +578,98 @@ fn remap_occurrence_path(path: &mut Vec<u64>, placements: Option<&ClonePlacement
     Ok(())
 }
 
+/// Point `link` of a sketch at the copies of what it reads.
+fn remap_sketch_link(
+    link: &mut solidcraft_sketch::Link,
+    ids: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    frozen_faces: FrozenFaces<'_>,
+) -> crate::Result<()> {
+    let faces = frozen_faces.linked(&link.source);
+    remap_link(&mut link.source, ids, bodies, 0);
+    for pin in &mut link.sketch_placements {
+        if let Some(id) = ids.get(&pin.sketch) {
+            pin.sketch = *id;
+        }
+    }
+    if link.auto_face {
+        if let Some(n) = link.face_name.as_mut() {
+            *n = remap_topology(n, ids, bodies);
+        }
+    } else if let Some(n) = link.face_name.as_mut() {
+        *n = remap_frozen_faces(n, ids, bodies, faces)?;
+    }
+    for n in link.edge_name.iter_mut().chain(&mut link.vertex_name).chain(&mut link.omit_edges) {
+        *n = remap_frozen_faces(n, ids, bodies, faces)?;
+    }
+    for n in &mut link.curve_edges {
+        if !n.is_empty() {
+            *n = remap_frozen_faces(n, ids, bodies, faces).unwrap_or_default();
+        }
+    }
+    Ok(())
+}
+
+/// A link of a copied component's annotation plane, moved onto the copies of what it reads: `ids` maps the feature
+/// ids and `bodies` the body names to the copy's, and `faces` the faces of each body that an import stands in for. One
+/// that reads anything that was not copied is refused, and left as it was. Its placement is the caller's to move.
+pub fn remap_link_clone(
+    link: &mut solidcraft_sketch::Link,
+    ids: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    faces: &BTreeMap<&str, &FaceMap>,
+) -> crate::Result<()> {
+    static NONE: FaceMap = BTreeMap::new();
+    check_link_copied(&link.source, ids, bodies, 0)?;
+    let mut copy = link.clone();
+    remap_sketch_link(&mut copy, ids, bodies, FrozenFaces::of_bodies(&NONE, faces))?;
+    *link = copy;
+    Ok(())
+}
+
+/// Refuse a link that reads a body, sketch or construction feature the copy does not have, or another component's origin.
+fn check_link_copied(
+    source: &solidcraft_sketch::LinkSource,
+    ids: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    depth: usize,
+) -> crate::Result<()> {
+    use solidcraft_sketch::LinkSource as L;
+    checked_link(source, depth)?;
+    let features_copied = match source {
+        L::SketchCurve { sketch: id, .. }
+        | L::SketchPoint { sketch: id, .. }
+        | L::OnSurface { sketch: id, .. }
+        | L::ConstructionPoint { feature: id }
+        | L::ConstructionAxis { feature: id }
+        | L::ConstructionPlane { feature: id } => ids.contains_key(id),
+        L::Axis { name } => matches!(name.as_str(), "X" | "Y" | "Z"),
+        L::Plane { name } => matches!(name.as_str(), "XY" | "XZ" | "YZ"),
+        L::Intersection { a, b } => {
+            check_link_copied(a, ids, bodies, depth + 1)?;
+            check_link_copied(b, ids, bodies, depth + 1)?;
+            true
+        }
+        L::FaceOffset { from, .. } => {
+            check_link_copied(from, ids, bodies, depth + 1)?;
+            true
+        }
+        L::Edge { .. }
+        | L::Face { .. }
+        | L::Body { .. }
+        | L::Vertex { .. }
+        | L::Iso { .. }
+        | L::Helix { .. }
+        | L::Spun { .. }
+        | L::Origin
+        | L::SketchAxis { .. }
+        | L::Text { .. } => true,
+        // A drawing view's edge is no annotation plane's.
+        L::ViewEdge { .. } => false,
+    };
+    if features_copied && source.bodies().iter().all(|body| bodies.contains_key(*body)) { Ok(()) } else { Err(outside_copy()) }
+}
+
 pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>, depth: usize) {
     use solidcraft_sketch::LinkSource;
     if depth > 64 {
@@ -878,28 +970,7 @@ impl crate::Feature {
                     }
                 }
                 for link in &mut sketch.links {
-                    let faces = frozen_faces.linked(&link.source);
-                    remap_link(&mut link.source, ids, bodies, 0);
-                    for pin in &mut link.sketch_placements {
-                        if let Some(id) = ids.get(&pin.sketch) {
-                            pin.sketch = *id;
-                        }
-                    }
-                    if link.auto_face {
-                        if let Some(n) = link.face_name.as_mut() {
-                            *n = remap_topology(n, ids, bodies);
-                        }
-                    } else if let Some(n) = link.face_name.as_mut() {
-                        *n = remap_frozen_faces(n, ids, bodies, faces)?;
-                    }
-                    for n in link.edge_name.iter_mut().chain(&mut link.vertex_name).chain(&mut link.omit_edges) {
-                        *n = remap_frozen_faces(n, ids, bodies, faces)?;
-                    }
-                    for n in &mut link.curve_edges {
-                        if !n.is_empty() {
-                            *n = remap_frozen_faces(n, ids, bodies, faces).unwrap_or_default();
-                        }
-                    }
+                    remap_sketch_link(link, ids, bodies, frozen_faces)?;
                 }
             }
             K::FrameEndCap { ends, .. } => {

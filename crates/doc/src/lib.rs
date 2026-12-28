@@ -29,6 +29,7 @@ pub use clipboard::FaceMap;
 pub use clipboard::FrozenFaces;
 pub use clipboard::clone_expression;
 pub use clipboard::plane_expressions;
+pub use clipboard::remap_link_clone;
 pub use clipboard::remap_plane_clone;
 pub use clipboard::remap_topology;
 pub use clipboard::remap_topology_faces;
