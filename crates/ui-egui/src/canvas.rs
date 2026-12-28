@@ -678,7 +678,7 @@ struct DialogHandles {
 
 const DIALOG_HANDLES: &[DialogHandles] = &[
     DialogHandles { hit: extrude::hit, route: extrude::route },
-    DialogHandles { hit: crate::place_gizmo::rest::hit, route: crate::place_gizmo::rest::route },
+    DialogHandles { hit: crate::place_gizmo::placement::hit, route: crate::place_gizmo::placement::route },
     DialogHandles { hit: crate::joint_handles::offsets::hit, route: crate::joint_handles::offsets::route },
 ];
 
@@ -992,7 +992,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     if let Some((base, dir)) = anchor(app, &d)
         && let Some(bs) = proj.to_screen(base)
     {
-        let dir = if crate::place_gizmo::rest::enabled(app, &d) { None } else { dir };
+        let dir = if crate::place_gizmo::placement::replaces_primary(app, &d) { None } else { dir };
         draw(app, ui, painter, proj, &mut d, base, bs, dir);
     } else if matches!(d.kind, Kind::PathPlane { .. }) {
         // A path the box has no anchor for (a 3D sketch wire) still gets its handle (#26900).
@@ -1423,7 +1423,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     }
     // A box is placed after all arrows are drawn, so it clears the other direction too.
     let mut handles = crate::place_gizmo::value_box_obstacles(app, d);
-    handles.extend(crate::place_gizmo::rest::obstacles(app, d));
+    handles.extend(crate::place_gizmo::placement::obstacles(app, d));
     let section = crate::dialogs::section_triad(app, d);
     handles.extend(section.as_ref().and_then(|t| crate::gizmo::handles_region(proj, t)));
     let pivot = section.and_then(|t| proj.to_screen(t.center));

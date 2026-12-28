@@ -170,9 +170,9 @@ fn a_press_on_the_value_box_edge_by_the_marker_takes_the_marker() {
     let from = egui::pos2(edge.left(), (start[1] as f32).clamp(edge.top(), edge.bottom()));
     assert!(edge.contains(from), "the press is on the box: {edge:?} {from:?}");
     assert!(from.distance(marker) <= super::super::REACH, "the press reaches this position marker: {marker:?} {from:?}");
-    let state = h.app.viewport.rest_handles.as_ref().unwrap();
+    let state = h.app.viewport.surface_placement.as_ref().unwrap();
     assert!(
-        super::hit(&h.app, state.view, from, solidcraft_ui_intent::PointerPrecision::Fine),
+        super::placement::hit(&h.app, state.view, from, solidcraft_ui_intent::PointerPrecision::Fine),
         "the press reaches the actual marker: {start:?} {from:?}"
     );
     let (dx, dy) = (60.0, 30.0);
@@ -223,10 +223,15 @@ fn round_rest_presents_surface_and_height_without_turn() {
     h.step(&json!({"start": "plastic.rest"})).unwrap();
     h.step(&json!({"click": {"world": [40, 25, 10]}})).unwrap();
     h.settle();
-    let state = h.app.viewport.rest_handles.as_ref().unwrap();
-    let motion = |operation| state.description.key(operation).and_then(|key| state.index.motion(&key));
+    let state = h.app.viewport.surface_placement.as_ref().unwrap();
+    let motion = |operation| state.controls().key(operation).and_then(|key| state.index.motion(&key));
     assert!(matches!(motion(super::POSITION), Some(super::Motion::Surface(_))));
     assert!(matches!(motion(super::HEIGHT), Some(super::Motion::Span { .. })));
+    assert!(super::placement::position_available(&h.app, h.app.dialog.as_ref().unwrap()));
+    assert!(
+        !super::placement::replaces_primary(&h.app, h.app.dialog.as_ref().unwrap()),
+        "a top view cannot project the shared height span, so it leaves the exact and legacy height route available"
+    );
     assert!(motion(super::ROTATE).is_none());
     assert!(h.at(&json!({"handle": "rest:rotate"})).is_err());
 }
@@ -242,26 +247,26 @@ fn rest_height_exact_and_drag_agree_and_cancel_rejects_late_input() {
     h.step(&json!({"start": "plastic.rest"})).unwrap();
     h.step(&json!({"click": {"world": [40, 25, 10]}})).unwrap();
     h.settle();
-    let mut state = h.app.viewport.rest_handles.take().unwrap();
-    let initial = state.last.clone();
-    let instance = state.description.instance.clone();
-    let canvas = state.description.canvas.id.clone();
+    let mut state = h.app.viewport.surface_placement.take().unwrap();
+    let initial = super::Draft::read(state.edit.draft()).unwrap();
+    let instance = state.controls().instance.clone();
+    let canvas = state.controls().canvas.id.clone();
     let host = HostInstance::default();
     let send = |edit: Edit| edit.intent(instance.clone(), canvas.clone()).unwrap();
-    let operation = state.description.key(super::HEIGHT).unwrap().operation;
+    let operation = state.controls().key(super::HEIGHT).unwrap().operation;
     let capture = Capture { id: 1, revision: state.edit.revision() };
     state.dispatch(&h.app, host, send(Edit::Begin { operation: operation.clone(), capture }), false, 1.0).unwrap();
     let value = Candidate::Span(7.0);
     let late = send(Edit::Update { capture, sequence: 1, value: value.clone() });
     state.dispatch(&h.app, host, late.clone(), false, 1.0).unwrap();
-    assert_ne!(state.edit.draft().height, initial.height);
+    assert_ne!(super::Draft::read(state.edit.draft()).unwrap().height, initial.height);
     state.dispatch(&h.app, host, send(Edit::Cancel { capture }), false, 1.0).unwrap();
-    assert_eq!(state.edit.draft().height, initial.height);
+    assert_eq!(super::Draft::read(state.edit.draft()).unwrap().height, initial.height);
     assert!(state.dispatch(&h.app, host, late, false, 1.0).is_err());
     let capture = Capture { id: 2, revision: state.edit.revision() };
     state.dispatch(&h.app, host, send(Edit::Begin { operation, capture }), false, 1.0).unwrap();
     state.dispatch(&h.app, host, send(Edit::Commit { capture, sequence: 1, value }), false, 1.0).unwrap();
-    let drag = state.edit.draft().height.clone();
+    let drag = super::Draft::read(state.edit.draft()).unwrap().height.clone();
 
     let rev = state.edit.revision();
     state
@@ -279,7 +284,7 @@ fn rest_height_exact_and_drag_agree_and_cancel_rejects_late_input() {
         )
         .unwrap();
     let evaluate = |text| crate::length_input::eval(&h.app.session.doc, text, super::ValueKind::Length).unwrap();
-    assert_eq!(evaluate(&drag), evaluate(state.edit.draft().height.as_str()));
+    assert_eq!(evaluate(&drag), evaluate(super::Draft::read(state.edit.draft()).unwrap().height.as_str()));
 }
 
 #[test]
@@ -313,16 +318,18 @@ fn rest_support_transfer_keeps_a_sketch_attachment_at_the_shared_edge() {
                 .map(|p| surface::sketch_point_attachment(sketch.feature, &p.id).unwrap())
         })
         .expect("the sketch owns the point on the edge");
-    let drawn = h.app.viewport.rest_handles.take().unwrap();
+    let drawn = h.app.viewport.surface_placement.take().unwrap();
     let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
 
     for round in [true, false] {
         let d = h.app.dialog.as_mut().unwrap();
         let crate::dialogs::Kind::Plastic(super::Pl::Rest { round: shape, .. }) = &mut d.kind else { panic!("expected Rest") };
         *shape = round;
-        let mut state = super::State::new(&h.app, &proj, drawn.view, drawn.design, 0).unwrap();
-        let motion = &state.description.surface;
-        let scene = &state.description.scene;
+        let mut state = super::placement::State::new(&h.app, &proj, drawn.view, drawn.design, 0).unwrap();
+        let initial = super::Draft::read(h.app.dialog.as_ref().unwrap()).unwrap();
+        let description = super::Description::new(&h.app, h.app.dialog.as_ref().unwrap(), &initial, 0).unwrap();
+        let motion = &description.controls.surface;
+        let scene = &description.controls.scene;
         let snap = Some((&attachment, point.into()));
         let before = scene.drag_location(motion, Sample::Ray { origin: [76., 25., 20.], direction: [0., 0., -1.] }, snap).unwrap();
         let after = scene.drag_location(motion, Sample::Ray { origin: [90., 25., 8.], direction: [-1., 0., 0.] }, snap).unwrap();
@@ -334,23 +341,52 @@ fn rest_support_transfer_keeps_a_sketch_attachment_at_the_shared_edge() {
         assert_eq!(motion.support(after.support), Some(&expected.support));
 
         let target_face = expected.index;
-        let target_body = state.description.bodies[usize::from(after.support)].clone();
+        let target_body = description.bodies[usize::from(after.support)].clone();
         let mut stale_snap = after.clone();
         stale_snap.attachment = Some(surface::sketch_point_attachment(u64::MAX, "point").unwrap());
-        let mut draft = state.last.clone();
-        assert!(state.description.place(&h.app, &mut draft, &stale_snap).is_err());
-        assert_eq!(draft.position, state.last.position);
+        let mut draft = initial.clone();
+        assert!(description.place(&h.app, &mut draft, &stale_snap).is_err());
+        assert_eq!(draft.position, initial.position);
         let host = HostInstance::default();
         let capture = Capture { id: 1, revision: state.edit.revision() };
-        let instance = state.description.instance.clone();
-        let canvas = state.description.canvas.id.clone();
-        let operation = state.description.key(super::POSITION).unwrap().operation;
+        let instance = state.controls().instance.clone();
+        let canvas = state.controls().canvas.id.clone();
+        let operation = state.controls().key(super::POSITION).unwrap().operation;
         let send = |edit: Edit| edit.intent(instance.clone(), canvas.clone()).unwrap();
         state.dispatch(&h.app, host, send(Edit::Begin { operation, capture }), false, 1.0).unwrap();
         state.dispatch(&h.app, host, send(Edit::Update { capture, sequence: 1, value: Candidate::Surface(before) }), false, 1.0).unwrap();
+        let before_pick = state.edit.draft().clone();
+        let mut picked = before_pick.clone();
+        let across = Sel::Face { body: target_body.clone(), index: target_face, point: Vec3::new(80., 25., 8.) };
+        assert!(super::placement::pick(&h.app, &mut picked, &across, 0));
+        let picked_draft = super::Draft::read(&picked).unwrap();
+        assert_eq!(picked_draft.attachment.as_ref(), Some(&attachment));
+        let Sel::Face { body, index, point: placed } = &picked_draft.position else { panic!("missing face pick") };
+        assert_eq!((body, *index), (&target_body, target_face));
+        assert!(placed.dist(point) < 1e-6);
+
+        let other = description
+            .controls
+            .scene
+            .faces
+            .iter()
+            .enumerate()
+            .find_map(|(slot, face)| {
+                let face = face.as_ref()?;
+                let body = &description.bodies[slot];
+                let (on, normal) = crate::dialogs::planar_face(&h.app.session, body, face.index)?;
+                ((point - on).dot(normal).abs() > 1e-3).then(|| Sel::Face { body: body.clone(), index: face.index, point: on })
+            })
+            .expect("a support away from the attachment");
+        assert!(super::placement::pick(&h.app, &mut picked, &other, 0));
+        let rejected = super::Draft::read(&picked).unwrap();
+        assert_eq!(rejected.position, picked_draft.position);
+        assert_eq!(rejected.attachment, picked_draft.attachment);
+        assert!(picked.error.is_some());
+
         state.dispatch(&h.app, host, send(Edit::Commit { capture, sequence: 2, value: Candidate::Surface(after.clone()) }), false, 1.0).unwrap();
 
-        let draft = state.edit.draft();
+        let draft = super::Draft::read(state.edit.draft()).unwrap();
         let Sel::Face { point: placed, body, index } = &draft.position else { panic!("missing Rest face") };
         assert!(placed.dist(point) < 1e-6);
         assert_eq!(body, &target_body);
@@ -367,9 +403,9 @@ fn rest_support_transfer_keeps_a_sketch_attachment_at_the_shared_edge() {
         assert!(params.get(super::ATTACHMENT).is_none());
         assert_eq!(params.get("along").is_none(), round);
 
-        let mut exact = super::State::new(&h.app, &proj, drawn.view, drawn.design, 0).unwrap();
-        let binding = exact.description.surface.binding.clone();
-        let instance = exact.description.instance.clone();
+        let mut exact = super::placement::State::new(&h.app, &proj, drawn.view, drawn.design, 0).unwrap();
+        let binding = exact.controls().surface.binding.clone();
+        let instance = exact.controls().instance.clone();
         let revision = exact.edit.revision();
         let fields = std::iter::once((binding.support.clone(), ValueData::Choice(vec![after.support.to_string()])))
             .chain(binding.coordinates.into_iter().zip(after.point_mm.map(ValueData::Length)));
@@ -379,8 +415,9 @@ fn rest_support_transfer_keeps_a_sketch_attachment_at_the_shared_edge() {
         }
         let submit = Intent { node: binding.accept.child(&revision.to_string()).unwrap(), instance, phase: Phase::Commit, act: Act::Activate };
         exact.dispatch(&h.app, host, submit, true, 1.0).unwrap();
-        assert_eq!(exact.edit.draft().position, draft.position);
-        assert_eq!(exact.edit.draft().direction, draft.direction);
-        assert_eq!(exact.edit.draft().along, draft.along);
+        let exact = super::Draft::read(exact.edit.draft()).unwrap();
+        assert_eq!(exact.position, draft.position);
+        assert_eq!(exact.direction, draft.direction);
+        assert_eq!(exact.along, draft.along);
     }
 }

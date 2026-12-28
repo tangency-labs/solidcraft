@@ -1423,7 +1423,7 @@ impl Dialog {
         crate::extrude_session::can_apply(app, self)
             && crate::move_session::can_apply(app, self)
             && crate::joint_session::can_apply(app, self)
-            && crate::place_gizmo::rest::can_apply(app, self)
+            && crate::place_gizmo::placement::can_apply(app, self)
     }
 
     /// The value box that has, or last had, the keyboard.
@@ -7786,7 +7786,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if escape_routed_here
         && escape_pressed
         && !app.esc_handled
-        && (crate::canvas::extrude::cancel_gesture(app) || crate::joint_handles::offsets::cancel(app) || crate::place_gizmo::rest::cancel(app))
+        && (crate::canvas::extrude::cancel_gesture(app) || crate::joint_handles::offsets::cancel(app) || crate::place_gizmo::placement::cancel(app))
     {
         // Cancelling a detached draft must also revoke an earlier OK
         // queued while the operation check was still pending.

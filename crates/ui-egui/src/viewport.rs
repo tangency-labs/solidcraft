@@ -658,7 +658,7 @@ pub struct ViewportState {
     pub(crate) joint_drag: Option<crate::joint_drag::Drag>,
     pub(crate) joint_handles: Option<crate::joint_handles::Mode>,
     pub(crate) joint_offsets: Option<crate::joint_handles::offsets::State>,
-    pub(crate) rest_handles: Option<crate::place_gizmo::rest::State>,
+    pub(crate) surface_placement: Option<crate::place_gizmo::placement::State>,
     /// A joint drag drawn by moving its bodies on the GPU (`viewport_joint_motions.rs`).
     pub(crate) joint_motions: Option<joint_motions::DragMotions>,
     /// A free part being dragged to a new place (#2804).
@@ -9193,7 +9193,10 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
     // With several holes on a face (Preferences), a Single hole's pick adds a hole or takes one
     // out; with holes moving by clicking, a Single hole picked again on its face moves there.
     // With Placement handles on, a Cylinder held by one reference edge moves along it on a pick.
-    let picked = if crate::place_gizmo::pick_held(app, &mut d, &sel) || crate::hole_place::pick_several(app, &mut d, &sel) {
+    let picked = if crate::place_gizmo::placement::pick(app, &mut d, &sel, target)
+        || crate::place_gizmo::pick_held(app, &mut d, &sel)
+        || crate::hole_place::pick_several(app, &mut d, &sel)
+    {
         crate::hole_place::PickMove::Moved
     } else if app.preferences.hole_moves {
         crate::hole_place::pick_moves(&mut d, &app.session, &sel)
@@ -9225,7 +9228,6 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
             d.refuse(app, why.to_string());
         }
     }
-    crate::place_gizmo::rest::picked(app, &mut d, &sel, target);
     if let Some(input) = d.inputs.get_mut(target) {
         input.from_face.retain(|(x, ..)| x != &sel && input.items.contains(x));
         if let Some((kind, from)) = from_face.filter(|_| input.items.contains(&sel)) {
@@ -13726,7 +13728,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     crate::joint_handles::show(app, ui, &painter, &proj);
     crate::joint_handles::offsets::paint(app, ui, &painter, resp.id);
-    crate::place_gizmo::rest::paint(app, ui, &painter, &proj, resp.id);
+    crate::place_gizmo::placement::paint(app, ui, &painter, &proj, resp.id);
     paint_lost_sources(app, &painter, &proj);
     overlays(app, &painter, &proj);
     crate::feature_dims::provider::prepare(app);
