@@ -220,7 +220,7 @@ pub fn sheet_record(faces: &[SheetFace], tolerance: f64) -> Result<Brep> {
                 pieces.push(OrientedEdge {
                     edge,
                     forward,
-                    pcurve: uv_line(f.uv(side, from), f.uv(side, to), interval),
+                    pcurve: uv_line(f.uv(side, from), f.uv(side, to), interval).into(),
                 });
             }
             if side >= 2 {
