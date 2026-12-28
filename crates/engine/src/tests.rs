@@ -2059,9 +2059,9 @@ fn the_largest_piece_of_a_cut_body_keeps_its_name() {
     assert_eq!(saved.map(|k| k.len()), Some(1), "the cut saves the piece that kept the name");
 }
 
-/// #29302: a component copied with Paste New copies its cut with an empty record, so the copy's
-/// plate keeps its name on its own largest piece (802 mm³, the post's top 16 mm³ is the cut's), as
-/// the original does, and its record names the copy's plate.
+/// #29302: a component copied with Paste New copies its cut with its record (#40688), so the copy's
+/// plate keeps its name on the same piece (802 mm³, the post's top 16 mm³ is the cut's), the
+/// largest, and its record names the copy's plate.
 #[test]
 fn a_copied_component_gives_its_cut_bodys_name_to_the_largest_piece() {
     let mut s = Session::default();
