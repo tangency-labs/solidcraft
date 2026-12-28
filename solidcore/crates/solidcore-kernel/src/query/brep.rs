@@ -929,7 +929,7 @@ const CLASSIFY_RAYS: [(Vec3, Vec3); 3] = [
 ];
 
 /// Oblique lines after the axes: a symmetric solid can put every axial hit on an edge
-/// or vertex. `ray_fire_with_bbox_and_solver` unitizes each direction before solving.
+/// or vertex. [`BrepQuery::point_3d_classify`] fires along their unit directions.
 /// Together with the axes these bound classification to fourteen ray fires.
 const CLASSIFY_OBLIQUE_RAYS: [Vec3; 4] = [
     Vec3::new(1.0, 2.0, 3.0),
@@ -2258,6 +2258,9 @@ impl<'a> BrepQuery<'a> {
         };
         // the region a ray finds, and whether its hit is certain; `None` where the ray fails
         let fire = |direction: Vec3| -> Result<Option<(Option<RegionId>, bool)>> {
+            // a hit's parameter is a length along the unit direction: the edges the ray passes
+            // are measured along the same one
+            let direction = direction.unitize()?;
             let b = target.mutable()?;
             let fired = self.cache(k, b).and_then(|cache| {
                 let bbox = self.bounding_box(k, b)?;
@@ -2335,7 +2338,7 @@ impl<'a> BrepQuery<'a> {
                         && n.y.is_finite()
                         && n.z.is_finite()
                         && n.length_squared() > crate::math::EFF_ZERO_SQ
-                        && !n.is_perpendicular_to(direction, crate::math::EFF_ZERO_RAD)
+                        && !n.is_perpendicular_to(direction, crate::math::EFF_ZERO_DEG)
                 }))
             }
             _ => Ok(false),
@@ -3221,6 +3224,14 @@ mod tests {
                 }
             }
         }
+        // (1, 2, 3) itself settles the centre: a certain hit, on a face
+        let d = CLASSIFY_OBLIQUE_RAYS[0];
+        let hit = query
+            .ray_fire_live(&k, &mut b, Point3::ZERO, d, tol, None)
+            .unwrap()
+            .intersection;
+        assert_eq!(hit.point_class(), PointClassType::Face);
+        assert!(query.ray_hit_is_certain(&k, &mut b, &hit, d, tol).unwrap());
         for p in [Point3::ZERO, Point3::new(0.01, -0.02, 0.03)] {
             let pc = query.point_3d_classify(&k, &mut b, p, tol, true).unwrap();
             let Some(EntityRef::Region(r)) = pc.object() else {
