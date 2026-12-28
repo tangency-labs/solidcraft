@@ -1,0 +1,1 @@
+exchange: a STEP part sewn with more tolerance than a body may have comes in at that limit, as it reads back from a file
