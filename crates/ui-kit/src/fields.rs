@@ -3703,6 +3703,67 @@ pub fn inline_search_input_padded(
     response
 }
 
+/// Framed multi-line comment editor where `Shift+Enter` inserts a newline and plain `Enter`
+/// reports `committed_by_enter = true` without inserting a trailing line break.
+pub fn framed_comment_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, width: f32, rows: usize) -> (Response, bool) {
+    let t = Tokens::get();
+    let enabled = ui.is_enabled();
+    let focused = enabled && ui.memory(|m| m.has_focus(id));
+    let enter = focused
+        && ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                        if !modifiers.shift && !modifiers.alt && !modifiers.command && !modifiers.ctrl
+                )
+            })
+        });
+    let border_stroke = if focused {
+        egui::Stroke::new(1.5, t.form_primary)
+    } else if enabled {
+        t.control_border_stroke(t.control_border)
+    } else {
+        t.control_border_stroke(t.control_border.gamma_multiply(0.65))
+    };
+    let fill = if enabled { t.input_fill() } else { t.control_fill.gamma_multiply(0.65) };
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .stroke(border_stroke)
+        .corner_radius(t.control_radius)
+        .inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_6 as i8));
+    let inner_w = (dimension(width) - t.space_16 - 2.0).max(80.0);
+    let shown = frame.show(ui, |ui| {
+        ui.set_min_width(inner_w);
+        ui.add(
+            egui::TextEdit::multiline(value)
+                .id(id)
+                .font(egui::FontId::proportional(t.font_body))
+                .frame(egui::Frame::NONE)
+                .hint_text(hint)
+                .desired_rows(rows.max(1))
+                .desired_width(inner_w)
+                .text_color(if enabled { t.form_ink } else { t.form_dim })
+                .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
+        )
+    });
+    let mut response = shown.inner;
+    t.input_bevel(ui, &shown.response);
+    if response.has_focus() {
+        super::settings_search::note_key_sink(ui.ctx());
+    }
+    super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINES);
+    response.widget_info(|| {
+        let row_label = label(ui);
+        let name = if row_label.is_empty() { hint } else { solidcraft_ui_text::tr_label(row_label) };
+        let mut info = egui::WidgetInfo::labeled(egui::Role::MultilineTextInput, enabled, name);
+        info.current_text_value = Some(value.clone());
+        info
+    });
+    super::layout::publish_geometry(ui, &response);
+    (response, enter)
+}
+
 /// The placement editor's content size, before its horizontal text margins and outer frame.
 /// Floating owners use the same measurement to place adjacent editors without overlap.
 pub fn placement_field_content_size(ui: &Ui, value: &str) -> egui::Vec2 {
