@@ -186,6 +186,7 @@ use super::p1::{
     IntersectorBrep, TopologyIntersector,
 };
 use super::p3::IntersectorBrepP3;
+use super::seam_run::read_runs_on_seams;
 
 const OP_REGISTER: &str = "boolean::topology_intersector::p2::register_existing_ssi";
 const OP_SQUEEZE: &str = "boolean::topology_intersector::p2::check_for_squeeze_vertices";
@@ -1691,6 +1692,46 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 (&faces1, paired1, &mut boxes1),
                 (&faces2, paired2, &mut boxes2),
             ] {
+                // A missing trim needs one mutable scratch copy. Keep that case on
+                // the serial path and share only fully prepared faces across workers.
+                if !crate::beside::declines(k) {
+                    let jobs: Vec<_> = faces
+                        .iter()
+                        .zip(&paired)
+                        .enumerate()
+                        .filter_map(|(i, (&f, &paired))| {
+                            if !paired {
+                                return None;
+                            }
+                            let (body, EntityRef::Face(face)) = brep.topology_entity(f)? else {
+                                return None;
+                            };
+                            Some((i, body, face))
+                        })
+                        .collect();
+                    if jobs.len() >= 2
+                        && jobs.iter().all(|&(_, body, face)| {
+                            crate::topology::trimming_tools::face_uv_curves_present(body, face)
+                                .unwrap_or(false)
+                        })
+                    {
+                        if let Some(results) = crate::beside::work_beside(k, jobs.len(), |wk, i| {
+                            let &(_, body, face) = jobs
+                                .get(i)
+                                .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "missing face box job"))?;
+                            crate::query::face::p1::proved_bounding_box(wk, body, face, &mut None)
+                        }) {
+                            for ((i, _, _), (proved, counted)) in jobs.into_iter().zip(results) {
+                                k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
+                                k.work_counters.add_counted(&counted);
+                                if let (Some(b), Some(proved)) = (boxes.get_mut(i), proved?) {
+                                    *b = b.intersect(&proved).unwrap_or(proved);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let mut scratch = None;
                 for ((&f, paired), b) in faces.iter().zip(paired).zip(boxes.iter_mut()) {
                     k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
@@ -2021,7 +2062,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // `coincident_strip`), declared before any proto vertex of a face pair is made.
         let mut contacts = strip_contacts(k, brep, &intersections, approx_tol)?;
         // (#19680) and those of the strips between a curve and a seam beside it
-        contacts.extend(seam_strip_contacts(k, &*brep, &intersections)?);
+        let (seam_contacts, seam_runs) = seam_strip_contacts(k, &*brep, &intersections)?;
+        contacts.extend(seam_contacts);
+        // (tangency-labs/solidcraft#41283) and a curve as near a seam as an edge may be is on it
+        // (module docs of `seam_run`)
+        read_runs_on_seams(k, &*brep, &mut intersections, &seam_runs)?;
         self.proto_topo_mgr
             .as_mut()
             .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "no proto topology manager"))?
@@ -2465,10 +2510,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             return Ok(false);
         }
         let within = |p: (f64, f64)| p.0 <= p.1;
-        if (within(ac) && within(bd)) || (within(ad) && within(bc)) {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(!((within(ac) && within(bd)) || (within(ad) && within(bc))))
     }
 
     /// Not upstream (#16937): whether the edge `e1` of the B-rep and the edge `e2` of the
