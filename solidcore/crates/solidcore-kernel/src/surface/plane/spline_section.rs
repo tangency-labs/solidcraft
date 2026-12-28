@@ -4,7 +4,9 @@
 //! The isocurve keeps the knots of the profile, including across joined spans.
 //! A wall that isn't level has its net rounded, so its rows are a rounding off a constant
 //! height ([`ROUNDING`]): the isocurve stands for the section as long as no point of the
-//! section lies farther from it than a small share of the tolerance ([`ISO_SHARE`]).
+//! section lies farther from it than a small share of the tolerance ([`ISO_SHARE`]), and as
+//! an edge can carry it: a profile with a kink, with a bend the check of an edge's curve
+//! refuses or of very many spans ([`MOST_SPANS`]) goes the general way.
 //!
 //! [`rulings`] is the other way round: the two rows are one profile moved along a
 //! straight line that runs along the plane, so the section is that line at each
@@ -17,6 +19,7 @@ use super::p2::{ClipPurpose, PlaneOwner};
 use super::Plane;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
+use crate::geom::assert_array::ObjectKey;
 use crate::geom::expansion as exact;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::Point3;
@@ -51,6 +54,25 @@ const ROUNDING: f64 = 64.0 * f64::EPSILON;
 /// of a turned net is far below it unless its rulings run almost along the plane.
 const ISO_SHARE: f64 = 0.01;
 
+/// The most spans a profile may have for its rounded wall's isocurve to stand for the section.
+/// The walk that tells whether a point is inside a loop
+/// ([`crate::query::r#loop::contains_uv_point`]) takes 20 steps along an edge at the least,
+/// however many waves the edge has: with fewer steps than spans it can pass over a whole wave
+/// and take a point beside it for one outside.
+const MOST_SPANS: usize = 20;
+
+/// An isocurve that is a section ([`iso_parameter`]).
+struct Iso {
+    direction: SurfParamType,
+    t: f64,
+    /// Whether the spline has several spans along its rulings.
+    multi_span: bool,
+    /// Whether the net is one profile and its translates to the last digit, each at one height.
+    exact: bool,
+    /// How many spans the profile has.
+    profile_spans: usize,
+}
+
 /// The largest size of `x`'s sum, `0.0` where it is exactly nothing.
 fn size(x: &[f64]) -> f64 {
     if exact::is_zero(x) {
@@ -60,19 +82,14 @@ fn size(x: &[f64]) -> f64 {
     }
 }
 
-/// The parameter of the isocurve of `spline` that is its section by `plane`, its direction, and
-/// whether the spline has several spans that way. `None` where the net is not one profile and
+/// The isocurve of `spline` that is its section by `plane`. `None` where the net is not one profile and
 /// its translates, each at one height over the plane, the first and the last either side of it,
 /// or where a point of the section may lie farther than `allowed` from the isocurve.
 ///
 /// Every control height of row `r` is within `e` of the first one `h_r`, so every point of the
 /// row is (the weights are one). A ruling between rows `r` and `r + 1` then meets the plane
 /// within `e / (|h_r+1 - h_r| - 2 e)` of its length from the isocurve.
-fn iso_parameter(
-    spline: &BSplineSurface,
-    plane: &Plane,
-    allowed: f64,
-) -> Option<(SurfParamType, f64, bool)> {
+fn iso_parameter(spline: &BSplineSurface, plane: &Plane, allowed: f64) -> Option<Iso> {
     let net = spline.gw_nurb()?;
     let (direction, knots, rows, last) = match (net.p(), net.n(), net.q(), net.m()) {
         (1, rows, degree, last) if rows >= 1 && degree > 1 => {
@@ -157,6 +174,7 @@ fn iso_parameter(
         }
     }
     let rounding = ROUNDING * reach;
+    let mut exact = uneven <= 0.0;
     for row in 0..rows {
         let shift = displacement(at(row, 0)?, at(row + 1, 0)?);
         let mut skew = 0.0_f64;
@@ -168,6 +186,7 @@ fn iso_parameter(
                 skew = skew.max(size(&exact::sub(delta, reference)));
             }
         }
+        exact &= skew <= 0.0;
         let ruling: f64 = shift.iter().map(|x| size(x)).sum::<f64>() + 3.0 * skew;
         let rise = size(&exact::sub(heights.get(row + 1)?, heights.get(row)?));
         let clear = rise - 2.0 * uneven;
@@ -181,6 +200,21 @@ fn iso_parameter(
     if !(size(first_h) > uneven && size(last_h) > uneven) {
         return None;
     }
+    let profile_knots = if direction == SurfParamType::U {
+        net.v_knots()
+    } else {
+        net.u_knots()
+    };
+    let found = |t: f64| Iso {
+        direction,
+        t,
+        multi_span,
+        exact,
+        profile_spans: profile_knots
+            .windows(2)
+            .filter(|w| matches!(w, [a, b] if a < b))
+            .count(),
+    };
     let lo = *span_knots.first()?;
     let hi = *span_knots.last()?;
     for row in 0..rows {
@@ -191,12 +225,12 @@ fn iso_parameter(
         let k0 = *span_knots.get(row)?;
         let k1 = *span_knots.get(row + 1)?;
         if sa == 0 {
-            return (k0 > lo && k0 < hi).then_some((direction, k0, multi_span));
+            return (k0 > lo && k0 < hi).then(|| found(k0));
         }
         if sa * sb == -1 {
             let fraction = exact::to_f64(a) / exact::to_f64(&exact::sub(a, b));
             let t = (k1 - k0).mul_add(fraction, k0);
-            return (t > k0 && t < k1).then_some((direction, t, multi_span));
+            return (t > k0 && t < k1).then(|| found(t));
         }
     }
     None
@@ -248,6 +282,15 @@ fn section_uv_curves(
     Ok(Some((spline_uv, plane_uv)))
 }
 
+/// Whether `curve` passes the check of an edge's curve: no kink, no point it stands still at and
+/// no bend too sharp for its length. The general way cuts a section at those.
+fn makes_an_edge(k: &Kernel, curve: &Curve) -> Result<bool> {
+    let CurveKind::BSpline(spline) = curve.kind() else {
+        return Ok(false);
+    };
+    spline.assert_valid(k, None, true, ObjectKey(0))
+}
+
 pub(crate) fn intersect(
     k: &Kernel,
     spline: &BSplineSurface,
@@ -257,9 +300,19 @@ pub(crate) fn intersect(
     tolerance: f64,
 ) -> Result<Option<SurfaceIntersection>> {
     let allowed = ISO_SHARE * tolerance.min(k.tolerances.zone_tol_3d);
-    let Some((direction, t, multi_span)) = iso_parameter(spline, plane, allowed) else {
+    let Some(Iso {
+        direction,
+        t,
+        multi_span,
+        exact,
+        profile_spans,
+    }) = iso_parameter(spline, plane, allowed)
+    else {
         return Ok(None);
     };
+    if !exact && profile_spans > MOST_SPANS {
+        return Ok(None);
+    }
     let interval = if direction == SurfParamType::U {
         domain.u_interval()
     } else {
@@ -294,6 +347,9 @@ pub(crate) fn intersect(
     }
     let mut result = SurfaceIntersection::default();
     for curve in clip.curves {
+        if !exact && !makes_an_edge(k, &curve)? {
+            return Ok(None);
+        }
         let Some(bound) = plane
             .curve_deviation(&curve)
             .filter(|&gap| gap <= tolerance)
