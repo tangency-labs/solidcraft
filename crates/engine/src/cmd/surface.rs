@@ -7730,7 +7730,8 @@ mod tests {
     /// it was. The Trim says of the one foot, 2 edges, that it runs on, and then that the far side is left
     /// short, and why (#36215), each once. Picked in either order, stitched or not. A list Trim with an
     /// upright sheet at x -5 as well, y 2 to 8, says the same of both feet, and nothing of the far side,
-    /// which that sheet cuts off.
+    /// which that sheet cuts off. One at y 4 leaves the far side in, and one at x 2 cuts the foot off
+    /// instead: the far side is said once, in the second as the end of `Bent` that is kept (#42906).
     #[test]
     fn a_folded_sheet_grown_down_at_each_end_is_named_past_the_base_at_each() {
         // What comes before the words for the far side, whose middle is (-10.16, 5, 7.435).
@@ -7797,6 +7798,23 @@ mod tests {
             past.sort_by(|a, b| a.1.cmp(&b.1));
             let [bent, side] = &past[..] else { panic!("{said}") };
             assert!(foot(bent, 2, "Bent", &[near]) && foot(side, 2, "Side", &[-5.0]), "stitch {stitch}: {said}");
+            reopened(&s, said);
+        }
+        let slope = 6.34 / 3.63;
+        let along = 4.0 * (length(10.16, 0.565) + length(near, 8.0)) + 3.0 * (27.37 + near) + 4.0 * near + 4.0 * (16.0 - 8.0 * 0.565 / 10.16);
+        let across = 6.0 * (length(10.16, 0.565) + length(2.0, 2.0 * slope)) + 4.0 * 29.37 + 6.0 * (8.0 - 2.0 * slope);
+        let far = "`Bent` is not extended to meet `Floor`: its end at [-10.16, 5, 7.435] is left short: ";
+        for (origin, x, wide, keeps, want, named) in [
+            ([-8.0, 4.0, -1.0], X, 14.0, [[0, 6, 8], [0, 5, 0], [0, 4, 4]], along, false),
+            ([2.0, 2.0, -1.0], Y, 6.0, [[0, 5, 8], [0, 5, 0], [2, 5, 2]], across, true),
+        ] {
+            let mut s = sheets(&far_side_flat);
+            rectangle(&mut s, "Side", [origin, x, Z], wide, 10.0);
+            let trim = json!({"body": "Bent", "with": ["Floor", "Side"], "keep": keeps[0], "keep_with": [keeps[1], keeps[2]], "extend": true});
+            let reply = run(&mut s, "surface.trim", trim);
+            assert!((total_area(&s) - want).abs() < 1e-4, "{} for {want}: {reply}", total_area(&s));
+            let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}"));
+            assert!(said.matches("left short").count() == 1 && said.contains(far) == named, "{said}");
             reopened(&s, said);
         }
     }

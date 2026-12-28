@@ -2629,12 +2629,14 @@ impl SeamSides {
     }
 
     /// Forgets the sides a step of a trim of several surfaces left short that are not in what it
-    /// kept (`kept`): extended by a later step ([`meet_with_kept_ends`]), or cut away.
+    /// kept (`kept`): extended by a later step ([`meet_with_kept_ends`]), or cut away. Nor is one
+    /// told that is said to be left short as a kept end already, by the names of the two.
     fn only_left_in(&self, kept: &[KeptCells]) -> Result<()> {
+        let ends: Vec<Vec3> = self.kept_short.borrow().iter().filter_map(|(at, _)| *at).collect();
         let mut still = Vec::new();
         for side in self.further.borrow().iter() {
             let gone = match side.at.filter(|_| side.left_short.is_some()) {
-                Some(at) => !on_a_free_edge(kept, at)?,
+                Some(at) => !on_a_free_edge(kept, at)? || told_there(kept, at, &ends)?,
                 None => false,
             };
             if !gone {
@@ -3753,6 +3755,41 @@ fn on_a_free_edge(kept: &[KeptCells], at: Vec3) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether one of `ends` lies on the free edge of a piece of `kept` that `at` lies on.
+fn told_there(kept: &[KeptCells], at: Vec3, ends: &[Vec3]) -> Result<bool> {
+    for (cell, _) in kept.iter().flat_map(|x| &x.cells) {
+        if on_one_free_edge(&cell.body, at, ends)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a free edge of `body` runs through `at` and through one of `others`: the two are told of
+/// the same side. Not where the kernel can't tell.
+fn on_one_free_edge(body: &Body, at: Vec3, others: &[Vec3]) -> Result<bool> {
+    if others.is_empty() {
+        return Ok(false);
+    }
+    let within = 4e-6 * body.size().max(1e-9);
+    let on = |edge: usize, p: Vec3| -> Result<bool> {
+        let gap = unless_stopped(kernel::edge_distance(body, edge, p).map_err(DocError::from))?;
+        Ok(gap.flatten().is_some_and(|d| d <= within))
+    };
+    let topology = body.topology();
+    for edge in (0..topology.edge_count()).filter(|e| topology.edge_faces(*e).len() == 1) {
+        if !on(edge, at)? {
+            continue;
+        }
+        for other in others {
+            if on(edge, *other)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// One pair of surfaces of [`meet_with_kept_ends`]: whether a piece of one was extended. `short` is
 /// given what is said of each end that can't be.
 fn pair_with_kept_ends(kept: &mut [KeptCells], [a, b]: [usize; 2], names: &[&str], short: &mut Vec<ShortEnd>) -> Result<bool> {
@@ -3888,21 +3925,8 @@ impl Kept {
     /// middles lies on the free edge that the gap was found at.
     fn says_short(&self, slot: &kernel::OpenSlot) -> Result<bool> {
         for (body, at) in std::iter::once(slot.short).chain(slot.other_short.map(|at| (slot.other, at))) {
-            let Some(piece) = self.pieces.get(body).filter(|_| !self.left_short.is_empty()) else { continue };
-            let within = 4e-6 * piece.size().max(1e-9);
-            let topology = piece.topology();
-            for edge in (0..topology.edge_count()).filter(|e| topology.edge_faces(*e).len() == 1) {
-                let on = |p: Vec3| -> Result<bool> {
-                    Ok(unless_stopped(kernel::edge_distance(piece, edge, p).map_err(DocError::from))?.flatten().is_some_and(|d| d <= within))
-                };
-                if !on(at)? {
-                    continue;
-                }
-                for middle in &self.left_short {
-                    if on(*middle)? {
-                        return Ok(true);
-                    }
-                }
+            if self.pieces.get(body).map(|piece| on_one_free_edge(piece, at, &self.left_short)).transpose()?.unwrap_or(false) {
+                return Ok(true);
             }
         }
         Ok(false)
