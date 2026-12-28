@@ -179,6 +179,87 @@ fn deleted_members_stay_deleted_and_shared_points_stay() {
     assert_eq!(after(&s).0, 4);
 }
 
+/// A sketch under a 40 × 30 × 10 plate with the plate's corners at (40, 0) and (40, 30)
+/// projected. Returns the session and the two projected points' ids.
+fn projected_corners() -> (Session, [String; 2]) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    let corners = [[40, 0, 10], [40, 30, 10]].map(|at| {
+        let r = run(&mut s, "sketch.project", json!({"refs":[{"vertex":at,"body":"Plate"}]}));
+        let link = r["links"][0]["link"].as_str().unwrap().to_string();
+        let sk = active(&s);
+        sk.points[sk.link_points(&link)[0]].id.clone()
+    });
+    (s, corners)
+}
+
+/// The sketch being edited.
+fn active(s: &Session) -> Sketch {
+    s.doc.sketch(s.active_sketch.unwrap()).unwrap().clone()
+}
+
+/// The ids of the sketch's points, the origin among them.
+fn point_ids(s: &Session) -> Vec<String> {
+    active(s).points.iter().map(|p| p.id.clone()).collect()
+}
+
+fn made_curve(s: &mut Session, cmd: &str, params: Value) -> String {
+    run(s, cmd, params)["curves"][0].as_str().unwrap().to_string()
+}
+
+#[test]
+fn deleting_a_shape_keeps_the_projected_points_it_was_drawn_on() {
+    let (mut s, [a, b]) = projected_corners();
+    let want = vec!["origin".to_string(), a.clone(), b.clone()];
+    let line = made_curve(&mut s, "sketch.line", json!({"points":[a,b]}));
+    run(&mut s, "sketch.delete", json!({"entities":[line],"preserve_projection_link":true}));
+    assert_eq!(point_ids(&s), want);
+    let circle = made_curve(&mut s, "sketch.circle.center", json!({"center":a,"radius":5}));
+    run(&mut s, "sketch.delete", json!({"entities":[circle]}));
+    assert_eq!(point_ids(&s), want);
+    let sk = active(&s);
+    assert_eq!(sk.links.len(), 2);
+    assert!(sk.points.iter().skip(1).all(|p| p.link.is_some()), "both still projected");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(active(&s).curve_index(&circle).is_some());
+    assert_eq!(point_ids(&s), want);
+}
+
+#[test]
+fn deleting_a_shape_together_with_its_projected_point_takes_both() {
+    let (mut s, [a, b]) = projected_corners();
+    let line = made_curve(&mut s, "sketch.line", json!({"points":[a,b]}));
+    run(&mut s, "sketch.delete", json!({"entities":[line,a]}));
+    assert_eq!(point_ids(&s), ["origin", b.as_str()]);
+    assert_eq!(active(&s).links.len(), 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(active(&s).curve_index(&line).is_some());
+    assert_eq!(point_ids(&s), ["origin", a.as_str(), b.as_str()]);
+}
+
+/// A projected edge takes its own corners, with a line drawn from one of them, and leaves the
+/// corner of another projection that the line ended on.
+#[test]
+fn deleting_a_projected_edge_takes_its_corners_only() {
+    let (mut s, [_, b]) = projected_corners();
+    let before = point_ids(&s);
+    let r = run(&mut s, "sketch.project", json!({"refs":[{"edge":[20,0,10],"body":"Plate"}]}));
+    let link = r["links"][0]["link"].as_str().unwrap().to_string();
+    let sk = active(&s);
+    let edge = sk.link_curves(&link)[0];
+    let corner = sk.points[sk.curves[edge].kind.point_ids()[0]].id.clone();
+    let edge = sk.curves[edge].id.clone();
+    run(&mut s, "sketch.delete", json!({"entities":[edge]}));
+    assert_eq!(point_ids(&s), before);
+    assert!(active(&s).link(&link).is_none());
+    run(&mut s, "edit.undo", json!({}));
+    let line = made_curve(&mut s, "sketch.line", json!({"points":[corner,b]}));
+    run(&mut s, "sketch.delete", json!({"entities":[edge,line]}));
+    assert_eq!(point_ids(&s), before);
+    assert!(active(&s).link(&link).is_none());
+}
+
 #[test]
 fn removing_a_link_removes_its_geometry_and_constraints_but_break_keeps_it() {
     let (mut s, _, a2, sketch) = holed_parts();

@@ -122,6 +122,10 @@ ending the sketch clears the references. **Center and midpoint alignment guides*
 guides off, which also leaves the cursor unmoved; the configured snap-suppression modifier
 does the same for that gesture.
 
+Deleting a curve also deletes its points that no other curve uses. A point it was drawn on stays
+if it is fixed with **Fix**, or projected by a link the deleted curves are not part of; select
+the point too to delete it. Any other point made with the Point tool still goes with the curve.
+
 ### Choosing the snap
 
 Where several curves and points lie close together, a drawing tool snaps to one of them by
