@@ -204,6 +204,10 @@ fn face_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Option<Vec
 /// sections is 0.012 mm, in one 40 mm wide.
 const WIDEST_GAP: f64 = 5e-4;
 
+/// How far, in mm, a centre may be from the one its arc's ends ask for: well inside the 1e-6 that the
+/// solver lets their distances from it differ by.
+const SAME_CENTRE: f64 = 2e-7;
+
 /// Joins the open ends of the arcs in the sampled section `link`, each to the open end beside it.
 ///
 /// A section of exact lines and of arcs fitted to the display mesh can have ends 0.001 mm apart, more
@@ -211,8 +215,9 @@ const WIDEST_GAP: f64 = 5e-4;
 /// fills the hole without a word (#42694). This is done once the curves are matched to the held ones, so
 /// each keeps the id it has without it. An arc's end moves onto the line's, and two arcs meet halfway.
 /// Lines stay as they are, and so do ends that meet another one already, as those of a wall 0.05 mm
-/// thick. A moved arc takes a new centre, as the solver wants both its ends equally far from it; one
-/// that shares its centre point with another curve stays open.
+/// thick. A moved arc takes a new centre, as the solver wants both its ends equally far from it. An
+/// arc that shares its centre point with another curve, as the corners of a tube do, is joined only
+/// where the centre can stay: in a square cut the end moves along the arc's own circle.
 pub(super) fn join_ends(sk: &mut Sketch, link: &str) {
     let curves = sk.link_curves(link);
     let held: Vec<(usize, LinkGeom)> = curves.into_iter().filter_map(|curve| Some((curve, sk.curve_link_geom(curve)?))).collect();
@@ -233,17 +238,18 @@ pub(super) fn join_ends(sk: &mut Sketch, link: &str) {
         }
     });
     for ((curve, was), now) in held.into_iter().zip(joined) {
-        let (LinkGeom::Arc { a: was_a, b: was_b, .. }, LinkGeom::Arc { c: at_c, a: at_a, b: at_b }) = (was, now) else { continue };
+        let (LinkGeom::Arc { c: was_c, a: was_a, b: was_b }, LinkGeom::Arc { c: at_c, a: at_a, b: at_b }) = (was, now) else { continue };
         let step = was_a.dist(at_a).max(was_b.dist(at_b));
         // An arc hardly longer than the gap would turn, not only grow a hair.
         if step <= 0.0 || was_a.dist(was_b) < 4.0 * step {
             continue;
         }
         let Some(CurveKind::Arc { c, a, b }) = sk.curves.get(curve).map(|curve| curve.kind.clone()) else { continue };
-        if sk.curves.iter().enumerate().any(|(other, held)| other != curve && held.kind.point_ids().contains(&c)) {
+        let shared = sk.curves.iter().enumerate().any(|(other, held)| other != curve && held.kind.point_ids().contains(&c));
+        if shared && was_c.dist(at_c) > SAME_CENTRE {
             continue;
         }
-        for (point, at) in [(c, at_c), (a, at_a), (b, at_b)] {
+        for (point, at) in [(c, if shared { was_c } else { at_c }), (a, at_a), (b, at_b)] {
             if let Some(point) = sk.points.get_mut(point) {
                 point.pos = at;
             }
@@ -279,6 +285,7 @@ fn body_section(body: &crate::ModelBody, plane: &Plane) -> Option<Vec<LinkGeom>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use cad_values::Vec2;
     use solidcraft_sketch::{SolveStatus, find_profiles, solve};
 
@@ -323,6 +330,26 @@ mod tests {
         assert_eq!(find_profiles(&sk).len(), 1);
         assert!(!places(&sk).contains(&at(10.0, -2e-3)) && places(&sk).contains(&at(10.0, 0.0)));
         assert_eq!(solve(&mut sk).status, SolveStatus::Solved);
+    }
+
+    /// An arc round the centre of a hole, its end 0.002 mm from a line's along its own circle: it joins the
+    /// line, and the centre stays. A line that ends 0.002 mm inside the circle would need another
+    /// centre, so that arc stays open.
+    #[test]
+    fn an_arc_with_a_shared_centre_joins_where_the_centre_can_stay() {
+        let turn = 4e-4_f64;
+        let along = at(10.0 + 5.0 * turn.det_sin(), 5.0 - 5.0 * turn.det_cos());
+        for (arc_end, line_end, closed) in [(along, at(10.0, 0.0), true), (at(10.0, 0.0), at(10.0, 2e-3), false)] {
+            let mut geom = plate(0.0).to_vec();
+            geom[0] = LinkGeom::Arc { c: at(10.0, 5.0), a: arc_end, b: at(10.0, 10.0) };
+            geom[1] = LinkGeom::Line(at(0.0, 0.0), line_end);
+            geom.push(LinkGeom::Circle(at(10.0, 5.0), 2.0));
+            let (mut sk, link) = section(&geom);
+            join_ends(&mut sk, &link);
+            assert!(places(&sk).contains(&at(10.0, 5.0)));
+            assert_eq!(find_profiles(&sk).iter().any(|p| p.hole_curves.len() == 1), closed);
+            assert_eq!(solve(&mut sk).status, SolveStatus::Solved);
+        }
     }
 
     /// Two arcs whose ends part by 0.002 meet halfway, and the sketch solves.

@@ -4463,6 +4463,7 @@ pub(crate) fn refresh_sketch_links_with(
             Ok(mut r) => {
                 // A section link made before sections were exact keeps its curves (#40999).
                 let (reading, section) = sampled::read(doc, sketch_id, st, plane, sk, l, &r, by_name);
+                let sampled_now = section.is_some();
                 if let Some(section) = section {
                     r = section;
                 }
@@ -4585,7 +4586,7 @@ pub(crate) fn refresh_sketch_links_with(
                                 }
                             }
                         }
-                        if reading == solidcraft_sketch::SectionReading::Sampled {
+                        if sampled_now {
                             sampled::join_ends(sk, &l.id);
                         }
                         if let (Some(now), Some(link)) = (relative, sk.links.iter_mut().find(|link| link.id == l.id))
@@ -6515,8 +6516,9 @@ fn section_with_faces(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_f
 /// A fit puts each arc's ends on its own circle, so two pieces that met at one point of the
 /// section can end up to twice the fit's tolerance apart, and the outline does not close (a
 /// sketch joins ends only 1e-4 mm apart). Ends that are each other's nearest, within `tol`, move:
-/// each to the place `meet` gives for it, from its curve and place and the other's. A moved arc takes the centre nearest its own that lies as far from both its
-/// ends (keeping the radius instead moves the centre of a half circle far off).
+/// each to the place `meet` gives for it, from its curve and place and the other's. A moved arc
+/// takes the centre nearest its own that lies as far from both its ends (keeping the radius instead
+/// moves the centre of a half circle far off).
 fn stitch_ends(mut v: Vec<LinkGeom>, tol: f64, meet: impl Fn((&LinkGeom, Vec2), (&LinkGeom, Vec2)) -> Vec2) -> Vec<LinkGeom> {
     let ends: Vec<(usize, Vec2)> = v
         .iter()
