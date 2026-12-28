@@ -284,7 +284,7 @@ mod tests {
     /// The sentence reads back after a Trim's warning that writes a name's one backtick as it is.
     #[test]
     fn a_side_reads_back_after_a_name_with_its_backtick_as_it_is() {
-        let before = "Surface Trim: a side of `Bent`X` heads toward the other surface but can't be extended to it: it is left as it was; ";
+        let before = "the side of `Bent`X` at [0, 9, 0] stops 5 mm short of extended `Wall`; ";
         for (body, base) in [("Bent`X", "Wall"), ("Wall", "Bent`X"), ("Bent", "Wall")] {
             let past = Past { count: 1, body, base, at: Vec3::new(45.0, 0.0, 0.0) };
             let text = format!("{before}{}; after", runs_past(&[past]).unwrap());

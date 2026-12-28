@@ -12,7 +12,9 @@ use solidcraft_kernel_api::op_values::{
 };
 use solidcraft_kernel_api::picks::EdgeSought;
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, Mesh, RailFit, TrimKeep};
+use solidcraft_kernel_api::{
+    BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, FurtherSide, Mesh, RailFit, ShortSides, TrimKeep,
+};
 
 use super::body::{Body, SplitTool, refused};
 use super::unanswered;
@@ -1623,11 +1625,19 @@ pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _
     refused("mutual trim")
 }
 
-/// [`mutual_trim`], saying which surface had a side left short.
+/// [`mutual_trim`] with a surface that stops short extended at `sides`, and what came of its
+/// further sides.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn mutual_trim_noted(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _extend: bool) -> Result<(Body, Body, [bool; 2])> {
+pub fn mutual_trim_noted(
+    _a: &Body,
+    _b: &Body,
+    _keep_a: TrimKeep,
+    _keep_b: TrimKeep,
+    _extend: bool,
+    _sides: ShortSides,
+) -> Result<(Body, Body, Vec<FurtherSide>)> {
     refused("mutual trim")
 }
 
@@ -1642,7 +1652,8 @@ pub fn mutual_trim_part(
     _keep: TrimKeep,
     _keep_tool: TrimKeep,
     _extend: bool,
-) -> Result<(Body, bool, [bool; 2])> {
+    _sides: ShortSides,
+) -> Result<(Body, bool, Vec<FurtherSide>)> {
     refused("mutual trim")
 }
 
@@ -1650,7 +1661,13 @@ pub fn mutual_trim_part(
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn extended_to_meet(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep) -> Result<([Option<Body>; 2], [bool; 2])> {
+pub fn extended_to_meet(
+    _a: &Body,
+    _b: &Body,
+    _keep_a: TrimKeep,
+    _keep_b: TrimKeep,
+    _sides: ShortSides,
+) -> Result<([Option<Body>; 2], Vec<FurtherSide>)> {
     refused("mutual trim")
 }
 
@@ -3054,7 +3071,14 @@ pub fn sewn_along_whole_edges(_sewn: &Body) -> Result<bool> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn faces_crossed_from(_solid: &Body, _sheet: &Body, _at: Vec3, _kept: Vec3, _extend: bool) -> Result<Option<Body>> {
+pub fn faces_crossed_from(
+    _solid: &Body,
+    _sheet: &Body,
+    _at: Vec3,
+    _kept: Vec3,
+    _extend: bool,
+    _sides: ShortSides,
+) -> Result<Option<(Body, Option<FurtherSide>)>> {
     refused("the faces a seam crosses")
 }
 
