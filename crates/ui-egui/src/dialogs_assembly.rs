@@ -4538,6 +4538,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
             built.bounds = crate::preview::state_bounds(&before);
         }
         built.centrelines = centrelines;
+        crate::preview::finish_placed_mirror(s, cmds, preview, &mut built);
         built
     }))
 }

@@ -1432,6 +1432,12 @@ pub struct Preview {
 }
 
 impl Preview {
+    /// Keep the model evaluated by this preview for OK. In a placed preview, this is the
+    /// original model in its own frame, independent of the visible bodies in `after`.
+    pub fn into_evaluated(self) -> Evaluated {
+        Evaluated(self.model)
+    }
+
     fn new(before: Arc<ModelState>, after: Arc<ModelState>, source: &Session, result: &Session, replies: Vec<Value>) -> Self {
         let shown_sketches = after.sketches.iter().filter(|sketch| view::sketch_shown(result, sketch.feature)).map(|sketch| sketch.feature).collect();
         let driven = replies.iter().filter_map(|reply| reply.get("joint").and_then(Value::as_u64));

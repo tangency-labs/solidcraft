@@ -1461,6 +1461,68 @@ fn mirror_cut_keeps_the_draft_plane_and_picked_body() {
     }
 }
 
+/// Moving the plate puts its preview through the assembly scene. Only a current Join
+/// through the plate offers the slot, and the result stays in the moved occurrence.
+#[test]
+fn mirror_cut_follows_the_plane_on_a_moved_plate() {
+    use solidcraft_engine::kernel::PointClass;
+    let mut h = Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Carrier","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"length":80,"width":10,"height":5,"corner":[-40,20,0],"body_name":"Spare"})).unwrap();
+    h.app.run("solid.box", json!({"length":80,"width":20,"height":5,"corner":[-40,-10,0],"body_name":"Plate"})).unwrap();
+    h.app.run("solid.box", json!({"length":8,"width":6,"height":7,"corner":[-28,-3,-1],"operation":"cut","name":"Slot"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":part["occurrence"],"translate":[5,30,0]})).unwrap();
+    h.app.run("component.activate", json!({"component":part["component"],"occurrence":part["occurrence"]})).unwrap();
+    let middle = Sel::Plane { name: "YZ".into(), feature: None };
+    let plate = Sel::Body { name: "Plate".into() };
+    h.app.session.selection = vec![plate.clone(), middle.clone()];
+    h.app.start("solid.mirror");
+    h.frames_after_preview(8);
+    let button = json!({"handle":"dialog:action:mirror_cut"});
+    assert!(h.at(&button).is_ok());
+    let commands = |h: &Harness| preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let join = commands(&h);
+    let revision = h.app.session.revision;
+    assert!(h.app.preview.evaluated_for(&join, revision + 1).is_none());
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Spare".into() }];
+    assert!(h.app.preview.evaluated_for(&commands(&h), revision).is_none());
+    h.frames_after_preview(8);
+    assert!(h.at(&button).is_err(), "the slot belongs to Plate");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![plate];
+    h.frames_after_preview(8);
+    assert!(h.at(&button).is_ok());
+    let side = face_sel(&h.app.session, Vec3::new(45.0, 30.0, 2.5)).unwrap();
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![side];
+    assert!(h.app.preview.evaluated_for(&commands(&h), revision).is_none(), "the previous plane no longer matches");
+    h.frames_after_preview(8);
+    assert_eq!(commands(&h)[0].1["combine"], true, "touching sets Join");
+    assert!(h.at(&button).is_err(), "touching cannot fill the slot");
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![middle];
+    h.frames_after_preview(8);
+    h.step(&json!({"click":{"handle":"dialog:Operation:New Body"}})).unwrap();
+    h.frames_after_preview(5);
+    assert!(h.at(&button).is_err());
+    h.step(&json!({"click":{"handle":"dialog:Operation:Join"}})).unwrap();
+    h.frames_after_preview(5);
+    h.step(&json!({"click":button})).unwrap();
+    h.frames_after_preview(5);
+    let params = &commands(&h)[0].1;
+    assert_eq!(params["plane"], join[0].1["plane"]);
+    assert_eq!(params["features"], json!(["Slot"]));
+    assert_eq!(params["participants"], json!(["Plate"]));
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.step(&json!({"until":{"dialog":null}})).unwrap();
+    let world = h.app.session.world_state().unwrap();
+    let plate = &world.body("Plate").unwrap().body;
+    let at = |x| plate.classify_point(Vec3::new(x, 30.0, 2.5)).unwrap();
+    assert_eq!(at(0.0), PointClass::Inside);
+    // The slot moved from x = -24 to -19. Its copy is at +19 about world YZ.
+    assert_eq!(at(-19.0), PointClass::Outside);
+    assert_eq!(at(19.0), PointClass::Outside);
+    assert_eq!(at(29.0), PointClass::Inside, "the component's own YZ would put the slot here");
+}
+
 /// A construction plane picked for Mirror goes to the command by its feature id, and the mirror
 /// keeps that plane (#28984).
 #[test]
