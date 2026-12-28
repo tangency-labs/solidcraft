@@ -1,1 +1,1 @@
-make: a tight turn within the endpoint zone of a spline is split exactly before sweeping, and crossed profile curves are refused before extrusion or revolution
+make: a tight turn within the endpoint zone of a spline is split exactly before sweeping, and crossings in profiles containing splines are refused before extrusion or revolution

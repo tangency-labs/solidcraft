@@ -189,11 +189,13 @@ pub struct PlacedCurveSweep {
     pub placements: [Axis2Placement; 3],
 }
 
-/// Check all pairs, including adjacent sides and curves from different loops.
+/// Only B-splines undergo sharp-end splitting. In a profile containing one,
+/// check all pairs, including adjacent sides and curves from different loops.
 /// Sweep certified boxes along the widest axis of the profile. A curve without
 /// a certified box must be compared with every other curve.
 fn check_profile(k: &Kernel, curves: &[Curve]) -> Result<()> {
-    if curves.len() < 2 {
+    let spline = |c: &Curve| matches!(c.kind(), CurveKind::BSpline(_));
+    if curves.len() < 2 || !curves.iter().any(spline) {
         return Ok(());
     }
     let tol = zone_tol_3d(k, SmallTopoType::NormalSize);
@@ -264,8 +266,9 @@ fn copy_curves_for_consuming_sweep(
 /// The solid swept by `curves_to_sweep` along `sweep_dir` over `sweep_dist`
 /// (`SmApiCreateLinearSweep`): one repetition, capped at both ends with `cap_ends`.
 /// The caller's curves are copied, never changed.
-/// Distinct profile curves are checked here. For a single curve crossing itself,
-/// user-facing callers use [`CheckedLinearSweepProfile::check`] once before sweeping.
+/// Profiles containing splines are checked for crossings between curves here.
+/// For a single curve crossing itself, user-facing callers use
+/// [`CheckedLinearSweepProfile::check`] once before sweeping.
 ///
 /// # Errors
 ///
@@ -1892,6 +1895,30 @@ mod tests {
 
     fn circle() -> Curve {
         Curve::from(api_curves::create_circle(Point3::new(0.0, 0.0, 0.0), 2.0).expect("circle"))
+    }
+
+    #[test]
+    fn mixed_profile_distinguishes_rounded_tangency_from_a_crossing() {
+        let k = Kernel::default();
+        // The spline is away from both other sides. The line and the circle
+        // of radius two still need to be checked against each other.
+        let profile = |y| {
+            let a = Point3::new(-3.0, y, 0.0);
+            let b = Point3::new(3.0, y, 0.0);
+            [
+                hermite_arc(&[0.0, 0.5]),
+                Curve::from(api_curves::create_analytic_circle(&k, Vec3::ZERO, 2.0).unwrap()),
+                Curve::from(api_curves::create_line_segment(a, b).unwrap()),
+            ]
+        };
+        check_profile(&k, &profile(2.0 - 1e-9)).unwrap();
+        assert!(matches!(
+            check_profile(&k, &profile(1.0)),
+            Err(SolidError::InvalidInput {
+                operation: OP_PROFILE,
+                ..
+            })
+        ));
     }
 
     fn line() -> Curve {
