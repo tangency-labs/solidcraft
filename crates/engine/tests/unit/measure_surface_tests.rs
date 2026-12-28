@@ -52,9 +52,10 @@ fn a_cylinders_side_face_is_as_big_as_its_exact_lateral_area() {
     assert!(close(&item["area_mm2"], TAU * 5.0 * 20.0, 1e-6), "the side face's area is its exact 2πrh: {r}");
 }
 
-/// A cylinder scaled unevenly has a freeform wall, and its area is still the exact one: the
-/// ellipse's perimeter (semi-axes 10 and 5) times the height, which `model.faces` already gave
-/// while the measure read the display mesh's smaller triangles.
+/// A cylinder scaled unevenly has freeform faces, and their areas are still the exact ones,
+/// which `model.faces` already gave while the measure read the display mesh's smaller triangles:
+/// the wall is the ellipse's perimeter (semi-axes 10 and 5) times the height, and the flat top,
+/// held as a spline surface too, is the ellipse's 50π.
 #[test]
 fn a_scaled_cylinders_wall_is_as_big_as_its_exact_area() {
     let mut s = crate::session();
@@ -69,6 +70,9 @@ fn a_scaled_cylinders_wall_is_as_big_as_its_exact_area() {
     let r = measure(&mut s, vec![wall]);
     let area = 20.0 * 48.442_241_102_738_38;
     assert!(close(&r["items"][0]["area_mm2"], area, 1e-3), "the wall's area is the ellipse's perimeter times 20: {r}");
+    let top = json!({"type": "face", "body": b.name, "point": [0, 0, 20]});
+    let r = measure(&mut s, vec![top]);
+    assert!(close(&r["items"][0]["area_mm2"], 25.0 * TAU, 1e-3), "the top is the ellipse, 50π: {r}");
 }
 
 /// A hole's wall is as big as its exact lateral area, 2πrh: the area came from the display
