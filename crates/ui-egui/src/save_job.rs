@@ -363,6 +363,9 @@ fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check
 fn finish_control(app: &mut SolveApp, command: &'static str, outcome: Option<(Session, solidcraft_engine::Result<Value>)>, request: ControlSave) {
     let ControlSave { reply, params, check, scope, chat_turn, batch, exported_with_save } = request;
     let cancelled = matches!(&outcome, Some((_, Err(solidcraft_engine::EngineError::Cancelled(_)))));
+    // As a save written here says them; not when another design is shown now.
+    let shown = outcome.as_ref().is_some_and(|(copy, _)| app.session.uid == copy.uid && app.session.document_id == copy.document_id);
+    let before = (batch.is_none() && shown).then(|| app.session.design_revision());
     let (r, batch_reply) = solidcraft_engine::io::vfs::scoped(scope, || {
         crate::agent_chat::with_tool_request(app, chat_turn.as_ref(), |app| {
             let r = take_up_control(app, command, &params, outcome, cancelled, exported_with_save);
@@ -377,7 +380,11 @@ fn finish_control(app: &mut SolveApp, command: &'static str, outcome: Option<(Se
         Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(command, e)),
     };
     crate::operations::ended(app, &format!("save:{command}"), ended);
-    let _ = reply.send(crate::control::save_reply(batch_reply.map_or(r, Ok), check));
+    let mut answer = crate::control::save_reply(batch_reply.map_or(r, Ok), check);
+    if let Some(before) = before {
+        crate::control::say_revisions(&mut answer, before, app.session.design_revision());
+    }
+    let _ = reply.send(answer);
 }
 
 fn take_up_control(
@@ -2543,6 +2550,9 @@ mod tests {
             assert_eq!(reply["result"]["path"], path.as_ref());
             reply["result"]["path"] = json!("<file>");
         }
+        // The numbers go on from one save to the next: only whether the save changed the design.
+        let moved = reply["revisions"]["after"].as_u64().unwrap() > reply["revisions"]["before"].as_u64().unwrap();
+        reply["revisions"] = json!(moved);
         let status = h.app.status.as_ref().map(|(text, _, error)| (named(text), *error));
         (reply, status, h.app.session.log.last().map(|line| named(line)), h.app.session.is_dirty())
     }
