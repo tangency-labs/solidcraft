@@ -787,7 +787,7 @@ mod weld_tests {
         assert_eq!(doc.welds[0].settings.density, Some(2700.0));
         let mut s = Session::new(doc);
         let again = converted(&mut s);
-        assert!((grams(&mut s, &again[0]["body"]) - 2.826).abs() < 1e-6);
+        assert!((grams(&mut s, &again[0]["body"]) - 2.826).abs() < 1e-6, "its bead as it is, the density as it is now");
         // and with no density on the weld, no material is given: the default one, as any new body
         delete(&mut s, &again);
         s.doc_mut().welds[0].settings.density = None;
@@ -888,6 +888,8 @@ mod weld_tests {
         s.visibility.locked_bodies.push(format!("{name} (18)"));
         // and one written with an escape in the file, beside a text with quotes in it
         s.doc_mut().materials.insert(format!("\t{name} (19)"), "a \"b\\".into());
+        s.visibility.remember_before_isolate();
+        s.visibility.hidden_bodies.retain(|body| !body.ends_with("(16)"));
         assert_eq!(first(&mut s), format!("{name} (20)"));
         // refused, the design stays as it was, also a density its expression would change now
         let mut s = welded();
@@ -900,6 +902,31 @@ mod weld_tests {
         let refused = s.execute("weld.to_bodies", &json!({}));
         assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("no name is free")), "{refused:?}");
         assert_eq!(s.doc, before);
+    }
+    /// A newer version's materials that this one cannot read stay in the file: a conversion that
+    /// would replace them is refused, one that gives no material is not.
+    #[test]
+    fn converting_a_weld_keeps_materials_a_newer_version_saved() {
+        for density in [Some(7850), None] {
+            let mut s = Session::default();
+            let weld = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":3},"density":density}));
+            s.execute("weld.create", &weld).unwrap();
+            let mut file = serde_json::to_value(&s.doc).unwrap();
+            file["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+            file["materials"] = json!({"Base0":"Steel","Web0":{"name":"Aluminum"}});
+            let doc = solidcraft_doc::format::read(&file.to_string()).unwrap();
+            assert!(doc.newer_file.is_some() && doc.materials.is_empty());
+            let mut s = Session::new(doc);
+            let before = s.doc.clone();
+            let made = s.execute("weld.to_bodies", &json!({}));
+            if density.is_some() {
+                assert!(made.as_ref().is_err_and(|e| e.to_string().contains("cannot read")), "{made:?}");
+                assert_eq!(s.doc, before);
+            } else {
+                assert!(made.is_ok(), "{made:?}");
+            }
+            assert!(solidcraft_doc::newer_file::not_kept(&s.doc).is_empty());
+        }
     }
     /// The material made for a weld's density is shared only while it is that and nothing else, and
     /// its name is new to the design: no other body's mass changes with it.

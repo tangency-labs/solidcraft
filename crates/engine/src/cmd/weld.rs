@@ -885,24 +885,33 @@ impl WeldMetals {
 /// only costs a number.
 fn names_in_design(s: &Session) -> serde_json::Result<std::collections::HashSet<String>> {
     let mut texts = SavedTexts::default();
-    serde_json::to_writer(&mut texts, &*s.doc)?;
+    // the design without its imported files and meshes, of which only the meshes' names name a body
+    let mut doc = (*s.doc).clone();
+    for f in &mut doc.features {
+        match &mut f.kind {
+            solidcraft_doc::FeatureKind::Import { step, records, .. } => (*step, *records) = ("".into(), None),
+            solidcraft_doc::FeatureKind::MeshImport { meshes, .. } => {
+                texts.held.extend(std::mem::take(meshes).iter().map(|mesh| mesh.name.trim().to_string()));
+            }
+            _ => {}
+        }
+    }
+    serde_json::to_writer(&mut texts, &doc)?;
     // (a session holds its design's visibility itself)
     serde_json::to_writer(&mut texts, &s.visibility)?;
     // (the identification colours are saved by feature, not under the names they are kept by here)
     texts.held.extend(s.doc.identification.bodies.keys().cloned());
+    // (what Unisolate hides again is not saved)
+    texts.held.extend(s.visibility.before_isolate.iter().flat_map(|before| &before.hidden_bodies).cloned());
     Ok(texts.held)
 }
-/// Takes JSON as it is written and keeps its texts alone, so a design's meshes and imported files
-/// pass through without a copy of them. A text over [`Self::LONGEST`] bytes is no body's name.
+/// Takes JSON as it is written and keeps its texts alone.
 #[derive(Default)]
 struct SavedTexts {
     held: std::collections::HashSet<String>,
     /// The text being written, with its quotes; empty between texts.
     text: Vec<u8>,
     escaped: bool,
-}
-impl SavedTexts {
-    const LONGEST: usize = 4096;
 }
 impl std::io::Write for SavedTexts {
     fn write(&mut self, json: &[u8]) -> std::io::Result<usize> {
@@ -912,14 +921,10 @@ impl std::io::Write for SavedTexts {
             }
             let ends = byte == b'"' && !self.escaped && !self.text.is_empty();
             self.escaped = byte == b'\\' && !self.escaped;
-            if self.text.len() <= Self::LONGEST || ends {
-                self.text.push(byte);
-            }
+            self.text.push(byte);
             if ends {
-                if self.text.len() <= Self::LONGEST {
-                    let text: String = serde_json::from_slice(&self.text)?;
-                    self.held.insert(text.trim().to_string());
-                }
+                let text: String = serde_json::from_slice(&self.text)?;
+                self.held.insert(text.trim().to_string());
                 self.text.clear();
             }
         }
@@ -928,6 +933,13 @@ impl std::io::Write for SavedTexts {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+/// The density of a weld with `settings`: its expression's value now, which a design just opened may
+/// not have taken yet; the one it keeps where that has none.
+fn density_now(s: &Session, settings: &WeldSettings) -> Option<f64> {
+    let kept = settings.density?;
+    let now = settings.expressions.get("density").and_then(|text| s.doc.eval(text, Kind::Unitless).ok());
+    Some(now.filter(|density| (1e-6..=1e5).contains(density)).unwrap_or(kept))
 }
 /// W78: the beads of welds as ordinary bodies, a base feature each holding a copy; one undo step.
 /// The welds stay, their own beads not drawn while the bodies are there
@@ -939,19 +951,16 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let params: WeldToBodiesParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let asked = if params.ids.is_empty() { s.doc.welds.iter().map(|w| w.id).collect() } else { params.ids };
     let ids = named_welds(s, CMD, asked)?;
-    let mut scratch = s.scratch();
-    // (a design just opened can hold the numbers its expressions gave before its last change)
-    scratch.follow_weld_expressions();
-    // (the parts where they are shown now, also while a motion is previewed, which a copy leaves out)
     let world = s.world_state()?;
     // builds what is still shown by a stand-in, so the bodies are the beads themselves
-    let _ = scratch.with_weld_beads(world.clone());
-    let already = scratch.converted_welds();
+    let _ = s.with_weld_beads(world.clone());
+    let already = s.converted_welds();
+    let mut scratch = s.scratch();
     let (mut made, mut skipped) = (Vec::new(), Vec::new());
     let (mut held, mut metals) = (names_in_design(s).map_err(|e| bad(CMD, e.to_string()))?, WeldMetals::new(&s.doc));
     held.extend(world.bodies.iter().chain(&s.model.state().bodies).map(|b| b.name.clone()));
     for id in ids {
-        let Some(weld) = scratch.doc.welds.iter().find(|w| w.id == id).cloned() else { continue };
+        let Some(weld) = s.doc.welds.iter().find(|w| w.id == id) else { continue };
         let bases = if weld.suppressed {
             Err("it is suppressed".to_string())
         } else if already.contains(&id) {
@@ -959,12 +968,12 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         } else if let Some(why) = solidcraft_doc::weld_follow::hidden_in_flat(&weld.settings, &s.doc.features, s.doc.marker) {
             Err(why)
         } else {
-            scratch.built_weld_beads(id).and_then(|beads| {
+            s.built_weld_beads(id).and_then(|beads| {
                 let base = |b: &solidcraft_doc::ModelBody| bead_base(b).map(|kind| (b.name.clone(), kind)).map_err(|e| e.to_string());
                 beads.iter().map(base).collect::<std::result::Result<Vec<_>, String>>()
             })
         };
-        let mut metal = || weld.settings.density.map(|density| metals.of(scratch.doc_mut(), density)).transpose();
+        let mut metal = || density_now(s, &weld.settings).map(|density| metals.of(scratch.doc_mut(), density)).transpose();
         let (bases, metal) = match bases.and_then(|bases| Ok((bases, metal()?))) {
             Ok(made) => made,
             Err(why) => {
@@ -1004,6 +1013,18 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(metal) = &body.material {
             scratch.doc_mut().materials.insert(body.body.clone(), metal.clone());
+        }
+    }
+    if s.doc.newer_file.is_some() {
+        // materials this version cannot read are kept beside the design, and only as long as it has
+        // none of its own in their place
+        let mut doc = (*s.doc).clone();
+        (doc.materials, doc.user_materials) = (scratch.doc.materials.clone(), scratch.doc.user_materials.clone());
+        if solidcraft_doc::newer_file::not_kept(&doc) != solidcraft_doc::newer_file::not_kept(&s.doc) {
+            return Err(bad(
+                CMD,
+                "a newer SolidCraft saved this design with materials this version cannot read, and the weld's density would replace them: update SolidCraft first",
+            ));
         }
     }
     s.accept_computed(scratch)?;
