@@ -183,6 +183,13 @@ pub struct FilletLaw {
     pub divides_at_rounding: bool,
     /// Not upstream: what tells the fillet that a jump was let by as rounding.
     pub rounding_let_by: RoundingLetBy,
+    /// Not upstream: the law was fitted along its edge's arc length
+    /// ([`FilletLaw::along_arc_length`]) to a law without corners, so its pieces join with one
+    /// slope: a slope read off either side of one of its knots differs by rounding alone. On a
+    /// piece halved down to a few hundred-thousandths of the edge that rounding is above what
+    /// [`FilletLaw::corner_parameters`] takes for a corner (a control radius rounds by about
+    /// 1e-16, and the slope divides that by the piece's length).
+    pub joins_smoothly: bool,
 }
 
 impl FilletLaw {
@@ -203,6 +210,7 @@ impl FilletLaw {
             proof_work: None,
             divides_at_rounding: false,
             rounding_let_by: RoundingLetBy::default(),
+            joins_smoothly: false,
         }
     }
 

@@ -1360,14 +1360,6 @@ impl OffsetBrep<H> for Two {
         let options = eu3::BinormalOptions::default();
         Ok(eu3::evaluate_binormal(k, b, euid(eu), middle, false, &options)?.binormal)
     }
-    fn edgeuse_end_binormal(&mut self, k: &Kernel, eu: H, vertex: H) -> solidcore::Result<Vec3> {
-        let b = self.brep_m(eu)?;
-        let e = eu1::edge(b, euid(eu))?.ok_or_else(|| invalid("edge use without edge"))?;
-        let at_start = vertex.b == eu.b && ed::start_vertex(b, e)? == Some(vid(vertex));
-        let end = ed::interval(b, e)?.evaluate(if at_start { 0.0 } else { 1.0 });
-        let options = eu3::BinormalOptions::default();
-        Ok(eu3::evaluate_binormal(k, b, euid(eu), end, false, &options)?.binormal)
-    }
     fn edgeuse_normalized_evaluate(
         &mut self,
         k: &Kernel,

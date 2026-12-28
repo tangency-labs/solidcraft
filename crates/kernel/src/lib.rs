@@ -49,8 +49,8 @@ pub use solidcraft_kernel_api::measure::ParallelTurnError;
 /// every write refused.
 #[cfg(not(feature = "solidcore"))]
 pub use solidcraft_kernel_api::step_export::{
-    Ap242Edition, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
-    PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, StepExport, StepHeader, StepPmi,
+    Ap242Edition, CurveSet, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
+    PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, SetCurve, StepExport, StepHeader, StepPmi,
 };
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
@@ -89,8 +89,9 @@ pub use stub::edge_turn::{angle_between_deg, coaxial_overlap, cone_radius, dista
 pub use stub::eval_geometry::{CurveGeometry, FaceGeometry, edge_geometry, face_geometry};
 #[cfg(not(feature = "solidcore"))]
 pub use stub::export::{
-    ExportBody, ExportProduct, iges_export_bodies, iges_to_step_bytes, like_features, step_export, step_export_bodies, step_export_bodies_with_pmi,
-    step_export_products, step_export_with_face_ids,
+    ExportBody, ExportProduct, iges_export_bodies, iges_export_bodies_with_curves, iges_to_step_bytes, like_features, step_export,
+    step_export_bodies, step_export_bodies_with_curves, step_export_bodies_with_pmi, step_export_products, step_export_products_with_curves,
+    step_export_with_face_ids,
 };
 /// The stub build's hidden lines, as `solidcraft_kernel::hlr` as in the solidcore build.
 #[cfg(not(feature = "solidcore"))]
@@ -189,13 +190,13 @@ mod modelling;
 #[cfg(feature = "solidcore")]
 pub use modelling::{
     boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cut_in_turn, cylinder, delete_faces,
-    delete_faces_grown, draft, draft_faces, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides,
-    face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_sections_to_point, loft_to_point,
-    loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, mutual_trim_noted, offset_faces, revolve,
-    revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, shell_with_walls, sphere, split_body,
-    split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix,
-    sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along, swept_volume_direct,
-    thicken, torus, transform_face, trim_keep, union_all, wedge,
+    delete_faces_grown, draft, draft_faces, extended_to_meet, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between,
+    extrude_whole_sides, face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_sections_to_point,
+    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, mutual_trim_noted,
+    mutual_trim_part, offset_faces, offset_faces_numbered, revolve, revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole,
+    revolve_whole_sides, shell, shell_with_walls, sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces,
+    split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with,
+    swept_parts, swept_volume, swept_volume_along, swept_volume_direct, thicken, torus, transform_face, trim_keep, union_all, wedge,
 };
 
 /// The solid a set of faces stands for ([`face_set_tool`]).
@@ -245,7 +246,7 @@ pub use solidcraft_kernel_api::PathSpan as PathSeg;
 pub use solidcraft_kernel_api::SweepOptions;
 /// A body's seam extremes and edge polylines, as values, in every build.
 pub use solidcraft_kernel_api::body_values::{EdgeLines, SeamExtreme, SeamExtremes};
-pub use solidcraft_kernel_api::brep_values::{record_curve_heap_bytes, sketch_record_curve};
+pub use solidcraft_kernel_api::brep_values::{record_curve_heap_bytes, sketch_record_curve, sketch_record_ellipse, sketch_record_spline};
 /// What a measurement of a body's seams is asked and answers, as values, in every build.
 pub use solidcraft_kernel_api::continuity::{
     ContinuityReport, ContinuityTolerances, DEFAULT_SAMPLES, EdgePick, MAX_SAMPLES, MIN_SAMPLES, SeamReport, SeamStation, SeamVerdict, SeamWorst,
