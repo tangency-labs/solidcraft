@@ -210,6 +210,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // the result could take a sketch's attachment.
             let mut b = mb.traced();
             for p in faces {
+                // (by the faces before this one)
+                let changed = !b.body.same(&mb.body);
                 let n = planar_normal_at(&b.body, p.0)
                     .ok_or_else(|| DocError::Invalid("not supported yet: replacing a face that is not planar".into()))?;
                 // A parallel target moves the face along its normal (Offset Face); a target at an
@@ -217,10 +219,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 match cad_geom::plane_geom::face_onto_plane(p.0, n, &tp) {
                     Some(FaceOntoPlane::Offset(d)) => {
                         if d.abs() > 1e-9 {
+                            refuse_round_left_on_edge((doc, f), &mb, changed.then_some(&b), &[p.0], None)?;
                             b = Traced::step(kernel::offset_faces(&b.body, &[p.0], d)?, &[&b]);
                         }
                     }
                     Some(FaceOntoPlane::Turn { origin, axis, angle, translate }) => {
+                        refuse_round_left_on_edge((doc, f), &mb, changed.then_some(&b), &[p.0], Some((translate, origin, axis, angle)))?;
                         b = Traced::step(kernel::transform_face(&b.body, p.0, translate, origin, axis, angle)?, &[&b]);
                     }
                     None => return Err(DocError::Invalid("not supported yet: replacing a face that is not planar".into())),
@@ -3659,7 +3663,7 @@ pub(super) fn sheet_eval(
             let made: Vec<usize> = made.into_iter().flatten().collect();
             sk.clear_of_neighbours(&made)?;
             // The cuts those edges were left by don't take the flanges on them.
-            sk.give_back_cuts(&before, &took)?;
+            sk.give_back_cuts(&before, &took, &picked)?;
             // The reliefs are cut once every bend is where it stands: a notch crosses the bends'
             // zones and both stretches' panels. A feature may not leave the blank in more pieces
             // than it found it, whatever its reliefs and the junctions it leaves unrelieved

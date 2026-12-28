@@ -2172,11 +2172,10 @@ impl Sketch {
                     points.push(index);
                 }
                 points.push(last);
-                // The points the fit no longer uses are dropped, unless something else holds them.
-                let dropped: Vec<usize> = pts.iter().copied().filter(|p| !points.contains(p)).collect();
-                let orphans: Vec<usize> = dropped.into_iter().filter(|p| !self.point_used_by_curve(*p)).collect();
-                if !orphans.is_empty() {
-                    self.remove_points(&orphans);
+                // The points the fit no longer uses are only noted: removing them here would renumber
+                // the points under whoever solves. `drop_offset_leftovers` takes them out later.
+                for point in pts.iter().filter(|p| !points.contains(p)).filter_map(|p| self.points.get(*p)) {
+                    self.offset_leftovers.insert(point.id.clone());
                 }
                 if set_start {
                     self.hold_point(first, nodes[0]);
@@ -2216,6 +2215,40 @@ impl Sketch {
             }
             _ => Err(bad("the offset's shape changed at this distance; break the offset and make it again")),
         }
+    }
+
+    /// Remove the points that rebuilt offsets left behind (#41288), but none that a curve, a
+    /// constraint or anything else of the sketch uses. For the end of an edit, when nobody holds a
+    /// point by its index any more. Returns the indices the points had, ascending.
+    pub fn drop_offset_leftovers(&mut self) -> Vec<usize> {
+        let left = std::mem::take(&mut self.offset_leftovers);
+        if left.is_empty() {
+            return Vec::new();
+        }
+        let mut unused: std::collections::BTreeSet<usize> =
+            self.points.iter().enumerate().filter(|(i, point)| *i != 0 && left.contains(&point.id)).map(|(i, _)| i).collect();
+        for p in self.curves.iter().flat_map(|curve| curve.kind.point_ids()) {
+            unused.remove(&p);
+        }
+        let unused = std::cell::RefCell::new(unused);
+        for constraint in &self.constraints {
+            constraint.kind.clone().remap(
+                &|p| {
+                    unused.borrow_mut().remove(&p);
+                    Some(p)
+                },
+                &Some,
+            );
+        }
+        let mut unused = unused.into_inner();
+        if !unused.is_empty() {
+            // Patterns, groups, links and the 3D constraints name their points by id.
+            let named = format!("{:?}{:?}{:?}{:?}", self.patterns, self.groups, self.links, self.wire_constraints);
+            unused.retain(|p| self.points.get(*p).is_some_and(|point| !named.contains(&format!("{:?}", point.id))));
+        }
+        let unused: Vec<usize> = unused.into_iter().collect();
+        self.remove_points(&unused);
+        unused
     }
 
     /// Hold a point of a rebuilt offset where the offset now runs.
@@ -2565,6 +2598,41 @@ mod tests {
         assert_eq!(shape(&sk, output), cached);
         let exact = sk.exact_segs(0).unwrap();
         check_offset(&sk, &exact, &[output], 1.5, false);
+    }
+
+    /// A rebuild keeps the points its curve no longer needs, so indices stay valid during a solve;
+    /// `drop_offset_leftovers` then removes them, but not one that a dimension uses (#41288).
+    #[test]
+    fn points_a_rebuilt_offset_no_longer_needs_go_unless_something_uses_them() {
+        let (mut sk, _, output) = compact(2.0);
+        let nodes = |sk: &Sketch| match &sk.curves[output].kind {
+            CurveKind::Spline { pts, .. } => pts.clone(),
+            _ => panic!("the offset is a spline"),
+        };
+        // Two nodes more than the fit needs, as after a shape that needed them.
+        let at = sk.points[nodes(&sk)[1]].pos;
+        let extra = [sk.add_point(at, None).unwrap(), sk.add_point(at, None).unwrap()];
+        let ids = extra.map(|p| sk.points[p].id.clone());
+        let mut longer = nodes(&sk);
+        let last = longer.pop().unwrap();
+        longer.extend(extra);
+        longer.push(last);
+        let CurveKind::Spline { pts, .. } = &mut sk.curves[output].kind else { panic!("the offset is a spline") };
+        *pts = longer;
+        sk.freeform_chain_offsets[0].distance = 2.0 + 1e-9;
+        let count = sk.points.len();
+        sk.refresh_freeform_chain_offsets().unwrap();
+        assert_eq!(sk.points.len(), count, "a rebuild renumbers no point");
+        assert!(extra.iter().all(|p| !nodes(&sk).contains(p)), "the fit needs neither");
+        sk.add_constraint(crate::ConstraintKind::Distance { p: 0, q: extra[1], value: 5.0 }, None).unwrap();
+        let (kept, drawn, constraints) = (sk.points[extra[1]].clone(), shape(&sk, output), sk.constraints.len());
+        assert_eq!(sk.drop_offset_leftovers(), [extra[0]]);
+        assert_eq!(sk.points.len(), count - 1);
+        assert!(sk.points.iter().all(|p| p.id != ids[0]));
+        assert!(sk.points.contains(&kept), "the point with a dimension stays");
+        assert_eq!(sk.constraints.len(), constraints);
+        assert_eq!(shape(&sk, output), drawn, "the offset stays as it is");
+        assert!(sk.drop_offset_leftovers().is_empty());
     }
 
     /// [`beyond`] clears a point only when every point of the cubic is farther than the

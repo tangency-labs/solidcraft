@@ -1,6 +1,7 @@
 //! More sketch creation tools: midpoint line, tangent arc, tangent circles, center-point and
 //! arc slots.
 
+use cad_geom::arc_start::ArcStart;
 use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::{Value, json};
@@ -32,12 +33,13 @@ use super::sketch_store;
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, num, req_vec2, str_, string_list, vec2_list};
 use crate::schema::sketch_create::{
-    ArcSlotCenterParams, ArcSlotResult, ArcSlotThreePointParams, ArcTangentParams, BlendCurveParams, CenterlineParams, ConicParams,
+    ArcDirection, ArcSlotCenterParams, ArcSlotResult, ArcSlotThreePointParams, ArcTangentParams, BlendCurveParams, CenterlineParams, ConicParams,
     ControlKnotsSplineParams, ControlPointDegreeSplineParams, ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams,
-    FitPointSplineParams, InfiniteLineParams, LineTypeResult, MidpointLineParams, SketchTextParams, SlotCenterPointParams,
-    SplineControlPolygonParams, SplineHandlesParams, SplineHandlesResult, SplineInsertPointParams, SplineInsertPointResult, SplineRemovePointParams,
-    SplineRemovePointResult, SplineResetHandlesParams, SplineResetHandlesResult, SplineReverseParams, SplineReverseResult, TextChange,
-    TextEditsResult, TextExpressions, TextResult, ThreeTangentCircleParams, ToleranceSplineParams, ToleranceSplineResult, TwoTangentCircleParams,
+    FitPointSplineParams, InfiniteLineParams, LineTypeResult, MidpointLineParams, SegmentKind, SegmentKindParams, SegmentKindResult,
+    SketchTextParams, SlotCenterPointParams, SplineControlPolygonParams, SplineHandlesParams, SplineHandlesResult, SplineInsertPointParams,
+    SplineInsertPointResult, SplineRemovePointParams, SplineRemovePointResult, SplineResetHandlesParams, SplineResetHandlesResult,
+    SplineReverseParams, SplineReverseResult, TextChange, TextEditsResult, TextExpressions, TextResult, ThreeTangentCircleParams,
+    ToleranceSplineParams, ToleranceSplineResult, TwoTangentCircleParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -48,6 +50,7 @@ mod text_move_tests;
 
 const MIDPOINT_LINE_CONTRACT: TypedContract<MidpointLineParams> = TypedContract::new();
 const ARC_TANGENT_CONTRACT: TypedContract<ArcTangentParams> = TypedContract::new();
+const SEGMENT_KIND_CONTRACT: TypedContract<SegmentKindParams> = TypedContract::new();
 const TWO_TANGENT_CONTRACT: TypedContract<TwoTangentCircleParams> = TypedContract::new();
 const THREE_TANGENT_CONTRACT: TypedContract<ThreeTangentCircleParams> = TypedContract::new();
 const SLOT_CENTER_POINT_CONTRACT: TypedContract<SlotCenterPointParams> = TypedContract::new();
@@ -89,10 +92,19 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ARC_TANGENT_CONTRACT)
         .output(output_schema_for::<DrawResult>)
         .params(concat!(
-        "start: end point of a line or arc (\"l1.end\"), end: [x,y] or an existing point's id (\"l2.start\": the arc ends on that point); curve?: the curve to be tangent to (default: the one ending at start)",
+        "start: end point of a line or arc (\"l1.end\"), end: [x,y] or an existing point's id (\"l2.start\": the arc ends on that point); curve?: the curve to be tangent to (default: the one ending at start), direction?: tangent (default) | left | right: how the arc leaves that curve; left and right start square to a line, a quarter turn to its left or right as it runs into start, held by a perpendicular constraint",
         sketch_target_doc!(),
         created_doc!()
     )),
+    CommandSpec::new("sketch.line.segment_kind", "Switch Line and Arc", crate::checked!("sketch.line.segment_kind", segment_kind))
+        .in_sketch_part()
+        .icon("arc_tangent")
+        .enabled(in_sketch)
+        .noundo()
+        .doc_only()
+        .contract(&SEGMENT_KIND_CONTRACT)
+        .output(output_schema_for::<SegmentKindResult>)
+        .params("kind?: line | arc (default: the other of the two) → kind?, switched? (whether the window's Line tool switched): while the window's Line tool draws a chain with its option for arcs by pointer direction on, it draws that from here on, until switched again or the chain ends; a new chain starts with lines. Never edits the design: to draw such an arc, sketch.arc.tangent with direction"),
     CommandSpec::new("sketch.circle.two_tangent", "2-Tangent Circle", crate::checked!("sketch.circle.two_tangent", circle_tan_tan))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -1638,12 +1650,34 @@ fn tangent_arc_centre(dir: Vec2, start: Vec2, end: Vec2) -> Option<(Vec2, bool)>
     Some((start + n * (d.len2() / den), den > 0.0))
 }
 
-/// The arc `sketch.arc.tangent` would draw from point `start` on `curve` to `end`, alone in a
-/// sketch of its own for a preview. `None` where the command would refuse.
-pub fn tangent_arc_preview(sk: &Sketch, curve: &str, start: &str, end: Vec2) -> Option<Sketch> {
-    let pi = sk.resolve_point(start)?;
+/// Whether an arc can leave curve `ci` square to it: a line can be held perpendicular to an arc,
+/// two curves can't.
+fn starts_square(sk: &Sketch, ci: usize) -> bool {
+    matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Line { .. }))
+}
+
+/// How an arc from point `start` on `curve` leaves it for a pointer that left that point toward
+/// `to`: straight on or square to it, whichever is nearer. After a curve that isn't a line,
+/// always straight on.
+pub fn arc_start_toward(sk: &Sketch, curve: &str, start: &str, to: Vec2) -> Option<ArcStart> {
+    let (ci, pi) = (sk.curve_index(curve)?, sk.resolve_point(start)?);
+    let along = leaving_dir(sk, ci, pi)?;
+    if !starts_square(sk, ci) {
+        return Some(ArcStart::Tangent);
+    }
+    ArcStart::toward(along, to - sk.point(pi)?)
+}
+
+/// The arc `sketch.arc.tangent` would draw from point `start` on `curve` to `end`, leaving as
+/// `leaves` says, alone in a sketch of its own for a preview. `None` where the command would
+/// refuse.
+pub fn tangent_arc_preview(sk: &Sketch, curve: &str, start: &str, leaves: ArcStart, end: Vec2) -> Option<Sketch> {
+    let (ci, pi) = (sk.curve_index(curve)?, sk.resolve_point(start)?);
     let s0 = sk.point(pi)?;
-    let (center, ccw) = tangent_arc_centre(leaving_dir(sk, sk.curve_index(curve)?, pi)?, s0, end)?;
+    if leaves != ArcStart::Tangent && !starts_square(sk, ci) {
+        return None;
+    }
+    let (center, ccw) = tangent_arc_centre(leaves.direction(leaving_dir(sk, ci, pi)?), s0, end)?;
     if !center.is_finite() {
         return None;
     }
@@ -1678,9 +1712,16 @@ pub fn tangent_arc_starts_at(sk: &Sketch, start: &str) -> bool {
     sk.resolve_point(start).is_some_and(|picked| tangent_start_curve(sk, &tangent_start_candidates(sk, picked)).is_some())
 }
 
+/// The window switches its Line tool; the engine only checks what was asked.
+fn segment_kind(_s: &mut Session, p: &Value) -> Result<Value> {
+    let kind = SegmentKind::read(p.get("kind")).map_err(|why| bad("sketch.line.segment_kind", why))?;
+    reply(SegmentKindResult { kind, switched: None, param_warnings: Vec::new() })
+}
+
 fn arc_tangent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.arc.tangent";
     let on_sheet = s.sheet_sketching();
+    let leaves = ArcDirection::read(p.get("direction")).map_err(|why| bad(cmd, why))?.start();
     // An id ends the arc on that point, so a chain can close; coordinates make a new point.
     let end_ref = p.get("end").and_then(Value::as_str);
     let at = if end_ref.is_some() { None } else { Some(req_vec2(cmd, p, "end")?) };
@@ -1715,7 +1756,10 @@ fn arc_tangent(s: &mut Session, p: &Value) -> Result<Value> {
             }
             None => tangent_start_curve(sk, &candidates).ok_or_else(|| bad(cmd, "no line or arc ends at `start`"))?,
         };
-        let t = leaving_dir(sk, ci, pi).ok_or_else(|| bad(cmd, "`start` is not an end of that curve"))?;
+        if leaves != ArcStart::Tangent && !starts_square(sk, ci) {
+            return Err(bad(cmd, "only an arc from the end of a line can leave square to it: use the tangent `direction`"));
+        }
+        let t = leaves.direction(leaving_dir(sk, ci, pi).ok_or_else(|| bad(cmd, "`start` is not an end of that curve"))?);
         let s0 = st.pos();
         let (center, ccw) = tangent_arc_centre(t, s0, end).ok_or_else(|| bad(cmd, "the end is straight ahead: draw a line instead"))?;
         let a = if ccw {
@@ -1739,7 +1783,12 @@ fn arc_tangent(s: &mut Session, p: &Value) -> Result<Value> {
             }
             a
         };
-        let k = add_c(sk, ConstraintKind::Tangent { a: ci, b: a })?;
+        let held = match leaves {
+            ArcStart::Tangent => ConstraintKind::Tangent { a: ci, b: a },
+            // Square to the line, the arc's centre is on that line, which is what this holds.
+            ArcStart::Left | ArcStart::Right => ConstraintKind::Perpendicular { a: ci, b: a },
+        };
+        let k = add_c(sk, held)?;
         Ok((ids_of(sk, &[a]), vec![k]))
     })?;
     drawn(out, info)
