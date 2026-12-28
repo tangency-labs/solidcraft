@@ -6026,6 +6026,24 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     {
         "sketch-curves-unnamed".hash(&mut h);
     }
+    // A section's splines that come back with other points keep the ids they had, unless a step
+    // after it names ids the sketch doesn't hold ([`crate::project::sketch_curves_named`]): with
+    // that step, or without it, the sketch is another result (#41430).
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind
+        && sketch.links.iter().any(|l| l.kind == solidcraft_sketch::LinkKind::Intersect)
+        && sketch.curves.iter().any(|c| c.link.is_some() && matches!(c.kind, solidcraft_sketch::CurveKind::Spline { .. }))
+    {
+        let text = |g: &Feature| {
+            let mut unused = std::collections::hash_map::DefaultHasher::new();
+            hash_feature_json(g, steps, &mut unused).map(|entry| entry.1.clone())
+        };
+        let named = crate::project::spline_ids_named(doc, f.id, &text);
+        let held = |id: &&String| sketch.curves.iter().any(|c| c.id == **id);
+        let new: Vec<&String> = named.iter().filter(|id| !held(id)).collect();
+        if !new.is_empty() {
+            ("section-splines-named-41430", new, named.iter().any(|id| held(&id))).hash(&mut h);
+        }
+    }
     // A plane's offset or origin like `1 - w` reads its bare number in the design's unit, where
     // it read millimetres before #31221: in a design in other units, a saved feature holding such
     // a plane rebuilds once, so a design saved before opens showing its saved model and says what

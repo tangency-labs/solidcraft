@@ -1,0 +1,1 @@
+sketch: a section's spline read again with another number of points keeps its id, so the offsets, profiles and constraints on it follow the body; they were lost (#41430)

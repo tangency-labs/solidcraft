@@ -462,6 +462,226 @@ fn named_curve_identities(
         .collect()
 }
 
+/// How many places along a spline stand for its course ([`spline_course`]).
+const COURSE: usize = 33;
+
+/// Places at equal steps along the points of spline `c`, first to last: the course the spline takes
+/// through the section, whatever number of points it is held in. `None` for another curve, or one
+/// with no length.
+fn spline_course(c: &LCurve, pts: &[Vec2]) -> Option<Vec<Vec2>> {
+    if !matches!(c, LCurve::Spline(..)) {
+        return None;
+    }
+    let line: Vec<Vec2> = curve_points(c).into_iter().map(|p| pts.get(p).copied()).collect::<Option<_>>()?;
+    let steps: Vec<(Vec2, Vec2, f64)> = line.iter().zip(line.iter().skip(1)).map(|(p, q)| (*p, *q, p.dist(*q))).collect();
+    let length: f64 = steps.iter().map(|s| s.2).sum();
+    if !length.is_finite() || length <= 0.0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(COURSE);
+    let (mut walked, mut at) = (0.0, 0usize);
+    for k in 0..COURSE {
+        let want = length * k as f64 / (COURSE - 1) as f64;
+        while let Some(s) = steps.get(at)
+            && walked + s.2 < want
+            && at + 1 < steps.len()
+        {
+            walked += s.2;
+            at += 1;
+        }
+        let (p, q, d) = *steps.get(at)?;
+        out.push(p.lerp(q, if d > 0.0 { ((want - walked) / d).clamp(0.0, 1.0) } else { 0.0 }));
+    }
+    Some(out)
+}
+
+/// How far apart two ends of a section's outline may lie and still be one: the distance over which
+/// a sketch joins ends.
+const JOINED: f64 = 1e-4;
+
+/// How far the box about an outline that nothing changed may be off, for its size: a body read by
+/// another version has its section's points elsewhere on the same curve. A pin made a little wider
+/// than its neighbour is farther off than that in its neighbour's place.
+const STOOD: f64 = 1e-3;
+
+/// The separate outlines `curves` make, each as its curves and the box about them: curves that share
+/// an end are of one. `None` past [`MAX_MATCH_WORK`], or when an end has no place.
+fn outlines(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<(BTreeSet<usize>, Aabb2)>> {
+    if curves.len().saturating_mul(curves.len()) > MAX_MATCH_WORK {
+        return None;
+    }
+    let mut groups: Vec<(Vec<Vec2>, BTreeSet<usize>)> = Vec::new();
+    for (k, c) in curves.iter().enumerate() {
+        let ends = match *c {
+            LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) => vec![*pts.get(a)?, *pts.get(b)?],
+            LCurve::Circle(..) | LCurve::Ellipse(..) => Vec::new(),
+        };
+        let (mut joined, mut of) = (ends.clone(), BTreeSet::from([k]));
+        groups.retain(|(g, others)| {
+            let apart = !g.iter().any(|p| ends.iter().any(|q| p.dist(*q) <= JOINED));
+            if !apart {
+                joined.extend(g);
+                of.extend(others);
+            }
+            apart
+        });
+        groups.push((joined, of));
+    }
+    let about = |of: &BTreeSet<usize>| of.iter().filter_map(|k| curves.get(*k)).flat_map(curve_points).filter_map(|p| pts.get(p).copied()).collect();
+    Some(groups.into_iter().map(|(_, of)| (about(&of), of)).map(|(size, of)| (of, size)).collect())
+}
+
+/// The splines of an Intersect section that are held ones, told by the course they take through
+/// the section, as `old curve -> (new curve, runs the other way)`. An exact section's spline has
+/// as many points as its shape needs, so a body that only grew by 0.01 mm can give it others, and
+/// no point stands for another (#41430). Only for splines the match by points left over: `taken`
+/// are the pairs of an old and a new curve it has made, and they stay as they are.
+///
+/// A pin of a row can stand where its neighbour stood, so a place alone is no proof. One of three
+/// readings of the change has to hold, the first that does:
+///
+/// 1. Nothing moved: every spline left over is found where it was, for its own size. With an
+///    outline more or fewer than before, that is all of the side that has fewer.
+/// 2. The whole section changed, so no outline stands just as it stood ([`STOOD`]): its splines are
+///    told by their place in the box about it, which a body that moves or changes size keeps. A row
+///    whose pitch changed has one pin that stands: fewer than half the outlines may, if that place
+///    then tells every spline left over and the ones already paired keep theirs.
+/// 3. The others stand: an outline that changed is the one it lies on, middle on middle, and its
+///    splines are told by their place in its own box. Where one lies on none, or outlines came or
+///    went, a pin was exchanged or moved by itself, and only those that stand as they stood are
+///    paired.
+///
+/// Whichever holds, pins that traded places fit it too. So none of its pairs counts, but those of
+/// outlines that stand as they stood, when an outline changed to a size that was another's, or
+/// left its own to another.
+///
+/// A pair is one only when each is clearly the nearest to the other, by the rule for points in
+/// [`match_points`]; else the spline has no match, and what used it says so. Past
+/// [`MAX_MATCH_WORK`] none is paired. An open spline whose direction is not clear has none
+/// (`None`), as in [`named_curve_identities`].
+fn section_splines_by_place(
+    cur: &[LCurve],
+    old: &[Vec2],
+    lay: &Layout,
+    taken: &BTreeSet<(usize, usize)>,
+    same_loop: &dyn Fn(usize, usize) -> bool,
+) -> BTreeMap<usize, (usize, Option<bool>)> {
+    let courses = |curves: &[LCurve], pts: &[Vec2], taken: &BTreeSet<usize>| -> Vec<(usize, Vec<Vec2>)> {
+        curves.iter().enumerate().filter(|(k, _)| !taken.contains(k)).filter_map(|(k, c)| Some((k, spline_course(c, pts)?))).collect()
+    };
+    let (was, now) = taken.iter().copied().unzip();
+    let (held, fresh) = (courses(cur, old, &was), courses(&lay.curves, &lay.pts, &now));
+    if held.len().saturating_mul(fresh.len()).saturating_mul(COURSE * COURSE) > MAX_MATCH_WORK {
+        return BTreeMap::new();
+    }
+    let pair = |held: &[(usize, Vec<Vec2>)], fresh: &[(usize, Vec<Vec2>)], in_place: bool| {
+        let mut out = BTreeMap::new();
+        // How far the places of `a` are from the nearest of `b`, on average: neither the start nor
+        // the direction matters.
+        let off = |a: &[Vec2], b: &[Vec2]| a.iter().map(|p| b.iter().map(|q| p.dist(*q)).fold(f64::INFINITY, f64::min)).sum::<f64>() / a.len() as f64;
+        let size = |a: &[Vec2]| if in_place { a.iter().copied().collect::<Aabb2>().diagonal() } else { 1.0 };
+        let apart: Vec<(usize, usize, f64, f64)> = held
+            .iter()
+            .flat_map(|(k, a)| fresh.iter().filter(|(j, _)| same_loop(*k, *j)).map(|(j, b)| (*k, *j, off(a, b).max(off(b, a)), size(a))))
+            .collect();
+        for &(k, j, d, size) in &apart {
+            let clear = d < 0.1 * size && apart.iter().all(|&(k2, j2, d2, _)| (k2 == k) == (j2 == j) || d < d2 * 0.5);
+            let (Some((_, a)), Some((_, b))) = (held.iter().find(|h| h.0 == k), fresh.iter().find(|f| f.0 == j)) else { continue };
+            let closed = |c: Option<&LCurve>| matches!(c, Some(LCurve::Spline(a, b, _, _, _, _, periodic, _)) if a == b || *periodic);
+            let (was, now) = (cur.get(k), lay.curves.get(j));
+            // An open spline is not the closed one, or the other way round.
+            if !clear || closed(was) != closed(now) {
+                continue;
+            }
+            let reversed = if closed(was) {
+                match (was.and_then(|c| spline_turn(c, old)), now.and_then(|c| spline_turn(c, &lay.pts))) {
+                    (Some(was), Some(now)) if (was * now).abs() > 0.0 => Some(was * now < 0.0),
+                    _ => None,
+                }
+            } else {
+                let along = |b: &mut dyn Iterator<Item = &Vec2>| a.iter().zip(b).map(|(p, q)| p.dist(*q)).sum::<f64>();
+                let (same, other) = (along(&mut b.iter()), along(&mut b.iter().rev()));
+                if same < other * 0.5 {
+                    Some(false)
+                } else if other < same * 0.5 {
+                    Some(true)
+                } else {
+                    None
+                }
+            };
+            out.insert(k, (j, reversed));
+        }
+        out
+    };
+    let (Some(before), Some(after)) = (outlines(cur, old), outlines(&lay.curves, &lay.pts)) else { return BTreeMap::new() };
+    let found = pair(&held, &fresh, true);
+    let all = match before.len().cmp(&after.len()) {
+        std::cmp::Ordering::Less => held.len(),
+        std::cmp::Ordering::Equal => held.len().max(fresh.len()),
+        std::cmp::Ordering::Greater => fresh.len(),
+    };
+    let outline = |all: &[(BTreeSet<usize>, Aabb2)], k: usize| all.iter().find(|(of, _)| of.contains(&k)).map(|(_, about)| *about);
+    let stood = |k: usize, j: usize| {
+        outline(&before, k).zip(outline(&after, j)).is_some_and(|(a, b)| a.min.dist(b.min).max(a.max.dist(b.max)) <= STOOD * a.diagonal())
+    };
+    let still: BTreeMap<usize, (usize, Option<bool>)> = found.clone().into_iter().filter(|(k, (j, _))| stood(*k, *j)).collect();
+    // Pins that trade places stand where outlines stood, so every place fits. Their sizes tell: the
+    // old size of an outline that changed is another's now, or its new size was another's.
+    let settle = |pairs: BTreeMap<usize, (usize, Option<bool>)>| {
+        let at = |all: &[(BTreeSet<usize>, Aabb2)], k: usize| all.iter().position(|(of, _)| of.contains(&k));
+        let made: BTreeSet<(usize, usize)> =
+            pairs.iter().map(|(k, (j, _))| (*k, *j)).chain(taken.iter().copied()).filter_map(|(k, j)| at(&before, k).zip(at(&after, j))).collect();
+        let sizes = |all: &[(BTreeSet<usize>, Aabb2)]| -> Vec<Vec2> { all.iter().map(|(_, about)| about.size()).collect() };
+        let (was, now) = (sizes(&before), sizes(&after));
+        let same = |i: usize, j: usize| was.get(i).zip(now.get(j)).is_some_and(|(a, b)| a.dist(*b) <= STOOD * a.len());
+        let (kept, changed): (Vec<(usize, usize)>, Vec<(usize, usize)>) = made.iter().copied().partition(|(i, j)| same(*i, *j));
+        let traded = changed.iter().any(|&(i, j)| {
+            (0..now.len()).any(|other| other != j && same(i, other) && kept.iter().all(|(_, j)| *j != other))
+                || (0..was.len()).any(|other| other != i && same(other, j) && kept.iter().all(|(i, _)| *i != other))
+        });
+        if traded { still.clone() } else { pairs }
+    };
+    if found.len() == all {
+        return settle(found);
+    }
+    if before.len() != after.len() {
+        return still;
+    }
+    let within = |courses: &[(usize, Vec<Vec2>)], of: Option<&BTreeSet<usize>>, about: &Aabb2| -> Vec<(usize, Vec<Vec2>)> {
+        let own = courses.iter().filter(|(k, _)| of.is_none_or(|of| of.contains(k)));
+        own.map(|(k, a)| (*k, a.iter().map(|p| about.relative(*p)).collect())).collect()
+    };
+    let (was, now): (Aabb2, Aabb2) = (old.iter().copied().collect(), lay.pts.iter().copied().collect());
+    let whole = pair(&within(&held, None, &was), &within(&fresh, None, &now), false);
+    let known: BTreeSet<(usize, usize)> = taken.iter().copied().chain(still.iter().map(|(k, (j, _))| (*k, *j))).collect();
+    let standing = before.iter().filter(|(of, _)| known.iter().any(|(k, j)| of.contains(k) && stood(*k, *j))).count();
+    let keeps_its_place = |k: usize, j: usize| {
+        let (a, b) = (outline(&before, k), outline(&after, j));
+        a.zip(b).is_some_and(|(a, b)| was.relative(a.center()).dist(now.relative(b.center())) < 0.1)
+    };
+    let explained = whole.len() == all
+        && still.iter().all(|(k, (j, _))| whole.get(k).is_some_and(|(to, _)| to == j))
+        && known.iter().all(|(k, j)| keeps_its_place(*k, *j));
+    if standing == 0 || (2 * standing < before.len() && explained) {
+        return settle(whole);
+    }
+    let left = |all: &[(BTreeSet<usize>, Aabb2)], over: &[(usize, Vec<Vec2>)]| -> Vec<(BTreeSet<usize>, Aabb2)> {
+        all.iter().filter(|(of, _)| over.iter().any(|(k, _)| of.contains(k))).cloned().collect()
+    };
+    let (changed, fits) = (left(&before, &held), left(&after, &fresh));
+    let lies_on = |a: &Aabb2, b: &Aabb2| a.contains(b.center()) && b.contains(a.center());
+    let mut out = BTreeMap::new();
+    for (of, about) in &changed {
+        let on: Vec<_> = fits.iter().filter(|(_, b)| lies_on(about, b)).collect();
+        let [(new, now)] = on.as_slice() else { return still };
+        if changed.iter().filter(|(_, a)| lies_on(a, now)).count() != 1 {
+            return still;
+        }
+        out.extend(pair(&within(&held, Some(of), about), &within(&fresh, Some(new), now), false));
+    }
+    settle(out)
+}
+
 /// The curves of a section that exact face names pair with held ones, wherever the faces moved to:
 /// a pair of the same kind of curve is the same curve. No geometry decides which curve is which,
 /// only that the pair is the same kind. A line runs the way it did, or the other way, by the angle
@@ -541,7 +761,8 @@ impl Sketch {
     /// them has no match. A new point or curve that matches an old one takes its id; one that
     /// nothing in the sketch holds is matched afterwards, to what the held ones left, and not
     /// at all past [`MAX_MATCH_WORK`]. With `depths`, nothing on the outer loop of a face moves to
-    /// a hole, or the other way round. All or nothing: on an error the sketch is as it was.
+    /// a hole, or the other way round. With `by_course`, a section's splines that find no match so
+    /// are told by the course they run ([`section_splines_by_place`]). All or nothing: on an error the sketch is as it was.
     pub(super) fn rebuild_link(
         &mut self,
         id: &str,
@@ -552,9 +773,10 @@ impl Sketch {
         named_edges: &[(usize, usize)],
         by_face: bool,
         depths: Option<&Depths>,
+        by_course: bool,
     ) -> Result<()> {
         let saved = self.clone();
-        let rebuilt = self.rebuild_link_in_place(id, lay, points, curves, cur, named_edges, by_face, depths);
+        let rebuilt = self.rebuild_link_in_place(id, lay, points, curves, cur, named_edges, by_face, depths, by_course);
         if rebuilt.is_err() {
             *self = saved;
         }
@@ -571,6 +793,7 @@ impl Sketch {
         named_edges: &[(usize, usize)],
         by_face: bool,
         depths: Option<&Depths>,
+        by_course: bool,
     ) -> Result<()> {
         let same_loop = |k: usize, j: usize| depths.is_none_or(|(old, new)| old.get(k) == new.get(j));
         let keep = self.links.clone();
@@ -682,6 +905,22 @@ impl Sketch {
             }
             None => (vec![None; points.len()], BTreeMap::new(), vec![None; points.len()], BTreeMap::new()),
         };
+        if by_course && self.link(id).is_some_and(|l| l.kind == crate::LinkKind::Intersect) {
+            let by_points = curve_map.iter().map(|(k, (j, _))| (*k, *j)).chain(id_curves.iter().map(|(k, j)| (*k, *j)));
+            let paired: BTreeSet<(usize, usize)> = identities.iter().map(|(k, (j, _))| (*k, *j)).chain(by_points).collect();
+            let placed = section_splines_by_place(cur.unwrap_or_default(), &old_pos, lay, &paired, &same_loop);
+            // A place at a share of a spline that runs the other way now is at the rest of it.
+            let turned: BTreeSet<usize> =
+                placed.iter().filter(|(_, (_, way))| *way == Some(true)).filter_map(|(k, _)| curves.get(*k).copied()).collect();
+            for k in &mut self.constraints {
+                if let ConstraintKind::PointAlong { c, at, .. } = &mut k.kind
+                    && turned.contains(c)
+                {
+                    *at = 1.0 - *at;
+                }
+            }
+            identities.extend(placed);
+        }
         // Arcs that are one whole circle now (old local curve -> new layout curve), and their
         // ends, which no new point stands for: the circle each of those lay on. What the sketch
         // held on such an end keeps its place, on the circle.

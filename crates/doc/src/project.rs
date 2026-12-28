@@ -3632,6 +3632,17 @@ pub fn resolve_face_indices(
     Ok(resolved)
 }
 
+/// How a link takes what its source is now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// Matched to the curves it holds.
+    Matched,
+    /// The same, with a section's splines told by their course too.
+    ByCourse,
+    /// Made again: nothing holds its curves.
+    Renewed,
+}
+
 /// Diagnostic metadata only: it never changes the section or its matching policy.
 fn section_mesh_warning(faces: usize, source: &LinkSource, doc: &Document) -> Option<String> {
     (faces > 0).then(|| {
@@ -3655,6 +3666,66 @@ pub(crate) fn sketch_curves_unnamed(doc: &Document, id: u64) -> bool {
         let sels: Vec<_> = g.kind.profile_sels().into_iter().filter(|(s, _)| *s == id).collect();
         sels.len() == refs && sels.iter().all(|(_, sel)| matches!(sel, crate::ProfileSel::LinkedFaces { .. }))
     })
+}
+
+/// Whether step `g` is built from sketch `id` or projects something of it. A link that cannot be
+/// read counts as one that does.
+fn uses_sketch(g: &crate::Feature, id: u64) -> bool {
+    g.id != id
+        && (g.kind.input_sketches().contains(&id)
+            || matches!(&g.kind, crate::FeatureKind::Sketch { sketch, .. }
+                if sketch.links.iter().any(|l| !source_sketches(&l.source).is_ok_and(|ids| !ids.contains(&id)))))
+}
+
+/// The ids of splines (`s1`, `s2`, ...) that steps may name of sketch `id`, by [`sketch_curves_named`]'s
+/// rule but read from each step as it is written out by `text`. Which section keeps which ids
+/// depends on them, so they belong to what tells one result of the sketch from another.
+pub(crate) fn spline_ids_named(doc: &Document, id: u64, text: &dyn Fn(&crate::Feature) -> Option<String>) -> std::collections::BTreeSet<String> {
+    let made: Vec<(u64, String)> = doc.features.iter().filter(|g| uses_sketch(g, id)).map(|g| (g.id, format!("F{}:", g.id))).collect();
+    let mut out = std::collections::BTreeSet::new();
+    if made.is_empty() {
+        return out;
+    }
+    for g in doc.features.iter().filter(|g| g.id != id) {
+        let Some(text) = text(g) else { continue };
+        let user = made.iter().any(|(u, _)| *u == g.id);
+        let in_name = made.iter().any(|(_, name)| text.contains(name.as_str()));
+        for (before, start) in [("\"s", user), (":s", in_name)] {
+            for rest in text.split(before).skip(1).filter(|_| start) {
+                let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                let (number, after) = rest.split_at(digits);
+                if digits > 0 && !after.starts_with(char::is_alphanumeric) {
+                    out.insert(format!("s{number}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether a step that uses sketch `id` names one of `curves`, ids of its curves: as they are
+/// (a picked profile, a projected curve), or in the name of a face or edge it made or a later step
+/// picks (`F3:side:s1`). A step that cannot be read counts as one that does.
+fn sketch_curves_named(doc: &Document, id: u64, curves: &[String]) -> bool {
+    let users: Vec<(u64, String)> = doc.features.iter().filter(|g| uses_sketch(g, id)).map(|g| (g.id, format!("F{}:", g.id))).collect();
+    let roles: Vec<String> = curves.iter().map(|c| format!(":{c}")).collect();
+    let in_name = |text: &str| {
+        users.iter().any(|(_, made)| text.contains(made.as_str()))
+            && roles.iter().any(|role| text.split(role.as_str()).skip(1).any(|rest| !rest.starts_with(char::is_alphanumeric)))
+    };
+    fn any_text(v: &serde_json::Value, hit: &dyn Fn(&str) -> bool) -> bool {
+        match v {
+            serde_json::Value::String(text) => hit(text),
+            serde_json::Value::Array(all) => all.iter().any(|v| any_text(v, hit)),
+            serde_json::Value::Object(all) => all.iter().any(|(k, v)| hit(k) || any_text(v, hit)),
+            _ => false,
+        }
+    }
+    !users.is_empty()
+        && doc.features.iter().filter(|g| g.id != id).any(|g| {
+            let user = users.iter().any(|(u, _)| *u == g.id);
+            serde_json::to_value(g).map_or(true, |v| any_text(&v, &|text| user && curves.iter().any(|c| c == text) || in_name(text)))
+        })
 }
 
 /// [`refresh_links`] for a sketch attached to a face by `anchor`.
@@ -4445,7 +4516,7 @@ pub(crate) fn refresh_sketch_links_with(
                     let seen = placement.seen.filter(|m| is_rigid(m, placement.author.len() + placement.source.len()))?;
                     in_plane_motion(&seen, now, sketch_plane)
                 });
-                let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, renew: bool| {
+                let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, reading: Reading| {
                     // Retain the arc's saved pick. The resolved point is on the display polyline.
                     if saved_arc.is_none() && !keep_numbered_pick {
                         sk.set_link_source(&l.id, r.source.clone());
@@ -4469,8 +4540,10 @@ pub(crate) fn refresh_sketch_links_with(
                     let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
                     // Match a face by its saved model-edge names while retaining the occurrence
                     // motion and the exact list of constraints a rebuild removed.
-                    if renew {
+                    if reading == Reading::Renewed {
                         sk.renew_unheld_link(&l.id, &geom, &edge_names)
+                    } else if reading == Reading::ByCourse {
+                        sk.update_link_by_course(&l.id, &geom, &edge_names, &pieces)
                     } else if matches!(l.kind, LinkKind::Project | LinkKind::Intersect) {
                         sk.update_link_named_pieces(&l.id, &geom, &edge_names, &pieces)
                     } else {
@@ -4480,7 +4553,67 @@ pub(crate) fn refresh_sketch_links_with(
                 // An attached face whose fresh outline cannot be matched to the link's (#9001's checks
                 // find its loops too changed to tell apart) is still the face its anchor finds.
                 let before = (l.auto_face && anchor.is_some()).then(|| sk.clone());
-                let mut updated = read_into(sk, &r, &mut warn, false);
+                let splines = l.kind == LinkKind::Intersect
+                    && sk.link_curves(&l.id).iter().any(|c| sk.curves.get(*c).is_some_and(|c| matches!(c.kind, CurveKind::Spline { .. })));
+                let unread = sketch_id.filter(|_| splines).map(|id| (id, sk.clone(), warn.len()));
+                let mut updated = read_into(sk, &r, &mut warn, Reading::Matched);
+                // A section's spline that came back with another number of points has a new id
+                // now. It keeps the held one (#41430), unless a later step already names the new
+                // one: such a step was made after the body changed, in a version that gave it. In a
+                // sketch with several sections, one that lies where it was held is none of those:
+                // its body has not changed, so the new ids a step names are another section's,
+                // which gets them when its turn comes.
+                let rebuilt = matches!(&updated, Ok(update) if update.rebuilt);
+                let mut kept_all = updated.is_ok();
+                if let Some((id, unread, said)) = unread.as_ref().filter(|_| rebuilt) {
+                    let (id, said) = (*id, *said);
+                    let held: std::collections::BTreeSet<&str> = unread.curves.iter().map(|c| c.id.as_str()).collect();
+                    let new: Vec<String> = sk
+                        .link_curves(&l.id)
+                        .into_iter()
+                        .filter_map(|c| sk.curves.get(c))
+                        .filter(|c| !held.contains(c.id.as_str()))
+                        .map(|c| c.id.clone())
+                        .collect();
+                    kept_all &= new.is_empty();
+                    let still = !new.is_empty() && unread.other_section_with_splines(&l.id) && sk.link_splines_lie_as_in(unread, &l.id);
+                    if !new.is_empty() && (still || !sketch_curves_named(doc, id, &new)) {
+                        let (matched, told) = (std::mem::replace(sk, unread.clone()), warn.split_off(said));
+                        match read_into(sk, &r, &mut warn, Reading::ByCourse) {
+                            Ok(update) => {
+                                updated = Ok(update);
+                                let kept = |c: &usize| sk.curves.get(*c).is_some_and(|c| unread.curves.iter().any(|h| h.id == c.id));
+                                if still && sk.link_curves(&l.id).iter().all(kept) {
+                                    sk.number_curves_as(unread);
+                                }
+                            }
+                            Err(_) => {
+                                *sk = matched;
+                                warn.truncate(said);
+                                warn.extend(told);
+                            }
+                        }
+                    }
+                }
+                // The other way round: the changed section happens to match the held one point for
+                // point and keeps its ids, but the version that changed it gave new ones, and a
+                // step made after that names those and none of the held. It gets the ids named.
+                if let Some((id, unread, _)) = unread.filter(|_| kept_all)
+                    && !unread.other_section_with_splines(&l.id)
+                    && !sk.link_splines_lie_as_in(&unread, &l.id)
+                {
+                    let ids = |sk: &Sketch| -> Vec<String> {
+                        sk.link_curves(&l.id).into_iter().filter_map(|c| sk.curves.get(c)).map(|c| c.id.clone()).collect()
+                    };
+                    let (matched, told) = (sk.clone(), warn.clone());
+                    // One time per change of the body that gave new ids, for a few of them.
+                    let named = !sketch_curves_named(doc, id, &ids(sk))
+                        && (0..4).any(|_| read_into(sk, &r, &mut warn, Reading::Renewed).is_ok() && sketch_curves_named(doc, id, &ids(sk)));
+                    warn = told;
+                    if !named {
+                        *sk = matched;
+                    }
+                }
                 // Both readings below make the link from another outline than the one it was
                 // matched to, so its curves may change: they are taken only while nothing outside
                 // the sketch names them (the features built from the sketch take the face its link
@@ -4500,14 +4633,14 @@ pub(crate) fn refresh_sketch_links_with(
                             map_wires(&mut piece, relative);
                         }
                         sk.clone_from(&before);
-                        updated = read_into(sk, &piece, &mut warn, false);
+                        updated = read_into(sk, &piece, &mut warn, Reading::Matched);
                         r = piece;
                     }
                     // One face, and nothing in the sketch holds the link's curves either (no
                     // constraint or curve of it): the link is that face's outline, made again.
                     if updated.is_err() && r.face_index.is_some() {
                         sk.clone_from(&before);
-                        updated = read_into(sk, &r, &mut warn, true);
+                        updated = read_into(sk, &r, &mut warn, Reading::Renewed);
                     }
                 }
                 // A name captured from a point on this rebuild did not identify
