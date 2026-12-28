@@ -3,7 +3,7 @@
     "hole.points_from_sketches": "These points come from {count} sketches ({sketches}). Each sketch gets its own Hole feature, and they may drill from different sides."
   },
   "ar": {
-    "hole.points_from_sketches": "تأتي هذه النقاط من {count} رسوم ({sketches}). يحصل كل رسم على ميزة ثقب خاصة به، وقد تُثقب من جوانب مختلفة."
+    "hole.points_from_sketches": "تأتي هذه النقاط من {count} رسومات ({sketches}). يحصل كل رسم على ميزة ثقب خاصة به، وقد تُثقب من جوانب مختلفة."
   },
   "de": {
     "hole.points_from_sketches": "Diese Punkte stammen aus {count} Skizzen ({sketches}). Jede Skizze erhält ein eigenes Bohrungsmerkmal; die Bohrungen können von verschiedenen Seiten ausgehen."
