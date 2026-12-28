@@ -232,7 +232,8 @@ pub struct InsertStepKeys {
     pub body_index: Option<usize>,
     /// For a STEP file read by SolidCraft's own reader: true brings its AP242 semantic PMI in as
     /// model annotations (datums and geometric tolerances on the imported faces and edges, on a
-    /// new annotation plane), as `file.export_step` with `pmi: true` writes it. Default: false.
+    /// new annotation plane of each component whose bodies have some), as `file.export_step` with
+    /// `pmi: true` writes it. Default: false.
     #[serde(default, deserialize_with = "pmi_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub pmi: Option<bool>,
@@ -467,6 +468,11 @@ pub struct StepInserted {
     /// why. Only when there are some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_bodies: Vec<SurfaceBody>,
+    /// For each part the file gives several shapes of, naming all but one as alternatives (a mesh
+    /// `LOD_1` beside the exact solid): every shape, and which one the part's bodies come from.
+    /// Only for a STEP file that names alternatives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub representations: Vec<StepRepresentation>,
     /// The STEP header the file gives, for `split_to_files` to write into the top-level `.sc` as
     /// `step.import`. Only for a STEP file read by SolidCraft's own reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -479,9 +485,13 @@ pub struct StepInserted {
 /// What `file.insert_step` with `pmi: true` brought in of the file's semantic PMI.
 #[derive(Debug, Default, Serialize, serde::Deserialize, JsonSchema)]
 pub struct PmiRead {
-    /// The annotation plane they were put on; none when nothing came in.
+    /// The annotation plane they were put on, on the component of the bodies they are on (the first
+    /// of `planes` when several components have some); none when nothing came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane: Option<u64>,
+    /// Every annotation plane made, one on each component that has some. Only when there are several.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planes: Vec<u64>,
     /// Datums added, each on its datum feature's faces or edges.
     pub datums: usize,
     /// Feature control frames added.
@@ -513,6 +523,51 @@ pub struct SurfaceBody {
     /// Why no solid could be made of it, as the import's warning says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// One shape of a part a STEP file gives several shapes of.
+#[derive(Debug, Serialize, serde::Deserialize, JsonSchema)]
+pub struct StepRepresentation {
+    /// The part's name in the file.
+    pub part: String,
+    /// The shape's own name in the file (`LOD_1`); left out when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// What the shape is made of.
+    pub kind: RepresentationKind,
+    /// Whether it came in.
+    pub status: RepresentationStatus,
+}
+
+/// What a shape of a STEP file is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RepresentationKind {
+    /// Exact solids or surfaces.
+    Exact,
+    /// Triangles only.
+    Tessellated,
+}
+
+/// Whether a shape of a STEP file came in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RepresentationStatus {
+    /// The part's bodies were made of it.
+    Used,
+    /// It shows the same part once more, and is not in the design.
+    LeftOut,
+}
+
+impl From<&solidcraft_kernel::PartShape> for StepRepresentation {
+    fn from(shape: &solidcraft_kernel::PartShape) -> Self {
+        Self {
+            part: shape.part.clone(),
+            name: Some(shape.name.clone()).filter(|name| !name.is_empty()),
+            kind: if shape.tessellated { RepresentationKind::Tessellated } else { RepresentationKind::Exact },
+            status: if shape.used { RepresentationStatus::Used } else { RepresentationStatus::LeftOut },
+        }
+    }
 }
 
 #[cfg(test)]

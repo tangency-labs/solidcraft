@@ -294,6 +294,34 @@ fn a_design_saved_with_the_double_mirror_of_a_hole_says_it_came_out_differently(
     crate::wait_for_kept_designs();
 }
 
+/// #38544: `midsurface-drafted-round-hole-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli
+/// run --save`): a 100 x 6 x 80 wall drafted 1.5 degrees on both sides with a hole of radius 10
+/// through it, and its Midsurface `Mid`. 0.70.0 made the sheet's hole of many short straight edges
+/// inside the circle, so it left the sheet a little too large. It opens as saved, says that Mid came
+/// out differently, and Undo shows this build's sheet: 100 x 80 less a true circle of radius 10,
+/// with the wall's four sides and the hole's two halves for edges.
+#[test]
+fn a_drafted_midsurface_0_70_0_saved_with_a_straight_edged_hole_is_kept_and_told() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/midsurface-drafted-round-hole-0.70.0.sc");
+    let sheet = |s: &Session| {
+        let state = s.model.state();
+        let body = &state.body("Mid").unwrap().body;
+        (solidcraft_kernel::measure(body).unwrap().area, body.edge_count())
+    };
+    let circle = 8000.0 - 100.0 * std::f64::consts::PI;
+    let mut window = windowed();
+    window.execute("doc.open", &json!({"path": path})).unwrap();
+    let saved = sheet(&window);
+    assert!(saved.0 > circle + 0.1 && saved.0 < circle + 1.0 && saved.1 > 50, "shown as saved, with straight edges: {saved:?}");
+    let said = window.settle_recheck(true).join(" ");
+    assert!(said.contains("Mid, the midsurface of Midsurface1, came out differently"), "{said}");
+    assert_eq!(sheet(&window).1, saved.1, "kept as saved");
+    window.execute("edit.undo", &json!({})).unwrap();
+    let rebuilt = sheet(&window);
+    assert!((rebuilt.0 - circle).abs() < 1e-3 && rebuilt.1 == 6, "Undo shows the true circle: {rebuilt:?}");
+    crate::wait_for_kept_designs();
+}
+
 /// A 10 x 20 x 30 `Block` (`w` long) beside a 5 mm cube `Other`, saved by a build that made `Block`
 /// 40 tall: an open here keeps that one. Its path.
 fn block_saved_taller(dir: &std::path::Path) -> std::path::PathBuf {
@@ -310,7 +338,12 @@ fn block_saved_taller_with(dir: &std::path::Path, edit: impl Fn(&mut Vec<Value>)
             .unwrap();
         s
     };
-    let (this_build, older) = (design(30), design(40));
+    saved_with_bodies_of(dir, &design(30), &design(40), edit)
+}
+
+/// The design of `this_build` in a file another build saved with the bodies of `older`, the records
+/// of its saved features changed by `edit`.
+fn saved_with_bodies_of(dir: &std::path::Path, this_build: &Session, older: &Session, edit: impl Fn(&mut Vec<Value>)) -> std::path::PathBuf {
     let mut saved = this_build.model.saved(&this_build.doc).unwrap();
     saved.bodies = older.model.saved(&older.doc).unwrap().bodies;
     // A build that makes other bodies of the same features numbers its results otherwise.
@@ -374,6 +407,42 @@ pub(super) fn check_missing_remove_after_reopen(s: &mut Session, remove: u64, bo
 
 fn warnings(reply: &Value) -> String {
     reply["warnings"].as_array().map(|w| json!(w).to_string()).unwrap_or_default()
+}
+
+/// `timeline.use_rebuilt` moves the sketches on a kept sheet to the rebuilt one: the sketch on the
+/// flange saves its bend's place, and the one on the plate saves none, which 0.71.0 can't read.
+#[test]
+fn use_rebuilt_leaves_a_plate_sketch_as_0_71_0_reads_it() {
+    let design = |height: u32| {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "P"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+            ("sketch.finish", json!({})),
+            ("sheet.flange", json!({"sketch": "P", "body_name": "U"})),
+            ("sheet.flange", json!({"edges": [[100, 30, 0]], "height": height})),
+            ("sketch.create", json!({"plane": {"face": [100, 30, -10]}, "name": "K"})),
+            ("sketch.finish", json!({})),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+        }
+        s
+    };
+    let held = |s: &Session, name: &str| {
+        let Some(solidcraft_doc::FeatureKind::Sketch { plane, .. }) = s.doc.find_feature(name).map(|f| &f.kind) else { panic!("no sketch {name}") };
+        solidcraft_doc::face_anchor::plane_face_anchor(plane).unwrap().held.is_some()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_with_bodies_of(dir.path(), &design(20), &design(25), |_| ());
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    let kept = volume(&s, "U");
+    s.execute("sketch.create", &json!({"plane": {"face": [50, 30, 0]}, "name": "Q"})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    assert!(!held(&s, "Q"));
+    s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+    assert!(volume(&s, "U") < kept - 100.0, "the 20 mm flange, not the saved one of 25 mm");
+    assert!(held(&s, "K") && !held(&s, "Q"));
 }
 
 /// A body kept as it was saved ignores edits of the features before it, and an edit that it ignores
@@ -2638,4 +2707,45 @@ fn a_combine_0_73_0_refused_on_a_linked_block_opens_cut_without_its_tool() {
         "{said}"
     );
     crate::wait_for_kept_designs();
+}
+
+/// #41291: a file without room for every state leaves some out, and opening evaluates their features again.
+/// Where that takes long, a window is given the design as saved at once, view-only, then the design
+/// itself, ready to edit; this build's file and another build's alike. Not where it is quick.
+#[test]
+fn a_window_shows_a_design_as_saved_while_left_out_features_are_evaluated() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[10, 10, 30]], "radius": 2})).unwrap();
+    for (took, waits) in [(5000.0, true), (20.0, false)] {
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        saved.records["features"][0]["ms"] = json!(took);
+        let pieces: Vec<_> = (0..saved.bodies.len()).map(|i| vec![(i, 1)]).collect();
+        let (thinned, _, _) = saved.thinned(&pieces, 0).unwrap();
+        assert!(thinned.records["features"][0].get("state").is_none() && (thinned.left_out_ms() - took).abs() < 1e-9, "the box's state is left out");
+        let own = dir.path().join(format!("own-{waits}.sc"));
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&thinned)).unwrap();
+        std::fs::write(&own, bytes).unwrap();
+        let others = with_stale_model(dir.path(), &format!("other-{waits}.sc"), &s.doc, &thinned);
+        for (path, another) in [(own, false), (others, true)] {
+            let what = format!("took {took} ms, another build's: {another}");
+            let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = shown.clone();
+            let mut opened = Session { open_stale: Some(Box::new(move |design: Session| seen.lock().unwrap().push(design))), ..Session::default() };
+            opened.execute("doc.open", &json!({"path": path})).unwrap();
+            let mut shown = std::mem::take(&mut *shown.lock().unwrap());
+            assert_eq!(shown.len(), usize::from(waits), "{what}: shown once, or not at all");
+            if let Some(design) = shown.first_mut() {
+                assert!(design.provisional && design.read_only && design.model.is_shown_only(), "{what}");
+                assert_eq!((volumes(design), design.model.recomputed), (volumes(&s), 0), "{what}: as saved, nothing evaluated for it");
+                assert!(design.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).is_err(), "{what}: view-only");
+            }
+            assert!(!opened.provisional && !opened.read_only && opened.model.recomputed > 0, "{what}: the design itself");
+            assert_eq!((volumes(&opened), opened.rechecking()), (volumes(&s), another), "{what}");
+            opened.settle_recheck(true);
+            assert!(!opened.is_dirty() && opened.undo.is_empty(), "{what}");
+            opened.execute("solid.box", &json!({"corner": [50, 0, 0], "length": 1, "width": 1, "height": 1})).unwrap();
+        }
+    }
 }

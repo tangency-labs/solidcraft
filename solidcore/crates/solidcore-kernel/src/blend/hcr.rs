@@ -1604,10 +1604,7 @@ impl Hcr {
         if inf_this {
             norm1 = -norm1;
         }
-        if proj.is_inside_sector(bin1, norm1, bin2) {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(!proj.is_inside_sector(bin1, norm1, bin2))
     }
 
     /// Whether `e` is a back-facing edge (`IsBackFacingEdge`).

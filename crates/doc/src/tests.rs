@@ -3254,6 +3254,123 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
     assert_eq!(fell_back, rolled, "the fallback is the roll_past body");
 }
 
+/// A fillet keeping its edges that builds, but is wider than both its faces, moves both their far
+/// edges and says so (#41793): r 10 on an 80 x 5 x 5 bar, the body a `roll_past` fillet builds.
+/// One that fits its faces (r 4), and one that ends on the far edge of the narrow face (r 6 on a
+/// bar 10 wide), have nothing to say.
+#[test]
+fn a_fillet_wider_than_both_its_faces_says_it_rolls_past_their_far_edges() {
+    let fillet = |width: &str, radius: &str, overflow| {
+        let mut doc = Document::new("bar");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: crate::point_expr(Vec3::ZERO),
+                length: "80".into(),
+                width: width.into(),
+                height: "5".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        let kind = FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: vec![Position(Vec3::new(40.0, 0.0, 5.0))],
+            radius: radius.into(),
+            body: None,
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: true,
+            edge_radii: Vec::new(),
+            overflow,
+            saved_radii: Vec::new(),
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        no_errors(&m);
+        let warning = m.result(id).and_then(|r| r.warning.clone());
+        let record = m.state().bodies.first().map(|b| b.body.try_record().unwrap().clone()).unwrap();
+        (warning, record)
+    };
+    let (keep, roll) = (crate::FilletOverflow::KeepEdges, crate::FilletOverflow::RollPast);
+    let (warning, kept) = fillet("5", "10", keep);
+    assert_eq!(warning.as_deref(), Some(crate::eval::KEEP_EDGES_ROLLED_PAST));
+    let (rolled_warning, rolled) = fillet("5", "10", roll);
+    assert_eq!(rolled_warning, None, "asked to roll past, it does as asked");
+    assert_eq!(kept, rolled, "the body is the `roll_past` body");
+    assert_eq!(fillet("5", "4", keep).0, None);
+    assert_eq!(fillet("10", "6", keep).0, None);
+}
+
+/// A fillet over several bodies does on each what it does on that body alone (#41793), though all
+/// but the first are rounded on worker threads: the round keeps the far edge of each bar 10 wide,
+/// and where the last bar is narrower than the round on both faces it rolls past there and the
+/// fillet says so, once.
+#[test]
+fn a_fillet_over_several_bodies_keeps_or_rolls_past_edges_on_each() {
+    // bars 80 x width x 5 beside each other, the front top edge of those `rounded` filleted
+    let fillet = |widths: &[&str], rounded: &[usize], overflow| {
+        let mut doc = Document::new("bars");
+        let front = |i: usize| 100.0 * i as f64;
+        for (i, width) in widths.iter().enumerate() {
+            doc.add_feature(
+                FeatureKind::Box {
+                    corner: crate::point_expr(Vec3::new(0.0, front(i), 0.0)),
+                    length: "80".into(),
+                    width: (*width).into(),
+                    height: "5".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let kind = FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: rounded.iter().map(|&i| Position(Vec3::new(40.0, front(i), 5.0))).collect(),
+            radius: "6".into(),
+            body: None,
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: true,
+            edge_radii: Vec::new(),
+            overflow,
+            saved_radii: Vec::new(),
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        no_errors(&m);
+        let warning = m.result(id).and_then(|r| r.warning.clone());
+        let records: Vec<_> = m.state().bodies.iter().map(|b| b.body.try_record().unwrap().clone()).collect();
+        (warning, records)
+    };
+    let (keep, roll) = (crate::FilletOverflow::KeepEdges, crate::FilletOverflow::RollPast);
+    for (widths, says) in [(["10", "10", "10"], None), (["10", "10", "5"], Some(crate::eval::KEEP_EDGES_ROLLED_PAST))] {
+        let (warning, together) = fillet(&widths, &[0, 1, 2], keep);
+        assert_eq!(warning.as_deref(), says, "{widths:?}");
+        for i in 0..widths.len() {
+            let (_, alone) = fillet(&widths, &[i], keep);
+            assert_eq!(together.get(i), alone.get(i), "bar {i} of {widths:?} is what it is when rounded alone");
+        }
+    }
+    let (warning, rolled) = fillet(&["10", "10", "5"], &[0, 1, 2], roll);
+    assert_eq!(warning, None, "asked to roll past, it does as asked");
+    let (_, kept) = fillet(&["10", "10", "5"], &[0, 1, 2], keep);
+    assert_ne!(kept.get(1), rolled.get(1), "the round ends on the second bar's far edge");
+}
+
 /// The same for a chamfer keeping its edges (#36390), in its own words.
 #[test]
 fn a_chamfer_that_cannot_keep_its_edges_cuts_past_and_says_so() {
@@ -10765,6 +10882,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
             pull: None,
             flip: false,
             web: false,
+            growth: None,
             normal: true,
             extend: false,
             whole_curves: true,
@@ -10825,6 +10943,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 pull: None,
                 flip: false,
                 web: false,
+                growth: None,
                 normal: true,
                 extend: false,
                 whole_curves: false,
@@ -10862,6 +10981,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 pull: None,
                 flip: false,
                 web: true,
+                growth: None,
                 normal: true,
                 extend: false,
                 whole_curves: true,
@@ -10896,6 +11016,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 pull: None,
                 flip: false,
                 web: false,
+                growth: None,
                 normal: true,
                 extend: false,
                 whole_curves: true,
