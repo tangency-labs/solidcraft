@@ -3,7 +3,7 @@
 //! installed ([`crate::capture`]) and written as an animated GIF or a folder of PNG frames. Sampled
 //! on a copy, as a trace is: the design is not changed, nor its placements.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use cad_values::Vec3;
 use serde_json::{Map, Value};
@@ -464,23 +464,12 @@ fn camera(s: &Session, home: impl FnOnce() -> Result<Camera>, given: Option<&Val
 }
 
 fn compute_slot_motions(s: &Session, tracked: &[TrackedOccurrence]) -> Vec<SlotMotion> {
-    let transforms: HashMap<u64, Mat> =
-        s.doc.occurrences.iter().map(|o| (o.id, s.pending_moves.get(&o.id).copied().unwrap_or(o.transform))).collect();
     let mut out = Vec::new();
     for tr in tracked {
-        let mut world_now = solidcraft_doc::IDENTITY;
-        let mut valid = true;
-        for id in &tr.path {
-            let Some(m) = transforms.get(id) else {
-                valid = false;
-                break;
-            };
-            world_now = solidcraft_doc::mat_mul(&world_now, m);
-        }
-        if !valid {
-            continue;
-        }
-        let delta = solidcraft_doc::mat_mul(&world_now, &tr.inv_base);
+        // Match the shown placement used to upload the base scene, including each flexible
+        // occurrence's own pose and any pending move, rather than its shared definition.
+        let Ok(placement) = s.occurrence_placement(&tr.path) else { continue };
+        let delta = solidcraft_doc::mat_mul(&placement.world, &tr.inv_base);
         if !solidcraft_doc::is_identity(&delta) {
             let rows: [[f32; 4]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| delta[c][r] as f32));
             out.push((tr.slot, rows));
