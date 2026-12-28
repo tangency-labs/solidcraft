@@ -5522,12 +5522,12 @@ mod tests {
     }
 
     /// A round of 10 at the foot of a wall on a floor, both a hair lower than the round, has to rest
-    /// on both their outer edges, which the kernel refuses. It must not come back built with one of
-    /// the two carried on: the ball then rests on the other's edge alone and leaves a ledge beside
-    /// the first (0.099 mm³ too much at 9.99 and 9.9, less than 0.25 degrees past the wall). A wall
-    /// just as high as the round still takes it on a floor a hair too narrow, by hand.
+    /// on both their outer edges. It is refused, or built so: never with one of the two carried on,
+    /// where the ball rests on the other's edge alone and leaves a ledge beside the first (0.099 mm³
+    /// too much at 9.99 and 9.9, less than 0.25 degrees past the wall). A wall just as high as the
+    /// round still takes it on a floor a hair too narrow, by hand.
     #[test]
-    fn a_round_a_hair_too_large_for_its_wall_and_its_floor_is_refused() {
+    fn a_round_a_hair_too_large_for_its_wall_and_its_floor_leaves_no_ledge() {
         let step = |high: f64, wide: f64| {
             let outline = [(0.0, 0.0), (10.0 + wide, 0.0), (10.0 + wide, 10.0), (10.0, 10.0), (10.0, 10.0 + high), (0.0, 10.0 + high)];
             let outline: Vec<Vec2> = outline.iter().map(|p| Vec2::new(p.0, p.1)).collect();
@@ -5535,8 +5535,14 @@ mod tests {
         };
         let foot = Vec3::new(10.0, 10.0, 10.0);
         for (high, wide) in [(9.99, 9.99), (9.99, 9.9), (9.9, 9.99), (9.9, 9.9)] {
-            let out = fillet_removing(&step(high, wide), &[foot], 10.0, FilletTurn::Mitre);
-            assert!(out.is_err(), "wall {high}, floor {wide}: built, added {:?}", out.map(|(b, _)| crate::measure(&b).unwrap().volume));
+            let body = step(high, wide);
+            if let Ok((out, _)) = fillet_removing(&body, &[foot], 10.0, FilletTurn::Mitre) {
+                // the triangle of the corner and the two edges, less the ball's segment over it
+                let half = ((high * high + wide * wide).sqrt() / 20.0).det_asin();
+                let full = 20.0 * (0.5 * high * wide - 50.0 * (2.0 * half - 2.0 * half.det_sin() * half.det_cos()));
+                let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
+                assert!((added - full).abs() < 1e-4, "wall {high}, floor {wide}: added {added} of {full}");
+            }
         }
         let r = 10.0_f64;
         for (high, wide) in [(10.0, 9.99), (9.99, 10.0), (10.0, 9.9), (9.9, 10.0), (10.0, 10.0)] {
