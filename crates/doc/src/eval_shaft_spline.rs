@@ -763,132 +763,6 @@ fn resize_refused(error: &DocError) -> bool {
     }
 }
 
-/// A complete circular boundary, as the kernel reads it, rather than a partial round
-/// or an edge approximated by display points.
-fn complete_circle(body: &Body, edge: usize) -> Option<kernel::EdgeCircle> {
-    kernel::edge_circle(body, edge).filter(|circle| (circle.angle.abs() - TAU).abs() <= 1e-9)
-}
-
-/// The single toroidal round at this end of the shaft and its radius.
-/// Both boundaries must go all the way round, with no holes, ends or other neighbours.
-/// The kernel proves the common axis and the tangent join to the cylinder; the torus
-/// reader supplies the constant radius. A larger ring radius selects an inside round.
-fn foot_fillet(mb: &ModelBody, end: &Seat) -> Result<Option<(usize, f64)>> {
-    let Some(shaft) = end.face else { return Ok(None) };
-    for face in kernel::face_neighbours(&mb.body, shaft) {
-        let Some(kernel::FaceSurface::Torus { major, minor, .. }) = kernel::face_surface(&mb.body, face) else { continue };
-        if !(major > end.radius && minor.is_finite() && minor > 0.0) {
-            continue;
-        }
-        let Some(ends) = mb.body.face_boundary_ends(&[face], end.plane.normal())? else { continue };
-        let [a, b] = ends;
-        if lies_inward(&end.plane, end.inward, a, b) {
-            continue;
-        }
-        let neighbours = kernel::face_neighbours(&mb.body, face);
-        if neighbours.len() != 2 || !neighbours.contains(&shaft) {
-            continue;
-        }
-        if !matches!(kernel::common_axis(&[(&mb.body, shaft), (&mb.body, face)])?, kernel::CommonAxis::About { .. }) {
-            continue;
-        }
-        let boundary = kernel::face_edge_indices(&mb.body, face);
-        let topology = mb.body.topology();
-        let rims: Vec<usize> = boundary.into_iter().filter(|&e| topology.edge_faces(e).len() == 2).collect();
-        if rims.len() != 2 || rims.iter().any(|&e| complete_circle(&mb.body, e).is_none()) {
-            continue;
-        }
-        let shared = mb.shared_edges(shaft, face);
-        let [edge] = shared.as_slice() else { continue };
-        let Some(at) = kernel::edge_middle(&mb.body, *edge)? else { continue };
-        if kernel::smooth_picks(&mb.body, &[at])? == [true] {
-            return Ok(Some((face, minor)));
-        }
-    }
-    Ok(None)
-}
-
-/// The one face carried from `source` by a unary operation. Ambiguous or missing
-/// history cannot choose a shaft or a shoulder for the next operation.
-fn carried_face(body: &Body, source: usize) -> Option<usize> {
-    use kernel::history::FaceOrigin;
-    let history = body.history().filter(|h| h.operands == 1)?;
-    let mut faces = history.faces.iter().enumerate().filter(|(_, f)| f.origins.as_slice() == [FaceOrigin::Face { operand: 0, face: source }]);
-    let (face, _) = faces.next()?;
-    faces.next().is_none().then_some(face)
-}
-
-/// Remove just the foot round, resize the sharp shaft, then round its restored shoulder
-/// at the same radius. Keep all three histories, replacing the new round's edge origin
-/// with its old face origin before composing them. Nothing reaches `st` until all steps
-/// and the naming history succeed. This route deliberately runs the blend every time:
-/// its saved result therefore always records the blend family as well as the boolean one.
-fn rebuild_foot_fillet(st: &mut ModelState, seat: &Seat, by: f64) -> Result<()> {
-    use crate::lineage::Lineage;
-    use kernel::history::{Change, FaceOrigin};
-    let refused = || DocError::Invalid("the shaft has no complete constant-radius foot fillet that can follow its diameter".into());
-    let i = st.bodies.iter().position(|b| b.name == seat.body).ok_or_else(refused)?;
-    let mb = st.bodies.get(i).cloned().ok_or_else(refused)?;
-    let mut found = None;
-    for foot in [seat.clone(), other_end(seat)] {
-        if let Some((fillet, radius)) = foot_fillet(&mb, &foot)? {
-            if found.is_some() {
-                return Err(refused());
-            }
-            found = Some((foot, fillet, radius));
-        }
-    }
-    let (foot, fillet, radius) = found.ok_or_else(refused)?;
-    let source = mb.traced();
-    let healed = kernel::delete_faces(&source.body, &[fillet])?;
-    let shaft = carried_face(&healed, seat.face.ok_or_else(refused)?).ok_or_else(refused)?;
-    let healed = Traced::step(healed, &[&source]);
-    let moved = kernel::offset_faces(&healed.body, &[seat.at], by)?;
-    let shaft = carried_face(&moved, shaft).ok_or_else(refused)?;
-    let moved = Traced::step(moved, &[&healed]);
-    let topology = moved.body.topology();
-    let mut edges = Vec::new();
-    for edge in kernel::face_edge_indices(&moved.body, shaft) {
-        let Some(circle) = complete_circle(&moved.body, edge) else { continue };
-        if lies_inward(&foot.plane, foot.inward, circle.center, circle.center) {
-            continue;
-        }
-        let sides = topology.edge_faces(edge);
-        if sides.len() == 2
-            && sides.iter().any(|&f| f != shaft && matches!(kernel::face_surface(&moved.body, f), Some(kernel::FaceSurface::Plane { .. })))
-        {
-            edges.push(edge);
-        }
-    }
-    let [edge] = edges.as_slice() else { return Err(refused()) };
-    let at = kernel::edge_middle(&moved.body, *edge)?.ok_or_else(refused)?;
-    // The body doesn't say which way a round wider than its shoulder was made: its outer rim is the
-    // shoulder's edge as `delete_faces` puts it back, so the new round keeps that edge.
-    let _overflow = kernel::fillet_overflow_scope(kernel::FilletOverflow::KeepEdges);
-    let (rounded, _) = kernel::fillet_removing(&moved.body, &[at], radius, kernel::FilletTurn::Mitre)?;
-    let rounded = rounded.with_preserved_planar_sources(&moved.body)?;
-    let mut history = rounded.history().filter(|h| h.operands == 1).cloned().ok_or_else(refused)?;
-    let mut restored = false;
-    for face in &mut history.faces {
-        if face.origins.as_slice() == [FaceOrigin::Edge { operand: 0, edge: *edge }] {
-            face.origins = vec![FaceOrigin::Face { operand: 1, face: fillet }];
-            face.change = Change::Modified;
-            restored = true;
-        }
-    }
-    if !restored {
-        return Err(refused());
-    }
-    history.operands = 2;
-    let lineage = Lineage::from_history(history, &[moved.lineage.as_ref().ok_or_else(refused)?, source.lineage.as_ref().ok_or_else(refused)?])
-        .ok_or_else(refused)?;
-    let out = Traced { body: rounded, lineage: Some(lineage), recipe: None };
-    if let Some(slot) = st.bodies.get_mut(i) {
-        *slot = mb.remade(out);
-    }
-    Ok(())
-}
-
 /// Says that the faces the tools' face called `role` left on the body called `body` stand for the body's own
 /// face `face` too (its face before this feature): a shaft's surface built up or turned down is still the shaft's
 /// surface, a bore filled in is still the bore. They are then called by that face's own name, and the tool's name
@@ -1242,24 +1116,20 @@ fn cut_shaft(st: &mut ModelState, n: &SplineNumbers, plan: &SplinePlan, seat: &S
     // and through what the shaft has on its end (a chamfer, a round). At a shoulder and at a neck it stops with
     // the face.
     let past = |e: &End| end_run_past(e, margin);
-    // First let the whole face carry its support. If the offset refuses, rebuild a complete
-    // foot fillet explicitly. If neither construction works, keep the former ring/stretch
-    // sizing and tell the user about the step it leaves at the foot.
+    // First let the whole face carry its support. If the offset refuses (a fillet as wide as its
+    // shoulder, for one), keep the former ring/stretch sizing and tell the user about the step it
+    // leaves at the foot.
     let follow_support = resized && [(&near, seat), (&far, &beyond)].into_iter().any(|(e, at)| !e.open && curved_support(st, at));
     let support_sized = if follow_support {
         match move_round_face(st, seat, resize_by, &format!("{key}|support moved")) {
             Ok(()) => true,
-            Err(e) if resize_refused(&e) => match rebuild_foot_fillet(st, seat, resize_by) {
-                Ok(()) => true,
-                Err(e) if resize_refused(&e) => {
-                    append_warning(
-                        warning,
-                        "a small step stays at the shaft's foot because its fillet or chamfer could not follow the spline's diameter".into(),
-                    );
-                    false
-                }
-                Err(e) => return Err(e),
-            },
+            Err(e) if resize_refused(&e) => {
+                append_warning(
+                    warning,
+                    "a small step stays at the shaft's foot because its fillet or chamfer could not follow the spline's diameter".into(),
+                );
+                false
+            }
             Err(e) => return Err(e),
         }
     } else {

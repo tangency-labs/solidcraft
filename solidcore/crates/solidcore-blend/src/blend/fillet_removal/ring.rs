@@ -40,9 +40,6 @@
 //!   trim stays at the rail, and the edge's tolerance is widened to twice the gap between
 //!   them. The sharp edge is proved to lie on both surfaces before the edit, and after its
 //!   trims it is no wider than the tolerance or the rail it took over.
-//! - **Consumed shoulder.** An inner torus between concentric cylinders has no
-//!   sharp edge where its supports intersect. Its complete outer rim instead
-//!   fixes a planar shoulder, and its smaller cylinder continues to that plane.
 //! - No recursion.
 
 use super::{
@@ -50,13 +47,11 @@ use super::{
     editing_disabled, face_surface, glue_edges, have, null, own, own_edge_curve, refused,
     set_vertex_point, stopped, OP, TANGENCY_TOL_DEG,
 };
-use crate::blend::blend_corner::end::circle_of;
 use crate::blend::fillet_section::interval::{box3, Ivl};
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, RemovalInput, RemovalRefusal as R, RemovalStop};
 use crate::error::{ignore_status, EntityRef, Failure, Result, SolidError};
-use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::context::Context;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -64,7 +59,7 @@ use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::NotifyOperation;
 use crate::geom::solution_array::SolutionType;
-use crate::geom::vector2d::{Point2, Vec2};
+use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{max2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, PI};
@@ -74,9 +69,8 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::cone::Cone;
 use crate::surface::extend::Continuity;
-use crate::surface::implicit::{AnalyticSupport, Implicit};
+use crate::surface::implicit::AnalyticSupport;
 use crate::surface::plane::Plane;
-use crate::surface::recognise::torus_of;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::exact_pieces::certified_lift;
 use crate::surface::surface::p2::SurfaceKind;
@@ -215,286 +209,6 @@ fn commit_ring_removal(
     Context::with_committed_notifications(k, |k| {
         b.with_rollback_untouched(|b| edit(k, b), Result::is_ok)
     })
-}
-
-/// Take off an inside toroidal round that consumed its whole planar shoulder. The
-/// retained supports are concentric cylinders, so extending them cannot close the
-/// gap. Its non-tangent outer rim fixes the missing shoulder's plane; the smaller
-/// cylinder continues to that plane. Only complete, unsplit circular rims and a
-/// straight cylindrical seam are taken. Existing ring removals run before this.
-///
-/// A fillet keeps its round and that round's rims as splines, so the torus is read out of the
-/// face's surface ([`torus_of`]) and the circles out of the rims ([`circle_of`]), each proved
-/// on what it is read from.
-///
-/// The old round's face becomes the shoulder and both cylindrical faces keep their
-/// identities. The edit is transactional, including the new trim certificates.
-///
-/// # Errors
-/// The topology, continuation, and certified-trim errors; cancellation is passed on.
-pub fn remove_consumed_shoulder(k: &mut Kernel, b: &mut Brep, face: FaceId) -> Result<bool> {
-    let domain = crate::topology::face::p2::uv_domain(b, face)?;
-    let read = match torus_of(k, face_surface(b, face)?, &domain) {
-        Ok(Some(read)) => read,
-        Err(e) if e.is_unported_or_cancelled() && !matches!(e, SolidError::Unported { .. }) => {
-            return Err(e)
-        }
-        // a face that cannot be read as a torus is no round this takes off
-        Ok(None) | Err(_) => return Ok(false),
-    };
-    let Implicit::Torus {
-        centre,
-        axis,
-        major,
-        minor,
-    } = read.implicit
-    else {
-        return Ok(false);
-    };
-    if read.past_axis {
-        return Ok(false);
-    }
-    let tol = b.tolerance();
-    if !(major > minor && minor > tol) {
-        return Ok(false);
-    }
-    let mut about = Axis {
-        origin: centre,
-        dir: axis,
-    };
-    let mut rings = Vec::new();
-    let mut seam = None;
-    for edge in crate::topology::face::p4::edges(b, face, None, false, None)? {
-        let sides = edge_faces(b, edge)?;
-        if sides.as_slice() == [face] {
-            if seam.replace(edge).is_some() {
-                return Ok(false);
-            }
-            continue;
-        }
-        let Some(across) = sides.iter().copied().find(|&f| f != face) else {
-            return Ok(false);
-        };
-        if sides.len() != 2 || !edge::is_closed(b, edge)? || !edge::is_manifold(b, edge)? {
-            return Ok(false);
-        }
-        let Some(Implicit::Cone {
-            origin,
-            axis,
-            radius,
-            tan_angle,
-        }) = AnalyticSupport::of(face_surface(b, across)?).map(|s| s.implicit())
-        else {
-            return Ok(false);
-        };
-        let rel = origin - about.origin;
-        if tan_angle != 0.0
-            || !axis.is_parallel_to(about.dir, EFF_ZERO_DEG)
-            || (rel - about.dir * rel.dot(about.dir)).length() > tol
-        {
-            return Ok(false);
-        }
-        let Some((middle, square, rim)) = circle_of(k, edge_curve(b, edge)?, tol)? else {
-            return Ok(false);
-        };
-        let rel = middle - about.origin;
-        let height = rel.dot(about.dir);
-        if (rel - about.dir * height).length() > tol
-            || square.cross(about.dir).length() * rim > tol
-            || (rim - radius).abs() > tol
-        {
-            return Ok(false);
-        }
-        let p = [rim, height];
-        rings.push((edge, across, p));
-    }
-    rings.sort_by(|a, z| a.2[0].total_cmp(&z.2[0]));
-    let [(_, _, inner_at), (_, _, outer_at)] = rings.as_slice() else {
-        return Ok(false);
-    };
-    if (inner_at[0] - (major - minor)).abs() > tol
-        || inner_at[1].abs() > tol
-        || outer_at[0] <= inner_at[0] + tol
-        || outer_at[0] > major + tol
-    {
-        return Ok(false);
-    }
-    let mut rails = profile_rails(k, b, face, &about)?;
-    rails.sort_by(|a, z| a.at[0].total_cmp(&z.at[0]));
-    let [inner, outer] = rails.as_slice() else {
-        return Ok(false);
-    };
-    if inner.piece.is_some()
-        || outer.piece.is_some()
-        || inner.into[1].abs() < 0.5
-        || outer.into[1] * inner.into[1] >= 0.0
-    {
-        return Ok(false);
-    }
-    if inner.into[1] < 0.0 {
-        about.dir = -about.dir;
-        for (_, _, p) in &mut rings {
-            p[1] = -p[1];
-        }
-    }
-    let [(inner_edge, shaft, inner_at), (outer_edge, _, outer_at)] = rings.as_slice() else {
-        return Ok(false);
-    };
-    if inner_at[1].abs() > tol || outer_at[1] >= -tol {
-        return Ok(false);
-    }
-    if !edge::is_tangent_edge(k, b, *inner_edge, TANGENCY_TOL_DEG, false)?
-        || edge::is_tangent_edge(k, b, *outer_edge, TANGENCY_TOL_DEG, false)?
-    {
-        return Ok(false);
-    }
-    let inner_vertex = edge_vertex(edge::start_vertex(b, *inner_edge)?, *inner_edge)?;
-    let old_point = vertex::point(b, inner_vertex)?;
-    let shift = about.dir * outer_at[1];
-    let new_point = old_point + shift;
-    let radial = old_point - about.origin;
-    let radial = (radial - about.dir * radial.dot(about.dir)).unitize()?;
-    let outside = crate::topology::face::p2::outer_faceuse(b, face)?
-        .ok_or_else(|| null("the round has no outer face use"))?;
-    let normal = match b.faceuse(outside)?.orientation {
-        OrientType::Same => about.dir,
-        OrientType::Opposite => -about.dir,
-        _ => return Ok(false),
-    };
-    let centre = about.origin + shift;
-    let extent = outer_at[0] + tol;
-    let plane = Plane::new(
-        centre,
-        radial,
-        normal.cross(radial),
-        Vec2::new(1.0, 1.0),
-        &Extent2d::from_bounds(-extent, -extent, extent, extent),
-    );
-    let support = face_surface(b, *shaft)?;
-    let (section, _) = cylinder_section_bounds(
-        match support.kind() {
-            SurfaceKind::Cone(c) => c,
-            _ => return Ok(false),
-        },
-        &plane,
-        tol,
-    )?;
-    let continued = continue_cylinder(k, support, section, tol)?.unwrap_or_else(|| support.clone());
-    let mut plan = RingFilletRemoval::new(face, tol);
-    plan.new_vertex = new_point;
-    plan.rails = [Some(*inner_edge), Some(*outer_edge)];
-    plan.vertices[0] = Some(inner_vertex);
-    plan.tan_faces[0] = Some(*shaft);
-    plan.opened_chamfer_supports = true;
-    for edge in vertex::edges(b, inner_vertex, None)? {
-        if edge == *inner_edge || Some(edge) == seam {
-            continue;
-        }
-        if plan.side_edges[0].is_some()
-            || edge_faces(b, edge)?.as_slice() != [*shaft]
-            || !matches!(edge_curve(b, edge)?.kind(), CurveKind::Line(_))
-        {
-            return Ok(false);
-        }
-        let high = edge::start_vertex(b, edge)? != Some(inner_vertex);
-        let curve = extend_line_seam(k, edge_curve(b, edge)?, high, shift.length(), tol)?;
-        let dropped = curve.drop_point(
-            k,
-            &curve.natural_interval(),
-            new_point,
-            None,
-            tol,
-            None,
-            SolverOperation::Minimize,
-        )?;
-        if !dropped.success || dropped.distance > tol {
-            return Err(stopped(RemovalStop::SeamCrossingNotFound));
-        }
-        plan.side_edges[0] = Some(edge);
-        plan.side_at_high[0] = high;
-        plan.side_params[0] = dropped.parameter;
-        plan.side_curves[0] = Some(curve);
-    }
-    plan.find_side_edge_extension(k, b, 0, &continued)?;
-    let mut circle = edge_curve(b, *inner_edge)?.clone();
-    circle.transform(k, &Axis2Placement::new(shift, Vec3::X, Vec3::Y), None)?;
-    let inner_edge = *inner_edge;
-    let outer_edge = *outer_edge;
-    let shaft = *shaft;
-    commit_ring_removal(k, b, |k, b| {
-        install_extended_surface(k, b, shaft, continued)?;
-        if let Some(side) = plan.side_edges[0] {
-            let old = edge::interval(b, side)?;
-            let span = if plan.side_at_high[0] {
-                Extent1d::from_raw(old.min(), plan.side_params[0])
-            } else {
-                Extent1d::from_raw(plan.side_params[0], old.max())
-            };
-            install_curve(k, b, side, plan.side_curves[0].take())?;
-            edge::set_interval(b, side, &span)?;
-            for (owner, trim) in plan.side_uv_owners[0]
-                .iter()
-                .zip(plan.side_uvs[0].iter_mut())
-            {
-                if let Some(owner) = owner {
-                    let arg = trim
-                        .take()
-                        .map_or(UvTrimCurveArg::Null, |c| UvTrimCurveArg::New(Box::new(c)));
-                    eu1::set_uv_trim_curve(b, *owner, arg, 0.0, true, None)?;
-                }
-            }
-        }
-        ignore_status(set_vertex_point(k, b, inner_vertex, new_point))?;
-        install_curve(k, b, inner_edge, Some(circle))?;
-        with_kernel_callbacks(k, b, |k, b, env| {
-            let owner = (env.key_of)(EntityRef::Face(face));
-            brep_p2::replace_surface(
-                k,
-                b,
-                env,
-                face,
-                Surface::from(plane),
-                owner,
-                brep_p2::OldSurface::Delete,
-                false,
-            )
-        })?;
-        if let Some(seam) = seam {
-            with_kernel_callbacks(k, b, |k, b, env| {
-                crate::topology::brep::p4::delete_edge(
-                    k,
-                    b,
-                    &mut crate::topology::brep::p4::DeleteEnv::from_notify(env),
-                    seam,
-                    Some(face),
-                )
-            })?;
-        }
-        for edge in [inner_edge, outer_edge] {
-            let tolerance = edge::tolerance(b, edge)?;
-            for eu in b.edge(edge)?.edgeuses.clone() {
-                get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
-                let owner = eu1::face(b, eu)?.ok_or_else(|| null("a shoulder rail has no face"))?;
-                let trim = eu1::uv_trim_curve(b, eu)?
-                    .0
-                    .ok_or_else(|| uv_trim_not_made(eu))?;
-                certified_lift(
-                    k,
-                    face_surface(b, owner)?,
-                    trim,
-                    edge_curve(b, edge)?,
-                    edge::interval(b, edge)?,
-                    tolerance.min(tol),
-                )?;
-            }
-            if edge::tolerance(b, edge)? > tolerance.max(tol) {
-                return Err(stopped(RemovalStop::SharpEdgeOffItsFaces));
-            }
-        }
-        b.refresh_cached_topology();
-        Ok(())
-    })?;
-    Ok(true)
 }
 
 /// `lNumSamples`: the samples taken along each rail.

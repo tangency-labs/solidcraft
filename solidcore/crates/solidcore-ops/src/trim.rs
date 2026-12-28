@@ -44,7 +44,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use solidcore::blend::feature_executive::{EndCap, FeatureExecutive, RebuildBrepType};
-use solidcore::blend::fillet_removal::ring::{bands_left_without_area, remove_consumed_shoulder};
+use solidcore::blend::fillet_removal::ring::bands_left_without_area;
 use solidcore::boolean::api_brep::boolean_with_curves;
 use solidcore::boolean::operand_tolerances::matched_tolerances;
 use solidcore::curve::curve::Curve as KCurve;
@@ -1690,17 +1690,9 @@ pub fn remove_ring_groove(
             remove_selected_ring(k, b, &picked)
         })
     })?;
-    let Some(mut history) = history else {
+    let Some(history) = history else {
         return Ok(None);
     };
-    // A round whose shoulder was consumed is replaced by a new planar face. It
-    // keeps its arena slot for the edit, but is not the removed round's surface.
-    for face in &mut history.faces {
-        if matches!(face.origins.as_slice(), [history::FaceOrigin::Face(i)] if faces.contains(i)) {
-            face.change = history::Change::Generated;
-            face.origins.clear();
-        }
-    }
     // Recording materializes missing UV trims and clears the history tags.
     // Prove the resulting B-rep after those edits and return it with that proof.
     let (solid, proof) = run_taking("finish_ring_groove", &[("brep", &result)], |k| {
@@ -2320,10 +2312,7 @@ pub(crate) fn remove_selected_ring(
             Err(e)
         }
         // A failed probe says nothing about whether an ordinary fillet chain can come off.
-        Ok(None) | Err(_) => match picked {
-            [face] if b.face(*face).is_ok() => remove_consumed_shoulder(k, b, *face),
-            _ => Ok(false),
-        },
+        Ok(None) | Err(_) => Ok(false),
     }
 }
 
