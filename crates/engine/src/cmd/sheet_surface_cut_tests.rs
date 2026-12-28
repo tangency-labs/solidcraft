@@ -665,11 +665,12 @@ fn a_box_beside_another_along_a_bend_takes_its_share_of_the_bend() {
 /// off that level it was cut. 60 x 40 x 2 plate, inside radius 2, a flange 15 high with its ends 6
 /// in from the corners, the reliefs 2 wide down to y = 35. The box takes the 5 mm strip left of the
 /// relief from `from` to x = 4, and right of it to `to` 1 mm of the plate, the bend's quarter ring
-/// and 11 mm of the flange for each mm from x = 6.
+/// and 11 mm of the flange for each mm from x = 6. From x = 0 or less it takes the whole corner, and
+/// the relief stays open (#43134).
 #[test]
 fn a_cut_level_with_a_bend_reliefs_floor_is_cut() {
     let each_mm = 2.0 + PI / 4.0 * (4.0_f64.powi(2) - 2.0_f64.powi(2)) + 22.0;
-    for (from, to) in [(3.0, 20.0), (0.5, 10.0), (3.9, 40.0)] {
+    for (from, to) in [(3.0, 20.0), (0.5, 10.0), (3.9, 40.0), (0.0, 20.0), (-5.0, 20.0)] {
         for floor in [35.0, 35.0 + 1e-6] {
             let mut s = session();
             rule(&mut s, "R", 2.0, 0.44, 2.0, 0.5);
@@ -681,7 +682,7 @@ fn a_cut_level_with_a_bend_reliefs_floor_is_cut() {
             run(&mut s, "sheet.flange", flange);
             let whole = exact_volume(&s);
             run(&mut s, "solid.box", json!({"corner": [from, floor, -5], "length": to - from, "width": 20, "height": 40, "operation": "cut"}));
-            let want = whole - (4.0 - from) * 5.0 * 2.0 - (to - 6.0) * each_mm;
+            let want = whole - (4.0 - f64::max(from, 0.0)) * 5.0 * 2.0 - (to - 6.0) * each_mm;
             assert!((exact_volume(&s) - want).abs() < 1e-3, "{from} to {to}, y {floor}: {} vs {want}", exact_volume(&s));
             assert!(s.model.state().bodies[0].body.validity().is_empty(), "{from} to {to}, y {floor}");
             run(&mut s, "sheet.unfold", json!({}));
