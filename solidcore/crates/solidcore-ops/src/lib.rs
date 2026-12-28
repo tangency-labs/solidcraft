@@ -236,6 +236,7 @@ pub use blend::may_have_cones;
 pub use blend::plane_face_survives;
 pub use blend::raised_ordered;
 pub use blend::rolled_off_other_face;
+pub use blend::rounds_rolled_past;
 pub use blend::run_on_turns_ordered;
 pub use blend::square_wall_refusals;
 pub use blend::tangent_chain;

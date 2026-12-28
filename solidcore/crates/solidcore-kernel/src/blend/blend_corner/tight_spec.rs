@@ -17,7 +17,7 @@ use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::math::NOW;
 use crate::nurbs::srf_basic::WEIGHT_MAX;
 use crate::query::curve_folds::bernstein_product;
-use crate::surface::implicit::{lies_on, AnalyticSupport};
+use crate::surface::implicit::{lies_on, AnalyticSupport, Implicit};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 use core::f64::consts::FRAC_1_SQRT_2;
@@ -42,10 +42,16 @@ const UV_LIFT_REL_TOL: f64 = 1.0e-12;
 /// moving, turning and scaling a body, storing it and reading it back.
 const SAME_NET_REL_TOL: f64 = 1.0e-10;
 
-/// The exact geometric specification of a tight-corner corner patch where a floor round of
-/// radius `round_radius` (`R >= r`) crosses a concave vertical cylinder of radius
-/// `corner_radius` (`r`) between two planar walls square to the floor plane; a chamfer of
-/// distance `R` there (#12127) takes the same spec, its corner the patch's chord surface
+/// Rounding allowance for recognizing the exact parallel-axis class of the curved
+/// construction. A geometric tilt within `ORTHO_TOL` is not this class: projecting
+/// such a cylinder into the base would replace its elliptic section by a circle.
+const OFFSET_FRAME_ROUNDOFF: f64 = 64.0 * f64::EPSILON;
+
+/// The exact frame of a tight-corner patch where a floor round of radius `round_radius`
+/// (`R >= r`) crosses a vertical cylinder of radius `corner_radius` (`r`). Two planar walls
+/// square to the floor determine the original fan directly from this frame. A cylindrical
+/// wall retains its exact offsets in [`CylindricalCornerOffsets`]. A chamfer of distance `R`
+/// between planes takes the same spec, its corner the patch's chord surface
 /// ([`Self::chord_patch_for_rails`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TightCornerSpec {
@@ -53,13 +59,273 @@ pub struct TightCornerSpec {
     pub axis_origin: Point3,
     /// Unit outward normal `n_F` of the floor plane `F` (pointing into air / toward the ball).
     pub base_normal: Vec3,
-    /// Unit outward normals `[n_1, n_2]` of the two flanking planar walls (pointing into air /
-    /// toward `O_r`), ordered from the start (`u = 0`) to the end (`u = 1`) of the arc edge.
+    /// Unit ball-side normals `[n_1, n_2]` at the original wall tangencies, pointing toward
+    /// `O_r`, ordered from the start (`u = 0`) to the end (`u = 1`) of the arc edge.
+    /// For a curved wall its own offsets retain the changing normal beyond that tangency.
     pub wall_normals: [Vec3; 2],
     /// Radius `r > 0` of the vertical concave cylinder `Cr`.
     pub corner_radius: f64,
     /// Radius `R >= r` of the floor round.
     pub round_radius: f64,
+}
+
+/// Actual wall offsets, before constructing a corner surface. A cylindrical offset
+/// is not the existing planar fan with a different apex.
+#[derive(Debug, Clone, Copy)]
+pub enum TightCornerSupports {
+    /// The existing two-plane construction, with unchanged intersection arithmetic.
+    Planar {
+        /// The planar fan's specification.
+        spec: TightCornerSpec,
+        /// Intersection of the unoffset walls and the base.
+        sharp_corner: Point3,
+        /// Intersection of the walls offset by R and the base.
+        apex: Point3,
+    },
+    /// Contacts for one plane and one cylinder square to the base. This
+    /// is not a certified corner patch or a proof of room within trimmed faces.
+    Cylindrical(CylindricalCornerOffsets),
+}
+
+/// Exact offsets of one planar wall and one cylindrical wall. For plane normal n,
+/// axis projection C, cylinder radius B and ball side s = +/-1, the section join
+/// P(q) solves n.(P-W) = q and |P-C| = B+s*q. Its branch follows the original
+/// corner centre O, never a tangent plane to the cylindrical wall.
+#[derive(Debug, Clone, Copy)]
+pub struct CylindricalCornerOffsets {
+    frame: TightCornerSpec,
+    plane_side: usize,
+    cylinder_origin: Point3,
+    cylinder_radius: f64,
+    cylinder_side: f64,
+    plane_normal: Vec3,
+    branch: Vec3,
+    tol: f64,
+}
+
+impl CylindricalCornerOffsets {
+    /// The same offsets with the two walls exchanged, for the opposite direction
+    /// of the pseudo-B-rep's tip rail. The geometric branch itself does not move.
+    #[must_use]
+    pub fn reversed_walls(self) -> Self {
+        let [n0, n1] = self.frame.wall_normals;
+        Self {
+            frame: TightCornerSpec {
+                wall_normals: [n1, n0],
+                ..self.frame
+            },
+            plane_side: 1 - self.plane_side,
+            ..self
+        }
+    }
+
+    /// The original tip cylinder's frame, in the input walls' order.
+    #[must_use]
+    pub const fn frame(&self) -> TightCornerSpec {
+        self.frame
+    }
+
+    /// Signed distance along the selected branch of the offset intersection.
+    /// A positive value identifies the same branch as the original tip cylinder.
+    #[must_use]
+    pub fn branch_coordinate(&self, point: Point3) -> f64 {
+        (point - self.cylinder_origin).dot(self.branch)
+    }
+
+    /// The cylindrical wall's axis projection into the base, radius and offset side.
+    /// Side +1 offsets away from the cylinder axis; side -1 offsets towards it.
+    #[must_use]
+    pub const fn cylindrical_wall(&self) -> (Point3, f64, f64) {
+        (
+            self.cylinder_origin,
+            self.cylinder_radius,
+            self.cylinder_side,
+        )
+    }
+
+    /// The planar wall's unit normal towards the ball.
+    #[must_use]
+    pub const fn plane_normal(&self) -> Vec3 {
+        self.plane_normal
+    }
+
+    /// The planar wall's side in the original pair.
+    #[must_use]
+    pub const fn plane_side(&self) -> usize {
+        self.plane_side
+    }
+
+    /// The tolerance used to certify the actual supports.
+    #[must_use]
+    pub const fn tolerance(&self) -> f64 {
+        self.tol
+    }
+
+    /// Rounding enclosure for the subtraction and dot product in
+    /// [`Self::branch_coordinate`], including coordinates of the cylinder's own axis.
+    #[must_use]
+    pub fn branch_roundoff(&self, point: Point3) -> f64 {
+        crate::nurbs::math::gamma(64)
+            * (1.0 + self.cylinder_origin.max_dimension() + point.max_dimension())
+    }
+
+    /// The caller has already checked the base and corner cylinder. Certify the
+    /// curved wall on its own cylinder, including tangency and the ball's side.
+    fn derive(
+        k: &Kernel,
+        frame: TightCornerSpec,
+        plane_side: usize,
+        wall: &Surface,
+        tol: f64,
+    ) -> Result<Self> {
+        let (point, axis, radius) = certified_cylinder(k, wall, tol)?;
+        if !(is_finite_point(point)
+            && is_finite_point(axis)
+            && radius.is_finite()
+            && radius > EFF_ZERO
+            && axis.cross(frame.base_normal).length() <= OFFSET_FRAME_ROUNDOFF)
+        {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner wall cylinder is not perpendicular to the base",
+            ));
+        }
+        let cylinder_origin =
+            point - frame.base_normal * (point - frame.axis_origin).dot(frame.base_normal);
+        let (plane_normal, curved_normal) = match (plane_side, frame.wall_normals) {
+            (0, [n0, n1]) => (n0, n1),
+            (1, [n0, n1]) => (n1, n0),
+            _ => {
+                return Err(SolidError::invalid_input(
+                    OP_CREATE,
+                    "invalid planar wall side",
+                ))
+            }
+        };
+        let contact = frame.axis_origin - curved_normal * frame.corner_radius;
+        let radial = contact - cylinder_origin;
+        let outward = radial.unitize()?;
+        let cylinder_side = if outward.dot(curved_normal) > 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let sin_tol = (tol / frame.corner_radius).clamp(1.0e-9, 1.0e-3);
+        if (radial.length() - radius).abs() > tol || outward.cross(curved_normal).length() > sin_tol
+        {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner wall cylinder is not tangent on the ball side",
+            ));
+        }
+        let tangent = frame.base_normal.cross(plane_normal).unitize()?;
+        let branch = if (frame.axis_origin - cylinder_origin).dot(tangent) > 0.0 {
+            tangent
+        } else {
+            -tangent
+        };
+        let offsets = Self {
+            frame,
+            plane_side,
+            cylinder_origin,
+            cylinder_radius: radius,
+            cylinder_side,
+            plane_normal,
+            branch,
+            tol,
+        };
+        // rho(q)^2-a(q)^2 is affine in q (the quadratic terms cancel), as is rho.
+        // Positive endpoints prove a regular intersection over all of [0,R].
+        // A negative radicand is never clamped to make a ball fit.
+        offsets.join_at_offset(0.0)?;
+        offsets.join_at_offset(frame.round_radius)?;
+        offsets.ball_center()?;
+        offsets.wall_contacts()?;
+        if offsets
+            .join_at_offset(frame.corner_radius)?
+            .distance(frame.axis_origin)
+            > tol
+        {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner wall offsets do not meet at the corner cylinder's axis",
+            ));
+        }
+        Ok(offsets)
+    }
+
+    /// Intersection in the base plane of the real walls offset by q towards the ball.
+    /// At q=r this is O; at q=R it is the floor contact of the ball touching both walls.
+    ///
+    /// # Errors
+    /// Non-finite/out-of-range q, a collapsed cylinder offset, or no regular intersection.
+    pub fn join_at_offset(&self, q: f64) -> Result<Point3> {
+        if !(q.is_finite() && q >= 0.0 && q <= self.frame.round_radius) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "wall offset must lie in [0,R]",
+            ));
+        }
+        let along = (self.frame.axis_origin - self.cylinder_origin).dot(self.plane_normal)
+            + (q - self.frame.corner_radius);
+        let rho = self.cylinder_radius + self.cylinder_side * q;
+        let transverse2 = (rho - along) * (rho + along);
+        if !(rho.is_finite() && rho > EFF_ZERO && transverse2.is_finite() && transverse2 > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "the ball does not fit the plane and cylindrical wall offsets",
+            ));
+        }
+        let join =
+            self.cylinder_origin + self.plane_normal * along + self.branch * transverse2.sqrt();
+        if !is_finite_point(join) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "non-finite wall offset intersection",
+            ));
+        }
+        Ok(join)
+    }
+
+    /// Centre of the radius-R ball touching the base and both real walls.
+    ///
+    /// # Errors
+    /// Those of [`Self::join_at_offset`], or a non-finite centre.
+    pub fn ball_center(&self) -> Result<Point3> {
+        let center = self.join_at_offset(self.frame.round_radius)?
+            + self.frame.base_normal * self.frame.round_radius;
+        if !is_finite_point(center) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "non-finite ball centre",
+            ));
+        }
+        Ok(center)
+    }
+
+    /// Ball contacts on the real walls, in the original support order. The curved
+    /// foot uses its radial normal at the new centre, not at the old corner tangency.
+    ///
+    /// # Errors
+    /// Those of [`Self::ball_center`] and radial normalization.
+    pub fn wall_contacts(&self) -> Result<[Point3; 2]> {
+        let center = self.ball_center()?;
+        let up = self.frame.base_normal * self.frame.round_radius;
+        let radial = (center - up - self.cylinder_origin).unitize()?;
+        let planar = center - self.plane_normal * self.frame.round_radius;
+        let curved = self.cylinder_origin + radial * self.cylinder_radius + up;
+        if !is_finite_point(planar) || !is_finite_point(curved) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "non-finite wall contact",
+            ));
+        }
+        Ok(if self.plane_side == 0 {
+            [planar, curved]
+        } else {
+            [curved, planar]
+        })
+    }
 }
 
 fn is_finite_point(p: Point3) -> bool {
@@ -141,6 +407,46 @@ impl TightCornerSpec {
         ball_wall_hints: [Vec3; 2],
         tol: f64,
     ) -> Result<(Self, Point3, Point3)> {
+        match Self::derive_support_geometry(
+            k,
+            base,
+            cylinder,
+            walls,
+            round_radius,
+            ball_base_hint,
+            ball_wall_hints,
+            tol,
+        )? {
+            TightCornerSupports::Planar {
+                spec,
+                sharp_corner,
+                apex,
+            } => Ok((spec, sharp_corner, apex)),
+            TightCornerSupports::Cylindrical(_) => Err(SolidError::invalid_input(
+                OP_CREATE,
+                "a cylindrical-wall corner needs its smooth fan, not the planar bridge patch",
+            )),
+        }
+    }
+
+    /// Derives real support offsets. Two planes retain the existing fan specification;
+    /// one plane and one cylinder give exact offset contacts for the smooth fan.
+    /// This does not authorize a planar fan or bypass the ball/trimmed-face room checks.
+    ///
+    /// # Errors
+    /// Invalid support geometry, walls other than planes/cylinders, or no regular
+    /// intersection of the offset walls. Room within trimming loops is a separate check.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_support_geometry(
+        k: &Kernel,
+        base: &Surface,
+        cylinder: &Surface,
+        walls: [&Surface; 2],
+        round_radius: f64,
+        ball_base_hint: Vec3,
+        ball_wall_hints: [Vec3; 2],
+        tol: f64,
+    ) -> Result<TightCornerSupports> {
         if !(round_radius.is_finite() && round_radius > EFF_ZERO && tol.is_finite() && tol > 0.0) {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
@@ -188,12 +494,86 @@ impl TightCornerSpec {
         let axis_origin = cyl_point - n_f * (cyl_point - bp.point).dot(n_f);
 
         let [w0, w1] = walls;
-        let wp0 = w0.is_planar(k, tol)?;
-        let wp1 = w1.is_planar(k, tol)?;
+        let mut wp0 = w0.is_planar(k, tol)?;
+        let mut wp1 = w1.is_planar(k, tol)?;
+        // An actual cylinder remains curved, even when its finite patch happens
+        // to lie within the planarity tolerance. Keep the two-plane arithmetic.
+        if matches!(
+            AnalyticSupport::of(w0),
+            Some(AnalyticSupport::Cylinder { .. })
+        ) {
+            wp0.is_planar = false;
+        }
+        if matches!(
+            AnalyticSupport::of(w1),
+            Some(AnalyticSupport::Cylinder { .. })
+        ) {
+            wp1.is_planar = false;
+        }
         if !wp0.is_planar || !wp1.is_planar {
-            return Err(SolidError::invalid_input(
-                OP_CREATE,
-                "tight-corner flanking wall supports must be planar",
+            let (plane_side, plane, plane_hint, curved, curved_hint) =
+                match (wp0.is_planar, wp1.is_planar) {
+                    (true, false) => (0, wp0, hint_w0, w1, hint_w1),
+                    (false, true) => (1, wp1, hint_w1, w0, hint_w0),
+                    _ => {
+                        return Err(SolidError::invalid_input(
+                            OP_CREATE,
+                            "a tight corner needs at least one planar wall",
+                        ))
+                    }
+                };
+            let plane_normal = if plane.normal.dot(plane_hint) >= 0.0 {
+                plane.normal
+            } else {
+                -plane.normal
+            }
+            .unitize()?;
+            if cyl_axis.cross(n_f).length() > OFFSET_FRAME_ROUNDOFF
+                || plane_normal.dot(n_f).abs() > OFFSET_FRAME_ROUNDOFF
+                || curved_hint.dot(n_f).abs() > OFFSET_FRAME_ROUNDOFF
+            {
+                return Err(SolidError::invalid_input(
+                    OP_CREATE,
+                    "cylindrical-wall offsets require parallel cylinder axes square to the base",
+                ));
+            }
+            if plane_normal.cross(plane_hint).length() > sin_tol
+                || ((axis_origin - plane.point).dot(plane_normal) - r).abs() > tol
+            {
+                return Err(SolidError::invalid_input(
+                    OP_CREATE,
+                    "tight-corner wall plane is not tangent on the ball side",
+                ));
+            }
+            // The curved fan's tangent-plane proof needs actual planes, not
+            // surfaces whose sampled deviation merely fits the planarity budget.
+            // Keep this identity check out of the unchanged two-plane branch.
+            let planar_wall = if plane_side == 0 { w0 } else { w1 };
+            for (support, origin, normal) in [
+                (base, bp.point, n_f),
+                (planar_wall, plane.point, plane_normal),
+            ] {
+                let Some(form) = as_b_spline(k, support)? else {
+                    return Err(SolidError::invalid_input(
+                        OP_CREATE,
+                        "smooth corner plane support has no NURBS form",
+                    ));
+                };
+                if !lies_on(&form, &Implicit::Plane { origin, normal })? {
+                    return Err(SolidError::invalid_input(
+                        OP_CREATE,
+                        "smooth corner support is not an exact plane",
+                    ));
+                }
+            }
+            let normals = if plane_side == 0 {
+                [plane_normal, curved_hint]
+            } else {
+                [curved_hint, plane_normal]
+            };
+            let frame = Self::new(axis_origin, n_f, normals, r, round_radius)?;
+            return Ok(TightCornerSupports::Cylindrical(
+                CylindricalCornerOffsets::derive(k, frame, plane_side, curved, tol)?,
             ));
         }
         let orient_wall = |n: Vec3, hint: Vec3| -> Result<Vec3> {
@@ -245,7 +625,11 @@ impl TightCornerSpec {
             + (u1 * (d0_sharp + round_radius) + u2 * (d1_sharp + round_radius)) * inv_det;
 
         let spec = Self::new(axis_origin, n_f, [n0_h, n1_h], r, round_radius)?;
-        Ok((spec, v_sharp, p_apex))
+        Ok(TightCornerSupports::Planar {
+            spec,
+            sharp_corner: v_sharp,
+            apex: p_apex,
+        })
     }
     /// Validates and constructs a [`TightCornerSpec`].
     ///
