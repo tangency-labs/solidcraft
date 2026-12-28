@@ -3034,5 +3034,6 @@ fn converting_a_plate_of_another_thickness_than_the_rule_says_so() {
         run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": height, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
         let out = run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [30, 20, height]}));
         assert_eq!(out.to_string().contains("the body is 3.000 mm thick: the sheet is the rule's 2.500 mm"), told, "{height}: {out}");
+        assert_eq!(out.to_string().contains("mm thick"), told, "{height}: {out}");
     }
 }
