@@ -275,17 +275,36 @@ fn names_before(body: &ModelBody) -> Arc<Vec<String>> {
 /// stand in a name: builds up to 0.51.2 named a converted sheet's rims so.
 const RIMS_BY_BEND: [&str; 5] = [":far:", ":end0:", ":end1:", ":past0:", ":past1:"];
 
+/// The rims in `name` named by where they lie to a bend, each with the feature that made it
+/// (`F4:far:`).
+fn rims_by_bend(name: &str) -> Vec<&str> {
+    let made = |(at, role): (usize, &str)| {
+        let feature = name.get(..at)?.trim_end_matches(|c: char| c.is_ascii_digit()).strip_suffix('F')?.len();
+        name.get(feature..at + role.len())
+    };
+    RIMS_BY_BEND.iter().flat_map(|role| name.match_indices(role)).filter_map(made).collect()
+}
+
 /// Whether `then`, another name of the face named `now`, is one builds up to 0.51.2 gave it with a
-/// rim of a converted sheet in it: more rims in it are named by where they lie to a bend than in
-/// `now`. A flange's own rims are named so in both (`F5:top:F4:far:F2:side:l2`). The names a Split
-/// Face's pieces had before it named them ([`split_pieces`]) are told by the rims around a piece,
-/// where the name now is told by its side of the split: the rims there say nothing.
+/// rim of a converted sheet in it: a rim by where it lies to a bend that `now` does not have. A
+/// flange's own rims are in both (`F5:top:F4:far:F2:side:l2`), and a notch's wall was a rim of the
+/// panel (`F3:end0:F1:-y`) where it is the cut's now (`F4:end0:F1:-y`). The names a Split Face's
+/// pieces had before it named them ([`split_pieces`]) are told by the rims around a piece, where the
+/// name now is told by its side of the split: the rims there say nothing.
 fn names_rim_by_bend(then: &str, now: &str) -> bool {
-    let count = |name: &str, what: &str| name.matches(what).count();
-    let rims = |name: &str| RIMS_BY_BEND.iter().map(|role| count(name, role)).sum::<usize>();
+    let another = |then: &str, now: &str| {
+        let mut left = rims_by_bend(now);
+        rims_by_bend(then).into_iter().any(|rim| match left.iter().position(|other| *other == rim) {
+            Some(at) => {
+                left.swap_remove(at);
+                false
+            }
+            None => true,
+        })
+    };
     let split = format!(":{SPLIT_ROLE}");
-    rims(crate::naming::strip_piece(then)) > rims(crate::naming::strip_piece(now))
-        || (rims(then) > rims(now) && count(then, &split) >= count(now, &split))
+    let splits = |name: &str| name.matches(split.as_str()).count();
+    another(crate::naming::strip_piece(then), crate::naming::strip_piece(now)) || (splits(then) >= splits(now) && another(then, now))
 }
 
 /// The name builds up to 0.51.2 gave face `index`, where a rim of a converted sheet is in it (see
