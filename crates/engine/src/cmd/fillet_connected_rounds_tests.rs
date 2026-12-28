@@ -3430,21 +3430,27 @@ fn fillet_rounds_both_window_lips_beside_an_older_round_in_one_command() {
 
 /// The part above with `fit: reduce`, saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`), which reduced
 /// both rounds to 1 mm. Each took 80 (1 - pi/4) mm³ from 192,000 - 12,800 - 27,000 (1 - pi/4), so 173,371.4141 mm³
-/// was left. The rebuild makes both at 3 mm and takes 342.632518574 mm³ instead: 173,063.1179 mm³.
-/// The part opens as saved, says that it came out differently, and Undo shows the rebuilt one.
+/// was left. The rebuild keeps the size a reduced round was saved with, and the step says so. Asked for 3 mm
+/// again with the exact fit, both are made in full and take 342.632518574 mm³ instead: 173,063.1179 mm³ are left.
 #[test]
-fn window_lips_reduced_by_0_75_0_open_as_saved_and_are_made_again_in_full() {
+fn window_lips_reduced_by_0_75_0_keep_their_size_until_the_full_radius_is_asked_for() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/window-lips-reduced-0.75.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
     let spandrel = 1.0 - std::f64::consts::FRAC_PI_4;
     let sharp = 192_000.0 - 12_800.0 - 27_000.0 * spandrel;
-    let saved = volume(&mut opened);
-    assert!((saved - (sharp - 160.0 * spandrel)).abs() < 1e-3, "shown as 0.75.0 saved it: {saved}");
+    let saved = sharp - 160.0 * spandrel;
+    let shown = volume(&mut opened);
+    assert!((shown - saved).abs() < 1e-3, "shown as 0.75.0 saved it: {shown}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Block came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
-    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.75.0 saved it");
-    run(&mut opened, "edit.undo", json!({}));
-    let rebuilt = volume(&mut opened);
-    assert!((rebuilt - (sharp - 342.632_518_574)).abs() < 1e-3, "{rebuilt}");
+    assert!(!said.contains("differently"), "{said}");
+    let kept = volume(&mut opened);
+    assert!((kept - saved).abs() < 1e-3, "rebuilt at the size it was saved with: {kept}");
+    let warning = opened.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("reduced to 1 mm") && warning.contains("as it was saved"), "{warning}");
+    let round = opened.doc.features.last().unwrap().name.clone();
+    let params = json!({"edges": [[8, 0, 60], [24, 0, 60]], "radius": 3, "fit": "exact"});
+    run(&mut opened, "timeline.redefine", json!({"feature": round, "command": "solid.fillet", "params": params}));
+    let full = volume(&mut opened);
+    assert!((full - (sharp - 342.632_518_574)).abs() < 1e-3, "{full}");
 }
