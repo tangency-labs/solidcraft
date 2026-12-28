@@ -12,7 +12,7 @@ use solidcraft_manipulation::{ResolveError, Resolver, Sample, Snap, SpanMap};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::manipulation::{Candidate, Capture, Edit, Frame, ManipulationSet, Motion, Operation, TurnDomain};
 use solidcraft_ui_intent::{CanvasKind, InstanceEpoch, IntentSink, Node, NodeId, NodeKind, PointerPrecision, ValueData};
-use solidcraft_ui_kit::manipulations::Mark;
+use solidcraft_ui_kit::manipulations::{HandleInk, HandleStyle, Mark};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,16 +47,15 @@ struct Span {
     nearest: Arc<dyn Fn(f64) -> Option<f64> + Send + Sync>,
 }
 
-fn project(proj: &Proj, op: &Operation, initial: Candidate, zero: Option<[f64; 3]>) -> Option<Mark> {
+fn project(proj: &Proj, op: &Operation, initial: Candidate, zero: Option<[f64; 3]>, handle_style: HandleStyle) -> Option<Mark> {
     let origin = op.datum.origin_mm;
     let screen = |p| proj.on_screen_at(p).filter(|p| p.is_finite());
     let center = Vec3::new(origin[0], origin[1], origin[2]);
-    let t = Tokens::get();
-    let color = |dir: [f64; 3]| match (&op.datum.frame, dir.map(f64::abs)) {
-        (Frame::World, [_, 0.0, 0.0]) => t.axis_x,
-        (Frame::World, [0.0, _, 0.0]) => t.axis_y,
-        (Frame::World, [0.0, 0.0, _]) => t.axis_z,
-        _ => t.manipulator,
+    let ink = |dir: [f64; 3]| match (&op.datum.frame, dir.map(f64::abs)) {
+        (Frame::World, [_, 0.0, 0.0]) => HandleInk::WorldX,
+        (Frame::World, [0.0, _, 0.0]) => HandleInk::WorldY,
+        (Frame::World, [0.0, 0.0, _]) => HandleInk::WorldZ,
+        _ => HandleInk::Neutral,
     };
     let direction = |base, dir| {
         let v = screen(affine::translated_point(base, dir))? - screen(base)?;
@@ -69,7 +68,7 @@ fn project(proj: &Proj, op: &Operation, initial: Candidate, zero: Option<[f64; 3
             let pivot = screen(origin)?;
             let end = screen(affine::translated_point(origin, vector::scaled(u, n)))?;
             let axis = direction(origin, u)? * if n < 0.0 { -1.0 } else { 1.0 };
-            Some(Mark::Span { pivot, end, axis, color: color(*dir) })
+            Some(Mark::Span { pivot, end, axis, ink: ink(*dir), style: handle_style })
         }
         (Motion::Translate { directions: [u, v], .. }, Candidate::Translate([x, y])) => {
             let (a, b) = (affine::directed_unit(*u)?, affine::directed_unit(*v)?);
@@ -79,7 +78,7 @@ fn project(proj: &Proj, op: &Operation, initial: Candidate, zero: Option<[f64; 3
             if vector::cross(a, b)[2].abs() < 0.1 {
                 return None;
             }
-            Some(Mark::Plane { pivot: screen(at)?, axes, colors: [color(*u), color(*v)] })
+            Some(Mark::Plane { pivot: screen(at)?, axes, inks: [ink(*u), ink(*v)], style: handle_style })
         }
         (Motion::Turn { axis, domain, .. }, Candidate::Turn(angle)) => {
             let [_, u, v] = vector::unit_ortho_vectors(*axis, zero).ok()?;
@@ -88,13 +87,14 @@ fn project(proj: &Proj, op: &Operation, initial: Candidate, zero: Option<[f64; 3
                 TurnDomain::Sweep if zero.is_none() => angle.clamp(-std::f64::consts::TAU, std::f64::consts::TAU),
                 _ => std::f64::consts::FRAC_PI_2,
             };
-            let arc = (0..=48)
-                .map(|i| {
-                    let (s, c) = det::sin_cos(angle - sweep * f64::from(48 - i) / 48.0);
-                    screen(affine::parallelogram_point(origin, u, v, radius * c, radius * s))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            Some(Mark::Turn { pivot: screen(origin)?, arc, color: color(*axis) })
+            let at = |a| {
+                let (s, c) = det::sin_cos(a);
+                screen(affine::parallelogram_point(origin, u, v, radius * c, radius * s))
+            };
+            let arc = (0..=48).map(|i| at(angle - sweep * f64::from(48 - i) / 48.0)).collect::<Option<Vec<_>>>()?;
+            let step = if sweep < 0.0 { -0.01 } else { 0.01 };
+            let tangent = at(angle - step).zip(arc.last()).map(|(before, end)| *end - before);
+            Some(Mark::Turn { pivot: screen(origin)?, arc, tangent, ink: ink(*axis), style: handle_style })
         }
         _ => None,
     }
@@ -127,12 +127,17 @@ impl From<&crate::navigation::CameraInput> for Owner {
 pub struct Index {
     view: Id,
     proj: Proj,
+    handle_style: HandleStyle,
     targets: Vec<Target>,
 }
 
 impl Index {
     pub fn new(view: Id, proj: Proj) -> Self {
-        Self { view, proj, targets: Vec::new() }
+        Self::with_handle_style(view, proj, HandleStyle::themed(&Tokens::get()))
+    }
+
+    pub fn with_handle_style(view: Id, proj: Proj, handle_style: HandleStyle) -> Self {
+        Self { view, proj, handle_style, targets: Vec::new() }
     }
 
     /// The canonical fallback stays available even when a projection is singular.
@@ -167,7 +172,7 @@ impl Index {
                     (Candidate::Translate([x, field(b)?.0]), r)
                 }
             };
-            if let Some(mark) = project(&self.proj, op, initial, None) {
+            if let Some(mark) = project(&self.proj, op, initial, None, self.handle_style) {
                 let key = Key { instance: instance.clone(), canvas: canvas.id.clone(), operation: op.id.clone() };
                 self.targets.push(Target { key, set: Arc::clone(&set), revision, initial, span: None, turn: None, mark });
             }
@@ -187,7 +192,7 @@ impl Index {
         let op = target.set.operations.iter().find(|op| op.id == key.operation).ok_or("missing operation")?;
         let Candidate::Span(n) = target.initial else { return Err("expected span".into()) };
         let shown = map.display(n).ok_or("invalid span")?;
-        target.mark = project(&self.proj, op, Candidate::Span(shown), None).ok_or("projection unavailable")?;
+        target.mark = project(&self.proj, op, Candidate::Span(shown), None, self.handle_style).ok_or("projection unavailable")?;
         target.span = Some(Span { map, stem, nearest: Arc::new(nearest) });
         Ok(())
     }
@@ -199,7 +204,7 @@ impl Index {
         if !matches!(op.motion, Motion::Turn { .. }) {
             return Err("expected turn".into());
         }
-        target.mark = project(&self.proj, op, target.initial, Some(zero)).ok_or("projection unavailable")?;
+        target.mark = project(&self.proj, op, target.initial, Some(zero), self.handle_style).ok_or("projection unavailable")?;
         target.turn = Some(zero);
         Ok(())
     }
@@ -231,7 +236,18 @@ impl Index {
         if press.view != self.view || press.owner != Owner::Primary || !self.proj.rect.contains(press.point) {
             return Vec::new();
         }
-        let grips: Vec<_> = self.marks().filter(|(k, m)| m.hit(press.point, press.precision) && visible(k)).map(|(k, _)| k).collect();
+        let hits = |central| {
+            self.marks()
+                .filter(|(k, m)| {
+                    let hit = if central { m.hit_grip(press.point, press.precision) } else { m.hit(press.point, press.precision) };
+                    hit && visible(k)
+                })
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>()
+        };
+        // Prefer a primary grip to a neighboring handle's visible wing.
+        let central = hits(true);
+        let grips = if central.is_empty() { hits(false) } else { central };
         if !grips.is_empty() {
             return grips;
         }
@@ -276,6 +292,7 @@ impl Index {
         Ok(Drag {
             view: self.view,
             proj: self.proj,
+            handle_style: self.handle_style,
             key: key.clone(),
             sink: sink.clone(),
             capture,
@@ -311,6 +328,7 @@ fn sample(proj: &Proj, point: Pos2) -> Sample {
 pub struct Drag {
     view: Id,
     proj: Proj,
+    handle_style: HandleStyle,
     key: Key,
     sink: IntentSink,
     capture: Capture,
@@ -369,7 +387,7 @@ impl Drag {
                     (Some(span), Candidate::Span(n)) => Candidate::Span(span.map.display(n).ok_or("invalid span")?),
                     _ => value,
                 };
-                let Some(mark) = project(&self.proj, &self.operation, display, self.zero).filter(|m| m.grip().is_some()) else {
+                let Some(mark) = project(&self.proj, &self.operation, display, self.zero, self.handle_style).filter(|m| m.grip().is_some()) else {
                     self.stop()?;
                     return Err("projection unavailable".into());
                 };
