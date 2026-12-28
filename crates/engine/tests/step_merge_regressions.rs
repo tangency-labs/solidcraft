@@ -302,6 +302,63 @@ fn a_0_73_0_design_with_an_inch_part_scaled_by_hand_keeps_its_size() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #33773: `step-two-shapes-complex-inch-scaled-0.75.0.sc`, saved by SolidCraft 0.75.0
+/// (`file.insert_step`, linked, then `solid.scale` of both bodies by 25.4). Its file writes the inch
+/// as a complex instance and gives its 1.6 x 1.2 x 0.4 inch block twice, the second time as an
+/// alternative shape. 0.75.0 made a body of each shape; a new read takes one. With the file
+/// unchanged, Update Links leaves the design as it is: read anew, it would lose the second body,
+/// which the scale works on. Once the file changed it is read anew, at its real size.
+#[test]
+fn update_links_leaves_both_shapes_of_a_0_75_0_inch_part_while_its_file_is_the_same() {
+    let real = 1.6 * 1.2 * 0.4 * 25.4f64.det_powi(3);
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-9 * want;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, step_path) = (dir.path().join("scaled.sc"), dir.path().join("two-shapes.step"));
+    let fixture = "src/tests/fixtures/step-two-shapes-complex-inch-scaled-0.75.0.sc";
+    std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture), &path).unwrap();
+    let open = || {
+        solidcraft_kernel::forget_recent_step_imports();
+        let mut s = crate::session();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        s
+    };
+    let volumes = |s: &mut Session| -> Vec<(String, f64)> {
+        let m = s.execute("inspect.measure", &json!({})).unwrap();
+        m["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap().into(), b["volume_mm3"].as_f64().unwrap())).collect()
+    };
+    let text = open()
+        .doc
+        .features
+        .iter()
+        .find_map(|f| match &f.kind {
+            solidcraft_engine::doc::FeatureKind::Import { step, .. } => Some(step.to_string()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(text.contains("'alternative shape representation'"), "{text}");
+
+    std::fs::write(&step_path, &text).unwrap();
+    let mut s = open();
+    for again in 0..2 {
+        let updated = s.execute("component.update_links", &json!({})).unwrap();
+        assert_eq!(updated["updated"], json!([]), "{again}: {updated}");
+        assert!(updated["warnings"].to_string().contains("left at the size it was saved with"), "{again}: {updated}");
+        s.execute("timeline.compute_all", &json!({})).unwrap();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{again}");
+        let bodies = volumes(&mut s);
+        assert_eq!(bodies.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Block", "Block (2)"]);
+        assert!(bodies.iter().all(|(_, volume)| near(*volume, real)), "{again}: {bodies:?}");
+    }
+
+    std::fs::write(&step_path, text.replacen("DATA;", "DATA;\n#99100=DIRECTION('',(1.,0.,0.));", 1)).unwrap();
+    let mut s = open();
+    let updated = s.execute("component.update_links", &json!({})).unwrap();
+    assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+    assert!(updated["warnings"].to_string().contains("take out a scale"), "{updated}");
+    let bodies = volumes(&mut s);
+    assert!(matches!(bodies.as_slice(), [(_, volume)] if near(*volume, real)), "{bodies:?}");
+}
+
 /// A flawed import reads the same whoever reads its file (#41932). The insert reads it outside any
 /// feature, and the timeline takes that read while it is among the few kept ones. Once it is not,
 /// as in the next session, the rebuild reads the file itself: that read left the check of the

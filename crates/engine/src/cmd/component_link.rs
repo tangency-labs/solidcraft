@@ -353,6 +353,14 @@ fn reads_units_anew(doc: &Document, link: &DesignLink, step: &str) -> bool {
         && solidcraft_geom::step_text::complex_measures(step)
 }
 
+/// Whether `import`, a new read of the STEP file of `link`, takes other shapes of the file's parts
+/// than the design holds ([`solidcraft_kernel::StepImport::chose_other_shapes_than`]). A body the
+/// design selected is read whichever shape it is of.
+fn reads_other_shapes(doc: &Document, link: &DesignLink, import: &solidcraft_kernel::StepImport) -> bool {
+    matches!(doc.feature(link.feature).map(|f| &f.kind),
+        Some(FeatureKind::Import { components, body_index: None, .. }) if import.chose_other_shapes_than(components))
+}
+
 fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportMode {
     if link.step_names.is_none() {
         return StepImportMode::default();
@@ -6042,13 +6050,23 @@ fn apply_evaluated_link(
         *ctx.needs_first_refresh = true;
     }
     let took = mesh_changed || threads_changed || took;
-    let units_anew = !ctx.keep_units && reads_units_anew(&ctx.s.doc, link, &old.0);
+    let same_file = matches!(&eval.kind, FeatureKind::Import { step, records, .. } if *step == old.0 && *records == old.1);
+    // The file did not change, and a new read would take other shapes of its parts than the design
+    // holds: the bodies its later steps work on would go. The part stays as it was saved.
+    let older_units = !ctx.keep_units && reads_units_anew(&ctx.s.doc, link, &old.0);
+    let keeps_shapes = older_units && same_file && reads_other_shapes(&ctx.s.doc, link, &import);
+    let units_anew = older_units && !keeps_shapes;
+    if keeps_shapes {
+        ctx.link_warnings[slot].push(format!(
+            "{cname}: left at the size it was saved with, since it holds several shapes of a part its file is now read as one shape of. An older version could read an inch as 1 mm: check its size, and insert the file again if it is too small"
+        ));
+    }
     if units_anew {
         ctx.link_warnings[slot].push(format!(
             "{cname}: its file's units are read as the file states them now, where an older version could read an inch as 1 mm: check its size, and take out a scale made to correct it"
         ));
     }
-    let same = !units_anew && matches!(&eval.kind, FeatureKind::Import { step, records, .. } if *step == old.0 && *records == old.1);
+    let same = !units_anew && same_file;
     let kept = ctx.s.doc.feature(link.feature).map(|f| &*f.link_faces);
     if same && kept == Some(&eval.faces) {
         if ctx.s.doc.links.get(&comp).is_some_and(|kept| kept.source_names != eval.body_names)
