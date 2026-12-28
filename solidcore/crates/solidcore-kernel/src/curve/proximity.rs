@@ -847,6 +847,25 @@ struct ChordCone {
 /// A Bezier piece of a curve: its control points and the rounding of their coordinates.
 type Piece = (Vec<Vec3>, f64);
 
+/// [`spline_breaks`] of a curve whose knots are searched ([`searchable_knots`]): the ends of the piece
+/// `[a, b]` found by bisection, and only the knots between them passed. `None` once there are more
+/// than `most` spans, so that a proof with an allowance collects no more than it may read
+/// (#40645 review). Pinned by `the_spans_of_a_piece_are_collected_up_to_the_allowance`.
+fn breaks_between(knots: &[f64], a: f64, b: f64, most: Option<usize>) -> Option<Vec<f64>> {
+    let past = knots.partition_point(|&t| t <= a);
+    let mut cuts = vec![a];
+    for &t in knots.iter().skip(past).take_while(|&&t| t < b) {
+        if cuts.last() != Some(&t) {
+            cuts.push(t);
+        }
+        if most.is_some_and(|most| cuts.len() > most) {
+            return None;
+        }
+    }
+    cuts.push(b);
+    Some(cuts)
+}
+
 /// The control points of `form` over `[a, b]` (`a < b`), one hull for each piece within a knot
 /// span, in the curve's order, each with the rounding of its points' coordinates. `None` where a
 /// piece has no hull. For a proof with an allowance of its own (`within` its kernel) also `None`
@@ -875,10 +894,19 @@ fn control_pieces(
             pieces.push((vec![p, q], ep.max(eq)));
         }
         Form::Spline(c, seen) => {
-            let Some(cuts) = soft(spline_breaks(c, a, b))? else {
+            let knots = searchable_knots(c, seen);
+            // The allowance is asked before the spans are collected, too: of a curve whose spans are
+            // searched, only the knots inside the piece are passed, as many as it covers; of one that
+            // is scanned, each span costs all of them (#40645 review).
+            let over = |knots: usize| within.is_some() && knots > MAX_PIECES;
+            let cuts = match knots {
+                Some(knots) => breaks_between(knots, a, b, within.map(|_| MAX_PIECES)),
+                None if over(c.nurb_ref()?.knots().len()) => None,
+                None => soft(spline_breaks(c, a, b))?,
+            };
+            let Some(cuts) = cuts else {
                 return Ok(None);
             };
-            let knots = searchable_knots(c, seen);
             // (a span that is scanned for counts each knot it passes)
             let each = match knots {
                 Some(_) => 1,
@@ -919,6 +947,21 @@ fn connected_over(curve: &Curve, a: f64, b: f64) -> Result<bool> {
         Some(Form::Spline(c, _)) => spline_piece_connected(c, a, b),
         None => Ok(false),
     }
+}
+
+/// Whether the products of the curve's weights stay far from the smallest numbers, below which a
+/// rounding is no share of what it rounds and the bounds of a hull do not hold: of two weights of
+/// 2e-162 nothing is left. A curve without weights has no such products.
+fn weights_leave_room(curve: &Curve) -> bool {
+    use crate::nurbs::math::NOW;
+    let Some(Form::Spline(c, _)) = form(curve) else {
+        return true;
+    };
+    c.gw_nurb().is_some_and(|nurb| {
+        nurb.cpts()
+            .iter()
+            .all(|q| q.w == NOW || (q.w > 1e-100 && q.w < 1e100))
+    })
 }
 
 impl Curve {
@@ -1130,6 +1173,9 @@ impl Curve {
     ) -> Result<Option<f64>> {
         k.check_cancelled(OP_LEAVING)?;
         if !(connected_over(self, a, b)? && connected_over(other, c, d)?) {
+            return Ok(None);
+        }
+        if !(weights_leave_room(self) && weights_leave_room(other)) {
             return Ok(None);
         }
         let Some(own) = self.tangent_cone_within(a, b, Some(k))? else {
@@ -2587,6 +2633,29 @@ mod tests {
         assert!(joined.is_some_and(|s| s > 0.9), "{joined:?}");
     }
 
+    /// (#40645 review) One segment written twice leaves its start at no angle, also where the
+    /// weights of the one are so small that their products are lost.
+    #[test]
+    fn a_leaving_angle_is_not_read_off_weights_too_small_to_multiply() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+
+        let end = Point3::new(1.0, 0.5, 0.0);
+        let line = Curve::from(Line::from_points(Point3::ZERO, end, 3));
+        let along = line.natural_interval();
+        let along = ([along.min(), along.max()], true);
+        let sine = |w: f64, y: f64| {
+            let points = vec![CPoint::new(0.0, 0.0, 0.0, w), CPoint::new(w, w * y, 0.0, w)];
+            let net = NurbCurve::new(points, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+            let same = Curve::from(BSplineCurve::from_nurb(net, 3, true));
+            line.leaving_sine(&Kernel::default(), along, &same, ([0.0, 1.0], true))
+                .unwrap()
+        };
+        assert_eq!(sine(1.0, 0.5), None, "one segment twice");
+        assert_eq!(sine(2e-162, 0.5), None, "the same with small weights");
+        assert!(sine(1.0, 0.0).is_some_and(|s| s > 0.44), "two segments");
+    }
+
     /// #34749 review: one question for a leaving angle has a bounded cost. Against a line, a curve of
     /// 5000 spans, all in one direction, is told nothing of as a whole, before a span of it is read;
     /// over its first 2500 the angle comes out. No span is looked for by a scan of the 5003 knots,
@@ -2630,6 +2699,27 @@ mod tests {
         k.set_cancel_token(CancelToken::after_polls(0));
         let stopped = long.leaving_sine(&k, ([0.0, 5000.0], true), &line, along);
         assert!(stopped.is_err_and(|e| e.is_cancelled()));
+    }
+
+    /// (#40645 review) The spans a proof with an allowance collects: the ends of the piece and each
+    /// knot value strictly inside it once, as [`spline_breaks`] gives them; none at all once they are
+    /// one more than the allowance. They used to be collected whole, of a million knots too, before
+    /// the allowance was asked.
+    #[test]
+    fn the_spans_of_a_piece_are_collected_up_to_the_allowance() {
+        let knots = [0.0, 0.0, 1.0, 2.0, 2.0, 2.0, 3.0, 4.0, 5.0, 5.0];
+        let between = |a, b, most| breaks_between(&knots, a, b, most);
+        let whole = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        assert_eq!(between(0.0, 5.0, None), Some(whole.clone()));
+        assert_eq!(
+            between(0.0, 5.0, Some(5)),
+            Some(whole),
+            "five spans of five"
+        );
+        assert_eq!(between(0.0, 5.0, Some(4)), None, "five spans of four");
+        assert_eq!(between(1.0, 2.5, Some(2)), Some(vec![1.0, 2.0, 2.5]));
+        assert_eq!(between(2.0, 3.0, Some(1)), Some(vec![2.0, 3.0]));
+        assert_eq!(between(3.25, 3.75, Some(1)), Some(vec![3.25, 3.75]));
     }
 
     #[test]

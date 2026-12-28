@@ -50,9 +50,10 @@
 //! be missed: such a shell is refused as before.
 
 use super::cavity::material_at;
+use super::p1::ignored_unless_defect;
 use super::p2::select_offset_faceuse;
 use crate::curve::curve::Curve;
-use crate::error::{ignored, Result};
+use crate::error::Result;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
@@ -900,7 +901,7 @@ impl Shape {
             b.set_editing_enabled(true);
             let made = self.split_piece(k, b, rest, cut);
             b.set_editing_enabled(editing);
-            let Some(([before, after], at)) = ignored(made)?.flatten() else {
+            let Some(([before, after], at)) = ignored_unless_defect(made)?.flatten() else {
                 return Ok(false);
             };
             pieces.push(before);
@@ -1199,7 +1200,7 @@ pub(super) fn keeps_wall(
     let gap = wall * (1.0 - THINNER) - source.tolerance();
     let mut insides = Vec::new();
     for &f in cavity.face_list() {
-        match ignored(FaceInside::of(k, cavity, f, origin))? {
+        match ignored_unless_defect(FaceInside::of(k, cavity, f, origin))? {
             Some(inside) => insides.push((f, inside)),
             None => return Ok(false),
         }
@@ -1220,13 +1221,13 @@ pub(super) fn keeps_wall(
             continue;
         }
         k.check_cancelled(OP)?;
-        let Some(face) = ignored(FaceClearance::of(k, source, f, origin))? else {
+        let Some(face) = ignored_unless_defect(FaceClearance::of(k, source, f, origin))? else {
             return Ok(false);
         };
         let mut wholes = BTreeSet::new();
         for (inset, inside) in &insides {
             let clear = face.proves_inside(k, source, (&mut *cavity, inside), gap);
-            match ignored(clear)?.unwrap_or(Clear::Nothing) {
+            match ignored_unless_defect(clear)?.unwrap_or(Clear::Nothing) {
                 Clear::Whole => {
                     wholes.insert(*inset);
                 }
@@ -1244,13 +1245,13 @@ pub(super) fn keeps_wall(
             {
                 continue;
             }
-            if ignored(face.proves(k, source, curve, *part, gap))? != Some(true) {
+            if ignored_unless_defect(face.proves(k, source, curve, *part, gap))? != Some(true) {
                 return Ok(false);
             }
         }
         for &v in &tips {
             let far = face_distance_lower_bound(k, source, f, vertex::point(cavity, v)?, gap);
-            if ignored(far)?.is_none_or(|far| far < gap) {
+            if ignored_unless_defect(far)?.is_none_or(|far| far < gap) {
                 return Ok(false);
             }
         }
@@ -1295,10 +1296,10 @@ fn closing(
     wall: f64,
 ) -> Result<Option<(Shape, Vec<Extent1d>)>> {
     let tol = b.tolerance();
-    let Some(shape) = ignored(Shape::of(k, b, strip, open))?.flatten() else {
+    let Some(shape) = ignored_unless_defect(Shape::of(k, b, strip, open))?.flatten() else {
         return Ok(None);
     };
-    let runs = ignored(shape.closed(k, b, wall, tol))?.unwrap_or_default();
+    let runs = ignored_unless_defect(shape.closed(k, b, wall, tol))?.unwrap_or_default();
     Ok((!runs.is_empty()).then_some((shape, runs)))
 }
 

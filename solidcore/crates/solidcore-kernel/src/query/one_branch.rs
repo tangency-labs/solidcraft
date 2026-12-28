@@ -44,6 +44,8 @@ use crate::query::curve_surface_gap::{bisection_residual, NetSurface};
 use crate::query::seam_bound::partials_over;
 use crate::surface::surface::Surface;
 
+const OP: &str = "one_branch";
+
 /// The least margin of a parameter against its size: the box must have an inside where the traces
 /// are exact.
 const LEAST_MARGIN: f64 = 1e-12;
@@ -106,9 +108,11 @@ impl OneBranch<'_> {
     ///
     /// # Errors
     ///
-    /// A cancelled kernel.
+    /// A cancelled kernel, asked before the tangents are read and at each part of a box (#39522
+    /// review). Pinned by `a_stopped_proof_says_so`.
     pub fn over(
         &self,
+        k: &Kernel,
         boxes: [Box2; 2],
         (along, ends): (Vec3, [[f64; 2]; 2]),
         apart: f64,
@@ -116,7 +120,7 @@ impl OneBranch<'_> {
         if !share_a_plane(ends, round_up(apart + self.residual)) {
             return Ok(false);
         }
-        let Some(([a, b], _)) = self.tangents(boxes)? else {
+        let Some(([a, b], _)) = self.tangents(k, boxes)? else {
             return Ok(false);
         };
         let Some(inverse) = Inverse::of([a, b].map(|t| t.map(middle)), along) else {
@@ -144,7 +148,7 @@ impl OneBranch<'_> {
             [grown(u, mu), grown(v, mv)],
             [grown(u2, mu2), grown(v2, mv2)],
         ];
-        let Some((tangents, jump)) = self.tangents(boxes)? else {
+        let Some((tangents, jump)) = self.tangents(k, boxes)? else {
             return Ok(false);
         };
         if jump > JUMP_SHARE * apart {
@@ -170,15 +174,17 @@ impl OneBranch<'_> {
     /// Those of [`Self::over`].
     pub fn widest(
         &self,
+        k: &Kernel,
         boxes: [Box2; 2],
         along: (Vec3, [[f64; 2]; 2]),
         [least, most]: [f64; 2],
     ) -> Result<Option<f64>> {
-        if !self.over(boxes, along, least)? {
+        if !self.over(k, boxes, along, least)? {
             return Ok(None);
         }
         let mut widest = least;
-        while 4.0 * widest <= most && self.over(boxes, along, 4.0 * widest)? {
+        // (four times nought is nought: there is no next gap to ask for)
+        while widest > 0.0 && 4.0 * widest <= most && self.over(k, boxes, along, 4.0 * widest)? {
             widest *= 4.0;
         }
         Ok(Some(widest))
@@ -186,12 +192,14 @@ impl OneBranch<'_> {
 
     /// `[S_u, S_v]` of either surface over its box, and how far the two jump at most on the lines in
     /// it; `None` where they are not enclosed.
-    fn tangents(&self, boxes: [Box2; 2]) -> Result<Option<([Tangents; 2], f64)>> {
+    fn tangents(&self, k: &Kernel, boxes: [Box2; 2]) -> Result<Option<([Tangents; 2], f64)>> {
         let ([n1, n2], [b1, b2]) = (&self.nets, boxes);
-        Ok(match (first_partials(n1, b1)?, first_partials(n2, b2)?) {
-            (Some((a, on_a)), Some((b, on_b))) => Some(([a, b], round_up(on_a + on_b))),
-            _ => None,
-        })
+        Ok(
+            match (first_partials(k, n1, b1)?, first_partials(k, n2, b2)?) {
+                (Some((a, on_a)), Some((b, on_b))) => Some(([a, b], round_up(on_a + on_b))),
+                _ => None,
+            },
+        )
     }
 }
 
@@ -203,9 +211,10 @@ impl OneBranch<'_> {
 /// meets it twice. So the box is cut at such lines, and each part is enclosed by its own piece.
 ///
 /// Pinned by `two_curves_on_the_two_sides_of_a_crease_are_not_one`.
-fn first_partials(net: &NetSurface, [u, v]: Box2) -> Result<Option<(Tangents, f64)>> {
+fn first_partials(k: &Kernel, net: &NetSurface, [u, v]: Box2) -> Result<Option<(Tangents, f64)>> {
     let [u, v] = [u, v].map(|[lo, hi]| Ivl { lo, hi });
     let first = |u: Ivl, v: Ivl| -> Result<Option<(Tangents, f64)>> {
+        k.check_cancelled(OP)?;
         let found = partials_over(net, u, v, 1)?;
         Ok(found.map(|(p, slack)| ([p.at(1, 0), p.at(0, 1)], slack)))
     };
@@ -396,7 +405,7 @@ mod tests {
     fn one(k: &Kernel, a: &Surface, b: &Surface, y: [f64; 2], apart: f64) -> bool {
         let at = [Point2::new(0.5, 0.5)];
         let both = OneBranch::of(k, [a, b], [&at, &at]).unwrap().unwrap();
-        both.over([[[0.4, 0.6], y]; 2], (ALONG_X, [[0.4, 0.6]; 2]), apart)
+        both.over(k, [[[0.4, 0.6], y]; 2], (ALONG_X, [[0.4, 0.6]; 2]), apart)
             .unwrap()
     }
 
@@ -415,6 +424,39 @@ mod tests {
             );
         }
         assert!(!one(&k, &flat, &flat, [0.45, 0.55], 0.0));
+    }
+
+    /// (#39522 review) A kernel cancelled after the surfaces were made ready stops the proof with that
+    /// error, which used to go on to its answer.
+    #[test]
+    fn a_stopped_proof_says_so() {
+        let (k, mut stopped) = (Kernel::default(), Kernel::default());
+        let (flat, tilted) = (sheet([0.0; 3]), sheet([-0.05, 0.1, 0.0]));
+        let at = [Point2::new(0.5, 0.5)];
+        let both = OneBranch::of(&k, [&flat, &tilted], [&at, &at]);
+        let both = both.unwrap().unwrap();
+        stopped.set_cancel_token(crate::kernel::CancelToken::after_polls(1));
+        let boxes = [[[0.4, 0.6], [0.45, 0.55]]; 2];
+        let told = both.over(&stopped, boxes, (ALONG_X, [[0.4, 0.6]; 2]), 1e-6);
+        assert!(told.is_err_and(|e| e.is_cancelled()));
+    }
+
+    /// (#40645 review) The widest gap from nought on is nought: four times it is no wider, and the
+    /// search ends there. From a gap above nought it goes on.
+    #[test]
+    fn the_widest_gap_from_nought_ends() {
+        let k = Kernel::default();
+        let (flat, tilted) = (sheet([0.0; 3]), sheet([-0.05, 0.1, 0.0]));
+        let at = [Point2::new(0.5, 0.5)];
+        let both = OneBranch::of(&k, [&flat, &tilted], [&at, &at]);
+        let both = both.unwrap().unwrap();
+        let widest = |least: f64| {
+            let boxes = [[[0.4, 0.6], [0.45, 0.55]]; 2];
+            both.widest(&k, boxes, (ALONG_X, [[0.4, 0.6]; 2]), [least, 1.0])
+                .unwrap()
+        };
+        assert_eq!(widest(0.0), Some(0.0));
+        assert!(widest(1e-6).is_some_and(|w| w > 1e-6));
     }
 
     /// #34749 review: the surface `z = ((y - 1/2)^2 - a^2) / 100` lies within `a^2 / 100` of the
@@ -545,7 +587,7 @@ mod tests {
             .unwrap();
         let told = |ends: [[f64; 2]; 2]| {
             let boxes = [[[0.2, 0.8], [0.45, 0.55]]; 2];
-            both.over(boxes, (ALONG_X, ends), 1e-3).unwrap()
+            both.over(&k, boxes, (ALONG_X, ends), 1e-3).unwrap()
         };
         assert!(told([[0.2, 0.5], [0.49, 0.8]]));
         assert!(told([[0.5, 0.2], [0.49, 0.8]]));

@@ -806,7 +806,8 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// by that check alone, so a caller under [`Contract::Closed`] asks for it itself. A
 /// refused shell of a body with a curved wall at a corner of four faces is made once more by the
 /// rules for such a wall ([`ShellRules::TouchingWalls`], solidcore#3776). Where those are refused
-/// too, the first refusal is the answer.
+/// too, the first refusal is the answer. A try that was cancelled or failed inside the kernel
+/// ([`Error::Internal`]) ends them all and is the answer itself.
 ///
 /// # Errors
 /// Those of [`shell`], the result's under `contract`; under [`Contract::Closed`] a closed
@@ -819,7 +820,7 @@ pub fn shell_with(
     contract: Contract,
 ) -> Result<()> {
     let by = |rules| shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ());
-    let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
+    let stands = is_the_answer;
     let left = shells_leaving_a_closing_hair();
     let mut first = crate::session::settling_offset_edges(|| by(ShellRules::Usual), stands);
     let invalid = matches!(
@@ -830,6 +831,13 @@ pub fn shell_with(
         first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
     }
     crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
+}
+
+/// Whether no other try of a shell is made after `made`: it built, was cancelled, or failed inside
+/// the kernel, which is no refusal of the wall and is not to be hidden behind an earlier one (#39522
+/// review). Pinned by `an_internal_failure_of_a_second_try_is_the_answer`.
+pub(crate) const fn is_the_answer(made: &Result<()>) -> bool {
+    matches!(made, Ok(()) | Err(Error::Cancelled | Error::Internal(_)))
 }
 
 std::thread_local! {

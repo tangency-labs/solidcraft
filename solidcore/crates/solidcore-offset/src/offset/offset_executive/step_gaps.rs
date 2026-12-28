@@ -2518,7 +2518,14 @@ impl OffsetExecutive {
         tol: f64,
         check_own: bool,
     ) -> Result<bool> {
-        Ok(Self::bridge_crossing(kernel, b, f, e, v, segment, tol, check_own)?.crosses())
+        match Self::bridge_crossing(kernel, b, f, e, v, segment, tol, check_own)? {
+            BridgeCrossing::Clear => Ok(false),
+            // A search that broke down inside is not told as a crossing: the way that is tried next
+            // would hide it (#40645 review). One that only declined counts as crossing, so that way
+            // is taken, and answers for its own result.
+            BridgeCrossing::Unsearched(cause) if cause.is_defect() => Err(cause),
+            BridgeCrossing::Crosses | BridgeCrossing::Unsearched(_) => Ok(true),
+        }
     }
 
     /// [`Self::bridge_crosses_face`], with the error of a crossing search that failed

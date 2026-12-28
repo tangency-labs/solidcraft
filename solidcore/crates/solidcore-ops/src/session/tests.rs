@@ -1787,6 +1787,33 @@ fn an_offset_refused_with_another_curve_is_made_as_traced() {
     assert_eq!(with_readings(nested, || run(true, &[1])), (1, vec![true]));
 }
 
+/// #39522 review: a shell's first try is refused, and the second fails inside the kernel. That
+/// failure is the answer, here and after the tries that would follow; it used to give way to the
+/// first refusal. A second refusal still does.
+#[test]
+fn an_internal_failure_of_a_second_try_is_the_answer() {
+    use crate::offset::is_the_answer;
+    let refused = || Err(Error::Argument);
+    let run = |second: fn() -> Result<()>| {
+        let first = settling_by(refused(), second, is_the_answer);
+        settling_by(first, || Ok(()), is_the_answer)
+    };
+    assert!(matches!(
+        run(|| Err(Error::Internal("shell: panicked".into()))),
+        Err(Error::Internal(_))
+    ));
+    assert!(matches!(
+        run(|| Err(Error::Record("the second".into()))),
+        Ok(())
+    ));
+    let twice = settling_by(
+        refused(),
+        || Err(Error::Record("the second".into())),
+        is_the_answer,
+    );
+    assert!(matches!(twice, Err(Error::Argument)));
+}
+
 /// A ball met again turned about its centre (tangency-labs/solidcraft#32271) is the same ball
 /// with its poles elsewhere: what is left of it on one side of a plane half its radius from its
 /// centre is a cap of 5 pi r^3 / 24, or the ball less that, however it is turned, and its
