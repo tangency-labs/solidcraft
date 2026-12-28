@@ -1,0 +1,1 @@
+offset: the rounds that Move and Offset Faces put back run the blend code #27370 changes (a round rolling past a wall lower than its contact line carries the wall on); the put-back never asks for that, so its rounds should not change, and saved results recompute once to confirm it (#27370)

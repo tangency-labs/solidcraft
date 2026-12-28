@@ -1080,7 +1080,7 @@ keyword_param!(
     "fit",
     &["exact", "reduce", "taper", "keep_edge"],
     "exact, reduce or taper",
-    "What a radius too large for the geometry around the edges does: exact (the default) refuses it naming the largest that fits, reduce reduces it where it doesn't fit, taper follows the room along straight edges between planar faces; keep_edge is kept for older scripts and is the same as exact. reduce and taper take type: constant. Matching ignores case."
+    "What a radius too large for the geometry around the edges does: exact (the default) refuses it naming the largest that fits, reduce reduces it where it doesn't fit, taper follows the room along straight edges between planar faces (beside a wall lower than the round's contact line, too); keep_edge is kept for older scripts and is the same as exact. reduce and taper take type: constant. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `corner`.
@@ -1110,9 +1110,9 @@ keyword_param!(
     /// `solid.fillet`'s `overflow`.
     FilletOverflowParam,
     "overflow",
-    &["keep_edges", "roll_past"],
-    "keep_edges or roll_past",
-    "What a round bigger than a face beside its edge does at that face's far edge: keep_edges (the default for a new fillet) ends the round on that edge, so the edge and the face beyond it stay where they are; roll_past rolls the round past the edge on the face continued and swallows it, as fillets were built before the option (and as a fillet in a design saved without it rebuilds). Applies to a lone constant round; other fillets roll past. Matching ignores case."
+    &["keep_edges", "roll_past", "roll_past_keep_wall_edges"],
+    "keep_edges, roll_past or roll_past_keep_wall_edges",
+    "What a round bigger than a face beside its edge does at that face's far edge: keep_edges (the default for a new fillet) ends the round on that edge, so the edge and the face beyond it stay where they are; roll_past rolls the round past the edge on the face continued and swallows it, as fillets were built before the option. Beside a concave edge, past a flat wall lower than the round's contact line, keep_edges ends the round on the wall's top edge, tangent to the floor only; roll_past carries the wall's plane on and grows its top face to meet the round, or ends it on the top edge with a warning where the wall can't be carried on. roll_past_keep_wall_edges, what a fillet in a design saved before roll_past carried walls on reads as, rolls past as roll_past does but ends the round past such a wall on its top edge, as keep_edges does. Applies to a constant round of the exact fit, a convex one alone in its fillet; other fillets roll past, and carry a low wall on only with roll_past. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `turn`.
