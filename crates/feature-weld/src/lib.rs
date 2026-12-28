@@ -57,6 +57,7 @@ pub mod weld_tab_slot;
 pub mod weld_tack;
 pub mod weld_tolerance;
 pub mod weld_touch;
+pub mod weld_vents;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

@@ -6200,7 +6200,7 @@ impl SolveApp {
         stand_up::tick(self, ctx);
         open_meshing::refresh(self, ctx.input(|i| i.time));
         // weld beads being built off the window thread: look again soon, to draw them when ready
-        if self.session.weld_beads_building() {
+        if self.session.weld_beads_building() || self.session.weld_vents_reading() {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
         // (and while it is found out which welds of an opened design lie on another part: their rows say so)
