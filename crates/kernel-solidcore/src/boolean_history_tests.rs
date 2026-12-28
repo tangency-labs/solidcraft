@@ -556,4 +556,22 @@ mod smlib {
         let shared = volume(&slab) + volume(&block) - volume(&made);
         assert!((-1e-5..=1e-5).contains(&shared), "shared {shared}");
     }
+
+    /// #42255: a join that leaves a solid open and stays refused is not tried again on operands
+    /// rebuilt from scratch. All its tries take under 1,000,000 evaluations of blend faces; with the
+    /// rebuilt ones they took over 3,000,000, and the refusal ten times as long.
+    #[test]
+    fn a_join_refused_for_a_leak_is_not_tried_on_rebuilt_operands() {
+        let slab = boxed(0.0, 0.0, 0.0, 100.0, 80.0, 20.0);
+        let slab = crate::fillet(&slab, &[Vec3::new(50.0, 80.0, 20.0)], 1.728271269).unwrap();
+        let edges = crate::tangent_chain(&slab, &[Vec3::new(0.0, 32.0, 20.0)]).unwrap();
+        let slab = crate::fillet_g2(&slab, &edges, 1.40702473).unwrap();
+        let block = boxed(-1.578424, 6.850779000000005, 19.99999, 78.414019, 84.338409, 31.80168);
+        let step = crate::validation::Validation::EachStep;
+        let join = || crate::validation::validating(step, || crate::boolean(&block, &slab, BoolOp::Union)).0;
+        let (made, spent) = solidcraft_smlib::stop::within_evaluations(2_000_000, join);
+        assert!(!spent, "the join took over 2,000,000 evaluations");
+        // Main refuses it too; a build that joins it needs another such join here.
+        assert!(made.is_err(), "joined: find another refused join for this test");
+    }
 }
