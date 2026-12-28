@@ -6,12 +6,12 @@
 //! a face, Mutual Trim, the fillet and the chamfer between two surfaces, Surface Extend up to an
 //! object, and the extrudes to or from one. A marked feature takes the face as 0.74.0 did, so what
 //! it made stays, also in a design saved without its shapes, and says so where that leaves the face short
-//! (`OFFSET_TOOL_AS_REACHED`); one that fails so is built with the face continued. So is one given a new
-//! Surface Offset (`keeps_definition`) as its tool: 0.74.0 had a plain net there, and continued it. An edit that
-//! picks the tool again takes the mark away. On any other tool face the mark says nothing, and a feature made
-//! from now on has none. The last release warns about the newer
-//! format number and opens the design; it does not know the mark and takes every such face the way
-//! the mark asks for.
+//! (`OFFSET_TOOL_AS_REACHED`); one that fails so is built with the face continued. The faces of a new Surface
+//! Offset (`keeps_definition`) are continued whatever else the feature cuts by: 0.74.0 had a plain net
+//! there, and continued it. A pattern or mirror makes each feature it copies again as that feature's own
+//! mark says. An edit that picks the tool again takes the mark away. On any other tool face the mark says
+//! nothing, and a feature made from now on has none. The last release warns about the newer format number
+//! and opens the design; it does not know the mark and takes every such face the way the mark asks for.
 use serde_json::Value;
 
 /// Each feature by itself; one it changes has one of these words (see `README.md`).

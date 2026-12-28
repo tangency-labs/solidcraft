@@ -823,7 +823,8 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
         // definition.
         // A face kept as an offset is faired as its certified net in the same way, and keeps its
         // definition if nothing of it moves (#32919).
-        if (matches!(face.surface, b::Surface::Sweep { .. }) || solidcore_ops::surface_cvs::keeps_offset(face))
+        let offset = solidcore_ops::surface_cvs::keeps_offset(face).then(|| face.clone());
+        if (matches!(face.surface, b::Surface::Sweep { .. }) || offset.is_some())
             && let Some(net) = face.nurbs.take()
         {
             face.surface = net.into_inner();
@@ -841,9 +842,16 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
                 )));
             }
         };
-        face.surface = surface;
+        match offset {
+            // No step was taken (the net is as fair as it gets, or the step the strength and the tolerance
+            // leave is within rounding): it is still the offset.
+            Some(offset) if report.steps == 0 => *face = offset,
+            _ => {
+                face.surface = surface;
+                changed.push(i);
+            }
+        }
         reports.push(report);
-        changed.push(i);
     }
     let report = FairReport {
         energy_before: reports.iter().map(|r| r.energy_before).sum(),

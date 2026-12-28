@@ -74,7 +74,7 @@ fn lies_off(base: &Body, off: &Body, distance: f64, bound: f64) {
     let bound = bound + off.tolerance();
     let s = solidcore_ops::eval_surface::ExactSurface::new(&base.record().faces[0].surface).unwrap();
     let mesh = off.mesh(&crate::MeshTolerance::chord(0.05)).unwrap();
-    for p in mesh.positions.iter().step_by(3) {
+    for p in &mesh.positions {
         let uv = s.project(*p, None, f64::INFINITY).unwrap();
         let dist = s.point(uv).unwrap().dist(*p);
         assert!((dist - distance.abs()).abs() <= bound + 1e-9, "{dist} at {p:?}, bound {bound}");
@@ -575,6 +575,19 @@ fn a_kept_offset_is_faired_as_its_net() {
     assert!(report.energy_after <= report.energy_before);
     let changed = net(&faired) != net(&off);
     assert_eq!(face_debug(&faired, 0).unwrap().offset.is_none(), changed, "a plain spline exactly where it changed");
+}
+
+/// A Fair too weak to move the net past rounding (a strength of 1e-300) takes no step, so a kept
+/// offset is still the offset, with its definition.
+#[test]
+fn fair_that_takes_no_step_leaves_a_kept_offset_its_definition() {
+    let off = offset_surface(&dome(), &[0], 0.05, 0.01).unwrap();
+    let was = face_debug(&off, 0).unwrap().offset;
+    assert!(was.is_some(), "kept as an offset");
+    let (faired, report) = crate::fair_faces(&off, &[0], &crate::FairOptions::new(1e-300, 4, true, 1.0).unwrap()).unwrap();
+    assert_eq!((report.steps, report.movement), (0, 0.0));
+    assert_eq!(face_debug(&faired, 0).unwrap().offset, was, "the definition goes");
+    assert_eq!(net(&faired), net(&off));
 }
 
 /// The creased face of [`a_creased_spline_face_builds_as_before_reported_as_fitted`] with a plane

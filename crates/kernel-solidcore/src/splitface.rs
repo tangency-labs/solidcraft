@@ -690,12 +690,14 @@ thread_local! {
 }
 
 /// What [`offset_tools_as_reached_scope`] holds, until it is dropped, when the setting before it
-/// comes back.
+/// comes back. It stays on the thread that made it, whose setting and count it holds: it can't be sent
+/// to another or shared with one.
 #[derive(Debug)]
 #[must_use = "the setting holds only while the scope is kept"]
 pub struct OffsetToolsAsReachedScope {
     before: bool,
     left: u64,
+    on_this_thread: std::marker::PhantomData<*const ()>,
 }
 
 impl OffsetToolsAsReachedScope {
@@ -724,7 +726,11 @@ impl Drop for OffsetToolsAsReachedScope {
 /// features saved before such a face was continued past its edges like any spline face were built
 /// (tangency-labs/solidcraft#32919). With none held, or `false`, it is continued.
 pub fn offset_tools_as_reached_scope(as_reached: bool) -> OffsetToolsAsReachedScope {
-    OffsetToolsAsReachedScope { before: OFFSET_TOOLS_AS_REACHED.with(|c| c.replace(as_reached)), left: OFFSET_TOOLS_LEFT.with(Cell::get) }
+    OffsetToolsAsReachedScope {
+        before: OFFSET_TOOLS_AS_REACHED.with(|c| c.replace(as_reached)),
+        left: OFFSET_TOOLS_LEFT.with(Cell::get),
+        on_this_thread: std::marker::PhantomData,
+    }
 }
 
 /// Whether a face that counts as `surface` ([`solidcore_record::brep::Face::modelled`]) is held by

@@ -54,12 +54,27 @@ pub fn linear_determinant(m: &Matrix) -> f64 {
 ///
 /// Rounding: a dot product of three terms is out by at most about 3 u of the sum of its terms'
 /// magnitudes (u = ε/2), and a row's sum of those by 2 u more; such a row is at most
-/// ‖L‖₁ ‖L‖∞ ≤ 3 σ². So σ² is out by 15 u, σ by 7.5 u, under 4 ε; `8 ε` also takes in the root and
-/// the products after it.
+/// ‖L‖₁ ‖L‖∞ ≤ 3 σ². So σ² is out by 15 u, σ by 7.5 u, under 4 ε; `8 ε` also takes in the root, the
+/// products after it, and the division of each number by the largest before it, 1 u more.
+///
+/// That division keeps the squares in range: of the numbers of a scale by 1e-170 they would all be 0,
+/// and of one by 1e170 infinite. What is still below the smallest normal number is rounded up by one
+/// step. A matrix with a number that is not finite stretches without bound.
 #[must_use]
 pub fn most_stretch(m: &Matrix) -> f64 {
     let [x, y, z, _] = rows(m);
     let images = [x, y, z];
+    if !images.iter().all(|image| finite(image)) {
+        return f64::INFINITY;
+    }
+    let size = images
+        .iter()
+        .flatten()
+        .fold(0.0, |s: f64, c| s.max(c.abs()));
+    if size == 0.0 {
+        return 0.0;
+    }
+    let images = images.map(|image| image.map(|c| c / size));
     let largest = images
         .iter()
         .map(|a| {
@@ -71,10 +86,15 @@ pub fn most_stretch(m: &Matrix) -> f64 {
         .fold(0.0, f64::max);
     // Products and sums of these numbers are exact, so the sum of 1 is no rounding.
     let whole = images.iter().flatten().all(|c| *c == 0.0 || c.abs() == 1.0);
-    if whole && largest == 1.0 {
+    if whole && largest == 1.0 && size == 1.0 {
         return 1.0;
     }
-    largest.sqrt() * (1.0 + 8.0 * f64::EPSILON)
+    let stretch = largest.sqrt() * (1.0 + 8.0 * f64::EPSILON) * size;
+    if stretch < f64::MIN_POSITIVE {
+        stretch.next_up()
+    } else {
+        stretch
+    }
 }
 
 /// A pure translation by `d`, whatever its numbers.
@@ -1587,6 +1607,28 @@ mod turned_about_axis_tests {
             got >= (1.0 + 5f64.sqrt()) / 2.0 && (got - 3f64.sqrt()).abs() < 1e-14,
             "{got}"
         );
+    }
+
+    /// A scale whose numbers have squares out of range stretches by what it is all the same: 1e-170
+    /// (squared, 0) and 1e170 (squared, infinite), evenly and beside a scale of its own size, and
+    /// 1e-310, which is itself below the smallest normal number. A map of everything to a point
+    /// stretches by 0, and one with a number that is not finite without bound.
+    #[test]
+    fn a_very_small_or_large_scale_stretches_by_its_own_size() {
+        for by in [1.0e-310, 1.0e-170, 1.0e-160, 1.0e160, 1.0e170] {
+            for scale in [[by; 3], [by, 0.5 * by, -by], [0.0, by, 0.0]] {
+                let mut m = IDENTITY;
+                for (i, s) in scale.into_iter().enumerate() {
+                    m[i][i] = s;
+                }
+                let got = most_stretch(&m);
+                assert!(got > by && got <= by * (1.0 + 1e-13), "{scale:?}: {got}");
+            }
+        }
+        let mut m = [[0.0; 4]; 4];
+        assert_eq!(most_stretch(&m), 0.0);
+        m[1][2] = f64::NAN;
+        assert_eq!(most_stretch(&m), f64::INFINITY);
     }
 
     /// Only a map whose numbers keep every length exactly stretches by exactly 1: a quarter turn

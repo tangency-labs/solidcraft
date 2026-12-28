@@ -7860,8 +7860,9 @@ pub struct Feature {
     /// the face is taken only as far as it reaches, as builds before #32919 took it, instead of
     /// continued past its edges like any spline face. Set on the features of designs saved before
     /// then that can use a face so (`format/pending/offset-tools-as-reached.rs`), so they keep the
-    /// result they were saved with; one that fails so is built with the face continued, and so is one
-    /// that cuts by a new Surface Offset (`keeps_definition`), which those builds never took so. An
+    /// result they were saved with; one that fails so is built with the face continued. A face of a new
+    /// Surface Offset (`keeps_definition`), which those builds never took so, is continued whatever
+    /// else the feature cuts by. A pattern or mirror makes the feature again as this says, too. An
     /// edit that picks the tool again clears it ([`FeatureKind::cuts_by_the_same_faces`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub offset_tool_as_reached: bool,

@@ -5209,11 +5209,10 @@ fn composed_sheet_reach(kernel: &Kernel, implicit: &OffsetSurface, net: &Surface
 }
 
 /// `net` on `base`'s patches, the two on one parameter domain: cut to `base`'s domain where
-/// that lies inside `net`'s ([`crate::nurbs::srf_tool::p1::extract_patch`], knot insertion,
-/// the same parameters), then with the interior knots of `base` it lacks inserted
-/// ([`crate::offset::draft::missing_knots`], as a drafted wall's two offsets are put on one
-/// knot vector), in each direction: the same surface there, each of its patches within one of
-/// `base`'s.
+/// that lies inside `net`'s ([`within`], the same surface at the same parameters), then with
+/// the interior knots of `base` it lacks inserted ([`crate::offset::draft::missing_knots`], as
+/// a drafted wall's two offsets are put on one knot vector), in each direction: the same
+/// surface there, each of its patches within one of `base`'s.
 ///
 /// # Errors
 ///
@@ -5222,27 +5221,18 @@ fn on_patches_of(
     net: &crate::nurbs::srf_basic::Surface,
     base: &crate::nurbs::srf_basic::Surface,
 ) -> Result<crate::nurbs::srf_basic::Surface> {
-    use crate::nurbs::geom::Rectangle;
     use crate::nurbs::srf_basic::Direction;
-    use crate::nurbs::srf_tool::p1::{extract_patch, insert_knots};
+    use crate::nurbs::srf_tool::p1::insert_knots;
     use crate::offset::draft::missing_knots;
-    let ends = |knots: &[f64]| (knots.first().copied(), knots.last().copied());
-    let cut = match (
-        ends(net.u_knots()),
-        ends(net.v_knots()),
-        ends(base.u_knots()),
-        ends(base.v_knots()),
-    ) {
-        (
-            (Some(nu0), Some(nu1)),
-            (Some(nv0), Some(nv1)),
-            (Some(ul), Some(ur)),
-            (Some(vb), Some(vt)),
-        ) if [ul, vb] != [nu0, nv0] || [ur, vt] != [nu1, nv1] => {
-            extract_patch(net, Rectangle { ul, ur, vb, vt })?
+    let mut cut = net.clone();
+    for (dir, knots) in [
+        (Direction::U, base.u_knots()),
+        (Direction::V, base.v_knots()),
+    ] {
+        if let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) {
+            cut = within(&cut, dir, [lo, hi])?;
         }
-        _ => net.clone(),
-    };
+    }
     let u = missing_knots(cut.u_knots(), base.u_knots());
     let refined = if u.is_empty() {
         cut
@@ -5255,6 +5245,73 @@ fn on_patches_of(
     } else {
         insert_knots(&refined, &v, Direction::V)
     }
+}
+
+/// `net` over `[lo, hi]` of its parameter `dir`, clamped there: the very same surface at the very
+/// same parameters. Each limit is inserted as a knot until it has the degree's multiplicity, and the
+/// points and knots between the two are taken. [`crate::nurbs::srf_tool::p1::extract_patch`] is
+/// not that: it moves a limit within `1e-8` of a knot onto the knot and stretches the result back, so
+/// a point of the patch lies where the surface is up to `1e-8` of a parameter away, and what is proved
+/// of the patch is not proved of the surface.
+///
+/// # Errors
+///
+/// Those of the knot insertion, for limits outside `net`'s domain among them, and an empty range.
+fn within(
+    net: &crate::nurbs::srf_basic::Surface,
+    dir: crate::nurbs::srf_basic::Direction,
+    [lo, hi]: [f64; 2],
+) -> Result<crate::nurbs::srf_basic::Surface> {
+    use crate::nurbs::srf_basic::{Direction, Surface as Nurb};
+    let along_u = dir == Direction::U;
+    let of = |s: &Nurb| {
+        if along_u {
+            (s.u_knots().to_vec(), s.p())
+        } else {
+            (s.v_knots().to_vec(), s.q())
+        }
+    };
+    let (knots, degree) = of(net);
+    let (first, last) = (knots.first().copied(), knots.last().copied());
+    if (first, last) == (Some(lo), Some(hi)) {
+        return Ok(net.clone());
+    }
+    let mut limits = Vec::new();
+    for limit in [lo, hi] {
+        if Some(limit) != first && Some(limit) != last {
+            let have = knots.iter().filter(|&&k| k == limit).count();
+            limits.extend(std::iter::repeat_n(limit, degree.saturating_sub(have)));
+        }
+    }
+    let refined = if limits.is_empty() {
+        net.clone()
+    } else {
+        crate::nurbs::srf_tool::p1::insert_knots(net, &limits, dir)?
+    };
+    let (knots, _) = of(&refined);
+    let no_range = || SolidError::invalid_input(OP, "a net is cut to a range it does not hold");
+    // the last knot at `lo` starts the first span kept, the first at `hi` ends the last one
+    let a = knots.iter().rposition(|&k| k == lo).ok_or_else(no_range)?;
+    let b = knots.iter().position(|&k| k == hi).ok_or_else(no_range)?;
+    if a >= b || a < degree {
+        return Err(no_range());
+    }
+    let mut kept = vec![lo; degree + 1];
+    kept.extend(knots.get(a + 1..b).unwrap_or_default());
+    kept.extend(std::iter::repeat_n(hi, degree + 1));
+    let points = a - degree..b;
+    let cpts = refined.cpts();
+    let (rows, u, v) = if along_u {
+        let rows = cpts.get(points).ok_or_else(no_range)?.to_vec();
+        (rows, kept, refined.v_knots().to_vec())
+    } else {
+        let rows = cpts
+            .iter()
+            .map(|row| Ok(row.get(points.clone()).ok_or_else(no_range)?.to_vec()))
+            .collect::<Result<Vec<_>>>()?;
+        (rows, refined.u_knots().to_vec(), kept)
+    };
+    Nurb::new(rows, refined.p(), refined.q(), u, v)
 }
 
 /// What [`OffsetExecutive::replace_implicit_offsets_where`] does with a face whose offset has
@@ -8601,6 +8658,62 @@ mod tests {
             seen <= reach,
             "the shrunk sheet's reach {reach} holds the sampled {seen}"
         );
+    }
+
+    /// A net put on a sheet's patches is the same surface at the same parameters where the sheet's
+    /// domain starts within `1e-8` of one of the net's knots, as the certificate proved of it is read
+    /// at them. The net is `x = 1e6 u`, bent across `y`, over [-1, 1]² with a knot at 0; the
+    /// sheet's domain starts at `u = 5e-9`, where `x` is 0.005, and ends as near past `v = 0`.
+    /// (Cut by [`crate::nurbs::srf_tool::p1::extract_patch`], which moves the limit to the knot,
+    /// the patch starts at `x = 0`.)
+    #[test]
+    fn a_net_is_cut_beside_a_knot_at_its_own_parameters() {
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        let kernel = Kernel::default();
+        let at = [-1.0, -0.5, 0.5, 1.0];
+        let rows = |x: f64| -> Vec<Vec<CPoint>> {
+            at.iter()
+                .map(|u| {
+                    at.iter()
+                        .map(|v| CPoint::new(x * u, 1.0e3 * v, 50.0 * u * v * v, NOW))
+                        .collect()
+                })
+                .collect()
+        };
+        let knots = |lo: f64, hi: f64| vec![lo, lo, lo, hi, hi, hi];
+        let whole = vec![-1.0, -1.0, -1.0, 0.0, 1.0, 1.0, 1.0];
+        let net = Nurb::new(rows(1.0e6), 2, 2, whole.clone(), whole).unwrap();
+        let (lo, hi) = (5.0e-9, -5.0e-9);
+        let corner = rows(1.0).iter().take(3).map(|r| r[..3].to_vec()).collect();
+        let base = Nurb::new(corner, 2, 2, knots(lo, 1.0), knots(-1.0, hi)).unwrap();
+        let cut = super::on_patches_of(&net, &base).unwrap();
+        assert_eq!(cut.u_knots(), base.u_knots());
+        assert_eq!(cut.v_knots(), base.v_knots());
+
+        let surface = |n: &Nurb| Surface::from(BSplineSurface::from_nurb(n.clone(), false));
+        let snapped = crate::nurbs::srf_tool::p1::extract_patch(
+            &net,
+            crate::nurbs::geom::Rectangle {
+                ul: lo,
+                ur: 1.0,
+                vb: -1.0,
+                vt: hi,
+            },
+        )
+        .unwrap();
+        let (net, cut, snapped) = (surface(&net), surface(&cut), surface(&snapped));
+        for u in [lo, 1.0e-3, 0.4, 1.0] {
+            for v in [-1.0, -0.3, hi] {
+                let uv = Vec2::new(u, v);
+                let on = |s: &Surface| s.evaluate_point(&kernel, uv).unwrap();
+                let off = on(&net).distance(on(&cut));
+                assert!(off < 1.0e-8, "{off} at ({u}, {v})");
+                if u < 1.0e-8 {
+                    assert!(on(&net).distance(on(&snapped)) > 4.0e-3, "a snapped limit");
+                }
+            }
+        }
     }
 
     /// A composed sheet's reach that is not finite is an error, so the face goes on as one with no

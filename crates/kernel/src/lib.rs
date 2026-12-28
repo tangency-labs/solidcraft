@@ -363,7 +363,7 @@ pub type OffsetToolsAsReachedScope = solidcraft_kernel_solidcore::OffsetToolsAsR
 /// What [`offset_tools_as_reached_scope`] holds (the stub build cuts nothing).
 #[cfg(not(feature = "solidcore"))]
 #[derive(Debug)]
-pub struct OffsetToolsAsReachedScope;
+pub struct OffsetToolsAsReachedScope(std::marker::PhantomData<*const ()>);
 
 #[cfg(not(feature = "solidcore"))]
 impl OffsetToolsAsReachedScope {
@@ -391,7 +391,7 @@ pub fn offset_tools_as_reached_scope(as_reached: bool) -> OffsetToolsAsReachedSc
     #[cfg(not(feature = "solidcore"))]
     {
         let _ = as_reached;
-        OffsetToolsAsReachedScope
+        OffsetToolsAsReachedScope(std::marker::PhantomData)
     }
 }
 

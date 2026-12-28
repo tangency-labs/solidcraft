@@ -38,6 +38,14 @@ fn opened(fixture: &str) -> Session {
     s
 }
 
+/// `fixture`, a design saved without its shapes, opened: every body is built from its features.
+fn opened_without_shapes(fixture: &str) -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    s
+}
+
 /// The rebuild of an opened design taken: no feature fails, nothing differs, nothing to save.
 fn rebuilt_the_same(s: &mut Session) {
     let said = s.settle_recheck(true);
@@ -730,6 +738,85 @@ fn cuts_0_74_0_saved_take_a_new_offset_as_a_new_cut_does() {
         assert!(are(&now, &[upper, 90.0]) && says_as_reached(&mut s, "Trim Two Faces"), "the tool left as it was: {now:?}");
         let now = trim(&mut s, "Arch Thick", [0.0, 2.5, 12.0], keep);
         assert!(are(&now, &[upper, lower]) && !says_as_reached(&mut s, "Trim Two Faces"), "the tool picked again: {now:?}");
+    });
+}
+
+/// `offset-tools-by-face-0.75.0.sc`, saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`), its
+/// `cache/` taken out. A Mutual Trim ("Three") cuts the sheet of [`two_faces_under_the_cutter`] by two others:
+/// the inner face of [`CUTTER`]'s sheet thickened by 2, copied ("Inner"), which that release kept as an offset
+/// and took only as far as it reaches; and "Side", the wall over the curve (0, -2), (1, 0), (1, 8), (0, 20)
+/// moved by 1, which was a plain net there and was carried on past its end at y = -2.447.
+///
+/// So 0.75.0 left, of the lower face, all of it left of Side, 48.01787, and of the upper face what is
+/// under the arch and left of Side, 11.99148: both by integrating the two moved curves, Side straight past
+/// its end. It stays so with Side's offset deleted and made again, which now keeps its offset: that
+/// face is carried on as its net was, and Inner's still is not.
+#[test]
+fn a_cut_0_75_0_saved_goes_by_each_offset_face_it_cuts_by() {
+    following_designs(|| {
+        let mut s = opened_without_shapes("offset-tools-by-face-0.75.0.sc");
+        let as_saved = |s: &mut Session| {
+            let now = areas(s, "Flat");
+            assert!(are(&now, &[11.991_477, 48.017_874]), "{now:?}");
+            assert!(says_as_reached(s, "Three"));
+            builds(s);
+        };
+        as_saved(&mut s);
+
+        run(&mut s, "timeline.rollback", json!({"feature": "Side Offset"}));
+        run(&mut s, "timeline.delete", json!({"feature": "Side Offset"}));
+        run(&mut s, "surface.offset", json!({"body": "Wall", "faces": [[0.75, 5.25, 10]], "distance": 1, "body_name": "Side"}));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        as_saved(&mut s);
+    });
+}
+
+/// The extrudes of `offset-tools-by-face-0.75.0.sc`, from y = -5 up to the inner face of the thickened arch: "Up
+/// In", x in [-2, 2], lies wholly under that face, and "Up Past", x in [-6, 2], runs past its end at x = -4.336
+/// and ends on the solid's wall there, so that it takes the face as it reaches. Each is 5 deep: 143.88969
+/// and 243.79425 by integrating the moved curve, as 0.75.0 made them and their mirror images.
+///
+/// A mirror makes each of its sources again as that source is marked. One of the saved Up In and an
+/// extrude made now past the face's end has nothing kept as saved, though Up In is marked; one of the
+/// saved Up Past and an extrude made now has.
+#[test]
+fn a_mirror_of_saved_and_new_extrudes_takes_the_face_as_each_does() {
+    following_designs(|| {
+        let mut s = opened_without_shapes("offset-tools-by-face-0.75.0.sc");
+        let (inside, past) = (143.889_69, 243.794_25);
+        let volumes = |s: &mut Session, want: [(&str, f64); 2]| {
+            let measured = run(s, "inspect.measure", json!({}));
+            for (body, want) in want {
+                let now = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == json!(body)).unwrap()["volume_mm3"].as_f64().unwrap();
+                assert!(rel(now, want) < NEAR, "{body}: {now}, not {want}");
+            }
+        };
+        volumes(&mut s, [("In", inside), ("Past", past)]);
+        volumes(&mut s, [("In M", inside), ("Past M", past)]);
+        let said = ["Up In", "Mirror In", "Up Past", "Mirror Past"].map(|name| says_as_reached(&mut s, name));
+        assert_eq!(said, [false, false, true, true]);
+
+        run(&mut s, "timeline.rollback", json!({"feature": "Mirror Past"}));
+        let mut up = |[x0, x1]: [f64; 2], z: f64, body: &str| {
+            let plane = json!({"origin": [0, -5, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": body}));
+            run(&mut s, "sketch.line", rectangle([x0, x1, z, z + 5.0]));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": body, "to": [0, 2.5, z + 2.5], "body_name": body, "name": format!("Up {body}")}));
+        };
+        up([-2.0, 2.0], -4.0, "New In");
+        up([-6.0, 2.0], 18.0, "New Past");
+        let plane = json!({"origin": [40, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+        for (name, features, bodies) in
+            [("New Is Past", ["Up In", "Up New Past"], ["A", "B"]), ("Saved Is Past", ["Up Past", "Up New In"], ["C", "D"])]
+        {
+            run(&mut s, "solid.mirror", json!({"features": features, "plane": plane, "body_names": bodies, "name": name}));
+        }
+        builds(&s);
+        volumes(&mut s, [("A", inside), ("B", past)]);
+        volumes(&mut s, [("C", past), ("D", inside)]);
+        let said = ["Up New Past", "New Is Past", "Saved Is Past"].map(|name| says_as_reached(&mut s, name));
+        assert_eq!(said, [false, false, true]);
     });
 }
 
