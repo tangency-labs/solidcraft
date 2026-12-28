@@ -881,30 +881,48 @@ fn a_normal_plane_coil_grooves_a_bore_without_absorbing_its_thin_mouth_strips() 
         let report = result.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "R={radius}: {}", report.text);
         assert_eq!(result.solid_count().unwrap(), 1);
-        result.to_record().unwrap().0.faces.len()
+        // Each strip lies between two edges that rise through the whole ring: the groove's
+        // mouth on the bore, at radius R, and its corner behind the strip, at
+        // sqrt(R^2 + s^2 b^2). There are two of each, one per leg, so each kind rises by
+        // 2 * 8 in all. An absorbed strip has only one of its two edges.
+        let corner = (radius * radius + s * s * b * b).sqrt();
+        let (record, order) = result.to_record().unwrap();
+        let mut rises = [0.0_f64; 2];
+        for e in 0..record.edges.len() {
+            let points = result.edge_points(&order, e, 9).unwrap();
+            let rise = (points[points.len() - 1][2] - points[0][2]).abs();
+            let mean = points.iter().map(|p| p[0].hypot(p[1])).sum::<f64>() / points.len() as f64;
+            if rise > 1e-3 && (mean - radius).abs() < 10.0 * (corner - radius) {
+                rises[usize::from(mean > 0.5 * (radius + corner))] += rise;
+            }
+        }
+        for rise in rises {
+            assert!((rise - 2.0 * height).abs() < 1e-3, "R={radius}: {rises:?}");
+        }
+        result.counts().unwrap()
     };
     // The strips are too thin for the volume to miss them. At every radius the same section
-    // runs through the same turns, so the ring has the same faces, strips included, as at
-    // the neighbouring radii that always built.
+    // runs through the same turns, so the ring has as many vertices, edges and faces,
+    // strips included, as at the neighbouring radii that always built.
     let hypotenuse = 31.0_f64.hypot(h);
-    let faces = run(31.0, 31.0 / hypotenuse, h / hypotenuse, 1.0);
+    let counts = run(31.0, 31.0 / hypotenuse, h / hypotenuse, 1.0);
     // The issue's exact frame and its reflection, including the reversed screw axis.
     for mirror in [1.0, -1.0] {
         assert_eq!(
             run(32.0, 0.9998021657862524, 0.01989043209985809, mirror),
-            faces,
+            counts,
             "mirror={mirror}"
         );
     }
     // Both one-last-bit frames in the comments must agree on the geometry.
     for c in [0.9998346186948722, 0.9998346186948721] {
-        assert_eq!(run(35.0, c, 0.018186128210250202, 1.0), faces, "c={c}");
+        assert_eq!(run(35.0, c, 0.018186128210250202, 1.0), counts, "c={c}");
     }
     // The third reported radius, and the other working neighbour, which must stay as it is.
     for radius in [33.0_f64, 34.0] {
         let hypotenuse = radius.hypot(h);
-        let count = run(radius, radius / hypotenuse, h / hypotenuse, 1.0);
-        assert_eq!(count, faces, "R={radius}");
+        let found = run(radius, radius / hypotenuse, h / hypotenuse, 1.0);
+        assert_eq!(found, counts, "R={radius}");
     }
 }
 
