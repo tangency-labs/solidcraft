@@ -37,6 +37,7 @@
 //! | [`plane_along_path`] | (none) |
 //! | [`centroid`]       | (none)   |
 //! | [`nearest_point`]  | (none)   |
+//! | [`nearest_points_within`] | (none) |
 //!
 //! The free constructions are in this file; a surface's foot, normal and facing point are in
 //! [`surface`]; a curve's line, circle and the point at a fraction of its length in [`curve`].
@@ -802,6 +803,65 @@ pub fn nearest_point(points: &[Point3], p: Point3) -> Result<(usize, f64)> {
         }
     }
     best.ok_or_else(|| SolidError::datum(OP, DatumFailure::NoPoints))
+}
+
+/// For each of `at` the index of the point nearest it, as [`nearest_point`] finds it (ties to the
+/// lowest index), where that lies no farther than `within`; `None` where none does. The points are
+/// sorted once along the axis they spread most on, so only those near a place along it are measured.
+///
+/// # Errors
+/// `invalid_input` for a coordinate or a `within` not finite.
+pub fn nearest_points_within(
+    points: &[Point3],
+    at: &[Point3],
+    within: f64,
+) -> Result<Vec<Option<usize>>> {
+    const OP: &str = "geom::datum::nearest_points_within";
+    check_finite(points, OP)?;
+    check_finite(at, OP)?;
+    if !within.is_finite() {
+        return Err(SolidError::invalid_input(OP, "a distance not finite"));
+    }
+    let along: [fn(&Point3) -> f64; 3] = [|p| p.x, |p| p.y, |p| p.z];
+    let spread = |axis: &fn(&Point3) -> f64| {
+        let ends = points
+            .iter()
+            .map(axis)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                (lo.min(x), hi.max(x))
+            });
+        ends.1 - ends.0
+    };
+    let [x, y, z] = along;
+    let axis = [y, z].into_iter().fold(
+        x,
+        |best, a| {
+            if spread(&a) > spread(&best) {
+                a
+            } else {
+                best
+            }
+        },
+    );
+    let mut sorted: Vec<(f64, usize)> = points.iter().map(axis).zip(0..).collect();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    Ok(at
+        .iter()
+        .map(|p| {
+            let here = axis(p);
+            // A point is no nearer than it is along the axis, to rounding: the reach a hair wider.
+            let reach = within * (1.0 + 1e-9) + here.abs() * 1e-15;
+            let first = sorted.partition_point(|(x, _)| *x < here - reach);
+            sorted
+                .iter()
+                .skip(first)
+                .take_while(|(x, _)| *x <= here + reach)
+                .filter_map(|(_, i)| points.get(*i).map(|q| (q.distance(*p), *i)))
+                .filter(|(d, _)| *d <= within)
+                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+                .map(|(_, i)| i)
+        })
+        .collect())
 }
 
 #[cfg(test)]

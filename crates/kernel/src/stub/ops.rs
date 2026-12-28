@@ -2018,6 +2018,35 @@ pub fn extend_surface_growing_target(_body: &Body, _at: &[Vec3], _opts: &ExtendO
     refused("extend surface growing its target")
 }
 
+/// The faces at `at` extended up to a curve.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extend_up_to_curve(
+    _body: &Body,
+    _at: &[Vec3],
+    _curves: Vec<Vec<PathSeg>>,
+    _mode: crate::ExtendMode,
+    _neighbours: bool,
+) -> Result<(Body, Vec<crate::ExtendNote>)> {
+    refused("extend surface up to a curve")
+}
+
+/// The faces at `at` extended up to a point.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extend_up_to_point(
+    _body: &Body,
+    _at: &[Vec3],
+    _point: Vec3,
+    _mode: crate::ExtendMode,
+    _neighbours: bool,
+    _angle: f64,
+) -> Result<(Body, Vec<crate::ExtendNote>)> {
+    refused("extend surface up to a point")
+}
+
 /// Face `face` with its holes `holes` (and its outer trim, as `outer` says) removed.
 ///
 /// # Errors

@@ -34,8 +34,8 @@ use crate::primitive::api_curves::create_line_segment;
 use crate::surface::extend::ExtendRefusal;
 
 use super::{
-    crossings, is_straight, meet, meet_past, never, passes_through, segment, too_far, unsupported,
-    Meeting, Moved, NewCurve, Outline, Use, REACH,
+    crossings, is_straight, meet, meet_past, never, outward, passes_through, segment, too_far,
+    unsupported, Meeting, Moved, NewCurve, Outline, Use, REACH,
 };
 
 /// Points an edge is tested at for being an arc ([`Curve::is_arc`]).
@@ -67,7 +67,8 @@ pub(super) struct Asked<'a> {
 struct Corner<'a> {
     /// The corner's point.
     at: Point3,
-    /// The unit direction the moved edge moves in there.
+    /// The unit direction the moved edge moves in there: square to its chord if it is taken for
+    /// straight ([`is_straight`]), as it moves by that, else to its tangent.
     out: Vec3,
     /// The unit direction the neighbour runs on in past the corner.
     carried: Vec3,
@@ -477,9 +478,15 @@ pub(super) fn held(
     Ok(nearest.map(|(_, met)| met))
 }
 
+/// Stretches of a curve between a corner and a meeting, at whose ends the two are read for having
+/// parted ([`meet_again`]).
+const PARTINGS: u32 = 16;
+
 /// Whether `a` and `b`, which share a corner, meet away from it at their parameters `on_a` and
-/// `on_b`: within `tol` of each other there, and farther apart half way along `a` from the
-/// corner (at a tangent corner they stay within it for a while).
+/// `on_b`: within `tol` of each other there, and farther apart somewhere between along `a` (at a
+/// tangent corner they stay within it for a while). Read half way first, then at the ends of
+/// [`PARTINGS`] stretches: two curves can cross, or touch, half way too. A point apart proves that
+/// they parted; two that part within one stretch alone are taken for running along each other.
 fn meet_again(k: &Kernel, a: &Curve, b: &Curve, on_a: f64, on_b: f64, tol: f64) -> Result<bool> {
     let p = a.evaluate_point(k, on_a)?;
     if (b.evaluate_point(k, on_b)? - p).length() > tol {
@@ -500,8 +507,26 @@ fn meet_again(k: &Kernel, a: &Curve, b: &Curve, on_a: f64, on_b: f64, tol: f64) 
         if near(p, q) {
             return Ok(false);
         }
-        let between = a.evaluate_point(k, 0.5 * (corner + on_a))?;
-        if passes_through(k, b, between, tol)? {
+        let apart = |part: f64, within: f64| -> Result<bool> {
+            let between = a.evaluate_point(k, corner + part * (on_a - corner))?;
+            Ok(!passes_through(k, b, between, within)?)
+        };
+        if apart(0.5, tol)? {
+            continue;
+        }
+        // (the two start as far apart as their ends at the corner are)
+        let gap = ends
+            .iter()
+            .map(|e| (*e - q).length())
+            .fold(f64::INFINITY, f64::min);
+        let mut parted = false;
+        for i in 1..PARTINGS {
+            if apart(f64::from(i) / f64::from(PARTINGS), tol + gap)? {
+                parted = true;
+                break;
+            }
+        }
+        if !parted {
             return Ok(false);
         }
     }
@@ -527,10 +552,17 @@ pub(super) fn outline(k: &Kernel, asked: &Asked<'_>) -> Result<Outline> {
     if folds(k, picked, asked.normal, asked.distance, tol)? {
         return Err(too_far(ExtendRefusal::Folds));
     }
+    let out = |at_end| {
+        if asked.moved.straight {
+            Ok(outward(picked.start(k)?, picked.end(k)?, asked.normal)?.1)
+        } else {
+            out_at(k, picked, at_end, asked.normal)
+        }
+    };
     let [met0, met1] = asked.met;
     let c0 = Corner {
         at: picked.start(k)?,
-        out: out_at(k, picked, false, asked.normal)?,
+        out: out(false)?,
         carried: before.direction(k, true)?,
         neighbour: before,
         before: true,
@@ -538,7 +570,7 @@ pub(super) fn outline(k: &Kernel, asked: &Asked<'_>) -> Result<Outline> {
     };
     let c1 = Corner {
         at: picked.end(k)?,
-        out: out_at(k, picked, true, asked.normal)?,
+        out: out(true)?,
         carried: -after.direction(k, false)?,
         neighbour: after,
         before: false,

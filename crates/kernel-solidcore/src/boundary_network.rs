@@ -27,7 +27,7 @@ use crate::body::Body;
 use crate::continuity_order::{Construction, Continuity};
 use crate::surfaces::{Parts, spline_curve, spline_surface, surface_body, uv_line};
 use crate::text::point_text;
-use crate::{KernelError, PathSeg, PointPath, Result};
+use crate::{KernelError, PointPath, Result};
 
 /// How far apart curves of the two directions may pass and still cross (mm).
 pub const CROSS_TOLERANCE: f64 = 0.01;
@@ -521,21 +521,9 @@ fn sketch_pieces(label: &str, plane: &Plane, segs: &[Seg2]) -> Result<Vec<solidc
 /// span (#26358). A curve of no length is left out: it bounds nothing, as a line between two
 /// equal points bounds nothing.
 fn path_pieces(path: &PointPath) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
-    let mut out = Vec::new();
-    for seg in crate::point_path::path_segs(path)? {
-        if seg.length().is_some_and(|l| l <= 0.0) {
-            continue;
-        }
-        out.push(match seg {
-            // from `a`, `angle` about `axis`: a turn the other way is a turn about the axis reversed
-            PathSeg::Arc { a, center, axis, angle } => {
-                let (normal, sweep) = if angle < 0.0 { (-axis, -angle) } else { (axis, angle) };
-                crate::backend::datum::arc_curve(center, normal, a.dist(center), a, sweep)?
-            }
-            seg => crate::point_path::record_curve(&seg)?,
-        });
-    }
-    Ok(out)
+    let mut segs = crate::point_path::path_segs(path)?;
+    segs.retain(|seg| !seg.length().is_some_and(|l| l <= 0.0));
+    crate::point_path::record_curves_of_path(&segs)
 }
 
 /// The record curve `c` as a spline on its own parameter over `interval` (a line as a degree-1
@@ -1212,7 +1200,7 @@ fn index(i: usize) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::patch_region;
+    use crate::{PathSeg, patch_region};
     use cad_geom::det::DetMath;
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::{Loop2, Region2};

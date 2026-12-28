@@ -52,18 +52,7 @@ pub struct Sample {
 /// every sample: the swept sheet would touch the face, or cross it so shallowly that where it
 /// crosses is not reliable (see [`ALONG_FACE`]).
 pub fn sweep_direction(samples: &[Sample], given: Option<Vec3>) -> Result<Vec3, SweepRefusal> {
-    let normals: Vec<Vec3> = samples
-        .iter()
-        .filter_map(|s| {
-            s.feet
-                .iter()
-                .filter(|(p, n)| {
-                    p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && n.length().is_finite()
-                })
-                .min_by(|a, b| s.at.distance(a.0).total_cmp(&s.at.distance(b.0)))
-                .and_then(|(_, n)| n.unitize().ok())
-        })
-        .collect();
+    let normals = normals_at(samples);
     let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
     if normals.is_empty() {
         // No face under the curve to measure against: a given direction stands as it is.
@@ -86,6 +75,32 @@ pub fn sweep_direction(samples: &[Sample], given: Option<Vec3>) -> Result<Vec3, 
         return Err(SweepRefusal::AlongFace);
     }
     Ok(dir)
+}
+
+/// The unit normal at each sample's nearest foot; none for a sample with no usable foot.
+fn normals_at(samples: &[Sample]) -> Vec<Vec3> {
+    samples
+        .iter()
+        .filter_map(|s| {
+            s.feet
+                .iter()
+                .filter(|(p, n)| {
+                    p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && n.length().is_finite()
+                })
+                .min_by(|a, b| s.at.distance(a.0).total_cmp(&s.at.distance(b.0)))
+                .and_then(|(_, n)| n.unitize().ok())
+        })
+        .collect()
+}
+
+/// Whether the faces turn back from the sweep along the unit direction `dir` somewhere on the
+/// curve: at one of its samples the normal at the nearest foot is a right angle from `dir` or
+/// more, or within [`ALONG_FACE`] of one. The curve then goes half way round the faces or
+/// further (a curve round most of a tube), and its swept sheet runs along them there or lies
+/// over itself.
+#[must_use]
+pub fn turns_back(samples: &[Sample], dir: Vec3) -> bool {
+    normals_at(samples).iter().any(|n| dir.dot(*n) < ALONG_FACE)
 }
 
 /// How a curve lies to the faces it splits at one of its points: how far it is from them there,
@@ -131,6 +146,86 @@ pub fn span_on_faces(samples: &[Crossing], lies: f64) -> Option<[f64; 2]> {
     }
     let nearest = 0.5 * behind.min(ahead);
     (nearest.is_finite() && nearest > 2.0 * own).then_some([-0.5 * behind, 0.5 * ahead])
+}
+
+/// Where a sample of a curve lies to the nearest of its feet ([`lies`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lies {
+    /// Which of the sample's feet is the nearest.
+    pub foot: usize,
+    /// How far the sample is from it.
+    pub off: f64,
+    /// Whether the sample is over the face there: on it, or square off it, so that the foot is
+    /// not merely the nearest place of the face's edge to a point beside it.
+    pub over: bool,
+}
+
+/// How far from square off a face, as the sine of the angle to its normal, a point still counts
+/// as over it ([`lies`]).
+const SQUARE_OFF: f64 = 1e-3;
+
+/// How the sample `s` lies to the nearest of its feet, a sample within `on` of it being on the
+/// face; `None` for a sample with no foot.
+#[must_use]
+pub fn lies(s: &Sample, on: f64) -> Option<Lies> {
+    let mut nearest: Option<Lies> = None;
+    for (foot, (p, normal)) in s.feet.iter().enumerate() {
+        let from = s.at - *p;
+        let off = from.length();
+        if nearest.is_none_or(|n| off < n.off) {
+            let over = off <= on || from.cross(*normal).length() <= SQUARE_OFF * off;
+            nearest = Some(Lies { foot, off, over });
+        }
+    }
+    nearest
+}
+
+/// The heights along the sweep, below and above the curve, that a sheet swept from a curve over
+/// the faces, on them or off them, may span to meet them once at each point of the curve: half
+/// way from its own meeting there to the next, infinite on a side with no next. `lies` is how
+/// far from the faces a curve on them may be. A flat face would be met `off / slant` away: a
+/// sample's own meeting is the one nearest to that far away, on either side, within twice that.
+/// `None` where another lies as near to it, or no such span holds the own meeting of every sample:
+/// the faces come as near the curve elsewhere as where it lies over them.
+#[must_use]
+pub fn span_over_faces(samples: &[Crossing], lies: f64) -> Option<[f64; 2]> {
+    // Behind, then ahead: the farthest own meeting, and half way to the next.
+    let (mut own, mut half) = ([0.0_f64; 2], [f64::INFINITY; 2]);
+    for s in samples {
+        let slant = s.slant.max(ALONG_FACE);
+        let here = 2.0 * (s.off + 1e-3 * lies) / slant;
+        // Told along the sweep: those behind below zero.
+        let hits = || s.behind.iter().map(|d| -d).chain(s.ahead.iter().copied());
+        let wide = |x: f64| (x.abs() - s.off / slant).abs();
+        let met = hits()
+            .filter(|x| x.abs() <= here)
+            .min_by(|a, b| wide(*a).total_cmp(&wide(*b)));
+        // One place, met by two faces at their edge or told from both sides, is one meeting.
+        let its_own = |x: f64| met.is_some_and(|m| (x - m).abs() <= 2.0 * lies);
+        if let Some(m) = met {
+            if hits().any(|x| !its_own(x) && wide(x) <= wide(m) + lies) {
+                return None;
+            }
+        }
+        for ((own, half), (hits, side)) in own
+            .iter_mut()
+            .zip(&mut half)
+            .zip([(&s.behind, -1.0), (&s.ahead, 1.0)])
+        {
+            let (mut met, mut next) = (0.0_f64, f64::INFINITY);
+            for d in hits {
+                if its_own(side * d) {
+                    met = met.max(*d);
+                } else {
+                    next = next.min(*d);
+                }
+            }
+            *own = own.max(met);
+            *half = half.min(0.5 * (met + next));
+        }
+    }
+    let ([behind, ahead], [low, high]) = (own, half);
+    (low > behind + lies && high > ahead + lies).then_some([-low, high])
 }
 
 /// The cosine of the angle between the sweep along `dir` and a face with the unit normal
@@ -425,6 +520,33 @@ pub fn run_on_across(at: Point3, along: Vec3, dir: Vec3, far: f64) -> Option<Poi
     run_on(at, t, far / across)
 }
 
+/// The unit direction an open curve's run-on goes in as seen along the sweep `dir`
+/// ([`run_on_across`]): the part of its tangent `along` square to `dir`; and how much it climbs
+/// along `dir` for each unit that way. `None` where the curve has no run-on: a tangent along `dir`
+/// (the sine within 1e-9), a zero vector or numbers that are not finite.
+#[must_use]
+pub fn way_across(along: Vec3, dir: Vec3) -> Option<(Vec3, f64)> {
+    let (t, dir) = (along.unitize().ok()?, dir.unitize().ok()?);
+    let (across, way) = (t - dir * t.dot(dir)).length_and_unit()?;
+    (across > 1e-9).then(|| (way, t.dot(dir) / across))
+}
+
+/// How high along the sweep over its curve's run-on a place lies that is `far` on and `up` from the
+/// curve's end ([`on_and_up`]), the run-on climbing `climb` for each unit on ([`way_across`]): what
+/// the span of the swept sheet is told in, the sheet slanting with the run-on.
+#[must_use]
+pub fn over_run_on([far, up]: [f64; 2], climb: f64) -> f64 {
+    up - far * climb
+}
+
+/// Where `p` lies as seen from the end `at` of a curve: how far on along the unit direction `way`
+/// of its run-on ([`way_across`]), and how high along the unit sweep `dir`.
+#[must_use]
+pub fn on_and_up(at: Point3, way: Vec3, dir: Vec3, p: Point3) -> [f64; 2] {
+    let from = p - at;
+    [from.dot(way), from.dot(dir)]
+}
+
 /// Whether a curve from `start` to `end` closes on itself: its ends within a billionth of its
 /// size from the origin, as a sketch chain's.
 #[must_use]
@@ -548,6 +670,113 @@ pub fn loop_turn(points: &[Point3], dir: Vec3) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A flat sheet z = 0 with its normal up. A point on it, and one 3 above it, are over it; one
+    /// 3 beside its edge at (20, 0, 0) is not, nor one 3 above and 3 beside. Of two feet the
+    /// nearer is taken.
+    #[test]
+    fn a_point_beside_a_face_is_not_over_it() {
+        let sample = |at: Vec3, feet: &[Vec3]| Sample {
+            at,
+            feet: feet.iter().map(|f| (*f, Vec3::Z)).collect(),
+        };
+        let edge = Vec3::new(20.0, 0.0, 0.0);
+        let over = |at: Vec3, foot: Vec3| lies(&sample(at, &[foot]), 1e-6).unwrap().over;
+        assert!(over(edge, edge));
+        assert!(over(edge + Vec3::Z * 3.0, edge));
+        assert!(!over(edge + Vec3::X * 3.0, edge));
+        assert!(!over(edge + Vec3::X * 3.0 + Vec3::Z * 3.0, edge));
+        assert!(lies(&sample(edge, &[]), 1e-6).is_none());
+        let two = sample(Vec3::new(20.0, 0.0, 3.0), &[Vec3::ZERO, edge]);
+        let nearest = lies(&two, 1e-6).unwrap();
+        assert_eq!((nearest.foot, nearest.off, nearest.over), (1, 3.0, true));
+    }
+
+    /// A tangent 3 across and 4 up a sweep along z runs on across it, along x. The point (7, 5, 6)
+    /// is then 6 on from the end (1, 2, 3) and 3 up, whatever it is to the side. A tangent along the
+    /// sweep has no run-on.
+    #[test]
+    fn a_run_on_is_told_across_the_sweep_and_up_it() {
+        let (way, climb) = way_across(Vec3::new(3.0, 0.0, 4.0), Vec3::Z).unwrap();
+        assert!((way - Vec3::X).length() < 1e-15);
+        assert!((climb - 4.0 / 3.0).abs() < 1e-15);
+        let (at, p) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(7.0, 5.0, 6.0));
+        assert_eq!(on_and_up(at, Vec3::X, Vec3::Z, p), [6.0, 3.0]);
+        // 6 on, the run-on has climbed 8: that point is 5 below it, one 8 up is on it.
+        assert!((over_run_on([6.0, 3.0], climb) + 5.0).abs() < 1e-14);
+        assert!(over_run_on([6.0, 8.0], climb).abs() < 1e-14);
+        assert_eq!(way_across(Vec3::Z * -2.0, Vec3::Z), None);
+        assert_eq!(way_across(Vec3::ZERO, Vec3::Z), None);
+    }
+
+    /// A curve on a tube of radius 10 swept through it meets it again 20 on: the sheet ends half
+    /// way, 10. One 2 outside meets it at 2 and again at 22: half way from the one to the other,
+    /// 12. With nothing else to meet the sheet has no end. Where the next meeting of one point
+    /// (at 5, so half way 2.5) comes before another's own (at 4) no one span parts them.
+    #[test]
+    fn a_sheet_ends_half_way_from_its_own_meeting_to_the_next() {
+        let at = |off: f64, ahead: &[f64], behind: &[f64]| Crossing {
+            off,
+            slant: 1.0,
+            ahead: ahead.to_vec(),
+            behind: behind.to_vec(),
+        };
+        let inf = f64::INFINITY;
+        assert_eq!(
+            span_over_faces(&[at(0.0, &[], &[20.0])], 1e-6),
+            Some([-10.0, inf])
+        );
+        assert_eq!(
+            span_over_faces(&[at(2.0, &[], &[2.0, 22.0])], 1e-6),
+            Some([-12.0, inf])
+        );
+        assert_eq!(
+            span_over_faces(&[at(3.0, &[3.0], &[]), at(0.0, &[0.0], &[])], 1e-6),
+            Some([-inf, inf])
+        );
+        assert_eq!(
+            span_over_faces(&[at(4.0, &[4.0], &[]), at(0.0, &[5.0], &[])], 1e-6),
+            None
+        );
+    }
+
+    /// A point 25 off the faces has its own meeting at 25: another at 45, nearer than twice that, is
+    /// the next one all the same, and the sheet ends half way, at 35. Inside a tube of radius 10, 2
+    /// off its axis, a point is 8 from the near wall and 12 from the far one: the sheet ends 6 up,
+    /// short of the far wall. On the axis both walls are 10 away, and neither is its own.
+    #[test]
+    fn a_second_meeting_within_twice_the_first_is_the_next_one() {
+        let at = |off: f64, ahead: &[f64], behind: &[f64]| Crossing {
+            off,
+            slant: 1.0,
+            ahead: ahead.to_vec(),
+            behind: behind.to_vec(),
+        };
+        let inf = f64::INFINITY;
+        assert_eq!(
+            span_over_faces(&[at(25.0, &[25.0, 45.0], &[])], 1e-6),
+            Some([-inf, 35.0])
+        );
+        assert_eq!(
+            span_over_faces(&[at(25.0, &[], &[45.0, 25.0])], 1e-6),
+            Some([-35.0, inf])
+        );
+        assert_eq!(
+            span_over_faces(&[at(8.0, &[12.0], &[8.0])], 1e-6),
+            Some([-inf, 6.0])
+        );
+        assert_eq!(span_over_faces(&[at(10.0, &[10.0], &[10.0])], 1e-6), None);
+        // Two faces met at the edge between them, and a curve on the faces told from both sides, are
+        // one meeting.
+        assert_eq!(
+            span_over_faces(&[at(5.0, &[5.0, 5.0 + 1e-7], &[])], 1e-6),
+            Some([-inf, inf])
+        );
+        assert_eq!(
+            span_over_faces(&[at(0.0, &[0.0], &[0.0, 20.0])], 1e-6),
+            Some([-10.0, inf])
+        );
+    }
     use crate::math::det;
     use crate::math::{PI, TWO_PI};
 
@@ -581,6 +810,28 @@ mod tests {
         assert_eq!(
             sweep_direction(&s, Some(Vec3::new(0.0, 0.0, -4.0))).unwrap(),
             -Vec3::Z
+        );
+    }
+
+    /// Round a cylinder about z, the sweep along x: a curve from -80° to 80° does not turn back;
+    /// one to 90° does, where the sweep runs along the face, and so does one to 135°.
+    #[test]
+    fn a_curve_more_than_half_way_round_turns_back() {
+        let round = |to: f64| -> Vec<Sample> {
+            (-4..=4)
+                .map(|i| {
+                    let (s, c) = det::sin_cos((to * f64::from(i) / 4.0).to_radians());
+                    let n = Vec3::new(c, s, 0.0);
+                    sample(n * 10.0, &[(n * 10.0, n)])
+                })
+                .collect()
+        };
+        assert!(!turns_back(&round(80.0), Vec3::X));
+        assert!(turns_back(&round(90.0), Vec3::X));
+        assert!(turns_back(&round(135.0), Vec3::X));
+        assert!(
+            !turns_back(&[sample(Vec3::ZERO, &[])], Vec3::X),
+            "no foot, nothing to turn"
         );
     }
 

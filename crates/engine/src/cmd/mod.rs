@@ -548,6 +548,7 @@ mod solid_sweep;
 mod split_files;
 pub mod state;
 mod surface;
+pub(crate) use surface::PLANE_KEYS;
 mod surface_analysis;
 pub use surface_analysis::ThicknessJob;
 pub use surface_tspline::{
