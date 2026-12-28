@@ -1934,6 +1934,9 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // What the features warn of while they build: the sheet metal hardware dialog says so.
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+    // Wrap to Face is no feature with a warning: what it says of its curves is in its reply.
+    let wrap = cmds.iter().zip(&p.replies).find(|((command, _), _)| command == crate::dialogs_wrap::COMMAND);
+    b.warning = b.warning.take().or_else(|| crate::dialogs_wrap::said(wrap?.1));
     // Read from the result, as a timeline edit's reply carries no warning.
     let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
@@ -3211,7 +3214,7 @@ pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
                 | crate::dialogs::Kind::InsertDrawing(_)
                 | crate::dialogs::Kind::InsertAirfoil(_)
                 | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(_))
-                | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Helix(_))
+                | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Helix(_) | crate::dialogs_surface::Surf::Wrap(_))
         ) && d.previews()
     }) {
         return;

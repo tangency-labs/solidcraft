@@ -126,6 +126,7 @@ pub mod dialogs_tspline;
 pub mod dialogs_urdf;
 pub mod dialogs_view_dxf;
 pub mod dialogs_weld;
+mod dialogs_wrap;
 pub mod dim_view;
 #[cfg(test)]
 mod dimension_create_ui_tests;

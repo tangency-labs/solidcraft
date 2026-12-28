@@ -172,6 +172,7 @@ fn takes_drawing_line_type(id: &str) -> bool {
                 | "sketch.intersect"
                 | "sketch.include_3d"
                 | "sketch.project_to_surface"
+                | "sketch.wrap_to_face"
                 | "sketch.intersection_curve"
                 | "sketch.spun_profile"
                 | "sketch.isoparametric_curve"
@@ -1652,6 +1653,7 @@ mod tests {
             "sketch.intersect",
             "sketch.include_3d",
             "sketch.project_to_surface",
+            "sketch.wrap_to_face",
             "sketch.intersection_curve",
             "sketch.spun_profile",
             "sketch.isoparametric_curve",

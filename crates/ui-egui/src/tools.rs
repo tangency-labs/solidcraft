@@ -39,12 +39,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "it switches the Line tool that is already out between lines and arcs",
         })
     },
-    || {
-        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
-            command: "sketch.wrap_to_face",
-            reason: "takes the sketch, the face and the place on it as parameters",
-        })
-    },
+    crate::dialogs_wrap::registration,
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];

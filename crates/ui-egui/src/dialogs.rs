@@ -1367,6 +1367,8 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         let offset = (id == crate::dialogs_offset_curve::COMMAND).then(|| crate::dialogs_offset_curve::status(&reply)).flatten();
         // The turns and pitch the helix made, which its end angle can round.
         let offset = offset.or_else(|| (id == crate::dialogs_helix::COMMAND).then(|| crate::dialogs_helix::status(&reply)).flatten());
+        // What Wrap to Face says of its curves: that they can lie over each other.
+        let offset = offset.or_else(|| (id == crate::dialogs_wrap::COMMAND).then(|| crate::dialogs_wrap::said(&reply)).flatten());
         // A feature kept in its failed state (Allow acceptance of failed features, #34504).
         let failed = reply.get("error").and_then(Value::as_str).map(str::to_owned);
         // What an edit has to say of its feature: an older loft that follows its rails from now on.
@@ -2752,7 +2754,8 @@ impl Dialog {
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
     /// either, so the Face pick stays active. Align's Bodies is optional too (what the From pick
     /// is on moves): it is not visited, nor is a Tangent Plane's At point. A Joint side's snap between two faces is optional
-    /// too, so a face pick goes on to the next face, not to the snap (#29708).
+    /// too, so a face pick goes on to the next face, not to the snap (#29708). So is Wrap to Face's
+    /// place on the face.
     fn advance(&mut self) {
         let count = self.visible_input_count();
         let circled = (0..count).any(|index| crate::hole_refs::hidden_input(self, index));
@@ -2761,6 +2764,7 @@ impl Dialog {
                 || ((index == 0 || index >= 3) && matches!(self.kind, Kind::Align { .. }))
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
+                || crate::dialogs_wrap::optional(&self.inputs[index])
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
@@ -9959,6 +9963,7 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         // curve, so a new Offset Curve adds one of its own.
         (Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(o)), _) => o.link = None,
         (Kind::Surface(crate::dialogs_surface::Surf::Helix(o)), _) => o.link = None,
+        (Kind::Surface(crate::dialogs_surface::Surf::Wrap(o)), _) => o.edited = None,
         // The Continuity row and Join come back; each curve's own continuity and strength were
         // kept on that dialog's picks, so a new one starts with its own (#24168 review).
         (
@@ -10144,7 +10149,7 @@ fn saved_rows(d: &Dialog, key: &str) -> Vec<(Sel, Value)> {
 /// input's key), so a reference that no selection chip can show does not ask for one (#28024).
 fn input_needs_pick(d: &Dialog, index: usize) -> bool {
     let Some(input) = d.inputs.get(index) else { return false };
-    if !input.items.is_empty() || crate::dialogs_move::optional_pivot(&d.kind, index) {
+    if !input.items.is_empty() || crate::dialogs_move::optional_pivot(&d.kind, index) || crate::dialogs_wrap::optional(input) {
         return false;
     }
     // A list parameter takes everything picked: `feature_commands` never falls back for it.

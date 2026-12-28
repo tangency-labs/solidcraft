@@ -428,6 +428,7 @@ pub const SECTIONS: &[Section] = &[
             "sketch.intersect",
             "sketch.include_3d",
             "sketch.project_to_surface",
+            "sketch.wrap_to_face",
             "sketch.intersection_curve",
             "sketch.spun_profile",
             "sketch.isoparametric_curve",

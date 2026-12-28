@@ -21,7 +21,8 @@ const WRAP_CONTRACT: TypedContract<WrapParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] =
     &[CommandSpec::new("sketch.wrap_to_face", "Wrap to Face", crate::checked!("sketch.wrap_to_face", wrap_to_face))
-        .icon("project_surface")
+        .at("SKETCH", "REFERENCE")
+        .icon("wrap_to_face")
         .enabled(in_sketch)
         .contract(&WRAP_CONTRACT)
         .output(output_schema_for::<WrapResult>)

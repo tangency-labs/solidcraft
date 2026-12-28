@@ -172,6 +172,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts),
             /// A helix wound on a cylindrical or conical face, into the sketch being edited.
             Helix(crate::dialogs_helix::HelixOpts),
+            /// A flat sketch wrapped round a cylindrical or conical face, into the sketch being edited.
+            Wrap(crate::dialogs_wrap::WrapOpts),
             /// The solid's proposed wall pairs, the limit and the options (#11439).
             Midsurface(crate::dialogs_midsurface::MidOpts),
             /// `rail_fit`: how the guide rails reshape the sections (an index into the sweep dialog's
@@ -268,6 +270,7 @@ impl Surf {
             Surf::Sweep(_) => "SURFACE SWEEP",
             Surf::OffsetCurve(_) => "OFFSET CURVE",
             Surf::Helix(_) => "cmd.sketch.helix",
+            Surf::Wrap(_) => "cmd.sketch.wrap_to_face",
             Surf::Midsurface(_) => "MIDSURFACE",
             Surf::Loft { .. } => "SURFACE LOFT",
             Surf::Blend { .. } => "BLEND SURFACE",
@@ -765,6 +768,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
         }
         Surf::OffsetCurve(_) => crate::dialogs_offset_curve::inputs(),
         Surf::Helix(_) => crate::dialogs_helix::inputs(),
+        Surf::Wrap(_) => crate::dialogs_wrap::inputs(),
         Surf::Midsurface(_) => crate::dialogs_midsurface::inputs(),
         Surf::Patch { .. } => {
             vec![
@@ -823,6 +827,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             Surf::OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts::new(crate::dialogs::length_default(&app.session, "5")))
         }
         "sketch.helix" => Surf::Helix(crate::dialogs_helix::HelixOpts::new(crate::dialogs::length_default(&app.session, "5"))),
+        crate::dialogs_wrap::COMMAND => Surf::Wrap(crate::dialogs_wrap::WrapOpts::default()),
         "surface.midsurface" => Surf::Midsurface(crate::dialogs_midsurface::MidOpts::default()),
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
         "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, crown: 0.0, join: false, curves: Vec::new() },
@@ -1151,6 +1156,8 @@ pub(crate) fn rows(
         Surf::RefinedWeld | Surf::Unstitch | Surf::ReverseNormal => {}
         // Its rows ask the engine for the proposal: drawn by the dense dialog, which holds the app.
         Surf::Midsurface(_) => {}
+        // Its rows name both sketches: drawn there too.
+        Surf::Wrap(_) => {}
     }
     enter
 }
@@ -2165,6 +2172,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         }
         Surf::OffsetCurve(o) => crate::dialogs_offset_curve::command(app, o, inputs)?,
         Surf::Helix(o) => crate::dialogs_helix::command(app, o, inputs)?,
+        Surf::Wrap(o) => crate::dialogs_wrap::command(app, o, inputs)?,
         Surf::Midsurface(o) => crate::dialogs_midsurface::command(o, inputs)?,
         Surf::SplitFace { direction, keep_direction } => {
             if extra.contains_key(SPLIT_MISSING_TARGET) {
