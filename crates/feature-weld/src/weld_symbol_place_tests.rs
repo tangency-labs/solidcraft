@@ -627,6 +627,18 @@ fn a_symbol_gives_the_size_and_the_lengths_built() {
     assert_eq!(shown(&plain, &[]).arrow_side.unwrap().size, Some(Size::Throat(3.0)));
     let words = plain.notices_in_words(&reduced);
     assert!(matches!(&words[..], [w] if w.contains("a 3.00 mm") && w.contains("a 1.41 mm") && w.contains("symbol editor")), "{words:?}");
+    // the size drawn as a value, by the same words (w868): 0.47 x 3 = 1.41
+    let fits = plain.sizes_that_fit(&reduced);
+    assert!(matches!(&fits[..], [(w, fit)] if *w == words[0] && fit.key == "a" && (fit.fits - 1.41).abs() < 1e-9), "{fits:?}");
+    assert!(plain.sizes_that_fit(&[]).is_empty());
+    let at = |s: &WeldSettings, fits: &[crate::weld_build::SizeFit], unit| s.at_fits(fits, [std::f64::consts::SQRT_2; 2], unit).map(|s| s.size["a"]);
+    assert_eq!(at(&plain, &fits.iter().map(|(_, fit)| *fit).collect::<Vec<_>>(), 1.0), Some(1.41));
+    // a leg of 3.0 that fits is a throat of 3 / 1.41421 = 2.1213: 2.12; in inches 0.083516, so 0.0835 x 25.4 = 2.1209
+    let leg = [WeldNotice::JointsTooNarrow { count: 1, fits: Some(3.0) }.fit().unwrap()];
+    assert_eq!(at(&plain, &leg, 1.0), Some(2.12));
+    assert!((at(&plain, &leg, 25.4).unwrap() - 2.1209).abs() < 1e-9);
+    // a leg of 4.5 is a throat of 3.18: the 3 asked fits, nothing changes
+    assert_eq!(at(&plain, &[WeldNotice::JointsTooNarrow { count: 1, fits: Some(4.5) }.fit().unwrap()], 1.0), None);
     let mut by_hand = plain.symbol().unwrap();
     by_hand.arrow_side.as_mut().unwrap().size = Some(Size::Throat(2.0));
     assert_eq!(plain.symbol_as_built(Some(&by_hand), &reduced, 1.0), Some(by_hand.clone()));

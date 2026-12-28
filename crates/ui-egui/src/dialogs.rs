@@ -731,6 +731,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Weld(Box<crate::dialogs_weld::WeldDialog>),
             /// Dogbone reliefs in inside corners (`dialogs_dogbone`).
             Dogbone(crate::dialogs_dogbone::Dogbone),
+            /// The data of several welds at once (`dialogs_weld_several`).
+            WeldsEdit(Box<crate::dialogs_weld_several::Form>),
             /// Tab and Slot (`dialogs_tab_slot`).
             TabSlot(crate::dialogs_tab_slot::TabSlot),
             /// Living Hinge (`dialogs_living_hinge`).
@@ -1987,6 +1989,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_weld::start(app, id))
                     .or_else(|| crate::dialogs_dogbone::start(app, id))
                     .or_else(|| crate::dialogs_tab_slot::start(app, id))
+                    .or_else(|| crate::dialogs_weld_several::start(app, id))
                     .or_else(|| crate::dialogs_cell_grid::start(app, id))
                     .or_else(|| crate::dialogs_living_hinge::start(app, id))
                     .or_else(|| crate::dialogs_rotate_member::start(app, id))
@@ -5105,6 +5108,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::EndPlate(_) => "ui.end_plate_title",
         Kind::Weld(_) => "cmd.weld.create",
         Kind::Dogbone(_) => "ui.dogbone_title",
+        Kind::WeldsEdit(_) => "cmd.weld.edit",
         Kind::TabSlot(_) => "ui.tab_slot_title",
         Kind::CellGrid(_) => "ui.cell_grid_title",
         Kind::LivingHinge(_) => "ui.living_hinge_title",
@@ -10005,6 +10009,9 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::ModelGdt(k) = &d.kind {
         return crate::model_gdt::run(app, k, &d.inputs);
     }
+    if let Kind::WeldsEdit(form) = &d.kind {
+        return crate::dialogs_weld_several::run(app, form);
+    }
     if let Kind::ViewDxf { dashed, tolerance, zero_origin } = &d.kind {
         return crate::dialogs_view_dxf::run(app, *dashed, *tolerance, *zero_origin);
     }
@@ -12580,6 +12587,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         // with the picks in the view and the weld it replaces: OK places what the preview shows
         Kind::Weld(_) => return crate::dialogs_weld::request(d).map(|p| vec![("weld.create".into(), p)]),
         Kind::Dogbone(k) => return crate::dialogs_dogbone::commands(app, k, &d.inputs, &d.extra),
+        Kind::WeldsEdit(k) => return Ok(crate::dialogs_weld_several::commands(app, k)),
         Kind::TabSlot(k) => return crate::dialogs_tab_slot::commands(app, k, &d.inputs, &d.extra),
         Kind::CellGrid(k) => return crate::dialogs_cell_grid::commands(app, k, &d.inputs, &d.extra),
         Kind::LivingHinge(k) => return crate::dialogs_living_hinge::commands(app, k, &d.inputs, &d.extra),

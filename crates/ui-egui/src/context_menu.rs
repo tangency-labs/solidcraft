@@ -412,6 +412,7 @@ pub enum RenameWhat {
     Selection(String),
     Joint(u64),
     SavedSection(String),
+    Weld(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -3271,7 +3272,10 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         }
         "ui.insertBrowse" => app.pick_design_to_insert(),
         "ui.weldEdit" => {
-            if let Some(id) = p.get("weld").and_then(Value::as_u64) {
+            let several: Vec<u64> = p.get("welds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+            if several.len() > 1 {
+                crate::dialogs_weld_several::edit(app, several);
+            } else if let Some(id) = p.get("weld").and_then(Value::as_u64) {
                 crate::dialogs_weld::edit(app, id);
             }
         }
@@ -3570,6 +3574,11 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
         start_rename(app, RenameWhat::TimelineGroup(*g), at);
         return true;
     }
+    // One weld picked, by its row or its bead in the view: it has no selection of its own either.
+    if let [w] = crate::browser::selected_welds(app)[..] {
+        start_rename(app, RenameWhat::Weld(w), at);
+        return true;
+    }
     // One joint picked in the browser or the History, with nothing else selected.
     if app.session.selection.is_empty()
         && app.tree.picked_components.is_empty()
@@ -3624,6 +3633,7 @@ pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
         RenameWhat::Selection(v) => v.clone(),
         RenameWhat::SavedSection(s) => s.clone(),
         RenameWhat::Joint(j) => doc.assembly.joints.iter().find(|x| x.id == *j).map(|x| x.name.clone()).unwrap_or_default(),
+        RenameWhat::Weld(w) => doc.welds.iter().find(|x| x.id == *w).map(|x| x.name()).unwrap_or_default(),
     };
     app.menu.rename = Some(Rename { what, text, at, focused: false, inline: false, inline_id: None, session: app.session.uid });
 }
@@ -3638,7 +3648,8 @@ pub(crate) fn start_inline_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2
 
 pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String> {
     let name = r.text.trim().to_string();
-    if name.is_empty() {
+    // (a weld with no name shows its number again)
+    if name.is_empty() && !matches!(r.what, RenameWhat::Weld(_)) {
         return Ok(());
     }
     let result = match &r.what {
@@ -3671,6 +3682,7 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
         RenameWhat::Selection(v) => app.run("named_selection.rename", json!({ "selection": v, "name": name })).map(|_| ()),
         RenameWhat::SavedSection(s) => app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ()),
         RenameWhat::Joint(j) => app.run("joint.edit", json!({ "joint": j, "name": name })).map(|_| ()),
+        RenameWhat::Weld(w) => app.run("weld.rename", json!({ "id": w, "name": name })).map(|_| ()),
     };
     // The command's own status line explains a refusal; the caller decides whether to keep the
     // editor open on it.

@@ -306,13 +306,14 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
             let centre = egui::pos2(rect.left() + t.space_6, rect.center().y);
             kit::disclosure(ui.painter(), centre, *expanded, t.form_dim);
-            ui.painter().text(
-                egui::pos2(centre.x + t.space_14 / 2.0 + t.space_6, centre.y),
-                egui::Align2::LEFT_CENTER,
-                label,
-                kit::type_face::semibold(t.font_label),
-                t.form_ink,
-            );
+            let left = centre.x + t.space_14 / 2.0 + t.space_6;
+            let look = egui::TextFormat::simple(kit::type_face::semibold(t.font_label), t.form_ink);
+            let mut job = egui::text::LayoutJob::single_section(label.to_owned(), look);
+            job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - left).max(0.0));
+            let galley = ui.painter().layout_job(job);
+            let response = if galley.elided { kit::BackingTooltipExt::backing_on_hover_text(response, label) } else { response };
+            let at = egui::Align2::LEFT_CENTER.align_size_within_rect(galley.size(), rect.with_min_x(left)).min;
+            ui.painter().galley(at, galley, t.form_ink);
             response.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), *expanded, label));
             ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(*expanded));
             if response.clicked() {

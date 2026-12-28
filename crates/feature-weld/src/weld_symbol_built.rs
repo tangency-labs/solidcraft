@@ -983,6 +983,28 @@ impl WeldSettings {
     /// The builder's `notices` of this weld in words, for the user: [`WeldNotice::text`], with the
     /// size asked and the size drawn where one was made smaller, and the side where it is one of two.
     pub fn notices_in_words(&self, notices: &[WeldNotice]) -> Vec<String> {
+        self.words_and_fits(notices, &mut Vec::new(), &mut Vec::new())
+    }
+
+    /// The sizes that fit, for each of [`Self::notices_in_words`] that tells of a size too large, by its words: one for
+    /// each size typed.
+    pub fn sizes_that_fit(&self, notices: &[WeldNotice]) -> Vec<(String, SizeFit)> {
+        let mut fits = Vec::new();
+        self.words_and_fits(notices, &mut fits, &mut Vec::new());
+        fits
+    }
+
+    /// Those of [`Self::notices_in_words`] the panel words in the user's language, each by its words here and as what it
+    /// tells, sentence by sentence ([`Told`], all its values in `words`).
+    pub fn notices_told(&self, notices: &[WeldNotice]) -> Vec<(String, Vec<Told>)> {
+        let mut told = Vec::new();
+        self.words_and_fits(notices, &mut Vec::new(), &mut told);
+        told
+    }
+
+    /// [`Self::notices_in_words`], with [`Self::sizes_that_fit`] put in `fits` and [`Self::notices_told`] in `told_as`.
+    fn words_and_fits(&self, notices: &[WeldNotice], fits: &mut Vec<(String, SizeFit)>, told_as: &mut Vec<(String, Vec<Told>)>) -> Vec<String> {
+        let sentence = |code: &'static str, words: Vec<(&'static str, String)>| Told { code, values: Vec::new(), words };
         let laid = self.sides_built(notices);
         let is = laid.as_ref().unwrap_or(self);
         // (told as typed, on the face: not the size where the sheets meet)
@@ -1014,6 +1036,15 @@ impl WeldSettings {
                 continue;
             }
             if !notice.of_size() {
+                fits.extend(notice.fit().map(|fit| (text.clone(), fit)));
+                if let Some(first) = notice.told_in_preview() {
+                    let then = match notice {
+                        WeldNotice::OtherSideNotBuilt { .. } if one_side => Some("symbol_arrow_side_only"),
+                        WeldNotice::ArrowSideNotBuilt { .. } if one_side => Some("symbol_other_side_only"),
+                        _ => None,
+                    };
+                    told_as.push((text.clone(), std::iter::once(first).chain(then.map(|code| sentence(code, Vec::new()))).collect()));
+                }
                 out.push(text);
                 continue;
             }
@@ -1062,6 +1093,26 @@ impl WeldSettings {
                 };
                 // (said once of several joints, or of both sides)
                 if !out.contains(&text) {
+                    // (the sides told apart, and a size melted through its sheets, stay in these words)
+                    let symbol = || sentence(if set { "symbol_keeps_by_hand" } else { "symbol_shows_drawn" }, Vec::new());
+                    let parts = match (notice, &sizes[i]) {
+                        _ if !alike || melted => None,
+                        (WeldNotice::SizeReduced { .. }, [Some(asked), Some(now)]) if asked != now => {
+                            let code = if on_some { "size_too_large_some" } else { "size_too_large" };
+                            Some(vec![sentence(code, vec![("asked", asked.clone()), ("now", now.clone())]), symbol()])
+                        }
+                        (WeldNotice::LegCapped { .. }, [Some(asked), Some(now)]) if asked != now => notice
+                            .told_in_preview()
+                            .map(|first| vec![first, sentence("size_drawn", vec![("asked", asked.clone()), ("now", now.clone())]), symbol()]),
+                        _ => notice.told_in_preview().map(|first| vec![first]),
+                    };
+                    told_as.extend(parts.map(|parts| (text.clone(), parts)));
+                    if matches!(notice, WeldNotice::SizeReduced { .. } | WeldNotice::LegCapped { .. }) {
+                        // (one side alone built: the arrow side is the one missing, or the other)
+                        let missing = one_side.then(|| notices.iter().any(|n| matches!(n, WeldNotice::ArrowSideNotBuilt { .. })));
+                        let other = if alike { missing } else { Some(i == 1) };
+                        fits.extend(SizeFit::drawn(&asked[i].size, &drawn[i], other).map(|fit| (text.clone(), fit)));
+                    }
                     out.push(text);
                 }
             }

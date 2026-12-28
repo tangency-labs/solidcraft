@@ -419,6 +419,36 @@ fn weld_type(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, event: &mut 
     }
 }
 
+/// What is kept with the weld beside its tail: the treatment and the testing note. Folded, its row says what is set.
+fn data(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    let (preheat, pwht) = (tr!("ui.weld.data.preheat"), tr!("ui.weld.data.pwht"));
+    let (low_hydrogen, note) = (tr!("ui.weld.data.low_hydrogen"), tr!("ui.weld.data.test_note"));
+    let texts = [(preheat, &state.preheat), (pwht, &state.pwht), (note, &state.ndt_note)];
+    let mut set: Vec<String> =
+        texts.iter().filter(|(_, text)| !text.trim().is_empty()).map(|(name, text)| format!("{name}: {}", text.trim())).collect();
+    if state.low_hydrogen {
+        set.push(low_hydrogen.to_owned());
+    }
+    let label = if set.is_empty() { tr!("ui.weld.data.none").to_owned() } else { set.join(" · ") };
+    let folded = crate::tool_form::Accessory::Disclosure { label: &label, expanded: &mut state.data_open };
+    render(sink, [Field::accessory("weld_data_open", folded).target("weld:data")]);
+    if !state.data_open {
+        return;
+    }
+    // (asked for already, it stays there to be taken off)
+    let asks = state.low_hydrogen || WeldPanelState::has_consumable(&state.process);
+    let mut rows = vec![Field::text("weld_preheat", preheat, &mut state.preheat, "min 100 °C"), Field::text("weld_pwht", pwht, &mut state.pwht, "")];
+    if asks {
+        rows.push(Field::toggle("weld_low_hydrogen", low_hydrogen, &mut state.low_hydrogen));
+    }
+    rows.push(Field::text("weld_test_note", note, &mut state.ndt_note, ""));
+    rows.push(Field::hint("weld_data_hint", tr!("ui.weld.data.hint")));
+    render(sink, rows);
+    one_line(&mut state.preheat, 64);
+    one_line(&mut state.pwht, 128);
+    one_line(&mut state.ndt_note, 256);
+}
+
 /// The tail: how the weld is made and checked. Kept with the weld.
 fn tail(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     use solidcraft_engine::doc::weld::{POSITIONS, QUALITY_STANDARDS};
@@ -471,6 +501,7 @@ fn tail(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
             Field::text("symbol_note", "Note", &mut state.tail_text, ""),
         ],
     );
+    data(sink, state);
     one_line(&mut state.filler, 128);
     one_line(&mut state.wps, 64);
     one_line(&mut state.tail_text, 256);

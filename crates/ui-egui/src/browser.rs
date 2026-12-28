@@ -3670,6 +3670,7 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
                 selected: picked.contains(&id),
                 emphasis,
                 tip: problem.as_deref(),
+                rename: true,
                 status: lost.then_some(Status::Warning),
                 ..Default::default()
             },
@@ -3685,7 +3686,10 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
         }
         if r.double {
             crate::dialogs_weld::edit(app, id);
+        } else if r.slow_rename && app.dialog.is_none() {
+            start_inline_rename(app, crate::context_menu::RenameWhat::Weld(id), r.name_at());
         }
+        inline_rename(app, rows.ui(), r.name_at(), &label);
         if let Some(p) = r.secondary {
             right_click_weld(app, id, false);
             acts.menu = Some((p, Target::Weld { id }));
@@ -4437,6 +4441,12 @@ pub fn weld_items(app: &SolveApp, id: u64) -> Vec<Item> {
         isolate_welds_item(app, &ids),
         review_item(&welds),
     ];
+    // (several picked: their data in one form, W65)
+    if ids.len() > 1
+        && let Some(edit) = items.first_mut()
+    {
+        *edit = Item::action("ui.weldEdit", tr!("cmd.weld.edit"), "weld").with(json!({ "welds": ids }));
+    }
     // a symbol deleted from the model comes back from its weld's menu
     if !deleted.is_empty() {
         items.push(Item::action("weld.symbol.delete", tr!("ui.weld.add_symbol"), "weld").with(json!({ "ids": deleted, "restore": true })));
@@ -4445,6 +4455,8 @@ pub fn weld_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let label = if ids.len() > 1 { tr!("ui.weld.to_bodies") } else { tr!("ui.weld.to_body") };
     items.push(weld_to_bodies_item(app, label, &ids));
     items.push(Item::sep());
+    // (a name is one weld's own)
+    items.push(Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "weld": id })).on_if(ids.len() == 1));
     items.push(Item::action("ui.weldDelete", "Delete", "delete").key("Del").with(json!({ "welds": ids })));
     items
 }
@@ -4519,12 +4531,41 @@ fn weld_folder_items(app: &SolveApp, folder: &str) -> Vec<Item> {
         items.push(status);
         let ids: Vec<u64> = app.session.doc.welds.iter().map(|w| w.id).collect();
         items.push(weld_to_bodies_item(app, tr!("ui.weld.to_bodies"), &ids));
+        items.push(execution_class_item(app));
+        // greyed out where the welds are W1 to Wn already, in the order they were made
+        let mut order: Vec<(u64, u32)> = app.session.doc.welds.iter().map(|w| (w.id, w.number)).collect();
+        order.sort_unstable();
+        let in_order = order.iter().zip(1..).all(|((_, number), n)| *number == n);
+        items.push(Item::action("weld.renumber", tr!("cmd.weld.renumber"), "weld").on_if(!in_order));
     }
     items
 }
 
-/// A weld symbol's menu in the Annotations folder (W87): Suppress its weld, Show/Hide the symbol,
-/// Delete the symbol (the bead stays), for every picked weld when its weld is one of them.
+/// Rename Weld from the command search: the name box for the one weld picked, else what to do first is said.
+pub(crate) fn rename_picked_weld(app: &mut SolveApp) {
+    if let [weld] = selected_welds(app)[..] {
+        let at = app.viewport.rect.map(|view| view.center()).unwrap_or_default();
+        crate::context_menu::start_rename(app, crate::context_menu::RenameWhat::Weld(weld), at);
+    } else {
+        app.set_localized_status(tr!("ui.weld.rename_pick").to_string(), true);
+    }
+}
+
+/// Execution Class ▸ None, EXC1 to EXC4: the design's class to EN 1090-2 (W43), one for all its welds, ticked.
+fn execution_class_item(app: &SolveApp) -> Item {
+    use solidcraft_engine::doc::weld::ExecutionClass;
+    let choice = |label: &str, class: Option<ExecutionClass>| {
+        let params = class.map_or_else(|| json!({ "clear": true }), |c| json!({ "class": c.name() }));
+        let mut item = Item::action("weld.execution_class", label, "weld").with(params);
+        item.checked = Some(app.session.doc.weld_execution_class == class);
+        item
+    };
+    let mut menu = Item::action("ui.group.execution_class", tr!("cmd.weld.execution_class"), "weld");
+    menu.children = vec![choice(solidcraft_ui_text::tr_label("None"), None)];
+    menu.children.extend(ExecutionClass::ALL.map(|class| choice(class.name(), Some(class))));
+    menu
+}
+
 /// One Symbol with Several Arrows for welds `ids` (W51), at the symbol of `id`, or Separate Symbols where they have one
 /// already. None where their symbols are not the same (one symbol is for identical welds: ISO 2553:2019 4.6.2), or for
 /// one weld without several spots.
@@ -4547,6 +4588,9 @@ fn one_symbol_item(app: &SolveApp, id: u64, ids: &[u64]) -> Option<Item> {
     };
     Some(Item::action("weld.symbol.place", label, "weld").with(json!({ "id": host, "with": joined })))
 }
+
+/// A weld symbol's menu in the Annotations folder (W87): Suppress its weld, Show/Hide the symbol, Rename its weld (one
+/// alone), Delete the symbol (the bead stays), for every picked weld when its weld is one of them.
 pub fn weld_symbol_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let ids = welds_acted_on(app, id);
     let suppressed = ids.iter().all(|i| app.session.doc.welds.iter().any(|w| w.id == *i && w.suppressed));
@@ -4557,6 +4601,7 @@ pub fn weld_symbol_items(app: &SolveApp, id: u64) -> Vec<Item> {
         other_weld_eye_item(app, "welds", &ids),
         new_weld_group_item("weld_symbols", &ids),
         Item::sep(),
+        Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "weld": id })).on_if(ids.len() == 1),
         Item::action("weld.symbol.delete", "Delete", "delete").with(json!({ "ids": ids })),
     ];
     // (after New Group)

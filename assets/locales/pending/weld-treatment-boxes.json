@@ -1,0 +1,10 @@
+{
+  "en": {
+    "ui.weld.data.hint": "Kept with the weld, in your own words. Not shown on the symbol.",
+    "ui.weld.data.low_hydrogen": "Low hydrogen",
+    "ui.weld.data.none": "Heat treatment, testing note",
+    "ui.weld.data.preheat": "Pre-heat",
+    "ui.weld.data.pwht": "Post-weld heat treatment",
+    "ui.weld.data.test_note": "Testing note"
+  }
+}

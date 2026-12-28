@@ -1990,20 +1990,39 @@ pub fn renumber(welds: &mut [WeldRecord]) {
         welds[i].number = n;
     }
 }
+/// Weld `id` is called `name` from now on, as the user typed it: W12 (or w12, or 12) is its number, and a label it had
+/// goes; anything else is a label shown in place of the number; nothing typed shows the number again.
+pub fn rename(welds: &mut [WeldRecord], id: u64, name: &str) -> Result<(), String> {
+    let name = name.trim();
+    let digits = name.strip_prefix(['W', 'w']).unwrap_or(name);
+    let is_number = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    if is_number {
+        // (more digits than a number holds are past the limit too)
+        set_number(welds, id, digits.parse().unwrap_or(u32::MAX))?;
+    }
+    set_label(welds, id, (!is_number && !name.is_empty()).then(|| name.to_owned()))
+}
 /// The number typed for weld `id` (W7 typed as W12); refused when another weld has it.
 pub fn set_number(welds: &mut [WeldRecord], id: u64, number: u32) -> Result<(), String> {
-    if !(1..=MAX_NUMBER).contains(&number) || welds.iter().any(|w| w.id != id && w.number == number) {
-        return Err(format!("W{number} is taken or out of range"));
+    if !(1..=MAX_NUMBER).contains(&number) {
+        return Err(format!("a weld's number is W1 to W{MAX_NUMBER}"));
+    }
+    if let Some(other) = welds.iter().find(|w| w.id != id && w.number == number) {
+        let shown = other.label.as_ref().map(|l| format!(" (it is shown as \"{l}\")")).unwrap_or_default();
+        return Err(format!("another weld has the number W{number} already{shown}: type a free number, or change that weld's first"));
     }
     welds.iter_mut().find(|w| w.id == id).ok_or("weld does not exist")?.number = number;
     Ok(())
 }
 /// A label shown in place of W<n> for weld `id`, or None for W<n> again; unique among the welds.
 pub fn set_label(welds: &mut [WeldRecord], id: u64, label: Option<String>) -> Result<(), String> {
-    if let Some(l) = &label
-        && (!label_valid(l) || welds.iter().any(|w| w.id != id && w.label.as_ref() == Some(l)))
-    {
-        return Err(format!("label must be one plain line of at most {MAX_LABEL_BYTES} bytes, not W<number>, and unique"));
+    if let Some(l) = &label {
+        if !label_valid(l) {
+            return Err(format!("a weld's name is one plain line of at most {MAX_LABEL_BYTES} bytes, and not W with a number"));
+        }
+        if let Some(other) = welds.iter().find(|w| w.id != id && w.label.as_ref() == Some(l)) {
+            return Err(format!("another weld (W{}) is called \"{l}\" already: type another name, or change that weld's first", other.number));
+        }
     }
     welds.iter_mut().find(|w| w.id == id).ok_or("weld does not exist")?.label = label;
     Ok(())

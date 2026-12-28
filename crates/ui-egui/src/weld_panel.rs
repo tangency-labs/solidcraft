@@ -61,6 +61,12 @@ types! {
     Interface, "interface", "weld_symbol_interface", Area, false, false, false, 4;
 }
 
+/// The processes a saved weld of type `weld_type` can be made with: each its ISO 4063 number and its name.
+pub(crate) fn processes_of(weld_type: &str) -> Vec<(&'static str, &'static str)> {
+    let info = TYPES.iter().find(|info| info.label.strip_prefix("ui.weld.type.") == Some(weld_type));
+    info.map(|info| sections::look::named(info.weld_type)).unwrap_or_default()
+}
+
 impl WeldType {
     /// Whether the type floats on sketch curves with no part (T79): spot and seam welds join
     /// sheets and plug and stud welds stand on a part, so a sketch only guides them.
@@ -564,6 +570,14 @@ pub struct WeldPanelState {
     pub weld_code: String,
     /// How the face is finished after welding, by its saved name (`WeldSettings::finishing`); empty: none.
     pub finishing: String,
+    /// Pre-heat and post-weld heat treatment in the user's words; empty: none. Low hydrogen is asked for.
+    pub preheat: String,
+    pub pwht: String,
+    pub low_hydrogen: bool,
+    /// The treatment the weld opened here was saved with.
+    pub(crate) treatment_saved: Option<solidcraft_engine::doc::weld::WeldTreatment>,
+    /// The rows of the treatment and the testing note are shown.
+    pub data_open: bool,
     /// The testing note; empty: none.
     pub ndt_note: String,
     /// A saved weld's testing methods with their extents, kept as they are when it is edited.
@@ -775,6 +789,11 @@ impl Default for WeldPanelState {
             joint_standard: String::new(),
             weld_code: String::new(),
             finishing: String::new(),
+            preheat: String::new(),
+            pwht: String::new(),
+            low_hydrogen: false,
+            treatment_saved: None,
+            data_open: false,
             ndt_note: String::new(),
             ndt_methods: std::collections::BTreeMap::new(),
             made: Vec::new(),

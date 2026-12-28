@@ -78,6 +78,7 @@ fn shape_of(settings: &WeldSettings) -> WeldSettings {
         finishing: None,
         filler: None,
         ndt: None,
+        treatment: None,
         density: None,
         ..settings.clone()
     }
@@ -1907,6 +1908,20 @@ impl Session {
         })
     }
 
+    /// Weld `id`'s settings at the sizes that fit, where its builder told that it made one smaller, left a joint out for
+    /// it or laid its face lower ([`Session::weld_notices`]). `None` where there is nothing to take over.
+    pub fn weld_at_fits(&self, id: u64) -> Option<WeldSettings> {
+        let settings = &self.doc.welds.iter().find(|w| w.id == id)?.settings;
+        let fits: Vec<_> = settings.sizes_that_fit(&self.weld_notices(id)?).into_iter().map(|(_, fit)| fit).collect();
+        if fits.is_empty() {
+            return None;
+        }
+        let world = self.world_state().ok()?;
+        let legs = weld_legs_per_throat(settings, &world).map(|k| k.unwrap_or(std::f64::consts::SQRT_2));
+        let unit = solidcraft_doc::expr::length_unit_or_mm(&self.doc.units);
+        settings.at_fits(&fits, legs, solidcraft_doc::expr::unit_info(unit).map_or(1.0, |(_, scale)| scale))
+    }
+
     /// The symbol standard weld `id` names where this version does not know it, as it is shown
     /// ([`WeldSettings::unknown_standard`]): the weld has no symbol and is held to ISO limits.
     pub fn weld_standard_unknown(&self, id: u64) -> Option<String> {
@@ -2997,6 +3012,19 @@ impl Session {
         }
         let left_out = solidcraft_doc::weld_follow::left_out_key(&self.doc);
         let mut rebuilt = false;
+        // only its name or number changed: the same beads under the new one (Renumber built every weld again). A
+        // suppressed weld's too, or two welds hold beads of one name
+        for weld in &self.doc.welds {
+            let name = weld.name();
+            let Some(b) = held.built.get_mut(&weld.id).filter(|b| b.name != name) else { continue };
+            for bead in b.beads.iter_mut().flatten() {
+                if let Some(rest) = bead.name.strip_prefix(b.name.as_str()) {
+                    bead.name = format!("{name}{rest}");
+                }
+            }
+            b.name = name;
+            rebuilt = true;
+        }
         let stale: Vec<Stale> = self
             .doc
             .welds

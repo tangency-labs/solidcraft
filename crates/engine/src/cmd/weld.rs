@@ -24,6 +24,8 @@ mod each_joint;
 const CREATE: TypedContract<WeldCreateParams> = TypedContract::new();
 const DELETE: TypedContract<WeldDeleteParams> = TypedContract::new();
 const EDIT: TypedContract<WeldEditParams> = TypedContract::new();
+const RENAME: TypedContract<crate::schema::weld::WeldRenameParams> = TypedContract::new();
+const RENUMBER: TypedContract<crate::schema::weld::WeldRenumberParams> = TypedContract::new();
 const EXECUTION_CLASS: TypedContract<WeldExecutionClassParams> = TypedContract::new();
 const SIZE_UP_TO: TypedContract<WeldSizeUpToParams> = TypedContract::new();
 const STATUS: TypedContract<WeldStatusParams> = TypedContract::new();
@@ -55,7 +57,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("ids: weld graphic identities; restore?: bool, the symbols come back → ids, deleted; the beads stay"),
     CommandSpec::new("weld.edit", "Edit Welds", crate::checked!("weld.edit", edit))
         .icon("weld").contract(&EDIT).output(output_schema_for::<WeldEdited>)
-        .params("ids: weld identities (1..1000); set?: {process?, position?, quality?, wps?, filler?, tail_text?, ndt?} as weld.create takes them; clear?: names of those fields to remove → edited: ids. All welds or none, one undo step; a symbol built from a weld's settings follows them, one given its own stays"),
+        .params("ids: weld identities (1..1000); set?: {process?, position?, quality?, wps?, filler?, tail_text?, ndt?} as weld.create takes them; clear?: names of those fields to remove. set also takes size?: {a: 5} (only the sizes a weld has, its others stay; a or z sizes a fillet by that one), face?, spans?: {count?, length_mm?, pitch_mm?} (what is left out stays; null: continuous) → edited: ids. All welds or none, one undo step; a symbol built from a weld's settings follows them, one given its own stays"),
+    CommandSpec::new("weld.rename", "Rename Weld", crate::checked!("weld.rename", rename))
+        .icon("rename").contract(&RENAME).output(output_schema_for::<crate::schema::weld::WeldRenamed>)
+        .params("id: weld identity; name: text: W12 (or 12) is its number, refused where another weld has it, and a label it had goes; anything else is a label of at most 16 bytes shown in place of the number, which stays; empty: the number is shown again → id, number, label?. One undo step, none when nothing changes"),
+    CommandSpec::new("weld.renumber", "Renumber Welds", crate::checked!("weld.renumber", renumber))
+        .icon("weld").contract(&RENUMBER).output(output_schema_for::<crate::schema::weld::WeldsRenumbered>)
+        .params("no parameters: every weld of the design is numbered W1 to Wn, in the order they were made; labels stay → renumbered: [{id, was, number}], the welds whose number changed. One undo step, none when nothing changes"),
     CommandSpec::new("weld.execution_class", "Execution Class", crate::checked!("weld.execution_class", execution_class))
         .icon("weld").contract(&EXECUTION_CLASS).output(output_schema_for::<WeldExecutionClass>)
         .params("class?: EXC1|EXC2|EXC3|EXC4, sets the design's execution class to EN 1090-2; clear?: true removes it; neither: reads it → execution_class (null when none). The class is saved as given; nothing is derived from it"),
@@ -382,10 +390,12 @@ fn insert_misplaced(settings: &WeldSettings) -> Option<String> {
         return Some("`root_insert`: a spacer or a consumable insert lies in a butt weld's root (ISO 2553:2019 Table 3 No. 8 and 9)".into());
     }
     match insert {
-        "spacer" if !both => Some("`root_insert` spacer: a spacer lies between the edges of a butt weld on both sides (ISO 2553:2019 Table 3 No. 8)".into()),
-        "consumable" if both || settings.penetration == "partial" => {
-            Some("`root_insert` consumable: it melts into the root bead of a full penetration butt weld on one side (ISO 2553:2019 Table 3 No. 9)".into())
+        "spacer" if !both => {
+            Some("`root_insert` spacer: a spacer lies between the edges of a butt weld on both sides (ISO 2553:2019 Table 3 No. 8)".into())
         }
+        "consumable" if both || settings.penetration == "partial" => Some(
+            "`root_insert` consumable: it melts into the root bead of a full penetration butt weld on one side (ISO 2553:2019 Table 3 No. 9)".into(),
+        ),
         "consumable" if settings.root_height.is_some() || !matches!(settings.root.as_str(), "as_welded" | "melt_through") => {
             Some("`root_insert` consumable: it makes the root bead itself; leave out the backing and `root_height`".into())
         }
@@ -837,36 +847,6 @@ pub(crate) fn has_picks_of(settings: &WeldSettings, weld: &WeldRecord) -> bool {
     let mut own = weld.settings.picks.iter().filter(|(group, _)| group.as_str() != "start").flat_map(|(_, picks)| picks);
     own.all(|p| picked.contains(&named(p)))
 }
-
-/// [`create_parsed`], where a plate steps back at an end of the joint a weld for each part of it
-/// ([`crate::weld_beads::weld_at_steps`]), the first in the place of `replace`: the first one's reply, with the ids of all and a
-/// note. A refusal ends the command, which leaves the design as it was.
-fn create_at_steps(s: &mut Session, settings: WeldSettings, symbol: Option<Symbol>, replace: Option<u64>) -> Result<Value> {
-    let welds = match s.world_state() {
-        // (not one whose look alone was changed)
-        Ok(world) if !replace.is_some_and(|old| s.weld_stands(old, &settings, &world)) => {
-            crate::weld_beads::weld_at_steps(&settings, &world)
-        }
-        _ => Vec::new(),
-    };
-    if welds.is_empty() {
-        return create_parsed(s, settings, symbol, replace);
-    }
-    let mut notes = vec![s.weld_text(&solidcraft_doc::weld_build::steps_told(&welds))];
-    let (mut first, mut all) = (None, Vec::new());
-    for one in welds {
-        let symbol = one.symbol().ok();
-        let made = create_parsed(s, one, symbol, replace.filter(|_| first.is_none()))?;
-        let number = made["number"].as_str().unwrap_or_default();
-        notes.extend(made["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|note| format!("{number}: {note}")));
-        all.push(made["id"].clone());
-        first = first.or(Some(made));
-    }
-    let mut first = first.ok_or_else(|| bad("weld.create", NO_PLACE))?;
-    (first["all"], first["notes"]) = (serde_json::json!(all), serde_json::json!(notes));
-    Ok(first)
-}
-
 /// A fillet weld's size measured up to a picked edge, face or vertex (T355, the Size tab's "Up to"
 /// button): once, as a number the panel writes into the size field. Nothing is saved; a refusal
 /// comes back in the builder's words.
@@ -1014,10 +994,12 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
     let welds = all
         .into_iter()
         .zip(numbers)
-        .map(|(w, (number, suppressed))| {
+        .map(|(w, (number, suppressed, label))| {
+            let name = label.clone().unwrap_or_else(|| format!("W{number}"));
             let mut entry = WeldStatusEntry {
                 id: w.id,
                 number: format!("W{number}"),
+                label,
                 status: WeldStatusKind::Built,
                 why: None,
                 members: Vec::new(),
@@ -1051,6 +1033,12 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
                     entry.notices = solidcraft_doc::weld_build::in_words(&notices);
                     entry.notices.extend(spots_aside.remove(&w.id));
                     entry.notices.extend(on_another.remove(&w.id));
+                    entry.notices.extend(s.weld_symbol_told(w.id).map(|what| symbol_only(&what)));
+                    entry.notices.extend(s.weld_standard_unknown(w.id).map(|name| standard_unknown(&name)));
+                    entry.notices.extend(s.weld_standard_told(w.id).iter().map(|what| of_standard(what)));
+                    // (the builder tells of the smallest of several sizes)
+                    let record = doc.welds.iter().find(|record| record.id == w.id);
+                    entry.notices.extend(record.and_then(|record| record.settings.runs_in_words(&notices)));
                     entry.notes = notices
                         .iter()
                         .filter_map(solidcraft_doc::weld_build::WeldNotice::told)
@@ -1074,11 +1062,11 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
             }
             // suppressed itself (weld.suppress, W87): found as it would build, but not built
             if suppressed {
-                (entry.status, entry.why) = (WeldStatusKind::Suppressed, Some(format!("W{number} is suppressed")));
+                (entry.status, entry.why) = (WeldStatusKind::Suppressed, Some(format!("{name} is suppressed")));
                 entry.notes.clear();
             }
             if converted.contains(&w.id) {
-                let why = format!("W{number} is a body now (weld.to_bodies): delete that body to lay the weld again");
+                let why = format!("{name} is a body now (weld.to_bodies): delete that body to lay the weld again");
                 (entry.status, entry.why) = (WeldStatusKind::Converted, Some(why));
                 entry.notes.clear();
                 entry.notices.clear();
@@ -1128,10 +1116,8 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     }
     let by_hand: Option<SymbolByHand> =
         by_hand.filter(|v| !v.is_null()).map(serde_json::from_value).transpose().map_err(|e| bad(cmd, format!("`symbol.by_hand`: {e}")))?;
-    let symbol = given
-        .map(serde_json::from_value::<solidcraft_feature_weld::symbol_drawing::Weld>)
-        .transpose()
-        .map_err(|e| bad(cmd, e.to_string()))?;
+    let symbol =
+        given.map(serde_json::from_value::<solidcraft_feature_weld::symbol_drawing::Weld>).transpose().map_err(|e| bad(cmd, e.to_string()))?;
     if let Some(symbol) = &symbol {
         symbol.validate().map_err(|e| bad(cmd, e.to_string()))?;
     }
@@ -1563,7 +1549,74 @@ fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
 }
 /// The manufacturing data fields [`edit`] sets or clears on several welds at once.
 const EDITABLE: &[&str] = &["process", "position", "quality", "wps", "filler", "tail_text", "ndt"];
-/// Edit the manufacturing data of several welds at once (#24180 W65): every weld or none, in one
+/// The fields of a weld's shape [`edit`] sets besides, `size` and `spans` part by part: each weld keeps its others.
+const SHAPE: &[&str] = &["size", "face", "spans"];
+
+/// The lengths in the [`SHAPE`] fields of `set`, evaluated as weld.create takes them.
+fn shape_evaluated(s: &Session, cmd: &str, set: &mut serde_json::Map<String, Value>) -> Result<()> {
+    if let Some(size) = set.get_mut("size") {
+        let letters: Vec<String> = size.as_object().map(|values| values.keys().cloned().collect()).unwrap_or_default();
+        if letters.is_empty() {
+            return Err(bad(cmd, "size must be an object with a size to set"));
+        }
+        for letter in letters {
+            let expr = req_expr(cmd, size, &letter)?;
+            let value = if letter == "n" { s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))? } else { length(s, cmd, &expr)? };
+            size[letter.as_str()] = serde_json::json!(value);
+        }
+    }
+    let Some(spans) = set.get_mut("spans").filter(|v| !v.is_null()) else { return Ok(()) };
+    if !spans.is_object() {
+        return Err(bad(cmd, "spans must be an object or null"));
+    }
+    for key in ["length_mm", "pitch_mm"] {
+        if spans.get(key).is_some() {
+            let expr = req_expr(cmd, spans, key)?;
+            let value = super::sketch::rebuilt_value(&s.doc, &expr, Kind::Length, false).map_err(|e| bad(cmd, e.to_string()))?;
+            spans[key] = serde_json::json!(value);
+        }
+    }
+    Ok(())
+}
+
+/// Sets the [`SHAPE`] field `key` of a weld's settings `fields` to `value`, or says why this weld has it not.
+fn reshape(fields: &mut serde_json::Map<String, Value>, key: &str, value: &Value) -> std::result::Result<(), String> {
+    match (key, value.as_object()) {
+        ("size", Some(asked)) => {
+            let fillet = fields.get("weld_type").and_then(Value::as_str) == Some("fillet");
+            let mut by_leg = None;
+            let size = fields.get_mut("size").and_then(Value::as_object_mut).ok_or("it has no sizes")?;
+            for (letter, mm) in asked {
+                if fillet && matches!(letter.as_str(), "a" | "z") {
+                    // (sized by that one from now on, whatever it was sized by)
+                    if by_leg.replace(letter == "z").is_some() {
+                        return Err("give `a` or `z`, not both".into());
+                    }
+                    size.retain(|own, _| !matches!(own.as_str(), "a" | "z" | "z1" | "z2"));
+                } else if !size.contains_key(letter) {
+                    return Err(format!("it has no size `{letter}`"));
+                }
+                size.insert(letter.clone(), mm.clone());
+            }
+            if let Some(by_leg) = by_leg {
+                fields.insert("size_by_leg".into(), by_leg.into());
+            }
+        }
+        ("spans", Some(asked)) => {
+            if let Some(own) = fields.get_mut("spans").and_then(Value::as_object_mut) {
+                own.extend(asked.clone());
+            } else {
+                fields.insert(key.to_owned(), value.clone());
+            }
+        }
+        ("spans", None) => drop(fields.remove(key)),
+        _ if value.is_null() => return Err(format!("`{key}` cannot be removed")),
+        _ => drop(fields.insert(key.to_owned(), value.clone())),
+    }
+    Ok(())
+}
+
+/// Edit the manufacturing data and the shape of several welds at once (#24180 W65): every weld or none, in one
 /// undo step. Each weld's settings are checked as weld.create checks them. A symbol that was built
 /// from the weld's settings is built again from the new ones; one the weld was given stays.
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1572,10 +1625,13 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     if params.ids.is_empty() || params.ids.len() > MAX_WELDS {
         return Err(bad(CMD, "ids must name 1 to 1000 welds"));
     }
-    let set = params.set.unwrap_or_default();
-    let unknown = set.keys().chain(params.clear.iter()).find(|k| !EDITABLE.contains(&k.as_str()));
+    let mut set = params.set.unwrap_or_default();
+    shape_evaluated(s, CMD, &mut set)?;
+    let data = set.keys().filter(|k| !SHAPE.contains(&k.as_str()));
+    let unknown = data.chain(params.clear.iter()).find(|k| !EDITABLE.contains(&k.as_str()));
     if let Some(key) = unknown {
-        return Err(bad(CMD, format!("`{key}` cannot be edited here; editable: {}", EDITABLE.join(", "))));
+        let editable = format!("{}; to set, not to clear: {}", EDITABLE.join(", "), SHAPE.join(", "));
+        return Err(bad(CMD, format!("`{key}` cannot be edited here; editable: {editable}")));
     }
     if let Some(key) = params.clear.iter().find(|k| set.contains_key(k.as_str())) {
         return Err(bad(CMD, format!("`{key}` is both set and cleared")));
@@ -1584,8 +1640,13 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((n, key)) = params.clear.iter().enumerate().find(|(n, k)| params.clear[..*n].contains(*k)) {
         return Err(bad(CMD, format!("`{key}` is cleared twice (entry {})", n + 1)));
     }
-    if set.is_empty() && params.clear.is_empty() {
-        return Err(bad(CMD, "give set or clear"));
+    if set.is_empty() && params.clear.is_empty() && !params.fit {
+        return Err(bad(CMD, "give set, clear or fit"));
+    }
+    // (the sizes that fit are read from what the beads' builder told: beads out of date are built first)
+    if params.fit {
+        let world = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
+        let _ = s.with_weld_beads(world);
     }
     let mut edited: Vec<(usize, WeldSettings, Option<solidcraft_feature_weld::symbol_drawing::Weld>)> = Vec::new();
     for (n, id) in params.ids.iter().enumerate() {
@@ -1594,13 +1655,16 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let index = s.doc.welds.iter().position(|w| w.id == *id).ok_or_else(|| bad(CMD, format!("weld {id} does not exist")))?;
         let record = &s.doc.welds[index];
-        let mut raw = serde_json::to_value(&record.settings).map_err(|e| bad(CMD, e.to_string()))?;
+        let at_fits = params.fit.then(|| s.weld_at_fits(record.id)).flatten();
+        let mut raw = serde_json::to_value(at_fits.as_ref().unwrap_or(&record.settings)).map_err(|e| bad(CMD, e.to_string()))?;
         let fields = raw.as_object_mut().ok_or_else(|| bad(CMD, "weld settings are not an object"))?;
         for key in &params.clear {
             fields.remove(key);
         }
         for (key, value) in &set {
-            if value.is_null() {
+            if SHAPE.contains(&key.as_str()) {
+                reshape(fields, key, value).map_err(|why| bad(CMD, format!("{}: {why}", record.name())))?;
+            } else if value.is_null() {
                 fields.remove(key);
             } else {
                 fields.insert(key.clone(), value.clone());
@@ -1622,6 +1686,36 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     serde_json::to_value(WeldEdited { edited: params.ids, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// A weld's name as the user types it (Q35, Q210): its number, or a label shown in place of it.
+/// Asking for the name it has changes nothing (no undo step).
+fn rename(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "weld.rename";
+    let params: crate::schema::weld::WeldRenameParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let mut welds = s.doc.welds.clone();
+    solidcraft_doc::weld::rename(&mut welds, params.id, &params.name).map_err(|e| bad(CMD, e))?;
+    let weld = welds.iter().find(|w| w.id == params.id).ok_or_else(|| bad(CMD, "weld does not exist"))?;
+    let (number, label) = (format!("W{}", weld.number), weld.label.clone());
+    if s.doc.welds != welds {
+        s.doc_mut().welds = welds;
+    }
+    serde_json::to_value(crate::schema::weld::WeldRenamed { id: params.id, number, label, param_warnings: Vec::new() })
+        .map_err(|e| bad(CMD, e.to_string()))
+}
+/// Every weld numbered W1 to Wn in the order they were made (Q210), one undo step; labels stay.
+fn renumber(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "weld.renumber";
+    let _: crate::schema::weld::WeldRenumberParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let mut welds = s.doc.welds.clone();
+    solidcraft_doc::weld::renumber(&mut welds);
+    let pairs = s.doc.welds.iter().zip(&welds).filter(|(was, now)| was.number != now.number);
+    let renumbered: Vec<_> = pairs
+        .map(|(was, now)| crate::schema::weld::WeldRenumbered { id: now.id, was: format!("W{}", was.number), number: format!("W{}", now.number) })
+        .collect();
+    if !renumbered.is_empty() {
+        s.doc_mut().welds = welds;
+    }
+    serde_json::to_value(crate::schema::weld::WeldsRenumbered { renumbered, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 /// The design's execution class to EN 1090-2 (#24180 W43): set, cleared or read. Setting the class
 /// it already has changes nothing (no undo step).

@@ -150,6 +150,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 RenameWhat::Selection(v.to_string())
             } else if let Some(j) = id_of(p, "joint") {
                 RenameWhat::Joint(j)
+            } else if let Some(w) = id_of(p, "weld") {
+                RenameWhat::Weld(w)
             } else if let Some(s) = p.get("section").and_then(Value::as_str) {
                 RenameWhat::SavedSection(s.to_string())
             } else {

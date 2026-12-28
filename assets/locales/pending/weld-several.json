@@ -1,0 +1,17 @@
+{
+  "en": {
+    "ui.weld.several.differs": "Different",
+    "ui.weld.several.emptied": "Taken off every weld: {names}",
+    "ui.weld.several.filler": "Filler",
+    "ui.weld.several.hint": "A box that says Different stays as it is on each weld until you change it.",
+    "ui.weld.several.more": "{names} and {count} more",
+    "ui.weld.several.not_set": "Not set",
+    "ui.weld.several.note": "Note",
+    "ui.weld.several.position": "Position",
+    "ui.weld.several.process": "Process",
+    "ui.weld.several.quality": "Quality",
+    "ui.weld.several.test_note": "Testing note",
+    "ui.weld.several.which": "Welds: {names}",
+    "ui.weld.several.wps": "WPS"
+  }
+}

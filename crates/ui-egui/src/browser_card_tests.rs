@@ -498,6 +498,40 @@ fn browser_name_rows_rename_on_a_delayed_second_click() {
     assert_eq!(h.app.session.doc.feature(feature).map(|feature| feature.name.as_str()), Some("Renamed feature"));
 }
 
+/// W898: a slower second click on a weld's row in the Welds folder edits its name there: the name alone, not the type
+/// beside it. The first click picks the weld, and with a dialog open the second one renames nothing.
+#[test]
+fn a_weld_row_renames_on_a_delayed_second_click_w898() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1600, "height": 1300}));
+    let id = crate::dialogs_weld::tests::tee_weld(&mut h.app, 0);
+    h.settle();
+    let row = json!({"click": {"handle": "row:W1 Fillet"}});
+    h.step(&row).unwrap();
+    assert!(h.app.menu.rename.is_none(), "the first click only picks the weld");
+    assert_eq!(crate::browser::selected_welds(&h.app), [id]);
+    h.frames(30);
+    h.step(&row).unwrap();
+    h.frames(30);
+    let rename = h.app.menu.rename.as_ref().map(|r| (r.what.clone(), r.text.clone(), r.inline));
+    assert_eq!(rename, Some((crate::context_menu::RenameWhat::Weld(id), "W1".into(), true)));
+    assert!(handle_at("rename:W1 Fillet").is_some(), "the name is edited in its row");
+    h.step(&json!({"text": "Rib"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.doc.welds[0].name(), "Rib");
+    assert!(h.app.menu.rename.is_none() && handle_at("row:Rib Fillet").is_some());
+
+    h.app.start("solid.fillet");
+    h.settle();
+    for _ in 0..2 {
+        h.step(&json!({"click": {"handle": "row:Rib Fillet"}})).unwrap();
+        h.frames(30);
+    }
+    assert!(h.app.menu.rename.is_none(), "a dialog is open");
+}
+
 /// With no dialog open a construction row is selected like any other row, so a delayed second
 /// click renames it.
 #[test]

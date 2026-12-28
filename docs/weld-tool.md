@@ -221,7 +221,8 @@ them out keeps the saved ones, `null` takes them off.
 
 A design can carry an execution class to EN 1090-2 for its welds as one
 weldment: `weld.execution_class` with `class` (`EXC1` to `EXC4`) sets it,
-`clear: true` removes it, and without either it is read. Only the class name is
+`clear: true` removes it, and without either it is read. In the app it is set under **Execution
+Class** in the Welds folder's right-click menu. Only the class name is
 saved; the app derives no requirements from it.
 
 `weld.edit` sets or clears these fields (`process`, `position`, `quality`,
@@ -229,6 +230,21 @@ saved; the app derives no requirements from it.
 (a null removes a field) and `clear` (field names). Every weld is checked as
 `weld.create` checks it, and they all change or none does, in one undo step. A
 symbol built from a weld's settings follows them; one given its own stays.
+`set` also takes `size` (`{"a": 5}`: only the sizes a weld has, its others stay), `face` and `spans` (a part left out
+stays, null is a continuous weld). For welds of one type **Edit Welds** has a box for each of these.
+In the app, pick several welds in the Welds folder and right-click **Edit Welds**: a
+box shows what they share, says **Different** where they differ, and only what you
+change reaches the welds.
+
+A weld is called by its number, W1, W2 and so on. `weld.rename` with `id` and `name` gives it another:
+`W12` (or `12`) is its number, refused while another weld has it; any other name, at most 16 bytes, is
+shown in place of the number, which the weld keeps; an empty name shows the number again.
+`weld.renumber` numbers every weld W1 to Wn in the order they were made; names stay. Each is one undo
+step, and no bead is built again. In the app: **Rename** in a weld's menu, F2 or a slow second click on
+its row, and **Renumber Welds** in the Welds folder's menu.
+
+In the app the treatment and the testing note are in **Define weld**, folded under
+the tail's boxes.
 
 Welds are numbered W1, W2, … in creation order. A weld may carry a `label`
 (at most 16 bytes, unique, never `W<number>`) shown in place of its number;

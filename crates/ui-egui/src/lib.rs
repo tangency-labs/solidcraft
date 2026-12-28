@@ -122,6 +122,7 @@ mod dialogs_thread;
 pub mod dialogs_urdf;
 pub mod dialogs_view_dxf;
 pub mod dialogs_weld;
+pub mod dialogs_weld_several;
 pub mod dim_view;
 #[cfg(test)]
 mod dimension_create_ui_tests;
@@ -3825,6 +3826,22 @@ impl SolveApp {
         // answered "`component` must be a component id or name".
         if id == "component.break_link" {
             self.break_links_of_selected_components();
+            return;
+        }
+        // The window asks for the file; run with no parameters the command could only fail.
+        if id == weld_import::COMMAND {
+            weld_import::open(self);
+            return;
+        }
+        // The name is typed in its box; run with no weld and no name the command could only fail.
+        if id == "weld.rename" {
+            browser::rename_picked_weld(self);
+            return;
+        }
+        // Run with no class the command only reads it: say it, and where it is set.
+        if id == "weld.execution_class" {
+            let class = self.session.doc.weld_execution_class.map_or(solidcraft_ui_text::tr_label("None"), |c| c.name());
+            self.set_localized_status(tr!(self, "ui.weld.execution_class_now", class = class), false);
             return;
         }
         if render_workspace::start_interactive(self, id) {

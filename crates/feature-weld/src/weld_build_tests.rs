@@ -21839,6 +21839,14 @@ fn a_fillet_too_large_names_the_sliverleg_that_fits() {
     assert!(words.contains("the largest leg that fits is 1.00 mm") && !words.contains("not supported"), "{words}");
     let told = WeldNotice::JointsTooNarrow { count: 2, fits: Some(fits) }.text().unwrap();
     assert!(told.starts_with("2 of the joints are too narrow") && told.contains("1.00 mm"), "{told}");
+    // and as a value, which Edit Welds takes over (w868)
+    let leg = Some(super::SizeFit { key: "leg", asked: None, fits, other: None });
+    assert_eq!(WeldNotice::JointsTooNarrow { count: 2, fits: Some(fits) }.fit(), leg);
+    let face = WeldNotice::FaceHeightReduced { asked: 2.0, height: 0.7 }.fit();
+    assert_eq!(face, Some(super::SizeFit { key: "h", asked: Some(2.0), fits: 0.7, other: None }));
+    // no size of any kind fits: nothing to take over
+    assert_eq!(WeldNotice::JointsTooNarrow { count: 1, fits: Some(0.0) }.fit(), None);
+    assert_eq!(WeldNotice::FaceDepthReduced { asked: 1.0, depth: 0.0 }.fit(), None);
     assert_eq!(super::leg_that_fits(&crate::weld_fillet::FilletRefusal::NoCorner { joint: 1 }), None);
 }
 

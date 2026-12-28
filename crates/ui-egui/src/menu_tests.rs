@@ -3171,6 +3171,57 @@ fn every_context_target_has_identified_icon_rows_including_submenus() {
     check(&context_menu::radial_items(&app));
 }
 
+/// W862: Rename in a weld's menu (F2, the command search) takes a number or a label; a number another weld has leaves
+/// the box open; several picked welds have no Rename. The menu of its symbol's row has the same Rename (W898). Renumber
+/// in the Welds folder's menu gives W1 to Wn.
+#[test]
+fn a_weld_is_renamed_and_the_folder_renumbers_w862() {
+    use context_menu::{RenameWhat, finish_rename, rename_selection};
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..2).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    let folder = Target::Folder { component: 0, folder: "welds".into(), scope: "c0".into() };
+    let renumber = |app: &SolveApp| context_menu::items(app, &folder).into_iter().find(|i| i.id == "weld.renumber").unwrap();
+    let names = |app: &SolveApp| app.session.doc.welds.iter().map(|w| w.name()).collect::<Vec<_>>();
+    assert_eq!(names(&app), ["W1", "W2"]);
+    assert!(!renumber(&app).enabled, "in order already");
+
+    let item = find(&context_menu::items(&app, &Target::Weld { id: ids[0] }), "Rename");
+    context_menu::run_item(&mut app, &item, pos2(0.0, 0.0));
+    assert_eq!(app.menu.rename.as_ref().map(|r| (r.what.clone(), r.text.clone())), Some((RenameWhat::Weld(ids[0]), "W1".into())));
+    let told = finish_rename(&mut app, Some("W2"), true).unwrap_err();
+    assert!(told.contains("another weld has the number W2 already") && app.menu.rename.is_some(), "{told}");
+    finish_rename(&mut app, Some("W7"), true).unwrap();
+    assert_eq!(names(&app), ["W7", "W2"]);
+
+    crate::browser::pick_weld(&mut app, ids[1], false);
+    assert!(rename_selection(&mut app, pos2(0.0, 0.0)), "F2");
+    finish_rename(&mut app, Some("Rib left"), true).unwrap();
+    assert_eq!(names(&app), ["W7", "Rib left"]);
+    app.start("weld.rename");
+    finish_rename(&mut app, Some(""), true).unwrap();
+    assert_eq!(names(&app), ["W7", "W2"], "nothing typed: the number again");
+
+    let item = renumber(&app);
+    assert!(item.enabled);
+    context_menu::run_item(&mut app, &item, pos2(0.0, 0.0));
+    assert_eq!(names(&app), ["W1", "W2"]);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(names(&app), ["W7", "W2"], "one undo step");
+
+    crate::browser::pick_weld(&mut app, ids[0], false);
+    let item = find(&context_menu::items(&app, &Target::WeldSymbol { id: ids[0] }), "Rename");
+    context_menu::run_item(&mut app, &item, pos2(0.0, 0.0));
+    assert_eq!(app.menu.rename.as_ref().map(|r| (r.what.clone(), r.text.clone())), Some((RenameWhat::Weld(ids[0]), "W7".into())));
+    finish_rename(&mut app, Some("Rib"), true).unwrap();
+    assert_eq!(names(&app), ["Rib", "W2"], "from the symbol's row");
+
+    crate::browser::pick_weld(&mut app, ids[1], true);
+    for target in [Target::Weld { id: ids[0] }, Target::WeldSymbol { id: ids[0] }] {
+        assert!(!find(&context_menu::items(&app, &target), "Rename").enabled, "{target:?}");
+    }
+    assert!(!rename_selection(&mut app, pos2(0.0, 0.0)));
+}
+
 /// W87: Ctrl clicks pick several welds; the menu of one of them suppresses, hides and deletes them
 /// all in one step each, a symbol's menu deletes the symbols only (Add Symbol brings them back),
 /// and a menu on a weld outside the picks acts on it alone.

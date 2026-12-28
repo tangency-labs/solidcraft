@@ -546,6 +546,20 @@ lines"
         set_label(&mut welds, 7, None).unwrap();
         assert_eq!(welds[0].name(), "W12");
         assert!(set_number(&mut welds, 99, 50).is_err());
+        // as typed: W<n>, w<n> or the digits are the number, other words a label, nothing the number again
+        let mut typed = welds.clone();
+        for (name, shown, number) in
+            [("W8", "W8", 8), ("Rib left", "Rib left", 8), ("", "W8", 8), (" w9 ", "W9", 9), ("Rib", "Rib", 9), ("10", "W10", 10), ("W", "W", 10)]
+        {
+            crate::weld::rename(&mut typed, 7, name).unwrap();
+            assert_eq!((typed[0].name().as_str(), typed[0].number), (shown, number), "{name:?}");
+        }
+        for (name, why) in [("W3", "another weld has the number W3 already"), ("W0", "W1 to W1000000"), ("W99999999999", "W1 to W1000000")] {
+            let told = crate::weld::rename(&mut typed, 7, name).unwrap_err();
+            assert!(told.contains(why), "{name}: {told}");
+        }
+        assert!(crate::weld::rename(&mut typed, 3, "W").unwrap_err().contains("another weld (W10) is called \"W\" already"));
+        assert!(crate::weld::rename(&mut typed, 3, "W10").unwrap_err().contains("(it is shown as \"W\")"));
         let mut doc = Document::new("Welds");
         doc.welds = welds;
         doc.welds[1].label = Some("Root".into());

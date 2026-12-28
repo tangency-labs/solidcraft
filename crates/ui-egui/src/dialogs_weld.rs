@@ -1463,6 +1463,8 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             if !matches!(&d.kind, Kind::Weld(state) if builds(state)) {
                 fields.remove("groove");
             }
+            // (nor its treatment, which is kept with the weld)
+            fields.remove("treatment");
             // (nor how its face is finished, a letter on the symbol)
             fields.remove("finishing");
             // (nor the texts its symbol starts with)
@@ -2497,6 +2499,12 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
             object.insert("root_insert_note".into(), json!(note));
         }
     }
+    // (left as it was opened it is unsaid, and an edited weld keeps its own; null takes that off)
+    let treatment = p.treatment();
+    let said = if p.editing { treatment != p.treatment_saved } else { treatment.is_some() };
+    if let Some(object) = result.as_object_mut().filter(|_| said) {
+        object.insert("treatment".into(), json!(treatment));
+    }
     Ok(result)
 }
 
@@ -3038,6 +3046,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
         p.ndt_note = ndt.note.clone().unwrap_or_default();
         p.ndt_methods = ndt.methods.clone();
     }
+    p.set_treatment(s.treatment.as_ref());
     p.extent = s.extent.is_some();
     if let Some([from, length]) = s.extent {
         (p.extent_start, p.extent_length) = (p.shown(from), p.shown(length));
@@ -3269,8 +3278,18 @@ fn fuse_touching(app: &SolveApp, d: &mut Dialog) {
 
 /// The welds made with this panel, for its list: each one's name and type, and whether it is the
 /// one edited now. A weld deleted since (an undo) leaves the list.
+/// The weld edited, and one offered to be fused with, are called by the names they have now: one may be renamed meanwhile.
 fn list_made(app: &SolveApp, state: &mut WeldDialog) {
     let welds = &app.session.doc.welds;
+    let called = |id: u64| welds.iter().find(|w| w.id == id).map(|w| w.name());
+    if let Some(name) = state.editing.and_then(called) {
+        state.panel.number = name;
+    }
+    if let Some(offer) = state.fuse.as_mut()
+        && let Some(name) = called(offer.id)
+    {
+        offer.name = name;
+    }
     state.panel.editing = state.editing.is_some();
     state.made.retain(|id| welds.iter().any(|w| w.id == *id));
     state.panel.made = state
