@@ -234,7 +234,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("edit")
         .contract(&REDEFINE_CONTRACT)
         .output(output_schema_for::<TimelineRedefined>)
-        .params("feature: id|name, command: the feature's command id, params: its parameters (the feature is rebuilt in place; an axis, direction, origin or translation equal to the saved one, in the component's coordinates as timeline.inspect prints it, is kept as saved, any other is read as the command reads it), world?: bool (default false: true reads every one in the world, also where it matches the saved numbers) → feature, recomputed, restored, rolled_back: bool (the feature is after the history marker, so the edit is not built yet; `note` then says so), warning? (also says which values were kept as saved, or read in the world within 1e-9 of the saved ones, where the two readings differ)"),
+        .params("feature: id|name, command: the feature's command id, params: its parameters (the feature is rebuilt in place; an axis, direction, origin or translation equal to the saved one, in the component's coordinates as timeline.inspect prints it, is kept as saved, any other is read as the command reads it), world?: bool (default false: true reads every one in the world, also where it matches the saved numbers) → feature, recomputed, restored, rolled_back: bool (the feature is after the history marker, so the edit is not built yet; `note` then says so), failing?: [{feature, error}] lists later features that worked before the edit and now fail, warning? (also says which values were kept as saved, or read in the world within 1e-9 of the saved ones, where the two readings differ)"),
     CommandSpec::new("timeline.dependents", "Feature Dependents", crate::checked!("timeline.dependents", dependents))
         .icon("graph")
         .noundo()
@@ -6204,6 +6204,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if !constructor {
         return Err(bad(cmd, format!("`{cid}` does not make a feature")));
     }
+    // The features that work now: a later one that fails after the edit is reported (#42977). Why the
+    // edited one itself fails, where that is kept, is the reply's `error`.
+    let mut worked = super::working_features(s);
+    worked.remove(&id);
     let mut params = p.get("params").cloned().unwrap_or_else(|| json!({}));
     let kept_vectors = params.as_object_mut().and_then(|o| o.remove(crate::frames::KEPT_VECTORS));
     rename_the_one_body_first(s, cmd, id, &params)?;
@@ -7671,6 +7675,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         recomputed: rebuilt + s.model.last_recomputed,
         restored: reused,
         rolled_back,
+        failing: super::newly_failing_features(s, &worked),
         warning,
         note,
         // The ends an Endplate Connector's constructor left out, and why.
