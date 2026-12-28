@@ -883,7 +883,7 @@ fn notch_at_shallow_chamfer(drafted: bool) -> Body {
 /// Check both the overflow partition and its final solid. Square seams retain the
 /// split/consume construction; only joins whose side seams leave the cap plane couple.
 #[allow(clippy::disallowed_methods)] // test geometry and independently derived picks
-fn check_notch_rim(drafted: bool, mirrored: bool) {
+fn check_notch_rim(radius: f64, drafted: bool, mirrored: bool, expected: f64) {
     use solidcore::blend::fillet_executive::session::FilletSession;
     use solidcore::blend::fillet_geom::p1::FilletErrorType;
 
@@ -941,7 +941,7 @@ fn check_notch_rim(drafted: bool, mirrored: bool) {
         let picked: Vec<_> = edges.iter().map(|&i| copy_order.edges[i]).collect();
         let mut s = FilletSession::new(&mut k, &mut held).unwrap();
         s.set_overflow_first(true);
-        s.prepare_constant_radius_edges(&mut k, &picked, 5.0, 1, 1, 1.0)
+        s.prepare_constant_radius_edges(&mut k, &picked, radius, 1, 1, 1.0)
             .unwrap();
         assert!(s.do_fillet(&mut k).is_err());
         assert_eq!(s.error_info().code, FilletErrorType::OverflowFirst as i32);
@@ -955,14 +955,9 @@ fn check_notch_rim(drafted: bool, mirrored: bool) {
             assert!(picked.iter().all(|e| coupled.contains(e)));
         }
     }
-    let made = blend(&b, Blend::Round, &edges, &[5.0], &[], Corners::Filled).unwrap();
+    let made = blend(&b, Blend::Round, &edges, &[radius], &[], Corners::Filled).unwrap();
     assert_eq!(made.dropped, vec![false; 5]);
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
-    let expected = if drafted {
-        813_892.035_952_651
-    } else {
-        820_220.741_246_373
-    };
     let v = b.volume(1e-8).unwrap();
     assert!((v - expected).abs() < 1e-3, "{v} vs {expected}");
 }
@@ -1002,7 +997,15 @@ fn check_notch_rim(drafted: bool, mirrored: bool) {
 /// vertex; its wall contact lies across the tilted cylinder seam and is refused.
 #[test]
 fn a_drafted_notch_rim_keeps_its_tangent_joins_through_an_overflow() {
-    check_notch_rim(true, false);
+    check_notch_rim(5.0, true, false, 813_892.035_952_651);
+}
+
+/// The same integrals at `r=4`, the smallest size reported as refused: the straight
+/// lengths lose 278.978359304, the arcs 159.335820515, and the chamfer already took
+/// 24.181290374, so `V=814545.219076396-278.978359304-159.335820515+24.181290374`.
+#[test]
+fn a_drafted_notch_rim_builds_at_a_smaller_overflowing_radius() {
+    check_notch_rim(4.0, true, false, 814_131.086_186_951);
 }
 
 /// Reflecting `x` to `160-x` preserves every integral in the preceding derivation.
@@ -1010,7 +1013,7 @@ fn a_drafted_notch_rim_keeps_its_tangent_joins_through_an_overflow() {
 /// the same off-face cap, and the partition assertion fails before any build.
 #[test]
 fn a_reflected_drafted_notch_rim_keeps_its_joins_with_reversed_picks() {
-    check_notch_rim(true, true);
+    check_notch_rim(5.0, true, true, 813_892.035_952_651);
 }
 
 /// With zero draft the preceding integrals reduce to the closed form:
@@ -1024,5 +1027,5 @@ fn a_reflected_drafted_notch_rim_keeps_its_joins_with_reversed_picks() {
 /// cap planes, so none requires a shared pass.
 #[test]
 fn an_undrafted_notch_rim_keeps_its_volume_with_separable_joins() {
-    check_notch_rim(false, false);
+    check_notch_rim(5.0, false, false, 820_220.741_246_373);
 }
