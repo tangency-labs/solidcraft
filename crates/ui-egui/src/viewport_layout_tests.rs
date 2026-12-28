@@ -1852,6 +1852,12 @@ fn viewport_manipulation_fixture_routes_only_the_chosen_view_and_rolls_back_lost
     assert_eq!(messages.len(), 3);
     assert_eq!(messages[2].intent.phase, solidcraft_ui_intent::Phase::Cancel);
 
+    let invalid = index.begin(Press { point: start, ..press }, turn_key, 5, &sink, |_| true).unwrap();
+    assert!(invalid.release(&index, turn.pivot(), Snap::Free).is_err());
+    let messages = queue.drain();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].intent.phase, solidcraft_ui_intent::Phase::Cancel);
+
     let (plane_key, plane) = index.marks().find(|(k, _)| k.operation == id("fixture/plane")).unwrap();
     let start = plane.grip().unwrap();
     let mut drag = index.begin(Press { point: start, ..press }, plane_key, 4, &sink, |_| true).unwrap();
