@@ -564,6 +564,9 @@ pub enum MirrorKeep {
     Negative,
     /// Both sides meet halfway.
     Average,
+    /// The whole Form, which lies on one side: its mirror image is added and joined to it where its
+    /// open rim lies on the plane.
+    All,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -575,7 +578,8 @@ pub struct MakeSymmetric {
     pub plane: Option<super::types::PlaneOrFace>,
     #[serde(default)]
     pub keep: MirrorKeep,
-    /// In mm (0.01): the report counts differences larger than this. It changes nothing else.
+    /// In mm (0.01): the report counts differences larger than this. With keep `all` it is also how
+    /// near the plane a rim point is put on it.
     pub tolerance: Option<f64>,
 }
 /// What Make Circular keeps.
@@ -587,6 +591,9 @@ pub enum CircularKeep {
     Average,
     /// The sector centred on `sector_point` keeps its shape and is copied around.
     Sector,
+    /// The whole Form, which is one sector: its turned copies are added and joined where its open
+    /// rims meet.
+    All,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -604,7 +611,8 @@ pub struct MakeCircular {
     pub keep: CircularKeep,
     /// A Form point (control id) off the axis whose sector is kept; required with keep `sector`.
     pub sector_point: Option<usize>,
-    /// In mm (0.01): the report counts differences larger than this. It changes nothing else.
+    /// In mm (0.01): the report counts differences larger than this. With keep `all` it is also how
+    /// near each other the points of two rims become one.
     pub tolerance: Option<f64>,
 }
 #[derive(Deserialize, JsonSchema)]
@@ -687,7 +695,8 @@ pub struct Topology {
     #[serde(default = "full_blend")]
     pub blend: f64,
     /// Weld within a distance, in mm: every two points on open rims at most this far apart join
-    /// (only the picked `vertices` when there are any), instead of the picked points into one.
+    /// (only the picked `vertices` when there are any and, with symmetry on, their copies), instead
+    /// of the picked points into one.
     pub within: Option<f64>,
 }
 fn full_blend() -> f64 {
@@ -916,16 +925,18 @@ pub struct Reply {
     /// cage makes a solid, an open one a surface).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Option<ResultKind>>,
-    /// What Make Symmetric did: groups (mirrored pairs), fixed (points on the plane), moved,
-    /// largest_move, mismatched, deviation.
+    /// What Make Symmetric did, in its own reply and in its preview's: groups (mirrored pairs), fixed
+    /// (points on the plane), moved, largest_move, mismatched, deviation; with keep `all` also rim
+    /// (the open rim edges the Form had) and joined (how many of them meet the copy), else both 0.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub make_symmetric: Option<serde_json::Value>,
     /// The axis of circular symmetry: {origin, dir, sectors}, origin and dir in the editor's frame
     /// (mm); absent with a mirror or symmetry off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symmetry_axis: Option<serde_json::Value>,
-    /// What Make Circular did: groups (of one point per sector), fixed (points on the axis), moved,
-    /// largest_move, mismatched, deviation.
+    /// What Make Circular did, in its own reply and in its preview's: groups (of one point per
+    /// sector), fixed (points on the axis), moved, largest_move, mismatched, deviation; rim and
+    /// joined as for `make_symmetric`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub make_circular: Option<serde_json::Value>,
     /// What Pull did, in its own reply and in its preview's: the points it moved and left, and

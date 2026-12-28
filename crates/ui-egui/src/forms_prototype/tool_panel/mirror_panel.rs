@@ -5,7 +5,7 @@ use super::*;
 const NAMED: usize = 3;
 const FACE: usize = 4;
 const CURRENT: usize = 5;
-const KEEP: [&str; 3] = ["positive", "negative", "average"];
+const KEEP: [&str; 4] = ["positive", "negative", "average", "all"];
 
 pub(super) struct Inputs {
     pub(super) plane: usize,
@@ -82,10 +82,18 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
             state.picking_support = !state.picking_support;
         }
     }
-    let sides = [tr!(app, "forms.symmetry.keep_positive"), tr!(app, "forms.symmetry.keep_negative"), tr!(app, "forms.symmetry.keep_average")];
+    let sides = [
+        tr!(app, "forms.symmetry.keep_positive"),
+        tr!(app, "forms.symmetry.keep_negative"),
+        tr!(app, "forms.symmetry.keep_average"),
+        tr!(app, "forms.symmetry.keep_all"),
+    ];
     let r = crate::ui_kit::choice_row(ui, tr!(app, "forms.symmetry.keep"), "forms_mirror_keep", &mut inputs.keep, &sides);
     crate::scenario::publish_handle("forms_mirror_keep", r.rect.center());
-    ui.add(egui::Label::new(tr!(app, "forms.symmetry.help")).wrap());
+    // Above the help, so that it shows without scrolling, as in Interpolate.
+    show_lines(ui, joins(app, state));
+    let help = if inputs.keep == 3 { tr!(app, "forms.symmetry.help_all") } else { tr!(app, "forms.symmetry.help") };
+    ui.add(egui::Label::new(help).wrap());
     state.mirror = Some(inputs);
 }
 /// Pick a planar face of a document body in the viewport, and outline the hovered and the

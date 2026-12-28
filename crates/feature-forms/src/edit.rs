@@ -171,7 +171,7 @@ impl Cage {
                 .find(|&(a, b)| key(a, b) == key(e.a, e.b))
                 .ok_or_else(|| bad("invalid boundary"))?;
             if next.insert(a, b).is_some() {
-                return Err(bad("branching boundary"));
+                return Err(bad("two openings touch at a single point; keep a face between them"));
             }
         }
         let mut loops = Vec::new();
@@ -1688,6 +1688,46 @@ mod tests {
         let (welded, _, count) = this.weld_rims_within(&other, 10.0).unwrap();
         assert_eq!(count, WeldCount { points: 4, into: 2 });
         assert_eq!((welded.points.len(), welded.faces.len()), (86, 53));
+    }
+    #[test]
+    fn weld_of_another_form_measures_only_points_across_and_not_too_many() {
+        use super::super::{Cage, topology_tools::WeldCount};
+        use cad_values::Vec3;
+        let quad = |cage: &mut Cage, [x, y]: [f64; 2], [w, h]: [f64; 2]| {
+            let n = cage.points.len();
+            cage.points.extend([[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(|[x, y]| Vec3::new(x, y, 0.0)));
+            cage.faces.push((n..n + 4).collect());
+        };
+        // `n` quads of 0.1 mm, 25 a row, all inside 4 x 10 mm.
+        let crowd = |cage: &mut Cage, n: usize, x: f64| {
+            for k in 0..n {
+                quad(cage, [x + 0.15 * (k % 25) as f64, 0.1 + 0.15 * (k / 25) as f64], [0.1, 0.1]);
+            }
+        };
+        // 1600 of them, 6400 points and so 20.5 million pairs within this Form, far from the seam.
+        let (mut this, mut other) = (Cage::default(), Cage::default());
+        quad(&mut this, [150.0, 0.0], [200.0, 200.0]);
+        crowd(&mut this, 1600, 0.1);
+        quad(&mut other, [358.0, 0.0], [100.0, 200.0]);
+        let (welded, _, count) = this.weld_rims_within(&other, 10.0).unwrap();
+        assert_eq!(count, WeldCount { points: 4, into: 2 });
+        assert_eq!((welded.points.len(), welded.faces.len()), (6406, 1602));
+        // 1004 points of each Form over 11 mm apart, in neighbouring cubes of 10 mm: a million
+        // pairs are measured, and the seam 8 mm wide still welds.
+        let (mut this, mut other) = (Cage::default(), Cage::default());
+        quad(&mut this, [-195.5, -100.0], [200.0, 200.0]);
+        crowd(&mut this, 251, 0.1);
+        quad(&mut other, [12.5, -100.0], [200.0, 200.0]);
+        crowd(&mut other, 251, 15.0);
+        let (welded, _, count) = this.weld_rims_within(&other, 10.0).unwrap();
+        assert_eq!(count, WeldCount { points: 4, into: 2 });
+        assert_eq!((welded.points.len(), welded.faces.len()), (2014, 504));
+        // 4500 points of each: 20.25 million pairs would be measured.
+        let (mut this, mut other) = (Cage::default(), Cage::default());
+        crowd(&mut this, 1125, 0.1);
+        crowd(&mut other, 1125, 15.0);
+        let error = this.weld_rims_within(&other, 10.0).unwrap_err().0;
+        assert_eq!(error, "too many points lie within 10 mm of one another; set a smaller distance");
     }
     #[test]
     fn weld_within_refuses_to_put_two_points_of_one_face_at_the_same_place() {

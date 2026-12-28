@@ -257,7 +257,7 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
         if cfg!(target_arch = "wasm32") {
             return Some("forms.fill.erase_desktop_required");
         }
-        if !hierarchy.supports_hole_restoration() || form.matching.is_some() || form.symmetry.is_some() {
+        if !hierarchy.supports_hole_restoration() || form.matching.is_some() {
             return Some("forms.fill.erase_refined_unavailable");
         }
     }
@@ -326,8 +326,12 @@ pub(super) fn topology_unavailable(app: &SolveApp, tool: &str) -> Option<&'stati
         return Some(reason);
     }
     let cap_selected = surface::cap_selected(app);
-    if tool == "delete_faces" && cap_selected {
-        if app.forms_prototype.elements.len() != 1 {
+    if tool == "delete_faces"
+        && let Some(cap) = surface::selected_cap(app)
+    {
+        // With symmetry on, the cap's copies may be selected too: they go with it.
+        let caps = form.mirror_face_selection(&[cap]).unwrap_or_default();
+        if !app.forms_prototype.elements.iter().all(|element| matches!(element, Element::Face(face) if caps.contains(face))) {
             return Some("forms.fill.select_cap_only");
         }
         if cfg!(target_arch = "wasm32") {
@@ -823,7 +827,7 @@ fn show_weld(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
             solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature } => Some(feature),
             _ => None,
         });
-        if let Some(count) = weld_report(state) {
+        if let Some(count) = weld_report(app, state) {
             ui.add(egui::Label::new(count).wrap());
         }
         show_symmetry_off(app, ui);
@@ -860,8 +864,9 @@ fn show_weld(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     ui.add(egui::Label::new(tr!(app, "forms.prototype.weld_help")).wrap());
 }
 /// What the applied Weld by distance joins, for the panel: "Welds 16 points into 8."
-fn weld_report(state: &State) -> Option<String> {
-    let report = state.report.as_ref().filter(|_| can_apply(state))?;
+fn weld_report(app: &SolveApp, state: &State) -> Option<String> {
+    // `desired` is still the last frame's here, so the fields are read again.
+    let report = shown_report(state).filter(|_| params(app, state).ok() == state.applied)?;
     let [points, into] = ["points", "into"].map(|key| report.get(key).and_then(serde_json::Value::as_u64).map(|n| n.to_string()));
     Some(tr!("forms.weld.within_report", points = &points?, into = &into?))
 }
@@ -1304,10 +1309,10 @@ fn update_request(state: &mut State, request: Result<serde_json::Value, String>,
         }
     }
 }
-/// What a preview's reply tells about the tool's result, for the tools that show it: Pull and
-/// Interpolate.
+/// What a preview's reply tells about the tool's result, for the tools that show it: Pull,
+/// Interpolate, Weld, Make symmetric and Make circular.
 fn told(reply: &serde_json::Value) -> Option<serde_json::Value> {
-    ["pull", "interpolate", "weld"].into_iter().find_map(|key| reply.get(key).cloned())
+    ["pull", "interpolate", "weld", "make_symmetric", "make_circular"].into_iter().find_map(|key| reply.get(key).cloned())
 }
 /// The report of the preview on screen; none while its inputs are not the panel's.
 fn shown_report(state: &State) -> Option<&serde_json::Value> {
@@ -1401,6 +1406,16 @@ fn compute_sync(app: &mut SolveApp, state: &mut State, given: serde_json::Value)
         }
         Err(error) => refuse(state, given, error.to_string()),
     }
+}
+/// How much of the Form's open rim the added copies of the preview on screen join: a gap too narrow
+/// to see leaves some of it open. No line for a Form without a rim, nor when nothing was added.
+fn joins(app: &SolveApp, state: &State) -> Vec<(String, bool)> {
+    let count = |name| shown_report(state).and_then(|report| report[name].as_u64()).unwrap_or(0);
+    let (joined, rim) = (count("joined"), count("rim"));
+    if rim == 0 {
+        return Vec::new();
+    }
+    vec![(tr!(app, "forms.symmetry.joins", joined = &joined.to_string(), rim = &rim.to_string()), joined > 0)]
 }
 pub(super) fn tick(app: &mut SolveApp) {
     let Some(mut state) = app.forms_prototype.tool_panel.take() else { return };
@@ -1619,10 +1634,14 @@ mod tests {
         let given = params(&app, &state).unwrap();
         assert_eq!(given, json!({"topology":{"tool":"weld","vertices":[],"within":0.01}}));
         update_request(&mut state, Ok(given.clone()), 0.0);
-        assert_eq!(weld_report(&state), None, "nothing is reported before the preview");
+        assert_eq!(weld_report(&app, &state), None, "nothing is reported before the preview");
         compute_sync(&mut app, &mut state, given);
         assert!(can_apply(&state));
-        assert_eq!(weld_report(&state).as_deref(), Some("Welds 8 points into 4."));
+        assert_eq!(weld_report(&app, &state).as_deref(), Some("Welds 8 points into 4."));
+        // Gone as soon as a field changes, before the next preview.
+        state.weld_distance = "0.02".into();
+        assert_eq!(weld_report(&app, &state), None);
+        state.weld_distance = "0.01".into();
         // By openings there is no other Form to choose.
         state.weld_within = false;
         assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.prototype.weld_openings_required"));
@@ -1743,6 +1762,48 @@ mod tests {
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect()["undo"], undo);
         assert_eq!(app.forms_prototype.elements, picked);
         assert_eq!(app.forms_prototype.pivot, Some(pivot));
+    }
+    /// With symmetry on the panel offers the tool and sends the picked side only: the command caps
+    /// the copy too. The sheet has six rows of four faces, mirrored about Y: face 5 in row 1 has its copy, 17, in row 4.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refined_erase_and_fill_is_offered_with_symmetry_and_previews_both_caps() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"face","dimensions":[8,12,1],"segments":[4,6,1],"levels":0})).unwrap();
+        app.run("form.prototype.symmetry", json!({"axis":1})).unwrap();
+        app.run("form.prototype.refine", json!({"faces":[0],"counts":[2,2]})).unwrap();
+        let before = app.session.forms_prototype.as_ref().unwrap().definition();
+        let picked = BTreeSet::from([Element::Face(5)]);
+        app.forms_prototype.elements = picked.clone();
+        selection::sync(&mut app);
+        assert_eq!(unavailable(&app, Mode::EraseFill), None);
+        start(&mut app, Mode::EraseFill);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        let request = params(&app, &state).unwrap();
+        assert_eq!(request["topology"]["faces"], json!([5]));
+        state.desired = Some(request.clone());
+        compute(&mut app, &egui::Context::default(), &mut state, request);
+        let work = state.pending.take().unwrap();
+        let result = work.done.recv().unwrap();
+        let (tx, done) = std::sync::mpsc::channel();
+        tx.send(result).unwrap();
+        state.pending = Some(Pending { done, ..work });
+        app.forms_prototype.tool_panel = Some(state);
+        tick(&mut app);
+        let state = app.forms_prototype.tool_panel.as_ref().unwrap();
+        assert!(state.error.is_none(), "{:?}", state.error);
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        assert_eq!(form.hierarchy.as_ref().unwrap().quad_cap_faces().count(), 2);
+        assert!(form.logical.faces[5].is_empty() && form.logical.faces[17].is_empty());
+        // Delete Faces takes a cap with its copy, but no ordinary face beside them.
+        let caps: BTreeSet<_> = form.hierarchy.as_ref().unwrap().quad_cap_faces().map(Element::Face).collect();
+        app.forms_prototype.elements = caps.clone();
+        assert_eq!(topology_unavailable(&app, "delete_faces"), None);
+        app.forms_prototype.elements.insert(Element::Face(6));
+        assert_eq!(topology_unavailable(&app, "delete_faces"), Some("forms.fill.select_cap_only"));
+        cancel(&mut app);
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), before);
+        assert_eq!(app.forms_prototype.elements, picked);
     }
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -2500,6 +2561,48 @@ mod tests {
         refined.run("form.prototype.create", json!({"levels":1})).unwrap();
         refined.run("form.prototype.refine", json!({"faces":[0],"counts":[2,1]})).unwrap();
         assert_eq!(unavailable(&refined, Mode::MakeCircular), Some("forms.symmetry.unrefined_required"));
+    }
+    /// A sheet cut down to its right half, and to its right front quarter, is completed from the panel:
+    /// both have 9 points and 4 faces again. Of the half's 6 rim edges 2 lie on the plane, and of the
+    /// quarter's 4 the 2 at the middle meet a copy.
+    #[test]
+    fn the_symmetry_panels_add_the_missing_half_or_sectors_as_one_edit() {
+        let cases = [
+            (Mode::MakeSymmetric, json!([0, 2]), 6, "Joins 2 of 6 open rim edges."),
+            (Mode::MakeCircular, json!([0, 1, 2]), 4, "Joins 2 of 4 open rim edges."),
+        ];
+        for (mode, deleted, cut, says) in cases {
+            let mut app = SolveApp::new(Default::default(), Default::default());
+            app.run("form.prototype.create", json!({"primitive":"plane","dimensions":[20,20,1],"segments":[2,2,1],"levels":0})).unwrap();
+            app.run("form.prototype.topology", json!({"tool":"delete_faces","faces":deleted})).unwrap();
+            assert_eq!(app.session.forms_prototype.as_ref().unwrap().cage.points.len(), cut);
+            start(&mut app, mode);
+            let mut state = app.forms_prototype.tool_panel.take().unwrap();
+            let expected = if let Some(inputs) = state.mirror.as_mut() {
+                inputs.keep = 3;
+                json!({"make_symmetric":{"axis":0,"keep":"all"}})
+            } else {
+                state.circular.as_mut().unwrap().keep = 2;
+                json!({"make_circular":{"axis":2,"sectors":4,"keep":"all"}})
+            };
+            let given = params(&app, &state).unwrap();
+            assert_eq!(given, expected);
+            update_request(&mut state, Ok(given.clone()), 0.0);
+            compute_sync(&mut app, &mut state, given);
+            assert!(can_apply(&state), "{:?}", state.error);
+            assert_eq!(joins(&app, &state), [(says.to_owned(), true)]);
+            // That nothing joins is a warning; without a rim, or without added copies, there is no line.
+            let report = state.report.replace(json!({"joined":0,"rim":4}));
+            assert_eq!(joins(&app, &state), [("Joins 0 of 4 open rim edges.".to_owned(), false)]);
+            state.report = Some(json!({"joined":0,"rim":0}));
+            assert_eq!(joins(&app, &state), []);
+            state.report = report;
+            assert!(app.run("form.prototype.tool.apply", json!({})).is_ok());
+            let f = app.session.forms_prototype.as_ref().unwrap();
+            assert_eq!((f.cage.points.len(), f.cage.faces.len()), (9, 4));
+            assert!(f.symmetry.is_some());
+            assert_eq!(f.inspect()["undo"], 2);
+        }
     }
     /// Keep Sector takes the one selected point. The cap face of a sphere names its pole with its
     /// other corners, and the pole, the lowest of them, has no sector; two points name two sectors.

@@ -1,8 +1,8 @@
 //! Make Symmetric and Make Circular: the controls go where the kernel puts them, the creases are
 //! copied with them, and the partners are recorded so that later edits keep the copies alike
-//! ([`Symmetry::constrain`]).
+//! ([`Symmetry::constrain`]). Kept whole, a half or a sector gets the copies it lacks.
 use super::symmetry::Symmetry;
-use super::{Cage, EdgeCrease, Result, SubdivisionError, VertexCrease, bad, key};
+use super::{Cage, EdgeCrease, MAX_FACES, Result, SubdivisionError, VertexCrease, bad, edit::named, key};
 use cad_geom::cage_symmetry::{self as kernel, Symmetric, Unsymmetric};
 pub use cad_geom::cage_symmetry::{CircularKeep, MirrorKeep, Report};
 use cad_geom::symmetry::{CircularAxis, MirrorPlane, SymmetryMap};
@@ -16,26 +16,57 @@ pub struct Made {
     pub report: Report,
 }
 
-/// Mirror a cage about `plane`; `tolerance` only says which differences the report counts.
+/// Mirror a cage about `plane`; `tolerance` only says which differences the report counts, and with
+/// [`MirrorKeep::All`] how near the plane a rim point goes onto it.
 pub fn mirror(cage: &Cage, plane: MirrorPlane, keep: MirrorKeep, tolerance: f64) -> Result<Made> {
     cage.validate()?;
-    made(cage, SymmetryMap::Mirror(plane), kernel::mirrored(controls(cage), plane, keep, tolerance).map_err(refused)?)
+    if keep == MirrorKeep::All {
+        fits(cage, 2)?;
+    }
+    let mirrored = kernel::mirrored(controls(cage), plane, keep, tolerance);
+    let advice = "bring the neighbouring rim points onto the plane too, open the Form there, or delete faces that lie on the plane";
+    made(cage, SymmetryMap::Mirror(plane), mirrored.map_err(|why| refused(why, advice))?)
 }
 
-/// Repeat a cage around `axis`, with `tolerance` as for [`mirror`].
+/// Repeat a cage around `axis`, with `tolerance` as for [`mirror`]; with [`CircularKeep::All`] two
+/// rims that near each other join.
 pub fn repeat(cage: &Cage, axis: CircularAxis, keep: CircularKeep, tolerance: f64) -> Result<Made> {
     cage.validate()?;
-    made(cage, SymmetryMap::Circular(axis), kernel::repeated(controls(cage), axis, keep, tolerance).map_err(refused)?)
+    if keep == CircularKeep::All {
+        fits(cage, axis.sectors())?;
+    }
+    let repeated = kernel::repeated(controls(cage), axis, keep, tolerance);
+    let advice = "check that the number of sectors fits the Form and that its two rims meet after one turn, open the Form there, delete \
+                  faces that reach into the next sector, or move edges that lie on the axis off it";
+    made(cage, SymmetryMap::Circular(axis), repeated.map_err(|why| refused(why, advice))?)
+}
+
+/// Whether a cage may hold this one `times` over.
+fn fits(cage: &Cage, times: usize) -> Result<()> {
+    let faces = cage.faces.len().saturating_mul(times);
+    if faces > MAX_FACES {
+        return Err(SubdivisionError(format!("the whole Form would have {faces} faces, more than {MAX_FACES}")));
+    }
+    Ok(())
 }
 
 fn controls(cage: &Cage) -> kernel::Cage<'_> {
     kernel::Cage { points: &cage.points, faces: &cage.faces }
 }
 
-fn refused(why: Unsymmetric) -> SubdivisionError {
+/// `advice` says what helps when copies meet the Form where they cannot be joined to it.
+fn refused(why: Unsymmetric, advice: &str) -> SubdivisionError {
     SubdivisionError(match why {
-        Unsymmetric::PlaneMisses => "the mirror plane does not pass through the Form".into(),
-        Unsymmetric::AxisMisses => "the circular symmetry axis does not pass through the Form".into(),
+        Unsymmetric::PlaneMisses => "the mirror plane does not pass through the Form; keep the whole Form to add its mirror image".into(),
+        Unsymmetric::AxisMisses => "the circular symmetry axis does not pass through the Form; keep the whole Form to add its turned copies".into(),
+        Unsymmetric::BothSides(points) => format!(
+            "the Form lies on both sides of the mirror plane, so its mirror image would run through it; move {} onto the plane or \
+             to the other side, or keep one side",
+            named(&points)
+        ),
+        Unsymmetric::OffRim(points) => {
+            format!("the copies would meet the Form at {}, where they cannot be joined to it; {advice}", named(&points))
+        }
         Unsymmetric::NotMirrored => "the cage layout is not mirrored about this plane; both halves need the same faces, edges and points".into(),
         Unsymmetric::Across(pairs) => format!(
             "the mirror plane does not lie between the two halves of the cage (pairs of points that would meet on it or cross it: {pairs}); move the plane or keep the other side"
@@ -67,10 +98,10 @@ fn refused(why: Unsymmetric) -> SubdivisionError {
 }
 
 /// Copies the creases and records the partners.
-fn made(cage: &Cage, map: SymmetryMap, Symmetric { points, partners, kept, report }: Symmetric) -> Result<Made> {
+fn made(cage: &Cage, map: SymmetryMap, Symmetric { points, faces, partners, kept, report }: Symmetric) -> Result<Made> {
     let symmetry = Symmetry::of(map, partners);
     let ends = |ends: &[usize]| ends.iter().filter(|&&v| kept.get(v) == Some(&true)).count();
-    let mut out = Cage { points, ..cage.clone() };
+    let mut out = Cage { points, faces, ..cage.clone() };
     let vertices: BTreeMap<usize, f64> = cage.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
     let copied = creases(&vertices, &symmetry, |&v| symmetry.image(v), |&v| ends(&[v]))?;
     if copied != vertices {

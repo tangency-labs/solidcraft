@@ -12,16 +12,25 @@ impl Form {
 }
 pub(super) fn validate_layout(logical: &Cage, hierarchy: Option<&Hierarchy>, symmetry: &Symmetry) -> Result<()> {
     let faces: BTreeSet<BTreeSet<usize>> = logical.faces.iter().filter(|f| !f.is_empty()).map(|f| f.iter().copied().collect()).collect();
-    for face in &faces {
-        let mirrored = face
-            .iter()
+    let copy = |face: &BTreeSet<usize>| {
+        face.iter()
             .map(|&v| symmetry.partners.get(v).copied().ok_or_else(|| error("invalid mirrored logical control")))
-            .collect::<Result<BTreeSet<_>>>()?;
-        if !faces.contains(&mirrored) {
+            .collect::<Result<BTreeSet<_>>>()
+    };
+    for face in &faces {
+        if !faces.contains(&copy(face)?) {
             return Err(error("the local face layout must have the symmetry too"));
         }
     }
     if let Some(h) = hierarchy {
+        // A cap and a face of the skin over the same points are different surfaces.
+        let caps: BTreeSet<BTreeSet<usize>> =
+            h.quad_cap_faces().filter_map(|id| logical.faces.get(id)).map(|face| face.iter().copied().collect()).collect();
+        for cap in &caps {
+            if !caps.contains(&copy(cap)?) {
+                return Err(error("a cap needs a cap as its copy; cap both sides, or delete this one, before turning symmetry on"));
+            }
+        }
         for (&id, &level) in &h.controls {
             let partner = symmetry.partners.get(id).ok_or_else(|| error("invalid mirrored control"))?;
             if h.controls.get(partner) != Some(&level) {
@@ -83,7 +92,16 @@ impl Form {
     }
     pub fn mirror_face_selection(&self, selected: &[usize]) -> Result<Vec<usize>> {
         let Some(symmetry) = &self.symmetry else { return Ok(selected.to_vec()) };
-        symmetry.mirror_face_selection(&self.logical.faces, selected).map_err(error)
+        // A cap may lie over the same points as a face of the skin, so look their copies up apart.
+        let caps: BTreeSet<_> = self.hierarchy.iter().flat_map(Hierarchy::quad_cap_faces).collect();
+        let mut out = BTreeSet::new();
+        for cap in [false, true] {
+            let mut faces = self.logical.faces.clone();
+            faces.iter_mut().enumerate().filter(|(id, _)| caps.contains(id) != cap).for_each(|(_, face)| face.clear());
+            let picked: Vec<_> = selected.iter().copied().filter(|id| caps.contains(id) == cap).collect();
+            out.extend(symmetry.mirror_face_selection(&faces, &picked).map_err(error)?);
+        }
+        Ok(out.into_iter().collect())
     }
     pub(super) fn refine_symmetric(&mut self, selected: &[usize], counts: [usize; 2]) -> Result<()> {
         let mut h = self.hierarchy.clone().map_or_else(|| Hierarchy::new(self.cage.clone()), Ok).map_err(error)?;

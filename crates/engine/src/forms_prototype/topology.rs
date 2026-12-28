@@ -40,13 +40,20 @@ impl Form {
             .ok_or_else(|| error("this is an original free boundary. Choose New cap for one four-sided opening"))?;
         self.adopt_fitted_hierarchy(restored, tolerance)
     }
+    /// Erase the regions the faces make up, with symmetry on their copies too, and cap each.
     pub(crate) fn erase_and_fill_logical(&mut self, faces: &[usize], tolerance: f64) -> Result<()> {
-        if self.profile.is_some() || self.matching.is_some() || self.symmetry.is_some() {
-            return Err(error("refined Erase and Fill requires an independent Form without symmetry"));
+        if self.profile.is_some() || self.matching.is_some() {
+            return Err(error("refined Erase and Fill requires an independent Form; detach Match first"));
         }
         let hierarchy = self.hierarchy.as_ref().ok_or_else(|| error("missing refined Form"))?;
-        let capped = hierarchy.erase_and_cap(faces).map_err(error)?;
-        self.adopt_fitted_hierarchy(capped, tolerance)
+        let selected = self.mirror_face_selection(faces)?;
+        let done = hierarchy.erase_and_cap(&selected).map_err(error).and_then(|capped| self.adopt_fitted_hierarchy(capped, tolerance));
+        done.map_err(|e| match e {
+            EngineError::Other(e) if selected.len() > faces.len() => {
+                error(format!("{e} (with symmetry on, the copies of the selected faces are erased too)"))
+            }
+            e => e,
+        })
     }
     fn adopt_fitted_hierarchy(&mut self, hierarchy: Hierarchy, tolerance: f64) -> Result<()> {
         let mut definition = self.definition();

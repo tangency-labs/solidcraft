@@ -824,15 +824,15 @@ Each occurrence of a linked subassembly is a *rigid occurrence* or a *flexible o
 
 A Form edit that pairs the control points through the cage layout, from one sector to the next
 around an axis, and makes every sector a turned copy of the kept one, then keeps the Form's
-*circular symmetry* about that axis.
+*circular symmetry* about that axis. Keeping the whole Form adds the sectors it lacks instead.
 
 - **In SolidCraft:** `form.prototype.make_circular` with `axis` or `line`, `sectors`, `keep`,
   `sector_point` and `tolerance`; `form.prototype.inspect` reports the axis as `symmetry_axis`;
   a Form's saved `symmetry` carries `circular`.
 - **Don't use:** Circular Pattern (it copies bodies or features), revolve, radial mirror.
 - **Elsewhere:** radial symmetry, circular symmetry.
-- **For translators:** not Circular Pattern, which makes copies; this changes one Form so that
-  its sectors match.
+- **For translators:** not Circular Pattern, which copies bodies or features; this changes one Form
+  so that its sectors match.
 
 ### manipulator
 
@@ -853,7 +853,8 @@ changes this point without changing the selected geometry or its preview.
 ### Make symmetric
 
 A Form edit that pairs the control points through the cage layout and mirrors one side onto the
-other about a plane, then keeps the Form symmetric about that plane.
+other about a plane, then keeps the Form symmetric about that plane. Keeping the whole Form adds the
+half it lacks instead.
 
 - **In SolidCraft:** `form.prototype.make_symmetric` with `axis` or `plane`, `keep` and
   `tolerance`; `form.prototype.inspect` reports the plane as `symmetry_plane`; a Form's saved
