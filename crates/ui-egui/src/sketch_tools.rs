@@ -1384,17 +1384,17 @@ pub fn refine_snap(
     }
 
     // 2. Non-locked candidates: curve "On", Line-tool H/V or directional inference, and point alignment.
-    // The free coordinate still follows the grid: on a drawn crossing when the lined-up coordinate
-    // is on one, and on the drawn step otherwise. The lattice is that step (#7114).
+    // The free coordinate still follows the grid: on the drawn step (#7114), or on the finer
+    // lattice between the lines with the preference off (#41286).
     let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, 0.0);
     let (minor, fine) = solidcraft_engine::view::sketch_grid_step_with(app.cam.half_height(), grid_ctx);
     // `fixed` is the coordinate the point lines up with, on the other axis: the crossing has to
-    // run through it. With Snap off (Sketch Palette) the grid holds the point as before.
+    // run through it. Snap off (Sketch Palette) changes nothing here.
     let g = |free: f64, fixed: f64| {
-        if sk.view.no_snap || !app.preferences.sketch_snap_to_visible_grid {
-            solidcraft_engine::view::sketch_grid_lattice_axis(free, fine)
-        } else {
+        if app.preferences.sketch_snap_to_visible_grid {
             solidcraft_engine::view::sketch_grid_free(free, fixed, minor, fine)
+        } else {
+            solidcraft_engine::view::sketch_grid_lattice_axis(free, solidcraft_engine::view::sketch_grid_fine_step(minor))
         }
     };
 

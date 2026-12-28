@@ -8643,6 +8643,7 @@ mod tests {
             ("browser_eye_left", json!(true), PAGE_LAYOUT),
             ("browser_components_open", json!(true), PAGE_LAYOUT),
             ("browser_fold_other_components", json!(true), PAGE_LAYOUT),
+            ("browser_open_to_pick", json!(false), PAGE_LAYOUT),
             ("browser_rows_start_closed", json!(true), PAGE_LAYOUT),
             ("browser_hide_construction_folder", json!(true), PAGE_LAYOUT),
             ("browser_hide_features_folder", json!(true), PAGE_LAYOUT),
@@ -14106,6 +14107,22 @@ mod tests {
     }
 
     #[test]
+    fn freecad_edge_roll_is_independent_and_resets_with_navigation() {
+        let old: Prefs = serde_json::from_value(json!({"nav":"freecad","catia_edge_roll":true})).unwrap();
+        assert!(!old.navigation.freecad_edge_roll && old.navigation.catia_edge_roll);
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open":"Navigation","nav":"freecad"}));
+        scroll_to_and_click(&mut h, "prefs:freecad_edge_roll");
+        assert!(h.app.preferences.navigation.freecad_edge_roll && !h.app.preferences.navigation.catia_edge_roll);
+        h.call("ui.prefs", json!({"button":"apply"}));
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert!(restored.preferences.navigation.freecad_edge_roll && !restored.preferences.navigation.catia_edge_roll);
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert!(!h.app.preferences.navigation.freecad_edge_roll);
+    }
+
+    #[test]
     fn option_drag_rotation_is_saved_as_an_opt_in_navigation_preference() {
         let old: Prefs = serde_json::from_value(json!({"nav":"maya"})).unwrap();
         assert!(!old.navigation.prefer_option_drag_rotation);
@@ -18369,7 +18386,7 @@ mod navigation_file_tests {
         "navigator_texture": "modeled", "navigator_arrows": false, "navigator_home": false,
         "radial_context_menu": true, "quick_menu_after_selection": true,
         "mouse_gestures": {"enabled": true, "wheels": {"part": ["undo"]}},
-        "zoom_reverse": true, "catia_edge_roll": true, "maya_horizontal_zoom": false, "orbit_around": "origin",
+        "zoom_reverse": true, "catia_edge_roll": true, "freecad_edge_roll": true, "maya_horizontal_zoom": false, "orbit_around": "origin",
         "orbit_cursor": false,
         "browser_arrow_keys": false, "zoom_to_cursor": false, "wheel_zoom_speed": 2.5, "zoom_stop_at_model": true,
         "smooth_wheel_zoom": false, "keep_hover_while_navigating": false, "trackpad_pan": false,
@@ -18398,7 +18415,7 @@ mod navigation_file_tests {
         assert_eq!((n.navigator_style, n.navigator_texture), (NavigatorStyle::Custom, NavigatorTexture::Modeled));
         assert!(!n.navigator_arrows && !n.navigator_home && n.radial_context_menu && n.quick_menu_after_selection);
         assert_eq!(n.mouse_gestures, MouseGestureSettings { enabled: true, wheels: [("part".to_string(), vec!["undo".to_string()])].into() });
-        assert!(n.zoom_reverse && n.catia_edge_roll && !n.maya_horizontal_zoom);
+        assert!(n.zoom_reverse && n.catia_edge_roll && n.freecad_edge_roll && !n.maya_horizontal_zoom);
         assert_eq!(n.orbit_around, OrbitAround::Origin);
         assert!(!n.orbit_cursor && !n.browser_arrow_keys && !n.zoom_to_cursor);
         assert_eq!(n.wheel_zoom_speed, 2.5);

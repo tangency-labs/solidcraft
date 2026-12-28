@@ -406,7 +406,7 @@ fn made_by(doc: &Document, mb: &ModelBody, name: &str) -> Option<(usize, String,
 }
 
 /// The id of the feature a face named `name` (`F15:side`) was made by.
-fn feature_id(name: &str) -> Option<u64> {
+pub(crate) fn feature_id(name: &str) -> Option<u64> {
     name.strip_prefix('F')?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 

@@ -506,7 +506,7 @@ fn write_container(
     let whole = doc.newer_file.is_some();
     let mut features = Vec::new();
     let mut features_text = Vec::new();
-    for feature in &doc.features {
+    for feature in &solidcraft_doc::in_file(doc).features {
         let replacements = match &feature.kind {
             FeatureKind::Import { step, records, .. } => {
                 // STEP is text and shrinks several times: always compressed, so an import as large
@@ -4705,6 +4705,41 @@ mod tests {
         assert_eq!(states(one.0 + one.1 - 1), None);
     }
 
+    /// A model whose bodies alone are over the design file limit keeps as many states as fit it, found at
+    /// the first try and with nothing packed only to learn its size (#41291). It counted the room for
+    /// the records too, was refused, and went on with half: 144 MB of the 256 allowed.
+    #[test]
+    fn a_model_whose_bodies_pass_the_design_limit_fills_it() {
+        let model = timeline_model();
+        let document = b"{}";
+        let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
+        // What the bodies take of the states room for so many picks.
+        let bodies = |count: usize| {
+            let (thin, _, _) = model.thinned(&pieces, count * BODY + BODY / 2).unwrap();
+            native_cache::encode_model(&thin, document, usize::MAX).unwrap().1.len()
+        };
+        let (all, three, two) = (bodies(40), bodies(32), bodies(24));
+        // The last: a file with about as much room as the limit, as one without other large parts has.
+        for (limit, file_space, states) in [
+            (all, usize::MAX, [true; 4]),
+            (all - 1, usize::MAX, [false, true, true, true]),
+            (three, usize::MAX, [false, true, true, true]),
+            (three - 1, usize::MAX, [false, true, false, true]),
+            (two - 1, usize::MAX, [false, false, false, true]),
+            (all - 1, all, [false, true, true, true]),
+        ] {
+            crate::limits::test_cap::set(Some(limit));
+            native_cache::tries::take();
+            let cache = native_cache::encode_model_with_budget(&model, document, file_space, usize::MAX);
+            let tries = native_cache::tries::take();
+            crate::limits::test_cap::set(None);
+            let (manifest, payload) = cache.unwrap();
+            assert!(payload.len() <= limit && manifest.len() + payload.len() <= file_space, "{} bytes, limit {limit}", payload.len());
+            assert_eq!(kept_states(&serde_json::from_slice::<Value>(&manifest).unwrap()["model"]), states, "limit {limit} of {all}");
+            assert_eq!(tries, (1, 0), "made once, nothing packed to measure it: limit {limit} of {all}");
+        }
+    }
+
     /// A cache that leaves states out keeps its features' times, so a design opened from it and
     /// saved again keeps the same states: the slowest features', which opening would take longest
     /// to evaluate again. With zeros there too, the features taken from the file had no time, the
@@ -5377,6 +5412,29 @@ mod tests {
     }
 
     #[test]
+    fn native_cache_marks_inclined_walls_even_for_stale_recovery() {
+        let doc = document();
+        let mut model = native_geometry();
+        for (inclined, expected) in [(false, "solidcraft-model-cache/10"), (true, "solidcraft-model-cache/11")] {
+            if inclined {
+                model.records["rib_growth_records"] = json!(1);
+            }
+            let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&model)).unwrap();
+            let mut entries = parts(&bytes);
+            let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+            assert_eq!(manifest["format"], expected);
+            manifest["evaluation"] = json!("a-different-build");
+            entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+            assert!(read_design_with_stale_model(&package(&entries)).is_some());
+            if inclined {
+                manifest["format"] = json!("solidcraft-model-cache/10");
+                entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+                assert!(read_design_with_stale_model(&package(&entries)).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn native_cache_mismatch_is_only_a_cache_miss() {
         let doc = document();
         let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
@@ -5726,6 +5784,52 @@ mod tests {
         let mut plain = doc.clone();
         plain.canvases.clear();
         plain
+    }
+
+    /// A Thicken whose thickness varies (#34045), 1 at x = 0 and 3 at x = 20, in a container: its
+    /// file says what the varying thickness goes with, so one an older build then made 2 thick
+    /// opens 2 everywhere with a warning, and one nothing changed opens as it was with nothing
+    /// said. Compact or fast, and in a newer build's file, whose features are put together otherwise.
+    #[test]
+    fn a_containers_varying_thickness_is_dropped_once_an_older_build_changed_the_one() {
+        use solidcraft_doc::FeatureKind;
+        let mut doc = Document::new("Sheet");
+        let sheet = doc.add_feature(serde_json::from_value(json!({"type": "patch"})).unwrap(), Some("Sheet")).unwrap();
+        doc.feature_mut(sheet).unwrap().body_names = vec!["Sheet".into()];
+        let slab = json!({
+            "type": "thicken", "bodies": ["Sheet"], "thickness": "1", "operation": "new_body",
+            "varying": {"at": [0, 0, 0], "then": [{"at": [20, 0, 0], "size": "3"}]}
+        });
+        doc.add_feature(serde_json::from_value(slab).unwrap(), Some("Slab")).unwrap();
+        for (compression, newer) in [(DesignCompression::Compact, false), (DesignCompression::Fast, false), (DesignCompression::Fast, true)] {
+            let changed = |bytes: &[u8], change: &dyn Fn(&mut Value)| {
+                let mut entries = parts(bytes);
+                let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+                change(&mut metadata);
+                entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+                package(&entries)
+            };
+            let mut saved = write_design_container_with_compression(&doc, compression).unwrap();
+            if newer {
+                let format = solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1);
+                let opened = crate::read_design(&changed(&saved, &|file| file["format"] = json!(format))).unwrap();
+                assert!(opened.newer_file.is_some());
+                saved = write_design_container_with_compression(&opened, compression).unwrap();
+            }
+            let what = format!("{compression:?}, newer: {newer}");
+            let file: Value = serde_json::from_slice(&parts(&saved)["document.json"]).unwrap();
+            let inputs = json!({"units": "mm", "names": [doc.features[1].param_names[1]]});
+            let note = json!({"distance": "1", "settings": {"bodies": [[sheet, 0]]}, "inputs": inputs});
+            assert_eq!(file["features"][1]["distances_saved_with"], note, "{what}");
+            for thickness in ["1", "2"] {
+                let opened = crate::read_design(&changed(&saved, &|file| file["features"][1]["thickness"] = json!(thickness))).unwrap();
+                let FeatureKind::Thicken { thickness: one, varying, .. } = &opened.features[1].kind else { panic!("{what}") };
+                let said = opened.load_warnings.join(" ");
+                let kept = thickness == "1";
+                assert_eq!((one.to_string().as_str(), varying.is_some()), (thickness, kept), "{what}");
+                assert_eq!(said.contains("Slab: changed in an older SolidCraft") && said.contains("(1 mm, 3 mm)"), !kept, "{what}: {said}");
+            }
+        }
     }
 
     /// A newer build's container: its feature this build can't read, that feature's blob, a part
