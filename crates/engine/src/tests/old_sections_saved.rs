@@ -91,8 +91,8 @@ fn an_offset_of_a_loft_section_saved_by_0_68_0_builds() {
 /// A rod with 12 sides and round corners, swept round a bend by 0.52.0, and a disc of radius 30 and
 /// thickness 2 round its section, which is the disc's hole. The corner arcs as 0.68.0 fitted them end
 /// up to 0.0014 mm beside the sides, so 0.68.0 and 0.75.0 lost the hole and gave 1800π = 5654.867
-/// (#42694). The section is the rod's outline, of area 1081.819234, on the curves it was saved with
-/// (all but one arc, as in 0.73.0).
+/// (#42694). The section is the rod's outline, of area 1081.819234, on the curves it was saved with.
+/// 0.52.0 had one side in two lines, 13 for 12 sides: it is one now, and one arc is new, as in 0.73.0.
 #[test]
 fn a_hole_of_a_section_saved_by_0_52_0_stays() {
     const FIXTURE: &str = "section-rounded-sweep-0.52.0.sc";
@@ -111,7 +111,7 @@ fn a_hole_of_a_section_saved_by_0_52_0_stays() {
     is(&mut s, disc(2.0), "computed again");
     let now = curve_ids(&s);
     let lost: Vec<&String> = saved.iter().filter(|id| !now.contains(id)).collect();
-    assert!(now.len() == saved.len() && lost.len() <= 1, "{lost:?} of {saved:?}");
+    assert_eq!((now.len(), lost), (25, vec!["l1", "a12"]), "{saved:?} became {now:?}");
 
     let plate = s.doc.features.last().expect("the disc").id;
     let mut s = opened(FIXTURE);
