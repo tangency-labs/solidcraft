@@ -1146,6 +1146,12 @@ pub struct Caches {
     /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
     /// Typed by that layer, as [`Self::layer_memo`].
     pub(crate) station_memo: LayerMemo,
+    /// Not upstream (tangency-labs/solidcraft#42712): what the search for two faces of one body
+    /// that cross found, by the exact content of the body
+    /// (`query::self_intersection::CrossingMemo`), so the tries of a refused boolean ask it once.
+    /// Shared as [`Self::face_box_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false;
+    /// clearing it changes no result, only speed. Typed by that layer, as [`Self::layer_memo`].
+    pub(crate) crossing_memo: LayerMemo,
     /// Not upstream: the outlines of faces with many edges, kept while their B-rep is not
     /// written to (`query::face::outline_memo`). Off when [`Kernel::memoize_curve_caches`] is
     /// false; clearing it changes no result, only speed. A [`RefCell`] and not shared: it
@@ -1241,6 +1247,12 @@ pub struct Caches {
     /// upstream's contact. A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a
     /// kernel option.
     pub(crate) loose_vertex_reach: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#36787): whether two round walls that lean apart by
+    /// a hair stay two walls (`query::face::p1::faces_share_one_wall` answers `false`). Set
+    /// only for a boolean's second try, after the first was refused with such walls taken as
+    /// one ([`Kernel::with_leaning_walls_apart`]). A [`Cell`] as [`Self::refit_raising_trims`].
+    /// Crate-private: not a kernel option.
+    pub(crate) leaning_walls_apart: Cell<bool>,
     /// Not upstream (tangency-labs/solidcore#3776): whether an offset takes its rules for a
     /// curved wall that touches its neighbours at a corner of four faces: how the corner opens
     /// (`curved_corner_split`), what closes the gap it leaves (`close_loop_gap`), and which way
@@ -1283,6 +1295,7 @@ impl Default for Caches {
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
             station_memo: Arc::default(),
+            crossing_memo: Arc::default(),
             face_outline_memo: RefCell::default(),
             layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
@@ -1297,6 +1310,7 @@ impl Default for Caches {
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
             loose_vertex_reach: Cell::new(false),
+            leaning_walls_apart: Cell::new(false),
             touching_wall_rules: Cell::new(false),
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
@@ -1328,6 +1342,7 @@ impl Caches {
                 self.close_trim_proofs_at_largest_gap.get(),
             ),
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
+            leaning_walls_apart: Cell::new(self.leaning_walls_apart.get()),
             touching_wall_rules: Cell::new(self.touching_wall_rules.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             trace_ends: self.trace_ends.clone(),
@@ -4286,6 +4301,7 @@ pub struct SharedMemos {
     uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
     face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
     station_memo: LayerMemo,
+    crossing_memo: LayerMemo,
 }
 
 impl Clone for SharedMemos {
@@ -4300,6 +4316,7 @@ impl Clone for SharedMemos {
             uv_drop_memo: Arc::clone(&self.uv_drop_memo),
             face_box_memo: Arc::clone(&self.face_box_memo),
             station_memo: Arc::clone(&self.station_memo),
+            crossing_memo: Arc::clone(&self.crossing_memo),
         }
     }
 }
@@ -4318,6 +4335,7 @@ impl Kernel {
             uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
             face_box_memo: Arc::clone(&self.caches.face_box_memo),
             station_memo: Arc::clone(&self.caches.station_memo),
+            crossing_memo: Arc::clone(&self.caches.crossing_memo),
         }
     }
 
@@ -4332,6 +4350,7 @@ impl Kernel {
         self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
         self.caches.face_box_memo = Arc::clone(&memos.face_box_memo);
         self.caches.station_memo = Arc::clone(&memos.station_memo);
+        self.caches.crossing_memo = Arc::clone(&memos.crossing_memo);
     }
 
     /// Diagnostic `(entries, hits, misses)` of the per-face tight bounding-box memo (#25037).
@@ -4360,6 +4379,7 @@ impl Kernel {
                 uv_drop_memo: Arc::clone(&k.caches.uv_drop_memo),
                 face_box_memo: Arc::clone(&k.caches.face_box_memo),
                 station_memo: Arc::clone(&k.caches.station_memo),
+                crossing_memo: Arc::clone(&k.caches.crossing_memo),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
@@ -4374,6 +4394,7 @@ impl Kernel {
                 ),
                 // (a boolean's workers classify as the boolean does)
                 loose_vertex_reach: Cell::new(k.caches.loose_vertex_reach.get()),
+                leaning_walls_apart: Cell::new(k.caches.leaning_walls_apart.get()),
                 // (an offset's workers offset as the offset does)
                 touching_wall_rules: Cell::new(k.caches.touching_wall_rules.get()),
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
@@ -4460,6 +4481,61 @@ impl Kernel {
         view.cancel = cancel;
         view.context.set_proof_work(Some(work.clone()));
         Some(view)
+    }
+
+    /// This kernel for a question about one body alone, asked to word a refusal
+    /// (`query::self_intersection::find_non_adjacent_crossing`), with the
+    /// settings the answer may depend on: the origin shift, and those that are on or off. It reads contacts the same way whichever try of an
+    /// operation asks ([`ContactReading::Exact`], an operation's first), and notes what was in
+    /// doubt into records of its own: the operation's say which tries may help it, and a doubt
+    /// about how two faces of one operand meet is none of the operation's
+    /// (tangency-labs/solidcraft#42712).
+    pub(crate) fn asking_of_one_body(&self) -> (Self, f64, [bool; 17]) {
+        let mut view = self.metadata_view(&self.context);
+        let own = &self.caches;
+        view.caches.contacts = ContactReadings::by(ContactReading::Exact);
+        view.caches.trace_ends = TraceEnds {
+            closed: own.trace_ends.closed,
+            ..TraceEnds::default()
+        };
+        view.caches.closing_hairs = ClosingHairs {
+            carried_on: own.closing_hairs.carried_on,
+            ..ClosingHairs::default()
+        };
+        // (what a view for a worker leaves at its default)
+        let shift = own.origin_shift_scale.get();
+        view.caches.origin_shift_scale.set(shift);
+        for (to, from) in [
+            (&view.caches.hold_trim_raise, &own.hold_trim_raise),
+            (&view.caches.refit_raising_trims, &own.refit_raising_trims),
+            (&view.caches.cover_across_sweeps, &own.cover_across_sweeps),
+            (
+                &view.caches.cover_spline_by_analytic,
+                &own.cover_spline_by_analytic,
+            ),
+        ] {
+            to.set(from.get());
+        }
+        let on = [
+            own.hold_trim_raise.get(),
+            own.refit_raising_trims.get(),
+            own.cover_across_sweeps.get(),
+            own.cover_spline_by_analytic.get(),
+            own.prove_lazy_trim_raise,
+            own.sample_long_trim_raise,
+            own.refit_loose_trims.get(),
+            own.trims_meet_at_vertex,
+            own.exact_plane_lift.get(),
+            own.close_trim_proofs_at_largest_gap.get(),
+            own.loose_vertex_reach.get(),
+            own.touching_wall_rules.get(),
+            own.no_rim_reach.get(),
+            own.trace_ends.closed,
+            own.closing_hairs.carried_on,
+            self.certify_geometry,
+            self.trying_size,
+        ];
+        (view, shift, on)
     }
 
     /// Runs a bounded diagnostic query with the caller's cancellation signals and spent
@@ -4667,6 +4743,16 @@ impl Kernel {
         let held = self.caches.loose_vertex_reach.replace(true);
         let out = f(self);
         self.caches.loose_vertex_reach.set(held);
+        out
+    }
+
+    /// Runs `f` with round walls that lean apart by a hair kept as two walls
+    /// ([`Caches::leaning_walls_apart`]), then restores the previous mode, whether `f` returns
+    /// a value or an error (tangency-labs/solidcraft#36787).
+    pub fn with_leaning_walls_apart<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.leaning_walls_apart.replace(true);
+        let out = f(self);
+        self.caches.leaning_walls_apart.set(held);
         out
     }
 
