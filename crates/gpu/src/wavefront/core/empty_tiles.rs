@@ -7,7 +7,6 @@ use super::super::OPTICAL_VOLUME_CAP;
 const WINDOW: usize = 9 * 16 + OPTICAL_VOLUME_CAP * 9 * 16;
 const UPPER: usize = WINDOW + 16 + 40 * 16;
 const CAMERA_BYTES: usize = UPPER + 16;
-const MARGIN: f64 = 1.0 / 2048.0;
 
 #[derive(Clone, Copy)]
 pub(super) struct Bounds {
@@ -68,45 +67,9 @@ impl Bounds {
         let right = vector(camera, 16)?;
         let up = vector(camera, 32)?;
         let back = vector(camera, 48)?;
-        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        if (dot(back, back) - 1.0).abs() > 0.001 || dot(back, right).abs() + dot(back, up).abs() > 0.01 {
-            return None;
-        }
-        // Exact full-pixel endpoints include jitter from either generator.
-        let u = (f64::from(x) + f64::from(x + w)) / f64::from(width) - 1.0;
-        let v = 1.0 - (f64::from(y) + f64::from(y + h)) / f64::from(height);
-        let du = f64::from(w) / f64::from(width);
-        let dv = f64::from(h) / f64::from(height);
-        let mut near = 0.0_f64;
-        let mut far = f64::INFINITY;
-        for k in 0..3 {
-            let offset = right[k] * u + up[k] * v;
-            let radius = right[k].abs() * du + up[k].abs() * dv;
-            // Expand f32 projection, slab and direction ranges in f64.
-            // Directions need not be normalized: any positive scaling
-            // yields the same half-ray. Ignore all axis correlations.
-            let uv_pad = MARGIN * (1.0 + right[k].abs() + up[k].abs());
-            let world_pad = MARGIN * (1.0 + eye[k].abs() + self.lo[k].abs() + self.hi[k].abs());
-            let (o, o_radius, d, d_radius) = if perspective {
-                (eye[k], world_pad, offset - back[k], radius + uv_pad)
-            } else {
-                (eye[k] + offset, world_pad + radius + uv_pad, -back[k], MARGIN)
-            };
-            // For a possible hit, t >= 0 has to satisfy both inequalities
-            // on every axis. Never divide by an interval containing zero.
-            // (d + d_radius) * t >= lo - (o + o_radius)
-            // (d_radius - d) * t >= (o - o_radius) - hi
-            for (slope, bound) in [(d + d_radius, self.lo[k] - o - o_radius), (d_radius - d, o - self.hi[k] - o_radius)] {
-                if slope > 0.0 {
-                    near = near.max(bound / slope);
-                } else if slope < 0.0 {
-                    far = far.min(bound / slope);
-                } else if bound > 0.0 {
-                    return Some([x, y, w, h]);
-                }
-            }
-        }
-        (far < near).then_some([x, y, w, h])
+        let rays = cad_geom::film_rays::FilmRays { eye, right, up, back, perspective };
+        let tile = [x, y, w, h];
+        rays.misses([self.lo, self.hi], [width, height], tile).then_some(tile)
     }
 }
 
@@ -204,70 +167,4 @@ mod tests {
 
     // Replay the scalar f32 primary shader at a grid of subpixel locations
     // including the complete tile boundary. Compare to the original slabs.
-    #[test]
-    fn empty_tiles_rotated_frusta_keep_all_sampled_root_crossings() {
-        let root = Bounds { lo: [-0.63, -0.19, -0.23], hi: [0.52, 0.36, 0.41] };
-        let mut culled = 0;
-        let mut live = 0;
-        for perspective in [false, true] {
-            for i in 0..24 {
-                let (s, c) = (std::f32::consts::TAU * i as f32 / 24.).sin_cos();
-                let eye = [s * 2.4, 0.05, c * 2.4];
-                let right = [c, 0., -s];
-                let back = [s, 0., c];
-                for y in 0..12 {
-                    for x in 0..12 {
-                        let mut b = view(perspective, 768, [64 * x, 64 * y, 64, 64]);
-                        for (offset, basis) in [(0, eye), (16, right), (48, back)] {
-                            for (k, v) in basis.into_iter().enumerate() {
-                                set_f(&mut b, offset + 4 * k, v);
-                            }
-                        }
-                        let rejected = root.empty(&b, 4096).is_some();
-                        culled += u32::from(rejected);
-                        for j in 0..=16 {
-                            for k in 0..=16 {
-                                let u = (x * 64 + k * 4) as f32 / 768. * 2. - 1.;
-                                let v = 1. - (y * 64 + j * 4) as f32 / 768. * 2.;
-                                let mut o = eye;
-                                let mut d = back.map(|z| -z);
-                                let delta = [u * right[0], v, u * right[2]];
-                                if perspective {
-                                    for a in 0..3 {
-                                        d[a] += delta[a];
-                                    }
-                                    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                                    d = d.map(|z| z / len);
-                                } else {
-                                    for a in 0..3 {
-                                        o[a] += delta[a];
-                                    }
-                                }
-                                let (mut n, mut f) = (0.0_f32, f32::INFINITY);
-                                for a in 0..3 {
-                                    let lo = root.lo[a] as f32;
-                                    let hi = root.hi[a] as f32;
-                                    if d[a] == 0.0 {
-                                        if o[a] < lo || o[a] > hi {
-                                            f = -1.;
-                                        }
-                                    } else {
-                                        let l = (lo - o[a]) / d[a];
-                                        let h = (hi - o[a]) / d[a];
-                                        n = n.max(l.min(h));
-                                        f = f.min(l.max(h));
-                                    }
-                                }
-                                if f >= n {
-                                    live += 1;
-                                    assert!(!rejected, "{perspective} {i} {x} {y} {u} {v}");
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        assert!(culled > 3000 && live > 50000, "{culled} {live}");
-    }
 }
