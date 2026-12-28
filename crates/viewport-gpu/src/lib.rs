@@ -550,7 +550,7 @@ impl TessGpu {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let mut tri: Vec<u32> = Vec::with_capacity(plans.iter().flat_map(|p| p.faces()).map(|f| f.triangles.len() * 3).sum());
+        let mut tri: Vec<u32> = Vec::new();
         let mut vertex_face = Vec::with_capacity(packed.count);
         let mut parts = Vec::with_capacity(plans.len());
         let mut offset = 0u32;
