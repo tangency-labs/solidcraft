@@ -1,1 +1,1 @@
-offset: Continue the walls of a convex planar opening together so a round keeps material beside, below and above a slot, including rounds completed between unlike foot chamfers.
+offset: Continue the walls of a convex planar opening together so a round keeps material beside, below and above a slot; refuse an unbuilt piece between unlike foot chamfers unless what is missing of it is certified wholly inside one bounded opening, or it covers that opening's entire mouth strictly inside its wall footprint.

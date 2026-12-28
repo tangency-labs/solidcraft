@@ -4444,6 +4444,107 @@ fn an_inside_corner_s_round_leaves_a_duct_between_its_foot_chamfers_open() {
     assert!((added - want).abs() < 1e-6, "{added} vs {want}");
 }
 
+/// A reflected and turned low duct must retain the first-flat round, just like the original
+/// low-duct test above. Its mouth has `1.5 < y < 1.9` and `1.3 < z < 1.7`, strictly
+/// between the footprint's lines `z = 0.8` and `z = 1+y`, with `0 < y < 3`.
+/// The unchanged addition is `11 A-M`, `A=9(1-pi/4)`, `M=27(5/6-pi/4)`.
+/// The whole-piece-only guard refuses it: the piece is not contained in the duct.
+#[test]
+fn a_mirrored_low_duct_keeps_its_round_ending_on_the_first_flat() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{BooleanOp, Turn};
+
+    all_fixes();
+    let b = ell_with_chamfered_feet([1.0; 2], [0.8; 2]);
+    let duct = make_box([-11.0, 1.5, 1.3], [12.0, 0.4, 0.4]).unwrap();
+    let b = boolean(b, duct, BooleanOp::Subtract).unwrap().unwrap();
+    b.transform(&[
+        [0.0, 1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 0.0, 12.0, 1.0],
+    ])
+    .unwrap();
+    let before = b.volume(1e-12).unwrap();
+    blend_with(
+        &b,
+        Blend::Round,
+        &[edge_at(&b, [0.0, 0.0, 5.5])],
+        &[3.0],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            turn: Turn::Auto,
+            ..BlendOptions::default()
+        },
+    )
+    .unwrap();
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let want = 99.0 * (1.0 - quarter) - 27.0 * (5.0 / 6.0 - quarter);
+    let added = b.volume(1e-12).unwrap() - before;
+    assert!((added - want).abs() < 1e-6, "{added} vs {want}");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// Extend the low duct's mouth to `y=3.1`, 0.1 mm beyond the footprint's end at `y=3`.
+/// It can no longer justify omitting the piece, even though most of the mouth remains inside.
+/// A successful round must have the round-first/cut-second addition. With the full foot
+/// derived in [`bounded_pocket_corner_volume`] (height 11), add `A` for this 12-high body.
+/// Here `X(1.5)=3-3 sqrt(3)/2 < 0.5 = floor-0.8`, so the foot is below the entire
+/// pocket band. The duct takes `0.4 integral_1.5^3 X(y) dy`, where
+/// `integral_1.5^3 X(y) dy = 4.5 - 9 sqrt(3)/8 - 3 pi/4`.
+/// A refusal must leave the exact input record unchanged. A one-flat success loses the
+/// uncut portion of the foot and fails the volume assertion.
+#[test]
+fn a_duct_mouth_past_the_footprint_cannot_excuse_a_missing_piece() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{BooleanOp, Turn};
+
+    all_fixes();
+    for mirrored in [false, true] {
+        let mut b = ell_with_chamfered_feet([1.0; 2], [0.8; 2]);
+        let duct = make_box([-11.0, 1.5, 1.3], [12.0, 1.6, 0.4]).unwrap();
+        b = boolean(b, duct, BooleanOp::Subtract).unwrap().unwrap();
+        if mirrored {
+            b.transform(&[
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 0.0, 12.0, 1.0],
+            ])
+            .unwrap();
+        }
+        let before = b.volume(1e-12).unwrap();
+        let record = b.to_record().unwrap().0;
+        let made = blend_with(
+            &b,
+            Blend::Round,
+            &[edge_at(&b, [0.0, 0.0, if mirrored { 5.5 } else { 6.5 }])],
+            &[3.0],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::Auto,
+                ..BlendOptions::default()
+            },
+        );
+        if made.is_err() {
+            assert_eq!(b.to_record().unwrap().0, record);
+            continue;
+        }
+        let area = 9.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+        let full = bounded_pocket_corner_volume(3.0, 1.0, 0.8, 0.8, 1.5, 1.3, 0.0) + area;
+        let removed = 0.4 * (4.5 - 9.0 * 3.0_f64.sqrt() / 8.0 - 3.0 * std::f64::consts::FRAC_PI_4);
+        let want = full - removed;
+        let added = b.volume(1e-12).unwrap() - before;
+        assert!(
+            (added - want).abs() < 1e-6,
+            "mirrored={mirrored}: {added} vs {want}"
+        );
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
 /// The radius-3 section is a 3-by-3 square less a quarter disk:
 /// `A = 9 (1 - pi/4)`, `M = integral x dA = integral y dA = 27 (5/6 - pi/4)`.
 /// Above the plane `z = y + 1` the addition is `11 A - M`. Continuing both feet gives
@@ -4740,4 +4841,232 @@ fn a_pocket_crossing_a_round_s_cap_contact_cannot_silently_drop_its_foot() {
 #[test]
 fn a_turned_mirrored_pocket_cannot_silently_drop_a_round_s_foot() {
     check_pocket_crossing_round_foot(true);
+}
+
+/// A rounded corner cut afterwards by a pocket, derived without using the kernel's volume.
+/// The square less quarter disk has `A = r^2 (1-pi/4)` and first moment
+/// `M = r^3 (5/6-pi/4)`. The two-plane foot adds to `(11-a) A - M` the closed
+/// correction already derived in [`pocketed_corner_round_volume`], with `d = a-b`.
+///
+/// Along the pocket's wall let `t` measure from the corner and `v` across the added band.
+/// Its width is `X(t) = r-sqrt(r^2-(r-t)^2)`. Where `X(t) <= t+other-own`,
+/// the foot under the entire band is `own+v`.
+/// The pocket removes `height * J - K/2`, where `J = integral_from^r X(t) dt` and
+/// `K = integral_from^r max(X(t)-(floor-own), 0)^2 dt`. Put `u = r-t` and
+/// `S(u) = (u sqrt(r^2-u^2) + r^2 asin(u/r))/2`. Then `J = r u - S(u)`.
+/// For `c = floor-own`, `X(t)>c` ends at `t0 = r-sqrt(r^2-(r-c)^2)`; on
+/// `[from,t0]`, the primitive of `(X-c)^2`, in decreasing `u`, is
+/// `((r-c)^2+r^2) u - u^3/3 - 2(r-c) S(u)`. This includes the small correction
+/// where the reviewed pocket floor cuts the completed foot, rather than assuming the
+/// entire pocket lies above it. All pocket ends are past `r`, and all floors above `own`.
+///
+/// If the band crosses the feet's meet, put `delta=other-own`. Both corrections start at
+/// `max(from,floor-other)`: below that, the other foot is below the pocket floor, so the
+/// correction is zero. Subtract a further `D/2` from the correction, where
+/// `D=integral max(X(t)-t-delta,0)^2 dt`. This is the area between the two foot planes
+/// above their meet, which the first correction counted twice. Its upper limit is
+/// `t0=(2r-delta-sqrt(2r^2-delta^2))/2`. In `u=r-t`, a primitive is
+/// `(r^2+delta^2)u-delta*u^2 + 2(r^2-u^2)^(3/2)/3 + 2 delta S(u)`.
+/// This covers the radius-2.429 case without assuming the entire piece is absent.
+#[allow(clippy::too_many_arguments)]
+fn bounded_pocket_corner_volume(
+    r: f64,
+    a: f64,
+    b: f64,
+    own: f64,
+    from: f64,
+    floor: f64,
+    height: f64,
+) -> f64 {
+    let d = a - b;
+    let area = r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+    let moment = r.powi(3) * (5.0 / 6.0 - std::f64::consts::FRAC_PI_4);
+    let half = r / 2.0_f64.sqrt();
+    let root = (half * half - d * d / 4.0).sqrt();
+    let integral = d * (d * root / 2.0 + half * half * (d / (2.0 * half)).asin())
+        - 4.0 * (half.powi(3) - root.powi(3)) / 3.0;
+    let foot = r.powi(3) * (0.5 - 2.0_f64.sqrt() / 3.0)
+        + d * area / 2.0
+        + r * d * d / 2.0
+        + d.powi(3) / 12.0
+        - integral;
+    let circle = |u: f64| (u * (r * r - u * u).sqrt() + r * r * (u / r).asin()) / 2.0;
+    let u = r - from;
+    let other = a + b - own;
+    let c = floor - own;
+    assert!(c > 0.0);
+    let correction_start = from.max(floor - other);
+    let correction_u = (r - correction_start).max(0.0);
+    let correction_width = r - (r * r - correction_u * correction_u).sqrt();
+    let correction = if height > 0.0 && correction_width > c {
+        let end_u = (r * r - (r - c).powi(2)).sqrt();
+        let primitive =
+            |v: f64| ((r - c).powi(2) + r * r) * v - v.powi(3) / 3.0 - 2.0 * (r - c) * circle(v);
+        (primitive(correction_u) - primitive(end_u)) / 2.0
+    } else {
+        0.0
+    };
+    let switched = if height > 0.0 && correction_width > correction_start + other - own {
+        let delta = other - own;
+        let end_u = (delta + (2.0 * r * r - delta * delta).sqrt()) / 2.0;
+        let primitive = |v: f64| {
+            (r * r + delta * delta) * v - delta * v * v
+                + 2.0 * (r * r - v * v).powf(1.5) / 3.0
+                + 2.0 * delta * circle(v)
+        };
+        (primitive(correction_u) - primitive(end_u)) / 2.0
+    } else {
+        0.0
+    };
+    (11.0 - a) * area - moment + foot - height * (r * u - circle(u)) + correction - switched
+}
+
+/// The reviewed kinds, including the radius-2.429 partial-piece pocket (floor 0.670,
+/// top 4.040, along 0.248..2.597, with feet 0.565 and 0.308), then independent dimensions,
+/// in both walls. That new pocket reaches 3 mm into the void, beyond the whole band;
+/// the other pocket inputs retain their 1 mm reach. Reflection
+/// exchanges the walls; the half-turn also reverses the selected edge. An unbuilt piece may
+/// be refused with an unchanged input, but success must equal round-first/cut-second.
+///
+/// The unrounded block has volume `34^2*11 - 25^2*11 = 5841`. The chamfers take
+/// `25(a^2+b^2)/2 + a b^2/2 - b^3/6`; the pocket takes `depth*(to-from)*height`.
+/// Add [`bounded_pocket_corner_volume`] for the final volume. The distant-pocket neighbor
+/// misses the entire section, so its addition is the same formula with zero pocket height.
+/// Before the fix the first reviewed case succeeds about 0.10898 cubic millimetres short;
+/// the second succeeds about 0.15170 short. Neither is excused by one point in the pocket.
+#[allow(clippy::too_many_lines)]
+fn check_whole_piece_at_bounded_pockets(mirrored: bool) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{BooleanOp, Turn};
+
+    all_fixes();
+    for (a, b, r, from, to, floors, height, depth, into) in [
+        (
+            1.131,
+            0.977,
+            1.367,
+            0.606_344_6,
+            3.079_418_4,
+            [1.304_575_8; 2],
+            3.224_978_2,
+            2.776_414,
+            1.0,
+        ),
+        (
+            0.579, 0.501, 1.646, 1.250, 3.667, [2.205; 2], 1.825, 5.4, 1.0,
+        ),
+        (
+            0.565, 0.308, 2.429, 0.248, 2.597, [0.670; 2], 3.370, 5.4, 3.0,
+        ),
+        (0.93, 0.71, 1.62, 0.68, 3.4, [1.12; 2], 2.7, 4.2, 1.0),
+        (
+            0.67,
+            0.54,
+            1.8,
+            0.72,
+            3.8,
+            [0.54 + 1.8 + 0.05, 0.67 + 1.8 + 0.05],
+            1.9,
+            4.5,
+            1.0,
+        ),
+    ] {
+        for (wall_y, floor) in [(true, floors[0]), (false, floors[1])] {
+            let own = if wall_y { a } else { b };
+            let rounded = bounded_pocket_corner_volume(r, a, b, own, from, floor, height);
+            for neighbor in [false, true] {
+                let start = if neighbor { r + 0.6 } else { from };
+                let end = if neighbor { start + 2.0 } else { to };
+                let mut body = boolean(
+                    make_box([-9.0, -9.0, 0.0], [34.0, 34.0, 11.0]).unwrap(),
+                    make_box([0.0, 0.0, -1.0], [26.0, 26.0, 13.0]).unwrap(),
+                    BooleanOp::Subtract,
+                )
+                .unwrap()
+                .unwrap();
+                for (at, size) in [([12.0, 0.0, 0.0], a), ([0.0, 12.0, 0.0], b)] {
+                    blend(
+                        &body,
+                        Blend::Chamfer,
+                        &[edge_at(&body, at)],
+                        &[size],
+                        &[],
+                        Corners::Filled,
+                    )
+                    .unwrap();
+                }
+                let (corner, size) = if wall_y {
+                    ([start, -depth, floor], [end - start, depth + into, height])
+                } else {
+                    ([-depth, start, floor], [depth + into, end - start, height])
+                };
+                body = boolean(body, make_box(corner, size).unwrap(), BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+                let map = |p: [f64; 3]| {
+                    if mirrored {
+                        [-p[1], p[0], 11.0 - p[2]]
+                    } else {
+                        p
+                    }
+                };
+                if mirrored {
+                    body.transform(&[
+                        [0.0, 1.0, 0.0, 0.0],
+                        [-1.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, -1.0, 0.0],
+                        [0.0, 0.0, 11.0, 1.0],
+                    ])
+                    .unwrap();
+                }
+                let before = 5841.0
+                    - 12.5 * (a * a + b * b)
+                    - (a * b * b / 2.0 - b.powi(3) / 6.0)
+                    - depth * (end - start) * height;
+                assert!((body.volume(1e-12).unwrap() - before).abs() < 1e-6);
+                let record = body.to_record().unwrap().0;
+                let made = blend_with(
+                    &body,
+                    Blend::Round,
+                    &[edge_at(&body, map([0.0, 0.0, 6.0]))],
+                    &[r],
+                    &[],
+                    Corners::Filled,
+                    BlendOptions {
+                        turn: Turn::Auto,
+                        ..BlendOptions::default()
+                    },
+                );
+                if !neighbor && made.is_err() {
+                    assert_eq!(body.to_record().unwrap().0, record);
+                    continue;
+                }
+                made.unwrap();
+                let want = before
+                    + if neighbor {
+                        bounded_pocket_corner_volume(r, a, b, own, from, floor, 0.0)
+                    } else {
+                        rounded
+                    };
+                let volume = body.volume(1e-12).unwrap();
+                assert!(
+                    (volume - want).abs() < 1e-6,
+                    "wall_y={wall_y} mirrored={mirrored} neighbor={neighbor} r={r}: {volume} vs {want}"
+                );
+                assert!(body.check(CheckLevel::All).unwrap().is_valid());
+            }
+        }
+    }
+}
+
+/// Reviewed near-foot pockets and own-size neighbors cannot discard a piece between chamfers.
+#[test]
+fn a_bounded_pocket_must_contain_a_whole_omitted_corner_piece() {
+    check_whole_piece_at_bounded_pockets(false);
+}
+
+/// Whole-piece containment must also hold with exchanged walls and a reversed upright.
+#[test]
+fn mirrored_bounded_pockets_cannot_excuse_a_partial_corner_piece() {
+    check_whole_piece_at_bounded_pockets(true);
 }
