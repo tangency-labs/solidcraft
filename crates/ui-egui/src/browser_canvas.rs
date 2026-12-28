@@ -2410,7 +2410,6 @@ mod tests {
         h.app.home.open = false;
         let id = canvas(&mut h);
         h.app.run("canvas.frame_sketch", json!({ "canvas": id })).unwrap();
-        h.app.run("sketch.finish", json!({})).ok();
         let c = &h.app.session.doc.canvases[0];
         let (sketch, name) = (c.anchor.as_ref().unwrap().sketch, c.name.clone());
         let kept = |h: &crate::scenario::Harness| h.app.session.doc.feature(sketch).is_some();
@@ -2421,7 +2420,7 @@ mod tests {
             panic!("the Features list asks before it deletes the sketch");
         };
         assert_eq!((with.len(), fail.len(), canvases.as_slice()), (0, 0, &[name.clone()][..]));
-        assert!(crate::scenario::rect_of("dialog:note:lost_canvases").is_some(), "the card names the image");
+        assert!(crate::scenario::rect_of("dialog:report:lost_canvases").is_some(), "the card names the image");
         h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
         h.frames(2);
         assert!(kept(&h) && h.app.dialog.is_none(), "Cancel keeps the sketch");

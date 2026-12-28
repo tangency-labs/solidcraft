@@ -374,7 +374,7 @@ impl crate::Document {
 
     /// The names of the canvases that take their size and place from a sketch of this design that
     /// `next`, the design after a change, no longer has (#24348).
-    pub fn canvases_losing_sketch(&self, next: &Document) -> Vec<String> {
+    pub fn canvases_losing_sketch(&self, next: &crate::Document) -> Vec<String> {
         let follows_lost = |c: &&Canvas| c.anchor.as_ref().is_some_and(|a| self.feature(a.sketch).is_some() && next.feature(a.sketch).is_none());
         next.canvases.iter().filter(follows_lost).map(|c| c.name.clone()).collect()
     }
