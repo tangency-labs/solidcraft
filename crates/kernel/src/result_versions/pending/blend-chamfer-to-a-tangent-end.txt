@@ -1,0 +1,1 @@
+blend: a chamfer along a crease whose two faces end tangent to each other keeps one offset along it, however the angle at that end rounds; it was refused where the angle came out a rounding under 180 degrees (#39425)

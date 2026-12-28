@@ -2596,6 +2596,18 @@ enum VaseFault {
 /// height), which touches the z axis at both ends, turned by `width` radians from angle 0, and
 /// the two flats between it and the axis. Its volume is ½ width ∫ r² dz = 2700 / 7 · width.
 fn vase(w: &mut W, width: f64, fault: VaseFault) -> Vec<u64> {
+    vase_on(w, width, fault, Flats::Planes)
+}
+
+/// What the two flats of a [`vase`] are written on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Flats {
+    Planes,
+    /// The flat 10 x 20 patch of each, a spline of degree 1 both ways.
+    Splines,
+}
+
+fn vase_on(w: &mut W, width: f64, fault: VaseFault, flats: Flats) -> Vec<u64> {
     let (z, x) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
     let (low, high) = ([0.0, 0.0, -10.0], [0.0, 0.0, 10.0]);
     let (vl, vh) = (w.vertex(low), w.vertex(high));
@@ -2618,10 +2630,20 @@ fn vase(w: &mut W, width: f64, fault: VaseFault) -> Vec<u64> {
     let curved = w.face(&[bound], surface, fault != VaseFault::Sense);
     let (sin, cos) = det::sin_cos(width);
     let flat = |w: &mut W, normal: V, x: V, uses: [(u64, bool); 2], right: bool| {
-        let plane = w.plane([0.0; 3], normal, x);
+        let on = if flats == Flats::Planes {
+            w.plane([0.0; 3], normal, x)
+        } else {
+            // Out along `x` and along the axis the way that makes its natural normal `normal`.
+            let up = (normal[0] * x[1] - normal[1] * x[0]).signum() * 10.0;
+            let net = [(0.0, -up), (0.0, up), (10.0, -up), (10.0, up)].map(|(out, z)| w.pt([x[0] * out, x[1] * out, z]));
+            w.add(format!(
+                "B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#{},#{}),(#{},#{})),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,10.),(0.,20.),.UNSPECIFIED.)",
+                net[0], net[1], net[2], net[3]
+            ))
+        };
         let uses = uses.map(|(e, way)| w.oe(e, way));
         let bound = w.bound(&uses, true, right);
-        w.face(&[bound], plane, true)
+        w.face(&[bound], on, true)
     };
     let start = flat(w, [0.0, -1.0, 0.0], x, [(first_edge, true), (axis_edge, false)], !matches!(fault, VaseFault::Flat | VaseFault::Loops));
     let end = flat(w, [-sin, cos, 0.0], [cos, sin, 0.0], [(axis_edge, true), (last_edge, false)], fault != VaseFault::Loops);
@@ -2630,8 +2652,12 @@ fn vase(w: &mut W, width: f64, fault: VaseFault) -> Vec<u64> {
 
 /// [`vase`] as a solid of its own, read: its volume, SMLib's check and the reader's notes.
 fn vase_read(width: f64, fault: VaseFault) -> (f64, bool, Vec<String>) {
+    vase_read_on(width, fault, Flats::Planes)
+}
+
+fn vase_read_on(width: f64, fault: VaseFault, flats: Flats) -> (f64, bool, Vec<String>) {
     let mut w = W::default();
-    let faces = vase(&mut w, width, fault);
+    let faces = vase_on(&mut w, width, fault, flats);
     let shell = closed_shell(&mut w, &faces);
     let solid = w.add(format!("MANIFOLD_SOLID_BREP('vase',#{shell})"));
     let s = one_solid(&w.file(&[solid]));
@@ -2669,6 +2695,26 @@ fn a_narrow_face_between_two_poles_written_the_wrong_way_round_is_still_turned_o
             assert!(valid, "{width}, {fault:?}");
             assert!(notes.iter().any(|n| n.contains("1 faces turned over")), "{width}, {fault:?}: {notes:?}");
         }
+    }
+}
+
+/// #42823: the flats beside the face written as splines, as a scale with a factor for each axis
+/// makes them. They settle its side as planes do: the wide face keeps its width, and a narrow one
+/// written the wrong way round is still turned over.
+#[test]
+fn flats_written_as_splines_settle_a_face_between_two_poles() {
+    for width in [0.2, 3.0, PI - 1e-3, PI, PI + 1e-3, 3.2, 4.7, 6.2] {
+        let (volume, valid, notes) = vase_read_on(width, VaseFault::None, Flats::Splines);
+        let expected = 2700.0 / 7.0 * width;
+        assert!((volume - expected).abs() < 1e-8 * expected, "{width}: {volume}, {expected} expected");
+        assert!(valid, "{width}");
+        assert!(!notes.iter().any(|n| n.contains("turned")), "{width}: {notes:?}");
+    }
+    for fault in [VaseFault::Loop, VaseFault::Sense] {
+        let (volume, valid, notes) = vase_read_on(1.2, fault, Flats::Splines);
+        let expected = 2700.0 / 7.0 * 1.2;
+        assert!((volume - expected).abs() < 1e-8 * expected && valid, "{fault:?}: {volume}, {expected} expected");
+        assert!(notes.iter().any(|n| n.contains("1 faces turned over")), "{fault:?}: {notes:?}");
     }
 }
 
@@ -3118,6 +3164,73 @@ fn a_cone_to_its_tip_whose_edge_turns_back_gets_its_seam_where_the_edge_passes_o
     let foot = seam.vertices.map(|v| s.brep.vertices[v as usize].point).into_iter().find(|p| p[2].abs() < 1e-9).unwrap();
     let angle = det::atan2(foot[1], foot[0]).rem_euclid(2.0 * PI);
     assert!(angle > 20.0 * deg && angle < 350.0 * deg, "the seam at {angle} rad starts where the edge turns back");
+}
+
+/// A round wall about z between a circle at z = 0 and one at z = `h`, on a cylinder, a cone or a cone
+/// to its tip, closed by its flat ends. Its seam bends: up at angle 0 to `mid`, round the
+/// axis by `turn` along the circle there, then up to the top, each edge used out and back by the
+/// wall. The wall goes once round, but its loop is a turn and `turn` wide, and it was read as one
+/// that winds: a cylinder or cone became a rational spline, and the cone to its tip was left out of
+/// the part. It keeps its surface, its seam one edge from end to end, and the volume under a wall
+/// of radius r0 to r1 linear in z is `π h (r0² + r0 r1 + r1²) / 3`.
+#[test]
+fn a_round_wall_whose_bent_seam_goes_part_way_round_keeps_its_surface() {
+    const R: f64 = 5.0;
+    let h = 6.0;
+    for (name, top) in [("cylinder", 5.0), ("cone", 2.0), ("cone to its tip", 0.0)] {
+        let volume = PI * h * (R * R + R * top + top * top) / 3.0;
+        let radius = |z: f64| R + (top - R) * z / h;
+        for turn in [PI / 3.0, -2.0] {
+            let label = format!("{name}, seam round by {turn}");
+            let at = |a: f64, z: f64| [radius(z) * det::cos(a), radius(z) * det::sin(a), z];
+            let mut w = W::default();
+            let mid = 0.5 * h;
+            let [foot, low, high, end] = [(0.0, 0.0), (0.0, mid), (turn, mid), (turn, h)].map(|(a, z)| (w.vertex(at(a, z)), at(a, z)));
+            let (first, second) = (w.line_edge(foot, low, true, 1.0), w.line_edge(high, end, true, 1.0));
+            // The arc runs +u, from the lower of the two angles.
+            let (from, to) = if turn > 0.0 { (low.0, high.0) } else { (high.0, low.0) };
+            let across = arc_about_z(&mut w, (from, to), radius(mid), mid);
+            let ring = |w: &mut W, v: u64, z: f64| arc_about_z(w, (v, v), radius(z), z);
+            let bottom = ring(&mut w, foot.0, 0.0);
+            let lid = (top > 0.0).then(|| ring(&mut w, end.0, h));
+            // Outward: the foot +u, the seam up, the top -u, the seam back.
+            let mut uses = vec![(bottom, true), (first, true), (across, turn > 0.0), (second, true)];
+            uses.extend(lid.map(|e| (e, false)));
+            uses.extend([(second, false), (across, turn < 0.0), (first, false)]);
+            let uses: Vec<u64> = uses.into_iter().map(|(e, o)| w.oe(e, o)).collect();
+            let bound = w.bound(&uses, true, true);
+            // STEP's cone opens along its axis, so it looks down.
+            let axis = w.axis([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+            let surface = if name == "cylinder" {
+                w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(R)))
+            } else {
+                w.add(format!("CONICAL_SURFACE('',#{axis},{},{})", real(R), real(det::atan2(R - top, h))))
+            };
+            let mut faces = vec![w.face(&[bound], surface, true)];
+            for (e, z, forward) in [(Some(bottom), 0.0, false), (lid, h, true)] {
+                let Some(e) = e else { continue };
+                let use_ = w.oe(e, forward);
+                let bound = w.bound(&[use_], true, true);
+                let plane = w.plane([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+                faces.push(w.face(&[bound], plane, forward));
+            }
+            let shell = closed_shell(&mut w, &faces);
+            let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+            let s = one_solid(&w.file(&[solid]));
+            assert!(!s.sheet, "{label}");
+            assert!(!s.notes.iter().any(|n| n.contains("seam")), "{label}: a seam moved is no warning: {:?}", s.notes);
+            let wall = s.brep.faces.iter().find(|f| !matches!(f.surface, BSurface::Plane { .. })).unwrap();
+            let kept =
+                if name == "cylinder" { matches!(wall.surface, BSurface::Cylinder { .. }) } else { matches!(wall.surface, BSurface::Cone { .. }) };
+            assert!(kept, "{label}: {:?}", wall.surface);
+            // The seam is one edge the wall uses twice.
+            let seams = s.brep.edges.iter().filter(|e| matches!(e.uses.as_slice(), [a, b] if a.face == b.face)).count();
+            assert_eq!(seams, 1, "{label}");
+            let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+            let got = body.mass_properties(1e-9).unwrap().volume;
+            assert!((got - volume).abs() < 1e-7 * volume, "{label}: {got} vs {volume}");
+        }
+    }
 }
 
 /// A piece of a thread's edge that comes within its pad of a ruling's angle without crossing it

@@ -1309,6 +1309,9 @@ pub(crate) struct SketchEntry {
     pub(crate) doc: Arc<Document>,
     /// Features that worked at entry. Each new edit owns one set, shared with its snapshots and workers.
     pub(crate) working_features: Arc<std::collections::BTreeSet<u64>>,
+    /// The features' warnings when Edit Sketch opened the sketch, by id, for Finish to say which
+    /// changed. `None` for a sketch just created, which no feature uses yet.
+    pub(crate) warned: Option<Arc<std::collections::HashMap<u64, Option<String>>>>,
     pub(crate) undo_len: usize,
     pub(crate) undo_top: Option<Arc<Document>>,
     /// Set for a sketch opened with Edit Sketch: how many redo steps there were then, so Undo can tell
@@ -1501,6 +1504,9 @@ pub struct ComputedCommands {
     computed: Session,
     steps: Vec<ComputedCommand>,
     editor_original: Option<Arc<Document>>,
+    /// The design the commands start from: the source, for a feature editor with the History marker
+    /// back where it was before the editor rolled to its feature.
+    start: Snapshot,
     /// The editor's own document, which the steps the editor session recorded start from, and the
     /// mark they were all taken after ([`Session::copied_at`]).
     editor_rollback: Option<(Arc<Document>, StepId)>,
@@ -1620,7 +1626,8 @@ impl ComputedCommands {
     }
 
     /// Collapse all undo snapshots produced by this multi-command batch into one undo step
-    /// restoring the source state before the first command (including pending moves/joints).
+    /// restoring the state before the first command (including pending moves/joints), with the
+    /// History marker where it was before a feature editor opened.
     pub fn coalesce_undo(&mut self, label: &str) {
         if self.computed.undo.is_empty() {
             return;
@@ -1636,7 +1643,7 @@ impl ComputedCommands {
         let steps = self.computed.undo.iter().map(|s| s.steps).sum::<usize>().max(1);
         self.computed.undo.truncate(1);
         if let Some(first) = self.computed.undo.first_mut() {
-            *first = Snapshot { part, numbers, steps, ..Snapshot::of(&self.source, label) };
+            *first = Snapshot { id: StepId::next(), label: label.to_string(), part, numbers, steps, ..self.start.clone() };
         }
     }
 
@@ -6839,6 +6846,16 @@ impl Session {
             }
             _ => None,
         };
+        // The warnings to compare with, likewise: a wall can be left floating (#36378).
+        let warned_before = match spec.id {
+            "timeline.suppress" | "timeline.delete" | "timeline.reorder" | "timeline.reorder_many" | "timeline.move_many" => {
+                Some(Arc::new(schema::parameters::WarnedFeature::before(&self.model.results)))
+            }
+            "sketch.finish" if !self.sheet_sketching() => {
+                self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch).and_then(|entry| entry.warned.clone())
+            }
+            _ => None,
+        };
         // With the history rolled back the features after the marker are not built: a suppress
         // checks them on the whole history, as a delete does (#3471).
         let rolled_back_before = (spec.id == "timeline.suppress" && self.doc.marker.is_some()).then(|| (self.doc.clone(), self.model.clone()));
@@ -7270,6 +7287,9 @@ impl Session {
                     if !failing.is_empty() {
                         v["failing"] = serde_json::json!(failing);
                     }
+                }
+                if let Some(warned) = warned_before {
+                    cmd::add_changed_warnings(&mut v, self, Arc::unwrap_or_clone(warned));
                 }
                 if outermost && live.is_none() && self.replacements == replacements {
                     let ignored = self.watch_kept_bodies(matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint"));
@@ -8404,12 +8424,13 @@ impl Session {
                 reply,
             });
         }
+        let start = Snapshot::of(&computed, "");
         for (id, params) in commands {
             steps.push(ComputedCommand::run(&mut computed, id, params)?);
         }
         // What the source was primed with stays out of the session that is adopted (#6901).
         computed.unprime();
-        Ok(ComputedCommands { source: self, computed, steps, editor_original, editor_rollback: None, step_undo: None })
+        Ok(ComputedCommands { source: self, computed, steps, editor_original, start, editor_rollback: None, step_undo: None })
     }
 
     /// Adopt evaluated commands only if their document and authoring context are still current.

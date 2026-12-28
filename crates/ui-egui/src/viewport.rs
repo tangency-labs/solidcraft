@@ -735,6 +735,8 @@ pub struct ViewportState {
     /// The plane the grid was last drawn on while Preferences ▸ Grid follows the view is on
     /// (#1470), kept so the choice is hysteretic near the thresholds (#1993).
     pub(crate) grid_plane: std::sync::Mutex<GridPlane>,
+    /// Last unambiguous side of the active sketch, for Slice when seen edge-on.
+    pub(crate) slice_side: std::sync::Mutex<Option<(u64, bool)>>,
     /// Pencil mode's fingers on the view (`pencil::filter`).
     pub(crate) fingers: crate::pencil::Fingers,
     /// The layer the view was drawn in last frame, and its axes: a finger elsewhere is on
@@ -9312,7 +9314,15 @@ fn slice_plane(app: &SolveApp) -> Option<(Vec3, Vec3)> {
     let id = crate::sketch_view::active_sketch(app)?;
     let st = crate::open_meshing::shown_world(app);
     let ss = st.sketch(id).filter(|ss| ss.sketch.view.slice)?;
-    Some((ss.plane.origin, ss.plane.normal()))
+    // The positive half-space is hidden. Face only the clip normal towards the eye,
+    // leaving the sketch's frame (and thus its coordinates) alone.
+    let mut last = app.viewport.slice_side.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Looking along the plane, keep the previous side through camera round-off.
+    // looking_from can stop a microradian short of a pole.
+    let was_flipped = *last == Some((id, true));
+    let (normal, flip) = cad_geom::plane_geom::normal_towards(ss.plane.normal(), app.cam.back(), 2e-6, was_flipped);
+    *last = Some((id, flip));
+    Some((ss.plane.origin, normal))
 }
 
 /// Whether the section [`section_planes`] shows has hatched cut faces: an open Section Analysis
@@ -13476,7 +13486,7 @@ pub(crate) fn sketch_plane_cursor(app: &SolveApp, proj: &Proj, pos: Pos2) -> Opt
 }
 
 /// Point on the active sketch plane under the cursor (sketch coordinates), snapped to sketch
-/// points within a few pixels and otherwise to a fine grid. Returns the snapped point and the
+/// points within a few pixels and otherwise to the grid. Returns the snapped point and the
 /// id of the sketch point it snapped to.
 pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, Option<String>)> {
     crate::sketch_tools::clear_reference_snap();
@@ -13510,10 +13520,11 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
         (lp, None)
     } else if app.preferences.sketch_snap_to_visible_grid {
         // On the lines the grid draws. The lattice is that same step, so a point between crossings
-        // lands on the nearest line. With the preference off the point still uses that step (#7114).
+        // lands on the nearest one (#7114).
         (solidcraft_engine::view::sketch_grid_point(lp, minor, fine), None)
     } else {
-        (solidcraft_engine::view::sketch_grid_lattice(lp, fine), None)
+        // With the preference off, on the finer lattice between the lines (#41286).
+        (solidcraft_engine::view::sketch_grid_lattice(lp, solidcraft_engine::view::sketch_grid_fine_step(minor)), None)
     };
     // The drawn grid's crossing takes the whole cell. A click the point pick did not take
     // (outside the usual reach, and not a woken centre) must not land on that point, or
@@ -23650,6 +23661,7 @@ mod tests {
 
     #[test]
     fn imported_mesh_edges_draw_in_each_style_without_brep_picks() {
+        let _turn = crate::dialogs_save_mesh::tests::SlicerTurn::take();
         let h = crate::scenario::Harness::new();
         let path = h.dir.join("box.3mf");
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
@@ -23729,6 +23741,7 @@ mod tests {
 
     #[test]
     fn mesh_outline_hover_cache_follows_measure_and_preserves_modeling_picks() {
+        let _turn = crate::dialogs_save_mesh::tests::SlicerTurn::take();
         let h = crate::scenario::Harness::new();
         let path = h.dir.join("box.stl");
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
@@ -27958,6 +27971,30 @@ mod tests {
         h.app.run("sketch.finish", json!({})).unwrap();
         h.frames(2);
         assert!(across_y(&h));
+    }
+
+    #[test]
+    fn sketch_slice_follows_the_eye_both_ways_for_drawing_and_picking() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":{"origin":[10,2,3],"x_dir":[0,1,0],"y_dir":[0,0,1]}})).unwrap();
+        h.app.run("sketch.options", json!({"slice":true})).unwrap();
+        h.frames(2);
+        let id = h.app.session.active_sketch.unwrap();
+        let undo = h.app.session.undo.len();
+        let on_plane = Vec3::new(10.0, 6.0, 8.0);
+        for (x, side) in [(1.0, 1.0_f32), (-1e-9, 1.0), (-1.0, -1.0), (0.0, -1.0), (1e-9, -1.0), (1.0, 1.0)] {
+            h.app.cam = h.app.cam.looking_from(Vec3::new(x, 1.0, 0.0));
+            let (clip, _) = section_clip(&h.app);
+            assert_eq!(clip[0], [side, 0.0, 0.0, 10.0 * side]);
+            let planes = section_planes(&h.app);
+            let toward_eye = Vec3::X * f64::from(side);
+            assert!(!crate::view_pick::section_keeps(&planes, on_plane + toward_eye));
+            assert!(crate::view_pick::section_keeps(&planes, on_plane - toward_eye));
+            assert!(crate::view_pick::section_keeps(&planes, on_plane));
+            let plane = h.app.session.world_state().unwrap().sketch(id).unwrap().plane;
+            assert_eq!(plane.to_world(Vec2::new(4.0, 5.0)), on_plane);
+        }
+        assert_eq!(h.app.session.undo.len(), undo);
     }
 
     #[test]
