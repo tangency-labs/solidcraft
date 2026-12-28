@@ -60,6 +60,7 @@ impl FormatWriter for Writer {
         let (exact, mut notes) = crate::exact_bodies(&what.selected()?, "IGES", !what.curves.is_empty())?;
         let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
             exact.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
+        notes.extend(opaque_note(&exact));
         let names: Vec<&str> = exact.iter().map(|b| b.name.as_str()).collect();
         let sketches: Vec<&str> = what.curves.iter().map(|set| set.name.as_str()).collect();
         let renamed = ascii_names(&[names.as_slice(), &sketches].concat());
@@ -140,4 +141,26 @@ fn renamed_notes(kind: &str, names: &[&str], renamed: &HashMap<&str, String>) ->
     let mut notes = vec![format!("IGES holds only ASCII characters in names, so {what} changed in the file: {}{more}", first.join(", "))];
     notes.extend(rest.iter().map(|pair| format!("IGES {kind} name changed in the file: {pair}")));
     notes
+}
+
+/// What the export says of see-through bodies and faces: an IGES colour (entity 314) is red,
+/// green and blue only, so they are written opaque. One note names the first [`NAMED_FIRST`]
+/// bodies, quoted as in [`renamed_notes`].
+fn opaque_note(bodies: &[&solidcraft_doc::ModelBody]) -> Option<String> {
+    let see_through = |b: &&&solidcraft_doc::ModelBody| {
+        b.body.paint().is_some_and(|p| {
+            // A body's own opacity shows only where a face has no paint of its own. A face may be
+            // named more than once, so each is counted once.
+            let painted: HashSet<_> = p.faces.iter().map(|f| f.face).collect();
+            p.faces.iter().any(|f| f.opacity < 1.0) || (p.opacity < 1.0 && painted.len() < b.body.face_count())
+        })
+    };
+    let names: Vec<String> = bodies.iter().filter(see_through).map(|b| format!("`{}`", b.name.replace(": skipped: ", ": skipped:\u{a0}"))).collect();
+    let (first, rest) = names.split_at(names.len().min(NAMED_FIRST));
+    if first.is_empty() {
+        return None;
+    }
+    let (what, are) = if names.len() == 1 { ("1 body that is".to_string(), "is") } else { (format!("{} bodies that are", names.len()), "are") };
+    let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
+    Some(format!("IGES holds no transparency, so {what} see-through here, wholly or on some faces, {are} written opaque: {}{more}", first.join(", ")))
 }
