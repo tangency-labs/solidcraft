@@ -64,7 +64,7 @@ fn an_arc_side_that_curves_in_goes_to_a_sheet_it_stands_past() {
     let (out, notes) = extend_surface_noted(&over_an_arc(), &[Vec3::new(20.0, 5.0, 0.0)], &opts).unwrap();
     assert_area(&out, 1120.0);
     assert!((measure(&out).unwrap().bbox.min.y + 3.0).abs() < 1e-6);
-    let [ExtendNote::EndsPastBody { farthest, .. }] = notes.as_slice() else { panic!("{notes:?}") };
+    let [ExtendNote::EndsPastBody { farthest, unchecked: None, .. }] = notes.as_slice() else { panic!("{notes:?}") };
     assert!((farthest - 50.0).abs() < 1e-6, "{farthest}");
 }
 

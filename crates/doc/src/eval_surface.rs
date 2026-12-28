@@ -739,8 +739,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     } else {
                         let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?;
                         for n in &notes {
-                            if let kernel::ExtendNote::EndUnchecked { why } = n {
-                                log::warn!("Surface Extend `{}`: the end could not be measured against `{name}`: {why}", f.name);
+                            if let kernel::ExtendNote::EndUnchecked { why } | kernel::ExtendNote::EndsPastBody { unchecked: Some(why), .. } = n {
+                                log::warn!("Surface Extend `{}`: the end could not all be measured against `{name}`: {why}", f.name);
                             }
                             if let Some(said) = ends_past_body(n, name) {
                                 append_warning(warning, said);
@@ -4257,12 +4257,13 @@ fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
 
 /// What a Surface Extend up to the whole body `target` says where it ends past that body
 /// ([`kernel::ExtendNote::EndsPastBody`]): a point of the end that stays free and how far from the
-/// body it runs, to a thousandth of a mm (never told as none); or that its end could not be checked
-/// for that ([`kernel::ExtendNote::EndUnchecked`]), the kernel's reason left to the log; nothing of
+/// body it runs at the least, since only places along it are measured: in whole thousandths of a mm,
+/// left out under one. Where not all of the end could be measured, that too. Or that none of it could
+/// ([`kernel::ExtendNote::EndUnchecked`]). The kernel's reasons are left to the log. Nothing of
 /// another note.
 fn ends_past_body(n: &kernel::ExtendNote, target: &str) -> Option<String> {
-    let (at, farthest, edges) = match n {
-        kernel::ExtendNote::EndsPastBody { at, farthest, edges } => (at, farthest, edges),
+    let (at, farthest, edges, whole) = match n {
+        kernel::ExtendNote::EndsPastBody { at, farthest, edges, unchecked } => (at, farthest, edges, unchecked.is_none()),
         kernel::ExtendNote::EndUnchecked { .. } => {
             return Some(format!(
                 "Surface Extend: the extension was not checked for ending past `{target}` (its end could not be measured against that body): \
@@ -4271,14 +4272,17 @@ fn ends_past_body(n: &kernel::ExtendNote, target: &str) -> Option<String> {
         }
         _ => return None,
     };
-    let far = super::show_mm((farthest * 1000.0).round().max(1.0) / 1000.0);
+    // Rounded down, where a measuring error of 1e-6 mm under a whole thousandth counts as that one.
+    let far = (farthest * 1000.0 + 1e-3).floor() / 1000.0;
+    let far = if far > 0.0 { format!(", at least {} mm from the body at its farthest", super::show_mm(far)) } else { String::new() };
     let place = match edges {
         0 | 1 => format!("near {} mm", seam_point(*at)),
-        n => format!("at {n} edges, the first near {} mm", seam_point(*at)),
+        n => format!("at {n} edges{}, the first near {} mm", if whole { "" } else { " or more" }, seam_point(*at)),
     };
+    let rest = if whole { "" } else { ". Its end could not all be measured against that body: look along it for other open edges" };
     Some(format!(
-        "Surface Extend: the extension ends past `{target}` {place}: it stops on the surface of `{target}`, extended, up to {far} mm from the \
-         body, and its edge stays open there"
+        "Surface Extend: the extension ends past `{target}` {place}: it stops on the surface of `{target}`, extended{far}, and its edge stays \
+         open there{rest}"
     ))
 }
 
@@ -4381,20 +4385,34 @@ mod tests {
     }
 
     /// An extension that ends past the body it extends up to is said with the target's name, a point
-    /// of its free end and how far from the body that end runs; with several free ends their number.
-    /// An end that could not be measured is said to be unchecked, without the kernel's words. Another
-    /// note says nothing of it.
+    /// of its free end and how far from the body that end runs at the least; with several free ends
+    /// their number. The distance is of the places measured, so it is rounded down and never told as
+    /// the most: 0.353553, measured in a triangular hole where the end runs 0.414214 from the body, is
+    /// "at least 0.353"; 5 less an error of 1e-9 is 5; less than a thousandth is not told. An end
+    /// measured in part says so, and one that could not be measured is said to be unchecked, both
+    /// without the kernel's words. Another note says nothing of it.
     #[test]
     fn an_extension_that_ends_past_its_target_says_where() {
-        let note = |edges| kernel::ExtendNote::EndsPastBody { at: Vec3::new(45.0, 17.5, -0.0001), farthest: 5.0004, edges };
-        let end = "it stops on the surface of `F`, extended, up to 5 mm from the body, and its edge stays open there";
+        let past = |farthest, edges, unchecked| kernel::ExtendNote::EndsPastBody { at: Vec3::new(45.0, 17.5, -0.0001), farthest, edges, unchecked };
+        let note = |edges| past(5.0004, edges, None);
+        let end = "it stops on the surface of `F`, extended, at least 5 mm from the body at its farthest, and its edge stays open there";
         assert_eq!(ends_past_body(&note(1), "F"), Some(format!("Surface Extend: the extension ends past `F` near [45, 17.5, 0] mm: {end}")));
         assert_eq!(
             ends_past_body(&note(2), "F"),
             Some(format!("Surface Extend: the extension ends past `F` at 2 edges, the first near [45, 17.5, 0] mm: {end}"))
         );
-        let near = kernel::ExtendNote::EndsPastBody { at: Vec3::ZERO, farthest: 0.0002, edges: 1 };
-        assert!(ends_past_body(&near, "F").is_some_and(|w| w.contains("up to 0.001 mm")));
+        for (farthest, said) in
+            [(0.353553, "extended, at least 0.353 mm from"), (5.0 - 1e-9, "extended, at least 5 mm from"), (0.0002, "extended, and its")]
+        {
+            let w = ends_past_body(&past(farthest, 1, None), "F").unwrap_or_default();
+            assert!(w.contains(said) && !w.contains("up to"), "{farthest}: {w}");
+        }
+        let rest = "Its end could not all be measured against that body: look along it for other open edges";
+        for (edges, place) in [(1, "near"), (2, "at 2 edges or more, the first near")] {
+            let part = past(5.0004, edges, Some("SMLib stop: no point found".into()));
+            let said = format!("Surface Extend: the extension ends past `F` {place} [45, 17.5, 0] mm: {end}. {rest}");
+            assert_eq!(ends_past_body(&part, "F"), Some(said));
+        }
         assert_eq!(ends_past_body(&kernel::ExtendNote::TangentFollowsSurface, "F"), None);
         let unchecked = kernel::ExtendNote::EndUnchecked { why: "SMLib stop: no point found".into() };
         assert_eq!(
