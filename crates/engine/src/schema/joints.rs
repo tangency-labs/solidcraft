@@ -652,12 +652,12 @@ impl JsonSchema for JointOriginArg {
                     "properties": {
                         "occurrence": {"description": "The occurrence the origin is on, by id or name. Default: the placement of `body`, else found from the point, or the named face's or sketch's component.", "type": ["number", "string"]},
                         "path": {"description": "The placement picked, as occurrence ids from the top of the assembly down to occurrence: says which copy of a sub-assembly placed more than once.", "anyOf": [path, {"type": "null"}]},
-                        "face": {"description": "The centre of a planar face, or a round end of a round face: a point on it [x, y, z], or its name.", "anyOf": [point, {"type": "string"}]},
-                        "circle": {"description": "The centre of a round end: a point [x, y, z] on its wall, rim or centre, or the round face's name.", "anyOf": [point, {"type": "string"}]},
+                        "face": {"description": "The centre of a planar face, or a round end of a round face: a point on it [x, y, z], or its name. A planar face's centre moves with the face's outline, not with a hole in it.", "anyOf": [point, {"type": "string"}]},
+                        "circle": {"description": "The centre of a round end: a point [x, y, z] on its wall, rim or centre, or the round face's name. The usual form for a screw, pin or shaft in a hole: it follows the hole when the part changes.", "anyOf": [point, {"type": "string"}]},
                         "faces": {"description": "Two distinct parallel planar faces of one occurrence, a world point on each. Defines the midplane, independent of their order. Do not also give another reference, x or z.", "allOf": [faces]},
                         "snap": {"description": "With `faces`: an optional snap reference on the same occurrence whose resolved point is projected onto the midplane.", "allOf": [snap]},
-                        "edge": at("A point [x, y, z] on an edge of a planar face."),
-                        "point": {"description": "A point [x, y, z], or with sketch a sketch point id (e.g. \"c1.center\", \"p1\", \"origin\").", "anyOf": [point, {"type": "string", "minLength": 1}]},
+                        "edge": at("A point [x, y, z] on an edge of a planar face: the edge's middle. On a round edge it is a point on the rim, not the centre: use circle for a hole."),
+                        "point": {"description": "A point [x, y, z], fixed in the part: it does not follow a hole or a face that moves (use circle for a hole). Or with sketch a sketch point id (e.g. \"c1.center\", \"p1\", \"origin\"), which follows the sketch.", "anyOf": [point, {"type": "string", "minLength": 1}]},
                         "sketch": {"description": "A sketch on the component, by id or name, paired with point or curve.", "type": ["number", "string"]},
                         "curve": {"description": "With sketch: a circle, arc or ellipse curve id whose centre the origin snaps to.", "type": "string", "minLength": 1},
                         "plane": {"description": "The plane to sit on: \"XY\", \"XZ\" or \"YZ\" (the design's own), \"o:<ids>/origin/<item>\" (a placement's origin plane), a construction plane's name, or a plane definition object.", "anyOf": [{"type": "string", "minLength": 1}, {"type": "object"}]},
@@ -1073,7 +1073,8 @@ pub struct AsBuiltJointParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "OccurrenceKey")]
     pub b: Option<OccurrenceKey>,
-    /// The joint's frame: a joint origin, as joint.create takes one. Default: b's origin.
+    /// The joint's frame: a joint origin, as joint.create takes one. Default: b's origin, which is
+    /// fixed in both parts: for a part in a hole give the hole's `circle`, which the joint follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointOriginArg")]
     pub at: Option<JointOriginArg>,
@@ -1158,6 +1159,12 @@ pub struct DriveJointParams {
     /// stops it at the last placement checked clear (`stopped_by_budget`). Default: false.
     #[serde(default)]
     pub stop_at_budget: Option<bool>,
+    /// Joints that keep the values they have now while the rest of a closed loop follows: the
+    /// second axis of a universal joint, say, while the first is driven. The drive stops where the
+    /// loop cannot close with them there. Not the driven joint, nor one a motion link sets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointKeyList")]
+    pub keep: Option<JointKeyList>,
 }
 
 fn drive_required(schema: &mut Schema) {
@@ -1197,6 +1204,7 @@ impl<'de> Deserialize<'de> for DriveJointParams {
             quiet: flag(&m, "quiet")?,
             continuous: flag(&m, "continuous")?,
             stop_at_budget: flag(&m, "stop_at_budget")?,
+            keep: listed(&m, "keep", |v| JointKeyList::read(v).map_err(|e| e.replace("`joints`", "`keep`")))?,
         })
     }
 }
@@ -1389,6 +1397,10 @@ pub struct ValueDynamics {
     pub damping: Option<f64>,
     /// Friction, in N or N m.
     pub friction: Option<f64>,
+    /// The rotor inertia a motor adds at the joint, in kg m² or kg.
+    pub armature: Option<f64>,
+    /// The position drive, `null` when there is none.
+    pub drive: Option<JointDriveResult>,
 }
 
 /// A joint's type as the replies name it.
@@ -2097,6 +2109,23 @@ pub struct HeldValue {
     pub why: String,
 }
 
+/// Another joint's value that a drive changed: the joint is in a closed loop with the driven one.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FollowedValue {
+    /// The joint, by id.
+    pub joint: u64,
+    /// The joint's name.
+    pub joint_name: String,
+    /// The coordinate's name.
+    pub name: String,
+    /// The value it had before the drive, in `unit`.
+    pub from: f64,
+    /// The value it has now, in `unit`.
+    pub to: f64,
+    /// `deg` or `mm`.
+    pub unit: ValueUnit,
+}
+
 /// Where contact stopped a drive.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ContactStop {
@@ -2153,6 +2182,14 @@ pub struct DriveJointResult {
     /// Each driven value that ended up elsewhere than asked, and why. Left out when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Vec<HeldValue>>,
+    /// The values of other joints the drive changed, because a closed loop joins them to the driven
+    /// one, at most 100. A value a motion link sets is not listed. Left out when there is none, and
+    /// for a `continuous` call. `keep` holds a joint where it is instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub followed: Vec<FollowedValue>,
+    /// How many more there are than `followed` lists. Left out when it lists them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followed_omitted: Option<usize>,
     /// Why the joint can move nothing: it is suppressed, its origins are lost, its chain joins
     /// nothing grounded, the position marker it is held from is rolled back, or, when nothing
     /// moved, the first held value's reason.
@@ -2721,16 +2758,19 @@ pub struct MakeJointOriginParams {
     #[schemars(with = "Option<BetweenFacesSnap>")]
     pub snap: Option<Value>,
     /// The centre of a round end: a point on its wall or rim, the end's centre, or the round
-    /// face's name.
+    /// face's name. The usual form for a hole, which it follows when the part changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "OriginFace")]
     pub circle: Option<Value>,
-    /// A point on an edge of a planar face: the edge's middle, z out of the face, y into it.
+    /// A point on an edge of a planar face: the edge's middle, z out of the face, y into it. On a
+    /// round edge that is a point on the rim, not the centre: use `circle` for a hole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "WorldPoint")]
     pub edge: Option<Value>,
-    /// A point: the frame's origin there, z along `z` (default: the world's z), x along `x`; or
-    /// with `sketch`, a sketch point id (e.g. `c1.center`, `p1`, `origin`).
+    /// A point: the frame's origin there, z along `z` (default: the world's z), x along `x`. It is
+    /// fixed in the part and does not follow a hole or a face that moves: use `circle` for a hole.
+    /// Or with `sketch`, a sketch point id (e.g. `c1.center`, `p1`, `origin`), which follows the
+    /// sketch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "OriginFace")]
     pub point: Option<Value>,
@@ -3249,6 +3289,17 @@ pub struct LimitStop {
     pub limit: LimitSide,
 }
 
+/// A value a reach would have moved, which an expression keeps where it is.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+pub struct ExpressionStop {
+    /// The joint, by name.
+    pub joint: String,
+    /// The coordinate the expression sets (angle, distance, …), by name.
+    pub value: Option<String>,
+    /// The expression, as it was typed.
+    pub expression: String,
+}
+
 /// The closed loop that stopped a reach.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ReachLoopStop {
@@ -3291,6 +3342,10 @@ pub struct ReachResult {
     pub stopped_by_limit: Option<Vec<LimitStop>>,
     /// The closed loop that stopped it (its chain alone gets closer); `null` when none.
     pub stopped_by_loop: Option<ReachLoopStop>,
+    /// The values on its way that expressions set, short of the point: a reach doesn't move them
+    /// (`joint.drive` does, and drops the expression). Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_by_expression: Vec<ExpressionStop>,
     /// With contact sets on: the pair of a set that stopped it where they touch, as `joint.drive`
     /// says (joints that leave both where they are went on from there); `null` when none.
     pub stopped_by_contact: Option<ContactStop>,
@@ -3694,6 +3749,31 @@ pub struct JointDynamicsParams {
     /// Friction, in N or N m. 0 or more.
     #[serde(default)]
     pub friction: Option<f64>,
+    /// The rotor inertia a motor adds at the joint through its gearing, in kg m² (a turning value)
+    /// or kg (a sliding one). 0 or more.
+    #[serde(default)]
+    pub armature: Option<f64>,
+    /// A position drive's stiffness, in N m/rad or N/m: a drive holds the value at
+    /// `drive_target`, its output limited by `effort`. 0 or more. Default: no drive.
+    #[serde(default)]
+    pub drive_stiffness: Option<f64>,
+    /// The drive's damping, in N m s/rad or N s/m. 0 or more; needs `drive_stiffness`. Default: 0.
+    #[serde(default)]
+    pub drive_damping: Option<f64>,
+    /// The drive's target, in rad or m; needs `drive_stiffness`. Default: 0.
+    #[serde(default)]
+    pub drive_target: Option<f64>,
+}
+
+/// A position drive as `joint.dynamics` and `joint.list` return it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct JointDriveResult {
+    /// N m/rad or N/m.
+    pub stiffness: f64,
+    /// N m s/rad or N s/m.
+    pub damping: f64,
+    /// rad or m.
+    pub target: f64,
 }
 
 /// What `joint.dynamics` returns.
@@ -3711,6 +3791,10 @@ pub struct JointDynamicsResult {
     pub damping: Option<f64>,
     /// The friction now saved.
     pub friction: Option<f64>,
+    /// The armature now saved.
+    pub armature: Option<f64>,
+    /// The drive now saved.
+    pub drive: Option<JointDriveResult>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

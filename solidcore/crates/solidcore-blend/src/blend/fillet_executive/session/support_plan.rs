@@ -947,7 +947,7 @@ impl FilletSession<'_> {
         let Some(inputs) = self.rollover_inputs(id)? else {
             return Ok(Err(NoPlan::NotARound));
         };
-        if inputs.chamfer {
+        if inputs.not_circular {
             return Ok(Err(NoPlan::NotARound));
         }
         let target = &*self.objects.target;

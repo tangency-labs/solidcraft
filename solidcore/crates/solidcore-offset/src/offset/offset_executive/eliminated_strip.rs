@@ -8,6 +8,7 @@
 //! |------|----------|
 //! | [`rails`] | none |
 //! | [`band`] | none |
+//! | [`ring_round`] | none |
 //! | [`spherical_strip_rails`] | none |
 //!
 //! **The event.** A plane face P of one loop, each edge shared with one other face,
@@ -68,6 +69,13 @@
 //! has crossed onto or inside `P'`'s material side while staying off the axis and non-tangent.
 //! The band's sides are then mated arc by arc (`OffsetExecutive::eliminate_closed_bands`).
 //!
+//! **Rounds that run whole round an axis** (solidcraft#38034). A round of such an edge collapses
+//! where its radius is at most `d`, as any round does, and its neighbours' offsets are mated
+//! across it. Its two rails are circles too, each cut where a seam ends on it: with the seam of
+//! one neighbour turned clear of a notch, that rail has two arcs and the other one, and no arc
+//! has a single opposite. So its rails are cut and paired as a band's are
+//! (`OffsetExecutive::pair_ring_rounds`).
+//!
 //! **Sectors of a band** (solidcraft#31609). Where the chamfer between a side and a bottom
 //! runs on round a rounded corner, the corner's piece is a sector of such a cone: one loop of
 //! four edges, two opposite arcs on N1 (the corner's cylinder) and N2 (the bottom), and two
@@ -110,9 +118,12 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, NOW, NOZ};
-use crate::query::api_queries::{brep_bounding_box, edge_bounding_box};
+use crate::query::api_queries::{brep_bounding_box, edge_bounding_box, face_bounding_box};
 use crate::surface::implicit::{lies_on, off_surface_bound, AnalyticSupport, Implicit};
+use crate::surface::procedural_blend::exact::circle_round_torus;
+use crate::surface::surface::Surface;
 use crate::topology::brep::local_operation::{band_axis, Meridian};
+use crate::topology::brep::p1::{faces, vertices};
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::face::{p2 as face2, p4 as face4};
@@ -674,7 +685,7 @@ pub(super) fn rails(
     };
     let uses = eu::loopuse_edgeuses(b, *lu)?;
     if matches!(
-        face2::surface(b, p)?.map(crate::surface::surface::Surface::kind),
+        face2::surface(b, p)?.map(Surface::kind),
         Some(crate::surface::surface::SurfaceKind::Sphere(_))
     ) {
         return spherical_strip_rails(k, b, p, fu, &uses, d, tan_tol_deg, unmoved);
@@ -701,7 +712,8 @@ pub(super) fn rails(
             continue;
         }
         // (solidcraft#37004) one of its corners is reentrant
-        if !k.short_walls.left_alone() && super::short_wall::closes(k, b, p, [ua, ub], d, parallel)?
+        if !k.short_walls.left_alone()
+            && super::short_wall::closes(k, b, p, [ua, ub], d, parallel, unmoved)?
         {
             k.short_walls.note();
             return Ok(Some(Eliminated::Mated([e1, e2])));
@@ -738,6 +750,496 @@ pub(super) fn rails(
         }
     }
     Ok(None)
+}
+
+/// What the inset does with a plane strip beside an opening that it runs backwards
+/// ([`beside_opening`]).
+pub(super) enum BesideOpening {
+    /// Left out: the inset of the face beside it meets the open face, across these two rails.
+    Mated([EdgeId; 2]),
+    /// No such shape: the two faces beside it, and the largest inset at which it keeps a width.
+    Closes { beside: [FaceId; 2], largest: f64 },
+}
+
+/// Not upstream (solidcraft#37821): the plane strip `p`, one of whose rails is a reflex edge
+/// with an open face of a shell (one of `unmoved`, which stays where it is) and the other a
+/// convex edge with a face that is inset, closed by the inset `d`. `None` where `p` is no such
+/// strip or keeps a width, or the cavity stops before the face inset ([`stops_before`]) or
+/// short of all that runs backwards ([`in_an_outer_wall`]).
+///
+/// In the section across `p`, with `L` its width, `n` its normal, `n1` the inset neighbour's
+/// and `n2` the open face's, the width of P' from N1' to N2 (which does not move) is
+/// `L - d (n·n2 / |n × n2| + |n × n1| / (1 + n·n1))`. Below zero, P' runs backwards: it meets
+/// the open face's plane past N1's inset, and the cavity built from it cuts into the wall of
+/// N1 there. P' is then left out and N1' meets N2, where that line is on the open face
+/// ([`meets_open_face`]). Where N1 closes too, `p` then meets another face, and nothing is
+/// said here.
+pub(super) fn beside_opening(
+    k: &Kernel,
+    b: &mut Brep,
+    p: FaceId,
+    d: f64,
+    tan_tol_deg: f64,
+    unmoved: &[FaceId],
+    merge_results: bool,
+) -> Result<Option<BesideOpening>> {
+    if unmoved.is_empty() || unmoved.contains(&p) {
+        return Ok(None);
+    }
+    let Some(fu) = face2::outer_faceuse(b, p)? else {
+        return Ok(None);
+    };
+    // on the body's outside, where `plane` gives the normal out of the material
+    let outside = match (b.faceuse(fu)?.shell, b.infinite_region()) {
+        (Some(shell), Some(infinite)) => b.shell(shell)?.region == Some(infinite),
+        _ => false,
+    };
+    if !outside {
+        return Ok(None);
+    }
+    let [lu] = b.faceuse(fu)?.loopuses.as_slice() else {
+        return Ok(None);
+    };
+    let uses = eu::loopuse_edgeuses(b, *lu)?;
+    let [u0, u1, u2, u3] = uses.as_slice() else {
+        return Ok(None);
+    };
+    let Some(strip) = plane(b, p)? else {
+        return Ok(None);
+    };
+    let tolerance = b.tolerance();
+    let parallel = det::sin(tan_tol_deg.to_radians());
+    for (ua, ub) in [(*u0, *u2), (*u2, *u0), (*u1, *u3), (*u3, *u1)] {
+        let (Some((e1, f1)), Some((e2, f2))) = (neighbour(b, p, ua)?, neighbour(b, p, ub)?) else {
+            continue;
+        };
+        if f1 == f2 || unmoved.contains(&f1) || !unmoved.contains(&f2) {
+            continue;
+        }
+        let (Some(n1), Some(n2)) = (plane(b, f1)?, plane(b, f2)?) else {
+            continue;
+        };
+        // the three planes parallel to one direction
+        if strip.normal.dot(n1.normal.cross(n2.normal)).abs() > gamma(64) {
+            continue;
+        }
+        let (Some(r1), Some(r2)) = (rail_from(strip, n1, n2), rail_from(strip, n2, n1)) else {
+            continue;
+        };
+        // N1's rail outside N2 (a reflex corner at N2), N2's rail inside N1 (convex at N1)
+        if !(r1 > tolerance && r2 < -tolerance) {
+            continue;
+        }
+        let s1 = strip.normal.cross(n1.normal).length();
+        let s2 = strip.normal.cross(n2.normal).length();
+        let c1 = strip.normal.dot(n1.normal);
+        if s1 <= parallel || s2 <= parallel || 1.0 + c1 <= parallel {
+            continue;
+        }
+        let width = -r2 / s1;
+        let rate = strip.normal.dot(n2.normal) / s2 + s1 / (1.0 + c1);
+        if !(rate > 0.0 && width - d * rate < -tolerance)
+            || rails(k, b, f1, d, tan_tol_deg, unmoved, merge_results)?.is_some()
+        {
+            continue;
+        }
+        let Some(rail) = end_point(b, ub)? else {
+            continue;
+        };
+        if stops_before(b, p, [f1, f2], [n1, n2], rail, d, unmoved)? {
+            return Ok(None);
+        }
+        let mated = meets_open_face(b, p, f2, [n1, n2], rail, d, unmoved)?;
+        if !mated && in_an_outer_wall(k, b, p, [ua, ub], [strip, n1, n2], d, unmoved)? {
+            return Ok(None);
+        }
+        return Ok(Some(if mated {
+            BesideOpening::Mated([e1, e2])
+        } else {
+            BesideOpening::Closes {
+                beside: [f1, f2],
+                largest: width / rate,
+            }
+        }));
+    }
+    Ok(None)
+}
+
+/// The point of three planes, each moved in by its distance; `None` where they have none.
+fn meet(planes: [(Plane, f64); 3]) -> Option<Point3> {
+    let [(a, da), (b, db), (c, dc)] = planes;
+    let bc = b.normal.cross(c.normal);
+    let det = a.normal.dot(bc);
+    let from = a.origin;
+    // the heights of the moved planes over `from`
+    let (hb, hc) = (
+        b.normal.dot(b.origin - from) - db,
+        c.normal.dot(c.origin - from) - dc,
+    );
+    let sum = bc * -da + c.normal.cross(a.normal) * hb + a.normal.cross(b.normal) * hc;
+    (det.abs() > gamma(64)).then(|| from + sum * (1.0 / det))
+}
+
+/// Whether what the strip `p` leaves too much, running backwards, lies wholly in the wall of one
+/// outer side of the body: the cavity ends at that side's inset, short of all of it, so it cuts
+/// into no wall (solidcraft#40813).
+///
+/// That is the wedge between the insets of `n1` and of the strip and the open plane `n2`, which
+/// ends at the insets of the two faces across the strip's ends: six corners, each of three planes.
+/// The side is a plane face that is inset, has the whole body on its inner side and no open face
+/// on its plane, and all six corners lie less than `d` inside it or outside it. A half-space
+/// holds what its corners hold. `false` where any of this cannot be told.
+#[allow(clippy::too_many_arguments)]
+fn in_an_outer_wall(
+    k: &Kernel,
+    b: &Brep,
+    p: FaceId,
+    rails: [EdgeuseId; 2],
+    [strip, n1, n2]: [Plane; 3],
+    d: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    let tolerance = b.tolerance();
+    let Some(fu) = face2::outer_faceuse(b, p)? else {
+        return Ok(false);
+    };
+    let [lu] = b.faceuse(fu)?.loopuses.as_slice() else {
+        return Ok(false);
+    };
+    let mut corners = Vec::new();
+    for u in eu::loopuse_edgeuses(b, *lu)? {
+        if rails.contains(&u) {
+            continue;
+        }
+        let Some((_, g)) = neighbour(b, p, u)? else {
+            return Ok(false);
+        };
+        let Some(end) = plane(b, g)? else {
+            return Ok(false);
+        };
+        let end = (end, if unmoved.contains(&g) { 0.0 } else { d });
+        let (first, back, open) = ((n1, d), (strip, d), (n2, 0.0));
+        for [one, other] in [[first, open], [back, open], [first, back]] {
+            let Some(x) = meet([one, other, end]) else {
+                return Ok(false);
+            };
+            corners.push(x);
+        }
+    }
+    let height = |side: Plane, x: Point3| side.normal.dot(x - side.origin);
+    let mut opened = Vec::new();
+    for &f in unmoved {
+        opened.extend(plane(b, f)?);
+    }
+    let faces = faces(b, None)?;
+    // points that hold the body on one side of a plane where they all are
+    let mut held = None;
+    for &g in &faces {
+        if g == p || unmoved.contains(&g) {
+            continue;
+        }
+        let Some(side) = plane(b, g)? else {
+            continue;
+        };
+        if corners.iter().any(|&x| height(side, x) <= tolerance - d)
+            || opened.iter().any(|&o| {
+                height(side, o.origin).abs() <= tolerance
+                    && side.normal.cross(o.normal).length() <= gamma(64)
+            })
+        {
+            continue;
+        }
+        if held.is_none() {
+            let mut points = Vec::new();
+            for v in vertices(b, None)? {
+                points.push(b.vertex(v)?.point);
+            }
+            for &f in &faces {
+                if plane(b, f)?.is_none() {
+                    points.extend(face_bounding_box(k, b, f, false)?.corners());
+                }
+            }
+            held = Some(points);
+        }
+        let mut points = held.iter().flatten();
+        if points.all(|&x| height(side, x) <= tolerance) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Where the inset by `inset` of a plane face `n` meets the plane `n2` of an open face, in the
+/// section through `rail`, a point of `n2`. `None` where the two are parallel.
+fn meet_on_open(rail: Point3, n: Plane, n2: Plane, inset: f64) -> Option<Point3> {
+    let along = n.normal.cross(n2.normal);
+    let square = along.dot(along);
+    // from the rail, in `n2`, to the distance `inset` inside `n`
+    let across = n.normal - n2.normal * n.normal.dot(n2.normal);
+    (square > 0.0).then(|| rail + across * (-(inset + n.normal.dot(rail - n.origin)) / square))
+}
+
+/// The face of the four-edged face `f` across from its neighbour `from`: the edgeuses of `f`
+/// along `from` and along that face, and the face.
+fn across(b: &Brep, f: FaceId, from: FaceId) -> Result<Option<(EdgeuseId, EdgeuseId, FaceId)>> {
+    let Some(fu) = face2::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let [lu] = b.faceuse(fu)?.loopuses.as_slice() else {
+        return Ok(None);
+    };
+    let uses = eu::loopuse_edgeuses(b, *lu)?;
+    let [u0, u1, u2, u3] = uses.as_slice() else {
+        return Ok(None);
+    };
+    for (ua, ub) in [(*u0, *u2), (*u1, *u3), (*u2, *u0), (*u3, *u1)] {
+        if neighbour(b, f, ua)?.is_some_and(|(_, g)| g == from) {
+            return Ok(neighbour(b, f, ub)?.map(|(_, g)| (ua, ub, g)));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the cavity stops before the inset of `f1`, the face beside the strip `p` that is not
+/// open: the face `q` across `f1` from `p` leaves none of it. `f2` is the open face, `n1` and
+/// `n2` the planes of `f1` and `f2`, and `rail` a point of the edge between `p` and `f2`.
+///
+/// The inset of `f1` starts at `z`, where it meets the open plane, and runs towards `q`. None
+/// of it is left where `q` turns a convex corner, `z` is within the wall of `q` and, where `q` turns a reflex corner into
+/// the face `r` beyond it, within the wall of `r` too: past such a corner the cavity is what is
+/// deep enough for either. A round between `f1` and a flat `q`, out of the material, only takes
+/// from the cavity, so the flat speaks for it. The opening must remain: the inset of `q` or of
+/// `r` meets the open plane on the open face. `false` where any of this cannot be told.
+fn stops_before(
+    b: &Brep,
+    p: FaceId,
+    [f1, f2]: [FaceId; 2],
+    [n1, n2]: [Plane; 2],
+    rail: Point3,
+    d: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    let tolerance = b.tolerance();
+    let Some(z) = meet_on_open(rail, n1, n2, d) else {
+        return Ok(false);
+    };
+    let Some((start, _, mut q)) = across(b, f1, p)? else {
+        return Ok(false);
+    };
+    let mut from = f1;
+    if plane(b, q)?.is_none() {
+        let Some((_, to, flat)) = across(b, q, f1)? else {
+            return Ok(false);
+        };
+        // the flat leaves the round short of `f1`: a corner of the material taken off
+        let Some(tip) = end_point(b, to)? else {
+            return Ok(false);
+        };
+        if n1.normal.dot(tip - n1.origin) >= -tolerance {
+            return Ok(false);
+        }
+        (from, q) = (q, flat);
+    }
+    let Some(side) = plane(b, q)? else {
+        return Ok(false);
+    };
+    // at a reflex corner the wall of `q` takes nothing from the inset of `f1`
+    let Some(start) = end_point(b, start)? else {
+        return Ok(false);
+    };
+    if side.normal.dot(start - side.origin) > tolerance {
+        return Ok(false);
+    }
+    let inset = |g| if unmoved.contains(&g) { 0.0 } else { d };
+    let within = |s: Plane, g, x: Point3| s.normal.dot(x - s.origin) >= -inset(g) - tolerance;
+    if !within(side, q, z) {
+        return Ok(false);
+    }
+    let Some((near, far, r)) = across(b, q, from)? else {
+        return Ok(false);
+    };
+    let (Some(corner), Some(tip)) = (end_point(b, near)?, end_point(b, far)?) else {
+        return Ok(false);
+    };
+    let beyond = plane(b, r)?;
+    if let Some(beyond) = beyond {
+        let reflex = beyond.normal.dot(corner - beyond.origin) > tolerance;
+        if reflex && !within(beyond, r, z) {
+            return Ok(false);
+        }
+    } else if n1.normal.dot(tip - n1.origin) > tolerance - d {
+        // a round that reaches past the inset of `f1` bounds the cavity there itself
+        return Ok(false);
+    }
+    for (s, g) in [(Some(side), q), (beyond, r)] {
+        let Some(x) = s.and_then(|s| meet_on_open(rail, s, n2, inset(g))) else {
+            continue;
+        };
+        if inside_sides(b, p, f2, x, n1.normal.cross(n2.normal), d, unmoved)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the line where the inset of `n1` by `d` meets the plane `n2` of the open face `open`
+/// is on that face, or on it carried on behind the strip `p`: `rail` is a point of the edge
+/// between the two, a reflex one, and where `d` is less than its distance from `n1` the line
+/// lies past it, inside the material, short of where the inset of `p` meets the plane. The
+/// opening then reaches in under the strip as it does at an inset at which the strip keeps a
+/// width. The line must be short of the face's other side ([`inside_sides`]). `false` where
+/// that cannot be told.
+fn meets_open_face(
+    b: &Brep,
+    p: FaceId,
+    open: FaceId,
+    [n1, n2]: [Plane; 2],
+    rail: Point3,
+    d: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    let Some(x) = meet_on_open(rail, n1, n2, d) else {
+        return Ok(false);
+    };
+    inside_sides(b, p, open, x, n1.normal.cross(n2.normal), d, unmoved)
+}
+
+/// Whether `x`, on the open face `open` carried past the strip `p`, lies farther than `d`
+/// inside each inset face beside `open` that runs along `along`. A wall that rises from the
+/// open face at a reflex edge moves away from the opening, so `x` need only be in front of it,
+/// and the inset of the wall must reach the open plane ([`rising_inset_reaches`]). `false`
+/// where that cannot be told.
+fn inside_sides(
+    b: &Brep,
+    p: FaceId,
+    open: FaceId,
+    x: Point3,
+    along: Vec3,
+    d: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    let tolerance = b.tolerance();
+    let Some(fu) = face2::outer_faceuse(b, open)? else {
+        return Ok(false);
+    };
+    let [lu] = b.faceuse(fu)?.loopuses.as_slice() else {
+        return Ok(false);
+    };
+    let Some(top) = plane(b, open)? else {
+        return Ok(false);
+    };
+    let uses = eu::loopuse_edgeuses(b, *lu)?;
+    let mut p_rail = None;
+    for &u in &uses {
+        if neighbour(b, open, u)?.is_some_and(|(_, g)| g == p) {
+            p_rail = Some(u);
+        }
+    }
+    let Some(p_rail) = p_rail else {
+        return Ok(false);
+    };
+    let mut bounded = false;
+    for u in uses {
+        let Some((_, g)) = neighbour(b, open, u)? else {
+            return Ok(false);
+        };
+        if g == p {
+            continue;
+        }
+        let Some(side) = plane(b, g)? else {
+            return Ok(false);
+        };
+        // an end of the section, not a side of it
+        if side.normal.dot(along).abs() > gamma(64) {
+            continue;
+        }
+        let ahead = side.normal.dot(x - side.origin);
+        let rises = match end_point(b, p_rail)? {
+            Some(at) => side.normal.dot(at - side.origin) > tolerance,
+            None => return Ok(false),
+        };
+        let clear = if rises {
+            let Some(foot) = end_point(b, u)? else {
+                return Ok(false);
+            };
+            ahead > tolerance && rising_inset_reaches(b, g, side, [open, p], top, foot, d, unmoved)?
+        } else {
+            ahead < -d - tolerance
+        };
+        if unmoved.contains(&g) || !clear {
+            return Ok(false);
+        }
+        bounded = true;
+    }
+    Ok(bounded)
+}
+
+/// Whether the inset of the wall `g` (plane `side`), which rises from the open face at `foot`,
+/// still bounds the cavity where it meets the open plane `top`. Where `g` leans back over a
+/// thin wall, the inset of a face behind it can cross that of `g` above the open plane, and the
+/// cavity ends at the crossing. So the meeting line must be inside the insets of the first face
+/// on from `g` that has the opening behind it, however many short ones lie between, and of the
+/// face across that one, which `g`'s inset meets where the face between has none left. Of a wall that does not lean back this needs no
+/// answer from faces that cannot be told, as the insets then part towards the opening. `false`
+/// where it cannot be told.
+#[allow(clippy::too_many_arguments)]
+fn rising_inset_reaches(
+    b: &Brep,
+    g: FaceId,
+    side: Plane,
+    skip: [FaceId; 2],
+    top: Plane,
+    foot: Point3,
+    d: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    let tolerance = b.tolerance();
+    let along = side.normal.cross(top.normal);
+    let leans = side.normal.dot(top.normal) > gamma(64);
+    let (Some(meets), Some(fu)) = (
+        meet_on_open(foot, side, top, d),
+        face2::outer_faceuse(b, g)?,
+    ) else {
+        return Ok(false);
+    };
+    for &lu in &b.faceuse(fu)?.loopuses {
+        for u in eu::loopuse_edgeuses(b, lu)? {
+            let Some((_, next)) = neighbour(b, g, u)? else {
+                return Ok(false);
+            };
+            let an_end = |r: Plane| r.normal.dot(along).abs() > gamma(64);
+            if skip.contains(&next) || plane(b, next)?.is_some_and(an_end) {
+                continue;
+            }
+            let (mut from, mut r) = (g, next);
+            let mut last = false;
+            // a step goes on to another face of the section, so there are no more than faces
+            for _ in 0..b.faces().len() {
+                // the face across a round speaks for the round, and of a face the opening is
+                // in front of (over a window) the wall is on the other side
+                let behind = plane(b, r)?.filter(|behind| {
+                    !an_end(*behind) && behind.normal.dot(foot - behind.origin) < -tolerance
+                });
+                if let Some(behind) = behind {
+                    let inset = if unmoved.contains(&r) { 0.0 } else { d };
+                    if behind.normal.dot(meets - behind.origin) >= -inset - tolerance {
+                        return Ok(false);
+                    }
+                }
+                if last {
+                    break;
+                }
+                last = behind.is_some();
+                match across(b, r, from)? {
+                    Some((_, _, beyond)) if beyond == g || skip.contains(&beyond) => break,
+                    Some((_, _, beyond)) => (from, r) = (r, beyond),
+                    None if leans => return Ok(false),
+                    None => break,
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Encloses a stored coordinate by `f64::EPSILON * |x|` so decisions at large absolute
@@ -1817,22 +2319,14 @@ fn closed_section(
     Ok(None)
 }
 
-/// The two neighbours of original face `p` where it is a band of revolution whose inset by
-/// `d` is empty between them (the module notes, "Bands of revolution"), `tan_tol_deg` the
-/// tangency tolerance and `unmoved` the faces the offset leaves in place. `None` for any
-/// other face.
+/// The two neighbours of original face `p` where it is on the body's outside and each of its
+/// edges but its seams is shared with one of two other faces, neither of them `unmoved` (the
+/// faces the offset leaves in place). `None` for any other face.
 ///
 /// # Errors
 ///
-/// Those of the topology queries and the surface evaluations.
-pub(super) fn band(
-    k: &Kernel,
-    b: &Brep,
-    p: FaceId,
-    d: f64,
-    tan_tol_deg: f64,
-    unmoved: &[FaceId],
-) -> Result<Option<[FaceId; 2]>> {
+/// Those of the topology queries.
+fn between_two(b: &Brep, p: FaceId, unmoved: &[FaceId]) -> Result<Option<[FaceId; 2]>> {
     // the face is on the body's outside, as a strip is
     let Some(fu) = face2::outer_faceuse(b, p)? else {
         return Ok(None);
@@ -1865,9 +2359,110 @@ pub(super) fn band(
     let &[f1, f2] = beside.as_slice() else {
         return Ok(None);
     };
-    if unmoved.contains(&f1) || unmoved.contains(&f2) {
+    Ok((!unmoved.contains(&f1) && !unmoved.contains(&f2)).then_some([f1, f2]))
+}
+
+/// Whether `s` is a torus about the axis through `origin` along the unit `axis`, its centre
+/// within `tolerance` of the axis and the sine of its tilt at most `ang_tol`: a torus, or the
+/// exact round of a circular edge ([`circle_round_torus`]). A round of a varying radius is none.
+///
+/// # Errors
+///
+/// Those of reading the round's section.
+fn is_torus_about(
+    s: &Surface,
+    origin: Point3,
+    axis: Vec3,
+    tolerance: f64,
+    ang_tol: f64,
+) -> Result<bool> {
+    let (centre, own) = match AnalyticSupport::of(s).map(|a| a.implicit()) {
+        Some(Implicit::Torus { centre, axis, .. }) => (centre, axis),
+        _ => match circle_round_torus(s)? {
+            Some((centre, axis, ..)) => (centre, axis),
+            None => return Ok(false),
+        },
+    };
+    let from = centre - origin;
+    Ok((from - axis * from.dot(axis)).length() <= tolerance
+        && own.cross(axis).length() <= ang_tol * own.length())
+}
+
+/// The two neighbours of original face `p` where it is a torus whole round an axis between
+/// them ([`is_torus_about`]), tangent to both along every edge (a round of a circular edge),
+/// they are planes, cylinders, cones or spheres about that axis, and one of its two circles is
+/// cut into several arcs; `tan_tol_deg` the tangency tolerance and `unmoved` the faces the
+/// offset leaves in place. `None` for any other face: with one arc on each circle, each is the
+/// other's opposite already.
+///
+/// # Errors
+///
+/// Those of the topology queries, the tangency test and the surface evaluations.
+pub(super) fn ring_round(
+    k: &Kernel,
+    b: &mut Brep,
+    p: FaceId,
+    tan_tol_deg: f64,
+    unmoved: &[FaceId],
+) -> Result<Option<[FaceId; 2]>> {
+    let Some([f1, f2]) = between_two(b, p, unmoved)? else {
+        return Ok(None);
+    };
+    let mut rails = Vec::new();
+    for e in face4::edges(b, p, None, false, None)? {
+        if !edge::faces(b, e, None)?.iter().all(|&f| f == p) {
+            rails.push(e);
+        }
+    }
+    if rails.len() <= 2 {
         return Ok(None);
     }
+    let faces = [p, f1, f2];
+    let Some((origin, axis)) = band_axis(b, faces)? else {
+        return Ok(None);
+    };
+    let ang_tol = Meridian::axis_tol(b, &faces, origin, b.tolerance())?;
+    let Some(surface) = face2::surface(b, p)? else {
+        return Ok(None);
+    };
+    if !is_torus_about(surface, origin, axis, b.tolerance(), ang_tol)? {
+        return Ok(None);
+    }
+    for f in [f1, f2] {
+        if meridian_curve(k, b, f, origin, axis, ang_tol)?.is_none() {
+            return Ok(None);
+        }
+    }
+    for e in rails {
+        let Some(&u) = edge::edgeuses(b, e, None, None)?.first() else {
+            return Ok(None);
+        };
+        if !eu2::is_tangent_sector(k, b, u, tan_tol_deg, false, true)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some([f1, f2]))
+}
+
+/// The two neighbours of original face `p` where it is a band of revolution whose inset by
+/// `d` is empty between them (the module notes, "Bands of revolution"), `tan_tol_deg` the
+/// tangency tolerance and `unmoved` the faces the offset leaves in place. `None` for any
+/// other face.
+///
+/// # Errors
+///
+/// Those of the topology queries and the surface evaluations.
+pub(super) fn band(
+    k: &Kernel,
+    b: &Brep,
+    p: FaceId,
+    d: f64,
+    tan_tol_deg: f64,
+    unmoved: &[FaceId],
+) -> Result<Option<[FaceId; 2]>> {
+    let Some([f1, f2]) = between_two(b, p, unmoved)? else {
+        return Ok(None);
+    };
     // the neighbours' circle after the inset lies off the axis too: the ridge moves on a
     // line, so it does all the way
     let ridge = closed_section(k, b, [p, f1, f2], d, tan_tol_deg)?;
