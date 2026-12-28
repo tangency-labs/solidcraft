@@ -201,17 +201,20 @@ const LOOK_CHECKS: u64 = 1_000_000;
 /// allowance of its own, [`LOOK_CHECKS`], with every kernel call it makes: it stops with the work it
 /// is part of and spends none of the kernel checks that work may be allowed (with none of those
 /// left, the look finds itself stopped). Only a cancel ends the work here. What the look saw past
-/// the body before it failed or was stopped is said; where it saw nothing, that the end was not
-/// checked.
+/// the body before it failed or was stopped is said, with the reason why the rest was not looked at;
+/// where it saw nothing, that the end was not checked.
 fn said_of_the_end(look: impl FnOnce(&mut Option<Past>) -> Result<()>) -> Result<Option<ExtendNote>> {
     let mut past = None;
     let (looked, _) = solidcraft_smlib::stop::within_polls(LOOK_CHECKS, || crate::watch::under_stop(|| look(&mut past)));
     let cancelled = || crate::watch::cancelled() || solidcraft_smlib::stop::token().is_some_and(|t| t.is_explicitly_cancelled());
+    let words = |e: &KernelError| e.failed_words().unwrap_or_else(|| e.to_string());
     match (past, looked) {
         (_, Err(e)) if cancelled() => Err(e),
-        (Some(Past { at, farthest, edges }), _) => Ok(Some(ExtendNote::EndsPastBody { at, farthest, edges })),
+        (Some(Past { at, farthest, edges }), looked) => {
+            Ok(Some(ExtendNote::EndsPastBody { at, farthest, edges, unchecked: looked.err().map(|e| words(&e)) }))
+        }
         (None, Ok(())) => Ok(None),
-        (None, Err(e)) => Ok(Some(ExtendNote::EndUnchecked { why: e.failed_words().unwrap_or_else(|| e.to_string()) })),
+        (None, Err(e)) => Ok(Some(ExtendNote::EndUnchecked { why: words(&e) })),
     }
 }
 
@@ -3051,8 +3054,8 @@ struct Past {
 /// free edges it crosses or touches ([`places_between`]), where a slot narrower than the spacing
 /// shows: between two such places the edge is on the target all along, or off it. `past` names the
 /// middle one of the first such edge's evenly spaced points off the target, or, where those all lie
-/// on it, the place farthest from it, and says the farthest any point or place lies from it. It
-/// stays `None` where the extension ends on the target all along. An edge that can't be measured
+/// on it, the place farthest from it, and says how far from it the farthest of those points and
+/// places lies: the end runs at least that far, and may run farther between them. It stays `None` where the extension ends on the target all along. An edge that can't be measured
 /// whole is the failure, told once the others are looked at; what was seen is in `past`.
 fn ends_past(body: &Body, out: &Body, end: &FarEnd, target: &Body, past: &mut Option<Past>) -> Result<()> {
     if target.is_mesh() {
@@ -6345,7 +6348,7 @@ mod tests {
         assert!(notes.is_empty(), "{notes:?}");
         ends(&out, 1, "across");
         let (out, notes) = extend_surface_noted(&c, &side, &with(ExtendMode::Tangent, ExtendLimit::UpToBody(&low), true)).unwrap();
-        let [ExtendNote::EndsPastBody { at, farthest, edges: 1 }] = notes.as_slice() else { panic!("{notes:?}") };
+        let [ExtendNote::EndsPastBody { at, farthest, edges: 1, unchecked: None }] = notes.as_slice() else { panic!("{notes:?}") };
         assert!((at.x + 15.0).abs() < 1e-6 && (farthest - 10.0).abs() < 1e-6, "{at:?} {farthest}");
         ends(&out, 1, "smaller");
         // A short run, 5 to a box at x = -5, is checked too.
@@ -6420,7 +6423,7 @@ mod tests {
         let beside = upright_from(Vec3::new(-5.0, 20.0, 0.0), Vec3::Y, 10.0, [-10.0, 10.0]);
         let (out, notes) = extend_surface_noted(&cut, &[Vec3::new(0.0, 5.0, 0.0)], &tangent(&beside)).unwrap();
         assert!(out.face_count() == 2 && rel(area(&out), want) < 1e-4, "{} vs {want}", area(&out)); // (measured on meshes)
-        let [ExtendNote::EndsPastBody { at, farthest, edges: 1 }] = notes.as_slice() else { panic!("{notes:?}") };
+        let [ExtendNote::EndsPastBody { at, farthest, edges: 1, unchecked: None }] = notes.as_slice() else { panic!("{notes:?}") };
         assert!(at.dist(Vec3::new(-5.0, 5.0, -1.875)) < 1e-6 && (farthest - 20.0).abs() < 1e-6, "{at:?} {farthest}");
 
         let level = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 15.0), Vec3::Z).unwrap());
@@ -7007,7 +7010,7 @@ mod tests {
     }
 
     /// The natural extension of `s` at `at` up to the whole of `target`: its area, and where it
-    /// ends past the target (the point named, the farthest, the edges).
+    /// ends past the target (the point named, the farthest, the edges), all of that end measured.
     fn up_to_whole(s: &Body, at: Vec3, target: &Body) -> (f64, Option<(Vec3, f64, usize)>) {
         let (out, notes) = extend_surface_noted(s, &[at], &with(ExtendMode::Natural, ExtendLimit::UpToBody(target), true)).unwrap();
         assert_eq!(out.face_count(), 1);
@@ -7015,7 +7018,7 @@ mod tests {
         assert!(h.faces.iter().all(|f| f.origins.contains(&FaceOrigin::Face { operand: 0, face: 0 })), "{h:?}");
         let past = match notes.as_slice() {
             [] => None,
-            [ExtendNote::EndsPastBody { at, farthest, edges }] => Some((*at, *farthest, *edges)),
+            [ExtendNote::EndsPastBody { at, farthest, edges, unchecked: None }] => Some((*at, *farthest, *edges)),
             other => panic!("{other:?}"),
         };
         (area(&out), past)
@@ -7269,6 +7272,29 @@ mod tests {
         assert!(p.dist(Vec3::new(27.5, 15.0, 0.0)) < 1e-6 && (far - 8.360679774997898).abs() < 1e-6 && edges == 1, "{p:?} {far} {edges}");
     }
 
+    /// The distance said is the farthest of the places measured, not of the whole open end. The
+    /// square up to an upright sheet at x = 30, y −5…25, z −5…5, with a triangular hole, corners
+    /// (y, z) = (13, −1), (15, −1) and (13, 1): the end (z = 0) is open from y = 13 to the hole's
+    /// slanting side y + z = 14 at y = 14. The place measured there, the middle 13.5, is 0.5 / √2 =
+    /// 0.353553 from the slanting side. The end's farthest is where it is as far from y = 13 as from
+    /// that side, y − 13 = (14 − y) / √2: y − 13 = 1 / (1 + √2) = 0.414214, more than what was
+    /// measured, so that is said as the least it can be ([`ExtendNote::EndsPastBody`]).
+    #[test]
+    fn the_distance_of_an_open_end_is_the_farthest_measured() {
+        let hole = Loop2::polygon(&[Vec2::new(13.0, -1.0), Vec2::new(15.0, -1.0), Vec2::new(13.0, 1.0)]);
+        let outer = Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(25.0, -5.0), Vec2::new(25.0, 5.0), Vec2::new(-5.0, 5.0)]);
+        let plane = Plane { origin: Vec3::new(30.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let wall = patch_region(&plane, &Region2 { outer, holes: vec![hole] }).unwrap();
+        let (a, past) = up_to_whole(&square20(), Vec3::new(20.0, 10.0, 0.0), &wall);
+        assert!(rel(a, 600.0) < 1e-9, "{a}");
+        let (p, far, edges) = past.unwrap();
+        assert!(p.dist(Vec3::new(30.0, 13.5, 0.0)) < 1e-6 && edges == 1, "{p:?} {edges}");
+        assert!((far - 0.353553).abs() < 1e-6, "{far}");
+        // The end's farthest place, by the kernel's own distance to the sheet, lies farther.
+        let to_wall = wall.closest_to_points(&[0], &[[30.0, 13.414214, 0.0]]).unwrap();
+        assert!((to_wall[0].as_ref().unwrap().distance - 0.414214).abs() < 1e-6);
+    }
+
     /// One free edge that crosses the end twice opens it between: the square up to an upright sheet at
     /// x = 30, y −150…100, z −30…30, whose hole is a single closed cubic in (y, z) from (0, 72/35)
     /// back to it. Its z = −100t³ + (930/7)t² − (230/7)t + 72/35 is 0 at t = 1/10, 1/5 and 36/35, so
@@ -7298,8 +7324,8 @@ mod tests {
     }
 
     /// The look at an extension's end only finds words: whatever it fails with (an internal error,
-    /// a stop with no cancel), the extension stands, with what the look had seen past the body or,
-    /// where it saw nothing, the note that the end is unchecked. A cancel ends the work. Work with
+    /// a stop with no cancel), the extension stands, with what the look had seen past the body and why
+    /// it saw no more or, where it saw nothing, the note that the end is unchecked. A cancel ends the work. Work with
     /// all its kernel checks spent keeps the extension it built, too.
     #[test]
     fn a_failed_look_at_the_end_keeps_the_extension() {
@@ -7311,7 +7337,8 @@ mod tests {
                 *past = Some(Past { at: Vec3::X, farthest: 2.0, edges: 1 });
                 Err(e.clone())
             });
-            assert_eq!(seen, Ok(Some(ExtendNote::EndsPastBody { at: Vec3::X, farthest: 2.0, edges: 1 })));
+            let Ok(Some(ExtendNote::EndsPastBody { at, farthest, edges: 1, unchecked: Some(why) })) = &seen else { panic!("{seen:?}") };
+            assert!(*at == Vec3::X && (farthest - 2.0).abs() < 1e-12 && !why.is_empty(), "{seen:?}");
             let stop = solidcraft_smlib::stop::Stop::new();
             let cancelled = stop.within(|| {
                 said_of_the_end(|_| {
@@ -7323,6 +7350,11 @@ mod tests {
             assert_eq!(cancelled, Err(e));
         }
         assert_eq!(said_of_the_end(|_| Ok(())), Ok(None));
+        let whole = said_of_the_end(|past| {
+            *past = Some(Past { at: Vec3::X, farthest: 2.0, edges: 1 });
+            Ok(())
+        });
+        assert_eq!(whole, Ok(Some(ExtendNote::EndsPastBody { at: Vec3::X, farthest: 2.0, edges: 1, unchecked: None })));
         let look = |_: &mut Option<Past>| if stopped() { Err(KernelError::Stopped("stop".into())) } else { Ok(()) };
         let (spent, _) = solidcraft_smlib::stop::within_polls(1, || said_of_the_end(look));
         assert!(matches!(&spent, Ok(Some(ExtendNote::EndUnchecked { .. }))), "{spent:?}");
@@ -7330,21 +7362,27 @@ mod tests {
 
     /// The look at the end has an allowance of its own, [`LOOK_CHECKS`], which its calls to
     /// solidcore-ops spend: one that would never finish is stopped there, with none over the work
-    /// itself, and says the end is unchecked. The wall with 72 loops of 4 edges each (the square's
+    /// itself, and says the end is unchecked, or the rest of it where it had seen an open edge. The wall with 72 loops of 4 edges each (the square's
     /// end at x = 30 crosses the narrow slot) takes less than a tenth of it.
     #[test]
     fn the_look_at_the_end_has_an_allowance_of_its_own() {
-        let mut asked = 0;
-        let got = said_of_the_end(|_| {
+        let until_stopped = || {
+            let mut asked = 0;
             let token = solidcore_ops::cancel::current().unwrap();
             while !token.is_cancelled() {
                 asked += 1;
                 assert!(asked <= LOOK_CHECKS, "not stopped");
             }
+            assert_eq!(asked, LOOK_CHECKS - 1);
             Err(KernelError::Stopped("stop".into()))
-        });
+        };
+        let got = said_of_the_end(|_| until_stopped());
         assert!(matches!(&got, Ok(Some(ExtendNote::EndUnchecked { .. }))), "{got:?}");
-        assert_eq!(asked, LOOK_CHECKS - 1);
+        let got = said_of_the_end(|past| {
+            *past = Some(Past { at: Vec3::X, farthest: 2.0, edges: 1 });
+            until_stopped()
+        });
+        assert!(matches!(&got, Ok(Some(ExtendNote::EndsPastBody { edges: 1, unchecked: Some(_), .. }))), "{got:?}");
 
         let rect = |x0, y0, x1, y1| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
         let holes = (0..14).flat_map(|i| (0..5).map(move |j| (-4.0 + 2.0 * f64::from(i), 10.0 + 2.0 * f64::from(j))));
@@ -7360,7 +7398,7 @@ mod tests {
             spent = solidcraft_smlib::stop::token().and_then(|t| t.polls()).unwrap();
             Ok(())
         });
-        assert!(matches!(&said, Ok(Some(ExtendNote::EndsPastBody { edges: 1, .. }))), "{said:?}");
+        assert!(matches!(&said, Ok(Some(ExtendNote::EndsPastBody { edges: 1, unchecked: None, .. }))), "{said:?}");
         assert!(spent > 0 && spent < LOOK_CHECKS / 10, "{spent}");
     }
 
@@ -7393,7 +7431,7 @@ mod tests {
     /// [`a_side_past_a_sheet_of_several_faces_goes_to_the_nearest_ones`], and the area there, 262.5,
     /// is built when all is measured (the strip adds 15 · 7.5 to the sheet's 15 · 10, one more
     /// face). Up to a wall that stops the extension from in front, the places only find words: it is
-    /// built, 600, and the open end said.
+    /// built, 600, and the open end said, with the reason why the rest of it was not measured.
     #[test]
     fn a_border_that_cannot_be_measured_decides_no_stop() {
         let bent = over_y(&[(0.0, 0.0), (20.0, 0.0), (40.0, 10.0)], 0.0, 30.0);
@@ -7412,9 +7450,11 @@ mod tests {
             assert!(e.to_string().contains("no nearest point of the border"), "{e}");
         }
         let wall = upright_from(Vec3::new(30.0, 5.0, 0.0), Vec3::Y, 6.0, [-2.0, 2.0]);
-        let (a, past) = with_border_unmeasured(|| up_to_whole(&square20(), Vec3::new(20.0, 10.0, 0.0), &wall));
-        assert!(rel(a, 600.0) < 1e-9, "{a}");
-        assert!(past.is_some_and(|(_, far, edges)| (far - 9.0).abs() < 1e-6 && edges == 1), "{past:?}");
+        let opts = with(ExtendMode::Natural, ExtendLimit::UpToBody(&wall), true);
+        let (out, notes) = with_border_unmeasured(|| extend_surface_noted(&square20(), &[Vec3::new(20.0, 10.0, 0.0)], &opts)).unwrap();
+        assert!(rel(area(&out), 600.0) < 1e-9, "{}", area(&out));
+        let [ExtendNote::EndsPastBody { farthest, edges: 1, unchecked: Some(why), .. }] = notes.as_slice() else { panic!("{notes:?}") };
+        assert!((farthest - 9.0).abs() < 1e-6 && why.contains("no nearest point of the border"), "{farthest} {why}");
     }
 
     /// A side of the extension is no end of it, also where a cut leaves a piece of the side with
@@ -7435,7 +7475,7 @@ mod tests {
         for opts in [with(ExtendMode::Natural, ExtendLimit::UpToBody(&both), true), law(0.0, ExtendLimit::UpToBody(&both))] {
             let (out, notes) = extend_surface_noted(&s, &at, &opts).unwrap();
             assert!(rel(area(&out), 800.0 - 2.0 * PI) < 1e-6, "{}", area(&out));
-            let [ExtendNote::EndsPastBody { at: p, farthest, edges: 1 }] = notes.as_slice() else { panic!("{notes:?}") };
+            let [ExtendNote::EndsPastBody { at: p, farthest, edges: 1, unchecked: None }] = notes.as_slice() else { panic!("{notes:?}") };
             assert!((p.x - 40.0).abs() < 1e-6 && ((p.y - 10.0).abs() - 7.5).abs() < 1e-6 && p.z.abs() < 1e-6, "{p:?}");
             assert!((farthest - 5.0).abs() < 1e-6, "{farthest}");
         }
@@ -7462,7 +7502,7 @@ mod tests {
         let (got, spent) = solidcraft_smlib::stop::within_polls(alone + 3, || extend_surface_noted(&s, &at, &opts));
         let (out, notes) = got.unwrap();
         assert!(!spent && rel(area(&out), 600.0) < 1e-9, "{spent} {}", area(&out));
-        assert!(matches!(notes.as_slice(), [ExtendNote::EndsPastBody { edges: 1, .. }]), "{notes:?}");
+        assert!(matches!(notes.as_slice(), [ExtendNote::EndsPastBody { edges: 1, unchecked: None, .. }]), "{notes:?}");
     }
 
     /// Past the end of a round sheet, the round goes on: a quarter of a cylinder of radius 10
@@ -7494,7 +7534,7 @@ mod tests {
         for opts in [going(ExtendMode::Natural), going(ExtendMode::Tangent), going(ExtendMode::Curvature), law(0.0, ExtendLimit::UpToBody(&beside))] {
             let (out, notes) = extend_surface_noted(&s, &at, &opts).unwrap();
             assert!(rel(area(&out), 600.0) < 1e-9, "{}", area(&out));
-            let [ExtendNote::EndsPastBody { at: p, farthest, edges: 1 }] = notes.as_slice() else { panic!("{notes:?}") };
+            let [ExtendNote::EndsPastBody { at: p, farthest, edges: 1, unchecked: None }] = notes.as_slice() else { panic!("{notes:?}") };
             assert!(p.dist(Vec3::new(30.0, 10.0, 0.0)) < 1e-6 && (farthest - 25.0).abs() < 1e-6, "{p:?} {farthest}");
             let (out, grown, _) = extend_surface_growing_target(&s, &at, &opts).unwrap();
             let grown = grown.unwrap();

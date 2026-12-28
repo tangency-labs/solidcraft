@@ -4,7 +4,9 @@ use super::*;
 /// `Wide`, a flat square whose side goes up to the plane of `Stop`, a block narrower than it; `Half`, a half
 /// cylinder cut at a slant, up to the block `Lid`; `Flat`, a quarter cylinder run off tangent up to a plane;
 /// `Strip`, the same with an Angle strip at 20° up to the block `Post`; and `Floor`, a square trimmed by a half
-/// cylinder that ends 2 short of it, extended and stitched. Opened and rebuilt, each comes out as saved.
+/// cylinder that ends 2 short of it, extended and stitched. Opened and rebuilt, each comes out as saved:
+/// every result is this build's then, where those of the extensions and the stitched trim, whose numbers
+/// have gone up since, were the file's.
 /// Edited, each is what 0.75.0 makes of the same edit of that file: the areas and edges here are those
 /// its CLI measured.
 #[test]
@@ -26,7 +28,13 @@ fn extensions_up_to_bodies_0_75_0_built_rebuild_and_edit_as_it_built_them() {
     let [wide, half, flat, strip, floor] =
         [("Wide", 600.0, 4), ("Half", 785.398163, 4), ("Flat", 614.159265, 4), ("Strip", 633.412597, 7), ("Floor", 748.230016, 5)];
     shows(&mut s, "as saved", &[wide, half, flat, strip, floor]);
+    // The features whose results are another build's: one this build made has this build's numbers.
+    let theirs = |s: &Session| -> Vec<String> { s.model.results.iter().filter(|r| r.result_tag().is_none()).map(|r| r.name.clone()).collect() };
+    let saved = theirs(&s);
+    assert!(["Grow wide", "Grow half", "Grow flat", "Grow strip", "Join"].iter().all(|n| saved.iter().any(|t| t == n)), "{saved:?}");
+    assert!(s.model.recomputed == 0 && s.rechecking(), "shown as saved at once");
     let said = s.settle_recheck(true).join(" ");
+    assert_eq!(theirs(&s), Vec::<String>::new(), "the rebuild was not made, or not taken");
     assert!(!said.contains("came out differently"), "{said}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     shows(&mut s, "rebuilt", &[wide, half, flat, strip, floor]);

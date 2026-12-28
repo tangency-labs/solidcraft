@@ -6852,6 +6852,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         requested_kept_names: _,
         split_names,
         profile_frame,
+        added_by_open,
         plate_face_history,
         sheet_walls,
         closed_surface_models,
@@ -6896,6 +6897,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *kept_names == b.kept_names
         && *split_names == b.split_names
         && *profile_frame == b.profile_frame
+        && *added_by_open == b.added_by_open
         && *plate_face_history == b.plate_face_history
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
@@ -18063,6 +18065,24 @@ pub(super) fn resolve_body_inputs(
         return Err(DocError::Invalid(detail));
     }
     Ok(out)
+}
+
+/// The bodies the Remove feature `f` takes away from `st`. One that opening the design added
+/// ([`Feature::added_by_open`]) takes those of its bodies that are there; in any other, a body
+/// that is gone is listed too, for its caller to refuse.
+pub(super) fn bodies_to_remove(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    bodies: &[crate::BodyName],
+    body_features: &[FeatureId],
+    warning: &mut Option<String>,
+) -> Result<Vec<crate::BodyName>> {
+    let mut found = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+    if f.added_by_open.is_some() {
+        found.retain(|n| st.body(&n.0).is_some());
+    }
+    Ok(found)
 }
 
 /// Refuse when feature-resolved bodies sit in differently placed frames, since one local motion
@@ -36689,7 +36709,7 @@ fn replay_planned(
             let before = inputs.before(sources, src)?;
             // The bodies it removed, named or by the features that made them (its own warnings
             // were given when it ran).
-            let bodies = resolve_body_inputs(doc, before, src, bodies, body_features, &mut None)?;
+            let bodies = bodies_to_remove(doc, before, src, bodies, body_features, &mut None)?;
             let mut gone: Vec<usize> = Vec::new();
             for n in &bodies {
                 let seed = before.body(n).ok_or_else(|| DocError::Unknown(format!("body `{n}`, removed by {}", src.name)))?;

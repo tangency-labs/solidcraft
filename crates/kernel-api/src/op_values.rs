@@ -290,10 +290,14 @@ pub enum ExtendNote {
     EndsPastBody {
         /// A point of the free end, off the body.
         at: Vec3,
-        /// The farthest such a point lies from the body.
+        /// How far from the body the farthest of the places measured along the free end lies: the end
+        /// runs at least this far from it, and may run farther between two of those places.
         farthest: f64,
-        /// How many edges of the extension end off the body.
+        /// How many edges of the extension were seen to end off the body.
         edges: usize,
+        /// Why the rest of the end could not be measured, in the kernel's words: more of it may end
+        /// off the body, and farther. `None` where all of it was measured.
+        unchecked: Option<String>,
     },
     /// The end of an extension up to a whole body, which stops on the surfaces of the body's faces,
     /// extended, could not be measured against the body everywhere, and nowhere it could be was it

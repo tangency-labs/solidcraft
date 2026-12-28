@@ -215,3 +215,136 @@ fn a_sliver_whose_neighbour_was_clamped_too_is_kept() {
     assert_eq!(knots[4], 1.0 / 128.0, "{knots:?}");
     assert!(points[3..=6].iter().all(|&p| p == corner), "{points:?}");
 }
+
+/// The first sliver of the edge projects to the corner. The next span
+/// leaves the corner and can cover both within tolerance. Zeroing the
+/// first tangent before the sliver test emits a stationary span instead.
+#[test]
+fn a_corner_sliver_does_not_add_a_stationary_span_to_a_valid_trim() {
+    use solidcore::geom::extent1d::Extent1d;
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::geom::vector2d::Vec2;
+    use solidcore::geom::vector3d::Vec3;
+    use solidcore::nurbs::b_spline_curve::BSplineCurve;
+    use solidcore::nurbs::math::CPoint;
+    use solidcore::surface::plane::Plane;
+    use solidcore::surface::surface::Surface;
+
+    let k = Kernel::default();
+    let domain = Extent2d::from_bounds(0., 0., 1., 1.);
+    let plane = Plane::new(
+        Vec3::new(0., 0., 0.),
+        Vec3::new(1., 0., 0.),
+        Vec3::new(0., 1., 0.),
+        Vec2::new(1., 1.),
+        &domain,
+    );
+    let tol = 1e-4;
+    for controls in [
+        [(-0.2, -0.1), (-1.3, 0.7), (1., 2.), (3.25, 4.)],
+        [(-0.2, -0.25), (-1.3, 1.35), (2., 4.), (6.5, 8.)],
+    ] {
+        let poles = controls.map(|(x, y)| CPoint {
+            x: x * tol,
+            y: y * tol,
+            z: 0.,
+            w: 1.,
+        });
+        let knots = [0., 0., 0., 0., 1., 1., 1., 1.];
+        let edge = Curve::from(BSplineCurve::from_data(3, 3, 7, 3, &poles, &knots).unwrap());
+        let interval = Extent1d::from_min_max(0., 1.);
+        let dropped = plane
+            .drop_curve(&k, &domain, &edge, &interval, tol, false, true, None)
+            .unwrap();
+        let [trim] = dropped.uv_curves.as_slice() else {
+            panic!("one trim over the whole edge");
+        };
+        assert_eq!(trim.natural_interval(), interval);
+        for i in 0..=512 {
+            let t = f64::from(i) / 512.;
+            let q = trim.evaluate_point(&k, t).unwrap();
+            let uv = Vec2::new(q.x, q.y);
+            assert!(domain.contains_point(uv, 0.));
+            assert!(
+                edge.evaluate_point(&k, t)
+                    .unwrap()
+                    .distance(plane.evaluate_point(uv))
+                    <= tol
+            );
+        }
+        let CurveKind::BSpline(s) = trim.kind() else {
+            panic!("the dropped trim is a B-spline");
+        };
+        let mut list = AssertArray::new();
+        let valid = s
+            .assert_valid_on(
+                &k,
+                Some(&mut list),
+                true,
+                ObjectKey(5),
+                Some(&Surface::from(plane.clone())),
+            )
+            .unwrap();
+        let failed: Vec<_> = (0..list.len())
+            .filter_map(|i| list.get(i))
+            .filter(|r| !r.ok)
+            .map(|r| r.test_index)
+            .collect();
+        assert!(valid, "failed trim checks {failed:?}");
+    }
+}
+
+/// A line ends at the corner of a bilinear patch. Its clamped projection
+/// fits in one UV tolerance box, even though its tangent still points
+/// outside. Splitting on that tangent alone exhausted the short-span limit.
+#[test]
+fn a_short_projection_at_a_patch_corner_keeps_its_bounded_trim() {
+    use solidcore::geom::extent1d::Extent1d;
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::geom::vector2d::Vec2;
+    use solidcore::nurbs::b_spline_curve::BSplineCurve;
+    use solidcore::nurbs::b_spline_surface::BSplineSurface;
+    use solidcore::nurbs::crv_basic::Curve as NurbCurve;
+    use solidcore::nurbs::math::CPoint;
+    use solidcore::nurbs::srf_basic::Surface as NurbSurface;
+    use solidcore::surface::surface::p4::NoObject;
+    use solidcore::surface::surface::Surface;
+
+    let k = Kernel::default();
+    let domain = Extent2d::from_bounds(0., 0., 1., 1.);
+    let interval = Extent1d::from_min_max(0., 1.);
+    let knots = || vec![0., 0., 1., 1.];
+    let p = |x, y, z| CPoint::new(x, y, z, 1.);
+    let net = vec![
+        vec![p(0., 0., 0.), p(0., 0.5, -0.05)],
+        vec![p(1., 0., -0.35), p(1., 0.501, -0.4)],
+    ];
+    let patch = NurbSurface::new(net, 1, 1, knots(), knots()).unwrap();
+    let mut surface = BSplineSurface::from_nurb(patch, false);
+    *surface.out_of_bounds_enabled_mut() = false;
+    let surface = Surface::from(surface);
+    let ends = vec![p(-1., 0.5, -0.25), p(0., 0.5, -0.05)];
+    let line = NurbCurve::new(ends, 1, knots()).unwrap();
+    let edge = Curve::from(BSplineCurve::from_nurb(line, 3, false));
+    let tol = 1.1;
+    let drop = surface
+        .drop_curve::<NoObject>(&k, &domain, &edge, &interval, tol, false, None, true)
+        .unwrap();
+    assert_eq!(drop.uv_curves.len(), 1);
+    let CurveKind::BSpline(trim) = drop.uv_curves[0].kind() else {
+        panic!("expected a B-spline trim");
+    };
+    let q = trim.gw_nurb().unwrap();
+    assert!(!q.is_rational());
+    assert_eq!(q.degree(), 3);
+    assert_eq!(q.knots(), &[0., 0., 0., 0., 1., 1., 1., 1.]);
+    // On v = 1 the lift is affine. The four lifted controls minus the
+    // line's degree-elevated controls bound the gap on the whole span.
+    for (point, t) in q.cpts().iter().zip([0., 1. / 3., 2. / 3., 1.]) {
+        let uv = Vec2::new(point.x, point.y);
+        assert!(domain.contains_point(uv, 0.));
+        assert_eq!(uv.y, 1.);
+        let lifted = surface.evaluate_point(&k, uv).unwrap();
+        assert!(lifted.distance(edge.evaluate_point(&k, t).unwrap()) <= tol);
+    }
+}

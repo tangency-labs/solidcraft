@@ -2788,6 +2788,64 @@ fn an_imported_part_is_planned_once_for_its_check_and_its_display() {
     assert_eq!(kept(part), Some(1), "only the display plan is kept");
 }
 
+/// A part an assembly moves away from the origin is planned once as well, for its check, its
+/// display mesh and its display plan, however often it is placed (#2814). Each was planned at a
+/// coarse tolerance for the check, whose plan was thrown away, and again for its display. What is
+/// drawn is to the bit what a plan made afresh of the first instance gives.
+#[test]
+fn a_part_moved_by_its_assembly_is_planned_once_however_often_it_is_placed() {
+    use crate::step_out::{ExportBody, ExportProduct, StepHeader, step_export_products};
+    let block = |x: f64| fillet(&box_solid(Vec3::ZERO, Vec3::new(x, 20.0, 10.0)).unwrap(), &[Vec3::new(x / 2.0, 0.0, 10.0)], 3.0).unwrap();
+    let (often, moved, still) = (block(30.0), block(40.0), block(50.0));
+    let product = |name: &str, body, children| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: name.into(),
+        bodies: Option::<&Body>::into_iter(body).map(|body| ExportBody { name: name.into(), body, color: None }).collect(),
+        children,
+    };
+    let at = |x: f64| [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 7.0, 3.0, 1.0]];
+    let places = vec![
+        (1, at(100.0), "Often:1".into()),
+        (1, at(200.0), "Often:2".into()),
+        (1, at(300.0), "Often:3".into()),
+        (2, at(400.0), "Moved:1".into()),
+        (3, IDENTITY, "Still:1".into()),
+    ];
+    let products = [
+        product("Assembly", None, places),
+        product("Often", Some(&often), vec![]),
+        product("Moved", Some(&moved), vec![]),
+        product("Still", Some(&still), vec![]),
+    ];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    // The window asks for a part's plan before its mesh, the command line the other way round.
+    for mesh_first in [false, true] {
+        // On one thread, whose plans are counted.
+        let (imp, checked) = crate::body::plans_made(|| step_import_with_workers(&text, 1).unwrap());
+        assert_eq!(imp.bodies.len(), 5, "{:?}", imp.warnings);
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert_eq!(checked, 3, "one plan for the check of each part");
+        let (meshes, again) = crate::body::plans_made(|| {
+            let shown = imp.bodies.iter().map(|b| {
+                let t = crate::display_tolerance(b.body.size());
+                let mesh = mesh_first.then(|| b.body.mesh(&t).unwrap());
+                b.body.mesh_plan_shared(&t).unwrap();
+                mesh.unwrap_or_else(|| b.body.mesh(&t).unwrap())
+            });
+            shown.collect::<Vec<_>>()
+        });
+        assert_eq!(again, 0, "the display takes the check's plans");
+        for i in [0, 3, 4] {
+            let (body, mesh) = (&imp.bodies[i].body, &meshes[i]);
+            let fresh = Body::from_record(body.record().clone()).unwrap().mesh(&crate::display_tolerance(body.size())).unwrap();
+            assert_eq!((&mesh.positions, &mesh.normals, &mesh.edges), (&fresh.positions, &fresh.normals, &fresh.edges), "instance {i}");
+            assert_eq!((&mesh.triangles, &mesh.tri_face), (&fresh.triangles, &fresh.tri_face), "instance {i}");
+        }
+        assert!(meshes[1..3].iter().all(|m| m.triangles == meshes[0].triangles), "later instances show the first one's");
+    }
+}
+
 #[test]
 fn parallel_import_does_not_prepare_past_body_budget_with_duplicates_or_mapped_items() {
     let text = format!(

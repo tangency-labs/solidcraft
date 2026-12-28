@@ -10664,7 +10664,7 @@ mod tests {
     /// Extended down to a flat sheet, 40 × 30 at z = 0, given as a whole body: an upright sheet that
     /// stands past its border (x = 45, y 10…25, z 4…20) goes to the sheet's plane, 15 · 20 = 300, as
     /// up to its face, and the warning names the end that hangs free there, 5 from the sheet; so
-    /// does one a third of which stands past it (y = 10, x 20…50, 30 · 20 = 600), up to 10 off. One
+    /// does one a third of which stands past it (y = 10, x 20…50, 30 · 20 = 600), 10 off at its far corner. One
     /// over the sheet (x = 30) ends on it and says nothing. The same reopened, and after the
     /// sheet has moved up by 1 (15 · 19), with the point in the upright sheet's frame. With
     /// `extend_target` the flat sheet grows to x = 45, 45 · 30 = 1350, and nothing is free.
@@ -10684,7 +10684,7 @@ mod tests {
         sheet(&mut s, "Partly", json!({"origin": [0, 10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}), [20.0, 4.0], [50.0, 20.0]);
         let said = |at: &str, far: &str| {
             format!(
-                "Surface Extend: the extension ends past `Flat` near {at} mm: it stops on the surface of `Flat`, extended, up to {far} mm from the body, and its edge stays open there"
+                "Surface Extend: the extension ends past `Flat` near {at} mm: it stops on the surface of `Flat`, extended, at least {far} mm from the body at its farthest, and its edge stays open there"
             )
         };
         let down = |body: &str, edge: [f64; 3]| json!({"body": body, "edges": [edge], "up_to": {"body": "Flat"}});
@@ -10720,7 +10720,7 @@ mod tests {
     /// extended 10 up to a wall from y = −5 to 19.9 with a slot 1 × 6, which said nothing of its
     /// end, and `Down`, an upright sheet 15 × 16 whose end stands 5 past the flat sheet below it
     /// (moved there by `X`), which was refused. The rebuild on open makes both again: the square is as
-    /// it was (600) and now said to end up to 0.5 from the wall; the upright sheet reaches the flat
+    /// it was (600) and now said to end 0.5 from the wall; the upright sheet reaches the flat
     /// one's plane (15 · 20 = 300), so it is kept as saved (240), said, and shown rebuilt by Undo.
     #[test]
     fn extensions_past_a_body_saved_by_0_72_0_are_made_again_on_open() {
@@ -10737,11 +10737,11 @@ mod tests {
         assert!(said.contains("Upright came out differently") && !said.contains("Square"), "{said}");
         assert!((area(&s, "Square") - 600.0).abs() < 1e-6 && (area(&s, "Upright") - 240.0).abs() < 1e-6, "kept as saved");
         let w = warned(&s, slotted);
-        assert!(w.contains("ends past `Wall` near [30, 20, 0] mm") && w.contains("up to 0.5 mm from the body"), "{w}");
+        assert!(w.contains("ends past `Wall` near [30, 20, 0] mm") && w.contains("at least 0.5 mm from the body"), "{w}");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.model.result(down).unwrap().error, None);
         let w = warned(&s, down);
-        assert!(w.contains("ends past `Flat` near [130, 17.5, 0] mm") && w.contains("up to 5 mm from the body"), "{w}");
+        assert!(w.contains("ends past `Flat` near [130, 17.5, 0] mm") && w.contains("at least 5 mm from the body"), "{w}");
         assert!((area(&s, "Upright") - 300.0).abs() < 1e-6, "{}", area(&s, "Upright"));
     }
 
