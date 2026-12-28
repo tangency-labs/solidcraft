@@ -43,14 +43,14 @@ fn opens_as_saved_and_rebuilds(file: &str, saved: f64, want: f64) {
 
 #[test]
 fn a_rib_0_76_0_rounded_too_low_says_so_when_opened_and_rebuilds() {
-    opens_as_saved_and_rebuilds("fillet-rib-top-and-foot-0.76.0.sc", 9750.122_030, right(20.0));
+    opens_as_saved_and_rebuilds("fillet-rib-top-and-foot-0.76.0.sc", 9_750.122_030, right(20.0));
 }
 
 /// The same with an Offset Face after the Fillet, which moves the rib's end out by 1 mm. In the
 /// rebuilt Fillet it has to find that end again.
 #[test]
 fn an_offset_face_after_that_fillet_finds_the_ribs_end_again() {
-    opens_as_saved_and_rebuilds("fillet-rib-top-and-foot-then-offset-face-0.76.0.sc", 9757.628_132, right(21.0));
+    opens_as_saved_and_rebuilds("fillet-rib-top-and-foot-then-offset-face-0.76.0.sc", 9_757.628_132, right(21.0));
 }
 
 /// 0.75.0 built the rib right. Its design keeps the volume, and the right section at other lengths.
