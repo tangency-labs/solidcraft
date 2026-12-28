@@ -1130,7 +1130,7 @@ pub fn diametral_taper_expression(text: &str) -> Option<String> {
         return None;
     }
     let (diameter, run) = text.split_once(':')?;
-    let (diameter, run) = (diameter.trim(), run.trim());
+    let (diameter, run) = (diameter.trim().replace('−', "-"), run.trim());
     let change = diameter.parse::<f64>().ok()?;
     let length = run.parse::<f64>().ok()?;
     let slope = (change / 2.0) / length;

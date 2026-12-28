@@ -459,12 +459,27 @@ pub(crate) fn ellipse_as_before(half_axes: bool, params: &mut serde_json::Value)
     }
 }
 
+/// Only an explicitly marked dimension reads as a ratio. An existing angle can have
+/// exactly the same formula, and an inline definition can refer to a named angle.
+pub(crate) fn taper_ratio(
+    doc: &solidcraft_engine::doc::Document,
+    sk: &solidcraft_engine::sketch::Sketch,
+    id: &str,
+    expr: Option<&str>,
+) -> Option<String> {
+    if !sk.diametral_tapers.contains(id) {
+        return None;
+    }
+    let expr = expr?;
+    diametral_taper_ratio(expr).or_else(|| diametral_taper_ratio(&doc.param(expr)?.expr))
+}
+
 /// A reversed taper turns clockwise. Draw its small arc counterclockwise from the
 /// other line, keeping the extension lines in the same order as the arc's ends.
-pub(crate) fn reversed_taper(k: &ConstraintKind, expr: Option<&str>) -> Option<ConstraintKind> {
+pub(crate) fn reversed_taper(k: &ConstraintKind, ratio: Option<&str>) -> Option<ConstraintKind> {
     if let ConstraintKind::Angle { a, b, value, flip } = *k
         && value < 0.0
-        && expr.and_then(diametral_taper_ratio).is_some()
+        && ratio.is_some()
     {
         return Some(ConstraintKind::Angle { a: b, b: a, value: -value, flip });
     }
@@ -893,7 +908,13 @@ fn two_line_angle(doc: &solidcraft_engine::doc::Document, sketch: Option<u64>, p
 fn editor_expression(app: &SolveApp, sketch: Option<u64>, param: &str) -> Option<String> {
     let doc = &app.session.doc;
     let expr = &doc.param(param)?.expr;
-    Some(diametral_taper_ratio(expr).filter(|_| two_line_angle(doc, sketch, param)).unwrap_or_else(|| expr.clone()))
+    if let Some(sk) = sketch.and_then(|id| doc.sketch(id).ok())
+        && let Some(c) = sk.constraints.iter().find(|c| c.param.as_deref() == Some(param))
+        && let Some(ratio) = taper_ratio(doc, sk, &c.id, Some(expr))
+    {
+        return Some(if doc.param(expr).is_some() { format!("{expr} = {ratio}") } else { ratio });
+    }
+    Some(expr.clone())
 }
 
 fn taper_hint(ui: &mut egui::Ui, app: &SolveApp, e: &Edit) {
@@ -2556,9 +2577,9 @@ pub fn label(k: &ConstraintKind, expr: Option<&str>, driven: bool, units: &str, 
 
 fn label_marked(k: &ConstraintKind, radius_mark: bool, expr: Option<&str>, driven: bool, units: &str, decimals: u8, angle_decimals: u8) -> String {
     if matches!(k, ConstraintKind::Angle { .. })
-        && let Some(ratio) = expr.and_then(diametral_taper_ratio)
+        && let Some(ratio) = expr.filter(|e| e.contains(':'))
     {
-        let text = tr!("sketch.taper_label", diameter = DIAMETER_SIGN, ratio = &ratio);
+        let text = tr!("sketch.taper_label", diameter = DIAMETER_SIGN, ratio = ratio);
         return if driven { format!("({text})") } else { text };
     }
     let v = k.value().unwrap_or(0.0);
@@ -2756,7 +2777,9 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         let display_doc =
             if is_draft { draft.as_ref().map(|(_, d)| d.preview_doc.as_ref()).unwrap_or(app.session.doc.as_ref()) } else { app.session.doc.as_ref() };
         let expr = c.param.as_ref().and_then(|p| display_doc.param(p)).map(|p| p.expr.as_str());
-        let reversed = reversed_taper(&c.kind, expr);
+        let ratio = taper_ratio(display_doc, sk, &c.id, expr);
+        let reversed = reversed_taper(&c.kind, ratio.as_deref());
+        let expr = ratio.as_deref().or(expr);
         let shown = reversed.as_ref().unwrap_or(&c.kind);
         let Some(frame) = shown_frame(half_axes, sk, shown, c.text) else { continue };
         let anchor = match frame {

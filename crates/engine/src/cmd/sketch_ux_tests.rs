@@ -3341,6 +3341,7 @@ fn diametral_taper_follows_the_run_and_reverses_after_reopening() {
         check(&s, 100.0, 5.0);
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         reopened.active_sketch = s.active_sketch;
+        assert_eq!(sketch(&reopened).diametral_tapers.len(), 1);
         assert_eq!(reopened.doc.param(taper["param"].as_str().unwrap()).unwrap().expr, taper["expression"]);
         run(&mut reopened, "parameters.change", json!({"name": length["param"], "expression": "120 mm"}));
         check(&reopened, 120.0, 6.0);
@@ -3358,13 +3359,28 @@ fn a_clockwise_taper_reports_the_signed_angle_and_can_replace_a_sector_angle() {
     run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start"}));
     run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "horizontal", "value": 100}));
     let angle = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "x"], "value": "-1:10"}));
-    assert!((angle["measured"].as_f64().unwrap() + 0.05_f64.atan().to_degrees()).abs() < 1e-6);
+    assert!((angle["measured"].as_f64().unwrap() + 0.05_f64.det_atan().to_degrees()).abs() < 1e-6);
     run(&mut s, "edit.undo", json!({}));
     let sector = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "x"], "text_at": [60, 30]}));
     assert!(sector["measured"].as_f64().unwrap() > 90.0);
     let name = sector["param"].as_str().unwrap();
     run(&mut s, "parameters.change", json!({"changes": {name: "1:10"}}));
     assert!(pt(&s, "l1.end").dist(cad_values::Vec2::new(100.0, 5.0)) < 1e-6);
+}
+
+#[test]
+fn only_a_ratio_marks_an_angle_as_a_taper() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 5]], "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "horizontal", "value": 100}));
+    let angle = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "x"], "value": "slope = 1:10"}));
+    assert_eq!(angle["expression"], "slope");
+    assert_eq!(sketch(&s).diametral_tapers.len(), 1);
+    run(&mut s, "parameters.change", json!({"name": angle["param"], "expression": "slope = −1:10"}));
+    assert!(pt(&s, "l1.end").dist(cad_values::Vec2::new(100.0, -5.0)) < 1e-6);
+    run(&mut s, "parameters.change", json!({"name": angle["param"], "expression": "atan2((1) / 2; (10))"}));
+    assert!(sketch(&s).diametral_tapers.is_empty());
 }
 
 #[test]

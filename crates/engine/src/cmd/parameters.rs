@@ -332,21 +332,38 @@ fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>)
 /// A ratio can replace an existing sketch angle as well as edit a taper. An ordinary
 /// angle may have its rays in either order, depending on where the user put the text.
 fn taper_input(s: &mut Session, name: &str, input: &mut String) -> Result<()> {
-    let Some(expression) = expr::diametral_taper_expression(input) else { return Ok(()) };
+    let expression = expr::diametral_taper_expression(input);
+    if expression.is_none() && s.doc.param(name).is_none_or(|p| p.kind() != Kind::Angle) {
+        return Ok(());
+    }
+    // A named taper defined inline has a model parameter that refers to its user parameter.
     let target = s.doc.features.iter().find_map(|feature| {
         let FeatureKind::Sketch { sketch, .. } = &feature.kind else { return None };
-        let (i, c) = sketch.constraints.iter().enumerate().find(|(_, c)| !c.driven && c.param.as_deref() == Some(name))?;
-        let ConstraintKind::Angle { a, b, .. } = c.kind else { return None };
-        Some((feature.id, i, sketch, a, b))
-    });
-    if let Some((id, i, sketch, a, b)) = target {
-        // Once authored, preserve the same reference even if the line type has since changed.
-        if s.doc.param(name).and_then(|p| expr::diametral_taper_ratio(&p.expr)).is_none() {
-            let (angle, _) = super::sketch::taper_angle(sketch, a, b)?;
-            let c = s.doc_mut().sketch_mut(id)?.constraints.get_mut(i).ok_or_else(|| bad("parameters.change", "missing taper dimension"))?;
-            c.kind = angle;
+        if expression.is_none() && sketch.diametral_tapers.is_empty() {
+            return None;
         }
-        *input = expression;
+        sketch.constraints.iter().enumerate().find_map(|(i, c)| {
+            let ConstraintKind::Angle { a, b, .. } = c.kind else { return None };
+            let marked = sketch.diametral_tapers.contains(&c.id);
+            let param = c.param.as_deref()?;
+            let linked = marked && s.doc.param(param).is_some_and(|p| p.expr == name);
+            (!c.driven && (param == name || linked) && (marked || expression.is_some())).then_some((feature.id, i, sketch, a, b, marked))
+        })
+    });
+    if let Some((id, i, sketch, a, b, marked)) = target {
+        // Once authored, preserve the same reference even if the line type has since changed.
+        let angle = if marked { None } else { Some(super::sketch::taper_angle(sketch, a, b)?.0) };
+        let sk = s.doc_mut().sketch_mut(id)?;
+        let c = sk.constraints.get_mut(i).ok_or_else(|| bad("parameters.change", "missing taper dimension"))?;
+        if let Some(expression) = expression {
+            if let Some(angle) = angle {
+                c.kind = angle;
+            }
+            sk.diametral_tapers.insert(c.id.clone());
+            *input = expression;
+        } else {
+            sk.diametral_tapers.remove(&c.id);
+        }
     }
     Ok(())
 }

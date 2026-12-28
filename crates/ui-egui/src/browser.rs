@@ -6617,7 +6617,9 @@ pub(crate) fn sketch_dims(
     let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
     for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
         let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
-        let reversed = crate::dim_view::reversed_taper(&c.kind, expr);
+        let ratio = crate::dim_view::taper_ratio(doc, sk, &c.id, expr);
+        let reversed = crate::dim_view::reversed_taper(&c.kind, ratio.as_deref());
+        let expr = ratio.as_deref().or(expr);
         let shown = reversed.as_ref().unwrap_or(&c.kind);
         let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, shown, c.text) else { continue };
         let anchor = match frame {

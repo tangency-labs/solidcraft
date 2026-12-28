@@ -628,6 +628,10 @@ fn edit_solved_reading<T, U>(
         .is_some_and(|(sketch, after, revision)| *sketch == id && std::sync::Arc::ptr_eq(after, &s.doc) && *revision == s.revision);
     let (mut sk, steps) = EditSteps::start(s, &doc, id, strict, fresh)?;
     let (out, left) = f(&mut sk, &mut doc)?;
+    if !sk.diametral_tapers.is_empty() {
+        let ids: std::collections::HashSet<_> = sk.constraints.iter().filter(|c| !c.driven).map(|c| c.id.as_str()).collect();
+        sk.diametral_tapers.retain(|id| ids.contains(id.as_str()));
+    }
     let mut rep = steps.finish(&doc, &mut sk, left, analysis)?;
     let out = read(out, &sk);
     let gone = sk.drop_offset_leftovers();
@@ -6009,15 +6013,21 @@ fn dimension_axis(sk: &Sketch, i: usize) -> bool {
 /// For a taper the sign chooses the side of the axis. Neither the text position nor the
 /// direction in which either line was drawn should select the supplementary angle.
 pub(super) fn taper_angle(sk: &Sketch, a: usize, b: usize) -> Result<(ConstraintKind, f64)> {
-    use std::f64::consts::{FRAC_PI_2, PI, TAU};
     let reference = |i: usize| sk.curves.get(i).map(|c| (dimension_axis(sk, i), c.centerline, c.construction));
     let (a, b) = if reference(b) > reference(a) { (b, a) } else { (a, b) };
-    let direct = ConstraintKind::Angle { a, b, value: 0.0, flip: false };
-    let angle = solidcraft_sketch::measure_dimension(sk, &direct).ok_or_else(|| bad("sketch.dimension", "cannot measure the taper angle"))?;
-    let signed = if angle > PI { angle - TAU } else { angle };
-    let flip = signed.abs() > FRAC_PI_2;
-    let value = if flip { signed - PI.copysign(signed) } else { signed };
-    Ok((ConstraintKind::Angle { a, b, value, flip }, value))
+    // Ask the sketch for the acute sector, keeping the reference first even for a clockwise turn.
+    for flip in [false, true] {
+        for (from, to, sign) in [(a, b, 1.0), (b, a, -1.0)] {
+            let sector = ConstraintKind::Angle { a: from, b: to, value: 0.0, flip };
+            if let Some(angle) = solidcraft_sketch::measure_dimension(sk, &sector)
+                && angle <= std::f64::consts::FRAC_PI_2
+            {
+                let value = sign * angle;
+                return Ok((ConstraintKind::Angle { a, b, value, flip }, value));
+            }
+        }
+    }
+    Err(bad("sketch.dimension", "cannot measure the taper angle"))
 }
 
 /// [`dimension`]'s reply, as the typed value the output schema describes.
@@ -6051,9 +6061,13 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let taper = !s.sheet_sketching() && str_(p, "value").is_some_and(|v| v.contains(':'));
     let value = if taper {
         let ratio = req_expr(cmd, p, "value")?;
-        let angle = solidcraft_doc::expr::diametral_taper_expression(&ratio)
+        let definition = solidcraft_doc::expr::definition(&ratio);
+        let angle = solidcraft_doc::expr::diametral_taper_expression(definition.map_or(ratio.as_str(), |(_, rhs)| rhs))
             .ok_or_else(|| bad(cmd, "enter a nonzero diameter change and a positive axial run, such as 1:10 or -1:10"))?;
-        Some(angle.into())
+        Some(match definition {
+            Some((name, _)) => format!("{name} = {angle}").into(),
+            None => angle.into(),
+        })
     } else if s.sheet_sketching() && p.get("value").is_some() {
         Some(req_expr(cmd, p, "value")?)
     } else {
@@ -6613,6 +6627,9 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
         let name = k.name();
         let id = sk.add_constraint(k, Some(pname.clone()))?;
         new_id = id.clone();
+        if taper {
+            sk.diametral_tapers.insert(id.clone());
+        }
         // The distance holds one end of the line; it stays parallel to the linked line so the
         // whole line keeps that distance, unless something already sets its direction.
         if let Some((l, r)) = keep_parallel
