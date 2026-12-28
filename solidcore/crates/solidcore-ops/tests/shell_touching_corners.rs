@@ -1,16 +1,18 @@
 //! A shell of a body where two corners with no face in common touch at one point: a closed
 //! hollow's corner on a pocket's (tangency-labs/solidcraft#38713). The shell lost the walls round
 //! the hollow: a body read from a record lists them with the outside's, and the faces to leave
-//! open were looked up the wrong way round.
+//! open were looked up the wrong way round. And shells of bodies of several solids that lie on one
+//! another at faces (tangency-labs/solidcraft#41481).
 //!
 //! Every volume is by hand: the bodies are boxes less boxes, whose sharp inset is the box moved
 //! in by the wall, less each cut moved out by it, added up cell by cell ([`left`]).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::offset::offset_solid;
+use solidcore_ops::offset::{offset_solid, shell_with};
 use solidcore_ops::{
-    make_box, make_cylinder, offset_faces, shell, Body, BooleanOp, CheckLevel, Error,
+    make_box, make_cylinder, offset_faces, shell, Body, BooleanOp, CheckLevel, Contract, Error,
+    PointClass,
 };
 
 /// A box: its lowest and its highest corner.
@@ -74,7 +76,7 @@ fn shelled(b: &Body, open: [f64; 3], wall: f64) -> Result<f64, Error> {
     Ok(b.volume(1e-10).unwrap())
 }
 
-/// The body read back from its record, as a saved design's is: the record lists the hollow's
+/// The body read back from its record and healed, as an import's is: the record lists the hollow's
 /// walls with the outside's.
 fn read_back(b: &Body) -> Body {
     Body::from_record(&b.to_record().unwrap().0, false)
@@ -405,5 +407,226 @@ fn a_hollow_as_wide_as_twice_the_move_closes() {
         assert!((got - want).abs() < 1e-6, "{got} against {want}");
         assert_eq!(b.to_record().unwrap().1.faces.len(), faces);
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
+/// The body read back from its record as the app reads a saved design's, without the healer: the
+/// healer changes the topology where solids lie on one another, and the record's order with it.
+fn as_saved(b: &Body) -> Body {
+    Body::from_record(&b.to_record().unwrap().0, true)
+        .unwrap()
+        .0
+}
+
+/// Solids side by side in one body, in the order given, read back from their record as a design
+/// holds them.
+fn side_by_side(solids: &[Body]) -> Body {
+    let mut k = solidcore::Kernel::default();
+    let breps = solids
+        .iter()
+        .map(|b| solidcore::topology::brep::p3::brep_copy(&mut k, &b.kernel()).unwrap())
+        .collect();
+    let all = solidcore::boolean::api_brep::combine_disjoint_breps(&mut k, breps).unwrap();
+    as_saved(&Body::from_kernel(all))
+}
+
+/// `blocks` as the solids of one body, in that order.
+fn blocks_side_by_side(blocks: &[Block]) -> Body {
+    let solids: Vec<Body> = blocks.iter().map(|&b| cut(b, &[])).collect();
+    side_by_side(&solids)
+}
+
+/// `block` with every side moved in by `wall`.
+fn inside(block: Block, wall: f64) -> Block {
+    (block.0.map(|x| x + wall), block.1.map(|x| x - wall))
+}
+
+fn size(block: Block) -> f64 {
+    (0..3).map(|i| block.1[i] - block.0[i]).product()
+}
+
+const LOW: Block = ([0.0; 3], [10.0; 3]);
+/// Its side at x = 10 lies on the whole of [`LOW`]'s and reaches past it.
+const TALL: Block = ([10.0, 0.0, 0.0], [30.0, 10.0, 20.0]);
+
+/// Blocks that each lie on another at x = 10 or x = 30, and the same across y and across z: with
+/// a whole side, one as large, a part of one, a smaller foot on the middle of it, and three in a
+/// row in every order.
+fn touching() -> Vec<Vec<Block>> {
+    let third = ([30.0, 0.0, 0.0], [38.0, 10.0, 10.0]);
+    let mut all = vec![
+        vec![LOW, TALL, third],
+        vec![LOW, third, TALL],
+        vec![TALL, LOW, third],
+        vec![TALL, third, LOW],
+        vec![third, LOW, TALL],
+        vec![third, TALL, LOW],
+    ];
+    for other in [
+        TALL,
+        ([10.0, 0.0, 0.0], [20.0, 10.0, 10.0]),
+        ([10.0, 3.0, 3.0], [20.0, 13.0, 13.0]),
+        ([10.0, 3.0, 0.0], [20.0, 13.0, 10.0]),
+        ([10.0, 3.0, 3.0], [20.0, 7.0, 7.0]),
+    ] {
+        all.push(vec![LOW, other]);
+        all.push(vec![other, LOW]);
+    }
+    // the same with the sides that touch across y and across z
+    let turned = |by: usize| {
+        let turn = move |p: [f64; 3]| [0, 1, 2].map(|i| p[(i + by) % 3]);
+        move |blocks: &Vec<Block>| -> Vec<Block> {
+            blocks
+                .iter()
+                .map(|&(lo, hi)| (turn(lo), turn(hi)))
+                .collect()
+        }
+    };
+    let across: Vec<Vec<Block>> = [1, 2]
+        .into_iter()
+        .flat_map(|by| all.iter().map(turned(by)).collect::<Vec<_>>())
+        .collect();
+    all.extend(across);
+    all
+}
+
+/// A ray that leaves one of two touching solids meets a wall of each in one place. Which of the
+/// two it was read from depended on their order, and the solid it started in came out as empty
+/// space: every point inside a block is inside, and every one beside them outside.
+#[test]
+fn a_point_in_a_solid_that_touches_another_is_inside() {
+    for blocks in touching() {
+        let b = blocks_side_by_side(&blocks);
+        let steps = [0.05, 0.3, 0.5, 0.7, 0.95];
+        let mut points = Vec::new();
+        for &(lo, hi) in &blocks {
+            for (x, y, z) in steps
+                .iter()
+                .flat_map(|x| steps.iter().map(move |y| (x, y)))
+                .flat_map(|(x, y)| steps.iter().map(move |z| (x, y, z)))
+            {
+                let at = [x, y, z];
+                let p = [0, 1, 2].map(|i| lo[i] + at[i] * (hi[i] - lo[i]));
+                points.push((p, PointClass::Inside));
+            }
+        }
+        for p in [
+            [-5.0, 5.0, 5.0],
+            [5.0, -5.0, 5.0],
+            [5.0, 5.0, -1.0],
+            [45.0; 3],
+        ] {
+            points.push((p, PointClass::Outside));
+        }
+        let at: Vec<[f64; 3]> = points.iter().map(|(p, _)| *p).collect();
+        let classes = b.classify_points(&at).unwrap();
+        for ((p, want), class) in points.into_iter().zip(classes) {
+            assert_eq!(class.unwrap(), want, "{blocks:?} at {p:?}");
+        }
+    }
+}
+
+/// Shelled by 1, closed, and with each top no other block lies on open in turn: each keeps its
+/// volume less the block 1 further in, which reaches the top where that is open. A block could
+/// come out filled, 2408 for the 1896 of LOW and TALL with LOW first, and across y the shell was
+/// refused as one whose hollow lies outside its solid. Closed, as the app shells: two solids that
+/// share an edge list the faces round it out of order until they are read back.
+#[test]
+fn every_solid_that_touches_another_is_hollowed() {
+    for blocks in touching() {
+        // (a top another block lies on stays closed)
+        let free = |&i: &usize| {
+            let (lo, hi) = blocks[i];
+            !blocks
+                .iter()
+                .any(|&(other, _)| other[2] == hi[2] && lo != other)
+        };
+        for open in std::iter::once(None).chain((0..blocks.len()).filter(free).map(Some)) {
+            let b = blocks_side_by_side(&blocks);
+            let order = b.to_record().unwrap().1;
+            let tops: Vec<usize> = open
+                .map(|i| {
+                    let (lo, hi) = blocks[i];
+                    let p = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), hi[2]];
+                    b.face_at(&order, p, 1e-3).unwrap().unwrap()
+                })
+                .into_iter()
+                .collect();
+            shell_with(&b, &order, &tops, -1.0, Contract::Closed).unwrap();
+            let want: f64 = blocks
+                .iter()
+                .enumerate()
+                .map(|(i, &block)| {
+                    let mut hollow = inside(block, 1.0);
+                    if open == Some(i) {
+                        hollow.1[2] = block.1[2];
+                    }
+                    size(block) - size(hollow)
+                })
+                .sum();
+            let kept = as_saved(&b);
+            for (b, what) in [(&b, "made"), (&kept, "read back")] {
+                let got = b.volume(1e-10).unwrap();
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "{blocks:?} open at {open:?}, {what}: {got} against {want}"
+                );
+            }
+            let report = kept.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "{blocks:?} open at {open:?}: {}",
+                report.text
+            );
+        }
+    }
+}
+
+/// The same where the walls that lie on each other are round: a rod that fills a tube's bore.
+/// By hand, of a tube 10 and 5 in radius and 10 high: 100 pi 10 in all, less the rings 9 to 6
+/// and the rod of 4, each 8 high.
+#[test]
+fn a_rod_in_a_tube_and_the_tube_are_both_hollowed() {
+    let rod = || make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    let tube = || {
+        let around = make_cylinder([0.0; 3], 10.0, 10.0).unwrap();
+        boolean(around, rod(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let want = std::f64::consts::PI * (1000.0 - 8.0 * (81.0 - 36.0 + 16.0));
+    for (solids, order) in [
+        ([rod(), tube()], "rod first"),
+        ([tube(), rod()], "tube first"),
+    ] {
+        let b = side_by_side(&solids);
+        let faces = b.to_record().unwrap().1;
+        shell_with(&b, &faces, &[], -1.0, Contract::Closed).unwrap();
+        let got = b.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-5, "{order}: {got} against {want}");
+    }
+}
+
+/// A box wholly inside one of the solids: cut out of it, and the part in common.
+#[test]
+fn a_box_inside_a_solid_that_touches_another_is_cut_out_of_it() {
+    for blocks in touching() {
+        let whole: f64 = blocks.iter().map(|&b| size(b)).sum();
+        for &block in &blocks {
+            let tool = inside(block, 1.5);
+            for (op, want) in [
+                (BooleanOp::Subtract, whole - size(tool)),
+                (BooleanOp::Intersect, size(tool)),
+            ] {
+                let made = boolean(blocks_side_by_side(&blocks), cut(tool, &[]), op)
+                    .unwrap()
+                    .unwrap();
+                let got = made.volume(1e-10).unwrap();
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "{blocks:?}, {op:?} {tool:?}: {got} against {want}"
+                );
+            }
+        }
     }
 }

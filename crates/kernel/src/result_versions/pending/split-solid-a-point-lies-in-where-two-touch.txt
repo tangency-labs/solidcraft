@@ -1,0 +1,1 @@
+split: Split Body reads the solid a point lies in with the boolean's own step, which now asks every solid with a face where a ray leaves it (#41481)

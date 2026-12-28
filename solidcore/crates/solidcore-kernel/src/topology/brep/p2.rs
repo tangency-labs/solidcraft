@@ -2328,6 +2328,10 @@ pub struct RayFireResult {
     /// ([`QueryFailure::VertexSectorsDisagree`]): no region holds the start for certain, and
     /// the hit still stands.
     pub region: Option<RegionId>,
+    /// (Not upstream, solidcraft#41481) `region` is empty space on one solid's side of the hit,
+    /// and another solid that touches it there is met along one of its faces or edges, so it
+    /// can't say whether the ray started in it. A caller that reads the region fires its next ray.
+    pub touch_unclear: bool,
     /// `rRayIntersection`: the best ray/B-rep intersection (unknown when the ray hits
     /// nothing).
     pub intersection: PointClassification<EntityRef>,
@@ -2573,6 +2577,7 @@ fn ray_fire_split_vote<'e>(
         intersection.set_class_object(PointClassType::Unknown, None);
         return Ok(RayFireResult {
             region,
+            touch_unclear: false,
             intersection,
         });
     };
@@ -2690,59 +2695,19 @@ fn ray_fire_split_vote<'e>(
         }
     }
 
-    // Not upstream (#22582): a ray that grazes a curved edge says nothing about the edge's
-    // sectors, and the next ray is fired instead.
-    if let (PointClassType::Edge, Some(EntityRef::Edge(e))) =
-        (intersection.point_class(), intersection.object())
-    {
-        if ray_grazes_edge(k, &b, e, intersection.t_param(), ray, hit_tol)? {
-            return Err(SolidError::query(OP, QueryFailure::TangentAlongEdge));
-        }
-    }
-
     // make temporary [StartPoint,IntersectionPoint] line segement
     let end = start + best.start.solution_value * ray;
     let line = Curve::from(BSplineCurve::create_line_segment(3, start, end)?);
-    let ivl = line.natural_interval();
-
-    // Not upstream (solidcore#3662): a ray that reaches an edge in the surface of one of the
-    // edge's faces says nothing about the edge's sectors either. Stepping back from the hit runs
-    // in that surface, on the boundary between two sectors, where `local_curve_sector`'s forced
-    // sectoring takes whichever side rounding gives; the sectoring without the force finds the
-    // face coincident, and the next ray is fired instead. A wire edge classifies by its region
-    // alone (`local_curve_sector`).
-    let sectored_edge = match (intersection.point_class(), intersection.object()) {
-        (PointClassType::Edge, Some(EntityRef::Edge(e))) if !edge::is_wire(&b, e)? => Some(e),
-        _ => None,
+    let leg = RayLeg {
+        end,
+        ray,
+        interval: line.natural_interval(),
+        line,
     };
-    if let Some(e) = sectored_edge {
-        let sector = edge::find_radial_sector_of_curve(
-            k,
-            b.edit()?,
-            e,
-            intersection.t_param(),
-            &line,
-            &ivl,
-            OrientType::Opposite,
-            false,
-        )?;
-        if sector.coincident_faceuse.is_some() {
-            return Err(SolidError::query(OP, QueryFailure::RayAlongFace));
-        }
-    }
 
-    // Classify from the end of the ray -- the point on the Edge -- back towards
-    // the ray point: Orientation is Opposite.
     // (Not upstream) A vertex whose votes name more than one region leaves the start's region
     // unknown, not the hit: a caller that reads the hit alone keeps it.
-    let region = match local_curve_sector(
-        k,
-        b.reborrow(),
-        &line,
-        &ivl,
-        OrientType::Opposite,
-        &intersection,
-    ) {
+    let region = match leg.sector(k, b.reborrow(), &intersection, hit_tol) {
         Err(e)
             if split_vote == SplitVertexVote::KeepHit
                 && matches!(e.query_failure(), Some(QueryFailure::VertexSectorsDisagree)) =>
@@ -2807,8 +2772,8 @@ fn ray_fire_split_vote<'e>(
             let beside = native_failure(local_curve_sector(
                 k,
                 b.reborrow(),
-                &line,
-                &ivl,
+                &leg.line,
+                &leg.interval,
                 OrientType::Opposite,
                 &other,
             ))?;
@@ -2818,14 +2783,211 @@ fn ray_fire_split_vote<'e>(
             if b.region(r)?.is_void() == 0 {
                 return Ok(RayFireResult {
                     region: Some(r),
+                    touch_unclear: false,
                     intersection: other,
                 });
             }
         }
     }
+
+    // Not upstream (solidcraft#41481): the solid that touches the one hit
+    let mut touching = Touching::None;
+    if split_vote == SplitVertexVote::Refuse {
+        if let (Some(region), Some(hit)) = (region, intersection.object()) {
+            let tolerance = ray_zone_tol_3d.max(b.tolerance());
+            touching = solid_touching_at_hit(k, b, region, hit, &leg, tolerance, solve)?;
+        }
+    }
     Ok(RayFireResult {
-        region,
+        region: match touching {
+            Touching::Holds(solid) => Some(solid),
+            Touching::None | Touching::Unclear => region,
+        },
+        touch_unclear: matches!(touching, Touching::Unclear),
         intersection,
+    })
+}
+
+/// A ray from its start to where it hits a B-rep.
+struct RayLeg {
+    /// The hit.
+    end: Point3,
+    /// The ray's unit direction.
+    ray: Vec3,
+    /// The segment from the start to the hit, and its interval.
+    line: Curve,
+    interval: Extent1d,
+}
+
+impl RayLeg {
+    /// The region of `b` the start lies in, as the boundary `hit` at the leg's end reads it.
+    /// `tolerance` is the one the hit was found to.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`ray_fire`] for a hit that says nothing for certain about the start.
+    fn sector(
+        &self,
+        k: &Kernel,
+        mut b: BrepEdit<'_>,
+        hit: &PointClassification<EntityRef>,
+        tolerance: f64,
+    ) -> Result<Option<RegionId>> {
+        let edge = match (hit.point_class(), hit.object()) {
+            (PointClassType::Edge, Some(EntityRef::Edge(e))) => Some(e),
+            _ => None,
+        };
+        // Not upstream (#22582): a ray that grazes a curved edge says nothing about the edge's
+        // sectors, and the next ray is fired instead.
+        if let Some(e) = edge {
+            if ray_grazes_edge(k, &b, e, hit.t_param(), self.ray, tolerance)? {
+                return Err(SolidError::query(OP, QueryFailure::TangentAlongEdge));
+            }
+        }
+        // Not upstream (solidcore#3662): a ray that reaches an edge in the surface of one of the
+        // edge's faces says nothing about the edge's sectors either. Stepping back from the hit
+        // runs in that surface, on the boundary between two sectors, where `local_curve_sector`'s
+        // forced sectoring takes whichever side rounding gives; the sectoring without the force
+        // finds the face coincident, and the next ray is fired instead. A wire edge classifies by
+        // its region alone (`local_curve_sector`).
+        if let Some(e) = edge {
+            if !edge::is_wire(&b, e)? {
+                let sector = edge::find_radial_sector_of_curve(
+                    k,
+                    b.edit()?,
+                    e,
+                    hit.t_param(),
+                    &self.line,
+                    &self.interval,
+                    OrientType::Opposite,
+                    false,
+                )?;
+                if sector.coincident_faceuse.is_some() {
+                    return Err(SolidError::query(OP, QueryFailure::RayAlongFace));
+                }
+            }
+        }
+
+        // Classify from the end of the ray -- the point on the Edge -- back towards
+        // the ray point: Orientation is Opposite.
+        local_curve_sector(k, b, &self.line, &self.interval, OrientType::Opposite, hit)
+    }
+}
+
+/// What the other solids at a ray's hit say about its start ([`solid_touching_at_hit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Touching {
+    /// None of them holds it.
+    None,
+    /// It lies in this one.
+    Holds(RegionId),
+    /// One of them can't say.
+    Unclear,
+}
+
+/// Whether region `r` of `b` is a solid's material: bounded, and not empty space.
+fn is_material(b: &Brep, r: RegionId) -> Result<bool> {
+    Ok(b.infinite_region() != Some(r) && b.region(r)?.is_void() == 0)
+}
+
+/// The solids of `b` that `entity` bounds: the material on either side of its faces.
+fn solids_beside(b: &Brep, entity: EntityRef) -> Result<Vec<RegionId>> {
+    let faces = match entity {
+        EntityRef::Face(f) => vec![f],
+        EntityRef::Edge(e) => edge::faces(b, e, None)?,
+        EntityRef::Vertex(v) => vertex::faces(b, v)?,
+        _ => Vec::new(),
+    };
+    let mut solids = Vec::new();
+    for f in faces {
+        for side in face2::face_side_regions(b, f)?.into_iter().flatten() {
+            if is_material(b, side)? && !solids.contains(&side) {
+                solids.push(side);
+            }
+        }
+    }
+    Ok(solids)
+}
+
+/// Not upstream (solidcraft#41481): the solid of `b` the start of `leg` lies in where the
+/// boundary hit, `hit`, says it is in empty space (`region`).
+///
+/// Solids of one body can have faces on one another. A ray that leaves one of them meets its
+/// wall and the other's in one place, and the closer of the two is a matter of rounding or of
+/// the order the faces are listed in. The other's wall says the start is outside that solid,
+/// which is true and not the answer. So every solid with a boundary within `tolerance` of the
+/// hit is asked, and the start lies in the one that says so. A body with fewer than two solids
+/// has no such place, and is not looked at.
+///
+/// # Errors
+///
+/// Those of the topology reads and the solve; port errors and a cancellation of the sectoring,
+/// whose other failures are [`Touching::Unclear`].
+fn solid_touching_at_hit(
+    k: &Kernel,
+    mut b: BrepEdit<'_>,
+    region: RegionId,
+    hit: EntityRef,
+    leg: &RayLeg,
+    tolerance: f64,
+    mut solve: impl FnMut(
+        BrepEdit<'_>,
+        Point3,
+        TopologySolveOptions<'_>,
+    ) -> Result<crate::geom::solution_array::SolutionArray<CacheObject>>,
+) -> Result<Touching> {
+    // (no infinite region: the regions are still being told apart)
+    if b.infinite_region().is_none() || is_material(&b, region)? {
+        return Ok(Touching::None);
+    }
+    let infinite = b.infinite_region();
+    let several = b
+        .regions()
+        .iter()
+        .filter(|&(r, region)| Some(r) != infinite && region.is_void() == 0)
+        .nth(1)
+        .is_some();
+    if !several {
+        return Ok(Touching::None);
+    }
+    let found = solve(
+        b.reborrow(),
+        leg.end,
+        TopologySolveOptions {
+            operation: SolverOperation::Intersect,
+            requested: SolutionRequested::All,
+            tolerance_3d: tolerance,
+            best_answer_so_far_sq: 0.0,
+            opt_vectors: &[],
+        },
+    )?;
+    // each solid is asked by its lowest dimensional boundary there: near an edge, one of its
+    // faces alone says nothing about the start
+    let mut there: Vec<Solution<CacheObject>> = (0..found.len())
+        .filter_map(|ii| found.get(ii).copied())
+        .collect();
+    there.sort_by_key(|at| at.num_variables);
+    let mut asked = solids_beside(&b, hit)?;
+    let mut unclear = false;
+    for at in there {
+        let entity = cache_entity(at.objects[0].ok_or(null_deref("null solution object"))?)?;
+        let beside = solids_beside(&b, entity)?;
+        if beside.is_empty() || beside.iter().any(|solid| asked.contains(solid)) {
+            continue;
+        }
+        asked.extend(beside);
+        let mut on = PointClassification::new(tolerance);
+        on.load_from_intersection(tolerance, entity, &at.start, 0, BIG_DOUBLE)?;
+        match native_failure(leg.sector(k, b.reborrow(), &on, tolerance))? {
+            Some(Some(solid)) if is_material(&b, solid)? => return Ok(Touching::Holds(solid)),
+            Some(_) => {}
+            None => unclear = true,
+        }
+    }
+    Ok(if unclear {
+        Touching::Unclear
+    } else {
+        Touching::None
     })
 }
 

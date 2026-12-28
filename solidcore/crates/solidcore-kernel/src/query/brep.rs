@@ -2266,13 +2266,15 @@ impl<'a> BrepQuery<'a> {
                 return Ok(None);
             };
             let hit = &fired.intersection;
-            let certain = match (hit.point_class(), hit.object()) {
-                (PointClassType::Face, Some(EntityRef::Face(face))) => {
-                    let b = target.mutable()?;
-                    !self.on_face_boundary(k, b, face, hit.uv_param(), point_zone_tol_3d)?
-                }
-                _ => true,
-            };
+            // (solidcraft#41481) nor is an answer that a solid touching the one hit leaves open
+            let certain = !fired.touch_unclear
+                && match (hit.point_class(), hit.object()) {
+                    (PointClassType::Face, Some(EntityRef::Face(face))) => {
+                        let b = target.mutable()?;
+                        !self.on_face_boundary(k, b, face, hit.uv_param(), point_zone_tol_3d)?
+                    }
+                    _ => true,
+                };
             // the distance to what the ray meets, without end where it meets nothing
             let reach = hit.object().map_or(f64::INFINITY, |_| hit.pre_snap_param());
             let met = match hit.object() {

@@ -1,0 +1,1 @@
+blend: the pieces a round or chamfer fills are joined and cut with the same boolean, which now reads the solid a point lies in from every solid with a face where a ray leaves it (#41481)

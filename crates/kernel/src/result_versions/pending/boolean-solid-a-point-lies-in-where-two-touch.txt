@@ -1,0 +1,1 @@
+boolean: which solid of a body a point lies in is read from every solid with a face where a ray leaves it, where two touch, so a tool wholly inside one of them is cut, joined or intersected as such (#41481)
