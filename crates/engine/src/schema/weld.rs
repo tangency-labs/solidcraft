@@ -200,6 +200,8 @@ mod tests {
                 "root",
                 "root_face",
                 "root_gap",
+                "root_insert",
+                "root_insert_note",
                 "root_radius",
                 "sections",
                 "sharp_mitre",

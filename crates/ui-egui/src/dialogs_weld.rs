@@ -2139,6 +2139,8 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     } else {
         solidcraft_engine::doc::weld::ROOTS.iter().position(|r| *r == s.root).unwrap_or(p.root)
     };
+    p.root_insert = s.root_insert.clone().unwrap_or_default();
+    p.root_insert_note = s.root_insert_note.clone().unwrap_or_default();
     // a weld on both sides is the arrow side with the flag: the panel's third side choice
     p.both_sides = s.both_sides;
     p.side = if s.both_sides { 0 } else { usize::from(s.side == "other") };

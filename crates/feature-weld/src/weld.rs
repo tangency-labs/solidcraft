@@ -490,6 +490,15 @@ pub struct WeldSettings {
     pub groove: String,
     pub penetration: String,
     pub root: String,
+    /// What is put in a butt weld's root before welding, one of [`ROOT_INSERTS`]: a spacer between the edges, or an
+    /// insert that melts into the root bead (ISO 2553:2019 Table 3 No. 8 and 9). On the weld and its symbol only,
+    /// never a body. Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_insert: Option<String>,
+    /// Its material and dimensions, for the symbol's tail (ISO 2553:2019 Table 3, footnote g). Left out of the file
+    /// when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_insert_note: Option<String>,
     pub tack_mode: String,
     pub root_gap: Option<f64>,
     pub add_fillet: bool,
@@ -716,6 +725,8 @@ impl Default for WeldSettings {
             groove: "v".into(),
             penetration: "full".into(),
             root: "as_welded".into(),
+            root_insert: None,
+            root_insert_note: None,
             tack_mode: "pitch".into(),
             root_gap: None,
             add_fillet: false,
@@ -827,9 +838,10 @@ impl WeldSettings {
                 other.picks.insert(to.into(), picks);
             }
         }
-        // a backing strip is a groove weld's own
+        // a backing strip is a groove weld's own, and what lies in its root
         if other.weld_type != "butt" {
             other.picks.remove("backing");
+            (other.root_insert, other.root_insert_note) = (None, None);
         }
         Some(other)
     }
@@ -874,12 +886,20 @@ impl WeldSettings {
         self.weld_type == "butt" && self.both_sides && self.staggered && self.spans.is_some() && self.other_side.is_none()
     }
 
-    /// The symbol's tail: process, `tack` for a tack weld, quality level, position, filler, the
-    /// procedure and the free note, in that order with `/` between, as ISO 2553 lists them. Cut
+    /// What lies in the root, in the tail's words, with its material and dimensions.
+    pub fn root_insert_words(&self) -> Option<String> {
+        let what = if self.root_insert.as_deref()? == "spacer" { "spacer" } else { "consumable insert" };
+        let note = self.root_insert_note.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        Some(note.map_or_else(|| what.to_owned(), |note| format!("{what} {note}")))
+    }
+
+    /// The symbol's tail: process, `tack` for a tack weld, quality level, position, filler, what lies in
+    /// the root, the procedure and the free note, in that order with `/` between, as ISO 2553 lists them. Cut
     /// to the bytes a tail may hold.
     fn symbol_tail(&self, tack: bool) -> Option<String> {
         use crate::symbol_drawing::MAX_TAIL_BYTES;
         let wps = self.wps.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("WPS {t}"));
+        let insert = self.root_insert_words();
         let tack = tack.then(|| self.tack_note());
         let parts: Vec<&str> = [
             self.process.as_deref(),
@@ -887,6 +907,7 @@ impl WeldSettings {
             self.quality.as_deref(),
             self.position.as_deref(),
             self.filler.as_deref(),
+            insert.as_deref(),
             wps.as_deref(),
             // (the symbol has the first depth: AWS A2.4:2012 6.11.4 sends the rest to a detail)
             (!self.depths.is_empty()).then_some("see detail"),
@@ -1294,6 +1315,12 @@ impl WeldSettings {
         if self.pass_height.is_some_and(|h| !h.is_finite() || h <= 0.0 || h > MAX_DIMENSION_MM) {
             return Err("pass height must be finite, over 0 and at most 100000 mm".into());
         }
+        if self.root_insert.as_deref().is_some_and(|insert| self.weld_type != "butt" || !ROOT_INSERTS.contains(&insert)) {
+            return Err(format!("a root insert belongs to a butt weld: give {}", ROOT_INSERTS.join(" or ")));
+        }
+        if self.root_insert.is_none() && self.root_insert_note.is_some() {
+            return Err("a root insert's material and dimensions need the root insert".into());
+        }
         if self.root_gap.is_some_and(|v| !v.is_finite() || !(0.0..=MAX_DIMENSION_MM).contains(&v)) {
             return Err("root gap must be finite and between 0 and 100000 mm".into());
         }
@@ -1310,7 +1337,7 @@ impl WeldSettings {
         {
             return Err("quality must be a known standard and level, e.g. ISO 5817-C".into());
         }
-        for (name, value, max) in [("wps", &self.wps, 64), ("tail_text", &self.tail_text, 256), ("filler", &self.filler, 128)] {
+        for (name, value, max) in [("wps", &self.wps, 64), ("tail_text", &self.tail_text, 256), ("filler", &self.filler, 128), ("root insert note", &self.root_insert_note, 128)] {
             plain(name, value.as_deref(), max)?;
         }
         if let Some(t) = &self.treatment {

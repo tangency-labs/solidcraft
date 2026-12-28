@@ -126,6 +126,8 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         root_radius: asked.radius,
         tack_mode: ["pitch", "count", "points"].get(state.tack_mode).copied().unwrap_or("pitch").into(),
         root: ROOTS.get(state.root).copied().unwrap_or("as_welded").into(),
+        root_insert: state.root_insert().map(str::to_owned),
+        root_insert_note: kept(&state.root_insert_note).filter(|_| state.root_insert().is_some()),
         penetration: if state.partial_penetration && sized { "partial" } else { "full" }.into(),
         face: face_name(state.face).into(),
         blend_toes: state.blend_toes && matches!(state.weld_type, WeldType::Butt | WeldType::Fillet),

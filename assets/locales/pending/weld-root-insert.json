@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.weld.root_insert.spacer": "Spacer in the root",
+    "ui.weld.root_insert.spacer_hint": "A spacer stays between the edges of a weld from both sides (ISO 2553:2019 Table 3 No. 8). It is on the symbol and in the weld list, not drawn in the model.",
+    "ui.weld.root_insert.consumable": "Consumable insert in the root",
+    "ui.weld.root_insert.consumable_hint": "An insert that melts into the root bead of a weld from one side (ISO 2553:2019 Table 3 No. 9). It is on the symbol and in the weld list, not drawn in the model.",
+    "ui.weld.root_insert.note": "Its material and size"
+  },
+  "ar": {
+    "ui.weld.root_insert.spacer": "فاصل في الجذر",
+    "ui.weld.root_insert.spacer_hint": "يبقى الفاصل بين حافتي لحام من الجانبين (ISO 2553:2019 الجدول 3 رقم 8). يظهر في الرمز وفي قائمة اللحامات ولا يُرسم في النموذج.",
+    "ui.weld.root_insert.consumable": "حشوة مستهلكة في الجذر",
+    "ui.weld.root_insert.consumable_hint": "حشوة تنصهر في خرزة الجذر للحام من جانب واحد (ISO 2553:2019 الجدول 3 رقم 9). تظهر في الرمز وفي قائمة اللحامات ولا تُرسم في النموذج.",
+    "ui.weld.root_insert.note": "مادتها ومقاسها"
+  },
+  "he": {
+    "ui.weld.root_insert.spacer": "מרווח בשורש",
+    "ui.weld.root_insert.spacer_hint": "מרווח נשאר בין הקצוות של ריתוך משני הצדדים (ISO 2553:2019 טבלה 3 מס' 8). הוא מופיע בסמל וברשימת הריתוכים ואינו מצויר במודל.",
+    "ui.weld.root_insert.consumable": "תוסף מתכלה בשורש",
+    "ui.weld.root_insert.consumable_hint": "תוסף שניתך לתוך תפר השורש של ריתוך מצד אחד (ISO 2553:2019 טבלה 3 מס' 9). הוא מופיע בסמל וברשימת הריתוכים ואינו מצויר במודל.",
+    "ui.weld.root_insert.note": "החומר והמידות"
+  },
+  "ja": {
+    "ui.weld.root_insert.spacer": "ルートのスペーサ",
+    "ui.weld.root_insert.spacer_hint": "両側溶接の開先の間に残るスペーサです (ISO 2553:2019 表 3 No. 8)。記号と溶接リストに示され、モデルには描かれません。",
+    "ui.weld.root_insert.consumable": "ルートのインサート材",
+    "ui.weld.root_insert.consumable_hint": "片側溶接の裏波ビードに溶け込むインサート材です (ISO 2553:2019 表 3 No. 9)。記号と溶接リストに示され、モデルには描かれません。",
+    "ui.weld.root_insert.note": "材質と寸法"
+  },
+  "vi": {
+    "ui.weld.root_insert.spacer": "Miếng đệm ở chân",
+    "ui.weld.root_insert.spacer_hint": "Miếng đệm nằm lại giữa hai mép của mối hàn từ hai phía (ISO 2553:2019 Bảng 3 số 8). Có trên ký hiệu và trong danh sách mối hàn, không vẽ trong mô hình.",
+    "ui.weld.root_insert.consumable": "Miếng chèn nóng chảy ở chân",
+    "ui.weld.root_insert.consumable_hint": "Miếng chèn chảy vào đường hàn chân của mối hàn từ một phía (ISO 2553:2019 Bảng 3 số 9). Có trên ký hiệu và trong danh sách mối hàn, không vẽ trong mô hình.",
+    "ui.weld.root_insert.note": "Vật liệu và kích thước"
+  },
+  "zh": {
+    "ui.weld.root_insert.spacer": "根部垫块",
+    "ui.weld.root_insert.spacer_hint": "垫块留在双面焊缝的两坡口边之间（ISO 2553:2019 表 3 第 8 项）。它标在符号和焊缝清单中，不在模型中绘出。",
+    "ui.weld.root_insert.consumable": "根部可熔衬垫",
+    "ui.weld.root_insert.consumable_hint": "衬垫熔入单面焊缝的根部焊道（ISO 2553:2019 表 3 第 9 项）。它标在符号和焊缝清单中，不在模型中绘出。",
+    "ui.weld.root_insert.note": "材料和尺寸"
+  },
+  "de": {
+    "ui.weld.root_insert.spacer": "Abstandhalter in der Wurzel",
+    "ui.weld.root_insert.spacer_hint": "Ein Abstandhalter bleibt zwischen den Kanten einer beidseitigen Naht (ISO 2553:2019 Tabelle 3 Nr. 8). Er steht im Symbol und in der Schweißnahtliste und wird im Modell nicht gezeichnet.",
+    "ui.weld.root_insert.consumable": "Aufschmelzende Einlage in der Wurzel",
+    "ui.weld.root_insert.consumable_hint": "Eine Einlage, die in die Wurzelraupe einer einseitigen Naht einschmilzt (ISO 2553:2019 Tabelle 3 Nr. 9). Sie steht im Symbol und in der Schweißnahtliste und wird im Modell nicht gezeichnet.",
+    "ui.weld.root_insert.note": "Werkstoff und Maße"
+  },
+  "ko": {
+    "ui.weld.root_insert.spacer": "루트의 스페이서",
+    "ui.weld.root_insert.spacer_hint": "양면 용접의 두 모서리 사이에 남는 스페이서입니다(ISO 2553:2019 표 3 No. 8). 기호와 용접 목록에 표시되고 모델에는 그려지지 않습니다.",
+    "ui.weld.root_insert.consumable": "루트의 소모성 인서트",
+    "ui.weld.root_insert.consumable_hint": "한면 용접의 루트 비드에 녹아드는 인서트입니다(ISO 2553:2019 표 3 No. 9). 기호와 용접 목록에 표시되고 모델에는 그려지지 않습니다.",
+    "ui.weld.root_insert.note": "재질과 치수"
+  }
+}

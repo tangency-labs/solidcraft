@@ -438,6 +438,11 @@ pub struct WeldPanelState {
     pub passes_shown: bool,
     /// Passes per layer, root first, as typed ("1, 2, 3"); empty: one pass.
     pub passes_layout: String,
+    /// What is asked in a groove's root, one of `ROOT_INSERTS`; empty: nothing. It counts where the weld can have it
+    /// ([`Self::root_insert`]).
+    pub root_insert: String,
+    /// Its material and dimensions, as typed.
+    pub root_insert_note: String,
     /// Each layer of passes no taller than this, as typed (mm); empty: from the standard.
     pub pass_height: String,
     /// How the layers lie: 0 stacked up out of the joint, 1 side by side across it.
@@ -628,6 +633,8 @@ impl Default for WeldPanelState {
             plain_texture: false,
             passes_shown: false,
             passes_layout: String::new(),
+            root_insert: String::new(),
+            root_insert_note: String::new(),
             pass_height: String::new(),
             passes_vertical: 0,
             passes_open: false,
@@ -1232,6 +1239,48 @@ impl WeldPanelState {
     /// A surfacing layer laid as separate rows (else one smooth layer).
     pub fn rows_separate(&self) -> bool {
         self.weld_type == WeldType::Surfacing && self.surfacing_rows
+    }
+
+    /// Whether the angle can be read from a plane or a direction (`angle_from`): a floating fillet's, or a floating
+    /// groove's that has one.
+    pub fn angle_from_offered(&self) -> bool {
+        self.floating
+            && match self.weld_type {
+                WeldType::Fillet => true,
+                WeldType::Butt => self.groove_dims().is_none_or(|dims| dims.angle.is_some()),
+                _ => false,
+            }
+    }
+
+    /// Whether the bead takes blended toes: a fillet's, a groove weld's, and an edge weld's on a mitre,
+    /// which is the groove weld's bead there (AlexanderMech, 19 Dec).
+    pub fn blends(&self) -> bool {
+        matches!(self.weld_type, WeldType::Fillet | WeldType::Butt) || (self.weld_type == WeldType::Edge && self.mitre_joint)
+    }
+
+    /// What can lie in the root of the weld as it is set, as weld.create allows it: a spacer in a groove welded from both
+    /// sides, a consumable insert in one welded through from one side with no backing (ISO
+    /// 2553:2019 Table 3 No. 8 and 9).
+    pub fn root_insert_offered(&self) -> Option<&'static str> {
+        if self.weld_type != WeldType::Butt || self.is_other {
+            return None;
+        }
+        // (on a sketch a double groove is welded on both faces)
+        if self.both_sides || (self.floating && matches!(self.groove_name(), "x" | "k" | "uu" | "jj")) {
+            return Some("spacer");
+        }
+        let bare = matches!(self.root, 0 | 1);
+        (bare && !self.partial_penetration).then_some("consumable")
+    }
+
+    /// What lies in the root: what is asked, where the weld can have it.
+    pub fn root_insert(&self) -> Option<&'static str> {
+        self.root_insert_offered().filter(|offered| self.root_insert == *offered)
+    }
+
+    /// Whether the weld is a groove weld with a fillet on top.
+    pub fn fillet_on_top(&self) -> bool {
+        self.weld_type == WeldType::Butt && self.add_fillet && !self.floating && self.takes_fillet != Some(false)
     }
 
     /// The sizes the Size section has a box for as the weld is set now, by letter, in the order

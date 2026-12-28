@@ -678,6 +678,25 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 ],
             );
         }
+        // what lies in the root before welding: on the symbol and in the weld list, never drawn in the model (W878)
+        if let Some(offered) = state.root_insert_offered() {
+            let (label, hint) = if offered == "spacer" {
+                (tr!("ui.weld.root_insert.spacer"), tr!("ui.weld.root_insert.spacer_hint"))
+            } else {
+                (tr!("ui.weld.root_insert.consumable"), tr!("ui.weld.root_insert.consumable_hint"))
+            };
+            let was = state.root_insert() == Some(offered);
+            let mut on = was;
+            render(sink, [Field::toggle("root_insert", label, &mut on)]);
+            if on != was {
+                state.root_insert = if on { offered.to_owned() } else { String::new() };
+            }
+            if on {
+                let note = &mut state.root_insert_note;
+                render(sink, [Field::text("root_insert_note", tr!("ui.weld.root_insert.note"), note, ""), Field::hint("root_insert_hint", hint)]);
+                symbol_form::one_line(&mut state.root_insert_note, 128);
+            }
+        }
         // a fillet's and an edge weld's bead take end shapes, its start's and its last end's
         // each (6c; a fillet closed round its joint has no ends). English for now, as the Length
         // section.

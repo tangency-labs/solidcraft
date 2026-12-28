@@ -7,7 +7,7 @@ use super::*;
 use solidcraft_feature_weld::symbol_drawing as weld;
 
 /// Keeps a typed text one plain line within the bytes the document takes for it.
-fn one_line(text: &mut String, bytes: usize) {
+pub(super) fn one_line(text: &mut String, bytes: usize) {
     let stray = |c: char| c.is_control() || (c.is_whitespace() && c != ' ');
     if text.chars().any(stray) {
         *text = text.chars().map(|c| if stray(c) { ' ' } else { c }).collect();
@@ -130,7 +130,7 @@ pub(super) fn other_side(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         render(sink, [Field::toggle("symbol_other_own", "A weld of its own on this side", &mut own)]);
         if own != state.other.is_some() {
             // it starts as the arrow side's weld
-            state.other = own.then(|| Box::new(WeldPanelState { other: None, different_halves: false, ..state.clone() }));
+            state.other = own.then(|| Box::new(WeldPanelState { other: None, ..state.clone() }));
         }
         match state.other.as_deref_mut() {
             Some(other) => {
@@ -203,7 +203,8 @@ pub(in crate::weld_panel) fn not_built(state: &WeldPanelState) -> Vec<String> {
         said.push(format!("{} welds are built where they are picked, on no side: the other side is on the symbol only.", name(state)));
     }
     if state.fills_relief() {
-        said.push("This weld fills a corner's relief: it has no legs, width, depth, ends or all around, so those go back to none.".to_owned());
+        let none = if state.weld_type == WeldType::Butt { "ends" } else { "legs, width, depth, ends" };
+        said.push(format!("This weld fills a corner's relief: it has no {none} or all around, so those go back to none."));
     }
     // (where it does not close on the parts picked, the builder says so)
     let goes_round = match state.weld_type {

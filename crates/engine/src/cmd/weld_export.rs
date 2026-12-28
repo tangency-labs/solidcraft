@@ -48,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Welds", cr
         "(each filter given narrows the list; a weld that does not exist is refused); with_status?: true (fill status and status_reason ",
         "as weld.status gives them: each weld built on a copy of the design, which takes longer; statuses does it too) ",
         "→ {format, welds, rows? (csv), path?, text?}. Every saved weld is listed in number order, whether it builds or not: ",
-        "id, number, label, weld_type, process, position, wps, execution_class, quality, ndt, filler, tail_text, joint_length_mm, ",
+        "id, number, label, weld_type, process, position, wps, execution_class, quality, ndt, filler, tail_text, root_insert, joint_length_mm, ",
         "deposited_length_mm, passes, layer_count, pass_total, status, status_reason, and for each side its size and spans. ",
         "JSON nests the sides in the weld; CSV has one row a side with the weld's values repeated. A value the record does not hold ",
         "is null in JSON and empty in CSV (execution_class where the design has none, joint_length_mm always in this version; status and status_reason ",
@@ -86,6 +86,8 @@ struct Entry {
     ndt: Option<Ndt>,
     filler: Option<String>,
     tail_text: Option<String>,
+    /// The spacer or the consumable insert in its root, in words, with its material and dimensions.
+    root_insert: Option<String>,
     /// Kept for the joint's length, which no record holds and nothing here measures.
     joint_length_mm: Option<f64>,
     /// What its sides deposit together, when each side's is known.
@@ -156,6 +158,7 @@ fn entry(record: &WeldRecord, laid: Option<&[WeldNotice]>, status: Option<&WeldS
         ndt: s.ndt.as_ref().map(|ndt| Ndt { methods: ndt.methods.clone(), note: ndt.note.clone() }),
         filler: s.filler.clone(),
         tail_text: s.tail_text.clone(),
+        root_insert: s.root_insert_words(),
         joint_length_mm: None,
         deposited_length_mm: sides.iter().map(|side| side.deposited_length_mm).sum(),
         layer_count: passes.as_ref().map(Vec::len),
@@ -205,6 +208,7 @@ fn csv(entries: &[Entry]) -> (String, usize) {
     header.extend(NDT_COLUMNS.iter().map(|method| format!("ndt_{}_percent", method.to_ascii_lowercase())));
     header.extend(["ndt_note", "filler", "tail_text", "status", "status_reason"].map(String::from));
     header.extend(LATER_SIZE_COLUMNS.iter().map(|key| format!("size_{key}_mm")));
+    header.push("root_insert".into());
     let mut out = header.iter().map(|name| quote(name)).collect::<Vec<_>>().join(",");
     out.push('\n');
     let mut rows = 0;
@@ -233,6 +237,7 @@ fn csv(entries: &[Entry]) -> (String, usize) {
             row.push(text(&weld.ndt.as_ref().and_then(|ndt| ndt.note.clone())));
             row.extend([&weld.filler, &weld.tail_text, &weld.status, &weld.status_reason].map(text));
             row.extend(LATER_SIZE_COLUMNS.iter().map(|key| number(side.size.get(*key))));
+            row.push(text(&weld.root_insert));
             out.push_str(&row.iter().map(|field| quote(field)).collect::<Vec<_>>().join(","));
             out.push('\n');
             rows += 1;
