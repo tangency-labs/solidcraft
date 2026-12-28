@@ -3559,7 +3559,7 @@ pub(crate) fn end_running_command(app: &mut SolveApp, id: &str) -> bool {
 /// running tool's button ends it" off, the click starts the command again, as it did before.
 /// Returns whether it was ended. A persistent analysis button already turns its analysis off its
 /// own way.
-pub(crate) fn end_running_tool(app: &mut SolveApp, id: &str) -> bool {
+fn end_running_tool(app: &mut SolveApp, id: &str) -> bool {
     app.preferences.ribbon_click_ends_tool && end_running_command(app, id)
 }
 

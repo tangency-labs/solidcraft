@@ -16,10 +16,12 @@
 //! that on a frame at a time, as the cap would move the view as far. `view` shows a standard view
 //! as a 3D mouse key set to it does.
 //!
-//! `run` runs a command by its id as a click on its toolbar button does, for an app that asked for the
-//! state (below), so it knows which commands can start. SolidCraft's hello says it can (`"run": 1`).
+//! The rest is for any helper app, whatever device it reads, or none (docs/helper-apps.md). `run` runs
+//! a command by its id as a click on its toolbar button does (`command_run::run_by_id`), for an app
+//! that asked for the state (below), so it knows which commands can start. SolidCraft's hello says it
+//! can (`"run": 1`).
 //!
-//! A device app that asks for it in its hello (`"state": 1`) also hears what SolidCraft is doing,
+//! An app that asks for it in its hello (`"state": 1`) also hears what SolidCraft is doing,
 //! so its display can show a screen for each place and grey the keys that would do nothing:
 //! `context`, where the user is, most specific first (`sketch`, the ribbon tab, the workspace), and,
 //! once the app named the commands on its keys (`watch`), `unavailable`, the ones of those that would
@@ -37,8 +39,9 @@ use std::time::{Duration, Instant};
 use egui::Context;
 use serde_json::{Value, json};
 use solidcraft_ui_egui::SolveApp;
+use solidcraft_ui_egui::command_run;
 use solidcraft_ui_egui::space_mouse::{
-    BRIDGE_VIEWS, ButtonSet, Buttons, CapTravel, bridge_device, bridge_step, cap_shares_frame, device_app_views, drag_travel, run_command,
+    BRIDGE_VIEWS, ButtonSet, Buttons, CapTravel, bridge_device, bridge_step, cap_shares_frame, device_app_views, drag_travel,
 };
 
 /// The longest line read; a longer one is skipped to its end.
@@ -78,7 +81,7 @@ const MAX_CONTEXT_ID: usize = 40;
 const MAX_COMMAND_ID: usize = 64;
 
 /// The places SolidCraft names to a device app, by the name SolidCraft keeps for them, with the
-/// id the app hears. The ids are part of the protocol (docs/3d-mouse.md): they stay when a tab is
+/// id the app hears. The ids are part of the protocol (docs/helper-apps.md): they stay when a tab is
 /// renamed or translated, and a test keeps every tab of SolidCraft's own in this list. A plugin's
 /// own tabs and workspaces get ids made from their names ([`made_id`]).
 const PLACES: &[(&str, &str)] = &[
@@ -628,7 +631,7 @@ impl NavBridge {
         }
         if wanted.is_some() {
             for id in &runs {
-                run_command(app, ctx, id);
+                command_run::run_by_id(app, ctx, id);
             }
         }
         let travelling = travel != [0.0; 6];
@@ -685,9 +688,8 @@ impl NavBridge {
         }
         self.reported.at = Some(now);
         let context = context_ids(&solidcraft_ui_egui::workspace::where_now(app));
-        let unavailable: Option<Vec<String>> = watch
-            .as_deref()
-            .map(|watch| solidcraft_ui_egui::space_mouse::commands_not_running_now(app, watch).into_iter().map(String::from).collect());
+        let unavailable: Option<Vec<String>> =
+            watch.as_deref().map(|watch| command_run::cannot_start(app, watch).into_iter().map(String::from).collect());
         let context = (self.reported.context.as_ref() != Some(&context)).then(|| {
             let line = context_line(&context);
             self.reported.context = Some(context);
@@ -1147,13 +1149,13 @@ mod tests {
     /// documentation: renaming a tab cannot change what a device app hears.
     #[test]
     fn every_place_of_solidcrafts_own_has_a_fixed_documented_id() {
-        let docs = include_str!("../../../docs/3d-mouse.md");
+        let docs = include_str!("../../../docs/helper-apps.md");
         let names: Vec<&str> = solidcraft_ui_egui::workspace::builtin_tabs().chain(["design", "drawing", "render"]).collect();
         for name in &names {
             let id = PLACES.iter().find(|(place, _)| place == name).map(|(_, id)| *id);
             let id = id.unwrap_or_else(|| panic!("{name} has no id in PLACES"));
             assert!(fits_the_pattern(id), "{id}");
-            assert!(docs.contains(&format!("`{id}`")), "{id} is missing from docs/3d-mouse.md");
+            assert!(docs.contains(&format!("`{id}`")), "{id} is missing from docs/helper-apps.md");
             assert_eq!(context_ids(&[name]), [id]);
         }
         for (place, _) in PLACES {

@@ -668,9 +668,7 @@ fn runs_everywhere(id: &str) -> bool {
 /// everywhere: a model command's key pressed in a sketch (E, F) runs nothing, nor a sketch
 /// tool's in the model.
 pub fn command_for(app: &SolveApp, key: &str) -> Option<&'static str> {
-    command_here(app, key, |id| {
-        solidcraft_engine::find_command(id).is_some_and(|c| crate::render_workspace::interactive_command_info(app, c).enabled)
-    })
+    command_here(app, key, |id| crate::command_run::can_start(app, id))
 }
 
 /// [`command_for`] with `may_run` saying which commands may run: the key's command where the view
@@ -763,15 +761,10 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
             return;
         }
         let resolved = variant_for_key(app, id);
-        if app.preferences.shortcut_again_ends_tool {
-            if repeat {
-                return;
-            }
-            if crate::toolbar::end_running_command(app, resolved) {
-                return;
-            }
+        if repeat && app.preferences.shortcut_again_ends_tool {
+            return;
         }
-        app.start(resolved);
+        crate::command_run::run(app, resolved, crate::command_run::Source::Shortcut);
     } else if (app.session.active_sketch.is_some() || crate::section_look_at::picked(app).is_some())
         && !crate::render_workspace::active(app)
         && commands_for(app, key).contains(&LOOK_AT)
