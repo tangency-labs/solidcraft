@@ -284,8 +284,8 @@ pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
-    ChamferCorner, ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, FirstFace, OffsetCause,
-    OffsetCorners, OffsetKeptApart, OffsetsCross, RailFit, SweepOrientation, ThickWall, TrimKeep,
+    ChamferCorner, ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, FirstFace, FurtherSide,
+    OffsetCause, OffsetCorners, OffsetKeptApart, OffsetsCross, OtherThere, RailFit, ShortSides, SweepOrientation, ThickWall, TrimKeep,
 };
 /// What a body's check found, kernel-api's, in every build.
 pub use solidcraft_kernel_api::{Checked, NotChecked};
@@ -400,6 +400,11 @@ pub struct FilletOverflowScope;
 
 #[cfg(not(feature = "solidcore"))]
 impl FilletOverflowScope {
+    /// What `build` gives on a worker thread (the stub build makes no fillet there either).
+    pub fn on_worker<T>(&self, build: impl FnOnce() -> T) -> T {
+        build()
+    }
+
     /// Whether a fillet made meanwhile kept edges: always, as far as this build tells.
     #[must_use]
     pub fn kept_edges(&self) -> bool {
@@ -415,6 +420,12 @@ impl FilletOverflowScope {
     /// Whether a chamfer made meanwhile cut past an edge it was to keep: none is made.
     #[must_use]
     pub fn cut_past(&self) -> bool {
+        false
+    }
+
+    /// Whether a round made meanwhile rolled past an edge it was to keep: none is made.
+    #[must_use]
+    pub fn rolled_past(&self) -> bool {
         false
     }
 }
