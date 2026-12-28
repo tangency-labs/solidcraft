@@ -6,7 +6,7 @@
     "cut_edge.of_body": "Arista de corte de {body}",
     "cut_vertex.name": "Esquina de corte",
     "cut_vertex.of_body": "Esquina de corte de {body}",
-    "diagnostic.shell_thin_beside_round": "la pared junto al redondeo en {point} se queda fina hacia la abertura; la dirección Dentro la mantiene entera",
+    "diagnostic.shell_thin_beside_round": "la pared junto al redondeo en {point} se queda fina hacia la abertura; la dirección Interior la mantiene entera",
     "diagnostic.stitch_shared_edge": "{count} aristas están cada una sobre una arista que otras dos caras ya comparten, la primera cerca de {at}: una arista une solo dos caras, así que las caras de ahí no quedan todas unidas.",
     "diagnostic.stitch_shared_edge_one": "1 arista está sobre una arista que otras dos caras ya comparten, cerca de {at}: una arista une solo dos caras, así que las caras de ahí no quedan todas unidas.",
     "forms.prototype.edge_ring": "Seleccionar anillo de aristas",
