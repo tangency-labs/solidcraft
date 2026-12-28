@@ -1,0 +1,1 @@
+split: a split whose clean-up meets a sliver thinner than its tolerance, two faces folded back on each other, no longer merges the two into one face without a boundary (#41755)
