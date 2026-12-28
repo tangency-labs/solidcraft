@@ -206,7 +206,7 @@ impl RadiusSpline {
     }
 
     /// Refused unless it is a clamped B-spline from 0 to 1 of degree 1 to 3 with 2 to 100 control
-    /// radii, positive along the edge and zero at most at one end.
+    /// radii, positive along the edge; either end's, or both, may be zero.
     fn check(&self) -> Result<()> {
         let (n, deg) = (self.radii.len(), self.degree);
         if !(1..=3).contains(&deg) || !(2..=100).contains(&n) || n <= deg || self.knots.len() != n + deg + 1 {
@@ -220,8 +220,8 @@ impl RadiusSpline {
             return Err(KernelError::Invalid("fillet radii must be positive (zero only at an end)".into()));
         }
         let zeros: Vec<usize> = (0..n).filter(|i| self.radii.get(*i) == Some(&0.0)).collect();
-        if !matches!(zeros[..], [] | [0]) && zeros[..] != [n - 1] {
-            return Err(KernelError::Invalid("the radius may be zero at one end of the edge only".into()));
+        if zeros.iter().any(|i| *i != 0 && *i != n - 1) {
+            return Err(KernelError::Invalid("the radius may be zero only at an end of the edge, not along it".into()));
         }
         // Positive inside the edge (a zero end is given exactly, as a control radius).
         if (1..200).any(|k| self.eval(k as f64 / 200.0) <= 1e-6) {
@@ -256,14 +256,14 @@ fn insert_knot(knots: &mut Vec<f64>, radii: &mut Vec<f64>, p: usize, u: f64) -> 
 
 /// Fillet one straight edge with a radius that varies along it: (position, radius) points with
 /// positions 0 (the end nearest `start`) to 1 (the other end) and any between, the radius
-/// straight between them or `smooth`. One end's radius may be zero.
+/// straight between them or `smooth`. The radius may be zero at either end, or both.
 pub fn fillet_variable_points(body: &Body, edge_at: Vec3, start: Vec3, points: &[(f64, f64)], smooth: bool) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_variable_points");
     fillet_variable_spline(body, edge_at, start, &RadiusSpline::of_points(points, smooth)?)
 }
 
 /// Fillet one edge with the radius `spline` along it, its positions from the end nearest
-/// `start`. One end's radius may be zero. A law whose round would leave the faces beside the
+/// `start`. The radius may be zero at either end, or both. A law whose round would leave the faces beside the
 /// edge is scx's refusal ([`KernelError::TooLarge`]).
 pub fn fillet_variable_spline(body: &Body, edge_at: Vec3, start: Vec3, spline: &RadiusSpline) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_variable_spline");
@@ -278,7 +278,7 @@ pub fn fillet_variable_spline(body: &Body, edge_at: Vec3, start: Vec3, spline: &
 /// Fillet the edges at `edges`, one tangent chain (as [`crate::tangent_chain`] gives it), with
 /// one radius `spline` along the whole chain: 0 at the chain's end nearest `start`, 1 at its
 /// other end, each edge taking the part its share of the chain's length gives, so the radius
-/// agrees where two edges meet. One end's radius may be zero. A closed chain, or edges that do
+/// agrees where two edges meet. The radius may be zero at either end, or both. A closed chain, or edges that do
 /// not join end to end, are not supported, and a round the kernel's check refuses is refused.
 pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_variable_spline_chain");
@@ -305,7 +305,7 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
 /// tangent chain ([`fillet_variable_spline_chain`], whose round a lone open chain is, and
 /// whose body check applies to a round with such a chain). Separate runs each take the whole
 /// law; picked edges that branch at a vertex each take the whole law from their end nearest
-/// `start`. One end's radius may be zero.
+/// `start`. The radius may be zero at either end, or both, but not on a closed loop.
 pub fn fillet_variable_spline_along(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_variable_spline_along");
     body.require_brep("fillet")?;
@@ -812,7 +812,7 @@ mod tests {
         let removed = removed(&law, 20.0);
         let v = measure(&s).unwrap().volume;
         assert!(rel(6000.0 - v, removed) < 1e-4, "{} removed vs {removed}", 6000.0 - v);
-        // Zero at both ends, zero in the middle, a smooth radius dipping below zero, or a radius
+        // Zero all along, zero in the middle, a smooth radius dipping below zero, or a radius
         // too small to build: refused.
         assert!(fillet_variable(&b, at, start, 0.0, 0.0).is_err());
         assert!(fillet_variable_points(&b, at, start, &[(0.0, 2.0), (0.5, 0.0), (1.0, 2.0)], false).is_err());
@@ -820,6 +820,91 @@ mod tests {
         assert!((1..200).any(|i| RadiusSpline::through(&dip, true).eval(i as f64 / 200.0) <= 1e-6));
         assert!(fillet_variable_points(&b, at, start, &dip, true).is_err());
         assert!(fillet_variable(&b, at, start, 4.0, 1e-9).is_err());
+    }
+
+    /// The section, summed along an edge of length `len`, between two walls at `angle` and the balls
+    /// of a variable round between them: what a round takes off an outside edge and fills an inside
+    /// one with. As [`removed_by_balls`] for a right angle, but by the ray's angle from the line
+    /// halving the walls, on which the ball of radius r has its centre r / sin(angle / 2) from the
+    /// edge. `law` is 0 at both ends, so no ball lies past them, and turns at the middle at most.
+    fn between_walls(len: f64, angle: f64, law: &dyn Fn(f64) -> f64) -> f64 {
+        let (half, big) = (angle / 2.0, (0..=1000).map(|i| law(i as f64 / 1000.0)).fold(0.0f64, f64::max));
+        let nearest = |x: f64, turn: f64| {
+            let entry = |s: f64| {
+                let r = law((s / len).clamp(0.0, 1.0));
+                let (along, off) = (r / half.det_sin() * turn.det_cos(), r / half.det_sin() * turn.det_sin());
+                let left = r * r - (x - s) * (x - s) - off * off;
+                if r > 0.0 && left >= 0.0 { along - left.sqrt() } else { f64::INFINITY }
+            };
+            let (lo, hi) = ((x - 1.5 * big).max(0.0), (x + 1.5 * big).min(len));
+            let step = (hi - lo) / 400.0;
+            let at = (0..=400).map(|i| lo + f64::from(i) * step).chain([x]).min_by(|a, b| entry(*a).total_cmp(&entry(*b))).unwrap();
+            let (mut a, mut b, g) = ((at - step).max(lo), (at + step).min(hi), (5f64.sqrt() - 1.0) / 2.0);
+            for _ in 0..60 {
+                let (m1, m2) = (b - g * (b - a), a + g * (b - a));
+                if entry(m1) < entry(m2) { b = m2 } else { a = m1 }
+            }
+            entry(at).min(entry(0.5 * (a + b)))
+        };
+        // The rays touch the balls at the walls, where the entry goes as the root of the angle left.
+        let area = |x: f64| {
+            let ray = |q: f64| {
+                let near = nearest(x, half * (1.0 - q * q));
+                if near.is_finite() { near * near * 2.0 * q * half } else { 0.0 }
+            };
+            simpson(ray, 0.0, 1.0, 40)
+        };
+        simpson(area, 0.0, len / 2.0, 60) + simpson(area, len / 2.0, len, 60)
+    }
+
+    /// The radius zero at both ends of the edge and 3 in the middle, straight and smooth, on an
+    /// outside edge between walls at 60, 90 and 120 degrees and in an inside corner: the round
+    /// closes to a point at each end, both corners stay, and it takes (or fills) what lies between
+    /// the walls and its balls.
+    #[test]
+    fn variable_radius_down_to_zero_at_both_ends() {
+        let slanted = |degrees: f64| {
+            let run = 20.0 / degrees.to_radians().det_tan();
+            (prism(&[(0.0, 20.0), (run, 0.0), (40.0, 0.0), (40.0, 20.0)], 30.0), 30.0 * (800.0 - 10.0 * run))
+        };
+        let inside = (prism(&[(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (15.0, 20.0), (15.0, 5.0), (0.0, 5.0)], 30.0), 30.0 * 175.0);
+        for smooth in [false, true] {
+            let pts = [(0.0, 0.0), (0.5, 3.0), (1.0, 0.0)];
+            let law = RadiusSpline::through(&pts, smooth);
+            let right = between_walls(30.0, std::f64::consts::PI / 2.0, &|t| law.eval(t));
+            for (what, (body, before), edge, change) in [
+                ("60 degrees", slanted(60.0), (0.0, 20.0), -between_walls(30.0, std::f64::consts::PI / 3.0, &|t| law.eval(t))),
+                ("a right angle", slanted(90.0), (0.0, 20.0), -right),
+                ("120 degrees", slanted(120.0), (0.0, 20.0), -between_walls(30.0, std::f64::consts::PI / 1.5, &|t| law.eval(t))),
+                ("an inside corner", inside.clone(), (15.0, 5.0), right),
+            ] {
+                let on = |z: f64| Vec3::new(edge.0, edge.1, z);
+                assert!((measure(&body).unwrap().volume - before).abs() < 1e-6, "{what}: {before}");
+                let f = fillet_variable_points(&body, on(15.0), on(0.0), &pts, smooth).unwrap_or_else(|e| panic!("{what}, smooth {smooth}: {e}"));
+                let v = measure(&f).unwrap().volume;
+                assert!((v - before - change).abs() < 1e-3, "{what}, smooth {smooth}: {v} against {}", before + change);
+                assert_eq!((f.unmeshed_faces(), f.validity()), (0, Vec::<String>::new()), "{what}, smooth {smooth}");
+                let (_, vertices) = faces_and_vertices(&f);
+                assert!([0.0, 30.0].iter().all(|z| vertices.iter().any(|p| p.dist(on(*z)) < 1e-9)), "{what}, smooth {smooth}: {vertices:?}");
+            }
+        }
+    }
+
+    /// A zero radius along the edge, or on a rim that closes on itself, is refused in plain words.
+    #[test]
+    fn a_zero_radius_away_from_an_end_is_refused_in_plain_words() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let (at, start) = (Vec3::new(10.0, 10.0, 30.0), Vec3::new(10.0, 0.0, 30.0));
+        for pts in [&[(0.0, 2.0), (0.5, 0.0), (1.0, 2.0)][..], &[(0.0, 0.0), (0.25, 3.0), (0.5, 0.0), (0.75, 3.0), (1.0, 0.0)]] {
+            let said = fillet_variable_points(&b, at, start, pts, false).unwrap_err().to_string();
+            assert!(said.contains("zero only at an end of the edge"), "{pts:?}: {said}");
+        }
+        let rod = crate::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 15.0, 20.0).unwrap();
+        let rim = Vec3::new(15.0, 0.0, 20.0);
+        for end in [0.0, 1.0] {
+            let said = fillet_variable_points(&rod, rim, rim, &[(0.0, 0.0), (0.5, 3.0), (1.0, end)], false).unwrap_err().to_string();
+            assert!(said.contains("the radius falls to zero") && !said.contains("size law") && !said.contains("trace_"), "0 to 3 to {end}: {said}");
+        }
     }
 
     /// A prism of the polygon `pts` (in xy) from z = `z0` to `z1`.

@@ -1786,3 +1786,12 @@ Each entry says:
 - **Not told:** another feature that names the body or its faces stands between, a step before it is suppressed, the face is a piece or another feature's, or an Edit Face is on a loft of closed curves. An Edit Face that is reversed or not told is refused and asks to be made again; an unmarked Rebuild is read as it stands, as before.
 - **Decided:** scx's ruling, 2026-12-28 (its directions stay, an old step is mapped by the app).
 - **Tests:** engine `edits_solidcore_made_on_a_loft_of_equal_counts_move_the_points_they_were_made_on`, `rebuilds_solidcore_made_on_a_loft_put_their_spans_along_the_curves`; doc `a_net_edit_is_told_by_the_steps_before_it`, `a_solidcore_edit_of_a_loft_lies_as_the_steps_before_it_say`, `a_solidcore_step_on_a_loft_is_swapped_by_what_came_before_it`.
+
+### 211. A variable round may have radius 0 at both ends of its edge
+- **SolidCraft on solidcore:** refuses it ("the radius may be zero at one end of the edge only"), a check of the app's own.
+- **Now:** it builds, straight or smooth, on an outside edge and in an inside corner: the round closes to a point at each end and both corners stay.
+- **Still refused, in plain words:** a zero along the edge, and a zero on a rim that closes on itself or where another round of the same fillet ends.
+- **Saved designs:** none changes, since none could be saved with such a round built.
+- **Why:** scx builds the shape, and it equals the round's own integral.
+- **Decided:** Brett, 2026-12-28.
+- **Tests:** kernel `variable_radius_down_to_zero_at_both_ends`, `a_zero_radius_away_from_an_end_is_refused_in_plain_words`.

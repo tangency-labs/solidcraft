@@ -307,6 +307,13 @@ const OPEN_RIM: &str = "This open rim belongs to only one face. Pick an edge sha
 
 /// A refusal of the geometry: what cannot be built, scx's reason, and scx's name for it.
 fn refused_words(what: &str, e: &InsertError, name: &str) -> String {
+    // A variable radius that is zero where its round has no end to close at: on a rim that closes on
+    // itself, or beside other picked edges' rounds.
+    if let Some(TraceError::Size { cause: scx_blend::SizeError::LawNotPositive { .. }, .. }) = trace_cause(e) {
+        return format!(
+            "the {what} cannot be built: the radius falls to zero where its round can't end in a point. It may be zero only at an end of an open edge that no other round of the same fillet meets"
+        );
+    }
     let reason = match e {
         // The cause itself, without the plan's "a chain of ask 0: ".
         InsertError::Plan(PlanError::Trace { cause, .. }) => cause.to_string(),
