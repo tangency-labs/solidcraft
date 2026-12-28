@@ -7803,18 +7803,23 @@ fn the_body_of_a_profile_drawn_before_another_tool_has_its_own_name_at_once() {
     }
 }
 
-/// A copy is named after the body it copies, so it is not numbered after the feature's first name.
+/// A piece a cut leaves is named after the body it was cut from, not numbered after the first piece.
 #[test]
-fn a_further_copy_is_not_named_after_the_first_one() {
+fn a_further_piece_of_a_cut_is_not_named_after_another_body() {
     let mut s = Session::default();
-    small_box(&mut s, "A", 0.0);
-    small_box(&mut s, "B", 40.0);
-    run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [0, 40, 0], "copy": true, "name": "Copies"}));
-    small_box(&mut s, "B (2)", 120.0);
-    run(&mut s, "timeline.edit", json!({"feature": "Copies", "set": {"bodies": ["A", "B"]}}));
+    small_box(&mut s, "Bar", 0.0);
+    small_box(&mut s, "Rod", 40.0);
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    for x in [5, 45] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, -1], "p1": [x + 5, 11]}));
+    }
+    let cut = json!({"sketch": sketch, "profiles": [0], "distance": 5, "operation": "cut", "targets": ["Bar", "Rod"], "name": "Slots"});
+    run(&mut s, "solid.extrude", cut);
+    small_box(&mut s, "Rod (1)", 120.0);
+    run(&mut s, "timeline.edit", json!({"feature": "Slots", "set": {"profiles": [0, 1]}}));
     let state = s.model.state();
-    let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
-    assert!(names.contains(&"A (2)") && !names.iter().any(|n| n.starts_with("A (2)") && *n != "A (2)"), "{names:?}");
+    let pieces: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).filter(|n| n.starts_with("Bar") || n.starts_with("Rod")).collect();
+    assert_eq!(pieces, ["Bar", "Bar (1)", "Rod", "Rod (1)"]);
 }
 
 /// Several bodies renamed at once: they pass over a name whose body can't move aside, and take it
