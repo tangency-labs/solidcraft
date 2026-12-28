@@ -42,7 +42,7 @@ fn patch() -> NurbSurface {
 /// `s` as a one-face sheet.
 fn sheet_on(s: &NurbSurface) -> Brep {
     let s = BSplineSurface::from_gw_nurb(s);
-    record(run(CALL, |k| sheet_starting(k, s, None)).unwrap()).unwrap()
+    record(run(CALL, |k| sheet_starting(k, s, None))).unwrap()
 }
 
 /// The knots that cut (0, 1) into `spans[0]` equal spans in u and `spans[1]` in v, u first.
