@@ -2178,13 +2178,18 @@ pub fn named_face_picks<'a>(st: &ModelState, body: Option<&str>, requested: &[&'
 pub fn named_face_point(st: &ModelState, body: Option<&str>, name: &str) -> Result<Vec3, String> {
     let hit = locate_one(st, body, name)?;
     let b = st.bodies.get(hit.body).ok_or_else(|| format!("no face is named `{name}`"))?;
-    // The spot starts on a display triangle. Project it onto the known face before exact
-    // face-name capture; a non-analytic curved face has no analytic projection in `spot`.
-    // When the exact projection finds nothing, the spot itself is returned, as it always was.
-    let spot = face_spot(b, hit.face).ok_or_else(|| format!("face `{name}` has no surface to pick"))?;
-    match solidcraft_kernel::point_closest(spot.point, &b.body, solidcraft_kernel::Members::Faces(&[hit.face])) {
-        Ok(Some(nearest)) => Ok(nearest.to),
-        _ => Ok(spot.point),
+    face_pick(b, hit.face).ok_or_else(|| format!("face `{name}` has no surface to pick"))
+}
+
+/// A point on face `face` of `b` that picks it (`None`: it has no triangles). The spot starts on a
+/// display triangle. Project it onto the known face before exact face-name capture; a non-analytic
+/// curved face has no analytic projection in `spot`. When the exact projection finds nothing, the
+/// spot itself is returned.
+pub(crate) fn face_pick(b: &ModelBody, face: usize) -> Option<Vec3> {
+    let spot = face_spot(b, face)?;
+    match solidcraft_kernel::point_closest(spot.point, &b.body, solidcraft_kernel::Members::Faces(&[face])) {
+        Ok(Some(nearest)) => Some(nearest.to),
+        _ => Some(spot.point),
     }
 }
 
