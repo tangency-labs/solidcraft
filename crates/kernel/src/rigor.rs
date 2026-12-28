@@ -25,6 +25,22 @@ pub fn with_rigor<R>(rigor: Rigor, f: impl FnOnce() -> R) -> R {
     }
 }
 
+/// Runs `f` with this thread's kernel work a second try of work whose result the body check refused,
+/// where `on`: the kernel then answers with no result it knows to be less exact than the refused
+/// one ([`solidcraft_kernel_api::runtime::Runtime::set_thread_second_try`]). The thread's own
+/// setting is back afterwards, also when `f` panics.
+pub fn second_try<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    match which(OpKind::Runtime) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => solidcraft_kernel_solidcore::rigor::second_try(on, f),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = on;
+            f()
+        }
+    }
+}
+
 /// `body` with its blend faces unchecked when this thread is [`Rigor::Fast`] and the body does not
 /// already name any; a certified thread, a mesh, and a body that already names unchecked faces are
 /// unchanged. The stub build builds no faces, so its bodies are unchanged.

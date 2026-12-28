@@ -1,1 +1,0 @@
-offset: a thickened or offset sheet with half-round ends takes each round end on its own side, not the rest of the circle (#38395)
