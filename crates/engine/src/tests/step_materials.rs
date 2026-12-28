@@ -638,3 +638,143 @@ fn designs_saved_before_step_materials_keep_every_mass() {
     assert_eq!(got.values().filter(|m| *m == solidcraft_doc::DEFAULT_MATERIAL).count(), 3, "{got:?}");
     assert_eq!(masses(&mut opened), masses(&mut s));
 }
+
+// ------------------------------------------------------------------------------------------------
+// Where the design is evaluated without a command of its own, and bodies that are not there now
+// ------------------------------------------------------------------------------------------------
+
+/// `Frame` with the rows Full, which has it and weighs `T` as `Default`, and Bare, without it.
+fn rows() -> Session {
+    let (mut s, id) = frame(json!(S355));
+    run(&mut s, "config.configure", json!({"materials": ["T"], "features": [id]}));
+    let columns = s.doc.configs.columns.clone();
+    let key = |material: bool| {
+        let c = columns.iter().find(|c| matches!(c, solidcraft_doc::config::Column::Material(_)) == material).unwrap();
+        s.doc.config_key(c)
+    };
+    let (tube, step) = (key(true), key(false));
+    run(&mut s, "config.row", json!({"name": "Full", "values": {tube.clone(): "Default", step.clone(): "false"}}));
+    run(&mut s, "config.row", json!({"name": "Steel", "values": {tube.clone(): S355, step.clone(): "false"}}));
+    run(&mut s, "config.row", json!({"name": "Bare", "values": {tube: "Default", step: "true"}}));
+    s
+}
+
+#[test]
+fn a_linked_configuration_that_adds_the_frame_has_its_material() {
+    let dir = folder("linked-row");
+    let part = dir.join("part.sc");
+    let (mut s, id) = frame(json!(S355));
+    run(&mut s, "config.configure", json!({"features": [id]}));
+    let key = s.doc.config_key(&s.doc.configs.columns[0]);
+    run(&mut s, "config.row", json!({"name": "Braced", "values": {key.clone(): "false"}}));
+    run(&mut s, "config.row", json!({"name": "Bare", "values": {key: "true"}}));
+    run(&mut s, "config.activate", json!({"row": "Bare"}));
+    assert!(s.model.state().bodies.is_empty());
+    run(&mut s, "file.save", json!({"path": &part}));
+    let mut asm = Session::default();
+    run(&mut asm, "component.insert_design", json!({"path": &part, "configuration": "Braced"}));
+    all_are(&mut asm, 1, S355);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_frames_sketch_left_without_finish_keeps_the_material() {
+    let (mut s, _) = frame(json!(S355));
+    let path = s.doc.find_feature("Frame path").unwrap().id;
+    for prepared in [false, true] {
+        run(&mut s, "sketch.edit", json!({"sketch": path}));
+        s.sketching_view = Some(1);
+        s.prepare_view_close(1).unwrap();
+        let undo = s.undo.len();
+        if prepared {
+            let ready = s.ahead().refresh_sketch_model(solidcraft_doc::display_quality::DisplayQuality::Normal).unwrap();
+            assert!(s.accept_refreshed_sketch_model(ready));
+            assert_eq!(s.doc.body_material("T"), S355, "taken from the prepared model");
+        }
+        all_are(&mut s, 1, S355);
+        assert_eq!(s.undo.len(), undo, "reading the masses is no undo step");
+    }
+}
+
+#[test]
+fn a_default_cell_survives_a_row_without_the_frame() {
+    let mut s = rows();
+    for row in ["Full", "Bare", "Full", "Steel", "Bare", "Full"] {
+        run(&mut s, "config.activate", json!({"row": row}));
+    }
+    all_are(&mut s, 1, solidcraft_doc::DEFAULT_MATERIAL);
+    run(&mut s, "config.activate", json!({"row": "Steel"}));
+    all_are(&mut s, 1, S355);
+}
+
+#[test]
+fn default_on_a_tube_survives_while_its_frame_is_rolled_back() {
+    let (mut s, _) = frame(json!(S355));
+    run(&mut s, "material.assign", json!({"bodies": ["T"], "material": S275}));
+    let all = s.doc.features.len();
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
+    run(&mut s, "material.delete", json!({"material": S275, "replace": "Default"}));
+    let script = run(&mut s, "timeline.export_script", json!({}))["script"].clone();
+    let mut replayed = Session::default();
+    replayed.run_script(&script).unwrap();
+    for s in [&mut s, &mut replayed] {
+        run(s, "timeline.rollback", json!({"position": all}));
+        all_are(s, 1, solidcraft_doc::DEFAULT_MATERIAL);
+    }
+}
+
+#[test]
+fn a_design_given_its_first_frame_after_reopening_opens_as_saved() {
+    let reopen = |s: &Session| {
+        let saved = s.model.saved(&s.doc).unwrap();
+        Session::opened(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), Some(&saved))
+    };
+    let mut s = Session::default();
+    steels(&mut s);
+    sketch(&mut s, "Frame path", 0);
+    let mut s = reopen(&s);
+    run(&mut s, "frame.member", member("Frame", "T", json!({"material": S355})));
+    let mut again = reopen(&s);
+    assert_eq!(again.model.recomputed, 0, "taken as saved");
+    all_are(&mut again, 1, S355);
+}
+
+#[test]
+fn a_frame_from_a_broken_link_follows_its_material() {
+    let dir = folder("broken-link");
+    let part = dir.join("part.sc");
+    for material in [json!(S355), Value::Null] {
+        let (mut s, _) = frame(material);
+        run(&mut s, "file.save", json!({"path": &part, "overwrite": true}));
+        let mut asm = Session::default();
+        steels(&mut asm);
+        let link = run(&mut asm, "component.insert_design", json!({"path": &part}))["component"].clone();
+        let out = run(&mut asm, "component.break_link", json!({"component": link}));
+        assert_eq!(out["history"], true, "{out}");
+        let id = asm.doc.find_feature("Frame").unwrap().id;
+        let path = asm.doc.features.iter().find(|f| f.name.starts_with("Frame path")).unwrap().id;
+        let mut p = member("Frame", "T", json!({"material": S275}));
+        p["sketch"] = json!(path);
+        redefine(&mut asm, id, "frame.member", p);
+        all_are(&mut asm, 1, S275);
+    }
+    // A material given to the linked tube in this design is this design's: it stays.
+    let mut asm = Session::default();
+    steels(&mut asm);
+    let link = run(&mut asm, "component.insert_design", json!({"path": &part}))["component"].clone();
+    run(&mut asm, "material.assign", json!({"bodies": ["T"], "material": S275}));
+    run(&mut asm, "component.break_link", json!({"component": link}));
+    all_are(&mut asm, 1, S275);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undoing_a_new_frame_takes_its_library_material_too() {
+    let mut s = Session::default();
+    sketch(&mut s, "Frame path", 0);
+    let before = s.doc.clone();
+    run(&mut s, "frame.member", member("Frame", "T", json!({"entry": ENTRY})));
+    assert_eq!(s.doc.user_materials.len(), 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}

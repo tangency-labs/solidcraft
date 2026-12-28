@@ -581,7 +581,7 @@ impl Document {
                         next.materials.insert(body.clone(), material);
                     }
                     // Without an entry it would follow its frame, not be the default.
-                    None if self.body_origins.contains_key(body) => {
+                    None if self.keeps_default(body) => {
                         next.materials.insert(body.clone(), DEFAULT_MATERIAL.into());
                     }
                     None => {

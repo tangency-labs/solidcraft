@@ -1204,7 +1204,9 @@ impl Model {
             }
             // Its bodies say which frame or connector they come from: not in a model taken from an
             // older release's and never evaluated since.
-            if doc.features.iter().any(|f| crate::body_origin::gives_origins(&f.kind)) && self.results.iter().all(|r| r.state.origins_known()) {
+            // What comes before the first of them has no origin to miss.
+            let first = doc.features.iter().find(|f| crate::body_origin::gives_origins(&f.kind));
+            if first.is_some_and(|first| self.results.iter().skip_while(|r| r.id != first.id).all(|r| r.state.origins_known())) {
                 records["body_origin_records"] = json!(1);
             }
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. })) {

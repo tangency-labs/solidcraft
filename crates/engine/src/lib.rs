@@ -5270,6 +5270,7 @@ impl Session {
             self.sketching_view = None;
         }
         self.release_left();
+        self.note_body_origins();
         self.refreshed_doc = (!self.model.is_stale()
             && !self.model.no_cache
             && self.model.primed_count() == 0

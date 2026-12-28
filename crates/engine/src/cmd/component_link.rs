@@ -3859,7 +3859,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     Ok(((name, feature, faces, metadata, properties, meshes, Vec::new()), source))
 }
 
-fn material_fingerprint(doc: &Document, material: &str) -> Result<Option<String>> {
+pub(super) fn material_fingerprint(doc: &Document, material: &str) -> Result<Option<String>> {
     if solidcraft_doc::material_density(material).is_some() {
         return Ok(None);
     }
@@ -4333,7 +4333,7 @@ fn inherit_faces(
 
 /// The bodies the link feature `feature` made that are still in the model, each with the slot of
 /// the linked body it came from.
-fn linked_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
+pub(super) fn linked_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
     let state = s.model.state();
     let alive: std::collections::HashSet<&str> = state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.as_str()).collect();
     made_body_slots(s, feature).into_iter().filter(|(name, _)| alive.contains(name.as_str())).collect()

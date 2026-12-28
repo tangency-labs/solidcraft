@@ -443,6 +443,7 @@ impl Session {
             return false;
         }
         self.model = prepared.model;
+        self.note_body_origins();
         if let Ok(mut cache) = self.world_cache.lock() {
             *cache = prepared.world_cache;
         }

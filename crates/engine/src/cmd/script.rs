@@ -1506,7 +1506,7 @@ fn timeline_steps(
     // a frame's or connector's body it is one: without it the body has the step's.
     let mut by_material: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (body, material) in &doc.materials {
-        if *material == solidcraft_doc::DEFAULT_MATERIAL && !doc.body_origins.contains_key(body) {
+        if *material == solidcraft_doc::DEFAULT_MATERIAL && !doc.keeps_default(body) {
             continue;
         }
         by_material.entry(material.as_str()).or_default().push(body.as_str());

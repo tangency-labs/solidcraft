@@ -52,6 +52,15 @@ impl Document {
         self.body_origins.contains_key(body) || self.has_copy_material_lineage(body)
     }
 
+    /// Whether `body`'s own `Default` is to be kept as an entry: without it a frame's or connector's
+    /// body has the step's material. One that is not built now (its step suppressed or rolled back)
+    /// can't be told from any other body, so every one is kept in a design with such a step; a copy
+    /// without its own has its source's, as ever.
+    pub fn keeps_default(&self, body: &str) -> bool {
+        self.body_origins.contains_key(body)
+            || self.features.iter().any(|f| crate::body_origin::gives_origins(&f.kind)) && !self.has_copy_material_lineage(body)
+    }
+
     /// Gives `body` an entry of its own for the material in force, before the history it has it from
     /// goes.
     pub fn keep_material_in_force(&mut self, body: &str) {
