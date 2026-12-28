@@ -627,6 +627,27 @@ fn thumbnail_writes_the_picture_saved_in_the_design() {
     assert_eq!(std::fs::read(&design).unwrap(), before, "the design changed");
 }
 
+/// A file manager's preview service makes an empty file, keeps it open and names it as `--out`: the
+/// picture is written into that file, so the service finds it through its open file (#31975). A file
+/// that holds something is replaced whole, and what was open before keeps its bytes.
+#[test]
+fn thumbnail_fills_the_empty_file_a_preview_service_made() {
+    use std::io::Read as _;
+    let dir = Scratch::new("thumbnail-service");
+    let design = parametric_design(&dir);
+    for (name, before) in [("empty.png", &b""[..]), ("old.png", &b"previous picture"[..])] {
+        let out = dir.0.join(name);
+        std::fs::write(&out, before).unwrap();
+        let mut open = std::fs::File::open(&out).unwrap();
+        json_output(thumbnail(&design, &out));
+        let written = std::fs::read(&out).unwrap();
+        assert!(image::load_from_memory(&written).is_ok(), "{name}");
+        let mut seen = Vec::new();
+        open.read_to_end(&mut seen).unwrap();
+        assert_eq!(seen, if before.is_empty() { &written[..] } else { before }, "{name}");
+    }
+}
+
 /// A design with no saved picture, a file that is no design and a file that is not there are
 /// errors that name the file, and the picture that was at `--out` stays.
 #[test]

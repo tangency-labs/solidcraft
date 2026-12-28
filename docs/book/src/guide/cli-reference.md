@@ -76,7 +76,8 @@ older version can hold a smaller picture, which is written as it is. Some design
 picture, such as a `.json` design or a very large one. The command then says so, exits with
 status 1 and writes nothing; `snapshot` draws a new picture. A saved picture that can't be read
 whole counts as none. `--out` must be a `.png` file, and a link there is refused, so a link to a
-design never has its design replaced.
+design never has its design replaced. An empty file there is written into, not replaced, because a
+file manager's preview service can keep the file it made open.
 
 ## Errors and exit status
 

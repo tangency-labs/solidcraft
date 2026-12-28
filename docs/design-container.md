@@ -464,6 +464,9 @@ A design with neither cache keeps the generic icon and card.
 `solidcraft-cli thumbnail part.sc --out part.png` writes this picture to a file through the same
 `crates/design-preview` reader, with the same checks. An older design may hold the 240 x 150 picture
 of `solidcraft-thumbnail/1`; the command writes it as it is, and its reply gives the picture's real size.
+Linux packages install a thumbnailer
+(`assets/platforms/linux/io.tangencylabs.solidcraft.thumbnailer`) that has GNOME, KDE Plasma and Xfce file
+managers run this command; the AppImage installs one that starts itself (`packaging/linux/AppRun`).
 
 Desktop thumbnail reads seek within the file. The browser VFS supplies a bounded
 in-memory buffer instead; it avoids geometry reconstruction but does not provide

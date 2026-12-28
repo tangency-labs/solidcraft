@@ -57,10 +57,25 @@ started it (and removes the entry SolidCraft added before). To
 turn it off for good, create an empty file `~/.local/share/solidcraft/no-desktop-integration`, or
 start the AppImage with `SOLIDCRAFT_NO_DESKTOP_INTEGRATION=1`.
 
+It also tells the desktop how to get a design's [preview picture](#previews-of-designs-in-linux-file-managers)
+(`mime/packages/io.tangencylabs.solidcraft.xml` and `thumbnailers/io.tangencylabs.solidcraft.thumbnailer`
+in the same folder).
+
 If the AppImage doesn't start and prints a FUSE message followed by `execv error: No such file
 or directory`, AppImageLauncher 2.x is intercepting it: it can't start AppImages built on the
 static runtime, as SolidCraft's is. Update AppImageLauncher to 3.0 (so far only published as
 betas; 3.0.0-beta-3 or newer works), or remove it.
+
+## Previews of designs in Linux file managers
+
+File managers show the picture a save keeps in a `.sc`, `.scprt` or `.scasm` design. The `.deb` and
+`.rpm` packages set this up for GNOME, KDE Plasma 6 and Xfce, and the AppImage sets it up when you first
+open it. Restart the file manager if it was open during the install.
+
+- In KDE's Dolphin, previews must be on (`F12`). If you have changed the list under Configure Dolphin ›
+  Interface › Previews before, tick "SolidCraft design" there.
+- GNOME makes previews in a sandbox that can't reach an AppImage: install the `.deb` or `.rpm` package.
+- The Flatpak and Snap packages can't add previews to the desktop.
 
 ## Linux apt repository
 
