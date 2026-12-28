@@ -647,6 +647,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.participant_features =
                 f.participant_features.iter().map(|fid| solidcraft_doc::FeatureId(sketches.get(&fid.0).copied().unwrap_or(fid.0))).collect();
             nf.participants = participants;
+            nf.exact_box_pick = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
@@ -655,8 +656,18 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // picked on the original's is found on the copy's.
             nf.section_face_order = f.section_face_order;
             // A pasted cut or join chooses anew which piece keeps a body's name (#29302): the
-            // original's record names faces after the original.
-            nf.name_kept_by = solidcraft_doc::records_kept_piece(nf).then(Vec::new);
+            // original's record names faces after the original. A pasted split keeps the original's
+            // record (#39553), or none if it has none, so its pieces are named as the original's: a
+            // body pasted with it is made by the copy of its feature, any other by the same one.
+            nf.name_kept_by = match nf.kind {
+                FeatureKind::Split { .. } => f.name_kept_by.as_ref().map(|record| {
+                    let pasted = |(id, piece): &(u64, String)| {
+                        (sketches.get(id).copied().unwrap_or(*id), solidcraft_doc::remap_topology(piece, &sketches, &bodies))
+                    };
+                    record.iter().map(pasted).collect()
+                }),
+                _ => solidcraft_doc::records_kept_piece(nf).then(Vec::new),
+            };
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
             // design and Paste New keep them.
@@ -1280,6 +1291,60 @@ mod tests {
         let mut target = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
         let id = run(&mut target, "timeline.paste", json!({"from_design":true}))["pasted"][0]["id"].as_u64().unwrap();
         assert!((target.model.state().sketch(id).unwrap().plane.origin.z - 50.8).abs() < 1e-9);
+    }
+
+    /// Where the 3D points placed by expressions are, in the order they were placed.
+    fn placed_3d_points(s: &Session) -> Vec<[f64; 3]> {
+        let state = s.model.state();
+        let sketch = s.doc.features.iter().find(|f| f.name == "Path").unwrap().id;
+        let sketch = &state.sketch(sketch).unwrap().sketch;
+        sketch
+            .wire_constraints
+            .iter()
+            .filter_map(|c| match &c.kind {
+                solidcraft_sketch::WireConstraintKind::Fix { p, .. } => sketch.wire_point_at(p),
+                _ => None,
+            })
+            .map(|at| [at.x, at.y, at.z])
+            .collect()
+    }
+
+    #[test]
+    fn three_d_points_placed_by_expressions_keep_their_place_in_another_unit() {
+        // `a` has no unit and `b + 1` adds a plain number: both read in the design's unit.
+        for (from, to, one) in [("in", "mm", 25.4), ("mm", "in", 1.0)] {
+            let mut source = Session::default();
+            run(&mut source, "document.units", json!({"units": from}));
+            run(&mut source, "parameters.add", json!({"name":"a","expression":"2","unit":""}));
+            run(&mut source, "parameters.add", json!({"name":"b","expression":format!("1 {from}"),"unit":from}));
+            let part = run(&mut source, "component.create", json!({"name":"Part"}))["component"].as_u64().unwrap();
+            run(&mut source, "sketch.create", json!({"plane":"XY","name":"Path"}));
+            run(&mut source, "sketch.options", json!({"sketch_3d":true}));
+            run(&mut source, "sketch.line3d", json!({"points":[["a",0,0],[0,"b + 1",5]]}));
+            run(&mut source, "sketch.finish", json!({}));
+            let want = vec![[2.0 * one, 0.0, 0.0], [0.0, 2.0 * one, 5.0]];
+            let near = |s: &Session, how: &str| {
+                let got = placed_3d_points(s);
+                let same = got.len() == want.len() && got.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
+                assert!(same, "{how} from {from} to {to}: {got:?}, want {want:?}");
+            };
+
+            run(&mut source, "timeline.copy", json!({"features":["Path"]}));
+            let mut target = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+            run(&mut target, "document.units", json!({"units": to}));
+            run(&mut target, "timeline.paste", json!({"from_design":true}));
+            near(&target, "sketch paste");
+
+            let occurrence = source.doc.occurrence_of(part).unwrap().id;
+            let copy = crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occurrence]]).unwrap();
+            let mut target = Session { foreign_copy: Some(std::sync::Arc::new(copy)), ..Default::default() };
+            run(&mut target, "document.units", json!({"units": to}));
+            run(&mut target, "component.paste_from_design", json!({}));
+            near(&target, "component paste");
+
+            run(&mut source, "document.units", json!({"units": to}));
+            near(&source, "change of units");
+        }
     }
 
     #[test]

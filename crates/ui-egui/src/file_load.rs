@@ -1125,7 +1125,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
             Kind::Export { .. } => {
                 let (command, params) = request.command();
                 let r = app.run(command, params);
-                let has_pmi = app.session.doc.annotations.has_pmi();
+                let has_pmi = app.session.doc.has_pmi();
                 say_export(app, &request, &r, has_pmi);
                 r
             }
@@ -1185,7 +1185,7 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
     if app.saving.is_some() || crate::edit_in_place::saving_finish_host(app) || app.file_load_holds() || app.session.provisional {
         let (command, params) = request.command();
         let r = app.run(command, params);
-        let has_pmi = app.session.doc.annotations.has_pmi();
+        let has_pmi = app.session.doc.has_pmi();
         say_export(app, &request, &r, has_pmi);
         return;
     }
@@ -2617,7 +2617,7 @@ fn show_provisional(app: &mut SolveApp) {
 fn adopt_preview(app: &mut SolveApp, session: Session) {
     let Some(r) = app.file_load.running.as_ref() else { return };
     let progressive = browser_progress(r).is_some();
-    let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&session.doc.name);
+    let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).design_name(&session.doc.name);
     // The rebuilt design takes this one's place and keeps its folders (`replace_provisional`).
     let scope = r.request.link_scope();
     app.open_meshing_next = true;
@@ -2983,7 +2983,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
         && matches!(running.ready, Some(Ok(_)))
         && let Some(Ok(made)) = running.ready.take()
     {
-        let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&made.session.doc.name);
+        let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).design_name(&made.session.doc.name);
         if crate::documents::replace_provisional_behind(app, tab, made.session) {
             app.set_localized_status(tr!("file_load.provisional_done", name = &name), false);
             running.request.answer(Ok(made.result));
@@ -3034,7 +3034,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
             match job {
                 Ok(mut made) if matches!(request.kind, Kind::Export { .. }) => {
                     let said = std::mem::take(&mut made.session.log);
-                    let has_pmi = made.session.doc.annotations.has_pmi();
+                    let has_pmi = made.session.doc.has_pmi();
                     let r = export_landed(app, request, said, Ok(made.result), has_pmi);
                     request.answer(r);
                 }
@@ -3246,7 +3246,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                                         .map_or_else(|| request.path.clone(), |n| n.to_string_lossy().into_owned())
                                 })
                             } else {
-                                language.given_name(&app.session.doc.name)
+                                language.design_name(&app.session.doc.name)
                             };
                             // A blank design is replaced in place; anything else gets a tab of its own.
                             let key = if request.insert() {

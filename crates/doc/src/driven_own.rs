@@ -88,6 +88,11 @@ pub(crate) fn own_users(sk: &Sketch, refs: &BTreeMap<String, Vec<String>>) -> st
                 .map(|x| (format!("pattern {}", pattern.id), x)),
         );
     }
+    for group in &sk.groups {
+        for gp in &group.patterns {
+            others.extend(gp.expressions().map(|x| (format!("pattern {}", gp.pattern), x)));
+        }
+    }
     others.extend(sk.text_exprs().into_iter().map(|(what, x)| (format!("text {what}"), x)));
     for eq in &sk.equations {
         others.extend(eq.list().into_iter().map(|(_, x)| (format!("equation curve {}", eq.curve), x)));
