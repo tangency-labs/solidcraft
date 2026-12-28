@@ -104,6 +104,15 @@ pub(crate) fn within<R>(scope: Option<Arc<Scope>>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Run `f`, the read of a file, leaving no check of its bodies to the end of the feature that reads
+/// it. A read is kept by its text alone (`crate::step_in`) and says itself what is wrong with a
+/// part, so it has to come out the same for whoever reads the file first: the command that inserts
+/// it, outside any feature, or the timeline in a later rebuild (#41932).
+pub(crate) fn reading<R>(f: impl FnOnce() -> R) -> R {
+    let leaves_checks = CURRENT.with(|c| c.borrow().as_deref().is_some_and(|s| s.record || s.mode == Validation::EachFeature));
+    if leaves_checks { within(None, f) } else { f() }
+}
+
 /// What a step does with SMLib's check of its result ([`step`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -227,26 +236,35 @@ enum Of {
 }
 
 /// An operand of a step left unchecked: its record, or the body another kernel holds, whose
-/// record is read only should the step's result fail its check.
+/// record is read only should the step's result fail its check. With where its faces came from,
+/// to tell an imported edge from one made here ([`with_loose_edge_note`]).
 #[derive(Debug)]
-enum Operand {
+struct Operand {
+    form: OperandForm,
+    sources: Option<Arc<Vec<Option<crate::FaceSource>>>>,
+}
+
+/// What an [`Operand`]'s record is read from.
+#[derive(Debug)]
+enum OperandForm {
     Record(Arc<Record>),
     Held(Arc<crate::held::HeldCell>),
 }
 
 impl Operand {
     fn of(body: &Body) -> Operand {
-        match &body.record {
-            crate::body::RecordCell::Held(h) => Operand::Held(h.clone()),
-            r => Operand::Record(r.arc().clone()),
-        }
+        let form = match &body.record {
+            crate::body::RecordCell::Held(h) => OperandForm::Held(h.clone()),
+            r => OperandForm::Record(r.arc().clone()),
+        };
+        Operand { form, sources: body.face_sources.clone() }
     }
 
     #[track_caller]
     fn record(&self) -> &Arc<Record> {
-        match self {
-            Operand::Record(r) => r,
-            Operand::Held(h) => h.record(std::panic::Location::caller()),
+        match &self.form {
+            OperandForm::Record(r) => r,
+            OperandForm::Held(h) => h.record(std::panic::Location::caller()),
         }
     }
 }
@@ -467,6 +485,15 @@ pub(crate) fn refuses(checks: impl ExactSizeIterator<Item = solidcraft_smlib::Re
     format!("SMLib's check refuses the result{whose}")
 }
 
+/// SMLib's test of a surface with a row of its control net in one point away from its ends.
+const POLE_TEST: &str = "SmBSplineSurface::Test #2 Bad Internal Pole";
+
+/// Whether `err` is a step's refusal because its result, not an operand, has a surface with a pole
+/// inside ([`POLE_TEST`]).
+pub(crate) fn left_a_pole(err: &KernelError) -> bool {
+    is_result_only_check_refusal(err) && err.failed_words().is_some_and(|msg| msg.contains(POLE_TEST))
+}
+
 /// SMLib's test of a surface whose control net doubles back on itself.
 const FOLD_TEST: &str = "SmBSplineSurface::Test #5 Bad NonMonotonic CPts";
 
@@ -491,6 +518,42 @@ pub(crate) fn folds(check: &solidcraft_smlib::Result<solidcraft_smlib::CheckRepo
 
 /// What a refusal says of an operand that [`folds`], and what to change.
 pub(crate) const FOLD_NOTE: &str = "An operand folds through itself (a sweep whose profile reaches past the tightest bend of its path does) and the fold stays in the result: make the profile smaller than that bend. A cut whose fold lies outside the part, such as inside a hole, builds.";
+
+/// SMLib's test of an edge's tolerance against the body's.
+const EDGE_TOLERANCE_TEST: &str = "SmBrep::Test #59 Tolerance";
+
+/// How many times its body's tolerance an operand's edge has to be loose for a result refused by
+/// [`EDGE_TOLERANCE_TEST`] to be put down to it ([`with_loose_edge_note`]): the test refuses 1000
+/// times, and an edge a blend trims comes out up to four times looser than it went in.
+const LOOSE_OPERAND_EDGE: f64 = 250.0;
+
+/// `detail`, the check of a step's result, with the loosest imported edge an operand brought in
+/// (`operands`: their records, and where their faces came from) where the check refuses an edge's
+/// tolerance ([`EDGE_TOLERANCE_TEST`]) and that edge is loose enough to be behind it (#39712): an
+/// import whose edge lies too far off its faces passes its own check, then a step raises the edge
+/// past the limit. Any other refusal is `detail` as it is, and so is one of parts made here.
+pub(crate) fn with_loose_edge_note<'a>(
+    detail: String,
+    operands: impl Iterator<Item = (&'a Record, Option<&'a [Option<crate::FaceSource>]>)>,
+) -> String {
+    if !detail.contains(EDGE_TOLERANCE_TEST) {
+        return detail;
+    }
+    let loosest = operands
+        .filter_map(|(r, sources)| {
+            let (edge, tolerance) = crate::blend::loosest_imported_edge(r, sources?, LOOSE_OPERAND_EDGE * r.tolerance, |_, _| true)?;
+            Some((r, edge, tolerance))
+        })
+        .max_by(|a, b| a.2.total_cmp(&b.2));
+    let note = loosest.and_then(|(r, edge, tolerance)| {
+        let at = crate::blend::edge_point(&Body::from_record(r.clone()).ok()?, edge)?;
+        Some(crate::blend::loose_edge_note(at, tolerance, r.tolerance))
+    });
+    match note {
+        Some(note) => format!("{}\n{note}", detail.trim_end()),
+        None => detail,
+    }
+}
 
 /// The names of the tests a check text says failed (`SmEdge::Test #7 Bad Edge Length`), cut where
 /// the values or the owner start; `None` when a line says something else than a test failed
@@ -1072,6 +1135,7 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
                 grazing_cut_face(body, &detail, &checks, target.record().faces.len(), tool.record().faces.len()).map(|face| (id, face))
             });
             let detail = with_fold_note(&detail, &checks);
+            let detail = with_loose_edge_note(detail, operands.iter().map(|o| (o.record().as_ref(), o.sources.as_deref().map(Vec::as_slice))));
             let detail = format!("{what}: {}: {detail}", refuses(checks.into_iter()));
             if let Some(fold) = body.and_then(|b| b.unchecked.as_deref()).and_then(|u| u.fold.as_deref()) {
                 return Err(folded(fold, &detail));
@@ -1185,6 +1249,11 @@ pub(crate) struct Known {
     /// Bad-gap repairs tried on this record that kept nothing: the gap (its bits), the check it
     /// decided on ([`decided_on`]), and what the repair refused, or the error it gave.
     pub(crate) gaps: Vec<(u64, Option<CheckFailure>, Result<Vec<String>>)>,
+    /// Lids that could not close the holes in this body's faces for a round over them
+    /// ([`solidcore_ops::CarryOnOps::closing`]): the lids, and the failure. A refused
+    /// fillet is run up to four times, and each would take the seconds the lids' boolean takes to
+    /// give up.
+    pub(crate) unclosed: Vec<(Vec<solidcore_ops::Lids>, KernelError)>,
 }
 
 /// Heals tried on a record that kept nothing ([`Known::tried`]): each `None` when not tried,
@@ -2399,7 +2468,8 @@ mod tests {
                     oe.pcurve = Curve2::Spline {
                         knots: vec![t0, t0, t0, tm, tm, t1, t1, t1],
                         points: vec![uv(at(0.0)), uv(at(0.5)), uv(at(0.5)), uv(at(0.5)), uv(at(1.0))],
-                    };
+                    }
+                    .into();
                 }
             }
         }
@@ -2487,7 +2557,7 @@ mod tests {
             let Loop::Edges { edges } = l else { continue };
             for oe in edges {
                 let ([t0, t1], points) = trims[&oe.edge].clone();
-                oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points };
+                oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points }.into();
             }
         }
         Body::from_record(rec).unwrap()

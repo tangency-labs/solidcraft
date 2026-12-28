@@ -71,11 +71,26 @@ pub(crate) fn drawn_design(drawing: &Drawing, file: &str) -> Option<String> {
     drawing.sources.iter().find_map(|source| source.path.as_deref()).map(|path| absolute(&resolve(Some(file), path)).to_string_lossy().into_owned())
 }
 
+/// The path of the design a drawing file draws is stored in the file, so it is judged as a linked
+/// design's is, before any disk or network call: as stored, and as resolved (`design`) against the
+/// drawing file. A network location not allowed or a device is refused.
+pub(crate) fn check_drawn(drawing: &Drawing, design: &str, file: &str) -> std::io::Result<()> {
+    let stored = drawing.sources.iter().find_map(|source| source.path.as_deref()).unwrap_or_default();
+    for named in [stored, design] {
+        if solidcraft_io::vfs::design_path_refusal(named, Some(file)).is_some() {
+            solidcraft_io::vfs::check_design_path(named, Some(file))?;
+        }
+    }
+    Ok(())
+}
+
 /// The design file the drawing file at `file` draws, whole, when it can be read: where the app
-/// looks for a tab that has it open before opening it again.
+/// looks for a tab that has it open before opening it again. `None` for a path [`check_drawn`]
+/// refuses, so the app asks the disk nothing about it and `doc.open` says why.
 pub fn design_of(file: &str) -> Option<String> {
     let drawing = read("doc.open", file).ok()?;
-    drawn_design(&drawing, file).filter(|design| solidcraft_io::is_design_path(design))
+    let design = drawn_design(&drawing, file).filter(|design| solidcraft_io::is_design_path(design))?;
+    check_drawn(&drawing, &design, file).is_ok().then_some(design)
 }
 
 /// Read the drawing file at `file`.
@@ -280,6 +295,14 @@ impl Session {
     /// only its own file, however it is spelt, is the one they draw. A copy saved to another file
     /// holds its drawings itself, and the drawing files stay the original's (#39388).
     pub(crate) fn writes_drawing_files(&self, path: &str) -> bool {
-        !self.drawing_files.is_empty() && self.path.as_deref().is_none_or(|own| solidcraft_io::vfs::same_file(own, path))
+        !self.drawing_files.is_empty() && self.own_file_save.unwrap_or_else(|| self.saves_own_file(path))
+    }
+
+    /// Whether `path` is the design's own file, or its first one. A [`Session::scratch`] copy
+    /// without a path goes by the file of the design it copies. A running save keeps the answer
+    /// ([`Session::own_file_save`]): a link changed meanwhile could give another one, and a
+    /// drawing would then be in neither file.
+    pub(crate) fn saves_own_file(&self, path: &str) -> bool {
+        self.design_path().is_none_or(|own| solidcraft_io::vfs::same_file(own, path))
     }
 }
