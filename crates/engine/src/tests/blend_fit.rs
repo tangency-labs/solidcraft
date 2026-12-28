@@ -4677,3 +4677,40 @@ fn a_chamfer_of_which_0_73_0_saved_only_the_chip_gets_its_body_back() {
     let rebuilt = volume(&mut s);
     assert!((rebuilt - 21_009.535_470).abs() < 1e-3, "rebuilt: {rebuilt}");
 }
+
+/// Reducing two large rounds on a block's top face keeps the same largest radius as before
+/// (50 mm on 100 x 60 x 25 across both 60 mm edges, 59.9 mm on meeting 60 mm and 100 mm edges,
+/// 39.9 mm on meeting 60 mm and 40 mm edges of 40 x 60 x 30).
+#[test]
+fn large_overlapping_rounds_reduced_to_fit_keep_their_previous_radii() {
+    for (name, [l, w, h], edges, want_radius) in [
+        ("100x60x25 opposite 60 mm", [100.0, 60.0, 25.0], [[0.0, 30.0, 25.0], [100.0, 30.0, 25.0]], 50.0),
+        ("100x60x25 meeting 60 & 100 mm", [100.0, 60.0, 25.0], [[0.0, 30.0, 25.0], [50.0, 0.0, 25.0]], 59.9),
+        ("40x60x30 meeting 60 & 40 mm", [40.0, 60.0, 30.0], [[0.0, 30.0, 30.0], [20.0, 0.0, 30.0]], 39.9),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": h, "body_name": "B"}));
+        let out = run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 200, "tangent_chain": false, "body": "B", "fit": "reduce"}));
+        let applied = out["radius_applied"].as_f64().unwrap_or_else(|| panic!("{name}: {out}"));
+        assert!((applied - want_radius).abs() < 1e-9, "{name}: expected {want_radius}, got {applied} ({out})");
+    }
+}
+
+/// Narrowing (`fit: taper`) two rounds on a 100 x 60 x 25 block's top 60 mm edges at radii that
+/// cut the block away (200 mm and 1000 mm) tapers to ~136,962.96 mm³ instead of failing.
+#[test]
+fn large_overlapping_rounds_tapered_to_fit_build_instead_of_refusing() {
+    for radius in [200.0, 1000.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 25, "body_name": "B"}));
+        let out = run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, 30, 25], [100, 30, 25]], "radius": radius, "tangent_chain": false, "body": "B", "fit": "taper"}),
+        );
+        let warning = out["warning"].as_str().unwrap_or("");
+        assert!(warning.contains("tapers"), "r={radius}: expected taper warning, got {out}");
+        let got = volume(&mut s);
+        assert!(rel(got, 136_962.96) < 1e-4, "r={radius}: got {got}");
+    }
+}

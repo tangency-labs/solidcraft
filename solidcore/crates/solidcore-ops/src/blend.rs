@@ -1433,6 +1433,9 @@ struct ConcaveTrim {
     /// The asked edges a larger blend went first over and left without their own
     /// ([`taken_whole::with_taken_edges`]).
     left_without: std::cell::RefCell<Option<LeftWithout>>,
+    /// The untouched body and native edge indices when an overflowing pass left an asked round
+    /// out, so overlapping rounds can be cut together if `with_taken_edges` still leaves one out.
+    dropped_input: std::cell::RefCell<Option<DroppedInput>>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
     keep_edges: std::cell::Cell<bool>,
     /// The pieces of the chain taken off the seams between them ([`off_short_seam_pieces`]).
@@ -1495,6 +1498,15 @@ struct LeftWithout {
     together: Vec<(usize, f64)>,
 }
 
+/// The untouched body before an overflowing pass left an asked round out, for cutting
+/// overlapping rounds together when today's steps still drop a pick.
+struct DroppedInput {
+    input: Brep,
+    edges: Vec<usize>,
+    sizes: Vec<f64>,
+    places: Vec<usize>,
+}
+
 /// What the sessions of a blend noted of the polygon faces its blends take whole
 /// ([`taken_whole::at_limit_apart`]).
 #[derive(Clone, Copy, Default)]
@@ -1539,6 +1551,7 @@ impl ConcaveTrim {
             unmapped_edge: std::cell::Cell::new(false),
             limit: std::cell::Cell::new(PolygonLimit::default()),
             left_without: std::cell::RefCell::new(None),
+            dropped_input: std::cell::RefCell::new(None),
             keep_edges: std::cell::Cell::new(true),
             pieces: PieceLength::Short,
             split_ends: SplitEnds::No,
@@ -6616,20 +6629,6 @@ fn blend_routes(
         && corners == Corners::Filled
         && !any_swept(turn, edge_turns)
     {
-        if kind == Blend::Round && edges.len() > 1 {
-            if let Some(made) = blend_running_out(
-                body,
-                order,
-                kind,
-                edges,
-                &each,
-                options.contract,
-                options.judge,
-                RunOutPlan::OverlappingRounds,
-            )? {
-                return Ok(made);
-            }
-        }
         match crate::attempts::run_opt("ops.blend.running_out_swallowed", || {
             blend_running_out(
                 body,
@@ -7822,6 +7821,54 @@ fn blend_routes(
                     kind,
                     options,
                     wall_carried_down::When::First,
+                )
+            }) {
+                Ok(Some(made)) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
+    let blended = match blended {
+        // Interacting rounds whose faces overflow and cross: cut from the original body only
+        // when today's steps refuse, so rounds that join smoothly today keep that shape and
+        // refusals keep their original reason and size estimate when cutting together fails.
+        Err(refused)
+            if kind == Blend::Round
+                && edges.len() > 1
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && !any_swept(turn, edge_turns)
+                && !estimated_sizes()
+                && !matches!(
+                    refused,
+                    Error::Cancelled
+                        | Error::OutOfFuel { .. }
+                        | Error::ChangedMeanwhile
+                        | Error::Argument
+                        | Error::EdgeNotBlendable { .. }
+                ) =>
+        {
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.overlapping_rounds", || {
+                blend_running_out(
+                    body,
+                    order,
+                    kind,
+                    edges,
+                    &each,
+                    options.contract,
+                    options.judge,
+                    RunOutPlan::OverlappingRounds,
                 )
             }) {
                 Ok(Some(made)) => Ok(made),
@@ -9988,12 +10035,67 @@ fn blend_session(
         let made = ran??;
         // (not upstream, #33887) an asked edge a larger blend took off whole, its own blend
         // missing: both built. Where that fails, the blend without it stands, and says so
-        match trim.left_without.take() {
+        let made = match trim.left_without.take() {
             Some(left) if setbacks.is_empty() && corners == Corners::Filled => {
-                or_without_them(body, kind, options, made, left)
+                or_without_them(body, kind, options, made, left)?
             }
-            _ => Ok(made),
+            _ => made,
+        };
+        // When today's steps still leave an asked round out, try cutting overlapping rounds
+        // together from the untouched input if that keeps more picks.
+        if made.dropped.contains(&true)
+            && kind == Blend::Round
+            && edges.len() > 1
+            && setbacks.is_empty()
+            && corners == Corners::Filled
+            && !any_swept(options.turn, edge_turns)
+            && !estimated_sizes()
+        {
+            if let Some(dropped_input) = trim.dropped_input.take() {
+                let note = crate::session::note();
+                let failed = crate::session::failed_so_far();
+                let before = Body::new(dropped_input.input);
+                match crate::attempts::run_opt("ops.blend.overlapping_rounds_dropped", || {
+                    blend_running_out(
+                        &before,
+                        None,
+                        kind,
+                        &dropped_input.edges,
+                        &dropped_input.sizes,
+                        options.contract,
+                        options.judge,
+                        RunOutPlan::OverlappingRounds,
+                    )
+                }) {
+                    Ok(Some(mut overlap)) => {
+                        let mut mapped = vec![false; made.dropped.len()];
+                        spread_dropped(&overlap.dropped, &dropped_input.places, &mut mapped);
+                        let before_dropped = made.dropped.iter().filter(|&&d| d).count();
+                        let after_dropped = mapped.iter().filter(|&&d| d).count();
+                        if after_dropped < before_dropped {
+                            let (_, seen) = body.copy_counted()?;
+                            if !body.take_from_unchanged(&before, seen) {
+                                return Err(Error::ChangedMeanwhile);
+                            }
+                            overlap.dropped = mapped;
+                            return Ok(overlap);
+                        }
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => {
+                        return Err(e);
+                    }
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
+                }
+            }
         }
+        Ok(made)
     };
     // A round asked alone keeps the edges past a face it is bigger than (#30466); a round
     // overflowing beside others is built first on its own (overflow first), and keeping its
@@ -10960,9 +11062,34 @@ fn blend_on_body_inner(
                 } else {
                     None
                 };
+                if kind == Blend::Round && picked.len() > 1 && first_picks.contains(&true) {
+                    if let Some(ref copy) = input {
+                        if let Some(native_edges) = picked
+                            .iter()
+                            .map(|e| input_order.iter().position(|x| x == e))
+                            .collect::<Option<Vec<_>>>()
+                        {
+                            if let Some(saved) = or_nothing(brep_copy(k, copy))? {
+                                trim.dropped_input.replace(Some(DroppedInput {
+                                    input: saved,
+                                    edges: native_edges,
+                                    sizes: each.to_vec(),
+                                    places: places.clone(),
+                                }));
+                            }
+                        }
+                    }
+                }
                 *b = made;
                 spread_dropped(&first_picks, &places, &mut dropped);
-                let made = done(k, b, expect, contract)?;
+                let made = match done(k, b, expect, contract)? {
+                    Ok(())
+                        if kind == Blend::Round && picked.len() > 1 && turned_inside_out(k, b)? =>
+                    {
+                        Err(Error::NoRoom)
+                    }
+                    other => other,
+                };
                 // such an edge's own blend may take off material the larger one leaves: noted,
                 // for [`taken_whole::with_taken_edges`] to build both
                 if let (Ok(()), Some(mut input)) = (&made, input) {
@@ -11055,7 +11182,13 @@ fn blend_on_body_inner(
         Err(Refused::Error(e)) => return Ok(Err(e)),
     };
     if corners == Corners::Filled {
-        return Ok(done(k, b, expect, contract)?.map(|()| Blended {
+        let finished = match done(k, b, expect, contract)? {
+            Ok(()) if kind == Blend::Round && picked.len() > 1 && turned_inside_out(k, b)? => {
+                Err(Error::NoRoom)
+            }
+            other => other,
+        };
+        return Ok(finished.map(|()| Blended {
             dropped,
             holes: Vec::new(),
             made: Vec::new(),
@@ -11548,6 +11681,26 @@ impl Drop for EntryChecked {
 }
 
 /// The result contract on the body in place ([`finish_under`]).
+/// Whether a closed solid blend result encloses non-positive volume (turned inside out).
+fn turned_inside_out(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<bool> {
+    if !is_manifold_solid(b)? {
+        return Ok(false);
+    }
+    if solidcore::mass::integrator::properties::brep_clearly_encloses_volume(k, b)? {
+        return Ok(false);
+    }
+    let store = solidcore::geom::attribute::AttributeStore::default();
+    let attrs = solidcore::mass::integrator::properties::PropertyAttributes {
+        store: &store,
+        key_of: &|_| solidcore::geom::attribute::ObjectKey(0),
+    };
+    match solidcore::mass::integrator::properties::brep_volume(k, b, 1e-3, &attrs) {
+        Ok(v) => Ok(v <= 0.0),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
 fn done(
     k: &mut Kernel,
     b: &mut Brep,
@@ -12756,7 +12909,7 @@ fn blend_running_out(
     } else {
         HashMap::new()
     };
-    let result = cut_runs(
+    cut_runs(
         body,
         &snapshot,
         seen,
@@ -12765,21 +12918,7 @@ fn blend_running_out(
         expect,
         contract,
         (kind, which, edges.len()),
-    );
-    // The executive would put the second round on a different support.
-    // An unresolved intersection must leave the original body intact.
-    if which == RunOutPlan::OverlappingRounds && !stopped(&result) && !matches!(result, Ok(Some(_)))
-    {
-        let cause = SolidError::blend(
-            "blend::run_out::plan_overlapping_rounds",
-            BlendFailure::NoRoom(NoRoomReason::BandsOverlap),
-        );
-        return Err(match failure(&cause) {
-            Some(error) => error,
-            None => Error::NoRoom,
-        });
-    }
-    result
+    )
 }
 
 fn cut_runs(
