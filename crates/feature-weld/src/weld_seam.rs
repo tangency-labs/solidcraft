@@ -17,6 +17,7 @@
 //! | [`seam_site_as_found`] | The same, taking gaps, overlaps and tilts with a notice       |
 //! | [`seam_weld_on`]  | The seam's bodies on the faces of its site, curved or flat         |
 //! | [`seam_weld_fitted`] | The seam's bodies on the sheets as found ([`SeamFound`])        |
+//! | [`seam_laid_on`], [`seam_laid_fitted`] | The same two in either look                   |
 //! | [`SeamRefusal`]   | Why a seam is refused                                              |
 //!
 //! # The geometry
@@ -31,8 +32,10 @@
 //! Each zone is built as the union of one outline per piece (lines and arcs offset from the
 //! piece, round at both its ends), extruded off the face; the band and the edge then have the zone
 //! inside them taken away. [`SeamLook::Spots`] puts discs of the same zones at a pitch along the
-//! path instead, overlapping where the pitch is under the width. Every body is for display only,
-//! as a spot's are; the bodies of one seam must never be united.
+//! path instead, overlapping where the pitch is under the width. Discs of a zone that would only
+//! touch their neighbours are drawn [`CLEAR`] apart, so no body hangs together at a point. On a path
+//! that ends where it starts the pitch is the nearest one that closes it. Every body is for display
+//! only, as a spot's are; the bodies of one seam must never be united.
 //!
 //! The nugget ([`SeamShows`], T353) is the weld's penetration: a lens across the path, as wide as
 //! the band, centred on the faying face and reaching `depth` of each sheet's thickness into it,
@@ -192,6 +195,61 @@ pub enum SeamLook {
     Spots { pitch: f64 },
 }
 
+/// How far apart two spots of a row are drawn that would only touch (mm): the accuracy weld bodies are
+/// held to.
+const CLEAR: f64 = 0.01;
+
+impl SeamLook {
+    /// The pitch, 0 for a band.
+    fn pitch(self) -> f64 {
+        match self {
+            Self::Band => 0.0,
+            Self::Spots { pitch } => pitch,
+        }
+    }
+
+    /// The zones' `radii` along `laid`: a row's spots that would only touch are drawn [`CLEAR`] apart.
+    fn held(self, laid: &[Laid], radii: [f64; 3], tol: f64) -> Result<[f64; 3]> {
+        let Self::Spots { pitch } = self else { return Ok(radii) };
+        let apart = neighbours(&stations(laid, pitch, tol)?);
+        let [core, band, edge] = radii.map(|r| clear_of(r, &apart));
+        Ok([core, band, edge.max(band)])
+    }
+}
+
+/// How far each of `spots` lies from the next (mm), the last from the first too: neighbours on a path that closes.
+fn neighbours(spots: &[[f64; 3]]) -> Vec<f64> {
+    let next = spots.iter().skip(1).chain(spots.first().filter(|_| spots.len() > 2));
+    spots.iter().zip(next).map(|(p, q)| len(sub(*q, *p))).collect()
+}
+
+/// Welds per inch by the thickness of the thinnest sheet (mm), low-carbon steel: AWS C1.1M/C1.1:2012 Table 3.
+const WELDS_PER_INCH: [(f64, f64); 10] =
+    [(0.25, 15.0), (0.53, 12.0), (0.79, 10.0), (1.02, 9.0), (1.27, 8.0), (1.57, 7.0), (1.98, 6.0), (2.38, 5.5), (2.77, 5.0), (3.18, 4.5)];
+
+/// The pitch proposed for the spots of a resistance seam through sheets of `thicknesses` (mm): of the row of
+/// [`WELDS_PER_INCH`] nearest the thinnest. None for one thinner or thicker than the table gives.
+pub fn proposed_seam_pitch(thicknesses: &[f64]) -> Option<f64> {
+    let thin = thicknesses.iter().copied().reduce(f64::min)?;
+    let ([(least, _), ..], [.., (most, _)]) = (&WELDS_PER_INCH, &WELDS_PER_INCH);
+    // (a thickness is measured on the part: 3.18 may read a hair more)
+    if !(thin >= least - CLEAR && thin <= most + CLEAR) {
+        return None;
+    }
+    let near = WELDS_PER_INCH.iter().min_by(|a, b| (a.0 - thin).abs().total_cmp(&(b.0 - thin).abs()))?;
+    Some(25.4 / near.1)
+}
+
+/// The radius `r` of round spots whose neighbours lie `apart`, held under half of that where two would
+/// only touch.
+fn clear_of(mut r: f64, apart: &[f64]) -> f64 {
+    // (held for one pair it may touch at a closer one)
+    while let Some(d) = apart.iter().find(|&d| (d - 2.0 * r).abs() < CLEAR / 2.0) {
+        r = (d - CLEAR) / 2.0;
+    }
+    r
+}
+
 /// The nugget's depth when nothing else is given: half of each sheet.
 ///
 /// AWS D8.1M:2021 (resistance spot welds of steel) clause 5.2.2: penetration must exceed 20 % of
@@ -280,6 +338,7 @@ pub fn seam_weld(seam: &SeamWeld) -> Result<Seam> {
     }
     // the edge zone held to the room, never under the band (the weld's own size)
     radii[2] = radii[2].min(seam.room).max(radii[1]);
+    let radii = seam.look.held(&laid, radii, tol)?;
     let edge_drawn = radii[2] - radii[1] >= tol;
     let t_u: f64 = seam.thicknesses.iter().skip(1).sum();
     let reach = laid.iter().map(Laid::reach).fold(0.0_f64, f64::max) + radii[2] + t_u + first + h;
@@ -317,7 +376,7 @@ pub fn seam_weld(seam: &SeamWeld) -> Result<Seam> {
     };
     let axes = [way, affine::apply_point(&quarter, way), n];
     let mut path: Vec<f64> = laid.iter().flat_map(|piece| piece.numbers(seam.start, axes)).collect();
-    path.push(if let SeamLook::Spots { pitch } = seam.look { pitch } else { 0.0 });
+    path.push(seam.look.pitch());
     path.extend(radii);
     let mut pieces = Vec::new();
     for (side, base) in [(SpotSide::Upper, t_u), (SpotSide::Lower, -first - h)].into_iter().filter(|_| marks) {
@@ -917,12 +976,20 @@ fn keep_largest(into: &mut Vec<SpotNotice>, from: &[SpotNotice]) {
 /// # Errors
 /// [`seam_weld_on`]'s, and [`seam_weld`]'s for the nugget.
 pub fn seam_weld_fitted(sheets: &[&Body], found: &SeamFound, width: f64, shows: SeamShows) -> Result<Seam> {
+    seam_laid_fitted(sheets, found, width, SeamLook::Band, shows)
+}
+
+/// [`seam_weld_fitted`]'s bodies in the look `look`: one band, or spots at a pitch.
+///
+/// # Errors
+/// [`seam_weld_fitted`]'s, and [`SeamRefusal::Invalid`] for a pitch that is not finite and positive.
+pub fn seam_laid_fitted(sheets: &[&Body], found: &SeamFound, width: f64, look: SeamLook, shows: SeamShows) -> Result<Seam> {
     if found.notices.is_empty() {
-        return seam_weld_on(sheets, &found.site, width, shows);
+        return seam_laid_on(sheets, &found.site, width, look, shows);
     }
     let site = &found.site;
     let depth = match shows {
-        SeamShows::Marks => return marks_on_faces(sheets, site, width),
+        SeamShows::Marks => return marks_on_faces(sheets, site, width, look),
         SeamShows::MarksAndNugget { depth } | SeamShows::Nugget { depth } => depth,
     };
     let gap = found.gaps.first().copied().unwrap_or(0.0);
@@ -936,14 +1003,14 @@ pub fn seam_weld_fitted(sheets: &[&Body], found: &SeamFound, width: f64, shows: 
         normal: site.normal,
         thicknesses: site.sheets.iter().map(|s| s.thickness).collect(),
         width,
-        look: SeamLook::Band,
+        look,
         shows: SeamShows::Nugget { depth },
         room: site.room,
     })?;
     if !matches!(shows, SeamShows::MarksAndNugget { .. }) {
         return Ok(nugget);
     }
-    let mut seam = marks_on_faces(sheets, site, width)?;
+    let mut seam = marks_on_faces(sheets, site, width, look)?;
     seam.pieces.extend(nugget.pieces);
     Ok(seam)
 }
@@ -958,13 +1025,21 @@ pub fn seam_weld_fitted(sheets: &[&Body], found: &SeamFound, width: f64, shows: 
 /// [`seam_weld`]'s; on curved sheets also [`SeamRefusal::NotBuiltOnCurved`] for a nugget where
 /// [`nugget_builds`] says no, and the kernel's refusal of a thickening.
 pub fn seam_weld_on(sheets: &[&Body], site: &SeamSite, width: f64, shows: SeamShows) -> Result<Seam> {
+    seam_laid_on(sheets, site, width, SeamLook::Band, shows)
+}
+
+/// [`seam_weld_on`]'s bodies in the look `look`: one band, or spots at a pitch.
+///
+/// # Errors
+/// [`seam_weld_on`]'s, and [`SeamRefusal::Invalid`] for a pitch that is not finite and positive.
+pub fn seam_laid_on(sheets: &[&Body], site: &SeamSite, width: f64, look: SeamLook, shows: SeamShows) -> Result<Seam> {
     let weld = SeamWeld {
         start: site.start,
         path: site.path.clone(),
         normal: site.normal,
         thicknesses: site.sheets.iter().map(|x| x.thickness).collect(),
         width,
-        look: SeamLook::Band,
+        look,
         shows,
         room: site.room,
     };
@@ -1311,7 +1386,7 @@ fn nugget_on_faces(
 /// The look's marks of a seam of `width` on `site`'s outer faces as they are: each zone cut by the
 /// seam's column of its radius from the outer face's part in the widest column, thickened by the
 /// marks' thickness (module docs).
-fn marks_on_faces(sheets: &[&Body], site: &SeamSite, width: f64) -> Result<Seam> {
+fn marks_on_faces(sheets: &[&Body], site: &SeamSite, width: f64, look: SeamLook) -> Result<Seam> {
     let thicknesses: Vec<f64> = site.sheets.iter().map(|x| x.thickness).collect();
     check_sheets(&thicknesses).map_err(|_| SeamRefusal::Invalid("fewer than two sheets, or a thickness that is not finite and positive"))?;
     if !positive(width) {
@@ -1327,18 +1402,23 @@ fn marks_on_faces(sheets: &[&Body], site: &SeamSite, width: f64) -> Result<Seam>
     let h = thickness * width;
     let mut radii = [MARKS.core, MARKS.band, MARKS.edge].map(|f| f * width / 2.0);
     radii[2] = radii[2].min(site.room).max(radii[1]);
+    let radii = look.held(&laid, radii, tol)?;
     let quarter = affine::rotation([0.0; 3], u, FRAC_PI_2)?;
     let reach = column_reach(sheets, &site.sheets, &laid, u, width)?;
     let (Some(lower), Some(upper)) = (site.sheets.first(), site.sheets.last()) else {
         return bad("fewer than two sheets");
     };
-    // the columns run through the whole stack: the same for both faces
+    if let Some(pieces) = rolled_marks(sheets, site, &laid, radii, h, reach, look)? {
+        return Ok(Seam { pieces, notices });
+    }
+    // the columns run through the whole stack: the same for both faces (the widest is the whole band's in
+    // either look: one patch of the face, thickened once)
     let widest = column(&laid, u, &quarter, radii[2] + h, reach)?;
     let (mut columns, mut inner) = (Vec::new(), 0.0);
     for (zone, outer) in [SpotZone::Core, SpotZone::Band, SpotZone::Edge].into_iter().zip(radii) {
         // an edge zone held to the band's width (no room past it) is not drawn
         if outer - inner >= tol {
-            columns.push((zone, column(&laid, u, &quarter, outer, reach)?));
+            columns.push((zone, zone_column(&laid, u, &quarter, outer, reach, look, tol)?));
             inner = outer;
         }
     }
@@ -1469,7 +1549,22 @@ pub(crate) fn column(laid: &[Laid], u: [f64; 3], quarter: &affine::Matrix, r: f6
     let bodies = laid
         .iter()
         .enumerate()
-        .map(|(i, piece)| Ok(profiles::extrude_curves(&piece.outline(i, r, r, lift, u, quarter)?, u, 2.0 * reach, true)?))
+        .map(|(i, piece)| Ok(profiles::extrude_curves(&piece.outline(i, r, r, lift, u, quarter)?, way, 2.0 * reach, true)?))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?)
+}
+
+/// The column of one zone of the seam `laid` in `look`: the band's ([`column`]), or a round one of radius
+/// `r` through each spot of a row.
+fn zone_column(laid: &[Laid], u: [f64; 3], quarter: &affine::Matrix, r: f64, reach: f64, look: SeamLook, tol: f64) -> Result<Body> {
+    let SeamLook::Spots { pitch } = look else { return column(laid, u, quarter, r, reach) };
+    // (from the end nearer the model's origin, as `column`)
+    let from = if affine::distance_along([0.0; 3], u, start_of(laid)?) < 0.0 { 1.0 } else { -1.0 };
+    let (lift, way) = (scale(u, from * reach), scale(u, -from));
+    let [_, x] = affine::orthonormal_axes(u, [1.0, 0.0, 0.0])?;
+    let bodies = stations(laid, pitch, tol)?
+        .into_iter()
+        .map(|q| Ok(profiles::extrude_curves(&[disc(add(q, lift), u, x, r)], way, 2.0 * reach, true)?))
         .collect::<Result<Vec<_>>>()?;
     Ok(solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?)
 }
@@ -1747,7 +1842,8 @@ pub fn corners(laid: &[Laid], n: [f64; 3], limit: f64) -> Result<Vec<SeamNotice>
     Ok(out)
 }
 
-/// The spots' centres along `laid`: the path's start, then one every `pitch` along it.
+/// The spots' centres along `laid`: the path's start, then one every `pitch` along it. On a path that ends
+/// where it starts, at the pitch nearest `pitch` that goes round a whole number of times.
 fn stations(laid: &[Laid], pitch: f64, tol: f64) -> Result<Vec<[f64; 3]>> {
     if !positive(pitch) {
         return bad("a seam spot pitch that is not finite and positive");
@@ -1756,6 +1852,9 @@ fn stations(laid: &[Laid], pitch: f64, tol: f64) -> Result<Vec<[f64; 3]>> {
     if total / pitch > 1e5 {
         return bad("a seam spot pitch so small that the seam has too many spots");
     }
+    let start = start_of(laid)?;
+    let closed = laid.last().is_some_and(|piece| len(sub(piece.ends().1, start)) <= tol);
+    let pitch = if closed { total / (total / pitch).round().max(1.0) } else { pitch };
     let mut out = Vec::new();
     let mut begun = 0.0;
     let mut next = 0.0;
@@ -1773,6 +1872,10 @@ fn stations(laid: &[Laid], pitch: f64, tol: f64) -> Result<Vec<[f64; 3]>> {
     }
     // a station on a joint is counted by the piece it ends, not again by the next
     out.dedup_by(|p, q| len(sub(*p, *q)) <= tol);
+    // (nor the start again by the end)
+    if closed && out.len() > 1 && out.last().is_some_and(|q| len(sub(*q, start)) <= tol) {
+        out.pop();
+    }
     Ok(out)
 }
 

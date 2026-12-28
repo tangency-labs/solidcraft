@@ -232,6 +232,10 @@ fn with_other_side_cut(
 /// where the lengths cannot be cut. Refused too where all of them lie over a notch.
 fn cut_or_refused(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: bool) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
     use crate::weld_fillet::{FilletRefusal, PAST_END};
+    // (a row of spots: a cut goes through one, [`along_curves`])
+    if s.seam_pitch.is_some() {
+        return None;
+    }
     match cut_from_start(s, parts, task, curved) {
         Err(WeldBuildRefusal::Fillet(why))
             if matches!(why, FilletRefusal::Invalid(PAST_END) | FilletRefusal::AllSectionsSkipped) || openings::over_opening(&why) =>
@@ -407,7 +411,8 @@ fn cut(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: bool)
 }
 
 /// A weld along a sketch's curves `segs` (a seam on a sheet), built whole as `built`, cut to the
-/// lengths of `s`; whole, with a notice, where they are not cut.
+/// lengths of `s`; whole, with a notice, where they are not cut. A row of spots never is: a cut goes through
+/// one, and its symbol would count the ones cut off.
 pub(super) fn along_curves(s: &WeldSettings, parts: &[(&str, &Body)], mut built: BuiltWeld, segs: &[PathSeg]) -> BuiltWeld {
     let Some(path) = course(segs) else {
         row_not_shown(s, &mut built.notices);
@@ -417,7 +422,11 @@ pub(super) fn along_curves(s: &WeldSettings, parts: &[(&str, &Body)], mut built:
         built.notices.push(WeldNotice::PathLength { length: path.length() });
         return built;
     }
-    match lay(s, parts, &built.bodies, &built.notices, std::slice::from_ref(&path), 0.0, false, None) {
+    if s.seam_pitch.is_some() {
+        row_not_shown(s, &mut built.notices);
+        return built;
+    }
+    match lay(s, parts, None, &built.bodies, &built.notices, std::slice::from_ref(&path), 0.0, false, None) {
         Ok(cut) => cut,
         Err(_) => {
             row_not_shown(s, &mut built.notices);
@@ -1765,28 +1774,16 @@ fn shares(along: &[(usize, [f64; 2], bool)], path: &Path, k: usize, [from, to]: 
     out
 }
 
-/// The lengths of a fillet across a gap ([`on_joints`]).
-pub(super) struct OnJoints {
-    /// Each length: the stretches it takes, in order along it (a stretch's place among all the joints', and from
-    /// where to where on it as fractions, the way the length runs), and its end shapes. None for a weld built whole.
-    pub(super) lengths: Vec<(Vec<(usize, [f64; 2])>, [End; 2])>,
-    /// What the Weld panel is told of the path and its lengths.
-    pub(super) notices: Vec<WeldNotice>,
-    /// The start chosen afresh, for the weld to save.
-    pub(super) start: Option<WeldPick>,
-}
-
-/// What the Weld panel is told of the courses `paths` and the lengths `sections` on them, with what [`placement`]
-/// `told`.
-fn path_told(s: &WeldSettings, paths: &[Path], sections: Vec<PlacedSection>, told: Vec<WeldNotice>, second: bool) -> Vec<WeldNotice> {
-    let mut notices = lengths_told(paths);
-    if let Some(main) = paths.first() {
-        if s.extent.is_some() {
-            notices.push(main.told());
-        }
-        if s.spans.is_some() {
-            notices.push(sections_told([main.at(0.0), main.at(main.length())], sections, second));
-        }
+/// The lengths `spans` of a fillet round a bend tighter than its leg, each of its own stretches of the beads
+/// of `joints`: cut out of the whole bead, a length that ends just before such a bend is cut lengthwise through
+/// the next wall's bead, and keeps a strip of it (W507). `None` where the joints are not the whole of `paths`.
+fn of_own_beads(joints: &super::tight_bends::Apart, parts: &[(&str, &Body)], paths: &[Path], spans: &[(usize, [f64; 2])]) -> Option<Vec<Body>> {
+    let along = joints.places().into_iter().map(|points| lying_on(paths, points)).collect::<Option<Vec<_>>>()?;
+    let laid: f64 = along.iter().map(|(_, [a, b], _)| b - a).sum();
+    let whole: f64 = paths.iter().map(Path::length).sum();
+    // (a sharp corner of the path is closed by the whole bead alone)
+    if (laid - whole).abs() > TOUCH || paths.iter().any(|path| !path.corners.is_empty()) {
+        return None;
     }
     let mut out = Vec::new();
     for &(k, span) in spans {

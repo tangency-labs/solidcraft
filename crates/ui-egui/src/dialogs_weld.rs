@@ -1839,6 +1839,34 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
             }
         }
         object.retain(|key, value| key == "symbol" || !value.is_null());
+        // (round is said too: left out, an edited weld would keep the shape it had)
+        if p.projects() {
+            object.insert("projection".into(), p.projection_sent());
+        }
+        // (by process is said too: left out, an edited weld would keep the shape it had)
+        if p.editing && p.melts_sheets() && p.fusion_shape == 0 {
+            object.insert("fusion_shape".into(), Value::Null);
+        }
+    }
+    // a resistance seam's row of spots: none on a saved seam is said too, or it would keep its pitch. An empty box
+    // is no row yet until the sheets are read, which propose one
+    if p.weld_type == WeldType::Seam {
+        let row = p.row_offered() && p.seam_row == 1 && !(p.seam_pitch.trim().is_empty() && p.stack_sheets.is_none());
+        if row && (p.seam_pitch.trim().is_empty() || p.mm(&p.seam_pitch).is_some_and(|e| e <= 0.0)) {
+            return Err(tr!("ui.weld.seam_pitch.bad").to_string());
+        }
+        if let Some(object) = result.as_object_mut().filter(|_| row || p.editing) {
+            object.insert("seam_pitch".into(), json!(row.then_some(&p.seam_pitch)));
+        }
+    }
+    // (said where the row is shown, as null where it is off: left out, an edited weld would keep its own)
+    if let Some(object) = result.as_object_mut().filter(|_| p.root_insert_offered().is_some()) {
+        let insert = p.root_insert();
+        if p.editing || insert.is_some() {
+            let note = insert.and_then(|_| line(&p.root_insert_note));
+            object.insert("root_insert".into(), json!(insert));
+            object.insert("root_insert_note".into(), json!(note));
+        }
     }
     Ok(result)
 }

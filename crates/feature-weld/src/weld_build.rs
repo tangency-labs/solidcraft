@@ -14970,6 +14970,11 @@ fn spot_look(s: &WeldSettings) -> SpotLook {
     }
 }
 
+/// How a resistance seam is laid: one band, or a spot every pitch (Q110).
+fn seam_look(s: &WeldSettings) -> SeamLook {
+    s.seam_pitch.map_or(SeamLook::Band, |pitch| SeamLook::Spots { pitch })
+}
+
 /// What a resistance seam shows, from the look saved for spots and seams alike (T353): `ball` the
 /// nugget alone, `marks_ball` the marks and the nugget, anything else the marks; the nugget's depth
 /// is `nugget_depth`, else [`NUGGET_DEPTH`].
@@ -15782,7 +15787,7 @@ fn on_its_face(parts: &[(&str, &Body)], on: &Picked, start: [f64; 3], path: &[Se
 }
 
 /// [`seam`] once its path is known: from `start` along `path` on the sheet and face of `line`'s
-/// first pick, the other sheets named by `line` and `area`.
+/// first pick, the other sheets named by `line` and `area`. `of`: the whole path, where this is one of its lengths.
 fn seam_on(
     s: &WeldSettings,
     parts: &[(&str, &Body)],
@@ -15790,6 +15795,7 @@ fn seam_on(
     area: &[Picked],
     mut start: [f64; 3],
     mut path: Vec<SeamPiece>,
+    of: Option<&seam_openings::Run>,
 ) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let Some(first) = line.first() else {
         return Err(WeldBuildRefusal::Picks("a seam weld needs a click on the top sheet (or two for its start and end)"));
@@ -15799,6 +15805,9 @@ fn seam_on(
     // whole until From/To runs over corners)
     let mut told = Vec::new();
     let mut chosen = None;
+    let _repeats = crate::weld_repeat::Repeats::start();
+    // the path as picked: an opening it runs on past is no end of the sheet for a length of it
+    let whole: seam_openings::Run = of.cloned().unwrap_or_else(|| (start, path.clone()));
     // the lengths within the path cut to the first and last, as fractions of it
     let mut lengths: Option<Vec<[f64; 2]>> = None;
     match path[..] {
@@ -15897,6 +15906,10 @@ fn seam_on(
             }
             Err(_) => return None,
         };
+        if s.seam_pitch.is_some() {
+            let why = "a seam into the edge of a web under the sheet is laid as one band, not as spots at a pitch: leave the spot pitch out";
+            return Some(Err(SeamRefusal::Invalid(why).into()));
+        }
         // the depth into the web as set (s), else the skin's thickness (Q145)
         let depth = s.size.get("s").copied().filter(|d| d.is_finite() && *d > 0.0).unwrap_or(site.skin);
         let weld = StakeWeld { start: site.start, path: site.path, normal: site.normal, skin: site.skin, depth, width: w, shape };
@@ -15942,7 +15955,7 @@ fn seam_on(
                     Ok(found) => found,
                     Err(e) => return stake(FusionShape::Tapered, start, path).unwrap_or(Err(e.into())),
                 };
-                let seam = seam_weld_fitted(&sheets, &found, w, seam_shows(s))?;
+                let seam = seam_laid_fitted(&sheets, &found, w, seam_look(s), seam_shows(s))?;
                 let fit = found.notices.iter().map(|&n| fit_up(n, None, &order, parts));
                 Ok(BuiltWeld {
                     bodies: seam.pieces.into_iter().map(|x| x.body).collect(),

@@ -203,6 +203,7 @@ mod tests {
                 "root_insert",
                 "root_insert_note",
                 "root_radius",
+                "seam_pitch",
                 "sections",
                 "sharp_mitre",
                 "sheet_picked",
