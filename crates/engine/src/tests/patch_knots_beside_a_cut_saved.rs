@@ -48,8 +48,12 @@ fn a_patch_0_71_0_cut_at_its_sides_middle_knots_stays_as_saved() {
 
     let said = s.settle_recheck(true).join(" ");
     assert!(!said.contains("came out differently") && !said.contains("no longer"), "{said}");
+    let got = lid(&mut s, "after the check");
+    assert!(rel(got, saved) < 1e-9, "after the check: {got}, {said}");
+    // A check that could not run says nothing either: here every step is built again.
+    run(&mut s, "timeline.compute_all", json!({}));
     let got = lid(&mut s, "rebuilt");
-    assert!(rel(got, saved) < 1e-9, "rebuilt: {got}, {said}");
+    assert!(rel(got, saved) < 1e-9, "rebuilt: {got}");
     let got = lid(&mut lidded(16.0), "built fresh");
     assert!(rel(got, saved) < 1e-9, "built fresh: {got}");
 
