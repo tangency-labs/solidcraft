@@ -15828,7 +15828,11 @@ fn plate_with_a_groove(radius: f64, sweep: f64, height: f64, past: f64, stated: 
 /// failed the check by the last digits. The part as read always passed.
 #[test]
 fn a_moved_copy_of_an_arc_off_its_wall_by_nearly_the_files_accuracy_passes_the_check() {
-    let fails = |b: &Body| crate::validation::failing_check(b).unwrap().failure().map(|why| format!("{why:?}"));
+    // (a body the check can't take hasn't passed it either)
+    let fails = |b: &Body| {
+        let checked = crate::validation::failing_check(b).unwrap();
+        (!checked.passed()).then(|| checked.to_string())
+    };
     let mut failed = Vec::new();
     for i in 0..12 {
         let x = f64::from(i);
