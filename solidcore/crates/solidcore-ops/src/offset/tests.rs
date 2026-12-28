@@ -27420,7 +27420,19 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
         let b = cut(b, make_box([9.6, 5.0, 7.5], [1.0, 10.0, 0.7]).unwrap());
         cut(b, make_box([9.4, 3.0, 8.2], [3.6, 14.0, 1.5]).unwrap())
     };
-    let cases: [(&str, Cuts<'_>, f64, f64); 12] = [
+    // the same wall, and a groove through the plate whose floor has a round at both its edges
+    let round_groove = |plate: Body| {
+        let pocket = make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap();
+        let b = cut(cut(plate, pocket), y_cylinder(9.5, 9.8, 1.0));
+        let b = cut(b, x_cylinder(-5.0, 17.5, 9.3, 1.0, 9.0));
+        let b = cut(b, make_box([9.4, -5.0, 8.2], [1.2, 30.0, 1.5]).unwrap());
+        let b = cut(b, make_box([9.6, -5.0, 8.0], [0.8, 30.0, 0.2]).unwrap());
+        cut(
+            cut(b, y_cylinder(9.6, 8.2, 0.2)),
+            y_cylinder(10.4, 8.2, 0.2),
+        )
+    };
+    let cases: [(&str, Cuts<'_>, f64, f64); 13] = [
         ("a step", &step, 30.0, 2.3646),
         ("a keyed groove", &groove, 30.0, 1.1885),
         ("a pocket", &pocket, 30.0, 0.9502),
@@ -27445,6 +27457,12 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
         (
             "a wall that a closed groove with a step ends",
             &stepped_groove,
+            30.0,
+            0.75,
+        ),
+        (
+            "a wall that a closed groove with a round floor ends",
+            &round_groove,
             30.0,
             0.75,
         ),

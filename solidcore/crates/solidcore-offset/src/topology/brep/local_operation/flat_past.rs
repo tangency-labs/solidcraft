@@ -2007,6 +2007,23 @@ fn ends_at(b: &Brep, wall: FaceId, e: EdgeId, deck: &Deck) -> Result<bool> {
     Ok(false)
 }
 
+/// How face `f` goes on from its edge `e`: up (over 0), down (under 0) or level. A round is level
+/// where it ends at a floor, and goes the way its middle lies.
+fn climb(k: &Kernel, b: &mut Brep, m: &Moved<'_>, e: EdgeId, f: FaceId) -> Result<f64> {
+    let way = edge_inward(k, b, e, f)?.dot(m.n);
+    if way.abs() > 1e-9 {
+        return Ok(way);
+    }
+    let (Some([low, high, ..]), Some((middle, _))) =
+        (heights(k, b, e, m.origin, m.n)?, outward(k, b, f)?)
+    else {
+        return Ok(way);
+    };
+    let over = (middle - m.origin).dot(m.n) - high;
+    let bends = high - low <= m.tol && over.abs() > m.tol;
+    Ok(if bends { over } else { way })
+}
+
 /// Whether something leans over the `floor`: whether the walls that stand on it, and on the steps
 /// they end at, come at the top to a face that looks down and is not one of the deck's.
 fn is_closed_over(
@@ -2023,9 +2040,7 @@ fn is_closed_over(
         for e in face4::edges(b, f, None, false, None)? {
             let round_e = edge::faces(b, e, None)?;
             // (a seam leads nowhere, and a wall is left at its top)
-            if round_e.iter().all(|g| *g == f)
-                || !level && edge_inward(k, b, e, f)?.dot(m.n) >= -1e-9
-            {
+            if round_e.iter().all(|g| *g == f) || !level && climb(k, b, m, e, f)? >= -1e-9 {
                 continue;
             }
             for g in round_e {
@@ -2037,7 +2052,7 @@ fn is_closed_over(
                     return Ok(true);
                 }
                 let step = up.is_some_and(|up| up >= 1.0 - 1e-9);
-                let goes_on = !level && step || edge_inward(k, b, e, g)?.dot(m.n) > 1e-9;
+                let goes_on = !level && step || climb(k, b, m, e, g)? > 1e-9;
                 if goes_on && !seen.contains(&g) {
                     seen.push(g);
                     next.push((g, step));
