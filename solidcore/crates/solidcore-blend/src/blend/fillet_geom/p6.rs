@@ -3015,6 +3015,53 @@ impl FilletBrep {
             marks,
             kept,
             deleted,
+            None,
+            None,
+            mark_locks,
+            env,
+            |id| {
+                if id == solver_id {
+                    Ok(solver)
+                } else {
+                    Err(invalid(
+                        OP_TRIM,
+                        "fillet geometry solver does not match retained solver",
+                    ))
+                }
+            },
+        )
+    }
+
+    /// [`Self::trim_original_surfaces_with_solver`], also recording each rail's inside
+    /// (`matched_faces`) and outside (`kept_side`) original faces so a multi-geometry session can
+    /// catch a flood that leaked across another geometry's rail into a kept face.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn trim_original_surfaces_tracking(
+        &self,
+        k: &Kernel,
+        g: FilletGeomId,
+        fillet_brep: &mut Brep,
+        target: &mut Brep,
+        marks: &mut impl TrimOriginalSurfacesMarks,
+        kept: &mut Vec<FaceId>,
+        deleted: &mut Vec<FaceId>,
+        matched_faces: &mut Vec<FaceId>,
+        kept_side: &mut Vec<FaceId>,
+        mark_locks: &[MarkLock],
+        env: &TrimOriginalSurfacesEnv<'_>,
+        solver_id: FilletSolverId,
+        solver: &FilletSolver,
+    ) -> Result<bool> {
+        self.trim_original_surfaces_resolved(
+            k,
+            g,
+            fillet_brep,
+            target,
+            marks,
+            kept,
+            deleted,
+            Some(matched_faces),
+            Some(kept_side),
             mark_locks,
             env,
             |id| {
@@ -3264,6 +3311,8 @@ impl FilletBrep {
         marks: &mut impl TrimOriginalSurfacesMarks,
         kept: &mut Vec<FaceId>,
         deleted: &mut Vec<FaceId>,
+        mut session_matched: Option<&mut Vec<FaceId>>,
+        mut session_kept_side: Option<&mut Vec<FaceId>>,
         mark_locks: &[MarkLock],
         env: &TrimOriginalSurfacesEnv<'_>,
         solver: impl FnOnce(FilletSolverId) -> Result<&'s FilletSolver>,
@@ -3462,6 +3511,10 @@ impl FilletBrep {
                     if !(eu_face == orig_face || eu_face.is_some_and(|f| splt_faces.contains(&f))) {
                         continue;
                     }
+                    // Not upstream (solidcraft#40901): nothing beyond a sharp edge is covered.
+                    if beyond_rolled_edge(fs, ii, orig_face) {
+                        continue;
+                    }
                     // Get OrigBrep->Edge->Binormal evaluation
                     let mut bin2 = evaluate_binormal(
                         k,
@@ -3534,6 +3587,20 @@ impl FilletBrep {
                         let faces2 = edge::faces(target, brep_edge, None)?;
                         if faces2.len() == 1 {
                             continue;
+                        }
+                        if let Some(m) = matched_orig_face {
+                            if let Some(out) = session_matched.as_deref_mut() {
+                                if !out.contains(&m) {
+                                    out.push(m);
+                                }
+                            }
+                        }
+                        if let Some(adj) = adj_orig_face {
+                            if let Some(out) = session_kept_side.as_deref_mut() {
+                                if !out.contains(&adj) {
+                                    out.push(adj);
+                                }
+                            }
                         }
 
                         // get MarkType for MatchedOrigFace->Context
@@ -3895,6 +3962,29 @@ pub(crate) fn inside_piece(side: Vec3, pieces: &[(usize, Vec3)]) -> Option<usize
         }
     }
     inside
+}
+
+/// Whether rail `rail` of `solver` rolled onto a sharp edge and `face`, the face the rail is
+/// recorded on, is the one beyond that edge ([`FilletSolver::rolled_edges`],
+/// solidcraft#40901). The fillet covers no piece of such a face, so the trim deletes none.
+///
+/// Why: the ball, of radius `r`, touches the edge at `T`, its centre `T + r d` with `d` in the
+/// fan between the outward normals of the edge's two faces, so `d . t <= 0` for the direction
+/// `t` that runs from the edge into the face beyond. A point `T + s t` of that face then lies
+/// `sqrt(r^2 + s^2 - 2 r s (d . t)) >= r` from the centre: the ball reaches none of it. What the
+/// fillet covers is on the other side of the edge, on the face it rolled off, and the other
+/// rail's trim collects that.
+///
+/// [`chosen_piece`] can't say so. The chord to the other rail points into the face beyond where
+/// that face falls away steeply from the edge (a wall with a sharp peak), and the fillet face's
+/// binormal does where the section leaves the edge back under it (a wall that leans over the
+/// floor, higher than the radius). Either way the face beyond was deleted, and with it every
+/// face of the body reached from there.
+fn beyond_rolled_edge(solver: &FilletSolver, rail: usize, face: Option<FaceId>) -> bool {
+    !solver.reverse_trim
+        && face.is_some()
+        && solver.rolled_edges.get(rail).is_some_and(Option::is_some)
+        && solver.rolled_faces.get(rail).copied().flatten() == face
 }
 
 /// The piece the trim deletes along a rail, of `pieces` ([`inside_piece`]): the one on

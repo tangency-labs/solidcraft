@@ -207,6 +207,7 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
             anchor: solidcraft_doc::apply_point(&motion, note.anchor),
             text: note.text.clone(),
             hidden: note.hidden,
+            color: note.color,
             component,
             // A note whose plane stays is the component's.
             plane: note.plane.and_then(|id| planes.get(&id).copied()),
