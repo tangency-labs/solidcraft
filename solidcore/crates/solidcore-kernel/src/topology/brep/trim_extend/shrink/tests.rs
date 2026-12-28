@@ -833,6 +833,46 @@ fn a_spline_s_fold_tells_the_radius_of_its_tightest_bend() {
     }
 }
 
+/// The 10 by 10 square whose bottom and right side are one spline, its corner at the origin rounded
+/// within 4e-10, far under the tolerance. Moved 2 into the face it folds round that corner, where
+/// the two sides' offsets cross: refused as that. To its other side it folds nowhere.
+#[test]
+fn a_corner_rounded_far_under_the_tolerance_folds() {
+    let mut k = Kernel::default();
+    let l = 1e-10;
+    // degree 4: along the bottom, round the corner, and up the side
+    let long = 10.0 - 2.0 * l;
+    let bottom = (0..4).map(|i| [-10.0 + long * f64::from(i) / 4.0, 0.0]);
+    let corner = [[-2.0 * l, 0.0], [-l, 0.0], [0.0, 0.0], [0.0, l]];
+    let side = (0..5).map(|i| [0.0, 2.0 * l + long * f64::from(i) / 4.0]);
+    let points: Vec<CPoint> = bottom
+        .chain(corner)
+        .chain(side)
+        .map(|[x, y]| CPoint::new(x, y, 0.0, 1.0))
+        .collect();
+    let knots = [vec![0.0; 5], vec![1.0; 4], vec![2.0; 4], vec![3.0; 5]].concat();
+    let edge = Curve::from(BSplineCurve::from_data(3, 12, 17, 4, &points, &knots).unwrap());
+    let ivl = edge.natural_interval();
+    let from = |left: bool| folds_from(&k, &edge, &ivl, Vec3::Z, left, 2.0, TOL).unwrap();
+    assert!(from(true).is_some_and(|d| d < 1e-5), "{:?}", from(true));
+    assert_eq!(from(false), None);
+
+    let outline = [
+        edge.copy(&k).unwrap(),
+        flat([0.0, 10.0], [-10.0, 10.0]),
+        flat([-10.0, 10.0], [-10.0, 0.0]),
+    ];
+    let b = create_planar_faces(&mut k, &outline).unwrap();
+    let f = *b.face_list().first().unwrap();
+    let e = edge_at(&k, &b, [-5.0, 0.0, 0.0]);
+    let made = all_runs(&mut k, &b, f, &[vec![e]], 2.0, Way::IntoFace, Proof::Now);
+    assert!(
+        matches!(made, Ok(Err((ExtendRefusal::Folds, Some(_))))),
+        "{:?}",
+        made.map(|r| r.map(|_| ()))
+    );
+}
+
 /// The rectangle from (x0, y0) to (x1, y1)'s sides.
 fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Curve> {
     polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
