@@ -549,7 +549,8 @@ fn a_stitch_keeps_its_operands_fitted_marks() {
     let both = [&plane, &off];
     for (what, sewn) in [
         ("a stitch", crate::surfaces::stitch(&both, 0.01).unwrap()),
-        ("a stitch as a surface", crate::surfaces::stitch_as_surface(&both, 0.01, false).unwrap()),
+        ("a stitch as a surface", crate::surfaces::stitch_as_surface(&both, 0.01, false, false).unwrap()),
+        ("sheets facing one way", crate::surfaces::stitch_as_surface(&both, 0.01, false, true).unwrap()),
     ] {
         let on = creased(&sewn);
         let &[f] = on.as_slice() else { panic!("{what}: one spline face of two: {on:?}") };
