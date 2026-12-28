@@ -1929,6 +1929,62 @@ pub fn watching_seams_to_clear<T>(f: impl FnOnce() -> T) -> (T, bool) {
     clearing_seams(ClearSeams::Watching(false), f)
 }
 
+/// What is done with a seam beside a chamfer's end that does not run up to the chain
+/// ([`splits_beside`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeamsPastEnd {
+    /// Left where it is; `true` once one was seen.
+    Left(bool),
+    /// Its pieces joined.
+    Joined,
+}
+
+std::thread_local! {
+    static SEAMS_PAST_END: std::cell::Cell<SeamsPastEnd> =
+        const { std::cell::Cell::new(SeamsPastEnd::Left(false)) };
+}
+
+/// `f` with [`SEAMS_PAST_END`] at `state`, and whether a seam was left and seen meanwhile. What
+/// `f` saw is seen for a watch this runs within too.
+fn past_end<T>(state: SeamsPastEnd, f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(SeamsPastEnd);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            if SEAMS_PAST_END.with(|c| c.replace(before)) == SeamsPastEnd::Left(true) {
+                note_seam_past_end();
+            }
+        }
+    }
+    let _restore = Restore(SEAMS_PAST_END.with(|c| c.replace(state)));
+    let made = f();
+    let seen = SEAMS_PAST_END.with(std::cell::Cell::get) == SeamsPastEnd::Left(true);
+    (made, seen)
+}
+
+/// Notes for [`watching_seams_past_the_end`] a seam that [`with_seams_past_the_end_joined`] would
+/// join.
+fn note_seam_past_end() {
+    SEAMS_PAST_END.with(|c| {
+        if c.get() == SeamsPastEnd::Left(false) {
+            c.set(SeamsPastEnd::Left(true));
+        }
+    });
+}
+
+/// `f`, with the seams cleared ([`with_seams_cleared`]), and those beside the chain's ends that do
+/// not run up to it joined too, whatever the reach (solidcraft#42546): a chamfer's border can cross
+/// a cylinder's seam past the edge's end. Only for a chamfer refused with them left.
+pub fn with_seams_past_the_end_joined<T>(f: impl FnOnce() -> T) -> T {
+    past_end(SeamsPastEnd::Joined, || with_seams_cleared(f)).0
+}
+
+/// `f`, and whether the chains it blends on this thread have a seam
+/// [`with_seams_past_the_end_joined`] would join.
+pub fn watching_seams_past_the_end<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    past_end(SeamsPastEnd::Left(false), f)
+}
+
 /// What a chain is asked of a seam that lies inside its blend's band ([`seam_inside_band`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BandSeams {
@@ -2008,7 +2064,10 @@ fn split_across(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSplit>
 ///   Also a split of the face the round ends on (S's face that is not `e`'s), wherever it
 ///   runs: the rail runs on along that face past S (solidcraft#21939).
 ///   Any other split there is left: the round ends on, or rolls over, the faces past it
-///   (solidcraft#17345).
+///   (solidcraft#17345). A chamfer refused with one left is made again with it joined
+///   ([`with_seams_past_the_end_joined`]), whatever the reach: the border of a chamfer 20 wide on a cylinder of
+///   50 crosses the cylinder's seam past the edge's end, where it was not looked for
+///   (solidcraft#42546).
 ///
 /// Where S's other end only splits its curve ([`across_split_point`]), or a split found there
 /// does ([`across_seam_split`]), the same is asked of the curve's next piece at its other end.
@@ -2056,6 +2115,8 @@ fn splits_beside(
                 continue;
             }
             let mut beside = Vec::new();
+            // whether one is joined that does not run up to the chain
+            let mut past = false;
             for x in vertex::edges(b, far, None)? {
                 if x == side || edges.contains(&x) || !on_cones_or_spheres(b, x)? {
                     continue;
@@ -2084,11 +2145,15 @@ fn splits_beside(
                     to_chain =
                         v != far && vertex::edges(b, v, None)?.iter().any(|y| edges.contains(y));
                 }
-                if to_chain {
+                if !to_chain {
+                    note_seam_past_end();
+                }
+                if to_chain || SEAMS_PAST_END.with(std::cell::Cell::get) == SeamsPastEnd::Joined {
+                    past |= !to_chain;
                     beside.push(split);
                 }
             }
-            if beside.is_empty() || !reaches(k, b, (e, at), far, side, reach)? {
+            if beside.is_empty() || !(past || reaches(k, b, (e, at), far, side, reach)?) {
                 break;
             }
             found.extend(beside);
