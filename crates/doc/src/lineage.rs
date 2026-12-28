@@ -2309,12 +2309,17 @@ fn holding(own: &[std::collections::BTreeSet<String>], key: &str, before: &crate
     if own.iter().any(|faces| faces.contains(key)) {
         return one(key);
     }
+    // The faces the guess was for: a name several have now says which piece only if they are one's.
     let stem = crate::naming::strip_piece;
-    before.bodies.iter().find_map(|b| {
+    let mut now = std::collections::BTreeSet::new();
+    for b in &before.bodies {
         let names = crate::naming::names(b);
-        let was = names.info.iter().position(|i| i.guessed_former && i.former.as_deref().is_some_and(|former| stem(former) == key))?;
-        one(stem(names.faces.get(was)?))
-    })
+        let was = names.info.iter().zip(names.faces.iter()).filter(|(i, _)| i.guessed_former);
+        now.extend(was.filter(|(i, _)| i.former.as_deref().is_some_and(|former| stem(former) == key)).map(|(_, face)| stem(face).to_string()));
+    }
+    let mut pieces = now.iter().map(|face| one(face));
+    let first = pieces.next()??;
+    pieces.all(|piece| piece == Some(first)).then_some(first)
 }
 
 /// What a join records of the piece at place `at` of `own`: the least face name the body had that

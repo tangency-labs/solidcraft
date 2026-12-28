@@ -612,6 +612,11 @@ impl Writer {
         if !parted.is_empty() {
             record["parted"] = json!(parted);
         }
+        // The faces whose former names are guesses, beside `info` for the same reason.
+        let guessed: Vec<usize> = names.info.iter().enumerate().filter(|(_, i)| i.guessed_former).map(|(face, _)| face).collect();
+        if !guessed.is_empty() {
+            record["guessed"] = json!(guessed);
+        }
         self.names.push(record);
         self.names_index.insert(id, self.names.len() - 1);
         self.names.len() - 1
@@ -1328,6 +1333,12 @@ impl SavedModel {
                     ..FaceInfo::default()
                 })
                 .collect();
+            if let Some(guessed) = n.get("guessed") {
+                let guessed: Vec<usize> = decode(guessed).map_err(|_| bad("saved model: names"))?;
+                for face in guessed {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.guessed_former = true;
+                }
+            }
             if let Some(parted) = n.get("parted") {
                 let parted: Vec<(usize, std::collections::BTreeSet<String>)> = decode(parted).map_err(|_| bad("saved model: names"))?;
                 for (face, roles) in parted {

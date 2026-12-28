@@ -2189,7 +2189,8 @@ fn picks_on_an_extrude_to_object_saved_by_0_76_0_stay_where_they_were() {
 /// The names 0.76.0 guessed are numbers in the kernel's order, which an edit moves to other faces: a
 /// chamfer on the wall, put in before the lug, gives the pushed end's `F9:face:23` to the copy's top.
 /// 0.76.0 finds that face by it and says to check it. It is no more certain now that every face
-/// there has an exact name of its own, so the push still says so.
+/// there has an exact name of its own, so the push still says so, also in the design saved then and
+/// opened again, where the push alone is built anew on the faces the save kept.
 #[test]
 fn a_pick_saved_under_a_guessed_number_still_says_to_check_it_when_the_numbers_move() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/to-object-mirrored-round-0.76.0.sc");
@@ -2199,8 +2200,38 @@ fn a_pick_saved_under_a_guessed_number_still_says_to_check_it_when_the_numbers_m
     run(&mut s, "timeline.roll_to", json!({"position": 6}));
     run(&mut s, "solid.chamfer", json!({"edges": [[50, -15, 30]], "distance": 2, "name": "Corner"}));
     run(&mut s, "timeline.roll_to", json!({}));
-    let said = warning(&s, "Push").or_else(|| error(&s, "Push"));
-    assert!(said.as_deref().is_some_and(|said| said.contains("`F9:face:23`")), "{said:?}");
+    let says_so = |s: &Session, when: &str| {
+        assert_eq!(error(s, "Push"), None, "{when}");
+        let said = warning(s, "Push");
+        assert!(said.as_deref().is_some_and(|said| said.contains("`F9:face:23` was found by geometry")), "{when}: {said:?}");
+    };
+    says_so(&s, "edited");
+    let dir = std::env::temp_dir().join(format!("solidcraft-43436-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let saved = dir.join("renumbered.sc");
+    run(&mut s, "file.save_as", json!({"path": saved}));
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": saved}));
+    run(&mut s, "timeline.edit", json!({"feature": "Push", "set": {"distance": "3"}}));
+    says_so(&s, "opened again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A split's record of the piece that keeps the body's name can hold a guessed name too: 0.76.0 saved
+/// this one with `F13:face:24`, the underside of the mirrored lug, when it cut the part at z 17 into
+/// the part below and two pieces above, which the tool gives first. The part below keeps the name when the
+/// plate is made 31 deep: of the plate 31000, the wall 9.3 x 7 x 30, the post 3600, the lug 20.9 x 5 x 10
+/// and as much of the copy less the 432 in the post.
+#[test]
+fn a_split_saved_with_a_guessed_face_keeps_the_bodys_name_on_the_same_piece() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/to-object-mirrored-split-0.76.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.edit", json!({"feature": 2, "set": {"extent.distance": "31"}}));
+    assert_eq!(error(&s, "Slice"), None);
+    let below = 31_000.0 + 9.3 * 7.0 * 30.0 + 3600.0 + 2.0 * 20.9 * 50.0 - 432.0;
+    let measured = volume_of(&s, "Block");
+    assert!((measured - below).abs() < 1e-6, "{measured}, want {below}: {:?}", volumes(&s));
 }
 
 /// A cut To Object with an offset lost the history of what it cut, so a bar it saws in two kept its
