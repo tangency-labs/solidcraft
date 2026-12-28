@@ -105,7 +105,9 @@ holding the part that is not grounded, whichever component is active: a part ins
 subassembly moves the whole subassembly, and a part inside a grounded one moves inside it. To move
 a subassembly that sits inside another, activate the component around it and set **Drag** (on the
 ribbon and the navigation bar) to **Active component's parts**: what sits directly in the active
-component moves, each subassembly there as one group, and everything outside it stays. Moving a
+component moves, each subassembly there as one group, and everything outside it stays. Only joints
+inside the active component move a part then, and a free part that joints tie to one outside stays
+too. Moving a
 definition shared by several placements moves it in all of them, as Move does. A grounded part
 does not move, and a part that joints hold to something grounded moves only as far as its joints
 allow (below). Dragging any member of a chain joined to nothing grounded moves the whole chain,

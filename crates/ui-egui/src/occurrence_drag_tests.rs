@@ -444,6 +444,31 @@ fn on_active_component_a_nested_subassembly_moves_as_a_group() {
     assert!(status(&h).contains("Active component's parts"), "{}", status(&h));
 }
 
+/// With Drag set to Active component's parts, a free part inside the active component that a joint
+/// ties to a part outside it would carry that part along: nothing moves, and the status line names
+/// the part outside (#30824).
+#[test]
+fn on_active_component_a_part_joined_to_one_outside_stays() {
+    let (mut h, base, holder) = two_parts();
+    run(&mut h, "component.activate", json!({"component": "Free"}));
+    let inner = run(&mut h, "component.create", json!({"name": "Inner"}))["occurrence"].as_u64().expect("occurrence");
+    run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0]}));
+    run(&mut h, "occurrence.ground", json!({"occurrence": base, "grounded": false}));
+    let at = |o: u64| json!({"occurrence": o, "point": [30, 5, 10], "z": [0, 0, 1]});
+    run(&mut h, "joint.create", json!({"type": "revolute", "a": at(base), "b": at(inner), "flip": true, "name": "Hinge"}));
+    run(&mut h, "component.activate", json!({"component": "Free"}));
+    run(&mut h, "assembly.drag_scope", json!({"scope": "active"}));
+    h.frames(3);
+    let paths = [vec![base], vec![holder], vec![holder, inner]];
+    let places = |h: &Harness| paths.iter().map(|p| world(h, p)).collect::<Vec<_>>();
+    let (before, undo) = (places(&h), h.app.session.undo.len());
+    let (a, b) = (screen(&mut h, Vec3::new(45.0, 5.0, 10.0)), screen(&mut h, Vec3::new(45.0, 25.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert_eq!((places(&h), h.app.session.undo.len()), (before, undo));
+    assert!(status(&h).contains("joints would carry Base:1 along"), "{}", status(&h));
+}
+
 /// Align follows the Drag choice as a drag does: on Subassembly, aligning a face of a free part
 /// inside a free subassembly to the base's top moves the part, flush, and leaves the
 /// subassembly's placement exactly where it is.

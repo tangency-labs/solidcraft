@@ -64,6 +64,9 @@ pub(crate) enum Stuck {
     /// Drag is set to Active component's parts and the body is not inside a component placed in
     /// the active one; the name of the part it is in.
     OutsideActive(String),
+    /// Drag is set to Active component's parts and joints would carry along this part, which is
+    /// not inside the active component.
+    JoinedOutside(String),
 }
 
 /// The placement an Assemble-mode drag on `body` moves, with the placements that move with it
@@ -108,7 +111,14 @@ fn active_placement_of(app: &SolveApp, body: &str) -> Result<(Vec<u64>, Vec<Vec<
         let part = app.session.occurrence_placement(&path).map_or_else(|_| body.to_string(), |placement| placement.name);
         return Err(Stuck::OutsideActive(part));
     }
-    outermost_free(app, &path, active.len())
+    let (found, group) = outermost_free(app, &path, active.len())?;
+    // Joints can carry along parts outside the active component, or that component itself: those
+    // stay, so what hangs on them does.
+    if let Some(outside) = group.iter().find(|g| g.len() <= active.len() || !g.starts_with(&active)) {
+        let name = app.session.occurrence_placement(outside).map_or_else(|_| body.to_string(), |placement| placement.name);
+        return Err(Stuck::JoinedOutside(name));
+    }
+    Ok((found, group))
 }
 
 /// The part of `path`, the placement of a pressed body, that joints may move with Drag set to
@@ -150,7 +160,7 @@ pub(crate) fn scoped_placement_of(app: &SolveApp, body: &str) -> Result<(Vec<u64
 
 /// The active component's exact placement path: the one activated, or its first; empty with the
 /// design itself active.
-fn active_path(app: &SolveApp) -> Vec<u64> {
+pub(crate) fn active_path(app: &SolveApp) -> Vec<u64> {
     let s = &app.session;
     if s.active_component == 0 {
         return Vec::new();
@@ -269,6 +279,7 @@ pub fn refuse(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
         Err(Stuck::PlainBody) => tr!(app, "ui.assemble_drag_plain_body", name = &body),
         Err(Stuck::Grounded(name)) => tr!(app, "ui.assemble_drag_grounded", name = &name),
         Err(Stuck::Held(why)) => tr!(app, "ui.assemble_drag_held", why = &crate::i18n::tr_diagnostic(&why)),
+        Err(Stuck::JoinedOutside(name)) => tr!(app, "ui.drag_scope_joined_outside", name = &name),
         Err(Stuck::OutsideActive(name)) => tr!(app, "ui.drag_scope_outside_active", name = &name),
     };
     app.set_localized_status(text, false);

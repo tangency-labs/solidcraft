@@ -1,34 +1,42 @@
 {
   "en": {
     "navbar.drag_scope.active": "Active component's parts",
+    "ui.drag_scope_joined_outside": "Drag is set to Active component's parts: joints would carry {name} along, which is not inside the active component, so nothing moves.",
     "ui.drag_scope_outside_active": "Drag is set to Active component's parts: {name} is not in a component inside the active one, so it stays where it is."
   },
   "ar": {
     "navbar.drag_scope.active": "أجزاء المكوّن النشط",
+    "ui.drag_scope_joined_outside": "السحب مضبوط على أجزاء المكوّن النشط: ستسحب المفاصل معها {name}، وهو ليس داخل المكوّن النشط، لذا لا يتحرك شيء.",
     "ui.drag_scope_outside_active": "السحب مضبوط على أجزاء المكوّن النشط: {name} ليس في مكوّن داخل المكوّن النشط، لذا يبقى في مكانه."
   },
   "de": {
     "navbar.drag_scope.active": "Teile der aktiven Komponente",
+    "ui.drag_scope_joined_outside": "Ziehen ist auf Teile der aktiven Komponente gestellt: Gelenke würden {name} mitnehmen, das nicht in der aktiven Komponente liegt. Deshalb bewegt sich nichts.",
     "ui.drag_scope_outside_active": "Ziehen ist auf Teile der aktiven Komponente gestellt: {name} liegt in keiner Komponente innerhalb der aktiven und bleibt deshalb, wo es ist."
   },
   "he": {
     "navbar.drag_scope.active": "חלקי הרכיב הפעיל",
+    "ui.drag_scope_joined_outside": "הגרירה מוגדרת לחלקי הרכיב הפעיל: המפרקים היו גוררים איתם את {name}, שאינו בתוך הרכיב הפעיל, ולכן דבר אינו זז.",
     "ui.drag_scope_outside_active": "הגרירה מוגדרת לחלקי הרכיב הפעיל: {name} אינו נמצא ברכיב שבתוך הרכיב הפעיל, ולכן הוא נשאר במקומו."
   },
   "ja": {
     "navbar.drag_scope.active": "アクティブなコンポーネントの部品",
+    "ui.drag_scope_joined_outside": "ドラッグがアクティブなコンポーネントの部品に設定されています：ジョイントがアクティブなコンポーネント内にない {name} も一緒に動かすことになるため、何も動きません。",
     "ui.drag_scope_outside_active": "ドラッグがアクティブなコンポーネントの部品に設定されています：{name} はアクティブなコンポーネント内のコンポーネントにないため、その場に留まります。"
   },
   "ko": {
     "navbar.drag_scope.active": "활성 구성 요소의 부품",
+    "ui.drag_scope_joined_outside": "끌기가 활성 구성 요소의 부품으로 설정되어 있습니다: 관절이 활성 구성 요소 안에 없는 {name}도 함께 움직이게 되므로 아무것도 움직이지 않습니다.",
     "ui.drag_scope_outside_active": "끌기가 활성 구성 요소의 부품으로 설정되어 있습니다: {name}은(는) 활성 구성 요소 안의 구성 요소에 없으므로 제자리에 있습니다."
   },
   "vi": {
     "navbar.drag_scope.active": "Các phần của cụm chi tiết đang kích hoạt",
+    "ui.drag_scope_joined_outside": "Kéo đang đặt là Các phần của cụm chi tiết đang kích hoạt: các khớp nối sẽ kéo theo {name}, vốn không nằm trong cụm chi tiết đang kích hoạt, nên không có gì di chuyển.",
     "ui.drag_scope_outside_active": "Kéo đang đặt là Các phần của cụm chi tiết đang kích hoạt: {name} không nằm trong cụm chi tiết nào bên trong cụm chi tiết đang kích hoạt nên giữ nguyên vị trí."
   },
   "zh": {
     "navbar.drag_scope.active": "活动组件的内容",
+    "ui.drag_scope_joined_outside": "拖动设置为活动组件的内容：接头会带动不在活动组件内的 {name}，因此什么都不移动。",
     "ui.drag_scope_outside_active": "拖动设置为活动组件的内容：{name} 不在活动组件内的任何组件中，因此保持不动。"
   }
 }
