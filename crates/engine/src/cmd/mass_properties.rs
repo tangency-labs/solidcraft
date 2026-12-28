@@ -445,8 +445,9 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
         if !closed {
             return Shape { closed, volume: 0.0, centroid: Vec3::ZERO, gyration: None, measure_error: None, inertia_error: None };
         }
-        let sheet = state.surface_sheets.iter().find(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty());
-        let volume_centroid: Result<(f64, Vec3)> = if sheet.is_some() {
+        // A sheet's perforation holes, or those a linked body carries from its design.
+        let holes = state.perforation_holes(body);
+        let volume_centroid: Result<(f64, Vec3)> = if holes.is_some() {
             super::inspect::measure_body(body, Some(state)).map(|measured| (measured.volume, measured.centroid))
         } else {
             solidcraft_kernel::measure_mass(&body.body).map(|measured| (measured.volume, measured.centroid)).map_err(EngineError::from)
@@ -466,8 +467,8 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
         };
         let (gyration, inertia_error) = match solidcraft_io::inertia_properties(&body.body) {
             Ok(Some(mut moments)) => {
-                if let Some(sheet) = sheet {
-                    match sheet.correct_perforation_mass_properties(&mut moments, &IDENTITY) {
+                if let Some(holes) = holes {
+                    match holes.correct_mass_properties(&mut moments, &IDENTITY) {
                         Ok(()) => (moments.gyration(), None),
                         Err(err) => (None, Some(err.to_string())),
                     }

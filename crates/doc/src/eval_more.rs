@@ -244,10 +244,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let i = st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
                 if let Some(mb) = st.bodies.get_mut(i) {
                     let nb = kernel::transform_matrix(&mb.body, m)?;
+                    // What a linked design's perforation holes take off the body moves with it.
+                    let holes = mb.holes_taken_off.as_deref().and_then(|holes| holes.moved(&m)).map(std::sync::Arc::new);
                     // A rigid alignment keeps each face's identity. Carry the transform's
                     // exact history, as Move does, instead of naming the result by overlap
                     // with the body still at its old position (#20288).
                     *mb = mb.remade(Traced::step(nb, &[&mb.traced()]));
+                    mb.holes_taken_off = holes;
                     crate::body_transfer_sheet::move_surface_sheet(&mut st.surface_sheets, mb, &m)?;
                 }
             }

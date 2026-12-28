@@ -462,9 +462,11 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
     let names = by_new_index(&slots, &f.body_names);
     let links = (!f.link_faces.is_empty()).then(|| by_new_index(&slots, &f.link_faces));
     let threads = (!f.link_threads.is_empty()).then(|| by_new_index(&slots, &f.link_threads));
+    let holes = (!f.link_holes.is_empty()).then(|| by_new_index(&slots, &f.link_holes));
     let unchanged = names == f.body_names
         && links.as_ref().is_none_or(|l| *l == *f.link_faces)
         && threads.as_ref().is_none_or(|t| *t == f.link_threads)
+        && holes.as_ref().is_none_or(|h| *h == f.link_holes)
         && matches!(&f.kind, FeatureKind::Import { components, skip: stored, .. } if *components == tree && *stored == skip);
     if unchanged {
         return false;
@@ -475,6 +477,9 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
     }
     if let Some(threads) = threads {
         f.link_threads = threads;
+    }
+    if let Some(holes) = holes {
+        f.link_holes = holes;
     }
     if let FeatureKind::Import { components, skip: stored, .. } = &mut f.kind {
         *components = tree;

@@ -314,17 +314,11 @@ pub(super) fn measure_body(
 ) -> Result<solidcraft_kernel::BodyMeasure> {
     let mut measured = b.measure()?;
     // A sheet's perforation fields (#732): their holes, which the body does not have, come off
-    // what it measures.
+    // what it measures, and so do those a linked body carries from its design.
     if let Some(state) = definitions
-        && let Some(sheet) = state.surface_sheets.iter().find(|sheet| sheet.body == b.definition_name() && !sheet.perforations.is_empty())
+        && let Some(holes) = state.perforation_holes(b)
     {
-        let definition = state.body(b.definition_name()).ok_or_else(|| EngineError::Other(format!("missing sheet body `{}`", sheet.body)))?;
-        // A body transfer moves the geometry and sheet metadata together. Apply only
-        // the placement relative to the current definition, so holes move once.
-        let inverse = solidcraft_doc::mat_inverse(&definition.source_transform)
-            .ok_or_else(|| EngineError::Other(format!("invalid sheet placement for `{}`", sheet.body)))?;
-        let placement = solidcraft_doc::mat_mul(&b.source_transform, &inverse);
-        sheet.correct_perforation_properties(&mut measured, &placement)?;
+        holes.correct_properties(&mut measured, &state.placed_from_definition(b)?)?;
     }
     Ok(measured)
 }

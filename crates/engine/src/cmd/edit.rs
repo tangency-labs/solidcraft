@@ -2513,6 +2513,7 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
             ("records", "the imported B-rep records (a linked design's bodies)"),
             ("link_faces", "the names a linked design gives its bodies' faces, by body (Update Links keeps them)"),
             ("link_threads", "the cosmetic threads carried with a linked design's bodies"),
+            ("link_holes", "what a linked design's perforation holes take off its bodies"),
         ],
         FeatureKind::MeshImport { .. } => &[("meshes", "the imported meshes")],
         _ => &[],

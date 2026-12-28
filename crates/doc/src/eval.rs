@@ -9,7 +9,7 @@ mod overlap;
 #[path = "eval_parallel.rs"]
 mod parallel;
 #[path = "placed_mesh.rs"]
-mod placed_mesh;
+pub(crate) mod placed_mesh;
 #[path = "placement_reuse.rs"]
 mod placement_reuse;
 #[path = "eval_plane_trim.rs"]
@@ -205,6 +205,11 @@ pub struct ModelBody {
     pub kept_removed: bool,
     /// The look it was imported with, carried through later features.
     pub imported: Option<Arc<crate::appearance::ImportedLook>>,
+    /// What the perforation holes it does not have take off what it measures, in its own frame,
+    /// carried from the design it is linked from ([`crate::HolesTakenOff`]). A move takes it
+    /// along; a feature that changes the body's shape otherwise leaves the body without it, and
+    /// says so ([`note_lost_holes`]).
+    pub(crate) holes_taken_off: Option<Arc<crate::HolesTakenOff>>,
     /// A component's envelope (a Bounding Solid of its contents): a stand-in for checks, never
     /// one of the bodies a feature works on unless the feature names it (not by `*`, nor by
     /// naming none).
@@ -654,6 +659,7 @@ impl ModelBody {
             separated_from: None,
             kept_removed: false,
             imported: None,
+            holes_taken_off: None,
             envelope: false,
             sheet: false,
             bytes: 0,
@@ -6309,6 +6315,7 @@ impl ImportLayout {
         for source in kept {
             let mut body = ModelBody::new(source.name.clone(), source.body.clone(), f.id);
             body.made = source.made.clone();
+            body.holes_taken_off = source.holes_taken_off.clone();
             st.bodies.push(body);
         }
         true
@@ -6436,6 +6443,7 @@ fn keep_import(last: &LastImport, f: &Feature, e: &DocError, st: &mut ModelState
     for was in bodies {
         let mut body = ModelBody::new(was.name.clone(), was.body.clone(), f.id);
         body.made = was.made.clone();
+        body.holes_taken_off = was.holes_taken_off.clone();
         st.bodies.push(body);
     }
     Some(format!("this import keeps the shape it had: its file could not be read again ({e})"))
@@ -6845,6 +6853,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         made_component,
         link_faces,
         link_threads,
+        link_holes,
         require_sheet_faces,
         touching,
         keep_removed,
@@ -6891,6 +6900,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
+        && *link_holes == b.link_holes
         && *require_sheet_faces == b.require_sheet_faces
         && *touching == b.touching
         && *keep_removed == b.keep_removed
@@ -14526,6 +14536,7 @@ impl Model {
                     track_altered_sheets(&state, &mut next, f, &mut warning);
                     settle_saved_sheet(&mut next, f);
                     note_join_apart(doc, &state, &next, f, &mut warning);
+                    note_lost_holes(&state, &next, f, &mut warning);
                     note_cut_cavity(doc, &state, &next, f, &mut warning);
                 }
                 // What it cut from a sheet made from surfaces goes into the sheet's records (see
@@ -16937,6 +16948,23 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
             append_warning(
                 warning,
                 format!("`{}` is rebuilt from its sheet metal features: what {lost} changed is not kept (not supported yet)", sk.body),
+            );
+        }
+    }
+}
+
+/// A body that carries what its linked design's perforation holes take off it
+/// ([`ModelBody::holes_taken_off`]) and whose shape feature `f` changed other than by moving it
+/// is left without: the holes are no longer taken off what it measures, which is said.
+fn note_lost_holes(before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
+    for was in before.bodies.iter().filter(|b| b.holes_taken_off.is_some()) {
+        if after.body(&was.name).is_some_and(|now| now.holes_taken_off.is_none()) {
+            append_warning(
+                warning,
+                format!(
+                    "{} changed `{}`: the holes its linked design's perforations leave out of it are no longer taken off what it measures (not supported yet)",
+                    f.name, was.name
+                ),
             );
         }
     }
@@ -43573,11 +43601,17 @@ fn eval_feature_kind(
                     thread.body.clone_from(&name);
                     st.threads.push(thread);
                 }
+                // What the linked design's perforation holes take off the body there.
+                let holes = f.link_holes.get(k).copied().flatten();
+                if holes.is_some_and(|holes| !holes.is_readable()) {
+                    return Err(DocError::Invalid("invalid perforation record in linked body".into()));
+                }
                 built_names.push(name.clone());
                 let mut made = ModelBody::traced_new(name, b, f.id);
                 if let Some(was) = was.filter(|was| matches!(was.made, crate::lineage::Made::Traced(_))) {
                     made.made = was.made.clone();
                 }
+                made.holes_taken_off = holes.map(Arc::new);
                 st.bodies.push(made);
             }
             // What is said of a part that stays as it was takes the place of what is wrong with
@@ -43928,6 +43962,8 @@ fn moved_in_place(body: &ModelBody, moved: Body, motion: &Mat) -> ModelBody {
     out.source_name = body.source_name.clone();
     out.support_frame = Some(std::sync::Arc::new(crate::mat_mul(motion, &body.support_frame())));
     out.repair_issue = body.repair_issue.clone();
+    // What a linked design's perforation holes take off the body moves with it.
+    out.holes_taken_off = body.holes_taken_off.as_deref().and_then(|holes| holes.moved(motion)).map(Arc::new);
     out
 }
 
@@ -45446,6 +45482,7 @@ fn world_state_placed(
             // A placed copy is what its definition is: a closed surface stays a surface (#35999).
             placed.sheet = b.sheet;
             placed.imported = b.imported.clone();
+            placed.holes_taken_off = b.holes_taken_off.clone();
             placed.repair_issue = b.repair_issue.clone();
             // Placement preserves topology: face ownership remains that of the
             // source model, including modifiers on component instances.

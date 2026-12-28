@@ -540,21 +540,17 @@ fn same_copy_as_seed<'a>(
             }
         }
     }
+    // The holes of a sheet's perforations, or those a linked body carries from its design.
+    let perforation_volume = |body: &ModelBody| crate::PerforationHoles::of(sheets, &body.name, body).map(|holes| holes.volume().ok());
+    let same_perforations = match (perforation_volume(copy), perforation_volume(seed)) {
+        (None, None) => true,
+        (Some(Some(a)), Some(Some(b))) => same_mass(a, b),
+        _ => false,
+    };
+    if !same_perforations {
+        return false;
+    }
     if !sheets.is_empty() {
-        let perforation_volume = |name: &str| {
-            sheets
-                .iter()
-                .find(|sheet| sheet.body == name && !sheet.perforations.is_empty())
-                .map(|sheet| crate::sheet_surface_perforation::hole_masses(sheet).ok().map(|holes| holes.iter().map(|h| h.volume).sum::<f64>()))
-        };
-        let same_perforations = match (perforation_volume(&copy.name), perforation_volume(&seed.name)) {
-            (None, None) => true,
-            (Some(Some(a)), Some(Some(b))) => same_mass(a, b),
-            _ => false,
-        };
-        if !same_perforations {
-            return false;
-        }
         let hardware = |name: &str| {
             let mut out = Vec::new();
             for sheet in sheets.iter().filter(|s| s.body == name) {
@@ -1237,8 +1233,9 @@ impl<'a> Tree<'a> {
     /// What one body weighs, in grams: its volume, measured once for the model
     /// ([`ModelBody::volume`]), scaled by a body offset as the offset scales what is drawn (a
     /// damaged file's scaled offset weighs what is drawn). A sheet's perforation holes, which its
-    /// body does not have, come off it, as the physical properties take them off; holes that
-    /// can't be worked out leave the mass unknown.
+    /// body does not have, come off it, as the physical properties take them off, and so do those
+    /// a linked body carries from its design; holes that can't be worked out leave the mass
+    /// unknown.
     fn measure(&self, body: &ModelBody) -> Weighed {
         // A body left out of the mass (`body.mass`) weighs nothing, as far as is known.
         if !self.doc.adds_mass(&body.name) {
@@ -1250,8 +1247,8 @@ impl<'a> Tree<'a> {
             return Some((0.0, 1));
         }
         let scale = self.doc.model_body_offset(body).map_or(1.0, crate::mat_volume_scale);
-        let holes: f64 = match self.sheets.iter().find(|sheet| sheet.body == body.name && !sheet.perforations.is_empty()) {
-            Some(sheet) => crate::sheet_surface_perforation::hole_masses(sheet).ok()?.iter().map(|hole| hole.volume).sum(),
+        let holes: f64 = match crate::PerforationHoles::of(self.sheets, &body.name, body) {
+            Some(holes) => holes.volume().ok()?,
             None => 0.0,
         };
         // A negative volume (a body inside out) is unknown, never a negative mass. So is what an

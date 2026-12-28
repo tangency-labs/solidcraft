@@ -4365,6 +4365,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
+                link_holes: Vec::new(),
                 touching: w.touching,
                 keep_removed: false,
                 kept_names: Vec::new(),
@@ -4432,6 +4433,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         link_threads: Vec<Vec<crate::ThreadInfo>>,
         #[serde(default)]
+        link_holes: Vec<Option<crate::HolesTakenOff>>,
+        #[serde(default)]
         touching: crate::document::Touching,
         #[serde(default)]
         profile_frame: Option<crate::Mat>,
@@ -4481,6 +4484,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
+                link_holes: w.link_holes,
                 touching: w.touching,
                 keep_removed: false,
                 kept_names: Vec::new(),
@@ -4594,6 +4598,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
+                link_holes: Vec::new(),
                 touching: w.touching,
                 keep_removed: false,
                 kept_names: Vec::new(),

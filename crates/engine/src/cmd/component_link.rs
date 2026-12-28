@@ -1688,6 +1688,9 @@ struct SourceProperties {
     massless: bool,
     /// The mass the design gives this body with `body.mass` (kg).
     mass: Option<f64>,
+    /// What the design's perforation holes take off this body there, in the frame the design
+    /// shows it in, which the link's Import keeps it in (`Feature::link_holes`).
+    holes: Option<solidcraft_doc::HolesTakenOff>,
 }
 
 struct LruNode<K, V> {
@@ -3815,7 +3818,20 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             let folder = part.doc.model_body_group_path(source);
             let massless = !part.doc.adds_mass(key);
             let mass = part.doc.body_mass(key);
-            SourceProperties { material, definition, contact, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, massless, mass }
+            SourceProperties {
+                material,
+                definition,
+                contact,
+                appearance,
+                faces,
+                threads: Vec::new(),
+                hidden,
+                hidden_at,
+                folder,
+                massless,
+                mass,
+                holes: None,
+            }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -3825,6 +3841,32 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     let mut threads: std::collections::HashMap<&str, Vec<solidcraft_doc::ThreadInfo>> = std::collections::HashMap::new();
     for thread in &world.threads {
         threads.entry(&thread.body).or_default().push(thread.clone());
+    }
+    // What each body's perforation holes take off it in the design, where the design shows it.
+    let definitions = part.model.state();
+    for (source, properties) in sources.iter().zip(&mut properties) {
+        let holes = match definitions.holes_taken_off(source) {
+            Ok(holes) => holes,
+            Err(e) => {
+                feature.warnings.push(format!(
+                    "the perforation holes of {} are not taken off its mass here: they can't be worked out in its design ({e})",
+                    source.name
+                ));
+                continue;
+            }
+        };
+        if holes.is_none() {
+            continue;
+        }
+        if counts.get(source.name.as_str()) == Some(&1) {
+            properties.holes = holes;
+        } else {
+            // What they take off is the whole body's: a part of it given to each lump would be made up.
+            feature.warnings.push(format!(
+                "the perforation holes of {} are not taken off its mass here because the source body was split into several bodies",
+                source.name
+            ));
+        }
     }
     for (source, properties) in sources.iter().zip(&mut properties) {
         let Some(records) = threads.remove(source.name.as_str()) else { continue };
@@ -4609,6 +4651,10 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
     {
         feature.link_threads = threads;
         changed = true;
+    }
+    // Opening a design must not change what it weighs: Update Links takes them then.
+    if take_mass {
+        changed |= apply_link_holes(s, link.feature, sources);
     }
     let mut appearance_changes: Vec<(String, Option<solidcraft_doc::appearance::Look>)> = Vec::new();
     let mut mass_changes: Vec<(&str, solidcraft_doc::MassChoice)> = Vec::new();
@@ -5930,6 +5976,9 @@ struct ApplyContext<'a> {
     /// Links whose bodies changed and whose design's components are kept: their placements are
     /// synced once the refresh has the new bodies.
     tree_queue: &'a mut Vec<(usize, u64, u64, tree::SourceTree, tree::Keep, Option<std::sync::Arc<solidcraft_doc::ModelState>>)>,
+    /// Whether the links take what their designs say of their bodies' mass: not while a design
+    /// opens ([`settle_old_links`]), which must not change what it weighs.
+    take_mass: bool,
 }
 
 fn link_threads_for(sources: &[SourceProperties]) -> Vec<Vec<solidcraft_doc::ThreadInfo>> {
@@ -5946,6 +5995,21 @@ fn apply_link_threads(s: &mut Session, feature: u64, sources: &[SourceProperties
     } else {
         false
     }
+}
+
+/// Gives the Import `feature` of a link what its design's perforation holes take off each of its
+/// bodies there (`Feature::link_holes`), so the bodies weigh what they weigh in the design.
+/// Whether that changed it.
+fn apply_link_holes(s: &mut Session, feature: u64, sources: &[SourceProperties]) -> bool {
+    let holes: Vec<Option<solidcraft_doc::HolesTakenOff>> =
+        if sources.iter().any(|source| source.holes.is_some()) { sources.iter().map(|source| source.holes).collect() } else { Vec::new() };
+    if s.doc.feature(feature).is_some_and(|f| f.link_holes != holes)
+        && let Some(f) = s.doc_mut().feature_mut(feature)
+    {
+        f.link_holes = holes;
+        return true;
+    }
+    false
 }
 
 fn eval_job_sequential(job: &EvalJob, validation: solidcraft_kernel::Validation) -> std::result::Result<EvaluatedLink, String> {
@@ -6009,11 +6073,12 @@ fn apply_evaluated_link(
     if mesh_changed {
         *ctx.needs_first_refresh = true;
     }
-    let threads_changed = apply_link_threads(ctx.s, link.feature, &eval.properties);
-    if threads_changed {
+    let holes_changed = ctx.take_mass && apply_link_holes(ctx.s, link.feature, &eval.properties);
+    let carried_changed = apply_link_threads(ctx.s, link.feature, &eval.properties) || holes_changed;
+    if carried_changed {
         *ctx.needs_first_refresh = true;
     }
-    let took = mesh_changed || threads_changed || took;
+    let took = mesh_changed || carried_changed || took;
     let same = matches!(&eval.kind, FeatureKind::Import { step, records, .. } if *step == old.0 && *records == old.1);
     let kept = ctx.s.doc.feature(link.feature).map(|f| &*f.link_faces);
     if same && kept == Some(&eval.faces) {
@@ -6660,6 +6725,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                     needs_first_refresh: &mut needs_first_refresh,
                     step_queue: &mut step_queue,
                     tree_queue: &mut tree_queue,
+                    take_mass: !only_if_unchanged,
                 };
                 let keep = tree::Keep::of(link.tree.as_ref());
                 apply_evaluated_link(
@@ -6739,11 +6805,12 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                     // cached geometry says nothing about this link's inherited properties.
                     let (took, kept) = inherit_metadata(s, comp, &metadata);
                     link_warnings[slot].extend(kept);
-                    let threads_changed = apply_link_threads(s, link.feature, &properties);
-                    if threads_changed {
+                    let holes_changed = !only_if_unchanged && apply_link_holes(s, link.feature, &properties);
+                    let carried_changed = apply_link_threads(s, link.feature, &properties) || holes_changed;
+                    if carried_changed {
                         needs_first_refresh = true;
                     }
-                    post_entries.push(PostRefreshEntry::Inherit { comp, cname, properties, changed: took || threads_changed });
+                    post_entries.push(PostRefreshEntry::Inherit { comp, cname, properties, changed: took || carried_changed });
                     read_components.push(comp);
                     continue;
                 }
@@ -6836,6 +6903,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                     needs_first_refresh: &mut needs_first_refresh,
                     step_queue: &mut step_queue,
                     tree_queue: &mut tree_queue,
+                    take_mass: !only_if_unchanged,
                 };
                 apply_evaluated_link(&mut ctx, slot, comp, cname, &link, &old, &file, before, eval, tree::Keep::of(link.tree.as_ref()))?;
             }

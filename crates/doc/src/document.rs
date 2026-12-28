@@ -7847,6 +7847,11 @@ pub struct Feature {
     /// coordinates are in the imported geometry's frame; evaluation assigns local identities.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub link_threads: Vec<Vec<crate::ThreadInfo>>,
+    /// What the holes of perforation fields take off each body of a linked Import in its design,
+    /// by the file's body index, in the imported geometry's frame ([`crate::HolesTakenOff`]): the
+    /// body weighs here what it weighs there. Empty when no body has any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_holes: Vec<Option<crate::HolesTakenOff>>,
     /// What a join of this feature makes of pieces that share no face: those that touch along an
     /// edge or at a point become separate bodies and those that touch nothing stay one body (the
     /// default), or every piece stays one body.
@@ -11414,6 +11419,7 @@ impl Document {
             made_component: None,
             link_faces: Default::default(),
             link_threads: Vec::new(),
+            link_holes: Vec::new(),
             touching: Touching::Separate,
             keep_removed: false,
             kept_names: Vec::new(),

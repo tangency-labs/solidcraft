@@ -625,8 +625,8 @@ fn measure_together(
         }
         let body = state.bodies.get(i)?;
         let mut measured = solidcraft_io::inertia_properties(&body.body).ok().flatten()?;
-        if let Some(sheet) = state.surface_sheets.iter().find(|sheet| sheet.body == body.definition_name()) {
-            sheet.correct_perforation_mass_properties(&mut measured, &solidcraft_doc::IDENTITY).ok()?;
+        if let Some(holes) = state.perforation_holes(body) {
+            holes.correct_mass_properties(&mut measured, &solidcraft_doc::IDENTITY).ok()?;
         }
         measured.gyration()
     });
@@ -747,13 +747,13 @@ fn measure_together(
         // the centre, the box and the counts are the placed body's.
         let mut body_volume = body.volume().map_or(measured.volume, |v| v * solidcraft_doc::mat_volume_scale(&transform));
         // A sheet's perforation fields (#732): their holes, which the body does not have,
-        // come off what it measures.
-        if let Some(sheet) = state.surface_sheets.iter().find(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty()) {
+        // come off what it measures, and so do those a linked body carries from its design.
+        if let Some(holes) = state.perforation_holes(body) {
             let mut corrected = body.measure()?;
             corrected.volume = measured.volume;
             corrected.area = measured.area;
             corrected.centroid = measured.centroid;
-            sheet.correct_perforation_properties(&mut corrected, &transform)?;
+            holes.correct_properties(&mut corrected, &transform)?;
             measured.volume = corrected.volume;
             measured.area = corrected.area;
             measured.centroid = corrected.centroid;

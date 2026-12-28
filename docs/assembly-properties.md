@@ -92,6 +92,11 @@ The inertia tensor also removes each analytic hole cylinder, including its offse
 sheet's center of mass.
 Measuring a perforated sheet after scaling or shearing its metadata is not supported and
 returns an error. Rigid and mirrored placements preserve the analytic hole dimensions.
+A sheet linked from its design (Insert Design, Extract to File) weighs what it weighs there:
+the link carries what the holes take off each body (their volume, area, centroid and inertia,
+in the linked Import's `link_holes`), the same correction takes it off, and Update Links
+follows the design. A Move, Align or body transfer of the linked body carries it along; a
+feature that changes the body's shape otherwise drops it, with a warning.
 
 ## Moment of inertia
 

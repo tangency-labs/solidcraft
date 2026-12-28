@@ -5544,106 +5544,14 @@ impl SurfaceSheet {
     /// [`crate::sheet_surface_perforation`]). `placement` maps the sheet's geometry into the
     /// measurement's frame. The bounds and the topology stay as measured.
     pub fn correct_perforation_properties(&self, measured: &mut solidcraft_kernel::BodyMeasure, placement: &crate::Mat) -> Result<()> {
-        let (mut removed, mut area_delta, mut moment_delta) = (0.0, 0.0, Vec3::ZERO);
-        self.visit_perforation_holes(placement, |center, volume, area, _| {
-            removed += volume;
-            area_delta += area;
-            // From the measured centre, so that a far placement keeps its digits.
-            moment_delta += (measured.centroid - center) * volume;
-        })?;
-        if removed == 0.0 {
-            return Ok(());
-        }
-        let volume = measured.volume - removed;
-        let area = measured.area + area_delta;
-        let centroid = measured.centroid + moment_delta / volume;
-        if !(volume.is_finite() && volume > 0.0 && area.is_finite() && area >= 0.0 && centroid.is_finite()) {
-            return Err(DocError::Invalid(format!("invalid perforation physical properties for `{}`", self.body)));
-        }
-        measured.volume = volume;
-        measured.area = area;
-        measured.centroid = centroid;
-        Ok(())
+        crate::PerforationHoles::Sheet(self).correct_properties(measured, placement)
     }
 
     /// `measured`, the mass properties of this sheet's body at unit density (its inertia about
     /// its centroid), with the same holes taken off as [`Self::correct_perforation_properties`]
     /// takes.
     pub fn correct_perforation_mass_properties(&self, measured: &mut solidcraft_geom::MassProperties, placement: &crate::Mat) -> Result<()> {
-        use solidcraft_geom::inertia;
-        let (mut removed, mut moment_delta, mut removed_inertia) = (0.0, Vec3::ZERO, [[0.0; 3]; 3]);
-        self.visit_perforation_holes(placement, |center, volume, _, own| {
-            let delta = measured.centroid - center;
-            removed += volume;
-            moment_delta += delta * volume;
-            let about_center = inertia::shifted(&own, volume, delta);
-            for (row, hole) in removed_inertia.iter_mut().zip(about_center) {
-                for (value, h) in row.iter_mut().zip(hole) {
-                    *value += h;
-                }
-            }
-        })?;
-        if removed == 0.0 {
-            return Ok(());
-        }
-        let volume = measured.volume - removed;
-        let delta = moment_delta / volume;
-        let centroid = measured.centroid + delta;
-        let mut tensor = measured.inertia;
-        for (row, hole) in tensor.iter_mut().zip(removed_inertia) {
-            for (value, h) in row.iter_mut().zip(hole) {
-                *value -= h;
-            }
-        }
-        // From the old centre to the new one: the parallel-axis term taken back.
-        let tensor = inertia::shifted(&tensor, -volume, delta);
-        if !(volume.is_finite() && volume > 0.0 && centroid.is_finite() && tensor.iter().flatten().all(|v| v.is_finite())) {
-            return Err(DocError::Invalid(format!("invalid perforation inertia for `{}`", self.body)));
-        }
-        measured.volume = volume;
-        measured.centroid = centroid;
-        measured.inertia = tensor;
-        Ok(())
-    }
-
-    /// Each hole of the perforation fields as what it takes out of the body (see
-    /// [`crate::sheet_surface_perforation`]), in the frame `placement` maps the sheet into: its
-    /// centroid, volume, the area its walls add to the body's faces less the area it opens in
-    /// them, and its inertia about its centroid at unit density. Refused: a placement that scales
-    /// or shears, and the holes `hole_masses` refuses.
-    fn visit_perforation_holes(
-        &self,
-        placement: &crate::Mat,
-        mut visit: impl FnMut(Vec3, f64, f64, solidcraft_geom::inertia::Tensor3),
-    ) -> Result<()> {
-        if self.perforations.is_empty() {
-            return Ok(());
-        }
-        if placement.iter().flatten().any(|v| !v.is_finite()) {
-            return Err(DocError::Invalid(format!("invalid perforation physical properties for `{}`", self.body)));
-        }
-        let [x, y, z] = [0, 1, 2].map(|i| Vec3::new(placement[i][0], placement[i][1], placement[i][2]));
-        let rigid = placement[0][3] == 0.0
-            && placement[1][3] == 0.0
-            && placement[2][3] == 0.0
-            && placement[3][3] == 1.0
-            && [x, y, z].iter().all(|a| (a.dot(*a) - 1.0).abs() < 1e-9)
-            && x.dot(y).abs() < 1e-9
-            && x.dot(z).abs() < 1e-9
-            && y.dot(z).abs() < 1e-9;
-        if !rigid {
-            return Err(DocError::Invalid("not supported yet: perforation physical properties under scale or shear".into()));
-        }
-        let rotation = [0, 1, 2].map(|r| [0, 1, 2].map(|c| placement[c][r]));
-        for hole in crate::sheet_surface_perforation::hole_masses(self)? {
-            visit(
-                crate::apply_point(placement, hole.centroid),
-                hole.volume,
-                hole.area,
-                solidcraft_geom::inertia::transformed(&hole.inertia, &rotation),
-            );
-        }
-        Ok(())
+        crate::PerforationHoles::Sheet(self).correct_mass_properties(measured, placement)
     }
 
     /// The sheet with its flat as a flat pattern is read: seen from the sheet's surface, the side

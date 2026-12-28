@@ -600,7 +600,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             let m = body.mesh();
             let tris: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).collect();
             let definitions = s.model.state();
-            let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty());
+            let perforated = definitions.perforation_holes(body).is_some();
             // The body's exact volume, as the body list of `inspect.measure` gives it (#9086), not
             // the display mesh's, which runs inside every curved face. A perforated sheet has no
             // other volume; any other body the kernel cannot measure keeps its mesh's, so a

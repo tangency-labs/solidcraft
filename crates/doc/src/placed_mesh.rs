@@ -665,7 +665,7 @@ impl PlacedMeasure {
 
 /// Only proper rotations and translations preserve triangle winding, normal lengths and the
 /// reference chord tolerance. Scale, shear, reflection and malformed matrices use the mesher.
-fn proper_rigid(m: &crate::Mat) -> bool {
+pub(crate) fn proper_rigid(m: &crate::Mat) -> bool {
     if m.iter().flatten().any(|v| !v.is_finite()) || m[0][3] != 0. || m[1][3] != 0. || m[2][3] != 0. || m[3][3] != 1. {
         return false;
     }

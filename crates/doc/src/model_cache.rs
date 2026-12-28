@@ -414,6 +414,7 @@ struct BodyKey {
     mesh: usize,
     names: usize,
     imported: usize,
+    holes_taken_off: usize,
     repair_issue: usize,
     key: u64,
     feature: u64,
@@ -443,6 +444,7 @@ impl BodyKey {
             mesh: Arc::as_ptr(&b.mesh) as usize,
             names: b.names.id(),
             imported: b.imported.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize),
+            holes_taken_off: b.holes_taken_off.as_ref().map_or(0, |h| Arc::as_ptr(h) as usize),
             repair_issue: b.repair_issue.as_ref().map_or(0, |i| Arc::as_ptr(i) as usize),
             key: b.key,
             feature: b.feature,
@@ -686,6 +688,10 @@ impl Writer {
                 r["imported"]["name"] = json!(look.name);
                 r["imported"]["face_names"] = json!(look.face_names);
             }
+        }
+        // What a linked design's perforation holes take off the body.
+        if let Some(holes) = &b.holes_taken_off {
+            r["holes_taken_off"] = serde_json::to_value(holes.as_ref()).ok()?;
         }
         if let Some(issue) = &b.repair_issue {
             r["repair_issue"] = serde_json::to_value(issue.as_ref()).ok()?;
@@ -1423,6 +1429,13 @@ impl SavedModel {
                     name: colour_name(look.get("name"))?,
                     face_names: face_names.into_iter().filter_map(|(face, name)| Some((face, solidcraft_kernel::colour_name(&name)?))).collect(),
                 }));
+            }
+            if let Some(holes) = r.get("holes_taken_off") {
+                let holes: crate::HolesTakenOff = decode(holes).map_err(|_| bad("saved model: perforation holes"))?;
+                if !holes.is_readable() {
+                    return Err(bad("saved model: perforation holes"));
+                }
+                b.holes_taken_off = Some(Arc::new(holes));
             }
             if let Some(issue) = r.get("repair_issue") {
                 let issue: kernel::ImportIssue = decode(issue).map_err(|_| bad("saved model: repair issue"))?;

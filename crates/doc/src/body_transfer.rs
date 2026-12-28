@@ -100,6 +100,8 @@ pub(crate) fn evaluate(doc: &Document, st: &mut ModelState, bodies: &[String], f
         body.source_transform = crate::mat_mul(&transform, &old.source_transform).into();
         body.support_frame = old.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(&transform, s)));
         body.imported = old.imported.clone();
+        // What a linked design's perforation holes take off the body moves with it.
+        body.holes_taken_off = old.holes_taken_off.as_deref().and_then(|holes| holes.moved(&transform)).map(std::sync::Arc::new);
         body.repair_issue = old.repair_issue.clone();
         body.names = crate::naming::NameCell::same(old);
         body.drawn_as_moved(old, &transform);

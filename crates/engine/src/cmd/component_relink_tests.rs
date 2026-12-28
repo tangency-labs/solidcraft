@@ -1955,6 +1955,130 @@ fn a_body_given_a_mass_weighs_it_where_its_design_is_linked() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A saved design of an 80 x 60 x 2 steel sheet in a component `Guard`, perforated with holes of
+/// diameter 4 every `pitch` mm, staggered, which the solid leaves out (`sheet.perforate`, `cut:
+/// annotate`): they come off what the sheet measures. The rows are 6 mm in from the edges (the
+/// radius and a margin of the diameter). With a pitch of 10, 42 holes: rows at y = 6 + 5√3 k
+/// (k = 0 to 5), at x = 6 to 66 on the even rows and 11 to 71 on the odd ones. With 20, 11 holes:
+/// rows at y = 6 + 10√3 k (k = 0 to 2), at x = 6 to 66 and 16 to 56.
+fn perforated_sheet(path: &Path, pitch: u32) -> Session {
+    let mut part = Session::default();
+    run(&mut part, "sheet.manage_rules", json!({"name": "R1", "thickness": 2, "bend_radius": 2, "active": true}));
+    run(&mut part, "component.create", json!({"name": "Guard", "parent": 0}));
+    run(&mut part, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut part, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 60]}));
+    run(&mut part, "sketch.finish", json!({}));
+    run(&mut part, "sheet.flange", json!({"sketch": "Outline", "body_name": "Sheet"}));
+    run(&mut part, "material.assign", json!({"bodies": ["Sheet"], "material": "Steel"}));
+    run(&mut part, "sheet.perforate", json!({"diameter": 4, "pitch": pitch, "pattern": "staggered"}));
+    run(&mut part, "component.activate", json!({"component": 0}));
+    run(&mut part, "file.save", json!({"path": path}));
+    part
+}
+
+/// The volume (mm³), mass (g) and centre of mass of the body `name` as `inspect.measure` gives them.
+fn measured_body(s: &mut Session, name: &str) -> (f64, f64, [f64; 3]) {
+    let m = run(s, "inspect.measure", json!({}));
+    let b = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{m}"));
+    let c = &b["center_of_mass"];
+    let at = |i: usize| c[i].as_f64().unwrap();
+    (b["volume_mm3"].as_f64().unwrap(), b["mass_g"].as_f64().unwrap(), [at(0), at(1), at(2)])
+}
+
+/// #42640: a sheet weighs where its design is linked what it weighs in that design, with the holes
+/// of its perforations, which its solid leaves out, taken off: linked flat or keeping the design's
+/// components, placed elsewhere, through an assembly that is linked itself, after Extract to File,
+/// and as Update Links follows the design. A mass set by hand and a body left out of the mass still
+/// come through as they are. By hand, for the 42 holes of [`perforated_sheet`] (8π mm³ each):
+/// 9600 − 336π mm³, 7.85 g/cm³ of it. Their centres sum to 1617 along x and to
+/// 7 (6·6 + 5√3·15) = 7 (36 + 75√3) along y, so the centre of mass is
+/// ((384000 − 8π·1617), (288000 − 8π·7 (36 + 75√3)), 9600 − 336π) / (9600 − 336π).
+#[test]
+fn a_perforated_sheet_weighs_where_its_design_is_linked_what_it_weighs_there() {
+    use std::f64::consts::PI;
+    let dir = folder("perforated");
+    let file = dir.join("guard.solidcraft");
+    let mut part = perforated_sheet(&file, 10);
+    let volume = 9600.0 - 336.0 * PI;
+    let grams = 7.85e-3 * volume;
+    let centre = [(384_000.0 - 8.0 * PI * 1617.0) / volume, (288_000.0 - 8.0 * PI * 7.0 * (36.0 + 75.0 * 3f64.sqrt())) / volume, 1.0];
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+    let at = |got: [f64; 3], shift: [f64; 3]| (0..3).all(|i| (got[i] - centre[i] - shift[i]).abs() < 1e-7);
+    let (v, g, c) = measured_body(&mut part, "Sheet");
+    assert!(near(v, volume) && near(g, grams) && at(c, [0.0; 3]), "in its own design: {v} mm³, {g} g, {c:?}");
+
+    for structure in [false, true] {
+        let mut s = Session::default();
+        let linked = run(&mut s, "component.insert_design", json!({"path": file, "structure": structure, "translate": [100, 20, 5]}));
+        let comp = linked["component"].as_u64().unwrap();
+        let (v, g, c) = measured_body(&mut s, "Sheet");
+        assert!(near(v, volume) && near(g, grams) && at(c, [100.0, 20.0, 5.0]), "structure {structure}: {v} mm³, {g} g, {c:?}");
+        assert!(near(mass_g(&mut s, comp), grams), "structure {structure}: its component's properties");
+        let bom = run(&mut s, "assembly.bom", json!({"mass": true}));
+        assert!(near(bom["total_mass_g"].as_f64().unwrap(), grams), "structure {structure}: {bom}");
+        let path = dir.join(format!("middle-{structure}.solidcraft"));
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut top = Session::default();
+        run(&mut top, "component.insert_design", json!({"path": path, "structure": structure}));
+        let r = run(&mut top, "assembly.mass_properties", json!({"every_placement": true}));
+        let kg: f64 = r["occurrences"].as_array().unwrap().iter().filter_map(|o| o["mass"]["mass_kg"].as_f64()).sum();
+        assert!(near(kg, grams / 1000.0), "structure {structure}, linked twice: {r}");
+    }
+
+    // Extract to File makes the component a link to a new design: the part keeps its weight.
+    let mut whole = perforated_sheet(&dir.join("whole.solidcraft"), 10);
+    run(&mut whole, "component.extract", json!({"component": "Guard", "path": dir.join("extracted.solidcraft")}));
+    let (v, g, c) = measured_body(&mut whole, "Sheet");
+    assert!(near(v, volume) && near(g, grams) && at(c, [0.0; 3]), "after Extract to File: {v} mm³, {g} g, {c:?}");
+
+    // Update Links follows the design's holes, and its mass set by hand or left out, as one undo step each.
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    let mut part = perforated_sheet(&file, 20);
+    run(&mut s, "component.update_links", json!({}));
+    let fewer = 9600.0 - 88.0 * PI;
+    let (v, g, _) = measured_body(&mut s, "Sheet");
+    assert!(near(v, fewer) && near(g, 7.85e-3 * fewer), "11 holes: {v} mm³, {g} g");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(near(measured_body(&mut s, "Sheet").0, volume), "one undo step");
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut part, "body.mass", json!({"body": "Sheet", "mass": 0.05}));
+    run(&mut part, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+    let (v, g, _) = measured_body(&mut s, "Sheet");
+    assert!(near(v, fewer) && near(g, 50.0) && near(mass_g(&mut s, comp), 50.0), "given 50 g: {v} mm³, {g} g");
+    run(&mut part, "body.mass", json!({"body": "Sheet", "include": false}));
+    run(&mut part, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(mass_g(&mut s, comp), 0.0, "left out of the mass");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #42640: a linked body carries what its design's perforation holes take off it: a move in the
+/// assembly takes them along, and a feature that changes its shape otherwise (a scale) leaves the
+/// body without them, and says so. 42 holes of 8π mm³ in an 80 x 60 x 2 sheet, as in
+/// [`a_perforated_sheet_weighs_where_its_design_is_linked_what_it_weighs_there`]; doubled, the
+/// sheet without them is 8 x 9600 mm³.
+#[test]
+fn a_linked_sheet_keeps_its_perforation_holes_when_moved_and_says_when_it_loses_them() {
+    use std::f64::consts::PI;
+    let dir = folder("perforated-moved");
+    let file = dir.join("guard.solidcraft");
+    perforated_sheet(&file, 10);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file}));
+    let (v, _, before) = measured_body(&mut s, "Sheet");
+    run(&mut s, "solid.move", json!({"bodies": ["Sheet"], "translate": [0, 0, 10]}));
+    let (moved, _, c) = measured_body(&mut s, "Sheet");
+    assert!((moved - v).abs() < 1e-9 * v && (moved - (9600.0 - 336.0 * PI)).abs() < 1e-6, "{moved}");
+    assert!((0..3).all(|i| (c[i] - before[i] - [0.0, 0.0, 10.0][i]).abs() < 1e-7), "{before:?} {c:?}");
+    let scaled = run(&mut s, "solid.scale", json!({"bodies": ["Sheet"], "factor": 2, "origin": [0, 0, 0]}));
+    let said = scaled["warning"].as_str().unwrap_or_default();
+    assert!(said.contains("the holes its linked design's perforations leave out of it are no longer taken off what it measures"), "{scaled}");
+    assert!((measured_body(&mut s, "Sheet").0 - 8.0 * 9600.0).abs() < 1e-6, "the whole plate, doubled");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Update Links takes a mass the linked design changed, cleared or gave again, as one undo step,
 /// until `body.mass` sets the body in the assembly, also to the mass it already has or to none.
 #[test]
