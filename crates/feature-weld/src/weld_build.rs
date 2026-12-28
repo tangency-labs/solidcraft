@@ -8509,6 +8509,9 @@ fn spot_row(s: &WeldSettings, line: &[Picked], points: &[Picked], top: usize, bo
     if !(length.is_finite() && length > 0.0) {
         return Err(WeldBuildRefusal::Picks("the row's line has no length"));
     }
+    // how much shorter it may be than the exact offset: a line that strays `t` from another is
+    // shorter by up to `t` times the angle it turns through, a whole turn round a rim; and rounding
+    let short = std::f64::consts::TAU * line.deviation.min(OFFSET_TOLERANCE) + 1e-9 * length;
     // closed (a hole's rim) where the edge ends where it starts
     let mut ends = solidcraft_geom::Aabb3::EMPTY;
     for fraction in [0.0, 1.0] {
@@ -8525,20 +8528,22 @@ fn spot_row(s: &WeldSettings, line: &[Picked], points: &[Picked], top: usize, bo
         }
         (None, Some(&pitch)) if closed => {
             // round a closed edge: one every pitch from its start, the last at least a pitch
-            // before the start again (a whole number of pitches: exactly one)
-            let n = (length / pitch * (1.0 + 1e-9)).floor().max(1.0);
+            // before the start again (a whole number of pitches: exactly one, as near as the
+            // line's length is known)
+            let n = ((length + short) / pitch).floor().max(1.0);
             if n > crate::weld::MAX_ROW_SPOTS {
                 return Err(too_many);
             }
             ((0..n as usize).map(|i| i as f64 * pitch / length).collect(), None, pitch)
         }
         (None, Some(&pitch)) => {
-            let n = (length / pitch).floor() + 1.0;
+            let n = ((length + short) / pitch).floor() + 1.0;
             if n > crate::weld::MAX_ROW_SPOTS {
                 return Err(too_many);
             }
-            let first = (length - (n - 1.0) * pitch) / 2.0;
-            ((0..n as usize).map(|i| (first + i as f64 * pitch) / length).collect(), Some(first), pitch)
+            // (a row that just fits begins and ends at the line's own ends)
+            let first = ((length - (n - 1.0) * pitch) / 2.0).max(0.0);
+            ((0..n as usize).map(|i| ((first + i as f64 * pitch) / length).min(1.0)).collect(), Some(first), pitch)
         }
         (None, None) => return Err(WeldBuildRefusal::NoSize("e")),
     };
