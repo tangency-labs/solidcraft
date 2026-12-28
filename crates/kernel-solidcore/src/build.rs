@@ -42,8 +42,11 @@ pub(crate) fn oriented_outer(r: &Region2) -> Result<Loop2> {
     Ok(oriented(r)?.map_loops(|l| l.merged_lines(continues_straight)).outer.lp)
 }
 
+/// A profile the kernel can build on: an area above the square of the kernel's zone tolerance (a
+/// square no wider than the tolerance has none it can tell from a point), and finite numbers.
 pub(crate) fn region_ok(r: &Region2) -> Result<()> {
-    if r.area().abs() < 1e-9 {
+    let tol = solidcore_ops::sweep::zone_tolerance().map_err(|e| KernelError::Failed(format!("profile area: zone tolerance: {e}")))?;
+    if r.area().abs() <= tol * tol {
         return Err(KernelError::Invalid("profile has no area".into()));
     }
     if !std::iter::once(&r.outer).chain(&r.holes).flat_map(|l| &l.segs).all(seg_ok) {
@@ -104,9 +107,7 @@ pub(crate) fn free_form_degree(s: &Seg2) -> Option<u8> {
 }
 
 fn extrude_with(plane: &Plane, regions: &[Region2], start: f64, end: f64, one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>) -> Result<Vec<Body>> {
-    extrusion_plans(plane, regions, start, end, one_curve, |x| {
-        crate::smlib_sweeps::extrude(plane, &x.pieces, Some(x.region), x.from, x.distance, 1.0, None)
-    })
+    extrusion_plans(plane, regions, start, end, one_curve, |x| x.build(plane))
 }
 
 /// One region of an extrusion as the kernel sweeps it: its pieces (lines continuing one another
@@ -117,6 +118,35 @@ pub(crate) struct ExtrusionPlan<'a> {
     pub region: &'a Region2,
     pub from: f64,
     pub distance: f64,
+}
+
+impl ExtrusionPlan<'_> {
+    pub(crate) fn build(&self, plane: &Plane) -> Result<Body> {
+        crate::smlib_sweeps::extrude(plane, &self.pieces, Some(self.region), self.from, self.distance, 1.0, None)
+    }
+
+    /// Whether the sweep [`Self::build`] makes keeps to the numbers the kernel's sweep takes:
+    /// its distance under the sweep's largest coordinate, and every point of the profile, at the
+    /// sweep's start and at its end, and every arc's radius and start angle, within the limits
+    /// its curves are checked against (`solidcore_ops::sweep::MAX_COORD`). A plan outside them
+    /// is refused when it is built; a caller that answers without building it (a probe whose
+    /// box shows it misses a body) builds it instead, for that refusal.
+    pub(crate) fn within_sweep_limits(&self, plane: &Plane) -> bool {
+        let most = solidcore_ops::sweep::MAX_COORD;
+        let coordinate_ok = |p: Vec3| [p.x, p.y, p.z].iter().all(|x| x.is_finite() && x.abs() <= most);
+        let ends = [plane.offset(self.from), plane.offset(self.from + self.distance)];
+        let at = |q: Vec2| ends.iter().all(|end| coordinate_ok(end.to_world(q)));
+        let seg_ok = |s: &Seg2| match *s {
+            Seg2::Line { a, b } => at(a) && at(b),
+            Seg2::Arc { center, radius, start, .. } => at(center) && radius < most && start.abs() <= 1e6,
+            Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].into_iter().all(at),
+            Seg2::Conic { a, apex, b, .. } => [a, apex, b].into_iter().all(at),
+            Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).copied().all(at),
+        };
+        self.distance.is_finite()
+            && self.distance < most
+            && std::iter::once(&self.region.outer).chain(&self.region.holes).flat_map(|l| &l.segs).all(seg_ok)
+    }
 }
 
 /// What an extrusion refuses before it looks at its regions: the plane's frame, its offsets and
@@ -511,7 +541,9 @@ pub fn box_solid(a: Vec3, b: Vec3) -> Result<Body> {
         outer: Loop2::polygon(&[Vec2::new(lo.x, lo.y), Vec2::new(hi.x, lo.y), Vec2::new(hi.x, hi.y), Vec2::new(lo.x, hi.y)]),
         holes: vec![],
     };
-    let mut v = extrude(&Plane::XY, &[r], lo.z, hi.z)?;
+    let mut v = extrusion_plans(&Plane::XY, &[r], lo.z, hi.z, None, |x| {
+        crate::smlib_sweeps::extrude_box(&Plane::XY, &x.pieces, x.region, x.from, x.distance)
+    })?;
     let body = v.pop().ok_or_else(|| KernelError::Failed("box".into()))?;
     let sources = body.face_sources().ok_or_else(|| KernelError::Failed("box construction source".into()))?;
     let mut roles = std::collections::HashSet::new();
@@ -1284,7 +1316,7 @@ pub fn planar_face_record(plane: &Plane, r: &Region2) -> Result<solidcore_record
         .iter()
         .zip(pcurves)
         .map(|(ids, pcs)| rec::Loop::Edges {
-            edges: ids.iter().zip(pcs).map(|(&edge, pcurve)| rec::OrientedEdge { edge, forward: true, pcurve }).collect(),
+            edges: ids.iter().zip(pcs).map(|(&edge, pcurve)| rec::OrientedEdge { edge, forward: true, pcurve: pcurve.into() }).collect(),
         })
         .collect();
     let pad = tolerance * 10.0;
@@ -1403,7 +1435,7 @@ pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails
 
 /// [`loft_with_rails_joined`] with its shape control (#16528): `shape`'s connectors pair across
 /// the sections, and its ends leave as it says (an end angle or strength refused with rails;
-/// ends above g0 taken along one or two rails, #7830). With one or two rails, each rail's point
+/// ends above g0 taken along rails, #7830). With one or two rails, each rail's point
 /// on a section pairs with its point on the next: the rails turn the pairing of smooth sections
 /// without cutting any.
 pub fn loft_with_rails_shaped(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit, shape: &LoftShape) -> Result<Body> {
@@ -1441,15 +1473,15 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         };
     }
     loft_shape::refuse_angle_with_rails(shape, rails.len())?;
-    loft_shape::refuse_ends_with_many_rails(shape, rails.len())?;
     if rails.len() > 2 {
         if !shape.connectors.is_empty() {
             return Err(loft_shape::refuse_many_rails());
         }
         // Along three or more rails too, each run of one curve goes to solidcore's railed skin as
-        // one curve (#25084).
+        // one curve (#25084); ends above g0 leave square as along one or two (#7830).
         let (_, _, loops, first) = loft_start(sections, joins, Pins::default())?;
-        return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit, joins.is_some(), shape.homogeneous_spacing);
+        let ends = loft_shape::ends(shape, first != 0)?;
+        return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit, joins.is_some(), ends, shape.homogeneous_spacing);
     }
     // Where each rail meets each section as given, for the matching: the rails turn the pairing of
     // smooth sections (#16528). A rail that misses a section is refused where the stations are
@@ -1459,10 +1491,10 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
     let (reversed, numbered, loops, first) = loft_start(sections, joins, pins)?;
     let runs = joins.is_some();
     let mut pieces = loft_pieces_of(&loops);
-    let mut all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs)?;
+    let mut all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs, shape.homogeneous_spacing)?;
     if all.iter().map(Vec::len).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES {
         pieces = loft_pieces_of(&loft_numbered_runs(&numbered, reversed, true, joins, pins)?);
-        all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs)?;
+        all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs, shape.homogeneous_spacing)?;
     }
     // Ends above g0 leave their sections square (or along the walls' draft), as without rails:
     // solidcore conditions them on the skin through the sections and the rails' stations, so
@@ -1997,10 +2029,16 @@ fn smlib_sweep(
 /// The path as a polyline: its first point, then each segment's points (arcs within 0.01 mm of
 /// their chords).
 pub fn path_polyline(path: &[PathSeg]) -> Result<Vec<Vec3>> {
+    path_polyline_at_planes(path, &[])
+}
+
+/// [`path_polyline`], also inserting exact interior crossing points where curved segments meet
+/// any plane `(origin, normal)` in `planes` (#35852).
+pub fn path_polyline_at_planes(path: &[PathSeg], planes: &[(Vec3, Vec3)]) -> Result<Vec<Vec3>> {
     let first = path.first().map(PathSeg::start).ok_or_else(|| KernelError::Invalid("the path needs 1…1000 segments".into()))?;
     let mut pts = vec![first];
     for seg in path {
-        pts.extend(seg.points_after_start(1e-2));
+        pts.extend(seg.points_after_start_at_planes(1e-2, planes));
     }
     Ok(pts)
 }
