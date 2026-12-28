@@ -176,7 +176,9 @@ struct Plane {
 
 impl Plane {
     fn of(net: &Nurbs) -> Option<Self> {
-        let (&[u0, _, u1, _], &[v0, _, v1, _]) = (&net.u[..], &net.v[..]) else {
+        // (the one span of a net of degree 1 with two points runs from its second knot to its
+        // third; the outer two lie elsewhere where the net is not clamped)
+        let (&[_, u0, u1, _], &[_, v0, v1, _]) = (&net.u[..], &net.v[..]) else {
             return None;
         };
         let &[ax, ay, az, aw, bx, by, bz, bw, cx, cy, cz, cw, dx, dy, dz, dw] = &net.pw[..] else {
@@ -925,20 +927,28 @@ mod tests {
             *u += 4e4;
         }
         assert!(Plane::of(&far).is_some());
-        let trim = super::super::segment([3.0, -1.0], [4.0, 0.0]).unwrap();
-        let image = Plane::of(&net(0.0)).unwrap().about(&trim, Point3::ZERO);
-        let pair = Pair {
-            image,
-            trim,
-            edge: None,
-        };
-        for (t, at) in [(0.0, [0.25, 0.0, 7.0]), (1.0, [0.5, 3.0, 7.0])] {
-            let p = pair.trim_point(t).unwrap();
-            for (x, at) in [p.x, p.y, p.z].into_iter().zip(at) {
-                assert!(
-                    x.lo <= at && at <= x.hi && x.hi - x.lo < 1e-13,
-                    "{x:?} {at}"
-                );
+        // the outer knots, off the span where the net is not clamped, do not move its points
+        for outer in [0.0, 1e-5, 1.0] {
+            let mut plane = net(0.0);
+            for knots in [&mut plane.u, &mut plane.v] {
+                knots[0] -= outer;
+                knots[3] += outer;
+            }
+            let trim = super::super::segment([3.0, -1.0], [4.0, 0.0]).unwrap();
+            let image = Plane::of(&plane).unwrap().about(&trim, Point3::ZERO);
+            let pair = Pair {
+                image,
+                trim,
+                edge: None,
+            };
+            for (t, at) in [(0.0, [0.25, 0.0, 7.0]), (1.0, [0.5, 3.0, 7.0])] {
+                let p = pair.trim_point(t).unwrap();
+                for (x, at) in [p.x, p.y, p.z].into_iter().zip(at) {
+                    assert!(
+                        x.lo <= at && at <= x.hi && x.hi - x.lo < 1e-13,
+                        "{x:?} {at}"
+                    );
+                }
             }
         }
     }
