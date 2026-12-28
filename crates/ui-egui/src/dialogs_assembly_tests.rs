@@ -3972,7 +3972,7 @@ fn a_drag_moves_the_picked_copy_and_its_datum_through_pending_placements() {
     let leaf = doc.add_component(Some("Part"), assembly).unwrap();
     let inner = doc.occurrence_of(leaf).unwrap().id;
     let copy = doc.add_occurrence(assembly, 0, translation(0.0, 20.0)).unwrap();
-    let part_point = JointOrigin { occurrence: copy, inside: vec![inner], snap: Snap::Point { point: Vec3::X, z: None, x: None } };
+    let part_point = JointOrigin { occurrence: copy, inside: vec![inner], snap: Snap::Point { point: Vec3::X, z: None, x: None, slot_faces: None } };
     let plane = PlaneRef::Datum { datum: DatumRef { path: vec![copy, inner], item: DatumItem::XY } };
     let root_datum = JointOrigin::new(0, Snap::Plane { plane: Box::new(plane), pick: None, x: None });
     for (name, origin) in [("On the part", part_point), ("Datum on the copy", root_datum)] {
@@ -5652,7 +5652,10 @@ fn a_faces_corner_picked_from_the_face_lies_on_it() {
 }
 
 fn joint_over_slot(z: f64) -> (SolveApp, String, Vec3) {
-    let mut app = two_boxes();
+    slot_picker(two_boxes(), z, "joint.create")
+}
+
+fn slot_picker(mut app: SolveApp, z: f64, command: &str) -> (SolveApp, String, Vec3) {
     for (name, expression) in [("slot_start", "4 mm"), ("slot_end", "14 mm"), ("slot_y", "6 mm"), ("slot_d", "4 mm")] {
         app.run("parameters.add", json!({"name":name,"expression":expression})).unwrap();
     }
@@ -5662,7 +5665,7 @@ fn joint_over_slot(z: f64) -> (SolveApp, String, Vec3) {
     app.run("sketch.finish", json!({})).unwrap();
     app.run("solid.extrude", json!({"distance":10,"direction":"negative","operation":"cut","profiles":"all"})).unwrap();
     app.run("component.activate", json!({"component":"root"})).unwrap();
-    app.start("joint.create");
+    app.start(command);
     let Some(Sel::Face { body, index, point }) = face_sel(&app.session, Vec3::new(3.0, 15.0, z)) else { panic!("A's rim face") };
     let hit = crate::viewport::Hit::Face { body: body.clone(), index, point };
     app.viewport.hover = Some(hit.clone());
@@ -5719,6 +5722,90 @@ fn joint_slot_middle_picks_the_rim_normal_and_stays_on_its_component() {
     let a = &joint["joints"][0]["a"];
     assert_eq!(a["resolves"], true, "{joint}");
     assert!(v3(&a["frame"]["origin"]).dist(at) < 1e-6 && v3(&a["frame"]["z"]).dist(-Vec3::Z) < 1e-9, "{joint}");
+
+    // Only the far end moves, from 14 to 16. The middle moves from 9 to 10 on the bottom rim.
+    let saved = app.session.doc.to_json();
+    let mut reopened = Session::new(solidcraft_engine::doc::Document::from_json(&saved).unwrap());
+    reopened.execute("parameters.change", &json!({"name":"slot_end","expression":"16 mm"})).unwrap();
+    let joint = reopened.execute("joint.inspect", &json!({})).unwrap();
+    let a = &joint["joints"][0]["a"];
+    assert_eq!(a["resolves"], true, "{joint}");
+    assert_eq!(a["component_name"], "A", "{joint}");
+    assert!(v3(&a["frame"]["origin"]).dist(Vec3::new(10.0, 6.0, 0.0)) < 1e-6, "{joint}");
+    assert!(v3(&a["frame"]["z"]).dist(-Vec3::Z) < 1e-9, "{joint}");
+    assert_eq!(a["snap"]["slot_faces"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn joint_slot_middle_switches_to_the_hovered_copy_at_the_same_place() {
+    let (mut app, body, point) = joint_over_slot(0.0);
+    let Some(Sel::Face { index, point: on, .. }) = app.viewport.woken.item.clone() else { panic!("rim face") };
+    app.dialog = None;
+    let copy = app.run("occurrence.copy", json!({"occurrence":"A:1"})).unwrap()["occurrence"].as_u64().unwrap();
+    let world = app.session.world_state().unwrap();
+    let other = world.bodies.iter().find(|b| placement_of_body(&app.session, &b.name) == Some(vec![copy])).unwrap().name.clone();
+    app.start("joint.origin");
+    for name in [body, other.clone()] {
+        let hit = crate::viewport::Hit::Face { body: name, index, point: on };
+        app.viewport.hover = Some(hit.clone());
+        crate::snap_wake::update(&mut app, &[hit], false, None);
+    }
+    let sel = Sel::Vertex { body: other, point };
+    let picked = snap_hovered(&app, &sel).unwrap();
+    assert_eq!(picked.param["occurrence"], copy);
+    assert!(picked.param["slot_faces"].is_array(), "{picked:?}");
+}
+
+/// A pin placed by a named Joint Origin on the underside must travel with the opening.
+#[test]
+fn joint_slot_middle_moves_a_pin_with_a_named_origin_on_the_back() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+    for (id, params) in [
+        ("component.create", json!({"name":"A","grounded":true})),
+        ("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"})),
+        ("component.activate", json!({"component":"root"})),
+        ("component.create", json!({"name":"Pin","grounded":false})),
+        ("solid.cylinder", json!({"radius":1.5,"height":5,"base":[40,10,0],"body_name":"PinBody"})),
+        ("component.activate", json!({"component":"root"})),
+    ] {
+        app.run(id, params).unwrap();
+    }
+    let (mut app, body, point) = slot_picker(app, 0.0, "joint.origin");
+    let sel = woken_pick(&app, true, Sel::Vertex { body: body.clone(), point });
+    crate::viewport::dialog_pick(&mut app, &crate::viewport::Hit::Vertex { body, point }, sel);
+    let d = app.dialog.take().unwrap();
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let name = app.session.doc.assembly.origins[0].name.clone();
+    app.run("joint.create", json!({"type":"rigid","a":name,"b":{"occurrence":"Pin","circle":[40,10,5]},"flip":false})).unwrap();
+    for (end, mid) in [(14, 9.0), (16, 10.0), (10, 7.0)] {
+        if end != 14 {
+            app.run("parameters.change", json!({"name":"slot_end","expression":format!("{end} mm")})).unwrap();
+        }
+        let joint = app.session.execute("joint.inspect", &json!({})).unwrap();
+        for side in ["a", "b"] {
+            let frame = &joint["joints"][0][side]["frame"];
+            assert!(v3(&frame["origin"]).dist(Vec3::new(mid, 6.0, 0.0)) < 1e-6, "{joint}");
+        }
+        assert!(v3(&joint["joints"][0]["a"]["frame"]["z"]).dist(-Vec3::Z) < 1e-9, "{joint}");
+        if let Some(dir) = std::env::var_os("SOLIDCRAFT_SLOT_EVIDENCE") {
+            use solidcraft_engine::view::{Guides, home_camera, scene_with_guides};
+            let path = std::path::Path::new(&dir);
+            let mut cam = home_camera(&app.session).unwrap().looking_from(Vec3::new(0.18, -0.42, -1.0));
+            cam.target = Vec3::new(10.0, 9.0, 3.0);
+            cam.distance = 38.0;
+            let guides = Guides { grid: false, axes: false, ..Default::default() };
+            let mut scene = scene_with_guides(&app.session, &cam, &[], guides).unwrap();
+            if let Some(pin) = scene.meshes.get_mut(1) {
+                pin.color = solidcraft_viewport::Rgb(30, 132, 210);
+            }
+            let png = solidcraft_viewport::render_png(&scene, &cam, 1280, 720).unwrap();
+            std::fs::write(path.join(format!("slot-{end}.png")), png).unwrap();
+            std::fs::write(path.join(format!("slot-{end}.json")), serde_json::to_vec_pretty(&joint).unwrap()).unwrap();
+            app.session.execute("file.save", &json!({"path":path.join(format!("slot-{end}.sc"))})).unwrap();
+        }
+    }
 }
 
 /// A hole's centre offered by the face it opens onto is a `circle` origin with the face's

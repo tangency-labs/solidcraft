@@ -2033,8 +2033,14 @@ fn face_tied(s: &Session, sel: &Sel, kind: solidcraft_engine::snap::SnapKind, fr
     let (face, normal) = (from.face?, from.normal?);
     let (kind, param) = match kind {
         Kind::End => (SnapKind::Vertex, json!({"edge": pt(from.edge?), "corner": pt(*point), "on": pt(face)})),
-        // No single edge owns a slot middle. Keep the point and outward normal on this occurrence.
-        Kind::Middle if from.edge.is_none() => (SnapKind::Vertex, json!({"point": pt(*point), "z": pt(normal)})),
+        // A slot middle belongs to one opening. Keep the pick when its faces lack exact names.
+        Kind::Middle if from.edge.is_none() => {
+            let mut param = json!({"point": pt(*point), "z": pt(normal)});
+            if let Some(names) = from.slot_names(s, body) {
+                param["slot_faces"] = json!(names);
+            }
+            (SnapKind::Vertex, param)
+        }
         Kind::Middle => (SnapKind::EdgeMid, json!({"edge": pt(from.edge?), "on": pt(face)})),
         Kind::Centre => (SnapKind::CircleCenter, json!({"circle": pt(*point), "z": pt(normal)})),
         _ => return None,

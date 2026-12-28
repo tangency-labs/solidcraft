@@ -203,6 +203,32 @@ fn joint_slot_middle_keeps_both_end_centres_and_takes_the_selected_rim_normal() 
 }
 
 #[test]
+fn joint_slot_middle_rejects_a_missing_wall_and_leaves_ordinary_points_fixed() {
+    let mut s = slot_plate([12, 16], [0, 0]);
+    let rim = face(&s, |p| p.z.abs() < 1e-9);
+    let slots = crate::snap::joint_slot_points(&s, &rim, &snap_points_from(&s, &rim));
+    let [slot] = slots.as_slice() else { panic!("{slots:?}") };
+    let names = slot.source.slot_names(&s, &slot.point.body).unwrap();
+    let mut origin = json!({"name":"Bottom","occurrence":0,"point":[6,8,0],"z":[0,0,-1]});
+    run(&mut s, "joint.origin", origin.clone());
+    let fixed = serde_json::to_value(&s.doc.assembly.origins[0].origin.snap).unwrap();
+    assert!(fixed.get("slot_faces").is_none(), "{fixed}");
+    origin["name"] = json!("Tracked");
+    origin["slot_faces"] = json!(names);
+    run(&mut s, "joint.origin", origin.clone());
+    let mut lost = s.doc.assembly.origins[1].origin.clone();
+    let solidcraft_doc::joints::Snap::Point { slot_faces: Some(faces), .. } = &mut lost.snap else { panic!("{lost:?}") };
+    faces[2] = faces[1].clone();
+    assert!(solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &lost).is_err());
+    origin["name"] = json!("Missing");
+    origin["slot_faces"][2] = json!("F999999:missing");
+    assert!(s.execute("joint.origin", &origin).is_err());
+    origin["slot_faces"] = json!(["only one"]);
+    assert!(s.execute("joint.origin", &origin).is_err());
+    assert_eq!(s.doc.assembly.origins.len(), 2);
+}
+
+#[test]
 fn joint_slot_middle_needs_one_closed_slot() {
     for (s, z) in [(plate(), 10.0), (slot_plate([-20, 0], [20, 0]), 3.0)] {
         let rim = face(&s, |p| (p.z - z).abs() < 1e-9);

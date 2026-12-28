@@ -7645,7 +7645,7 @@ fn capture_position_walk_and_parameter_references_cover_moves_and_joints() {
     }
     doc.params.push(Param { name: "model_keep".into(), expr: "1 mm".into(), unit: "mm".into(), comment: String::new(), model: true });
 
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 77,
         name: "Rev1".into(),
@@ -8028,7 +8028,7 @@ fn capture_position_world_space_nested_path_rotation_and_adjust_base() {
     let ob = rot_doc.occurrences.iter().find(|o| o.component == cb).unwrap().id;
     rot_doc.occurrences.iter_mut().find(|o| o.id == ob).unwrap().base_transform = Some(IDENTITY);
     rot_doc.add_user_param("j_theta", "30 deg", Some("deg"), None).unwrap();
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     rot_doc.assembly.joints.push(crate::joints::Joint {
         id: 11,
         name: "Rev".into(),
@@ -8360,7 +8360,7 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
     doc.add_user_param("dx", "25 mm", Some("mm"), None).unwrap();
     doc.add_user_param("j_ang", "30 deg", Some("deg"), None).unwrap();
 
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 1,
         name: "Rev".into(),
@@ -8981,19 +8981,19 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
     doc.feature_mut(box_j).unwrap().component = comp_j;
     doc.feature_mut(box_j).unwrap().body_names = vec!["BodyJ".into()];
 
-    let j_origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let j_origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 88,
         name: "SlideJ".into(),
         kind: crate::joints::JointKind::Slider,
         a: crate::joints::JointOrigin {
             occurrence: occ_a,
-            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None },
+            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None, slot_faces: None },
             ..j_origin.clone()
         },
         b: crate::joints::JointOrigin {
             occurrence: occ_j,
-            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None },
+            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None, slot_faces: None },
             ..j_origin
         },
         values: vec![20.0],
@@ -9083,8 +9083,8 @@ fn capture_position_hostile_format_decode_bounds_rejected() {
         id: 1,
         name: "J1".into(),
         kind: crate::joints::JointKind::Slider,
-        a: crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None }),
-        b: crate::joints::JointOrigin::new(occ, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None }),
+        a: crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None }),
+        b: crate::joints::JointOrigin::new(occ, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None }),
         values: vec![0.0],
         limits: vec![None],
         dynamics: Vec::new(),

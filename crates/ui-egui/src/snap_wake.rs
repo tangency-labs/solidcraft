@@ -222,7 +222,11 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
     // An item that offers nothing the woken points lack (a hole's rim after its wall, a woken
     // face's own edge) keeps them; it is remembered, so it is not asked again while it stays
     // under the pointer.
-    let within = |a: &[SnapPoint], b: &[SnapPoint]| a.iter().all(|x| b.iter().any(|y| y.at.dist(x.at) <= 1e-6 * (1.0 + x.at.len())));
+    // Coincident copies can offer identical points. A slot still belongs to the hovered copy.
+    let slot = !offered_item.slots.is_empty() || !app.viewport.woken.slots.is_empty();
+    let within = |a: &[SnapPoint], b: &[SnapPoint]| {
+        a.iter().all(|x| b.iter().any(|y| (!slot || x.body == y.body) && y.at.dist(x.at) <= 1e-6 * (1.0 + x.at.len())))
+    };
     if !app.viewport.woken.points.is_empty() && within(&offered_item.points, &app.viewport.woken.points) {
         app.viewport.woken.kept_over = Some(item);
         return;

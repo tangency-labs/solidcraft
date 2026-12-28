@@ -12,6 +12,7 @@
 //! outward normal and the edge, so a tool can keep the point by name and turn a frame to the face.
 
 use serde::Serialize;
+use solidcraft_doc::joints::{MAX_OUTLINE_EDGES, slot_middles};
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
@@ -64,6 +65,24 @@ pub struct SnapSource {
     /// middle halves, the round edge a centre is the centre of, or the picked edge itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge: Option<Vec3>,
+    /// Indices on the body that offered a straight slot. Only a pick needs their names.
+    #[serde(skip)]
+    pub slot_faces: Option<[usize; 3]>,
+}
+
+impl SnapSource {
+    /// The rim and both end walls, only if their history is exact. An ordinary point stays fixed.
+    pub fn slot_names(&self, s: &Session, body: &str) -> Option<[String; 3]> {
+        let [rim, a, b] = self.slot_faces?;
+        let st = s.world_state().ok()?;
+        let body = st.body(body)?;
+        let names = solidcraft_doc::naming::face_names(body);
+        let name = |i| {
+            let n: &String = names.get(i)?;
+            (solidcraft_doc::naming::face_name_exact(body, i) && !n.is_empty() && names.iter().filter(|x| *x == n).count() == 1).then(|| n.clone())
+        };
+        Some([name(rim)?, name(a)?, name(b)?])
+    }
 }
 
 /// Two round edges' radii closer than this (relative to the radii) are one circle.
@@ -74,10 +93,6 @@ const SAME: f64 = 1e-6;
 /// edge, so a point found twice is one, and far below any feature, so distinct points stay apart
 /// far from the origin too (0.06 µm at 60 m, where `SAME` would be 0.06 mm).
 const SAME_PLACE: f64 = 1e-9;
-
-/// The most edges of one face whose points a flat face offers: a face with more (an imported
-/// lattice) offers those of its first edges.
-const MAX_OUTLINE_EDGES: usize = 4096;
 
 /// A point found on an item, its kind and where it came from.
 pub(crate) type Found = (Vec3, SnapKind, SnapSource);
@@ -111,7 +126,6 @@ pub fn snap_points_from(s: &Session, sel: &Sel) -> Vec<(SnapPoint, SnapSource)> 
 pub struct JointSlot {
     pub point: SnapPoint,
     pub source: SnapSource,
-    walls: [usize; 2],
 }
 
 impl JointSlot {
@@ -129,8 +143,9 @@ impl JointSlot {
             let Base::Made { feature, role: Role::Side { curve, .. } } = name.base else { return None };
             (name.suffixes.is_empty() && solidcraft_doc::naming::face_name_exact(body, i)).then_some((feature.0, curve))
         };
-        let (feature, first) = wall(self.walls[0])?;
-        let (other, second) = wall(self.walls[1])?;
+        let [_, a, b] = self.source.slot_faces?;
+        let (feature, first) = wall(a)?;
+        let (other, second) = wall(b)?;
         let cut = s.doc.feature(feature)?;
         let solidcraft_doc::FeatureKind::Extrude { sketch, .. } = &cut.kind else { return None };
         if feature != other || cut.component != s.doc.model_body_component(body) || s.doc.feature(sketch.0)?.component != cut.component {
@@ -172,55 +187,12 @@ pub fn joint_slot_points(s: &Session, sel: &Sel, points: &[(SnapPoint, SnapSourc
     }
     let Ok(st) = s.world_state() else { return Vec::new() };
     let Some(b) = st.body(body) else { return Vec::new() };
-    let source = SnapSource { face: Some(*point), normal: Some(normal), edge: None };
     slot_middles(&b.body, *index)
         .into_iter()
         .filter(|(at, _)| !points.iter().any(|(p, _)| p.at.dist(*at) <= SAME_PLACE * (1.0 + at.len())))
-        .map(|(at, walls)| JointSlot { point: SnapPoint { at, kind: SnapKind::Middle, body: body.clone() }, source: source.clone(), walls })
-        .collect()
-}
-
-/// Only two semicircles and two straight sides on a single closed rim qualify.
-/// Check the rim before asking the hole reader about the rest of the body.
-fn slot_rim(body: &Body, edges: &[(u32, bool)]) -> Option<([usize; 2], Vec3)> {
-    let [a, b, c, d] = edges else { return None };
-    let line = |e: u32| body.edge_curve(e as usize).is_some_and(|c| matches!(c.kind(), EdgeCurveKind::Line));
-    let (first, second) = if line(a.0) && line(c.0) {
-        (b.0, d.0)
-    } else if line(b.0) && line(d.0) {
-        (a.0, c.0)
-    } else {
-        return None;
-    };
-    let end = |e| solidcraft_kernel::edge_circle(body, e as usize).filter(|c| (c.angle.abs() - std::f64::consts::PI).abs() <= 1e-7);
-    let (p, q) = (end(first)?, end(second)?);
-    let at = p.center.lerp(q.center, 0.5);
-    (at.is_finite() && p.center.dist(q.center) > SAME && (p.radius - q.radius).abs() <= SAME).then_some(([first as usize, second as usize], at))
-}
-
-/// The hole reader already knows which walls form one inward-facing slot.
-/// Match both round edges by identity, never by how close two holes are.
-fn slot_middles(body: &Body, face: usize) -> Vec<(Vec3, [usize; 2])> {
-    let Some(loops) = body.topology().face_loops(face) else { return Vec::new() };
-    let mut rims = Vec::new();
-    let mut left = MAX_OUTLINE_EDGES;
-    for ring in &loops {
-        let TopoLoop::Edges(edges) = ring else { continue };
-        let Some(rest) = left.checked_sub(edges.len()) else { break };
-        left = rest;
-        if let Some(rim) = slot_rim(body, edges) {
-            rims.push(rim);
-        }
-    }
-    if rims.is_empty() {
-        return Vec::new();
-    }
-    let Ok(bores) = solidcraft_feature_holes::hole_stacks_route::hole_bores(body) else { return Vec::new() };
-    rims.into_iter()
-        .filter_map(|(ends, at)| {
-            let mut slots = bores.iter().filter(|b| b.slot.is_some() && b.rims.len() == 4 && ends.iter().all(|e| b.rims.binary_search(e).is_ok()));
-            let walls = slots.next()?.faces.as_slice().try_into().ok()?;
-            slots.next().is_none().then_some((at, walls))
+        .map(|(at, [a, b])| JointSlot {
+            point: SnapPoint { at, kind: SnapKind::Middle, body: body.clone() },
+            source: SnapSource { face: Some(*point), normal: Some(normal), edge: None, slot_faces: Some([*index, a, b]) },
         })
         .collect()
 }
