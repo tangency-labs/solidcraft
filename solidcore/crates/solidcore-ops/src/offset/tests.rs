@@ -29435,7 +29435,7 @@ impl HoledCone {
                 return 0.0;
             }
             let half = ((r + t).powi(2) - (at - z).powi(2)).max(0.0).sqrt();
-            // twice the area of the disc below `x`, less the half below its middle
+            // the area of the disc between its middle and `x`
             let below = |x: f64| {
                 let x = x.clamp(-disc, disc);
                 x * (disc * disc - x * x).max(0.0).sqrt() + disc * disc * det::asin(x / disc)

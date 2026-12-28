@@ -208,8 +208,8 @@ fn a_shell_left_solid_under_bosses_by_0_73_0_is_said_and_kept() {
 /// --save`): a cone of radius 14 at the bottom and 6 at the top, 18 high, with a hole of radius 0.6
 /// across it at y = -3 and z = 7, shelled 7 with its top open (#43193). With a wall round the hole
 /// 0.005 mm3 of hollow is left, by thin slices. 0.76.0 left that wall out and took 78.426 without a
-/// word: 5,854.368. This build refuses the shell. Opened, the cone is shown as saved, the shell is said not to build, and the cone is kept; Undo
-/// shows it without the shell, 5,932.794.
+/// word: 5,854.368. This build refuses the shell. Opened, the cone is shown as saved, the shell is
+/// said not to build, and the cone is kept; Undo shows it without the shell, 5,932.794.
 #[test]
 fn a_cone_shelled_into_the_hole_across_it_by_0_76_0_is_said_and_kept() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-holed-cone-without-its-wall-0.76.0.sc");
