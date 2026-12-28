@@ -220,7 +220,7 @@ fn clear_in_its_own_frame(
     if on_an_axis(along) && on_an_axis(own.x_axis()) {
         return Ok(false);
     }
-    let mut turned = b.clone_for_trial()?;
+    let mut turned = b.clone_for_trial_keeping_definitions()?;
     transform(k, &mut turned, &own.invert(), None, false)?;
     clear(k, &turned, moving, Vec3::Z, reach, tol)
 }
