@@ -3671,6 +3671,10 @@ struct PollCount {
     /// Whether evaluations are counted ([`CancelToken::after_evaluations`]): a poll then only reads
     /// the count.
     evaluations: bool,
+    /// The evaluations one pair of faces may take ([`CancelToken::after_evaluations_or_pair`]).
+    each_pair: u64,
+    /// The count when the pair of faces now intersected began; `u64::MAX` between two pairs.
+    pair_from: AtomicU64,
 }
 
 impl PollCount {
@@ -3702,6 +3706,7 @@ impl CancelToken {
         self.flag.store(false, Ordering::Relaxed);
         if let Some(p) = &self.polls {
             p.made.store(0, Ordering::Relaxed);
+            p.pair_from.store(u64::MAX, Ordering::Relaxed);
         }
     }
 
@@ -3716,6 +3721,8 @@ impl CancelToken {
                 made: AtomicU64::new(0),
                 fuel: false,
                 evaluations: false,
+                each_pair: u64::MAX,
+                pair_from: AtomicU64::new(u64::MAX),
             })),
             ..Self::default()
         }
@@ -3728,12 +3735,24 @@ impl CancelToken {
     /// joined tokens share it.
     #[must_use]
     pub fn after_evaluations(n: u64) -> Self {
+        Self::after_evaluations_or_pair(n, u64::MAX)
+    }
+
+    /// Not upstream: [`Self::after_evaluations`] that is also cancelled, for good, once the
+    /// intersection of one pair of faces has taken more than `each_pair` of them. Two faces that
+    /// touch along a curve can take minutes, where a whole boolean's other pairs take seconds: this
+    /// tells them from a long boolean of many quick ones. Its count then reads `n`, as if all were
+    /// spent.
+    #[must_use]
+    pub fn after_evaluations_or_pair(n: u64, each_pair: u64) -> Self {
         Self {
             polls: Some(Arc::new(PollCount {
                 from: n,
                 made: AtomicU64::new(0),
                 fuel: false,
                 evaluations: true,
+                each_pair,
+                pair_from: AtomicU64::new(u64::MAX),
             })),
             ..Self::default()
         }
@@ -3748,7 +3767,27 @@ impl CancelToken {
     pub(crate) fn evaluated(&self, n: u64) {
         for token in std::iter::successors(Some(self), |token| token.also.as_deref()) {
             if let Some(count) = token.polls.as_deref().filter(|p| p.evaluations) {
-                count.made.fetch_add(n, Ordering::Relaxed);
+                let made = count.made.fetch_add(n, Ordering::Relaxed).saturating_add(n);
+                let pair = made.saturating_sub(count.pair_from.load(Ordering::Relaxed));
+                if pair > count.each_pair {
+                    count.made.fetch_max(count.from, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// The intersection of a pair of faces begins, or (`false`) ends, for each token of the chain
+    /// that limits one ([`Self::after_evaluations_or_pair`]). Work that is counted runs on one
+    /// thread ([`Self::counts_polls`]), one pair at a time.
+    pub(crate) fn pair_of_faces(&self, begins: bool) {
+        for token in std::iter::successors(Some(self), |token| token.also.as_deref()) {
+            if let Some(count) = token.polls.as_deref().filter(|p| p.evaluations) {
+                let from = if begins {
+                    count.made.load(Ordering::Relaxed)
+                } else {
+                    u64::MAX
+                };
+                count.pair_from.store(from, Ordering::Relaxed);
             }
         }
     }
@@ -3773,6 +3812,8 @@ impl CancelToken {
                 made: AtomicU64::new(0),
                 fuel: true,
                 evaluations: false,
+                each_pair: u64::MAX,
+                pair_from: AtomicU64::new(u64::MAX),
             })),
             ..Self::default()
         }
@@ -5011,6 +5052,22 @@ mod tests {
         );
         assert!(t.is_cancelled() && !app.is_cancelled());
         assert_eq!(t.out_of_fuel(), None);
+        // a pair of faces past its own limit spends the whole count, for good; pairs within it and
+        // the work between them do not
+        let t = CancelToken::after_evaluations_or_pair(1000, 20);
+        for _ in 0..3 {
+            t.pair_of_faces(true);
+            t.evaluated(20);
+            t.pair_of_faces(false);
+            t.evaluated(50);
+        }
+        assert_eq!((t.is_cancelled(), t.polls()), (false, Some(210)));
+        app.either(&t).pair_of_faces(true);
+        t.evaluated(21);
+        assert_eq!((t.is_cancelled(), t.polls()), (true, Some(1000)));
+        t.pair_of_faces(false);
+        t.pair_of_faces(true);
+        assert!(t.is_cancelled());
         // a count of polls takes no evaluation for one
         let polls = CancelToken::after_polls(2);
         polls.evaluated(5);

@@ -1331,8 +1331,8 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         })
     }
 
-    fn within_evaluations(&self, most: u64, join: impl FnOnce() -> Result<Option<Traced>>) -> Option<Result<Option<Traced>>> {
-        let (made, spent) = solidcraft_smlib::stop::within_evaluations(most, join);
+    fn within_evaluations(&self, most: u64, each_pair: u64, join: impl FnOnce() -> Result<Option<Traced>>) -> Option<Result<Option<Traced>>> {
+        let (made, spent) = solidcraft_smlib::stop::within_evaluations(most, each_pair, join);
         self.stopped.set(self.stopped.get() || spent);
         (!spent).then_some(made)
     }
@@ -4427,6 +4427,34 @@ mod tests {
         // twice the radius joins in time
         let built = fillet_removing(&body, &foot, 20.0, FilletTurn::Mitre).unwrap().0;
         assert!(crate::measure(&built).unwrap().volume > crate::measure(&body).unwrap().volume);
+    }
+
+    /// Cancel works while that slow pair is intersected: the fillet ends as cancelled within a
+    /// fraction of the pair's limit, and the foot is not remembered as one that doesn't join.
+    #[test]
+    fn cancel_stops_a_foot_inside_its_slow_pair_of_faces() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        /// Asks to stop from 3,000,000 evaluations on, where the slow pair is the only one so long.
+        struct Inside(AtomicU64);
+        impl crate::watch::Watch for Inside {
+            fn cancelled(&self) -> bool {
+                let made = solidcraft_smlib::stop::token().filter(|t| t.counts_evaluations()).and_then(|t| t.polls());
+                self.0.fetch_max(made.unwrap_or(0), Ordering::Relaxed);
+                self.0.load(Ordering::Relaxed) >= 3_000_000
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(600.0, 800.0, 200.0)).unwrap();
+        let plate = fillet(&plate, &[Vec3::new(600.0, 400.0, 200.0), Vec3::new(0.0, 400.0, 200.0)], 50.0).unwrap();
+        let boss = crate::cylinder(Vec3::new(300.0, 400.0, 200.0), Vec3::Z, 250.0, 150.0).unwrap();
+        let body = crate::boolean(&plate, &boss, crate::BoolOp::Union).unwrap().unwrap();
+        let foot = tangent_chain(&body, &[Vec3::new(300.0, 650.0, 200.0)]).unwrap();
+        let watch = std::sync::Arc::new(Inside(AtomicU64::new(0)));
+        let made = crate::watch::watching(watch.clone(), || fillet_removing(&body, &foot, 10.0, FilletTurn::Mitre));
+        let at = watch.0.load(Ordering::Relaxed);
+        assert!(made.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "at {at}: {:?}", made.map(|_| ()));
+        assert!((3_000_000..4_000_000).contains(&at), "{at}");
+        assert!(body.known.lock().unwrap().unjoined.is_empty());
     }
 
     /// solidcraft#39492: the foot of a wall that leans over the floor by 112.714 degrees, rounded by
