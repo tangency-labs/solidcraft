@@ -897,9 +897,9 @@ pub fn brep_bounding_box(k: &Kernel, brep: &Brep, tight: bool) -> Result<Extent3
 
 /// Not upstream: a box every point of the B-rep lies in, without a solved extremum: the loose
 /// box ([`brep_bounding_box`] not tight) widened by the surface box of each face that is linear
-/// in one direction ([`crate::query::face::p1::linear_face_surface_box`]), which the loose box
-/// holds only by its edges and so can miss where such a face bulges between interior knots. For
-/// culling rays, where a box that misses part of a face drops its hits (#30729).
+/// in one direction ([`crate::query::face::p1::linear_face_surface_box`]). For culling rays, where a
+/// box that misses part of a face drops its hits (#30729): the loose box missed such a face where
+/// it bulges between interior knots until it took that in itself (#40382).
 ///
 /// # Errors
 ///
@@ -948,9 +948,8 @@ pub fn face_reach_tolerance(brep: &Brep, face: FaceId) -> Result<f64> {
 
 /// A box no point of face `face` is outside (not upstream): its reach box ([`face_reach_box`]),
 /// with the surface's own box where the surface is linear in one direction
-/// ([`crate::query::face::p1::linear_face_surface_box`]). The reach box holds such a face by its
-/// edges alone, and misses it where it bulges between interior knots. Not proved for a face on an
-/// offset surface, whose own box moves its base's by the corners of the normals' cone alone.
+/// ([`crate::query::face::p1::linear_face_surface_box`]). Not proved for a face on an offset
+/// surface, whose own box moves its base's by the corners of the normals' cone alone.
 ///
 /// # Errors
 ///
@@ -1622,6 +1621,10 @@ pub struct MembersClosest {
     pub on_probe: Point3,
     /// The point of the faces (as they are trimmed) and edges (over their intervals).
     pub on_members: Point3,
+    /// How much nearer than `distance` a curve probe and edges could still be: 0 where that is
+    /// proved to 1e-6, infinite where nothing is known. Always 0 for a point probe and where faces
+    /// are measured, whose solves are not proved.
+    pub unproved: f64,
 }
 
 /// The closest points of `probe` and the faces `faces` (as they are trimmed, their edges and
@@ -1676,7 +1679,15 @@ pub fn closest_to_members(
             0,
         ),
     };
-    first_members_closest(k, &objects, &solutions, member, probe)
+    let mut closest = first_members_closest(k, &objects, &solutions, member, probe)?;
+    if faces.is_empty() {
+        let bound = solutions.least_unproved().unwrap_or(closest.distance);
+        let below = closest.distance - bound.max(0.0);
+        if below > crate::curve::curve::closest_pair::PROVED_WITHIN {
+            closest.unproved = if bound < 0.0 { f64::INFINITY } else { below };
+        }
+    }
+    Ok(closest)
 }
 
 /// [`closest_to_members`] of each of `points` and `faces` (not upstream): the faces' shape and the
@@ -1790,6 +1801,7 @@ fn first_members_closest<O: SolutionObject>(
         distance: solution.start.solution_value,
         on_probe,
         on_members,
+        unproved: 0.0,
     })
 }
 
@@ -1990,6 +2002,7 @@ pub fn closest_between_faces(
         distance,
         on_probe,
         on_members,
+        unproved: 0.0,
     })
 }
 
@@ -2167,8 +2180,8 @@ struct NearFace {
     /// lie within their recorded tolerance; `None` where there is none: the face is never ruled
     /// out.
     held: Option<Extent3d>,
-    /// Whether the loose box the solver looks the face up by holds the whole of it. Where it does
-    /// not (a bulge between interior knots, [`whole_face_box`]), a solve with a known distance
+    /// Whether the loose box the solver looks the face up by holds the whole of it
+    /// ([`whole_face_box`]). Where that is not shown, a solve with a known distance
     /// would pass the face over by that box, so it is asked without one.
     bounded: bool,
     /// The rectangle of its parameters the face is trimmed to, where it is one.
@@ -2638,10 +2651,9 @@ const MIRROR_REACH_TOLERANCES: f64 = 10.0;
 const MIRROR_REACH_FLOOR: f64 = 0.05;
 
 /// For [`mirrored_vertex_off_boundary`], a box the whole of `face` lies in, and the face's loose
-/// box ([`face_bounding_box`]) where that one can miss part of the face, `None` elsewhere. The
-/// loose box of a face linear in one direction holds only its edges and vertices, and such a face
-/// can bulge past them between interior knots, so its surface box
-/// ([`crate::query::face::p1::linear_face_surface_box`]) is added. A plane has nothing to bulge.
+/// box ([`face_bounding_box`]) for a face linear in one direction, `None` elsewhere. Such a face is
+/// boxed by its surface too ([`crate::query::face::p1::linear_face_surface_box`]): its loose box
+/// missed it where it bulges between interior knots until #40382. A plane has nothing to bulge.
 pub(crate) fn mirror_face_boxes(
     k: &Kernel,
     brep: &Brep,
@@ -3828,6 +3840,35 @@ pub fn face_normal_at_point(
     face_normal_at_uv(k, brep, f, uv, faceuse).map(Some)
 }
 
+/// The line face `f`'s normal lies on at `point`, as a unit vector along it in either sense, or
+/// `None` when `point` is not on the trimmed face within `tolerance`: for a caller that steps off
+/// the face both ways. It is the evaluator's normal without [`face_normal_at_point`]'s proof, so
+/// it is there on the surfaces that proof refuses: a blend whose definition is not enclosed, and
+/// an offset surface. The latter's evaluator returns its base's normal `n`, and `S + d n` moves
+/// by `S_u + d n_u`, square to `n`, so a fold of the offset turns the sense and not the line.
+///
+/// # Errors
+///
+/// Those of [`face_parameters_at_point`] and of the surface evaluation;
+/// [`SolidError::InvalidInput`] for a zero normal.
+pub fn face_normal_line_at_point(
+    k: &Kernel,
+    brep: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<Option<Vec3>> {
+    let Some(uv) = face_parameters_at_point(k, brep, f, point, tolerance)? else {
+        return Ok(None);
+    };
+    let n = qbrep::evaluate_surface_normal(k, face::surface(brep, f)?, uv)?;
+    let len = n.length();
+    if !(len > 0.0 && len.is_finite()) {
+        return Err(SolidError::invalid_input(OP, "zero normal"));
+    }
+    Ok(Some(n * (1.0 / len)))
+}
+
 /// Whether unit normals `n` and `m`, two faces' at one point, are apart by more than the
 /// angle whose cosine is `max_cos`, either way round: |n · m| < `max_cos`, so the faces pass
 /// through each other there rather than touch or lie on one another. Cosines are compared; no
@@ -4815,7 +4856,7 @@ mod tests {
         }
         let top = Point3::new(0.5, 0.5, 1.0);
         let gap = |x: Extent3d| x.min_distance(&Extent3d::from_point(top));
-        assert!(gap(face_reach_box(&k, &b, faces[1]).unwrap()) > 0.5);
+        assert!(gap(whole_face_box(&k, &b, faces[1]).unwrap()) <= 0.0);
         let id = BrepId::from_index(0);
         let got = nearest_face_distances(&mut k, &mut b, id, &faces, &[top], 0.0).unwrap();
         assert!(got[0].is_some_and(|d| d.distance < 1e-6), "{got:?}");
