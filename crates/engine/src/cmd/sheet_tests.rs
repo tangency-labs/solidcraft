@@ -15878,6 +15878,52 @@ fn a_plane_on_a_profile_flanges_slot_wall_stays_on_it_when_the_profile_gains_hol
 }
 
 #[test]
+fn flanges_on_separate_tabs_do_not_notch_a_wall_on_the_tangent_line() {
+    for h in [4.0, 4.001] {
+        for both in [false, true] {
+            let mut s = Session::default();
+            run(
+                &mut s,
+                "sheet.manage_rules",
+                json!({"name": "Sheet", "thickness": 2, "bend_radius": 2, "k_factor": 0.4,
+                    "relief_width": 2, "relief_depth": 1, "active": true}),
+            );
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-30, -25], "p1": [30, 25]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"sketch": "Plate"}));
+            run(&mut s, "sheet.flange", json!({"edges": [[-30, 0, 2], [30, 0, 2]], "height": 18, "position": "inside"}));
+            // The wall's outer face is x = 30. Join two 12 x h tabs above it, extruded
+            // towards its inner face x = 28; their top edges are at z = 18 + h.
+            run(&mut s, "sketch.create", json!({"name": "Tabs", "plane": {"origin": [30, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+            for y in [-20.0, 6.0] {
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [y, 18], "p1": [y + 12.0, 18.0 + h]}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Tabs", "profiles": "all", "distance": 2, "direction": "negative", "operation": "join"}));
+            let mut edges = vec![json!([30, -14, 18.0 + h])];
+            if both {
+                edges.push(json!([30, 12, 18.0 + h]));
+            }
+            run(&mut s, "sheet.flange", json!({"edges": edges, "height": 11, "position": "inside"}));
+            assert!(no_errors_or_warnings(&s), "h {h}, both {both}: {:?}", s.model.results);
+            // By hand, the 60 x 50 base keeps 52 x 50 x 2 between the two bends.
+            // The walls keep 2 x (18 - 4) x 50 x 2. Each bend has an annular quadrant
+            // of area pi/4 x (4² - 2²) = 3pi, along 50: together 300pi mm³.
+            // The tabs add 2 x 12 x h x 2. Each new flange removes 12 x 4 x 2,
+            // adds 12 x (11 - 4) x 2 and 12 x 3pi: a net 72 + 36pi mm³.
+            // At h = 4 the wall ends exactly on the new tangent line z = 18;
+            // no 2 x 1 x 2 = 4 mm³ notch belongs beside either bend's end.
+            // At h = 4.001 both sides cross the tangent line: Outline already prevents it.
+            let count = if both { 2.0 } else { 1.0 };
+            let expected = 8000.0 + 300.0 * PI + 48.0 * h + count * (72.0 + 36.0 * PI);
+            let got = volume(&mut s);
+            assert!((got - expected).abs() < 1e-6, "h {h}, both {both}: {got}, expected {expected}");
+        }
+    }
+}
+
+#[test]
 fn the_rules_bend_relief_shape_changes_the_relief_beside_a_bend_end() {
     // A 160 x 30 bar with a 20 x 30 leg at its left end and a 90° flange 15 high on the bar's top
     // edge (x 20…160): the flange's bend ends beside the leg, where the rule's bend relief (2 wide,

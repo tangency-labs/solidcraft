@@ -1492,6 +1492,33 @@ fn add_zone(
                 || overhang(w, u, out_dir, slot_depth).strip
                 || outside.is_some_and(|(klo, khi)| if out_dir < 0.0 { klo < u - w - EDGE_TOL } else { khi > u + w + EDGE_TOL })
         };
+        // The whole band's extent bridges gaps between strips. Ask within this end's slot,
+        // strictly inside its footprint, so a distant strip cannot turn a tangent-line edge into
+        // material inside the band. With no width, ask just beside the end for the warning.
+        let local = |r: &Relief, u: f64, out_dir: f64| {
+            let w = match *r {
+                Relief::Slot { width, .. } | Relief::Obround { width, .. } | Relief::Lean { width, .. } => {
+                    if width > 0.0 {
+                        width
+                    } else {
+                        REACH_TOL
+                    }
+                }
+                _ => return true,
+            };
+            let along = (u, u + out_dir * w);
+            // The strip the bend stands on ends at `u`, a rounding to either side of it: its side
+            // is no material beside the end.
+            let beside = (along.0 + out_dir * EDGE_TOL, along.1 - out_dir * EDGE_TOL);
+            material_in_band(region, region_place, frame, beside, (line + sign * EDGE_TOL, line + depth))
+                // Keep the existing cut in a deeper gap: the inward part of the slot can still
+                // remove material there. Only an edge along the whole footprint is exempt.
+                || super::segment_in_region(
+                    region,
+                    region_place.inverse().point(frame.at(beside.0, line - sign * 2.0 * EDGE_TOL)),
+                    region_place.inverse().point(frame.at(beside.1, line - sign * 2.0 * EDGE_TOL)),
+                ) != Some(true)
+        };
         // At an end that follows the panels' outlines, the panel's side there bounds what the
         // zone takes: the band runs just past that side, square across, and no further, so that
         // whatever of the panel lies on beyond a gap (a notch in the edge) keeps its band.
@@ -1513,7 +1540,7 @@ fn add_zone(
         let sides = (side(&bend.relief.0, u0, -1.0), side(&bend.relief.1, u1, 1.0));
         if let (Tail::Keep, Some((lo, hi))) = (tail, extent) {
             let trimmed = |relief: &Relief, run_on: f64, u: f64, out_dir: f64| {
-                run_on > EDGE_TOL && !relieved(relief) && !narrow(relief, run_on) && !supported(relief, u, out_dir)
+                run_on > EDGE_TOL && !relieved(relief) && !narrow(relief, run_on) && !supported(relief, u, out_dir) && local(relief, u, out_dir)
             };
             let (at_start, at_end) = (trimmed(&bend.relief.0, u0 - lo, u0, -1.0), trimmed(&bend.relief.1, hi - u1, u1, 1.0));
             for (end, at, u, out_dir) in [(0, at_start, u0, -1.0), (1, at_end, u1, 1.0)] {
@@ -1594,7 +1621,9 @@ fn add_zone(
                 Relief::Lean { width, depth: reach_in, round } if depth > 0.0 && width > 0.0 => (width, reach_in, round),
                 _ => continue,
             };
-            let runs_on = supported(&relief, u, out_dir) && if out_dir < 0.0 { lo < u - w - EDGE_TOL } else { hi > u + w + EDGE_TOL };
+            let runs_on = supported(&relief, u, out_dir)
+                && if out_dir < 0.0 { lo < u - w - EDGE_TOL } else { hi > u + w + EDGE_TOL }
+                && local(&relief, u, out_dir);
             if !runs_on {
                 continue;
             }
@@ -2697,6 +2726,36 @@ impl Overhang {
         // carries the panel on square past the corner).
         Self { strip: strip && !by_rip, closed: by_rip || (!strip && returns.contains(&Return::TangentLine)) }
     }
+}
+
+/// Whether the placed region has material strictly inside a rectangular part of a band.
+/// Split its loops at the rectangle's exact crossings: any boundary interval inside witnesses
+/// material on one side, including a hole's boundary. With no boundary inside, the rectangle's
+/// centre decides whether it lies wholly in material or wholly in air.
+fn material_in_band(region: &Region2, place: &Rigid2, frame: &JointFrame, along: (f64, f64), across: (f64, f64)) -> bool {
+    let ((s0, s1), (l0, l1)) = ((along.0.min(along.1), along.0.max(along.1)), (across.0.min(across.1), across.0.max(across.1)));
+    let window = Loop2::polygon(&[frame.at(s0, l0), frame.at(s1, l0), frame.at(s1, l1), frame.at(s0, l1)]);
+    let region = place.region(region);
+    let outline: Vec<Seg2> = region.loops().flat_map(|l| &l.segs).copied().collect();
+    let met = crossings(&outline, &window.segs);
+    for (k, s) in outline.iter().enumerate() {
+        let mut breaks = vec![0.0, 1.0];
+        breaks.extend(met.iter().filter(|c| c.0 == k).map(|c| c.1));
+        breaks.sort_by(f64::total_cmp);
+        if breaks.windows(2).any(|w| {
+            let (u, v) = frame.coords(s.point_at((w[0] + w[1]) / 2.0));
+            w[1] > w[0] && s0 < u && u < s1 && l0 < v && v < l1
+        }) {
+            return true;
+        }
+    }
+    let centre = frame.at((s0 + s1) / 2.0, (l0 + l1) / 2.0);
+    let Some(mut inside) = solidcraft_kernel::affine::loop_holds(&region.outer, centre) else { return true };
+    for h in &region.holes {
+        let Some(hole) = solidcraft_kernel::affine::loop_holds(h, centre) else { return true };
+        inside &= !hole;
+    }
+    inside
 }
 
 /// Where along a bend a panel's outline lies inside the band from `line` to `line + depth`
