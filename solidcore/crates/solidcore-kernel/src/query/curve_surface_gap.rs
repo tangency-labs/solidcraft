@@ -9341,9 +9341,13 @@ const NEAR_RATIO_PIECES: usize = 64;
 /// and the net's distance to the surface added as [`structured_pair_bound`] adds them. Where
 /// that bound is at most `enough` it is the answer, as [`trim_same_parameter_gap_bound_within`]
 /// takes any bound at most `enough`; so is one past it, at most `over`, that is within `floor`
-/// of a gap past `enough` the parts' ends show, less those same slacks (#36256: the bisection
-/// stops within the larger of `floor` and [`CLOSE_RELATIVE`] of the gap). A gap shown past
-/// `over` is infinite, as there. Elsewhere (no such structure, or a bound that has not closed)
+/// of a gap the parts' ends show, less those same slacks (#36256: the bisection
+/// stops within the larger of `floor` and [`CLOSE_RELATIVE`] of the gap). The gap shown may be
+/// under `enough` then (#37028): a trim is fitted to the zone it is proved against, so its largest
+/// gap can lie nearer to `enough` than the roundings of any bound on it (5e-12 mm against 1e-11 on
+/// a cone of radius 1200; the bisection left such a rim without a bound after 32,761 pieces). That
+/// is for a caller with room for the bound, `over` more than `floor` past `enough`. A gap
+/// shown past `over` is infinite, as there. Elsewhere (no such structure, or a bound that has not closed)
 /// the answer is [`trim_same_parameter_gap_bound_within`]'s, without a piece budget.
 /// The composed bound costs a few polynomial products per piece, where the bisection
 /// evaluates the pair's derivatives on hundreds of pieces for a gap near `enough`.
@@ -9407,8 +9411,13 @@ fn near_answer(
     if shown.lo > over {
         return Some(f64::INFINITY);
     }
-    // (a bound past `over` is of no use to the caller: the bisection may still prove one under it)
-    let closed = shown.lo > enough && bound <= over && (Ivl::from(bound) - shown).hi <= floor;
+    // (a bound past `over` is of no use to the caller: the bisection may still prove one under it.
+    // Nor is one past `enough` for a gap that may be under it, where `over` leaves it no room: the
+    // caller asks yes or no against one limit, with a line's slack taken off one and added to the
+    // other, and only the bisection may still say yes)
+    let undecided = shown.lo <= enough;
+    let room = (Ivl::from(over) - Ivl::from(enough)).lo > floor;
+    let closed = bound <= over && (Ivl::from(bound) - shown).hi <= floor && (room || !undecided);
     (bound <= enough || closed).then_some(bound)
 }
 
@@ -15774,8 +15783,9 @@ mod tests {
 
     /// #36256: a composed bound of 4 that shows a gap of 4, for a curve 0.25 off its data and a
     /// net 0.75 off its surface: the gap is between 3 and 5. A bound of 5 is the answer where
-    /// `enough` takes it or `floor` covers the 2 between the two, infinity where 3 is past
-    /// `over`, and everything else is left to the bisection.
+    /// `enough` takes it or `floor` covers the 2 between the two (#37028: also for an `enough`
+    /// between them, where `over` is more than `floor` past it), infinity where 3 is past `over`, and everything else is left to the
+    /// bisection.
     #[test]
     fn the_slacks_of_a_pair_count_against_the_gap_shown() {
         let composed = ComposedGap {
@@ -15787,7 +15797,9 @@ mod tests {
             (0.1, 5.1, 10.0, five),
             (2.1, 2.9, 10.0, five),
             (1.9, 2.9, 10.0, None),
-            (2.1, 3.1, 10.0, None),
+            (2.1, 3.1, 10.0, five),
+            (1.9, 3.1, 10.0, None),
+            (2.1, 3.1, 5.1, None),
             (2.1, 1.0, 4.9, None),
             (0.1, 1.0, 3.1, None),
             (0.1, 1.0, 2.9, infinite),
