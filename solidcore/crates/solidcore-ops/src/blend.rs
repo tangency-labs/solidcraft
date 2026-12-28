@@ -4344,7 +4344,7 @@ fn blend_impl(
             },
         )
     };
-    let made = then_at_end_rims(|| or_with_chain_seams_turned(&tried), ends_the_work);
+    let made = then_at_end_rims(|| or_with_chain_seams_turned(tried), ends_the_work);
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
     }
