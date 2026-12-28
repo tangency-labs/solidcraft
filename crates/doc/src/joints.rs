@@ -2759,7 +2759,8 @@ impl Solution {
 /// are, where the joints it solves no longer say it ([`placed::expand`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Start {
-    /// The occurrence to hold when nothing joined is fixed. `None`: the first joint's A side.
+    /// The occurrence to hold when nothing joined is fixed, or the joined one it sits in. `None`:
+    /// the first joint's A side.
     pub(crate) anchor: Option<u64>,
     /// Whether a joint has a datum plane or axis side. `None`: as the joints solved have.
     pub(crate) datum: Option<bool>,
@@ -3583,6 +3584,49 @@ fn close_within_by(f: &mut Sloped, x: &mut Vec<f64>, bounds: &[(f64, f64)], tol:
     (left <= loose).then(|| (4.0 * left).clamp(tol, loose.max(tol)))
 }
 
+/// A free closing pin can turn without moving the tree. A held angle or a
+/// motion link target is absent from `vars`. A link source could move other
+/// joints, so it cannot be seated on its own either.
+fn closing_pin(tree: &Tree, asm: &Assembly, closing: &[u64], vars: &[(u64, usize)]) -> Option<usize> {
+    let [id] = closing else { return None };
+    let j = tree.joints.get(id)?;
+    if j.kind != JointKind::Revolute || j.exprs.value(0).is_some() || asm.links.iter().any(|link| link.a == *id) {
+        return None;
+    }
+    vars.iter().position(|v| *v == (*id, 0))
+}
+
+/// At a half turn about a pin the squared point gaps are largest, but their
+/// slope is zero. If the initial fit stalls there, fit just the closing pin
+/// from the other side, keeping the tree where it started. Never restart
+/// during a drive or drag: the loop must stay closed along the whole path.
+fn close_at_start(f: &mut Sloped, x: &mut Vec<f64>, bounds: &[(f64, f64)], tol: f64, loose: f64, sloped: bool, pin: Option<usize>) -> Option<f64> {
+    let Some(i) = pin else { return close_within_by(f, x, bounds, tol, loose, sloped) };
+    let mut start = x.clone();
+    if let Some(t) = close_within_by(f, x, bounds, tol, loose, sloped) {
+        return Some(t);
+    }
+    let &(lo, hi) = bounds.get(i)?;
+    let from = *start.get(i)?;
+    for turn in [std::f64::consts::PI, -std::f64::consts::PI] {
+        let to = from + turn;
+        if !(lo..=hi).contains(&to) {
+            continue;
+        }
+        let mut angle = vec![to];
+        let mut gaps = |q: &[f64]| {
+            *start.get_mut(i)? = *q.first()?;
+            f(&start, None)
+        };
+        if let Some(t) = close_within(&mut gaps, &mut angle, &[(lo, hi)], tol, loose) {
+            *start.get_mut(i)? = *angle.first()?;
+            *x = start;
+            return Some(t);
+        }
+    }
+    None
+}
+
 /// Occurrences whose degrees of freedom are worked out through their loops, at most; the rest
 /// keep the tree's count.
 const MAX_DOF_OCCURRENCES: usize = 256;
@@ -4282,7 +4326,8 @@ fn close_group_by(
     let mut x = x0;
     let start = largest(&gaps(&x, 0.0, None)?);
     let loose = loose_gap(scale);
-    let tol = match close_within_by(&mut |x, jac| gaps(x, 0.0, jac), &mut x, &free, tol, loose, slopes > 0)? {
+    let pin = if start > loose { closing_pin(tree, asm, closing, &vars) } else { None };
+    let tol = match close_at_start(&mut |x, jac| gaps(x, 0.0, jac), &mut x, &free, tol, loose, slopes > 0, pin)? {
         t if t > tol && moves.is_empty() && start <= t => return Some(BTreeMap::new()),
         t => t,
     };
@@ -5085,9 +5130,17 @@ struct Hold {
 }
 
 /// What a solve of `joints` keeps still besides what is `fixed`, one occurrence for each group that has
-/// nothing fixed: `anchor` where the group has it, else the first joint's A side. `driven` occurrences are
-/// placed from a source; `has` says whether the design has an occurrence.
-fn holds(joints: &[&Joint], fixed: &dyn Fn(u64) -> bool, driven: &dyn Fn(u64) -> bool, has: &dyn Fn(u64) -> bool, anchor: Option<u64>) -> Vec<Hold> {
+/// nothing fixed: `anchor` where the group has it, else the first joint's A side, or the joined part that one
+/// sits in: `outer` says which, given it and the group (`None`: nothing is told for this group). `driven`
+/// occurrences are placed from a source; `has` says whether the design has an occurrence.
+fn holds(
+    joints: &[&Joint],
+    fixed: &dyn Fn(u64) -> bool,
+    driven: &dyn Fn(u64) -> bool,
+    has: &dyn Fn(u64) -> bool,
+    anchor: Option<u64>,
+    outer: &dyn Fn(u64, &[u64]) -> Option<u64>,
+) -> Vec<Hold> {
     let mut joined: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for j in joints {
         joined.entry(j.a.occurrence).or_default().push(j.b.occurrence);
@@ -5122,10 +5175,10 @@ fn holds(joints: &[&Joint], fixed: &dyn Fn(u64) -> bool, driven: &dyn Fn(u64) ->
         // Every joint end before `from` (end `nth`, two to a joint) is in a group walked before
         // this one, so the search starts at `from`: starting at the first joint made the groups of
         // a large design quadratic.
-        let hold = group.iter().copied().find(|&occ| Some(occ) == anchor).or_else(|| {
+        let first = group.iter().copied().find(|&occ| Some(occ) == anchor).or_else(|| {
             joints.iter().skip(nth / 2).flat_map(|j| [j.a.occurrence, j.b.occurrence]).skip(nth % 2).find(|occ| group.contains(occ) && has(*occ))
         });
-        if let Some(occurrence) = hold {
+        if let Some(occurrence) = first.and_then(|first| outer(first, &group)) {
             let on_its_own = group.len() > 1 && has(occurrence) && group.iter().filter(|occ| has(**occ)).count() == 1;
             holds.push(Hold { occurrence, nth, on_its_own });
         }
@@ -5137,6 +5190,8 @@ fn holds(joints: &[&Joint], fixed: &dyn Fn(u64) -> bool, driven: &dyn Fn(u64) ->
 /// ([`holds`]): worked out once in a solve. Left out where the solve may decide otherwise:
 /// - where the group's first joint is not the only one between its two parts, which the solve may take as one
 ///   rigid joint, after all others ([`rigid_pairs`]);
+/// - where the part it would keep sits in another of its group: which of them stays depends on the joints that
+///   can be solved, and this is asked while their origins are looked up;
 /// - in a design with flexible occurrences, which is solved with copies of their parts ([`placed::expand`]).
 fn kept_still(doc: &Document, st: &ModelState) -> std::rc::Rc<BTreeSet<u64>> {
     if let Some(Some(known)) = KEPT_STILL.with_borrow(Clone::clone) {
@@ -5163,7 +5218,9 @@ fn find_kept_still(doc: &Document, st: &ModelState) -> BTreeSet<u64> {
     let has: HashSet<u64> = doc.occurrences.iter().map(|o| o.id).collect();
     let driven = driven_seeds(doc);
     let pair = |j: &Joint| (j.a.occurrence.min(j.b.occurrence), j.a.occurrence.max(j.b.occurrence));
-    holds(&joints, &|occ| fixed.contains(&occ), &|occ| driven.contains_key(&occ), &|occ| has.contains(&occ), None)
+    let worlds = LazyCell::new(|| placed::Worlds::of(doc));
+    let outer = |first: u64, group: &[u64]| (worlds.outermost(first, group) == first).then_some(first);
+    holds(&joints, &|occ| fixed.contains(&occ), &|occ| driven.contains_key(&occ), &|occ| has.contains(&occ), None, &outer)
         .into_iter()
         .filter(|hold| {
             joints
@@ -5175,8 +5232,9 @@ fn find_kept_still(doc: &Document, st: &ModelState) -> BTreeSet<u64> {
 }
 
 /// Lay out the joint graph: the spanning tree out from the fixed occurrences (the root, grounded
-/// ones; with neither involved, the first joint's A side) and the joints left over, which close
-/// loops. Joints whose origins can't be resolved go to `sol.errors`; `sol.fixed` is set.
+/// ones; with neither involved, the first joint's A side or the joined part it sits in) and the
+/// joints left over, which close loops. Joints whose origins can't be resolved go to `sol.errors`;
+/// `sol.fixed` is set.
 ///
 /// Candidates are taken in FIFO order from a `VecDeque`: a parent popped earlier at depth `D-1`
 /// enqueues its children first, so its edge reaches an occurrence before any parent popped later
@@ -5263,7 +5321,8 @@ fn build<'a>(
             }
         }
     }
-    // Fixed: the root, grounded occurrences; with neither involved, the first joint's A side.
+    // Fixed: the root, grounded occurrences; with neither involved, the first joint's A side or the
+    // joined part it sits in.
     let mut placed: BTreeMap<u64, Mat> = BTreeMap::new();
     let mut dof: BTreeMap<u64, usize> = BTreeMap::new();
     placed.insert(0, IDENTITY);
@@ -5277,7 +5336,9 @@ fn build<'a>(
     }
     // The joints group the occurrences they join. A group no fixed occurrence (the root, a
     // grounded or held part) reaches keeps one of its own where the design has it, as the whole
-    // design was kept when nothing joined was fixed: the first joint's A side, or, in a design
+    // design was kept when nothing joined was fixed: the first joint's A side (the outermost
+    // part of the group it sits in, if it sits in one: a part held inside its container would push
+    // the container away and go along with it, further at every solve), or, in a design
     // of linked flexible subassemblies, the anchor, the design's own occurrence there (`start`)
     // — never a copy, which would hold that copy still and swing its subassembly about it, and
     // never a component-pattern copy, which its pattern places from its seed. The group the
@@ -5288,8 +5349,26 @@ fn build<'a>(
     // say so instead.
     let driven_seeds = driven_seeds(doc);
     let keep_first = !joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).any(|o| placed.contains_key(&o));
+    // The container is looked for among what the joints that can be solved lead to: one that only a
+    // joint left out joins to `first` would place nothing on `first`'s side.
+    let mut joined: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for j in joints.iter().filter(|j| frames.contains_key(&j.id)) {
+        joined.entry(j.a.occurrence).or_default().push(j.b.occurrence);
+        joined.entry(j.b.occurrence).or_default().push(j.a.occurrence);
+    }
+    let outer = |first: u64, _: &[u64]| {
+        let mut seen = BTreeSet::from([first]);
+        let mut reached = vec![first];
+        let mut at = 0;
+        while let Some(occ) = reached.get(at).copied() {
+            at += 1;
+            reached.extend(joined.get(&occ).into_iter().flatten().copied().filter(|&other| seen.insert(other)));
+        }
+        Some(worlds.outermost(first, &reached))
+    };
     let mut afloat: BTreeSet<u64> = BTreeSet::new();
-    let holds = holds(&joints, &|occ| placed.contains_key(&occ), &|occ| driven_seeds.contains_key(&occ), &|occ| worlds.has(occ), start.anchor);
+    let holds =
+        holds(&joints, &|occ| placed.contains_key(&occ), &|occ| driven_seeds.contains_key(&occ), &|occ| worlds.has(occ), start.anchor, &outer);
     for Hold { occurrence, nth, on_its_own } in holds {
         placed.insert(occurrence, worlds.world(occurrence));
         dof.insert(occurrence, 0);
@@ -7329,6 +7408,80 @@ mod tests {
             (j.a.occurrence, j.b.occurrence) = (a, b);
         }
         (asm, parent, (1..=placed).collect(), (placed + 1..=placed + between.len() as u64).collect())
+    }
+
+    /// Two hinges 40 mm apart on Z. The second pin points down and its x
+    /// references are opposite, so its angle is 180° minus the first's, modulo
+    /// a turn. Both values were saved at zero, half a turn from closure.
+    #[test]
+    fn opposite_revolutes_follow_the_same_pin() {
+        let mut doc = Document::default();
+        let part = doc.add_component_unplaced(Some("Arm"), 0).unwrap();
+        let arm = doc.add_occurrence(part, 0, IDENTITY).unwrap();
+        doc.assembly = revolutes(&[0], &[(0, arm)]).0;
+        let side = |occ, origin, z, x| JointOrigin::new(occ, Snap::Frame { origin, z, x: Some(x) });
+        let pin = Vec3::Z * 40.0;
+        let joints = &mut doc.assembly.joints;
+        joints[0].a = side(0, Vec3::ZERO, Vec3::Z, Vec3::X);
+        joints[0].b = side(arm, Vec3::ZERO, Vec3::Z, Vec3::X);
+        joints[1].a = side(0, pin, -Vec3::Z, Vec3::X);
+        joints[1].b = side(arm, pin, -Vec3::Z, -Vec3::X);
+        joints[0].flip = true;
+        joints[1].flip = true;
+
+        let st = ModelState::default();
+        let initial = solve(&doc, &st);
+        assert!(initial.conflicts.is_empty(), "{:?}", initial.conflicts);
+        assert_eq!(initial.dof[&arm], 1);
+        assert!(close(&initial.world[&arm], &IDENTITY));
+
+        // Drag a point 20 mm from the pin through 30°, then drive to the same
+        // pose from the saved values. The second hinge must follow both.
+        let ask = Reach {
+            occurrence: arm,
+            point: Vec3::X * 20.0,
+            to: Vec3::new(10.0 * 3f64.sqrt(), 10.0, 0.0),
+            axis: None,
+            joints: None,
+            path: vec![],
+            scope: ReachScope::Chain,
+        };
+        let turn = 30f64.to_radians();
+        let dragged = reach(&doc, &st, &ask).unwrap();
+        assert!(close(&rot_z(dragged.values[&1][0]), &rot_z(turn)));
+        doc.assembly.joints[0].values[0] = turn;
+        let held = Held::from([((1, 0), 0.0)]);
+        let driven = solve_holding(&doc, &st, &held);
+        assert!(driven.conflicts.is_empty(), "{:?}", driven.conflicts);
+        assert!(close(&driven.world[&arm], &rot_z(turn)));
+        for values in [&dragged.values, &driven.values] {
+            assert!(close(&rot_z(values[&2][0]), &rot_z(150f64.to_radians())));
+        }
+        // A second held angle cannot be changed to close the loop.
+        let locked = solve_holding(&doc, &st, &Held::from([((1, 0), 0.0), ((2, 0), 0.0)]));
+        assert!(!locked.conflicts.is_empty() && locked.values.is_empty());
+
+        // A closed pair already a turn further on stays on that turn.
+        let mut moved = doc.clone();
+        moved.assembly.joints[0].values[0] = 45f64.to_radians();
+        moved.assembly.joints[1].values[0] = 510f64.to_radians();
+        let next = solve_holding(&moved, &st, &Held::from([((1, 0), turn)]));
+        assert!(next.conflicts.is_empty() && (next.values[&2][0] - 495f64.to_radians()).abs() < 1e-9);
+
+        // Only the negative half turn is allowed. The pin can follow a
+        // negative drive to −150°, but the positive drive hits its stop.
+        doc.assembly.joints[1].limits[0] = Some((-std::f64::consts::PI, 0.0));
+        assert!(!solve_holding(&doc, &st, &held).conflicts.is_empty());
+        doc.assembly.joints[0].values[0] = -turn;
+        let back = solve_holding(&doc, &st, &held);
+        assert!(back.conflicts.is_empty(), "{:?}", back.conflicts);
+        assert!((back.values[&2][0] + 150f64.to_radians()).abs() < 1e-9);
+
+        // No turn can take up a gap along the pin.
+        doc.assembly.joints[1].limits[0] = None;
+        doc.assembly.joints[1].offset = 1.0;
+        assert!(!solve_holding(&doc, &st, &held).conflicts.is_empty());
+        assert!(reach(&doc, &st, &ask).is_err());
     }
 
     /// A frame of `n` profiles: each placed from the base and held to it by a joint of its own, so
