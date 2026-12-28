@@ -134,6 +134,17 @@ pub fn length(v: [f64; 3]) -> f64 {
     non_negative_sqrt(length_squared(v))
 }
 
+/// The two terms of the van Oosterom and Strackee formula for the triangle `a b c` given
+/// relative to the point it is seen from ("The Solid Angle of a Plane Triangle", IEEE TBME 1983):
+/// `(over, under)`, with the solid angle `2 atan2(over, under)`. `over` is the triple product, whose
+/// sign says which side of the triangle's plane the point lies on.
+#[must_use]
+pub fn solid_angle_terms([a, b, c]: [[f64; 3]; 3]) -> (f64, f64) {
+    let (la, lb, lc) = (length(a), length(b), length(c));
+    let under = la * lb * lc + dot(a, b) * lc + dot(b, c) * la + dot(c, a) * lb;
+    (triple_product(a, b, c), under)
+}
+
 /// The cosine of the angle between directions `a` and `b`: the dot product of their units
 /// ([`length_and_unit`]). `None` for a `min_length` that is negative or not finite, a direction
 /// that is not finite or no longer than `min_length`, or a cosine that is not finite.

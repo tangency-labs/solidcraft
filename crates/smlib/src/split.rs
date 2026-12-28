@@ -4,6 +4,7 @@
 
 use crate::ssi::Surface;
 use serde_json::json;
+pub use solidcore_ops::surface_cvs::relief::{Rect, ReliefRefused};
 
 use crate::trace;
 use crate::{Brep, Error, Result, core};
@@ -28,6 +29,13 @@ impl Brep {
             || json!({"faces": faces, "tools": specs.iter().map(|s| trace::surface(s)).collect::<Vec<_>>()}),
         );
         r
+    }
+
+    /// `self` with the rectangle `rect` cut out of face `face` (in SMLib's face order) as a face of
+    /// its own, and that face's index in the result; or why the rectangle does not fit the face.
+    /// Tagged operands ([`Brep::tagged`]) give the pieces' history.
+    pub fn cut_rect(&self, face: usize, rect: &Rect) -> Result<std::result::Result<(Brep, usize), ReliefRefused>> {
+        core::split::cut_rect(self.core(), face, rect).map(|r| r.map(|(b, f)| (Brep::made_core(b), f)))
     }
 
     /// The manifold solid `self` cut in two by `tool` (whose domain must reach past it): the

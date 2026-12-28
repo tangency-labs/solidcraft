@@ -5,6 +5,8 @@
 //! `_cylinder`, `_cone`, `_sphere`, `_torus`, `_nurbs`) for the surface/surface intersection are
 //! solidcore-ops' patches ([`super::ssi`]).
 
+use solidcore_ops::surface_cvs::relief::{Rect, ReliefRefused};
+
 use super::Body;
 use super::call::ops_as;
 use crate::ssi::Spec;
@@ -100,6 +102,21 @@ pub(crate) fn split_faces(body: &Body, faces: &[usize], tools: &[&Spec]) -> Resu
     let order = body.own_order();
     let tools = tools.iter().map(|t| ops_tool(t)).collect::<Result<Vec<_>>>()?;
     ops_as("smlib_split_faces", &[("brep", body)], split_error, || solidcore_ops::split::split_faces(body, &order, faces, &tools))
+}
+
+/// A copy of `body` with the rectangle `rect` cut out of face `face` (an index in its face order) as
+/// a face of its own, and that face in the copy's order; or why it does not fit the face
+/// ([`solidcore_ops::surface_cvs::relief::cut`]).
+pub(crate) fn cut_rect(body: &Body, face: usize, rect: &Rect) -> Result<std::result::Result<(Body, usize), ReliefRefused>> {
+    const CALL: &str = "relief_cut";
+    if body.kernel_left_unfinished() {
+        return Err(Error::Internal(format!("{CALL}: the body was left unfinished by an earlier panic")));
+    }
+    let order = body.own_order();
+    ops_as(CALL, &[("brep", body)], split_error, || match solidcore_ops::surface_cvs::relief::cut(body, &order, face, rect) {
+        Err(ReliefRefused::Kernel(e)) => Err(e),
+        r => Ok(r),
+    })
 }
 
 /// `smlib_split_body`: the manifold solid `body` cut in two by the tool: the part behind the

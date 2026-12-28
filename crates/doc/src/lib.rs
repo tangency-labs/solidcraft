@@ -456,6 +456,7 @@ pub use shell_outward::thin_wall_notice;
 pub use size_places::SizePlace;
 pub use size_places::SizePlaces;
 pub use size_places::places_problem;
+pub use solidcraft_feature_image_relief as image_relief;
 pub use solidcraft_feature_sheet_metal as develop;
 pub use solidcraft_kernel as kernel;
 pub use solidcraft_sketch as sketch;

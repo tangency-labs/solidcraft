@@ -24,6 +24,8 @@ pub mod form_services;
 pub mod hlr;
 /// The stub build's check of an import's parts (none runs) and its STEP reads (refused).
 pub mod import;
+/// The stub build's mesh with its faces joined, refused.
+pub mod mesh;
 /// The stub build's analytic surfaces of a record's faces, unanswered.
 pub mod offset;
 /// The stub build's modelling operations and reads not yet in kernel-api's families, each refused.
