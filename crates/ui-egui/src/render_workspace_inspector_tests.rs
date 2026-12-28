@@ -136,8 +136,9 @@ fn render_settings_keeps_sections_collapsed_from_before_the_inset() {
     let mut h = fixture();
     select_editor(&mut h.app, Editor::Scene);
     let ctx = crate::fonts::test_context();
+    let mut textures = std::collections::HashMap::new();
     // Seed the two saved states in the original scroll area and editor scope.
-    let _ = ctx.run_ui(Default::default(), |ui| {
+    let mut seeded = ctx.run_ui(Default::default(), |ui| {
         egui::ScrollArea::vertical().id_salt(("render_inspector", "scene", h.app.docs.active)).show(ui, |ui| {
             ui.scope(|ui| {
                 for section in ["render_quick_setup", "render_scene_stages"] {
@@ -147,10 +148,14 @@ fn render_settings_keeps_sections_collapsed_from_before_the_inset() {
             });
         });
     });
-    let _ = ctx.run_ui(Default::default(), |ui| {
+    ui_kit::test_textures_update(&mut textures, &seeded.textures_delta);
+    seeded.textures_delta.clear();
+    let mut shown = ctx.run_ui(Default::default(), |ui| {
         crate::scenario::clear_handles();
         super::super::inspector_panel::shared_body(&mut h.app, ui);
     });
+    ui_kit::test_textures_update(&mut textures, &shown.textures_delta);
+    shown.textures_delta.clear();
     ordered_sections(&["render.quick_setup", "render.scene_stages"], &h.app);
     assert!(crate::scenario::rect_of("render:quick:quality:quick").is_none());
     assert!(crate::scenario::rect_of("render:scene:look").is_none());
