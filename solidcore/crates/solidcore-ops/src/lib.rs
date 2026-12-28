@@ -25,10 +25,8 @@
 //! The families: [`measure`] (mass properties, area, box, point class, gap samples, the picks'
 //! distances and normals), [`contact`] (whether bodies meet, their boundary distance),
 //! [`pick`] (the edge or vertex nearest a point), [`boolean`], [`stitch`], [`prism`] (planar
-//! region booleans and extrusion, prism sections),
-//! [`cell_grid`] (the cells of a grid over a profile), [`profile`] (line families clipped to a
-//! region), [`lines`] (where two lines come closest, where a line crosses a plane),
-//! [`shaft_spline`] (the outlines of a splined shaft and its hub from plain numbers).
+//! region booleans and extrusion, prism sections), [`profile`] (line families clipped to a
+//! region), [`lines`] (where two lines come closest, where a line crosses a plane).
 //!
 //! Operations change the body they are given, as the kernel does. An application that keeps
 //! its input copies it first ([`Body::copy`]).
@@ -142,6 +140,8 @@ pub use solidcore::attempts;
 pub use solidcore::eval::ray_spline;
 #[doc(hidden)]
 pub use solidcore::eval::ray_tensor;
+/// A display mesh thinned face by face within a bounded error.
+pub use solidcore::feature_simplify;
 /// The controls of a cage made symmetric, on the record's points.
 pub use solidcore::form_symmetry;
 pub mod record_check;
@@ -198,6 +198,7 @@ pub use blend::carry_on;
 pub use blend::carry_on_loop;
 pub use blend::chamfer_first_faces_ordered;
 pub use blend::chamfer_first_faces_steady_ordered;
+pub use blend::chamfer_reaches;
 pub use blend::chamfer_sides;
 pub use blend::chamfer_sides_facing;
 pub use blend::chamfer_sides_facing_each;
@@ -225,10 +226,12 @@ pub use blend::fillet_variable_ordered;
 pub use blend::fillet_variable_ordered_with;
 pub use blend::fillet_variable_with;
 pub use blend::fit_step;
+pub use blend::flares_run_on;
 pub use blend::hold_line_radii;
 pub use blend::largest_that_fits;
 pub use blend::largest_that_fits_near;
 pub use blend::lost_beside;
+pub use blend::may_have_cones;
 pub use blend::plane_face_survives;
 pub use blend::raised_ordered;
 pub use blend::rolled_off_other_face;
@@ -264,6 +267,7 @@ pub use blend::Hole;
 pub use blend::HoleEdge;
 pub use blend::Lids;
 pub use blend::OverHoles;
+pub use blend::PastTurn;
 pub use blend::Raised;
 pub use blend::RimBound;
 pub use blend::Room;
@@ -294,6 +298,7 @@ pub use check::CheckReport;
 pub use contact::bodies_touch_along_line;
 pub use contact::flush_contact_points;
 pub use contact::Gap;
+pub use contact::TouchingFace;
 pub use error::EdgeCloses;
 pub use error::Error;
 pub use error::ErrorClass;

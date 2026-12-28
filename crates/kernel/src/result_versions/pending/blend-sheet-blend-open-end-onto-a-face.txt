@@ -1,0 +1,1 @@
+blend: a round or chamfer on a surface body whose contact line, run on past an open end of the blend, reaches another face is refused as larger than its faces, not built without that face and every face behind it (#41078)

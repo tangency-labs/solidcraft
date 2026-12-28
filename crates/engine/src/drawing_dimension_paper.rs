@@ -311,6 +311,13 @@ pub struct Layout {
     pub measures: Vec<u64>,
 }
 
+impl Layout {
+    /// Its dimension lines alone: where a datum feature on the dimension puts its triangle.
+    pub(crate) fn dimension_lines(&self) -> Vec<Vec<Vec2>> {
+        self.lines.iter().filter(|(role, _)| *role == LineRole::Dimension).map(|(_, line)| line.clone()).collect()
+    }
+}
+
 /// A dimension's lines, arrowheads and texts as its layout gives them, before its lines are stroked,
 /// and where they sit ([`Layout`]): laid out on its view's own axes, kept turned with the view.
 #[derive(Default)]
@@ -1544,7 +1551,10 @@ fn angular(a: [Vec2; 2], b: [Vec2; 2], other_side: bool, offset: f64, place: &Te
     // A place with no direction from the vertex (on it) gives none: the text goes as an unplaced one.
     let towards = at_of(place).and_then(|at| (at - vertex).normalized());
     let at = towards.map_or(DimText::Across(offset.abs()), |u| DimText::At(u * offset.abs()));
-    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach: [None, None], swapped: cross < 0.0, text })
+    // Pair each ray with its own measured edge segment so extension-line gaps sit at the closest
+    // geometry ends rather than at the intersection vertex.
+    let reach = if cross >= 0.0 { [Some((a0, a1)), Some((b0, b1))] } else { [Some((b0, b1)), Some((a0, a1))] };
+    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach, swapped: cross < 0.0, text })
 }
 
 /// The angle at a pitch circle's centre between two of its radii (each from one end to the other):
