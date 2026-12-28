@@ -257,6 +257,8 @@ pub(in crate::dialogs) fn advance_form_focus(d: &Dialog, ui: &mut egui::Ui, allo
             }
             m.move_focus(egui::FocusDirection::Next);
         });
+        // Pick fields drawn after this point are inputs too; Shift+Tab goes back to them.
+        crate::ui_kit::tab_past_pick_fields(ctx);
         ctx.request_repaint();
     }
 }
