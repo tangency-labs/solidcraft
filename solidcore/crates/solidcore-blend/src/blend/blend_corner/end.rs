@@ -1026,6 +1026,7 @@ fn run_on_leaves_the_part(
         // so an overflowing edge's first pass caps cleanly instead of running over it.
         let steep_sloped_cap = !later_pass_edges.contains(&other_edge)
             && first > tol
+            && o1 - e1 >= det::tan(LEAST_STEEP_BEND_DEG * (PI / 180.0))
             && e2.abs() * span * span <= tol
             && o2.abs() * span * span <= tol
             && third_bound <= tol
@@ -1044,6 +1045,10 @@ fn run_on_leaves_the_part(
     }
     Ok(true)
 }
+
+/// The least bend, in degrees, at which a blend runs on up an end face: under it a tangent
+/// chain takes the next edge along, and a blend asked for without its chain stops there.
+const LEAST_STEEP_BEND_DEG: f64 = crate::blend::round_chain::TANGENT_DEG;
 
 /// [`is_concave_edge`]; `None` for an edge that bounds no material.
 ///

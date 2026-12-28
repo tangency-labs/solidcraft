@@ -4560,3 +4560,49 @@ fn blend_under_steep_sloped_end_face_runs_up_the_slope() {
         );
     }
 }
+
+/// A plate 30 by 30 and 10 high whose front edge runs from x = -30 to 0 and on from there at a
+/// bend of `degrees` for 40, by way of the points `past` (along that line and back into the plate).
+fn plate_with_a_slight_bend(degrees: f64, past: &[[f64; 2]]) -> Body {
+    let (sin, cos) = (degrees.to_radians().sin(), degrees.to_radians().cos());
+    let mut outline = vec![[-30.0, 0.0], [0.0, 0.0]];
+    outline.extend(
+        past.iter()
+            .map(|&[x, y]| [x * cos - y * sin, x * sin + y * cos]),
+    );
+    outline.extend([[40.0 * cos, 40.0 * sin], [40.0 * cos, 30.0], [-30.0, 30.0]]);
+    prism(&outline, 10.0)
+}
+
+/// What a round of `r` takes off the plate's front edge at the top: `(1 - pi/4) r^2` over its 30, and
+/// where it runs on past the bend, `h u / tan(bend)` over its section too (`u` in from the edge, `h`
+/// down): `(5/6 - pi/4) r^3 / tan(bend)`.
+fn round_at_a_slight_bend(degrees: f64, r: f64) -> [f64; 2] {
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let stops = (1.0 - quarter) * r * r * 30.0;
+    let fades = (5.0 / 6.0 - quarter) * r * r * r / degrees.to_radians().tan();
+    [stops, stops + fades]
+}
+
+/// (#41815) A blend runs on past a bend of 2 degrees or more up the face beyond and fades out there; under
+/// 2 degrees, where a tangent chain takes the next edge along, it stops at the bend.
+#[test]
+fn a_round_runs_on_past_a_bend_of_two_degrees_and_stops_at_less() {
+    all_fixes();
+    for (degrees, runs_on) in [(0.1, 0), (1.0, 0), (1.9, 0), (2.2, 1), (5.0, 1), (9.5, 1)] {
+        let b = plate_with_a_slight_bend(degrees, &[]);
+        let before = common::volume(&b);
+        let e = edge_at(&b, [-15.0, 0.0, 10.0]);
+        blend(&b, Blend::Round, &[e], &[1.0], &[], Corners::Filled).unwrap();
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{degrees} degrees"
+        );
+        let took = before - common::volume(&b);
+        let want = round_at_a_slight_bend(degrees, 1.0)[runs_on];
+        assert!(
+            (took - want).abs() < 1e-4,
+            "{degrees} degrees: took {took}, want {want}"
+        );
+    }
+}
