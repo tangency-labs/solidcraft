@@ -730,11 +730,12 @@ fn rails_as_built(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], c
     let Some(start) = start.filter(|_| !rails.is_empty()) else { return Ok(Vec::new()) };
     let planes: Vec<_> = sections.iter().map(|s| super::rail_plane(&s.ss.plane)).collect();
     let secs: Vec<_> = sections.iter().map(|s| (s.ss.plane, s.segs.to_vec())).collect();
-    let met = super::along_rails(doc, st, rails, component, start, &planes, |rails| {
+    let chord = kernel::loft_rail_chord(secs.iter().map(|(p, s)| (p, s.as_slice())));
+    let met = super::along_rails(doc, st, rails, component, start, &planes, chord, |rails| {
         kernel::loft_rails_meet(&secs, &rails)?;
         Ok(rails)
     });
-    met.or_else(|_| super::rail_polylines(doc, st, rails, component, start, &[]))
+    met.or_else(|_| super::rail_polylines_within(doc, st, rails, component, start, chord, &[]))
 }
 
 /// What the app draws to edit the shape of a loft described by `kind` (a [`FeatureKind::Loft`] or

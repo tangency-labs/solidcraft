@@ -681,6 +681,28 @@ pub(crate) fn rail_tolerance(cx: &scx_brep::op::Cx<'_>, size: f64) -> std::resul
         .ok_or_else(|| scx_make::MakeError::from(scx_make::loft::LoftError::Refused(LoftRefusal::NotFinite { section: 0 })))
 }
 
+/// How far (mm) a guide rail handed over as points may lie off its curve in a loft of `size`: a
+/// quarter of [`rail_tolerance`], which scx tells a rail's corners by, so that the points' own bends
+/// aren't corners to it (scx row PF11294), and 0.01 at most.
+fn rail_chord(size: f64) -> f64 {
+    let zone = scx_num::units::Resolution::default().zone().mm();
+    if size.is_finite() { (size * 1e-4).max(zone).min(4e-2) / 4.0 } else { 1e-2 }
+}
+
+/// [`rail_chord`] for the loft through planar `sections`.
+pub fn loft_rail_chord<'a>(sections: impl IntoIterator<Item = (&'a Plane, &'a [Seg2])>) -> f64 {
+    rail_chord(sections_size(sections))
+}
+
+/// [`rail_chord`] for the loft through `sections` some of which are 3D sketch curves.
+pub fn space_loft_rail_chord(sections: &[crate::surfaces::SpaceLoftSection]) -> f64 {
+    use crate::surfaces::SpaceLoftSection as S;
+    rail_chord(points_size(sections.iter().flat_map(|s| match s {
+        S::Planar { plane, segs } => segs.iter().flat_map(|seg| seg.polyline(1e-2)).map(|p| plane.to_world(p)).collect::<Vec<_>>(),
+        S::Space(path) => path.points(),
+    })))
+}
+
 /// The diagonal of the box around `points`: a loft's size for [`rail_tolerance`]. Zero for none.
 pub(crate) fn points_size(points: impl IntoIterator<Item = Vec3>) -> f64 {
     let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);

@@ -1315,7 +1315,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let segs = crate::eval::edge_path_segments(doc, st, f.component, body, path_edges, &f.edge_names, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
                 let planes = [crate::eval::rail_plane(&ss.plane)];
-                let (body, ctl) = crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, |rails| {
+                let (body, ctl) = crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, crate::eval::RAIL_CHORD, |rails| {
                     let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
                     Ok((sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)?, ctl))
                 })?;
@@ -1344,7 +1344,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 Some(path) => {
                     let pts = path.points();
                     let path_start = pts.first().copied().unwrap_or(start);
-                    crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, |rails| {
+                    crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, crate::eval::RAIL_CHORD, |rails| {
                         let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
                         let body = if *spline_as_samples {
                             kernel::sweep_sheet_points_with(&ss.plane, &chains, &pts, &ctl)?
@@ -1360,7 +1360,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => {
                     let segs = path_segments_at(&curves_in(ps, path), start, Some(&ss.plane))?;
                     let path_start = segs.first().map_or(start, kernel::PathSeg::start);
-                    crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, |rails| {
+                    crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, crate::eval::RAIL_CHORD, |rails| {
                         let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
                         Ok((sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)?, ctl))
                     })?
@@ -1561,7 +1561,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     })
                     .collect();
                 let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
-                let made = crate::eval::along_rails(doc, st, rails, f.component, start, &planes, |rails| {
+                let chord = kernel::space_loft_rail_chord(&secs);
+                let made = crate::eval::along_rails(doc, st, rails, f.component, start, &planes, chord, |rails| {
                     // The pieces of one drawn curve are one curve for the loft (#17014).
                     Ok(if *faced {
                         kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit, homogeneous_spacing, *steady_halves)?
@@ -1658,7 +1659,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 };
                 // The pieces of one drawn curve are one curve for the loft (#17014); with `faced`
                 // off, each wall along its skinned surface's normal, as designs saved before it.
-                crate::eval::along_rails(doc, st, rails, f.component, start, &planes, |rails| {
+                let chord = kernel::loft_rail_chord(secs.iter().map(|(p, c)| (p, c.as_slice())));
+                crate::eval::along_rails(doc, st, rails, f.component, start, &planes, chord, |rails| {
                     Ok(kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?)
                 })?
             };

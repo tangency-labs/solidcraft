@@ -4761,10 +4761,14 @@ mod tests {
     }
 
     /// #41913: two square sheets, one level and one upright, `gap` above it. Up to half a millimetre
-    /// they are sewn, both areas whole and six edges open. Over it a joined corner would need a
+    /// they are sewn, both sheets whole and six edges open. Over it a joined corner would need a
     /// tolerance above the 1 mm a body may have, so the refusal says the gap is too wide and what
     /// helps. The upright sheet leaning away (its lower edge 0.2 mm up at one end and 2 mm at the
     /// other) is refused for its wider end.
+    ///
+    /// Test change: main asks for an area of 2 s^2, as solidcore leaves the gap open in one tolerant
+    /// edge. scx keeps the level sheet's edge and draws the upright one down to it, so no gap is
+    /// left: s^2 + s (s + gap) = 2 s^2 + gap s.
     #[test]
     fn a_stitch_across_too_wide_a_gap_says_so_and_what_helps() {
         for side in [100.0, 1000.0] {
@@ -4781,7 +4785,7 @@ mod tests {
                 for gap in [0.0, 0.1, 0.4, 0.49] {
                     let body = sewn(&upright(gap)).unwrap();
                     assert_eq!((body.face_count(), body.open_edge_count().unwrap()), (2, 6), "{side} {gap}");
-                    assert!(rel(measure(&body).unwrap().area, 2.0 * side * side) < 1e-6, "{side} {gap}");
+                    assert!(rel(measure(&body).unwrap().area, 2.0 * side * side + gap * side) < 1e-6, "{side} {gap}");
                 }
                 for gap in [0.50001, 0.501, 1.0, 5.0] {
                     assert_too_wide_a_gap(sewn(&upright(gap)));

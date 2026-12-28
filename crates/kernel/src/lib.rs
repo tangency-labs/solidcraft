@@ -562,7 +562,8 @@ pub use loft_centerline::loft_sheet_along_centerline;
 pub use loft_rails::loft_rails_meet;
 pub use loft_shape::{
     LoftAngleRule, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows,
-    loft_outline_lengths, loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
+    loft_outline_lengths, loft_outline_place, loft_paired_points, loft_rail_chord, loft_section_point, profile_curve_fraction, profile_curve_point,
+    space_loft_rail_chord,
 };
 pub use matchsurf::match_surface_with_warning as match_surface;
 pub use matchsurf::seam_continuity;

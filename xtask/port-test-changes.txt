@@ -505,6 +505,7 @@ crates/kernel/src/surface_offset.rs::face_samples unknown main's c18 offset test
 crates/kernel/src/surface_offset.rs::faces_whose_offsets_lie_on_each_other_stay_two_faces D139+PF7474 it was faces_whose_offsets_lie_on_each_other_are_refused_by_the_stitch_as_on_main and wanted the stitch's refusal: two faces now, 2 x 100 x 60 = 12000
 crates/kernel/src/surface_offset.rs::joined_on_the_z_axis unknown main joins the walls' solidcore records by hand into a Y; the port stitches them
 crates/kernel/src/surface_offset.rs::same unknown main compares the joined and apart offsets' solidcore records; the port compares faces, edges, shells, area and box
+crates/kernel/src/surfaces.rs::a_stitch_across_too_wide_a_gap_says_so_and_what_helps unknown scx draws the upright sheet to the seam, so the strip across the gap belongs to it
 crates/kernel/src/surfaces.rs::a_tube_with_a_lid_too_far_below_it_is_refused_without_a_wrong_size unknown main refuses from 0.3 mm on (four times the gap round a closed seam); here the gap itself is judged, so 0.45 mm is sewn
 crates/kernel/src/surfaces.rs::faces_crossed_from_takes_the_faces_a_seam_runs_across unknown main reads outline_bounds, exact there for planes; the port's is grown by each entity's accuracy, so the exact box is read
 crates/kernel/src/surfaces.rs::stitch_ranked_numbers_the_faces_by_their_bodies_ranks unknown main keeps the three faces that meet together (their shell); scx numbers every face by its body's rank,...
