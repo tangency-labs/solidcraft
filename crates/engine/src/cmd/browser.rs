@@ -87,7 +87,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane")
         .contract(&REDEFINE_SKETCH_CONTRACT)
         .output(output_schema_for::<RedefineSketchResult>)
-        .params("sketch: id or name; plane: as sketch.create; flip?: bool | \"x\" | \"y\" as sketch.create (not on a face; default: when the new plane faces the other way, it is turned so the sketch keeps facing the way it did and stays upright, and the reply's `flip` says about which axis; false keeps the new plane's own side); frame?: as sketch.create; author_path?: exact owner occurrence ids; explicitly rebinds or freezes the plane while preserving geometry and dimension names; a construction plane later in the timeline that the sketch can't use where it is moves the sketch to just after that plane in the same step (note says so), refused with why when the plane uses the sketch or the move breaks a feature"),
+        .params("sketch: id or name; plane: as sketch.create; flip?: bool | \"x\" | \"y\" as sketch.create (not on a face; default: when the new plane faces the other way, it is turned so the sketch keeps facing the way it did and stays upright, and the reply's `flip` says about which axis; false keeps the new plane's own side); frame?: as sketch.create; author_path?: exact owner occurrence ids; explicitly rebinds or freezes the plane while preserving geometry and dimension names; a construction plane later in the timeline that the sketch can't use where it is moves the sketch to just after that plane in the same step (note says so), refused with why when the plane uses the sketch or the move breaks a feature; the reply's `failing?`: [{feature, error}] lists features that worked before and fail with the sketch on its new plane"),
     CommandSpec::new("browser.group", "New Group", crate::checked!("browser.group", group))
         .icon("folder")
         .contract(&GROUP_CONTRACT)
@@ -4547,6 +4547,7 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
     let component = s.doc.feature(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?.component;
     let index = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?;
     let marker = s.doc.marker;
+    let worked = super::working_features(s);
     let mut baseline = s.scratch();
     baseline.doc_mut().marker = Some(index + 1);
     baseline.refresh();
@@ -4635,6 +4636,8 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
     }
     trial.doc_mut().marker = marker;
     trial.refresh();
+    // The session evaluates the design after the command, so the trial's model is asked (#42977).
+    let failing = super::newly_failing_features(&trial, &worked);
     s.doc = trial.doc;
     s.pending_moves = trial.pending_moves;
     // The trial's joint solve moves a shown view's placements with the parts (`joints.rs`).
@@ -4650,7 +4653,7 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
     let note = target.frame.and_then(|f| super::sketch::frame_note(Some(f), &target.placement)).map(str::to_string);
     let frame = target.frame.and_then(PlaneFrame::from_name);
     let flip = flipped.map(|about_y| if about_y { FlipAxis::Y } else { FlipAxis::X });
-    Ok(RedefineSketchResult { sketch: id, attachment, flip, frame, note, created: None, param_warnings: Vec::new() })
+    Ok(RedefineSketchResult { sketch: id, attachment, flip, frame, note, failing, created: None, param_warnings: Vec::new() })
 }
 
 /// Moved onto a plane whose normal points against the one it is on now, a sketch would come
@@ -7185,6 +7188,30 @@ mod tests {
         assert!((ymin + 20.0).abs() < 1e-6);
         assert!(s.execute("sketch.redefine", &json!({"sketch": sk, "plane": "nope"})).is_err());
         assert!(s.execute("sketch.redefine", &json!({"sketch": 999, "plane": "XY"})).is_err());
+    }
+
+    /// #42977: a sketch put on a plane 500 above the plate it keeps a part of leaves nothing of the
+    /// plate, and the later extrude fails. The reply names it, with the error the timeline shows; put
+    /// back, or moved where the extrude still builds, nothing is named.
+    #[test]
+    fn redefining_a_sketch_names_the_later_extrude_it_makes_fail() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sk"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let keep = json!({"sketch": "Sk", "distance": 10, "operation": "intersect", "targets": ["Plate"], "name": "Keep"});
+        let keep = run(&mut s, "solid.extrude", keep)["feature"].as_u64().unwrap();
+        let mut at = |offset: u32| {
+            let reply = run(&mut s, "sketch.redefine", json!({"sketch": "Sk", "plane": "XY", "offset": offset}));
+            (reply, s.model.result(keep).and_then(|r| r.error.clone()))
+        };
+        for (offset, breaks) in [(5, false), (500, true), (0, false)] {
+            let (reply, error) = at(offset);
+            assert_eq!(error.is_some(), breaks, "{offset}: {error:?}");
+            let named = error.map(|error| json!([{"feature": "Keep", "error": error}]));
+            assert_eq!(reply.get("failing"), named.as_ref(), "{offset}: {reply}");
+        }
     }
 
     /// Moved onto a plane at an offset, a sketch's offset is an input as when the sketch is made
