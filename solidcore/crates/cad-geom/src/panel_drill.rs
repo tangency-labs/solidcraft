@@ -297,9 +297,27 @@ pub fn rim_passes(end: f64, axis: Option<f64>, band: &[BandStretch]) -> bool {
 /// it, the rim having moved back since), or ends at it square, a hair past.
 ///
 /// The bore runs from `base` along the unit `axis` for `height`, in the panel's chart, with
-/// `radius`; `rim` is the bend's line on the panel, its material on the left; `hair` is how far
-/// past a rim a bore runs.
+/// `radius`; `line` is the bend's line on the panel, its material on the left, `setback` past the
+/// line where the bend starts; `hair` is how far past a rim a bore runs. The rim the bend was put
+/// on is where it starts, for a bend outside it, or its line, for one inside it.
 pub fn ground_past_rim(
+    base: Vec3,
+    axis: Vec3,
+    height: f64,
+    radius: f64,
+    line: [Vec2; 2],
+    setback: f64,
+    hair: f64,
+) -> Option<[Vec2; 4]> {
+    let [a, b] = line;
+    let back = (b - a).normalized()?.perp() * setback;
+    [[a + back, b + back], line]
+        .into_iter()
+        .find_map(|rim| ground_past(base, axis, height, radius, rim, hair))
+}
+
+/// [`ground_past_rim`] of the one rim `rim`, its material on the left.
+fn ground_past(
     base: Vec3,
     axis: Vec3,
     height: f64,
@@ -480,9 +498,8 @@ mod tests {
     #[test]
     fn a_bend_on_a_slanted_rim_takes_the_ground_past_it() {
         let rim = [Vec2::new(11.0, -9.0), Vec2::new(29.0, 9.0)];
-        let ground = |height: f64, rim| {
-            ground_past_rim(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), height, 2.0, rim, HAIR)
-        };
+        let ground =
+            |height: f64, rim| ground_past_rim(Vec3::ZERO, Vec3::X, height, 2.0, rim, 0.0, HAIR);
         let [b, a, c, _] = ground(22.0 + HAIR, rim).expect("it ends at the rim");
         assert_eq!([a, b], rim);
         // Square to the rim, to its outer side, further than the drill's far corner.
@@ -491,6 +508,26 @@ mod tests {
         assert_eq!(ground(35.0, rim), None);
         let square = [Vec2::new(20.0, -9.0), Vec2::new(20.0, 9.0)];
         assert_eq!(ground(20.0 + HAIR, square), None);
+    }
+
+    /// A bend outside the rim x = 20 + y has its line `setback` past it, and one inside the rim
+    /// has it on the rim: either way the ground starts at the rim. A bore that ends at neither
+    /// leaves none.
+    #[test]
+    fn a_bend_starts_a_setback_before_its_line() {
+        let rim = [Vec2::new(11.0, -9.0), Vec2::new(29.0, 9.0)];
+        let past = Vec2::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2) * 3.0;
+        let line = rim.map(|q| q + past);
+        let ground =
+            |line, height: f64| ground_past_rim(Vec3::ZERO, Vec3::X, height, 2.0, line, 3.0, HAIR);
+        for line in [line, rim] {
+            let [b, a, _, _] = ground(line, 22.0 + HAIR).expect("it ends at the rim");
+            assert!(
+                a.dist(rim[0]) < 1e-9 && b.dist(rim[1]) < 1e-9,
+                "{a:?} {b:?}"
+            );
+        }
+        assert_eq!(ground(line, 24.0), None);
     }
 
     /// Nothing is read of a band of no width or of points that are not numbers, and nothing

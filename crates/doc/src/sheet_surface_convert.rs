@@ -6294,18 +6294,18 @@ impl SurfaceSheet {
             .joints
             .iter()
             .filter_map(|j| match &j.kind {
-                JointKind::Bend(bend) => Some((j, bend.length)),
+                JointKind::Bend(bend) => Some((j, bend.length, bend.setback(self.sheet.thickness))),
                 JointKind::Seam | JointKind::Rip(_) => None,
             })
             // The material of the joint's `a` panel lies on the left of its anchor, that of its `b`
             // panel on the right.
-            .flat_map(|(j, length)| {
+            .flat_map(|(j, length, setback)| {
                 let ends = |a: &Anchor| [a.origin, a.origin + a.dir * length];
                 let [b0, b1] = ends(&j.b);
-                [(j.a.panel, ends(&j.a)), (j.b.panel, [b1, b0])]
+                [(j.a.panel, ends(&j.a), setback), (j.b.panel, [b1, b0], setback)]
             })
-            .filter(|(panel, _)| *panel == b.panel)
-            .filter_map(|(_, rim)| cad_geom::panel_drill::ground_past_rim(b.base, b.axis, b.height, b.radius, rim, hair))
+            .filter(|(panel, ..)| *panel == b.panel)
+            .filter_map(|(_, line, setback)| cad_geom::panel_drill::ground_past_rim(b.base, b.axis, b.height, b.radius, line, setback, hair))
             .collect()
     }
 

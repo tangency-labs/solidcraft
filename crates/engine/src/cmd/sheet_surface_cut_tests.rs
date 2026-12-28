@@ -3043,6 +3043,30 @@ fn a_hole_along_the_sheet_leaves_a_bend_put_on_its_slanted_rim_whole() {
     }
 }
 
+/// The same on a 4 mm sheet with a blind hole at 60° to the rim, the flange bent to either side of
+/// the sheet: the hole takes its own cylinder, π 0.605² · 15.51, and nothing of the bend.
+#[test]
+fn a_slanted_blind_hole_leaves_a_bend_to_either_side_whole() {
+    for flip in [false, true] {
+        let bent = |hole: bool| {
+            let mut s = session();
+            rule(&mut s, "R", 4.0, 0.4, 2.0, 0.5);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [62.72, 0], [62.72, 58.42], [0, 58.42]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+            if hole {
+                let direction = [-0.5, 3f64.sqrt() / 2.0, 0.0];
+                run(&mut s, "solid.hole", json!({"position": [31.67, 0, 2], "direction": direction, "diameter": 1.21, "depth": 15.51}));
+            }
+            run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 0, 4]], "height": 25, "position": "outside", "flip": flip}));
+            s
+        };
+        let whole = exact_volume(&bent(false));
+        lost(&bent(true), whole, PI * 0.605 * 0.605 * 15.51, &format!("flip {flip}"));
+    }
+}
+
 /// `sheet-hole-along-slanted-rim-0.73.0.sc` was saved by the released SolidCraft 0.73.0
 /// (`solidcraft-cli run --save`): the 70 x 50 x 8 plate with the hole at 45°, 4 wide and 18 deep.
 /// That release left a wedge of 4.843 mm³ at the rim. It opens as saved, the rebuild says that the
