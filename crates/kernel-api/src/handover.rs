@@ -157,6 +157,8 @@ pub enum DefinitionKind {
     Line,
     /// Straight segments in a row.
     Polyline,
+    /// A plane, cylinder, cone, sphere or torus held on a net with parameters of its own.
+    Form,
 }
 
 impl fmt::Display for DefinitionKind {
@@ -174,6 +176,7 @@ impl fmt::Display for DefinitionKind {
             DefinitionKind::Conic => "a circle or ellipse",
             DefinitionKind::Line => "a line",
             DefinitionKind::Polyline => "a polyline",
+            DefinitionKind::Form => "an analytic surface held on a net",
         })
     }
 }

@@ -368,7 +368,7 @@ impl Rigid {
         Some(PlaneSupportRecord { origin: self.point(p.origin), x_axis, y_axis, uv_scale })
     }
 
-    fn support(&self, s: &SupportRecord) -> Option<SupportRecord> {
+    pub(crate) fn support(&self, s: &SupportRecord) -> Option<SupportRecord> {
         Some(match s {
             SupportRecord::Nurbs { kind, form, revolution, plane } => SupportRecord::Nurbs {
                 kind: *kind,
@@ -396,7 +396,7 @@ impl Rigid {
         }
     }
 
-    fn nurbs_surface(&self, f: &NurbsSurfaceRecord) -> Option<NurbsSurfaceRecord> {
+    pub(crate) fn nurbs_surface(&self, f: &NurbsSurfaceRecord) -> Option<NurbsSurfaceRecord> {
         let weights = weights_of(f.weights.as_deref(), f.points.len())?;
         Some(NurbsSurfaceRecord { points: f.points.iter().enumerate().map(|(i, p)| self.stored(*p, weights(i))).collect(), ..f.clone() })
     }
@@ -539,17 +539,7 @@ pub(crate) fn moved_record(brep: &Brep, motion: &Rigid) -> Option<Brep> {
             Some(n) => Some(motion.surface(n)?),
             None => None,
         };
-        // A procedural blend's net is the face's NURBS form: its bound takes in the rounding of
-        // moving it, as the kernel's move does.
-        if let Surface::Blend { definition } = &mut f.surface
-            && let BlendDefinition::Procedural(d) = definition.as_mut()
-        {
-            d.bound = widened(d.bound, face_net(f.nurbs.as_ref()?)?);
-        }
-        // So is a screw sweep's.
-        if let Surface::Sweep { definition } = &mut f.surface {
-            definition.bound = widened(definition.bound, face_net(f.nurbs.as_ref()?)?);
-        }
+        take_in_rounding(&mut f.surface, f.nurbs.as_ref())?;
     }
     for e in &mut out.edges {
         // An edge on a blend or sweep by its definition is the kernel's: its curve's copy of the
@@ -568,6 +558,22 @@ pub(crate) fn moved_record(brep: &Brep, motion: &Rigid) -> Option<Brep> {
         v.point = motion.point(v.point);
     }
     Some(out)
+}
+
+/// The bound of a face's definition `surface`, moved with its `net`: a procedural blend's net is
+/// the face's NURBS form, and its bound takes in the rounding of moving it, as the kernel's move
+/// does; so does a screw sweep's. Other surfaces have no such bound and stay as they are.
+pub(crate) fn take_in_rounding(surface: &mut Surface, net: Option<&Surface>) -> Option<()> {
+    let bound = match surface {
+        Surface::Blend { definition } => match definition.as_mut() {
+            BlendDefinition::Procedural(d) => &mut d.bound,
+            _ => return Some(()),
+        },
+        Surface::Sweep { definition } => &mut definition.bound,
+        _ => return Some(()),
+    };
+    *bound = widened(*bound, face_net(net?)?);
+    Some(())
 }
 
 /// Whether `brep` is `source` moved by `motion`, whatever made it: the same record, its vertices

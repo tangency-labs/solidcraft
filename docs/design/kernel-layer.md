@@ -725,6 +725,32 @@ the way, and keeps the pcurves the kernel holds instead of fitting them again.
   cylinder's NURBS form, on either path.
 - The OCCT adapter still crosses by STEP; moving it onto exact bodies is its own change.
 
+### The neutral model: what a face is, beside its net
+
+Bodies also cross in scx's neutral model (`solidcraft_kernel_api::neutral`, the
+`scx-cadir-model` crate; the adapter's side is `kernel-solidcore/src/neutral`). It carries what
+both kernels have in common. A face that is more than its net has both in the model: the net, and
+a definition made from other surfaces and curves of the model.
+
+| Face | What crosses beside its net |
+|---|---|
+| Round, constant or varying, circular or G2 to G4 | both supports and the side of each it is on, where its section meets them, the spine, the radius or its law along the spine, the order and fullness of the section |
+| Chamfer | the same with a straight section: its two offsets, or its setbacks, and the sizes it was asked by |
+| Offset | the surface and the signed distance along its natural normal |
+
+- **A support may itself be a round by its definition**, three deep, as in the record.
+- **The bits cross.** A net's points are written multiplied by their weights, as the record keeps
+  them, so the bound beside a definition is still about the net the reader has.
+- **A definition read is a claim until it is proved.** The adapter makes the record's own
+  definition from it, and the kernel certifies the face's net against that before the face gets
+  it. One that fails, or that says too little for solidcore, leaves the face on its net, and the reason comes
+  back with the body (`HandedOver::not_kept`). It is never replaced by a guess.
+- **What only one kernel has crosses as its net, named face by face:** a chamfer whose setbacks
+  are held from the edge at each station, a ball that stands off its supports by two sizes, an
+  offset of a round (written, but the kernel does not read its own record of one back), and
+  another kernel's recipes solidcore has no counterpart for. A second kernel's definition is not
+  carried through solidcore and out again.
+
 ### What each backend loses
 
 What matters for naming and saving is the trip into the record. What matters for the backend's

@@ -5960,7 +5960,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "scx-cadir-model"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=c882c2c036a36a2f800c13ccaf521f2cf0e03cee#c882c2c036a36a2f800c13ccaf521f2cf0e03cee"
+source = "git+https://github.com/tangency-labs/scx?rev=110c9fc9a5965949f251d89cc1bc4deacee8d0d3#110c9fc9a5965949f251d89cc1bc4deacee8d0d3"
 
 [[package]]
 name = "sec1"

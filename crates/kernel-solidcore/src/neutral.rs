@@ -9,17 +9,32 @@
 //! farther off its definition than the body's tolerance. Pcurves cross where the model's chart is
 //! the record's own (u, v) up to an affine map: on planes and NURBS surfaces.
 //!
+//! A round, chamfer or offset crosses as its net with its definition
+//! beside it: the supports, the side of each it is on, the spine, the size and the section; the
+//! surface and the distance. The net is the
+//! record's to the bit, its points multiplied by their weights, and so are its pcurves.
+//! [`write::definition`] is the place that knows such a face, [`define`] states it and
+//! [`rebuild`] reads it. A definition read is the kernel's only once the kernel has proved the
+//! net is it. One that says too little for solidcore, contradicts itself or is not its net leaves
+//! the face on that net, and is named with the reason.
+//!
 //! What crosses as its geometry alone, named in [`NeutralBody::not_kept`] or
-//! [`HandedOver::not_kept`]: a round, chamfer, offset, ball patch or screw wall is its net (the
-//! model has no definition for one: [`write::definition`] is the place that knows them); a torus
-//! whose tube reaches its axis is its net; a traced intersection curve is the curve it is held on,
-//! within its tolerance. An extrusion read from a model is its exact spline, the record having no
-//! such kind.
+//! [`HandedOver::not_kept`]:
+//! - a chamfer whose setbacks are held from the edge at each station, and a round whose ball
+//!   stands off its two supports by different amounts: the model has no such size;
+//! - an offset of a round, as read: the model states it and solidcore writes it, but the kernel
+//!   does not read its own record of one back;
+//! - a ball patch, and a screw wall: a thread's flank or a coil's side;
+//! - as read, a varying round that is swept by its balls' great circles and not their envelope, a chamfer without the sizes it was asked by,
+//!   and a plane, cylinder, cone, sphere or torus held on a net: the record has none of them;
+//! - a torus whose tube reaches its axis is its net; a traced intersection curve is the curve it
+//!   is held on, within its tolerance; an extrusion read from a model is its exact spline.
 //!
 //! An edge the record holds on a NURBS form of its circle, ellipse or line crosses as that curve,
-//! its interval stated on it; the form, with the interval and pcurves over it, does not, the model
-//! having no curve on a form, and each such edge is named
-//! ([`FormParameters`](solidcraft_kernel_api::NotKeptReason::FormParameters)). The same is so of
+//! its interval stated on it; the form, with the interval and pcurves over it, does not, and each
+//! such edge is named ([`FormParameters`](solidcraft_kernel_api::NotKeptReason::FormParameters)).
+//! An edge read on a net the model says is a circle, an ellipse or a line is on that curve where
+//! the net is it, and is named the same way. The same is so of
 //! every round face, revolution included: its NURBS form, its (u, v) box and its pcurves are made
 //! again by the reader. That is always so of these kinds, so the faces are not listed one by one.
 //!
@@ -37,8 +52,10 @@
 //! [`HandedOver::not_kept`]: solidcraft_kernel_api::HandedOver::not_kept
 //! [`NeutralBody::not_kept`]: solidcraft_kernel_api::NeutralBody::not_kept
 
+mod define;
 mod loose;
 mod read;
+mod rebuild;
 mod write;
 
 pub use read::from_neutral;

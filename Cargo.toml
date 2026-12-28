@@ -56,7 +56,7 @@ solidcraft-kernel-services = { path = "crates/kernel/services" }
 solidcraft-kernel-api = { path = "crates/kernel-api" }
 # scx's neutral CAD model (Apache-2.0, the standard library only): how a body crosses between
 # kernels (crates/kernel-api/src/handover.rs). The data types alone; no scx kernel comes with it.
-scx-cadir-model = { git = "https://github.com/tangency-labs/scx", rev = "c882c2c036a36a2f800c13ccaf521f2cf0e03cee" }
+scx-cadir-model = { git = "https://github.com/tangency-labs/scx", rev = "110c9fc9a5965949f251d89cc1bc4deacee8d0d3" }
 # A kernel of its own built against the kernel interface alone (tests of the seam)
 solidcraft-kernel-probe = { path = "crates/kernel-probe" }
 solidcraft-render = { path = "crates/render" }
