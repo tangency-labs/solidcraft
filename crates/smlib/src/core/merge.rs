@@ -31,6 +31,12 @@ pub(crate) fn stitch_sheets(body: &Body, tolerance: f64) -> Result<(Body, bool)>
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_sheets)
 }
 
+/// [`stitch_sheets`] with the straightest two joined at every seam, whatever the stored order
+/// ([`solidcore_ops::stitch::stitch_sheets_straight_on`]).
+pub(crate) fn stitch_sheets_straight_on(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, solidcore_ops::stitch::stitch_sheets_straight_on)
+}
+
 /// Sew within the explicitly requested pairing distance.
 pub(crate) fn stitch_at_requested_tolerance(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_at_requested_tolerance)

@@ -200,6 +200,16 @@ fn seams_by_vertices(b: &Brep) -> Result<Vec<Vec<EdgeId>>> {
         .collect())
 }
 
+/// A seam of more than two sheets, measured at its middle.
+struct Seam {
+    /// The sheets that end there.
+    sides: Vec<Side>,
+    /// The middle.
+    at: Point3,
+    /// The pairs joined there ([`face_pair`]).
+    joined: Vec<[FaceId; 2]>,
+}
+
 /// One sheet at a seam's middle.
 struct Side {
     /// The face, by its id in the body asked about.
@@ -214,20 +224,66 @@ struct Side {
 
 /// Every pair of faces of `b` that run on into each other across a seam of more than two sheets
 /// and face opposite ways there, not joined to each other (module docs), in the order of the
-/// seams' first edges. Edges are on one curve where the edge gluing's own test finds them so, at
-/// `tolerance` or their own tolerances. A seam a face meets twice is left out (its own sides say
-/// nothing of the pairing), and so is one that cannot be measured.
+/// seams' first edges. A seam that cannot be measured ([`measured_seams`]) is left out.
+///
+/// # Errors
+///
+/// Those of [`measured_seams`].
+pub fn parted_seams(k: &mut Kernel, b: &Brep, tolerance: f64) -> Result<Vec<PartedSeam>> {
+    let mut parted = Vec::new();
+    for seam in measured_seams(k, b, tolerance)? {
+        // (one with a direction of no length says nothing)
+        if let Ok(found) = parted_at(&seam) {
+            parted.extend(found);
+        }
+    }
+    Ok(parted)
+}
+
+/// Two sheets that run straightest on into each other at a seam of more than two.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StraightPair {
+    /// The two, and where.
+    pub join: JoinFirst,
+    /// Whether they are joined there now.
+    pub joined: bool,
+}
+
+/// At each seam of `b` more than two sheets end on, the pairs that run straightest on into each
+/// other: the pair nearest to straight, then the nearest of those left, while two are left. The
+/// choice is of directions alone, so it does not depend on the order of the sheets. Pairs equally
+/// straight, to [`ANG_TOL_RAD`], as three sheets at 120 degrees, go by the direction halfway
+/// between their two: the one pointing least along x, then y, then z. Seams that follow each other
+/// on one line choose alike.
+///
+/// # Errors
+///
+/// Those of [`measured_seams`].
+pub fn straightest_pairs(k: &mut Kernel, b: &Brep, tolerance: f64) -> Result<Vec<StraightPair>> {
+    let mut pairs = Vec::new();
+    for seam in measured_seams(k, b, tolerance)? {
+        if let Ok(found) = straightest_at(&seam) {
+            pairs.extend(found);
+        }
+    }
+    Ok(pairs)
+}
+
+/// Every seam of `b` that more than two sheets end on, in the order of the seams' first edges.
+/// Edges are on one curve where the edge gluing's own test finds them so, at `tolerance` or their
+/// own tolerances. A seam a face meets twice is left out (its own sides say nothing of the
+/// pairing), and so is one that cannot be measured.
 ///
 /// # Errors
 ///
 /// Those of the copy and of the topology queries; the kernel's cancelled status.
-pub fn parted_seams(k: &mut Kernel, b: &Brep, tolerance: f64) -> Result<Vec<PartedSeam>> {
+fn measured_seams(k: &mut Kernel, b: &Brep, tolerance: f64) -> Result<Vec<Seam>> {
     let seams = seams_by_vertices(b)?;
     if seams.is_empty() {
         return Ok(Vec::new());
     }
     let (mut c, map) = brep_copy_mapped(k, b)?;
-    let mut parted = Vec::new();
+    let mut measured = Vec::new();
     for edges in seams {
         let mut left = Vec::new();
         for e in edges {
@@ -246,14 +302,14 @@ pub fn parted_seams(k: &mut Kernel, b: &Brep, tolerance: f64) -> Result<Vec<Part
                 }
             };
             left = off;
-            match parted_at(k, b, &mut c, &map, &on) {
-                Ok(found) => parted.extend(found),
+            match seam_at(k, b, &mut c, &map, &on) {
+                Ok(seam) => measured.extend(seam),
                 Err(err) if err.is_cancelled() => return Err(err),
                 Err(_) => {}
             }
         }
     }
-    Ok(parted)
+    Ok(measured)
 }
 
 /// An edge on a seam: its id in the body asked about, in the copy measured, and the parameter of
@@ -285,24 +341,24 @@ fn on_one_curve(
     Ok((on, off))
 }
 
-/// The parted pairs at the seam of the edges `on`.
-fn parted_at(
+/// The seam of the edges `on`; `None` for one a face meets twice, or of fewer than three sheets.
+fn seam_at(
     k: &mut Kernel,
     b: &Brep,
     c: &mut Brep,
     map: &CopyBrepMap<EntityRef>,
     on: &[OnSeam],
-) -> Result<Vec<PartedSeam>> {
+) -> Result<Option<Seam>> {
     let mut sides: Vec<Side> = Vec::new();
     for (i, &(e, ce, t)) in on.iter().enumerate() {
         let faces = edge::faces(b, e, None)?;
         // a face that meets the curve twice: a periodic face closed there, or a sliver
         if edge::is_manifold(b, e)? && faces.len() != 2 {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         for face in faces {
             if sides.iter().any(|s| s.face == face) {
-                return Ok(Vec::new());
+                return Ok(None);
             }
             let Some(EntityRef::Face(copy)) = map.get_at(Some(EntityRef::Face(face)))? else {
                 return Err(SolidError::invalid_input(OP, "a face without a copy"));
@@ -317,16 +373,22 @@ fn parted_at(
         }
     }
     if sides.len() < 3 {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let Some(&(_, first, t)) = on.first() else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let at = curve_of(c, first)?.evaluate_point(k, t)?;
     let mut joined = Vec::new();
     for &(e, _, _) in on {
         joined.extend(joined_faces(b, e)?);
     }
+    Ok(Some(Seam { sides, at, joined }))
+}
+
+/// The parted pairs at `seam`.
+fn parted_at(seam: &Seam) -> Result<Vec<PartedSeam>> {
+    let Seam { sides, at, joined } = seam;
     let opposed =
         |u: Vec3, v: Vec3| Ok::<bool, SolidError>(PI - u.angle_between(v)? <= ANG_TOL_RAD);
     let mut parted = Vec::new();
@@ -338,7 +400,7 @@ fn parted_at(
             parted.push(PartedSeam {
                 join: JoinFirst {
                     faces: face_pair(x.face, y.face),
-                    at,
+                    at: *at,
                 },
                 given_up: joined
                     .iter()
@@ -349,6 +411,54 @@ fn parted_at(
         }
     }
     Ok(parted)
+}
+
+/// [`straightest_pairs`] at `seam`.
+fn straightest_at(seam: &Seam) -> Result<Vec<StraightPair>> {
+    /// Two of the sides left.
+    struct Two<'a> {
+        sides: [&'a Side; 2],
+        /// The angle one turns by to run on into the other.
+        bend: f64,
+        /// The direction halfway between them; no length for two in line.
+        halfway: Vec3,
+    }
+    let mut left: Vec<&Side> = seam.sides.iter().collect();
+    let mut pairs = Vec::new();
+    while left.len() > 1 {
+        let mut twos = Vec::new();
+        for (i, &x) in left.iter().enumerate() {
+            for &y in left.iter().skip(i + 1) {
+                twos.push(Two {
+                    sides: [x, y],
+                    bend: PI - x.into.angle_between(y.into)?,
+                    halfway: x.into + y.into,
+                });
+            }
+        }
+        // each reading keeps all within the tolerance of the least, so that rounding, and with it
+        // the order of the sides, does not choose between equals
+        let readings: [fn(&Two) -> f64; 4] = [
+            |two| two.bend,
+            |two| two.halfway.x,
+            |two| two.halfway.y,
+            |two| two.halfway.z,
+        ];
+        for reading in readings {
+            let least = twos.iter().map(reading).fold(f64::INFINITY, f64::min);
+            twos.retain(|two| reading(two) - least <= ANG_TOL_RAD);
+        }
+        let Some(&Two { sides: [x, y], .. }) = twos.first() else {
+            break;
+        };
+        left.retain(|side| !std::ptr::eq(*side, x) && !std::ptr::eq(*side, y));
+        let faces = face_pair(x.face, y.face);
+        pairs.push(StraightPair {
+            join: JoinFirst { faces, at: seam.at },
+            joined: seam.joined.contains(&faces),
+        });
+    }
+    Ok(pairs)
 }
 
 /// The direction `face` leaves edge `e` in at parameter `t`, and its normal on its upper side.

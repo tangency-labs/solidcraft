@@ -1303,6 +1303,52 @@ fn a_floor_beside_a_wall_that_thickens_is_covered_once() {
     }
 }
 
+/// #43010: a floor 100 x 60 x 2 (sheet at z = 1) and a wall 3 thick and 20 high, 6 thick from y = 15
+/// to 45, where its span needs a decision and is not built. Each thin length stands on the seam of
+/// the floor's two sheets, at x = 51.5, and which two of the three were joined there went by the
+/// order the wall was joined in: with the floors joined at one seam and a wall and a floor at the
+/// other, Thicken refused. The floor's sheets are 48.5 x 60 and 47 x 60 + 4.5 x 30, the walls
+/// 30 x 21: 6495 mm². Half a millimetre to each side of them is 6495 mm³ less the 1 x 0.5 each
+/// thin length shares with the floor, 15: the same with the wall's boxes the other way round and
+/// with the part mirrored, at 40, 100 and 400 mm.
+#[test]
+fn a_stepped_walls_midsurface_thickens_in_every_order_it_was_joined_in() {
+    for scale in [0.4, 1.0, 4.0] {
+        for (swapped, mirrored) in [(false, false), (true, false), (false, true), (true, true)] {
+            let block = |[x, y, z]: [f64; 3], length: f64, width: f64, height: f64| {
+                let x = if mirrored { 100.0 - x - length } else { x };
+                json!({"corner": [scale * x, scale * y, scale * z], "length": scale * length, "width": scale * width, "height": scale * height})
+            };
+            let mut walls = [block([50.0, 0.0, 2.0], 3.0, 60.0, 20.0), block([47.0, 15.0, 2.0], 3.0, 30.0, 20.0)];
+            if swapped {
+                walls.reverse();
+            }
+            let mut floor = block([0.0, 0.0, 0.0], 100.0, 60.0, 2.0);
+            floor["body_name"] = json!("P");
+            let mut commands = vec![("solid.box", floor)];
+            for mut wall in walls {
+                wall["operation"] = json!("join");
+                wall["targets"] = json!(["P"]);
+                commands.push(("solid.box", wall));
+            }
+            let mut s = design(&commands);
+            let what = format!("{} mm, swapped {swapped}, mirrored {mirrored}", 100.0 * scale);
+            let mut made = |command: &str, p: Value, name: &str| {
+                s.execute(command, &p).unwrap_or_else(|e| panic!("{what}: {command}: {e}"));
+                let state = s.model.state();
+                let body = &state.body(name).unwrap_or_else(|| panic!("{what}: no {name}")).body;
+                assert_eq!(solidcraft_kernel::failing_check(body), Ok(solidcraft_kernel::Checked::Passed), "{what}: {name}");
+                solidcraft_kernel::measure(body).unwrap_or_else(|e| panic!("{e}"))
+            };
+            let mid = made("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 9.0 * scale}), "Mid");
+            let slab = made("surface.thicken", json!({"bodies": ["Mid"], "thickness": scale, "symmetric": true, "body_name": "Slab"}), "Slab");
+            let (area, volume) = (mid.area / (scale * scale), slab.volume / (scale * scale * scale));
+            assert!((area - 6_495.0).abs() < 1e-6, "{what}: {area}");
+            assert!((volume - 6_480.0).abs() < 1e-6, "{what}: {volume}");
+        }
+    }
+}
+
 /// The midsurface of body `P` built unstitched with `extra` parameters: the areas of its level
 /// sheets (each face lying in a plane of constant z), smallest first, the area of all its upright
 /// ones together, and the reply's warning. Every body passes the kernel's check.

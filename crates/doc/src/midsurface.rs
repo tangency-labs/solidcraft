@@ -47,7 +47,7 @@ use solidcraft_kernel::midsurface::{
 };
 use solidcraft_kernel::{
     Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, extend_surface, face_surface, offset_surface, patch_region,
-    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch, stitch_order, stitch_ranked, stitch_sheets,
+    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch, stitch_order, stitch_ranked, stitch_sheets_straight_on,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -5927,7 +5927,7 @@ pub fn surface_body(sheets: &[Sheet]) -> Result<Body> {
 }
 
 /// [`surface_body`] with no sheet facing the opposite way to the one it runs on into across a seam
-/// a wall's sheet stands on ([`stitch_sheets`]).
+/// a wall's sheet stands on ([`stitch_sheets_straight_on`]).
 pub fn surface_body_facing_one_way(sheets: &[Sheet]) -> Result<Body> {
     only_body(sewn_bodies(sheets, Some(Sew::OneWay))?)
 }
@@ -6002,7 +6002,7 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
 enum Sew {
     /// In the order they come ([`stitch`]).
     InOrder,
-    /// None facing the opposite way to the one it runs on into ([`stitch_sheets`]).
+    /// None facing the opposite way to the one it runs on into ([`stitch_sheets_straight_on`]).
     OneWay,
 }
 
@@ -6056,7 +6056,7 @@ fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<Vec<Body>> {
                     stitch_ranked(&refs, 0.0, &rank)
                 }
                 (None, Sew::InOrder) => stitch(&refs, 0.0),
-                (None, Sew::OneWay) => stitch_sheets(&refs, 0.0),
+                (None, Sew::OneWay) => stitch_sheets_straight_on(&refs, 0.0),
             };
             Ok(vec![sewn.map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?])
         }

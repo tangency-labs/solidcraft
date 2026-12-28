@@ -2143,6 +2143,13 @@ pub fn stitch_sheets(bodies: &[&Body], tol: f64) -> Result<Body> {
     stitch_using(bodies, tol, Sew::Sheets, false, None)
 }
 
+/// [`stitch_sheets`] with every seam more than two sheets end on joined by one rule, whatever order
+/// `bodies` come in: the two that run straightest on into each other
+/// (`solidcore_ops::stitch::stitch_sheets_straight_on`).
+pub fn stitch_sheets_straight_on(bodies: &[&Body], tol: f64) -> Result<Body> {
+    stitch_using(bodies, tol, Sew::StraightOn, false, None)
+}
+
 /// Sew for the explicit Sew command, using its requested gap limit in both sewing passes. A gap
 /// wider than a body may have is refused ([`within_widest_gap`]).
 pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
@@ -2170,6 +2177,8 @@ enum Sew {
     Uncovered,
     /// Sheets a user sees each side of ([`stitch_sheets`]).
     Sheets,
+    /// Midsurface's ([`stitch_sheets_straight_on`]).
+    StraightOn,
     /// The Sew command's ([`stitch_at_requested_tolerance`]).
     Requested,
     /// The Sew command's, for sheets a user sees each side of
@@ -6034,6 +6043,7 @@ mod imp {
             Sew::Construction => tagged.stitch(tol),
             Sew::Uncovered => tagged.stitch_uncovered(tol),
             Sew::Sheets => tagged.stitch_sheets(tol),
+            Sew::StraightOn => tagged.stitch_sheets_straight_on(tol),
             Sew::Requested => tagged.stitch_at_requested_tolerance(tol),
             Sew::RequestedSheets => tagged.stitch_sheets_at_requested_tolerance(tol),
             Sew::Imported => tagged.stitch_imported(tol),

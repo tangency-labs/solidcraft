@@ -28,6 +28,14 @@ impl Brep {
         r
     }
 
+    /// [`Brep::stitch_sheets`] with every seam more than two sheets end on joined by one rule,
+    /// whatever the stored order: the two that run straightest on into each other.
+    pub fn stitch_sheets_straight_on(&self, tolerance: f64) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_sheets_straight_on(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call("stitch_sheets_straight_on", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        r
+    }
+
     /// Sew with `tolerance` as the pairing distance, without widening it by entity uncertainty.
     pub fn stitch_at_requested_tolerance(&self, tolerance: f64) -> Result<(Brep, bool)> {
         let r = core::merge::stitch_at_requested_tolerance(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));

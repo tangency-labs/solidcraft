@@ -700,6 +700,14 @@ pub fn stitch_sheets(_bodies: &[&Body], _tol: f64) -> Result<Body> {
     refused("stitch")
 }
 
+/// [`stitch_sheets`], the straightest two joined at every seam.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_sheets_straight_on(_bodies: &[&Body], _tol: f64) -> Result<Body> {
+    refused("stitch")
+}
+
 /// [`stitch`], the faces numbered by the rank of the body each came from.
 ///
 /// # Errors

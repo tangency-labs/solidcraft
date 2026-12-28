@@ -36,3 +36,35 @@ fn a_floor_beside_a_stepped_wall_saved_by_0_71_0_is_kept_and_rebuilt_after_undo(
     run(&mut opened, "edit.undo", json!({}));
     near(&floor(&mut opened), 3164.4, "rebuilt");
 }
+
+/// `midsurface-stepped-wall-thickened-0.75.0.sc` and `-0.76.0.sc` were saved by those versions' CLIs
+/// from one part (#43010): a 100 x 60 x 2 floor and on it a wall 60 long, 3 thick and 20 high, 6 thick
+/// from y = 13.4 to 46.81, with a Midsurface and a Thicken of it by 0.4 to one side. The floor's
+/// sheets are 48.5 x 60 and 47 x 60 + 4.5 x 26.59, the thin lengths' 26.59 x 21: 6408.045 mm². Both
+/// versions have the floor thickened down, away from the walls: 2563.218 mm³. 0.75.0's is sewn as it
+/// was, so its rebuild says nothing. In 0.76.0's a seam joins other sheets now and the floor faces
+/// up: 0.4 x 0.4 of each thin length lies in the floor, 2558.9636 mm³. It is kept as saved, the
+/// rebuild says that it came out differently, and Undo shows it rebuilt.
+#[test]
+fn a_stepped_walls_thickened_midsurface_saved_by_0_75_0_and_0_76_0_is_kept_as_saved() {
+    let slab = |s: &mut Session, want: f64, what: &str| {
+        let made = run(s, "inspect.measure", json!({"bodies": ["Slab"]}));
+        let volume = made["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - want).abs() < 1e-6, "{what}: {volume} against {want}");
+    };
+    let saved = 0.4 * 6_408.045;
+    for (version, rebuilt) in [("0.75.0", None), ("0.76.0", Some(saved - 0.16 * 26.59))] {
+        let file = format!("src/tests/fixtures/midsurface-stepped-wall-thickened-{version}.sc");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        slab(&mut opened, saved, &format!("{version}, shown at first"));
+        let said = opened.settle_recheck(true).join(" ");
+        assert_eq!(said.contains("came out differently"), rebuilt.is_some(), "{version}: {said}");
+        slab(&mut opened, saved, &format!("{version}, after the rebuild"));
+        if let Some(rebuilt) = rebuilt {
+            run(&mut opened, "edit.undo", json!({}));
+            slab(&mut opened, rebuilt, &format!("{version}, rebuilt"));
+        }
+    }
+}

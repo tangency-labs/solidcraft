@@ -226,6 +226,17 @@ pub fn stitch_sheets(bodies: &[&Body], tol: f64) -> Result<Body> {
     crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_sheets(bodies, tol))
 }
 
+/// [`stitch_sheets`] with every seam more than two sheets end on joined by one rule, whatever order
+/// `bodies` come in ([`adapter::surfaces::stitch_sheets_straight_on`]).
+///
+/// # Errors
+/// Those of [`stitch`].
+pub fn stitch_sheets_straight_on(bodies: &[&Body], tol: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_sheets_straight_on(bodies, tol))
+}
+
 /// [`stitch`], the faces numbered by the `rank` of the body each came from
 /// ([`adapter::surfaces::stitch_ranked`]).
 ///

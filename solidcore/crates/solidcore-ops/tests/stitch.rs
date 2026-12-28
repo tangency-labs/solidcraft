@@ -4,6 +4,7 @@
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::stitch::{
     edges_on_shared_edges, gather, open_edges, sew, stitch, stitch_sheets,
+    stitch_sheets_straight_on,
 };
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
 use solidcore_ops::{make_box, session, Body, Error};
@@ -558,6 +559,131 @@ fn a_floor_beside_the_others_is_turned_over_and_keeps_their_joints() {
         }
     }
     assert_eq!(turned, 64);
+}
+
+/// The pairs of sheets that share an edge in `body`, each sheet named by `name` from the middle of
+/// its four corners; sorted.
+fn joined_by(body: &Body, name: impl Fn([f64; 3]) -> &'static str) -> Vec<[&'static str; 2]> {
+    use solidcore_record::brep::Loop;
+    let (rec, _) = body.to_record().unwrap();
+    let names: Vec<_> = rec
+        .faces
+        .iter()
+        .map(|face| {
+            let Some(Loop::Edges { edges }) = face.loops.first() else {
+                unreachable!("a sheet has sides")
+            };
+            let ends = edges
+                .iter()
+                .flat_map(|e| rec.edges.get(e.edge as usize).unwrap().vertices);
+            let mut middle = [0.0; 3];
+            for end in ends {
+                let corner = rec.vertices.get(end as usize).unwrap().point;
+                for (sum, x) in middle.iter_mut().zip(corner) {
+                    *sum += x / (2.0 * edges.len() as f64);
+                }
+            }
+            name(middle)
+        })
+        .collect();
+    let mut joined: Vec<_> = rec
+        .edges
+        .iter()
+        .filter_map(|e| <[_; 2]>::try_from(e.uses.clone()).ok())
+        .map(|uses| {
+            let mut pair = uses.map(|u| *names.get(u.face as usize).unwrap());
+            pair.sort_unstable();
+            pair
+        })
+        .collect();
+    joined.sort_unstable();
+    joined
+}
+
+/// The six orders of three.
+const ORDERS_OF_THREE: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+/// tangency-labs/solidcraft#43010: [`stitch_sheets_straight_on`] joins the same sheets in all 24
+/// orders of [`floors_on_both_sides_of_a_wall_face_one_way_in_every_order`] and whichever of them
+/// are given turned over: the floors A and B across the seam, and the corners A makes with W1 and
+/// the two walls with each other. W2 is left beside the seam.
+#[test]
+fn the_two_that_run_straight_on_are_joined_in_every_order() {
+    all_fixes();
+    let sheets = floors_and_walls(flat_floor());
+    let mut tried = 0;
+    for code in 0..256_usize * 16 {
+        let (code, turn) = (code / 16, code % 16);
+        let order = [code / 64, code / 16 % 4, code / 4 % 4, code % 4];
+        if (0..4).any(|i| !order.contains(&i)) {
+            continue;
+        }
+        tried += 1;
+        let given = order.map(|i| {
+            let sheet = gather(&[&sheets[i].1]).unwrap();
+            if turn >> i & 1 == 1 {
+                sheet.turn_over_listed(&[0]).unwrap();
+            }
+            sheet
+        });
+        let gathered = gather(&given.each_ref()).unwrap();
+        let (made, closed) = stitch_sheets_straight_on(gathered, 1e-6).unwrap();
+        assert!(!closed, "{order:?} {turn}");
+        let now = sewing(&made);
+        let joined = vec![["A", "B"], ["A", "W1"], ["W1", "W2"]];
+        assert_eq!(now.joined, joined, "{order:?} {turn}");
+        assert_eq!(now.up[0], now.up[1], "{order:?} {turn}");
+        let check = made.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{order:?} {turn}: {check}");
+    }
+    assert_eq!(tried, 384);
+}
+
+/// Three sheets 10 long that end on the z axis, at angles (degrees) about it: in all six orders the
+/// two nearest to straight are joined, whether they are in line (180 degrees apart), a thousandth
+/// of a degree off it, 2 degrees or 30. At 120 degrees each pair is as straight as the others, and
+/// the one is joined whose direction halfway between points least along x: at 180 degrees for
+/// sheets at 0, 120 and 240, and at 150 for sheets at 90, 210 and 330.
+#[test]
+#[allow(clippy::disallowed_methods)] // where the test puts its sheets, not ops computing geometry
+fn at_a_seam_of_three_the_straightest_two_are_joined_in_every_order() {
+    all_fixes();
+    for (angles, pair) in [
+        ([0.0, 90.0, 180.0], ["a", "c"]),
+        ([0.0, 90.0, 180.001], ["a", "c"]),
+        ([0.0, 90.0, 179.99], ["a", "c"]),
+        ([0.0, 100.0, 178.0], ["a", "c"]),
+        ([0.0, 150.0, 260.0], ["a", "b"]),
+        ([90.0, 0.0, 270.0], ["a", "c"]),
+        ([0.0, 120.0, 240.0], ["b", "c"]),
+        ([90.0, 210.0, 330.0], ["a", "b"]),
+    ] {
+        let ends = angles.map(|a: f64| {
+            let (y, x) = a.to_radians().sin_cos();
+            [10.0 * x, 10.0 * y]
+        });
+        let sheets = ends
+            .map(|[x, y]| sheet(&[[0.0, 0.0, 0.0], [x, y, 0.0], [x, y, 20.0], [0.0, 0.0, 20.0]]));
+        let name = |middle: [f64; 3]| {
+            let at = ends
+                .iter()
+                .position(|e| (e[0] / 2.0 - middle[0]).hypot(e[1] / 2.0 - middle[1]) < 1e-9);
+            ["a", "b", "c"][at.unwrap()]
+        };
+        for order in ORDERS_OF_THREE {
+            let picked = order.map(|i| &sheets[i]);
+            let (made, _) = stitch_sheets_straight_on(gather(&picked).unwrap(), 1e-6).unwrap();
+            assert_eq!(joined_by(&made, name), vec![pair], "{angles:?} {order:?}");
+            assert_eq!(made.counts().unwrap()[..2], [3, 11], "{angles:?} {order:?}");
+        }
+    }
 }
 
 /// A, B and the wall on their seam alone: no second wall ties the wall's side to A's, so nothing
