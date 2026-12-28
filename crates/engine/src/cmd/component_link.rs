@@ -7496,7 +7496,12 @@ fn source_names_as_now(stored: &[String], kind: &FeatureKind, new_names: &[Strin
 /// The source names of a STEP `link` told in the names it takes now, or `None` when nothing in
 /// them changes. A link saved before #8196 has the names SolidWorks makes up from features
 /// (`Chamfer8`), where automatic naming takes the part's name now.
-fn step_source_names_as_now(link: &DesignLink, import: &solidcraft_kernel::StepImport, new_names: &[String], flat_names: bool) -> Option<Vec<String>> {
+fn step_source_names_as_now(
+    link: &DesignLink,
+    import: &solidcraft_kernel::StepImport,
+    new_names: &[String],
+    flat_names: bool,
+) -> Option<Vec<String>> {
     let naming = link.step_names.as_deref().and_then(solidcraft_io::StepNames::parse).unwrap_or_default();
     if naming != solidcraft_io::StepNames::Auto {
         return None;

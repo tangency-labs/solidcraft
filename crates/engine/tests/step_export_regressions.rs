@@ -767,9 +767,9 @@ fn a_linked_solidworks_files_body_keeps_its_name_from_before() {
     let named = s.doc.links[&component].source_names.clone();
     assert!(!named.is_empty() && named.iter().all(|n| n != "Chamfer8"), "{named:?}");
 
-    let doc = std::sync::Arc::make_mut(&mut s.doc);
-    doc.links.get_mut(&component).unwrap().source_names = vec!["Chamfer8".into()];
-    doc.feature_mut(feature).unwrap().body_names = vec!["End cap".into()];
+    let body = s.doc.feature(feature).unwrap().body_names[0].clone();
+    s.execute("body.rename", &json!({"body": body, "name": "End cap"})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc).links.get_mut(&component).unwrap().source_names = vec!["Chamfer8".into()];
     write(40.0);
     s.execute("component.update_links", &json!({})).unwrap();
     assert_eq!(s.doc.feature(feature).unwrap().body_names, ["End cap"]);
