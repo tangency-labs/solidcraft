@@ -17962,8 +17962,8 @@ mod tests {
             let before = s.world_state().unwrap().body("S").unwrap().body.clone();
             let reply = run(&mut s, "surface.fair", json!({"body": "S", "strength": 1, "iterations": 20, "tolerance": 1}));
             let after = s.world_state().unwrap().body("S").unwrap().body.clone();
-            let check = |body: &kernel::Body| {
-                let face = kernel::face_geometry(body, 0).unwrap();
+            let check = |body: &solidcraft_kernel::Body| {
+                let face = solidcraft_kernel::face_geometry(body, 0).unwrap();
                 assert_eq!(face.loops.len(), 1 + holes.len(), "the outer boundary and round holes are retained");
                 let tolerance = body.record().tolerance;
                 for (li, edges) in face.loops.iter().enumerate() {
@@ -17977,7 +17977,7 @@ mod tests {
             };
             check(&before);
             check(&after);
-            let edge_points = |body: &kernel::Body| body.edges(0.01).unwrap().into_iter().map(|e| e.points).collect::<Vec<_>>();
+            let edge_points = |body: &solidcraft_kernel::Body| body.edges(0.01).unwrap().into_iter().map(|e| e.points).collect::<Vec<_>>();
             assert_eq!(edge_points(&before), edge_points(&after));
             assert!(reply["warning"].as_str().unwrap().contains("faired 1 face(s)"), "{reply}");
             let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
@@ -17997,7 +17997,7 @@ mod tests {
         // Of 25 points along each edge, how many the surface under them no longer reaches.
         let off = |s: &Session| {
             let body = s.world_state().unwrap().body("S").unwrap().body.clone();
-            let face = kernel::face_geometry(&body, 0).unwrap();
+            let face = solidcraft_kernel::face_geometry(&body, 0).unwrap();
             let tolerance = body.record().tolerance;
             let points = face.loops.iter().flatten().flat_map(|e| (0..=24).map(|k| e.at(f64::from(k) / 24.0).unwrap().0));
             points.filter(|&p| face.parameters(p, None, tolerance).is_err()).count()
