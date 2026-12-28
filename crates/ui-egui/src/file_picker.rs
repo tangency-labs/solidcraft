@@ -800,6 +800,16 @@ mod tests {
         back(&mut h);
         assert!(h.widget("SolidCraft 999.1.0 is installed. Restart to use it.").is_some());
         assert!(h.widget("Restart now").is_some());
+        // Enter and Space were meant for the tool, the sketch or the field in use.
+        for typing in [false, true] {
+            for key in ["Enter", "Space"] {
+                let field = egui::Id::unique("a_field_in_use");
+                h.ctx.memory_mut(|m| if typing { m.request_focus(field) } else { m.surrender_focus(field) });
+                h.step(&json!({"key": key})).unwrap();
+                h.frames(2);
+                assert!(h.app.updater.open && !h.app.quit_requested, "{key}, typing: {typing}");
+            }
+        }
         click(&mut h, "Later");
         back(&mut h);
         assert!(!h.app.updater.open, "Later is kept");

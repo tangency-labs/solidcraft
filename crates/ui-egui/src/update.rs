@@ -1598,6 +1598,9 @@ fn show_replaced(app: &mut SolveApp, ctx: &egui::Context, version: &str) {
         .cards(1.7)
         .actions(tr!("update.restart"), tr!("update.restart_later"), None)
         .wrap_actions()
+        // It can open while a tool or a text field has the keys.
+        .leave_keys_to_view()
+        .no_default()
         .show(ctx, true, |ui| {
             ui_kit::text(ui, &tr!("update.installed", version = version), ui_kit::Text::Report("installed", false));
             ui_kit::text(ui, &tr!("update.you_have", version = current_version()), ui_kit::Text::Note("have"));

@@ -371,6 +371,9 @@ pub struct Footer<'a> {
     /// Leave the rule on top of the band out: a section directly above shares the band's fill
     /// and draws the one rule that opens the whole pinned area.
     pub no_rule: bool,
+    /// No default action: OK has no accent, and Enter gives it only on the button itself. For a
+    /// card that opens while the user may be typing into something else.
+    pub no_default: bool,
 }
 
 pub fn footer(ui: &mut Ui, ok_label: &str, cancel_label: &str, ok_enabled: bool, options: Footer<'_>) -> Action {
@@ -457,7 +460,7 @@ pub(super) fn draw_footer(
     stacked_height: Option<f32>,
     left: impl FnOnce(&mut Ui),
 ) -> Action {
-    let Footer { apply: apply_label, status, selected, danger, confirm, corners, secondary_left, nothing_to_apply, no_rule } = options;
+    let Footer { apply: apply_label, status, selected, danger, confirm, corners, secondary_left, nothing_to_apply, no_rule, no_default } = options;
     let t = Tokens::get();
     let valid = ok_enabled;
     let ok_enabled = valid && !ok_label.is_empty();
@@ -481,7 +484,8 @@ pub(super) fn draw_footer(
     let inset = if stacked { t.space_12.min(band.width() / 2.0) } else { t.space_12 };
     let inner = band.shrink2(vec2(inset, t.space_10));
     solidcraft_ui_registry::publish_rect("dialog:footer:actions", inner);
-    let mut action = if ui.is_enabled() { keyboard(ui.ctx(), ok_enabled) } else { Action::None };
+    let mut action = if ui.is_enabled() { keyboard(ui.ctx(), ok_enabled && !no_default) } else { Action::None };
+    let selected = if no_default { Some(Action::None) } else { selected };
     let look = ActionLook::new(ok_enabled, valid && !nothing_to_apply, selected, danger);
     if apply_label.is_some() {
         let live = if confirm { !nothing_to_apply } else { look.live(Action::Apply) };

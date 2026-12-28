@@ -1371,6 +1371,7 @@ pub struct Window<'a> {
     apply: Option<&'a str>,
     nothing_to_apply: bool,
     enter_submits: bool,
+    no_default: bool,
     escape_closes: bool,
     closeable: bool,
     width: f32,
@@ -1398,6 +1399,7 @@ impl<'a> Window<'a> {
             apply: None,
             nothing_to_apply: false,
             enter_submits: true,
+            no_default: false,
             escape_closes: true,
             closeable: true,
             width: Tokens::get().form_card_width * 1.5,
@@ -1457,6 +1459,14 @@ impl<'a> Window<'a> {
     /// let Enter give the primary action when nothing has focus).
     pub fn fields(mut self) -> Self {
         self.enter_submits = false;
+        self
+    }
+
+    /// No default action: OK takes a click, or Enter or Space on the button itself. For a window
+    /// that appears on its own, with an action no key meant for something else may give. Unlike
+    /// [`Self::fields`] it leaves Enter to whatever it was meant for.
+    pub fn no_default(mut self) -> Self {
+        self.no_default = true;
         self
     }
 
@@ -1582,7 +1592,7 @@ impl<'a> Window<'a> {
                     self.ok,
                     self.cancel,
                     valid,
-                    super::Footer { apply: self.apply, nothing_to_apply: self.nothing_to_apply, ..Default::default() },
+                    super::Footer { apply: self.apply, nothing_to_apply: self.nothing_to_apply, no_default: self.no_default, ..Default::default() },
                     stacked_height,
                     left,
                 )
