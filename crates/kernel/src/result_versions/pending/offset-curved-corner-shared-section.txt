@@ -1,0 +1,1 @@
+offset: Offset Face, Draft and Transform Face close an opened corner on the section shared by its plane and curved wall, where the plane could take a chord that left the wall and the move was refused (#41949)
