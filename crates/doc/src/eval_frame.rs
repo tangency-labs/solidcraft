@@ -333,7 +333,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         fitting,
         &mut Own { laid, near: &near, tool: &tool, tools },
         (&middle, &|m, p| placed(m, p).to_world(centre), 2.0 * section_reach(&regions, centre)),
-        (&extend, (!own_open).then_some(fitting_open.as_slice())),
+        (&extend, own_open, fitting_open.as_slice()),
         &crossed,
         gap,
     )?;
@@ -686,7 +686,7 @@ fn resolve_overlaps(
                 };
                 match ordered(&cut, *a, d) {
                     // The first from the drawn start keeps the piece's own start; each other starts at this tube.
-                    Some(along) if along.len() > 1 => {
+                    Some(along) if !along.is_empty() => {
                         next.extend(along.into_iter().enumerate().map(|(k, t)| (if k == 0 { start } else { Some(c) }, t)))
                     }
                     Some(_) => next.push((start, cut)),
@@ -726,15 +726,17 @@ fn resolve_overlaps(
 }
 
 /// `cut`'s lumps in order along the line from `a` along `d`, each placed by its box's centre (exact and cheap): one
-/// lump left empty, and `None` when the kernel can't split or bound them.
+/// lump left empty, slivers of no volume passed over (unless all are), and `None` when the kernel can't split or bound them.
 fn ordered(cut: &Traced, a: Vec3, d: Vec3) -> Option<Vec<Traced>> {
     let lumps = cut.body.lumps().ok()?;
     if lumps.len() < 2 {
         return Some(Vec::new());
     }
     let lineages = crate::lineage::Lineage::pieces(&cut.body, cut.lineage.as_ref(), &lumps);
+    let solid = |b: &kernel::Body| kernel::measure_mass(b).map_or(true, |m| m.volume > MIN_OVERLAP);
+    let any = lumps.iter().any(solid);
     let mut along = Vec::with_capacity(lumps.len());
-    for (body, lineage) in lumps.into_iter().zip(lineages) {
+    for (body, lineage) in lumps.into_iter().zip(lineages).filter(|(b, _)| !any || solid(b)) {
         let at = body.exact_bounds().ok()?.center();
         along.push(((at - a).dot(d), Traced { body, lineage, recipe: None }));
     }
@@ -2135,7 +2137,7 @@ struct Own<'a> {
 /// line; `room`: how wide the section is at most. A piece cut where tubes cross
 /// (`crossed`, [`cut_pieces`]) is fitted as [`frame_multi_trim::fit_piece_end`] fits it, and has no body (`None` in `made`)
 /// when nothing of it is left. A free end is first built on by `extend` (an open section at an angle, or a closed one
-/// into an open member); a closed one (`closed`: which `earlier` tools are open sections) is fitted as drawn unless
+/// into an open member); a closed one (not `own_open`; `open`: which `earlier` tools are open sections) is fitted as drawn unless
 /// its end as drawn meets an open one and the end built on fits differently. The ends it cut (each (member, at_start)).
 fn fit_to_earlier(
     made: &mut [Option<Traced>],
@@ -2144,10 +2146,11 @@ fn fit_to_earlier(
     earlier: &[(String, Traced)],
     own: &mut Own,
     (middle, centre, room): (&(dyn Fn(usize) -> Vec3 + Sync), &(dyn Fn(usize, Vec3) -> Vec3 + Sync), f64),
-    (extend, closed): (&(dyn Fn(usize, bool, &Traced) -> Result<Traced> + Sync), Option<&[bool]>),
+    (extend, own_open, open): (&(dyn Fn(usize, bool, &Traced) -> Result<Traced> + Sync), bool, &[bool]),
     crossed: &[bool],
     gap: f64,
 ) -> Result<Vec<(usize, bool)>> {
+    let closed = (!own_open).then_some(open);
     let named = |role: &str, name: &str, body: &kernel::Body| {
         let roles = (0..body.face_count()).map(|k| vec![format!("{role}:{name}:face:{k}")]).collect();
         Traced::made(body.clone(), Some(roles))
@@ -2182,29 +2185,63 @@ fn fit_to_earlier(
         }
     }
     // The earlier tubes each end of member m (start, end) is not fitted to, where m runs right through one: its section's
-    // centre inside that tube half way along, and past it at both ends. Fitted to it, an end would drop what lies beyond
+    // centre line passes through that tube, clear of it at both ends. Fitted to it, an end would drop what lies beyond
     // it; so would one fitted to a tube beside the crossing (within `room` of it) that it ends clear of. Those cut m as
     // they overlap ([`resolve_overlaps`]), both its sides kept (#42812). A piece of a crossed line keeps its farthest part.
     let passed = |m: usize| -> Result<[Vec<bool>; 2]> {
-        let mut passed = [vec![false; earlier.len()], vec![false; earlier.len()]];
-        let Some((_, a, b)) = segments.get(m).filter(|_| crossed.get(m) != Some(&true)) else { return Ok(passed) };
-        let [start, half_way, end] = [*a, (*a + *b) * 0.5, *b].map(|p| centre(m, p));
-        let mut through = false;
+        let none = || vec![false; earlier.len()];
+        let Some((_, a, b)) = segments.get(m).filter(|_| crossed.get(m) != Some(&true)) else { return Ok([none(), none()]) };
+        let ends @ [start, end] = [centre(m, *a), centre(m, *b)];
+        let Some(along) = Plane::from_normal(start, end - start).map(|p| p.normal()) else { return Ok([none(), none()]) };
+        // An end within the frame's tolerance past a tube is flush with it, not clear of it.
+        let tol = crate::frame_corners::CORNER_TOL;
+        let clear = |t: &Traced, p: Vec3| -> Result<bool> {
+            let back = if p.dist(start) < p.dist(end) { p + along * tol } else { p - along * tol };
+            Ok(t.body.classify_point(p)? == kernel::PointClass::Outside && t.body.classify_point(back)? == kernel::PointClass::Outside)
+        };
+        // Where the centre line is half way through a tube. An end in an open section's open side lies in it too: within
+        // the span along m of where the two meet ([`frame_multi_trim`]'s crossing rule).
+        // Measured on m filled: a tube ending in m's bore meets only m's wall, beside its centre line.
+        let mut filled = None;
+        let line = solidcraft_geom::Aabb3 { min: start.min(end), max: start.max(end) };
+        let mut crossings = Vec::new();
         for (k, (_, t)) in earlier.iter().enumerate() {
-            let near = t.body.exact_bounds()?;
-            if !(half_way.dist(half_way.max(near.min).min(near.max)) <= room) {
+            if !line.meets(&t.body.exact_bounds()?) || !clear(t, start)? || !clear(t, end)? {
                 continue;
             }
-            let clear = |p: Vec3| -> Result<bool> { Ok(t.body.classify_point(p)? == kernel::PointClass::Outside) };
-            let ends = [clear(start)?, clear(end)?];
-            through |= ends == [true; 2] && t.body.classify_point(half_way)? == kernel::PointClass::Inside;
-            for (passed, clear) in passed.iter_mut().zip(ends) {
-                if let Some(slot) = passed.get_mut(k) {
-                    *slot = clear;
+            let filled = match &filled {
+                Some(filled) => filled,
+                None => &*filled.insert((own.tool)(m)?.body),
+            };
+            let Some(meeting) = kernel::boolean(filled, &t.body, BoolOp::Intersect)? else { continue };
+            let [lo, hi] = kernel::levels_along_direction(&meeting, start, along)?;
+            let length = start.dist(end);
+            if open.get(k) == Some(&true) && (lo <= tol || hi >= length - tol) {
+                continue;
+            }
+            // Tried at 65 points across that span: a crossing shorter than the step between them can be missed, and the
+            // ends are then fitted as any other.
+            let (lo, hi) = (lo.max(0.0), hi.min(length));
+            let mut within = Vec::new();
+            for k in 0..65 {
+                let at = start + along * (lo + (hi - lo) * (f64::from(k) + 0.5) / 65.0);
+                if t.body.classify_point(at)? == kernel::PointClass::Inside {
+                    within.push(at);
                 }
             }
+            if let (Some(first), Some(last)) = (within.first(), within.last()) {
+                crossings.push((*first + *last) * 0.5);
+            }
         }
-        Ok(if through { passed } else { passed.map(|p| vec![false; p.len()]) })
+        let past = |p: Vec3| -> Result<Vec<bool>> {
+            let beside = |t: &Traced| -> Result<bool> {
+                let near = t.body.exact_bounds()?;
+                Ok(crossings.iter().any(|c| c.dist(c.max(near.min).min(near.max)) <= room))
+            };
+            earlier.iter().map(|(_, t)| Ok(!crossings.is_empty() && beside(t)? && clear(t, p)?)).collect()
+        };
+        let [start, end] = ends;
+        Ok([past(start)?, past(end)?])
     };
     let fit_ends_of = |m: usize| -> Result<(Option<Traced>, Vec<bool>)> {
         let mut body = made.get(m).cloned().flatten();

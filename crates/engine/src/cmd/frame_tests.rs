@@ -2576,6 +2576,55 @@ fn a_later_tube_through_an_earlier_joint_keeps_both_its_sides() {
     }
 }
 
+/// #42812: so is one deeper than the rail that crosses it away from the middle of its line.
+#[test]
+fn a_later_tube_crossing_off_its_middle_keeps_both_its_ends() {
+    let tube = |w: f64, h: f64| json!({"kind": "rect_tube", "width": w, "height": h, "wall": 3, "outer_radius": 0});
+    let bar = json!({"kind": "bar", "width": 60, "height": 60});
+    for (rail, brace, corner, a, b) in [
+        (tube(25.0, 25.0), bar, "butt", [107.09, -163.36], [362.92, 99.64]),
+        (tube(25.0, 38.0), tube(60.0, 60.0), "auto", [281.34, -137.09], [160.9, 84.72]),
+        // A slanted end just clear of the rail, its short side still beside it.
+        (tube(40.0, 40.0), tube(60.0, 60.0), "auto", [100.0, -100.0], [225.0, 25.0]),
+        // The rail ends in the later tube's bore.
+        (tube(25.0, 25.0), tube(80.0, 80.0), "butt", [508.09, -123.84], [271.91, 123.84]),
+    ] {
+        let mut s = Session::default();
+        for (name, p, q) in [("F", [0.0, 0.0], [400.0, 0.0]), ("G", a, b)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.line", json!({"points": [p, q]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "frame.member", json!({"sketch": "F", "profile": rail, "corner": corner}));
+        let later = json!({"sketch": "G", "profile": &brace, "corner": corner, "fit_ends": true});
+        let fid = run(&mut s, "frame.member", later)["feature"].as_u64().unwrap();
+        let made = feature_boxes(&mut s, fid);
+        let (low, high) = made.values().fold((0.0f64, 0.0f64), |(lo, hi), b| (lo.min(b.0[1]), hi.max(b.1[1])));
+        // Its square ends reach past its line's by half its width along the line's slope.
+        let (dx, dy): (f64, f64) = (b[0] - a[0], b[1] - a[1]);
+        let past = brace["width"].as_f64().unwrap() / 2.0 * dx.abs() / (dx * dx + dy * dy).sqrt();
+        assert!((low - (a[1] - past)).abs() < 1e-3 && (high - (b[1] + past)).abs() < 1e-3, "{made:?}");
+        assert!(overlap_all(&mut s) < 1e-3, "{made:?}");
+    }
+}
+
+/// #42812: `frame-fit-ends-side-lost-0.75.0.sc`, saved by 0.75.0: a 60 mm tube over a 25 mm rail, both its ends lost. It
+/// opens as saved and says that it came out differently, and Undo shows it rebuilt with both.
+#[test]
+fn a_frame_that_lost_its_sides_saved_by_0_75_0_is_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/frame-fit-ends-side-lost-0.75.0.sc");
+    let mut s = Session::default();
+    let reply = run(&mut s, "doc.open", json!({"path": path}));
+    let reach = |s: &mut Session| boxes(s).values().fold(0.0f64, |hi, b| hi.max(b.1[1]));
+    let saved = reach(&mut s);
+    assert!(saved < 13.0, "as 0.75.0 saved it: {saved}");
+    let said = format!("{reply} {}", s.settle_recheck(true).join(" "));
+    assert!(said.contains("came out differently"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = reach(&mut s);
+    assert!((rebuilt - (66.0 + 30.0 * std::f64::consts::FRAC_1_SQRT_2)).abs() < 1e-3, "{rebuilt}");
+}
+
 /// #42812: one deeper than the earlier tube it runs through is notched over it, and keeps both its ends.
 #[test]
 fn a_later_tube_deeper_than_the_one_it_runs_through_keeps_both_its_ends() {
