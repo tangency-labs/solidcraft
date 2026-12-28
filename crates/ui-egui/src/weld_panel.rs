@@ -838,6 +838,11 @@ impl WeldPanelState {
         }
     }
 
+    /// Why the other side alone is not built in the groove shown, a single one (W97).
+    pub(crate) fn no_groove_behind(&self) -> Option<&'static str> {
+        sections::cut_one_way(self).then_some(sections::CUT_ONE_WAY)
+    }
+
     /// The groove's name in the document's list.
     pub fn groove_name(&self) -> &'static str {
         solidcraft_engine::doc::weld::ALL_GROOVES.get(self.groove).copied().unwrap_or("v")

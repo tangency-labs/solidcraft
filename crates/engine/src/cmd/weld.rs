@@ -74,6 +74,20 @@ pub static COMMANDS: &[CommandSpec] = &[
 type Symbol = solidcraft_feature_weld::symbol_drawing::Weld;
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
+    // (which joints the picks lie on, the type and the bead read the same faces and parts: each once, on the world held here)
+    let world = s.world_state();
+    let mut make = || {
+        let joints = each_joint::of_create(s, p);
+        if joints.is_empty() { create_one(s, p) } else { each_joint::each(s, "weld.create", p, joints, create_one) }
+    };
+    match world {
+        Ok(world) => crate::weld_beads::asked_once(&world, make),
+        Err(_) => make(),
+    }
+}
+
+/// One weld of weld.create's `p`, whatever its picks lie on.
+fn create_one(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut settings, symbol, replace) = parse(s, p)?;
     // a butt weld with no groove named takes the one its plates are cut to, as the Weld panel
     // reads it (BF03: square plates 6 apart were held to a V's 4 mm gap)
@@ -494,6 +508,7 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         // (and with the sketch point it is, W89)
         solidcraft_doc::weld_follow::tie_sketch_points(&mut settings, &state);
         settings.over.clear();
+        settings.halves.clear();
     }
     if let Some(old) = replace {
         let at = s.doc.welds.iter().position(|w| w.id == old).ok_or_else(|| bad(CMD, "the weld to replace does not exist"))?;
@@ -507,7 +522,7 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         } else if stands.is_some() {
             s.restyle_weld(id);
         }
-        return serde_json::to_value(WeldCreated { id, number: format!("W{number}"), notes, param_warnings: Vec::new() })
+        return serde_json::to_value(WeldCreated { id, number: format!("W{number}"), all: Vec::new(), notes, param_warnings: Vec::new() })
             .map_err(|e| bad(CMD, e.to_string()));
     }
     if s.doc.welds.len() >= MAX_WELDS {
@@ -536,8 +551,74 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
     } else if let Some(beads) = early {
         s.keep_early_weld(id, beads);
     }
-    serde_json::to_value(WeldCreated { id, number: format!("W{number}"), notes, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+    serde_json::to_value(WeldCreated { id, number: format!("W{number}"), all: Vec::new(), notes, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
+
+/// The weld that already lies where `settings` would on `state` ([`solidcraft_doc::weld::place_taken`]). In a corner between
+/// bends that is told by the skin of the sheet each lies level with, not by the faces picked, and how they lie there.
+fn place_taken<'a>(s: &'a Session, settings: &WeldSettings, state: &solidcraft_doc::ModelState) -> Option<(&'a WeldRecord, Option<CornerMeet>)> {
+    let picked = solidcraft_doc::weld::places_taken(&s.doc.welds, settings);
+    let bodies: Vec<&solidcraft_doc::ModelBody> = state.bodies.iter().collect();
+    let parts: Vec<(&str, _)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let meet = |weld: &WeldRecord| {
+        // (only a weld in such a corner has a side saved)
+        if settings.corner_sides.is_empty() || weld.settings.corner_sides.is_empty() {
+            return None;
+        }
+        let there = solidcraft_doc::weld_follow::follow_picks(&weld.settings, &bodies).ok()?;
+        solidcraft_doc::weld_build::corners_meet(settings, &there, &parts)
+    };
+    // (one face clicked at two feet of a fillet's joint: a weld each, W512)
+    let other_foot = |weld: &WeldRecord| {
+        let whole = |s: &WeldSettings| s.all_around || s.extent.is_some() || s.limits.is_some() || s.spans.is_some();
+        if settings.weld_type != "fillet" || whole(settings) || whole(&weld.settings) {
+            return false;
+        }
+        let Ok(there) = solidcraft_doc::weld_follow::follow_picks(&weld.settings, &bodies) else { return false };
+        settings.picks.get("line").into_iter().flatten().any(|p| {
+            let (Some(body), Some(index), Some(at)) = (&p.body, p.index, p.face) else { return false };
+            let on = |q: &&WeldPick| q.face.is_some() && (&q.body, q.index) == (&p.body, p.index);
+            let alone = [settings, &there].iter().all(|s| s.picks.values().flatten().all(|q| on(&q)));
+            let theirs: Vec<[f64; 3]> = there.picks.get("line").into_iter().flatten().filter(on).filter_map(|q| q.face).collect();
+            !theirs.is_empty() && theirs.iter().all(|&q| !solidcraft_doc::weld_build::one_foot_clicked(&parts, body, index, [q, at], alone))
+        })
+    };
+    s.doc.welds.iter().find_map(|weld| match meet(weld) {
+        Some(CornerMeet::Apart) => None,
+        None => (picked.iter().any(|w| w.id == weld.id) && !other_foot(weld)).then_some((weld, None)),
+        how => Some((weld, how)),
+    })
+}
+
+/// [`create_parsed`], where a plate steps back at an end of the joint a weld for each part of it
+/// ([`crate::weld_beads::weld_at_steps`]), the first in the place of `replace`: the first one's reply, with the ids of all and a
+/// note. A refusal ends the command, which leaves the design as it was.
+fn create_at_steps(s: &mut Session, settings: WeldSettings, symbol: Option<Symbol>, replace: Option<u64>) -> Result<Value> {
+    let welds = match s.world_state() {
+        // (not one whose look alone was changed)
+        Ok(world) if !replace.is_some_and(|old| s.weld_stands(old, &settings, &world)) => {
+            crate::weld_beads::weld_at_steps(&settings, &world)
+        }
+        _ => Vec::new(),
+    };
+    if welds.is_empty() {
+        return create_parsed(s, settings, symbol, replace);
+    }
+    let mut notes = vec![s.weld_text(&solidcraft_doc::weld_build::steps_told(&welds))];
+    let (mut first, mut all) = (None, Vec::new());
+    for one in welds {
+        let symbol = one.symbol().ok();
+        let made = create_parsed(s, one, symbol, replace.filter(|_| first.is_none()))?;
+        let number = made["number"].as_str().unwrap_or_default();
+        notes.extend(made["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|note| format!("{number}: {note}")));
+        all.push(made["id"].clone());
+        first = first.or(Some(made));
+    }
+    let mut first = first.ok_or_else(|| bad("weld.create", NO_PLACE))?;
+    (first["all"], first["notes"]) = (serde_json::json!(all), serde_json::json!(notes));
+    Ok(first)
+}
+
 /// A fillet weld's size measured up to a picked edge, face or vertex (T355, the Size tab's "Up to"
 /// button): once, as a number the panel writes into the size field. Nothing is saved; a refusal
 /// comes back in the builder's words.

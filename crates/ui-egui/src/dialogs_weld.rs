@@ -94,7 +94,15 @@ struct Mixed {
     left: Vec<(usize, &'static str)>,
     /// The picks the rows were split from.
     from: String,
+    items: Vec<Sel>,
+    /// The joints with several feet picked: a weld each, or one for a weld that runs on over them ([`follow_feet`]).
+    feet: Vec<Feet>,
+    /// The types the picks named, as split; none where the type was chosen in the panel.
+    told: Vec<(&'static str, Vec<usize>)>,
 }
+
+/// A fillet's picks on one joint with several feet, all of them and those of each foot.
+type Feet = (Vec<usize>, Vec<Vec<usize>>);
 
 /// A result coming from another thread: empty until it is done.
 type Slot<T> = Arc<Mutex<Option<T>>>;
@@ -393,6 +401,30 @@ pub(crate) fn with_preview(app: &SolveApp, world: Arc<ModelState>) -> Arc<ModelS
     shown
 }
 
+/// Whether the clicks `items` lie on a hollow section's end ([`solidcraft_engine::doc::weld_build::on_hollow`]).
+fn on_hollow(world: &ModelState, items: &[Sel]) -> bool {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_engine::doc::weld_build::on_hollow(&parts, &face_and_edge_picks(items))
+}
+
+/// The faces and edges among the clicks `items`: the part, the index, whether an edge, the point.
+fn face_and_edge_picks(items: &[Sel]) -> Vec<(&str, usize, bool, [f64; 3])> {
+    items
+        .iter()
+        .filter_map(|sel| match sel {
+            Sel::Face { body, index, point } => Some((body.as_str(), *index, false, [point.x, point.y, point.z])),
+            Sel::Edge { body, index, point } => Some((body.as_str(), *index, true, [point.x, point.y, point.z])),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the clicks `items` lie on a touching mitre's seam ([`solidcraft_engine::doc::weld_build::on_mitre`]).
+fn on_mitre(world: &ModelState, items: &[Sel], butt: bool) -> bool {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_engine::doc::weld_build::on_mitre(&parts, &face_and_edge_picks(items), butt)
+}
+
 /// The weld type a name in weld.create stands for.
 fn type_named(name: &str) -> Option<WeldType> {
     crate::weld_panel::TYPES.iter().find(|t| t.label.strip_prefix("ui.weld.type.") == Some(name)).map(|t| t.weld_type)
@@ -439,12 +471,21 @@ fn start_telling(world: Arc<ModelState>, items: &[Sel]) -> Option<Slot<Option<&'
 }
 
 /// The welds a selection makes ([`solidcraft_engine::doc::weld_build::welds_for`]): each a type
-/// and its picks' indices in the view's, and the picks left out with why.
-type Split = (Vec<(&'static str, Vec<usize>)>, Vec<(usize, &'static str)>);
+/// and its picks' indices in the view's, the feet of one joint a weld each, the picks left out with why, and
+/// [`Mixed::feet`].
+type Split = (Vec<(&'static str, Vec<usize>)>, Vec<(usize, &'static str)>, Vec<Feet>);
+
+/// Whether `p` is a fillet that runs on over the openings of its joint: all around, with a From/To or in
+/// lengths (w305). Then two feet of one joint are one weld.
+fn runs_over_openings(p: &WeldPanelState) -> bool {
+    let other = p.both_sides && p.other.as_deref().is_some_and(|other| other.extent);
+    p.weld_type == WeldType::Fillet && (p.all_around || p.extent || other || p.in_rows(false) || p.in_rows(true))
+}
 
 /// The welds the clicks make, split on another thread from the model `world` (#24180 W7): only
-/// for two picks or more, which may name joints of different types.
-fn start_splitting(world: Arc<ModelState>, items: &[Sel]) -> Option<Slot<Split>> {
+/// for two picks or more, which may name joints of different types. With the type `chosen` in the
+/// panel they are all of that type.
+fn start_splitting(world: Arc<ModelState>, items: &[Sel], chosen: Option<&'static str>) -> Option<Slot<Split>> {
     // (a pick weld.create does not take is in no weld and never left out)
     let picks: Vec<(usize, String, usize, bool, [f64; 3])> = items
         .iter()
@@ -460,12 +501,41 @@ fn start_splitting(world: Arc<ModelState>, items: &[Sel]) -> Option<Slot<Split>>
         off_thread(move || {
             let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
             let named: Vec<(&str, usize, bool, [f64; 3])> = picks.iter().map(|(_, n, i, e, p)| (n.as_str(), *i, *e, *p)).collect();
-            let (welds, left) = solidcraft_engine::doc::weld_build::welds_for(&parts, &named);
+            let (welds, left) = match chosen {
+                Some(kind) => (solidcraft_engine::doc::weld_build::welds_of_type(&parts, &named, kind), Vec::new()),
+                None => solidcraft_engine::doc::weld_build::welds_for(&parts, &named),
+            };
             let item = |i: usize| picks[i].0;
+            let together = solidcraft_engine::doc::weld_build::feet_together(&parts, &named, &welds).unwrap_or_default();
+            let mut feet: Vec<Feet> = Vec::new();
+            for (_, all) in together.iter().filter(|(kind, _)| *kind == "fillet") {
+                let of_joint = welds.iter().filter(|(kind, taken)| *kind == "fillet" && taken.iter().all(|i| all.contains(i)));
+                let each: Vec<Vec<usize>> = of_joint.map(|(_, taken)| taken.iter().map(|&i| item(i)).collect()).collect();
+                if each.len() > 1 {
+                    feet.push((all.iter().map(|&i| item(i)).collect(), each));
+                }
+            }
             let welds = welds.into_iter().map(|(kind, taken)| (kind, taken.into_iter().map(item).collect())).collect();
-            (welds, left.into_iter().map(|(i, why)| (item(i), why)).collect())
+            (welds, left.into_iter().map(|(i, why)| (item(i), why)).collect(), feet)
         })
     })
+}
+
+/// The welds a selection of sketch curves and contours makes, one per connected run
+/// ([`solidcraft_engine::doc::weld_path::connected_runs`]), told on another thread from the model
+/// `world`: all of the type the panel shows, as a sketch names none. None where they are one weld as
+/// picked: a layer, which fills every outline, and tacks at points picked too.
+fn start_splitting_sketched(world: Arc<ModelState>, items: &[Sel], shown: WeldType) -> Option<Slot<Split>> {
+    use solidcraft_engine::doc::weld_path::{PathPick, connected_runs};
+    let kind = shown.info().label.strip_prefix("ui.weld.type.").filter(|_| shown != WeldType::Surfacing && items.len() >= 2)?;
+    let picks: Vec<(u64, PathPick)> = items
+        .iter()
+        .map(|sel| match sel {
+            Sel::Profile { sketch, index } => Some((*sketch, PathPick::Contour(*index))),
+            _ => sketch_curve(sel).map(|(sketch, id)| (sketch, PathPick::Curve(id.to_owned()))),
+        })
+        .collect::<Option<_>>()?;
+    Some(off_thread(move || (connected_runs(&world, &picks).into_iter().map(|taken| (kind, taken)).collect(), Vec::new(), Vec::new())))
 }
 
 /// The picks of the weld the panel shows: of a selection of several types, the highlighted
@@ -496,25 +566,174 @@ fn show_row(state: &mut WeldDialog, k: usize) {
     state.told_type = Some(state.panel.weld_type);
 }
 
-/// The split of the clicks taken: picks of several types become the rows of the "Will create"
-/// list, each starting from the panel's settings with its own type picked; picks of one type
-/// (or none) are one weld, as before.
-fn take_split(state: &mut WeldDialog, (welds, left): Split) {
-    if welds.len() < 2 {
-        state.mixed = Mixed { from: std::mem::take(&mut state.mixed.from), ..Mixed::default() };
-        return;
-    }
-    let rows: Vec<(Vec<usize>, WeldPanelState)> = welds
-        .into_iter()
-        .filter_map(|(kind, taken)| {
-            let mut panel = state.panel.clone();
+/// The type chosen in the panel that all the clicks are of; none where they tell it.
+fn chosen_type(state: &WeldDialog) -> Option<&'static str> {
+    // (a type changed in one row of several types is that row's alone)
+    let (at, shown) = (state.mixed.at, state.panel.weld_type);
+    let one_type = state.mixed.rows.iter().enumerate().all(|(k, row)| k == at || row.1.weld_type == shown);
+    if state.type_chosen && one_type { state.panel.weld_type.info().label.strip_prefix("ui.weld.type.") } else { None }
+}
+
+/// The split of the clicks `items` taken: picks of several types become the rows of the "Will create"
+/// list, a row that was there before, its picks the same or one more or fewer, with its own settings, any other
+/// starting from the panel's with its own type picked; picks of one type (or none) are one weld, as before.
+/// The row shown stays shown. Gives the old rows that a pick made one weld and whose settings that weld does not
+/// have, each after the row whose it has.
+fn take_split(state: &mut WeldDialog, (welds, left, feet): Split, items: &[Sel]) -> Vec<[usize; 2]> {
+    let chosen = chosen_type(state).is_some();
+    let old = std::mem::take(&mut state.mixed);
+    let picked = |all: &[Sel], row: &[usize]| row.iter().filter_map(|&i| all.get(i).cloned()).collect::<Vec<Sel>>();
+    let within = |a: &[Sel], b: &[Sel]| !a.is_empty() && a.iter().all(|sel| b.contains(sel));
+    let before: Vec<Vec<Sel>> = old.rows.iter().map(|row| picked(&old.items, &row.0)).collect();
+    // the old row of the picks `taken`, true where it had just these; with none, a row that picks were added to or
+    // taken out of, the one shown first
+    let row_of = |taken: &[usize]| -> Option<(usize, bool)> {
+        let own = picked(items, taken);
+        if let Some(same) = before.iter().position(|row| *row == own) {
+            return Some((same, true));
+        }
+        let on = |k: &usize| before.get(*k).is_some_and(|row| within(row, &own) || within(&own, row));
+        std::iter::once(old.at).chain(0..before.len()).find(on).map(|k| (k, false))
+    };
+    // (the row shown has its settings in the panel)
+    let set = |k: usize| if k == old.at { state.panel.clone() } else { old.rows[k].1.clone() };
+    let kept = |kind: &str, taken: &[usize]| {
+        let (k, same) = row_of(taken)?;
+        let mut panel = set(k);
+        // (a type the picks named follows what they name now; one set by hand stays)
+        let told = old.told.iter().find(|(_, row)| *row == old.rows[k].0).and_then(|(kind, _)| type_named(kind));
+        if !same && !chosen && told == Some(panel.weld_type) {
             panel.pick_type(type_named(kind)?);
-            Some((taken, panel))
-        })
-        .collect();
-    state.panel = rows.first().map_or_else(|| state.panel.clone(), |row| row.1.clone());
-    state.told_type = Some(state.panel.weld_type);
-    state.mixed = Mixed { rows, at: 0, left, from: std::mem::take(&mut state.mixed.from) };
+        }
+        Some(panel)
+    };
+    let fresh = |kind: &str| {
+        let mut panel = state.panel.clone();
+        panel.pick_type(type_named(kind)?);
+        // (the row shown read its own plates, not these)
+        panel.both_sides &= !panel.both_by_groove;
+        (panel.groove_read, panel.read_groove, panel.both_by_groove) = (false, None, false);
+        Some(panel)
+    };
+    let mut rows: Vec<(Vec<usize>, WeldPanelState)> =
+        welds.iter().filter_map(|(kind, taken)| Some((taken.clone(), kept(kind, taken).or_else(|| fresh(kind))?))).collect();
+    // (a foot clicked beside one that has its row is set as that one is, not as the row shown)
+    for joint in &feet {
+        let (all, each) = joint;
+        let own = kept("fillet", all).or_else(|| each.iter().find_map(|foot| kept("fillet", foot)));
+        let Some(panel) = own.or_else(|| rows.iter().find(|row| each.contains(&row.0)).map(|row| row.1.clone())) else { continue };
+        // (a foot set to another type by hand stays a weld of its own)
+        let fillets = rows.iter().filter(|row| each.contains(&row.0)).all(|row| row.1.weld_type == WeldType::Fillet);
+        if runs_over_openings(&panel) && fillets {
+            feet_as_one(&mut rows, joint, panel);
+        } else {
+            rows.iter_mut().filter(|row| each.contains(&row.0) && row_of(&row.0).is_none()).for_each(|row| row.1 = panel.clone());
+        }
+    }
+    let at = rows.iter().position(|row| row_of(&row.0).is_some_and(|(k, _)| k == old.at)).unwrap_or(0);
+    let one = match welds.as_slice() {
+        // (one pick left is not split: it keeps the settings of its row)
+        [] => row_of(&(0..items.len()).collect::<Vec<_>>()).filter(|&(_, same)| same).map(|(k, _)| set(k)),
+        [(kind, taken)] => kept(kind, taken),
+        _ => rows.get(at).map(|row| row.1.clone()),
+    };
+    // (a row that another weld goes on from is not gone)
+    let goes_on = |k: usize| welds.iter().any(|(_, taken)| row_of(taken).is_some_and(|(row, _)| row == k));
+    let taken_in = |taken: &[usize]| {
+        let (own, kept) = (picked(items, taken), row_of(taken).map(|(k, _)| k));
+        let gone = |&k: &usize| !goes_on(k) && within(&before[k], &own);
+        let differs = |k: usize| kept.filter(|&kept| panel_params(&set(k)) != panel_params(&set(kept))).map(|kept| [kept, k]);
+        (0..before.len()).filter(gone).filter_map(differs).collect::<Vec<_>>()
+    };
+    let joined: Vec<[usize; 2]> = welds.iter().flat_map(|(_, taken)| taken_in(taken)).collect();
+    let mut at = at;
+    if rows.len() < 2 {
+        rows.clear();
+        at = 0;
+    }
+    if let Some(panel) = one {
+        state.panel = panel;
+        state.told_type = Some(state.panel.weld_type);
+    }
+    let told = if chosen { Vec::new() } else { welds };
+    state.mixed = Mixed { rows, at, left, from: old.from, items: items.to_vec(), feet, told };
+    joined
+}
+
+/// Told in the panel, until the picks change again: whose settings went where a pick made several rows one weld
+/// (`joined`, as [`take_split`] gives them).
+fn tell_joined(app: &SolveApp, state: &mut WeldDialog, joined: &[[usize; 2]]) {
+    const JOINED: &str = "ui.weld.notice.rows_joined";
+    let rows = state.mixed.rows.iter_mut().map(|row| &mut row.1);
+    rows.chain([&mut state.panel]).for_each(|panel| panel.notices.retain(|notice| notice.message != JOINED));
+    for &[kept, gone] in joined {
+        let text = tr!("ui.weld.notice.rows_joined", kept = &nth_number(app, kept), gone = &nth_number(app, gone)).to_string();
+        state.panel.notices.push(WeldNotice { kind: NoticeKind::Warn, message: JOINED, text: Some(text), action: None });
+    }
+}
+
+/// The rows of the feet `each` of one joint made one, of all its picks and with the settings `panel`, in the
+/// place of the first; that place.
+fn feet_as_one(rows: &mut Vec<(Vec<usize>, WeldPanelState)>, (all, each): &Feet, panel: WeldPanelState) -> usize {
+    let at = rows.iter().position(|row| each.contains(&row.0)).unwrap_or(rows.len());
+    rows.retain(|row| !each.contains(&row.0));
+    rows.insert(at, (all.clone(), panel));
+    at
+}
+
+/// Whether a size typed for the row `gone` is not the row `kept`'s. One the panel `set` itself is no loss.
+fn size_lost(set: &[[String; 2]], gone: &WeldPanelState, kept: &WeldPanelState) -> bool {
+    // (of throat and leg the one the weld is sized by: the other follows it)
+    let same = |a: &str, z: &str| if gone.size_by_leg { z == gone.size.z } else { a == gone.size.a };
+    let own = same(&gone.opening.a, &gone.opening.z) || set.iter().any(|[a, z]| same(a, z));
+    let sizes = |p: &WeldPanelState| panel_params(p).ok().and_then(|sent| sent["size"].as_object().cloned()).unwrap_or_default();
+    let kept = sizes(kept);
+    sizes(gone).iter().any(|(key, typed)| kept.get(key) != Some(typed) && !(own && matches!(key.as_str(), "a" | "z")))
+}
+
+/// The feet of the joint the panel's row is on made one weld as All around, From/To or lengths go on in the panel,
+/// and a weld each, all set as the panel shows, as they go off. Every other row stays as it is. Where the rows
+/// changed, gives the shown row with each one whose typed size it has not, for [`tell_joined`].
+fn follow_feet(state: &mut WeldDialog) -> Option<Vec<[usize; 2]>> {
+    if state.panel.weld_type != WeldType::Fillet || state.mixed.feet.is_empty() {
+        return None;
+    }
+    let (whole, mixed) = (runs_over_openings(&state.panel), &mut state.mixed);
+    let shown = mixed.rows.get(mixed.at).map(|row| row.0.clone());
+    // (no rows: the picks are one weld, all on that joint)
+    let on = |(all, each): &&Feet| shown.as_ref().map_or(!whole, |row| if whole { each.contains(row) } else { row == all });
+    let joint = mixed.feet.iter().find(on).cloned()?;
+    let mut joined = Vec::new();
+    if whole {
+        // (a foot changed to another type by hand stays a weld of its own)
+        let fillet = |foot: &Vec<usize>| {
+            let row = mixed.rows.iter().position(|row| row.0 == *foot);
+            row.is_some_and(|k| k == mixed.at || mixed.rows[k].1.weld_type == WeldType::Fillet)
+        };
+        if !joint.1.iter().all(fillet) {
+            return None;
+        }
+        let lost = |k: &usize| {
+            let (picks, gone) = &mixed.rows[*k];
+            *k != mixed.at && joint.1.contains(picks) && size_lost(&state.sizes_set, gone, &state.panel)
+        };
+        joined.extend((0..mixed.rows.len()).filter(lost).map(|k| [mixed.at, k]));
+        mixed.at = feet_as_one(&mut mixed.rows, &joint, state.panel.clone());
+        if mixed.rows.len() < 2 {
+            mixed.rows.clear();
+            mixed.at = 0;
+        }
+    } else {
+        let mut panel = state.panel.clone();
+        panel.steps.clear();
+        let feet = joint.1.into_iter().map(|foot| (foot, panel.clone()));
+        if mixed.rows.is_empty() {
+            mixed.rows = feet.collect();
+        } else {
+            mixed.rows.splice(mixed.at..=mixed.at, feet);
+        }
+    }
+    Some(joined)
 }
 
 /// What the type told for `items` goes by ([`start_telling`]): the faces and edges picked, the
@@ -572,7 +791,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
                 other.fit_typed_count();
             }
             state.panel.path_course = built.path_course;
-            state.panel.no_hollow = built.notices.iter().find_map(|n| match n {
+            state.panel.no_hollow = state.panel.built.iter().find_map(|n| match n {
                 solidcraft_engine::doc::weld_build::WeldNotice::NoHollow { why } => Some(*why),
                 _ => None,
             });
@@ -893,6 +1112,8 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     let items: Vec<Sel> = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
     let Kind::Weld(state) = &mut d.kind else { return false };
     state.panel.standard_bead = app.preferences.weld_bead_colour;
+    // (Both taken off and chosen again is chosen)
+    state.panel.both_by_groove &= state.panel.both_sides;
     // what it says stands under its boxes: the bead stays as last drawn until they are right
     if state.panel.no_gap_left() {
         return false;
@@ -909,22 +1130,32 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     // one weld
     if state.editing.is_none() && from != state.mixed.from {
         state.mixed.from = from.clone();
-        let world = app.session.world_state().ok();
+        let world = app.session.world_state().ok().map(|world| as_shown(app, world, &items));
+        let chosen = chosen_type(state);
+        let (shown, on_sketch) = (state.panel.weld_type, items.iter().any(|sel| sketched(sel).is_some()));
         // (Stud is only ever chosen in the panel: its clicks are all that one weld's, W37)
         state.jobs.split = world
             .filter(|_| state.panel.weld_type != WeldType::Stud)
-            .and_then(|world| start_splitting(world, &items))
+            .and_then(|world| if on_sketch { start_splitting_sketched(world, &items, shown) } else { start_splitting(world, &items, chosen) })
             .map(|slot| (from.clone(), slot));
         if state.jobs.split.is_none() {
-            take_split(state, Split::default());
+            let joined = take_split(state, Split::default(), &items);
+            tell_joined(app, state, &joined);
         }
     }
     let split = state.jobs.split.as_ref().and_then(|(key, slot)| take(slot).map(|s| (key.clone(), s)));
     if let Some((key, split)) = split {
         state.jobs.split = None;
         if key == state.mixed.from {
-            take_split(state, split);
+            let joined = take_split(state, split, &items);
+            tell_joined(app, state, &joined);
         }
+    }
+    // (while a split runs the rows are those of the picks before)
+    if state.jobs.split.is_none()
+        && let Some(joined) = follow_feet(state)
+    {
+        tell_joined(app, state, &joined);
     }
     let from = tell_key(&items);
     if !state.type_chosen && from != state.told_from {
@@ -1239,9 +1470,9 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                 d.op_auto.pending = true;
             }
             state.panel.level_only = built.level_only;
-            // (other plates than that T's: the fillet Both laid behind its stem goes)
+            // (other plates than that T's: the fillet Both laid behind its stem goes, Both stays as chosen)
             if state.fillet_behind && !built.t_one_face {
-                (state.fillet_behind, state.panel.other, state.panel.both_sides) = (false, None, false);
+                (state.fillet_behind, state.panel.other) = (false, None);
             }
             // the figure shows the groove the plates are cut to: set when the plates read as
             // another groove than before, so a groove named by hand after that is kept
@@ -1534,7 +1765,9 @@ fn collect_for_type(d: &mut Dialog) {
         }
         if floating {
             // no joint to go round and no far side of a part: neither is offered (15 Dec)
-            (p.both_sides, p.all_around, p.closed_run, p.round_gap) = (false, false, false, false);
+            (p.both_sides, p.closed_run, p.round_gap) = (false, false, false);
+            // (set on a weld already on its sketch it is the circle on its symbol, kept: Edit Weld took it off)
+            p.all_around &= was_floating;
         }
     }
 }
@@ -1663,8 +1896,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
                     "a" => !p.size_by_leg && !both,
                     "z" => p.size_by_leg && !both,
                     "z1" | "z2" => legs,
-                    // (no parts under a sketch for it to lie in)
-                    "s" => !p.floating,
+                    "s" => true,
                     "h" => curved(p.face),
                     _ => false,
                 }
@@ -1902,6 +2134,10 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         // (by process is said too: left out, an edited weld would keep the shape it had)
         if p.editing && p.melts_sheets() && p.fusion_shape == 0 {
             object.insert("fusion_shape".into(), Value::Null);
+        }
+        // (an emptied box too: no height is asked any more)
+        if p.editing && root == "melt_through" && p.root_height.trim().is_empty() {
+            object.insert("root_height".into(), Value::Null);
         }
     }
     // a resistance seam's row of spots: none on a saved seam is said too, or it would keep its pitch. An empty box
@@ -2499,7 +2735,9 @@ fn list_rows(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) {
         rows = state.panel.steps.iter().enumerate().map(|(k, size)| (format!("{} {kind} · {size}", number(k)), true)).collect();
     }
     state.panel.will_create = rows;
-    state.panel.left_out = state.mixed.left.iter().map(|&(i, why)| format!("{}: {why}", named(&[i]))).collect();
+    // (one weld takes every pick)
+    let left = state.mixed.left.iter().filter(|_| !state.mixed.rows.is_empty());
+    state.panel.left_out = left.map(|&(i, why)| format!("{}: {why}", named(&[i]))).collect();
 }
 
 /// The edge picked for a surfacing layer's rows to run along, where [`WeldDialog::start`] is one.
@@ -2622,10 +2860,15 @@ fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
         rows_run_along(app, d, &target);
         return;
     }
-    let key = match &d.kind {
-        Kind::Weld(state) if state.panel.legs_unequal() || state.panel.unequal_legs => "z1",
-        Kind::Weld(state) if state.panel.size_by_leg => "z",
-        _ => "a",
+    // the side whose size box is shown (W477)
+    let Kind::Weld(state) = &d.kind else { return };
+    let (own, side) = (state.panel.edits_other(), state.panel.side_edited());
+    let mut key = if side.legs_unequal() || side.unequal_legs {
+        "z1"
+    } else if side.size_by_leg {
+        "z"
+    } else {
+        "a"
     };
     let measured = request(d).and_then(|mut weld| {
         if let Some(raw) = weld.as_object_mut() {
@@ -2663,10 +2906,15 @@ fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
                 };
                 let text = format!("{:.places$}", value / state.panel.unit.1);
                 let text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
+                let size = match state.panel.other.as_deref_mut().filter(|_| own) {
+                    Some(other) => &mut other.size,
+                    None => &mut state.panel.size,
+                };
                 match key {
-                    "z1" => state.panel.size.z1 = text,
-                    "z" => state.panel.size.z = text,
-                    _ => state.panel.size.a = text,
+                    "z1" => size.z1 = text,
+                    "z2" => size.z2 = text,
+                    "z" => size.z = text,
+                    _ => size.a = text,
                 }
             }
             d.error = None;
@@ -2707,15 +2955,15 @@ fn every_id(created: &Value) -> Vec<u64> {
 
 /// OK on picks of several types (#24180 W7): every weld of the "Will create" list made through
 /// weld.create, each with its row's settings and picks, and all of them taken back by one undo.
-/// A weld that cannot be made stops there with why: the welds made so far stay, and the picks of
-/// the rest stay picked (split again); with none made, the panel shows that weld's row.
+/// All or none: where one cannot be made, those made before it are taken back, every pick and row stays as it
+/// was, and the panel shows that weld's row and says which it is and why.
 /// `keep_open`: New weld bead, the panel stays open for the next welds. False: the panel closes.
 fn make_all(app: &mut SolveApp, d: &mut Dialog, keep_open: bool) -> bool {
     let Kind::Weld(state) = &mut d.kind else { return false };
     if let Some(row) = state.mixed.rows.get_mut(state.mixed.at) {
         row.1 = state.panel.clone();
     }
-    let rows = state.mixed.rows.clone();
+    let (rows, at) = (state.mixed.rows.clone(), state.mixed.at);
     let (start_doc, start) = (app.session.doc.clone(), crate::agent_chat::UndoMark::of(&app.session.undo));
     // (the first weld of each row, and all of them: beside a plate that steps back a row makes several)
     let (mut made, mut listed) = (Vec::new(), Vec::new());
@@ -2737,9 +2985,17 @@ fn make_all(app: &mut SolveApp, d: &mut Dialog, keep_open: bool) -> bool {
             }
         }
     }
+    let mut steps = made.len();
     if made.len() > 1 {
         let label = app.session.undo.last().map(|s| s.label.clone()).unwrap_or_default();
-        crate::agent_chat::merge_undo(&mut app.session.undo, &start_doc, &start, &label);
+        if crate::agent_chat::merge_undo(&mut app.session.undo, &start_doc, &start, &label) > 0 {
+            steps = 1;
+        }
+    }
+    // (taken back for good: Redo would bring back a part of them)
+    if failed.is_some() && (0..steps).all(|_| app.run("edit.undo", json!({})).is_ok() && app.session.redo.pop().is_some()) {
+        made.clear();
+        listed.clear();
     }
     let Kind::Weld(state) = &mut d.kind else { return false };
     state.saved = made.clone();
@@ -2762,7 +3018,11 @@ fn make_all(app: &mut SolveApp, d: &mut Dialog, keep_open: bool) -> bool {
         }
     }
     match failed {
-        Some((_, why)) => d.refuse(app, why),
+        Some((k, why)) => {
+            let kind = rows.get(k).map_or("", |row| solidcraft_ui_text::tr_by_id(row.1.weld_type.info().label));
+            let which = row_number(app, state, k);
+            d.refuse(app, format!("{which} {kind}: {why}"));
+        }
         None => d.error = None,
     }
     true

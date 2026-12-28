@@ -4,14 +4,18 @@
 //! through its neighbours and inside the closed box. All around keeps its side: here the gaps between the
 //! walls are filled and the bead is built round the box they make, outside, or inside where the inside is
 //! picked or asked for. The bead fills the gaps up to its own height, as if there were no cutout.
+//!
+//! The same for the walls of one part picked one by one, All around off: one bead over each corner two of them
+//! run to (B32-7).
 
 use solidcraft_geom::PlaneGeom as _;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2};
+use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, extrude_planar_regions, union_all};
 
 use super::{
-    Asking, BuiltWeld, Picked, Result, WeldNotice, arr, boxes_beyond, build_as_is, cross, dot, fillet_joints, fillet_size, joint_faces, on_face, open_foot,
-    picked, standing_first, to_segment, vadd, vscale, vsub, vunit,
+    Asking, BuiltWeld, Picked, Result, WeldNotice, arr, boxes_beyond, build_as_is, cross, dot, end_shapes, fillet_joints, fillet_size, joint_faces,
+    on_face, one_foot, open_foot, picked, standing_first, to_segment, vadd, vscale, vsub, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletPick, FilletSize};
@@ -67,6 +71,10 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) ->
         .collect();
     let _asking = Asking::start(&now);
     let (mut built, _) = build_as_is(&super::lengths::whole_of(&closed.asked), &now, None, curved).ok()?;
+    // (picked one by one: one bead of them all, else each as it was)
+    if !s.all_around && (built.bodies.len() != 1 || built.notices.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { .. }))) {
+        return None;
+    }
     let share = built.notices.iter().filter_map(|n| if let WeldNotice::SizeReduced { share } = n { Some(*share) } else { None }).fold(1.0, f64::min);
     let leg = match fillet_size(s).ok()? {
         FilletSize::Legs([z1, z2]) => z1.min(z2),
@@ -81,7 +89,7 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) ->
     }
     // (both sides have a course each: their lengths are cut one side at a time)
     let told = |n: &WeldNotice| matches!(n, WeldNotice::PathCourse { .. } | WeldNotice::AroundNotBuilt { .. });
-    if !s.both_sides && !built.notices.iter().any(told) {
+    if s.all_around && !s.both_sides && !built.notices.iter().any(told) {
         built.notices.extend(super::lengths::closed_courses(&closed.runs));
     }
     super::row_not_shown(s, &mut built.notices);
@@ -93,14 +101,24 @@ pub(super) fn goes_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     closed(s, parts).is_some()
 }
 
+/// Whether the fillet `s`, its runs picked one by one, turns at a corner where the walls stand apart ([`around`]).
+pub(super) fn turns_corners(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    !s.all_around && closed(s, parts).is_some()
+}
 /// The walls weld `s` goes round, closed: the picked part's, with the parts that stand beside it where
 /// they make a box only together. `None` where they make none.
 fn closed<'p>(s: &WeldSettings, parts: &[(&'p str, &Body)]) -> Option<Closed<'p>> {
-    if s.weld_type != "fillet" || !s.all_around || s.stretch.is_some() {
+    if s.weld_type != "fillet" || s.stretch.is_some() {
+        return None;
+    }
+    if !s.all_around && (one_foot::on_whole_joint(s) || end_shapes(s) != [End::Square; 2]) {
         return None;
     }
     let line: Vec<Picked> = picked(s, "line", parts).ok()?;
     let joints = fillet_joints(&line, parts).0;
+    if !s.all_around && joints.len() < 2 {
+        return None;
+    }
     let (pair, on) = joint_faces(joints.first()?, parts)?;
     let [wall, under] = standing_first(pair, on, parts);
     let (part, floor, m) = (on[wall].0, pair[under], on[under].2);
@@ -114,7 +132,7 @@ fn closed<'p>(s: &WeldSettings, parts: &[(&'p str, &Body)]) -> Option<Closed<'p>
     let _span = solidcraft_profile::span("weld", "fillet_walls_closed");
     let alone = close(s, parts, &joints, vec![part], (floor, m), reach);
     alone.or_else(|| {
-        let beside = beside(parts, part, on[under].0, (floor, m), reach);
+        let beside = if s.all_around { beside(parts, part, on[under].0, (floor, m), reach) } else { Vec::new() };
         (beside.len() > 1).then(|| close(s, parts, &joints, beside, (floor, m), reach)).flatten()
     })
 }
@@ -143,7 +161,8 @@ fn beside(parts: &[(&str, &Body)], part: usize, under: usize, (floor, m): (P3, P
 }
 
 /// The parts `of` as one, the gaps between their walls filled, and the joints picked on it. `None` where
-/// that closes no box: the foot all this makes has no hollow in it.
+/// that closes no box: the foot all this makes has no hollow in it. Not all around, only the gaps at the corners
+/// two of the `joints` run to are filled, and none is `None`: an opening in line with both stops the bead.
 fn close<'p>(
     s: &WeldSettings,
     parts: &[(&'p str, &Body)],
@@ -156,7 +175,20 @@ fn close<'p>(
         [i] => parts[i].1.clone(),
         _ => union_all(&of.iter().map(|&i| parts[i].1).collect::<Vec<_>>()).ok()?,
     };
-    let gaps = gaps(&walls(&one, floor, m), m, reach);
+    let mut gaps = gaps(&walls(&one, floor, m), m, reach);
+    if !s.all_around {
+        let level = open_foot::level_edges(&one, m, floor);
+        let mut runs: Vec<[P3; 2]> = Vec::new();
+        for joint in joints {
+            let (pair, on) = joint_faces(joint, parts)?;
+            let [wall, under] = standing_first(pair, on, parts);
+            if !of.contains(&on[wall].0) || dot(vsub(pair[under], floor), m).abs() > SAME {
+                return None;
+            }
+            runs.extend(level.iter().filter(|e| e.1 == on[wall].1).map(|e| e.2));
+        }
+        gaps.retain(|gap| gap.turns(&runs));
+    }
     if of.len() == 1 && gaps.is_empty() {
         return None;
     }
@@ -176,7 +208,7 @@ fn close<'p>(
         let round = ring(&edges, start);
         // a hollow: another loop in the same foot; of several parts, picked on the outside of the box they make
         let foot: Vec<usize> = (0..edges.len()).filter(|&k| edges[k].0 == edges[start].0).collect();
-        if foot.len() == round.len() || (of.len() > 1 && !outermost(&edges, &round, &foot)) {
+        if s.all_around && (foot.len() == round.len() || (of.len() > 1 && !outermost(&edges, &round, &foot))) {
             return None;
         }
         let pick = |i: usize| {
@@ -330,6 +362,13 @@ fn corner((p, way): (P3, P3), (q, back): (P3, P3), m: P3) -> Option<P3> {
 }
 
 impl Gap {
+    /// Whether two of the foot's edges `runs` end at the gap, one on each side of the corner it is in.
+    fn turns(&self, runs: &[[P3; 2]]) -> bool {
+        let here = |run: &&[P3; 2]| run.iter().any(|&p| self.outline.iter().any(|&q| apart(p, q) < SAME));
+        let ways: Vec<P3> = runs.iter().filter(here).filter_map(|&[a, b]| vunit(vsub(b, a))).collect();
+        ways.iter().enumerate().any(|(i, u)| ways[i + 1..].iter().any(|v| dot(*u, *v).abs() < 0.999))
+    }
+
     /// The gap filled `high` up from the floor of normal `m`.
     fn filled(&self, m: P3, high: f64) -> Option<Body> {
         prism(&self.outline, m, high)
@@ -347,9 +386,4 @@ pub(super) fn prism(outline: &[P3], m: P3, high: f64) -> Option<Body> {
     }
     let points = cad_geom::section_points::counter_clockwise(points);
     extrude_planar_regions(&plane, &[Region2 { outer: Loop2::polygon(&points), holes: Vec::new() }], 0.0, high).ok()
-}
-
-/// Whether the fillet `s`, its runs picked one by one, turns at a corner where the walls stand apart ([`around`]).
-pub(super) fn turns_corners(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
-    !s.all_around && closed(s, parts).is_some()
 }

@@ -811,6 +811,43 @@ mod weld_tests {
         let r = s.execute("weld.status", &json!({})).unwrap();
         assert_eq!(r["welds"][0]["status"], "built", "{r}");
     }
+    /// W646 (his ruling, 19 Dec: one weld and symbol per connected run): two stems 40 long on a plate, both feet
+    /// in one weld.create: a weld each, a4 flat = 16 mm² by 40 = 640 mm³, in one undo step. Two feet that meet at a
+    /// stem's corner are one weld. With one of the two welded already nothing is made. weld.like does the same.
+    #[test]
+    fn one_command_on_joints_that_do_not_connect_makes_a_weld_each_w646() {
+        let mut s = Session::default();
+        let boxes = [("Plate", [200, 60, 8], [-100, -30, -8]), ("Left", [40, 8, 40], [-80, -4, 0]), ("Right", [40, 8, 40], [40, -4, 0])];
+        for (name, size, corner) in boxes {
+            let solid = json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"operation":"new","body_name":name});
+            s.execute("solid.box", &solid).unwrap();
+        }
+        let world = s.world_state().unwrap();
+        let foot = |name: &str, x: f64, y: f64| {
+            let (index, _) = world.body(name).unwrap().body.nearest_edge([x, y, 0.0].into(), 1e-6).unwrap().unwrap();
+            json!({"body":name,"index":index,"edge":[x, y, 0.0]})
+        };
+        let weld = |line: &[Value]| json!({"weld_type":"fillet","face":"flat","size":{"a":4},"picks":{"line":line}});
+        let ids = |s: &Session| s.doc.welds.iter().map(|w| w.id).collect::<Vec<_>>();
+        let both = weld(&[foot("Left", -60.0, -4.0), foot("Right", 60.0, -4.0)]);
+
+        let made = s.execute("weld.create", &both).unwrap();
+        assert_eq!((ids(&s).len(), &made["all"], &made["number"]), (2, &json!(ids(&s)), &json!("W1")), "{made}");
+        assert!(s.doc.welds.iter().all(|w| w.symbol.is_some() && w.settings.picks["line"].len() == 1));
+        let laid: Vec<f64> = s.weld_beads().iter().map(|b| b.body.volume_at(1e-9).unwrap()).collect();
+        assert!(laid.len() == 2 && laid.iter().all(|v| (v - 640.0).abs() < 1e-3), "{laid:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.welds.is_empty(), "one undo step");
+
+        let made = s.execute("weld.create", &weld(&[foot("Left", -60.0, -4.0), foot("Left", -40.0, 0.0)])).unwrap();
+        assert!(ids(&s).len() == 1 && made.get("all").is_none(), "round a corner: {made}");
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        let right = s.execute("weld.create", &weld(&[foot("Right", 60.0, -4.0)])).unwrap()["id"].clone();
+        let refused = s.execute("weld.create", &both).unwrap_err().to_string();
+        assert!(refused.contains("joint 2 of 2") && refused.contains("W1 is already here"), "{refused}");
+        assert_eq!(json!(ids(&s)), json!([right]), "all or none");
+    }
     /// WW1 (weld test guide, workflows): one fillet along two stems' feet; one stem deleted, the
     /// other joint is still built and the weld says which joint went, instead of the whole weld
     /// lost with no word (weldjointslost).
@@ -824,7 +861,9 @@ mod weld_tests {
         let edge = |name: &str, x: f64| world.body(name).unwrap().body.nearest_edge([x, -4.0, 0.0].into(), 1e-6).unwrap().unwrap().0;
         let picks =
             json!([{"body":"Left","index":edge("Left", -60.0),"edge":[-60,-4,0]},{"body":"Right","index":edge("Right", 60.0),"edge":[60,-4,0]}]);
-        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":picks}})).unwrap();
+        // (the second joint by an edit, which stays one weld: made new, the two are a weld each)
+        let id = s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":[picks[0]]}})).unwrap()["id"].clone();
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":picks},"replace":id})).unwrap();
         s.execute("selection.delete", &json!({"items":[{"type":"body","name":"Right"}]})).unwrap();
         let r = s.execute("weld.status", &json!({})).unwrap();
         assert_eq!(r["welds"][0]["status"], "built", "{r}");

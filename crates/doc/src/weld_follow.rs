@@ -19,7 +19,8 @@ mod halves;
 mod kept;
 mod on_sketch;
 mod pieces;
-use halves::halves;
+
+pub use halves::halves;
 pub use kept::tie_points;
 pub(crate) use on_sketch::point_of;
 pub use on_sketch::{on_sketches, tie_sketch_points};
@@ -103,6 +104,7 @@ fn follow(settings: &WeldSettings, parts: &[&ModelBody]) -> (FollowedWeld, Optio
     // the parts as they are now, so it follows them when they next move
     let result = build_saving_start(&mut now, &named);
     name_new_picks(&mut now, parts);
+    now.halves.clear();
     // joints left out with their part keep their picks, so they come back with it (WW1)
     let saved = if lost.is_empty() { now } else { settings.clone() };
     let followed = match result {
@@ -579,7 +581,11 @@ fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result
         return Ok(false);
     };
     let fresh = pick.name.is_none();
-    let part = parts.iter().find(|b| b.name == part_name).ok_or_else(|| WeldStatus::Lost(format!("part `{part_name}` is gone")))?;
+    let part = parts.iter().copied().find(|b| b.name == part_name).ok_or_else(|| WeldStatus::Lost(format!("part `{part_name}` is gone")))?;
+    // (of a part cut in two since, the half that has it: W643)
+    let part = halves::home(pick, place, part, parts).unwrap_or(part);
+    let part_name = part.name.as_str();
+    pick.body = Some(part_name.to_owned());
     let what = if pick.edge.is_some() { "edge" } else { "face" };
     if pick.name.is_none() {
         // a pick saved before names: named from its part at its index, then followed as any other
@@ -598,6 +604,7 @@ fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result
             return Ok(false);
         }
         pick.name = Some(name.clone());
+        halves::name_half(pick, parts);
     }
     let Some(name) = pick.name.clone() else {
         return Ok(false);

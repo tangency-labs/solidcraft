@@ -770,6 +770,10 @@ pub struct WeldSettings {
     /// their parts (B42-1). Given by the app for each build, read from the design as it is; never saved.
     #[serde(skip)]
     pub over: Vec<WeldSettings>,
+    /// Its parts that a later Split Body cut in halves the weld goes on over: the names of each one's bodies now, the
+    /// picked one first (W643). Given for each build, read from the design as it is; never saved.
+    #[serde(skip)]
+    pub halves: Vec<Vec<String>>,
 }
 impl Default for WeldSettings {
     fn default() -> Self {
@@ -860,6 +864,7 @@ impl Default for WeldSettings {
             near_ways: None,
             limits: None,
             over: Vec::new(),
+            halves: Vec::new(),
             cut_off: None,
         }
     }

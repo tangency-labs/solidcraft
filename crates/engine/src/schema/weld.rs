@@ -1140,7 +1140,8 @@ mod tests {
     /// rectangle 150 × 110 with a circle of 40 in it, legs 6 flat (18 mm²): inside the rectangle
     /// 18 · 520, less 6³/3 at each corner; inside the circle a ring whose section's middle is 6 / 3 in
     /// from radius 20 (Pappus), 18 · 36 π. Two lines 80 long apart from each other, and three 40 long
-    /// from one point: two of those are one path, the third its own. By runs for the Weld panel, the
+    /// from one point: two of those are one path, the third its own. Curves that do not meet are a weld
+    /// each, by command too (his ruling, 19 Dec): two, two, and one for the three lines. By runs the
     /// lines apart are two welds, an end on the middle of a line and two lines crossing one, a contour
     /// and the circle in it two. A layer on an outline and the one in it is refused, on two beside each
     /// other laid on both.
@@ -1166,11 +1167,11 @@ mod tests {
         let far = drawn("sketch.line", json!({"points":[[400, 0], [420, 0], [420, 10], [400, 10]],"closed":true}));
         s.execute("sketch.finish", &json!({})).unwrap();
         let mut volumes = |weld: serde_json::Value| -> std::result::Result<Vec<f64>, String> {
-            let id = s.execute("weld.create", &weld).map_err(|e| e.to_string())?["id"].as_u64().unwrap();
-            let number = s.doc.welds.iter().find(|w| w.id == id).unwrap().number;
-            let shown = s.with_weld_beads(s.world_state().unwrap());
-            let beads = shown.bodies.iter().filter(|b| b.name.starts_with(&format!("W{number} ")));
-            Ok(beads.map(|b| b.body.volume_at(1e-9).unwrap()).collect())
+            let made = s.execute("weld.create", &weld).map_err(|e| e.to_string())?;
+            let ids: Vec<u64> = serde_json::from_value(made.get("all").cloned().unwrap_or_else(|| json!([made["id"]]))).unwrap();
+            // (each as laid alone: the layer lies over the fillet on its outline, W591)
+            let world = s.world_state().unwrap();
+            Ok(ids.iter().flat_map(|&id| s.weld_laid_on(id, &world).unwrap().bodies).map(|b| b.volume_at(1e-9).unwrap()).collect())
         };
         let mut fillet = |curves: Vec<&String>| {
             volumes(json!({"weld_type":"fillet","size":{"z":6},"face":"flat","path":{"sketch":sketch,"curves":curves}})).unwrap()
@@ -1186,6 +1187,7 @@ mod tests {
         let got = layer(outline.iter().chain(&far).collect()).unwrap();
         assert!(near(&got, &[2.0 * 150.0 * 110.0, 2.0 * 20.0 * 10.0]), "two outlines filled: {got:?}");
         assert!(layer(outline.iter().chain(&circle).collect()).is_err_and(|why| why.contains("contour")));
+        assert_eq!(s.doc.welds.len(), 2 + 2 + 1 + 1, "a weld per run, and one layer");
 
         let state = s.world_state().unwrap();
         let runs = |picks: Vec<PathPick>| connected_runs(&state, &picks.into_iter().map(|pick| (sketch, pick)).collect::<Vec<_>>());
@@ -2036,10 +2038,15 @@ pub enum Contour {
 /// Identity assigned to the new weld graphic.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WeldCreated {
-    /// Shared document identity.
+    /// Shared document identity; of several welds the first one's.
     pub id: u64,
     /// Visible weld number, W1, W2, etc.
     pub number: String,
+    /// Every weld made, when there were several: picks, or sketch curves, on joints that do not
+    /// connect are a weld each, and so is each part of a fillet's joint where a plate steps back at an end of it
+    /// and the size asked does not fit there. Each note on one of them then starts with its weld's number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all: Vec<u64>,
     /// What the Weld panel tells of the weld built here, in its builder's words (a size made
     /// smaller, a step filled, a stretch left out); none for a weld whose previewed bead was
     /// placed (the panel told them already) or one still being worked out.

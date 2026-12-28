@@ -999,6 +999,50 @@ pub(crate) fn clicked_from(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<
     at_side(body, &round, side_laid(s, body, &round, turned, &at)?, &at)
 }
 
+/// Whether the pick `p` alone names a corner between bends ([`Corner::has`]).
+pub(super) fn names_a_corner(parts: &[(&str, &Body)], p: &Picked) -> bool {
+    let body = parts[p.part].1;
+    let edges = body.edge_faces_and_points();
+    let (faces, arms) = (faces_picked(&edges, p), all_arms(body, &edges));
+    let beside = |f: usize| edges.iter().any(|(fs, _)| fs.iter().any(|&g| g as usize == f) && fs.iter().any(|&g| faces.contains(&(g as usize))));
+    let near = (0..arms.len()).filter(|&k| beside(arms[k].face));
+    near.filter_map(|k| corner_at(body, &edges, &arms, k)).any(|c| faces.iter().any(|&f| c.has(&arms, f, p.at)))
+}
+
+/// Whether the picks `a` and `b` lie on the cutout of one and the same corner between bends.
+pub(super) fn one_corner(parts: &[(&str, &Body)], a: &Picked, b: &Picked) -> bool {
+    if a.part != b.part {
+        return false;
+    }
+    let body = parts[a.part].1;
+    let edges = body.edge_faces_and_points();
+    let arms = all_arms(body, &edges);
+    let on = |c: &Corner, p: &Picked| faces_picked(&edges, p).iter().any(|&f| c.has(&arms, f, p.at));
+    (0..arms.len()).filter_map(|k| corner_at(body, &edges, &arms, k)).any(|c| on(&c, a) && on(&c, b))
+}
+
+/// Whether the seam between the faces `seam` of `part` runs up from a corner between bends, from the one the pick `at`
+/// lies on where that is given: its two faces are the sheets of the walls on the corner's two bends, or beside them
+/// (the walls' ends).
+pub(super) fn runs_up_from(parts: &[(&str, &Body)], part: usize, seam: [usize; 2], at: Option<&Picked>) -> bool {
+    let body = parts[part].1;
+    let edges = body.edge_faces_and_points();
+    let arms = all_arms(body, &edges);
+    let meant = |c: &Corner| at.is_none_or(|p| faces_picked(&edges, p).iter().any(|&f| c.has(&arms, f, p.at)));
+    let between_walls = |c: &Corner| {
+        let [p, q] = c.bends.map(|k| &arms[k]);
+        let Some([i, j]) = base_of(p, q) else { return false };
+        let on = |f: usize, wall: &Side| {
+            let sheet = |f: usize| wall.outer.contains(&f) || wall.inner.contains(&f);
+            sheet(f) || edges.iter().any(|(fs, _)| fs.iter().any(|&g| g as usize == f) && fs.iter().any(|&g| sheet(g as usize)))
+        };
+        let (one, two) = (&p.sides[1 - i], &q.sides[1 - j]);
+        let [f, g] = seam;
+        (on(f, one) && on(g, two)) || (on(g, one) && on(f, two))
+    };
+    (0..arms.len()).filter_map(|k| corner_at(body, &edges, &arms, k)).any(|c| meant(&c) && between_walls(&c))
+}
+
 /// The faces a pick is on: its own, or its edge's.
 fn faces_picked(edges: &Edges, p: &Picked) -> Vec<usize> {
     if p.edge { edges.get(p.index).map_or(Vec::new(), |(fs, _)| fs.iter().map(|&f| f as usize).collect()) } else { vec![p.index] }

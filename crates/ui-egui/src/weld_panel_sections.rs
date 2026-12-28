@@ -488,13 +488,17 @@ pub(super) fn sided(state: &WeldPanelState) -> bool {
 /// Whether the weld is a butt weld in a groove cut from one face of the plates only: the other side
 /// alone is refused there (W97). Not on a T, where the side follows the model (pg2 W2, 14 Dec), nor on a
 /// mitre, whose two seams are its sides.
-fn cut_one_way(state: &WeldPanelState) -> bool {
+pub(super) fn cut_one_way(state: &WeldPanelState) -> bool {
     state.weld_type == WeldType::Butt
         && !state.t_one_face
         && !state.mitre_joint
         && !state.fills_relief()
         && matches!(state.groove_name(), "v" | "bevel" | "u" | "j" | "y" | "hy")
 }
+
+/// Said of the other side alone there.
+pub(super) const CUT_ONE_WAY: &str =
+    "This groove is open on the other face only, so there is nothing to fill from this side. Both gives it a backing run.";
 
 /// Whether the weld is a flare weld on parts: a round beside a flat, or two rounds.
 fn flares(state: &WeldPanelState) -> bool {
@@ -514,8 +518,7 @@ pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState,
     }
     let current = if state.both_sides { 2 } else { state.side.min(1) };
     let mut selected = current;
-    let off = cut_one_way(state)
-        .then_some((1, "This groove is open on the other face only, so there is nothing to fill from this side. Both gives it a backing run."));
+    let off = cut_one_way(state).then_some((1, CUT_ONE_WAY));
     let field = Field::control(
         id,
         Control::Icons {
@@ -585,22 +588,19 @@ pub(super) fn finished(weld_type: WeldType) -> bool {
 }
 
 /// The finishes this type's bead can be built with, as icons with the chosen one lit. Returns
-/// the chosen finish's name. Blended toes is a groove or fillet weld's own choice: a convex face
-/// whose toes run out smoothly over the parts.
+/// the chosen finish's name. Blended toes is a choice where the bead has them
+/// ([`WeldPanelState::blends`]): a convex face whose toes run out smoothly over the parts.
 pub(super) fn finish_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, id: &'static str, label: &str) -> &'static str {
-    let (weld_type, mitre) = (state.weld_type, state.mitre_joint);
-    // (blended toes are a groove or fillet weld's own finish)
+    let (weld_type, mitre, blends) = (state.weld_type, state.mitre_joint, state.blends());
     let level = state.level_only;
     let choices: Vec<&(Face, bool, &str, &str)> = FINISHES
         .iter()
         .filter(|(face, blended, ..)| match weld_type {
             // no concave face on a touching mitre (B18, AlexanderMech 18 Dec)
-            WeldType::Butt if mitre && *face == Face::Concave => false,
+            WeldType::Butt | WeldType::Edge if mitre && *face == Face::Concave => false,
             // the level face alone round a tube as wide as the round one it stands on (H128)
-            WeldType::Butt => !level || matches!(face, Face::Standard | Face::Flat),
-            WeldType::Fillet => true,
-            WeldType::Edge => !*blended && !(mitre && *face == Face::Concave),
-            _ => !*blended,
+            WeldType::Butt if level && !matches!(face, Face::Standard | Face::Flat) => false,
+            _ => blends || !*blended,
         })
         .collect();
     let find =
@@ -1126,8 +1126,6 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     let inside = match state.side_edited().weld_type {
         // (a relief filled is through the sheet already, and its halves meet at one height)
         _ if state.fills_relief() => return,
-        // (a sketch has no parts for a penetration to lie in)
-        WeldType::Fillet if state.floating => "Shape per half",
         WeldType::Fillet => "Penetration, shape per half",
         WeldType::Butt
         | WeldType::Edge
@@ -1149,10 +1147,12 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             return;
         }
         let unit = if state.unit.0 == "mm" { tr!("ui.weld.mm") } else { state.unit.0.as_str() };
-        if state.floating {
-            second_half(sink, state);
-            return;
-        }
+        // (it can be welded, so it is asked for on a sketch too: ruling of 21 Dec)
+        let hint = if state.floating {
+            "ui.weld.size.penetration_sketch"
+        } else {
+            "The throat (a) plus the depth fused past the corner, so larger than the throat. Drawn inside the parts: seen in a section."
+        };
         let rows = vec![SizeRow {
             name: "s",
             label: "Throat with penetration",
@@ -1163,7 +1163,7 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             },
             placeholder: "",
             unit,
-            hint: Some("The throat (a) plus the depth fused past the corner, so larger than the throat. Drawn inside the parts: seen in a section."),
+            hint: Some(hint),
         }];
         render(
             sink,

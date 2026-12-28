@@ -38,6 +38,10 @@ Pass that object to `weld.create`. It returns `{"id":42,"number":"W1"}`
 (the identity varies). `weld.delete` takes `{"id":42}`; both commands are
 undoable. They never open the form.
 
+Picks on joints that do not connect, or sketch curves that do not meet, make a
+weld each, as in the panel: all of them or none, in one undo step. The reply then
+has every id in `all`. An edit (`replace`) stays one weld.
+
 A plate that steps back at an end of a fillet's joint, where the size asked does not
 fit on the narrow part, makes a weld for each part of the joint, also by an edit:
 the size asked on the wide part, the largest that fits on the narrow one. Each has

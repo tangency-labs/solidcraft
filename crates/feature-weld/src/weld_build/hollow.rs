@@ -22,6 +22,8 @@ use crate::weld_groove_bent::{BentPick, BentRefusal, STANDS_SHUT, ToeSection, cu
 use crate::weld_passes::{PassRefusal, Section};
 
 const NO_FAR_SIDE: WeldBuildRefusal = WeldBuildRefusal::Picks("the other part closes the section here: there is no wall to weld on the other side");
+/// Why a butt weld on a hopper's end is refused ([`leans`]).
+pub(super) const WALLS_LEAN: &str = "the walls of one of these parts lean off its end and do not run on into the other part's walls (a hopper on a plate), which is no butt joint: pick the outside of a wall of each part and weld their corner with a fillet";
 const NOT_ROUND: WeldBuildRefusal = WeldBuildRefusal::Picks("the walls square to this joint do not run closed round it");
 
 /// One face along a tube, outside or in the bore, that a wall of its end `land` is welded from.
@@ -395,6 +397,21 @@ pub(super) fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result<B
             None => Ok(built),
         }
     }))
+}
+
+/// Whether one of the two parts `groove` names is hollow at the end it stands on the other with, and none of its
+/// walls runs along the joint there: they all lean off it (B33-6), and [`Joint::of`] reads no wall.
+pub(super) fn leans(groove: &[Picked], parts: &[(&str, &Body)]) -> bool {
+    let mut groove = groove.to_vec();
+    if let Some((part, index)) = plate_across(&groove, parts) {
+        groove.push(Picked { part, index, at: None, edge: false });
+    }
+    let [a, b] = named(&[&groove])[..] else { return false };
+    let Some((ends, _)) = lands(parts[a].1, parts[b].1) else { return false };
+    [a, b].into_iter().zip(ends).any(|(part, end)| {
+        let body = parts[part].1;
+        loops(body, end).len() > 1 && sides(body, end).is_some_and(|sides| sides.is_empty())
+    })
 }
 
 /// The edges the bead of `s` runs along on the hollow part, and that part; `None` for any other joint.

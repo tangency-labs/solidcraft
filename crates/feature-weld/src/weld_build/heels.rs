@@ -5,15 +5,15 @@
 //! the bead turns round the bend's end, from the one run's section to the other's, whatever their sizes
 //! (runs that meet go over smoothly, AlexanderMech 24 Dec): one body.
 
-use super::sized;
 use cad_geom::bend_end::{BendEnd, CornerSection, EndSection};
 use cad_geom::det::DetMath;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2};
 use solidcraft_kernel::{Body, FaceSurface, face_surface, loft_regions, union_all};
 
 use super::{
-    BuiltWeld, FilletPick, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, distance_within, dot, face_at, fillet_joints, fillet_leg, fillet_side,
-    in_order_of, joint_faces, on_face, open_foot, picked, side_joint, standing_first, unread_picks, vadd, vscale, vsub, vunit,
+    BuiltWeld, FilletPick, TOUCH, WeldBuildRefusal, WeldNotice, arr, bar_contact, cross, distance_within, dot, end_shapes, face_at, fillet_joints,
+    fillet_leg, fillet_side, in_order_of, joint_faces, on_face, open_foot, picked, side_joint, sized, standing_first, unread_picks, vadd, vscale,
+    vsub, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_tolerance::Level;
@@ -90,6 +90,18 @@ fn heel(parts: &[(&str, &Body)], part: usize, g: usize, ends: [P3; 2], m: P3) ->
     })
 }
 
+/// The joint of the foot's edge `ends` of part `part` whose side face is `g`, over a hole in the floor at its
+/// middle: beside the hole, where the bead stops and starts again. `None` where the edge lies on more than one
+/// floor, whose joints are not one side's.
+fn beside_hole(parts: &[(&str, &Body)], part: usize, g: usize, ends: [P3; 2], m: P3) -> Option<FilletPick> {
+    let at = |&t: &f64| side_joint(parts, part, g, vadd(ends[0], vscale(vsub(ends[1], ends[0]), t)), m);
+    let floor = |joint: &FilletPick| joint_faces(joint, parts).map(|(_, [_, (other, face, _)])| (other, face));
+    let mut found = open_foot::PLACES.iter().filter_map(at);
+    let first = found.next()?;
+    let one = floor(&first)?;
+    found.all(|joint| floor(&joint) == Some(one)).then_some(first)
+}
+
 /// Whether one of `joints` is at the foot of a bent sheet that lies on a bend, which all around goes round.
 pub(super) fn lies_on_one(joints: &[FilletPick], parts: &[(&str, &Body)]) -> bool {
     joints.iter().any(|joint| foot(joint, parts).is_some())
@@ -123,7 +135,8 @@ fn foot(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Foot> {
         }
         let sides = walk.iter().map(|&(k, ends)| {
             let (_, g, _, mid, _) = &edges[k];
-            let corner = side_joint(parts, part, *g, *mid, m).and_then(|joint| {
+            let joint = side_joint(parts, part, *g, *mid, m).or_else(|| beside_hole(parts, part, *g, ends, m));
+            let corner = joint.and_then(|joint| {
                 let (_, n) = on_face(body, *g, *mid, TOUCH)?;
                 Some(Side::Corner(joint, vunit(vsub(n, vscale(m, dot(n, m))))?))
             });
@@ -170,6 +183,42 @@ impl Foot {
         self.part == other.part && other.sides.first().is_some_and(|o| self.sides.iter().any(|s| near(middle(s.0), middle(o.0))))
     }
 
+    /// Leaves the sides bare that `picks` do not name, and gives which of `picks` name one with a bead.
+    fn keep(&mut self, picks: &[FilletPick], parts: &[(&str, &Body)]) -> Vec<usize> {
+        let key = |pick: &FilletPick| {
+            joint_faces(pick, parts).map(|(_, on)| {
+                let mut key = on.map(|(part, face, _)| (part, face));
+                key.sort_unstable();
+                key
+            })
+        };
+        let named: Vec<Option<[(usize, usize); 2]>> = picks.iter().map(&key).collect();
+        let mut found = Vec::new();
+        for (_, side) in &mut self.sides {
+            let joint = match side {
+                Side::Corner(joint, _) => *joint,
+                Side::Heel(heel) => heel.joint,
+                Side::Relief | Side::Bare => continue,
+            };
+            let its = key(&joint);
+            let before = found.len();
+            found.extend((0..named.len()).filter(|&i| its.is_some() && named[i] == its));
+            if found.len() == before {
+                *side = Side::Bare;
+            }
+        }
+        found
+    }
+
+    /// Whether a side with a bead meets a heel with one.
+    fn turns(&self) -> bool {
+        let count = self.sides.len();
+        (0..count).any(|i| {
+            matches!(self.sides[i].1, Side::Heel(_))
+                && [i + 1, i + count - 1].into_iter().any(|j| matches!(self.sides[j % count].1, Side::Corner(..)))
+        })
+    }
+
     /// The upright sides that meet end to end, each row of them in order.
     fn rows(&self) -> Vec<Vec<FilletPick>> {
         let count = self.sides.len();
@@ -189,15 +238,24 @@ impl Foot {
     }
 }
 
-/// Fillet `s` all around the feet it names, each with a heel. `None` for any other weld, and where a
-/// bead of it does not build (a bead a side then, as for any foot that is not closed).
+/// Fillet `s` all around the feet it names, each with a heel, or along the sides and bends of them picked one by
+/// one (B32-7). `None` for any other weld, and where a bead of it does not build (a bead a side then, as for any
+/// foot that is not closed). `Err`: what to tell beside those where only a corner of sides picked one by one is open.
 /// shortcut: whole beads with plain toes on the arrow side; upgrade when lengths or blended toes are
 /// asked for round a bend's heel.
 pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Option<std::result::Result<BuiltWeld, WeldNotice>> {
-    if !s.all_around || s.side == "other" || s.blend_toes || s.spans.is_some() || s.extent.is_some() || s.stretch.is_some() {
+    if s.side == "other" || s.blend_toes || s.spans.is_some() || s.extent.is_some() || s.stretch.is_some() {
         return None;
     }
     let picks = fillet_joints(&picked(s, "line", parts).ok()?, parts).0;
+    if !s.all_around {
+        // (asked of every fillet: its feet are read only where a bend is among several joints)
+        let on_bend = |pick: &FilletPick| joint_faces(pick, parts).is_some_and(|(pair, on)| bar_contact(pair, on, parts).is_some());
+        let square = end_shapes(s) == [solidcraft_kernel::bead::End::Square; 2];
+        if s.both_sides || !square || picks.len() < 2 || !picks.iter().any(on_bend) || unread_picks(s, parts) > 0 {
+            return None;
+        }
+    }
     let mut feet: Vec<Foot> = Vec::new();
     for pick in &picks {
         let found = foot(pick, parts)?;
@@ -205,9 +263,16 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) ->
             feet.push(found);
         }
     }
+    if !s.all_around {
+        // (a pick with no side here, on a second plate or over an opening: a bead a pick then, none left out)
+        let found: Vec<usize> = feet.iter_mut().flat_map(|foot| foot.keep(&picks, parts)).collect();
+        if !(0..picks.len()).all(|i| found.contains(&i)) || !feet.iter().all(Foot::turns) {
+            return None;
+        }
+    }
     let first = picks.first()?;
     let _span = solidcraft_profile::span("weld", "fillet_round_heels");
-    let arrow = WeldSettings { both_sides: false, side: "arrow".to_owned(), ..s.clone() };
+    let arrow = WeldSettings { all_around: true, both_sides: false, side: "arrow".to_owned(), ..s.clone() };
     let mut built = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
     let (mut open, mut bare) = (0, 0);
     let leg = fillet_leg(s)?;
@@ -272,10 +337,13 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) ->
     if length > 0.0 {
         built.notices.push(WeldNotice::PathLength { length });
     }
+    if open > 0 && !s.all_around {
+        return Some(Err(WeldNotice::Curved(super::CORNER_OPEN.to_owned())));
+    }
     if open > 0 {
         built.notices.push(WeldNotice::AroundNotBuilt { why: format!("{open} corner(s) beside a bend stay open") });
     }
-    if bare > 0 {
+    if bare > 0 && s.all_around {
         built.notices.push(WeldNotice::AroundSidesFlush { sides: bare });
     }
     if s.both_sides {
@@ -288,6 +356,7 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) ->
 pub(super) fn run_of(joint: &FilletPick, share: f64, parts: &[(&str, &Body)]) -> Option<(Vec<WeldPick>, f64)> {
     Some((face_picks(std::slice::from_ref(joint), parts)?, share))
 }
+
 /// The faces of each of `joints`, as picks.
 pub(super) fn face_picks(joints: &[FilletPick], parts: &[(&str, &Body)]) -> Option<Vec<WeldPick>> {
     let mut picks = Vec::new();

@@ -42,7 +42,7 @@ fn through_points(s: &WeldSettings, state: &ModelState, mut found: FloatPath) ->
 /// `path` with Tangent Chain on (FP06, FP30): each curve it names brings every curve of `sketch`
 /// that carries it on smoothly, as the Weld panel adds them while picking; read afresh at each
 /// build, so the weld follows the chain as the sketch changes. Each curve is taken once.
-fn chained_path(path: &WeldPath, sketch: &solidcraft_sketch::Sketch) -> WeldPath {
+pub fn chained_path(path: &WeldPath, sketch: &solidcraft_sketch::Sketch) -> WeldPath {
     let tolerance = solidcraft_geom::TANGENT_CHAIN;
     let mut curves: Vec<String> = Vec::new();
     for id in &path.curves {

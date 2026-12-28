@@ -1683,7 +1683,7 @@ pub(crate) fn on_path(path: &[PathSeg], s: f64) -> Result<f64> {
 ///
 /// # Errors
 /// As [`station`]'s.
-pub(crate) fn closes(path: &[PathSeg]) -> Result<bool> {
+pub fn closes(path: &[PathSeg]) -> Result<bool> {
     Ok(len(station(path, path_length(path)?)?.0 - station(path, 0.0)?.0) <= profiles::zone_tolerance()?)
 }
 

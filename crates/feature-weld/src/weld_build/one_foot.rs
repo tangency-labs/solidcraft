@@ -1,7 +1,7 @@
 //! One click on a joint that openings in the standing part cut into feet welds the foot nearest it, the
 //! others told (W501, B18-U1; AlexanderMech, 22 Dec 2026): a bracket's flat front on two feet, a web with a
-//! mouse hole at its foot. Several clicks weld each foot clicked. All around, a From/To and intermittent
-//! lengths are laid on the whole joint (W305).
+//! mouse hole at its foot. Several clicks weld each foot clicked, in the panel a weld each ([`of_each`], W512).
+//! All around, a From/To and intermittent lengths are laid on the whole joint (W305).
 //!
 //! The joint is built whole and the other feet's beads are taken out of it ([`only_clicked`]). Where one of those
 //! feet refuses the weld or makes it smaller, it is laid on the feet clicked alone ([`freed`], W516). Where only
@@ -24,8 +24,10 @@ use solidcraft_kernel::{Body, EdgeCurveKind, PointClass, affine};
 use super::edge_stack::{not_picked, not_picked_long};
 use super::meant::covered;
 use super::{
-    BuiltWeld, Picked, TOUCH, WeldNotice, arr, distance_within, far_pick, fillet_joints, fillet_leg_at, joint_faces, one_face, openings, picked,
-    run_length, side_foot, standing_first, to_segment,
+    BuiltWeld, GAP_SLACK, NEIGHBOUR_REACH, NO_BEAD_ON, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, apart_legs, arr, bends, bends_for_face,
+    beside, box_beyond, build_as_set, direct, distance_within, dot, end_shapes, face_fit, far_pick, fillet_apart_along, fillet_faces, fillet_joints, fillet_leg_at, fillet_passes,
+    fillet_size, fillet_told, foot_off, holds, in_plain_words, joint_faces, kept, larger_than_parts, level, meant, one_face, openings, out_of_parts, picked,
+    picked_as_saved, run_length, side_foot, stand_apart, standing_first, to_segment, unread_picks, vadd, vscale, vsub,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletFace, FilletNotice, FilletPick};
@@ -44,7 +46,7 @@ type Foot = Vec<Path>;
 /// One stretch as the beads are told apart by it: places on it, and how long it is.
 type Stretch = (Vec<Path>, f64);
 /// The two points naming a joint, and for each the part, the face and the face's normal ([`joint_faces`]).
-type Named = ([[f64; 3]; 2], [(usize, usize, [f64; 3]); 2]);
+pub(super) type Named = ([[f64; 3]; 2], [(usize, usize, [f64; 3]); 2]);
 
 /// Whether the weld `s` is laid on all of its joint, wherever it is clicked; so is every other type.
 pub(super) fn on_whole_joint(s: &WeldSettings) -> bool {
@@ -669,6 +671,105 @@ pub fn one_foot_clicked(parts: &[(&str, &Body)], name: &str, face: usize, at: [[
     }
     let off = off_floor(&one, parts);
     nearest(&lines, at[0], &off) == nearest(&lines, at[1], &off)
+}
+
+/// The foot a pick means of a joint that stands on several.
+#[derive(Clone)]
+pub(super) struct OnFoot {
+    /// Its line and its place on it, in `lines`.
+    at: (usize, usize),
+    lines: Vec<Vec<Foot>>,
+}
+
+impl OnFoot {
+    /// Whether this foot and `other` of one joint are welded as one. (Feet on two lines are: one click on
+    /// either welds what lies on the other line too, [`only_clicked`].)
+    pub(super) fn is(&self, other: &Self) -> bool {
+        self.at.0 != other.at.0 || self.at.1 == other.at.1
+    }
+
+    /// Whether an edge of the joint, by its ends, is not on another foot of this one's line.
+    pub(super) fn holds(&self, edge: Path) -> bool {
+        nearest(&self.lines, openings::between(edge, 0.5), &|_| 0.0).is_none_or(|at| at.0 != self.at.0 || at.1 == self.at.1)
+    }
+}
+
+/// The foot each of a fillet's picks `clicked` means, `on` the two faces of the joint it names, `named` the
+/// joints read; `None` where the joint has one. The clicks that choose the foot are those of [`clicks`]: another
+/// (the floor's, the front's beside a foot edge) goes with the foot chosen that is nearest it.
+pub(super) fn of_each(
+    parts: &[(&str, &Body)],
+    clicked: &[Option<Picked>],
+    on: &[Option<[(usize, usize); 2]>],
+    named: &[Named],
+) -> Vec<Option<OnFoot>> {
+    let mut out: Vec<Option<OnFoot>> = vec![None; clicked.len()];
+    let mut done: Vec<[(usize, usize); 2]> = Vec::new();
+    for joint in on.iter().flatten() {
+        if done.contains(joint) {
+            continue;
+        }
+        done.push(*joint);
+        let Some(named) = named.iter().find(|named| key(named) == *joint) else { continue };
+        let faces = named.1;
+        let order = standing(named, parts);
+        let mut lines = apart(feet(named, parts), order.map(|k| faces[k]), parts);
+        // (one that ends further off than a fillet bridges is no weld of its own: refused, it kept the others from being made)
+        let low = off_floor(named, parts);
+        let bridged = |foot: &Foot| foot.iter().flatten().all(|&p| low(p) <= DEFAULT_REACH_MM);
+        lines.iter_mut().for_each(|line| line.retain(bridged));
+        if lines.iter().all(|line| line.len() < 2) {
+            continue;
+        }
+        let own: Vec<(usize, Picked, [f64; 3])> = clicked
+            .iter()
+            .zip(on)
+            .enumerate()
+            .filter(|(_, (_, of))| **of == Some(*joint))
+            .filter_map(|(k, (p, _))| p.as_ref().and_then(|p| Some((k, *p, p.at?))))
+            .collect();
+        let of = |takes: &dyn Fn(&Picked) -> bool| -> Vec<usize> { own.iter().filter(|(_, p, _)| takes(p)).map(|(k, ..)| *k).collect() };
+        let on_face = |k: usize| of(&|p| !p.edge && (p.part, p.index) == (faces[k].0, faces[k].1));
+        let mut choose = [of(&|p| p.edge), on_face(order[0]), on_face(order[1]), of(&|_| true)].into_iter();
+        let choose = choose.find(|picks| !picks.is_empty()).unwrap_or_default();
+        // (a click on such a foot chooses none: it goes with the foot clicked nearest it, whose weld tells of the other)
+        let every = apart(feet_off(named, parts), order.map(|k| faces[k]), parts);
+        let on = |q: [f64; 3]| nearest(&every, q, &low).filter(|&(l, k)| bridged(&every[l][k])).and_then(|_| nearest(&lines, q, &low));
+        let chosen: BTreeSet<(usize, usize)> = own.iter().filter(|(k, ..)| choose.contains(k)).filter_map(|&(.., q)| on(q)).collect();
+        for &(k, _, q) in &own {
+            let off = |at: &(usize, usize)| lines[at.0][at.1].iter().map(|&path| to_segment(q, path)).fold(f64::INFINITY, f64::min);
+            let own = if choose.contains(&k) { on(q) } else { None };
+            let at = own.or_else(|| chosen.iter().copied().min_by(|x, y| off(x).total_cmp(&off(y))));
+            out[k] = at.map(|at| OnFoot { at, lines: lines.clone() });
+        }
+    }
+    out
+}
+
+/// `lines` ([`feet`]) of the joint between the standing face `stand` and the `seat`, two feet made one where the
+/// opening between them is no longer or no higher than a gap a weld fills: a bead may run on over it, and a weld
+/// a foot would lay it twice.
+/// shortcut: so a notch up to 5 mm high or long with both sides clicked is one weld; ask the bead if it must be two.
+fn apart(lines: Vec<Vec<Foot>>, [stand, seat]: [(usize, usize, [f64; 3]); 2], parts: &[(&str, &Body)]) -> Vec<Vec<Foot>> {
+    let wall = parts[stand.0].1;
+    let slight = |opening: Path| {
+        // (just over the floor and inside the wall's face)
+        let from = vsub(vadd(openings::between(opening, 0.5), vscale(seat.2, TOUCH)), vscale(stand.2, TOUCH));
+        let over = || wall.face_hits_by_ray(from, seat.2).is_ok_and(|hits| hits.first().is_some_and(|hit| hit.distance <= DEFAULT_REACH_MM));
+        run_length(opening) <= DEFAULT_REACH_MM || over()
+    };
+    let joined = |line: Vec<Foot>| {
+        let mut out: Vec<Foot> = Vec::new();
+        for foot in line {
+            let opening = out.last().and_then(|last| Some([last.last()?[1], foot.first()?[0]]));
+            match out.last_mut() {
+                Some(last) if opening.is_some_and(slight) => last.extend(foot),
+                _ => out.push(foot),
+            }
+        }
+        out
+    };
+    lines.into_iter().map(joined).collect()
 }
 
 /// The two faces (part, face) of a joint, whichever was named first.

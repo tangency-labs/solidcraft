@@ -3,11 +3,10 @@
 //! its own. Here each is built as if it were picked alone, and the beads are put together; the caller cuts
 //! them at the parts and joins those that cross.
 
-use super::lying;
 use super::{
-    BuiltWeld, MOST_JOINTS_ALONE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, as_face_picks, boxes_beyond, build_any, corners, cross,
-    distance_within, faces_meet, fillet_joints, gapped, in_plain_words, joint_faces, joint_picks, openings, other_kinds, picked, planes_fillet, vunit,
-    walls,
+    BuiltWeld, MOST_JOINTS_ALONE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, WeldTask, arr, as_face_picks, beads_added, boxes_beyond,
+    build_any, corners, cross, distance_within, faces_meet, fillet_joints, gapped, in_plain_words, joint_faces, joint_picks, lengths, lying,
+    openings, other_kinds, picked, planes_fillet, vunit, walls,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletPick, FilletRefusal};
@@ -114,6 +113,55 @@ pub(super) fn mended(
         built.notices.push(WeldNotice::PicksSkipped { count: left_out });
     }
     Ok((built, start))
+}
+
+/// The fillet `s` on joints along round parts picked with others whose builder drops them ([`lying::split`]): the others as one
+/// weld, each round part's joints as another, each with the From/To and lengths of `s` along its own joints. `None` for every
+/// other weld. What does not build is told with its reason, and refused where nothing does.
+pub(super) fn beside_rounds(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    task: Option<&WeldTask>,
+    curved: bool,
+) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
+    let (rest, rounds) = lying::split(s, parts)?;
+    let count = picked(&rest, "line", parts).map_or(1, |line| fillet_joints(&line, parts).0.len());
+    let in_lengths = s.extent.is_some() || s.spans.is_some();
+    let lay = |one: &WeldSettings, task: Option<&WeldTask>| {
+        if in_lengths { lengths::build(one, parts, task, curved) } else { mended(build_any(one, parts, task, curved), one, parts, curved) }
+    };
+    let (mut built, mut start, refused) = match lay(&rest, task) {
+        Ok((built, start)) => (built, start, None),
+        Err(why) => (BuiltWeld { bodies: Vec::new(), notices: Vec::new() }, None, Some(why)),
+    };
+    let mut bare = 0;
+    for (k, one) in rounds.iter().enumerate() {
+        if lying::bare(one, parts) {
+            bare += 1;
+            continue;
+        }
+        match lay(one, None) {
+            Ok((mut more, own_start)) => {
+                more.notices.iter_mut().for_each(|n| number(n, count + k));
+                start = start.or(own_start);
+                if !built.bodies.is_empty() {
+                    gapped::one_path(&mut built, &mut more);
+                }
+                beads_added(&mut built, Ok(more), true);
+            }
+            Err(why) => built.notices.push(WeldNotice::Curved(format!("a joint along a round part is not welded: {}", in_plain_words(&why)))),
+        }
+    }
+    if let Some(why) = refused {
+        if built.bodies.is_empty() {
+            return Some(Err(why));
+        }
+        built.notices.push(WeldNotice::Curved(format!("a joint picked is not welded: {}", in_plain_words(&why))));
+    }
+    if bare > 0 {
+        built.notices.push(WeldNotice::JointsTooNarrow { count: bare, fits: Some(0.0) });
+    }
+    Some(Ok((built, start)))
 }
 
 /// The fillet `s` on flat faces picked two and two, each two of a pair of parts that touch, their corner lying off
