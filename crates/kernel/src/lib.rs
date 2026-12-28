@@ -141,7 +141,7 @@ pub use unrouted::{
     mesh_body, offset_loop, offset_on_face, offset_surface, offset_surface_each, offset_surface_with, offset_tool, patch_region,
     planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced,
     split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, thicken_opposite_sides, thicken_tapered, touch_on_plane,
-    trim_sheet_keep, untrim,
+    trim_sheet_keep, untrim, wall_to_next,
 };
 
 pub mod affine;
@@ -284,7 +284,7 @@ pub use solidcraft_kernel_api::watch;
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
     ChamferCorner, ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, FirstFace, OffsetCause,
-    OffsetCorners, OffsetKeptApart, RailFit, SweepOrientation, ThickWall, TrimKeep,
+    OffsetCorners, OffsetKeptApart, OffsetsCross, RailFit, SweepOrientation, ThickWall, TrimKeep,
 };
 /// What a body's check found, kernel-api's, in every build.
 pub use solidcraft_kernel_api::{Checked, NotChecked};

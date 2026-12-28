@@ -2461,6 +2461,14 @@ pub fn offset_surface_each(
     refused("offset")
 }
 
+/// Two faces of `body` whose offsets in `moved` cross each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offsets_that_cross(_body: &Body, _moved: &Body) -> Result<Option<solidcraft_kernel_api::OffsetsCross>> {
+    refused("offset")
+}
+
 /// The sheet `body` thickened.
 ///
 /// # Errors
