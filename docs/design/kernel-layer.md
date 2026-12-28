@@ -810,6 +810,17 @@ a definition made from other surfaces and curves of the model.
   than the ball is large is on another branch, and costs the definition by name. The kernel then
   solves from there and proves the net against what it finds, or the definition is lost. Feet that
   are on the net's stations already are used as they stand, which is how solidcore's own cross.
+  A net with no knot where the spine or the law has one, or where a foot crosses a knot line of its
+  support, loses its definition by name: solidcore's proof wants a station there, and a net knot at
+  each station. Putting the knot into the net on reading would take three things that are not
+  built. The face's own net changes, and the net of a round another is made from, after the face's
+  edges were held to them: the insertion's rounding, weights included, has to go into the edges'
+  tolerances as well as the bound, and to come out again if the definition is lost. A crossing has
+  no stated place: it has to be solved to within 1e-9 of the support's knot, by the kernel, before
+  there are stations to prove from. And each knot put in for one support or law is a station for the
+  other, so the nets of a chain of rounds have to be done from the innermost out. It is
+  worth building for the crossings, once another kernel writes rounds on freeform supports; rounds
+  on planes and cylinders cross no knot line.
 - **A chamfer whose offsets' rounding is over a thousandth of them is refused.** That is a policy
   for chamfers in very narrow wedges, not a proof of the offsets' signs. The kernel still checks
   the sides and distances of those let through.
