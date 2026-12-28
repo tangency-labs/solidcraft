@@ -1966,11 +1966,13 @@ fn thicken_sheet(
                 }
                 other => Ok(other),
             },
-            Err(e) if !symmetric && thickness > 0.0 && extended_face_collapses(&e) => {
+            Err(e) if thickness > 0.0 && extended_face_collapses(&e) => {
                 // (solidcraft#13704) a face whose offset collapses (a bend thickened to its axis
                 // or past it, a half sphere to its centre) is mated across only by an inward
                 // move: the same solid is the sheet turned over and thickened against its new
-                // normals, which is tried once; the sheet is turned back when that fails too
+                // normals, which is tried once; the sheet is turned back when that fails too. A
+                // symmetric wall begun outside a bend is thickened back over it the same way,
+                // whichever side of the sheet is its front (#42734)
                 turn_over_sheet(k, b)?;
                 #[allow(
                     clippy::float_arithmetic,

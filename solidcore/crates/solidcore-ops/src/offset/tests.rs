@@ -10806,12 +10806,22 @@ fn symmetric_thicken_keeps_the_outer_bend_when_the_inner_bend_collapses() {
 /// A U channel: 30 mm uprights and a 32 mm floor, two R=2 quarter bends, W=20.
 /// With s=2.5 the straight strips have section 5*(30+32+30). Each bend adds
 /// pi*(2+2.5)^2/4 - (2.5-2)^2, as derived for the L above. Thus
-/// V = 20*(460 + 2*(81*pi/16 - 1/4)) = 9826.172512... mm^3, not 10000.
+/// V = 20*(460 + 2*(81*pi/16 - 1/4)) = 9826.172512... mm^3, not 10000. The other thicknesses
+/// follow in the same way, 3 mm with the L's bend for s < R. Swept the other way, the same sheet
+/// faces the insides of its bends instead of away from them, which must not matter.
 #[test]
 fn symmetric_thicken_keeps_both_outer_bends_of_a_channel() {
     use crate::sweep::{extrude, Curve, DraftCorner};
     all_fixes();
-    for t in [-5.0, 5.0] {
+    for (thickness, sign, way) in [3.0, 4.0, 5.0, 6.0, 8.0].into_iter().flat_map(|t| {
+        [
+            (t, 1.0, 1.0),
+            (t, -1.0, 1.0),
+            (t, 1.0, -1.0),
+            (t, -1.0, -1.0),
+        ]
+    }) {
+        let t: f64 = sign * thickness;
         let sheet = extrude(
             &[
                 Curve::Line {
@@ -10843,21 +10853,34 @@ fn symmetric_thicken_keeps_both_outer_bends_of_a_channel() {
                     end: [34.0, 0.0, 32.0],
                 },
             ],
-            [0.0, 1.0, 0.0],
+            [0.0, way, 0.0],
             20.0,
             0.0,
             DraftCorner::default(),
             false,
         )
         .unwrap();
-        thicken(&sheet, t, true).unwrap_or_else(|e| panic!("channel t={t}: {e:?}"));
-        let want = 20.0 * (460.0 + 2.0 * (81.0 * PI / 16.0 - 0.25));
+        thicken(&sheet, t, true).unwrap_or_else(|e| panic!("channel t={t} swept {way}: {e:?}"));
+        let s = thickness / 2.0;
+        let bend = if s < 2.0 {
+            PI * 2.0 * s
+        } else {
+            PI * (2.0 + s) * (2.0 + s) / 4.0 - (s - 2.0) * (s - 2.0)
+        };
+        let want = 20.0 * (92.0 * thickness + 2.0 * bend);
         let got = volume(&sheet);
-        assert!(rel(got, want) < 1e-9, "channel t={t}: {got} against {want}");
+        assert!(
+            rel(got, want) < 1e-9,
+            "channel t={t} swept {way}: {got} against {want}"
+        );
         assert!(sheet.is_manifold_solid().unwrap());
         assert_eq!(sheet.to_record().unwrap().0.shells.len(), 1);
         let report = sheet.check(crate::CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "channel t={t}: {}", report.text);
+        assert!(
+            report.is_valid(),
+            "channel t={t} swept {way}: {}",
+            report.text
+        );
     }
 }
 
