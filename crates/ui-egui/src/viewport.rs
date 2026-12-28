@@ -13486,7 +13486,7 @@ pub(crate) fn sketch_plane_cursor(app: &SolveApp, proj: &Proj, pos: Pos2) -> Opt
 }
 
 /// Point on the active sketch plane under the cursor (sketch coordinates), snapped to sketch
-/// points within a few pixels and otherwise to a fine grid. Returns the snapped point and the
+/// points within a few pixels and otherwise to the grid. Returns the snapped point and the
 /// id of the sketch point it snapped to.
 pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, Option<String>)> {
     crate::sketch_tools::clear_reference_snap();
@@ -13520,10 +13520,11 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
         (lp, None)
     } else if app.preferences.sketch_snap_to_visible_grid {
         // On the lines the grid draws. The lattice is that same step, so a point between crossings
-        // lands on the nearest line. With the preference off the point still uses that step (#7114).
+        // lands on the nearest one (#7114).
         (solidcraft_engine::view::sketch_grid_point(lp, minor, fine), None)
     } else {
-        (solidcraft_engine::view::sketch_grid_lattice(lp, fine), None)
+        // With the preference off, on the finer lattice between the lines (#41286).
+        (solidcraft_engine::view::sketch_grid_lattice(lp, solidcraft_engine::view::sketch_grid_fine_step(minor)), None)
     };
     // The drawn grid's crossing takes the whole cell. A click the point pick did not take
     // (outside the usual reach, and not a woken centre) must not land on that point, or
