@@ -36,7 +36,7 @@ fn ops_of(b: &Body) -> Result<crate::body::OpsForm> {
 /// A point on no edge, or a mesh body.
 pub fn edges_at(body: &Body, points: &[[f64; 3]]) -> Result<Vec<usize>> {
     let picks: Vec<Vec3> = points.iter().map(|&p| Vec3::from(p)).collect();
-    guard(WHAT, || crate::blend_smlib::picked_edges(body, &picks).map(|(edges, _)| edges))
+    guard(WHAT, || crate::blend_smlib::nearest_edges(body, &picks))
 }
 
 /// The edge of `body` at `point`, picked as [`edges_at`] picks it, or `None` where no edge is

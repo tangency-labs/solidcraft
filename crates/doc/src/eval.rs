@@ -20463,6 +20463,22 @@ pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
 /// [`picked_bodies`]): of the edge a blend takes at each pick (at a vertex where a seam meets a
 /// rim, the rim), else of the nearest edge.
 pub fn edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<String> {
+    edge_names_by(st, body, pts, kernel::blend_edges)
+}
+
+/// [`edge_names_for`] for a feature that blends nothing (a T-spline's side attached to edges): a join
+/// of two faces that is only tangent is named like any other edge ([`kernel::nearest_edges`]).
+pub(crate) fn nearest_edge_names(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<String> {
+    edge_names_by(st, body, pts, kernel::nearest_edges)
+}
+
+/// The names of the edges `take` finds at `pts`, each on the body it lies on.
+fn edge_names_by(
+    st: &ModelState,
+    body: &Option<crate::BodyName>,
+    pts: &[Vec3],
+    take: impl Fn(&Body, &[Vec3]) -> kernel::Result<Vec<usize>>,
+) -> Vec<String> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
     let mut out = vec![String::new(); pts.len()];
     let mut done: Vec<usize> = Vec::new();
@@ -20475,7 +20491,7 @@ pub fn edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Ve
         // The body's names are worked out once for all its picks.
         let idx: Vec<usize> = on.iter().enumerate().filter(|(_, t)| **t == ti).map(|(i, _)| i).collect();
         let at: Vec<Vec3> = idx.iter().filter_map(|i| pts.get(*i).copied()).collect();
-        let names = match kernel::blend_edges(&b.body, &at) {
+        let names = match take(&b.body, &at) {
             Ok(edges) => {
                 let all = crate::naming::edge_name_index(b);
                 edges.iter().map(|e| all.names.get(*e).cloned().unwrap_or_default()).collect()

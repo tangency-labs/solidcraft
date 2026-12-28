@@ -1,0 +1,1 @@
+blend: a pick as near to a tangent join as to a sharp edge takes the sharp edge, which was skipped (#43051)

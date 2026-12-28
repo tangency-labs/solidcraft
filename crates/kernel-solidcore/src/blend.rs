@@ -3087,6 +3087,13 @@ pub fn blend_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
     crate::blend_smlib::picked_edges(body, picks).map(|(edges, _)| edges)
 }
 
+/// The edge each pick takes for a caller that blends nothing (a side attached to edges, an edge's own
+/// continuity), an index as [`blend_edges`] gives it: the same edge, but a join of two faces that is
+/// only tangent counts as any other, so at its end it does not give way to a sharp edge as near.
+pub fn nearest_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
+    crate::blend_smlib::nearest_edges(body, picks)
+}
+
 /// The least cosine between the direction an edge runs in and the one sought for the two to run
 /// the same way ([`blend_edges_along`]): 30 degrees. An edge that crosses the one sought, as the
 /// arc at the end of a round crosses the corner it rounded, is far past it. A rim moved off its
@@ -3352,7 +3359,13 @@ fn nearest_across(body: &Body, near: &crate::blend_smlib::EdgesNear, s: &EdgeSou
 /// ([`solidcore_ops::tangent::blend_finds_smooth_ordered`]).
 pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
     let (edges, _) = crate::blend_smlib::picked_edges(body, picks)?;
-    let proved = edges_within(body, &edges, TANGENT)?;
+    nothing_to_blend(body, &edges)
+}
+
+/// Whether each of `edges` (record edges of `body`) is smooth to a blend, with nothing to round, as
+/// [`smooth_picks`] tells it.
+pub(crate) fn nothing_to_blend(body: &Body, edges: &[usize]) -> Result<Vec<bool>> {
+    let proved = edges_within(body, edges, TANGENT)?;
     let undecided: Vec<usize> = edges.iter().zip(&proved).filter(|(_, p)| p.is_none()).map(|(&e, _)| e).collect();
     let mut found = found_smooth(body, &undecided)?.into_iter();
     Ok(proved.into_iter().map(|p| p.unwrap_or_else(|| found.next() == Some(true))).collect())

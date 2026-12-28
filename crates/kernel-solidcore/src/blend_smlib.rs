@@ -226,6 +226,12 @@ pub(crate) fn edge_still_at(body: &Body, at: Vec3) -> bool {
     picked.edges.first().and_then(|&i| imp::exact_distance(body, i, at)).is_some_and(|d| d <= tol)
 }
 
+/// The edges `picks` select for a caller that blends nothing (an edge to open, a weld's bead): as
+/// [`picked_edges`], but a tangent join is an edge like any other to it.
+pub(crate) fn nearest_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
+    Ok(imp::resolve(body, picks)?.nearest)
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     /// Constant-radius rounds, turning at side edges as the [`FilletTurn`] says.
@@ -307,7 +313,12 @@ mod imp {
             (0..mesh.edges.len()).map(|i| seams.get(i).copied().unwrap_or(false) || smooth.get(i).copied().unwrap_or(false)).collect();
         let reach = pick_tolerance(body);
         let tie = (body.size() * 1e-6).max(1e-6);
-        let mut out = Picked { edges: Vec::with_capacity(picks.len()), points: Vec::with_capacity(picks.len()), hidden: Vec::new() };
+        let mut out = Picked {
+            edges: Vec::with_capacity(picks.len()),
+            points: Vec::with_capacity(picks.len()),
+            hidden: Vec::new(),
+            nearest: Vec::with_capacity(picks.len()),
+        };
         for p in picks {
             // A polyline is up to `chord` off its edge, which may be more than the edges are
             // apart: those that close are measured on their curves.
@@ -334,12 +345,47 @@ mod imp {
             let Some((_, i)) = chosen.filter(|(d, _)| *d <= reach) else {
                 return Err(KernelError::Invalid(format!("{} at ({:.3}, {:.3}, {:.3})", super::NO_EDGE_NEAR, p.x, p.y, p.z)));
             };
+            out.nearest.push(i);
+            let close = near.iter().zip(&hidden).enumerate().filter(|(_, (d, seam))| **d <= nearest + 2.0 * chord && !**seam).map(|(e, _)| e);
+            let i = sharp_beside(body, *p, i, close, tie)?.unwrap_or(i);
             let mid = exact_middle(body, i).unwrap_or_else(|| crate::body::polyline_mid(mesh.edges.get(i).map(Vec::as_slice).unwrap_or(&[])).0);
             out.edges.push(i);
             out.points.push([mid.x, mid.y, mid.z]);
         }
         out.hidden = hidden;
         Ok(out)
+    }
+
+    /// The edge a pick at `p` takes instead of its nearest edge `i` where that is a join a blend finds
+    /// nothing to round on: the nearest sharp one of `close` as near to it, within `tie`. A join that
+    /// is only tangent (a flat wall running into a cylinder) is drawn, so it is not among the hidden
+    /// ones. `None` where `i` is the edge to take. Whether edges are smooth is asked of the kernel, so
+    /// only where another is as near, and once for them all.
+    fn sharp_beside(body: &Body, p: Vec3, i: usize, close: impl Iterator<Item = usize>, tie: f64) -> Result<Option<usize>> {
+        let mut others = close.filter(|&e| e != i).peekable();
+        if others.peek().is_none() {
+            return Ok(None);
+        }
+        let Some(nearest) = exact_distance(body, i, p) else { return Ok(None) };
+        let mut tied: Vec<(f64, usize)> =
+            others.filter_map(|e| Some((exact_distance(body, e, p)?, e))).filter(|(d, _)| *d <= nearest + tie).collect();
+        if tied.is_empty() {
+            return Ok(None);
+        }
+        // Edges at one distance stay in the body's order.
+        tied.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let edges: Vec<usize> = std::iter::once(i).chain(tied.into_iter().map(|(_, e)| e)).collect();
+        let smooth = match crate::blend::nothing_to_blend(body, &edges) {
+            Ok(smooth) => smooth,
+            // Stopped work (cancelled, or out of fuel) told nothing, and is passed on.
+            Err(e) if matches!(e, KernelError::Stopped(_)) || crate::blend::cancelled() => return Err(e),
+            // Where it can't be told, `i` is taken as it is, and the blend says why.
+            Err(_) => return Ok(None),
+        };
+        if smooth.first() != Some(&true) {
+            return Ok(None);
+        }
+        Ok(edges.into_iter().zip(smooth).find(|(_, smooth)| !smooth).map(|(e, _)| e))
     }
 
     /// [`super::edges_near`].
@@ -420,6 +466,8 @@ mod imp {
         pub(super) points: Vec<[f64; 3]>,
         /// Per edge of the body: does a pick pass it over (a seam or a smooth join)?
         pub(super) hidden: Vec<bool>,
+        /// Each pick's nearest edge, a tangent join too where a sharp edge is as near.
+        pub(super) nearest: Vec<usize>,
     }
 
     fn sizes_ok(what: &str, sizes: &[f64]) -> Result<()> {
@@ -1465,6 +1513,48 @@ mod tests {
             let picked = imp::resolve(&c, &[Vec3::new(8.0 * a.det_cos(), 8.0 * a.det_sin(), 10.0)]).unwrap();
             let [_, _, z] = picked.points[0];
             assert!((z - 10.0).abs() < 1e-9, "the pick at {a} took an edge through z = {z}");
+        }
+    }
+
+    /// #43051: a rod of radius r with a block as wide on it, so that the block's two walls run into
+    /// the round face. A pick at an end of such a tangent join takes a sharp edge there at every
+    /// corner, however the part was built; one inside the join takes the join, which a blend refuses.
+    ///
+    /// The part is 30 long, its section half a disc and 2r × 25. A 1 mm chamfer of the outline of
+    /// one end takes off half a square millimetre along the 50 + 2r of straight edges and along the
+    /// half circle by Pappus, π (r − 1/3), less a pyramid of 1/3 at each of the two square corners.
+    #[test]
+    fn a_pick_at_the_end_of_a_tangent_join_takes_the_sharp_edge() {
+        use solidcore_record::Seg2;
+
+        let pi = std::f64::consts::PI;
+        for r in [20.0, 12.0, 8.5] {
+            let corners = [Vec2::new(r, 0.0), Vec2::new(r, 25.0), Vec2::new(-r, 25.0), Vec2::new(-r, 0.0)];
+            let mut segs = vec![Seg2::Arc { center: Vec2::ZERO, radius: r, start: pi, sweep: pi }];
+            segs.extend(corners.windows(2).filter_map(|w| if let [a, b] = w { Some(Seg2::Line { a: *a, b: *b }) } else { None }));
+            let long = |outer: Loop2| crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], -30.0, 0.0).unwrap().remove(0);
+            let (rod, block) = (long(Loop2::circle(Vec2::ZERO, r)), long(Loop2 { segs }));
+            let joined = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Union).unwrap().unwrap();
+            let whole = 30.0 * (pi * r * r / 2.0 + 50.0 * r);
+            let off = (50.0 + 2.0 * r) / 2.0 + pi * (r - 1.0 / 3.0) / 2.0 - 2.0 / 3.0;
+            for (how, part) in [("rod first", joined(&rod, &block)), ("block first", joined(&block, &rod)), ("one outline", block.clone())] {
+                assert!(near(volume(&part), whole), "r {r}, {how}: {}", volume(&part));
+                for x in [r, -r] {
+                    let inside = Vec3::new(x, 0.0, -15.0);
+                    let [_, _, z] = imp::resolve(&part, &[inside]).unwrap().points[0];
+                    assert!((z + 15.0).abs() < 1e-9, "r {r}, {how}, the join at x = {x}: took an edge through z = {z}");
+                    let smooth = imp::blend(&part, "chamfer", Kind::Chamfer, &[inside], &[1.0]).unwrap_err().to_string();
+                    assert!(smooth.contains("is smooth: its faces meet tangentially"), "{smooth}");
+                    for end in [0.0, -30.0] {
+                        let corner = Vec3::new(x, 0.0, end);
+                        let [_, _, z] = imp::resolve(&part, &[corner]).unwrap().points[0];
+                        assert!((z - end).abs() < 1e-9, "r {r}, {how}, {corner:?}: took an edge through z = {z}");
+                        let chain = crate::tangent_chain(&part, &[corner, Vec3::new(0.0, 25.0, end)]).unwrap();
+                        let made = crate::chamfer(&part, &chain, 1.0).unwrap();
+                        assert!(near(volume(&made), whole - off), "r {r}, {how}, {corner:?}: {} for {}", volume(&made), whole - off);
+                    }
+                }
+            }
         }
     }
 
