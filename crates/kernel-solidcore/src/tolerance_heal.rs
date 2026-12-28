@@ -373,6 +373,11 @@ pub(crate) fn heal_short_edges(body: &Body, own: &CheckFailure) -> Result<Option
         return Ok(None);
     }
     let Some(form) = healed.ops_body() else { return Ok(None) };
+    // (as many edges could have gone with another in the place of one of these)
+    if !stoppable(|| solidcore_ops::short_edges::made_vertices(&form.0, &edges))? {
+        log::debug!(target: "repair", "short edges not made a point: another edge went in the place of one of {edges:?}");
+        return Ok(None);
+    }
     if !stoppable(|| solidcore_ops::short_edges::stay_clear(&form.0, &edges))? {
         log::debug!(target: "repair", "short edges not made a point: a widened edge or vertex may reach something else");
         return Ok(None);

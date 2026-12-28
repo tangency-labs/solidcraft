@@ -79,9 +79,23 @@ pub fn stay_clear(body: &Body, edges: &[ShortEdge]) -> Result<bool> {
     clear_at(body, &places)
 }
 
+/// Whether each of `edges` is one vertex in the healed `body`, and not another edge in its place
+/// ([`kernel::made_vertices`]).
+///
+/// # Errors
+/// The kernel's (a cancel, no fuel).
+pub fn made_vertices(body: &Body, edges: &[ShortEdge]) -> Result<bool> {
+    let places: Vec<_> = edges.iter().map(|e| (e.ends, e.tolerance)).collect();
+    read_body("short_edges::made_vertices", body, |_, b| {
+        kernel::made_vertices(b, &places).map(Some)
+    })
+    .map(|made| made == Some(true))
+}
+
 #[cfg(test)]
 mod tests {
     use solidcore_record::brep::Curve;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
     use super::*;
     use crate::narrow_sides::tests::prism;
@@ -137,6 +151,32 @@ mod tests {
             e.tolerance = 5e-3;
         }
         assert_eq!(asked(&held, top, 0.05), None);
+    }
+
+    /// An edge that stayed is told from one made a vertex.
+    #[test]
+    fn a_short_edge_that_stayed_is_not_a_vertex() {
+        let (record, top) = cut_block();
+        let (wide, edges) = asked(&record, top, 0.05).expect("the short edge");
+        let made = |record: &Record| {
+            let (body, _) = Body::from_record(record, true).unwrap();
+            made_vertices(&body, &edges).unwrap()
+        };
+        assert!(!made(&wide));
+        // the block with one corner in the middle of that side
+        let corner = Vec2::new(20.0 - LEG / 2.0, LEG / 2.0);
+        let far = [Vec2::new(20.0, 10.0), Vec2::new(0.0, 10.0)];
+        let region = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), corner, far[0], far[1]]),
+            holes: Vec::new(),
+        };
+        let plane = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::X,
+            y: Vec3::Y,
+        };
+        let healed = crate::prism::extrude_planar_regions(&plane, &[region], 0.0, 5.0).unwrap();
+        assert!(made(&healed.to_record().unwrap().0));
     }
 
     /// An edge whose curve stops short of its vertex moves its end from there.

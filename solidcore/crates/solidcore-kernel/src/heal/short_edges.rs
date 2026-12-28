@@ -79,6 +79,25 @@ pub fn short_edges(
     Ok(out)
 }
 
+/// Whether a short edge was made a vertex at each of `places` in the healed `b`: a single vertex lies
+/// within the tolerance given there of where the edge's ends were. An edge that stayed still has both
+/// of its own there, unless a squeeze of another edge moved one further than that tolerance; any other
+/// vertex is over two such tolerances away ([`short_edges`]).
+///
+/// # Errors
+///
+/// Those of the topology read.
+pub fn made_vertices(b: &Brep, places: &[([Point3; 2], f64)]) -> Result<bool> {
+    let mut found = vec![0_usize; places.len()];
+    for v in p1::vertices(b, None)? {
+        let at = vertex::point(b, v)?;
+        for (n, (ends, tolerance)) in found.iter_mut().zip(places) {
+            *n += usize::from(ends.iter().any(|p| p.distance(at) <= *tolerance));
+        }
+    }
+    Ok(found.iter().all(|&n| n == 1))
+}
+
 /// What the edges beside `short` need ([`short_edges`]).
 fn short_at(
     k: &Kernel,
